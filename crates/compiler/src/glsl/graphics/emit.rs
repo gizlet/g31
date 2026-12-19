@@ -507,6 +507,7 @@ pub struct Program {
     idvs_entries: Option<(usize, usize)>,
     raster_validated: std::sync::atomic::AtomicBool,
     uniform_guards: Vec<UniformGuard>,
+    mrt_preserves_regs: bool,
     push_flags: PushFlags,
     id: u64,
 }
@@ -522,6 +523,9 @@ impl Program {
     }
     pub fn fast_scheduled(&self) -> bool {
         self.fast_scheduled
+    }
+    pub fn mrt_preserves_regs(&self) -> bool {
+        self.mrt_preserves_regs
     }
     pub fn uniform_guards(&self) -> &[UniformGuard] {
         &self.uniform_guards
@@ -2852,6 +2856,7 @@ fn link_bound(
         idvs_entries,
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         uniform_guards: Vec::new(),
+        mrt_preserves_regs: false,
         push_flags,
         id: next_program_id(),
         clip_mask: mask,

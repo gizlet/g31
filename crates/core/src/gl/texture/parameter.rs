@@ -47,6 +47,15 @@ pub(in crate::gl) enum Color {
     Unsigned([u32; 4]),
 }
 impl Color {
+    #[inline]
+    pub(super) fn same_key(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Float(a), Self::Float(b)) => a.map(f32::to_bits) == b.map(f32::to_bits),
+            (Self::Integer(a), Self::Integer(b)) => a == b,
+            (Self::Unsigned(a), Self::Unsigned(b)) => a == b,
+            _ => false,
+        }
+    }
     pub(super) fn normalized(self) -> [f32; 4] {
         match self {
             Self::Float(v) => v,

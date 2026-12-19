@@ -63,6 +63,11 @@ fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
         result
     })
 }
+const OVERLAY_MIN_BYTES: usize = 2048;
+const OVERLAY_MAX_BYTES: usize = 4 << 20;
+const MAX_OVERLAYS: usize = 16;
+const MAX_OVERLAY_BYTES: usize = 8 << 20;
+
 struct Bytes {
     texels: super::texture::TexelCache,
     mapping: Option<buffer::Mapping>,
@@ -72,6 +77,8 @@ struct Bytes {
     usage: u32,
     version: u64,
     data: Vec<u8>,
+    overlays: Vec<(usize, g31_linux::SharedBuf)>,
+    overlay_bytes: usize,
     cached_staging: Vec<u8>,
     budget: Arc<AtomicUsize>,
 }
@@ -79,6 +86,127 @@ impl Bytes {
     #[inline]
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
+    }
+    #[inline]
+    fn clear_overlays(&mut self) {
+        if !self.overlays.is_empty() {
+            self.overlays.clear();
+            self.overlay_bytes = 0;
+        }
+    }
+    #[inline]
+    fn flush_overlays(&mut self) {
+        if !self.overlays.is_empty() {
+            self.flush_overlays_slow();
+        }
+    }
+    #[cold]
+    fn flush_overlays_slow(&mut self) {
+        for (start, buf) in self.overlays.drain(..) {
+            let slice = buf.as_slice();
+            let end = start + slice.len();
+            if end <= self.data.len() {
+                self.data[start..end].copy_from_slice(slice);
+            }
+        }
+        self.overlay_bytes = 0;
+    }
+    #[inline]
+    fn find_overlay(&self, lo: usize, hi: usize) -> Option<(g31_linux::SharedBuf, usize)> {
+        for (start, buf) in self.overlays.iter().rev() {
+            let end = *start + buf.len();
+            if lo >= *start && hi <= end {
+                return Some((buf.clone(), lo - *start));
+            }
+        }
+        None
+    }
+    /// Return `Some((ov_idx, base_offset))` covering `[lo..hi]` without
+    /// flushing overlays when `[lo..hi]` lies completely inside a single
+    /// overlay or is completely disjoint from all overlays. Returns `None`
+    /// only when `[lo..hi]` straddles an overlay boundary.
+    #[inline]
+    fn resolve_range(&self, lo: usize, hi: usize) -> Option<(Option<usize>, usize)> {
+        if self.overlays.is_empty() {
+            return Some((None, 0));
+        }
+        let mut overlaps = false;
+        for (idx, (start, buf)) in self.overlays.iter().enumerate().rev() {
+            let end = *start + buf.len();
+            if lo >= *start && hi <= end {
+                return Some((Some(idx), *start));
+            }
+            if *start < hi && end > lo {
+                overlaps = true;
+            }
+        }
+        if !overlaps {
+            Some((None, 0))
+        } else {
+            None
+        }
+    }
+    #[inline]
+    fn slice_for(&self, ov_idx: Option<usize>) -> &[u8] {
+        match ov_idx {
+            Some(idx) => self.overlays[idx].1.as_slice(),
+            None => self.data.as_slice(),
+        }
+    }
+    fn push_fresh_overlay(&mut self, from: usize, v: Vec<u8>) {
+        let n = v.len();
+        self.overlays.push((from, g31_linux::SharedBuf::from_vec(v)));
+        self.overlay_bytes += n;
+    }
+    /// Write `n` bytes from `src` at `[from..from + n]` (caller verified bounds
+    /// and non-null `src`), maintaining disjoint overlays so large dynamic
+    /// uploads can be shared zero-copy into deferred `RawMesh` draws.
+    unsafe fn write_subdata(&mut self, from: usize, src: *const c_void, n: usize) {
+        let end = from + n;
+        if !self.overlays.is_empty() {
+            let mut i = 0;
+            while i < self.overlays.len() {
+                let ov_start = self.overlays[i].0;
+                let ov_len = self.overlays[i].1.len();
+                let ov_end = ov_start + ov_len;
+                if ov_end <= from || ov_start >= end {
+                    i += 1;
+                } else if ov_start >= from && ov_end <= end {
+                    // Fully covered by the new write; drop without copying.
+                    self.overlays.remove(i);
+                    self.overlay_bytes -= ov_len;
+                } else {
+                    // Partial overlap: materialize the old overlay into `data`
+                    // before removing it so non-overwritten edges survive.
+                    let (st, buf) = self.overlays.remove(i);
+                    self.data[st..st + ov_len].copy_from_slice(buf.as_slice());
+                    self.overlay_bytes -= ov_len;
+                }
+            }
+        }
+        if (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
+            && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
+        {
+            while !self.overlays.is_empty()
+                && (self.overlays.len() >= MAX_OVERLAYS
+                    || self.overlay_bytes.saturating_add(n) > MAX_OVERLAY_BYTES)
+            {
+                let (st, buf) = self.overlays.remove(0);
+                let len = buf.len();
+                self.data[st..st + len].copy_from_slice(buf.as_slice());
+                self.overlay_bytes -= len;
+            }
+            // SAFETY: caller verified `src` has `n` readable bytes and `v` has cap >= `n`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(src.cast::<u8>(), v.as_mut_ptr(), n);
+                v.set_len(n);
+            }
+            self.push_fresh_overlay(from, v);
+        } else {
+            let dst = &mut self.data[from..end];
+            // SAFETY: both ranges have `n` bytes and no mapped pointers are exposed.
+            unsafe { std::ptr::copy_nonoverlapping(src.cast(), dst.as_mut_ptr(), n) }
+        }
     }
     fn resize(&mut self, n: usize) -> Result<()> {
         let old = self.data.len();
@@ -94,6 +222,7 @@ impl Bytes {
                 return Err(OUT_OF_MEMORY);
             }
         }
+        self.clear_overlays();
         self.data.resize(n, 0);
         if old > n {
             self.data.shrink_to_fit();
@@ -121,17 +250,22 @@ impl StoreCell {
     fn try_lock(&self) -> std::sync::TryLockResult<StoreGuard<'_>> {
         self.inner
             .try_lock()
-            .map(|guard| StoreGuard {
-                cell: self,
-                guard,
-                mutated: false,
+            .map(|mut guard| {
+                guard.flush_overlays();
+                StoreGuard {
+                    cell: self,
+                    guard,
+                    mutated: false,
+                }
             })
             .map_err(|e| match e {
                 std::sync::TryLockError::WouldBlock => std::sync::TryLockError::WouldBlock,
                 std::sync::TryLockError::Poisoned(p) => {
+                    let mut guard = p.into_inner();
+                    guard.flush_overlays();
                     std::sync::TryLockError::Poisoned(std::sync::PoisonError::new(StoreGuard {
                         cell: self,
-                        guard: p.into_inner(),
+                        guard,
                         mutated: false,
                     }))
                 }
@@ -179,11 +313,24 @@ impl super::objects::LockTarget for StoreCell {
     type Guard<'a> = StoreGuard<'a>;
     #[inline]
     fn acquire(&self) -> StoreGuard<'_> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        guard.flush_overlays();
         StoreGuard {
             cell: self,
-            guard: self.inner.lock().unwrap_or_else(|p| p.into_inner()),
+            guard,
             mutated: false,
         }
+    }
+}
+/// Acquire a buffer store without materializing pending zero-copy overlays.
+/// Callers MUST either read via `find_overlay` or call `flush_overlays` before
+/// reading `data`.
+#[inline]
+fn lock_raw(cell: &StoreCell) -> StoreGuard<'_> {
+    StoreGuard {
+        cell,
+        guard: cell.inner.lock().unwrap_or_else(|p| p.into_inner()),
+        mutated: false,
     }
 }
 type Store = Arc<StoreCell>;
@@ -210,12 +357,16 @@ impl Names {
 
 #[derive(Default)]
 pub(super) struct Names {
-    buffers: HashMap<u32, Option<Store>>,
+    buffers: super::FastMap<Option<Store>>,
     last: u32,
     budget: Arc<AtomicUsize>,
     gpu_budget: Arc<AtomicUsize>,
 }
-fn reserve_names<T>(map: &mut HashMap<u32, Option<T>>, cursor: &mut u32, n: usize) -> Result<u32> {
+fn reserve_names<T, S: std::hash::BuildHasher>(
+    map: &mut HashMap<u32, Option<T>, S>,
+    cursor: &mut u32,
+    n: usize,
+) -> Result<u32> {
     if n == 0 {
         return Ok(0);
     }
@@ -240,8 +391,8 @@ fn reserve_names<T>(map: &mut HashMap<u32, Option<T>>, cursor: &mut u32, n: usiz
 }
 /// # Safety
 /// The output span has room for n generated GLuint names.
-unsafe fn generate_local<T>(
-    map: &mut HashMap<u32, Option<T>>,
+unsafe fn generate_local<T, S: std::hash::BuildHasher>(
+    map: &mut HashMap<u32, Option<T>, S>,
     last: &mut u32,
     n: i32,
     out: *mut u32,
@@ -290,6 +441,8 @@ impl Names {
                         usage: 0x88e4,
                         version: 0,
                         data: Vec::new(),
+                        overlays: Vec::new(),
+                        overlay_bytes: 0,
                         cached_staging: Vec::new(),
                         budget: self.budget.clone(),
                     }),
@@ -609,7 +762,7 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
             return Err(INVALID_ENUM);
         }
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
-        let mut b = lock(
+        let mut b = lock_raw(
             c.inputs
                 .target(target, c.client)?
                 .as_ref()
@@ -629,9 +782,22 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
                 b.data.fill(0);
             }
         } else if n > 0 {
-            // SAFETY: the source is a caller-owned byte span. Retain the
-            // previous mapping through this copy in case src aliases it.
-            unsafe { std::ptr::copy_nonoverlapping(src.cast(), b.data.as_mut_ptr(), n) }
+            if usage != 0x88e4
+                && (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
+                && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
+            {
+                // SAFETY: the source is a caller-owned byte span. Retain the
+                // previous mapping through this copy in case src aliases it.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(src.cast::<u8>(), v.as_mut_ptr(), n);
+                    v.set_len(n);
+                }
+                b.push_fresh_overlay(0, v);
+            } else {
+                // SAFETY: the source is a caller-owned byte span. Retain the
+                // previous mapping through this copy in case src aliases it.
+                unsafe { std::ptr::copy_nonoverlapping(src.cast(), b.data.as_mut_ptr(), n) }
+            }
         }
         b.mapping = None;
         b.bump();
@@ -646,7 +812,7 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
     command(|c| {
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let from = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
-        let mut b = lock(
+        let mut b = lock_raw(
             c.inputs
                 .target(target, c.client)?
                 .as_ref()
@@ -664,9 +830,8 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
                 return Err(INVALID_VALUE);
             }
             b.sync_range(from..end)?;
-            let dst = &mut b.data[from..end];
             // SAFETY: both ranges have n bytes and no mapped pointers are exposed.
-            unsafe { std::ptr::copy_nonoverlapping(src.cast(), dst.as_mut_ptr(), n) }
+            unsafe { b.write_subdata(from, src, n) };
             b.bump();
         }
         Ok(())
@@ -1401,7 +1566,7 @@ impl Draw {
         let discard = c.inputs.discard();
         vao::require(c)?;
         c.validate_blend()?;
-        let geometry = c.geometry();
+        let geometry = if c.has_geometry() { c.geometry() } else { None };
         if geometry.as_ref().is_some_and(|g| g.patches.is_some()) != (mode == PATCHES)
             || mode != PATCHES
                 && geometry
@@ -4177,5 +4342,95 @@ mod tests {
             assert!((api.unbind)(ctx));
             (api.destroy)(ctx);
         }
+    }
+
+    #[test]
+    fn subdata_overlays_preserve_coherence_across_overlaps_eviction_and_flush() {
+        let cell = Arc::new(StoreCell {
+            version: std::sync::atomic::AtomicU64::new(0),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            is_static: std::sync::atomic::AtomicBool::new(false),
+            inner: Mutex::new(Bytes {
+                texels: Default::default(),
+                mapping: None,
+                writes: VecDeque::new(),
+                gpu_budget: Arc::default(),
+                name: 1,
+                usage: 0x88e8,
+                version: 0,
+                data: Vec::new(),
+                overlays: Vec::new(),
+                overlay_bytes: 0,
+                cached_staging: Vec::new(),
+                budget: Arc::default(),
+            }),
+        });
+        let total = 100_000usize;
+        let mut expected = vec![0u8; total];
+        lock_raw(&cell).resize(total).unwrap();
+
+        // 1. Disjoint large overlays stay zero-copy without touching `data`.
+        let a = vec![0x11u8; 4096];
+        let b = vec![0x22u8; 4096];
+        unsafe {
+            let mut g = lock_raw(&cell);
+            g.write_subdata(1024, a.as_ptr().cast(), a.len());
+            g.write_subdata(10_000, b.as_ptr().cast(), b.len());
+            assert_eq!(g.overlays.len(), 2);
+            let (sb, rel) = g.find_overlay(1500, 3000).unwrap();
+            assert_eq!(rel, 476);
+            assert!(sb.as_slice()[rel..rel + 1500].iter().all(|&x| x == 0x11));
+        }
+        expected[1024..1024 + 4096].fill(0x11);
+        expected[10_000..10_000 + 4096].fill(0x22);
+
+        // 2. Partial overlap preserves untouched edges of the old overlay.
+        let c = vec![0x33u8; 3000];
+        unsafe {
+            let mut g = lock_raw(&cell);
+            g.write_subdata(3000, c.as_ptr().cast(), c.len());
+            assert_eq!(g.overlays.len(), 2); // `b` + `c` (`a` was flushed before partial overwrite)
+            assert!(g.find_overlay(3000, 6000).is_some());
+            assert!(g.find_overlay(1024, 3000).is_none());
+        }
+        expected[3000..6000].fill(0x33);
+
+        // 3. Small sub-write (< OVERLAY_MIN_BYTES) overlapping `b` flushes `b`
+        //    and leaves disjoint `c` intact.
+        let small = vec![0x44u8; 128];
+        unsafe {
+            let mut g = lock_raw(&cell);
+            g.write_subdata(10_500, small.as_ptr().cast(), small.len());
+            assert_eq!(g.overlays.len(), 1);
+            assert!(g.find_overlay(3000, 6000).is_some());
+        }
+        expected[10_500..10_628].fill(0x44);
+
+        // 4. Full overwrite drops an existing overlay without copying.
+        let d = vec![0x55u8; 4096];
+        unsafe {
+            let mut g = lock_raw(&cell);
+            g.write_subdata(2500, d.as_ptr().cast(), d.len());
+            assert_eq!(g.overlays.len(), 1);
+        }
+        expected[2500..2500 + 4096].fill(0x55);
+
+        // 5. Eviction beyond MAX_OVERLAYS materializes oldest overlays safely.
+        for i in 0..20usize {
+            let off = 20_000 + i * 3000;
+            let fill = (0x60 + i) as u8;
+            let chunk = vec![fill; 2500];
+            unsafe {
+                lock_raw(&cell).write_subdata(off, chunk.as_ptr().cast(), chunk.len());
+            }
+            expected[off..off + 2500].fill(fill);
+        }
+        assert!(lock_raw(&cell).overlays.len() <= MAX_OVERLAYS);
+
+        // 6. Standard `lock(&cell)` auto-flushes every pending overlay identically.
+        let flushed = lock(&cell);
+        assert!(flushed.overlays.is_empty());
+        assert_eq!(flushed.overlay_bytes, 0);
+        assert_eq!(flushed.data, expected);
     }
 }

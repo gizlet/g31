@@ -307,7 +307,7 @@ mod arrays;
 use arrays::Group;
 pub use arrays::{PreparedLists, TriangleArrays};
 mod general;
-pub use general::{GeneralMesh, RawAttrFmt, RawAttrSpec, RawMesh};
+pub use general::{GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf};
 mod heap;
 mod indexed;
 pub(super) mod trace;

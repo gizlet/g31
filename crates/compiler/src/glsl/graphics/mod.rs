@@ -200,6 +200,7 @@ pub struct Shader<'a> {
     fast_opt: bool,
     uniform_guard_specs: Vec<(u8, u8, u32, bool, bool)>,
     disable_fp16_blend: bool,
+    fixed_function_mrt: bool,
     fragment_alu: FragmentAlu,
     sample_alu: SampleAlu,
     alpha_test: Option<AlphaTest>,
@@ -286,6 +287,15 @@ impl Shader<'_> {
     /// Disable FP16 fixed-function blend output (required when a draw uses a blend shader).
     pub fn require_fp32_blend(&mut self) {
         self.disable_fp16_blend = true;
+        self.fixed_function_mrt = false;
+    }
+
+    /// Allow fixed-function MRT exports to preserve unchanged literal lanes in `r0..r3`
+    /// across consecutive `BlendTarget` messages (safe whenever no blend shader runs).
+    pub fn allow_fixed_function_mrt(&mut self) {
+        if self.stage == Stage::Fragment && !self.disable_fp16_blend {
+            self.fixed_function_mrt = true;
+        }
     }
 
     /// Compare against the full fragment staging path on the next link.
@@ -1504,6 +1514,7 @@ impl<'a> Reader<'a> {
             fast_opt: false,
             uniform_guard_specs: Vec::new(),
             disable_fp16_blend: false,
+            fixed_function_mrt: false,
             fragment_alu: FragmentAlu::default(),
             sample_alu: SampleAlu::default(),
             alpha_test: None,

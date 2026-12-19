@@ -566,14 +566,8 @@ unsafe extern "C" fn uniform_vector<const N: usize>(i: i32, count: i32, value: *
         if i == -1 || count == 0 {
             return Ok(());
         }
-        let count = count as usize;
-        c.check_uniform_array(i, N, count)?;
-        if value.is_null() {
-            return Err(INVALID_VALUE);
-        }
-        // SAFETY: GL requires `count * N` floats readable for this call.
-        let slice = unsafe { std::slice::from_raw_parts(value, count * N) };
-        c.uniform_array(i, N, count, slice)
+        // SAFETY: GL requires `count * N` floats readable when `value` is non-null.
+        unsafe { c.uniform_array_ptr(i, N, count as usize, value) }
     })
 }
 

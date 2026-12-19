@@ -72,6 +72,12 @@ pub(super) struct State {
     face: u32,
     winding: u32,
     scissor: bool,
+    blend_mask: u8,
+    uniform_blend: bool,
+    fp32_blend: bool,
+    dual_src_blend: bool,
+    advanced_blend_any: bool,
+    slot0_mode: BlendMode,
     colors: [Color; 8],
     pub blend_color: [f32; 4],
     logic: LogicOp,
@@ -96,6 +102,12 @@ impl Default for State {
             face: BACK,
             winding: CCW,
             scissor: false,
+            blend_mask: 0,
+            uniform_blend: true,
+            fp32_blend: false,
+            dual_src_blend: false,
+            advanced_blend_any: false,
+            slot0_mode: BlendMode::Replace,
             colors: [Color {
                 advanced: None,
                 blend: false,
@@ -169,6 +181,49 @@ impl State {
         for (slot, old) in self.colors.iter_mut().zip(saved.colors) {
             slot.blend = old.blend;
         }
+        self.refresh_blend_cache();
+    }
+    fn refresh_blend_cache(&mut self) {
+        let logic = self.logic_enabled.then_some(self.logic);
+        let constant = self.blend_color.map(f32::to_bits);
+        let first_mode = self.colors[0].resolve(logic, constant);
+        self.slot0_mode = first_mode;
+        let mut uniform = true;
+        let mut any_fp32 = false;
+        let mut any_dual = false;
+        let mut any_adv = false;
+        let mut mask = 0u8;
+        for (i, &c) in self.colors.iter().enumerate() {
+            if c.blend {
+                mask |= 1u8 << i;
+            }
+            let mode = if i == 0 {
+                first_mode
+            } else {
+                let m = c.resolve(logic, constant);
+                if m != first_mode {
+                    uniform = false;
+                }
+                m
+            };
+            if matches!(
+                mode,
+                BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
+            ) {
+                any_fp32 = true;
+            }
+            if !self.logic_enabled && c.blend && (c.rgb.uses_src1() || c.alpha.uses_src1()) {
+                any_dual = true;
+            }
+            if c.blend && c.advanced.is_some() {
+                any_adv = true;
+            }
+        }
+        self.blend_mask = mask;
+        self.uniform_blend = uniform;
+        self.fp32_blend = self.logic_enabled || any_fp32;
+        self.dual_src_blend = any_dual;
+        self.advanced_blend_any = any_adv;
     }
     pub(super) fn with_clear(mut self, depth: Option<f32>, stencil: Option<i32>) -> Self {
         if let Some(d) = depth {
@@ -202,35 +257,32 @@ impl State {
             self.blend_color.map(f32::to_bits),
         )
     }
+    #[inline]
     pub(super) fn blends(&self) -> [BlendMode; 8] {
-        if !self.logic_enabled && !self.colors.iter().any(|s| s.blend) {
-            return [BlendMode::Replace; 8];
+        if self.uniform_blend {
+            return [self.slot0_mode; 8];
         }
         self.colors.map(|slot| self.blend_mode(slot))
     }
     #[inline]
     pub(super) fn any_advanced_blend(&self) -> bool {
-        self.colors.iter().any(|s| s.blend && s.advanced.is_some())
+        self.advanced_blend_any
     }
     #[inline]
     pub(super) fn needs_fp32_blend(&self) -> bool {
-        self.logic_enabled
-            || self.colors.iter().any(|&slot| {
-                slot.blend
-                    && matches!(
-                        self.blend_mode(slot),
-                        BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
-                    )
-            })
+        self.fp32_blend
     }
     /// Validate routing against draw selectors before masking out missing
     /// images or unwritten channels. GLES 3.2 15.1.5.3 permits only slot 0.
     pub(super) fn advanced_blend(&self, selected: u8) -> Result<Option<Advanced>> {
-        for (i, slot) in self.colors.iter().enumerate() {
-            if selected & (1 << i) != 0
-                && slot.blend
-                && let Some(mode) = slot.advanced
-            {
+        if !self.advanced_blend_any {
+            return Ok(None);
+        }
+        let mut m = self.blend_mask & selected;
+        while m != 0 {
+            let i = m.trailing_zeros() as usize;
+            m &= m - 1;
+            if let Some(mode) = self.colors[i].advanced {
                 if selected != 1 {
                     return Err(INVALID_OPERATION);
                 }
@@ -239,17 +291,14 @@ impl State {
         }
         Ok(None)
     }
+    #[inline]
     pub(super) fn dual_blend(&self) -> bool {
-        !self.logic_enabled
-            && self
-                .colors
-                .iter()
-                .any(|s| s.blend && (s.rgb.uses_src1() || s.alpha.uses_src1()))
+        self.dual_src_blend
     }
     /// A shader without a secondary export leaves its value undefined.
     /// Choose zero so such draws never read uninitialised GPU registers.
     pub(super) fn with_secondary(mut self, has_secondary: bool) -> Self {
-        if !has_secondary && self.dual_blend() {
+        if !has_secondary && self.dual_src_blend {
             for slot in &mut self.colors {
                 for channel in [&mut slot.rgb, &mut slot.alpha] {
                     for factor in [&mut channel.src, &mut channel.dst] {
@@ -262,6 +311,7 @@ impl State {
                     }
                 }
             }
+            self.refresh_blend_cache();
         }
         self
     }
@@ -308,7 +358,7 @@ impl State {
             } else {
                 None
             },
-            blend: self.blend_mode(self.colors[0]),
+            blend: self.slot0_mode,
             color_mask: self.colors[0].mask,
             depth_range: self.range,
             depth: (ds && self.depth).then_some(self.depth_test),
@@ -699,7 +749,7 @@ mod tests {
     }
     #[test]
     fn transform_rects_and_disable_absent_attachments() {
-        let state = State {
+        let mut state = State {
             viewport: Some([4, 11, 20, 30]),
             clip: Some([-1, -2, 10, 4]),
             scissor: true,
@@ -722,6 +772,7 @@ mod tests {
             }; 8],
             ..State::default()
         };
+        state.refresh_blend_cache();
         let native = state.resolve(64, true, false).unwrap();
         assert_eq!(native.viewport, Some([4, 23, 20, 30]));
         assert_eq!(native.scissor, Some([-1, 62, 10, 4]));

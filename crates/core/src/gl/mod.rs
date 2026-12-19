@@ -1,5 +1,27 @@
 //! GL and GLES share core object lifetimes, while each client validates its own language.
 const MAX_ATTRIBS: usize = 16;
+
+#[derive(Default)]
+pub(in crate::gl) struct U32Hasher(u64);
+impl std::hash::Hasher for U32Hasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = self.0.wrapping_mul(0x517c_c1b7_2722_0a95) ^ u64::from(b);
+        }
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = u64::from(i).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+}
+pub(in crate::gl) type U32BuildHasher = std::hash::BuildHasherDefault<U32Hasher>;
+pub(in crate::gl) type FastMap<V> = std::collections::HashMap<u32, V, U32BuildHasher>;
+
 mod compute;
 mod dispatch;
 mod feedback_program;

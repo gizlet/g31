@@ -1972,6 +1972,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         fast_opt: shader.fast_opt,
         uniform_guard_specs: Vec::new(),
         disable_fp16_blend: shader.disable_fp16_blend,
+        fixed_function_mrt: shader.fixed_function_mrt,
         fragment_alu: shader.fragment_alu,
         sample_alu: shader.sample_alu,
         alpha_test: shader.alpha_test,

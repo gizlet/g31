@@ -643,6 +643,7 @@ impl<'a> Reader<'a> {
             fast_opt: true,
             uniform_guard_specs: Vec::new(),
             disable_fp16_blend: false,
+            fixed_function_mrt: false,
             fragment_alu: FragmentAlu::default(),
             sample_alu: SampleAlu::default(),
             alpha_test: None,

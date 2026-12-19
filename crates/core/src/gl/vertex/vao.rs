@@ -33,6 +33,23 @@ pub(super) struct Attribute {
     divisor: u32,
 }
 
+impl Attribute {
+    pub(super) fn with_offset(&self, offset: usize) -> Self {
+        Self {
+            buffer: None,
+            client: self.client,
+            enabled: self.enabled,
+            offset,
+            stride: self.stride,
+            size: self.size,
+            ty: self.ty,
+            normalized: self.normalized,
+            integer: self.integer,
+            divisor: self.divisor,
+        }
+    }
+}
+
 impl Default for Attribute {
     fn default() -> Self {
         Self {
@@ -109,7 +126,7 @@ pub(super) struct Indirect<'a> {
 pub(super) struct Arrays {
     pub bound: u32,
     zero: Array,
-    named: HashMap<u32, Option<Array>>,
+    named: super::super::FastMap<Option<Array>>,
     cursor: u32,
     values: [Value; MAX],
 }
@@ -118,7 +135,7 @@ impl Default for Arrays {
         Self {
             bound: 0,
             zero: Array::default(),
-            named: HashMap::new(),
+            named: super::super::FastMap::default(),
             cursor: 0,
             values: [Value::Initial; MAX],
         }
@@ -261,11 +278,10 @@ impl Arrays {
             let draws = order.indices.len() / 3;
             let mut out = Vec::new();
             out.try_reserve_exact(draws).map_err(|_| OUT_OF_MEMORY)?;
-            let bytes = storage::readable(store)?;
+            let mut bytes = storage::readable_raw(store)?;
             if draws == 0 {
                 return Ok(out);
             }
-            let data = bytes.data.as_slice();
             let elem_bytes = if attr.ty == FLOAT {
                 attr.size as usize * 4
             } else {
@@ -282,17 +298,42 @@ impl Arrays {
                 .checked_add(max_idx.checked_mul(stride).ok_or(INVALID_OPERATION)?)
                 .and_then(|v| v.checked_add(elem_bytes))
                 .ok_or(INVALID_OPERATION)?;
-            if end > data.len() {
+            if end > bytes.data.len() {
                 return Err(INVALID_OPERATION);
             }
-            let base = &data[attr.offset..end];
+            let min_idx = if bytes.overlays.is_empty() {
+                0
+            } else {
+                order.indices.iter().copied().min().unwrap_or(0)
+            };
+            let range_lo = attr.offset + min_idx * stride;
+            let (ov_idx, ov_base) = match bytes.resolve_range(range_lo, end) {
+                Some(r) => r,
+                None => {
+                    bytes.flush_overlays();
+                    (None, 0)
+                }
+            };
+            let data = bytes.slice_for(ov_idx);
+            let base = if ov_base == 0 {
+                &data[attr.offset..end]
+            } else {
+                // `ov_base <= attr.offset + min_idx * stride`, so for each `idx >= min_idx`,
+                // `(attr.offset + idx * stride) - ov_base` is in bounds of `data`.
+                data
+            };
+            let base_shift = if ov_base == 0 {
+                0usize
+            } else {
+                attr.offset.wrapping_sub(ov_base)
+            };
             if attr.ty == FLOAT {
                 let mut convert = convert;
                 match attr.size {
                     2 => {
                         for tri in order.indices.as_chunks::<3>().0 {
                             let v = tri.map(|idx| {
-                                let o = idx * stride;
+                                let o = base_shift.wrapping_add(idx * stride);
                                 [
                                     f32::from_le_bytes(base[o..o + 4].try_into().unwrap()),
                                     f32::from_le_bytes(base[o + 4..o + 8].try_into().unwrap()),
@@ -306,7 +347,7 @@ impl Arrays {
                     3 => {
                         for tri in order.indices.as_chunks::<3>().0 {
                             let v = tri.map(|idx| {
-                                let o = idx * stride;
+                                let o = base_shift.wrapping_add(idx * stride);
                                 [
                                     f32::from_le_bytes(base[o..o + 4].try_into().unwrap()),
                                     f32::from_le_bytes(base[o + 4..o + 8].try_into().unwrap()),
@@ -320,7 +361,7 @@ impl Arrays {
                     _ => {
                         for tri in order.indices.as_chunks::<3>().0 {
                             let v = tri.map(|idx| {
-                                let o = idx * stride;
+                                let o = base_shift.wrapping_add(idx * stride);
                                 [
                                     f32::from_le_bytes(base[o..o + 4].try_into().unwrap()),
                                     f32::from_le_bytes(base[o + 4..o + 8].try_into().unwrap()),
@@ -336,7 +377,7 @@ impl Arrays {
                 let mut convert = convert;
                 for tri in order.indices.as_chunks::<3>().0 {
                     let v = tri.map(|idx| {
-                        let o = idx * stride;
+                        let o = base_shift.wrapping_add(idx * stride);
                         [
                             U8_NORM[base[o] as usize],
                             U8_NORM[base[o + 1] as usize],
@@ -349,12 +390,12 @@ impl Arrays {
             }
             return Ok(out);
         }
-        // SAFETY: gather_rows borrows exactly the source authorized above.
-        self.gather_rows(
+        // SAFETY: gather_rows_with_attr borrows exactly the source authorized above.
+        self.gather_rows_with_attr(
             attr,
             order,
             || Ok(self.values[location].floats()),
-            |data, index| unsafe { attr.read_source(data, index) },
+            |a, data, index| unsafe { a.read_source(data, index) },
             convert,
         )
     }
@@ -362,12 +403,30 @@ impl Arrays {
     // Both floating-point and integer attributes use the same assembled
     // elements. The decode callback owns the scalar type and reads only
     // actual vertices, never the padding of a point or line record.
+    #[cfg(test)]
     fn gather_rows<L: Copy + Default, T>(
         &self,
         attr: &Attribute,
         order: &VertexOrder,
         current: impl FnOnce() -> Result<[L; 4]>,
         mut read: impl FnMut(Option<&[u8]>, usize) -> Result<[L; 4]>,
+        convert: impl FnMut([[L; 4]; 3]) -> T,
+    ) -> Result<Vec<T>> {
+        self.gather_rows_with_attr(
+            attr,
+            order,
+            current,
+            |_, data, index| read(data, index),
+            convert,
+        )
+    }
+
+    fn gather_rows_with_attr<L: Copy + Default, T>(
+        &self,
+        attr: &Attribute,
+        order: &VertexOrder,
+        current: impl FnOnce() -> Result<[L; 4]>,
+        mut read: impl FnMut(&Attribute, Option<&[u8]>, usize) -> Result<[L; 4]>,
         mut convert: impl FnMut([[L; 4]; 3]) -> T,
     ) -> Result<Vec<T>> {
         if !(1..=3).contains(&order.width) || !order.indices.len().is_multiple_of(order.width) {
@@ -383,23 +442,85 @@ impl Arrays {
             out.resize_with(draws, || convert([value; 3]));
             return Ok(out);
         }
-        let bytes = attr.buffer.as_ref().map(storage::readable).transpose()?;
+        let mut bytes = attr
+            .buffer
+            .as_ref()
+            .map(storage::readable_raw)
+            .transpose()?;
         if bytes.is_none() && (self.bound != 0 || !attr.client) {
             return Err(INVALID_OPERATION);
         }
-        let data = bytes.as_ref().map(|b| b.data.as_slice());
         // The byte guard above spans this whole gather. Never reuse a
         // decoded value across attributes, API calls or client pointers.
         if draws == 0 {
             return Ok(out);
         }
+        let mut adj_attr: Option<Attribute> = None;
+        let mut ov_idx: Option<usize> = None;
+        if let Some(b) = bytes.as_mut()
+            && !b.overlays.is_empty()
+        {
+            let resolved = (|| -> Option<(Option<usize>, usize)> {
+                let word = scalar_bytes(attr.ty).ok()?;
+                let count = if attr.size == BGRA {
+                    4
+                } else {
+                    attr.size as usize
+                };
+                let elem_bytes = if matches!(attr.ty, SIGNED_PACKED | UNSIGNED_PACKED) {
+                    4
+                } else {
+                    word * count
+                };
+                let stride = if attr.stride == 0 {
+                    elem_bytes
+                } else {
+                    attr.stride
+                };
+                let (min_el, max_el) = if attr.divisor != 0 {
+                    (0usize, (order.instances - 1) / (attr.divisor as usize))
+                } else {
+                    let mut lo = usize::MAX;
+                    let mut hi = 0usize;
+                    for &idx in &order.indices {
+                        lo = lo.min(idx);
+                        hi = hi.max(idx);
+                    }
+                    (lo, hi)
+                };
+                let lo = attr.offset.checked_add(min_el.checked_mul(stride)?)?;
+                let hi = attr
+                    .offset
+                    .checked_add(max_el.checked_mul(stride)?)?
+                    .checked_add(elem_bytes)?;
+                if hi > b.data.len() {
+                    return None;
+                }
+                let (oi, base) = b.resolve_range(lo, hi)?;
+                if base != 0 && attr.offset < base {
+                    return None;
+                }
+                Some((oi, base))
+            })();
+            match resolved {
+                Some((oi, base)) => {
+                    ov_idx = oi;
+                    if base != 0 {
+                        adj_attr = Some(attr.with_offset(attr.offset - base));
+                    }
+                }
+                None => b.flush_overlays(),
+            }
+        }
+        let use_attr = adj_attr.as_ref().unwrap_or(attr);
+        let data = bytes.as_ref().map(|b| b.slice_for(ov_idx));
         if let Some(data) = data {
-            let divisor = attr.divisor as usize;
+            let divisor = use_attr.divisor as usize;
             if divisor != 0 {
                 let per_instance = order.indices.len() / order.width;
                 for first in (0..order.instances).step_by(divisor) {
                     let mut tri = [[L::default(); 4]; 3];
-                    let value = read(Some(data), first / divisor)?;
+                    let value = read(use_attr, Some(data), first / divisor)?;
                     tri[..order.width].fill(value);
                     // The checked total bounds this product. convert can
                     // append a second output even when T is zero-sized.
@@ -411,7 +532,12 @@ impl Arrays {
                 return Ok(out);
             }
             if order.instances > 1 {
-                return cached_rows::<256, _, _>(order, out, |v| read(Some(data), v), convert);
+                return cached_rows::<256, _, _>(
+                    order,
+                    out,
+                    |v| read(use_attr, Some(data), v),
+                    convert,
+                );
             }
             // Adjacent faces often share vertices. Probe only the first
             // two complete triangles so sequential arrays keep the direct path.
@@ -419,13 +545,18 @@ impl Arrays {
                 && let Some(pair) = order.indices.first_chunk::<6>()
                 && pair[3..].iter().any(|v| pair[..3].contains(v))
             {
-                return cached_rows::<8, _, _>(order, out, |v| read(Some(data), v), convert);
+                return cached_rows::<8, _, _>(
+                    order,
+                    out,
+                    |v| read(use_attr, Some(data), v),
+                    convert,
+                );
             }
         }
         for (instance, indices) in order.rows() {
             let mut tri = [[L::default(); 4]; 3];
             for (dst, &vertex) in tri.iter_mut().zip(indices) {
-                *dst = read(data, attr.element(vertex, instance))?;
+                *dst = read(use_attr, data, use_attr.element(vertex, instance))?;
             }
             out.push(convert(tri));
         }
@@ -748,16 +879,31 @@ impl VertexOrder {
                 return Err(INVALID_ENUM);
             }
             let len = count.checked_mul(width).ok_or(INVALID_OPERATION)?;
-            let bytes = array.element.as_ref().map(storage::readable).transpose()?;
+            let mut bytes = array.element.as_ref().map(storage::readable_raw).transpose()?;
             if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
                 || bytes.is_none() && arrays.bound != 0
             {
                 return Err(INVALID_OPERATION);
             }
-            let data = bytes.as_ref().map(|b| b.data.as_slice());
+            let (ov_idx, adj_at) = if let Some(b) = bytes.as_mut() {
+                let end = at.checked_add(len).ok_or(INVALID_OPERATION)?;
+                if end > b.data.len() {
+                    return Err(INVALID_OPERATION);
+                }
+                match b.resolve_range(at, end) {
+                    Some((oi, base)) => (oi, at - base),
+                    None => {
+                        b.flush_overlays();
+                        (None, at)
+                    }
+                }
+            } else {
+                (None, at)
+            };
+            let data = bytes.as_ref().map(|b| b.slice_for(ov_idx));
             // SAFETY: require() rejected a missing Core VAO. Only the
             // default ES/compatibility VAO can reach the client path.
-            let stream = unsafe { source(data, at, 0, len)? };
+            let stream = unsafe { source(data, adj_at, 0, len)? };
             for part in stream.chunks_exact(width) {
                 let mut raw = [0; 4];
                 raw[..width].copy_from_slice(part);
@@ -944,7 +1090,12 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
         if stride < 0 {
             return Err(INVALID_VALUE);
         }
-        format.validate(c.client)?;
+        let fast_valid = !format.integer
+            && (1..=4).contains(&format.size)
+            && matches!(format.ty, FLOAT | 0x1400 | 0x1401 | 0x1402 | 0x1403 | HALF);
+        if !fast_valid {
+            format.validate(c.client)?;
+        }
         require(c)?;
         let client = c.inputs.array.is_none() && offset != 0;
         if client && (c.inputs.vaos.bound != 0 || offset < CLIENT_MIN) {

@@ -62,10 +62,14 @@ impl Frame {
     pub(super) fn draw_attachment(&self, index: usize) -> Option<&Attachment> {
         self.colors[usize::from(self.routes.map[index])].as_ref()
     }
-    pub(super) fn attached(&self) -> u8 {
-        (0..8).fold(0, |bits, i| {
+    pub(super) fn refresh_attached(&mut self) {
+        self.attached_mask = (0..8).fold(0, |bits, i| {
             bits | (u8::from(self.draw_attachment(i).is_some()) << i)
-        })
+        });
+    }
+    #[inline]
+    pub(super) fn attached(&self) -> u8 {
+        self.attached_mask
     }
 }
 impl Bindings {
@@ -186,7 +190,9 @@ fn update(c: &mut Binding, modes: &[u32]) -> Result<()> {
                 flush_current(c)?
             }
         }
-        c.frames.frame_mut(DRAW)?.routes = new;
+        let f = c.frames.frame_mut(DRAW)?;
+        f.routes = new;
+        f.refresh_attached();
     }
     Ok(())
 }

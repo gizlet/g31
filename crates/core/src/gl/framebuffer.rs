@@ -19,7 +19,6 @@ use crate::interop;
 use g31_abi::{FrameApi, Handle};
 use g31_linux::{Buffer, Device};
 use std::{
-    collections::HashMap,
     ffi::c_void,
     os::fd::AsFd,
     ptr::null,
@@ -661,6 +660,7 @@ struct Frame {
     desktop: bool,
     routes: routing::Routes,
     colors: [Option<Attachment>; 8],
+    attached_mask: u8,
     depth: Option<Attachment>,
     stencil: Option<Attachment>,
     complete_epoch: std::cell::Cell<u64>,
@@ -849,7 +849,7 @@ pub(super) struct Output {
 
 #[derive(Default)]
 struct Names<T> {
-    map: HashMap<u32, Option<T>>,
+    map: super::FastMap<Option<T>>,
     last: u32,
 }
 impl<T> Names<T> {
@@ -1011,6 +1011,7 @@ impl Bindings {
                         f.complete_epoch.set(0);
                     }
                 }
+                f.refresh_attached();
             }
         }
     }
@@ -1028,6 +1029,7 @@ impl Bindings {
                     f.complete_epoch.set(0);
                 }
             }
+            f.refresh_attached();
         }
     }
     fn resolve(&self, writes: u8) -> Result<(Device, Output)> {
@@ -1393,7 +1395,10 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
         let f = c.frames.frame_mut(target)?;
         let att = buf.map(Attachment::Buffer);
         match attachment {
-            COLOR0..=COLOR7 => f.colors[(attachment - COLOR0) as usize] = att,
+            COLOR0..=COLOR7 => {
+                f.colors[(attachment - COLOR0) as usize] = att;
+                f.refresh_attached();
+            }
             DEPTH => f.depth = att,
             STENCIL => f.stencil = att,
             DEPTH_STENCIL => {
@@ -1431,7 +1436,10 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
         };
         let f = c.frames.frame_mut(target)?;
         match attachment {
-            COLOR0..=COLOR7 => f.colors[(attachment - COLOR0) as usize] = slot,
+            COLOR0..=COLOR7 => {
+                f.colors[(attachment - COLOR0) as usize] = slot;
+                f.refresh_attached();
+            }
             DEPTH => f.depth = slot,
             STENCIL => f.stencil = slot,
             DEPTH_STENCIL => {

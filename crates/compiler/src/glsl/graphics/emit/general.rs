@@ -126,6 +126,8 @@ struct GenEmitter<'a> {
     tex_skip_mask: u32,
     quad_hint: Option<u8>,
     wide_regs: bool,
+    r03_lits: [Option<u32>; 4],
+    mrt_reused_lit: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -167,6 +169,76 @@ impl<'a> GenEmitter<'a> {
         if self.ops.len() >= 16384 {
             return Err(error(1, "general shader instruction limit"));
         }
+        match op {
+            Op::Literal { dst, bits } if dst < 4 => {
+                self.r03_lits[usize::from(dst)] = Some(bits);
+            }
+            Op::Blend | Op::BlendTarget(_) | Op::BlendTargetF16(_) => {
+                if !self.shader.fixed_function_mrt {
+                    self.r03_lits = [None; 4];
+                }
+            }
+            Op::AlphaTest
+            | Op::AlphaTestF16 { .. }
+            | Op::EmitDepth(_)
+            | Op::EmitDepthOnly
+            | Op::EmitDepthStencil
+            | Op::Discard(..)
+            | Op::DiscardNegative(_)
+            | Op::VaryingAddress(_)
+            | Op::StoreVarying
+            | Op::StoreVaryingN(_)
+            | Op::StoreIdvsPosition => {}
+            Op::Literal { dst, .. }
+            | Op::Move { dst, .. }
+            | Op::Push { dst, .. }
+            | Op::SignedPush { dst, .. }
+            | Op::SelectWord { dst, .. }
+            | Op::Arithmetic { dst, .. }
+            | Op::ArithmeticPush { dst, .. }
+            | Op::ArithmeticLiteral { dst, .. }
+            | Op::FmaLiterals { dst, .. }
+            | Op::NegativeProduct { dst, .. }
+            | Op::FmaPair { dst, .. }
+            | Op::FMulV2F16Push { dst, .. }
+            | Op::FAddV2F16 { dst, .. }
+            | Op::FmaV2F16Literals { dst, .. } => {
+                if dst < 4 {
+                    self.r03_lits[usize::from(dst)] = None;
+                }
+            }
+            Op::AttributeInto { dst_base, .. }
+            | Op::InterpolateInto { dst_base, .. }
+            | Op::Sample2DInto { dst_base, .. }
+            | Op::Texc { dst_base, .. } => {
+                for k in 0..4u8 {
+                    let r = dst_base.saturating_add(k);
+                    if r < 4 {
+                        self.r03_lits[usize::from(r)] = None;
+                    }
+                }
+            }
+            Op::LoadUniform { quad, dst_base, .. } => {
+                let cnt = if quad { 4u8 } else { 1u8 };
+                for k in 0..cnt {
+                    let r = dst_base.saturating_add(k);
+                    if r < 4 {
+                        self.r03_lits[usize::from(r)] = None;
+                    }
+                }
+            }
+            Op::Sample2DF16 { dst_pair, .. } => {
+                for k in 0..2u8 {
+                    let r = dst_pair.saturating_add(k);
+                    if r < 4 {
+                        self.r03_lits[usize::from(r)] = None;
+                    }
+                }
+            }
+            _ => {
+                self.r03_lits = [None; 4];
+            }
+        }
         self.ops.push(op);
         Ok(())
     }
@@ -178,6 +250,16 @@ impl<'a> GenEmitter<'a> {
     }
 
     fn move_nodes_to_regs(&mut self, nodes: &[usize], dst_regs: &[u8], line: usize) -> Result<()> {
+        self.move_nodes_to_regs_opts(nodes, dst_regs, false, line)
+    }
+
+    fn move_nodes_to_regs_opts(
+        &mut self,
+        nodes: &[usize],
+        dst_regs: &[u8],
+        reuse_r03_lits: bool,
+        line: usize,
+    ) -> Result<()> {
         #[derive(Clone, Copy)]
         enum SrcVal {
             Reg(u8),
@@ -230,7 +312,13 @@ impl<'a> GenEmitter<'a> {
         }
         for (&dst, &v) in dst_regs.iter().zip(&vals) {
             match v {
-                SrcVal::Lit(bits) => self.emit(Op::Literal { dst, bits })?,
+                SrcVal::Lit(bits) => {
+                    if reuse_r03_lits && dst < 4 && self.r03_lits[usize::from(dst)] == Some(bits) {
+                        self.mrt_reused_lit = true;
+                    } else {
+                        self.emit(Op::Literal { dst, bits })?;
+                    }
+                }
                 SrcVal::Push(word) => self.emit(Op::Push { dst, word })?,
                 SrcVal::Reg(_) => {}
             }
@@ -1083,14 +1171,38 @@ impl<'a> GenEmitter<'a> {
         let dead = self.pending_dead_mask();
         // Prefer high registers (r48..r59) then r7..r15 then r0..r6 so r0..r6 stay
         // open for VaryingAddress / StoreVarying / BlendTarget as often as possible.
-        // Try avoiding dead lanes of still-in-flight texture lookups first so we do
-        // not trigger WAW scoreboard stalls on the unused lane (e.g. `.a`).
+        // Within that order, prefer registers inside an already-partially-occupied
+        // 4-aligned quad (e.g. r56..57 when IDVS reserves r58..59, or the dead `.w`
+        // lane of a vec3 attr) so intact 4-aligned quads stay available for vec4
+        // `LoadUniform`/`Sample2DInto`/`AttributeInto` without eviction moves.
+        let quad_partial = |r: u8| -> bool {
+            let base = usize::from(r & !3);
+            (base..base + 4).any(|q| {
+                self.owner[q].is_some() || (self.reserved_mask & (1u64 << q)) != 0
+            })
+        };
         if dead != 0 {
             let strict = avoid | dead;
+            for &r in self.pool().iter().rev() {
+                if self.owner[usize::from(r)].is_none()
+                    && (strict & (1u64 << r)) == 0
+                    && quad_partial(r)
+                {
+                    return Ok(r);
+                }
+            }
             for &r in self.pool().iter().rev() {
                 if self.owner[usize::from(r)].is_none() && (strict & (1u64 << r)) == 0 {
                     return Ok(r);
                 }
+            }
+        }
+        for &r in self.pool().iter().rev() {
+            if self.owner[usize::from(r)].is_none()
+                && (avoid & (1u64 << r)) == 0
+                && quad_partial(r)
+            {
+                return Ok(r);
             }
         }
         for &r in self.pool().iter().rev() {
@@ -2500,7 +2612,11 @@ impl<'a> GenEmitter<'a> {
                     };
                     let pin_c = pinned | (1u64 << clamped);
                     let sh = self.alloc_temp(pin_c, line)?;
-                    let mat_base = self.alloc_temp(pin_c | (1u64 << sh), line)?;
+                    let mat_base = if clamped_is_temp {
+                        clamped
+                    } else {
+                        self.alloc_temp(pin_c | (1u64 << sh), line)?
+                    };
                     self.emit(Op::Literal { dst: sh, bits: 6 })?;
                     self.emit(Op::Arithmetic {
                         dst: mat_base,
@@ -2511,9 +2627,6 @@ impl<'a> GenEmitter<'a> {
                         },
                     })?;
                     self.free_temp(sh);
-                    if clamped_is_temp {
-                        self.free_temp(clamped);
-                    }
                     let base0 = u32::from(linked_word) * 4;
                     if base0 != 0 {
                         let off_reg = self.alloc_temp(pinned | (1u64 << mat_base), line)?;
@@ -2714,7 +2827,11 @@ impl<'a> GenEmitter<'a> {
                     let pin_c = pinned | (1u64 << clamped);
                     let stride_bytes = u32::from(stride) * 16;
                     let step_reg = self.alloc_temp(pin_c, line)?;
-                    let mat_base = self.alloc_temp(pin_c | (1u64 << step_reg), line)?;
+                    let mat_base = if clamped_is_temp {
+                        clamped
+                    } else {
+                        self.alloc_temp(pin_c | (1u64 << step_reg), line)?
+                    };
                     if stride_bytes.is_power_of_two() {
                         self.emit(Op::Literal {
                             dst: step_reg,
@@ -2739,9 +2856,6 @@ impl<'a> GenEmitter<'a> {
                         })?;
                     }
                     self.free_temp(step_reg);
-                    if clamped_is_temp {
-                        self.free_temp(clamped);
-                    }
                     if raw_temp {
                         self.free_temp(raw_reg);
                     }
@@ -3195,6 +3309,17 @@ impl<'a> GenEmitter<'a> {
         vacate_regs: u64,
         line: usize,
     ) -> Result<()> {
+        self.place_outputs_opts(values, fill_four, vacate_regs, false, line)
+    }
+
+    fn place_outputs_opts(
+        &mut self,
+        values: &[usize],
+        fill_four: bool,
+        vacate_regs: u64,
+        reuse_r03_lits: bool,
+        line: usize,
+    ) -> Result<()> {
         // Evaluate all needed nodes in ascending SSA order before relocating outputs.
         self.eval_phase(values)?;
         // Only vacate `vacate_regs` lanes that lie outside `0..out_len` or hold an
@@ -3217,7 +3342,7 @@ impl<'a> GenEmitter<'a> {
         }
         self.vacate_mask(need_vacate, 0, line)?;
         let dst_regs = [0u8, 1, 2, 3];
-        self.move_nodes_to_regs(values, &dst_regs[..values.len()], line)?;
+        self.move_nodes_to_regs_opts(values, &dst_regs[..values.len()], reuse_r03_lits, line)?;
         for &n in values {
             if !Self::is_remat(self.shader.nodes[n]) {
                 self.dec_use(n);
@@ -3225,10 +3350,14 @@ impl<'a> GenEmitter<'a> {
         }
         if fill_four {
             for lane in values.len()..4 {
-                self.emit(Op::Literal {
-                    dst: lane as u8,
-                    bits: 0,
-                })?;
+                if reuse_r03_lits && self.r03_lits[lane] == Some(0) {
+                    self.mrt_reused_lit = true;
+                } else {
+                    self.emit(Op::Literal {
+                        dst: lane as u8,
+                        bits: 0,
+                    })?;
+                }
             }
         }
         Ok(())
@@ -3508,6 +3637,7 @@ struct StageBuilt {
     returns: [usize; 8],
     quad_helpers: bool,
     wide_regs: bool,
+    mrt_reused_lit: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3655,6 +3785,8 @@ fn build_general_stage(
             tex_skip_mask,
             quad_hint: None,
             wide_regs,
+            r03_lits: [None; 4],
+            mrt_reused_lit: false,
         };
 
         let emit_res: Result<()> = (|| {
@@ -3838,7 +3970,13 @@ fn build_general_stage(
                     let val = shader.outputs.entries[*entry_i]
                         .value
                         .ok_or(error(1, "unassigned fragment output"))?;
-                    emitter.place_outputs(&val.idx[..val.len], true, 0x0f, 1)?;
+                    emitter.place_outputs_opts(
+                        &val.idx[..val.len],
+                        true,
+                        0x0f,
+                        idx > 0 && shader.fixed_function_mrt,
+                        1,
+                    )?;
                     if idx == 0 {
                         emitter.emit(Op::AlphaTest)?;
                         if let Some(z) = shader.frag_depth {
@@ -3898,6 +4036,7 @@ fn build_general_stage(
             returns: enc.returns,
             quad_helpers: enc.has_quad_helpers,
             wide_regs: enc.wide_regs,
+            mrt_reused_lit: emitter.mrt_reused_lit,
         });
     }
     Err(last_reg_err.unwrap_or_else(|| error(1, "register pressure exceeds 60-register limit")))
@@ -3949,6 +4088,8 @@ fn build_general_idvs(
         tex_skip_mask: 0,
         quad_hint: None,
         wide_regs: false,
+        r03_lits: [None; 4],
+        mrt_reused_lit: false,
     };
     let pos = vertex.main;
     if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
@@ -4057,6 +4198,8 @@ fn build_general_idvs(
         tex_skip_mask: 0,
         quad_hint: None,
         wide_regs: false,
+        r03_lits: [None; 4],
+        mrt_reused_lit: false,
     };
     for (i, pv) in packed_vs_varyings.iter().enumerate() {
         if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
@@ -4746,6 +4889,7 @@ pub(super) fn link_general(
         idvs_entries,
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         uniform_guards,
+        mrt_preserves_regs: fs_built.mrt_reused_lit,
         push_flags,
         id: next_program_id(),
     })

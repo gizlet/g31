@@ -128,19 +128,25 @@ impl ColorUpdate {
             slots.as_mut_slice()
         };
         match self {
-            Self::Enable(BLEND, value) => selected.iter_mut().for_each(|slot| slot.blend = value),
+            Self::Enable(BLEND, value) => {
+                selected.iter_mut().for_each(|slot| slot.blend = value);
+                c.raster.refresh_blend_cache();
+            }
             Self::Mask(value) => selected.iter_mut().for_each(|slot| slot.mask = value),
             Self::Enable(DITHER, on) if index.is_none() => c.raster.dither = on,
             Self::Enable(LOGIC, on) if index.is_none() && c.client == Client::Desktop => {
-                c.raster.logic_enabled = on
+                c.raster.logic_enabled = on;
+                c.raster.refresh_blend_cache();
             }
             Self::Logic(code) if c.client == Client::Desktop => {
                 c.raster.logic = *LogicOp::ALL
                     .get(code.wrapping_sub(0x1500) as usize)
                     .ok_or(INVALID_ENUM)?;
+                c.raster.refresh_blend_cache();
             }
             Self::Constant(rgba) => {
-                c.raster.blend_color = rgba.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) })
+                c.raster.blend_color = rgba.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) });
+                c.raster.refresh_blend_cache();
             }
             Self::Factors([s, d, a, b]) => {
                 let factor = |f| {
@@ -154,11 +160,13 @@ impl ColorUpdate {
                 for slot in selected {
                     [slot.rgb.src, slot.rgb.dst, slot.alpha.src, slot.alpha.dst] = args;
                 }
+                c.raster.refresh_blend_cache();
             }
             Self::Advanced(mode) if c.client == Client::Es => {
                 for slot in selected {
                     slot.advanced = Some(mode)
                 }
+                c.raster.refresh_blend_cache();
             }
             Self::Equation(rgb, alpha) => {
                 let pair = [value(&EQUATIONS, rgb)?, value(&EQUATIONS, alpha)?];
@@ -166,6 +174,7 @@ impl ColorUpdate {
                     slot.advanced = None;
                     [slot.rgb.equation, slot.alpha.equation] = pair
                 }
+                c.raster.refresh_blend_cache();
             }
             _ => return Err(INVALID_ENUM),
         }

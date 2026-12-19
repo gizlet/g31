@@ -107,7 +107,7 @@ impl Arrays {
     ) -> Result<Vec<[[u32; N]; 3]>> {
         const { assert!(N >= 1 && N <= 4) }
         let attr = self.integer_input(location, signed)?;
-        self.gather_rows(
+        self.gather_rows_with_attr(
             attr,
             order,
             || match self.values[location] {
@@ -116,10 +116,10 @@ impl Arrays {
                 Value::Unsigned(v) if !signed => Ok(v),
                 _ => Err(INVALID_OPERATION),
             },
-            |data, index| {
-                let bytes = scalar_bytes(attr.ty)? * attr.size as usize;
+            |a, data, index| {
+                let bytes = scalar_bytes(a.ty)? * a.size as usize;
                 // SAFETY: shared gather checks the source kind and holds its pin.
-                words(attr.ty, unsafe { attr.row(data, index, bytes)? })
+                words(a.ty, unsafe { a.row(data, index, bytes)? })
             },
             |tri| tri.map(|v| std::array::from_fn(|i| v[i])),
         )

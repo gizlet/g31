@@ -217,6 +217,7 @@ impl Bytes {
         if self.writes.is_empty() {
             return Ok(());
         }
+        self.flush_overlays();
         // Resolve the prefix through the last overlapping write. This
         // preserves program order for partially overlapping dispatches while
         // independent CPU updates need not wait for another region's BO.
@@ -268,6 +269,16 @@ fn covered(old: &Range<usize>, new: &Range<usize>) -> bool {
 
 pub(super) fn readable(store: &Store) -> Result<StoreGuard<'_>> {
     let mut bytes = lock(store);
+    if bytes.mapping.is_some() {
+        return Err(INVALID_OPERATION);
+    }
+    let n = bytes.data.len();
+    bytes.sync_range(0..n)?;
+    Ok(bytes)
+}
+
+pub(super) fn readable_raw(store: &Store) -> Result<StoreGuard<'_>> {
+    let mut bytes = lock_raw(store);
     if bytes.mapping.is_some() {
         return Err(INVALID_OPERATION);
     }

@@ -7,9 +7,9 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use triangle::list::GeneralMeshLayout;
 
 static STAGED_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-const STAGED_POOL_MAX: usize = 64;
-const STAGED_POOL_MIN_BYTES: usize = 65536;
-const STAGED_POOL_MAX_BYTES: usize = 2 << 20;
+const STAGED_POOL_MAX: usize = 128;
+const STAGED_POOL_MIN_BYTES: usize = 2048;
+const STAGED_POOL_MAX_BYTES: usize = 4 << 20;
 
 const U8_NORM_BITS: [u32; 256] = {
     let mut table = [0u32; 256];
@@ -54,13 +54,81 @@ pub struct RawAttrSpec {
     pub stride: usize,
 }
 
+/// Reference-counted byte buffer recycled into `STAGED_POOL` once the last
+/// owner drops, allowing zero-copy sharing of `glBufferSubData`/`glBufferData`
+/// uploads across multiple deferred `RawMesh` draws.
+#[derive(Clone, Debug)]
+pub struct SharedBuf(Option<Arc<Vec<u8>>>);
+
+impl SharedBuf {
+    pub fn from_vec(v: Vec<u8>) -> Self {
+        Self(Some(Arc::new(v)))
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        self.0.as_deref().map_or(&[], Vec::as_slice)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl Drop for SharedBuf {
+    fn drop(&mut self) {
+        if let Some(arc) = self.0.take()
+            && let Ok(buf) = Arc::try_unwrap(arc)
+        {
+            return_staged_buf(buf);
+        }
+    }
+}
+
+/// Backing bytes for a `RawMesh` attribute or index stream: either an owned
+/// pooled slice or a zero-copy sub-slice of a `SharedBuf`.
+#[derive(Debug)]
+pub enum RawBuf {
+    Owned(Vec<u8>),
+    Shared {
+        data: SharedBuf,
+        start: usize,
+        len: usize,
+    },
+}
+
+impl RawBuf {
+    #[inline]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Owned(v) => v.as_slice(),
+            Self::Shared { data, start, len } => &data.as_slice()[*start..*start + *len],
+        }
+    }
+}
+
+impl std::ops::Deref for RawBuf {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
 /// Compact raw VBO + index snapshot unpacked directly into a GPU geometry BO on
 /// the submission worker thread, eliminating intermediate 96B/vertex staging
 /// expansion and the 2.2+ MiB CPU->GPU double-copy for large dynamic meshes.
 #[derive(Debug)]
 pub struct RawMesh {
-    pub bufs: Vec<Vec<u8>>,
-    pub raw_indices: Vec<u8>,
+    pub bufs: Vec<RawBuf>,
+    pub raw_indices: RawBuf,
     pub min_id: u16,
     pub unique: Vec<u16>,
     pub attrs: [RawAttrSpec; 8],
@@ -509,9 +577,13 @@ impl Drop for GeneralMesh {
             }
             if let Some(raw) = self.raw.take() {
                 for buf in raw.bufs {
-                    return_staged_buf(buf);
+                    if let RawBuf::Owned(v) = buf {
+                        return_staged_buf(v);
+                    }
                 }
-                return_staged_buf(raw.raw_indices);
+                if let RawBuf::Owned(v) = raw.raw_indices {
+                    return_staged_buf(v);
+                }
             }
         }
     }
@@ -523,16 +595,20 @@ impl GeneralMesh {
     /// per-frame dynamic meshes (>= 128 KiB).
     pub fn take_staged_buf(needed: usize) -> io::Result<Vec<u8>> {
         if (STAGED_POOL_MIN_BYTES..=STAGED_POOL_MAX_BYTES).contains(&needed) {
+            let bucket = needed
+                .checked_next_power_of_two()
+                .unwrap_or(STAGED_POOL_MAX_BYTES)
+                .clamp(4096, STAGED_POOL_MAX_BYTES);
+            let max_cap = bucket.saturating_mul(2);
             let mut pool = STAGED_POOL.lock().unwrap_or_else(|e| e.into_inner());
-            let max_cap = needed.saturating_mul(2).max(65536);
             let mut best: Option<(usize, usize)> = None;
             for (idx, buf) in pool.iter().enumerate().rev() {
                 let cap = buf.capacity();
-                if cap == needed {
+                if cap == bucket {
                     best = Some((idx, cap));
                     break;
                 }
-                if cap > needed && cap <= max_cap && best.is_none_or(|(_, bc)| cap < bc) {
+                if cap >= needed && cap <= max_cap && best.is_none_or(|(_, bc)| cap < bc) {
                     best = Some((idx, cap));
                 }
             }
@@ -541,6 +617,11 @@ impl GeneralMesh {
                 buf.clear();
                 return Ok(buf);
             }
+            drop(pool);
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(bucket)
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            return Ok(buf);
         }
         let mut buf = Vec::new();
         buf.try_reserve_exact(needed)
@@ -880,9 +961,20 @@ mod raw_tests {
         attrs[3] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 8, stride: stride0 };
         attrs[4] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 0, stride: stride1 };
         attrs[5] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 4, stride: stride1 };
+        let mut padded = vec![0xEEu8; 64];
+        padded.extend_from_slice(&vbo0);
+        padded.extend_from_slice(&[0xDDu8; 32]);
+        let shared_vbo0 = SharedBuf::from_vec(padded);
         let raw = RawMesh {
-            bufs: vec![vbo0, vbo1],
-            raw_indices,
+            bufs: vec![
+                RawBuf::Shared {
+                    data: shared_vbo0,
+                    start: 64,
+                    len: vbo0.len(),
+                },
+                RawBuf::Owned(vbo1),
+            ],
+            raw_indices: RawBuf::Owned(raw_indices),
             min_id: 10,
             unique: Vec::new(),
             attrs,

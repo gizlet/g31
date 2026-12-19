@@ -792,6 +792,7 @@ pub(super) struct Texture {
     cube_cache: Option<Arc<ArrayLayers>>,
     array_layers: Option<Arc<ArrayLayers>>,
     immutable: bool,
+    cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, Sample)>,
 }
 fn mip_extent(base: [u32; 2], index: usize) -> [u32; 2] {
     base.map(|n| (n >> index).max(1))
@@ -873,9 +874,27 @@ impl Texture {
     fn snapshot(&mut self, override_state: Option<sampler::Sampling>) -> Result<Option<Sample>> {
         let sampling = override_state.unwrap_or(self.params.sampling);
         let (first, last) = self.window();
-        let Some(base) = self.at(first).cloned() else {
+        let Some(base_ref) = self.at(first) else {
             return Ok(None);
         };
+        if let Some((c_samp, c_swiz, c_first, c_last, c_sample)) = &self.cached_sample
+            && *c_first == first
+            && *c_last == last
+            && *c_swiz == self.params.swizzle
+            && c_samp.same_key(&sampling)
+            && Arc::ptr_eq(&c_sample.level, base_ref)
+            && match (&c_sample.chain, &self.chain) {
+                (None, _) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                (Some(_), None) => false,
+            }
+        {
+            if base_ref.source.buffer().is_some_and(|b| b.image_failed()) {
+                return Err(INVALID_OPERATION);
+            }
+            return Ok(Some(c_sample.clone()));
+        }
+        let base = base_ref.clone();
         if word_type(base.internal).is_some() {
             return Err(INVALID_OPERATION);
         }
@@ -942,15 +961,22 @@ impl Texture {
             }
             _ => (),
         }
-        Ok(Some(Sample {
+        let external = matches!(base.source, Source::External(_));
+        let level = chain.as_ref().map_or_else(|| base.clone(), |m| m.levels[0].clone());
+        let same_base = Arc::ptr_eq(&level, &base);
+        let sample = Sample {
             utiled: false,
             texels: None,
-            level: chain.as_ref().map_or(base, |m| m.levels[0].clone()),
+            level,
             chain,
             array: None,
             sampler: sampling.sampler(mip),
             params,
-        }))
+        };
+        if !external && same_base {
+            self.cached_sample = Some((sampling, self.params.swizzle, first, last, sample.clone()));
+        }
+        Ok(Some(sample))
     }
 
     fn snapshot_cube(
@@ -1221,7 +1247,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
 }
 #[derive(Default)]
 pub(super) struct Names {
-    names: HashMap<u32, Option<Slot>>,
+    names: super::FastMap<Option<Slot>>,
     samplers: sampler::Names,
     last: u32,
     budget: Arc<AtomicUsize>,

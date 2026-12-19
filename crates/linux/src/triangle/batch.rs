@@ -11,7 +11,7 @@ mod indirect;
 pub(super) mod packed;
 pub use packed::{
     GeneralMesh, IndexedMesh, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
-    RawAttrFmt, RawAttrSpec, RawMesh,
+    RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
     MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, TriangleArrays,
     clear_quad_program, color_preload_program, depth_only_restore_program, depth_restore_program,
     is_packable_draw,

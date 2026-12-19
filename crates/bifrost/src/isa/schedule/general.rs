@@ -2880,10 +2880,16 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
         readers_since_write[d].clear();
     }
 
-    // Backward critical-path heights.
+    // Backward critical-path heights (boost chains feeding `block.tail` so address
+    // computations become ready early enough to dual-issue with independent ALU ops).
+    let tail_reads = block.tail.map_or(0, MsgKind::read_mask);
     let mut height = vec![1u32; m];
     for i in (0..m).rev() {
-        let mut h = 0;
+        let mut h = if tail_reads & (1u64 << ops[i].dst) != 0 && !has_waw_succ[i] {
+            2
+        } else {
+            0
+        };
         for &v in &succs[i] {
             h = h.max(height[v]);
         }
@@ -2895,8 +2901,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
     let mut remaining = m;
 
     let mut cur = Clause::new();
-    let mut snap_consts: Option<ConstPool> = None;
-    let mut snap_prev_phys: Option<[Option<u8>; 2]> = None;
+    let mut snaps: Vec<(ConstPool, Option<[Option<u8>; 2]>)> = Vec::with_capacity(8);
 
     // Helper: check if `u`'s register write is dead once only `sole_reader` consumes it.
     let is_dead_beyond = |u: usize, sole_reader: Option<usize>| -> bool {
@@ -3004,58 +3009,88 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
     };
 
     // Undo helper: if closing a clause with 2 physical writes on its last tuple,
-    // pop the ADD op back into `ready` so the last tuple writes <= 1 register.
+    // pop the ADD op (and if needed the FMA op too, when `add_id` was required to
+    // elide `prev`'s 2nd write) back into `ready` so the last tuple writes <= 1 reg.
     let undo_last_add = |cur: &mut Clause,
-                         snap_consts: &Option<ConstPool>,
-                         snap_prev_phys: &Option<[Option<u8>; 2]>,
+                         snaps: &mut Vec<(ConstPool, Option<[Option<u8>; 2]>)>,
                          scheduled: &mut [bool],
                          in_deg: &mut [u32],
                          ready: &mut Vec<usize>,
                          remaining: &mut usize| {
-        let Some(last) = cur.tuples.last().copied() else {
-            return;
-        };
-        if !(last.phys_wr[0].is_some() && last.phys_wr[1].is_some()) {
-            return;
-        }
-        let add_id = last.alu_ids[1].expect("2-write tuple must have ADD alu id");
-        let fma_id = last.alu_ids[0].expect("2-write tuple must have FMA alu id");
-        // Re-open add_id.
-        scheduled[add_id] = false;
-        *remaining += 1;
-        for &v in &succs[add_id] {
-            if in_deg[v] == 0 {
-                ready.retain(|&x| x != v);
+        let reopen = |id: usize,
+                      scheduled: &mut [bool],
+                      in_deg: &mut [u32],
+                      ready: &mut Vec<usize>,
+                      remaining: &mut usize| {
+            scheduled[id] = false;
+            *remaining += 1;
+            for &v in &succs[id] {
+                if in_deg[v] == 0 {
+                    ready.retain(|&x| x != v);
+                }
+                in_deg[v] += 1;
             }
-            in_deg[v] += 1;
-        }
-        ready.push(add_id);
+            ready.push(id);
+        };
+        while let Some(last) = cur.tuples.last().copied() {
+            if !(last.phys_wr[0].is_some() && last.phys_wr[1].is_some()) {
+                break;
+            }
+            let add_id = last.alu_ids[1].expect("2-write tuple must have ADD alu id");
+            let fma_id = last.alu_ids[0].expect("2-write tuple must have FMA alu id");
+            reopen(add_id, scheduled, in_deg, ready, remaining);
 
-        // Restore pre-last constant pool and previous tuple's un-elided physical writes,
-        // then re-emit the last tuple with FMA only.
-        cur.tuples.pop();
-        if let (Some(prev), Some(old_phys)) = (cur.tuples.last_mut(), *snap_prev_phys) {
-            prev.phys_wr = old_phys;
+            cur.tuples.pop();
+            let (base_consts, old_prev_phys) = snaps.pop().unwrap_or_default();
+            if let (Some(prev), Some(old_phys)) = (cur.tuples.last_mut(), old_prev_phys) {
+                prev.phys_wr = old_phys;
+            }
+            let prev_logical = cur.tuples.last().map_or([None, None], |t| t.logical_wr);
+            let mut ep = cur.tuples.last().map_or([None, None], |t| t.phys_wr);
+            if let Some(prev) = cur.tuples.last() {
+                for pipe in 0..2 {
+                    if ep[pipe].is_none() {
+                        continue;
+                    }
+                    let Some(prev_alu) = prev.alu_ids[pipe] else {
+                        continue;
+                    };
+                    let all_consumed_here = raw_succs[prev_alu].iter().all(|&v| v == fma_id);
+                    let overwritten_here = ops[fma_id].dst == ops[prev_alu].dst;
+                    if all_consumed_here
+                        && (overwritten_here
+                            || has_waw_succ[prev_alu]
+                            || (block.live_out & (1 << ops[prev_alu].dst)) == 0)
+                    {
+                        ep[pipe] = None;
+                    }
+                }
+            }
+            let first = cur.tuples.is_empty();
+            let limit = max_const_slots(cur.tuples.len() + 1);
+            if let Some((rebuilt, next_c)) = try_build_tuple(
+                Some(fma_id),
+                None,
+                false,
+                false,
+                prev_logical,
+                ep,
+                first,
+                &base_consts,
+                limit,
+            ) {
+                if let Some(prev) = cur.tuples.last_mut() {
+                    prev.phys_wr = ep;
+                }
+                cur.consts = next_c;
+                cur.tuples.push(rebuilt);
+                snaps.push((base_consts, old_prev_phys));
+                break;
+            }
+            // Re-open `fma_id` too and unwind one tuple (with exact restored `base_consts`).
+            reopen(fma_id, scheduled, in_deg, ready, remaining);
+            cur.consts = base_consts;
         }
-        let prev_logical = cur.tuples.last().map_or([None, None], |t| t.logical_wr);
-        let prev_phys = cur.tuples.last().map_or([None, None], |t| t.phys_wr);
-        let first = cur.tuples.is_empty();
-        let base_consts = snap_consts.clone().unwrap_or_default();
-        let limit = max_const_slots(cur.tuples.len() + 1);
-        let (rebuilt, next_c) = try_build_tuple(
-            Some(fma_id),
-            None,
-            false,
-            false,
-            prev_logical,
-            prev_phys,
-            first,
-            &base_consts,
-            limit,
-        )
-        .expect("FMA-only fallback of previously accepted tuple must succeed");
-        cur.consts = next_c;
-        cur.tuples.push(rebuilt);
         // Recompute sync_reads/writes for cur.
         cur.sync_reads = 0;
         cur.sync_writes = 0;
@@ -3074,8 +3109,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
             if ti == 8 {
                 undo_last_add(
                     &mut cur,
-                    &snap_consts,
-                    &snap_prev_phys,
+                    &mut snaps,
                     &mut scheduled,
                     &mut in_deg,
                     &mut ready,
@@ -3083,8 +3117,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 );
                 clauses.push(cur);
                 cur = Clause::new();
-                snap_consts = None;
-                snap_prev_phys = None;
+                snaps.clear();
                 continue;
             }
             let first = ti == 0;
@@ -3289,8 +3322,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
             }
 
             if let Some((tuple, next_consts, ep)) = chosen {
-                snap_consts = Some(cur.consts.clone());
-                snap_prev_phys = cur.tuples.last().map(|t| t.phys_wr);
+                snaps.push((cur.consts.clone(), cur.tuples.last().map(|t| t.phys_wr)));
                 if let Some(prev) = cur.tuples.last_mut() {
                     prev.phys_wr = ep;
                 }
@@ -3318,8 +3350,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 }
                 undo_last_add(
                     &mut cur,
-                    &snap_consts,
-                    &snap_prev_phys,
+                    &mut snaps,
                     &mut scheduled,
                     &mut in_deg,
                     &mut ready,
@@ -3327,8 +3358,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 );
                 clauses.push(cur);
                 cur = Clause::new();
-                snap_consts = None;
-                snap_prev_phys = None;
+                snaps.clear();
             }
         }
 
@@ -3471,8 +3501,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 if !cur.tuples.is_empty() {
                     undo_last_add(
                         &mut cur,
-                        &snap_consts,
-                        &snap_prev_phys,
+                        &mut snaps,
                         &mut scheduled,
                         &mut in_deg,
                         &mut ready,
@@ -3480,8 +3509,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     );
                     clauses.push(cur);
                     cur = Clause::new();
-                    snap_consts = None;
-                    snap_prev_phys = None;
+                    snaps.clear();
                     if remaining > 0 {
                         continue 'outer;
                     }
@@ -3503,8 +3531,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
             if block.tail.is_none() {
                 undo_last_add(
                     &mut cur,
-                    &snap_consts,
-                    &snap_prev_phys,
+                    &mut snaps,
                     &mut scheduled,
                     &mut in_deg,
                     &mut ready,
@@ -3513,8 +3540,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
             }
             clauses.push(cur);
             cur = Clause::new();
-            snap_consts = None;
-            snap_prev_phys = None;
+            snaps.clear();
             if remaining > 0 {
                 continue 'outer;
             }
@@ -3523,6 +3549,440 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
     }
     debug_assert_eq!(remaining, 0);
     Ok(())
+}
+
+/// `BLEND` (when backed by a blend shader) may clobber `r0..r15` and link reg `r48`,
+/// while higher work registers (`r16..r47`, `r49..r59`) survive across MRT exports.
+const BLEND_CLOBBER_MASK: u64 = ((1u64 << 16) - 1) | (1u64 << 48);
+
+fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
+    if !has_cfg {
+        let mut live_in_next = 0u64;
+        for b in blocks.iter_mut().rev() {
+            let mut live = live_in_next;
+            if let Some(msg) = b.tail {
+                if matches!(msg, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
+                    live &= !BLEND_CLOBBER_MASK;
+                }
+                live &= !msg.async_write_mask();
+                live |= msg.read_mask();
+            }
+            b.live_out = live;
+            for inst in b.alu.iter().rev() {
+                live = (live & !(1 << inst.dst)) | inst.reg_mask();
+            }
+            live_in_next = live;
+        }
+    } else {
+        let mut label_to_block = std::collections::HashMap::<u16, usize>::new();
+        for (bi, b) in blocks.iter().enumerate() {
+            for &lbl in &b.labels {
+                label_to_block.insert(lbl, bi);
+            }
+        }
+        let nb = blocks.len();
+        let mut live_in = vec![0u64; nb];
+        let mut live_out = vec![0u64; nb];
+        loop {
+            let mut changed = false;
+            for bi in (0..nb).rev() {
+                let mut out_mask = 0u64;
+                match blocks[bi].tail {
+                    Some(MsgKind::Jump { target }) => {
+                        let &t = label_to_block.get(&target).ok_or(Error::InvalidJob)?;
+                        out_mask |= live_in[t];
+                    }
+                    Some(MsgKind::BranchZ { target, .. }) => {
+                        if bi + 1 < nb {
+                            out_mask |= live_in[bi + 1];
+                        }
+                        let &t = label_to_block.get(&target).ok_or(Error::InvalidJob)?;
+                        out_mask |= live_in[t];
+                    }
+                    Some(MsgKind::Blend(_) | MsgKind::BlendF16(_)) => {
+                        if bi + 1 < nb {
+                            out_mask |= live_in[bi + 1] & !BLEND_CLOBBER_MASK;
+                        }
+                    }
+                    _ => {
+                        if bi + 1 < nb {
+                            out_mask |= live_in[bi + 1];
+                        }
+                    }
+                }
+                let mut live = out_mask;
+                if let Some(msg) = blocks[bi].tail {
+                    live &= !msg.async_write_mask();
+                    live |= msg.read_mask();
+                }
+                if live_out[bi] != live {
+                    live_out[bi] = live;
+                    changed = true;
+                }
+                for inst in blocks[bi].alu.iter().rev() {
+                    live = (live & !(1 << inst.dst)) | inst.reg_mask();
+                }
+                if live_in[bi] != live {
+                    live_in[bi] = live;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (bi, b) in blocks.iter_mut().enumerate() {
+            b.live_out = live_out[bi];
+        }
+    }
+    Ok(())
+}
+
+/// Rename strictly block-local dead temporary definitions that suffer from WAR/WAW
+/// anti-dependencies against earlier instructions in the same block, choosing an
+/// idle narrow register (`r0..15`, `r48..59`) outside `pending_async_w` with an
+/// earlier last-touch index so the list scheduler can dual-issue independent chains.
+fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
+    let m = b.alu.len();
+    if m < 2 {
+        return;
+    }
+    let narrow_pool: u64 = ((1u64 << 16) - 1) | (((1u64 << 12) - 1) << 48);
+    let tail_reads = b.tail.map_or(0, MsgKind::read_mask);
+    let tail_async_w = b.tail.map_or(0, MsgKind::async_write_mask);
+    let forbidden_global = pending_async_w | tail_async_w;
+
+    let mut live_after = vec![0u64; m];
+    let compute_la = |alu: &[AluInst], live_out: u64, out: &mut [u64]| {
+        let mut live = live_out;
+        for j in (0..alu.len()).rev() {
+            out[j] = live;
+            live = (live & !(1u64 << alu[j].dst)) | alu[j].reg_mask();
+        }
+    };
+    compute_la(&b.alu, b.live_out, &mut live_after);
+
+    for i in 0..m {
+        let d = b.alu[i].dst;
+        let d_bit = 1u64 << d;
+        // Find the next redefinition of `d` in this block.
+        let redef = ((i + 1)..m).find(|&j| b.alu[j].dst == d);
+        if redef.is_none() && ((b.live_out | tail_reads) & d_bit) != 0 {
+            continue;
+        }
+        // Only rename if there is a WAR/WAW barrier before `i`, or `d` collides with
+        // `tail_async_w` (which prevents `i`'s consumer from co-issuing with `tail`).
+        let cur_barrier = (0..i)
+            .rev()
+            .find(|&p| b.alu[p].dst == d || (b.alu[p].reg_mask() & d_bit) != 0);
+        let hits_tail_w = (tail_async_w & d_bit) != 0;
+        if cur_barrier.is_none() && !hits_tail_w {
+            continue;
+        }
+        let end_scan = redef.map_or(m, |k| k + 1);
+        let Some(last_use) = ((i + 1)..end_scan)
+            .rev()
+            .find(|&j| (b.alu[j].reg_mask() & d_bit) != 0)
+        else {
+            continue;
+        };
+        // Registers busy anywhere in `[i..=last_use]` or live across `i..=last_use`.
+        let mut busy = forbidden_global | live_after[i] | live_after[last_use] | d_bit;
+        for j in i..=last_use {
+            busy |= b.alu[j].reg_mask() | (1u64 << b.alu[j].dst);
+        }
+        // Keep FP16-compatible low registers (`< 16`) in `0..16`.
+        let pool = if d < 16 { 0xffffu64 } else { narrow_pool };
+        let mut cands = pool & !busy;
+        let mut best: Option<(u8, Option<usize>)> = None;
+        while cands != 0 {
+            let r = cands.trailing_zeros() as u8;
+            cands &= cands - 1;
+            let r_bit = 1u64 << r;
+            let cand_barrier = (0..i)
+                .rev()
+                .find(|&p| b.alu[p].dst == r || (b.alu[p].reg_mask() & r_bit) != 0);
+            let improves = if hits_tail_w {
+                cand_barrier <= cur_barrier
+            } else {
+                cand_barrier < cur_barrier
+            };
+            if improves && best.is_none_or(|(_, b_bar)| cand_barrier < b_bar) {
+                best = Some((r, cand_barrier));
+                if cand_barrier.is_none() {
+                    break;
+                }
+            }
+        }
+        if let Some((new_r, _)) = best {
+            b.alu[i].dst = new_r;
+            for inst in &mut b.alu[(i + 1)..=last_use] {
+                for s in inst.srcs_mut() {
+                    if *s == Src::Reg(d) {
+                        *s = Src::Reg(new_r);
+                    }
+                }
+            }
+            compute_la(&b.alu, b.live_out, &mut live_after);
+        }
+    }
+}
+
+fn rename_anti_deps_across_blocks(blocks: &mut [Block], has_cfg: bool) {
+    let mut pending_w = [0u64; 6];
+    let mut next_slot = 0usize;
+    for b in blocks.iter_mut() {
+        if has_cfg && !b.labels.is_empty() {
+            pending_w = [0; 6];
+        }
+        let mut rw = b.tail.map_or(0, |t| {
+            t.read_mask() | t.async_write_mask() | t.reg_write().map_or(0, |r| 1u64 << r)
+        });
+        for inst in &b.alu {
+            rw |= inst.reg_mask() | (1u64 << inst.dst);
+        }
+        for slot in &mut pending_w {
+            if (*slot & rw) != 0 {
+                *slot = 0;
+            }
+        }
+        let mut pending_mask = 0u64;
+        for &slot in &pending_w {
+            pending_mask |= slot;
+        }
+        break_anti_deps_in_block(b, pending_mask);
+        if let Some(msg) = b.tail {
+            match msg {
+                MsgKind::Blend(_)
+                | MsgKind::BlendF16(_)
+                | MsgKind::BranchZ { .. }
+                | MsgKind::Jump { .. } => {
+                    pending_w = [0; 6];
+                }
+                MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } | MsgKind::EmitDepth(_) => {
+                    pending_w[0] = 0;
+                }
+                _ => {
+                    let aw = msg.async_write_mask();
+                    if aw != 0 {
+                        let s = (0..6).find(|&s| pending_w[s] == 0).unwrap_or(next_slot % 6);
+                        next_slot = (s + 1) % 6;
+                        pending_w[s] = aw;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_pure_async_load(m: MsgKind) -> bool {
+    matches!(
+        m,
+        MsgKind::LoadUniform { .. }
+            | MsgKind::AttributeInto { .. }
+            | MsgKind::InterpolateInto { .. }
+            | MsgKind::Sample2DInto { .. }
+            | MsgKind::Texc { .. }
+    )
+}
+
+fn block_add_and_fma_counts(b: &Block) -> (usize, usize) {
+    let add_only = b
+        .alu
+        .iter()
+        .filter(|a| a.kind.pipe() == Pipe::AddOnly)
+        .count();
+    let tail_add = usize::from(b.tail.is_some_and(|m| {
+        !m.standalone()
+            && !matches!(m, MsgKind::BranchZ { .. } | MsgKind::Jump { .. })
+            && m.reg_write().is_none()
+    }));
+    let fma_cap = b.alu.iter().filter(|a| a.kind.can_fma()).count();
+    (add_only + tail_add, fma_cap)
+}
+
+/// Sink independent register-only FMA-capable instructions across pure async loads
+/// into subsequent load blocks that have empty FMA slots (e.g. `IAdd + LoadUniform`).
+/// Starts memory loads earlier and folds ALU ops into otherwise-idle FMA pipes.
+fn sink_fma_into_load_blocks(blocks: &mut [Block]) -> bool {
+    let nb = blocks.len();
+    if nb < 2 {
+        return false;
+    }
+    let mut any_moved = false;
+    for _pass in 0..3 {
+        let mut moved_this_pass = false;
+        for k in 0..(nb - 1) {
+            if !blocks[k + 1].labels.is_empty() {
+                continue;
+            }
+            let Some(tail) = blocks[k].tail else {
+                continue;
+            };
+            if !is_pure_async_load(tail) || blocks[k].alu.is_empty() {
+                continue;
+            }
+            let (cur_add, cur_fma) = block_add_and_fma_counts(&blocks[k]);
+            let cur_surplus = cur_fma.saturating_sub(cur_add);
+            if cur_surplus == 0 {
+                continue;
+            }
+            // Count spare FMA slots across the consecutive straight-line load chain starting at `k + 1`.
+            let mut chain_spare = 0usize;
+            for j in (k + 1)..nb {
+                if !blocks[j].labels.is_empty() {
+                    break;
+                }
+                let (na, nf) = block_add_and_fma_counts(&blocks[j]);
+                chain_spare += na.saturating_sub(nf);
+                if !blocks[j].tail.is_some_and(is_pure_async_load) {
+                    break;
+                }
+            }
+            let budget = cur_surplus.min(chain_spare);
+            if budget == 0 {
+                continue;
+            }
+
+            let mut blocked_r = tail.read_mask() | tail.async_read_mask();
+            let mut blocked_w =
+                tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+            let mut cand_indices: Vec<usize> = Vec::with_capacity(budget + 4);
+            for i in (0..blocks[k].alu.len()).rev() {
+                let inst = blocks[k].alu[i];
+                let dmask = 1u64 << inst.dst;
+                let rmask = inst.reg_mask();
+                let reg_only_fma = inst.kind.can_fma()
+                    && inst.srcs().iter().all(|s| matches!(s, Src::Reg(_)));
+                if reg_only_fma
+                    && (dmask & (blocked_r | blocked_w)) == 0
+                    && (rmask & blocked_w) == 0
+                {
+                    cand_indices.push(i);
+                } else {
+                    blocked_r |= rmask;
+                    blocked_w |= dmask;
+                }
+            }
+            if cand_indices.is_empty() {
+                continue;
+            }
+            // Restore original order and keep only ops that can actually dual-issue
+            // with a 1-reg ADD op (`<= 2` reg reads, or a 3-reg op whose input comes
+            // via `Sel(6)` from a producer also being sunk), without violating hazards
+            // against any rejected candidate that remains in `blocks[k]`.
+            cand_indices.reverse();
+            let mut chosen = vec![false; cand_indices.len()];
+            let mut n_chosen = 0usize;
+            // First select all `<= 2`-reg ops and `(producer -> 3-reg consumer)` chains.
+            for idx in 0..cand_indices.len() {
+                if n_chosen >= budget {
+                    break;
+                }
+                let inst = blocks[k].alu[cand_indices[idx]];
+                if inst.reg_mask().count_ones() <= 2 {
+                    chosen[idx] = true;
+                    n_chosen += 1;
+                    // Also greedily pull its immediate 3-reg consumer if it fits in `budget`.
+                    let d_bit = 1u64 << inst.dst;
+                    for cidx in (idx + 1)..cand_indices.len() {
+                        if n_chosen >= budget {
+                            break;
+                        }
+                        if chosen[cidx] {
+                            continue;
+                        }
+                        let cinst = blocks[k].alu[cand_indices[cidx]];
+                        if (cinst.reg_mask() & d_bit) != 0 {
+                            chosen[cidx] = true;
+                            n_chosen += 1;
+                            break;
+                        }
+                        if cinst.dst == inst.dst {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Second pass: pick 2-op 3-reg chains `(p -> c)` (saves 1 tuple via `Sel(6)` + `IAdd`).
+            if n_chosen + 2 <= budget {
+                for idx in 0..cand_indices.len() {
+                    if n_chosen + 2 > budget {
+                        break;
+                    }
+                    if chosen[idx] {
+                        continue;
+                    }
+                    let inst = blocks[k].alu[cand_indices[idx]];
+                    let d_bit = 1u64 << inst.dst;
+                    for cidx in (idx + 1)..cand_indices.len() {
+                        if chosen[cidx] {
+                            continue;
+                        }
+                        let cinst = blocks[k].alu[cand_indices[cidx]];
+                        if (cinst.reg_mask() & d_bit) != 0 {
+                            chosen[idx] = true;
+                            chosen[cidx] = true;
+                            n_chosen += 2;
+                            break;
+                        }
+                        if cinst.dst == inst.dst {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Re-verify exact hazard closure backwards: any unchosen candidate stays
+            // in `blocks[k]` and blocks earlier chosen candidates that conflict with it.
+            let mut br = tail.read_mask() | tail.async_read_mask();
+            let mut bw = tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+            let mut ci_pos = cand_indices.len();
+            let mut sink_indices: Vec<usize> = Vec::with_capacity(n_chosen);
+            for i in (0..blocks[k].alu.len()).rev() {
+                let inst = blocks[k].alu[i];
+                let dmask = 1u64 << inst.dst;
+                let rmask = inst.reg_mask();
+                let is_cand = ci_pos > 0 && cand_indices[ci_pos - 1] == i;
+                if is_cand {
+                    ci_pos -= 1;
+                }
+                if is_cand
+                    && chosen[ci_pos]
+                    && (dmask & (br | bw)) == 0
+                    && (rmask & bw) == 0
+                {
+                    sink_indices.push(i);
+                } else {
+                    br |= rmask;
+                    bw |= dmask;
+                }
+            }
+            if sink_indices.is_empty() {
+                continue;
+            }
+            sink_indices.reverse(); // restore exact original relative order
+            let mut sunk = Vec::with_capacity(sink_indices.len());
+            let mut keep = Vec::with_capacity(blocks[k].alu.len() - sink_indices.len());
+            let mut si = 0usize;
+            for (i, inst) in blocks[k].alu.drain(..).enumerate() {
+                if si < sink_indices.len() && i == sink_indices[si] {
+                    sunk.push(inst);
+                    si += 1;
+                } else {
+                    keep.push(inst);
+                }
+            }
+            blocks[k].alu = keep;
+            sunk.append(&mut blocks[k + 1].alu);
+            blocks[k + 1].alu = sunk;
+            moved_this_pass = true;
+            any_moved = true;
+        }
+        if !moved_this_pass {
+            break;
+        }
+    }
+    any_moved
 }
 
 // ---------------------------------------------------------------------------
@@ -3759,91 +4219,24 @@ pub fn encode(
         }
     }
     let wide_regs = (reg_used_mask & 0x0000_ffff_ffff_0000) != 0;
-    if !has_cfg {
-        let mut live_in_next = 0u64;
-        for b in blocks.iter_mut().rev() {
-            let mut live = live_in_next;
-            if let Some(msg) = b.tail {
-                // BLEND clobbers r0..15; anything after BLEND rebuilds from scratch.
-                if matches!(msg, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
-                    live = 0;
-                }
-                live &= !msg.async_write_mask();
-                live |= msg.read_mask();
-            }
-            b.live_out = live;
-            for inst in b.alu.iter().rev() {
-                live = (live & !(1 << inst.dst)) | inst.reg_mask();
-            }
-            live_in_next = live;
-        }
-    } else {
-        let mut label_to_block = std::collections::HashMap::<u16, usize>::new();
-        for (bi, b) in blocks.iter().enumerate() {
-            for &lbl in &b.labels {
-                label_to_block.insert(lbl, bi);
-            }
-        }
-        let nb = blocks.len();
-        let mut live_in = vec![0u64; nb];
-        let mut live_out = vec![0u64; nb];
-        loop {
-            let mut changed = false;
-            for bi in (0..nb).rev() {
-                let mut out_mask = 0u64;
-                match blocks[bi].tail {
-                    Some(MsgKind::Jump { target }) => {
-                        let &t = label_to_block.get(&target).ok_or(Error::InvalidJob)?;
-                        out_mask |= live_in[t];
-                    }
-                    Some(MsgKind::BranchZ { target, .. }) => {
-                        if bi + 1 < nb {
-                            out_mask |= live_in[bi + 1];
-                        }
-                        let &t = label_to_block.get(&target).ok_or(Error::InvalidJob)?;
-                        out_mask |= live_in[t];
-                    }
-                    Some(MsgKind::Blend(_) | MsgKind::BlendF16(_)) => {
-                        out_mask = 0;
-                    }
-                    _ => {
-                        if bi + 1 < nb {
-                            out_mask |= live_in[bi + 1];
-                        }
-                    }
-                }
-                let mut live = out_mask;
-                if let Some(msg) = blocks[bi].tail {
-                    live &= !msg.async_write_mask();
-                    live |= msg.read_mask();
-                }
-                if live_out[bi] != live {
-                    live_out[bi] = live;
-                    changed = true;
-                }
-                for inst in blocks[bi].alu.iter().rev() {
-                    live = (live & !(1 << inst.dst)) | inst.reg_mask();
-                }
-                if live_in[bi] != live {
-                    live_in[bi] = live;
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        for (bi, b) in blocks.iter_mut().enumerate() {
-            b.live_out = live_out[bi];
-        }
+    compute_liveness(&mut blocks, has_cfg)?;
+
+    // 2b. Intra-block peephole optimizations, anti-dependency (WAR) temp renaming,
+    // and cross-block sinking of reg-only FMA ops into subsequent load blocks' empty FMA slots.
+    for b in &mut blocks {
+        peephole_block(b.alu.as_mut(), b.live_out);
+    }
+    rename_anti_deps_across_blocks(&mut blocks, has_cfg);
+    if sink_fma_into_load_blocks(&mut blocks) {
+        compute_liveness(&mut blocks, has_cfg)?;
+        rename_anti_deps_across_blocks(&mut blocks, has_cfg);
     }
 
-    // 3. Peephole + DAG-schedule every block into clauses.
+    // 3. DAG-schedule every block into clauses.
     let mut clauses: Vec<Clause> = Vec::new();
     let mut pending_labels: Vec<u16> = Vec::new();
     for b in &mut blocks {
         pending_labels.extend_from_slice(&b.labels);
-        peephole_block(b.alu.as_mut(), b.live_out);
         let start_ci = clauses.len();
         schedule_block(b, &mut clauses)?;
         if clauses.len() > start_ci && !pending_labels.is_empty() {

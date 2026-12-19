@@ -277,20 +277,27 @@ impl Arrays {
         let elem_ptr = array.element.as_ref().map(Arc::as_ptr);
         {
             let guard = array.general_mesh_cache.borrow();
-            for entry in guard.iter().rev() {
-                if entry.attr_count != attr_count
-                    || entry.loc[..n_attrs] != loc[..n_attrs]
-                    || entry.index != index
-                    || entry.first != first
-                    || entry.count != count
-                    || entry.instances != instances
-                    || entry.mode != mode
-                    || entry.restart != restart
-                    || entry.base_vertex != base_vertex
-                    || entry.element.as_ref().map(Weak::as_ptr) != elem_ptr
-                {
-                    continue;
-                }
+            if !guard.is_empty() {
+                let loc_mask = if n_attrs == 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (n_attrs * 8)) - 1
+                };
+                let want_loc = u64::from_le_bytes(loc) & loc_mask;
+                for entry in guard.iter().rev() {
+                    if entry.count != count
+                        || entry.index != index
+                        || entry.first != first
+                        || entry.attr_count != attr_count
+                        || (u64::from_le_bytes(entry.loc) & loc_mask) != want_loc
+                        || entry.instances != instances
+                        || entry.mode != mode
+                        || entry.restart != restart
+                        || entry.base_vertex != base_vertex
+                        || entry.element.as_ref().map(Weak::as_ptr) != elem_ptr
+                    {
+                        continue;
+                    }
                 let mut matched = true;
                 let mut bufs: [Option<&Store>; 8] = [None; 8];
                 for slot in 0..n_attrs {
@@ -370,8 +377,9 @@ impl Arrays {
                         break;
                     }
                 }
-                if versions_ok {
-                    return Ok(Some((entry.mesh.clone(), true)));
+                    if versions_ok {
+                        return Ok(Some((entry.mesh.clone(), true)));
+                    }
                 }
             }
         }
@@ -402,12 +410,19 @@ impl Arrays {
                 let n_quads = count / 6;
                 let nbytes = count * 2;
                 let matched = {
-                    let b = lock(el);
+                    let mut b = lock_raw(el);
                     if offset
                         .checked_add(nbytes)
                         .is_some_and(|e| e <= b.data.len())
                     {
-                        let slice = &b.data[offset..offset + nbytes];
+                        let ov = b.find_overlay(offset, offset + nbytes);
+                        let slice: &[u8] = match &ov {
+                            Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
+                            None => {
+                                b.flush_overlays();
+                                &b.data[offset..offset + nbytes]
+                            }
+                        };
                         let mut first6 = [0u16; 6];
                         let mut base = u16::MAX;
                         for (k, slot) in first6.iter_mut().enumerate() {
@@ -631,19 +646,38 @@ impl Arrays {
                     static DYN_INDICES: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
                 enum DynRemapOut {
-                    Dense { min_id: u16, count_verts: usize },
-                    Sparse { max_id: usize, contig: Option<usize> },
+                    Dense {
+                        min_id: u16,
+                        count_verts: usize,
+                    },
+                    DenseShared {
+                        min_id: u16,
+                        count_verts: usize,
+                        data: g31_linux::SharedBuf,
+                        start: usize,
+                    },
+                    Sparse {
+                        max_id: usize,
+                        contig: Option<usize>,
+                    },
                 }
                 let nbytes = count * 2;
                 let remapped: Option<DynRemapOut> = {
-                    let b = lock(el);
+                    let mut b = lock_raw(el);
                     if b.mapping.is_none()
                         && b.writes.is_empty()
                         && offset
                             .checked_add(nbytes)
                             .is_some_and(|e| e <= b.data.len())
                     {
-                        let slice = &b.data[offset..offset + nbytes];
+                        let shared_ov = b.find_overlay(offset, offset + nbytes);
+                        let slice: &[u8] = match &shared_ov {
+                            Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
+                            None => {
+                                b.flush_overlays();
+                                &b.data[offset..offset + nbytes]
+                            }
+                        };
                         let mut min_id = u16::MAX;
                         let mut max_id = 0u16;
                         for ch in slice.chunks_exact(2) {
@@ -677,19 +711,28 @@ impl Arrays {
                             match unique_cnt {
                                 Some(uc) if uc < 3 || uc >= usize::from(u16::MAX) => None,
                                 Some(uc) if uc == span + 1 => {
-                                    DYN_RAW_IDX.with_borrow_mut(|raw| {
-                                        raw.clear();
-                                        if raw.capacity() < nbytes
-                                            && raw.try_reserve(nbytes - raw.capacity()).is_err()
-                                        {
-                                            return None;
-                                        }
-                                        raw.extend_from_slice(slice);
-                                        Some(DynRemapOut::Dense {
+                                    if let Some((data, start)) = shared_ov {
+                                        Some(DynRemapOut::DenseShared {
                                             min_id,
                                             count_verts: uc,
+                                            data,
+                                            start,
                                         })
-                                    })
+                                    } else {
+                                        DYN_RAW_IDX.with_borrow_mut(|raw| {
+                                            raw.clear();
+                                            if raw.capacity() < nbytes
+                                                && raw.try_reserve(nbytes - raw.capacity()).is_err()
+                                            {
+                                                return None;
+                                            }
+                                            raw.extend_from_slice(slice);
+                                            Some(DynRemapOut::Dense {
+                                                min_id,
+                                                count_verts: uc,
+                                            })
+                                        })
+                                    }
                                 }
                                 Some(uc) => DYN_REMAP.with_borrow_mut(|remap| {
                                     DYN_UNIQUE.with_borrow_mut(|unique| {
@@ -753,6 +796,38 @@ impl Arrays {
                     }
                 };
                 match remapped {
+                    Some(DynRemapOut::DenseShared {
+                        min_id,
+                        count_verts,
+                        data,
+                        start,
+                    }) => {
+                        return Ok(self
+                            .pack_general_mesh_fast(
+                                array,
+                                attr_count,
+                                loc,
+                                index,
+                                first,
+                                count,
+                                1,
+                                4,
+                                None,
+                                base_vertex,
+                                Some((el, el_ver, el_static)),
+                                SourceVerts::Contiguous {
+                                    base: usize::from(min_id),
+                                    count: count_verts,
+                                },
+                                IndexSource::RawU16ShiftShared {
+                                    data,
+                                    start,
+                                    min_id,
+                                    count,
+                                },
+                            )?
+                            .map(|m| (m, false)));
+                    }
                     Some(DynRemapOut::Dense {
                         min_id,
                         count_verts,
@@ -1149,7 +1224,7 @@ impl Arrays {
         let mut guards: [Option<StoreGuard<'_>>; 8] =
             [None, None, None, None, None, None, None, None];
         for &ui in &lock_order[..n_unique] {
-            let g = lock(unique_stores[ui].unwrap());
+            let g = lock_raw(unique_stores[ui].unwrap());
             if g.mapping.is_some() || !g.writes.is_empty() {
                 return Ok(None);
             }
@@ -1184,9 +1259,9 @@ impl Arrays {
                 &constants,
                 &inputs,
                 &slot_store,
-                &guards,
+                &mut guards,
                 verts,
-                idx_src,
+                &idx_src,
                 index_offset,
                 input_bytes,
             )?
@@ -1194,6 +1269,94 @@ impl Arrays {
             drop(guards);
             return Ok(Some(raw_mesh));
         }
+        // Preserve zero-copy VBO overlays for small inline draws (`< 16` verts
+        // or `< 2048 B`) so tiny sprites/quads sharing a dynamic ring buffer
+        // never materialize and destroy overlays needed by subsequent large
+        // `RawMesh` draws.
+        let mut ov_idxs = [None::<usize>; 8];
+        let mut ov_bases = [0usize; 8];
+        if guards.iter().flatten().any(|g| !g.overlays.is_empty()) {
+            let mut lo = [usize::MAX; 8];
+            let mut hi = [0usize; 8];
+            let mut has_inst = [false; 8];
+            let (min_v, max_v) = match verts {
+                SourceVerts::Contiguous { base, count } => {
+                    (base, base + count.saturating_sub(1))
+                }
+                SourceVerts::Indexed(unique, max_id) => {
+                    (unique.iter().copied().min().unwrap_or(0), max_id)
+                }
+            };
+            for slot in 0..n_attrs {
+                let Some((attr, _)) = inputs[slot] else {
+                    continue;
+                };
+                let ui = slot_store[slot];
+                if instances > 1 && (inst_mask & (1 << slot)) != 0 {
+                    has_inst[ui] = true;
+                    continue;
+                }
+                let elem_bytes = match attr.ty {
+                    0x1400 | 0x1401 => attr.size as usize,
+                    0x1402 | 0x1403 | HALF => attr.size as usize * 2,
+                    FLOAT | 0x1404 | 0x1405 | FIXED => attr.size as usize * 4,
+                    SIGNED_PACKED | UNSIGNED_PACKED => 4,
+                    DOUBLE => attr.size as usize * 8,
+                    _ => {
+                        has_inst[ui] = true;
+                        continue;
+                    }
+                };
+                let stride = if attr.stride == 0 {
+                    elem_bytes
+                } else {
+                    attr.stride
+                };
+                if let Some(s) = min_v.checked_mul(stride).and_then(|v| attr.offset.checked_add(v))
+                    && let Some(e) = max_v
+                        .checked_mul(stride)
+                        .and_then(|v| attr.offset.checked_add(v))
+                        .and_then(|v| v.checked_add(elem_bytes))
+                {
+                    lo[ui] = lo[ui].min(s);
+                    hi[ui] = hi[ui].max(e);
+                } else {
+                    has_inst[ui] = true;
+                }
+            }
+            for ui in 0..n_unique {
+                let g = guards[ui].as_mut().unwrap();
+                if g.overlays.is_empty() {
+                    continue;
+                }
+                if !has_inst[ui] && hi[ui] > lo[ui] && hi[ui] <= g.data.len() {
+                    if let Some((oi, base)) = g.resolve_range(lo[ui], hi[ui])
+                        && (0..n_attrs)
+                            .filter(|&s| enabled[s] && slot_store[s] == ui)
+                            .all(|s| inputs[s].unwrap().0.offset >= base)
+                    {
+                        ov_idxs[ui] = oi;
+                        ov_bases[ui] = base;
+                        continue;
+                    }
+                }
+                g.flush_overlays();
+            }
+        }
+        let adj_attrs: [Attribute; 8] = std::array::from_fn(|slot| {
+            if slot < n_attrs
+                && let Some((attr, _)) = inputs[slot]
+            {
+                attr.with_offset(attr.offset - ov_bases[slot_store[slot]])
+            } else {
+                Attribute::default()
+            }
+        });
+        let slices: [&[u8]; 8] = std::array::from_fn(|ui| {
+            guards[ui]
+                .as_ref()
+                .map_or(&[][..], |g| g.slice_for(ov_idxs[ui]))
+        });
         let mut staged: Vec<u8> = if !all_static {
             g31_linux::GeneralMesh::take_staged_buf(input_bytes).map_err(|_| OUT_OF_MEMORY)?
         } else {
@@ -1223,29 +1386,38 @@ impl Arrays {
             if instances == 1 && (0..n_attrs).all(|s| !inputs[s].is_some_and(|(a, _)| a.integer)) {
                 let specialized =
                     if n_attrs == 4 && enabled[0] && enabled[1] && enabled[2] && enabled[3] {
-                        let (a0, _) = inputs[0].unwrap();
-                        let (a1, _) = inputs[1].unwrap();
-                        let (a2, _) = inputs[2].unwrap();
-                        let (a3, _) = inputs[3].unwrap();
-                        let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
-                        let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
-                        let d2 = guards[slot_store[2]].as_ref().unwrap().data.as_slice();
-                        let d3 = guards[slot_store[3]].as_ref().unwrap().data.as_slice();
-                        try_pack_fused_4(a0, d0, a1, d1, a2, d2, a3, d3, verts, out)?
+                        try_pack_fused_4(
+                            &adj_attrs[0],
+                            slices[slot_store[0]],
+                            &adj_attrs[1],
+                            slices[slot_store[1]],
+                            &adj_attrs[2],
+                            slices[slot_store[2]],
+                            &adj_attrs[3],
+                            slices[slot_store[3]],
+                            verts,
+                            out,
+                        )?
                     } else if n_attrs == 3 && enabled[0] && enabled[1] && enabled[2] {
-                        let (a0, _) = inputs[0].unwrap();
-                        let (a1, _) = inputs[1].unwrap();
-                        let (a2, _) = inputs[2].unwrap();
-                        let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
-                        let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
-                        let d2 = guards[slot_store[2]].as_ref().unwrap().data.as_slice();
-                        try_pack_fused_3(a0, d0, a1, d1, a2, d2, verts, out)?
+                        try_pack_fused_3(
+                            &adj_attrs[0],
+                            slices[slot_store[0]],
+                            &adj_attrs[1],
+                            slices[slot_store[1]],
+                            &adj_attrs[2],
+                            slices[slot_store[2]],
+                            verts,
+                            out,
+                        )?
                     } else if n_attrs == 2 && enabled[0] && enabled[1] {
-                        let (a0, _) = inputs[0].unwrap();
-                        let (a1, _) = inputs[1].unwrap();
-                        let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
-                        let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
-                        try_pack_fused_2(a0, d0, a1, d1, verts, out)?
+                        try_pack_fused_2(
+                            &adj_attrs[0],
+                            slices[slot_store[0]],
+                            &adj_attrs[1],
+                            slices[slot_store[1]],
+                            verts,
+                            out,
+                        )?
                     } else {
                         false
                     };
@@ -1256,9 +1428,9 @@ impl Arrays {
                         n_attrs,
                         &enabled,
                         &constants,
-                        &inputs,
+                        &adj_attrs,
                         &slot_store,
-                        &guards,
+                        &slices,
                         verts,
                         out,
                     )?
@@ -1284,8 +1456,8 @@ impl Arrays {
             for slot in 0..n_attrs {
                 let is_inst = instances > 1 && (inst_mask & (1 << slot)) != 0;
                 if is_inst {
-                    let (attr, _) = inputs[slot].unwrap();
-                    let data = guards[slot_store[slot]].as_ref().unwrap().data.as_slice();
+                    let attr = &adj_attrs[slot];
+                    let data = slices[slot_store[slot]];
                     let div = attr.divisor as usize;
                     for inst in 0..instances {
                         let mut bytes = [0u8; 16];
@@ -1323,8 +1495,8 @@ impl Arrays {
                             out[at..at + 16].copy_from_slice(&src);
                         }
                     } else {
-                        let (attr, _) = inputs[slot].unwrap();
-                        let data = guards[slot_store[slot]].as_ref().unwrap().data.as_slice();
+                        let attr = &adj_attrs[slot];
+                        let data = slices[slot_store[slot]];
                         pack_attr_fast(attr, data, verts, out, stride, v_slot * 16)?;
                     }
                     v_slot += 1;
@@ -1425,6 +1597,30 @@ impl Arrays {
                 }
                 index_offset + nbytes
             }
+            IndexSource::RawU16ShiftShared {
+                ref data,
+                start,
+                min_id,
+                count: cnt,
+            } => {
+                let nbytes = cnt * 2;
+                let bytes = &data.as_slice()[start..start + nbytes];
+                if min_id == 0 {
+                    // SAFETY: `&[u8]` and `&[MaybeUninit<u8>]` have identical layout.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(bytes.as_ptr().cast::<MaybeUninit<u8>>(), nbytes)
+                    };
+                    out[index_offset..index_offset + nbytes].copy_from_slice(src);
+                } else {
+                    for (i, ch) in bytes.chunks_exact(2).enumerate() {
+                        let v = u16::from_le_bytes([ch[0], ch[1]]).wrapping_sub(min_id);
+                        let le = v.to_le_bytes();
+                        out[index_offset + i * 2] = MaybeUninit::new(le[0]);
+                        out[index_offset + i * 2 + 1] = MaybeUninit::new(le[1]);
+                    }
+                }
+                index_offset + nbytes
+            }
         };
         if input_bytes > idx_end {
             out[idx_end..input_bytes].fill(MaybeUninit::new(0));
@@ -1444,6 +1640,18 @@ impl Arrays {
                 IndexSource::RawU16Shift { bytes, min_id, .. } => {
                     let off = v * 2;
                     usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]).wrapping_sub(min_id))
+                }
+                IndexSource::RawU16ShiftShared {
+                    ref data,
+                    start,
+                    min_id,
+                    ..
+                } => {
+                    let bytes = &data.as_slice()[start..];
+                    let off = v * 2;
+                    usize::from(
+                        u16::from_le_bytes([bytes[off], bytes[off + 1]]).wrapping_sub(min_id),
+                    )
                 }
                 IndexSource::EboPrefix { .. } => {
                     let off = index_offset + v * 2;
@@ -1573,22 +1781,29 @@ impl SourceVerts<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
 enum IndexSource<'a> {
     None,
     PreEncoded { bytes: &'a [u8], indices: &'a [u16] },
     EboPrefix { store: &'a Store, count: usize },
     Indices(&'a [u16]),
     RawU16Shift { bytes: &'a [u8], min_id: u16, count: usize },
+    RawU16ShiftShared {
+        data: g31_linux::SharedBuf,
+        start: usize,
+        min_id: u16,
+        count: usize,
+    },
 }
 
 impl IndexSource<'_> {
     #[inline]
     fn len(&self) -> usize {
-        match *self {
+        match self {
             Self::None => 0,
             Self::PreEncoded { indices, .. } | Self::Indices(indices) => indices.len(),
-            Self::EboPrefix { count, .. } | Self::RawU16Shift { count, .. } => count,
+            Self::EboPrefix { count, .. }
+            | Self::RawU16Shift { count, .. }
+            | Self::RawU16ShiftShared { count, .. } => *count,
         }
     }
 }
@@ -1603,13 +1818,13 @@ fn try_build_raw_mesh(
     constants: &[[f32; 4]; 8],
     inputs: &[Option<(&Attribute, &Store)>; 8],
     slot_store: &[usize; 8],
-    guards: &[Option<StoreGuard<'_>>; 8],
+    guards: &mut [Option<StoreGuard<'_>>; 8],
     verts: SourceVerts<'_>,
-    idx_src: IndexSource<'_>,
+    idx_src: &IndexSource<'_>,
     index_offset: usize,
     input_bytes: usize,
 ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
-    use g31_linux::{RawAttrFmt, RawAttrSpec, RawMesh};
+    use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
     if matches!(idx_src, IndexSource::EboPrefix { .. }) {
         return Ok(None);
     }
@@ -1670,26 +1885,42 @@ fn try_build_raw_mesh(
         };
     }
     let mut total_raw = 0usize;
+    let mut all_shared = true;
     for ui in 0..n_unique {
         if hi[ui] > lo[ui] {
             total_raw = total_raw.saturating_add(hi[ui] - lo[ui]);
+            if guards[ui]
+                .as_ref()
+                .unwrap()
+                .find_overlay(lo[ui], hi[ui])
+                .is_none()
+            {
+                all_shared = false;
+            }
         }
     }
-    // Only defer unpack when raw slices are strictly smaller than expanded output
-    // (skip non-interleaved huge-gap SoA layouts sharing one VBO).
-    if total_raw >= input_bytes {
+    // Only defer unpack when raw slices are smaller than expanded output
+    // (skip non-interleaved huge-gap SoA layouts sharing one VBO). When all
+    // raw slices hit zero-copy overlays, allow equality (e.g. F32_4) too.
+    if total_raw > input_bytes || (!all_shared && total_raw == input_bytes) {
         return Ok(None);
     }
-    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(n_unique);
+    let mut bufs: Vec<RawBuf> = Vec::with_capacity(n_unique);
     for ui in 0..n_unique {
         if hi[ui] > lo[ui] {
             let len = hi[ui] - lo[ui];
-            let mut v = g31_linux::GeneralMesh::take_staged_buf(len).map_err(|_| OUT_OF_MEMORY)?;
-            let data = guards[ui].as_ref().unwrap().data.as_slice();
-            v.extend_from_slice(&data[lo[ui]..hi[ui]]);
-            bufs.push(v);
+            let g = guards[ui].as_mut().unwrap();
+            if let Some((data, start)) = g.find_overlay(lo[ui], hi[ui]) {
+                bufs.push(RawBuf::Shared { data, start, len });
+            } else {
+                g.flush_overlays();
+                let mut v =
+                    g31_linux::GeneralMesh::take_staged_buf(len).map_err(|_| OUT_OF_MEMORY)?;
+                v.extend_from_slice(&g.data[lo[ui]..hi[ui]]);
+                bufs.push(RawBuf::Owned(v));
+            }
         } else {
-            bufs.push(Vec::new());
+            bufs.push(RawBuf::Owned(Vec::new()));
         }
     }
     for s in 0..n_attrs {
@@ -1698,12 +1929,12 @@ fn try_build_raw_mesh(
         }
     }
     let (raw_indices, min_id) = match idx_src {
-        IndexSource::None => (Vec::new(), 0u16),
+        IndexSource::None => (RawBuf::Owned(Vec::new()), 0u16),
         IndexSource::PreEncoded { bytes, .. } => {
             let mut v =
                 g31_linux::GeneralMesh::take_staged_buf(bytes.len()).map_err(|_| OUT_OF_MEMORY)?;
             v.extend_from_slice(bytes);
-            (v, 0u16)
+            (RawBuf::Owned(v), 0u16)
         }
         IndexSource::EboPrefix { store, count } => {
             let nbytes = count * 2;
@@ -1714,7 +1945,7 @@ fn try_build_raw_mesh(
             let mut v =
                 g31_linux::GeneralMesh::take_staged_buf(nbytes).map_err(|_| OUT_OF_MEMORY)?;
             v.extend_from_slice(&b.data[..nbytes]);
-            (v, 0u16)
+            (RawBuf::Owned(v), 0u16)
         }
         IndexSource::Indices(indices) => {
             let nbytes = indices.len() * 2;
@@ -1731,10 +1962,10 @@ fn try_build_raw_mesh(
                 v.set_len(nbytes);
             }
             #[cfg(not(target_endian = "little"))]
-            for &id in indices {
+            for &id in *indices {
                 v.extend_from_slice(&id.to_le_bytes());
             }
-            (v, 0u16)
+            (RawBuf::Owned(v), 0u16)
         }
         IndexSource::RawU16Shift {
             bytes,
@@ -1745,8 +1976,21 @@ fn try_build_raw_mesh(
             let mut v =
                 g31_linux::GeneralMesh::take_staged_buf(nbytes).map_err(|_| OUT_OF_MEMORY)?;
             v.extend_from_slice(&bytes[..nbytes]);
-            (v, min_id)
+            (RawBuf::Owned(v), *min_id)
         }
+        IndexSource::RawU16ShiftShared {
+            data,
+            start,
+            min_id,
+            count,
+        } => (
+            RawBuf::Shared {
+                data: data.clone(),
+                start: *start,
+                len: count * 2,
+            },
+            *min_id,
+        ),
     };
     let unique = match verts {
         SourceVerts::Contiguous { .. } => Vec::new(),
@@ -1974,9 +2218,9 @@ fn try_pack_fused_any(
     n_attrs: usize,
     enabled: &[bool; 8],
     constants: &[[f32; 4]; 8],
-    inputs: &[Option<(&Attribute, &Store)>; 8],
+    attrs: &[Attribute; 8],
     slot_store: &[usize; 8],
-    guards: &[Option<StoreGuard<'_>>; 8],
+    slices: &[&[u8]; 8],
     verts: SourceVerts<'_>,
     staged: &mut [std::mem::MaybeUninit<u8>],
 ) -> Result<bool> {
@@ -1992,7 +2236,7 @@ fn try_pack_fused_any(
             specs[s].fmt = FusedFmt::Const(constants[s].map(|f| f.to_bits().to_le()));
             continue;
         }
-        let (attr, _) = inputs[s].unwrap();
+        let attr = &attrs[s];
         let (fmt, elem_bytes) = match (attr.ty, attr.size, attr.normalized) {
             (FLOAT, 1, _) => (FusedFmt::F32_1, 4),
             (FLOAT, 2, _) => (FusedFmt::F32_2, 8),
@@ -2004,7 +2248,7 @@ fn try_pack_fused_any(
             (0x1400, 4, true) => (FusedFmt::I8N4, 4),
             _ => return Ok(false),
         };
-        let data = guards[slot_store[s]].as_ref().unwrap().data.as_slice();
+        let data = slices[slot_store[s]];
         let stride = attr_stride_and_bounds(attr, elem_bytes, max_id, data.len())?;
         specs[s] = FusedSpec {
             fmt,
@@ -2016,7 +2260,7 @@ fn try_pack_fused_any(
         static FF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if FF.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
             let desc: Vec<_> = (0..n_attrs)
-                .map(|s| inputs[s].map(|(a, _)| (a.ty, a.size, a.normalized, a.stride, a.offset)))
+                .map(|s| enabled[s].then(|| (attrs[s].ty, attrs[s].size, attrs[s].normalized, attrs[s].stride, attrs[s].offset)))
                 .collect();
             let contig = matches!(verts, SourceVerts::Contiguous { .. });
             eprintln!("TR_FUSED_FMT nv={} na={n_attrs} contig={contig} {desc:?}", verts.len());
