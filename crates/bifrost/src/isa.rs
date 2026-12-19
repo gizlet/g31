@@ -599,6 +599,14 @@ pub enum GraphicsOp {
         addr_lo: u8,
         hi_word: u8,
     },
+    /// Load RGBA8 tilebuffer color (`LD_TILE.v4.f32`) for the current pixel into
+    /// `r[dst_base..dst_base+4]` using packed pixel word `pixel` and coverage `cov`.
+    /// Waits on slot 7 (`BIFROST_SLOT_ELDEST_COLOUR`). Only encoded by `general::encode`.
+    LoadTile {
+        dst_base: u8,
+        pixel: u8,
+        cov: u8,
+    },
     /// Multiply a sampled component in r0..3 by one FP32 push word.
     Tint {
         lane: u8,
@@ -767,6 +775,7 @@ impl GraphicsOp {
             | Self::VaryingAddress(_) => 2,
             Self::TexelAddress => 2,
             Self::TexelLoad | Self::LoadUniform { .. } => 5,
+            Self::LoadTile { .. } => 10,
             Self::Interpolate
             | Self::InterpolateClip(_)
             | Self::InterpolateFlat(_)
@@ -867,6 +876,7 @@ impl GraphicsOp {
             | Sample2DInto { .. }
             | Texc { .. }
             | LoadUniform { .. }
+            | LoadTile { .. }
             | Sample2DF16 { .. }
             | FMulV2F16Push { .. }
             | FAddV2F16 { .. }

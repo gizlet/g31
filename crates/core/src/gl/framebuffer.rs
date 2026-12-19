@@ -1084,6 +1084,9 @@ fn flush_result(status: i32) -> Result<()> {
 pub(super) fn synchronize() -> bool {
     if !bound(false) {
         return current(|c| {
+            if c.inputs.copy_target.is_some() {
+                vertex::flush_copy_target(c, false)?;
+            }
             vertex::handoff::join(c)?;
             Ok(true)
         });
@@ -1105,6 +1108,13 @@ pub(super) fn before_replace(c: &mut Binding, slot: &Slot) -> Result<()> {
     before_change(c, slot, None)
 }
 fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()> {
+    if c.inputs
+        .copy_target
+        .as_ref()
+        .is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i))
+    {
+        vertex::flush_copy_target(c, false)?;
+    }
     if texture::has_gpu_storage(slot) {
         vertex::handoff::join(c)?;
     }
@@ -1465,6 +1475,7 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
     match n {
         b"glCopyTexImage2D" => blit::copy::image as _,
         b"glCopyTexSubImage2D" => blit::copy::sub as _,
+        b"glCopyImageSubData" | b"glCopyImageSubDataOES" => blit::copy_image as _,
         b"glReadBuffer" => routing::read as _,
         b"glDrawBuffer" => routing::draw as _,
         b"glDrawBuffers" | b"glDrawBuffersARB" => routing::draw_many as _,

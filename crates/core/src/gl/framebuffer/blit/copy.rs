@@ -119,6 +119,9 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
     }
     // Direct core callers can still have a prior render-to-texture
     // writer even when the current draw framebuffer is clean.
+    if c.inputs.copy_target.is_some() {
+        vertex::flush_copy_target(c, false)?;
+    }
     vertex::handoff::join(c)?;
     if vertex::has_work(c) {
         // The owner of a default draw surface must flush it first.

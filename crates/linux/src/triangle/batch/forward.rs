@@ -76,6 +76,7 @@ impl Plan<'_> {
         if p.may_discard()
             || p.restores_depth()
             || p.writes_depth()
+            || p.reads_tile()
             || p.output_mask() != 1
             || p.dual_source()
             || p.broadcast_color()

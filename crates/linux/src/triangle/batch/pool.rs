@@ -1141,6 +1141,7 @@ impl Device {
                         || program.may_discard()
                         || program.restores_depth()
                         || program.writes_depth()
+                        || program.reads_tile()
                         || program.reads_instance_id()
                         || program.reads_primitive_id()
                         || program.flat_integer_attribute().is_some()

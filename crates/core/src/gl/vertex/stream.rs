@@ -421,6 +421,19 @@ pub(super) fn before_bound(c: &mut Binding, wait: bool) -> Option<i32> {
             }
         }
     }
+    if c.inputs.copy_target.is_some()
+        && let Err(e) = super::flush_copy_target(c, false)
+    {
+        if e == 0x507 {
+            return Some(fail(c));
+        }
+        super::super::dispatch::record_error(e);
+        return Some(if e == OUT_OF_MEMORY {
+            g31_abi::NO_MEMORY
+        } else {
+            g31_abi::INVALID_LAYOUT
+        });
+    }
     if !has_work(c) {
         return Some(0);
     }

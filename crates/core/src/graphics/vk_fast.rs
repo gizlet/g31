@@ -1953,6 +1953,7 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     if prog.may_discard()
         || prog.restores_depth()
         || prog.writes_depth()
+        || prog.reads_tile()
         || (prog.output_mask() & slots) != slots
     {
         return false;

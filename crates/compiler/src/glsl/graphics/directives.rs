@@ -906,7 +906,12 @@ fn parse_define<'a>(args: &[Token<'a>], line: usize) -> Result<(&'a str, Macro<'
 }
 
 fn supported_extension(name: &str) -> bool {
-    name == "GL_OES_standard_derivatives"
+    matches!(
+        name,
+        "GL_OES_standard_derivatives"
+            | "GL_EXT_shader_framebuffer_fetch"
+            | "GL_EXT_shader_framebuffer_fetch_non_coherent"
+    )
 }
 
 fn version_str(version: u16) -> &'static str {
@@ -956,7 +961,13 @@ pub(super) fn apply(p: &mut Parser<'_>, version: u16, is_es: bool, highp: bool) 
     if !p.tokens[p.at..].iter().any(|t| {
         matches!(
             t.text,
-            "#" | "GL_ES" | "__VERSION__" | "__LINE__" | "__FILE__" | "GL_FRAGMENT_PRECISION_HIGH"
+            "#" | "GL_ES"
+                | "__VERSION__"
+                | "__LINE__"
+                | "__FILE__"
+                | "GL_FRAGMENT_PRECISION_HIGH"
+                | "GL_EXT_shader_framebuffer_fetch"
+                | "GL_EXT_shader_framebuffer_fetch_non_coherent"
         )
     }) {
         return Ok(());
@@ -977,6 +988,18 @@ pub(super) fn apply(p: &mut Parser<'_>, version: u16, is_es: bool, highp: bool) 
                 body: vec![("1", false)],
             },
         );
+        for ext in [
+            "GL_EXT_shader_framebuffer_fetch",
+            "GL_EXT_shader_framebuffer_fetch_non_coherent",
+        ] {
+            macros.insert(
+                ext,
+                Macro {
+                    params: None,
+                    body: vec![("1", false)],
+                },
+            );
+        }
     }
     if highp {
         macros.insert(

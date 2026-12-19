@@ -23,13 +23,14 @@ pub(super) const GENERAL_FRAG_COORD_X: u8 = GENERAL_LOOKUP_END;
 pub(super) const GENERAL_FRAG_COORD_Y: u8 = GENERAL_LOOKUP_END + 1;
 pub(super) const GENERAL_VERTEX_ID: u8 = GENERAL_LOOKUP_END + 2;
 pub(super) const GENERAL_INSTANCE_ID: u8 = GENERAL_LOOKUP_END + 3;
+pub(super) const GENERAL_TILE_BASE: u8 = 160; // 160..164 (RT0 RGBA framebuffer fetch)
 pub(super) const MAX_GENERAL_LOOPS: usize = 3;
 pub(super) const MAX_LOOP_LANES: usize = 12;
-pub(super) const GENERAL_LOOP_VAR_BASE: u8 = 160; // 160..196 (3 loops * 12 lanes)
+pub(super) const GENERAL_LOOP_VAR_BASE: u8 = 164; // 164..200 (3 loops * 12 lanes)
 pub(super) const GENERAL_LOOP_OUT_BASE: u8 =
-    GENERAL_LOOP_VAR_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8; // 196..232
+    GENERAL_LOOP_VAR_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8; // 200..236
 const GENERAL_LOOP_TMP_BASE: u8 =
-    GENERAL_LOOP_OUT_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8; // 232..256
+    GENERAL_LOOP_OUT_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8; // 236..256
 const MAX_LOOP_TMP_LANES: usize = 256usize - GENERAL_LOOP_TMP_BASE as usize;
 
 #[derive(Clone, Debug)]
@@ -727,7 +728,15 @@ impl<'a> Reader<'a> {
         let t = self.p.current().text;
         matches!(
             t,
-            "layout" | "flat" | "smooth" | "in" | "out" | "attribute" | "varying" | "uniform"
+            "layout"
+                | "flat"
+                | "smooth"
+                | "in"
+                | "out"
+                | "inout"
+                | "attribute"
+                | "varying"
+                | "uniform"
         )
     }
 
@@ -787,12 +796,13 @@ impl<'a> Reader<'a> {
             interpolation = Interpolation::parse(&mut self.p);
         }
         let line = storage.line;
-        let (is_in, is_out) = match storage.text {
-            "attribute" if vertex && !modern => (true, false),
-            "varying" if !modern => (!vertex, vertex),
-            "in" if modern => (true, false),
-            "out" if modern => (false, true),
-            "uniform" => (false, false),
+        let (is_in, is_out, is_inout) = match storage.text {
+            "attribute" if vertex && !modern => (true, false, false),
+            "varying" if !modern => (!vertex, vertex, false),
+            "in" if modern => (true, false, false),
+            "out" if modern => (false, true, false),
+            "inout" if !vertex && modern => (false, true, true),
+            "uniform" => (false, false, false),
             _ => return Err(error(line, "invalid storage qualifier for this language")),
         };
         let prec = self.eat_precision();
@@ -945,7 +955,25 @@ impl<'a> Reader<'a> {
         if class != Class::Float {
             return Err(error(line, "integer fragment outputs unsupported"));
         }
-        self.outputs.declare(decl, location, index)
+        self.outputs.declare(decl, location, index)?;
+        if is_inout {
+            if location.unwrap_or(0) != 0 || index != 0 {
+                return Err(error(line, "framebuffer fetch requires location 0"));
+            }
+            if width != 4 {
+                return Err(error(line, "framebuffer fetch inout requires vec4"));
+            }
+            let tile = self.leaf(decl, usize::from(GENERAL_TILE_BASE))?;
+            if let Some(entry) = self
+                .outputs
+                .entries
+                .iter_mut()
+                .find(|e| e.name == Some(name))
+            {
+                entry.value = Some(tile);
+            }
+        }
+        Ok(())
     }
 
     fn parse_general_helper(&mut self) -> Result<()> {
@@ -1291,10 +1319,10 @@ impl<'a> Reader<'a> {
 
         if self.stage == Stage::Fragment {
             let rhs = self.float_operand(rhs, target.line)?;
-            if swizzle_len > 0 || op.text != "=" {
-                return Err(error(target.line, "fragment output requires plain ="));
-            }
             if target.text == "gl_FragDepth" {
+                if swizzle_len > 0 || op.text != "=" {
+                    return Err(error(target.line, "fragment output requires plain ="));
+                }
                 if rhs.len != 1 || rhs.columns != 1 {
                     return Err(error(target.line, "gl_FragDepth must be float"));
                 }
@@ -1304,7 +1332,27 @@ impl<'a> Reader<'a> {
                 });
                 return Ok(());
             }
-            self.assign_general_fragment_output(target.text, rhs, target.line)?;
+            let new_val = if swizzle_len == 0 && op.text == "=" {
+                rhs
+            } else {
+                let cur = self
+                    .outputs
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.name == Some(target.text)
+                            || (target.text == "gl_FragColor"
+                                && !self.language.modern()
+                                && e.name.is_none())
+                    })
+                    .and_then(|e| e.value)
+                    .ok_or(error(
+                        target.line,
+                        "fragment output modified before assignment",
+                    ))?;
+                self.apply_assign_op(cur, &swizzle_lanes[..swizzle_len], op.text, rhs, op.line)?
+            };
+            self.assign_general_fragment_output(target.text, new_val, target.line)?;
             return Ok(());
         }
 
@@ -1395,6 +1443,9 @@ impl<'a> Reader<'a> {
             Some(prev) => self.predicate_value(prev, rhs, line)?,
         };
         self.outputs.entries[idx].value = Some(merged);
+        if let Some(pos) = self.names.iter().rposition(|(n, _)| *n == name) {
+            self.names[pos].1 = merged;
+        }
         Ok(())
     }
 
@@ -3186,6 +3237,23 @@ impl<'a> Reader<'a> {
                         .push(Expr::Input(Type::U32, GENERAL_INSTANCE_ID), t.line)?,
                 );
                 v.class = Class::Sint;
+                v
+            }
+            "gl_LastFragData" if self.stage == Stage::Fragment && !self.language.modern() => {
+                self.p.expect("[")?;
+                let idx_val = self.general_expr(0, depth + 1)?;
+                self.p.expect("]")?;
+                match self.p.nodes[idx_val.idx[0]] {
+                    Expr::Literal(Type::U32 | Type::I32, 0) => {}
+                    _ => return Err(error(t.line, "gl_LastFragData only supports index 0")),
+                }
+                let mut v = Value::floats(4, 1);
+                for (lane, dst) in v.idx.iter_mut().enumerate().take(4) {
+                    *dst = self.p.push(
+                        Expr::Input(Type::F32, GENERAL_TILE_BASE + lane as u8),
+                        t.line,
+                    )?;
+                }
                 v
             }
             "gl_PointCoord" if self.stage == Stage::Fragment => match self.lookup(t.text) {

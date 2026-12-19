@@ -11,9 +11,9 @@ use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
         GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE,
-        GENERAL_LOOKUP_END, GENERAL_LOOP_OUT_BASE, GENERAL_UBO_TAG, GENERAL_VARYING_BASE,
-        GENERAL_VERTEX_ID, GeneralUniform, MAX_GENERAL_FS_VARYINGS, MAX_GENERAL_LOOKUPS,
-        MAX_GENERAL_LOOPS, MAX_LOOP_LANES,
+        GENERAL_LOOKUP_END, GENERAL_LOOP_OUT_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
+        GENERAL_VARYING_BASE, GENERAL_VERTEX_ID, GeneralUniform, MAX_GENERAL_FS_VARYINGS,
+        MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_LOOP_LANES,
     },
     lookups,
 };
@@ -161,6 +161,8 @@ struct GenEmitter<'a> {
     next_label: u16,
     in_loop: bool,
     point_coord_loaded: bool,
+    tile_loaded: bool,
+    any_tile_load: bool,
     tex_skip_mask: u32,
     quad_hint: Option<u8>,
     wide_regs: bool,
@@ -248,7 +250,8 @@ impl<'a> GenEmitter<'a> {
             Op::AttributeInto { dst_base, .. }
             | Op::InterpolateInto { dst_base, .. }
             | Op::Sample2DInto { dst_base, .. }
-            | Op::Texc { dst_base, .. } => {
+            | Op::Texc { dst_base, .. }
+            | Op::LoadTile { dst_base, .. } => {
                 for k in 0..4u8 {
                     let r = dst_base.saturating_add(k);
                     if r < 4 {
@@ -714,6 +717,7 @@ impl<'a> GenEmitter<'a> {
                     let snap_lookup_done = self.lookup_done;
                     let snap_var_done = self.var_done;
                     let snap_point_coord = self.point_coord_loaded;
+                    let snap_tile_loaded = self.tile_loaded;
                     let snap_reserved = self.reserved_mask;
 
                     self.reserved_mask |= live_after_mask;
@@ -733,6 +737,7 @@ impl<'a> GenEmitter<'a> {
                     self.lookup_done = snap_lookup_done;
                     self.var_done = snap_var_done;
                     self.point_coord_loaded = snap_point_coord;
+                    self.tile_loaded = snap_tile_loaded;
                     self.reserved_mask = snap_reserved | live_after_mask;
                     self.emit(Op::Label(l_else))?;
                     self.emit_branch_target(
@@ -1170,6 +1175,7 @@ impl<'a> GenEmitter<'a> {
         let pre_var_done = self.var_done;
         let pre_attr_done = self.attr_done;
         let pre_point_coord = self.point_coord_loaded;
+        let pre_tile_loaded = self.tile_loaded;
         let pre_lookup_done = self.lookup_done;
         let pre_pending_dead = self.pending_tex_dead;
         let l_join = self.alloc_label();
@@ -1181,6 +1187,7 @@ impl<'a> GenEmitter<'a> {
         self.var_done = pre_var_done;
         self.attr_done = pre_attr_done;
         self.point_coord_loaded = pre_point_coord;
+        self.tile_loaded = pre_tile_loaded;
         self.lookup_done = pre_lookup_done;
         self.pending_tex_dead = pre_pending_dead;
         self.owner = [None; 64];
@@ -1464,6 +1471,56 @@ impl<'a> GenEmitter<'a> {
         for (l, node_opt) in pc_lanes.into_iter().enumerate() {
             if let Some(n) = node_opt {
                 self.bind_node(n, 8 + l as u8);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_tile_load(&mut self, pinned: u64, line: usize) -> Result<()> {
+        self.tile_loaded = true;
+        self.any_tile_load = true;
+        let mut lanes = [None; 4];
+        for (i, &expr) in self.shader.nodes.iter().enumerate() {
+            if self.live_nodes[i]
+                && self.rem_uses[i] > 0
+                && let Expr::Input(_, slot) = expr
+                && (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot)
+            {
+                lanes[usize::from(slot - GENERAL_TILE_BASE)] = Some(i);
+            }
+        }
+        let dst_base = self.alloc_quad(pinned, line)?;
+        let qmask = 0xfu64 << dst_base;
+        let pixel = self.alloc_temp(pinned | qmask, line)?;
+        let mask = self.alloc_temp(pinned | qmask | (1u64 << pixel), line)?;
+        let cov = self.alloc_temp(pinned | qmask | (1u64 << pixel) | (1u64 << mask), line)?;
+        self.emit(Op::Literal {
+            dst: pixel,
+            bits: 0xff00_0000,
+        })?;
+        self.emit(Op::Literal {
+            dst: mask,
+            bits: 31,
+        })?;
+        self.emit(Op::Arithmetic {
+            dst: cov,
+            op: Alu::Bitwise {
+                left: 60,
+                right: mask,
+                op: g31_bifrost::isa::Bitwise::And,
+            },
+        })?;
+        self.free_temp(mask);
+        self.emit(Op::LoadTile {
+            dst_base,
+            pixel,
+            cov,
+        })?;
+        self.free_temp(cov);
+        self.free_temp(pixel);
+        for (l, node_opt) in lanes.into_iter().enumerate() {
+            if let Some(n) = node_opt {
+                self.bind_node(n, dst_base + l as u8);
             }
         }
         Ok(())
@@ -1839,92 +1896,117 @@ impl<'a> GenEmitter<'a> {
                     });
                 }
             }
-            for i in 0..n {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                    continue;
-                }
-                let e = self.shader.nodes[i];
-                if self.is_remat(e)
-                    || matches!(
-                        e,
-                        Expr::Input(..) | Expr::UniformLoad { .. } | Expr::FCompare(..)
-                    )
-                    || (has_select_cond_use[i] && only_select_cond[i])
-                    || uload_only[i]
-                    || uv_only[i]
-                {
-                    // Keep inputs, uniform-buffer loads, and select conditions lazy
-                    // until their first consumer so they do not pin registers across
-                    // the entire shader.
-                    continue;
-                }
-                if !dep_lookup.is_empty() {
-                    let mut next_k = None;
-                    for s in e.sources() {
-                        if let Expr::Input(_, slot) = self.shader.nodes[s]
-                            && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                        {
-                            let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                            if !self.lookup_done[k] && next_k.is_none_or(|cur| k < cur) {
-                                next_k = Some(k);
-                            }
-                        }
+            // Defer `LD_TILE`-dependent nodes until after all independent ALU and
+            // texture work so the Bifrost `slot 7` (`ELDEST_COLOUR`) color-lock
+            // critical section only spans the final blend math.
+            let mut dep_tile = vec![false; n];
+            let mut any_tile = false;
+            if self.shader.stage == Stage::Fragment && !self.tile_loaded {
+                for (i, &e) in self.shader.nodes.iter().enumerate() {
+                    if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                        continue;
                     }
-                    if let Some(k) = next_k {
-                        preissue_tex_wave(self, &need_lookup, &dep_lookup, k)?;
+                    if matches!(e, Expr::Input(_, slot) if (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot))
+                        || e.sources().any(|s| dep_tile[s])
+                    {
+                        dep_tile[i] = true;
+                        any_tile = true;
                     }
                 }
-                let (r, is_temp) = self.materialize(i, 0)?;
-                if is_temp {
-                    self.free_temp(r);
-                }
-                if !dep_lookup.is_empty() {
-                    let dead = self.pending_dead_mask();
-                    let has_free_quad = self
-                        .quad_bases()
-                        .iter()
-                        .take(self.aligned_quad_count())
-                        .any(|&b| {
-                            let qm = 0xfu64 << b;
-                            (qm & (self.reserved_mask | dead)) == 0
-                                && (0..4).all(|off| self.owner[usize::from(b + off)].is_none())
-                        });
-                    let multi_unit_4 = {
-                        let mut cnt = 0usize;
-                        let mut um = 0u32;
-                        for (k, &want) in need_lookup.iter().enumerate() {
-                            if want
-                                && matches!(
-                                    self.shader.lookups[k].kind,
-                                    lookups::LookupKind::Sample2D
-                                )
-                                && !dep_lookup[self.shader.lookups[k].uv[0]]
-                                && !dep_lookup[self.shader.lookups[k].uv[1]]
+            }
+            let passes: &[bool] = if any_tile { &[false, true] } else { &[false] };
+            for &tile_pass in passes {
+                for i in 0..n {
+                    if !need[i]
+                        || self.node_reg[i].is_some()
+                        || self.rem_uses[i] == 0
+                        || dep_tile[i] != tile_pass
+                    {
+                        continue;
+                    }
+                    let e = self.shader.nodes[i];
+                    if self.is_remat(e)
+                        || matches!(
+                            e,
+                            Expr::Input(..) | Expr::UniformLoad { .. } | Expr::FCompare(..)
+                        )
+                        || (has_select_cond_use[i] && only_select_cond[i])
+                        || uload_only[i]
+                        || uv_only[i]
+                    {
+                        // Keep inputs, uniform-buffer loads, and select conditions lazy
+                        // until their first consumer so they do not pin registers across
+                        // the entire shader.
+                        continue;
+                    }
+                    if !dep_lookup.is_empty() {
+                        let mut next_k = None;
+                        for s in e.sources() {
+                            if let Expr::Input(_, slot) = self.shader.nodes[s]
+                                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
                             {
-                                cnt += 1;
-                                if let Some(u) = self.lookup_unit[k]
-                                    && u < 32
-                                {
-                                    um |= 1u32 << u;
+                                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                                if !self.lookup_done[k] && next_k.is_none_or(|cur| k < cur) {
+                                    next_k = Some(k);
                                 }
                             }
                         }
-                        cnt >= 4 && um.count_ones() >= 2
-                    };
-                    if has_free_quad
-                        && !multi_unit_4
-                        && let Some((next_u, _)) =
-                            need_lookup.iter().enumerate().find(|&(k, &want)| {
-                                want && !self.lookup_done[k]
+                        if let Some(k) = next_k {
+                            preissue_tex_wave(self, &need_lookup, &dep_lookup, k)?;
+                        }
+                    }
+                    let (r, is_temp) = self.materialize(i, 0)?;
+                    if is_temp {
+                        self.free_temp(r);
+                    }
+                    if !dep_lookup.is_empty() {
+                        let dead = self.pending_dead_mask();
+                        let has_free_quad = self
+                            .quad_bases()
+                            .iter()
+                            .take(self.aligned_quad_count())
+                            .any(|&b| {
+                                let qm = 0xfu64 << b;
+                                (qm & (self.reserved_mask | dead)) == 0
+                                    && (0..4).all(|off| self.owner[usize::from(b + off)].is_none())
+                            });
+                        let multi_unit_4 = {
+                            let mut cnt = 0usize;
+                            let mut um = 0u32;
+                            for (k, &want) in need_lookup.iter().enumerate() {
+                                if want
                                     && matches!(
                                         self.shader.lookups[k].kind,
                                         lookups::LookupKind::Sample2D
                                     )
                                     && !dep_lookup[self.shader.lookups[k].uv[0]]
                                     && !dep_lookup[self.shader.lookups[k].uv[1]]
-                            })
-                    {
-                        self.emit_lookup(next_u, 0)?;
+                                {
+                                    cnt += 1;
+                                    if let Some(u) = self.lookup_unit[k]
+                                        && u < 32
+                                    {
+                                        um |= 1u32 << u;
+                                    }
+                                }
+                            }
+                            cnt >= 4 && um.count_ones() >= 2
+                        };
+                        if has_free_quad
+                            && !multi_unit_4
+                            && let Some((next_u, _)) =
+                                need_lookup.iter().enumerate().find(|&(k, &want)| {
+                                    want && !self.lookup_done[k]
+                                        && matches!(
+                                            self.shader.lookups[k].kind,
+                                            lookups::LookupKind::Sample2D
+                                        )
+                                        && !dep_lookup[self.shader.lookups[k].uv[0]]
+                                        && !dep_lookup[self.shader.lookups[k].uv[1]]
+                                })
+                        {
+                            self.emit_lookup(next_u, 0)?;
+                        }
                     }
                 }
             }
@@ -2187,6 +2269,17 @@ impl<'a> GenEmitter<'a> {
                 }
                 let r = self.node_reg[node]
                     .ok_or(error(line, "texture lookup lane missing after sample"))?;
+                Ok((r, false))
+            }
+            Expr::Input(_, slot)
+                if self.shader.stage == Stage::Fragment
+                    && (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot) =>
+            {
+                if !self.tile_loaded {
+                    self.emit_tile_load(pinned, line)?;
+                }
+                let r = self.node_reg[node]
+                    .ok_or(error(line, "tilebuffer lane missing after LD_TILE"))?;
                 Ok((r, false))
             }
             Expr::UniformLoad {
@@ -4207,6 +4300,8 @@ fn build_general_stage(
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
+            tile_loaded: false,
+            any_tile_load: false,
             tex_skip_mask,
             quad_hint: None,
             wide_regs,
@@ -4448,6 +4543,7 @@ fn build_general_stage(
                 vs_wide_regs: false,
                 fs_wide_regs: enc.wide_regs,
                 writes_depth: shader.frag_depth.is_some(),
+                reads_tile: emitter.any_tile_load,
             }
         } else {
             Default::default()
@@ -4518,6 +4614,8 @@ fn build_general_idvs(
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
+            tile_loaded: false,
+            any_tile_load: false,
             tex_skip_mask: 0,
             quad_hint: None,
             wide_regs: try_wide,
@@ -4638,6 +4736,8 @@ fn build_general_idvs(
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
+            tile_loaded: false,
+            any_tile_load: false,
             tex_skip_mask: 0,
             quad_hint: None,
             wide_regs: try_wide,

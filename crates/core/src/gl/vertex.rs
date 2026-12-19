@@ -492,6 +492,8 @@ pub(super) struct Inputs {
     #[cfg(test)]
     inspect_indirect: bool,
     barriers: Vec<usize>,
+    /// Optional off-FBO `glCopyImageSubData` destination coalescing into `pending`.
+    pub(super) copy_target: Option<(super::texture::Slot, i32)>,
 }
 type FlatWords = Vec<[[u32; 1]; 3]>;
 type ExtraStreams = Vec<[[[f32; 4]; 3]; 3]>;
@@ -863,7 +865,54 @@ extern "C" fn enabled(index: u32) {
 extern "C" fn disabled(index: u32) {
     vao::enable(index, false)
 }
-fn admit(c: &Binding, n: usize) -> Result<()> {
+fn admit_blit(c: &Binding, n: usize) -> Result<()> {
+    if c.inputs.submission_failed || pending_indirect(c) {
+        return Err(INVALID_OPERATION);
+    }
+    if c.inputs.copy_target.is_none() {
+        c.frames.require_draw()?;
+    }
+    c.inputs.budget.check_count(n)
+}
+pub(super) fn flush_copy_target(c: &mut Binding, async_ok: bool) -> Result<()> {
+    let Some((slot, level)) = c.inputs.copy_target.take() else {
+        return Ok(());
+    };
+    if !c.inputs.has_work() {
+        return Ok(());
+    }
+    if lost(c) {
+        return Err(0x507);
+    }
+    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?.clone();
+    let plane = super::texture::render_target(&slot, level, &device)?;
+    let mut colors: super::framebuffer::Colors = Default::default();
+    colors[0] = Some(plane);
+    if async_ok
+        && !cfg!(any(test, debug_assertions))
+        && c.fbo_handoff != handoff::Mode::Off
+        && handoff::eligible(c)
+    {
+        handoff::prior(c)?;
+        match handoff::submit(c, &device, &colors, None) {
+            0 => return Ok(()),
+            -1 => return Err(0x507),
+            g31_abi::NO_MEMORY => return Err(OUT_OF_MEMORY),
+            g31_abi::FRAME_DECLINED => {}
+            _ => return Err(INVALID_OPERATION),
+        }
+    }
+    match flush_bound(c, &device, &colors, None, false) {
+        0 => Ok(()),
+        -1 => Err(0x507),
+        g31_abi::NO_MEMORY => Err(OUT_OF_MEMORY),
+        _ => Err(INVALID_OPERATION),
+    }
+}
+fn admit(c: &mut Binding, n: usize) -> Result<()> {
+    if c.inputs.copy_target.is_some() {
+        flush_copy_target(c, true)?;
+    }
     if c.inputs.submission_failed || pending_indirect(c) {
         return Err(INVALID_OPERATION);
     }
@@ -1002,7 +1051,7 @@ pub(super) fn enqueue_blit_quad(
     uv: [[f32; 2]; 4],
     full: bool,
 ) -> Result<()> {
-    admit(c, 2)?;
+    admit_blit(c, 2)?;
     if full && c.inputs.pending.is_empty() && c.inputs.clears.is_empty() {
         c.inputs.clear = Some(0);
         c.inputs.load_dirty = true;
@@ -1277,6 +1326,7 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         || prog.may_discard()
         || prog.restores_depth()
         || prog.writes_depth()
+        || prog.reads_tile()
         || (prog.output_mask() & slots) != slots
         || !first.raster.covers_full_target_geometry(dst.size, slots)
     {
@@ -2013,6 +2063,17 @@ unsafe extern "C" fn instanced_base_elements(
     unsafe { indexed(mode, count, ty, offset, Some(instances), base, None) }
 }
 
+/// Hardware-coherent tilebuffer fetch (`LD_TILE` waits on `BIFROST_SLOT_ELDEST_COLOUR`),
+/// so non-coherent framebuffer fetch barriers require no pass split.
+extern "C" fn framebuffer_fetch_barrier() {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        Ok(())
+    })
+}
+
 /// A pass boundary is part of the deferred stream. Both window surfaces
 /// and user FBOs can keep recording without forcing a CPU wait here.
 extern "C" fn blend_barrier() {
@@ -2026,6 +2087,9 @@ extern "C" fn blend_barrier() {
         if pending_indirect(c) {
             return Err(INVALID_OPERATION);
         }
+        if c.inputs.copy_target.is_some() {
+            flush_copy_target(c, true)?;
+        }
         if has_work(c) {
             c.inputs.push_barrier()?
         }
@@ -2035,6 +2099,9 @@ extern "C" fn blend_barrier() {
 
 pub(super) extern "C" fn begin(color: u32) {
     current(|c| {
+        if c.inputs.copy_target.is_some() {
+            flush_copy_target(c, true)?;
+        }
         if c.inputs.submission_failed || pending_indirect(c) {
             return Err(INVALID_OPERATION);
         }
@@ -2075,6 +2142,9 @@ pub(super) fn clear_bound(
 ) -> Result<()> {
     if c.legacy.in_begin() || c.inputs.submission_failed || pending_indirect(c) {
         return Err(INVALID_OPERATION);
+    }
+    if c.inputs.copy_target.is_some() {
+        flush_copy_target(c, true)?;
     }
     if mask & !0x4500 != 0 {
         return Err(INVALID_VALUE);
@@ -2295,6 +2365,7 @@ impl Inputs {
         }
         self.discard_packets();
         self.clear = None;
+        self.copy_target = None;
         self.load_dirty = false;
         self.reset_zs = false;
         self.submission_failed |= !success;
@@ -2448,6 +2519,20 @@ unsafe fn surface(
             let mut colors: super::framebuffer::Colors = Default::default();
             colors[0] = Some(target);
             if let Some(Some(rc)) = current(|c| {
+                if c.inputs.copy_target.is_some()
+                    && let Err(e) = flush_copy_target(c, false)
+                {
+                    if e == 0x507 {
+                        lose(c);
+                        return Ok(Some(Some(-1)));
+                    }
+                    super::dispatch::record_error(e);
+                    return Ok(Some(Some(if e == OUT_OF_MEMORY {
+                        g31_abi::NO_MEMORY
+                    } else {
+                        g31_abi::INVALID_LAYOUT
+                    })));
+                }
                 Ok(Some(handoff::submit_default_async(
                     c,
                     device,
@@ -3994,6 +4079,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
     }
     match name {
         b"glBlendBarrier" => blend_barrier as _,
+        b"glFramebufferFetchBarrierEXT" => framebuffer_fetch_barrier as _,
         b"glGenBuffers" | b"glGenBuffersARB" => generate as _,
         b"glBindBuffer" | b"glBindBufferARB" => bind_buffer as _,
         b"glDeleteBuffers" | b"glDeleteBuffersARB" => delete as _,

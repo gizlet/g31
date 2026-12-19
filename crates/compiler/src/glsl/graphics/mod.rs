@@ -466,8 +466,19 @@ impl<'a> Reader<'a> {
         self.p.expect("(")?;
         let mut location = None;
         let mut index = None;
+        let mut noncoherent = false;
         loop {
             let token = self.p.take()?;
+            if token.text == "noncoherent"
+                && self.stage == Stage::Fragment
+                && matches!(self.language, Language::Es(300..))
+            {
+                noncoherent = true;
+                if !self.p.eat(",") {
+                    break;
+                }
+                continue;
+            }
             let slot = match token.text {
                 "location" => &mut location,
                 "index"
@@ -486,7 +497,7 @@ impl<'a> Reader<'a> {
             }
         }
         self.p.expect(")")?;
-        if location.is_none() || index.is_some_and(|i| i > 1) {
+        if (location.is_none() && !noncoherent) || index.is_some_and(|i| i > 1) {
             return Err(error(
                 self.p.current().line,
                 "fragment index requires a location and index 0 or 1",

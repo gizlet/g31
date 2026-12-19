@@ -141,7 +141,7 @@ pub(super) struct Prepared<'a> {
     pub(super) per_instance: u32,
 }
 pub(super) fn prepare<'a>(
-    c: &Binding,
+    c: &mut Binding,
     geometry: &'a Geometry,
     state: Recorded,
     total: usize,
@@ -235,7 +235,7 @@ pub(super) fn draw(
     instances: usize,
     discard: bool,
 ) -> Result<()> {
-    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?.clone();
     let page = device.info().page_size as usize;
     let Prepared {
         batches,
@@ -292,7 +292,7 @@ pub(super) fn draw(
                 query: inputs.queries.needs_generated(),
             };
             let (output, produced, written) =
-                storage::publish_geometry(&mut inputs.storage, device, job)?;
+                storage::publish_geometry(&mut inputs.storage, &device, job)?;
             issued = true;
             inputs
                 .feedback

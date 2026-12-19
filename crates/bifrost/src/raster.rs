@@ -61,6 +61,8 @@ pub struct FragmentConfig {
     pub fs_wide_regs: bool,
     /// Fragment shader writes `gl_FragDepth` via `ZS_EMIT` (depth source = Shader, force late).
     pub writes_depth: bool,
+    /// Fragment shader reads the tilebuffer via `LD_TILE` (`GL_EXT_shader_framebuffer_fetch`).
+    pub reads_tile: bool,
 }
 
 impl FragmentConfig {
@@ -94,6 +96,7 @@ impl FragmentConfig {
             && !self.vs_wide_regs
             && !self.fs_wide_regs
             && !self.writes_depth
+            && !self.reads_tile
     }
 
     /// Apply fragment RSD configuration after `apply_linked` and `forward_pixels.apply_shader`.
@@ -106,15 +109,31 @@ impl FragmentConfig {
             word(b, FS + 48, p | (1 << 11));
         }
         let waits = (u32::from(self.wait_6) << 30) | (u32::from(self.wait_7) << 31);
-        if waits != 0 || self.fs_wide_regs || self.writes_depth {
+        if waits != 0 || self.fs_wide_regs || self.writes_depth || self.reads_tile {
             let mut p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap()) | waits;
             if self.writes_depth {
                 p = (p & !((3 << 8) | (0x3f << 19))) | (3 << 8) | FORCE_LATE;
+            }
+            if self.reads_tile {
+                p &= !((1 << 19) | (1 << 20));
             }
             if self.fs_wide_regs {
                 p &= !(3 << 12);
             }
             word(b, FS + 16, p);
+        }
+        if self.reads_tile {
+            let ms = u32::from_le_bytes(b[FS + 32..FS + 36].try_into().unwrap());
+            word(b, FS + 32, ms & !(3 << 22));
+            let internal0 = u32::from_le_bytes(b[BLENDS + 8..BLENDS + 12].try_into().unwrap());
+            let mode = internal0 & 3;
+            if mode == 1 || mode == 2 {
+                let b0 = u32::from_le_bytes(b[BLENDS..BLENDS + 4].try_into().unwrap());
+                word(b, BLENDS, b0 | 1);
+                if mode == 1 {
+                    word(b, BLENDS + 8, (internal0 & !3) | 2);
+                }
+            }
         }
         if self.vs_wide_regs {
             let p = u32::from_le_bytes(b[VS + 16..VS + 20].try_into().unwrap());
@@ -1239,6 +1258,12 @@ impl RasterState {
         cfg: FragmentConfig,
     ) -> Result<(), Error> {
         let mut expected = self.single(b, b[546] & 1 != 0, links)?;
+        if cfg.reads_tile && matches!(expected[2] & 3, 1 | 2) {
+            expected[0] |= 1;
+            if (expected[2] & 3) == 1 {
+                expected[2] = (expected[2] & !3) | 2;
+            }
+        }
         if cfg.fp16_blend && matches!(expected[2] & 3, 1 | 2) {
             expected[3] &= !(7 << 24);
         }

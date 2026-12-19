@@ -12,7 +12,15 @@ fn all_local_targets(f: &Frame, slots: u8) -> bool {
         })
 }
 
-fn flush_draw_async(c: &mut Binding) -> Result<i32> {
+pub(super) fn flush_draw_async(c: &mut Binding) -> Result<i32> {
+    if c.inputs.copy_target.is_some() {
+        return match vertex::flush_copy_target(c, true) {
+            Ok(()) => Ok(0),
+            Err(0x507) => Ok(-1),
+            Err(OUT_OF_MEMORY) => Ok(NO_MEMORY),
+            Err(_) => Ok(DECLINE),
+        };
+    }
     if !vertex::handoff::eligible(c) {
         return Ok(DECLINE);
     }
@@ -47,6 +55,13 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
         && c.fbo_handoff != vertex::handoff::Mode::Off
         && !c.legacy.in_begin()
     {
+        if c.inputs.copy_target.is_some() {
+            match vertex::flush_copy_target(c, true) {
+                Ok(()) => {}
+                Err(0x507) => return Ok(-1),
+                Err(e) => return Err(e),
+            }
+        }
         if target == g31_abi::FRAME_FLUSH_ASYNC {
             if c.frames.draw == 0 {
                 if !vertex::has_work(c) && !vertex::lost(c) && vertex::handoff::storage_ready(c)? {

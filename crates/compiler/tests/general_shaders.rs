@@ -1042,3 +1042,57 @@ vec4 expand_outline(vec4 c, vec4 c2, float width) {
         enc_res.unwrap();
     }
 }
+
+#[test]
+fn fbfetch_es2_and_es3_compile_and_set_reads_tile() {
+    let vs_es2 = r#"#version 100
+attribute vec2 aPos;
+attribute vec2 aUv;
+varying vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}"#;
+    let fs_es2 = r#"#version 100
+#extension GL_EXT_shader_framebuffer_fetch : require
+precision highp float;
+varying vec2 vUv;
+uniform vec4 uParams;
+void main() {
+    vec3 dst = gl_LastFragData[0].rgb;
+    float a = vUv.x + uParams.x;
+    vec3 src = vec3(a, vUv.y, 0.5);
+    gl_FragColor = vec4(clamp(dst * dst * 0.65 + src * (1.0 - dst * 0.5), 0.0, 1.0), 1.0);
+}"#;
+    let vs2 = compile_general_shader(Stage::Vertex, vs_es2).unwrap();
+    let fs2 = compile_general_shader(Stage::Fragment, fs_es2).unwrap();
+    let prog2 = link(&vs2, &fs2).unwrap();
+    assert!(prog2.reads_tile());
+    assert!(prog2.fragment_config().reads_tile);
+
+    let vs_es3 = r#"#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}"#;
+    let fs_es3_nc = r#"#version 300 es
+#extension GL_EXT_shader_framebuffer_fetch_non_coherent : require
+precision highp float;
+in vec2 vUv;
+uniform vec4 uParams;
+layout(noncoherent, location = 0) inout vec4 fragOut;
+void main() {
+    vec3 dst = fragOut.rgb;
+    float a = vUv.x + uParams.x;
+    vec3 src = vec3(a, vUv.y, 0.5);
+    fragOut = vec4(clamp(dst * dst * 0.65 + src * (1.0 - dst * 0.5), 0.0, 1.0), 1.0);
+}"#;
+    let vs3 = compile_general_shader(Stage::Vertex, vs_es3).unwrap();
+    let fs3 = compile_general_shader(Stage::Fragment, fs_es3_nc).unwrap();
+    let prog3 = link(&vs3, &fs3).unwrap();
+    assert!(prog3.reads_tile());
+    assert!(prog3.fragment_config().reads_tile);
+}

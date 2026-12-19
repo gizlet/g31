@@ -445,6 +445,9 @@ pub(super) unsafe extern "C" fn invoke(
         if vertex::lost(c) {
             return Err(LOST);
         }
+        if c.inputs.copy_target.is_some() {
+            vertex::flush_copy_target(c, false)?;
+        }
         if let Some(mask) = try_defer_color_blit(c, r)? {
             return Ok(mask);
         }
@@ -534,6 +537,321 @@ pub(super) extern "C" fn command(
     if result != 0 {
         super::super::dispatch::record_error(result);
     }
+}
+
+enum CopyImageObj {
+    Tex(Slot, i32),
+    Rbo(Arc<Mutex<Renderbuffer>>),
+}
+
+fn copy_image_info(
+    c: &Binding,
+    name: u32,
+    target: u32,
+    level: i32,
+) -> Result<(CopyImageObj, [u32; 2], u32, u32)> {
+    if level < 0 {
+        return Err(INVALID_VALUE);
+    }
+    match target {
+        TEXTURE_2D => {
+            let slot = lock(&c.objects)
+                .textures
+                .lookup(name)
+                .map_err(|_| INVALID_VALUE)?;
+            let (size, fmt) = texture::info(&slot, level).ok_or(INVALID_VALUE)?;
+            let norm = match fmt {
+                0x1908 => RGBA8,
+                0x1907 => RGB8,
+                other => other,
+            };
+            Ok((CopyImageObj::Tex(slot, level), size, norm, 0))
+        }
+        RBO => {
+            if level != 0 {
+                return Err(INVALID_VALUE);
+            }
+            let rbo = lock(&c.objects)
+                .renderbuffers
+                .0
+                .map
+                .get(&name)
+                .and_then(Option::as_ref)
+                .cloned()
+                .ok_or(INVALID_VALUE)?;
+            let guard = lock(&rbo);
+            if guard.size.contains(&0) {
+                return Err(INVALID_VALUE);
+            }
+            let (size, fmt, samples) = (guard.size, guard.image_format(), guard.samples);
+            drop(guard);
+            Ok((CopyImageObj::Rbo(rbo), size, fmt, samples))
+        }
+        _ => Err(INVALID_ENUM),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn copy_image_inner(
+    c: &mut Binding,
+    src_name: u32,
+    src_target: u32,
+    src_level: i32,
+    src_x: i32,
+    src_y: i32,
+    src_z: i32,
+    dst_name: u32,
+    dst_target: u32,
+    dst_level: i32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_z: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+) -> Result<()> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    if width < 0
+        || height < 0
+        || depth < 0
+        || src_x < 0
+        || src_y < 0
+        || src_z < 0
+        || dst_x < 0
+        || dst_y < 0
+        || dst_z < 0
+    {
+        return Err(INVALID_VALUE);
+    }
+    let (src_obj, src_size, src_fmt, src_samples) =
+        copy_image_info(c, src_name, src_target, src_level)?;
+    let (dst_obj, dst_size, dst_fmt, dst_samples) =
+        copy_image_info(c, dst_name, dst_target, dst_level)?;
+    if src_samples != dst_samples {
+        return Err(INVALID_OPERATION);
+    }
+    let src_depth = matches!(
+        src_fmt,
+        D24S8 | DEPTH16 | DEPTH24 | DEPTH32F | D32FS8 | STENCIL8
+    );
+    let dst_depth = matches!(
+        dst_fmt,
+        D24S8 | DEPTH16 | DEPTH24 | DEPTH32F | D32FS8 | STENCIL8
+    );
+    if src_depth != dst_depth {
+        return Err(INVALID_OPERATION);
+    }
+    let in_bounds = |x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, size: [u32; 2]| {
+        z == 0
+            && (d == 0 || d == 1)
+            && (x as u64) + (w as u64) <= u64::from(size[0])
+            && (y as u64) + (h as u64) <= u64::from(size[1])
+    };
+    if !in_bounds(src_x, src_y, src_z, width, height, depth, src_size)
+        || !in_bounds(dst_x, dst_y, dst_z, width, height, depth, dst_size)
+    {
+        return Err(INVALID_VALUE);
+    }
+    if width == 0 || height == 0 || depth == 0 {
+        return Ok(());
+    }
+    if vertex::lost(c) {
+        return Err(LOST);
+    }
+    let req = Request {
+        src: [src_x, src_y, src_x + width, src_y + height],
+        dst: [dst_x, dst_y, dst_x + width, dst_y + height],
+        mask: COLOR,
+        filter: 0x2600,
+    };
+    let Some(region) = Region::clip(req, src_size, dst_size, false, false, None) else {
+        return Ok(());
+    };
+
+    // Fast coalescing GPU quad path for 2D RGBA8 texture-to-texture copies.
+    if !cfg!(any(test, debug_assertions))
+        && c.fbo_handoff != vertex::handoff::Mode::Off
+        && vertex::can_defer_blit(c)
+        && !src_depth
+        && src_fmt == RGBA8
+        && dst_fmt == RGBA8
+        && let (CopyImageObj::Tex(src_slot, sl), CopyImageObj::Tex(dst_slot, dl)) =
+            (&src_obj, &dst_obj)
+        && !(Arc::ptr_eq(src_slot, dst_slot) && *sl == *dl)
+        && texture::local_target(dst_slot, *dl)
+        && let Some(device) = c.frames.device.clone()
+    {
+        let same_copy_target = c
+            .inputs
+            .copy_target
+            .as_ref()
+            .is_some_and(|(s, l)| Arc::ptr_eq(s, dst_slot) && *l == *dl);
+        let bound_as_draw0 = c.inputs.copy_target.is_none()
+            && c.frames.draw != 0
+            && c.frames.frame(DRAW).ok().is_some_and(|f| {
+                f.samples() == 0
+                    && matches!(
+                        f.draw_attachment(0),
+                        Some(Attachment::Texture(dt, dlev))
+                            if Arc::ptr_eq(dt, dst_slot) && *dlev == *dl
+                    )
+                    && !f.colors.iter().any(|a| {
+                        matches!(
+                            a,
+                            Some(Attachment::Texture(t, l))
+                                if Arc::ptr_eq(t, src_slot) && *l == *sl
+                        )
+                    })
+            });
+        let mut can_enqueue = same_copy_target || bound_as_draw0;
+        let mut set_copy_target = false;
+        if !can_enqueue {
+            if c.inputs.copy_target.is_some() {
+                vertex::flush_copy_target(c, true)?;
+                can_enqueue = true;
+                set_copy_target = true;
+            } else if !vertex::has_work(c) {
+                can_enqueue = true;
+                set_copy_target = true;
+            } else if c.frames.draw != 0 {
+                match handoff::flush_draw_async(c)? {
+                    0 => {
+                        can_enqueue = true;
+                        set_copy_target = true;
+                    }
+                    -1 => return Err(LOST),
+                    g31_abi::NO_MEMORY => return Err(OUT_OF_MEMORY),
+                    g31_abi::FRAME_DECLINED => {
+                        flush_current(c)?;
+                        can_enqueue = true;
+                        set_copy_target = true;
+                    }
+                    _ => return Err(INVALID_OPERATION),
+                }
+            }
+        }
+        if can_enqueue {
+            let mut src_sample = texture::blit_sample(src_slot, *sl, false);
+            if src_sample.is_none() && texture::local_target(src_slot, *sl) {
+                let _ = texture::render_target(src_slot, *sl, &device)?;
+                src_sample = texture::blit_sample(src_slot, *sl, false);
+            }
+            if let Some(sample) = src_sample
+                && vertex::handoff::storage_ready(c)?
+            {
+                let program = deferred_blit_program()?;
+                if set_copy_target {
+                    c.inputs.copy_target = Some((dst_slot.clone(), *dl));
+                }
+                let full = region.area == [0, 0, dst_size[0] as i32, dst_size[1] as i32];
+                vertex::enqueue_blit_quad(c, program, sample, region.area, region.uv, full)?;
+                return Ok(());
+            }
+        }
+    }
+
+    // General synchronous fallback (RBOs, self-copies, non-RGBA8, depth, debug/test builds).
+    if c.inputs.copy_target.is_some() {
+        vertex::flush_copy_target(c, false)?;
+    }
+    vertex::handoff::prior(c)?;
+    vertex::handoff::join(c)?;
+    if vertex::has_work(c) && c.frames.draw != 0 {
+        flush_current(c)?;
+    }
+    if c.frames.device.is_none()
+        && !src_depth
+        && let (CopyImageObj::Tex(s, sl), CopyImageObj::Tex(d, dl)) = (&src_obj, &dst_obj)
+        && texture::cpu_copy_subrect(
+            s,
+            *sl,
+            [src_x as u32, src_y as u32],
+            d,
+            *dl,
+            [dst_x as u32, dst_y as u32],
+            [width as u32, height as u32],
+        )?
+    {
+        return Ok(());
+    }
+    let d = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+    if d.is_lost() {
+        return Err(LOST);
+    }
+    let pooled = super::pooled_device(c);
+    let d = pooled.as_ref().unwrap_or(d);
+    let src_plane = match &src_obj {
+        CopyImageObj::Tex(slot, level) => {
+            if src_depth {
+                texture::depth_target(slot, *level, d)?
+            } else {
+                texture::blit_source(slot, *level, d)?
+            }
+        }
+        CopyImageObj::Rbo(rbo) => {
+            let att = Attachment::Buffer(rbo.clone());
+            if src_depth {
+                att.resolve_depth(d)?
+            } else {
+                att.resolve(d)?
+            }
+        }
+    };
+    let dst_plane = match &dst_obj {
+        CopyImageObj::Tex(slot, level) => {
+            if dst_depth {
+                texture::depth_target(slot, *level, d)?
+            } else {
+                texture::render_target(slot, *level, d)?
+            }
+        }
+        CopyImageObj::Rbo(rbo) => {
+            let att = Attachment::Buffer(rbo.clone());
+            if dst_depth {
+                att.resolve_depth(d)?
+            } else {
+                att.resolve(d)?
+            }
+        }
+    };
+    let copy = Copy::new(src_plane, vec![dst_plane], region, src_depth, 15, false)?;
+    if src_depth {
+        transfer::execute(d, None, Some(copy))
+    } else {
+        transfer::execute(d, Some(copy), None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) extern "C" fn copy_image(
+    src_name: u32,
+    src_target: u32,
+    src_level: i32,
+    src_x: i32,
+    src_y: i32,
+    src_z: i32,
+    dst_name: u32,
+    dst_target: u32,
+    dst_level: i32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_z: i32,
+    width: i32,
+    height: i32,
+    depth: i32,
+) {
+    current(|c| {
+        let res = copy_image_inner(
+            c, src_name, src_target, src_level, src_x, src_y, src_z, dst_name, dst_target,
+            dst_level, dst_x, dst_y, dst_z, width, height, depth,
+        );
+        if res == Err(LOST) {
+            vertex::lose(c);
+        }
+        res
+    });
 }
 
 #[cfg(test)]
@@ -848,6 +1166,86 @@ mod tests {
             assert_eq!(call(req), INVALID_OPERATION);
             attach_buffer(DRAW, COLOR0, RBO, 0);
             assert_eq!(call(req), INVALID_FRAMEBUFFER);
+            assert!((api.unbind)(token));
+            (api.destroy)(token);
+        }
+    }
+
+    #[test]
+    fn copy_image_sub_data_copies_owned_rgba8_subrects_and_validates_bounds() {
+        let api = unsafe { &*crate::gl::dispatch::table() };
+        unsafe {
+            let token = (api.create)(0x30a0, std::ptr::null_mut());
+            assert!(!token.is_null() && (api.bind)(token));
+            let err = std::mem::transmute::<*const c_void, extern "C" fn() -> u32>((api.get_proc)(
+                c"glGetError".as_ptr(),
+            ));
+            for sym in [
+                c"glCopyImageSubData",
+                c"glCopyImageSubDataEXT",
+                c"glCopyImageSubDataOES",
+                c"glFramebufferFetchBarrierEXT",
+            ] {
+                assert!(!(api.get_proc)(sym.as_ptr()).is_null(), "missing {sym:?}");
+            }
+            let gen_tex =
+                std::mem::transmute::<*const c_void, unsafe extern "C" fn(i32, *mut u32)>((api
+                    .get_proc)(
+                    c"glGenTextures".as_ptr(),
+                ));
+            let bind_tex = std::mem::transmute::<*const c_void, extern "C" fn(u32, u32)>((api
+                .get_proc)(
+                c"glBindTexture".as_ptr(),
+            ));
+            let tex_img = std::mem::transmute::<
+                *const c_void,
+                unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+            >((api.get_proc)(c"glTexImage2D".as_ptr()));
+            let mut tex = [0u32; 2];
+            gen_tex(2, tex.as_mut_ptr());
+            let mut src_px = [0u8; 4 * 4 * 4];
+            for y in 0..4usize {
+                for x in 0..4usize {
+                    let i = (y * 4 + x) * 4;
+                    src_px[i..i + 4].copy_from_slice(&[x as u8 * 50, y as u8 * 60, 99, 255]);
+                }
+            }
+            let dst_px = [10u8; 4 * 4 * 4];
+            bind_tex(TEXTURE_2D, tex[0]);
+            tex_img(
+                TEXTURE_2D,
+                0,
+                RGBA8 as i32,
+                4,
+                4,
+                0,
+                0x1908,
+                0x1401,
+                src_px.as_ptr().cast(),
+            );
+            bind_tex(TEXTURE_2D, tex[1]);
+            tex_img(
+                TEXTURE_2D,
+                0,
+                RGBA8 as i32,
+                4,
+                4,
+                0,
+                0x1908,
+                0x1401,
+                dst_px.as_ptr().cast(),
+            );
+            assert_eq!(err(), 0);
+            // Out-of-bounds rejected with INVALID_VALUE.
+            copy_image(
+                tex[0], TEXTURE_2D, 0, 3, 0, 0, tex[1], TEXTURE_2D, 0, 0, 0, 0, 2, 2, 1,
+            );
+            assert_eq!(err(), INVALID_VALUE);
+            // Valid 2x2 subrect copy (1,1) -> (2,2).
+            copy_image(
+                tex[0], TEXTURE_2D, 0, 1, 1, 0, tex[1], TEXTURE_2D, 0, 2, 2, 0, 2, 2, 1,
+            );
+            assert_eq!(err(), 0);
             assert!((api.unbind)(token));
             (api.destroy)(token);
         }

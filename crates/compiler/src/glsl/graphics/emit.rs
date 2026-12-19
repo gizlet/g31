@@ -808,6 +808,10 @@ impl Program {
     pub fn writes_depth(&self) -> bool {
         self.fragment_config.writes_depth
     }
+    /// A fragment shader reads the tilebuffer via `LD_TILE` (`GL_EXT_shader_framebuffer_fetch`).
+    pub fn reads_tile(&self) -> bool {
+        self.fragment_config.reads_tile
+    }
     /// LD_VAR_SPECIAL reads the hardware point coordinate, with no extra
     /// interpolation descriptor or vertex output.
     pub fn reads_point_coord(&self) -> bool {

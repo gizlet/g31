@@ -989,13 +989,16 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
         unsafe { ctx.uniform_matrix4_ptr(location, count as usize, transpose != 0, data) }
     })
 }
-const EXTENSIONS_STR: &std::ffi::CStr =
-    c"GL_OES_EGL_image GL_OES_packed_depth_stencil GL_OES_standard_derivatives GL_EXT_instanced_arrays";
+const EXTENSIONS_STR: &std::ffi::CStr = c"GL_OES_EGL_image GL_OES_packed_depth_stencil GL_OES_standard_derivatives GL_EXT_instanced_arrays GL_EXT_shader_framebuffer_fetch GL_EXT_shader_framebuffer_fetch_non_coherent GL_EXT_copy_image GL_OES_copy_image";
 const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_OES_EGL_image",
     c"GL_OES_packed_depth_stencil",
     c"GL_OES_standard_derivatives",
     c"GL_EXT_instanced_arrays",
+    c"GL_EXT_shader_framebuffer_fetch",
+    c"GL_EXT_shader_framebuffer_fetch_non_coherent",
+    c"GL_EXT_copy_image",
+    c"GL_OES_copy_image",
 ];
 
 extern "C" fn get_string(name: u32) -> *const u8 {

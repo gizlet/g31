@@ -82,6 +82,7 @@ fn shader(p: &Program) -> bool {
         && !p.may_discard()
         && !p.restores_depth()
         && !p.writes_depth()
+        && !p.reads_tile()
         && !p.polygon_input()
         && !p.reads_point_coord()
         && !p.writes_point_size()

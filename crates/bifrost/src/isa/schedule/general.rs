@@ -298,6 +298,11 @@ enum MsgKind {
         addr_lo: u8,
         hi_word: u8,
     },
+    LoadTile {
+        dst_base: u8,
+        pixel: u8,
+        cov: u8,
+    },
     SampleDepth,
     Discard {
         cmp: DiscardComparison,
@@ -334,6 +339,7 @@ impl MsgKind {
             | PointCoord => 1,
             Sample2D(_) | Sample2DInto { .. } | Sample2DF16 { .. } | Texc { .. } | SampleDepth => 3,
             LoadUniform { .. } => 5,
+            LoadTile { .. } => 10,
             StoreVarying(_) | StoreIdvsPosition => 6,
             AlphaTest | AlphaTestF16 { .. } => 13,
             EmitDepth(_) => 12,
@@ -350,7 +356,8 @@ impl MsgKind {
             | InterpolateInto { dst_base, .. }
             | Sample2DInto { dst_base, .. }
             | Texc { dst_base, .. }
-            | LoadUniform { dst_base, .. } => u64::from(dst_base),
+            | LoadUniform { dst_base, .. }
+            | LoadTile { dst_base, .. } => u64::from(dst_base),
             VaryingAddress(_) | SampleDepth => 4,
             Sample2D(_)
             | StoreVarying(_)
@@ -386,6 +393,7 @@ impl MsgKind {
                 (1u64 << uv[0]) | (1u64 << uv[1]) | (1u64 << desc_reg) | sr
             }
             LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
+            LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
             StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
             StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
             Discard { left, right, .. } => (1u64 << left) | (1u64 << right),
@@ -408,7 +416,8 @@ impl MsgKind {
             AttributeInto { dst_base, .. }
             | InterpolateInto { dst_base, .. }
             | Sample2DInto { dst_base, .. }
-            | Texc { dst_base, .. } => 0xfu64 << dst_base,
+            | Texc { dst_base, .. }
+            | LoadTile { dst_base, .. } => 0xfu64 << dst_base,
             LoadUniform { quad, dst_base, .. } => {
                 if quad {
                     0xfu64 << dst_base
@@ -455,6 +464,7 @@ impl MsgKind {
             self,
             MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
+                | MsgKind::LoadTile { .. }
                 | MsgKind::Discard { .. }
                 | MsgKind::EmitDepth(_)
                 | MsgKind::Blend(_)
@@ -756,6 +766,17 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
                 dst_base,
                 addr_lo,
                 hi_word,
+            })
+        }
+        LoadTile {
+            dst_base,
+            pixel,
+            cov,
+        } if dst_base <= 56 && is_work_reg(pixel) && is_work_reg(cov) => {
+            Lowered::Msg(MsgKind::LoadTile {
+                dst_base,
+                pixel,
+                cov,
             })
         }
         FMulV2F16Push { dst, src, word } if dst < 16 && src < 16 && word < 64 => {
@@ -1952,6 +1973,7 @@ fn pack_tuple_bits(
                 | MsgKind::Sample2DInto { .. }
                 | MsgKind::Sample2DF16 { .. }
                 | MsgKind::LoadUniform { .. }
+                | MsgKind::LoadTile { .. }
                 | MsgKind::SampleDepth
                 | MsgKind::Discard { .. }
                 | MsgKind::AlphaTest
@@ -2265,6 +2287,12 @@ fn pack_tuple_bits(
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
                 (if quad { 0x61040 } else { 0x60c40 }) | s0 | (s1 << 3)
+            }
+            MsgKind::LoadTile { .. } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                let s2 = sel_of(srcs[2]);
+                0xcb000 | (3 << 9) | s0 | (s1 << 3) | (s2 << 6)
             }
             MsgKind::Sample2DF16 { unit, skip, .. } => {
                 let s0 = sel_of(srcs[0]);
@@ -2735,6 +2763,14 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::Uniform(hi_word / 2),
         ),
+        MsgKind::LoadTile { pixel, cov, .. } => (
+            [
+                ResolvedSrc::Reg(pixel),
+                ResolvedSrc::Reg(cov),
+                ResolvedSrc::Sel(4),
+            ],
+            FauUse::ConstSlot(0),
+        ),
         MsgKind::AlphaTest => (
             [
                 ResolvedSrc::Reg(60),
@@ -2820,6 +2856,8 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
             let t = build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?;
             if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
                 c.consts.slots.push((0, Some(0)));
+            } else if matches!(msg, MsgKind::LoadTile { .. }) {
+                c.consts.slots.push((0x010e_d000, None));
             }
             c.tuples.push(t);
             c.msg = Some(msg);
@@ -3516,6 +3554,8 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 let mt = build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?;
                 if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
                     mc.consts.slots.push((0, Some(0)));
+                } else if matches!(msg, MsgKind::LoadTile { .. }) {
+                    mc.consts.slots.push((0x010e_d000, None));
                 }
                 mc.tuples.push(mt);
                 mc.msg = Some(msg);
@@ -4503,6 +4543,24 @@ pub fn encode(
                     }
                     wmask |= (1 << 6) | (1 << 7);
                     slot_of[ci] = 0;
+                }
+                MsgKind::LoadTile { .. } => {
+                    // LD_TILE waits on Color (7) for draw-order tilebuffer coherence,
+                    // then stages 4 f32 lanes asynchronously on an idle slot in 0..=5.
+                    wmask |= 1 << 7;
+                    let slot = (0..6)
+                        .find(|&s| pending_w[s] == 0 && pending_r[s] == 0)
+                        .unwrap_or_else(|| {
+                            let s = next_slot % 6;
+                            wmask |= 1 << s;
+                            pending_w[s] = 0;
+                            pending_r[s] = 0;
+                            s
+                        });
+                    next_slot = (slot + 1) % 6;
+                    slot_of[ci] = slot as u64;
+                    pending_w[slot] = msg.async_write_mask();
+                    pending_r[slot] = 0;
                 }
                 _ => {
                     // Pick an idle slot in 0..=5 (or recycle `next_slot` with a wait).
