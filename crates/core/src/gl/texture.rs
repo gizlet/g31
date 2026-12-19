@@ -792,7 +792,7 @@ pub(super) struct Texture {
     cube_cache: Option<Arc<ArrayLayers>>,
     array_layers: Option<Arc<ArrayLayers>>,
     immutable: bool,
-    cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, Sample)>,
+    cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, bool, Sample)>,
 }
 fn mip_extent(base: [u32; 2], index: usize) -> [u32; 2] {
     base.map(|n| (n >> index).max(1))
@@ -871,15 +871,20 @@ impl Texture {
         )))
     }
 
-    fn snapshot(&mut self, override_state: Option<sampler::Sampling>) -> Result<Option<Sample>> {
+    fn snapshot(
+        &mut self,
+        override_state: Option<sampler::Sampling>,
+        allow_utiled: bool,
+    ) -> Result<Option<Sample>> {
         let sampling = override_state.unwrap_or(self.params.sampling);
         let (first, last) = self.window();
         let Some(base_ref) = self.at(first) else {
             return Ok(None);
         };
-        if let Some((c_samp, c_swiz, c_first, c_last, c_sample)) = &self.cached_sample
+        if let Some((c_samp, c_swiz, c_first, c_last, c_utiled, c_sample)) = &self.cached_sample
             && *c_first == first
             && *c_last == last
+            && *c_utiled == allow_utiled
             && *c_swiz == self.params.swizzle
             && c_samp.same_key(&sampling)
             && Arc::ptr_eq(&c_sample.level, base_ref)
@@ -964,7 +969,7 @@ impl Texture {
         let external = matches!(base.source, Source::External(_));
         let level = chain.as_ref().map_or_else(|| base.clone(), |m| m.levels[0].clone());
         let same_base = Arc::ptr_eq(&level, &base);
-        let sample = Sample {
+        let mut sample = Sample {
             utiled: false,
             texels: None,
             level,
@@ -973,8 +978,18 @@ impl Texture {
             sampler: sampling.sampler(mip),
             params,
         };
+        if allow_utiled {
+            sample.utiled = sample.owned_utiled(self);
+        }
         if !external && same_base {
-            self.cached_sample = Some((sampling, self.params.swizzle, first, last, sample.clone()));
+            self.cached_sample = Some((
+                sampling,
+                self.params.swizzle,
+                first,
+                last,
+                allow_utiled,
+                sample.clone(),
+            ));
         }
         Ok(Some(sample))
     }
@@ -1560,13 +1575,7 @@ impl Units {
             .as_ref()
             .map(|s| *lock(&s.state));
         let mut texture = lock(self.unit(index as usize));
-        let mut snapshot = texture.snapshot(state)?;
-        if self.utiled
-            && let Some(ref mut sample) = snapshot
-        {
-            sample.utiled = sample.owned_utiled(&texture);
-        }
-        Ok(snapshot)
+        texture.snapshot(state, self.utiled)
     }
     /// Single-lock fast path combining `needs_mip_sync` + `capture` for `Tex2D`.
     /// Returns `Ok(None)` only when `check_mip_sync` is true and a GPU-backed
@@ -1608,12 +1617,7 @@ impl Units {
                 }
             }
         }
-        let mut snapshot = texture.snapshot(state)?;
-        if self.utiled
-            && let Some(ref mut sample) = snapshot
-        {
-            sample.utiled = sample.owned_utiled(&texture);
-        }
+        let snapshot = texture.snapshot(state, self.utiled)?;
         drop(texture);
         if let Some(sample) = snapshot {
             return Ok(Some(sample));

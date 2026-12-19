@@ -15,18 +15,22 @@ use std::{
 
 const INVALID_ENUM: u32 = 0x500;
 struct Session {
+    client: Client,
+    objects: Group,
     owner: Mutex<Option<ThreadId>>,
-    state: Mutex<State>,
+    state: std::cell::UnsafeCell<State>,
 }
+// SAFETY: `state` is accessed exclusively while holding `owner` (either when
+// `owner` is `None` during `associate`, by the single thread recorded in
+// `owner` via `CURRENT_STATE`, or in `Drop` when the last `Arc` is gone).
+unsafe impl Send for Session {}
+unsafe impl Sync for Session {}
 impl Drop for Session {
     fn drop(&mut self) {
         // Only the last Arc reaches here, after both the vendor handle
         // and any TLS binding are gone. A normal switch must not wait.
         // Drop can run from TLS teardown or after an earlier unwind.
-        let state = match self.state.get_mut() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let state = self.state.get_mut();
         let _ = super::vertex::handoff::dispatch_batches(&mut state.binding);
         super::vertex::retire_images(&mut state.binding);
     }
@@ -56,13 +60,17 @@ pub(super) fn valid_copy_owner() -> bool {
 struct Bound(Arc<Session>);
 impl Drop for Bound {
     fn drop(&mut self) {
+        CURRENT_STATE.set(null_mut());
         if COPY_PHASE.get() == CopyPhase::Active {
             COPY_PHASE.set(CopyPhase::Interrupted);
         }
         *lock(&self.0.owner) = None;
     }
 }
-thread_local! {static CURRENT:RefCell<Option<Bound>>=const{RefCell::new(None)};}
+thread_local! {
+    static CURRENT: RefCell<Option<Bound>> = const { RefCell::new(None) };
+    static CURRENT_STATE: Cell<*mut State> = const { Cell::new(null_mut()) };
+}
 static TABLE: g31_abi::GlOcclusion = g31_abi::GlOcclusion {
     base: GlApi {
         create,
@@ -96,12 +104,34 @@ pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {
     }) else {
         return false;
     };
-    let mut data = lock(&session.state);
-    if let Some(previous) = &data.binding.frames.device {
-        return previous.id() == device.id();
+    let owner = lock(&session.owner);
+    if owner.is_none() {
+        // SAFETY: `owner` is `None` and locked, so no thread holds a reference to `state`.
+        let data = unsafe { &mut *session.state.get() };
+        if let Some(previous) = &data.binding.frames.device {
+            return previous.id() == device.id();
+        }
+        data.binding.frames.device = Some(device.clone());
+        return true;
     }
-    data.binding.frames.device = Some(device.clone());
-    true
+    if *owner == Some(std::thread::current().id()) {
+        drop(owner);
+        let ptr = CURRENT_STATE.replace(null_mut());
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: this thread owns `session` and swapped `CURRENT_STATE` to null.
+        let data = unsafe { &mut *ptr };
+        let ok = if let Some(previous) = &data.binding.frames.device {
+            previous.id() == device.id()
+        } else {
+            data.binding.frames.device = Some(device.clone());
+            true
+        };
+        CURRENT_STATE.set(ptr);
+        return ok;
+    }
+    false
 }
 
 unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
@@ -120,15 +150,14 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     };
     // SAFETY: share is null or the caller retains a live core context.
     let group = if let Some(other) = unsafe { share.cast::<Arc<Session>>().as_ref() } {
-        let state = lock(&other.state);
-        if state.binding.client != client {
+        if other.client != client {
             return null_mut();
         }
-        state.binding.objects.clone()
+        other.objects.clone()
     } else {
         Group::default()
     };
-    let mut binding = Binding::new(client, group);
+    let mut binding = Binding::new(client, group.clone());
     binding.compatibility = compatibility;
     binding.prune_atomic_copies =
         std::env::var_os("G31_GL_ATOMIC_COPY").as_deref() == Some(std::ffi::OsStr::new("prune"));
@@ -239,8 +268,10 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         binding.batch_encoder = Some(encoder);
     }
     allocate(Arc::new(Session {
+        client,
+        objects: group,
         owner: Mutex::new(None),
-        state: Mutex::new(State { binding, error: 0 }),
+        state: std::cell::UnsafeCell::new(State { binding, error: 0 }),
     }))
     .cast()
 }
@@ -285,51 +316,78 @@ unsafe extern "C" fn bind(ctx: Handle) -> bool {
         }
         *owner = Some(std::thread::current().id());
         drop(owner);
+        // Drop any previous `Bound` first so its `Drop` clears the old
+        // `CURRENT_STATE` before installing the new session pointer.
+        *old = None;
+        let ptr = session.state.get();
         *old = Some(Bound(session.clone()));
+        CURRENT_STATE.set(ptr);
         true
     })
 }
+#[inline(always)]
 pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
-    CURRENT.with_borrow(|bound| {
-        let Some(ctx) = bound else {
-            return T::default();
-        };
-        let mut state = lock(&ctx.0.state);
-        match call(&mut state.binding) {
-            Ok(v) => v,
-            Err(error) => {
-                // A read-only sampling call can observe a failed writer
-                // before it has a mutable binding to retire its token.
-                if error == 0x507 && super::vertex::handoff::pending(&state.binding) {
-                    super::vertex::lose(&mut state.binding);
-                }
-                if state.error == 0 {
-                    state.error = error
-                };
-                T::default()
-            }
+    let ptr = CURRENT_STATE.replace(null_mut());
+    if ptr.is_null() {
+        return T::default();
+    }
+    struct Restore(*mut State);
+    impl Drop for Restore {
+        #[inline(always)]
+        fn drop(&mut self) {
+            CURRENT_STATE.set(self.0);
         }
-    })
+    }
+    let _restore = Restore(ptr);
+    // SAFETY: `CURRENT_STATE` is non-null only while this thread holds
+    // exclusive ownership via `Session::owner`, and swapping to null prevents
+    // re-entrant aliasing (restored on normal return or unwind by `Restore`).
+    let state = unsafe { &mut *ptr };
+    match call(&mut state.binding) {
+        Ok(v) => v,
+        Err(error) => {
+            // A read-only sampling call can observe a failed writer
+            // before it has a mutable binding to retire its token.
+            if error == 0x507 && super::vertex::handoff::pending(&state.binding) {
+                super::vertex::lose(&mut state.binding);
+            }
+            if state.error == 0 {
+                state.error = error;
+            }
+            T::default()
+        }
+    }
 }
 /// A list retains its original session and program counter while a vendor
 /// resolves the current read surface. It never lends a GL state lock to
 /// the vendor. Ordinary list opcodes use one guard for the entire run.
 pub(super) struct Playback<'a> {
     session: &'a Arc<Session>,
-    state: Option<std::sync::MutexGuard<'a, State>>,
+    state: Option<*mut State>,
     apply: g31_abi::copy::Apply,
+}
+
+impl Drop for Playback<'_> {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.state.take() {
+            CURRENT_STATE.set(ptr);
+        }
+    }
 }
 
 impl Playback<'_> {
     pub(super) fn binding(&mut self) -> &mut Binding {
-        &mut self.state.as_mut().unwrap().binding
+        // SAFETY: `state` holds exclusive access while `CURRENT_STATE` is null.
+        unsafe { &mut (*self.state.unwrap()).binding }
     }
 
     fn record(&mut self, error: u32) {
-        if let Some(state) = self.state.as_mut()
-            && state.error == 0
-        {
-            state.error = error;
+        if let Some(ptr) = self.state {
+            // SAFETY: `state` holds exclusive access while `CURRENT_STATE` is null.
+            let state = unsafe { &mut *ptr };
+            if state.error == 0 {
+                state.error = error;
+            }
         }
     }
 
@@ -341,7 +399,9 @@ impl Playback<'_> {
         if let Some(error) = prior.take() {
             self.record(error);
         }
-        drop(self.state.take());
+        if let Some(ptr) = self.state.take() {
+            CURRENT_STATE.set(ptr);
+        }
         COPY_PHASE.set(CopyPhase::Active);
         (self.apply)(request);
         if COPY_PHASE.replace(CopyPhase::Idle) == CopyPhase::Interrupted
@@ -351,7 +411,11 @@ impl Playback<'_> {
             // a subsequent instruction, including one in an outer list.
             return false;
         }
-        self.state = Some(lock(&self.session.state));
+        let ptr = CURRENT_STATE.replace(null_mut());
+        if ptr.is_null() {
+            return false;
+        }
+        self.state = Some(ptr);
         if super::vertex::lost(self.binding()) {
             self.record(0x507);
             return false;
@@ -372,9 +436,13 @@ pub(super) fn playback(
     let Some(session) = CURRENT.with_borrow(|b| b.as_ref().map(|b| b.0.clone())) else {
         return;
     };
+    let ptr = CURRENT_STATE.replace(null_mut());
+    if ptr.is_null() {
+        return;
+    }
     let mut scope = Playback {
         session: &session,
-        state: Some(lock(&session.state)),
+        state: Some(ptr),
         apply,
     };
     if super::vertex::lost(scope.binding()) {
@@ -389,11 +457,14 @@ pub(super) extern "C" fn record_error(error: u32) {
     current::<()>(|_| Err(error))
 }
 extern "C" fn get_error() -> u32 {
-    CURRENT.with_borrow(|bound| {
-        bound
-            .as_ref()
-            .map_or(0, |b| std::mem::take(&mut lock(&b.0.state).error))
-    })
+    let ptr = CURRENT_STATE.replace(null_mut());
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: exclusive ownership via `CURRENT_STATE`.
+    let err = std::mem::take(unsafe { &mut (*ptr).error });
+    CURRENT_STATE.set(ptr);
+    err
 }
 extern "C" fn patch_parameter(key: u32, value: i32) {
     current(|c| {
@@ -918,15 +989,7 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
             return Err(INVALID_VALUE);
         }
         // SAFETY: the caller supplies one 4 by 4 float matrix for the call.
-        let mut value = unsafe { data.cast::<[f32; 16]>().read_unaligned() };
-        if transpose != 0 {
-            for i in 0..4 {
-                for j in 0..i {
-                    value.swap(i * 4 + j, j * 4 + i);
-                }
-            }
-        }
-        ctx.uniform(location, &value)
+        unsafe { ctx.uniform_matrix4_ptr(location, transpose != 0, data) }
     })
 }
 const EXTENSIONS_STR: &std::ffi::CStr =

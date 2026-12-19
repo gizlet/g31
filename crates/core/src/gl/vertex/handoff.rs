@@ -73,6 +73,32 @@ pub(super) fn take_write_slot(
     (guard.leases.take(), guard.retired_ok)
 }
 
+pub(super) fn take_write_slot_ids(
+    slot: &WriteSlot,
+    ids: &[u64],
+) -> (Option<Vec<g31_linux::ImageWrite>>, Option<bool>) {
+    let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let retired = guard.retired_ok;
+    let Some(leases) = guard.leases.as_mut() else {
+        return (None, retired);
+    };
+    let mut matched = Vec::with_capacity(ids.len());
+    let mut keep = Vec::with_capacity(leases.len());
+    for w in leases.drain(..) {
+        if w.reservation().is_some_and(|r| ids.contains(&r)) {
+            matched.push(w);
+        } else {
+            keep.push(w);
+        }
+    }
+    if keep.is_empty() {
+        guard.leases = None;
+    } else {
+        *leases = keep;
+    }
+    ((!matched.is_empty()).then_some(matched), retired)
+}
+
 fn new_write_slot(leases: Option<Vec<g31_linux::ImageWrite>>) -> WriteSlot {
     Arc::new(Mutex::new(LeaseSlot {
         leases,
@@ -203,7 +229,7 @@ struct FboWork {
     write_slot: WriteSlot,
     held_slot: Option<WriteSlot>,
     deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])>,
-    deferred_reads: Mutex<Vec<(WriteSlot, Vec<g31_linux::Buffer>)>>,
+    deferred_reads: Mutex<Vec<(WriteSlot, Vec<g31_linux::Buffer>, Vec<u64>)>>,
     deferred_skip_ids: Vec<u64>,
     deferred_read_owned: Mutex<Vec<g31_linux::ImageWrite>>,
     fs_waits: Vec<WaitSource>,
@@ -232,7 +258,7 @@ struct MrtWork {
     write_slot: WriteSlot,
     held_slot: Option<WriteSlot>,
     deferred_war: Option<(WriteSlot, Vec<g31_linux::Buffer>)>,
-    deferred_reads: Mutex<Vec<(WriteSlot, Vec<g31_linux::Buffer>)>>,
+    deferred_reads: Mutex<Vec<(WriteSlot, Vec<g31_linux::Buffer>, Vec<u64>)>>,
     deferred_skip_ids: Vec<u64>,
     deferred_read_owned: Mutex<Vec<g31_linux::ImageWrite>>,
     fs_waits: Vec<WaitSource>,
@@ -306,7 +332,7 @@ fn put_rasters_buf(mut v: Vec<g31_linux::RasterState>) {
 }
 
 #[cfg(target_os = "linux")]
-fn ensure_worker_off_cpu(avoid_cpu: i32, last_avoid: &mut i32, lane: usize, allowed: &[usize]) {
+fn ensure_worker_off_cpu(avoid_cpu: i32, last_avoid: &mut i32, _lane: usize, allowed: &[usize]) {
     if avoid_cpu < 0 || allowed.len() < 2 {
         return;
     }
@@ -314,28 +340,24 @@ fn ensure_worker_off_cpu(avoid_cpu: i32, last_avoid: &mut i32, lane: usize, allo
     if avoid_cpu == *last_avoid && me != avoid_cpu {
         return;
     }
-    let n_cands = allowed.iter().filter(|&&c| c as i32 != avoid_cpu).count();
-    if n_cands == 0 {
-        return;
-    }
-    let pick = lane % n_cands;
-    if let Some(target) = allowed
-        .iter()
-        .rev()
-        .copied()
-        .filter(|&c| c as i32 != avoid_cpu)
-        .nth(pick)
-    {
-        if me != target as i32 {
-            // SAFETY: stack cpu_set_t with valid CPU index from initial process affinity.
-            unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_ZERO(&mut set);
-                libc::CPU_SET(target, &mut set);
-                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    // Allow all CPUs in `allowed` except the GL main thread's current CPU so
+    // the scheduler keeps workers off the GL thread without starving a worker
+    // behind another busy thread (e.g. an emulator thread) on a 1-CPU pin.
+    // SAFETY: stack cpu_set_t populated from valid CPUs in initial affinity.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        let mut any = false;
+        for &c in allowed {
+            if c as i32 != avoid_cpu {
+                libc::CPU_SET(c, &mut set);
+                any = true;
             }
         }
-        *last_avoid = avoid_cpu;
+        if any {
+            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            *last_avoid = avoid_cpu;
+        }
     }
 }
 
@@ -546,8 +568,8 @@ fn execute_fbo_work(
                 .deferred_read_owned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (src_slot, bufs) in pending_reads {
-                let (taken, retired_ok) = take_write_slot(&src_slot);
+            for (src_slot, bufs, ids) in pending_reads {
+                let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
                 if let Some(leases) = taken {
                     owned.extend(leases);
                 } else if retired_ok == Some(true) {
@@ -767,8 +789,8 @@ fn execute_mrt_work(
                 .deferred_read_owned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (src_slot, bufs) in pending_reads {
-                let (taken, retired_ok) = take_write_slot(&src_slot);
+            for (src_slot, bufs, ids) in pending_reads {
+                let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
                 if let Some(leases) = taken {
                     owned.extend(leases);
                 } else if retired_ok == Some(true) {
@@ -834,18 +856,18 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
         .spawn(move || {
             #[cfg(target_os = "linux")]
             if allowed.len() >= 2 {
-                let mut cands = allowed
-                    .iter()
-                    .rev()
-                    .copied()
-                    .filter(|&c| c as i32 != _init_avoid);
-                let pick = lane % 3;
-                if let Some(target) = cands.clone().nth(pick).or_else(|| cands.next()) {
-                    // SAFETY: valid CPU from process affinity mask.
-                    unsafe {
-                        let mut set: libc::cpu_set_t = std::mem::zeroed();
-                        libc::CPU_ZERO(&mut set);
-                        libc::CPU_SET(target, &mut set);
+                // SAFETY: valid CPUs from initial process affinity mask.
+                unsafe {
+                    let mut set: libc::cpu_set_t = std::mem::zeroed();
+                    libc::CPU_ZERO(&mut set);
+                    let mut any = false;
+                    for &c in &allowed {
+                        if c as i32 != _init_avoid {
+                            libc::CPU_SET(c, &mut set);
+                            any = true;
+                        }
+                    }
+                    if any {
                         let _ = libc::sched_setaffinity(
                             0,
                             std::mem::size_of::<libc::cpu_set_t>(),
@@ -1222,7 +1244,6 @@ impl Queue {
             let touches_held = p.extra_held.iter().any(|id| sampled.contains(id));
             if touches_held {
                 if p.held_slot.is_none()
-                    || p.held_deferred_steal
                     || p.wait_source().is_none()
                     || match_len >= match_idxs.len()
                 {
@@ -1238,11 +1259,7 @@ impl Queue {
                 match_idxs[match_len] = (idx, true);
                 match_len += 1;
             }
-            let touches = sampled.iter().any(|&id| p.outputs_contain(id));
-            if touches {
-                if p.leases_transferred {
-                    continue;
-                }
+            if !p.leases_transferred && sampled.iter().any(|&id| p.outputs_contain(id)) {
                 let produces_sampled = sampled.contains(&out.color)
                     || out.depth.is_some_and(|d| sampled.contains(&d))
                     || p.extra_outputs.iter().any(|id| sampled.contains(id));
@@ -1267,8 +1284,7 @@ impl Queue {
         if match_len == 0 {
             return ReadChain::AllRetired;
         }
-        let mut stolen: Vec<(usize, bool, Vec<g31_linux::ImageWrite>, WaitSource)> =
-            Vec::with_capacity(match_len);
+        let mut stolen: Vec<(usize, bool, Vec<g31_linux::ImageWrite>, WaitSource)> = Vec::new();
         let mut deferred: Vec<(usize, bool, WriteSlot, WaitSource)> = Vec::new();
         let mut retired: Vec<(usize, bool)> = Vec::new();
         for &(idx, from_held) in &match_idxs[..match_len] {
@@ -1352,7 +1368,11 @@ impl Queue {
             } else {
                 self.0[idx].write_slot.as_ref().unwrap()
             };
-            let (taken, retired_ok) = take_write_slot(slot);
+            let (taken, retired_ok) = if from_held && self.0[idx].held_deferred_steal {
+                take_write_slot_ids(slot, &self.0[idx].extra_held)
+            } else {
+                take_write_slot(slot)
+            };
             let Some(leases) = taken else {
                 if retired_ok == Some(true) {
                     // Producer already completed and released its lease; skip without stalling.
@@ -1454,6 +1474,14 @@ impl Queue {
         let mut owner_idx = None;
         let mut depth_holder_idx = None;
         for (idx, p) in self.0.iter().enumerate() {
+            if p.leases_transferred
+                && owner_idx.is_none()
+                && p.extra_held.is_empty()
+                && p.reads.is_empty()
+                && p.outputs.is_some_and(|o| o.file == next.file)
+            {
+                continue;
+            }
             let color_or_read_conflict = p.extra_held.contains(&next.color)
                 || next_extra.iter().any(|id| p.extra_held.contains(id))
                 || p.reads.contains(&next.color)
@@ -1468,7 +1496,6 @@ impl Queue {
                     && depth_holder_idx.is_none()
                     && p.outputs.is_some_and(|o| o.file == next.file)
                     && p.held_slot.is_some()
-                    && !p.held_deferred_steal
                     && p.wait_source().is_some()
                 {
                     depth_holder_idx = Some(idx);
@@ -1683,10 +1710,10 @@ impl Queue {
             return false;
         };
         for (idx, p) in self.0.iter().enumerate() {
-            if idx == h {
+            if idx == h || (idx < h && p.leases_transferred) {
                 continue;
             }
-            if !p.outputs_independent(next, next_extra) && !(idx < h && p.leases_transferred) {
+            if !p.outputs_independent(next, next_extra) {
                 return false;
             }
         }
@@ -1707,15 +1734,6 @@ impl Queue {
                 || next_extra.iter().any(|id| p.extra_held.contains(id))
         })?;
         if holder.fence.is_some() {
-            return None;
-        }
-        // Only defer-steal when `holder` will have no remaining `extra_held`
-        // leases after extracting `next`; otherwise a subsequent reader of
-        // another held texture would see `held_deferred_steal == true` and
-        // fall back to a full pipeline drain (`ReadChain::Cannot`).
-        if holder.extra_held.iter().any(|&id| {
-            id != next.color && next.depth != Some(id) && !next_extra.contains(&id)
-        }) {
             return None;
         }
         let wait_src = holder.wait_source()?;
@@ -1826,33 +1844,48 @@ impl Queue {
         if self.0.is_empty() {
             return Ok(());
         }
-        // Check every remaining pass even when the oldest is still active. A
-        // late failure cannot hide behind an unrelated outstanding pass.
-        // Fast path: skip `VecDeque::retain` shifting when nothing completed.
-        let mut any_done = false;
+        // Pop already-completed FIFO prefix in O(1), then scan the tail for
+        // out-of-order completion or errors so a late failure never hides.
         let mut first_err = None;
-        for pass in &self.0 {
-            match pass.token.poll() {
-                Ok(true) => any_done = true,
-                Ok(false) => {}
+        while let Some(front) = self.0.front() {
+            match front.token.poll() {
+                Ok(true) => {
+                    self.0.pop_front();
+                }
+                Ok(false) => break,
                 Err(e) => {
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
+                    break;
                 }
             }
         }
-        if any_done {
-            self.0.retain(|pass| match pass.token.poll() {
-                Ok(true) => false,
-                Ok(false) => true,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+        if self.0.len() > 1 && (count > 0 || gpu_draw::Running::any_failed() || self.active_len() >= MAX_INFLIGHT) {
+            let mut any_tail_done = false;
+            for pass in self.0.iter().skip(1) {
+                match pass.token.poll() {
+                    Ok(true) => any_tail_done = true,
+                    Ok(false) => {}
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
                     }
-                    true
                 }
-            });
+            }
+            if any_tail_done {
+                self.0.retain(|pass| match pass.token.poll() {
+                    Ok(true) => false,
+                    Ok(false) => true,
+                    Err(e) => {
+                        if first_err.is_none() {
+                            first_err = Some(e);
+                        }
+                        true
+                    }
+                });
+            }
         }
         match first_err {
             Some(e) => Err(e),
@@ -2714,7 +2747,7 @@ fn try_submit_offload(
                     if missing_buf {
                         break;
                     }
-                    def_reads.push((slot, bufs));
+                    def_reads.push((slot, bufs, ids));
                 }
                 if missing_buf {
                     drop(held_leases);
@@ -2767,7 +2800,12 @@ fn try_submit_offload(
     // via an owned `ImageWrite` lease (mirroring `submit_default_async`) so a
     // subsequent pass writing the same FBO can WAR-chain instead of stalling
     // on `ImageRead` retirement while gated on a server-wait fence.
-    if !sampled_ids.is_empty() && sampled_ids.len() <= 4 {
+    if !sampled_ids.is_empty()
+        && sampled_ids.len() <= 4
+        && sampled_ids
+            .iter()
+            .any(|id| !extra_held.contains(id) && !deferred_skip_ids.contains(id))
+    {
         for p in &c.inputs.pending {
             for s in [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
                 .into_iter()
@@ -3226,7 +3264,7 @@ fn try_submit_mrt_offload(
                     if missing_buf {
                         break;
                     }
-                    def_reads.push((slot, bufs));
+                    def_reads.push((slot, bufs, ids));
                 }
                 if missing_buf {
                     drop(held_leases);

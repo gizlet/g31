@@ -178,9 +178,13 @@ impl Submission {
     }
 }
 
+static ANY_RUNNING_FAILED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[derive(Debug)]
 struct RunningInner {
     state: std::sync::atomic::AtomicU8,
+    waiters: std::sync::atomic::AtomicU8,
     done: std::sync::Mutex<Option<bool>>,
     wake: std::sync::Condvar,
 }
@@ -188,20 +192,31 @@ struct RunningInner {
 #[derive(Debug)]
 pub(super) struct Running(Arc<RunningInner>);
 impl Running {
+    #[inline]
+    pub(super) fn any_failed() -> bool {
+        ANY_RUNNING_FAILED.load(Ordering::Acquire)
+    }
+
     pub(super) fn pair() -> (Self, impl FnOnce(bool) + Send + 'static) {
         let shared = Arc::new(RunningInner {
             state: std::sync::atomic::AtomicU8::new(0),
+            waiters: std::sync::atomic::AtomicU8::new(0),
             done: std::sync::Mutex::new(None),
             wake: std::sync::Condvar::new(),
         });
         (Self(shared.clone()), move |ok| {
-            let mut guard = shared.done.lock().unwrap_or_else(|e| e.into_inner());
-            *guard = Some(ok);
+            if !ok {
+                ANY_RUNNING_FAILED.store(true, Ordering::Release);
+            }
             shared
                 .state
-                .store(if ok { 1 } else { 2 }, Ordering::Release);
-            drop(guard);
-            shared.wake.notify_all();
+                .store(if ok { 1 } else { 2 }, Ordering::SeqCst);
+            if shared.waiters.load(Ordering::SeqCst) != 0 {
+                let mut guard = shared.done.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some(ok);
+                drop(guard);
+                shared.wake.notify_all();
+            }
         })
     }
     #[cfg(test)]
@@ -230,6 +245,16 @@ impl Running {
             2 => return Err(io::Error::other("graphics pass failed")),
             _ => {}
         }
+        self.0.waiters.fetch_add(1, Ordering::SeqCst);
+        let state = self.0.state.load(Ordering::SeqCst);
+        if state != 0 {
+            self.0.waiters.fetch_sub(1, Ordering::Release);
+            return if state == 1 {
+                Ok(())
+            } else {
+                Err(io::Error::other("graphics pass failed"))
+            };
+        }
         let guard = self
             .0
             .done
@@ -238,9 +263,17 @@ impl Running {
         let (value, _) = self
             .0
             .wake
-            .wait_timeout_while(guard, timeout, |v| v.is_none())
+            .wait_timeout_while(guard, timeout, |v| {
+                v.is_none() && self.0.state.load(Ordering::Acquire) == 0
+            })
             .map_err(|_| io::Error::other("interrupted graphics wait"))?;
-        if Self::result(*value)? {
+        self.0.waiters.fetch_sub(1, Ordering::Release);
+        let final_state = self.0.state.load(Ordering::Acquire);
+        if final_state == 1 {
+            Ok(())
+        } else if final_state == 2 {
+            Err(io::Error::other("graphics pass failed"))
+        } else if Self::result(*value)? {
             Ok(())
         } else {
             Err(io::ErrorKind::TimedOut.into())

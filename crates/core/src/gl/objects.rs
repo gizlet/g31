@@ -1452,6 +1452,56 @@ impl Binding {
         Ok(())
     }
 
+    /// Direct upload for `glUniformMatrix4fv` (count == 1) avoiding an
+    /// intermediate stack copy in the common non-transposed case.
+    ///
+    /// # Safety
+    /// `data` must be non-null and point to 16 readable `f32` values.
+    pub unsafe fn uniform_matrix4_ptr(
+        &self,
+        location: i32,
+        transpose: bool,
+        data: *const f32,
+    ) -> Result<()> {
+        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        if location == -1 {
+            return Ok(());
+        }
+        if location < 0 {
+            return Err(INVALID_OPERATION);
+        }
+        let bin = bin.graphics()?;
+        let elem = ((location as u32) >> 16) as usize;
+        let idx = ((location as u32) & 0xffff) as usize;
+        let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
+        if u.name.starts_with("gl_")
+            || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
+            || u.components != 16
+            || elem >= usize::from(u.array_len)
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let start = usize::from(u.word) + elem * 16;
+        let mut guard = lock(&bin.values);
+        let dst = &mut guard.numeric[start..start + 16];
+        if !transpose {
+            // SAFETY: caller verified `data` has 16 readable `f32`s.
+            unsafe {
+                std::ptr::copy_nonoverlapping(data, dst.as_mut_ptr(), 16);
+            }
+        } else {
+            // SAFETY: caller verified `data` has 16 readable `f32`s.
+            let mut value = unsafe { data.cast::<[f32; 16]>().read_unaligned() };
+            for i in 0..4 {
+                for j in 0..i {
+                    value.swap(i * 4 + j, j * 4 + i);
+                }
+            }
+            dst.copy_from_slice(&value);
+        }
+        Ok(())
+    }
+
     pub fn uniform_array(
         &self,
         location: i32,

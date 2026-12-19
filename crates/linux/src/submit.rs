@@ -1203,7 +1203,285 @@ impl Progress {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
+    // SAFETY: epoll_create1(EPOLL_CLOEXEC) returns a valid fd or -1.
+    let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if ep_raw < 0 {
+        retire_poll(wake, receiver, in_poll);
+        return;
+    }
+    // SAFETY: ep_raw >= 0 is a newly created epoll descriptor.
+    let epfd = unsafe { OwnedFd::from_raw_fd(ep_raw) };
+    let mut wake_ev = libc::epoll_event {
+        events: libc::EPOLLIN as u32,
+        u64: 0,
+    };
+    // SAFETY: epfd and wake.raw_fd() are valid live descriptors.
+    if unsafe {
+        libc::epoll_ctl(
+            epfd.as_raw_fd(),
+            libc::EPOLL_CTL_ADD,
+            wake.raw_fd(),
+            &mut wake_ev,
+        )
+    } < 0
+    {
+        retire_poll(wake, receiver, in_poll);
+        return;
+    }
+
+    struct Slot {
+        accepted: Accepted,
+        registered: bool,
+        in_dep_wait: bool,
+    }
+
+    let mut slots: Vec<Option<Slot>> = Vec::with_capacity(2 * MAX_PENDING);
+    let mut free: Vec<usize> = Vec::with_capacity(2 * MAX_PENDING);
+    let mut check: Vec<usize> = Vec::with_capacity(2 * MAX_PENDING);
+    let mut dep_waiters: Vec<usize> = Vec::with_capacity(MAX_PENDING);
+    let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
+    let mut live_count = 0usize;
+    let mut streams_count = 0usize;
+
+    let ep_add = |epfd: &OwnedFd, fd: std::os::fd::RawFd, idx: usize| -> bool {
+        let mut ev = libc::epoll_event {
+            events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+            u64: (idx + 1) as u64,
+        };
+        // SAFETY: epfd and fd are valid; ev is initialized on stack.
+        unsafe { libc::epoll_ctl(epfd.as_raw_fd(), libc::EPOLL_CTL_ADD, fd, &mut ev) == 0 }
+    };
+
+    let ep_rearm = |epfd: &OwnedFd, fd: std::os::fd::RawFd, idx: usize| -> bool {
+        let mut ev = libc::epoll_event {
+            events: (libc::EPOLLIN | libc::EPOLLONESHOT) as u32,
+            u64: (idx + 1) as u64,
+        };
+        // SAFETY: epfd and fd are valid; ev is initialized on stack.
+        unsafe { libc::epoll_ctl(epfd.as_raw_fd(), libc::EPOLL_CTL_MOD, fd, &mut ev) == 0 }
+    };
+
+    let insert = |mut accepted: Accepted,
+                  slots: &mut Vec<Option<Slot>>,
+                  free: &mut Vec<usize>,
+                  check: &mut Vec<usize>,
+                  live_count: &mut usize,
+                  streams_count: &mut usize,
+                  epfd: &OwnedFd| {
+        let idx = if let Some(i) = free.pop() {
+            i
+        } else {
+            let i = slots.len();
+            slots.push(None);
+            i
+        };
+        *live_count += 1;
+        if accepted.stream.is_some() {
+            *streams_count += 1;
+            slots[idx] = Some(Slot {
+                accepted,
+                registered: false,
+                in_dep_wait: false,
+            });
+            check.push(idx);
+            return;
+        }
+        let mut registered = false;
+        let mut needs_check = true;
+        if let Some(job) = accepted.job.as_mut()
+            && job.observed == Status::Active
+            && !job.fence.0.render.lost.load(Ordering::Acquire)
+            && !(job.buffers.is_empty() && Arc::strong_count(&job.fence.0) == 1)
+        {
+            if job.file.is_none() && job.export_attempts < 3 {
+                job.file = Fence::export(&job.fence).ok();
+                job.export_attempts += 1;
+            }
+            if let Some(fd) = job.file.as_ref()
+                && ep_add(epfd, fd.as_raw_fd(), idx)
+            {
+                registered = true;
+                needs_check = false;
+            }
+        }
+        slots[idx] = Some(Slot {
+            accepted,
+            registered,
+            in_dep_wait: false,
+        });
+        if needs_check {
+            check.push(idx);
+        }
+    };
+
+    loop {
+        if live_count == 0 {
+            let Ok(first) = receiver.recv() else { return };
+            insert(
+                first,
+                &mut slots,
+                &mut free,
+                &mut check,
+                &mut live_count,
+                &mut streams_count,
+                &epfd,
+            );
+        }
+        for job in receiver.try_iter() {
+            insert(
+                job,
+                &mut slots,
+                &mut free,
+                &mut check,
+                &mut live_count,
+                &mut streams_count,
+                &epfd,
+            );
+        }
+        while !check.is_empty() {
+            let mut any_done = false;
+            let mut cursor = 0usize;
+            while cursor < check.len() {
+                let idx = check[cursor];
+                cursor += 1;
+                let Some(slot) = slots[idx].as_mut() else {
+                    continue;
+                };
+                let is_stream = slot.accepted.stream.is_some();
+                if slot.accepted.advance() {
+                    if is_stream {
+                        streams_count -= 1;
+                    }
+                    slots[idx] = None;
+                    free.push(idx);
+                    live_count -= 1;
+                    any_done = true;
+                } else if let Some(job) = slot.accepted.job.as_ref() {
+                    if job.observed == Status::Active {
+                        if let Some(fd) = job.file.as_ref() {
+                            if !slot.registered {
+                                slot.registered = ep_add(&epfd, fd.as_raw_fd(), idx);
+                            } else {
+                                let _ = ep_rearm(&epfd, fd.as_raw_fd(), idx);
+                            }
+                        }
+                    } else if !slot.in_dep_wait {
+                        slot.in_dep_wait = true;
+                        dep_waiters.push(idx);
+                    }
+                }
+            }
+            check.clear();
+            if any_done && !dep_waiters.is_empty() {
+                for idx in dep_waiters.drain(..) {
+                    if let Some(slot) = slots[idx].as_mut() {
+                        slot.in_dep_wait = false;
+                        check.push(idx);
+                    }
+                }
+            }
+        }
+        if live_count == 0 {
+            continue;
+        }
+        let mut ms = 50i32;
+        if streams_count > 0 {
+            for slot in slots.iter().flatten() {
+                if let Some(stream) = slot.accepted.stream.as_deref() {
+                    ms = stream.poll_ms(ms);
+                }
+            }
+        }
+        if slots.iter().flatten().any(|s| {
+            s.accepted
+                .job
+                .as_ref()
+                .is_some_and(|j| j.observed == Status::Active && j.file.is_none())
+        }) {
+            ms = ms.min(2);
+        }
+        in_poll.store(true, Ordering::SeqCst);
+        let mut arrived = false;
+        while let Ok(job) = receiver.try_recv() {
+            insert(
+                job,
+                &mut slots,
+                &mut free,
+                &mut check,
+                &mut live_count,
+                &mut streams_count,
+                &epfd,
+            );
+            arrived = true;
+        }
+        if arrived {
+            in_poll.store(false, Ordering::Release);
+            continue;
+        }
+        // SAFETY: epfd is valid and events is a writable stack slice.
+        let ready = unsafe {
+            libc::epoll_wait(
+                epfd.as_raw_fd(),
+                events.as_mut_ptr(),
+                events.len() as i32,
+                ms,
+            )
+        };
+        in_poll.store(false, Ordering::Release);
+        if ready > 0 {
+            let mut woke = false;
+            for ev in &events[..ready as usize] {
+                if ev.u64 == 0 {
+                    wake.drain();
+                    woke = true;
+                } else {
+                    let idx = (ev.u64 - 1) as usize;
+                    if idx < slots.len() && slots[idx].is_some() {
+                        check.push(idx);
+                    }
+                }
+            }
+            if woke {
+                for (idx, slot) in slots.iter().enumerate() {
+                    if let Some(s) = slot
+                        && (s.accepted.stream.is_some()
+                            || s.accepted.job.as_ref().is_some_and(|j| {
+                                j.file.is_none()
+                                    || j.fence.0.render.lost.load(Ordering::Acquire)
+                                    || (j.buffers.is_empty() && Arc::strong_count(&j.fence.0) == 1)
+                            }))
+                    {
+                        check.push(idx);
+                    }
+                }
+            }
+        } else if ready == 0 {
+            for (idx, slot) in slots.iter().enumerate() {
+                if let Some(s) = slot
+                    && (s.accepted.stream.is_some()
+                        || !s.registered
+                        || s.accepted.job.as_ref().is_some_and(|j| {
+                            j.file.is_none()
+                                || j.observed != Status::Active
+                                || j.fence.0.render.lost.load(Ordering::Acquire)
+                                || (j.buffers.is_empty() && Arc::strong_count(&j.fence.0) == 1)
+                        }))
+                {
+                    check.push(idx);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn retire(wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
+    retire_poll(wake, receiver, in_poll);
+}
+
+fn retire_poll(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
     let mut jobs: Vec<(Accepted, bool)> = Vec::with_capacity(2 * MAX_PENDING);
     let mut fds = Vec::with_capacity(MAX_PENDING + 1);
     let mut fd_jobs: Vec<usize> = Vec::with_capacity(MAX_PENDING);

@@ -230,6 +230,12 @@ impl ImageWrite {
     pub fn owns(&self, output: &Buffer) -> bool {
         !self.completed && self.depth.is_none() && Arc::ptr_eq(&self.color, &output.0.image)
     }
+
+    pub fn reservation(&self) -> Option<u64> {
+        (!self.completed && self.depth.is_none())
+            .then(|| self.color.reservation.get().copied())
+            .flatten()
+    }
 }
 impl Drop for ImageWrite {
     fn drop(&mut self) {

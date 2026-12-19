@@ -59,10 +59,10 @@ fn a_poisoned_state_does_not_panic_on_final_release() {
         let owner = session(a);
         let retained = owner.upgrade().unwrap();
         let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _state = lock(&retained.state);
+            let _owner = lock(&retained.owner);
             panic!("injected failure with a live context");
         }));
-        assert!(failed.is_err() && retained.state.is_poisoned());
+        assert!(failed.is_err() && retained.owner.is_poisoned());
         drop(retained);
         destroy(a);
         assert!(owner.upgrade().is_none());

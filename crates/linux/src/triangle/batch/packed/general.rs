@@ -214,6 +214,39 @@ impl RawMesh {
         }
         let mut dst = dst_bytes.as_mut_ptr().cast::<u32>();
 
+        #[cfg(target_arch = "aarch64")]
+        #[inline(always)]
+        unsafe fn neon_u8n4(ptr: *const u8) -> std::arch::aarch64::uint32x4_t {
+            use std::arch::aarch64::*;
+            unsafe {
+                let raw = ptr.cast::<u32>().read_unaligned();
+                let b8 = vreinterpret_u8_u32(vdup_n_u32(raw));
+                let u16v = vget_low_u16(vmovl_u8(b8));
+                let u32v = vmovl_u16(u16v);
+                let fv = vcvtq_f32_u32(u32v);
+                let hi = vdupq_n_f32(f32::from_bits(0x3b80_8081));
+                let lo = vdupq_n_f32(f32::from_bits(0xaf7e_feff));
+                vreinterpretq_u32_f32(vfmaq_f32(vmulq_f32(fv, lo), fv, hi))
+            }
+        }
+
+        #[cfg(target_arch = "aarch64")]
+        #[inline(always)]
+        unsafe fn neon_i8n4(ptr: *const u8) -> std::arch::aarch64::uint32x4_t {
+            use std::arch::aarch64::*;
+            unsafe {
+                let raw = ptr.cast::<u32>().read_unaligned();
+                let b8 = vreinterpret_s8_u32(vdup_n_u32(raw));
+                let s16v = vget_low_s16(vmovl_s8(b8));
+                let s32v = vmovl_s16(s16v);
+                let fv = vcvtq_f32_s32(s32v);
+                let hi = vdupq_n_f32(f32::from_bits(0x3c01_0204));
+                let lo = vdupq_n_f32(f32::from_bits(0x2e01_0204));
+                let neg1 = vdupq_n_f32(-1.0);
+                vreinterpretq_u32_f32(vmaxq_f32(vfmaq_f32(vmulq_f32(fv, lo), fv, hi), neg1))
+            }
+        }
+
         #[inline(always)]
         unsafe fn pack_skin6_i8(
             p0: *const u8,
@@ -225,6 +258,24 @@ impl RawMesh {
             dst: *mut u32,
             one_bits: u32,
         ) {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                let x0 = p0.cast::<u32>().read_unaligned();
+                let y0 = p0.add(4).cast::<u32>().read_unaligned();
+                let z0 = p0.add(8).cast::<u32>().read_unaligned();
+                let x2 = p2.cast::<u32>().read_unaligned();
+                let y2 = p2.add(4).cast::<u32>().read_unaligned();
+                let v0 = vld1q_u32([x0, y0, z0, one_bits].as_ptr());
+                let v1 = neon_i8n4(p1);
+                let v2 = vld1q_u32([x2, y2, 0, one_bits].as_ptr());
+                let v3 = neon_u8n4(p3);
+                let v4 = neon_u8n4(p4);
+                let v5 = neon_u8n4(p5);
+                vst1q_u32_x4(dst, uint32x4x4_t(v0, v1, v2, v3));
+                vst1q_u32_x2(dst.add(16), uint32x4x2_t(v4, v5));
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             unsafe {
                 let x0 = p0.cast::<u32>().read_unaligned();
                 let y0 = p0.add(4).cast::<u32>().read_unaligned();
@@ -281,6 +332,43 @@ impl RawMesh {
             dst: *mut u32,
             one_bits: u32,
         ) {
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                use std::arch::aarch64::*;
+                let v0 = vld1q_u32(
+                    [
+                        p0.cast::<u32>().read_unaligned(),
+                        p0.add(4).cast::<u32>().read_unaligned(),
+                        p0.add(8).cast::<u32>().read_unaligned(),
+                        one_bits,
+                    ]
+                    .as_ptr(),
+                );
+                let v1 = vld1q_u32(
+                    [
+                        p1.cast::<u32>().read_unaligned(),
+                        p1.add(4).cast::<u32>().read_unaligned(),
+                        p1.add(8).cast::<u32>().read_unaligned(),
+                        one_bits,
+                    ]
+                    .as_ptr(),
+                );
+                let v2 = vld1q_u32(
+                    [
+                        p2.cast::<u32>().read_unaligned(),
+                        p2.add(4).cast::<u32>().read_unaligned(),
+                        0,
+                        one_bits,
+                    ]
+                    .as_ptr(),
+                );
+                let v3 = neon_u8n4(p3);
+                let v4 = neon_u8n4(p4);
+                let v5 = neon_u8n4(p5);
+                vst1q_u32_x4(dst, uint32x4x4_t(v0, v1, v2, v3));
+                vst1q_u32_x2(dst.add(16), uint32x4x2_t(v4, v5));
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             unsafe {
                 let v0 = [
                     p0.cast::<u32>().read_unaligned(),
@@ -360,13 +448,21 @@ impl RawMesh {
                         one_bits,
                     ],
                     RawAttrFmt::U8N4 => {
-                        let px = q.cast::<[u8; 4]>().read();
-                        [
-                            U8_NORM_BITS[px[0] as usize].to_le(),
-                            U8_NORM_BITS[px[1] as usize].to_le(),
-                            U8_NORM_BITS[px[2] as usize].to_le(),
-                            U8_NORM_BITS[px[3] as usize].to_le(),
-                        ]
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            std::arch::aarch64::vst1q_u32(dst, neon_u8n4(q));
+                            return;
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            let px = q.cast::<[u8; 4]>().read();
+                            [
+                                U8_NORM_BITS[px[0] as usize].to_le(),
+                                U8_NORM_BITS[px[1] as usize].to_le(),
+                                U8_NORM_BITS[px[2] as usize].to_le(),
+                                U8_NORM_BITS[px[3] as usize].to_le(),
+                            ]
+                        }
                     }
                     RawAttrFmt::I8N3 => [
                         I8_NORM_BITS[*q as usize].to_le(),
@@ -375,13 +471,21 @@ impl RawMesh {
                         one_bits,
                     ],
                     RawAttrFmt::I8N4 => {
-                        let px = q.cast::<[u8; 4]>().read();
-                        [
-                            I8_NORM_BITS[px[0] as usize].to_le(),
-                            I8_NORM_BITS[px[1] as usize].to_le(),
-                            I8_NORM_BITS[px[2] as usize].to_le(),
-                            I8_NORM_BITS[px[3] as usize].to_le(),
-                        ]
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            std::arch::aarch64::vst1q_u32(dst, neon_i8n4(q));
+                            return;
+                        }
+                        #[cfg(not(target_arch = "aarch64"))]
+                        {
+                            let px = q.cast::<[u8; 4]>().read();
+                            [
+                                I8_NORM_BITS[px[0] as usize].to_le(),
+                                I8_NORM_BITS[px[1] as usize].to_le(),
+                                I8_NORM_BITS[px[2] as usize].to_le(),
+                                I8_NORM_BITS[px[3] as usize].to_le(),
+                            ]
+                        }
                     }
                     RawAttrFmt::Const(c) => c,
                 };
@@ -999,5 +1103,79 @@ mod raw_tests {
         let v2_nrm_z = f32::from_le_bytes(out[2 * 96 + 16 + 8..2 * 96 + 16 + 12].try_into().unwrap());
         assert_eq!(v2_pos_x, 2.0);
         assert_eq!(v2_nrm_z, -1.0);
+    }
+
+    #[test]
+    fn raw_mesh_u8_i8_norm_is_bit_exact_across_all_256_values() {
+        let n_verts = 64usize;
+        let stride0 = 28usize;
+        let stride1 = 8usize;
+        let mut vbo0 = Vec::with_capacity(n_verts * stride0);
+        let mut vbo1 = Vec::with_capacity(n_verts * stride1);
+        for i in 0..n_verts {
+            let b0 = (i * 4) as u8;
+            let b1 = (i * 4 + 1) as u8;
+            let b2 = (i * 4 + 2) as u8;
+            let b3 = (i * 4 + 3) as u8;
+            // uv (0..8), col u8n4 (8..12), nrm i8n4 (12..16), pos f32x3 (16..28)
+            vbo0.extend_from_slice(&(i as f32).to_le_bytes());
+            vbo0.extend_from_slice(&(0.5f32).to_le_bytes());
+            vbo0.extend_from_slice(&[b0, b1, b2, b3]);
+            vbo0.extend_from_slice(&[b0, b1, b2, b3]);
+            vbo0.extend_from_slice(&(i as f32).to_le_bytes());
+            vbo0.extend_from_slice(&(0.0f32).to_le_bytes());
+            vbo0.extend_from_slice(&(1.0f32).to_le_bytes());
+            vbo1.extend_from_slice(&[b3, b2, b1, b0, b0, b2, b1, b3]);
+        }
+        let mut raw_indices = Vec::new();
+        for i in 0..3u16 {
+            raw_indices.extend_from_slice(&i.to_le_bytes());
+        }
+        let (_stride, index_offset, input_bytes) =
+            GeneralMesh::staged_layout(n_verts, 3, 6).unwrap();
+        let mut attrs = [RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        }; 8];
+        attrs[0] = RawAttrSpec { fmt: RawAttrFmt::F32_3, buf_idx: 0, offset: 16, stride: stride0 };
+        attrs[1] = RawAttrSpec { fmt: RawAttrFmt::I8N4, buf_idx: 0, offset: 12, stride: stride0 };
+        attrs[2] = RawAttrSpec { fmt: RawAttrFmt::F32_2, buf_idx: 0, offset: 0, stride: stride0 };
+        attrs[3] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 8, stride: stride0 };
+        attrs[4] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 0, stride: stride1 };
+        attrs[5] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 4, stride: stride1 };
+        let raw = RawMesh {
+            bufs: vec![RawBuf::Owned(vbo0), RawBuf::Owned(vbo1)],
+            raw_indices: RawBuf::Owned(raw_indices),
+            min_id: 0,
+            unique: Vec::new(),
+            attrs,
+            n_attrs: 6,
+            n_verts,
+            indices_len: 3,
+            index_offset,
+            input_bytes,
+        };
+        let mut out = vec![0u8; input_bytes];
+        raw.write_into(&mut out).unwrap();
+        for i in 0..n_verts {
+            let base = i * 96;
+            for lane in 0..4 {
+                let byte = (i * 4 + lane) as usize;
+                let got_i8 = u32::from_le_bytes(
+                    out[base + 16 + lane * 4..base + 16 + lane * 4 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                let got_u8 = u32::from_le_bytes(
+                    out[base + 48 + lane * 4..base + 48 + lane * 4 + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(got_i8, I8_NORM_BITS[byte], "i8 mismatch at byte {byte}");
+                assert_eq!(got_u8, U8_NORM_BITS[byte], "u8 mismatch at byte {byte}");
+            }
+        }
     }
 }

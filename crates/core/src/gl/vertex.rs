@@ -176,10 +176,18 @@ impl Bytes {
                     self.overlays.remove(i);
                     self.overlay_bytes -= ov_len;
                 } else {
-                    // Partial overlap: materialize the old overlay into `data`
-                    // before removing it so non-overwritten edges survive.
+                    // Partial overlap: materialize only the non-overwritten
+                    // prefix/suffix of the old overlay into `data`.
                     let (st, buf) = self.overlays.remove(i);
-                    self.data[st..st + ov_len].copy_from_slice(buf.as_slice());
+                    let slice = buf.as_slice();
+                    if from > st {
+                        let keep = from - st;
+                        self.data[st..from].copy_from_slice(&slice[..keep]);
+                    }
+                    if end < ov_end {
+                        let off = end - st;
+                        self.data[end..ov_end].copy_from_slice(&slice[off..]);
+                    }
                     self.overlay_bytes -= ov_len;
                 }
             }
@@ -3100,7 +3108,7 @@ impl ChainedWrite {
             .as_ref()
             .map(|a| a.lock().unwrap_or_else(|e| e.into_inner()));
         for dr in pending {
-            let (taken, retired_ok) = handoff::take_write_slot(&dr.slot);
+            let (taken, retired_ok) = handoff::take_write_slot_ids(&dr.slot, &dr.ids);
             if let Some(leases) = taken {
                 owned.extend(leases);
                 if let Some(ids_out) = ids_guard.as_mut() {
