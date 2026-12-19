@@ -1704,6 +1704,7 @@ impl<'a> Plan<'a> {
             instanced: bool,
             idvs_ok: bool,
             has_tex: bool,
+            is_compact: bool,
         }
         let mut tpl_keys: [TplKey; 16] = [TplKey {
             idx: 0,
@@ -1713,6 +1714,7 @@ impl<'a> Plan<'a> {
             instanced: false,
             idvs_ok: false,
             has_tex: false,
+            is_compact: false,
         }; 16];
         let mut tpl_len = 0usize;
         let mut rec = [0u8; GEOMETRY_BYTES];
@@ -1803,6 +1805,7 @@ impl<'a> Plan<'a> {
             let cur_prog = item.program as *const Program as usize;
             let cur_mesh = lists.block(i).ok().and_then(|b| b.general_mesh);
             let cur_inst = cur_mesh.is_some_and(|m| m.instances > 1);
+            let cur_is_compact = cur_mesh.is_some_and(|m| m.compact.is_some());
             let cur_idvs_ok = cur_mesh.is_some_and(|m| m.indices > 0 && m.idvs_aligned());
             let cur_fpk = self.forward_pixels(i);
             let wants_idvs = use_idvs(item.program, state.cull_front || state.cull_back) && cur_idvs_ok;
@@ -1820,6 +1823,7 @@ impl<'a> Plan<'a> {
                             && k.fpk == cur_fpk
                             && k.instanced == cur_inst
                             && k.idvs_ok == wants_idvs
+                            && (!k.is_compact || cur_is_compact)
                             && same_fixed_state(&self.states[k.idx], &state)
                     })
                     .map(|(ti, k)| (ti, k.idx, true))
@@ -1834,6 +1838,7 @@ impl<'a> Plan<'a> {
                                         && k.size == item.triangle.size
                                         && k.instanced == cur_inst
                                         && k.idvs_ok == wants_idvs
+                                        && (!k.is_compact || cur_is_compact)
                                         && same_base_state(&self.states[k.idx], &state)
                                         && !g31_bifrost::raster::ColorState {
                                             blend: self.states[k.idx].blend,
@@ -2040,6 +2045,7 @@ impl<'a> Plan<'a> {
                         instanced: cur_inst,
                         idvs_ok: wants_idvs,
                         has_tex: self.textures[i].is_some(),
+                        is_compact: cur_is_compact,
                     };
                     tpl_len += 1;
                 }
@@ -2074,21 +2080,27 @@ impl<'a> Plan<'a> {
                             );
                     }
                 }
-                if lists
-                    .block(i)?
-                    .general_mesh
-                    .is_some_and(|m| m.instances > 1)
-                {
-                    dst_slice[base_off + triangle::VARYING_DATA
-                        ..base_off + triangle::VARYING_DATA + 192]
-                        .copy_from_slice(
-                            &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + 192],
-                        );
-                    dst_slice[base_off + triangle::EXTENDED_INPUT
-                        ..base_off + triangle::EXTENDED_INPUT + 32]
-                        .copy_from_slice(
-                            &rec[triangle::EXTENDED_INPUT..triangle::EXTENDED_INPUT + 32],
-                        );
+                if let Some(m) = cur_mesh {
+                    if m.instances > 1 {
+                        dst_slice[base_off + triangle::VARYING_DATA
+                            ..base_off + triangle::VARYING_DATA + 192]
+                            .copy_from_slice(
+                                &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + 192],
+                            );
+                        dst_slice[base_off + triangle::EXTENDED_INPUT
+                            ..base_off + triangle::EXTENDED_INPUT + 32]
+                            .copy_from_slice(
+                                &rec[triangle::EXTENDED_INPUT..triangle::EXTENDED_INPUT + 32],
+                            );
+                    } else if m.compact.is_some() {
+                        let (table, len) = if m.attrs > 4 {
+                            (triangle::EXTENDED_VERTICES, 64)
+                        } else {
+                            (triangle::EXTENDED_INPUT, 32)
+                        };
+                        dst_slice[base_off + table..base_off + table + len]
+                            .copy_from_slice(&rec[table..table + len]);
+                    }
                 }
                 if vs_push_len > 0 {
                     let nb = vs_push_len * 4;
@@ -2253,6 +2265,7 @@ impl<'a> Plan<'a> {
                         instanced: cur_inst,
                         idvs_ok: wants_idvs,
                         has_tex: self.textures[i].is_some(),
+                        is_compact: cur_is_compact,
                     };
                     tpl_len += 1;
                 }
@@ -2734,6 +2747,7 @@ impl<'a> Plan<'a> {
                     instanced: cur_inst,
                     idvs_ok: wants_idvs,
                     has_tex: self.textures[i].is_some(),
+                    is_compact: cur_is_compact,
                 };
                 tpl_len += 1;
             } else if templates.len() < 16 {
@@ -2746,6 +2760,7 @@ impl<'a> Plan<'a> {
                     instanced: cur_inst,
                     idvs_ok: wants_idvs,
                     has_tex: self.textures[i].is_some(),
+                    is_compact: cur_is_compact,
                 };
                 tpl_len += 1;
             }
@@ -3599,6 +3614,11 @@ impl Device {
             fs_waits.extend_from_slice(plan.fs_waits);
             fs_waits.extend(deferred_waits.iter());
             let bt5 = bt0.map(|_| std::time::Instant::now());
+            static PASS_SYNC_ON: OnceLock<bool> = OnceLock::new();
+            static PASS_SYNC_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let pass_sync = *PASS_SYNC_ON.get_or_init(|| std::env::var_os("G31_PASS_SYNC").is_some());
+            let _sync_guard = pass_sync.then(|| PASS_SYNC_MU.lock().unwrap_or_else(|e| e.into_inner()));
+            let sync_t0 = pass_sync.then(std::time::Instant::now);
             let finish = self.submit_graphics_pair_waits(
                 geometry.gpu_va(),
                 vt_slice,
@@ -3609,6 +3629,13 @@ impl Device {
                 inputs,
                 &fs_waits,
             )?;
+            let gpu_us = if let Some(st) = sync_t0 {
+                let _ = finish.wait(std::time::Duration::from_secs(2));
+                Some(st.elapsed().as_micros())
+            } else {
+                None
+            };
+            drop(_sync_guard);
             let bt6 = bt0.map(|_| std::time::Instant::now());
             drop(deferred_guard);
             if let Some((_, depth_key)) = &crc_binding {
@@ -3616,6 +3643,26 @@ impl Device {
             }
             let code_hit = cache.code_hit();
             cache.publish(&geometry, &fragment, code, heap, &finish);
+            if pass_sync {
+                static PP_T0: OnceLock<std::time::Instant> = OnceLock::new();
+                static PP_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let sec = PP_T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+                if sec == 25 && PP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
+                    let head = plan.draws[0].triangle;
+                    let p0 = plan.draws[0].program;
+                    let max_fs_tup = plan.draws.iter().map(|d| d.program.fragment_tuples()).max().unwrap_or(0);
+                    let max_vs_b = plan.draws.iter().map(|d| d.program.fragment_entry()).max().unwrap_or(0);
+                    let max_fs_b = plan.draws.iter().map(|d| d.program.fragment_end().saturating_sub(d.program.fragment_entry())).max().unwrap_or(0);
+                    let any_blend = plan.states.iter().any(|s| s.blend != g31_bifrost::raster::BlendMode::Replace);
+                    let any_depth = plan.states.iter().any(|s| s.depth.is_some());
+                    let n_progs = plan.code_programs.len();
+                    eprintln!("PASS_P out={} {}x{} dr={} sz={} lay={:?} z={} szs={} crc={} bl={} dp={} np={} p0={} vsB={} fsB={} fsT={} gpu_us={}",
+                        dst.reservation_id(), head.size[0], head.size[1], plan.draws.len(), size,
+                        plan.color_layout, plan.depth.is_some(), plan.store_zs, crc_binding.is_some(),
+                        any_blend, any_depth, n_progs, p0.id(), max_vs_b, max_fs_b, max_fs_tup,
+                        gpu_us.unwrap_or(0));
+                }
+            }
             if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) =
                 (bt0, bt1, bt2, bt3, bt4, bt5, bt6)
             {

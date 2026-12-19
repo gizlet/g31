@@ -1246,10 +1246,9 @@ impl Arrays {
             return Ok(None);
         };
         if !cfg!(any(test, debug_assertions))
-            && !all_static
             && instances == 1
             && n_verts >= 16
-            && input_bytes >= 2048
+            && (all_static || input_bytes >= 2048)
             && !super::super::indexed::strict_audit()
             && (0..n_attrs).all(|s| !inputs[s].is_some_and(|(a, _)| a.integer))
             && let Some(raw_mesh) = try_build_raw_mesh(
@@ -1264,9 +1263,73 @@ impl Arrays {
                 &idx_src,
                 index_offset,
                 input_bytes,
+                !all_static,
             )?
         {
+            let mut versions = [0u64; 8];
+            if all_static {
+                for slot in 0..n_attrs {
+                    if enabled[slot] {
+                        versions[slot] = guards[slot_store[slot]].as_ref().unwrap().version;
+                    }
+                }
+            }
             drop(guards);
+            if all_static {
+                let buffers =
+                    std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
+                let mut cache = array.general_mesh_cache.borrow_mut();
+                let entry = CachedGeneralMesh {
+                    attr_count,
+                    loc,
+                    index,
+                    first,
+                    count,
+                    instances,
+                    mode,
+                    restart,
+                    base_vertex,
+                    element: element_info.map(|(el, _, _)| Arc::downgrade(el)),
+                    element_version: element_info.map_or(0, |(_, v, _)| v),
+                    enabled,
+                    constants,
+                    attrs: attr_meta,
+                    buffers,
+                    versions,
+                    mesh: raw_mesh.clone(),
+                };
+                if let Some(existing) = cache.iter_mut().find(|e| {
+                    e.attr_count == attr_count
+                        && e.loc[..n_attrs] == loc[..n_attrs]
+                        && e.index == index
+                        && e.first == first
+                        && e.count == count
+                        && e.instances == instances
+                        && e.mode == mode
+                        && e.restart == restart
+                        && e.base_vertex == base_vertex
+                        && e.element.as_ref().map(Weak::as_ptr)
+                            == element_info.map(|(el, _, _)| Arc::as_ptr(el))
+                        && (0..n_attrs).all(|s| {
+                            e.enabled[s] == enabled[s]
+                                && if enabled[s] {
+                                    e.attrs[s] == attr_meta[s]
+                                        && e.buffers[s].as_ref().map(Weak::as_ptr)
+                                            == inputs[s].map(|(_, b)| Arc::as_ptr(b))
+                                } else {
+                                    e.constants[s].map(f32::to_bits)
+                                        == constants[s].map(f32::to_bits)
+                                }
+                        })
+                }) {
+                    *existing = entry;
+                } else {
+                    if cache.len() >= 256 {
+                        cache.remove(0);
+                    }
+                    cache.push(entry);
+                }
+            }
             return Ok(Some(raw_mesh));
         }
         // Preserve zero-copy VBO overlays for small inline draws (`< 16` verts
@@ -1823,6 +1886,7 @@ fn try_build_raw_mesh(
     idx_src: &IndexSource<'_>,
     index_offset: usize,
     input_bytes: usize,
+    inline_staged: bool,
 ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
     use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
     if matches!(idx_src, IndexSource::EboPrefix { .. }) {
@@ -2083,7 +2147,7 @@ fn try_build_raw_mesh(
             };
         }
     }
-    let raw = RawMesh {
+    let mut raw = RawMesh {
         bufs,
         raw_indices,
         min_id,
@@ -2094,8 +2158,13 @@ fn try_build_raw_mesh(
         indices_len: idx_src.len(),
         index_offset,
         input_bytes,
+        compact: None,
     };
-    match g31_linux::GeneralMesh::new_raw(raw, first_tri) {
+    raw.enable_compact();
+    if !inline_staged && raw.compact.is_none_or(|c| usize::from(c.stride) >= n_attrs * 16) {
+        return Ok(None);
+    }
+    match g31_linux::GeneralMesh::new_raw_with_mode(raw, first_tri, inline_staged) {
         Ok(mesh) => Ok(Some(Arc::new(mesh))),
         Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Err(OUT_OF_MEMORY),
         Err(_) => Ok(None),

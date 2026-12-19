@@ -217,7 +217,7 @@ impl Plan {
         // texture is not a renderable texture attachment in this profile.
         let src = match &self.read.image.source {
             Source::Rendered(p) => p.local(device)?,
-            _ => image_plane(&self.read.image, device, false)?,
+            _ => image_plane(&self.read.image, device)?,
         };
         let mut initialize = true;
         let dst = if let Some(Source::External(image)) = self
@@ -230,8 +230,7 @@ impl Plan {
             initialize = false;
             Plane::imported(image)?.local(device)?
         } else {
-            let allow_tiled = !lock(&self.slot).immutable
-                && !matches!(self.internal, SRGB8 | SRGB8_ALPHA8)
+            let allow_tiled = !matches!(self.internal, SRGB8 | SRGB8_ALPHA8)
                 && word_type(self.internal).is_none();
             let dst = Plane::texture_with_layout(device, self.size, &self.budget, allow_tiled)?;
             if let Some(old) = self.preserved(area) {

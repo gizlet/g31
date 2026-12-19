@@ -637,6 +637,61 @@ impl Layout {
 ///
 /// Immutable interleaved vertex attributes (and optional `u16` indices) live
 /// in a persistent GPU buffer (`inputs_gpu`), while writable vertex shader
+/// Hardware vertex attribute format for native Bifrost v7 `MALI_ATTRIBUTE` fetch.
+/// Each format returns a `vec4<f32>` to the vertex shader via `LD_ATTR`, with
+/// missing lanes filled by hardware swizzle (`(0, 0, 1)` via `RGB1`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AttrFormat {
+    R32F,
+    Rg32F,
+    Rgb32F,
+    Rgba32F,
+    Rgb8Unorm,
+    Rgba8Unorm,
+    Rgb8Snorm,
+    Rgba8Snorm,
+}
+
+impl AttrFormat {
+    pub const fn bytes(self) -> usize {
+        match self {
+            Self::R32F | Self::Rgba8Unorm | Self::Rgba8Snorm => 4,
+            Self::Rg32F => 8,
+            Self::Rgb32F => 12,
+            Self::Rgba32F => 16,
+            Self::Rgb8Unorm | Self::Rgb8Snorm => 3,
+        }
+    }
+
+    pub const fn word0(self, buf_idx: u32) -> u32 {
+        // Mesa 26.2.8 pan_format.c / v7.xml format indices and channel orders.
+        // RGB1 = 16 fills missing lanes with (0, 0, 1); RGBA = 0 reads all 4.
+        const RGB1: u32 = 16;
+        const RGBA: u32 = 0;
+        let (fmt, order) = match self {
+            Self::R32F => (167, RGB1),
+            Self::Rg32F => (175, RGB1),
+            Self::Rgb32F => (183, RGB1),
+            Self::Rgba32F => (191, RGBA),
+            Self::Rgb8Unorm => (179, RGB1),
+            Self::Rgba8Unorm => (187, RGBA),
+            Self::Rgb8Snorm => (115, RGB1),
+            Self::Rgba8Snorm => (123, RGBA),
+        };
+        (fmt << 22) | (order << 10) | (1 << 9) | buf_idx
+    }
+}
+
+/// Native compact interleaved vertex attribute layout (`instances == 1`).
+/// Allows Bifrost hardware `LD_ATTR` to fetch compact `f32`/`u8n`/`i8n` vertex
+/// streams directly instead of expanding every attribute to 16-byte `RGBA32F`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactAttrs {
+    pub stride: u16,
+    pub formats: [AttrFormat; 8],
+    pub offsets: [u16; 8],
+}
+
 /// outputs (positions + varyings) live in the per-frame geometry BO (`outputs_gpu`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeneralMeshLayout {
@@ -647,6 +702,7 @@ pub struct GeneralMeshLayout {
     pub attrs: u8,
     pub inst_mask: u8,
     pub streams: u8,
+    pub compact: Option<CompactAttrs>,
 }
 
 impl GeneralMeshLayout {
@@ -703,7 +759,25 @@ impl GeneralMeshLayout {
             attrs,
             inst_mask,
             streams,
+            compact: None,
         })
+    }
+
+    pub fn with_compact(mut self, compact: CompactAttrs) -> Result<Self, Error> {
+        if self.instances != 1 || self.inst_mask != 0 || compact.stride == 0 {
+            return Err(Error::InvalidTarget);
+        }
+        let stride = usize::from(compact.stride);
+        for s in 0..usize::from(self.attrs) {
+            let end = usize::from(compact.offsets[s])
+                .checked_add(compact.formats[s].bytes())
+                .ok_or(Error::InvalidExtent)?;
+            if end > stride {
+                return Err(Error::InvalidExtent);
+            }
+        }
+        self.compact = Some(compact);
+        Ok(self)
     }
 
     pub const fn vert_attrs(self) -> usize {
@@ -723,7 +797,10 @@ impl GeneralMeshLayout {
     }
 
     pub const fn stride(self) -> usize {
-        self.vert_attrs() * 16
+        match self.compact {
+            Some(c) => c.stride as usize,
+            None => self.vert_attrs() * 16,
+        }
     }
 
     pub const fn inst_stride(self) -> usize {
@@ -824,6 +901,18 @@ impl GeneralMeshLayout {
             double(b, INPUT_BUFFER, inputs_gpu | 1);
             word(b, INPUT_BUFFER + 8, self.stride() as u32);
             word(b, INPUT_BUFFER + 12, self.vertex_bytes() as u32);
+            if let Some(c) = self.compact {
+                let table = if self.attrs > 4 {
+                    EXTENDED_VERTICES
+                } else {
+                    EXTENDED_INPUT
+                };
+                double(b, 136, gpu + table as u64);
+                for s in 0..usize::from(self.attrs) {
+                    word(b, table + 8 * s, c.formats[s].word0(0));
+                    word(b, table + 8 * s + 4, u32::from(c.offsets[s]));
+                }
+            }
         } else {
             let shift = self.vertices.next_power_of_two().ilog2();
             let invocation = (self.vertices - 1) as u64 | (((self.instances - 1) as u64) << shift);
@@ -947,5 +1036,92 @@ impl GeneralMeshLayout {
         word(b, super::VS + 48, preload | (1 << 10) | (1 << 11));
         word(b, super::VS + 52, preload);
         double(b, super::VS + 56, var_va);
+    }
+}
+
+#[cfg(test)]
+mod compact_tests {
+    use super::*;
+
+    #[test]
+    fn compact_attr_formats_and_bind_split_fast() {
+        assert_eq!(AttrFormat::R32F.word0(0), (167 << 22) | (16 << 10) | (1 << 9));
+        assert_eq!(AttrFormat::Rg32F.word0(0), (175 << 22) | (16 << 10) | (1 << 9));
+        assert_eq!(AttrFormat::Rgb32F.word0(0), (183 << 22) | (16 << 10) | (1 << 9));
+        assert_eq!(AttrFormat::Rgba32F.word0(0), (191 << 22) | (1 << 9));
+        assert_eq!(AttrFormat::Rgb8Unorm.word0(0), (179 << 22) | (16 << 10) | (1 << 9));
+        assert_eq!(AttrFormat::Rgba8Unorm.word0(0), (187 << 22) | (1 << 9));
+        assert_eq!(AttrFormat::Rgb8Snorm.word0(0), (115 << 22) | (16 << 10) | (1 << 9));
+        assert_eq!(AttrFormat::Rgba8Snorm.word0(0), (123 << 22) | (1 << 9));
+
+        // PPSSPP skin6_i8 layout: 36 bytes/vert instead of 96 bytes/vert.
+        let compact = CompactAttrs {
+            stride: 36,
+            formats: [
+                AttrFormat::Rgb32F,
+                AttrFormat::Rgba8Snorm,
+                AttrFormat::Rg32F,
+                AttrFormat::Rgba8Unorm,
+                AttrFormat::Rgba8Unorm,
+                AttrFormat::Rgba8Unorm,
+                AttrFormat::Rgba32F,
+                AttrFormat::Rgba32F,
+            ],
+            offsets: [0, 12, 16, 24, 28, 32, 0, 0],
+        };
+        let layout = GeneralMeshLayout::new(100, 180, 6, 2)
+            .unwrap()
+            .with_compact(compact)
+            .unwrap();
+        assert_eq!(layout.stride(), 36);
+        assert_eq!(layout.vertex_bytes(), 3600);
+        assert_eq!(layout.index_offset(), 3648);
+        assert_eq!(layout.input_bytes(), 3648 + 360);
+
+        // Out-of-bounds offset must be rejected.
+        let mut bad = compact;
+        bad.offsets[5] = 34; // 34 + 4 = 38 > 36
+        assert!(GeneralMeshLayout::new(100, 180, 6, 2).unwrap().with_compact(bad).is_err());
+
+        // bind_split_fast writes compact table at EXTENDED_VERTICES (6 attrs > 4).
+        let mut rec = [0u8; GEOMETRY_BYTES];
+        let gpu = 0x1000_0000u64;
+        let inputs = 0x2000_0000u64;
+        let outputs = 0x3000_0000u64;
+        layout.bind_split_fast(&mut rec, gpu, inputs, outputs);
+        assert_eq!(
+            u64::from_le_bytes(rec[136..144].try_into().unwrap()),
+            gpu + EXTENDED_VERTICES as u64
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[INPUT_BUFFER + 8..INPUT_BUFFER + 12].try_into().unwrap()),
+            36
+        );
+        assert_eq!(
+            u32::from_le_bytes(rec[INPUT_BUFFER + 12..INPUT_BUFFER + 16].try_into().unwrap()),
+            3600
+        );
+        for s in 0..6 {
+            let w0 = u32::from_le_bytes(
+                rec[EXTENDED_VERTICES + 8 * s..EXTENDED_VERTICES + 8 * s + 4]
+                    .try_into()
+                    .unwrap(),
+            );
+            let w1 = u32::from_le_bytes(
+                rec[EXTENDED_VERTICES + 8 * s + 4..EXTENDED_VERTICES + 8 * s + 8]
+                    .try_into()
+                    .unwrap(),
+            );
+            assert_eq!(w0, compact.formats[s].word0(0));
+            assert_eq!(w1, u32::from(compact.offsets[s]));
+        }
+
+        // bind_idvs_fast moves vdraw (64..192) -> (256..384), preserving attr table ptr at 328..336.
+        let mut idvs_rec = [0u8; GEOMETRY_BYTES];
+        layout.bind_idvs_fast(&mut idvs_rec, gpu, inputs, outputs, 0x4000, 0x5000);
+        assert_eq!(
+            u64::from_le_bytes(idvs_rec[328..336].try_into().unwrap()),
+            gpu + EXTENDED_VERTICES as u64
+        );
     }
 }

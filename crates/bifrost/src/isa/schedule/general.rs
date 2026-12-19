@@ -3691,8 +3691,19 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         for j in i..=last_use {
             busy |= b.alu[j].reg_mask() | (1u64 << b.alu[j].dst);
         }
-        // Keep FP16-compatible low registers (`< 16`) in `0..16`.
-        let pool = if d < 16 { 0xffffu64 } else { narrow_pool };
+        // Keep FP16 instructions' registers in `0..16`; FP32/INT32 ops can use
+        // the full 28-register narrow pool (`r0..15 | r48..59`).
+        let is_f16 = |k: AluKind| {
+            matches!(
+                k,
+                AluKind::FmaV2F16 | AluKind::FMulV2F16 | AluKind::FAddV2F16
+            )
+        };
+        let needs_low = is_f16(b.alu[i].kind)
+            || b.alu[(i + 1)..=last_use]
+                .iter()
+                .any(|u| (u.reg_mask() & d_bit) != 0 && is_f16(u.kind));
+        let pool = if needs_low { 0xffffu64 } else { narrow_pool };
         let mut cands = pool & !busy;
         let mut best: Option<(u8, Option<usize>)> = None;
         while cands != 0 {
@@ -3985,6 +3996,135 @@ fn sink_fma_into_load_blocks(blocks: &mut [Block]) -> bool {
     any_moved
 }
 
+/// Hoist independent FMA-capable instructions from ALU-heavy blocks up into
+/// preceding straight-line pure async load blocks that have spare FMA slots
+/// (e.g. `ClampIndex` / `IMul` into earlier `IAdd + LoadUniform` clauses).
+fn hoist_fma_into_prev_load_blocks(blocks: &mut [Block]) -> bool {
+    let nb = blocks.len();
+    if nb < 2 {
+        return false;
+    }
+    let mut any_moved = false;
+    for _pass in 0..3 {
+        let mut moved_this_pass = false;
+        for k in 1..nb {
+            if !blocks[k].labels.is_empty() || blocks[k].alu.is_empty() {
+                continue;
+            }
+            let Some(prev_tail) = blocks[k - 1].tail else {
+                continue;
+            };
+            if !is_pure_async_load(prev_tail) || blocks[k - 1].alu.len() >= 5 {
+                continue;
+            }
+            let (cur_add, cur_fma) = block_add_and_fma_counts(&blocks[k]);
+            let cur_surplus = cur_fma.saturating_sub(cur_add);
+            if cur_surplus == 0 {
+                continue;
+            }
+            let (prev_add, prev_fma) = block_add_and_fma_counts(&blocks[k - 1]);
+            let prev_spare = prev_add.saturating_sub(prev_fma);
+            let max_room = 6usize.saturating_sub(blocks[k - 1].alu.len());
+            let budget = cur_surplus.min(prev_spare).min(max_room);
+            if budget == 0 {
+                continue;
+            }
+            // Count ADD slots in `blocks[k - 1]` that do not already consume a
+            // non-Const FAU bank (e.g. `IAdd(reg, Const)` shares `ConstSlot` with
+            // another 32-bit Const, whereas `LoadUniform` uses `Uniform` FAU).
+            let mut prev_const_slots = blocks[k - 1]
+                .alu
+                .iter()
+                .filter(|a| {
+                    a.kind.pipe() == Pipe::AddOnly
+                        && a.srcs()
+                            .iter()
+                            .all(|s| matches!(s, Src::Reg(_) | Src::Lit(_)))
+                })
+                .count();
+            // Subtract Lit-using FMA ops already sitting in `blocks[k - 1]`.
+            let existing_const_fma = blocks[k - 1]
+                .alu
+                .iter()
+                .filter(|a| {
+                    a.kind.can_fma()
+                        && a.srcs().iter().any(|s| matches!(s, Src::Lit(_)))
+                })
+                .count();
+            prev_const_slots = prev_const_slots.saturating_sub(existing_const_fma);
+
+            let tail_r = prev_tail.read_mask() | prev_tail.async_read_mask();
+            let tail_w =
+                prev_tail.async_write_mask() | prev_tail.reg_write().map_or(0, |r| 1u64 << r);
+
+            let mut blocked_r = 0u64;
+            let mut blocked_w = 0u64;
+            let mut hoisted_w = 0u64;
+            let mut hoist_indices: Vec<usize> = Vec::with_capacity(budget);
+            for (i, &inst) in blocks[k].alu.iter().enumerate() {
+                let dmask = 1u64 << inst.dst;
+                let rmask = inst.reg_mask();
+                let uses_const = inst.srcs().iter().any(|s| matches!(s, Src::Lit(_)));
+                let simple_srcs = inst
+                    .srcs()
+                    .iter()
+                    .all(|s| matches!(s, Src::Reg(_) | Src::Lit(_)))
+                    && rmask.count_ones() <= 2;
+                let const_ok = !uses_const || prev_const_slots > 0;
+                // Moving `inst` to the end of `blocks[k - 1].alu` (before `prev_tail`
+                // and before all unhoisted instructions `0..i` in `blocks[k]`):
+                // - must not hazard with `prev_tail` (RAW/WAR/WAW)
+                // - must not hazard with unhoisted prefix `0..i` (RAW/WAR/WAW)
+                // - if `inst` depends on a previously hoisted op (`hoisted_w`), that op
+                //   already precedes it in `blocks[k - 1].alu`!
+                let can_hoist = hoist_indices.len() < budget
+                    && inst.kind.can_fma()
+                    && simple_srcs
+                    && const_ok
+                    && (rmask & (tail_w | blocked_w)) == 0
+                    && (dmask & (tail_r | tail_w | blocked_r | blocked_w)) == 0;
+                // Avoid overwriting a register just produced by an earlier hoisted op
+                // if that register is still needed after `inst`? No: `hoisted` preserves
+                // exact relative order of all hoisted ops, and any unhoisted reader
+                // before `i` is already in `blocked_r`!
+                let _ = hoisted_w;
+                if can_hoist {
+                    hoist_indices.push(i);
+                    hoisted_w |= dmask;
+                    if uses_const {
+                        prev_const_slots -= 1;
+                    }
+                } else {
+                    blocked_r |= rmask;
+                    blocked_w |= dmask;
+                }
+            }
+            if hoist_indices.is_empty() {
+                continue;
+            }
+            let mut hoisted = Vec::with_capacity(hoist_indices.len());
+            let mut keep = Vec::with_capacity(blocks[k].alu.len() - hoist_indices.len());
+            let mut hi = 0usize;
+            for (i, inst) in blocks[k].alu.drain(..).enumerate() {
+                if hi < hoist_indices.len() && i == hoist_indices[hi] {
+                    hoisted.push(inst);
+                    hi += 1;
+                } else {
+                    keep.push(inst);
+                }
+            }
+            blocks[k].alu = keep;
+            blocks[k - 1].alu.extend(hoisted);
+            moved_this_pass = true;
+            any_moved = true;
+        }
+        if !moved_this_pass {
+            break;
+        }
+    }
+    any_moved
+}
+
 // ---------------------------------------------------------------------------
 // Public Entry Point
 // ---------------------------------------------------------------------------
@@ -4228,6 +4368,10 @@ pub fn encode(
     }
     rename_anti_deps_across_blocks(&mut blocks, has_cfg);
     if sink_fma_into_load_blocks(&mut blocks) {
+        compute_liveness(&mut blocks, has_cfg)?;
+        rename_anti_deps_across_blocks(&mut blocks, has_cfg);
+    }
+    if hoist_fma_into_prev_load_blocks(&mut blocks) {
         compute_liveness(&mut blocks, has_cfg)?;
         rename_anti_deps_across_blocks(&mut blocks, has_cfg);
     }

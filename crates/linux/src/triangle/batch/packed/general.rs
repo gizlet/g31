@@ -4,7 +4,7 @@
 //! expansion, repacking and staging copies.
 use super::*;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use triangle::list::GeneralMeshLayout;
+use triangle::list::{AttrFormat, CompactAttrs, GeneralMeshLayout};
 
 static STAGED_POOL: LazyLock<Mutex<Vec<Vec<u8>>>> = LazyLock::new(|| Mutex::new(Vec::new()));
 const STAGED_POOL_MAX: usize = 128;
@@ -137,9 +137,138 @@ pub struct RawMesh {
     pub indices_len: usize,
     pub index_offset: usize,
     pub input_bytes: usize,
+    pub compact: Option<CompactAttrs>,
+}
+
+fn raw_fmt_hw(fmt: RawAttrFmt) -> (AttrFormat, usize) {
+    match fmt {
+        RawAttrFmt::F32_1 => (AttrFormat::R32F, 4),
+        RawAttrFmt::F32_2 => (AttrFormat::Rg32F, 8),
+        RawAttrFmt::F32_3 => (AttrFormat::Rgb32F, 12),
+        RawAttrFmt::F32_4 | RawAttrFmt::Const(_) => (AttrFormat::Rgba32F, 16),
+        RawAttrFmt::U8N3 => (AttrFormat::Rgb8Unorm, 3),
+        RawAttrFmt::U8N4 => (AttrFormat::Rgba8Unorm, 4),
+        RawAttrFmt::I8N3 => (AttrFormat::Rgb8Snorm, 3),
+        RawAttrFmt::I8N4 => (AttrFormat::Rgba8Snorm, 4),
+    }
 }
 
 impl RawMesh {
+    /// Detect if all `0..n_attrs` come directly from one interleaved VBO with a
+    /// shared 4-byte-aligned stride matching `compact` (zero per-attr unpack).
+    fn direct_single_buf(&self) -> Option<(usize, usize)> {
+        let compact = self.compact?;
+        let n_attrs = usize::from(self.n_attrs);
+        let stride = usize::from(compact.stride);
+        if n_attrs == 0 || stride == 0 {
+            return None;
+        }
+        let first = self.attrs[0];
+        if matches!(first.fmt, RawAttrFmt::Const(_)) {
+            return None;
+        }
+        let b0 = usize::from(first.buf_idx);
+        for s in 0..n_attrs {
+            let spec = self.attrs[s];
+            if matches!(spec.fmt, RawAttrFmt::Const(_))
+                || usize::from(spec.buf_idx) != b0
+                || spec.stride != stride
+                || spec.offset != usize::from(compact.offsets[s])
+            {
+                return None;
+            }
+        }
+        Some((b0, stride))
+    }
+
+    /// Switch this `RawMesh` to native Bifrost v7 hardware attribute formats
+    /// (`RGB32F`, `RG32F`, `RGBA8_UNORM`, `RGBA8_SNORM`, etc.), updating
+    /// `compact`, `index_offset`, and `input_bytes`. Returns `true` if compact
+    /// layout was enabled.
+    pub fn enable_compact(&mut self) -> bool {
+        let n_attrs = usize::from(self.n_attrs);
+        if !(1..=8).contains(&n_attrs) || self.n_verts == 0 {
+            return false;
+        }
+        let expanded_stride = n_attrs * 16;
+        // Case 1: single interleaved VBO with shared 4-byte-aligned stride and
+        // 4-byte-aligned >=4B attributes -> zero-unpack direct copy from VBO!
+        let mut can_direct = !matches!(self.attrs[0].fmt, RawAttrFmt::Const(_));
+        let b0 = self.attrs[0].buf_idx;
+        let s0 = self.attrs[0].stride;
+        if can_direct {
+            can_direct = s0 > 0
+                && s0 <= expanded_stride
+                && s0 <= usize::from(u16::MAX)
+                && s0.is_multiple_of(4);
+        }
+        if can_direct {
+            for s in 0..n_attrs {
+                let spec = self.attrs[s];
+                if matches!(spec.fmt, RawAttrFmt::Const(_)) {
+                    can_direct = false;
+                    break;
+                }
+                let (_, eb) = raw_fmt_hw(spec.fmt);
+                if spec.buf_idx != b0
+                    || spec.stride != s0
+                    || spec.offset + eb > s0
+                    || (eb >= 4 && !spec.offset.is_multiple_of(4))
+                {
+                    can_direct = false;
+                    break;
+                }
+            }
+        }
+        let compact = if can_direct {
+            let mut formats = [AttrFormat::Rgba32F; 8];
+            let mut offsets = [0u16; 8];
+            for s in 0..n_attrs {
+                let (hw, _) = raw_fmt_hw(self.attrs[s].fmt);
+                formats[s] = hw;
+                offsets[s] = self.attrs[s].offset as u16;
+            }
+            CompactAttrs {
+                stride: s0 as u16,
+                formats,
+                offsets,
+            }
+        } else {
+            // Case 2: tight hardware-format packing (zero float conversion).
+            let mut off = 0usize;
+            let mut formats = [AttrFormat::Rgba32F; 8];
+            let mut offsets = [0u16; 8];
+            for s in 0..n_attrs {
+                let (hw, eb) = raw_fmt_hw(self.attrs[s].fmt);
+                if eb >= 4 {
+                    off = off.next_multiple_of(4);
+                }
+                formats[s] = hw;
+                offsets[s] = off as u16;
+                off += eb;
+            }
+            let stride = off.next_multiple_of(4);
+            if stride == 0 || stride > expanded_stride || stride > usize::from(u16::MAX) {
+                return false;
+            }
+            CompactAttrs {
+                stride: stride as u16,
+                formats,
+                offsets,
+            }
+        };
+        let Ok(layout) =
+            GeneralMeshLayout::new_instanced(self.n_verts, self.indices_len, 1, self.n_attrs, 0, 0)
+                .and_then(|l| l.with_compact(compact))
+        else {
+            return false;
+        };
+        self.compact = Some(compact);
+        self.index_offset = layout.index_offset();
+        self.input_bytes = layout.input_bytes();
+        true
+    }
+
     /// Validate every attribute buffer range and index length up front so
     /// `write_into` is bounds-safe without per-vertex checks.
     pub fn validate(&self) -> io::Result<()> {
@@ -147,7 +276,30 @@ impl RawMesh {
         if !(1..=8).contains(&n_attrs) || self.n_verts == 0 {
             return Err(invalid("invalid raw general mesh dimensions"));
         }
-        let vertex_bytes = self.n_verts.checked_mul(n_attrs * 16).ok_or_else(|| invalid("raw mesh overflow"))?;
+        let out_stride = match self.compact {
+            Some(c) => {
+                if c.stride == 0 {
+                    return Err(invalid("invalid compact raw mesh stride"));
+                }
+                let s = usize::from(c.stride);
+                for idx in 0..n_attrs {
+                    let (hw, eb) = raw_fmt_hw(self.attrs[idx].fmt);
+                    if c.formats[idx] != hw
+                        || usize::from(c.offsets[idx])
+                            .checked_add(eb)
+                            .is_none_or(|e| e > s)
+                    {
+                        return Err(invalid("invalid compact raw mesh attribute offset"));
+                    }
+                }
+                s
+            }
+            None => n_attrs * 16,
+        };
+        let vertex_bytes = self
+            .n_verts
+            .checked_mul(out_stride)
+            .ok_or_else(|| invalid("raw mesh overflow"))?;
         if self.index_offset < vertex_bytes || self.input_bytes < self.index_offset {
             return Err(invalid("invalid raw mesh layout offsets"));
         }
@@ -200,6 +352,118 @@ impl RawMesh {
         }
         let n_attrs = usize::from(self.n_attrs);
         let n_verts = self.n_verts;
+        if let Some(compact) = self.compact {
+            let out_stride = usize::from(compact.stride);
+            let vertex_bytes = n_verts * out_stride;
+            if let Some((b0, stride)) = self.direct_single_buf() {
+                let src = self.bufs[b0].as_slice();
+                if self.unique.is_empty() {
+                    let copy_len = src.len().min(vertex_bytes);
+                    dst_bytes[..copy_len].copy_from_slice(&src[..copy_len]);
+                    if copy_len < vertex_bytes {
+                        dst_bytes[copy_len..vertex_bytes].fill(0);
+                    }
+                } else {
+                    // Sparse indexed mesh on a single interleaved VBO: copy one
+                    // whole compact vertex struct per unique vertex.
+                    let src_ptr = src.as_ptr();
+                    let src_len = src.len();
+                    let mut out_ptr = dst_bytes.as_mut_ptr();
+                    // SAFETY: `validate()` verified every attr of every `u` in
+                    // `self.unique` is in-bounds of `src`; only the final vertex
+                    // in `src` can lack trailing struct padding (< stride bytes).
+                    unsafe {
+                        for &u in &self.unique {
+                            let off = usize::from(u) * stride;
+                            if off + stride <= src_len {
+                                std::ptr::copy_nonoverlapping(src_ptr.add(off), out_ptr, stride);
+                            } else {
+                                let avail = src_len.saturating_sub(off);
+                                std::ptr::copy_nonoverlapping(src_ptr.add(off), out_ptr, avail);
+                                std::ptr::write_bytes(out_ptr.add(avail), 0, stride - avail);
+                            }
+                            out_ptr = out_ptr.add(stride);
+                        }
+                    }
+                }
+            } else {
+                // Multi-VBO / non-interleaved / Const compact repack: zero float
+                // conversion, raw byte copy into hardware-native compact stride.
+                let mut ptrs = [std::ptr::null::<u8>(); 8];
+                let mut strides = [0usize; 8];
+                for s in 0..n_attrs {
+                    let spec = self.attrs[s];
+                    strides[s] = spec.stride;
+                    if !matches!(spec.fmt, RawAttrFmt::Const(_)) {
+                        ptrs[s] = self.bufs[usize::from(spec.buf_idx)]
+                            .as_ptr()
+                            .wrapping_add(spec.offset);
+                    }
+                }
+                #[inline(always)]
+                unsafe fn copy_attr_raw(fmt: RawAttrFmt, src: *const u8, dst: *mut u8) {
+                    unsafe {
+                        match fmt {
+                            RawAttrFmt::F32_1 | RawAttrFmt::U8N4 | RawAttrFmt::I8N4 => {
+                                let v = src.cast::<u32>().read_unaligned();
+                                dst.cast::<u32>().write_unaligned(v);
+                            }
+                            RawAttrFmt::F32_2 => {
+                                let v = src.cast::<u64>().read_unaligned();
+                                dst.cast::<u64>().write_unaligned(v);
+                            }
+                            RawAttrFmt::F32_3 => {
+                                let lo = src.cast::<u64>().read_unaligned();
+                                let hi = src.add(8).cast::<u32>().read_unaligned();
+                                dst.cast::<u64>().write_unaligned(lo);
+                                dst.add(8).cast::<u32>().write_unaligned(hi);
+                            }
+                            RawAttrFmt::F32_4 => {
+                                let v = src.cast::<[u64; 2]>().read_unaligned();
+                                dst.cast::<[u64; 2]>().write_unaligned(v);
+                            }
+                            RawAttrFmt::U8N3 | RawAttrFmt::I8N3 => {
+                                let v = src.cast::<[u8; 3]>().read();
+                                dst.cast::<[u8; 3]>().write(v);
+                            }
+                            RawAttrFmt::Const(c) => {
+                                dst.cast::<[u32; 4]>().write_unaligned(c);
+                            }
+                        }
+                    }
+                }
+                let mut out_ptr = dst_bytes.as_mut_ptr();
+                // SAFETY: `validate()` checked every attr range and `compact` bounds.
+                unsafe {
+                    if self.unique.is_empty() {
+                        for _ in 0..n_verts {
+                            for s in 0..n_attrs {
+                                copy_attr_raw(
+                                    self.attrs[s].fmt,
+                                    ptrs[s],
+                                    out_ptr.add(usize::from(compact.offsets[s])),
+                                );
+                                ptrs[s] = ptrs[s].wrapping_add(strides[s]);
+                            }
+                            out_ptr = out_ptr.add(out_stride);
+                        }
+                    } else {
+                        for &u in &self.unique {
+                            let id = usize::from(u);
+                            for s in 0..n_attrs {
+                                copy_attr_raw(
+                                    self.attrs[s].fmt,
+                                    ptrs[s].wrapping_add(id * strides[s]),
+                                    out_ptr.add(usize::from(compact.offsets[s])),
+                                );
+                            }
+                            out_ptr = out_ptr.add(out_stride);
+                        }
+                    }
+                }
+            }
+            return self.write_indices_tail(dst_bytes, vertex_bytes);
+        }
         let one_bits = 1.0f32.to_bits().to_le();
         let mut ptrs = [std::ptr::null::<u8>(); 8];
         let mut strides = [0usize; 8];
@@ -601,6 +865,10 @@ impl RawMesh {
         }
 
         let vertex_bytes = n_verts * n_attrs * 16;
+        self.write_indices_tail(dst_bytes, vertex_bytes)
+    }
+
+    fn write_indices_tail(&self, dst_bytes: &mut [u8], vertex_bytes: usize) -> io::Result<()> {
         if self.indices_len > 0 && self.index_offset > vertex_bytes {
             dst_bytes[vertex_bytes..self.index_offset].fill(0);
         }
@@ -611,15 +879,25 @@ impl RawMesh {
                 out_idx.copy_from_slice(&self.raw_indices);
             } else {
                 let min_id = self.min_id;
-                for (src_c, dst_c) in self
-                    .raw_indices
-                    .chunks_exact(2)
-                    .zip(out_idx.chunks_exact_mut(2))
-                {
-                    let v = u16::from_le_bytes([src_c[0], src_c[1]]).wrapping_sub(min_id);
+                let src = self.raw_indices.as_slice();
+                let mut i = 0usize;
+                #[cfg(target_arch = "aarch64")]
+                // SAFETY: chunks of 16 bytes (8 x u16) within `src` and `out_idx`.
+                unsafe {
+                    use std::arch::aarch64::*;
+                    let vmin = vdupq_n_u16(min_id);
+                    while i + 16 <= nbytes {
+                        let v = vld1q_u16(src.as_ptr().add(i).cast::<u16>());
+                        vst1q_u16(out_idx.as_mut_ptr().add(i).cast::<u16>(), vsubq_u16(v, vmin));
+                        i += 16;
+                    }
+                }
+                while i + 2 <= nbytes {
+                    let v = u16::from_le_bytes([src[i], src[i + 1]]).wrapping_sub(min_id);
                     let le = v.to_le_bytes();
-                    dst_c[0] = le[0];
-                    dst_c[1] = le[1];
+                    out_idx[i] = le[0];
+                    out_idx[i + 1] = le[1];
+                    i += 2;
                 }
             }
             self.index_offset + nbytes
@@ -643,6 +921,7 @@ pub struct GeneralMesh {
     inst_mask: u8,
     indices_len: usize,
     inline_staged: bool,
+    compact: Option<CompactAttrs>,
     input_bytes: usize,
     staged: Vec<u8>,
     raw: Option<Box<RawMesh>>,
@@ -823,6 +1102,7 @@ impl GeneralMesh {
             inst_mask,
             indices_len,
             inline_staged,
+            compact: None,
             input_bytes,
             staged,
             raw: None,
@@ -836,7 +1116,15 @@ impl GeneralMesh {
     }
 
     pub fn new_raw(raw: RawMesh, first: [[[f32; 4]; 3]; 8]) -> io::Result<Self> {
-        let layout = GeneralMeshLayout::new_instanced(
+        Self::new_raw_with_mode(raw, first, true)
+    }
+
+    pub fn new_raw_with_mode(
+        raw: RawMesh,
+        first: [[[f32; 4]; 3]; 8],
+        inline_staged: bool,
+    ) -> io::Result<Self> {
+        let mut layout = GeneralMeshLayout::new_instanced(
             raw.n_verts,
             raw.indices_len,
             1,
@@ -845,6 +1133,9 @@ impl GeneralMesh {
             0,
         )
         .map_err(io::Error::other)?;
+        if let Some(compact) = raw.compact {
+            layout = layout.with_compact(compact).map_err(io::Error::other)?;
+        }
         if raw.input_bytes != layout.input_bytes() || raw.index_offset != layout.index_offset() {
             return Err(invalid("raw general mesh byte layout mismatch"));
         }
@@ -862,16 +1153,36 @@ impl GeneralMesh {
         let first_z = std::array::from_fn(|v| first[0][v][2]);
         let first_w = std::array::from_fn(|v| first[0][v][3]);
         let first_extra = [first[1], first[2], first[3]];
+        let (staged, stored_raw) = if inline_staged {
+            (Vec::new(), Some(Box::new(raw)))
+        } else {
+            let mut v = Vec::new();
+            v.try_reserve_exact(layout.input_bytes())
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            v.resize(layout.input_bytes(), 0);
+            raw.write_into(&mut v)?;
+            // Return owned temp buffers from `raw` before dropping.
+            for buf in raw.bufs {
+                if let RawBuf::Owned(b) = buf {
+                    return_staged_buf(b);
+                }
+            }
+            if let RawBuf::Owned(b) = raw.raw_indices {
+                return_staged_buf(b);
+            }
+            (v, None)
+        };
         Ok(Self {
-            vertices: raw.n_verts,
+            vertices: layout.vertices,
             instances: 1,
-            attrs: raw.n_attrs,
+            attrs: layout.attrs,
             inst_mask: 0,
-            indices_len: raw.indices_len,
-            inline_staged: true,
-            input_bytes: raw.input_bytes,
-            staged: Vec::new(),
-            raw: Some(Box::new(raw)),
+            indices_len: layout.indices,
+            inline_staged,
+            compact: layout.compact,
+            input_bytes: layout.input_bytes(),
+            staged,
+            raw: stored_raw,
             materialized: OnceLock::new(),
             first_points,
             first_z,
@@ -941,7 +1252,7 @@ impl GeneralMesh {
     }
 
     pub fn layout(&self, streams: u8) -> io::Result<GeneralMeshLayout> {
-        GeneralMeshLayout::new_instanced(
+        let layout = GeneralMeshLayout::new_instanced(
             self.vertices,
             self.indices_len,
             self.instances,
@@ -949,7 +1260,11 @@ impl GeneralMesh {
             self.inst_mask,
             streams,
         )
-        .map_err(io::Error::other)
+        .map_err(io::Error::other)?;
+        match self.compact {
+            Some(c) => layout.with_compact(c).map_err(io::Error::other),
+            None => Ok(layout),
+        }
     }
 
     pub(in crate::triangle::batch) fn gpu_slice(
@@ -1087,6 +1402,7 @@ mod raw_tests {
             indices_len: raw_idx_vals.len(),
             index_offset,
             input_bytes,
+            compact: None,
         };
         let mesh = GeneralMesh::new_raw(raw, [[[0.0; 4]; 3]; 8]).unwrap();
         let mut out = vec![0xAAu8; input_bytes];
@@ -1156,6 +1472,7 @@ mod raw_tests {
             indices_len: 3,
             index_offset,
             input_bytes,
+            compact: None,
         };
         let mut out = vec![0u8; input_bytes];
         raw.write_into(&mut out).unwrap();
@@ -1177,5 +1494,122 @@ mod raw_tests {
                 assert_eq!(got_u8, U8_NORM_BITS[byte], "u8 mismatch at byte {byte}");
             }
         }
+    }
+
+    #[test]
+    fn raw_mesh_compact_direct_single_vbo_and_repack_paths() {
+        // Case 1A: single interleaved 36-byte skin6_i8 VBO -> direct memcpy (62.5% smaller!).
+        let n_verts = 32usize;
+        let stride = 36usize;
+        let mut vbo = Vec::with_capacity(n_verts * stride);
+        for i in 0..n_verts {
+            vbo.extend_from_slice(&(i as f32).to_le_bytes()); // pos.x @ 0
+            vbo.extend_from_slice(&((i * 2) as f32).to_le_bytes()); // pos.y @ 4
+            vbo.extend_from_slice(&(-1.0f32).to_le_bytes()); // pos.z @ 8
+            vbo.extend_from_slice(&[127u8, 0, 128, 64]); // nrm i8n4 @ 12
+            vbo.extend_from_slice(&(0.25f32).to_le_bytes()); // uv.x @ 16
+            vbo.extend_from_slice(&(0.75f32).to_le_bytes()); // uv.y @ 20
+            vbo.extend_from_slice(&[255u8, 128, 64, 32]); // col u8n4 @ 24
+            vbo.extend_from_slice(&[255u8, 0, 0, 0]); // w0 u8n4 @ 28
+            vbo.extend_from_slice(&[0u8, 0, 0, 0]); // w1 u8n4 @ 32
+        }
+        let raw_idx_vals: Vec<u16> = (0..24u16).map(|i| i + 100).collect();
+        let mut raw_indices = Vec::new();
+        for &i in &raw_idx_vals {
+            raw_indices.extend_from_slice(&i.to_le_bytes());
+        }
+        let mut attrs = [RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        }; 8];
+        attrs[0] = RawAttrSpec { fmt: RawAttrFmt::F32_3, buf_idx: 0, offset: 0, stride };
+        attrs[1] = RawAttrSpec { fmt: RawAttrFmt::I8N4, buf_idx: 0, offset: 12, stride };
+        attrs[2] = RawAttrSpec { fmt: RawAttrFmt::F32_2, buf_idx: 0, offset: 16, stride };
+        attrs[3] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 24, stride };
+        attrs[4] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 28, stride };
+        attrs[5] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 32, stride };
+        let mut raw = RawMesh {
+            bufs: vec![RawBuf::Owned(vbo.clone())],
+            raw_indices: RawBuf::Owned(raw_indices),
+            min_id: 100,
+            unique: Vec::new(),
+            attrs,
+            n_attrs: 6,
+            n_verts,
+            indices_len: raw_idx_vals.len(),
+            index_offset: 0,
+            input_bytes: 0,
+            compact: None,
+        };
+        assert!(raw.enable_compact());
+        let compact = raw.compact.unwrap();
+        assert_eq!(compact.stride, 36);
+        assert_eq!(raw.direct_single_buf(), Some((0, 36)));
+        assert_eq!(raw.index_offset, (n_verts * 36).next_multiple_of(64));
+        let mesh = GeneralMesh::new_raw(raw, [[[0.0; 4]; 3]; 8]).unwrap();
+        let layout = mesh.layout(2).unwrap();
+        assert_eq!(layout.stride(), 36);
+        assert_eq!(layout.compact, Some(compact));
+        let mut out = vec![0xCCu8; mesh.bytes()];
+        mesh.write_payload_into(&mut out).unwrap();
+        assert_eq!(&out[..vbo.len()], vbo.as_slice());
+        // Verify NEON/scalar u16 shifted indices 0..24.
+        let idx_off = layout.index_offset();
+        let got_idx: Vec<u16> = out[idx_off..idx_off + 48]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        assert_eq!(got_idx, (0..24u16).collect::<Vec<_>>());
+
+        // Case 2: multi-VBO + Const + static materialization (`inline_staged = false`).
+        let mut b0 = Vec::new();
+        let mut b1 = Vec::new();
+        for i in 0..6usize {
+            b0.extend_from_slice(&(i as f32).to_le_bytes());
+            b0.extend_from_slice(&(1.0f32).to_le_bytes());
+            b0.extend_from_slice(&(2.0f32).to_le_bytes());
+            b1.extend_from_slice(&[10u8, 20, 30, 40]);
+        }
+        let mut a2 = [RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        }; 8];
+        a2[0] = RawAttrSpec { fmt: RawAttrFmt::F32_3, buf_idx: 0, offset: 0, stride: 12 };
+        a2[1] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 0, stride: 4 };
+        a2[2] = RawAttrSpec {
+            fmt: RawAttrFmt::Const([1.0f32.to_bits().to_le(), 0, 0, 1.0f32.to_bits().to_le()]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        };
+        let mut raw2 = RawMesh {
+            bufs: vec![RawBuf::Owned(b0), RawBuf::Owned(b1)],
+            raw_indices: RawBuf::Owned(Vec::new()),
+            min_id: 0,
+            unique: vec![5, 4, 3, 2, 1, 0],
+            attrs: a2,
+            n_attrs: 3,
+            n_verts: 6,
+            indices_len: 0,
+            index_offset: 0,
+            input_bytes: 0,
+            compact: None,
+        };
+        assert!(raw2.enable_compact());
+        let c2 = raw2.compact.unwrap();
+        assert_eq!(c2.stride, 32); // 12 + 4 + 16 = 32 (vs 48 expanded!)
+        assert_eq!(c2.offsets[..3], [0, 12, 16]);
+        let mesh2 = GeneralMesh::new_raw_with_mode(raw2, [[[0.0; 4]; 3]; 8], false).unwrap();
+        assert!(!mesh2.is_inline());
+        assert_eq!(mesh2.bytes(), 6 * 32);
+        // Vertex 0 comes from unique[0] = 5 -> pos.x == 5.0, u8n4 == [10,20,30,40], const.x == 1.0
+        let s2 = mesh2.staged();
+        assert_eq!(f32::from_le_bytes(s2[0..4].try_into().unwrap()), 5.0);
+        assert_eq!(&s2[12..16], &[10, 20, 30, 40]);
+        assert_eq!(f32::from_le_bytes(s2[16..20].try_into().unwrap()), 1.0);
     }
 }

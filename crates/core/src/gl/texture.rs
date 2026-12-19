@@ -1138,10 +1138,9 @@ pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
 }
 pub(super) fn blit_source(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
     let tex = lock(slot);
-    let immutable = tex.immutable;
     let image = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
     drop(tex);
-    image_plane(&image, device, immutable)
+    image_plane(&image, device)
 }
 
 pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sample> {
@@ -1178,7 +1177,7 @@ pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sampl
     })
 }
 
-fn image_plane(old: &Level, device: &Device, immutable: bool) -> Result<Plane> {
+fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
     if !old.renderable() || old.size.contains(&0) {
         return Err(INVALID_OPERATION);
     }
@@ -1188,8 +1187,7 @@ fn image_plane(old: &Level, device: &Device, immutable: bool) -> Result<Plane> {
         Source::Rendered(plane) => plane.local(device),
         Source::Owned(store) => {
             let is_rg16f = old.internal == RG16F;
-            let allow_tiled =
-                !immutable && !old.srgb() && !is_rg16f && word_type(old.internal).is_none();
+            let allow_tiled = !old.srgb() && !is_rg16f && word_type(old.internal).is_none();
             let mut plane =
                 Plane::texture_with_layout(device, old.size, &store.budget, allow_tiled)?;
             if is_rg16f {
@@ -1245,9 +1243,8 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
     let mut tex = lock(slot);
     // Invalidate the sampled chain but only replace this attachment.
     // Earlier draws retain their snapshots of the previous generation.
-    let immutable = tex.immutable;
     let old = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
-    let plane = image_plane(&old, device, immutable)?;
+    let plane = image_plane(&old, device)?;
     tex.chain = None;
     if let Source::Owned(store) = &old.source {
         tex.plane_budget = Some(store.budget.clone());

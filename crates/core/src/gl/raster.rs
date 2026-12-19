@@ -73,6 +73,7 @@ pub(super) struct State {
     winding: u32,
     scissor: bool,
     blend_mask: u8,
+    uniform_color_slots: bool,
     uniform_blend: bool,
     fp32_blend: bool,
     dual_src_blend: bool,
@@ -103,6 +104,7 @@ impl Default for State {
             winding: CCW,
             scissor: false,
             blend_mask: 0,
+            uniform_color_slots: true,
             uniform_blend: true,
             fp32_blend: false,
             dual_src_blend: false,
@@ -181,6 +183,7 @@ impl State {
         for (slot, old) in self.colors.iter_mut().zip(saved.colors) {
             slot.blend = old.blend;
         }
+        self.uniform_color_slots = false;
         self.refresh_blend_cache();
     }
     fn refresh_blend_cache(&mut self) {
@@ -188,6 +191,20 @@ impl State {
         let constant = self.blend_color.map(f32::to_bits);
         let first_mode = self.colors[0].resolve(logic, constant);
         self.slot0_mode = first_mode;
+        if self.uniform_color_slots {
+            let c = self.colors[0];
+            self.blend_mask = if c.blend { 0xff } else { 0 };
+            self.uniform_blend = true;
+            self.fp32_blend = self.logic_enabled
+                || matches!(
+                    first_mode,
+                    BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
+                );
+            self.dual_src_blend =
+                !self.logic_enabled && c.blend && (c.rgb.uses_src1() || c.alpha.uses_src1());
+            self.advanced_blend_any = c.blend && c.advanced.is_some();
+            return;
+        }
         let mut uniform = true;
         let mut any_fp32 = false;
         let mut any_dual = false;

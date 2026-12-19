@@ -121,6 +121,10 @@ impl ColorUpdate {
         }
     }
     pub(in crate::gl) fn apply(self, c: &mut Binding, index: Option<u32>) -> Result<()> {
+        if index.is_some() {
+            c.raster.uniform_color_slots = false;
+        }
+        let uniform_all = index.is_none() && c.raster.uniform_color_slots;
         let slots = &mut c.raster.colors;
         let selected = if let Some(i) = index {
             std::slice::from_mut(slots.get_mut(i as usize).ok_or(INVALID_VALUE)?)
@@ -129,23 +133,37 @@ impl ColorUpdate {
         };
         match self {
             Self::Enable(BLEND, value) => {
+                if uniform_all && selected[0].blend == value {
+                    return Ok(());
+                }
                 selected.iter_mut().for_each(|slot| slot.blend = value);
                 c.raster.refresh_blend_cache();
             }
             Self::Mask(value) => selected.iter_mut().for_each(|slot| slot.mask = value),
             Self::Enable(DITHER, on) if index.is_none() => c.raster.dither = on,
             Self::Enable(LOGIC, on) if index.is_none() && c.client == Client::Desktop => {
+                if c.raster.logic_enabled == on {
+                    return Ok(());
+                }
                 c.raster.logic_enabled = on;
                 c.raster.refresh_blend_cache();
             }
             Self::Logic(code) if c.client == Client::Desktop => {
-                c.raster.logic = *LogicOp::ALL
+                let op = *LogicOp::ALL
                     .get(code.wrapping_sub(0x1500) as usize)
                     .ok_or(INVALID_ENUM)?;
+                if c.raster.logic == op {
+                    return Ok(());
+                }
+                c.raster.logic = op;
                 c.raster.refresh_blend_cache();
             }
             Self::Constant(rgba) => {
-                c.raster.blend_color = rgba.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) });
+                let clamped = rgba.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) });
+                if c.raster.blend_color.map(f32::to_bits) == clamped.map(f32::to_bits) {
+                    return Ok(());
+                }
+                c.raster.blend_color = clamped;
                 c.raster.refresh_blend_cache();
             }
             Self::Factors([s, d, a, b]) => {
@@ -157,6 +175,12 @@ impl ColorUpdate {
                     Ok(v)
                 };
                 let args = [factor(s)?, factor(d)?, factor(a)?, factor(b)?];
+                if uniform_all {
+                    let cur = selected[0];
+                    if [cur.rgb.src, cur.rgb.dst, cur.alpha.src, cur.alpha.dst] == args {
+                        return Ok(());
+                    }
+                }
                 for slot in selected {
                     [slot.rgb.src, slot.rgb.dst, slot.alpha.src, slot.alpha.dst] = args;
                 }
@@ -170,6 +194,12 @@ impl ColorUpdate {
             }
             Self::Equation(rgb, alpha) => {
                 let pair = [value(&EQUATIONS, rgb)?, value(&EQUATIONS, alpha)?];
+                if uniform_all {
+                    let cur = selected[0];
+                    if cur.advanced.is_none() && [cur.rgb.equation, cur.alpha.equation] == pair {
+                        return Ok(());
+                    }
+                }
                 for slot in selected {
                     slot.advanced = None;
                     [slot.rgb.equation, slot.alpha.equation] = pair
