@@ -150,7 +150,6 @@ impl Device {
             None,
         )
     }
-
 }
 
 /// Cached fullscreen `Inputs::Quad` program that copies an attachment load view.
@@ -178,6 +177,10 @@ pub fn depth_restore_program() -> io::Result<&'static Program> {
 pub struct ListSubmitOpts {
     pub store_zs: bool,
     pub allow_crc: bool,
+    /// Optional inclusive 16×16 tile range `[min_tx, min_ty, max_tx, max_ty]`
+    /// restricting fragment-job execution for `ColorLoad::Keep` passes whose
+    /// draws are strictly bounded within the sub-rectangle.
+    pub tile_bounds: Option<[u32; 4]>,
 }
 
 impl Default for ListSubmitOpts {
@@ -185,6 +188,7 @@ impl Default for ListSubmitOpts {
         Self {
             store_zs: true,
             allow_crc: true,
+            tile_bounds: None,
         }
     }
 }
@@ -294,7 +298,8 @@ impl Device {
         plan.output_offset = offset;
         plan.depth = depth.map(DepthInfo::from);
         plan.store_zs = opts.store_zs;
-        plan.allow_crc = opts.allow_crc;
+        plan.allow_crc = opts.allow_crc && opts.tile_bounds.is_none();
+        plan.tile_bounds = opts.tile_bounds;
         self.submit_plan(plan, &draws, dst.buffer, depth, inputs, None)
             .map(|s| s.finish)
     }
@@ -474,7 +479,7 @@ impl Block {
         geometry: u64,
         base: u64,
         lists: &Lists,
-        idvs: Option<(u64, u64)>,
+        idvs: Option<(u64, u64, bool, bool)>,
         external_va: Option<u64>,
     ) -> io::Result<()> {
         if let Some(layout) = self.general_mesh {
@@ -487,11 +492,13 @@ impl Block {
                 (inputs_va, self.arena(base)?)
             };
             if !super::strict_audit()
-                && let Some((pos_va, var_va)) = idvs
+                && let Some((pos_va, var_va, pos_wide, var_wide)) = idvs
                 && layout.indices > 0
                 && layout.idvs_aligned()
             {
-                layout.bind_idvs_fast(b, geometry, inputs_va, outputs_va, pos_va, var_va);
+                layout.bind_idvs_fast(
+                    b, geometry, inputs_va, outputs_va, pos_va, var_va, pos_wide, var_wide,
+                );
             } else {
                 layout.bind_split_fast(b, geometry, inputs_va, outputs_va);
             }
@@ -499,7 +506,7 @@ impl Block {
         }
         if let Some(layout) = self.native {
             if !super::strict_audit() {
-                if let Some((pos_va, var_va)) = idvs
+                if let Some((pos_va, var_va, _, _)) = idvs
                     && layout.idvs_aligned()
                 {
                     layout.bind_idvs_fast(b, geometry, self.arena(base)?, pos_va, var_va);
@@ -697,11 +704,7 @@ impl Lists {
                     continue;
                 }
                 let length = layout.input_bytes();
-                let Some(mesh) = self
-                    .inline_meshes
-                    .get(block_idx)
-                    .and_then(|o| o.as_ref())
-                else {
+                let Some(mesh) = self.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) else {
                     return Err(invalid("missing inline general mesh"));
                 };
                 if length > block.bytes()? || length > mesh.bytes() {
@@ -1001,9 +1004,9 @@ fn pack<'a>(
                 && group.general_mesh().is_none());
         if !compatible(p)
             || first.texture.is_some() != p.needs_sampled_image()
-            || first
-                .texture
-                .is_some_and(|s| (s.attachment_load && super::strict_audit()) || s.info.texels().is_some())
+            || first.texture.is_some_and(|s| {
+                (s.attachment_load && super::strict_audit()) || s.info.texels().is_some()
+            })
             || !prim_ok
             || (state.position_w.is_some() && !p.is_general())
             || state.flat_integer.is_some()

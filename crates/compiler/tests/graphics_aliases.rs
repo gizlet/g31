@@ -256,7 +256,22 @@ fn full_preprocessor_and_general_shader_features_compile() {
     let vs = compile_general_shader(Stage::Vertex, vs_src).expect("vs");
     let fs = compile_general_shader(Stage::Fragment, fs_src).expect("fs");
     let prog = link(&vs, &fs).expect("link");
-    assert_eq!(prog.uniforms().iter().filter(|u| u.name == "u_flags").count(), 1);
-    assert_eq!(prog.uniforms().iter().filter(|u| u.name == "u_ref").count(), 1);
-    assert_eq!(prog.uniforms().iter().filter(|u| u.name == "u_mask").count(), 1);
+    assert_eq!(
+        prog.uniforms()
+            .iter()
+            .filter(|u| u.name == "u_flags")
+            .count(),
+        1
+    );
+    assert_eq!(
+        prog.uniforms().iter().filter(|u| u.name == "u_ref").count(),
+        1
+    );
+    assert_eq!(
+        prog.uniforms()
+            .iter()
+            .filter(|u| u.name == "u_mask")
+            .count(),
+        1
+    );
 }

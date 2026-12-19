@@ -208,9 +208,7 @@ impl Running {
             if !ok {
                 ANY_RUNNING_FAILED.store(true, Ordering::Release);
             }
-            shared
-                .state
-                .store(if ok { 1 } else { 2 }, Ordering::SeqCst);
+            shared.state.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
             if shared.waiters.load(Ordering::SeqCst) != 0 {
                 let mut guard = shared.done.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some(ok);

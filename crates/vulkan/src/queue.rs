@@ -237,7 +237,12 @@ impl Queue {
             }
             if let Err(err) = batch.collect(buffer) {
                 if matches!(err, Error::StaleObject) {
-                    buffer.data.lock().unwrap().generation.store(false, Ordering::Release);
+                    buffer
+                        .data
+                        .lock()
+                        .unwrap()
+                        .generation
+                        .store(false, Ordering::Release);
                 }
                 return Err(err);
             }

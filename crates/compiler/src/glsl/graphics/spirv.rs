@@ -586,6 +586,7 @@ impl<'a> Module<'a> {
             mesh_alu: false,
             fast_opt: false,
             uniform_guard_specs: Vec::new(),
+            vs_const_specs: Vec::new(),
             disable_fp16_blend: false,
             fixed_function_mrt: false,
             fragment_alu: super::FragmentAlu::default(),

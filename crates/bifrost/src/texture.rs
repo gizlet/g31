@@ -249,8 +249,7 @@ impl Texture2D<'_> {
                 {
                     return Err(Error::InvalidTarget);
                 }
-                let afbc =
-                    crate::afbc_tiled_layout([(w >> mip).max(1), (h >> mip).max(1)], 4)?;
+                let afbc = crate::afbc_tiled_layout([(w >> mip).max(1), (h >> mip).max(1)], 4)?;
                 if u64::from(afbc.total_bytes) > level.bytes {
                     return Err(Error::InvalidAddress);
                 }

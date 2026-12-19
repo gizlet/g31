@@ -243,10 +243,11 @@ struct Executable {
     // attachment list. Shader objects can be deleted immediately after link.
     sources: [Arc<str>; 2],
     variants: Mutex<Vec<(VariantKey, Arc<Program>)>>,
-    spec_variants: Mutex<Vec<(u8, Option<SpecVariant>)>>,
+    spec_variants: Mutex<Vec<SpecEntry>>,
     gather: Vec<blocks::Gather>,
     values: Mutex<Values>,
 }
+type SpecEntry = ((u8, u32), Option<SpecVariant>);
 #[derive(Clone)]
 struct SpecVariant {
     program: Arc<Program>,
@@ -408,23 +409,24 @@ impl Executable {
     }
 }
 impl Executable {
-    fn try_cached_specialize(&self, spec_mask: u8) -> Option<Option<SpecVariant>> {
+    fn try_cached_specialize(&self, key: (u8, u32)) -> Option<Option<SpecVariant>> {
         let cache = lock(&self.spec_variants);
         cache
             .iter()
-            .find(|(m, _)| *m == spec_mask)
+            .find(|(k, _)| *k == key)
             .map(|(_, entry)| entry.clone())
     }
-    fn specialize(&self, spec_mask: u8) -> Option<SpecVariant> {
+    fn specialize(&self, key: (u8, u32)) -> Option<SpecVariant> {
         {
             let cache = lock(&self.spec_variants);
-            if let Some((_, entry)) = cache.iter().find(|(m, _)| *m == spec_mask) {
+            if let Some((_, entry)) = cache.iter().find(|(k, _)| *k == key) {
                 return entry.clone();
             }
-            if cache.len() >= 8 {
+            if cache.len() >= 24 {
                 return None;
             }
         }
+        let (spec_mask, vs_bits) = key;
         let guards = self.program.uniform_guards();
         let specs: Vec<(u8, u8, u32, bool, bool)> = guards
             .iter()
@@ -443,7 +445,12 @@ impl Executable {
         let mut gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1]).ok()?;
         gvs.enable_fast_opt();
         gfs.enable_fast_opt();
-        gfs.set_uniform_guard_specs(specs);
+        if !specs.is_empty() {
+            gfs.set_uniform_guard_specs(specs);
+        }
+        if let Some(vs_spec) = self.program.vs_spec_uniform() {
+            gvs.set_vs_const_specs(vec![(vs_spec.vs_uniform_idx, vs_spec.unsigned, vs_bits)]);
+        }
         let mut slots = [("", 0, 0); 8];
         for (dest, (slot, index, name)) in slots.iter_mut().zip(self.program.indexed_targets()) {
             *dest = (name, u32::from(slot), u32::from(index));
@@ -459,11 +466,16 @@ impl Executable {
         let build = || -> Option<SpecVariant> {
             if !compiled.blocks().blocks.is_empty()
                 || compiled.sampler_count() > 8
-                || !compiled.indexed_targets().eq(self.program.indexed_targets())
+                || !compiled
+                    .indexed_targets()
+                    .eq(self.program.indexed_targets())
             {
                 return None;
             }
-            let mut word_map = vec![u16::MAX; compiled.uniform_words()];
+            if compiled.uniform_words() > 0 && self.program.uniform_words() == 0 {
+                return None;
+            }
+            let mut word_map = vec![0u16; compiled.uniform_words()];
             for cu in compiled.uniforms() {
                 let bu = self.program.uniforms().iter().find(|u| u.name == cu.name)?;
                 let len = usize::from(cu.components) * usize::from(cu.array_len);
@@ -478,15 +490,16 @@ impl Executable {
                     word_map[usize::from(cu.word) + k] = bu.word + k as u16;
                 }
             }
-            if word_map.contains(&u16::MAX) {
-                return None;
-            }
             let mut sampler_map = [0u8; 8];
-            for si in 0..compiled.sampler_count() {
+            for (si, slot) in sampler_map
+                .iter_mut()
+                .enumerate()
+                .take(compiled.sampler_count())
+            {
                 let sname = compiled.sampler_at(si)?;
                 let bi = (0..self.program.sampler_count())
                     .find(|&j| self.program.sampler_at(j) == Some(sname))?;
-                sampler_map[si] = bi as u8;
+                *slot = bi as u8;
             }
             let mut all_locations = [0u8; 8];
             let base_attrs = self.program.general_attributes();
@@ -510,10 +523,10 @@ impl Executable {
         };
         let built = build();
         let mut cache = lock(&self.spec_variants);
-        if let Some((_, entry)) = cache.iter().find(|(m, _)| *m == spec_mask) {
+        if let Some((_, entry)) = cache.iter().find(|(k, _)| *k == key) {
             return entry.clone();
         }
-        cache.push((spec_mask, built.clone()));
+        cache.push((key, built.clone()));
         built
     }
 }
@@ -1644,7 +1657,8 @@ impl Binding {
             && (bin.program.fragment_config().fp16_blend || bin.program.mrt_preserves_regs())
             && self.raster.needs_fp32_blend();
         let base_guards = bin.program.uniform_guards();
-        let can_spec = !base_guards.is_empty()
+        let base_vs_spec = bin.program.vs_spec_uniform();
+        let can_spec = (!base_guards.is_empty() || base_vs_spec.is_some())
             && !discard
             && bin.fast_opt
             && bin.geometry.is_none()
@@ -1683,11 +1697,11 @@ impl Binding {
         } else {
             enum SpecCapture {
                 Ready(Vec<f32>, [i32; 8], Option<[u32; 24]>, SpecVariant),
-                Raw(Vec<f32>, [i32; 8], Option<[u32; 24]>, Option<u8>),
+                Raw(Vec<f32>, [i32; 8], Option<[u32; 24]>, Option<(u8, u32)>),
             }
             let captured = {
                 let src = lock(&bin.values);
-                let mask = if can_spec {
+                let spec_key = if can_spec {
                     let mut m = 0u8;
                     let mut ok = true;
                     for (i, g) in base_guards.iter().enumerate() {
@@ -1700,12 +1714,22 @@ impl Binding {
                             break;
                         }
                     }
-                    ok.then_some(m)
+                    let vs_bits = if let Some(vs_spec) = base_vs_spec {
+                        if let Some(&v) = src.numeric.get(usize::from(vs_spec.word)) {
+                            v.to_bits()
+                        } else {
+                            ok = false;
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    ok.then_some((m, vs_bits))
                 } else {
                     None
                 };
-                if let Some(m) = mask
-                    && let Some(cached) = bin.try_cached_specialize(m)
+                if let Some(key) = spec_key
+                    && let Some(cached) = bin.try_cached_specialize(key)
                 {
                     if let Some(sv) = cached {
                         let mut sv_vals = take_values_buf(sv.word_map.len())?;
@@ -1742,7 +1766,7 @@ impl Binding {
                         v,
                         src.samplers,
                         (!bin.gather.is_empty()).then(|| src.bindings),
-                        mask,
+                        spec_key,
                     )
                 }
             };
@@ -1793,7 +1817,9 @@ impl Binding {
                 .ok_or(INVALID_OPERATION)?
                 .copy_from_slice(&self.legacy.model_view_projection());
         }
-        let capture_unit = |unit: i32, kind: g31_compiler::graphics::SamplerKind| -> Result<super::texture::Sample> {
+        let capture_unit = |unit: i32,
+                            kind: g31_compiler::graphics::SamplerKind|
+         -> Result<super::texture::Sample> {
             if kind == g31_compiler::graphics::SamplerKind::Tex2D {
                 let pend = super::vertex::handoff::pending(self);
                 if let Some(sample) = self.textures.capture_tex2d_or_sync(unit, pend)? {

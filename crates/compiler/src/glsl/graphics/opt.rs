@@ -1971,6 +1971,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         mesh_alu: shader.mesh_alu,
         fast_opt: shader.fast_opt,
         uniform_guard_specs: Vec::new(),
+        vs_const_specs: Vec::new(),
         disable_fp16_blend: shader.disable_fp16_blend,
         fixed_function_mrt: shader.fixed_function_mrt,
         fragment_alu: shader.fragment_alu,
@@ -2271,7 +2272,10 @@ fn is_preserved_when_true(nodes: &[Expr], expr: usize, phi: usize, b: usize, dep
         // `opt` folds `c ? a : (a + 1)` -> `ISub(IAdd(a, 1), int(c))`.
         Some(Expr::ISub(base, c)) => {
             let is_int_one = |id: usize| {
-                matches!(nodes.get(id), Some(&Expr::Literal(Type::I32 | Type::U32, 1)))
+                matches!(
+                    nodes.get(id),
+                    Some(&Expr::Literal(Type::I32 | Type::U32, 1))
+                )
             };
             if cond_implies_zero(nodes, c, b, 6) {
                 is_preserved_when_true(nodes, base, phi, b, d)
@@ -2617,12 +2621,8 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                 in_loop[i] = true;
             }
         }
-        let is_lit_f32 = |nodes: &[Expr], id: usize, v: f32| {
-            matches!(nodes.get(id), Some(&Expr::Literal(Type::F32, bits)) if f32::from_bits(bits) == v)
-        };
-        let is_lit_u32 = |nodes: &[Expr], id: usize, v: u32| {
-            matches!(nodes.get(id), Some(&Expr::Literal(Type::U32 | Type::I32, bits)) if bits == v)
-        };
+        let is_lit_f32 = |nodes: &[Expr], id: usize, v: f32| matches!(nodes.get(id), Some(&Expr::Literal(Type::F32, bits)) if f32::from_bits(bits) == v);
+        let is_lit_u32 = |nodes: &[Expr], id: usize, v: u32| matches!(nodes.get(id), Some(&Expr::Literal(Type::U32 | Type::I32, bits)) if bits == v);
         // Match `phi < lim` (signed int or float, including `float(int_phi) < lim` handled via disjuncts).
         let match_lt = |nodes: &[Expr], id: usize| -> Option<(usize, usize, bool)> {
             use g31_bifrost::isa::FloatCmp as Fc;
@@ -2656,9 +2656,11 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                     stack.push(y);
                     stack.push(x);
                 }
-                Some(Expr::FSelect { cond: x, yes, no: y })
-                    if is_lit_f32(&shader.nodes, yes, 1.0) =>
-                {
+                Some(Expr::FSelect {
+                    cond: x,
+                    yes,
+                    no: y,
+                }) if is_lit_f32(&shader.nodes, yes, 1.0) => {
                     stack.push(y);
                     stack.push(x);
                 }
@@ -2666,7 +2668,11 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                 None => {}
             }
         }
-        let match_ge_atom = |nodes: &[Expr], id: usize, phi: usize, signed: bool| -> Option<usize> {
+        let match_ge_atom = |nodes: &[Expr],
+                             id: usize,
+                             phi: usize,
+                             signed: bool|
+         -> Option<usize> {
             use g31_bifrost::isa::FloatCmp as Fc;
             match *nodes.get(id)? {
                 Expr::FCompare(Fc::SGe, p, bd) if signed && p == phi && !in_loop[bd] => Some(bd),
@@ -2675,41 +2681,42 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                     Expr::FCompare(Fc::SGt, bd, p) if signed && p == phi && !in_loop[bd] => {
                         Some(bd)
                     }
-                    Expr::FCompare(Fc::Gt, bd, p) if !signed && p == phi && !in_loop[bd] => Some(bd),
+                    Expr::FCompare(Fc::Gt, bd, p) if !signed && p == phi && !in_loop[bd] => {
+                        Some(bd)
+                    }
                     _ => None,
                 },
                 _ => None,
             }
         };
-        let match_ge_f32_of_iphi =
-            |nodes: &[Expr], id: usize, phi: usize| -> Option<usize> {
-                use g31_bifrost::isa::FloatCmp as Fc;
-                let is_fp = |n: usize| {
-                    matches!(nodes.get(n), Some(&Expr::IntegerToFloat { input, .. }) if input == phi)
-                };
-                match *nodes.get(id)? {
-                    Expr::FCompare(Fc::Ge, p, bd) if is_fp(p) && !in_loop[bd] => Some(bd),
-                    Expr::FSub(one, inner) if is_lit_f32(nodes, one, 1.0) => {
-                        if let Some(&Expr::FCompare(Fc::Gt, bd, p)) = nodes.get(inner)
-                            && is_fp(p)
-                            && !in_loop[bd]
-                        {
-                            Some(bd)
-                        } else {
-                            None
-                        }
+        let match_ge_f32_of_iphi = |nodes: &[Expr], id: usize, phi: usize| -> Option<usize> {
+            use g31_bifrost::isa::FloatCmp as Fc;
+            let is_fp = |n: usize| matches!(nodes.get(n), Some(&Expr::IntegerToFloat { input, .. }) if input == phi);
+            match *nodes.get(id)? {
+                Expr::FCompare(Fc::Ge, p, bd) if is_fp(p) && !in_loop[bd] => Some(bd),
+                Expr::FSub(one, inner) if is_lit_f32(nodes, one, 1.0) => {
+                    if let Some(&Expr::FCompare(Fc::Gt, bd, p)) = nodes.get(inner)
+                        && is_fp(p)
+                        && !in_loop[bd]
+                    {
+                        Some(bd)
+                    } else {
+                        None
                     }
-                    _ => None,
                 }
-            };
-        let match_guarded = |nodes: &[Expr], id: usize, phi: usize, signed: bool| -> Option<(Option<usize>, usize, bool)> {
+                _ => None,
+            }
+        };
+        let match_guarded = |nodes: &[Expr],
+                             id: usize,
+                             phi: usize,
+                             signed: bool|
+         -> Option<(Option<usize>, usize, bool)> {
             let try_atom = |n: usize| -> Option<(usize, bool)> {
                 if let Some(bd) = match_ge_atom(nodes, n, phi, signed) {
                     return Some((bd, false));
                 }
-                if signed
-                    && let Some(bd) = match_ge_f32_of_iphi(nodes, n, phi)
-                {
+                if signed && let Some(bd) = match_ge_f32_of_iphi(nodes, n, phi) {
                     return Some((bd, true));
                 }
                 None
@@ -2776,7 +2783,9 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                     .phis
                     .iter()
                     .position(|&p| p == phi)
-                    .is_some_and(|j| is_lit_u32(&shader.nodes, shader.general_loops[lid].init[j], 0));
+                    .is_some_and(|j| {
+                        is_lit_u32(&shader.nodes, shader.general_loops[lid].init[j], 0)
+                    });
                 if !any_float_bd || (signed && all_float_bd && init_zero) {
                     use g31_bifrost::isa::FloatCmp as Fc;
                     if !any_float_bd {
@@ -2784,12 +2793,26 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                         for (g_opt, bd, _) in matched {
                             let mn = if signed {
                                 let lt = push_node(shader, Expr::FCompare(Fc::SGt, bd, eff));
-                                push_node(shader, Expr::FSelect { cond: lt, yes: eff, no: bd })
+                                push_node(
+                                    shader,
+                                    Expr::FSelect {
+                                        cond: lt,
+                                        yes: eff,
+                                        no: bd,
+                                    },
+                                )
                             } else {
                                 push_node(shader, Expr::FMin(eff, bd))
                             };
                             eff = if let Some(g) = g_opt {
-                                push_node(shader, Expr::FSelect { cond: g, yes: mn, no: eff })
+                                push_node(
+                                    shader,
+                                    Expr::FSelect {
+                                        cond: g,
+                                        yes: mn,
+                                        no: eff,
+                                    },
+                                )
                             } else {
                                 mn
                             };
@@ -2813,7 +2836,14 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                         for (g_opt, bd, _) in matched {
                             let mn = push_node(shader, Expr::FMin(eff, bd));
                             eff = if let Some(g) = g_opt {
-                                push_node(shader, Expr::FSelect { cond: g, yes: mn, no: eff })
+                                push_node(
+                                    shader,
+                                    Expr::FSelect {
+                                        cond: g,
+                                        yes: mn,
+                                        no: eff,
+                                    },
+                                )
                             } else {
                                 mn
                             };
@@ -3002,7 +3032,6 @@ void main() {
     #[test]
     fn fast_opt_shrinks_benchmark_shaders() {
         use crate::glsl::graphics::compile_sampled_fragment;
-        let dump_dir = std::env::var("G31_DUMP_ISA_DIR").ok();
         let legacy_alu = FragmentAlu {
             dual_alu: true,
             fau_pairs: true,
@@ -3061,27 +3090,6 @@ void main() {
                 p1.fragment_tuples(),
                 s1.groups,
             );
-            if let Some(dir) = &dump_dir {
-                let _ = std::fs::create_dir_all(dir);
-                let _ = std::fs::write(
-                    format!("{dir}/{name}.vs.bin"),
-                    &p1.code()[..p1.fragment_entry() - 112],
-                );
-                let _ = std::fs::write(
-                    format!("{dir}/{name}.fs.bin"),
-                    &p1.code()[p1.fragment_entry()..p1.fragment_end() - 112],
-                );
-                if let Some((pos, var)) = p1.idvs_entries() {
-                    let _ = std::fs::write(
-                        format!("{dir}/{name}.idvs_pos.bin"),
-                        &p1.code()[pos..var - 112],
-                    );
-                    let _ = std::fs::write(
-                        format!("{dir}/{name}.idvs_var.bin"),
-                        &p1.code()[var..p1.code().len() - 112],
-                    );
-                }
-            }
             assert!(
                 fs1_bytes <= fs0_bytes,
                 "{name} FS grew: {fs0_bytes} -> {fs1_bytes}"

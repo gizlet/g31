@@ -203,8 +203,7 @@ impl RawMesh {
                 && s0.is_multiple_of(4);
         }
         if can_direct {
-            for s in 0..n_attrs {
-                let spec = self.attrs[s];
+            for &spec in &self.attrs[..n_attrs] {
                 if matches!(spec.fmt, RawAttrFmt::Const(_)) {
                     can_direct = false;
                     break;
@@ -304,9 +303,15 @@ impl RawMesh {
             return Err(invalid("invalid raw mesh layout offsets"));
         }
         if self.indices_len > 0 {
-            let idx_bytes = self.indices_len.checked_mul(2).ok_or_else(|| invalid("raw index overflow"))?;
+            let idx_bytes = self
+                .indices_len
+                .checked_mul(2)
+                .ok_or_else(|| invalid("raw index overflow"))?;
             if self.raw_indices.len() != idx_bytes
-                || self.index_offset.checked_add(idx_bytes).is_none_or(|e| e > self.input_bytes)
+                || self
+                    .index_offset
+                    .checked_add(idx_bytes)
+                    .is_none_or(|e| e > self.input_bytes)
             {
                 return Err(invalid("raw mesh index length mismatch"));
             }
@@ -512,6 +517,7 @@ impl RawMesh {
         }
 
         #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
         unsafe fn pack_skin6_i8(
             p0: *const u8,
             p1: *const u8,
@@ -586,6 +592,7 @@ impl RawMesh {
         }
 
         #[inline(always)]
+        #[allow(clippy::too_many_arguments)]
         unsafe fn pack_skin6_f32(
             p0: *const u8,
             p1: *const u8,
@@ -888,7 +895,10 @@ impl RawMesh {
                     let vmin = vdupq_n_u16(min_id);
                     while i + 16 <= nbytes {
                         let v = vld1q_u16(src.as_ptr().add(i).cast::<u16>());
-                        vst1q_u16(out_idx.as_mut_ptr().add(i).cast::<u16>(), vsubq_u16(v, vmin));
+                        vst1q_u16(
+                            out_idx.as_mut_ptr().add(i).cast::<u16>(),
+                            vsubq_u16(v, vmin),
+                        );
                         i += 16;
                     }
                 }
@@ -1124,15 +1134,9 @@ impl GeneralMesh {
         first: [[[f32; 4]; 3]; 8],
         inline_staged: bool,
     ) -> io::Result<Self> {
-        let mut layout = GeneralMeshLayout::new_instanced(
-            raw.n_verts,
-            raw.indices_len,
-            1,
-            raw.n_attrs,
-            0,
-            0,
-        )
-        .map_err(io::Error::other)?;
+        let mut layout =
+            GeneralMeshLayout::new_instanced(raw.n_verts, raw.indices_len, 1, raw.n_attrs, 0, 0)
+                .map_err(io::Error::other)?;
         if let Some(compact) = raw.compact {
             layout = layout.with_compact(compact).map_err(io::Error::other)?;
         }
@@ -1267,6 +1271,47 @@ impl GeneralMesh {
         }
     }
 
+    pub fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
+        let staged = self.staged();
+        let layout = self.layout(0).expect("validated general mesh layout");
+        if self.instances > 1 && (self.inst_mask & (1 << slot)) != 0 {
+            let i_slot = (0..slot)
+                .filter(|s| (self.inst_mask & (1 << s)) != 0)
+                .count();
+            let at = layout.instance_offset() + inst * layout.inst_stride() + i_slot * 16;
+            return std::array::from_fn(|lane| {
+                f32::from_le_bytes(staged[at + lane * 4..at + lane * 4 + 4].try_into().unwrap())
+            });
+        }
+        if let Some(compact) = layout.compact {
+            let at = vertex * layout.stride() + usize::from(compact.offsets[slot]);
+            let f = |off: usize| -> f32 {
+                f32::from_le_bytes(staged[at + off..at + off + 4].try_into().unwrap())
+            };
+            let u8n =
+                |off: usize| -> f32 { f32::from_bits(U8_NORM_BITS[staged[at + off] as usize]) };
+            let i8n =
+                |off: usize| -> f32 { f32::from_bits(I8_NORM_BITS[staged[at + off] as usize]) };
+            return match compact.formats[slot] {
+                AttrFormat::R32F => [f(0), 0.0, 0.0, 1.0],
+                AttrFormat::Rg32F => [f(0), f(4), 0.0, 1.0],
+                AttrFormat::Rgb32F => [f(0), f(4), f(8), 1.0],
+                AttrFormat::Rgba32F => [f(0), f(4), f(8), f(12)],
+                AttrFormat::Rgb8Unorm => [u8n(0), u8n(1), u8n(2), 1.0],
+                AttrFormat::Rgba8Unorm => [u8n(0), u8n(1), u8n(2), u8n(3)],
+                AttrFormat::Rgb8Snorm => [i8n(0), i8n(1), i8n(2), 1.0],
+                AttrFormat::Rgba8Snorm => [i8n(0), i8n(1), i8n(2), i8n(3)],
+            };
+        }
+        let v_slot = (0..slot)
+            .filter(|s| (self.inst_mask & (1 << s)) == 0)
+            .count();
+        let at = vertex * layout.stride() + v_slot * 16;
+        std::array::from_fn(|lane| {
+            f32::from_le_bytes(staged[at + lane * 4..at + lane * 4 + 4].try_into().unwrap())
+        })
+    }
+
     pub(in crate::triangle::batch) fn gpu_slice(
         &self,
         device: &Device,
@@ -1374,12 +1419,42 @@ mod raw_tests {
             offset: 0,
             stride: 0,
         }; 8];
-        attrs[0] = RawAttrSpec { fmt: RawAttrFmt::F32_3, buf_idx: 0, offset: 16, stride: stride0 };
-        attrs[1] = RawAttrSpec { fmt: RawAttrFmt::I8N4, buf_idx: 0, offset: 12, stride: stride0 };
-        attrs[2] = RawAttrSpec { fmt: RawAttrFmt::F32_2, buf_idx: 0, offset: 0, stride: stride0 };
-        attrs[3] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 8, stride: stride0 };
-        attrs[4] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 0, stride: stride1 };
-        attrs[5] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 4, stride: stride1 };
+        attrs[0] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_3,
+            buf_idx: 0,
+            offset: 16,
+            stride: stride0,
+        };
+        attrs[1] = RawAttrSpec {
+            fmt: RawAttrFmt::I8N4,
+            buf_idx: 0,
+            offset: 12,
+            stride: stride0,
+        };
+        attrs[2] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_2,
+            buf_idx: 0,
+            offset: 0,
+            stride: stride0,
+        };
+        attrs[3] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 0,
+            offset: 8,
+            stride: stride0,
+        };
+        attrs[4] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 1,
+            offset: 0,
+            stride: stride1,
+        };
+        attrs[5] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 1,
+            offset: 4,
+            stride: stride1,
+        };
         let mut padded = vec![0xEEu8; 64];
         padded.extend_from_slice(&vbo0);
         padded.extend_from_slice(&[0xDDu8; 32]);
@@ -1410,13 +1485,16 @@ mod raw_tests {
         assert_eq!(out.as_slice(), mesh.staged());
         // Verify shifted indices: [0, 1, 2, 2, 1, 3]
         let decoded_idx: Vec<u16> = out[index_offset..index_offset + 12]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         assert_eq!(decoded_idx, vec![0, 1, 2, 2, 1, 3]);
         // Verify vertex 2 pos.x == 2.0 and nrm.z == -1.0
         let v2_pos_x = f32::from_le_bytes(out[2 * 96..2 * 96 + 4].try_into().unwrap());
-        let v2_nrm_z = f32::from_le_bytes(out[2 * 96 + 16 + 8..2 * 96 + 16 + 12].try_into().unwrap());
+        let v2_nrm_z =
+            f32::from_le_bytes(out[2 * 96 + 16 + 8..2 * 96 + 16 + 12].try_into().unwrap());
         assert_eq!(v2_pos_x, 2.0);
         assert_eq!(v2_nrm_z, -1.0);
     }
@@ -1455,12 +1533,42 @@ mod raw_tests {
             offset: 0,
             stride: 0,
         }; 8];
-        attrs[0] = RawAttrSpec { fmt: RawAttrFmt::F32_3, buf_idx: 0, offset: 16, stride: stride0 };
-        attrs[1] = RawAttrSpec { fmt: RawAttrFmt::I8N4, buf_idx: 0, offset: 12, stride: stride0 };
-        attrs[2] = RawAttrSpec { fmt: RawAttrFmt::F32_2, buf_idx: 0, offset: 0, stride: stride0 };
-        attrs[3] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 8, stride: stride0 };
-        attrs[4] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 0, stride: stride1 };
-        attrs[5] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 4, stride: stride1 };
+        attrs[0] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_3,
+            buf_idx: 0,
+            offset: 16,
+            stride: stride0,
+        };
+        attrs[1] = RawAttrSpec {
+            fmt: RawAttrFmt::I8N4,
+            buf_idx: 0,
+            offset: 12,
+            stride: stride0,
+        };
+        attrs[2] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_2,
+            buf_idx: 0,
+            offset: 0,
+            stride: stride0,
+        };
+        attrs[3] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 0,
+            offset: 8,
+            stride: stride0,
+        };
+        attrs[4] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 1,
+            offset: 0,
+            stride: stride1,
+        };
+        attrs[5] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 1,
+            offset: 4,
+            stride: stride1,
+        };
         let raw = RawMesh {
             bufs: vec![RawBuf::Owned(vbo0), RawBuf::Owned(vbo1)],
             raw_indices: RawBuf::Owned(raw_indices),
@@ -1479,7 +1587,7 @@ mod raw_tests {
         for i in 0..n_verts {
             let base = i * 96;
             for lane in 0..4 {
-                let byte = (i * 4 + lane) as usize;
+                let byte = i * 4 + lane;
                 let got_i8 = u32::from_le_bytes(
                     out[base + 16 + lane * 4..base + 16 + lane * 4 + 4]
                         .try_into()
@@ -1524,12 +1632,42 @@ mod raw_tests {
             offset: 0,
             stride: 0,
         }; 8];
-        attrs[0] = RawAttrSpec { fmt: RawAttrFmt::F32_3, buf_idx: 0, offset: 0, stride };
-        attrs[1] = RawAttrSpec { fmt: RawAttrFmt::I8N4, buf_idx: 0, offset: 12, stride };
-        attrs[2] = RawAttrSpec { fmt: RawAttrFmt::F32_2, buf_idx: 0, offset: 16, stride };
-        attrs[3] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 24, stride };
-        attrs[4] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 28, stride };
-        attrs[5] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 0, offset: 32, stride };
+        attrs[0] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_3,
+            buf_idx: 0,
+            offset: 0,
+            stride,
+        };
+        attrs[1] = RawAttrSpec {
+            fmt: RawAttrFmt::I8N4,
+            buf_idx: 0,
+            offset: 12,
+            stride,
+        };
+        attrs[2] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_2,
+            buf_idx: 0,
+            offset: 16,
+            stride,
+        };
+        attrs[3] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 0,
+            offset: 24,
+            stride,
+        };
+        attrs[4] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 0,
+            offset: 28,
+            stride,
+        };
+        attrs[5] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 0,
+            offset: 32,
+            stride,
+        };
         let mut raw = RawMesh {
             bufs: vec![RawBuf::Owned(vbo.clone())],
             raw_indices: RawBuf::Owned(raw_indices),
@@ -1558,8 +1696,10 @@ mod raw_tests {
         // Verify NEON/scalar u16 shifted indices 0..24.
         let idx_off = layout.index_offset();
         let got_idx: Vec<u16> = out[idx_off..idx_off + 48]
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u16::from_le_bytes(*c))
             .collect();
         assert_eq!(got_idx, (0..24u16).collect::<Vec<_>>());
 
@@ -1578,8 +1718,18 @@ mod raw_tests {
             offset: 0,
             stride: 0,
         }; 8];
-        a2[0] = RawAttrSpec { fmt: RawAttrFmt::F32_3, buf_idx: 0, offset: 0, stride: 12 };
-        a2[1] = RawAttrSpec { fmt: RawAttrFmt::U8N4, buf_idx: 1, offset: 0, stride: 4 };
+        a2[0] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_3,
+            buf_idx: 0,
+            offset: 0,
+            stride: 12,
+        };
+        a2[1] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 1,
+            offset: 0,
+            stride: 4,
+        };
         a2[2] = RawAttrSpec {
             fmt: RawAttrFmt::Const([1.0f32.to_bits().to_le(), 0, 0, 1.0f32.to_bits().to_le()]),
             buf_idx: 0,
@@ -1611,5 +1761,18 @@ mod raw_tests {
         assert_eq!(f32::from_le_bytes(s2[0..4].try_into().unwrap()), 5.0);
         assert_eq!(&s2[12..16], &[10, 20, 30, 40]);
         assert_eq!(f32::from_le_bytes(s2[16..20].try_into().unwrap()), 1.0);
+        assert_eq!(mesh2.read_vec4(0, 0, 0), [5.0, 1.0, 2.0, 1.0]);
+        assert_eq!(
+            mesh2.read_vec4(0, 0, 1),
+            [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0]
+        );
+        assert_eq!(mesh2.read_vec4(0, 0, 2), [1.0, 0.0, 0.0, 1.0]);
+        assert_eq!(mesh.read_vec4(2, 0, 0), [2.0, 4.0, -1.0, 1.0]);
+        assert_eq!(mesh.read_vec4(2, 0, 1), [1.0, 0.0, -1.0, 64.0 / 127.0]);
+        assert_eq!(mesh.read_vec4(2, 0, 2), [0.25, 0.75, 0.0, 1.0]);
+        assert_eq!(
+            mesh.read_vec4(2, 0, 3),
+            [1.0, 128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0]
+        );
     }
 }

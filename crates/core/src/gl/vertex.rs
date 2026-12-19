@@ -140,11 +140,7 @@ impl Bytes {
                 overlaps = true;
             }
         }
-        if !overlaps {
-            Some((None, 0))
-        } else {
-            None
-        }
+        if !overlaps { Some((None, 0)) } else { None }
     }
     #[inline]
     fn slice_for(&self, ov_idx: Option<usize>) -> &[u8] {
@@ -155,7 +151,8 @@ impl Bytes {
     }
     fn push_fresh_overlay(&mut self, from: usize, v: Vec<u8>) {
         let n = v.len();
-        self.overlays.push((from, g31_linux::SharedBuf::from_vec(v)));
+        self.overlays
+            .push((from, g31_linux::SharedBuf::from_vec(v)));
         self.overlay_bytes += n;
     }
     /// Write `n` bytes from `src` at `[from..from + n]` (caller verified bounds
@@ -764,7 +761,6 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
     })
 }
 unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u32) {
-    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
     command(|c| {
         if !matches!(usage,0x88e0..=0x88e2|0x88e4..=0x88e6|0x88e8..=0x88ea) {
             return Err(INVALID_ENUM);
@@ -811,12 +807,8 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
         b.bump();
         Ok(())
     });
-    if let Some(t) = t0 {
-        handoff::trace_pp_add(10, t.elapsed().as_micros() as u64);
-    }
 }
 unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *const c_void) {
-    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
     command(|c| {
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let from = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
@@ -844,9 +836,6 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
         }
         Ok(())
     });
-    if let Some(t) = t0 {
-        handoff::trace_pp_add(11, t.elapsed().as_micros() as u64);
-    }
 }
 unsafe extern "C" fn attribute(
     index: u32,
@@ -1601,21 +1590,16 @@ impl Draw {
         {
             return Err(OUT_OF_MEMORY);
         }
-        static TR_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let tr_on = *TR_ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some());
-        let tr0 = tr_on.then(std::time::Instant::now);
         if !discard {
             admit(c, if restart { 0 } else { maximum })?;
         } else if lost(c) {
             return Err(0x507);
         }
-        let tr1 = tr_on.then(std::time::Instant::now);
         let state = if discard {
             c.record_discard()?
         } else {
             c.record()?
         };
-        let tr2 = tr_on.then(std::time::Instant::now);
         if !discard && state.program.vertex_only() {
             return Err(INVALID_OPERATION);
         }
@@ -1689,24 +1673,7 @@ impl Draw {
                 c.inputs
                     .check_draw(&state, capture.mesh.triangles(), scratch)?;
             }
-            let tr3 = tr_on.then(std::time::Instant::now);
             capture.enqueue(c, state, !restart)?;
-            if let (Some(a), Some(b), Some(c_), Some(d)) = (tr0, tr1, tr2, tr3) {
-                let tot = a.elapsed().as_micros();
-                handoff::trace_pp_add(8, tot as u64);
-                static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if (count == 130 || count == 523)
-                    || (tot >= 80 && (count == 14007 || count == 4335 || count == 630 || count == 6))
-                    || (tot >= 600 && handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 15)
-                {
-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if (200..225).contains(&k) || handoff::trace_pp_win() {
-                        eprintln!("TR_DE cnt={count} path=cached({_static_hit}) gen={general} c3={color3} tot={tot} adm={} rec={} mesh={} enq={}",
-                            (b-a).as_micros(), (c_-b).as_micros(), (d-c_).as_micros(), d.elapsed().as_micros());
-                    }
-                }
-            }
             return Ok(());
         }
         if dense
@@ -1724,13 +1691,11 @@ impl Draw {
             capture.enqueue(c, state)?;
             return Ok(());
         }
-        let tr2a = tr_on.then(std::time::Instant::now);
         let arrays = &c.inputs.vaos;
         // SAFETY: the GL client retains the indices and arrays through draw.
         let mut order = unsafe {
             vao::VertexOrder::primitives(c, mode, first as usize, count, index, instances, base)?
         };
-        let tr2b = tr_on.then(std::time::Instant::now);
         let total = order.indices.len() * order.instances;
         if total == 0 {
             return Ok(());
@@ -1774,28 +1739,7 @@ impl Draw {
             )?
         {
             let old = c.inputs.budget;
-            let tr3 = tr_on.then(std::time::Instant::now);
             capture.enqueue(c, state, !restart)?;
-            if let (Some(a), Some(b), Some(c_), Some(d)) = (tr0, tr1, tr2, tr3) {
-                let tot = a.elapsed().as_micros();
-                handoff::trace_pp_add(8, tot as u64);
-                static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                if (count == 130 || count == 523)
-                    || (tot >= 80 && (count == 14007 || count == 4335 || count == 630 || count == 6))
-                    || (tot >= 600 && handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 15)
-                {
-                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k < 25 || handoff::trace_pp_win() {
-                        let (tc, ord, gm) = match (tr2a, tr2b) {
-                            (Some(ta), Some(tb)) => ((ta - c_).as_micros(), (tb - ta).as_micros(), (d - tb).as_micros()),
-                            _ => (0, 0, 0),
-                        };
-                        eprintln!("TR_DE cnt={count} path=cap_gen gen={general} c3={color3} tot={tot} adm={} rec={} ord+mesh={} (tc={tc} ord={ord} gm={gm}) enq={}",
-                            (b-a).as_micros(), (c_-b).as_micros(), (d-c_).as_micros(), d.elapsed().as_micros());
-                    }
-                }
-            }
             return Self::complete(c, old, plan, &order, n / order.instances);
         }
         if dense
@@ -1931,21 +1875,6 @@ impl Draw {
             flat_integer,
             extra,
         )?;
-        if let (Some(a), Some(b), Some(c_)) = (tr0, tr1, tr2) {
-            let tot = a.elapsed().as_micros();
-            handoff::trace_pp_add(8, tot as u64);
-            static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if (tot >= 80 && (count == 14007 || count == 4335 || count == 630 || count == 6))
-                || (tot >= 50 && handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20)
-            {
-                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if k < 25 {
-                    eprintln!("TR_DE cnt={count} path=SLOW gen={general} c3={color3} tot={tot} adm={} rec={} rest={}",
-                        (b-a).as_micros(), (c_-b).as_micros(), c_.elapsed().as_micros());
-                }
-            }
-        }
         Self::complete(c, old, plan, &order, n / instances)
     }
 
@@ -2402,9 +2331,6 @@ pub(super) fn has_work(c: &Binding) -> bool {
     c.inputs.has_work()
 }
 pub(super) fn lose(c: &mut Binding) {
-    if handoff::trace_on() && !c.inputs.submission_failed {
-        eprintln!("TR_LOSE sec={}", handoff::trace_pp_sec());
-    }
     c.inputs.submission_failed = true;
 }
 pub(super) fn lost(c: &Binding) -> bool {
@@ -2445,18 +2371,12 @@ pub(super) unsafe extern "C" fn flush_depth(
     aux: Handle,
     preserve: bool,
 ) -> i32 {
-    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
     // SAFETY: the current surface lends these handles through this call.
-    let rc = unsafe {
+    unsafe {
         surface(
             render, storage, width, height, stride, format, aux, preserve, true,
         )
-    };
-    if let Some(t) = t0 {
-        handoff::trace_pp_add(0, t.elapsed().as_micros() as u64);
     }
-    handoff::trace_pp_maybe_dump();
-    rc
 }
 
 pub(super) unsafe extern "C" fn poll_occlusion(
@@ -2673,29 +2593,6 @@ pub(super) fn flush_target_mode(
     if !wait {
         return stream::launch(device, colors, depth, flip_y);
     }
-    let dbg_fl = if handoff::trace_pp_win() {
-        current(|c| {
-            let c0 = c.inputs.clears.first().map(|cl| {
-                (
-                    cl.0,
-                    cl.2,
-                    cl.1.color_mask(0),
-                    cl.1.scissor_box(),
-                    cl.1.depth_write(),
-                    cl.1.stencil_write_mask(),
-                )
-            });
-            Ok(Some((
-                c.inputs.clear.is_some(),
-                c.inputs.pending.len(),
-                c.inputs.clears.len(),
-                handoff::trace_dlen(c),
-                c0,
-            )))
-        })
-    } else {
-        None
-    };
     let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y, false)))) {
         Some(Ok(job)) => job,
         Some(Err(error)) => {
@@ -2708,26 +2605,13 @@ pub(super) fn flush_target_mode(
         }
         None => return g31_abi::INVALID_LAYOUT,
     };
-    handoff::trace_pp_maybe_dump();
-    let fl_t0 = handoff::trace_pp_win().then(std::time::Instant::now);
     // The public API releases the binding lock before the terminal wait.
-    let rc = job.wait(depth, || {
+    job.wait(depth, || {
         current(|c| {
             c.inputs.submission_failed = true;
             Ok(())
         })
-    });
-    if let Some(t) = fl_t0 {
-        let us = t.elapsed().as_micros() as u64;
-        handoff::trace_pp_add(1, us);
-        if us >= 1000 && let Some((clr, pend, clrs, dlen, c0)) = dbg_fl {
-            let sz = colors[0].as_ref().map(|p| p.size).unwrap_or([0, 0]);
-            let out = colors[0].as_ref().map(|p| p.buffer.mapping().reservation).unwrap_or(0);
-            let afbc = colors[0].as_ref().is_some_and(|p| p.buffer.is_afbc());
-            eprintln!("TR_FL us={us} out={out} sz={sz:?} afbc={afbc} clr={clr} pend={pend} clrs={clrs} dlen={dlen} c0={c0:?}");
-        }
-    }
-    rc
+    })
 }
 
 /// Flush from inside a current-binding operation. Do not retain shared
@@ -2750,15 +2634,7 @@ pub(super) fn flush_bound(
         return g31_abi::INVALID_LAYOUT;
     }
     match submit_bound(c, device, colors, depth, flip_y, false) {
-        Ok(job) => {
-            handoff::trace_pp_maybe_dump();
-            let wt = handoff::trace_pp_win().then(std::time::Instant::now);
-            let rc = job.wait(depth, || c.inputs.submission_failed = true);
-            if let Some(t) = wt {
-                handoff::trace_pp_add(2, t.elapsed().as_micros() as u64);
-            }
-            rc
-        }
+        Ok(job) => job.wait(depth, || c.inputs.submission_failed = true),
         Err(OUT_OF_MEMORY) => g31_abi::NO_MEMORY,
         Err(_) => g31_abi::INVALID_LAYOUT,
     }
@@ -3294,9 +3170,6 @@ fn submit_bound_with(
     chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
     use g31_linux::{ColorLoad, MrtColor};
-    static SBW_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let sbt0 = (flip_y && !deferred && *SBW_ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some()))
-        .then(std::time::Instant::now);
     let zs_prior_dead = flip_y && depth.is_some_and(|p| !p.initialized.is_materialized());
     try_promote_leading_clear(c, colors, flip_y, depth.is_some(), zs_prior_dead);
     try_promote_fullscreen_clear(c, colors);
@@ -3504,7 +3377,6 @@ fn submit_bound_with(
             }
         }
     }
-    let sbt1 = sbt0.map(|_| std::time::Instant::now());
     let permit = if deferred {
         match device.reserve_stream() {
             Ok(value) => Some(if multi { value } else { value.single_target() }),
@@ -3652,7 +3524,6 @@ fn submit_bound_with(
             }
         }
     }
-    let sbt2 = sbt0.map(|_| std::time::Instant::now());
     let keep_color = i.clear.is_none();
     let can_preload = !cfg!(any(test, debug_assertions)) && !indexed::strict_audit();
     let restore_zs = can_preload && ds.is_some() && !effective_reset_zs && prior_materialized;
@@ -3665,13 +3536,11 @@ fn submit_bound_with(
     let preload_extra = usize::from(keep_color) + usize::from(restore_zs) + i.clears.len();
     let mut preload_color: Option<g31_linux::SampledImage> = None;
     let mut preload_depth: Option<g31_linux::SampledImage> = None;
+    let mut tile_bounds_opt: Option<[u32; 4]> = None;
     let prepared_clears: Vec<stream::PreparedClear>;
     let commands = if deferred {
         None
     } else {
-        let mut dbg_arr = false;
-        let mut dbg_pre = false;
-        let mut dbg_res = 0u8;
         let lists = if (c.mesh_lists || c.packed_arrays)
             && c.packed_triangles
             && !multi
@@ -3683,15 +3552,12 @@ fn submit_bound_with(
             && i.pending.len() + preload_extra <= g31_linux::MAX_PACKED_DRAWS
             && (ds.is_none() || effective_reset_zs || restore_zs)
             && (!keep_color || can_preload)
-            && {
-                dbg_arr = i.prepare_arrays(
-                    layout.operations,
-                    c.mesh_lists,
-                    c.trace_lists,
-                    c.packed_arrays,
-                );
-                dbg_arr
-            } {
+            && i.prepare_arrays(
+                layout.operations,
+                c.mesh_lists,
+                c.trace_lists,
+                c.packed_arrays,
+            ) {
             let color_rgba = i.clear.map_or([0; 4], clear_rgba);
             let mut preload_ok = true;
             if keep_color {
@@ -3709,10 +3575,18 @@ fn submit_bound_with(
                     Err(_) => preload_ok = false,
                 }
             }
-            dbg_pre = preload_ok;
             if preload_ok {
                 prepared_clears = layout.prepare_clears(dst.size[1], &i.clears)?;
-                let r = layout.lists_with_preload(
+                let tile_clip = if keep_color
+                    && (ds.is_none() || depth_only_restore || full_zs_restore)
+                    && i.clears.is_empty()
+                {
+                    stream::pass_tile_bounds(dst.size, &layout, &i.pending, None)
+                } else {
+                    None
+                };
+                tile_bounds_opt = tile_clip.map(|(_, tb)| tb);
+                layout.lists_with_preload(
                     dst.size,
                     dst.stride,
                     color_rgba,
@@ -3722,12 +3596,11 @@ fn submit_bound_with(
                     None,
                     stream::Preload {
                         color: preload_color.as_ref(),
+                        color_scissor: tile_clip.map(|(sc, _)| sc),
                         depth_only: preload_depth.as_ref(),
                         depth_full: full_zs_restore,
                     },
-                )?;
-                dbg_res = if r.is_some() { 1 } else { 2 };
-                r
+                )?
             } else {
                 None
             }
@@ -3737,35 +3610,10 @@ fn submit_bound_with(
         Some(match lists {
             Some(batch) => Direct::Lists(batch),
             None => {
-                static TR_ORD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                if *TR_ORD_ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some())
-                    && !i.pending.is_empty()
-                {
-                    static ON: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let k = ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if k < 32 || (handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20) {
-                        eprintln!("TR_ORD pend={} ops={} clr={} clrs={} ds={} rzs={} arr={} pre={} res={} bgra={} bar={}",
-                            i.pending.len(), layout.operations, i.clear.is_some(), i.clears.len(), ds.is_some(), effective_reset_zs, dbg_arr, dbg_pre, dbg_res, dst.bgra(), i.barriers.len());
-                    }
-                }
                 Direct::Ordered(layout.commands(dst, &i.pending, &i.clears, &images, &expanded)?)
             }
         })
     };
-    let sbt3 = sbt0.map(|_| std::time::Instant::now());
-    if let (Some(a), Some(b), Some(c_), Some(d)) = (sbt0, sbt1, sbt2, sbt3) {
-        static SN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let k = SN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if (150..160).contains(&k) || (handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 25) {
-            let c0 = i.clears.first().map(|cl| (cl.0, cl.2, cl.1.color_mask(0), cl.1.scissor_box(), cl.1.depth_write(), cl.1.stencil_write_mask()));
-            eprintln!("TR_SBW dr={} lists={} tot={} tex={} poly={} lst={} kc={} rzs={} dor={} clrs={} eff={} ds={} c0={c0:?}",
-                i.pending.len(), matches!(commands, Some(Direct::Lists(_))),
-                a.elapsed().as_micros(), (b-a).as_micros(), (c_-b).as_micros(), (d-c_).as_micros(),
-                keep_color, restore_zs, depth_only_restore, i.clears.len(), effective_reset_zs, ds.is_some());
-        }
-    }
     let load = i
         .clear
         .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(clear_rgba(v)));
@@ -3840,7 +3688,7 @@ fn submit_bound_with(
         && !restore
         && !keep_color
         && i.clears.is_empty())
-        .then(|| device.with_forward_pixel_kill());
+    .then(|| device.with_forward_pixel_kill());
     let device = forward.as_ref().unwrap_or(device);
     let pooled = c
         .batch_pool
@@ -3864,9 +3712,9 @@ fn submit_bound_with(
                     }
                 }
             }
-            let has_deferred = chained.as_ref().is_some_and(|ch| {
-                ch.has_deferred_reads() || ch.has_deferred_war()
-            });
+            let has_deferred = chained
+                .as_ref()
+                .is_some_and(|ch| ch.has_deferred_reads() || ch.has_deferred_war());
             let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
                 let mut out = Vec::new();
                 if let Some(prev) = chained.as_ref() {
@@ -3908,6 +3756,7 @@ fn submit_bound_with(
                 g31_linux::ListSubmitOpts {
                     store_zs: !depth_only_restore,
                     allow_crc: !keep_color && !full_zs_restore && i.clears.is_empty(),
+                    tile_bounds: tile_bounds_opt,
                 },
             )
         }
@@ -3961,8 +3810,7 @@ fn submit_bound_with(
                         load,
                     })
                 });
-                let mt0 = handoff::trace_on().then(std::time::Instant::now);
-                let res = packed_device.render_pass_streamed_mrt_ordered_chained_deferred(
+                packed_device.render_pass_streamed_mrt_ordered_chained_deferred(
                     &targets[..count],
                     &mrt,
                     ds,
@@ -3974,15 +3822,7 @@ fn submit_bound_with(
                     wait_fn,
                     owned_writes,
                     deferred_owned,
-                );
-                if let Some(t0) = mt0 {
-                    static MN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                    let k = MN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if (300..312).contains(&k) {
-                        eprintln!("TR_MRT cpu={} tot={} pend={} def={}", handoff::current_cpu(), t0.elapsed().as_micros(), has_pending as u8, has_deferred as u8);
-                    }
-                }
-                res
+                )
             } else {
                 let mut resolved_waits: Vec<g31_linux::Fence> = Vec::new();
                 if use_chained && let Some(prev) = chained.as_mut() {
@@ -4013,77 +3853,79 @@ fn submit_bound_with(
                     &[]
                 };
                 if dst.samples == 4 {
-                device.render_pass_streamed_msaa4(
-                    target,
-                    u64::from(dst.offset),
-                    load,
-                    &ops,
-                    ds,
-                    restore,
-                    &server_refs,
-                )
-            } else {
-                let offset = u64::from(dst.offset);
-                let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
-                let tiled = if needs_bands || c.force_tile_rows {
-                    packed_device.try_render_tiled_with_limit(
+                    device.render_pass_streamed_msaa4(
                         target,
-                        offset,
+                        u64::from(dst.offset),
                         load,
                         &ops,
                         ds,
                         restore,
                         &server_refs,
-                        c.force_tile_rows,
-                        c.tile_row_limit,
                     )
                 } else {
-                    Ok(None)
-                };
-                let candidate = match tiled {
-                    Ok(None) if needs_bands || c.force_tile_rows => return Err(INVALID_OPERATION),
-                    Ok(None)
-                        if !use_chained
-                            && c.packed_triangles
-                            && !restore
-                            && i.clear.is_some()
-                            && (!dst.bgra()
-                                || (!cfg!(any(test, debug_assertions))
-                                    && !indexed::strict_audit()))
-                            && let Some(runs) =
-                                i.triangle_runs(ops.len(), &mut sizes, c.mesh_lists) =>
-                    {
-                        packed_device.try_render_packed(
+                    let offset = u64::from(dst.offset);
+                    let mut sizes = [0; g31_linux::MAX_PACKED_DRAWS];
+                    let tiled = if needs_bands || c.force_tile_rows {
+                        packed_device.try_render_tiled_with_limit(
                             target,
                             offset,
                             load,
                             &ops,
-                            runs,
                             ds,
                             restore,
                             &server_refs,
+                            c.force_tile_rows,
+                            c.tile_row_limit,
                         )
+                    } else {
+                        Ok(None)
+                    };
+                    let candidate = match tiled {
+                        Ok(None) if needs_bands || c.force_tile_rows => {
+                            return Err(INVALID_OPERATION);
+                        }
+                        Ok(None)
+                            if !use_chained
+                                && c.packed_triangles
+                                && !restore
+                                && i.clear.is_some()
+                                && (!dst.bgra()
+                                    || (!cfg!(any(test, debug_assertions))
+                                        && !indexed::strict_audit()))
+                                && let Some(runs) =
+                                    i.triangle_runs(ops.len(), &mut sizes, c.mesh_lists) =>
+                        {
+                            packed_device.try_render_packed(
+                                target,
+                                offset,
+                                load,
+                                &ops,
+                                runs,
+                                ds,
+                                restore,
+                                &server_refs,
+                            )
+                        }
+                        other => other,
+                    };
+                    // Only a preflight decline may replay through the per-triangle
+                    // path. A submit error could already have written the attachment.
+                    match candidate {
+                        Ok(Some(fence)) => Ok(fence),
+                        Ok(None) => packed_device.render_pass_streamed_chained(
+                            target,
+                            offset,
+                            load,
+                            &ops,
+                            ds,
+                            restore,
+                            &server_refs,
+                            &wait_refs,
+                            owned_writes,
+                        ),
+                        Err(e) => Err(e),
                     }
-                    other => other,
-                };
-                // Only a preflight decline may replay through the per-triangle
-                // path. A submit error could already have written the attachment.
-                match candidate {
-                    Ok(Some(fence)) => Ok(fence),
-                    Ok(None) => packed_device.render_pass_streamed_chained(
-                        target,
-                        offset,
-                        load,
-                        &ops,
-                        ds,
-                        restore,
-                        &server_refs,
-                        &wait_refs,
-                        owned_writes,
-                    ),
-                    Err(e) => Err(e),
                 }
-            }
             }
         }
     };
@@ -4405,7 +4247,7 @@ mod tests {
 
         // 3. Small sub-write (< OVERLAY_MIN_BYTES) overlapping `b` flushes `b`
         //    and leaves disjoint `c` intact.
-        let small = vec![0x44u8; 128];
+        let small = [0x44u8; 128];
         unsafe {
             let mut g = lock_raw(&cell);
             g.write_subdata(10_500, small.as_ptr().cast(), small.len());

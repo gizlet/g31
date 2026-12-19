@@ -785,8 +785,8 @@ fn batch_graph(
                 }
                 let bo = space.insert(m).map_err(io::Error::other)?;
                 let paired = info.plane().is_some_and(|p| p.depth_pair);
-                let depth_only_preload = paired
-                    && program.is_some_and(|p| p.fragment_config().message_preload != 0);
+                let depth_only_preload =
+                    paired && program.is_some_and(|p| p.fragment_config().message_preload != 0);
                 if program.is_some_and(Program::restores_depth) != paired
                     || paired && depth.is_none()
                     || ptr(g, 520) as u32

@@ -501,7 +501,11 @@ fn preload_programs_match_packed_quad_inputs() {
     assert_eq!(depth.output_mask(), 0);
     assert!(depth.needs_sampled_image());
     assert!(depth.restores_depth());
-    assert!(RasterState::depth_only_restore().validate_raster([64, 64], true).is_ok());
+    assert!(
+        RasterState::depth_only_restore()
+            .validate_raster([64, 64], true)
+            .is_ok()
+    );
 
     let clear = clear_quad_program().unwrap();
     assert_eq!(
@@ -541,4 +545,208 @@ fn preload_programs_match_packed_quad_inputs() {
             .unwrap()
             .is_some()
     );
+}
+
+#[test]
+fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
+    use std::sync::Arc;
+    let prog = shader(true);
+    assert!(!prog.is_general());
+    let tex = image(8);
+    let values = [1.0f32; 20];
+    let first = [[[0.0f32; 4]; 3]; 8];
+
+    let make_compact = || {
+        let mut vbo = vec![0u8; 4 * 24];
+        for v in 0..4 {
+            let b = v * 24;
+            vbo[b..b + 4].copy_from_slice(&(v as f32 * 0.25).to_le_bytes());
+            vbo[b + 20..b + 24].copy_from_slice(&[255, 128, 64, 255]);
+        }
+        let idx: Vec<u8> = [0u16, 1, 2, 2, 1, 3]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        let (_s, index_offset, input_bytes) = GeneralMesh::staged_layout(4, 6, 3).unwrap();
+        let mut attrs = [RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        }; 8];
+        attrs[0] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_3,
+            buf_idx: 0,
+            offset: 0,
+            stride: 24,
+        };
+        attrs[1] = RawAttrSpec {
+            fmt: RawAttrFmt::F32_2,
+            buf_idx: 0,
+            offset: 12,
+            stride: 24,
+        };
+        attrs[2] = RawAttrSpec {
+            fmt: RawAttrFmt::U8N4,
+            buf_idx: 0,
+            offset: 20,
+            stride: 24,
+        };
+        let mut raw = RawMesh {
+            bufs: vec![RawBuf::Owned(vbo)],
+            raw_indices: RawBuf::Owned(idx),
+            min_id: 0,
+            unique: Vec::new(),
+            attrs,
+            n_attrs: 3,
+            n_verts: 4,
+            indices_len: 6,
+            index_offset,
+            input_bytes,
+            compact: None,
+        };
+        assert!(raw.enable_compact());
+        Arc::new(GeneralMesh::new_raw(raw, first).unwrap())
+    };
+    let make_expanded = || {
+        let (_s, index_offset, input_bytes) = GeneralMesh::staged_layout(4, 6, 3).unwrap();
+        let mut staged = vec![0u8; input_bytes];
+        for (k, id) in [0u16, 1, 2, 2, 1, 3].into_iter().enumerate() {
+            staged[index_offset + k * 2..index_offset + k * 2 + 2]
+                .copy_from_slice(&id.to_le_bytes());
+        }
+        Arc::new(GeneralMesh::new(4, 3, 6, staged, first, true).unwrap())
+    };
+
+    let m0 = make_compact();
+    let m1 = make_expanded();
+    let m2 = make_compact();
+    let state = RasterState {
+        blend: BlendMode::SrcAlpha,
+        ..Default::default()
+    };
+    let inputs = Inputs::for_program(&prog).unwrap();
+    let meshes = [m0, m1, m2];
+    let mut blocks = Vec::new();
+    let mut draws = Vec::new();
+    let mut end = meshes.len() * GEOMETRY_BYTES;
+    for m in &meshes {
+        let gm_layout = m.layout(inputs.streams() as u8).unwrap();
+        let block = Block {
+            start: end,
+            source: 0,
+            inputs,
+            vertices: m.triangles() * 3,
+            verts_per_prim: 3,
+            native: None,
+            general_mesh: Some(gm_layout),
+            general_inline: true,
+        };
+        end += block.bytes().unwrap();
+        blocks.push(block);
+        draws.push(
+            general::GeneralDraw {
+                mesh: m,
+                program: &prog,
+                uniforms: &values[..prog.uniform_words()],
+                texture: Some(&tex),
+                state: &state,
+            }
+            .head(INPUT.size, INPUT.stride),
+        );
+    }
+    let lists = Lists {
+        trace: false,
+        scissored: false,
+        blocks,
+        data: Vec::new(),
+        shared: None,
+        external_meshes: Vec::new(),
+        inline_meshes: meshes.iter().cloned().map(Some).collect(),
+    };
+    let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.packed = Some(&lists);
+    for (i, d) in draws.iter().enumerate() {
+        plan.states[i] = d.state;
+        plan.bind_texture(i, d.texture.unwrap()).unwrap();
+    }
+    plan.link_blends().unwrap();
+    plan.materialize_code().unwrap();
+
+    let base_bytes = end;
+    let aux_bytes = plan.aux_bytes(base_bytes);
+    let mut dst_slice = vec![0u8; base_bytes + aux_bytes];
+    let mut frag_buf = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
+    let mesh_slices = vec![None; draws.len()];
+    plan.encode_packed_into_slice(
+        &mut dst_slice,
+        &mut frag_buf,
+        VA,
+        0x809,
+        &mesh_slices,
+        &lists,
+        base_bytes,
+        aux_bytes > 0,
+    )
+    .unwrap();
+
+    let word =
+        |slice: &[u8], off: usize| u32::from_le_bytes(slice[off..off + 4].try_into().unwrap());
+    let u64_at =
+        |slice: &[u8], off: usize| u64::from_le_bytes(slice[off..off + 8].try_into().unwrap());
+    let expected_compact = [
+        g31_bifrost::triangle::list::AttrFormat::Rgb32F.word0(0),
+        g31_bifrost::triangle::list::AttrFormat::Rg32F.word0(0),
+        g31_bifrost::triangle::list::AttrFormat::Rgba8Unorm.word0(0),
+    ];
+    let expected_offsets = [0u32, 12, 20];
+
+    // Draw 0 (cold compact) and Draw 2 (fast-cloned compact) must both point to their own
+    // populated EXTENDED_INPUT compact attribute table (never all zeros).
+    for di in [0usize, 2] {
+        let base = di * GEOMETRY_BYTES;
+        let rec = &dst_slice[base..base + GEOMETRY_BYTES];
+        assert_eq!(
+            u64_at(rec, 136),
+            VA.geometry + (base + g31_bifrost::triangle::EXTENDED_INPUT) as u64,
+            "draw {di} attr table pointer mismatch"
+        );
+        for s in 0..3 {
+            assert_eq!(
+                word(rec, g31_bifrost::triangle::EXTENDED_INPUT + s * 8),
+                expected_compact[s],
+                "draw {di} compact attr {s} format missing/zero"
+            );
+            assert_eq!(
+                word(rec, g31_bifrost::triangle::EXTENDED_INPUT + s * 8 + 4),
+                expected_offsets[s],
+                "draw {di} compact attr {s} offset mismatch"
+            );
+        }
+    }
+
+    // Draw 1 (non-compact after compact Draw 0) must NOT reuse Draw 0's compact table;
+    // its attribute table must decode 3x RGBA32F at offsets 0, 16, 32.
+    let base1 = GEOMETRY_BYTES;
+    let rec1 = &dst_slice[base1..base1 + GEOMETRY_BYTES];
+    let tbl1_va = u64_at(rec1, 136);
+    assert_ne!(
+        tbl1_va,
+        VA.geometry + g31_bifrost::triangle::EXTENDED_INPUT as u64,
+        "non-compact draw 1 must not reuse compact draw 0 attr table"
+    );
+    let tbl1_off = (tbl1_va - VA.geometry) as usize;
+    for s in 0..3 {
+        assert_eq!(
+            word(&dst_slice, tbl1_off + s * 8),
+            (191 << 22) | (1 << 9),
+            "draw 1 attr {s} must be RGBA32F"
+        );
+        assert_eq!(
+            word(&dst_slice, tbl1_off + s * 8 + 4),
+            (s * 16) as u32,
+            "draw 1 attr {s} offset mismatch"
+        );
+    }
 }

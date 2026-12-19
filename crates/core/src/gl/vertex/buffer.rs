@@ -157,21 +157,15 @@ fn bound(c: &mut Binding, target: u32) -> Result<Store> {
 }
 
 extern "C" fn map_range(target: u32, offset: isize, len: isize, flags: u32) -> Handle {
-    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
-    let h = command(|c| {
+    command(|c| {
         let store = bound(c, target)?;
         let mut data = lock(&store);
         let r = range(offset, len, data.data.len())?;
         data.map(r, flags)
-    });
-    if let Some(t) = t0 {
-        handoff::trace_pp_add(12, t.elapsed().as_micros() as u64);
-    }
-    h
+    })
 }
 extern "C" fn map(target: u32, access: u32) -> Handle {
-    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
-    let h = command(|c| {
+    command(|c| {
         let flags = match access {
             READ_ONLY if c.client == Client::Desktop => READ,
             READ_WRITE if c.client == Client::Desktop => READ | WRITE,
@@ -182,23 +176,14 @@ extern "C" fn map(target: u32, access: u32) -> Handle {
         let mut b = lock(&store);
         let n = b.data.len();
         b.map(0..n, flags)
-    });
-    if let Some(t) = t0 {
-        handoff::trace_pp_add(12, t.elapsed().as_micros() as u64);
-    }
-    h
+    })
 }
 extern "C" fn unmap(target: u32) -> u8 {
-    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
-    let ok = command(|c| {
+    command(|c| {
         let store = bound(c, target)?;
         lock(&store).unmap()?;
         Ok(1)
-    });
-    if let Some(t) = t0 {
-        handoff::trace_pp_add(13, t.elapsed().as_micros() as u64);
-    }
-    ok
+    })
 }
 
 extern "C" fn flush_range(target: u32, offset: isize, len: isize) {

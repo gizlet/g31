@@ -453,9 +453,6 @@ impl State {
                 .enumerate()
                 .all(|(i, v)| slots & (1 << i) == 0 || v.mask == 15)
     }
-    pub(super) fn color_mask(&self, slot: usize) -> u8 {
-        self.colors[slot].mask
-    }
     pub(super) fn depth_write(self) -> bool {
         self.depth_test.write
     }

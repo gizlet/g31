@@ -49,16 +49,10 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
     {
         if target == g31_abi::FRAME_FLUSH_ASYNC {
             if c.frames.draw == 0 {
-                if !vertex::has_work(c)
-                    && !vertex::lost(c)
-                    && vertex::handoff::storage_ready(c)?
-                {
+                if !vertex::has_work(c) && !vertex::lost(c) && vertex::handoff::storage_ready(c)? {
                     let _ = vertex::handoff::dispatch_batches(c);
                     vertex::handoff::ready(c, false)?;
                     return Ok(0);
-                }
-                if vertex::handoff::trace_pp_win() && vertex::handoff::pending(c) {
-                    eprintln!("TR_SW_NO kind=flush_async draw=0 hw={} dlen={}", vertex::has_work(c), vertex::handoff::trace_dlen(c));
                 }
                 return Ok(DECLINE);
             }
@@ -96,9 +90,6 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
                     || vertex::has_work(c)
                     || !matches!(c.frames.names.map.get(&name), Some(Some(_)))
                 {
-                    if vertex::handoff::trace_pp_win() && vertex::handoff::pending(c) {
-                        eprintln!("TR_SW_NO kind=from0 to={name} hw={} dlen={}", vertex::has_work(c), vertex::handoff::trace_dlen(c));
-                    }
                     return Ok(DECLINE);
                 }
                 vertex::handoff::ready(c, false)?;
@@ -116,9 +107,6 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
                 } else {
                     let status = flush_draw_async(c)?;
                     if status != 0 {
-                        if vertex::handoff::trace_pp_win() {
-                            eprintln!("TR_SW_NO kind=from_fbo from={} to={name} st={status} hw={} dlen={}", c.frames.draw, vertex::has_work(c), vertex::handoff::trace_dlen(c));
-                        }
                         return Ok(status);
                     }
                 }

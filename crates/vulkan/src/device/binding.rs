@@ -339,7 +339,10 @@ impl LockedBound<'_> {
             _ => Err(INVALID),
         }
     }
-    pub(super) fn image_view(&self, binding: u32) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
+    pub(super) fn image_view(
+        &self,
+        binding: u32,
+    ) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
         let s = self.layout.slot(binding).ok_or(INVALID)?;
         match &self.data.values[usize::from(s.first)] {
             Some(Value::SampledImage(v, layout)) => Ok((v.upgrade().ok_or(INVALID)?, *layout)),

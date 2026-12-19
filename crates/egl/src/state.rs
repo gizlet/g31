@@ -443,21 +443,9 @@ pub fn before_gpu() -> Result<()> {
         // The display registry and context lock remain available to other
         // threads, including the owner materializing an outstanding fence.
         for wait in waits {
-            let bt0 = std::env::var_os("G31_TRACE")
-                .is_some()
-                .then(std::time::Instant::now);
             if let Err(e) = wait.before_gpu() {
                 lock(&c.context).lose();
                 return Err(e);
-            }
-            if let Some(t) = bt0 {
-                let us = t.elapsed().as_micros();
-                if us >= 100 {
-                    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                    if T0.get_or_init(std::time::Instant::now).elapsed().as_secs() == 25 {
-                        eprintln!("TR_BG us={us}");
-                    }
-                }
             }
         }
         Ok(())
@@ -649,21 +637,12 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
         // pass or sync marker can signal completion of preceding commands.
         // For pipelined native swaps/flushes, vertex::surface drains compute/storage
         // directly while preserving in-flight FBO passes for GPU fs_wait chaining.
-        if !defer_swap && (mode == SubmitMode::Finish || pending || !context.markers.is_empty()) {
-            if std::env::var_os("G31_TRACE").is_some() {
-                static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-                if T0.get_or_init(std::time::Instant::now).elapsed().as_secs() == 25 {
-                    eprintln!(
-                        "TR_EGL_FIN mode={mode:?} fbo={fbo_bound} pend={pending} ind={} mk={}",
-                        context.indirect_pending,
-                        !context.markers.is_empty()
-                    );
-                }
-            }
-            if (table.finish_compute)() != 0 {
-                context.lose();
-                return Err(CONTEXT_LOST);
-            }
+        if !defer_swap
+            && (mode == SubmitMode::Finish || pending || !context.markers.is_empty())
+            && (table.finish_compute)() != 0
+        {
+            context.lose();
+            return Err(CONTEXT_LOST);
         }
         if fbo_bound {
             context.framebuffer_result((fbo.flush)())?;
@@ -716,12 +695,6 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
         display(handle, |_| Ok(()))?;
         if !draw.is_null() || !read.is_null() {
             return Err(BAD_MATCH);
-        }
-        if std::env::var_os("G31_TRACE").is_some() {
-            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            if T0.get_or_init(std::time::Instant::now).elapsed().as_secs() == 25 {
-                eprintln!("TR_MC");
-            }
         }
         let result = flush_current();
         if result.is_ok() || result == Err(CONTEXT_LOST) {

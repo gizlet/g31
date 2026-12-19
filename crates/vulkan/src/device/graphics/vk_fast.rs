@@ -633,7 +633,11 @@ impl RecordedPass {
             for (si, slot) in locked.iter_mut().enumerate() {
                 if set_mask & (1u32 << si) != 0 {
                     let bound = d.sets[si].as_ref().ok_or(Error::StaleObject)?;
-                    *slot = Some(bound.lock_for(&p.layout, si).map_err(|_| Error::StaleObject)?);
+                    *slot = Some(
+                        bound
+                            .lock_for(&p.layout, si)
+                            .map_err(|_| Error::StaleObject)?,
+                    );
                 }
             }
             let mut ubos = Vec::with_capacity(pinfo.ubo_count as usize);

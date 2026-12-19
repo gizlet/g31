@@ -57,6 +57,18 @@ impl UniformGuard {
     }
 }
 
+/// Scalar integer vertex-stage control uniform (e.g. ubershader feature/light
+/// bitmask) eligible for runtime specialization via exact constant folding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VsSpecUniform {
+    /// Linked word offset in the caller's packed numeric uniform slice.
+    pub word: u16,
+    /// Vertex-stage `general_uniforms` index.
+    pub vs_uniform_idx: u16,
+    /// True for `uint` (`Type::U32`), false for `int` (`Type::I32`).
+    pub unsigned: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Uniform {
     pub name: String,
@@ -505,8 +517,12 @@ pub struct Program {
     /// Optional Bifrost v7 IDVS `(position_entry, varying_entry)` byte offsets
     /// appended after the fragment stage inside `code`.
     idvs_entries: Option<(usize, usize)>,
+    /// Independent 64-register-per-thread flags `(position_wide, varying_wide)`
+    /// for IDVS `VS + 16` primary (`13:12`) and secondary (`15:14`) fields.
+    idvs_wide: (bool, bool),
     raster_validated: std::sync::atomic::AtomicBool,
     uniform_guards: Vec<UniformGuard>,
+    vs_spec_uniform: Option<VsSpecUniform>,
     mrt_preserves_regs: bool,
     push_flags: PushFlags,
     id: u64,
@@ -530,11 +546,17 @@ impl Program {
     pub fn uniform_guards(&self) -> &[UniformGuard] {
         &self.uniform_guards
     }
+    pub fn vs_spec_uniform(&self) -> Option<VsSpecUniform> {
+        self.vs_spec_uniform
+    }
     pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
         self.fragment_config
     }
     pub fn idvs_entries(&self) -> Option<(usize, usize)> {
         self.idvs_entries
+    }
+    pub fn idvs_wide(&self) -> (bool, bool) {
+        self.idvs_wide
     }
     /// Exclusive end byte offset of the fragment stage (including its prefetch tail).
     pub fn fragment_end(&self) -> usize {
@@ -2854,8 +2876,10 @@ fn link_bound(
         fast_scheduled,
         fragment_config: fs.fragment_config,
         idvs_entries,
+        idvs_wide: (false, false),
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         uniform_guards: Vec::new(),
+        vs_spec_uniform: None,
         mrt_preserves_regs: false,
         push_flags,
         id: next_program_id(),
@@ -2956,6 +2980,7 @@ fn depth_restore_inner(with_uv: bool) -> Result<Program> {
     let mut program = link(&vs, &fs)?;
     program.code.truncate(program.fragment_entry);
     program.idvs_entries = None;
+    program.idvs_wide = (false, false);
     let instructions = [
         Op::Interpolate,
         Op::Sample2D,
@@ -3024,6 +3049,7 @@ fn depth_only_restore_inner(with_uv: bool) -> Result<Program> {
     let mut program = link(&vs, &fs)?;
     program.code.truncate(program.fragment_entry);
     program.idvs_entries = None;
+    program.idvs_wide = (false, false);
     let preload_depth = with_uv;
     let instructions_preload = [Op::AlphaTest, Op::EmitDepthOnly];
     let instructions_legacy = [

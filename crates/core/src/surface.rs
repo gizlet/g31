@@ -121,7 +121,11 @@ impl Ring {
         Some(index)
     }
     fn finish(&mut self, ticket: u64, publish: bool) -> bool {
-        let Some(i) = self.slots.iter().position(|s| *s == Phase::Rendering(ticket)) else {
+        let Some(i) = self
+            .slots
+            .iter()
+            .position(|s| *s == Phase::Rendering(ticket))
+        else {
             return false;
         };
         if publish {

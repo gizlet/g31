@@ -327,17 +327,15 @@ impl Pass<'_> {
             extra,
             polygons,
         };
+        type WaitFn<'b> = Option<&'b dyn Fn() -> io::Result<Vec<Fence>>>;
         let wait;
-        let (deps, pass_fs_waits, pass_wait_fn): (
-            &[&Fence],
-            &[&Fence],
-            Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
-        ) = if let Some(f) = &loads.previous {
-            wait = [f];
-            (&wait[..], &[], None)
-        } else {
-            (inputs, fs_waits, active_wait_fn)
-        };
+        let (deps, pass_fs_waits, pass_wait_fn): (&[&Fence], &[&Fence], WaitFn<'_>) =
+            if let Some(f) = &loads.previous {
+                wait = [f];
+                (&wait[..], &[], None)
+            } else {
+                (inputs, fs_waits, active_wait_fn)
+            };
         d.submit_raster_at_chained_deferred(
             &draws,
             dst.buffer,

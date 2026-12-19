@@ -23,7 +23,7 @@ pub mod indirect;
 pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};
 pub use frame::{
     AfbcTiledLayout, ClearPass, Color, Crc, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface,
-    Target, afbc_tiled_layout, apply_crc, crc_clear_color, crc_layout,
+    Target, afbc_tiled_layout, apply_crc, crc_clear_color, crc_layout, set_fragment_tile_bounds,
 };
 pub mod isa;
 pub mod occlusion;

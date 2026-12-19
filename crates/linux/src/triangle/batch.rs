@@ -11,10 +11,9 @@ mod indirect;
 pub(super) mod packed;
 pub use packed::{
     GeneralMesh, IndexedMesh, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
-    RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
-    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, TriangleArrays,
-    clear_quad_program, color_preload_program, depth_only_restore_program, depth_restore_program,
-    is_packable_draw,
+    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt, RawAttrSpec,
+    RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program, color_preload_program,
+    depth_only_restore_program, depth_restore_program, is_packable_draw,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -85,13 +84,7 @@ pub(super) fn use_idvs(program: &Program, cull: bool) -> bool {
 }
 
 pub(super) fn crc_enabled() -> bool {
-    if strict_audit() {
-        return false;
-    }
-    static CRC: OnceLock<bool> = OnceLock::new();
-    *CRC.get_or_init(|| {
-        std::env::var_os("G31_NO_CRC").as_deref() != Some(std::ffi::OsStr::new("1"))
-    })
+    !strict_audit()
 }
 
 pub(super) fn unique_bos(bos: &mut Vec<&Buffer>) {
@@ -144,6 +137,7 @@ struct Plan<'a> {
     depth: Option<DepthInfo>,
     store_zs: bool,
     allow_crc: bool,
+    tile_bounds: Option<[u32; 4]>,
     stream: Option<Stream>,
     mrt: Option<&'a mrt::Batch<'a>>,
 }
@@ -515,6 +509,7 @@ impl<'a> Plan<'a> {
             depth: None,
             store_zs: true,
             allow_crc: true,
+            tile_bounds: None,
             stream: None,
             mrt: None,
         })
@@ -1315,6 +1310,18 @@ impl<'a> Plan<'a> {
                 } else {
                     part.copy_from_slice(&instance.fragment);
                 }
+                if let Some([tx0, ty0, tx1, ty1]) = self.tile_bounds
+                    && self.mrt.is_none()
+                    && self.mode == SampleMode::Single
+                {
+                    g31_bifrost::set_fragment_tile_bounds(
+                        part,
+                        item.triangle.size,
+                        [tx0, ty0],
+                        [tx1, ty1],
+                    )
+                    .map_err(io::Error::other)?;
+                }
                 draws.push(instance.geometry);
                 draws.last_mut().unwrap()
             } else {
@@ -1544,9 +1551,10 @@ impl<'a> Plan<'a> {
             }
             if let Some(lists) = self.packed {
                 let idvs = if use_idvs(program, state.cull_front || state.cull_back) {
+                    let (pw, vw) = program.idvs_wide();
                     program
                         .idvs_entries()
-                        .map(|(p, v)| (code + p as u64, code + v as u64))
+                        .map(|(p, v)| (code + p as u64, code + v as u64, pw, vw))
                 } else {
                     None
                 };
@@ -1808,7 +1816,8 @@ impl<'a> Plan<'a> {
             let cur_is_compact = cur_mesh.is_some_and(|m| m.compact.is_some());
             let cur_idvs_ok = cur_mesh.is_some_and(|m| m.indices > 0 && m.idvs_aligned());
             let cur_fpk = self.forward_pixels(i);
-            let wants_idvs = use_idvs(item.program, state.cull_front || state.cull_back) && cur_idvs_ok;
+            let wants_idvs =
+                use_idvs(item.program, state.cull_front || state.cull_back) && cur_idvs_ok;
             if i > 0
                 && item.program.is_general()
                 && !item.program.reads_instance_id()
@@ -2029,9 +2038,10 @@ impl<'a> Plan<'a> {
                         .code
                         .checked_add(self.offsets[i])
                         .ok_or(invalid("shader code address overflow"))?;
+                    let (pw, vw) = program.idvs_wide();
                     program
                         .idvs_entries()
-                        .map(|(p, v)| (code_va + p as u64, code_va + v as u64))
+                        .map(|(p, v)| (code_va + p as u64, code_va + v as u64, pw, vw))
                 } else {
                     None
                 };
@@ -2045,7 +2055,7 @@ impl<'a> Plan<'a> {
                         instanced: cur_inst,
                         idvs_ok: wants_idvs,
                         has_tex: self.textures[i].is_some(),
-                        is_compact: cur_is_compact,
+                        is_compact: tpl_keys[tpl_pos].is_compact,
                     };
                     tpl_len += 1;
                 }
@@ -2087,11 +2097,13 @@ impl<'a> Plan<'a> {
                             .copy_from_slice(
                                 &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + 192],
                             );
-                        dst_slice[base_off + triangle::EXTENDED_INPUT
-                            ..base_off + triangle::EXTENDED_INPUT + 32]
-                            .copy_from_slice(
-                                &rec[triangle::EXTENDED_INPUT..triangle::EXTENDED_INPUT + 32],
-                            );
+                        let (table, len) = if m.attrs > 4 {
+                            (triangle::EXTENDED_VERTICES, 64)
+                        } else {
+                            (triangle::EXTENDED_INPUT, 32)
+                        };
+                        dst_slice[base_off + table..base_off + table + len]
+                            .copy_from_slice(&rec[table..table + len]);
                     } else if m.compact.is_some() {
                         let (table, len) = if m.attrs > 4 {
                             (triangle::EXTENDED_VERTICES, 64)
@@ -2136,6 +2148,8 @@ impl<'a> Plan<'a> {
                             && k.size == item.triangle.size
                             && k.has_tex == self.textures[i].is_some()
                             && k.fpk == cur_fpk
+                            && k.instanced == cur_inst
+                            && (!k.is_compact || cur_is_compact)
                             && self.secondary.get(k.idx).copied().flatten().is_none()
                             && self.extra.get(k.idx).copied().flatten().is_none()
                             && !self.textures[k.idx].is_some_and(|t| {
@@ -2154,6 +2168,8 @@ impl<'a> Plan<'a> {
                                     k.program == cur_prog
                                         && k.size == item.triangle.size
                                         && k.has_tex == self.textures[i].is_some()
+                                        && k.instanced == cur_inst
+                                        && (!k.is_compact || cur_is_compact)
                                         && self.secondary.get(k.idx).copied().flatten().is_none()
                                         && self.extra.get(k.idx).copied().flatten().is_none()
                                         && !self.textures[k.idx].is_some_and(|t| {
@@ -2243,6 +2259,20 @@ impl<'a> Plan<'a> {
                         .ok_or_else(|| invalid("sampler pointer overflow"))?;
                     rec[360..368].copy_from_slice(&sampler.to_le_bytes());
                 }
+                if !exact_fs && templates.len() < 16 {
+                    templates.push(rec);
+                    tpl_keys[tpl_len] = TplKey {
+                        idx: i,
+                        program: cur_prog,
+                        size: item.triangle.size,
+                        fpk: cur_fpk,
+                        instanced: cur_inst,
+                        idvs_ok: wants_idvs,
+                        has_tex: self.textures[i].is_some(),
+                        is_compact: tpl_keys[tpl_pos].is_compact,
+                    };
+                    tpl_len += 1;
+                }
                 let external_va = mesh_slices
                     .get(i)
                     .and_then(|o| o.as_ref())
@@ -2255,20 +2285,6 @@ impl<'a> Plan<'a> {
                     None,
                     external_va,
                 )?;
-                if !exact_fs && templates.len() < 16 {
-                    templates.push(rec);
-                    tpl_keys[tpl_len] = TplKey {
-                        idx: i,
-                        program: cur_prog,
-                        size: item.triangle.size,
-                        fpk: cur_fpk,
-                        instanced: cur_inst,
-                        idvs_ok: wants_idvs,
-                        has_tex: self.textures[i].is_some(),
-                        is_compact: cur_is_compact,
-                    };
-                    tpl_len += 1;
-                }
                 chain_one(&mut rec, i, &mut job_index, &mut prev_tiler);
                 dst_slice[base_off..base_off + 448].copy_from_slice(&rec[..448]);
                 if !exact_fs {
@@ -2292,21 +2308,29 @@ impl<'a> Plan<'a> {
                             );
                     }
                 }
-                if lists
-                    .block(i)?
-                    .general_mesh
-                    .is_some_and(|m| m.instances > 1)
-                {
-                    dst_slice[base_off + triangle::VARYING_DATA
-                        ..base_off + triangle::VARYING_DATA + 192]
-                        .copy_from_slice(
-                            &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + 192],
-                        );
-                    dst_slice[base_off + triangle::EXTENDED_INPUT
-                        ..base_off + triangle::EXTENDED_INPUT + 32]
-                        .copy_from_slice(
-                            &rec[triangle::EXTENDED_INPUT..triangle::EXTENDED_INPUT + 32],
-                        );
+                if let Some(m) = cur_mesh {
+                    if m.instances > 1 {
+                        dst_slice[base_off + triangle::VARYING_DATA
+                            ..base_off + triangle::VARYING_DATA + 192]
+                            .copy_from_slice(
+                                &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + 192],
+                            );
+                        let (table, len) = if m.attrs > 4 {
+                            (triangle::EXTENDED_VERTICES, 64)
+                        } else {
+                            (triangle::EXTENDED_INPUT, 32)
+                        };
+                        dst_slice[base_off + table..base_off + table + len]
+                            .copy_from_slice(&rec[table..table + len]);
+                    } else if m.compact.is_some() {
+                        let (table, len) = if m.attrs > 4 {
+                            (triangle::EXTENDED_VERTICES, 64)
+                        } else {
+                            (triangle::EXTENDED_INPUT, 32)
+                        };
+                        dst_slice[base_off + table..base_off + table + len]
+                            .copy_from_slice(&rec[table..table + len]);
+                    }
                 }
                 if vs_push_len > 0 {
                     let nb = vs_push_len * 4;
@@ -2521,6 +2545,17 @@ impl<'a> Plan<'a> {
                         part,
                     )?;
                 }
+                if let Some([tx0, ty0, tx1, ty1]) = self.tile_bounds
+                    && self.mode == SampleMode::Single
+                {
+                    g31_bifrost::set_fragment_tile_bounds(
+                        part,
+                        item.triangle.size,
+                        [tx0, ty0],
+                        [tx1, ty1],
+                    )
+                    .map_err(io::Error::other)?;
+                }
             }
             let geom = &mut rec;
             if program.is_general() {
@@ -2673,9 +2708,10 @@ impl<'a> Plan<'a> {
                 geom[520..524].copy_from_slice(&count.to_le_bytes());
             }
             let idvs = if use_idvs(program, state.cull_front || state.cull_back) {
+                let (pw, vw) = program.idvs_wide();
                 program
                     .idvs_entries()
-                    .map(|(p, v)| (code + p as u64, code + v as u64))
+                    .map(|(p, v)| (code + p as u64, code + v as u64, pw, vw))
             } else {
                 None
             };
@@ -3341,9 +3377,6 @@ impl Device {
             .checked_add(aux_bytes)
             .ok_or(invalid("geometry allocation overflow"))?;
         let size = u32::try_from(bytes).map_err(|_| invalid("geometry allocation overflow"))?;
-        static BT_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let bt0 = (*BT_ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some()))
-            .then(std::time::Instant::now);
         let pool::Scratch {
             mut geometry,
             fragment,
@@ -3358,7 +3391,6 @@ impl Device {
             inputs,
             |bytes, kind| self.allocate(bytes, kind),
         )?;
-        let bt1 = bt0.map(|_| std::time::Instant::now());
         let mut mesh_slices: Vec<Option<(Buffer, u64)>> = Vec::new();
         if let Some(lists) = plan.packed
             && !lists.external_meshes.is_empty()
@@ -3390,7 +3422,6 @@ impl Device {
                 mesh_slices.push(resolved);
             }
         }
-        let bt2 = bt0.map(|_| std::time::Instant::now());
         let direct_fast = !strict_audit()
             && external.is_none()
             && plan.mrt.is_none()
@@ -3412,10 +3443,7 @@ impl Device {
                 target: dst.gpu_va(),
             };
             let tiler_features = self.info().tiler_features;
-            let mut enc_us = 0u128;
-            let mut cpy_us = 0u128;
             geometry.initialize_data(size, |dst_slice| {
-                let et0 = bt0.map(|_| std::time::Instant::now());
                 if let Err(e) = plan.encode_packed_into_slice(
                     dst_slice,
                     &mut frag_buf,
@@ -3429,16 +3457,8 @@ impl Device {
                     encode_err = Some(e);
                     return;
                 }
-                let et1 = et0.map(|t| {
-                    let n = std::time::Instant::now();
-                    enc_us = (n - t).as_micros();
-                    n
-                });
                 if let Err(e) = lists.copy_payload_direct(&mut dst_slice[..base_bytes]) {
                     encode_err = Some(e);
-                }
-                if let Some(t) = et1 {
-                    cpy_us = t.elapsed().as_micros();
                 }
             })?;
             if let Some(e) = encode_err {
@@ -3538,12 +3558,10 @@ impl Device {
                     added_mesh = true;
                 }
             }
-            let bt3 = bt0.map(|_| std::time::Instant::now());
             let deferred_waits = match plan.fs_wait_fn {
                 Some(resolve) => resolve()?,
                 None => Vec::new(),
             };
-            let bt4 = bt0.map(|_| std::time::Instant::now());
             // Evaluate CRC validity after deferred waits resolve so an earlier
             // worker lane's `invalidate_crc()` / `mark_crc_submitted()` on `dst`
             // is strictly visible before this pass bakes `read_enable` into FBD.
@@ -3613,12 +3631,6 @@ impl Device {
                 Vec::with_capacity(plan.fs_waits.len() + deferred_waits.len());
             fs_waits.extend_from_slice(plan.fs_waits);
             fs_waits.extend(deferred_waits.iter());
-            let bt5 = bt0.map(|_| std::time::Instant::now());
-            static PASS_SYNC_ON: OnceLock<bool> = OnceLock::new();
-            static PASS_SYNC_MU: std::sync::Mutex<()> = std::sync::Mutex::new(());
-            let pass_sync = *PASS_SYNC_ON.get_or_init(|| std::env::var_os("G31_PASS_SYNC").is_some());
-            let _sync_guard = pass_sync.then(|| PASS_SYNC_MU.lock().unwrap_or_else(|e| e.into_inner()));
-            let sync_t0 = pass_sync.then(std::time::Instant::now);
             let finish = self.submit_graphics_pair_waits(
                 geometry.gpu_va(),
                 vt_slice,
@@ -3629,74 +3641,16 @@ impl Device {
                 inputs,
                 &fs_waits,
             )?;
-            let gpu_us = if let Some(st) = sync_t0 {
-                let _ = finish.wait(std::time::Duration::from_secs(2));
-                Some(st.elapsed().as_micros())
-            } else {
-                None
-            };
-            drop(_sync_guard);
-            let bt6 = bt0.map(|_| std::time::Instant::now());
             drop(deferred_guard);
             if let Some((_, depth_key)) = &crc_binding {
                 dst.mark_crc_submitted(Some(*depth_key), &finish);
             }
-            let code_hit = cache.code_hit();
             cache.publish(&geometry, &fragment, code, heap, &finish);
-            if pass_sync {
-                static PP_T0: OnceLock<std::time::Instant> = OnceLock::new();
-                static PP_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                let sec = PP_T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
-                if sec == 25 && PP_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40 {
-                    let head = plan.draws[0].triangle;
-                    let p0 = plan.draws[0].program;
-                    let max_fs_tup = plan.draws.iter().map(|d| d.program.fragment_tuples()).max().unwrap_or(0);
-                    let max_vs_b = plan.draws.iter().map(|d| d.program.fragment_entry()).max().unwrap_or(0);
-                    let max_fs_b = plan.draws.iter().map(|d| d.program.fragment_end().saturating_sub(d.program.fragment_entry())).max().unwrap_or(0);
-                    let any_blend = plan.states.iter().any(|s| s.blend != g31_bifrost::raster::BlendMode::Replace);
-                    let any_depth = plan.states.iter().any(|s| s.depth.is_some());
-                    let n_progs = plan.code_programs.len();
-                    eprintln!("PASS_P out={} {}x{} dr={} sz={} lay={:?} z={} szs={} crc={} bl={} dp={} np={} p0={} vsB={} fsB={} fsT={} gpu_us={}",
-                        dst.reservation_id(), head.size[0], head.size[1], plan.draws.len(), size,
-                        plan.color_layout, plan.depth.is_some(), plan.store_zs, crc_binding.is_some(),
-                        any_blend, any_depth, n_progs, p0.id(), max_vs_b, max_fs_b, max_fs_tup,
-                        gpu_us.unwrap_or(0));
-                }
-            }
-            if let (Some(t0), Some(t1), Some(t2), Some(t3), Some(t4), Some(t5), Some(t6)) =
-                (bt0, bt1, bt2, bt3, bt4, bt5, bt6)
-            {
-                static BN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                static W_DF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-                static T0: OnceLock<std::time::Instant> = OnceLock::new();
-                let k = BN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let sec = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
-                let win = sec == 25 && W_DF.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 40;
-                if (750..775).contains(&k) || win {
-                    let ext_n = mesh_slices.iter().filter(|m| m.is_some()).count();
-                    eprintln!("TR_DF dr={} ext={ext_n} sz={size} base={base_bytes} chit={code_hit} out={} tot={} pool={} msh={} enc={enc_us} cpy={cpy_us} prep={} wait={} acq={} io={} pub={}",
-                        plan.draws.len(), dst.reservation_id(), t0.elapsed().as_micros(),
-                        (t1-t0).as_micros(), (t2-t1).as_micros(),
-                        (t3-t2).as_micros().saturating_sub(enc_us + cpy_us),
-                        (t4-t3).as_micros(), (t5-t4).as_micros(), (t6-t5).as_micros(), t6.elapsed().as_micros());
-                }
-            }
             return Ok(super::Submitted {
                 geometry,
                 fragment,
                 finish,
             });
-        }
-        if let Some(_t0) = bt0 {
-            static SN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            static W_SL: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            static TS0: OnceLock<std::time::Instant> = OnceLock::new();
-            let sec = TS0.get_or_init(std::time::Instant::now).elapsed().as_secs();
-            let win = sec == 25 && W_SL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20;
-            if (plan.draws.len() > 4 && SN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20) || win {
-                eprintln!("TR_SLOW dr={} ext={} mrt={} packed={} in={} out={}",
-                    plan.draws.len(), external.is_some(), plan.mrt.is_some(), plan.packed.is_some(), inputs.len(), dst.reservation_id());
-            }
         }
         let mut image = plan.encode_with_meshes(
             Addresses {

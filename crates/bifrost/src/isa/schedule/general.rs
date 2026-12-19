@@ -684,13 +684,11 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             slot,
             dst_base,
             flat,
-        } if slot < 3 && dst_base <= 56 => {
-            Lowered::Msg(MsgKind::InterpolateInto {
-                slot,
-                dst_base,
-                flat,
-            })
-        }
+        } if slot < 3 && dst_base <= 56 => Lowered::Msg(MsgKind::InterpolateInto {
+            slot,
+            dst_base,
+            flat,
+        }),
         PointCoord => Lowered::Msg(MsgKind::PointCoord),
         Sample2D => Lowered::Msg(MsgKind::Sample2D(0)),
         Sample2DAt(i) if i < 8 => Lowered::Msg(MsgKind::Sample2D(i)),
@@ -699,11 +697,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             dst_base,
             uv,
             skip,
-        } if unit < 8
-            && dst_base <= 56
-            && is_work_reg(uv[0])
-            && is_work_reg(uv[1]) =>
-        {
+        } if unit < 8 && dst_base <= 56 && is_work_reg(uv[0]) && is_work_reg(uv[1]) => {
             Lowered::Msg(MsgKind::Sample2DInto {
                 unit,
                 dst_base,
@@ -1152,20 +1146,19 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         };
         let r = ops[i].dst;
         for next in ops.iter_mut().skip(i + 1) {
-            if next.reg_mask() & (1 << r) != 0 {
-                if next.kind == AluKind::Bitwise(Bitwise::Xor)
-                    && (next.srcs[0] == Src::Reg(r) || next.srcs[1] == Src::Reg(r))
-                {
-                    let other = if next.srcs[0] == Src::Reg(r) {
-                        next.srcs[1]
-                    } else {
-                        next.srcs[0]
-                    };
-                    if matches!(other, Src::Reg(o) if o != r) {
-                        next.kind = AluKind::BitwiseEquiv;
-                        next.srcs[0] = other;
-                        next.srcs[1] = x;
-                    }
+            if next.reg_mask() & (1 << r) != 0
+                && next.kind == AluKind::Bitwise(Bitwise::Xor)
+                && (next.srcs[0] == Src::Reg(r) || next.srcs[1] == Src::Reg(r))
+            {
+                let other = if next.srcs[0] == Src::Reg(r) {
+                    next.srcs[1]
+                } else {
+                    next.srcs[0]
+                };
+                if matches!(other, Src::Reg(o) if o != r) {
+                    next.kind = AluKind::BitwiseEquiv;
+                    next.srcs[0] = other;
+                    next.srcs[1] = x;
                 }
             }
             if next.dst == r || next.dst == xr {
@@ -1422,15 +1415,14 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 }
             };
             for i in 0..ops.len() {
-                let (x, second_kind, second_lit) = if let Some(x) =
-                    match_const(&ops[i], AluKind::FMax, zero)
-                {
-                    (x, AluKind::FMin, one)
-                } else if let Some(x) = match_const(&ops[i], AluKind::FMin, one) {
-                    (x, AluKind::FMax, zero)
-                } else {
-                    continue;
-                };
+                let (x, second_kind, second_lit) =
+                    if let Some(x) = match_const(&ops[i], AluKind::FMax, zero) {
+                        (x, AluKind::FMin, one)
+                    } else if let Some(x) = match_const(&ops[i], AluKind::FMin, one) {
+                        (x, AluKind::FMax, zero)
+                    } else {
+                        continue;
+                    };
                 let r = ops[i].dst;
                 let mut single: Option<usize> = None;
                 let mut multiple = false;
@@ -3450,7 +3442,13 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 let limit = max_const_slots(next_n);
                 let branch_slot = if is_branch {
                     let start = usize::from(ec0_packed(next_n));
-                    let bs = start + cur.consts.slots.len().saturating_sub(start).next_multiple_of(2);
+                    let bs = start
+                        + cur
+                            .consts
+                            .slots
+                            .len()
+                            .saturating_sub(start)
+                            .next_multiple_of(2);
                     (bs < limit && bs + 1 < 6).then_some(bs)
                 } else {
                     None
@@ -3688,8 +3686,8 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         };
         // Registers busy anywhere in `[i..=last_use]` or live across `i..=last_use`.
         let mut busy = forbidden_global | live_after[i] | live_after[last_use] | d_bit;
-        for j in i..=last_use {
-            busy |= b.alu[j].reg_mask() | (1u64 << b.alu[j].dst);
+        for inst in &b.alu[i..=last_use] {
+            busy |= inst.reg_mask() | (1u64 << inst.dst);
         }
         // Keep FP16 instructions' registers in `0..16`; FP32/INT32 ops can use
         // the full 28-register narrow pool (`r0..15 | r48..59`).
@@ -3840,13 +3838,13 @@ fn sink_fma_into_load_blocks(blocks: &mut [Block]) -> bool {
             }
             // Count spare FMA slots across the consecutive straight-line load chain starting at `k + 1`.
             let mut chain_spare = 0usize;
-            for j in (k + 1)..nb {
-                if !blocks[j].labels.is_empty() {
+            for blk in &blocks[(k + 1)..nb] {
+                if !blk.labels.is_empty() {
                     break;
                 }
-                let (na, nf) = block_add_and_fma_counts(&blocks[j]);
+                let (na, nf) = block_add_and_fma_counts(blk);
                 chain_spare += na.saturating_sub(nf);
-                if !blocks[j].tail.is_some_and(is_pure_async_load) {
+                if !blk.tail.is_some_and(is_pure_async_load) {
                     break;
                 }
             }
@@ -3856,15 +3854,14 @@ fn sink_fma_into_load_blocks(blocks: &mut [Block]) -> bool {
             }
 
             let mut blocked_r = tail.read_mask() | tail.async_read_mask();
-            let mut blocked_w =
-                tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+            let mut blocked_w = tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
             let mut cand_indices: Vec<usize> = Vec::with_capacity(budget + 4);
             for i in (0..blocks[k].alu.len()).rev() {
                 let inst = blocks[k].alu[i];
                 let dmask = 1u64 << inst.dst;
                 let rmask = inst.reg_mask();
-                let reg_only_fma = inst.kind.can_fma()
-                    && inst.srcs().iter().all(|s| matches!(s, Src::Reg(_)));
+                let reg_only_fma =
+                    inst.kind.can_fma() && inst.srcs().iter().all(|s| matches!(s, Src::Reg(_)));
                 if reg_only_fma
                     && (dmask & (blocked_r | blocked_w)) == 0
                     && (rmask & blocked_w) == 0
@@ -3957,11 +3954,7 @@ fn sink_fma_into_load_blocks(blocks: &mut [Block]) -> bool {
                 if is_cand {
                     ci_pos -= 1;
                 }
-                if is_cand
-                    && chosen[ci_pos]
-                    && (dmask & (br | bw)) == 0
-                    && (rmask & bw) == 0
-                {
+                if is_cand && chosen[ci_pos] && (dmask & (br | bw)) == 0 && (rmask & bw) == 0 {
                     sink_indices.push(i);
                 } else {
                     br |= rmask;
@@ -4046,12 +4039,35 @@ fn hoist_fma_into_prev_load_blocks(blocks: &mut [Block]) -> bool {
             let existing_const_fma = blocks[k - 1]
                 .alu
                 .iter()
-                .filter(|a| {
-                    a.kind.can_fma()
-                        && a.srcs().iter().any(|s| matches!(s, Src::Lit(_)))
-                })
+                .filter(|a| a.kind.can_fma() && a.srcs().iter().any(|s| matches!(s, Src::Lit(_))))
                 .count();
             prev_const_slots = prev_const_slots.saturating_sub(existing_const_fma);
+
+            // Track registers still pending from earlier consecutive async load blocks
+            // preceding `blocks[k - 1]` so hoisting an ALU consumer into `blocks[k - 1]`
+            // never forces `blocks[k - 1]` to stall before issuing its own async load.
+            let mut prior_pending_w = 0u64;
+            let mut p = k - 1;
+            while p > 0 {
+                if !blocks[p].labels.is_empty() {
+                    break;
+                }
+                let Some(pt) = blocks[p - 1].tail else {
+                    break;
+                };
+                if !is_pure_async_load(pt) {
+                    break;
+                }
+                prior_pending_w |= pt.async_write_mask();
+                p -= 1;
+            }
+            for inst in &blocks[k - 1].alu {
+                // Any prior async load already waited on by `blocks[k - 1].alu` is done.
+                if (inst.reg_mask() & prior_pending_w) != 0 {
+                    prior_pending_w = 0;
+                    break;
+                }
+            }
 
             let tail_r = prev_tail.read_mask() | prev_tail.async_read_mask();
             let tail_w =
@@ -4075,14 +4091,15 @@ fn hoist_fma_into_prev_load_blocks(blocks: &mut [Block]) -> bool {
                 // and before all unhoisted instructions `0..i` in `blocks[k]`):
                 // - must not hazard with `prev_tail` (RAW/WAR/WAW)
                 // - must not hazard with unhoisted prefix `0..i` (RAW/WAR/WAW)
+                // - must not stall on earlier in-flight async loads (`prior_pending_w`)
                 // - if `inst` depends on a previously hoisted op (`hoisted_w`), that op
                 //   already precedes it in `blocks[k - 1].alu`!
                 let can_hoist = hoist_indices.len() < budget
                     && inst.kind.can_fma()
                     && simple_srcs
                     && const_ok
-                    && (rmask & (tail_w | blocked_w)) == 0
-                    && (dmask & (tail_r | tail_w | blocked_r | blocked_w)) == 0;
+                    && (rmask & (tail_w | blocked_w | prior_pending_w)) == 0
+                    && (dmask & (tail_r | tail_w | blocked_r | blocked_w | prior_pending_w)) == 0;
                 // Avoid overwriting a register just produced by an earlier hoisted op
                 // if that register is still needed after `inst`? No: `hoisted` preserves
                 // exact relative order of all hoisted ops, and any unhoisted reader
@@ -4554,25 +4571,6 @@ pub fn encode(
                 if ci + 1 < n_clauses {
                     pred_count[ci + 1] += 1;
                 }
-            }
-        }
-    }
-
-    #[cfg(debug_assertions)]
-    if std::env::var_os("G31_DUMP_TUPLES").is_some() {
-        eprintln!(
-            "=== ENCODE frag={is_fragment} clauses={n_clauses} wide={wide_regs} preload={ld_var_preload:?} ==="
-        );
-        for (ci, c) in clauses.iter().enumerate() {
-            eprintln!(
-                "  C{ci} labels={:?} slot={} wait=0x{:x} drain=0x{:x} msg={:?} n={}",
-                c.labels, slot_of[ci], wait_before[ci], drain_after[ci], c.msg, c.tuples.len()
-            );
-            for (ti, t) in c.tuples.iter().enumerate() {
-                eprintln!(
-                    "    T{ti}: FMA={:?} | ADD={:?} | fau={:?} wr={:?}",
-                    t.fma, t.add, t.fau, t.phys_wr
-                );
             }
         }
     }

@@ -556,3 +556,489 @@ fn all_ten_little_prince_shaders_compile_and_link_verbatim() {
         );
     }
 }
+
+#[test]
+fn ppsspp_3d_and_skinned_shaders_compile() {
+    let vs_182 = r#"#version 310 es
+precision highp float;
+#define splat3(x) vec3(x)
+#define mul(x, y) ((x) * (y))
+in vec3 position;
+uniform vec4 u_xywh;
+uniform float u_NaN;
+uniform highp vec2 u_minZmaxZ;
+uniform vec2 u_rasterOffset;
+uniform vec3 u_vpScale;
+uniform vec3 u_vpOffset;
+uniform mat4 u_proj;
+uniform mat4 u_world;
+uniform mat4 u_view;
+uniform vec4 u_uvscaleoffset;
+uniform lowp vec4 u_matambientalpha;
+uniform highp vec2 u_fogcoef;
+out lowp vec4 v_color0;
+out mediump vec3 v_texcoord;
+out mediump float v_fogdepth;
+void main() {
+  vec3 worldpos = mul(vec4(position, 1.0), u_world).xyz;
+  vec4 viewPos = vec4(mul(vec4(worldpos, 1.0), u_view).xyz, 1.0);
+  vec4 outPos = mul(u_proj, viewPos);
+  float recip = 1.0 / outPos.w;
+  outPos.xyz = (outPos.xyz * u_vpScale.xyz) * recip + u_vpOffset.xyz;
+  v_color0 = u_matambientalpha;
+  v_texcoord = splat3(0.0);
+  v_fogdepth = (viewPos.z + u_fogcoef.x) * u_fogcoef.y;
+  outPos.xy = (((outPos.xy + u_xywh.xy) * u_xywh.zw) - vec2(1.0, 1.0)) * outPos.w;
+  gl_Position = outPos;
+}
+"#;
+    let fs_182 = r#"#version 310 es
+precision lowp float;
+in lowp vec4 v_color0;
+uniform vec3 u_fogcolor;
+in mediump float v_fogdepth;
+out vec4 fragColor0;
+void main() {
+  vec4 v = v_color0;
+  float fogCoef = clamp(v_fogdepth, 0.0, 1.0);
+  v.rgb = mix(u_fogcolor, v.rgb, fogCoef);
+  fragColor0 = v;
+}
+"#;
+    let vs_skin6 = r#"#version 310 es
+precision highp float;
+#define mul(x, y) ((x) * (y))
+in vec3 position;
+in vec3 normal;
+in vec2 texcoord;
+in vec4 w1;
+in vec4 w2;
+uniform vec4 u_xywh;
+uniform float u_NaN;
+uniform highp vec2 u_minZmaxZ;
+uniform vec2 u_rasterOffset;
+uniform vec3 u_vpScale;
+uniform vec3 u_vpOffset;
+uniform mat4 u_proj;
+uniform mat4 u_world;
+uniform mat4 u_view;
+uniform vec4 u_uvscaleoffset;
+uniform mat4 u_bone0;
+uniform mat4 u_bone1;
+uniform mat4 u_bone2;
+uniform mat4 u_bone3;
+uniform mat4 u_bone4;
+uniform mat4 u_bone5;
+uniform vec3 u_ambient;
+uniform vec4 u_matdiffuse;
+uniform vec4 u_matambientalpha;
+uniform vec3 u_lightpos0;
+uniform vec3 u_lightdiffuse0;
+uniform vec3 u_lightpos1;
+uniform vec3 u_lightdiffuse1;
+uniform highp vec2 u_fogcoef;
+out lowp vec4 v_color0;
+out mediump vec3 v_texcoord;
+out mediump float v_fogdepth;
+void main() {
+  vec3 skinnedpos = mul(vec4(position, 1.0), u_bone0).xyz * w1.x;
+  vec3 skinnednrm = mul(vec4(normal, 0.0), u_bone0).xyz * w1.x;
+  skinnedpos += mul(vec4(position, 1.0), u_bone1).xyz * w1.y;
+  skinnednrm += mul(vec4(normal, 0.0), u_bone1).xyz * w1.y;
+  skinnedpos += mul(vec4(position, 1.0), u_bone2).xyz * w1.z;
+  skinnednrm += mul(vec4(normal, 0.0), u_bone2).xyz * w1.z;
+  skinnedpos += mul(vec4(position, 1.0), u_bone3).xyz * w1.w;
+  skinnednrm += mul(vec4(normal, 0.0), u_bone3).xyz * w1.w;
+  skinnedpos += mul(vec4(position, 1.0), u_bone4).xyz * w2.x;
+  skinnednrm += mul(vec4(normal, 0.0), u_bone4).xyz * w2.x;
+  skinnedpos += mul(vec4(position, 1.0), u_bone5).xyz * w2.y;
+  skinnednrm += mul(vec4(normal, 0.0), u_bone5).xyz * w2.y;
+  vec3 worldpos = mul(vec4(skinnedpos, 1.0), u_world).xyz;
+  vec3 wn = normalize(mul(vec4(skinnednrm, 0.0), u_world).xyz);
+  vec4 viewPos = vec4(mul(vec4(worldpos, 1.0), u_view).xyz, 1.0);
+  vec4 outPos = mul(u_proj, viewPos);
+  vec3 l0 = normalize(u_lightpos0 - worldpos);
+  vec3 l1 = normalize(u_lightpos1 - worldpos);
+  vec3 c = u_ambient * u_matambientalpha.rgb
+         + max(dot(wn, l0), 0.0) * u_lightdiffuse0 * u_matdiffuse.rgb
+         + max(dot(wn, l1), 0.0) * u_lightdiffuse1 * u_matdiffuse.rgb;
+  v_color0 = vec4(clamp(c, 0.0, 1.0), u_matambientalpha.a);
+  v_texcoord = vec3(texcoord * u_uvscaleoffset.xy + u_uvscaleoffset.zw, 1.0);
+  v_fogdepth = (viewPos.z + u_fogcoef.x) * u_fogcoef.y;
+  gl_Position = outPos;
+}
+"#;
+    let fs_342 = r#"#version 310 es
+precision lowp float;
+uniform sampler2D tex;
+uniform vec2 u_texNoAlphaMul;
+uniform float u_texLodBias;
+in lowp vec4 v_color0;
+uniform vec3 u_fogcolor;
+in mediump float v_fogdepth;
+in mediump vec3 v_texcoord;
+out vec4 fragColor0;
+void main() {
+  vec4 t = texture(tex, v_texcoord.xy, u_texLodBias);
+  vec4 p = v_color0;
+  t.a = max(t.a, u_texNoAlphaMul.x);
+  vec4 v = p * t;
+  v.rgb = clamp(v.rgb * u_texNoAlphaMul.y, 0.0, 1.0);
+  float fogCoef = clamp(v_fogdepth, 0.0, 1.0);
+  v.rgb = mix(u_fogcolor, v.rgb, fogCoef);
+  fragColor0 = v;
+}
+"#;
+
+    let vs_260 = r#"#version 310 es
+precision highp float;
+#define splat3(x) vec3(x)
+#define mul(x, y) ((x) * (y))
+in vec4 position;
+in highp float fog;
+in vec2 texcoord;
+in lowp vec4 color0;
+uniform vec4 u_xywh;
+uniform float u_NaN;
+uniform highp vec2 u_minZmaxZ;
+uniform highp vec2 u_fogcoef;
+out lowp vec4 v_color0;
+out mediump vec3 v_texcoord;
+out mediump float v_fogdepth;
+void main() {
+  bool zClipped = false;
+  v_texcoord = vec3(texcoord, 1.0);
+  v_color0 = color0;
+  v_fogdepth = fog;
+  vec4 outPos = position;
+  outPos.z = floor(outPos.z * 8.0 + 0.5) * 0.125;
+  outPos.w = uintBitsToFloat((floatBitsToUint(outPos.w) + 128u) & 4294967040u);
+  outPos.xy = (((outPos.xy + u_xywh.xy) * u_xywh.zw) - vec2(1.0, 1.0)) * outPos.w;
+  outPos.z *= outPos.w * (1.0 / 65536.0);
+  gl_Position = outPos;
+  gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;
+}
+"#;
+    let fs_260 = r#"#version 310 es
+#define DISCARD discard
+precision lowp float;
+precision highp int;
+#define splat3(x) vec3(x)
+#define mul(x, y) ((x) * (y))
+uniform sampler2D tex;
+uniform vec2 u_texNoAlphaMul;
+uniform vec3 u_blendFixA;
+uniform vec3 u_blendFixB;
+uniform vec4 u_texclamp;
+uniform vec2 u_texclampoff;
+uniform uint u_alphacolorref;
+uniform uint u_alphacolormask;
+uniform float u_texLodBias;
+in lowp vec4 v_color0;
+in mediump float v_fogdepth;
+in mediump vec3 v_texcoord;
+int roundAndScaleTo255i(in float x) { return int(floor(x * 255.0 + 0.5)); }
+out vec4 fragColor0;
+void main() {
+  vec2 fixedcoord = vec2((clamp(v_texcoord.x, u_texclamp.z, u_texclamp.x - u_texclamp.z) + u_texclampoff.x), (clamp(v_texcoord.y, u_texclamp.w, u_texclamp.y - u_texclamp.w) + u_texclampoff.y));
+  vec4 t = texture(tex, fixedcoord.xy, u_texLodBias);
+  vec4 p = v_color0;
+  t.a = max(t.a, u_texNoAlphaMul.x);
+  vec4 v = p * t;
+  v.rgb = clamp(v.rgb * u_texNoAlphaMul.y, 0.0, 1.0);
+  if ((roundAndScaleTo255i(v.a) & int(u_alphacolormask >> 0x18u)) != int(u_alphacolorref >> 0x18u)) DISCARD;
+  mediump vec3 fixA2 = u_blendFixA;
+  mediump vec3 fixB2 = u_blendFixB;
+  mediump vec3 srcTerm = v.rgb;
+  fixA2 = floor(fixA2 * 510.0 + 0.5) + 1.0;
+  fixB2 = floor(fixB2 * 510.0 + 0.5) + 1.0;
+  srcTerm = floor((floor(srcTerm * 255.0 + 0.01) + 0.5) * (fixA2 / 512.0));
+  v.rgb = (srcTerm - 0.5 + fixB2 / 1024.0) / 255.0;
+  fragColor0 = v;
+}
+"#;
+    let vs_342 = r#"#version 310 es
+precision highp float;
+#define splat3(x) vec3(x)
+#define mul(x, y) ((x) * (y))
+in vec4 position;
+in highp float fog;
+in vec2 texcoord;
+in lowp vec4 color0;
+uniform vec4 u_xywh;
+uniform float u_NaN;
+uniform highp vec2 u_minZmaxZ;
+uniform vec2 u_rasterOffset;
+uniform highp vec2 u_fogcoef;
+out lowp vec4 v_color0;
+out mediump vec3 v_texcoord;
+out mediump float v_fogdepth;
+void main() {
+  bool zClipped = false;
+  v_texcoord = vec3(texcoord, 1.0);
+  v_color0 = color0;
+  v_fogdepth = fog;
+  vec4 outPos = position;
+  if (!zClipped && (outPos.x < 0.0 || outPos.y < 0.0 || outPos.x >= 4096.0 || outPos.y >= 4096.0 || outPos.w < -1.0)) {
+    outPos = vec4(u_NaN, u_NaN, u_NaN, u_NaN);
+  }
+  outPos.xy -= u_rasterOffset.xy;
+  outPos.z = floor(outPos.z * 8.0 + 0.5) * 0.125;
+  outPos.w = uintBitsToFloat((floatBitsToUint(outPos.w) + 128u) & 4294967040u);
+  outPos.xy = (((outPos.xy + u_xywh.xy) * u_xywh.zw) - vec2(1.0, 1.0)) * outPos.w;
+  outPos.z *= outPos.w * (1.0 / 65536.0);
+  gl_Position = outPos;
+  gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;
+}
+"#;
+
+    for (name, vs_s, fs_s) in [
+        ("pp_hwx_simple", vs_182, fs_182),
+        ("pp_skin6_lit", vs_skin6, fs_342),
+        ("pp_260_real", vs_260, fs_260),
+        ("pp_342_real", vs_342, fs_342),
+    ] {
+        let mut vs = compile_general_shader(Stage::Vertex, vs_s).expect(name);
+        let mut fs = compile_general_shader(Stage::Fragment, fs_s).expect(name);
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+        let prog = link(&vs, &fs).unwrap_or_else(|e| panic!("{name} link failed: {e}"));
+        eprintln!(
+            "PP {name:14}: total={}B vs={}B fs={}B({}) vs_push={} fs_push={} words={} ubuf={} idvs={} vs_wide={}",
+            prog.code().len(),
+            prog.fragment_entry(),
+            prog.fragment_end() - prog.fragment_entry(),
+            prog.fragment_tuples(),
+            prog.vertex_push_pairs() * 2,
+            prog.fragment_push_pairs() * 2,
+            prog.uniform_words(),
+            prog.uses_uniform_buffer(),
+            prog.idvs_entries().is_some(),
+            prog.fragment_config().vs_wide_regs,
+        );
+    }
+}
+
+#[test]
+fn vs_uint_ubershader_specializes_and_shrinks() {
+    let vs_src = r#"#version 310 es
+precision highp float;
+in vec3 a_pos;
+in vec3 a_nrm;
+in vec2 a_uv;
+in vec4 a_col;
+uniform mat4 u_world;
+uniform mat4 u_view;
+uniform mat4 u_proj;
+uniform uint u_flags;
+uniform vec3 u_lpos0;
+uniform vec3 u_latt0;
+uniform vec3 u_ldir0;
+uniform vec3 u_ldiff0;
+uniform vec3 u_lspec0;
+uniform vec3 u_lpos1;
+uniform vec3 u_latt1;
+uniform vec3 u_ldir1;
+uniform vec3 u_ldiff1;
+uniform vec3 u_lspec1;
+uniform vec3 u_lpos2;
+uniform vec3 u_latt2;
+uniform vec3 u_ldir2;
+uniform vec3 u_ldiff2;
+uniform vec3 u_lspec2;
+uniform vec3 u_lpos3;
+uniform vec3 u_latt3;
+uniform vec3 u_ldir3;
+uniform vec3 u_ldiff3;
+uniform vec3 u_lspec3;
+uniform vec4 u_amb;
+out vec4 v_col;
+out vec2 v_uv;
+vec3 eval_light(vec3 wp, vec3 wn, vec3 lp, vec3 la, vec3 ld, vec3 ldiff, vec3 lspec, uint mode) {
+    vec3 tl = lp;
+    float sc = 1.0;
+    if ((mode & 3u) != 0u) {
+        tl = lp - wp;
+        float d2 = dot(tl, tl);
+        float invd = inversesqrt(d2);
+        float dist = d2 * invd;
+        tl *= invd;
+        sc = clamp(1.0 / dot(la, vec3(1.0, dist, d2)), 0.0, 1.0);
+        if ((mode & 3u) == 2u) {
+            float ang = max(dot(ld, tl), 0.0);
+            sc *= ang * ang;
+        }
+    }
+    float ndl = max(dot(tl, wn), 0.0);
+    vec3 res = ldiff * ndl * sc;
+    if (((mode >> 2u) & 1u) != 0u && ndl > 0.0) {
+        vec3 hv = normalize(tl + vec3(0.0, 0.0, 1.0));
+        float sp = max(dot(hv, wn), 0.0);
+        res += lspec * (sp * sp * sp * sp) * sc;
+    }
+    return res;
+}
+void main() {
+    vec3 wp = (u_world * vec4(a_pos, 1.0)).xyz;
+    vec3 wn = normalize((u_world * vec4(a_nrm, 0.0)).xyz);
+    vec4 vp = u_view * vec4(wp, 1.0);
+    gl_Position = u_proj * vp;
+    vec3 acc = ((u_flags & (1u << 20u)) != 0u) ? a_col.rgb : u_amb.rgb;
+    if ((u_flags & 1u) != 0u) acc += eval_light(wp, wn, u_lpos0, u_latt0, u_ldir0, u_ldiff0, u_lspec0, (u_flags >> 4u) & 7u);
+    if ((u_flags & 2u) != 0u) acc += eval_light(wp, wn, u_lpos1, u_latt1, u_ldir1, u_ldiff1, u_lspec1, (u_flags >> 8u) & 7u);
+    if ((u_flags & 4u) != 0u) acc += eval_light(wp, wn, u_lpos2, u_latt2, u_ldir2, u_ldiff2, u_lspec2, (u_flags >> 12u) & 7u);
+    if ((u_flags & 8u) != 0u) acc += eval_light(wp, wn, u_lpos3, u_latt3, u_ldir3, u_ldiff3, u_lspec3, (u_flags >> 16u) & 7u);
+    v_col = vec4(acc, a_col.a);
+    v_uv = a_uv;
+}
+"#;
+    let fs_src = r#"#version 310 es
+precision mediump float;
+in vec4 v_col;
+in vec2 v_uv;
+uniform sampler2D u_tex;
+out vec4 o_col;
+void main() { o_col = texture(u_tex, v_uv) * v_col; }
+"#;
+    let mut vs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    let mut fs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let base = link(&vs, &fs).unwrap();
+    let spec = base
+        .vs_spec_uniform()
+        .expect("should detect u_flags control uniform");
+    // Specialize for 1 directional light (u_flags = 1u).
+    let mut vs1 = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    vs1.enable_fast_opt();
+    vs1.set_vs_const_specs(vec![(spec.vs_uniform_idx, spec.unsigned, 1u32)]);
+    let p1 = link(&vs1, &fs).unwrap();
+    eprintln!(
+        "UBER base: vs={}B ubuf={} wide={} idvs={} | spec(1u): vs={}B ubuf={} wide={} idvs={}",
+        base.fragment_entry(),
+        base.uses_uniform_buffer(),
+        base.fragment_config().vs_wide_regs,
+        base.idvs_entries().is_some(),
+        p1.fragment_entry(),
+        p1.uses_uniform_buffer(),
+        p1.fragment_config().vs_wide_regs,
+        p1.idvs_entries().is_some(),
+    );
+    assert!(p1.fragment_entry() * 2 < base.fragment_entry());
+    assert!(!p1.uses_uniform_buffer());
+    assert!(!p1.fragment_config().vs_wide_regs);
+    assert!(p1.idvs_entries().is_some());
+}
+
+#[test]
+fn little_prince_shaders_compile_and_validate() {
+    use g31_bifrost::triangle::{Addresses, GEOMETRY_BYTES, SampleMode, Stages, Triangle};
+    let vs_hdr =
+        "#version 300 es\n#define attribute in\n#define varying out\n#define texture2D texture\n";
+    let fs_hdr = "#version 300 es\nprecision mediump float;\n#define varying in\n#define texture2D texture\nout vec4 fragOut;\n#define FRAG fragOut\n";
+    let lighting = r#"
+vec3 lamp_light(vec3 base, vec3 n, vec3 l, vec3 color) {
+    float ld = length(l);
+    float lamp = max(0.0, 1.0 - ld / 2.3);
+    return base * color * lamp * lamp * (0.35 + 0.65 * max(dot(n, l / max(ld, 0.001)), 0.0));
+}
+float fog_factor(vec3 delta, vec2 range) {
+    return clamp((length(delta) - range.x) / (range.y - range.x), 0.0, 1.0);
+}
+"#;
+    let outline_fn = r#"
+vec4 expand_outline(vec4 c, vec4 c2, float width) {
+    vec2 s = c2.xy / c2.w - c.xy / c.w;
+    float l = length(s);
+    s = l > 0.000001 ? s / l : vec2(0.0);
+    c.xy += s * width * vec2(2.0 / 640.0, 2.0 / 480.0) * c.w;
+    return c;
+}
+"#;
+    let lit_vs = format!(
+        "{vs_hdr}attribute vec3 vertexPosition;\nattribute vec3 vertexNormal;\nattribute vec4 vertexColor;\nuniform mat4 mvp;\nuniform mat4 matModel;\nvarying vec3 vN;\nvarying vec3 vW;\nvarying vec4 vC;\nvoid main(){{vW=(matModel*vec4(vertexPosition,1.0)).xyz;vN=(matModel*vec4(vertexNormal,0.0)).xyz;vC=vertexColor;gl_Position=mvp*vec4(vertexPosition,1.0);}}"
+    );
+    let lit_fs = format!(
+        "{fs_hdr}{lighting}varying vec3 vN;\nvarying vec3 vW;\nvarying vec4 vC;\nuniform vec4 colDiffuse;\nuniform vec3 sunDir;\nuniform vec3 sunCol;\nuniform vec3 shadeCol;\nuniform vec3 skyCol;\nuniform vec3 camPos;\nuniform vec3 rimCol;\nuniform vec3 fogCol;\nuniform vec3 lampPos;\nuniform vec3 lampCol;\nuniform vec2 fogRange;\nuniform float emissive;\nuniform float fresnel;\nvoid main(){{vec3 n=normalize(vN);vec3 up=normalize(vW);vec3 base=vC.rgb*colDiffuse.rgb;float ndl=dot(n,sunDir);float lit=smoothstep(-0.02,0.07,ndl);float day=smoothstep(-0.28,0.18,dot(up,sunDir));vec3 light=mix(shadeCol,sunCol*0.9,lit*day)+skyCol*(0.06+0.1*(dot(n,up)*0.5+0.5));vec3 col=base*light;if(lampCol.r>0.0){{col+=lamp_light(base,n,lampPos-vW,lampCol);}}vec3 v=normalize(camPos-vW);float rim=1.0-max(dot(n,v),0.0);col+=rimCol*smoothstep(0.62,0.74,rim)*lit*day*0.22*vC.a;col+=base*emissive;float a=colDiffuse.a*vC.a;if(fresnel>0.0){{float fr=rim*rim;col+=vec3(1.0)*fresnel*fr*rim;a=clamp(a+fresnel*fr,0.0,1.0);}}float f=fog_factor(camPos-vW,fogRange);col=mix(col,fogCol,f*0.4);FRAG=vec4(col,a);}}"
+    );
+    let litv_vs = format!(
+        "{vs_hdr}{lighting}attribute vec3 vertexPosition;\nattribute vec3 vertexNormal;\nattribute vec2 vertexTexCoord;\nattribute vec4 vertexColor;\nuniform mat4 mvp;\nuniform mat4 matModel;\nuniform float time;\nuniform vec3 pusher;\nuniform vec3 wind;\nuniform vec3 sunDir;\nuniform vec3 sunCol;\nuniform vec3 shadeCol;\nuniform vec3 skyCol;\nuniform vec3 camPos;\nuniform vec3 fogCol;\nuniform vec3 lampPos;\nuniform vec3 lampCol;\nuniform vec2 fogRange;\nvarying vec4 vC;\nvoid main(){{vec3 w=(matModel*vec4(vertexPosition,1.0)).xyz;vec3 off=vec3(0.0);float k=vertexTexCoord.x;if(k>0.0){{float s=sin(time*2.3+vertexTexCoord.y*6.2831+dot(w,vec3(0.9,0.4,0.7)));float g=sin(time*0.7+dot(w,vec3(0.2,0.5,0.3)))*0.5+0.5;off=wind*(0.03+0.06*s*g)*k;vec3 d=w-pusher;float dl=length(d);off+=d/max(dl,0.001)*k*0.2*max(0.0,1.0-dl/0.5);vec3 upw=normalize(w);off-=upw*dot(off,upw)*0.6;}}w+=off;vec3 n=normalize((matModel*vec4(vertexNormal,0.0)).xyz);vec3 up=normalize(w);vec3 base=vertexColor.rgb;float lit=smoothstep(-0.02,0.07,dot(n,sunDir));float day=smoothstep(-0.28,0.18,dot(up,sunDir));vec3 col=base*(mix(shadeCol,sunCol*0.9,lit*day)+skyCol*(0.06+0.1*(dot(n,up)*0.5+0.5)));if(lampCol.r>0.0){{col+=lamp_light(base,n,lampPos-w,lampCol);}}float f=fog_factor(camPos-w,fogRange);vC=vec4(mix(col,fogCol,f*f*0.85),vertexColor.a);gl_Position=mvp*vec4(vertexPosition+off,1.0);}}"
+    );
+    let litv_fs = format!("{fs_hdr}varying vec4 vC;\nvoid main(){{FRAG=vC;}}");
+    let rig_head = "attribute vec3 vertexPosition;\nattribute vec3 vertexNormal;\nattribute vec2 vertexTexCoord;\nuniform mat4 mvp;\nuniform vec4 bones[256];\n";
+    let rig_vs = format!(
+        "{vs_hdr}{rig_head}varying vec3 vN;\nvarying vec3 vW;\nvarying vec4 vC;\nvoid main(){{int i=int(vertexTexCoord.x+0.5)*4;vec4 r0=bones[i];vec4 r1=bones[i+1];vec4 r2=bones[i+2];vec3 p=vertexPosition;vec3 w=vec3(dot(r0.xyz,p)+r0.w,dot(r1.xyz,p)+r1.w,dot(r2.xyz,p)+r2.w);vec3 a=vec3(r0.x,r1.x,r2.x);vec3 b=vec3(r0.y,r1.y,r2.y);vec3 c=vec3(r0.z,r1.z,r2.z);vec3 n=vertexNormal;vN=(cross(b,c)*n.x+cross(c,a)*n.y+cross(a,b)*n.z)*sign(dot(a,cross(b,c)));vW=w;vC=bones[i+3];gl_Position=mvp*vec4(w,1.0);}}"
+    );
+    let rig_fs = format!(
+        "{fs_hdr}{lighting}varying vec3 vN;\nvarying vec3 vW;\nvarying vec4 vC;\nuniform vec3 sunDir;\nuniform vec3 sunCol;\nuniform vec3 shadeCol;\nuniform vec3 skyCol;\nuniform vec3 camPos;\nuniform vec3 rimCol;\nuniform vec3 fogCol;\nuniform vec3 lampPos;\nuniform vec3 lampCol;\nuniform vec2 fogRange;\nvoid main(){{vec3 n=normalize(vN);vec3 up=normalize(vW);vec3 base=vC.rgb;float lit=smoothstep(-0.02,0.07,dot(n,sunDir));float day=smoothstep(-0.28,0.18,dot(up,sunDir));vec3 col=base*(mix(shadeCol,sunCol*0.9,lit*day)+skyCol*(0.06+0.1*(dot(n,up)*0.5+0.5)));if(lampCol.r>0.0){{col+=lamp_light(base,n,lampPos-vW,lampCol);}}float rim=1.0-max(dot(n,normalize(camPos-vW)),0.0);col+=rimCol*smoothstep(0.62,0.74,rim)*lit*day*0.22;col+=base*vC.a;float f=fog_factor(camPos-vW,fogRange);FRAG=vec4(mix(col,fogCol,f*0.4),1.0);}}"
+    );
+    let rigo_vs = format!(
+        "{vs_hdr}{rig_head}{outline_fn}uniform float width;\nvoid main(){{int i=int(vertexTexCoord.x+0.5)*4;vec4 r0=bones[i];vec4 r1=bones[i+1];vec4 r2=bones[i+2];vec3 p=vertexPosition;vec3 d=vec3(dot(r0.xyz,p),dot(r1.xyz,p),dot(r2.xyz,p));vec3 w=d+vec3(r0.w,r1.w,r2.w);vec4 c=mvp*vec4(w,1.0);vec4 c2=mvp*vec4(w+normalize(d)*0.05,1.0);gl_Position=expand_outline(c,c2,width);}}"
+    );
+    let outline_fs =
+        format!("{fs_hdr}uniform vec4 colDiffuse;\nvoid main(){{FRAG=vec4(colDiffuse.rgb,1.0);}}");
+
+    for (name, vs_src, fs_src) in [
+        ("LIT", lit_vs.as_str(), lit_fs.as_str()),
+        ("LITV", litv_vs.as_str(), litv_fs.as_str()),
+        ("RIG", rig_vs.as_str(), rig_fs.as_str()),
+        ("RIG_OUTLINE", rigo_vs.as_str(), outline_fs.as_str()),
+    ] {
+        let mut vs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+        let mut fs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+        let prog = link(&vs, &fs).unwrap();
+        let vals = vec![0.0f32; prog.uniform_words()];
+        let mut vp = [0u32; 64];
+        let mut fp = [0u32; 64];
+        let vn = prog
+            .push_into_with_ubuf(Stage::Vertex, [448, 336], &vals, 0x1000_0000, &mut vp)
+            .unwrap();
+        let fn_ = prog
+            .push_into_with_ubuf(Stage::Fragment, [448, 336], &vals, 0x1000_0000, &mut fp)
+            .unwrap();
+        let mut geom = [0u8; GEOMETRY_BYTES];
+        let tri = Triangle {
+            size: [448, 336],
+            stride: 448 * 4,
+            clear: [0; 4],
+            color: [255; 4],
+            points: [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+        };
+        let enc_res = tri.encode_linked_geometry_into(
+            &mut geom,
+            Addresses {
+                geometry: 0x1000_0000,
+                fragment: 0x2000_0000,
+                code: 0x3000_0000,
+                heap: 0x4000_0000,
+                target: 0x5000_0000,
+            },
+            0x809,
+            Stages {
+                code: prog.code(),
+                fragment_entry: prog.fragment_entry(),
+                vertex_push: &vp[..vn],
+                fragment_push: &fp[..fn_],
+                varying: prog.varying().is_some(),
+            },
+            SampleMode::Single,
+            2 << 20,
+            false,
+        );
+        eprintln!(
+            "LP {name:12}: vs={}B fs={}B code={}B vn={vn} fn={fn_} ubuf={} idvs={:?} wide={:?} vsw={} fsw={} spec={:?} enc={enc_res:?}",
+            prog.fragment_entry(),
+            prog.fragment_end() - prog.fragment_entry(),
+            prog.code().len(),
+            prog.uses_uniform_buffer(),
+            prog.idvs_entries(),
+            prog.idvs_wide(),
+            prog.fragment_config().vs_wide_regs,
+            prog.fragment_config().fs_wide_regs,
+            prog.vs_spec_uniform().is_some(),
+        );
+        enc_res.unwrap();
+    }
+}

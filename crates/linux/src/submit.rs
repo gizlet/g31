@@ -153,24 +153,12 @@ pub(crate) struct SlotGate {
     wake: Condvar,
 }
 
-fn max_slot_chains() -> usize {
-    static LIM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *LIM.get_or_init(|| {
-        std::env::var("G31_SLOT_CHAINS")
-            .ok()
-            .and_then(|s| s.parse::<usize>().ok())
-            .filter(|&n| (1..=8).contains(&n))
-            .unwrap_or(MAX_SLOT_CHAINS)
-    })
-}
-
 impl SlotGate {
     fn acquire_pair(&self) -> Option<Fence> {
-        let limit = max_slot_chains();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             s.active.retain(|f| f.status() == Status::Active);
-            if s.active.len() + s.submitting < limit {
+            if s.active.len() + s.submitting < MAX_SLOT_CHAINS {
                 s.submitting += 1;
                 return None;
             }
@@ -183,7 +171,6 @@ impl SlotGate {
     }
 
     fn acquire_stage(&self, stage: Stage, inputs: &[&Fence]) -> (Option<Fence>, Option<Fence>) {
-        let limit = max_slot_chains();
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             s.active.retain(|f| f.status() == Status::Active);
@@ -197,7 +184,7 @@ impl SlotGate {
                 s.submitting += 1;
                 return (None, replaced);
             }
-            if s.active.len() + s.submitting < limit {
+            if s.active.len() + s.submitting < MAX_SLOT_CHAINS {
                 s.submitting += 1;
                 return (None, None);
             }
@@ -1727,7 +1714,14 @@ impl Device {
             None => &[],
         };
         self.submit_graphics_pair_waits(
-            vt_jc, vt_handles, fs_jc, fs_handles, buffers, samples, &[], waits,
+            vt_jc,
+            vt_handles,
+            fs_jc,
+            fs_handles,
+            buffers,
+            samples,
+            &[],
+            waits,
         )
     }
 

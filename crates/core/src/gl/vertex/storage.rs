@@ -344,22 +344,7 @@ pub(in crate::gl) fn retire_images(c: &mut Binding) {
 }
 
 pub(in crate::gl) extern "C" fn finish() -> u32 {
-    let t0 = super::handoff::trace_pp_win().then(std::time::Instant::now);
-    let mut dbg = (0usize, false, false);
-    let rc = current(|c| {
-        if t0.is_some() {
-            dbg = (super::handoff::trace_dlen(c), super::has_work(c), false);
-        }
-        Ok(progress(c, true).err().unwrap_or(0))
-    });
-    if let Some(t) = t0 {
-        let us = t.elapsed().as_micros() as u64;
-        super::handoff::trace_pp_add(4, us);
-        if us >= 1000 {
-            eprintln!("TR_FIN us={us} dlen={} hw={} fbo={}", dbg.0, dbg.1, dbg.2);
-        }
-    }
-    rc
+    current(|c| Ok(progress(c, true).err().unwrap_or(0)))
 }
 
 fn bind(target: u32, index: u32, name: u32, range: Option<(isize, isize)>) {

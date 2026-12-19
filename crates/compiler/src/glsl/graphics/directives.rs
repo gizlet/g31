@@ -1003,7 +1003,12 @@ pub(super) fn apply(p: &mut Parser<'_>, version: u16, is_es: bool, highp: bool) 
         }
         let skip = stack.last().is_some_and(|f| !f.active);
         if !skip {
-            flush_chunk(&p.tokens[chunk_start..src], &macros, &mut hidesets, &mut out)?;
+            flush_chunk(
+                &p.tokens[chunk_start..src],
+                &macros,
+                &mut hidesets,
+                &mut out,
+            )?;
         }
         if src > 0 && p.tokens[src - 1].logical_line == t.logical_line {
             return Err(error(t.line, "directive must start a line"));
@@ -1154,7 +1159,12 @@ pub(super) fn apply(p: &mut Parser<'_>, version: u16, is_es: bool, highp: bool) 
     if let Some(frame) = stack.last() {
         return Err(error(frame.line, "unterminated conditional directive"));
     }
-    flush_chunk(&p.tokens[chunk_start..src], &macros, &mut hidesets, &mut out)?;
+    flush_chunk(
+        &p.tokens[chunk_start..src],
+        &macros,
+        &mut hidesets,
+        &mut out,
+    )?;
     out.push(p.tokens[src]);
     p.tokens = out;
     Ok(())

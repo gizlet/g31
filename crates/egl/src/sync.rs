@@ -195,12 +195,6 @@ unsafe fn create<T: Copy + TryInto<i32>>(d: P, kind: u32, attrs: *const T) -> P 
                 // its native sync_file only at a subsequent client flush.
                 state::finish_current()?;
             }
-            if std::env::var_os("G31_TRACE").is_some() {
-                static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-                if T0.get_or_init(Instant::now).elapsed().as_secs() == 25 {
-                    eprintln!("TR_SYNC kind={kind:#x} async={}", !async_key.is_null());
-                }
-            }
             let mut state = lock(&context);
             state.markers.0.retain(|(m, _)| m.strong_count() > 0);
             if state.markers.0.try_reserve(1).is_err() {
@@ -287,16 +281,11 @@ extern "C" fn client_wait(d: P, key: P, flags: i32, timeout: u64) -> i32 {
                 state::flush_current()?
             }
         }
-        let cw_t0 = std::env::var_os("G31_TRACE").is_some().then(Instant::now);
-        let ready = sync.wait(timeout)?;
-        if let Some(t) = cw_t0 {
-            static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-            let us = t.elapsed().as_micros();
-            if us >= 100 && T0.get_or_init(Instant::now).elapsed().as_secs() == 25 {
-                eprintln!("TR_CW us={us} ready={ready} async={} flags={flags}", sync.async_fence);
-            }
-        }
-        Ok(if ready { SATISFIED } else { TIMEOUT })
+        Ok(if sync.wait(timeout)? {
+            SATISFIED
+        } else {
+            TIMEOUT
+        })
     }))
 }
 extern "C" fn server_wait(d: P, key: P, flags: i32) -> u32 {
@@ -320,12 +309,6 @@ extern "C" fn server_wait(d: P, key: P, flags: i32) -> u32 {
             && !cfg!(any(test, debug_assertions))
             && sync.original.is_some()
             && (sync.table.wait_fence)(sync.key as P, g31_abi::interop::ATTACH_SERVER_WAIT) == 1;
-        if std::env::var_os("G31_TRACE").is_some() {
-            static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-            if T0.get_or_init(Instant::now).elapsed().as_secs() == 25 {
-                eprintln!("TR_SRVW ready0={ready0} blk={has_blocking} att={attached}");
-            }
-        }
         if !ready0 && !attached {
             let mut context = lock(&ctx);
             context.dependencies.try_reserve(1).map_err(|_| BAD_ALLOC)?;

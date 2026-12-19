@@ -49,11 +49,10 @@ pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
     BatchDraw, BatchPool, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,
-    RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
     ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
-    MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedLists, TriangleArrays,
-    clear_quad_program, color_preload_program, depth_only_restore_program, depth_restore_program,
-    is_packable_draw,
+    MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedLists, RawAttrFmt,
+    RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
+    color_preload_program, depth_only_restore_program, depth_restore_program, is_packable_draw,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{
@@ -66,8 +65,8 @@ pub use triangle::pass::{
 };
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
-    BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, texture_bytes,
-    afbc_texture_bytes, utiled_texture_bytes, validate_mips,
+    BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, afbc_texture_bytes,
+    texture_bytes, utiled_texture_bytes, validate_mips,
 };
 pub use triangle::vertices::{PreparedIndirectGroup, VertexBatch, validate_gles_indirect};
 pub use triangle::{MarkedTriangle, TriangleCode, TriangleTiming};

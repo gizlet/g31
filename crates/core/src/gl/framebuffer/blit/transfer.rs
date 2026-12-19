@@ -26,14 +26,9 @@ fn error(e: io::Error) -> u32 {
 fn wait(result: io::Result<Fence>) -> Result<()> {
     // An error after admission cannot be replayed safely. No partial
     // transfer may become a later source through a successful write lease.
-    let t0 = crate::gl::vertex::handoff::trace_pp_win().then(std::time::Instant::now);
-    let r = result
+    result
         .and_then(|f| f.wait(Duration::from_secs(5)))
-        .map_err(|_| LOST);
-    if let Some(t) = t0 {
-        crate::gl::vertex::handoff::trace_pp_add(6, t.elapsed().as_micros() as u64);
-    }
-    r
+        .map_err(|_| LOST)
 }
 fn attachment(p: &Plane) -> ColorAttachment<'_> {
     ColorAttachment {

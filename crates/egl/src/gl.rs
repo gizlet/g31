@@ -331,17 +331,10 @@ extern "C" fn bind_framebuffer(target: u32, name: u32) {
         submitted(result);
         return;
     }
-    if let Some(api) = current(false, None, |c, _| c.gl()) {
-        if std::env::var_os("G31_TRACE").is_some() {
-            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-            if T0.get_or_init(std::time::Instant::now).elapsed().as_secs() == 25 {
-                let (dep, mk) = current(false, (0, false), |c, _| (c.dependencies.len(), !c.markers.is_empty()));
-                eprintln!("TR_BF_FL target={target:#x} name={name} dep={dep} mk={mk}");
-            }
-        }
-        if submitted(state::flush_current()) {
-            (state::frames(api).bind)(target, name);
-        }
+    if let Some(api) = current(false, None, |c, _| c.gl())
+        && submitted(state::flush_current())
+    {
+        (state::frames(api).bind)(target, name);
     }
 }
 pub(super) fn wrapped(api: &g31_abi::GlApi, name: &CStr) -> Proc {

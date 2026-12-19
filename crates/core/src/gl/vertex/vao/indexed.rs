@@ -298,85 +298,85 @@ impl Arrays {
                     {
                         continue;
                     }
-                let mut matched = true;
-                let mut bufs: [Option<&Store>; 8] = [None; 8];
-                for slot in 0..n_attrs {
-                    let idx = usize::from(loc[slot]);
-                    let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
-                    if attr.enabled != entry.enabled[slot] {
-                        matched = false;
-                        break;
-                    }
-                    if !attr.enabled {
-                        let cur = self.values[idx].floats();
-                        if cur.map(f32::to_bits) != entry.constants[slot].map(f32::to_bits) {
+                    let mut matched = true;
+                    let mut bufs: [Option<&Store>; 8] = [None; 8];
+                    for slot in 0..n_attrs {
+                        let idx = usize::from(loc[slot]);
+                        let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
+                        if attr.enabled != entry.enabled[slot] {
                             matched = false;
                             break;
                         }
+                        if !attr.enabled {
+                            let cur = self.values[idx].floats();
+                            if cur.map(f32::to_bits) != entry.constants[slot].map(f32::to_bits) {
+                                matched = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        let Some(buffer) = attr.buffer.as_ref() else {
+                            matched = false;
+                            break;
+                        };
+                        if attr.client
+                            || (instances == 1 && attr.divisor != 0)
+                            || AttrMeta::from(attr) != entry.attrs[slot]
+                            || entry.buffers[slot].as_ref().map(Weak::as_ptr)
+                                != Some(Arc::as_ptr(buffer))
+                        {
+                            matched = false;
+                            break;
+                        }
+                        bufs[slot] = Some(buffer);
+                    }
+                    if !matched {
                         continue;
                     }
-                    let Some(buffer) = attr.buffer.as_ref() else {
-                        matched = false;
-                        break;
-                    };
-                    if attr.client
-                        || (instances == 1 && attr.divisor != 0)
-                        || AttrMeta::from(attr) != entry.attrs[slot]
-                        || entry.buffers[slot].as_ref().map(Weak::as_ptr)
-                            != Some(Arc::as_ptr(buffer))
-                    {
-                        matched = false;
-                        break;
-                    }
-                    bufs[slot] = Some(buffer);
-                }
-                if !matched {
-                    continue;
-                }
-                let check = |store: &Store, expected: u64| -> Result<bool> {
-                    if !store.dirty.load(Ordering::Acquire) {
-                        return Ok(store.version.load(Ordering::Acquire) == expected);
-                    }
-                    let b = lock(store);
-                    if b.mapping.is_some() {
-                        return Err(INVALID_OPERATION);
-                    }
-                    Ok(b.writes.is_empty() && b.version == expected)
-                };
-                if let Some(element) = array.element.as_ref()
-                    && !check(element, entry.element_version)?
-                {
-                    continue;
-                }
-                let mut versions_ok = true;
-                for slot in 0..n_attrs {
-                    let Some(store) = bufs[slot] else {
-                        continue;
+                    let check = |store: &Store, expected: u64| -> Result<bool> {
+                        if !store.dirty.load(Ordering::Acquire) {
+                            return Ok(store.version.load(Ordering::Acquire) == expected);
+                        }
+                        let b = lock(store);
+                        if b.mapping.is_some() {
+                            return Err(INVALID_OPERATION);
+                        }
+                        Ok(b.writes.is_empty() && b.version == expected)
                     };
                     if let Some(element) = array.element.as_ref()
-                        && Arc::ptr_eq(store, element)
+                        && !check(element, entry.element_version)?
                     {
-                        if entry.versions[slot] != entry.element_version {
+                        continue;
+                    }
+                    let mut versions_ok = true;
+                    for slot in 0..n_attrs {
+                        let Some(store) = bufs[slot] else {
+                            continue;
+                        };
+                        if let Some(element) = array.element.as_ref()
+                            && Arc::ptr_eq(store, element)
+                        {
+                            if entry.versions[slot] != entry.element_version {
+                                versions_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if let Some(prev_slot) = bufs[..slot]
+                            .iter()
+                            .position(|prev| prev.is_some_and(|p| Arc::ptr_eq(p, store)))
+                        {
+                            if entry.versions[slot] != entry.versions[prev_slot] {
+                                versions_ok = false;
+                                break;
+                            }
+                            continue;
+                        }
+                        if !check(store, entry.versions[slot])? {
                             versions_ok = false;
                             break;
                         }
-                        continue;
                     }
-                    if let Some(prev_slot) = bufs[..slot]
-                        .iter()
-                        .position(|prev| prev.is_some_and(|p| Arc::ptr_eq(p, store)))
-                    {
-                        if entry.versions[slot] != entry.versions[prev_slot] {
-                            versions_ok = false;
-                            break;
-                        }
-                        continue;
-                    }
-                    if !check(store, entry.versions[slot])? {
-                        versions_ok = false;
-                        break;
-                    }
-                }
                     if versions_ok {
                         return Ok(Some((entry.mesh.clone(), true)));
                     }
@@ -539,8 +539,10 @@ impl Arrays {
                                 let cap_bytes = cap_quads * 12;
                                 let bytes = b.data[..cap_bytes].to_vec();
                                 let indices: Vec<u16> = bytes
-                                    .chunks_exact(2)
-                                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                    .as_chunks::<2>()
+                                    .0
+                                    .iter()
+                                    .map(|c| u16::from_le_bytes(*c))
                                     .collect();
                                 (lim, bytes, indices)
                             };
@@ -680,8 +682,8 @@ impl Arrays {
                         };
                         let mut min_id = u16::MAX;
                         let mut max_id = 0u16;
-                        for ch in slice.chunks_exact(2) {
-                            let v = u16::from_le_bytes([ch[0], ch[1]]);
+                        for ch in slice.as_chunks::<2>().0 {
+                            let v = u16::from_le_bytes(*ch);
                             min_id = min_id.min(v);
                             max_id = max_id.max(v);
                         }
@@ -698,8 +700,8 @@ impl Arrays {
                                     seen.resize(span + 1, 0);
                                 }
                                 let mut cnt = 0usize;
-                                for ch in slice.chunks_exact(2) {
-                                    let k = usize::from(u16::from_le_bytes([ch[0], ch[1]])) - min_u;
+                                for ch in slice.as_chunks::<2>().0 {
+                                    let k = usize::from(u16::from_le_bytes(*ch)) - min_u;
                                     // SAFETY: `min_id <= v <= max_id`, so `k <= span < seen.len()`.
                                     let s = unsafe { seen.get_unchecked_mut(k) };
                                     cnt += usize::from(*s == 0);
@@ -738,7 +740,10 @@ impl Arrays {
                                     DYN_UNIQUE.with_borrow_mut(|unique| {
                                         DYN_INDICES.with_borrow_mut(|indices| {
                                             if remap.len() <= span {
-                                                if remap.try_reserve(span + 1 - remap.len()).is_err() {
+                                                if remap
+                                                    .try_reserve(span + 1 - remap.len())
+                                                    .is_err()
+                                                {
                                                     return None;
                                                 }
                                                 remap.resize(span + 1, u16::MAX);
@@ -746,12 +751,16 @@ impl Arrays {
                                             unique.clear();
                                             indices.clear();
                                             if unique.capacity() < uc
-                                                && unique.try_reserve(uc - unique.capacity()).is_err()
+                                                && unique
+                                                    .try_reserve(uc - unique.capacity())
+                                                    .is_err()
                                             {
                                                 return None;
                                             }
                                             if indices.capacity() < count
-                                                && indices.try_reserve(count - indices.capacity()).is_err()
+                                                && indices
+                                                    .try_reserve(count - indices.capacity())
+                                                    .is_err()
                                             {
                                                 return None;
                                             }
@@ -761,8 +770,10 @@ impl Arrays {
                                                 let u_ptr = unique.as_mut_ptr();
                                                 let i_ptr = indices.as_mut_ptr();
                                                 let mut u_len = 0usize;
-                                                for (idx_pos, ch) in slice.chunks_exact(2).enumerate() {
-                                                    let id = usize::from(u16::from_le_bytes([ch[0], ch[1]]));
+                                                for (idx_pos, ch) in
+                                                    slice.as_chunks::<2>().0.iter().enumerate()
+                                                {
+                                                    let id = usize::from(u16::from_le_bytes(*ch));
                                                     let slot = remap.get_unchecked_mut(id - min_u);
                                                     let mapped = if *slot == u16::MAX {
                                                         let next = u_len as u16;
@@ -991,7 +1002,7 @@ impl Arrays {
                 }
             } else if span < 65536 {
                 thread_local! {
-                    static REMAP: std::cell::RefCell<Vec<u16>> = std::cell::RefCell::new(Vec::new());
+                    static REMAP: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
                 }
                 let ok = REMAP.with_borrow_mut(|remap| -> Result<bool> {
                     if remap.len() <= span {
@@ -1276,8 +1287,7 @@ impl Arrays {
             }
             drop(guards);
             if all_static {
-                let buffers =
-                    std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
+                let buffers = std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
                 let mut cache = array.general_mesh_cache.borrow_mut();
                 let entry = CachedGeneralMesh {
                     attr_count,
@@ -1343,9 +1353,7 @@ impl Arrays {
             let mut hi = [0usize; 8];
             let mut has_inst = [false; 8];
             let (min_v, max_v) = match verts {
-                SourceVerts::Contiguous { base, count } => {
-                    (base, base + count.saturating_sub(1))
-                }
+                SourceVerts::Contiguous { base, count } => (base, base + count.saturating_sub(1)),
                 SourceVerts::Indexed(unique, max_id) => {
                     (unique.iter().copied().min().unwrap_or(0), max_id)
                 }
@@ -1375,7 +1383,9 @@ impl Arrays {
                 } else {
                     attr.stride
                 };
-                if let Some(s) = min_v.checked_mul(stride).and_then(|v| attr.offset.checked_add(v))
+                if let Some(s) = min_v
+                    .checked_mul(stride)
+                    .and_then(|v| attr.offset.checked_add(v))
                     && let Some(e) = max_v
                         .checked_mul(stride)
                         .and_then(|v| attr.offset.checked_add(v))
@@ -1392,16 +1402,17 @@ impl Arrays {
                 if g.overlays.is_empty() {
                     continue;
                 }
-                if !has_inst[ui] && hi[ui] > lo[ui] && hi[ui] <= g.data.len() {
-                    if let Some((oi, base)) = g.resolve_range(lo[ui], hi[ui])
-                        && (0..n_attrs)
-                            .filter(|&s| enabled[s] && slot_store[s] == ui)
-                            .all(|s| inputs[s].unwrap().0.offset >= base)
-                    {
-                        ov_idxs[ui] = oi;
-                        ov_bases[ui] = base;
-                        continue;
-                    }
+                if !has_inst[ui]
+                    && hi[ui] > lo[ui]
+                    && hi[ui] <= g.data.len()
+                    && let Some((oi, base)) = g.resolve_range(lo[ui], hi[ui])
+                    && (0..n_attrs)
+                        .filter(|&s| enabled[s] && slot_store[s] == ui)
+                        .all(|s| inputs[s].unwrap().0.offset >= base)
+                {
+                    ov_idxs[ui] = oi;
+                    ov_bases[ui] = base;
+                    continue;
                 }
                 g.flush_overlays();
             }
@@ -1433,15 +1444,6 @@ impl Arrays {
         for slot in 0..n_attrs {
             if enabled[slot] {
                 versions[slot] = guards[slot_store[slot]].as_ref().unwrap().version;
-            }
-        }
-        if !all_static && n_verts >= 2000 && crate::gl::vertex::handoff::trace_pp_win() {
-            static VN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if VN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
-                let u0 = guards[slot_store[0]].as_ref().map_or(0, |g| g.usage);
-                let p0 = unique_stores[0].map_or(0, |s| Arc::as_ptr(s) as usize);
-                let elv = element_info.map_or(0, |(_, v, _)| v);
-                eprintln!("TR_DE_V nv={n_verts} na={n_attrs} cnt={count} idx={indices_len} mode={mode} u={u0:#x} p0={p0:#x} v0={} elv={elv} nu={n_unique}", versions[0]);
             }
         }
 
@@ -1504,15 +1506,6 @@ impl Arrays {
                 false
             };
 
-        if !fused_done && n_verts >= 2000 && crate::gl::vertex::handoff::trace_pp_win() {
-            static FN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-            if FN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
-                let desc: Vec<_> = (0..n_attrs)
-                    .map(|s| inputs[s].map(|(a, _)| (a.ty, a.size, a.normalized)))
-                    .collect();
-                eprintln!("TR_FUSED_MISS nv={n_verts} na={n_attrs} {desc:?}");
-            }
-        }
         if !fused_done {
             let mut v_slot = 0usize;
             let mut i_slot = 0usize;
@@ -1651,8 +1644,8 @@ impl Arrays {
                     };
                     out[index_offset..index_offset + nbytes].copy_from_slice(src);
                 } else {
-                    for (i, ch) in bytes[..nbytes].chunks_exact(2).enumerate() {
-                        let v = u16::from_le_bytes([ch[0], ch[1]]).wrapping_sub(min_id);
+                    for (i, ch) in bytes[..nbytes].as_chunks::<2>().0.iter().enumerate() {
+                        let v = u16::from_le_bytes(*ch).wrapping_sub(min_id);
                         let le = v.to_le_bytes();
                         out[index_offset + i * 2] = MaybeUninit::new(le[0]);
                         out[index_offset + i * 2 + 1] = MaybeUninit::new(le[1]);
@@ -1675,8 +1668,8 @@ impl Arrays {
                     };
                     out[index_offset..index_offset + nbytes].copy_from_slice(src);
                 } else {
-                    for (i, ch) in bytes.chunks_exact(2).enumerate() {
-                        let v = u16::from_le_bytes([ch[0], ch[1]]).wrapping_sub(min_id);
+                    for (i, ch) in bytes.as_chunks::<2>().0.iter().enumerate() {
+                        let v = u16::from_le_bytes(*ch).wrapping_sub(min_id);
                         let le = v.to_le_bytes();
                         out[index_offset + i * 2] = MaybeUninit::new(le[0]);
                         out[index_offset + i * 2 + 1] = MaybeUninit::new(le[1]);
@@ -1702,7 +1695,9 @@ impl Arrays {
                 }
                 IndexSource::RawU16Shift { bytes, min_id, .. } => {
                     let off = v * 2;
-                    usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]).wrapping_sub(min_id))
+                    usize::from(
+                        u16::from_le_bytes([bytes[off], bytes[off + 1]]).wrapping_sub(min_id),
+                    )
                 }
                 IndexSource::RawU16ShiftShared {
                     ref data,
@@ -1846,10 +1841,20 @@ impl SourceVerts<'_> {
 
 enum IndexSource<'a> {
     None,
-    PreEncoded { bytes: &'a [u8], indices: &'a [u16] },
-    EboPrefix { store: &'a Store, count: usize },
+    PreEncoded {
+        bytes: &'a [u8],
+        indices: &'a [u16],
+    },
+    EboPrefix {
+        store: &'a Store,
+        count: usize,
+    },
     Indices(&'a [u16]),
-    RawU16Shift { bytes: &'a [u8], min_id: u16, count: usize },
+    RawU16Shift {
+        bytes: &'a [u8],
+        min_id: u16,
+        count: usize,
+    },
     RawU16ShiftShared {
         data: g31_linux::SharedBuf,
         start: usize,
@@ -2161,7 +2166,11 @@ fn try_build_raw_mesh(
         compact: None,
     };
     raw.enable_compact();
-    if !inline_staged && raw.compact.is_none_or(|c| usize::from(c.stride) >= n_attrs * 16) {
+    if !inline_staged
+        && raw
+            .compact
+            .is_none_or(|c| usize::from(c.stride) >= n_attrs * 16)
+    {
         return Ok(None);
     }
     match g31_linux::GeneralMesh::new_raw_with_mode(raw, first_tri, inline_staged) {
@@ -2324,16 +2333,6 @@ fn try_pack_fused_any(
             ptr: data.as_ptr().wrapping_add(attr.offset),
             stride,
         };
-    }
-    if verts.len() >= 300 && crate::gl::vertex::handoff::trace_pp_win() {
-        static FF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        if FF.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
-            let desc: Vec<_> = (0..n_attrs)
-                .map(|s| enabled[s].then(|| (attrs[s].ty, attrs[s].size, attrs[s].normalized, attrs[s].stride, attrs[s].offset)))
-                .collect();
-            let contig = matches!(verts, SourceVerts::Contiguous { .. });
-            eprintln!("TR_FUSED_FMT nv={} na={n_attrs} contig={contig} {desc:?}", verts.len());
-        }
     }
     let one_bits = 1.0f32.to_bits().to_le();
     let mut dst = staged.as_mut_ptr().cast::<u32>();
@@ -2507,18 +2506,30 @@ fn try_pack_fused_any(
                 dst.add(9).write_unaligned(y2);
                 dst.add(10).write_unaligned(0);
                 dst.add(11).write_unaligned(one_bits);
-                dst.add(12).write_unaligned(U8_NORM_BITS[*p3 as usize].to_le());
-                dst.add(13).write_unaligned(U8_NORM_BITS[*p3.add(1) as usize].to_le());
-                dst.add(14).write_unaligned(U8_NORM_BITS[*p3.add(2) as usize].to_le());
-                dst.add(15).write_unaligned(U8_NORM_BITS[*p3.add(3) as usize].to_le());
-                dst.add(16).write_unaligned(U8_NORM_BITS[*p4 as usize].to_le());
-                dst.add(17).write_unaligned(U8_NORM_BITS[*p4.add(1) as usize].to_le());
-                dst.add(18).write_unaligned(U8_NORM_BITS[*p4.add(2) as usize].to_le());
-                dst.add(19).write_unaligned(U8_NORM_BITS[*p4.add(3) as usize].to_le());
-                dst.add(20).write_unaligned(U8_NORM_BITS[*p5 as usize].to_le());
-                dst.add(21).write_unaligned(U8_NORM_BITS[*p5.add(1) as usize].to_le());
-                dst.add(22).write_unaligned(U8_NORM_BITS[*p5.add(2) as usize].to_le());
-                dst.add(23).write_unaligned(U8_NORM_BITS[*p5.add(3) as usize].to_le());
+                dst.add(12)
+                    .write_unaligned(U8_NORM_BITS[*p3 as usize].to_le());
+                dst.add(13)
+                    .write_unaligned(U8_NORM_BITS[*p3.add(1) as usize].to_le());
+                dst.add(14)
+                    .write_unaligned(U8_NORM_BITS[*p3.add(2) as usize].to_le());
+                dst.add(15)
+                    .write_unaligned(U8_NORM_BITS[*p3.add(3) as usize].to_le());
+                dst.add(16)
+                    .write_unaligned(U8_NORM_BITS[*p4 as usize].to_le());
+                dst.add(17)
+                    .write_unaligned(U8_NORM_BITS[*p4.add(1) as usize].to_le());
+                dst.add(18)
+                    .write_unaligned(U8_NORM_BITS[*p4.add(2) as usize].to_le());
+                dst.add(19)
+                    .write_unaligned(U8_NORM_BITS[*p4.add(3) as usize].to_le());
+                dst.add(20)
+                    .write_unaligned(U8_NORM_BITS[*p5 as usize].to_le());
+                dst.add(21)
+                    .write_unaligned(U8_NORM_BITS[*p5.add(1) as usize].to_le());
+                dst.add(22)
+                    .write_unaligned(U8_NORM_BITS[*p5.add(2) as usize].to_le());
+                dst.add(23)
+                    .write_unaligned(U8_NORM_BITS[*p5.add(3) as usize].to_le());
                 ok
             }
         }
@@ -2550,26 +2561,42 @@ fn try_pack_fused_any(
                 dst.add(1).write_unaligned(y0);
                 dst.add(2).write_unaligned(z0);
                 dst.add(3).write_unaligned(one_bits);
-                dst.add(4).write_unaligned(I8_NORM_BITS[*p1 as usize].to_le());
-                dst.add(5).write_unaligned(I8_NORM_BITS[*p1.add(1) as usize].to_le());
-                dst.add(6).write_unaligned(I8_NORM_BITS[*p1.add(2) as usize].to_le());
-                dst.add(7).write_unaligned(I8_NORM_BITS[*p1.add(3) as usize].to_le());
+                dst.add(4)
+                    .write_unaligned(I8_NORM_BITS[*p1 as usize].to_le());
+                dst.add(5)
+                    .write_unaligned(I8_NORM_BITS[*p1.add(1) as usize].to_le());
+                dst.add(6)
+                    .write_unaligned(I8_NORM_BITS[*p1.add(2) as usize].to_le());
+                dst.add(7)
+                    .write_unaligned(I8_NORM_BITS[*p1.add(3) as usize].to_le());
                 dst.add(8).write_unaligned(x2);
                 dst.add(9).write_unaligned(y2);
                 dst.add(10).write_unaligned(0);
                 dst.add(11).write_unaligned(one_bits);
-                dst.add(12).write_unaligned(U8_NORM_BITS[*p3 as usize].to_le());
-                dst.add(13).write_unaligned(U8_NORM_BITS[*p3.add(1) as usize].to_le());
-                dst.add(14).write_unaligned(U8_NORM_BITS[*p3.add(2) as usize].to_le());
-                dst.add(15).write_unaligned(U8_NORM_BITS[*p3.add(3) as usize].to_le());
-                dst.add(16).write_unaligned(U8_NORM_BITS[*p4 as usize].to_le());
-                dst.add(17).write_unaligned(U8_NORM_BITS[*p4.add(1) as usize].to_le());
-                dst.add(18).write_unaligned(U8_NORM_BITS[*p4.add(2) as usize].to_le());
-                dst.add(19).write_unaligned(U8_NORM_BITS[*p4.add(3) as usize].to_le());
-                dst.add(20).write_unaligned(U8_NORM_BITS[*p5 as usize].to_le());
-                dst.add(21).write_unaligned(U8_NORM_BITS[*p5.add(1) as usize].to_le());
-                dst.add(22).write_unaligned(U8_NORM_BITS[*p5.add(2) as usize].to_le());
-                dst.add(23).write_unaligned(U8_NORM_BITS[*p5.add(3) as usize].to_le());
+                dst.add(12)
+                    .write_unaligned(U8_NORM_BITS[*p3 as usize].to_le());
+                dst.add(13)
+                    .write_unaligned(U8_NORM_BITS[*p3.add(1) as usize].to_le());
+                dst.add(14)
+                    .write_unaligned(U8_NORM_BITS[*p3.add(2) as usize].to_le());
+                dst.add(15)
+                    .write_unaligned(U8_NORM_BITS[*p3.add(3) as usize].to_le());
+                dst.add(16)
+                    .write_unaligned(U8_NORM_BITS[*p4 as usize].to_le());
+                dst.add(17)
+                    .write_unaligned(U8_NORM_BITS[*p4.add(1) as usize].to_le());
+                dst.add(18)
+                    .write_unaligned(U8_NORM_BITS[*p4.add(2) as usize].to_le());
+                dst.add(19)
+                    .write_unaligned(U8_NORM_BITS[*p4.add(3) as usize].to_le());
+                dst.add(20)
+                    .write_unaligned(U8_NORM_BITS[*p5 as usize].to_le());
+                dst.add(21)
+                    .write_unaligned(U8_NORM_BITS[*p5.add(1) as usize].to_le());
+                dst.add(22)
+                    .write_unaligned(U8_NORM_BITS[*p5.add(2) as usize].to_le());
+                dst.add(23)
+                    .write_unaligned(U8_NORM_BITS[*p5.add(3) as usize].to_le());
                 ok
             }
         }

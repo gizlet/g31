@@ -115,15 +115,6 @@ pub(super) unsafe extern "C" fn image(
     ty: u32,
     src: *const c_void,
 ) {
-    struct TexUpGuard(Option<std::time::Instant>);
-    impl Drop for TexUpGuard {
-        fn drop(&mut self) {
-            if let Some(t) = self.0 {
-                crate::gl::vertex::handoff::trace_pp_add(14, t.elapsed().as_micros() as u64);
-            }
-        }
-    }
-    let _tg = TexUpGuard(crate::gl::vertex::handoff::trace_pp_win().then(std::time::Instant::now));
     current(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
@@ -160,11 +151,7 @@ pub(super) unsafe extern "C" fn image(
             (DEPTH_COMPONENT | DEPTH16, DEPTH_COMPONENT, U16 | UINT)
                 | (DEPTH24, DEPTH_COMPONENT, UINT)
                 | (DEPTH32F, DEPTH_COMPONENT, FLOAT)
-                | (
-                    DEPTH_STENCIL | D24S8,
-                    DEPTH_STENCIL,
-                    UNSIGNED_INT_24_8
-                )
+                | (DEPTH_STENCIL | D24S8, DEPTH_STENCIL, UNSIGNED_INT_24_8)
                 | (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV)
         );
         if is_depth_format(internal) && !is_depth {
@@ -230,8 +217,8 @@ pub(super) unsafe extern "C" fn image(
                                 (v >> 8) | ((v & 0xff) << 24)
                             }
                             FLOAT | FLOAT_32_UNSIGNED_INT_24_8_REV => {
-                                let f = f32::from_le_bytes([s[0], s[1], s[2], s[3]])
-                                    .clamp(0.0, 1.0);
+                                let f =
+                                    f32::from_le_bytes([s[0], s[1], s[2], s[3]]).clamp(0.0, 1.0);
                                 let z24 = (f * 16_777_215.0).round() as u32;
                                 let st = if ty == FLOAT_32_UNSIGNED_INT_24_8_REV {
                                     u32::from(s[4])
@@ -307,15 +294,6 @@ pub(super) unsafe extern "C" fn sub(
     ty: u32,
     src: *const c_void,
 ) {
-    struct TexUpGuard(Option<std::time::Instant>);
-    impl Drop for TexUpGuard {
-        fn drop(&mut self) {
-            if let Some(t) = self.0 {
-                crate::gl::vertex::handoff::trace_pp_add(14, t.elapsed().as_micros() as u64);
-            }
-        }
-    }
-    let _tg = TexUpGuard(crate::gl::vertex::handoff::trace_pp_win().then(std::time::Instant::now));
     current(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);

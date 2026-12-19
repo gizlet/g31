@@ -475,20 +475,7 @@ impl GeneralCapture {
     }
 
     fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
-        let staged = self.mesh.staged();
-        let mask = self.mesh.inst_mask();
-        let at = if self.mesh.instances() > 1 && (mask & (1 << slot)) != 0 {
-            let layout = self.mesh.layout(0).expect("validated general mesh layout");
-            let i_slot = (0..slot).filter(|s| (mask & (1 << s)) != 0).count();
-            layout.instance_offset() + inst * layout.inst_stride() + i_slot * 16
-        } else {
-            let layout = self.mesh.layout(0).expect("validated general mesh layout");
-            let v_slot = (0..slot).filter(|s| (mask & (1 << s)) == 0).count();
-            vertex * layout.stride() + v_slot * 16
-        };
-        std::array::from_fn(|lane| {
-            f32::from_le_bytes(staged[at + lane * 4..at + lane * 4 + 4].try_into().unwrap())
-        })
+        self.mesh.read_vec4(vertex, inst, slot)
     }
 
     fn points(&self, tri: usize, pos_comps: u8) -> ([[f32; 2]; 3], Option<[f32; 3]>) {
@@ -529,7 +516,7 @@ impl GeneralCapture {
             for t in 0..tris {
                 let (inst, verts) = self.tri_instance_and_vertices(t);
                 let mut rows = [[[0.0f32; 4]; 3]; 3];
-                for slot in 1..attrs {
+                for slot in 1..attrs.min(4) {
                     for (k, &vi) in verts.iter().enumerate() {
                         rows[slot - 1][k] = self.read_vec4(vi, inst, slot);
                     }

@@ -242,8 +242,14 @@ impl Device {
                 stride,
                 bgra: false,
             };
-            let fence =
-                linear.render_pass_at(dst, offset, crate::ColorLoad::Clear([0; 4]), &ops, None, &[])?;
+            let fence = linear.render_pass_at(
+                dst,
+                offset,
+                crate::ColorLoad::Clear([0; 4]),
+                &ops,
+                None,
+                &[],
+            )?;
             fence.wait(std::time::Duration::from_secs(5))?;
             offset += lay.total_bytes;
         }

@@ -879,7 +879,11 @@ impl VertexOrder {
                 return Err(INVALID_ENUM);
             }
             let len = count.checked_mul(width).ok_or(INVALID_OPERATION)?;
-            let mut bytes = array.element.as_ref().map(storage::readable_raw).transpose()?;
+            let mut bytes = array
+                .element
+                .as_ref()
+                .map(storage::readable_raw)
+                .transpose()?;
             if bytes.as_ref().is_some_and(|b| b.mapping.is_some())
                 || bytes.is_none() && arrays.bound != 0
             {

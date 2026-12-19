@@ -86,12 +86,50 @@ fn decompose_strided_vec4_index(
     Some((raw, scaled, cast_inner, mul_node, stride, row_off, is_add))
 }
 
+/// Resolve a static-offset `Expr::UniformLoad` (no dynamic index, or a constant
+/// literal array index) to its linked uniform buffer word offset.
+fn static_uniform_linked_word(
+    shader: &Shader<'_>,
+    uniform_linked_word: &[u16],
+    ubo_linked_word: &[u16],
+    expr: Expr,
+) -> Option<u16> {
+    let Expr::UniformLoad {
+        base_word,
+        dynamic_index,
+        stride_words,
+        lane,
+        array_len,
+    } = expr
+    else {
+        return None;
+    };
+    let static_elem_off: u32 = match dynamic_index {
+        None => 0,
+        Some(idx_node) => match shader.nodes[idx_node] {
+            Expr::Literal(_, k) => {
+                let elem = if k >= u32::from(array_len) { 0 } else { k };
+                elem * u32::from(stride_words)
+            }
+            _ => return None,
+        },
+    };
+    let base = if base_word >= GENERAL_UBO_TAG {
+        *ubo_linked_word.get(usize::from(base_word - GENERAL_UBO_TAG))?
+    } else {
+        *uniform_linked_word.get(usize::from(base_word))?
+    };
+    u16::try_from(u32::from(base) + static_elem_off + u32::from(lane)).ok()
+}
+
 struct GenEmitter<'a> {
     shader: &'a Shader<'a>,
     ops: Vec<Op>,
     slots: Vec<Push>,
     /// Stage-local `Expr::Input(_, 4..58)` push slot -> index in `self.slots`.
     push_map: [u8; 56],
+    /// Sorted `(linked_word, push_slot)` for static `UniformLoad` words promoted into FAU push.
+    promoted_push: Vec<(u16, u8)>,
     /// Stage-local `general_uniforms` index -> linked `Program` word offset.
     uniform_linked_word: Vec<u16>,
     /// Stage-local `general_ubo_members` index -> linked `Program` word offset.
@@ -405,7 +443,7 @@ impl<'a> GenEmitter<'a> {
         }
         self.move_nodes_to_regs(&live_init, &loop_regs, line)?;
         for &init_n in &live_init {
-            if !Self::is_remat(self.shader.nodes[init_n]) {
+            if !self.is_remat(self.shader.nodes[init_n]) {
                 self.dec_use(init_n);
             }
         }
@@ -466,7 +504,7 @@ impl<'a> GenEmitter<'a> {
             })?;
             if tb {
                 self.free_temp(rb);
-            } else if !Self::is_remat(self.shader.nodes[b]) {
+            } else if !self.is_remat(self.shader.nodes[b]) {
                 self.dec_use(b);
             }
         }
@@ -540,7 +578,7 @@ impl<'a> GenEmitter<'a> {
         })?;
         if tc {
             self.free_temp(rc);
-        } else if !Self::is_remat(self.shader.nodes[lp.cond]) {
+        } else if !self.is_remat(self.shader.nodes[lp.cond]) {
             self.dec_use(lp.cond);
         }
         self.emit(Op::Label(l_exit))?;
@@ -555,7 +593,7 @@ impl<'a> GenEmitter<'a> {
             self.free_temp(r);
         }
         for (u, &cnt) in inv_uses.iter().enumerate() {
-            if cnt > 0 && !Self::is_remat(self.shader.nodes[u]) {
+            if cnt > 0 && !self.is_remat(self.shader.nodes[u]) {
                 for _ in 0..cnt {
                     self.dec_use(u);
                 }
@@ -664,7 +702,7 @@ impl<'a> GenEmitter<'a> {
                     })?;
                     if tc {
                         self.free_temp(rc);
-                    } else if !Self::is_remat(self.shader.nodes[cond]) {
+                    } else if !self.is_remat(self.shader.nodes[cond]) {
                         self.dec_use(cond);
                     }
 
@@ -869,7 +907,7 @@ impl<'a> GenEmitter<'a> {
                     for k in (0..n).rev() {
                         if rc[k] && self.node_reg[k].is_none() {
                             let ek = self.shader.nodes[k];
-                            if !Self::is_remat(ek) && !matches!(ek, Expr::Input(..)) {
+                            if !self.is_remat(ek) && !matches!(ek, Expr::Input(..)) {
                                 cnt += 1;
                                 if cnt > 2 {
                                     break;
@@ -939,7 +977,7 @@ impl<'a> GenEmitter<'a> {
                                 a[k] && !b[k]
                                     && !out_need[k]
                                     && self.node_reg[k].is_none()
-                                    && !Self::is_remat(self.shader.nodes[k])
+                                    && !self.is_remat(self.shader.nodes[k])
                                     && !matches!(self.shader.nodes[k], Expr::Input(..))
                             })
                             .count()
@@ -1074,7 +1112,7 @@ impl<'a> GenEmitter<'a> {
                 && reach_n[i]
                 && lks[i] == 0
                 && self.node_reg[i].is_none()
-                && !Self::is_remat(self.shader.nodes[i])
+                && !self.is_remat(self.shader.nodes[i])
                 && !matches!(
                     self.shader.nodes[i],
                     Expr::Input(..) | Expr::FCompare(..) | Expr::FSelect { .. }
@@ -1177,9 +1215,8 @@ impl<'a> GenEmitter<'a> {
         // `LoadUniform`/`Sample2DInto`/`AttributeInto` without eviction moves.
         let quad_partial = |r: u8| -> bool {
             let base = usize::from(r & !3);
-            (base..base + 4).any(|q| {
-                self.owner[q].is_some() || (self.reserved_mask & (1u64 << q)) != 0
-            })
+            (base..base + 4)
+                .any(|q| self.owner[q].is_some() || (self.reserved_mask & (1u64 << q)) != 0)
         };
         if dead != 0 {
             let strict = avoid | dead;
@@ -1198,9 +1235,7 @@ impl<'a> GenEmitter<'a> {
             }
         }
         for &r in self.pool().iter().rev() {
-            if self.owner[usize::from(r)].is_none()
-                && (avoid & (1u64 << r)) == 0
-                && quad_partial(r)
+            if self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0 && quad_partial(r)
             {
                 return Ok(r);
             }
@@ -1373,7 +1408,9 @@ impl<'a> GenEmitter<'a> {
             if self.live_nodes[i]
                 && self.rem_uses[i] > 0
                 && let Expr::Input(_, slot) = expr
-                && (GENERAL_VARYING_BASE..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4).contains(&slot)
+                && (GENERAL_VARYING_BASE
+                    ..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
+                    .contains(&slot)
             {
                 let decl_idx = usize::from(slot - GENERAL_VARYING_BASE) / 4;
                 let local_lane = usize::from(slot - GENERAL_VARYING_BASE) % 4;
@@ -1594,10 +1631,7 @@ impl<'a> GenEmitter<'a> {
                         && !dep_lookup[this.shader.lookups[k].uv[1]]
                     {
                         let u = this.lookup_unit[k];
-                        if split_by_unit
-                            && batch_len > 0
-                            && first_unit.is_some()
-                            && u != first_unit
+                        if split_by_unit && batch_len > 0 && first_unit.is_some() && u != first_unit
                         {
                             break;
                         }
@@ -1640,7 +1674,7 @@ impl<'a> GenEmitter<'a> {
                             continue;
                         }
                         let e = this.shader.nodes[i];
-                        if Self::is_remat(e)
+                        if this.is_remat(e)
                             || matches!(e, Expr::Input(..) | Expr::UniformLoad { .. })
                         {
                             continue;
@@ -1808,7 +1842,7 @@ impl<'a> GenEmitter<'a> {
                     continue;
                 }
                 let e = self.shader.nodes[i];
-                if Self::is_remat(e)
+                if self.is_remat(e)
                     || matches!(
                         e,
                         Expr::Input(..) | Expr::UniformLoad { .. } | Expr::FCompare(..)
@@ -1897,7 +1931,7 @@ impl<'a> GenEmitter<'a> {
                 if t < n
                     && self.rem_uses[t] > 0
                     && self.node_reg[t].is_none()
-                    && !Self::is_remat(self.shader.nodes[t])
+                    && !self.is_remat(self.shader.nodes[t])
                 {
                     let (r, is_temp) = self.materialize(t, 0)?;
                     if is_temp {
@@ -1910,8 +1944,31 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
-    fn is_remat(expr: Expr) -> bool {
+    #[inline]
+    fn promoted_slot_for_word(&self, word: u16) -> Option<u8> {
+        self.promoted_push
+            .binary_search_by_key(&word, |&(w, _)| w)
+            .ok()
+            .map(|i| self.promoted_push[i].1)
+    }
+
+    #[inline]
+    fn promoted_push_slot(&self, expr: Expr) -> Option<u8> {
+        if self.promoted_push.is_empty() {
+            return None;
+        }
+        let w = static_uniform_linked_word(
+            self.shader,
+            &self.uniform_linked_word,
+            &self.ubo_linked_word,
+            expr,
+        )?;
+        self.promoted_slot_for_word(w)
+    }
+
+    fn is_remat(&self, expr: Expr) -> bool {
         matches!(expr, Expr::Literal(..) | Expr::Input(_, 4..=59))
+            || self.promoted_push_slot(expr).is_some()
     }
 
     /// Materialize `node` into a register. Returns `(reg, is_temp)`.
@@ -1957,7 +2014,9 @@ impl<'a> GenEmitter<'a> {
             }
             Expr::Input(_, slot)
                 if self.shader.stage == Stage::Fragment
-                    && (GENERAL_VARYING_BASE..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4).contains(&slot) =>
+                    && (GENERAL_VARYING_BASE
+                        ..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
+                        .contains(&slot) =>
             {
                 let decl_idx = usize::from(slot - GENERAL_VARYING_BASE) / 4;
                 let (hw_slot, _) = self
@@ -2135,6 +2194,11 @@ impl<'a> GenEmitter<'a> {
                 lane,
                 array_len,
             } => {
+                if let Some(word) = self.promoted_push_slot(expr) {
+                    let r = self.alloc_temp(pinned, line)?;
+                    self.emit(Op::Push { dst: r, word })?;
+                    return Ok((r, true));
+                }
                 self.emit_uniform_load(
                     node,
                     base_word,
@@ -2165,35 +2229,34 @@ impl<'a> GenEmitter<'a> {
         // Reserve one free aligned quad while computing UV operands if enough
         // free registers exist outside it, so UV temps do not split the quad.
         let dead = self.pending_dead_mask();
-        let reserved_quad_mask = if self.node_reg[lookup.uv[0]].is_none()
-            || self.node_reg[lookup.uv[1]].is_none()
-        {
-            self.quad_bases()
-                .iter()
-                .take(self.aligned_quad_count())
-                .copied()
-                .find_map(|b| {
-                    let qm = 0xfu64 << b;
-                    if (qm & (pinned | self.reserved_mask | dead)) == 0
-                        && (0..4).all(|off| self.owner[usize::from(b + off)].is_none())
-                    {
-                        let outside_free = self
-                            .pool()
-                            .iter()
-                            .filter(|&&r| {
-                                ((qm | pinned | self.reserved_mask | dead) & (1u64 << r)) == 0
-                                    && self.owner[usize::from(r)].is_none()
-                            })
-                            .count();
-                        (outside_free >= 4).then_some(qm)
-                    } else {
-                        None
-                    }
-                })
-                .unwrap_or(0)
-        } else {
-            0
-        };
+        let reserved_quad_mask =
+            if self.node_reg[lookup.uv[0]].is_none() || self.node_reg[lookup.uv[1]].is_none() {
+                self.quad_bases()
+                    .iter()
+                    .take(self.aligned_quad_count())
+                    .copied()
+                    .find_map(|b| {
+                        let qm = 0xfu64 << b;
+                        if (qm & (pinned | self.reserved_mask | dead)) == 0
+                            && (0..4).all(|off| self.owner[usize::from(b + off)].is_none())
+                        {
+                            let outside_free = self
+                                .pool()
+                                .iter()
+                                .filter(|&&r| {
+                                    ((qm | pinned | self.reserved_mask | dead) & (1u64 << r)) == 0
+                                        && self.owner[usize::from(r)].is_none()
+                                })
+                                .count();
+                            (outside_free >= 4).then_some(qm)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
         let uv_pin = pinned | reserved_quad_mask;
         let (ru, tu) = self.materialize(lookup.uv[0], uv_pin)?;
         let pin_u = pinned | (1u64 << ru);
@@ -2801,7 +2864,7 @@ impl<'a> GenEmitter<'a> {
                             && self.owner[usize::from(r)].is_none()
                     })
                     .count();
-                if live_rows > 1 && free_regs >= total_lanes + 1 {
+                if live_rows > 1 && free_regs > total_lanes {
                     let limit = u32::from(array_len / stride);
                     let (raw_reg, raw_temp) = self.materialize(raw_idx, pinned)?;
                     let pin_raw = pinned | (1u64 << raw_reg);
@@ -3164,8 +3227,258 @@ impl<'a> GenEmitter<'a> {
             return Ok(());
         }
 
-        // Static offset load (uniform push overflow) -> LOAD.i32
-        let offset_bytes = (u32::from(linked_word) + static_elem_off + u32::from(lane)) * 4;
+        // Static offset load (uniform push overflow / static array / static UBO):
+        // Vectorize 16-byte-aligned 4-word chunks into hardware `LOAD.i128` (`quad: true`)
+        // and share incremented `addr_lo` across consecutive chunks of the same matrix/object
+        // when register headroom permits.
+        let word_u32 = u32::from(linked_word) + static_elem_off + u32::from(lane);
+        let word = word_u32 as u16;
+        let chunk_word = word & !3;
+        let dead = self.pending_dead_mask();
+        let free_regs = self
+            .pool()
+            .iter()
+            .filter(|&&r| {
+                ((pinned | self.reserved_mask | dead) & (1u64 << r)) == 0
+                    && self.owner[usize::from(r)].is_none()
+            })
+            .count();
+
+        // Collect all live, unmaterialized, non-promoted static chunks for the same
+        // uniform/element (e.g. up to 4 columns of a `mat4` bone/view matrix).
+        let mut same_chunks: Vec<(u16, [Option<usize>; 4], usize)> = Vec::new();
+        {
+            let mut add_node = |cw: u16, lane_idx: usize, nid: usize| {
+                if let Some((_, arr, cnt)) = same_chunks.iter_mut().find(|(c, _, _)| *c == cw) {
+                    if arr[lane_idx].is_none() {
+                        arr[lane_idx] = Some(nid);
+                        *cnt += 1;
+                    }
+                } else {
+                    let mut arr = [None; 4];
+                    arr[lane_idx] = Some(nid);
+                    same_chunks.push((cw, arr, 1));
+                }
+            };
+            add_node(chunk_word, usize::from(word & 3), node);
+            for (i, &e) in self.shader.nodes.iter().enumerate() {
+                if i == node
+                    || !self.live_nodes[i]
+                    || self.rem_uses[i] == 0
+                    || self.node_reg[i].is_some()
+                {
+                    continue;
+                }
+                if let Expr::UniformLoad {
+                    base_word: b,
+                    dynamic_index: d,
+                    stride_words: s,
+                    array_len: a,
+                    ..
+                } = e
+                    && b == u_idx
+                    && s == stride_words
+                    && a == array_len
+                    && let Some(w) = static_uniform_linked_word(
+                        self.shader,
+                        &self.uniform_linked_word,
+                        &self.ubo_linked_word,
+                        e,
+                    )
+                    && self.promoted_slot_for_word(w).is_none()
+                {
+                    let elem_ok = match d {
+                        None => static_elem_off == 0,
+                        Some(di) => match self.shader.nodes[di] {
+                            Expr::Literal(_, k) => {
+                                let elem = if k >= u32::from(a) { 0 } else { k };
+                                elem * u32::from(s) == static_elem_off
+                            }
+                            _ => false,
+                        },
+                    };
+                    if elem_ok {
+                        add_node(w & !3, usize::from(w & 3), i);
+                    }
+                }
+            }
+            same_chunks.sort_by_key(|&(cw, _, _)| cw);
+        }
+
+        let total_same_lanes: usize = same_chunks.iter().map(|&(_, _, c)| c).sum();
+        if same_chunks.len() > 1 && same_chunks.len() <= 4 && free_regs >= total_same_lanes + 8 {
+            let first_bytes = u32::from(same_chunks[0].0) * 4;
+            let addr_lo = self.alloc_temp(pinned, line)?;
+            if first_bytes == 0 {
+                self.emit(Op::Push {
+                    dst: addr_lo,
+                    word: ubuf_lo_slot,
+                })?;
+            } else {
+                self.emit(Op::Literal {
+                    dst: addr_lo,
+                    bits: first_bytes,
+                })?;
+                let lo_reg = self.alloc_temp(pinned | (1u64 << addr_lo), line)?;
+                self.emit(Op::Push {
+                    dst: lo_reg,
+                    word: ubuf_lo_slot,
+                })?;
+                self.emit(Op::Arithmetic {
+                    dst: addr_lo,
+                    op: Alu::Add(addr_lo, lo_reg),
+                })?;
+                self.free_temp(lo_reg);
+            }
+            let mut pin_loaded = pinned | (1u64 << addr_lo);
+            let mut prev_cw = same_chunks[0].0;
+            for (ci, (cw, group, cnt)) in same_chunks.into_iter().enumerate() {
+                if ci > 0 {
+                    let delta = u32::from(cw - prev_cw) * 4;
+                    let off = self.alloc_temp(pin_loaded, line)?;
+                    self.emit(Op::Literal {
+                        dst: off,
+                        bits: delta,
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: addr_lo,
+                        op: Alu::Add(addr_lo, off),
+                    })?;
+                    self.free_temp(off);
+                    prev_cw = cw;
+                }
+                if cnt > 1
+                    && let Ok(dst_base) = self.alloc_quad(pin_loaded, line)
+                {
+                    self.emit(Op::LoadUniform {
+                        quad: true,
+                        dst_base,
+                        addr_lo,
+                        hi_word: ubuf_hi_slot,
+                    })?;
+                    for (l, n_opt) in group.into_iter().enumerate() {
+                        if let Some(n) = n_opt {
+                            let r = dst_base + l as u8;
+                            self.bind_node(n, r);
+                            pin_loaded |= 1u64 << r;
+                        }
+                    }
+                } else {
+                    for (l, n_opt) in group.into_iter().enumerate() {
+                        let Some(n) = n_opt else { continue };
+                        let (addr_lane, lane_is_temp) = if l == 0 {
+                            (addr_lo, false)
+                        } else {
+                            let loff = self.alloc_temp(pin_loaded, line)?;
+                            self.emit(Op::Literal {
+                                dst: loff,
+                                bits: (l as u32) * 4,
+                            })?;
+                            let al = self.alloc_temp(pin_loaded | (1u64 << loff), line)?;
+                            self.emit(Op::Arithmetic {
+                                dst: al,
+                                op: Alu::Add(addr_lo, loff),
+                            })?;
+                            self.free_temp(loff);
+                            (al, true)
+                        };
+                        let dst = self.alloc_reg(pin_loaded | (1u64 << addr_lane), line)?;
+                        self.emit(Op::LoadUniform {
+                            quad: false,
+                            dst_base: dst,
+                            addr_lo: addr_lane,
+                            hi_word: ubuf_hi_slot,
+                        })?;
+                        if lane_is_temp {
+                            self.free_temp(addr_lane);
+                        }
+                        self.bind_node(n, dst);
+                        pin_loaded |= 1u64 << dst;
+                    }
+                }
+            }
+            self.free_temp(addr_lo);
+            return Ok(());
+        }
+
+        // Single 16-byte chunk vectorized `LOAD.i128` (prefer same uniform first; when
+        // registers are comfortable, also coalesce adjacent uniforms sharing the chunk).
+        let mut group = same_chunks
+            .into_iter()
+            .find(|&(cw, _, _)| cw == chunk_word)
+            .map(|(_, arr, _)| arr)
+            .unwrap_or_else(|| {
+                let mut arr = [None; 4];
+                arr[usize::from(word & 3)] = Some(node);
+                arr
+            });
+        if free_regs >= 8 && group.iter().any(Option::is_none) {
+            for (i, &e) in self.shader.nodes.iter().enumerate() {
+                if !self.live_nodes[i] || self.rem_uses[i] == 0 || self.node_reg[i].is_some() {
+                    continue;
+                }
+                if let Some(w) = static_uniform_linked_word(
+                    self.shader,
+                    &self.uniform_linked_word,
+                    &self.ubo_linked_word,
+                    e,
+                ) && (w & !3) == chunk_word
+                    && self.promoted_slot_for_word(w).is_none()
+                {
+                    let l = usize::from(w & 3);
+                    if group[l].is_none() {
+                        group[l] = Some(i);
+                    }
+                }
+            }
+        }
+        let group_count = group.iter().filter(|x| x.is_some()).count();
+        let min_quad_free = if chunk_word == 0 { 5 } else { 6 };
+        if group_count > 1
+            && free_regs >= min_quad_free
+            && let Ok(dst_base) = self.alloc_quad(pinned, line)
+        {
+            let quad_mask = 0xfu64 << dst_base;
+            let chunk_bytes = u32::from(chunk_word) * 4;
+            let addr_lo = self.alloc_temp(pinned | quad_mask, line)?;
+            if chunk_bytes == 0 {
+                self.emit(Op::Push {
+                    dst: addr_lo,
+                    word: ubuf_lo_slot,
+                })?;
+            } else {
+                self.emit(Op::Literal {
+                    dst: addr_lo,
+                    bits: chunk_bytes,
+                })?;
+                let lo_reg = self.alloc_temp(pinned | quad_mask | (1u64 << addr_lo), line)?;
+                self.emit(Op::Push {
+                    dst: lo_reg,
+                    word: ubuf_lo_slot,
+                })?;
+                self.emit(Op::Arithmetic {
+                    dst: addr_lo,
+                    op: Alu::Add(addr_lo, lo_reg),
+                })?;
+                self.free_temp(lo_reg);
+            }
+            self.emit(Op::LoadUniform {
+                quad: true,
+                dst_base,
+                addr_lo,
+                hi_word: ubuf_hi_slot,
+            })?;
+            self.free_temp(addr_lo);
+            for (l, n_opt) in group.into_iter().enumerate() {
+                if let Some(n) = n_opt {
+                    self.bind_node(n, dst_base + l as u8);
+                }
+            }
+            return Ok(());
+        }
+
+        // Scalar fallback -> LOAD.i32
+        let offset_bytes = word_u32 * 4;
         let addr_lo = self.alloc_temp(pinned, line)?;
         if offset_bytes == 0 {
             self.emit(Op::Push {
@@ -3235,7 +3548,7 @@ impl<'a> GenEmitter<'a> {
                     let s = srcs[k];
                     let occ = srcs[..nsrcs].iter().filter(|&&x| x == s).count() as u32;
                     if !temps[k]
-                        && !Self::is_remat(self.shader.nodes[s])
+                        && !self.is_remat(self.shader.nodes[s])
                         && self.rem_uses[s] == occ
                         && ((pinned | self.reserved_mask) & (1u64 << regs[k])) == 0
                     {
@@ -3292,7 +3605,7 @@ impl<'a> GenEmitter<'a> {
             }
         }
         for &s in &srcs[..nsrcs] {
-            if !Self::is_remat(self.shader.nodes[s]) {
+            if !self.is_remat(self.shader.nodes[s]) {
                 self.dec_use(s);
             }
         }
@@ -3344,7 +3657,7 @@ impl<'a> GenEmitter<'a> {
         let dst_regs = [0u8, 1, 2, 3];
         self.move_nodes_to_regs_opts(values, &dst_regs[..values.len()], reuse_r03_lits, line)?;
         for &n in values {
-            if !Self::is_remat(self.shader.nodes[n]) {
+            if !self.is_remat(self.shader.nodes[n]) {
                 self.dec_use(n);
             }
         }
@@ -3533,8 +3846,9 @@ fn allocate_linked_uniform(
         }
         return Ok((idx, old.word));
     }
-    // Align vec4/mat4 arrays to 4-word (16-byte) boundary for hardware LOAD.i128.
-    if u.array_len > 1 && (u.width == 4 || u.width == 16) {
+    // Align vec4/mat4 arrays and static-overflow vec4/mat4 uniforms to a 4-word
+    // (16-byte) boundary for hardware LOAD.i128.
+    if (u.array_len > 1 || u.push_slot.is_none()) && (u.width == 4 || u.width == 16) {
         *words = words.next_multiple_of(4);
     }
     let total = u
@@ -3632,6 +3946,7 @@ fn plan_stage_uniforms(
 struct StageBuilt {
     push: Vec<Push>,
     push_map: [u8; 56],
+    promoted_push: Vec<(u16, u8)>,
     tuples: usize,
     fragment_config: g31_bifrost::raster::FragmentConfig,
     returns: [usize; 8],
@@ -3680,7 +3995,115 @@ fn build_general_stage(
         }
     }
 
-    let ubuf_slots = if plan.needs_ubuf {
+    // Promote static-offset `Expr::UniformLoad` words (overflow uniforms, constant-indexed
+    // arrays, static UBO fields) into unused FAU push slots so they become zero-load FAU reads.
+    let frag_y_reserve = if plan.needs_frag_y { 3 } else { 0 };
+    let mut promoted_push: Vec<(u16, u8)> = Vec::new();
+    let mut still_needs_ubuf = false;
+    if plan.needs_ubuf {
+        let pos_live = if shader.stage == Stage::Vertex {
+            let (pl, _, _) = mark_general_live_roots(shader, true, &[], false);
+            pl
+        } else {
+            Vec::new()
+        };
+        let mut has_dynamic = false;
+        let mut static_words: Vec<(u16, u32, u32, bool)> = Vec::new(); // (word, total_uses, max_uses, in_pos)
+        for (i, &e) in shader.nodes.iter().enumerate() {
+            if !live_nodes[i] {
+                continue;
+            }
+            if matches!(e, Expr::UniformLoad { .. }) {
+                if let Some(w) = static_uniform_linked_word(
+                    shader,
+                    &plan.uniform_linked_word,
+                    &ubo_linked_word,
+                    e,
+                ) {
+                    let uses = rem_uses[i];
+                    let in_p = pos_live.get(i).copied().unwrap_or(false);
+                    if let Some(ent) = static_words.iter_mut().find(|x| x.0 == w) {
+                        ent.1 = ent.1.saturating_add(uses);
+                        ent.2 = ent.2.max(uses);
+                        ent.3 |= in_p;
+                    } else {
+                        static_words.push((w, uses, uses, in_p));
+                    }
+                } else {
+                    has_dynamic = true;
+                }
+            }
+        }
+        static_words.sort_by_key(|x| x.0);
+
+        if !has_dynamic && slots.len() + static_words.len() + frag_y_reserve <= 64 {
+            // Every static UniformLoad fits directly in FAU push slots -> zero ubuf needed!
+            for (w, _, _, _) in static_words {
+                let s = slots.len() as u8;
+                slots.push(Push::Uniform(w));
+                promoted_push.push((w, s));
+            }
+        } else {
+            still_needs_ubuf = has_dynamic || !static_words.is_empty();
+            let mut budget = 64usize.saturating_sub(slots.len() + 2 + frag_y_reserve);
+            if budget > 0 && !static_words.is_empty() {
+                // Group into 16-byte chunks so each promoted chunk eliminates a full LOAD.i128.
+                struct ChunkCand {
+                    chunk: u16,
+                    words: Vec<u16>,
+                    total_uses: u32,
+                    max_uses: u32,
+                    any_in_pos: bool,
+                }
+                let mut chunks: Vec<ChunkCand> = Vec::new();
+                for (w, uses, mu, in_p) in &static_words {
+                    let cw = *w & !3;
+                    if let Some(c) = chunks.last_mut().filter(|c| c.chunk == cw) {
+                        c.words.push(*w);
+                        c.total_uses = c.total_uses.saturating_add(*uses);
+                        c.max_uses = c.max_uses.max(*mu);
+                        c.any_in_pos |= *in_p;
+                    } else {
+                        chunks.push(ChunkCand {
+                            chunk: cw,
+                            words: vec![*w],
+                            total_uses: *uses,
+                            max_uses: *mu,
+                            any_in_pos: *in_p,
+                        });
+                    }
+                }
+                chunks.sort_by(|a, b| {
+                    b.any_in_pos
+                        .cmp(&a.any_in_pos)
+                        .then_with(|| (b.max_uses > 1).cmp(&(a.max_uses > 1)))
+                        .then_with(|| {
+                            let sa = u64::from(a.total_uses) * 4 / a.words.len() as u64;
+                            let sb = u64::from(b.total_uses) * 4 / b.words.len() as u64;
+                            sb.cmp(&sa)
+                        })
+                        .then_with(|| a.chunk.cmp(&b.chunk))
+                });
+                for c in chunks {
+                    let clen = c.words.len();
+                    if clen <= budget {
+                        for w in c.words {
+                            let s = slots.len() as u8;
+                            slots.push(Push::Uniform(w));
+                            promoted_push.push((w, s));
+                        }
+                        budget -= clen;
+                    }
+                }
+                promoted_push.sort_by_key(|&(w, _)| w);
+            }
+            if !has_dynamic && promoted_push.len() == static_words.len() {
+                still_needs_ubuf = false;
+            }
+        }
+    }
+
+    let ubuf_slots = if still_needs_ubuf {
         if slots.len() + 2 > 64 {
             return Err(error(1, "no push room for uniform buffer address"));
         }
@@ -3715,7 +4138,6 @@ fn build_general_stage(
         && shader.discards.is_empty()
         && shader.general_loops.is_empty()
         && !shader.nodes.iter().any(|e| matches!(e, Expr::ClperOld(..)))
-        && std::env::var_os("G31_NO_TEX_SKIP").is_none()
     {
         let mut lks = vec![0u32; n];
         for (i, &e) in shader.nodes.iter().enumerate() {
@@ -3761,6 +4183,7 @@ fn build_general_stage(
             ops: Vec::with_capacity(512),
             slots: slots.clone(),
             push_map,
+            promoted_push: promoted_push.clone(),
             uniform_linked_word: plan.uniform_linked_word.clone(),
             ubo_linked_word: ubo_linked_word.clone(),
             ubuf_slots,
@@ -3881,15 +4304,15 @@ fn build_general_stage(
                                 let paired = match u {
                                     Expr::Fma(a, b, c) => {
                                         (a == i || b == i || c == i)
-                                            && [a, b, c]
-                                                .iter()
-                                                .any(|&s| matches!(shader.nodes[s], Expr::Literal(..)))
+                                            && [a, b, c].iter().any(|&s| {
+                                                matches!(shader.nodes[s], Expr::Literal(..))
+                                            })
                                     }
                                     Expr::FMul(a, b) | Expr::FAdd(a, b) | Expr::FSub(a, b) => {
                                         (a == i || b == i)
-                                            && [a, b]
-                                                .iter()
-                                                .any(|&s| matches!(shader.nodes[s], Expr::Literal(..)))
+                                            && [a, b].iter().any(|&s| {
+                                                matches!(shader.nodes[s], Expr::Literal(..))
+                                            })
                                     }
                                     _ => false,
                                 };
@@ -3933,12 +4356,12 @@ fn build_general_stage(
                         emitter.emit(Op::Discard(d.cmp, rl, rr))?;
                         if tl {
                             emitter.free_temp(rl);
-                        } else if !GenEmitter::is_remat(shader.nodes[d.left]) {
+                        } else if !emitter.is_remat(shader.nodes[d.left]) {
                             emitter.dec_use(d.left);
                         }
                         if tr {
                             emitter.free_temp(rr);
-                        } else if !GenEmitter::is_remat(shader.nodes[d.right]) {
+                        } else if !emitter.is_remat(shader.nodes[d.right]) {
                             emitter.dec_use(d.right);
                         }
                     }
@@ -3962,7 +4385,7 @@ fn build_general_stage(
                     emitter.emit(Op::EmitDepth(rz))?;
                     if tz {
                         emitter.free_temp(rz);
-                    } else if !GenEmitter::is_remat(shader.nodes[z]) {
+                    } else if !emitter.is_remat(shader.nodes[z]) {
                         emitter.dec_use(z);
                     }
                 }
@@ -3984,7 +4407,7 @@ fn build_general_stage(
                             emitter.emit(Op::EmitDepth(rz))?;
                             if tz {
                                 emitter.free_temp(rz);
-                            } else if !GenEmitter::is_remat(shader.nodes[z]) {
+                            } else if !emitter.is_remat(shader.nodes[z]) {
                                 emitter.dec_use(z);
                             }
                         }
@@ -4031,6 +4454,7 @@ fn build_general_stage(
         return Ok(StageBuilt {
             push: emitter.slots,
             push_map: emitter.push_map,
+            promoted_push: emitter.promoted_push,
             tuples: enc.tuples,
             fragment_config: frag_cfg,
             returns: enc.returns,
@@ -4043,183 +4467,205 @@ fn build_general_stage(
 }
 
 /// Emit split Bifrost v7 IDVS Position + Varying vertex shaders sharing the
-/// unified VS push-uniform layout and attribute slots.
+/// unified VS push-uniform layout and attribute slots. Each sub-stage chooses
+/// 32-reg (`wide=false`) when it fits, falling back independently to 64-reg.
+#[allow(clippy::too_many_arguments)]
 fn build_general_idvs(
     vertex: &Shader<'_>,
     push_map: [u8; 56],
+    promoted_push: &[(u16, u8)],
     uniform_linked_word: &[u16],
     ubo_linked_word: &[u16],
     ubuf_slots: Option<(u8, u8)>,
     vs_attr_hw_slot: &[Option<u8>],
     packed_vs_varyings: &[PackedVarying],
     code: &mut Vec<u8>,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool, bool)> {
     let start = code.len();
     let n = vertex.nodes.len();
 
     // 1. Position VS (primary): only gl_Position, r58..r59 reserved for IDVS pos addr.
-    let (pos_live, _, pos_rem) = mark_general_live_roots(vertex, true, &[], false);
-    let mut pos_em = GenEmitter {
-        shader: vertex,
-        ops: Vec::with_capacity(256),
-        slots: Vec::new(),
-        push_map,
-        uniform_linked_word: uniform_linked_word.to_vec(),
-        ubo_linked_word: ubo_linked_word.to_vec(),
-        ubuf_slots,
-        attr_hw_slot: vs_attr_hw_slot.to_vec(),
-        var_loc: Vec::new(),
-        var_slot_flat: [false; 3],
-        lookup_unit: Vec::new(),
-        live_nodes: pos_live,
-        rem_uses: pos_rem,
-        node_reg: vec![None; n],
-        owner: [None; 64],
-        reserved_mask: (1u64 << 58) | (1u64 << 59),
-        frag_coord_y_slot: None,
-        attr_done: [false; 8],
-        var_done: [false; 3],
-        lookup_done: [false; MAX_GENERAL_LOOKUPS],
-        pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
-        loop_done: [false; MAX_GENERAL_LOOPS],
-        next_label: 0,
-        in_loop: false,
-        point_coord_loaded: false,
-        tex_skip_mask: 0,
-        quad_hint: None,
-        wide_regs: false,
-        r03_lits: [None; 4],
-        mrt_reused_lit: false,
-    };
-    let pos = vertex.main;
-    if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
-        return None;
-    }
-    let perspective = vertex.nodes[pos.idx[3]] != Expr::Literal(crate::Type::F32, 1f32.to_bits());
-    let mut pos_ok = true;
-    if perspective {
-        let seq = [
-            Op::Arithmetic {
-                dst: 3,
-                op: Alu::Reciprocal(3),
-            },
-            Op::Literal {
-                dst: 4,
-                bits: (-32768f32).to_bits(),
-            },
-            Op::Arithmetic {
-                dst: 3,
-                op: Alu::FMax(3, 4),
-            },
-            Op::Literal {
-                dst: 4,
-                bits: 32768f32.to_bits(),
-            },
-            Op::Arithmetic {
-                dst: 3,
-                op: Alu::FMin(3, 4),
-            },
-            Op::Arithmetic {
-                dst: 0,
-                op: Alu::FMul(0, 3),
-            },
-            Op::Arithmetic {
-                dst: 1,
-                op: Alu::FMul(1, 3),
-            },
-            Op::Arithmetic {
-                dst: 2,
-                op: Alu::FMul(2, 3),
-            },
-        ];
-        for op in seq {
-            if pos_em.emit(op).is_err() {
+    let (pos_live_base, _, pos_rem_base) = mark_general_live_roots(vertex, true, &[], false);
+    let mut pos_result: Option<(usize, bool)> = None;
+    for try_wide in [false, true] {
+        code.truncate(start);
+        let mut pos_em = GenEmitter {
+            shader: vertex,
+            ops: Vec::with_capacity(256),
+            slots: Vec::new(),
+            push_map,
+            promoted_push: promoted_push.to_vec(),
+            uniform_linked_word: uniform_linked_word.to_vec(),
+            ubo_linked_word: ubo_linked_word.to_vec(),
+            ubuf_slots,
+            attr_hw_slot: vs_attr_hw_slot.to_vec(),
+            var_loc: Vec::new(),
+            var_slot_flat: [false; 3],
+            lookup_unit: Vec::new(),
+            live_nodes: pos_live_base.clone(),
+            rem_uses: pos_rem_base.clone(),
+            node_reg: vec![None; n],
+            owner: [None; 64],
+            reserved_mask: (1u64 << 58) | (1u64 << 59),
+            frag_coord_y_slot: None,
+            attr_done: [false; 8],
+            var_done: [false; 3],
+            lookup_done: [false; MAX_GENERAL_LOOKUPS],
+            pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
+            loop_done: [false; MAX_GENERAL_LOOPS],
+            next_label: 0,
+            in_loop: false,
+            point_coord_loaded: false,
+            tex_skip_mask: 0,
+            quad_hint: None,
+            wide_regs: try_wide,
+            r03_lits: [None; 4],
+            mrt_reused_lit: false,
+        };
+        let pos = vertex.main;
+        if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
+            continue;
+        }
+        let perspective =
+            vertex.nodes[pos.idx[3]] != Expr::Literal(crate::Type::F32, 1f32.to_bits());
+        let mut pos_ok = true;
+        if perspective {
+            let seq = [
+                Op::Arithmetic {
+                    dst: 3,
+                    op: Alu::Reciprocal(3),
+                },
+                Op::Literal {
+                    dst: 4,
+                    bits: (-32768f32).to_bits(),
+                },
+                Op::Arithmetic {
+                    dst: 3,
+                    op: Alu::FMax(3, 4),
+                },
+                Op::Literal {
+                    dst: 4,
+                    bits: 32768f32.to_bits(),
+                },
+                Op::Arithmetic {
+                    dst: 3,
+                    op: Alu::FMin(3, 4),
+                },
+                Op::Arithmetic {
+                    dst: 0,
+                    op: Alu::FMul(0, 3),
+                },
+                Op::Arithmetic {
+                    dst: 1,
+                    op: Alu::FMul(1, 3),
+                },
+                Op::Arithmetic {
+                    dst: 2,
+                    op: Alu::FMul(2, 3),
+                },
+            ];
+            for op in seq {
+                if pos_em.emit(op).is_err() {
+                    pos_ok = false;
+                    break;
+                }
+            }
+        }
+        if !pos_ok {
+            continue;
+        }
+        for axis in 0..3 {
+            if pos_em.emit(Op::Viewport(axis)).is_err() {
                 pos_ok = false;
                 break;
             }
         }
-    }
-    if !pos_ok {
-        return None;
-    }
-    for axis in 0..3 {
-        if pos_em.emit(Op::Viewport(axis)).is_err() {
-            return None;
+        if !pos_ok
+            || pos_em
+                .emit(Op::Literal {
+                    dst: 4,
+                    bits: 0x0105_e000,
+                })
+                .is_err()
+            || pos_em.emit(Op::StoreIdvsPosition).is_err()
+        {
+            continue;
+        }
+        let pos_entry = code.len();
+        if let Some(enc) = sched::encode(&pos_em.ops, false, code).ok().flatten() {
+            pos_result = Some((pos_entry, enc.wide_regs));
+            break;
         }
     }
-    if pos_em
-        .emit(Op::Literal {
-            dst: 4,
-            bits: 0x0105_e000,
-        })
-        .is_err()
-        || pos_em.emit(Op::StoreIdvsPosition).is_err()
-    {
-        return None;
-    }
-    let pos_entry = code.len();
-    if sched::encode(&pos_em.ops, false, code)
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    let Some((pos_entry, pos_wide)) = pos_result else {
         code.truncate(start);
         return None;
-    }
+    };
 
     // 2. Varying VS (secondary): only packed varyings, r58..r59 free.
-    let (var_live, _, var_rem) = mark_general_live_roots(vertex, false, packed_vs_varyings, false);
-    let mut var_em = GenEmitter {
-        shader: vertex,
-        ops: Vec::with_capacity(256),
-        slots: Vec::new(),
-        push_map,
-        uniform_linked_word: uniform_linked_word.to_vec(),
-        ubo_linked_word: ubo_linked_word.to_vec(),
-        ubuf_slots,
-        attr_hw_slot: vs_attr_hw_slot.to_vec(),
-        var_loc: Vec::new(),
-        var_slot_flat: [false; 3],
-        lookup_unit: Vec::new(),
-        live_nodes: var_live,
-        rem_uses: var_rem,
-        node_reg: vec![None; n],
-        owner: [None; 64],
-        reserved_mask: 0,
-        frag_coord_y_slot: None,
-        attr_done: [false; 8],
-        var_done: [false; 3],
-        lookup_done: [false; MAX_GENERAL_LOOKUPS],
-        pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
-        loop_done: [false; MAX_GENERAL_LOOPS],
-        next_label: 0,
-        in_loop: false,
-        point_coord_loaded: false,
-        tex_skip_mask: 0,
-        quad_hint: None,
-        wide_regs: false,
-        r03_lits: [None; 4],
-        mrt_reused_lit: false,
-    };
-    for (i, pv) in packed_vs_varyings.iter().enumerate() {
-        if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
-            || var_em.emit(Op::VaryingAddress((i + 1) as u8)).is_err()
-            || var_em.emit(Op::StoreVarying).is_err()
-        {
-            code.truncate(start);
-            return None;
+    let var_start = code.len();
+    let (var_live_base, _, var_rem_base) =
+        mark_general_live_roots(vertex, false, packed_vs_varyings, false);
+    let mut var_result: Option<(usize, bool)> = None;
+    for try_wide in [false, true] {
+        code.truncate(var_start);
+        let mut var_em = GenEmitter {
+            shader: vertex,
+            ops: Vec::with_capacity(256),
+            slots: Vec::new(),
+            push_map,
+            promoted_push: promoted_push.to_vec(),
+            uniform_linked_word: uniform_linked_word.to_vec(),
+            ubo_linked_word: ubo_linked_word.to_vec(),
+            ubuf_slots,
+            attr_hw_slot: vs_attr_hw_slot.to_vec(),
+            var_loc: Vec::new(),
+            var_slot_flat: [false; 3],
+            lookup_unit: Vec::new(),
+            live_nodes: var_live_base.clone(),
+            rem_uses: var_rem_base.clone(),
+            node_reg: vec![None; n],
+            owner: [None; 64],
+            reserved_mask: 0,
+            frag_coord_y_slot: None,
+            attr_done: [false; 8],
+            var_done: [false; 3],
+            lookup_done: [false; MAX_GENERAL_LOOKUPS],
+            pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
+            loop_done: [false; MAX_GENERAL_LOOPS],
+            next_label: 0,
+            in_loop: false,
+            point_coord_loaded: false,
+            tex_skip_mask: 0,
+            quad_hint: None,
+            wide_regs: try_wide,
+            r03_lits: [None; 4],
+            mrt_reused_lit: false,
+        };
+        let mut var_ok = true;
+        for (i, pv) in packed_vs_varyings.iter().enumerate() {
+            if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
+                || var_em.emit(Op::VaryingAddress((i + 1) as u8)).is_err()
+                || var_em.emit(Op::StoreVarying).is_err()
+            {
+                var_ok = false;
+                break;
+            }
+        }
+        if !var_ok {
+            continue;
+        }
+        let var_entry = code.len();
+        if let Some(enc) = sched::encode(&var_em.ops, false, code).ok().flatten() {
+            var_result = Some((var_entry, enc.wide_regs));
+            break;
         }
     }
-    let var_entry = code.len();
-    if sched::encode(&var_em.ops, false, code)
-        .ok()
-        .flatten()
-        .is_none()
-    {
+    let Some((var_entry, var_wide)) = var_result else {
         code.truncate(start);
         return None;
-    }
-    Some((pos_entry, var_entry))
+    };
+    Some((pos_entry, var_entry, pos_wide, var_wide))
 }
 
 fn detect_linear_pos3d(
@@ -4330,9 +4776,7 @@ fn detect_uniform_guards(
         let mut m = 0u64;
         let mut d = false;
         match e {
-            Expr::Input(_, slot)
-                if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) =>
-            {
+            Expr::Input(_, slot) if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) => {
                 let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
                 if k < 64 {
                     m |= 1u64 << k;
@@ -4375,7 +4819,10 @@ fn detect_uniform_guards(
             steps += 1;
             match fragment.nodes[id] {
                 Expr::FCompare(cmp, a, b) => {
-                    let matched = match (fragment.nodes.get(a).copied(), fragment.nodes.get(b).copied()) {
+                    let matched = match (
+                        fragment.nodes.get(a).copied(),
+                        fragment.nodes.get(b).copied(),
+                    ) {
                         (Some(Expr::Input(_, slot @ 4..=59)), Some(Expr::Literal(_, bits))) => {
                             Some((slot, bits, false))
                         }
@@ -4403,8 +4850,7 @@ fn detect_uniform_guards(
                     stack.push(b);
                     stack.push(a);
                 }
-                Expr::FSub(one, inner)
-                    if matches!(fragment.nodes.get(one), Some(&Expr::Literal(crate::Type::F32, bits)) if f32::from_bits(bits) == 1.0) =>
+                Expr::FSub(one, inner) if matches!(fragment.nodes.get(one), Some(&Expr::Literal(crate::Type::F32, bits)) if f32::from_bits(bits) == 1.0) =>
                 {
                     stack.push(inner);
                 }
@@ -4435,6 +4881,113 @@ fn detect_uniform_guards(
     guards
 }
 
+/// Detect a scalar `uint`/`int` vertex-stage control uniform (e.g. an
+/// ubershader feature/light bitmask) that gates multiple live `FSelect` nodes
+/// solely through integer/bitwise/compare/boolean expressions.
+fn detect_vs_spec_uniform(
+    vertex: &Shader<'_>,
+    vs_live: &[bool],
+    vs_plan: &StageUniformPlan,
+) -> Option<super::VsSpecUniform> {
+    use super::super::Class;
+    let n = vertex.nodes.len();
+    if n < 64 {
+        return None;
+    }
+    let mut cands: Vec<(usize, Option<u8>, bool)> = Vec::new();
+    for (u_idx, &u) in vertex.general_uniforms.iter().enumerate() {
+        if u.width == 1
+            && u.array_len == 1
+            && matches!(u.class, Class::Uint | Class::Sint)
+            && cands.len() < 16
+        {
+            cands.push((u_idx, u.push_slot, u.class == Class::Uint));
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    let mut pure = vec![0u16; n];
+    let mut tainted = vec![false; n];
+    for (i, &e) in vertex.nodes.iter().enumerate() {
+        match e {
+            Expr::Literal(..) => {}
+            Expr::Input(_, slot @ 4..=59) => {
+                if let Some(k) = cands.iter().position(|&(_, ps, _)| ps == Some(slot)) {
+                    pure[i] = 1u16 << k;
+                } else {
+                    tainted[i] = true;
+                }
+            }
+            Expr::UniformLoad {
+                base_word,
+                dynamic_index: None,
+                lane: 0,
+                ..
+            } if base_word < GENERAL_UBO_TAG => {
+                if let Some(k) = cands
+                    .iter()
+                    .position(|&(ui, _, _)| ui == usize::from(base_word))
+                {
+                    pure[i] = 1u16 << k;
+                } else {
+                    tainted[i] = true;
+                }
+            }
+            Expr::Bitwise(_, a, b)
+            | Expr::IAdd(a, b)
+            | Expr::ISub(a, b)
+            | Expr::IMul(a, b)
+            | Expr::SAdd(a, b)
+            | Expr::SSub(a, b)
+            | Expr::SMul(a, b)
+            | Expr::FCompare(_, a, b)
+            | Expr::FAdd(a, b)
+            | Expr::FSub(a, b)
+            | Expr::FMul(a, b)
+            | Expr::FMin(a, b)
+            | Expr::FMax(a, b) => {
+                pure[i] = pure[a] | pure[b];
+                tainted[i] = tainted[a] || tainted[b];
+            }
+            Expr::FSelect { cond, yes, no } => {
+                pure[i] = pure[cond] | pure[yes] | pure[no];
+                tainted[i] = tainted[cond] || tainted[yes] || tainted[no];
+            }
+            _ => {
+                tainted[i] = true;
+            }
+        }
+    }
+    let mut hits = [0u32; 16];
+    for (i, &e) in vertex.nodes.iter().enumerate() {
+        if !vs_live[i] {
+            continue;
+        }
+        if let Expr::FSelect { cond, yes, no } = e
+            && yes != no
+            && !tainted[cond]
+            && pure[cond].count_ones() == 1
+        {
+            let k = pure[cond].trailing_zeros() as usize;
+            hits[k] = hits[k].saturating_add(1);
+        }
+    }
+    let (best_k, &best_hits) = hits[..cands.len()]
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, h)| *h)?;
+    if best_hits < 4 {
+        return None;
+    }
+    let (u_idx, _, unsigned) = cands[best_k];
+    Some(super::VsSpecUniform {
+        word: vs_plan.uniform_linked_word[u_idx],
+        vs_uniform_idx: u_idx as u16,
+        unsigned,
+    })
+}
+
 pub(super) fn link_general(
     vertex: &Shader<'_>,
     fragment: &Shader<'_>,
@@ -4448,8 +5001,51 @@ pub(super) fn link_general(
     if mask != 0 {
         return Err(error(1, "clip distances unsupported on general path"));
     }
-    let opt_vs = crate::glsl::graphics::opt::optimize(vertex);
-    let vertex = opt_vs.as_ref().unwrap_or(vertex);
+    let mut opt_vs = crate::glsl::graphics::opt::optimize(vertex);
+    let vs_const_specs = &vertex.vs_const_specs;
+    let is_vs_specialized = !vs_const_specs.is_empty();
+    let opt_vs2;
+    let vertex = if is_vs_specialized && let Some(ref mut vs_mut) = opt_vs {
+        let mut sub_any = false;
+        for &(u_idx, unsigned, bits) in vs_const_specs {
+            if let Some(u) = vs_mut.general_uniforms.get(usize::from(u_idx)).copied() {
+                let lit = Expr::Literal(
+                    if unsigned {
+                        crate::Type::U32
+                    } else {
+                        crate::Type::I32
+                    },
+                    bits,
+                );
+                for node in &mut vs_mut.nodes {
+                    match *node {
+                        Expr::Input(_, slot) if u.push_slot == Some(slot) => {
+                            *node = lit;
+                            sub_any = true;
+                        }
+                        Expr::UniformLoad {
+                            base_word,
+                            dynamic_index: None,
+                            lane: 0,
+                            ..
+                        } if base_word == u_idx => {
+                            *node = lit;
+                            sub_any = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if sub_any {
+            opt_vs2 = crate::glsl::graphics::opt::optimize(vs_mut);
+            opt_vs2.as_ref().unwrap_or(vs_mut)
+        } else {
+            vs_mut as &Shader<'_>
+        }
+    } else {
+        opt_vs.as_ref().unwrap_or(vertex)
+    };
     let mut opt_fs = crate::glsl::graphics::opt::optimize(fragment);
     let guard_specs = &fragment.uniform_guard_specs;
     let is_specialized = !guard_specs.is_empty();
@@ -4469,13 +5065,18 @@ pub(super) fn link_general(
                     _ => None,
                 };
                 if let Some((slot, rhs_bits, rhs_on_left)) = matched
-                    && let Some(&(_, _, _, _, taken)) = guard_specs.iter().find(|&&(s, c, r, rol, _)| {
-                        s == slot && c == cmp as u8 && r == rhs_bits && rol == rhs_on_left
-                    })
+                    && let Some(&(_, _, _, _, taken)) =
+                        guard_specs.iter().find(|&&(s, c, r, rol, _)| {
+                            s == slot && c == cmp as u8 && r == rhs_bits && rol == rhs_on_left
+                        })
                 {
                     fs_mut.nodes[i] = Expr::Literal(
                         crate::Type::F32,
-                        if taken { 1.0f32.to_bits() } else { 0.0f32.to_bits() },
+                        if taken {
+                            1.0f32.to_bits()
+                        } else {
+                            0.0f32.to_bits()
+                        },
                     );
                     sub_any = true;
                 }
@@ -4530,7 +5131,9 @@ pub(super) fn link_general(
             continue;
         }
         if let Expr::Input(_, slot) = e {
-            if (GENERAL_VARYING_BASE..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4).contains(&slot) {
+            if (GENERAL_VARYING_BASE..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
+                .contains(&slot)
+            {
                 let k = usize::from(slot - GENERAL_VARYING_BASE) / 4;
                 if k < fs_var_live.len() {
                     fs_var_live[k] = true;
@@ -4752,6 +5355,16 @@ pub(super) fn link_general(
     } else {
         Vec::new()
     };
+    let vs_spec_cand = if vertex.fast_opt
+        && !is_vs_specialized
+        && vertex.general_loops.is_empty()
+        && vertex.language != Language::Spirv
+        && blocks.blocks.is_empty()
+    {
+        detect_vs_spec_uniform(vertex, &vs_live, &vs_plan)
+    } else {
+        None
+    };
     let affine_pos2d = detect_affine_pos2d(vertex, &vs_plan, &vs_attr_hw_slot);
     let linear_pos3d = detect_linear_pos3d(vertex, &vs_plan, &vs_attr_hw_slot);
     // 6. Emit VS and FS machine code.
@@ -4799,7 +5412,7 @@ pub(super) fn link_general(
     )?;
     fs_built.fragment_config.vs_wide_regs = vs_built.wide_regs;
 
-    let idvs_entries = if want_idvs_meta && !vs_built.wide_regs {
+    let (idvs_entries, idvs_wide) = if want_idvs_meta {
         let ubuf_slots = vs_built
             .push
             .iter()
@@ -4811,18 +5424,22 @@ pub(super) fn link_general(
                     .position(|p| *p == Push::UniformBufferHi)?;
                 Some((lo as u8, hi as u8))
             });
-        build_general_idvs(
+        match build_general_idvs(
             vertex,
             vs_built.push_map,
+            &vs_built.promoted_push,
             &idvs_uni_words,
             &idvs_ubo_words,
             ubuf_slots,
             &vs_attr_hw_slot,
             &packed_vs_varyings,
             &mut code,
-        )
+        ) {
+            Some((pos, var, pw, vw)) => (Some((pos, var)), (pw, vw)),
+            None => (None, (false, false)),
+        }
     } else {
-        None
+        (None, (false, false))
     };
 
     let (first_attr_name, first_attr_width) = general_attributes
@@ -4887,8 +5504,10 @@ pub(super) fn link_general(
         fast_scheduled: true,
         fragment_config: fs_built.fragment_config,
         idvs_entries,
+        idvs_wide,
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         uniform_guards,
+        vs_spec_uniform: vs_spec_cand.filter(|_| vs_built.wide_regs || fragment_entry >= 2048),
         mrt_preserves_regs: fs_built.mrt_reused_lit,
         push_flags,
         id: next_program_id(),

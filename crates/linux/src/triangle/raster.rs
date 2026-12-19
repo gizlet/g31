@@ -85,10 +85,9 @@ impl SampledImage {
         if matches!(
             self.info.source,
             TextureSource::UTiled(_) | TextureSource::Afbc(_)
-        )
-            && (self.attachment_load
-                || self.buffer.is_imported()
-                || self.source.as_ref().is_some_and(Buffer::is_imported))
+        ) && (self.attachment_load
+            || self.buffer.is_imported()
+            || self.source.as_ref().is_some_and(Buffer::is_imported))
         {
             return Err(invalid("expected private U-tiled texture storage"));
         }
@@ -648,8 +647,8 @@ impl TextureInfo {
                 if afbc {
                     let mw = (self.size[0] >> i).max(1);
                     let mh = (self.size[1] >> i).max(1);
-                    let lay = g31_bifrost::afbc_tiled_layout([mw, mh], 4)
-                        .map_err(io::Error::other)?;
+                    let lay =
+                        g31_bifrost::afbc_tiled_layout([mw, mh], 4).map_err(io::Error::other)?;
                     *s = Surface {
                         gpu: upload
                             .gpu_va

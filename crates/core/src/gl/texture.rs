@@ -967,7 +967,9 @@ impl Texture {
             _ => (),
         }
         let external = matches!(base.source, Source::External(_));
-        let level = chain.as_ref().map_or_else(|| base.clone(), |m| m.levels[0].clone());
+        let level = chain
+            .as_ref()
+            .map_or_else(|| base.clone(), |m| m.levels[0].clone());
         let same_base = Arc::ptr_eq(&level, &base);
         let mut sample = Sample {
             utiled: false,
@@ -1199,10 +1201,7 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
     }
 }
 
-pub(super) fn depth_state(
-    slot: &Slot,
-    level: i32,
-) -> Option<Arc<super::framebuffer::DepthState>> {
+pub(super) fn depth_state(slot: &Slot, level: i32) -> Option<Arc<super::framebuffer::DepthState>> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?;
     match &image.source {
@@ -1605,8 +1604,11 @@ impl Units {
                                 || matches!(base.source, Source::External(_))
                         });
                         if needs_chain
-                            && (0..n)
-                                .any(|i| texture.at(first + i).is_some_and(|v| v.source.buffer().is_some()))
+                            && (0..n).any(|i| {
+                                texture
+                                    .at(first + i)
+                                    .is_some_and(|v| v.source.buffer().is_some())
+                            })
                         {
                             return Ok(None);
                         }

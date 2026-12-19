@@ -567,9 +567,50 @@ pub fn apply_crc(frame: &mut [u8], extent: [u32; 2], clear: Color, crc: Crc) -> 
     Ok(())
 }
 
+/// Restrict a Bifrost v7 fragment job's inclusive 16×16 tile execution range
+/// (`[min_tile, max_tile]`). Safe when neither color nor depth is cleared by
+/// the FBD (i.e. `ColorLoad::Keep` with preserved/absent depth) and every draw
+/// in the pass is bounded within the tile box; untouched tiles retain their
+/// existing Linear, U-Tiled, or fixed-slot AFBC-Tiled contents in DRAM.
+pub fn set_fragment_tile_bounds(
+    frame: &mut [u8],
+    extent: [u32; 2],
+    min_tile: [u32; 2],
+    max_tile: [u32; 2],
+) -> Result<(), Error> {
+    if frame.len() < crate::CLEAR_BYTES || extent[0] == 0 || extent[1] == 0 {
+        return Err(Error::InvalidExtent);
+    }
+    let last_x = (extent[0] - 1) >> 4;
+    let last_y = (extent[1] - 1) >> 4;
+    if min_tile[0] > max_tile[0]
+        || max_tile[0] > last_x
+        || min_tile[1] > max_tile[1]
+        || max_tile[1] > last_y
+    {
+        return Err(Error::InvalidExtent);
+    }
+    word(frame, 32, min_tile[0] | (min_tile[1] << 16));
+    word(frame, 36, max_tile[0] | (max_tile[1] << 16));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn set_fragment_tile_bounds_patches_tile_range_and_validates() {
+        let mut frame = [0u8; crate::CLEAR_BYTES];
+        set_fragment_tile_bounds(&mut frame, [864, 272], [24, 0], [27, 2]).unwrap();
+        assert_eq!(u32::from_le_bytes(frame[32..36].try_into().unwrap()), 24);
+        assert_eq!(
+            u32::from_le_bytes(frame[36..40].try_into().unwrap()),
+            27 | (2 << 16)
+        );
+        assert!(set_fragment_tile_bounds(&mut frame, [864, 272], [28, 0], [27, 2]).is_err());
+        assert!(set_fragment_tile_bounds(&mut frame, [864, 272], [0, 0], [54, 0]).is_err());
+    }
 
     #[test]
     fn crc_layout_aligns_to_32x32_metatiles() {

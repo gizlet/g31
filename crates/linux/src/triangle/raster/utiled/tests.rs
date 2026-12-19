@@ -65,7 +65,11 @@ fn immutable_upload_reconstructs_every_level_and_zeroes_edge_padding() {
         let body = &guarded[64..64 + n];
         assert_eq!(&body[..TEXTURE_BYTES], &header);
         assert_eq!(ptr(&header, 8) as u32, 0x1688 | ((levels as u32 - 1) << 16));
-        assert!(body[TEXTURE_BYTES..sampled::UTILED_PIXELS].iter().all(|&v| v == 0));
+        assert!(
+            body[TEXTURE_BYTES..sampled::UTILED_PIXELS]
+                .iter()
+                .all(|&v| v == 0)
+        );
         let mut at = sampled::UTILED_PIXELS;
         for (mip, &src) in input.iter().enumerate() {
             let w = ((size[0] as usize) >> mip).max(1);

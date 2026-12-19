@@ -20,10 +20,10 @@ mod spirv_glsl;
 mod targets;
 pub use emit::{
     AlphaTest, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram,
-    Program, Uniform, UniformGuard, clear_target, copy_target, depth_only_restore, depth_only_restore_uv,
-    depth_restore, depth_restore_uv, link,
-    link_evaluation, link_geometry, link_with_broadcast, link_with_clip_distances,
-    link_with_feedback, link_with_indexed_targets, link_with_targets,
+    Program, Uniform, UniformGuard, VsSpecUniform, clear_target, copy_target, depth_only_restore,
+    depth_only_restore_uv, depth_restore, depth_restore_uv, link, link_evaluation, link_geometry,
+    link_with_broadcast, link_with_clip_distances, link_with_feedback, link_with_indexed_targets,
+    link_with_targets,
 };
 pub use general::compile_general_shader;
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
@@ -199,6 +199,7 @@ pub struct Shader<'a> {
     mesh_alu: bool,
     fast_opt: bool,
     uniform_guard_specs: Vec<(u8, u8, u32, bool, bool)>,
+    vs_const_specs: Vec<(u16, bool, u32)>,
     disable_fp16_blend: bool,
     fixed_function_mrt: bool,
     fragment_alu: FragmentAlu,
@@ -262,6 +263,12 @@ impl Shader<'_> {
     /// to constant `1.0` (`taken == true`) or `0.0` before re-optimizing in `link_general`.
     pub fn set_uniform_guard_specs(&mut self, specs: Vec<(u8, u8, u32, bool, bool)>) {
         self.uniform_guard_specs = specs;
+    }
+
+    /// Pin scalar integer vertex uniforms `(vs_uniform_idx, unsigned, bits)`
+    /// to exact constants before re-optimizing in `link_general`.
+    pub fn set_vs_const_specs(&mut self, specs: Vec<(u16, bool, u32)>) {
+        self.vs_const_specs = specs;
     }
 
     /// Opt in to single-tuple FP32 forwarding for pure GLSL fragments.
@@ -1513,6 +1520,7 @@ impl<'a> Reader<'a> {
             mesh_alu: false,
             fast_opt: false,
             uniform_guard_specs: Vec::new(),
+            vs_const_specs: Vec::new(),
             disable_fp16_blend: false,
             fixed_function_mrt: false,
             fragment_alu: FragmentAlu::default(),
@@ -1619,12 +1627,7 @@ fn preamble(stage: Stage, source: &str, allow_numeric: bool) -> Result<(Parser<'
         Language::Desktop(v) => (false, v),
         Language::Spirv => (false, 310),
     };
-    directives::apply(
-        &mut p,
-        ver_num,
-        is_es,
-        stage == Stage::Fragment && is_es,
-    )?;
+    directives::apply(&mut p, ver_num, is_es, stage == Stage::Fragment && is_es)?;
     Ok((p, language))
 }
 

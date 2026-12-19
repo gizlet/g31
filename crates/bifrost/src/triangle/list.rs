@@ -1005,6 +1005,7 @@ impl GeneralMeshLayout {
     /// Fast release bind using Bifrost v7 IDVS (`MALI_JOB_TYPE_INDEXED_VERTEX`)
     /// with persistent `inputs_gpu` and writable `outputs_gpu`, configuring the
     /// VS RSD for split Position (`pos_va`) + Varying (`var_va`) shading.
+    #[allow(clippy::too_many_arguments)]
     pub fn bind_idvs_fast(
         self,
         b: &mut Record,
@@ -1013,6 +1014,8 @@ impl GeneralMeshLayout {
         outputs_gpu: u64,
         pos_va: u64,
         var_va: u64,
+        pos_wide: bool,
+        var_wide: bool,
     ) {
         self.bind_split_fast(b, gpu, inputs_gpu, outputs_gpu);
         let vdraw: [u8; 128] = b[64..192].try_into().unwrap();
@@ -1029,9 +1032,13 @@ impl GeneralMeshLayout {
         // Primitive.secondary_shader = true (bit 18 of word 0 at offset 40).
         b[42] |= 1 << 2;
         // VS RSD: Primary = Position VS (preloads r58, r59, r61, r62, FAU);
-        // Secondary = Varying VS (preloads r61, r62, FAU), both 32-per-thread.
+        // Secondary = Varying VS (preloads r61, r62, FAU).
+        // Bits 13:12 = primary reg mode (2=32-reg, 0=64-reg),
+        // bits 15:14 = secondary reg mode (2=32-reg, 0=64-reg).
         double(b, super::VS, pos_va);
-        word(b, super::VS + 16, (2 << 12) | (2 << 14));
+        let pos_mode = if pos_wide { 0u32 } else { 2u32 };
+        let var_mode = if var_wide { 0u32 } else { 2u32 };
+        word(b, super::VS + 16, (pos_mode << 12) | (var_mode << 14));
         let preload = u32::from_le_bytes(b[super::VS + 48..super::VS + 52].try_into().unwrap());
         word(b, super::VS + 48, preload | (1 << 10) | (1 << 11));
         word(b, super::VS + 52, preload);
@@ -1045,13 +1052,28 @@ mod compact_tests {
 
     #[test]
     fn compact_attr_formats_and_bind_split_fast() {
-        assert_eq!(AttrFormat::R32F.word0(0), (167 << 22) | (16 << 10) | (1 << 9));
-        assert_eq!(AttrFormat::Rg32F.word0(0), (175 << 22) | (16 << 10) | (1 << 9));
-        assert_eq!(AttrFormat::Rgb32F.word0(0), (183 << 22) | (16 << 10) | (1 << 9));
+        assert_eq!(
+            AttrFormat::R32F.word0(0),
+            (167 << 22) | (16 << 10) | (1 << 9)
+        );
+        assert_eq!(
+            AttrFormat::Rg32F.word0(0),
+            (175 << 22) | (16 << 10) | (1 << 9)
+        );
+        assert_eq!(
+            AttrFormat::Rgb32F.word0(0),
+            (183 << 22) | (16 << 10) | (1 << 9)
+        );
         assert_eq!(AttrFormat::Rgba32F.word0(0), (191 << 22) | (1 << 9));
-        assert_eq!(AttrFormat::Rgb8Unorm.word0(0), (179 << 22) | (16 << 10) | (1 << 9));
+        assert_eq!(
+            AttrFormat::Rgb8Unorm.word0(0),
+            (179 << 22) | (16 << 10) | (1 << 9)
+        );
         assert_eq!(AttrFormat::Rgba8Unorm.word0(0), (187 << 22) | (1 << 9));
-        assert_eq!(AttrFormat::Rgb8Snorm.word0(0), (115 << 22) | (16 << 10) | (1 << 9));
+        assert_eq!(
+            AttrFormat::Rgb8Snorm.word0(0),
+            (115 << 22) | (16 << 10) | (1 << 9)
+        );
         assert_eq!(AttrFormat::Rgba8Snorm.word0(0), (123 << 22) | (1 << 9));
 
         // PPSSPP skin6_i8 layout: 36 bytes/vert instead of 96 bytes/vert.
@@ -1081,7 +1103,12 @@ mod compact_tests {
         // Out-of-bounds offset must be rejected.
         let mut bad = compact;
         bad.offsets[5] = 34; // 34 + 4 = 38 > 36
-        assert!(GeneralMeshLayout::new(100, 180, 6, 2).unwrap().with_compact(bad).is_err());
+        assert!(
+            GeneralMeshLayout::new(100, 180, 6, 2)
+                .unwrap()
+                .with_compact(bad)
+                .is_err()
+        );
 
         // bind_split_fast writes compact table at EXTENDED_VERTICES (6 attrs > 4).
         let mut rec = [0u8; GEOMETRY_BYTES];
@@ -1098,7 +1125,11 @@ mod compact_tests {
             36
         );
         assert_eq!(
-            u32::from_le_bytes(rec[INPUT_BUFFER + 12..INPUT_BUFFER + 16].try_into().unwrap()),
+            u32::from_le_bytes(
+                rec[INPUT_BUFFER + 12..INPUT_BUFFER + 16]
+                    .try_into()
+                    .unwrap()
+            ),
             3600
         );
         for s in 0..6 {
@@ -1118,10 +1149,23 @@ mod compact_tests {
 
         // bind_idvs_fast moves vdraw (64..192) -> (256..384), preserving attr table ptr at 328..336.
         let mut idvs_rec = [0u8; GEOMETRY_BYTES];
-        layout.bind_idvs_fast(&mut idvs_rec, gpu, inputs, outputs, 0x4000, 0x5000);
+        layout.bind_idvs_fast(
+            &mut idvs_rec,
+            gpu,
+            inputs,
+            outputs,
+            0x4000,
+            0x5000,
+            false,
+            true,
+        );
         assert_eq!(
             u64::from_le_bytes(idvs_rec[328..336].try_into().unwrap()),
             gpu + EXTENDED_VERTICES as u64
+        );
+        assert_eq!(
+            u32::from_le_bytes(idvs_rec[VS + 16..VS + 20].try_into().unwrap()),
+            2 << 12
         );
     }
 }

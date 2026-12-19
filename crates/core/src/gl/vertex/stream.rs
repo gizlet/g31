@@ -13,6 +13,7 @@ use std::{io, time::Duration};
 #[derive(Clone, Copy, Default)]
 pub(super) struct Preload<'a> {
     pub(super) color: Option<&'a g31_linux::SampledImage>,
+    pub(super) color_scissor: Option<[i32; 4]>,
     pub(super) depth_only: Option<&'a g31_linux::SampledImage>,
     pub(super) depth_full: bool,
 }
@@ -171,6 +172,176 @@ fn depth_read_bbox(
     } else {
         Some([ux0, uy0, ux1 - ux0, uy1 - uy0])
     }
+}
+
+/// Conservative 16×16 tile execution range for a `ColorLoad::Keep` pass with no
+/// FBD color/depth clear and no mid-pass clears. Returns `(aligned_scissor,
+/// [min_tx, min_ty, max_tx, max_ty])` when strictly smaller than the full FBO.
+pub(super) fn pass_tile_bounds(
+    size: [u32; 2],
+    layout: &Layout,
+    packets: &[Packet],
+    precomputed: Option<&[g31_linux::RasterState]>,
+) -> Option<([i32; 4], [u32; 4])> {
+    if packets.is_empty() || size[0] == 0 || size[1] == 0 {
+        return None;
+    }
+    let w = size[0] as i32;
+    let h = size[1] as i32;
+    let full = [0, 0, w, h];
+    let mut ux0 = i32::MAX;
+    let mut uy0 = i32::MAX;
+    let mut ux1 = i32::MIN;
+    let mut uy1 = i32::MIN;
+    for (idx, packet) in packets.iter().enumerate() {
+        let state = if let Some(rs) = precomputed {
+            rs[idx]
+        } else {
+            layout.raster(packet, size[1], 0).ok()?
+        };
+        let sc = state.scissor.unwrap_or(full);
+        let (cx0, cy0, cx1, cy1) = if state.primitive == g31_linux::Primitive::Triangles {
+            let vp = state.viewport.unwrap_or(full);
+            (
+                vp[0].max(sc[0]).max(0),
+                vp[1].max(sc[1]).max(0),
+                vp[0]
+                    .saturating_add(vp[2])
+                    .min(sc[0].saturating_add(sc[2]))
+                    .min(w),
+                vp[1]
+                    .saturating_add(vp[3])
+                    .min(sc[1].saturating_add(sc[3]))
+                    .min(h),
+            )
+        } else {
+            (
+                sc[0].max(0),
+                sc[1].max(0),
+                sc[0].saturating_add(sc[2]).min(w),
+                sc[1].saturating_add(sc[3]).min(h),
+            )
+        };
+        if cx0 >= cx1 || cy0 >= cy1 {
+            continue;
+        }
+        let mut bx = [cx0, cy0, cx1, cy1];
+        if state.primitive == g31_linux::Primitive::Triangles
+            && packet.indexed.is_none()
+            && packet.generated.is_none()
+        {
+            let vp = state.viewport.unwrap_or(full);
+            let sx = vp[2] as f32 * 0.5;
+            let sy_mag = vp[3] as f32 * 0.5;
+            let sy = if state.flip_y { -sy_mag } else { sy_mag };
+            let tx = vp[0] as f32 + sx;
+            let ty = vp[1] as f32 + sy_mag;
+            let mut min_x = f32::INFINITY;
+            let mut min_y = f32::INFINITY;
+            let mut max_x = f32::NEG_INFINITY;
+            let mut max_y = f32::NEG_INFINITY;
+            let mut push_ndc = |nx: f32, ny: f32| -> bool {
+                let wx = nx * sx + tx;
+                let wy = ny * sy + ty;
+                if !wx.is_finite() || !wy.is_finite() {
+                    return false;
+                }
+                min_x = min_x.min(wx);
+                min_y = min_y.min(wy);
+                max_x = max_x.max(wx);
+                max_y = max_y.max(wy);
+                true
+            };
+            let prog = &packet.state.program;
+            let ok = if prog.direct_clip_xy()
+                && !packet.vertices.is_empty()
+                && packet.vertices.len() <= 128
+                && packet.position_w.is_none()
+            {
+                packet
+                    .vertices
+                    .iter()
+                    .all(|t| t.iter().all(|&[x, y]| push_ndc(x, y)))
+            } else if let Some(aff) = prog.affine_pos2d() {
+                if let Some(gm) = &packet.general_mesh {
+                    gm.for_each_xyz(usize::from(aff.attr), 128, |[x, y, _]| {
+                        aff.eval([x, y], &packet.state.values)
+                            .is_some_and(|[nx, ny]| push_ndc(nx, ny))
+                    })
+                } else if aff.attr == 0
+                    && !packet.vertices.is_empty()
+                    && packet.vertices.len() <= 128
+                    && packet.position_w.is_none()
+                {
+                    packet.vertices.iter().all(|t| {
+                        t.iter().all(|&xy| {
+                            aff.eval(xy, &packet.state.values)
+                                .is_some_and(|[nx, ny]| push_ndc(nx, ny))
+                        })
+                    })
+                } else {
+                    false
+                }
+            } else if let Some(lin) = prog.linear_pos3d() {
+                if let Some(gm) = &packet.general_mesh {
+                    gm.for_each_xyz(usize::from(lin.attr), 128, |xyz| {
+                        lin.eval_ndc(xyz, &packet.state.values)
+                            .is_some_and(|[nx, ny, _]| push_ndc(nx, ny))
+                    })
+                } else if lin.attr == 0
+                    && !packet.vertices.is_empty()
+                    && packet.vertices.len() <= 128
+                    && packet.position_w.is_none()
+                {
+                    let zs = packet.position_z.as_deref();
+                    packet.vertices.iter().enumerate().all(|(ti, t)| {
+                        t.iter().enumerate().all(|(k, &[x, y])| {
+                            let z = zs.and_then(|v| v.get(ti)).map_or(0.0, |tz| tz[k]);
+                            lin.eval_ndc([x, y, z], &packet.state.values)
+                                .is_some_and(|[nx, ny, _]| push_ndc(nx, ny))
+                        })
+                    })
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if ok && min_x <= max_x && min_y <= max_y {
+                bx[0] = (min_x.floor() as i32 - 1).max(cx0);
+                bx[1] = (min_y.floor() as i32 - 1).max(cy0);
+                bx[2] = (max_x.ceil() as i32 + 1).min(cx1);
+                bx[3] = (max_y.ceil() as i32 + 1).min(cy1);
+                if bx[0] >= bx[2] || bx[1] >= bx[3] {
+                    continue;
+                }
+            }
+        }
+        ux0 = ux0.min(bx[0]);
+        uy0 = uy0.min(bx[1]);
+        ux1 = ux1.max(bx[2]);
+        uy1 = uy1.max(bx[3]);
+        if ux0 <= 0 && uy0 <= 0 && ux1 >= w && uy1 >= h {
+            return None;
+        }
+    }
+    if ux0 >= ux1 || uy0 >= uy1 {
+        return None;
+    }
+    let tx0 = (ux0 as u32) >> 4;
+    let ty0 = (uy0 as u32) >> 4;
+    let tx1 = ((ux1 as u32) - 1) >> 4;
+    let ty1 = ((uy1 as u32) - 1) >> 4;
+    let last_x = (size[0] - 1) >> 4;
+    let last_y = (size[1] - 1) >> 4;
+    if tx0 == 0 && ty0 == 0 && tx1 == last_x && ty1 == last_y {
+        return None;
+    }
+    let sx0 = (tx0 * 16) as i32;
+    let sy0 = (ty0 * 16) as i32;
+    let sw = (((tx1 - tx0 + 1) * 16) as i32).min(w - sx0);
+    let sh = (((ty1 - ty0 + 1) * 16) as i32).min(h - sy0);
+    Some(([sx0, sy0, sw, sh], [tx0, ty0, tx1, ty1]))
 }
 
 pub(super) struct Flight {
@@ -436,7 +607,8 @@ impl Layout {
             [[0., 0.], [1., 0.], [0., 1.]],
             [[1., 0.], [1., 1.], [0., 1.]],
         ];
-        let (full_pts, full_uv, full_n): (&[[[f32; 2]; 3]], &[[[f32; 2]; 3]], usize) =
+        type TriSlice = &'static [[[f32; 2]; 3]];
+        let (full_pts, full_uv, full_n): (TriSlice, TriSlice, usize) =
             if cfg!(any(test, debug_assertions)) {
                 (&FULL_QUAD_PTS, &FULL_QUAD_UV, 2)
             } else {
@@ -452,7 +624,10 @@ impl Layout {
                 program,
                 uniforms: &[],
                 texture: Some(color_view),
-                state: g31_linux::RasterState::default(),
+                state: g31_linux::RasterState {
+                    scissor: preload.color_scissor,
+                    ..Default::default()
+                },
                 per_instance: full_n,
                 points: full_pts,
                 z: None,
@@ -462,7 +637,9 @@ impl Layout {
             }));
         }
         if let Some(depth_view) = preload.depth_only {
-            let depth_scissor = if preload.depth_full || cfg!(any(test, debug_assertions)) {
+            let depth_scissor = if preload.depth_full {
+                preload.color_scissor
+            } else if cfg!(any(test, debug_assertions)) {
                 None
             } else {
                 depth_read_bbox(size, self, packets, precomputed)
@@ -471,7 +648,10 @@ impl Layout {
                 let (program, state) = if preload.depth_full {
                     (
                         g31_linux::depth_restore_program().map_err(|_| INVALID_OPERATION)?,
-                        g31_linux::RasterState::depth_restore(),
+                        g31_linux::RasterState {
+                            scissor: depth_scissor,
+                            ..g31_linux::RasterState::depth_restore()
+                        },
                     )
                 } else {
                     (

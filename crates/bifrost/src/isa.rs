@@ -1179,7 +1179,11 @@ impl GraphicsOp {
                 if next.is_some() {
                     return Err(Error::InvalidJob);
                 }
-                let (r0, r1) = if self == EmitDepthOnly { (0, 1) } else { (4, 5) };
+                let (r0, r1) = if self == EmitDepthOnly {
+                    (0, 1)
+                } else {
+                    (4, 5)
+                };
                 // Slot 2 is a third read, the result coverage uses the
                 // staging port. Both depth and stencil output bits are set.
                 clause(

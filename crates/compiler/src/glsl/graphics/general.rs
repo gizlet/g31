@@ -352,7 +352,10 @@ impl<'a> Reader<'a> {
                 None
             }
             Expr::FCompare(cmp, a, b) => {
-                if matches!(cmp, FloatCmp::IEq | FloatCmp::SGt | FloatCmp::SGe | FloatCmp::UGt | FloatCmp::UGe) {
+                if matches!(
+                    cmp,
+                    FloatCmp::IEq | FloatCmp::SGt | FloatCmp::SGe | FloatCmp::UGt | FloatCmp::UGe
+                ) {
                     let x = self.eval_const_u32(a, depth + 1)?;
                     let y = self.eval_const_u32(b, depth + 1)?;
                     return Some(match cmp {
@@ -642,6 +645,7 @@ impl<'a> Reader<'a> {
             mesh_alu: false,
             fast_opt: true,
             uniform_guard_specs: Vec::new(),
+            vs_const_specs: Vec::new(),
             disable_fp16_blend: false,
             fixed_function_mrt: false,
             fragment_alu: FragmentAlu::default(),
@@ -1727,8 +1731,15 @@ impl<'a> Reader<'a> {
             && !body_toks.iter().any(|t| {
                 matches!(
                     t.text,
-                    "break" | "continue" | "for" | "while" | "discard" | "texture" | "texture2D"
-                        | "textureLod" | "texelFetch"
+                    "break"
+                        | "continue"
+                        | "for"
+                        | "while"
+                        | "discard"
+                        | "texture"
+                        | "texture2D"
+                        | "textureLod"
+                        | "texelFetch"
                 )
             })
         {

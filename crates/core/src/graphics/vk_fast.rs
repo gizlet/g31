@@ -1957,14 +1957,8 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
     };
     let size = [pass.width, pass.height];
 
-    let vk_tr = {
-        static ON: OnceLock<bool> = OnceLock::new();
-        *ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some())
-    };
-    let vt0 = vk_tr.then(Instant::now);
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     st.throttle()?;
-    let vt1 = vk_tr.then(Instant::now);
 
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
     let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
@@ -2255,27 +2249,6 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
                     owned_writes,
                     None,
                 ));
-            }
-        }
-        let vt2 = vk_tr.then(Instant::now);
-        let used_list = submitted.is_some();
-        if let (Some(a), Some(b), Some(c)) = (vt0, vt1, vt2) {
-            static VN: AtomicUsize = AtomicUsize::new(0);
-            let k = VN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if (20..28).contains(&k) {
-                eprintln!(
-                    "TR_VK tot={} thr={} prep+sub={} dr={} ds={} elide={} afbc={} list={} w={} inf={}",
-                    a.elapsed().as_micros(),
-                    (b - a).as_micros(),
-                    (c - b).as_micros(),
-                    prepared.len(),
-                    ds.is_some() as u8,
-                    elide_depth as u8,
-                    color_bos[0].is_afbc() as u8,
-                    used_list as u8,
-                    wait_refs.len(),
-                    st.inflight.len(),
-                );
             }
         }
         match submitted {
