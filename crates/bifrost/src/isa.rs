@@ -716,6 +716,9 @@ pub enum GraphicsOp {
     /// r60, but assume r0..15 and the blend link register r48 are dead
     /// after the message. Rebuild each subsequent output independently.
     BlendTarget(u8),
+    /// Dual-source `BLEND` staging primary color in `r0..3` and secondary color in `r4..7`.
+    /// Only encoded by `general::encode`.
+    BlendTargetDual(u8),
     /// Sample unit 0 or 1 into a 2-register FP16 pair `r[dst_pair..dst_pair+2]`
     /// using normalized FP32 coordinates from `uv`. Only encoded by `general::encode`.
     Sample2DF16 {
@@ -789,7 +792,7 @@ impl GraphicsOp {
             Self::EmitDepthStencil | Self::EmitDepthOnly | Self::EmitDepth(_) => 12,
             Self::StoreVarying | Self::StoreVaryingN(_) | Self::StoreIdvsPosition => 6,
             Self::AlphaTest => 13,
-            Self::Blend | Self::BlendTarget(_) => 9,
+            Self::Blend | Self::BlendTarget(_) | Self::BlendTargetDual(_) => 9,
             _ => 0,
         }
     }
@@ -883,6 +886,7 @@ impl GraphicsOp {
             | FmaV2F16Literals { .. }
             | AlphaTestF16 { .. }
             | BlendTargetF16(_)
+            | BlendTargetDual(_)
             | Label(_)
             | BranchIfZero { .. }
             | Jump { .. } => {

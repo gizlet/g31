@@ -152,7 +152,7 @@ impl Declarations {
 
     /// Binding count belongs to the context, not the shader language.
     pub fn parse_with_bindings(stage: Stage, source: &str, binding_points: u32) -> Result<Self> {
-        let (mut p, language) = preamble(stage, source, false)?;
+        let (mut p, language, _) = preamble(stage, source, false)?;
         let mut result = Self::new(stage, language, binding_points);
         while !p.current().text.is_empty() {
             if !result.declaration(&mut p)? {

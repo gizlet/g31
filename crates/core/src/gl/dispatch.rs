@@ -989,7 +989,7 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
         unsafe { ctx.uniform_matrix4_ptr(location, count as usize, transpose != 0, data) }
     })
 }
-const EXTENSIONS_STR: &std::ffi::CStr = c"GL_OES_EGL_image GL_OES_packed_depth_stencil GL_OES_standard_derivatives GL_EXT_instanced_arrays GL_EXT_shader_framebuffer_fetch GL_EXT_shader_framebuffer_fetch_non_coherent GL_EXT_copy_image GL_OES_copy_image";
+const EXTENSIONS_STR: &std::ffi::CStr = c"GL_OES_EGL_image GL_OES_packed_depth_stencil GL_OES_standard_derivatives GL_EXT_instanced_arrays GL_EXT_shader_framebuffer_fetch GL_EXT_shader_framebuffer_fetch_non_coherent GL_EXT_copy_image GL_OES_copy_image GL_EXT_blend_func_extended GL_OES_vertex_array_object GL_EXT_map_buffer_range GL_OES_mapbuffer GL_EXT_draw_elements_base_vertex GL_OES_draw_elements_base_vertex GL_EXT_frag_depth GL_EXT_discard_framebuffer GL_EXT_texture_filter_anisotropic";
 const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_OES_EGL_image",
     c"GL_OES_packed_depth_stencil",
@@ -999,6 +999,15 @@ const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_EXT_shader_framebuffer_fetch_non_coherent",
     c"GL_EXT_copy_image",
     c"GL_OES_copy_image",
+    c"GL_EXT_blend_func_extended",
+    c"GL_OES_vertex_array_object",
+    c"GL_EXT_map_buffer_range",
+    c"GL_OES_mapbuffer",
+    c"GL_EXT_draw_elements_base_vertex",
+    c"GL_OES_draw_elements_base_vertex",
+    c"GL_EXT_frag_depth",
+    c"GL_EXT_discard_framebuffer",
+    c"GL_EXT_texture_filter_anisotropic",
 ];
 
 extern "C" fn get_string(name: u32) -> *const u8 {
@@ -1046,7 +1055,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x86a2 => super::texture::compressed_formats(c.client).count() as i32,
         0x8b8d => c.current() as i32,
         0x8cdf | 0x8824 => 8,
-        0x88fc if c.client == Client::Desktop && !c.compatibility => 1,
+        0x88fc if !c.compatibility => 1,
         0xbf0 | 0xbf2 if c.client == Client::Desktop => c.raster.integer(name)?,
         0xbe0 | 0xbe1 if c.compatibility => c.raster.blend_param(name - 0xbe0 + 0x80c8, 0)?,
         0x0c02 => c.frames.selection(true, 0),
@@ -1068,6 +1077,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         | 0x8069
         | 0x8919
         | 0x84fd
+        | 0x84ff
         | 0x8c2b
         | 0x8c2c
         | 0x919f => super::texture::integer(c, name)?,

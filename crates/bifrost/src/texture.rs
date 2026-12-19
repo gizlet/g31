@@ -44,6 +44,8 @@ pub struct SamplerParams {
     pub border: [f32; 4],
     /// Post-sample RGBA channel swizzle (`0=R, 1=G, 2=B, 3=A, 4=0.0, 5=1.0`).
     pub swizzle: [u8; 4],
+    /// Maximum hardware anisotropic filtering ratio (`1..=16`; `0` and `1` = isotropic).
+    pub max_anisotropy: u8,
 }
 
 impl Default for SamplerParams {
@@ -54,6 +56,7 @@ impl Default for SamplerParams {
             bias: 0.0,
             border: [0.0; 4],
             swizzle: [0, 1, 2, 3],
+            max_anisotropy: 1,
         }
     }
 }
@@ -323,7 +326,13 @@ impl Texture2D<'_> {
             );
         }
         let bias = (params.bias.clamp(-MAX_LOD_BIAS, MAX_LOD_BIAS) * 256.0).round() as i16;
-        word(&mut image, 40, u32::from(bias as u16));
+        let aniso = params.max_anisotropy.clamp(1, 16);
+        let aniso_bits = if aniso > 1 {
+            (u32::from(aniso - 1) << 16) | (3 << 24)
+        } else {
+            0
+        };
+        word(&mut image, 40, u32::from(bias as u16) | aniso_bits);
         if sampler.wrap.contains(&Wrap::Border) {
             // Linear and U-tiled textures use the hardware component order
             // in the format and an identity post-swizzle. The sampler takes

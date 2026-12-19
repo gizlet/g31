@@ -213,7 +213,7 @@ impl<'a> GenEmitter<'a> {
             Op::Literal { dst, bits } if dst < 4 => {
                 self.r03_lits[usize::from(dst)] = Some(bits);
             }
-            Op::Blend | Op::BlendTarget(_) | Op::BlendTargetF16(_) => {
+            Op::Blend | Op::BlendTarget(_) | Op::BlendTargetDual(_) | Op::BlendTargetF16(_) => {
                 if !self.shader.fixed_function_mrt {
                     self.r03_lits = [None; 4];
                 }
@@ -4464,13 +4464,18 @@ fn build_general_stage(
                     }
                 }
                 let targets: Vec<(u8, usize)> = colors.iter().collect();
-                if targets.is_empty() && shader.discards.is_empty() && shader.frag_depth.is_none() {
+                if targets.is_empty()
+                    && colors.secondary.is_none()
+                    && shader.discards.is_empty()
+                    && shader.frag_depth.is_none()
+                {
                     return Err(error(1, "missing fragment color export"));
                 }
                 if let Some(z) = shader.frag_depth {
                     emitter.eval_phase(&[z])?;
                 }
                 if targets.is_empty()
+                    && colors.secondary.is_none()
                     && let Some(z) = shader.frag_depth
                 {
                     let (rz, tz) = emitter.materialize(z, 1u64 << 3)?;
@@ -4486,30 +4491,86 @@ fn build_general_stage(
                         emitter.dec_use(z);
                     }
                 }
-                for (idx, (slot, entry_i)) in targets.iter().enumerate() {
-                    let val = shader.outputs.entries[*entry_i]
+                if let Some(sec_i) = colors.secondary {
+                    let sec_val = shader.outputs.entries[sec_i]
                         .value
-                        .ok_or(error(1, "unassigned fragment output"))?;
-                    emitter.place_outputs_opts(
-                        &val.idx[..val.len],
-                        true,
-                        0x0f,
-                        idx > 0 && shader.fixed_function_mrt,
-                        1,
-                    )?;
-                    if idx == 0 {
-                        emitter.emit(Op::AlphaTest)?;
-                        if let Some(z) = shader.frag_depth {
-                            let (rz, tz) = emitter.materialize(z, 0x0f)?;
-                            emitter.emit(Op::EmitDepth(rz))?;
-                            if tz {
-                                emitter.free_temp(rz);
-                            } else if !emitter.is_remat(shader.nodes[z]) {
-                                emitter.dec_use(z);
-                            }
+                        .ok_or(error(1, "unassigned secondary fragment output"))?;
+                    let prim_val = colors.primary[0]
+                        .map(|ei| {
+                            shader.outputs.entries[ei]
+                                .value
+                                .ok_or(error(1, "unassigned fragment output"))
+                        })
+                        .transpose()?;
+                    let mut src_nodes = Vec::with_capacity(8);
+                    let mut dst_regs = Vec::with_capacity(8);
+                    if let Some(pv) = prim_val {
+                        for (lane, &node) in pv.idx[..pv.len.min(4)].iter().enumerate() {
+                            src_nodes.push(node);
+                            dst_regs.push(lane as u8);
                         }
                     }
-                    emitter.emit(Op::BlendTarget(*slot))?;
+                    for (lane, &node) in sec_val.idx[..sec_val.len.min(4)].iter().enumerate() {
+                        src_nodes.push(node);
+                        dst_regs.push(4 + lane as u8);
+                    }
+                    emitter.eval_phase(&src_nodes)?;
+                    emitter.move_nodes_to_regs(&src_nodes, &dst_regs, 1)?;
+                    let prim_len = prim_val.map_or(0, |pv| pv.len.min(4));
+                    for lane in prim_len..4 {
+                        emitter.emit(Op::Literal {
+                            dst: lane as u8,
+                            bits: 0,
+                        })?;
+                    }
+                    for lane in sec_val.len.min(4)..4 {
+                        emitter.emit(Op::Literal {
+                            dst: 4 + lane as u8,
+                            bits: 0,
+                        })?;
+                    }
+                    for &n in &src_nodes {
+                        if !emitter.is_remat(shader.nodes[n]) {
+                            emitter.dec_use(n);
+                        }
+                    }
+                    emitter.emit(Op::AlphaTest)?;
+                    if let Some(z) = shader.frag_depth {
+                        let (rz, tz) = emitter.materialize(z, 0xff)?;
+                        emitter.emit(Op::EmitDepth(rz))?;
+                        if tz {
+                            emitter.free_temp(rz);
+                        } else if !emitter.is_remat(shader.nodes[z]) {
+                            emitter.dec_use(z);
+                        }
+                    }
+                    emitter.emit(Op::BlendTargetDual(0))?;
+                } else {
+                    for (idx, (slot, entry_i)) in targets.iter().enumerate() {
+                        let val = shader.outputs.entries[*entry_i]
+                            .value
+                            .ok_or(error(1, "unassigned fragment output"))?;
+                        emitter.place_outputs_opts(
+                            &val.idx[..val.len],
+                            true,
+                            0x0f,
+                            idx > 0 && shader.fixed_function_mrt,
+                            1,
+                        )?;
+                        if idx == 0 {
+                            emitter.emit(Op::AlphaTest)?;
+                            if let Some(z) = shader.frag_depth {
+                                let (rz, tz) = emitter.materialize(z, 0x0f)?;
+                                emitter.emit(Op::EmitDepth(rz))?;
+                                if tz {
+                                    emitter.free_temp(rz);
+                                } else if !emitter.is_remat(shader.nodes[z]) {
+                                    emitter.dec_use(z);
+                                }
+                            }
+                        }
+                        emitter.emit(Op::BlendTarget(*slot))?;
+                    }
                 }
             }
             Ok(())
@@ -5222,6 +5283,11 @@ pub(super) fn link_general(
             targets.push((location, 0, owned(name)?));
         }
     }
+    if let Some(sec_i) = colors.secondary
+        && let Some(name) = fragment.outputs.entries[sec_i].name
+    {
+        targets.push((0, 1, owned(name)?));
+    }
 
     // 3. Fragment liveness -> active varyings & active samplers.
     let (fs_live, fs_live_lookups, fs_rem_uses) =
@@ -5585,6 +5651,7 @@ pub(super) fn link_general(
         targets,
         blend_returns: fs_built.returns,
         output_mask: colors.mask(),
+        dual_source: colors.secondary.is_some(),
         broadcast,
         advanced: fragment.outputs.advanced,
         varying: first_varying_name,

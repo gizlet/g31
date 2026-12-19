@@ -258,23 +258,23 @@ draw_wrappers! {
     arrays(mode: u32, first: i32, count: i32) => b"glDrawArrays";
     elements(mode: u32, count: i32, ty: u32, indices: Proc) => b"glDrawElements";
     base(mode: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
-        => b"glDrawElementsBaseVertex";
+        => b"glDrawElementsBaseVertex" | b"glDrawElementsBaseVertexEXT" | b"glDrawElementsBaseVertexOES";
     ranged(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc)
         => b"glDrawRangeElements";
     ranged_base(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
-        => b"glDrawRangeElementsBaseVertex";
+        => b"glDrawRangeElementsBaseVertex" | b"glDrawRangeElementsBaseVertexEXT" | b"glDrawRangeElementsBaseVertexOES";
     multi_arrays(mode: u32, first: *const i32, count: *const i32, draws: i32)
         => b"glMultiDrawArrays";
-    multi_elements(mode: u32, count: *const i32, ty: u32, indices: *const Proc, draws: i32)
+    multi_elements(mode: u32, count: i32, ty: u32, indices: *const Proc, draws: i32)
         => b"glMultiDrawElements";
     multi_base(mode: u32, count: *const i32, ty: u32, indices: *const Proc, draws: i32, bases: *const i32)
         => b"glMultiDrawElementsBaseVertex";
     arrays_instanced(mode: u32, first: i32, count: i32, instances: i32)
-        => b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB";
+        => b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" | b"glDrawArraysInstancedEXT";
     elements_instanced(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32)
-        => b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB";
+        => b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB" | b"glDrawElementsInstancedEXT";
     elements_instanced_base(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32, vertex: i32)
-        => b"glDrawElementsInstancedBaseVertex";
+        => b"glDrawElementsInstancedBaseVertex" | b"glDrawElementsInstancedBaseVertexEXT" | b"glDrawElementsInstancedBaseVertexOES";
 }
 
 // Drain a recorded graphics pass and imported wait dependencies before

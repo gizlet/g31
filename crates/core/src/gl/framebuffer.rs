@@ -1470,9 +1470,72 @@ extern "C" fn check(target: u32) -> u32 {
         }
     })
 }
+unsafe fn invalidate_inner(
+    target: u32,
+    count: i32,
+    attachments: *const u32,
+    sub: Option<[i32; 4]>,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        let id = c.frames.id(target)?;
+        if count < 0 || (count > 0 && attachments.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        if let Some([_, _, w, h]) = sub
+            && (w < 0 || h < 0)
+        {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: caller supplies `count` readable GLenum attachment names.
+        let list = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(attachments, count as usize) }
+        };
+        let mut discard_stencil = false;
+        for &att in list {
+            if id == 0 {
+                match att {
+                    0x1800 | 0x1801 => {}
+                    0x1802 => discard_stencil = true,
+                    _ => return Err(INVALID_ENUM),
+                }
+            } else {
+                match att {
+                    COLOR0..=COLOR7 | DEPTH => {}
+                    STENCIL | DEPTH_STENCIL => discard_stencil = true,
+                    _ => return Err(INVALID_ENUM),
+                }
+            }
+        }
+        if discard_stencil && sub.is_none() && target != READ {
+            c.frames.set_stencil_dirty(false);
+        }
+        Ok(())
+    });
+}
+unsafe extern "C" fn invalidate_framebuffer(target: u32, count: i32, attachments: *const u32) {
+    unsafe { invalidate_inner(target, count, attachments, None) }
+}
+unsafe extern "C" fn invalidate_sub_framebuffer(
+    target: u32,
+    count: i32,
+    attachments: *const u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) {
+    unsafe { invalidate_inner(target, count, attachments, Some([x, y, width, height])) }
+}
 pub(super) fn lookup(n: &[u8]) -> *const c_void {
     let n = n.strip_suffix(b"EXT").unwrap_or(n);
     match n {
+        b"glDiscardFramebuffer" | b"glInvalidateFramebuffer" => invalidate_framebuffer as _,
+        b"glInvalidateSubFramebuffer" => invalidate_sub_framebuffer as _,
         b"glCopyTexImage2D" => blit::copy::image as _,
         b"glCopyTexSubImage2D" => blit::copy::sub as _,
         b"glCopyImageSubData" | b"glCopyImageSubDataOES" => blit::copy_image as _,

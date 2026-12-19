@@ -13,7 +13,7 @@ pub(super) enum Builtin {
 pub(super) struct Output<'a> {
     pub name: Option<&'a str>,
     location: Option<u8>,
-    index: u8,
+    pub index: u8,
     line: usize,
     pub value: Option<Value>,
 }
@@ -99,27 +99,55 @@ impl<'a> Outputs<'a> {
             ));
         }
         let slot = index as u8;
-        if self.entries.iter().any(|d| d.location == Some(slot)) {
+        if self
+            .entries
+            .iter()
+            .any(|d| d.location == Some(slot) && d.index == 0)
+        {
             return Err(error(line, "repeated fragment output assignment"));
         }
         self.builtin = Some(kind);
         self.add(None, Some(slot), 0, line, Some(value))
     }
 
+    pub fn assign_secondary_builtin(&mut self, value: Value, line: usize) -> Result<()> {
+        if value.len != 4 || value.columns != 1 {
+            return Err(error(line, "expected vec4 secondary fragment output"));
+        }
+        if self.builtin.is_some_and(|v| v != Builtin::Color)
+            || self.entries.iter().any(|d| d.name.is_some())
+        {
+            return Err(error(
+                line,
+                "cannot mix gl_SecondaryFragColorEXT with named outputs or gl_FragData",
+            ));
+        }
+        if self
+            .entries
+            .iter()
+            .any(|d| d.location == Some(0) && d.index == 1)
+        {
+            return Err(error(line, "repeated secondary fragment output assignment"));
+        }
+        self.builtin = Some(Builtin::Color);
+        self.add(None, Some(0), 1, line, Some(value))
+    }
+
     /// GLSL ES 3.00 through 3.20 require every fragment location in
     /// the source once more than one output variable is declared.
     pub fn validate_es(&self) -> Result<()> {
         if self.entries.len() > 1 {
-            let mut reserved = 0u8;
+            let mut reserved = 0u16;
             for output in &self.entries {
                 let location = output.location.ok_or(error(
                     output.line,
                     "multiple ES fragment outputs require explicit locations",
                 ))?;
-                if reserved & (1 << location) != 0 {
+                let bit = 1u16 << (u16::from(location) + 8 * u16::from(output.index));
+                if reserved & bit != 0 {
                     return Err(error(output.line, "conflicting fragment output locations"));
                 }
-                reserved |= 1 << location;
+                reserved |= bit;
             }
         }
         Ok(())

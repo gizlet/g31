@@ -144,7 +144,7 @@ enum CallLValue {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    let (p, language) = preamble(stage, source, true)?;
+    let (p, language, ext_blend_func_extended) = preamble(stage, source, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
     Reader {
         p,
@@ -195,6 +195,7 @@ pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> 
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),
         globals_len: 0,
+        ext_blend_func_extended,
     }
     .parse_general()
 }
@@ -1319,7 +1320,9 @@ impl<'a> Reader<'a> {
 
         if self.stage == Stage::Fragment {
             let rhs = self.float_operand(rhs, target.line)?;
-            if target.text == "gl_FragDepth" {
+            if target.text == "gl_FragDepth"
+                || (target.text == "gl_FragDepthEXT" && !self.language.modern())
+            {
                 if swizzle_len > 0 || op.text != "=" {
                     return Err(error(target.line, "fragment output requires plain ="));
                 }
@@ -1343,7 +1346,12 @@ impl<'a> Reader<'a> {
                         e.name == Some(target.text)
                             || (target.text == "gl_FragColor"
                                 && !self.language.modern()
-                                && e.name.is_none())
+                                && e.name.is_none()
+                                && e.index == 0)
+                            || (target.text == "gl_SecondaryFragColorEXT"
+                                && !self.language.modern()
+                                && e.name.is_none()
+                                && e.index == 1)
                     })
                     .and_then(|e| e.value)
                     .ok_or(error(
@@ -1417,7 +1425,12 @@ impl<'a> Reader<'a> {
             return Err(error(line, "fragment output must be vec4"));
         }
         if name == "gl_FragColor" && !self.language.modern() {
-            if let Some(idx) = self.outputs.entries.iter().position(|e| e.name.is_none()) {
+            if let Some(idx) = self
+                .outputs
+                .entries
+                .iter()
+                .position(|e| e.name.is_none() && e.index == 0)
+            {
                 let old = self.outputs.entries[idx].value;
                 let merged = match old {
                     None => rhs,
@@ -1426,6 +1439,24 @@ impl<'a> Reader<'a> {
                 self.outputs.entries[idx].value = Some(merged);
             } else {
                 self.outputs.assign_builtin(Builtin::Color, 0, rhs, line)?;
+            }
+            return Ok(());
+        }
+        if name == "gl_SecondaryFragColorEXT" && !self.language.modern() {
+            if let Some(idx) = self
+                .outputs
+                .entries
+                .iter()
+                .position(|e| e.name.is_none() && e.index == 1)
+            {
+                let old = self.outputs.entries[idx].value;
+                let merged = match old {
+                    None => rhs,
+                    Some(prev) => self.predicate_value(prev, rhs, line)?,
+                };
+                self.outputs.entries[idx].value = Some(merged);
+            } else {
+                self.outputs.assign_secondary_builtin(rhs, line)?;
             }
             return Ok(());
         }

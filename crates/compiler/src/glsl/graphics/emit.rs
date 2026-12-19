@@ -494,6 +494,7 @@ pub struct Program {
     targets: Vec<(u8, u8, String)>,
     blend_returns: [usize; 8],
     output_mask: u8,
+    dual_source: bool,
     broadcast: bool,
     advanced: super::targets::BlendSupport,
     varying: Option<String>,
@@ -731,7 +732,7 @@ impl Program {
             .map(|(slot, index, name)| (*slot, *index, name.as_str()))
     }
     pub fn dual_source(&self) -> bool {
-        self.targets.iter().any(|&(_, index, _)| index == 1)
+        self.dual_source
     }
     /// Byte offset from code() of the clause following this BLEND.
     /// Bifrost terminates on a zero link. An absent target also returns 0.
@@ -2942,6 +2943,7 @@ fn link_bound(
         targets,
         blend_returns: fs.returns,
         output_mask: colors.mask(),
+        dual_source: colors.secondary.is_some(),
         broadcast,
         advanced: fragment.outputs.advanced,
         sampler: fragment.sampler.map(owned).transpose()?,

@@ -1978,6 +1978,7 @@ pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
         0x919f if c.client == Client::Es => buffer::ALIGNMENT as i32,
         0x8919 if !c.compatibility => units.samplers[active].as_ref().map_or(0, |s| s.name as i32),
         0x84fd => g31_linux::MAX_LOD_BIAS as i32,
+        0x84ff => 16,
         _ => return Err(INVALID_ENUM),
     })
 }

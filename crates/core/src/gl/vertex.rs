@@ -4093,15 +4093,25 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glDrawArraysIndirect" => gpu_draw::arrays as _,
         b"glDrawElementsIndirect" => gpu_draw::elements as _,
         b"glDrawElements" => elements as _,
-        b"glDrawElementsBaseVertex" => base_elements as _,
+        b"glDrawElementsBaseVertex"
+        | b"glDrawElementsBaseVertexEXT"
+        | b"glDrawElementsBaseVertexOES" => base_elements as _,
         b"glDrawRangeElements" => range_elements as _,
-        b"glDrawRangeElementsBaseVertex" => range_base_elements as _,
+        b"glDrawRangeElementsBaseVertex"
+        | b"glDrawRangeElementsBaseVertexEXT"
+        | b"glDrawRangeElementsBaseVertexOES" => range_base_elements as _,
         b"glMultiDrawArrays" => multi::arrays as _,
         b"glMultiDrawElements" => multi::elements as _,
         b"glMultiDrawElementsBaseVertex" => multi::base_elements as _,
-        b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" => instanced_arrays as _,
-        b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB" => instanced_elements as _,
-        b"glDrawElementsInstancedBaseVertex" => instanced_base_elements as _,
+        b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" | b"glDrawArraysInstancedEXT" => {
+            instanced_arrays as _
+        }
+        b"glDrawElementsInstanced"
+        | b"glDrawElementsInstancedARB"
+        | b"glDrawElementsInstancedEXT" => instanced_elements as _,
+        b"glDrawElementsInstancedBaseVertex"
+        | b"glDrawElementsInstancedBaseVertexEXT"
+        | b"glDrawElementsInstancedBaseVertexOES" => instanced_base_elements as _,
         _ => vao::lookup(name),
     }
 }

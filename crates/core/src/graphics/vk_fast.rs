@@ -516,6 +516,7 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
         bias,
         border,
         swizzle: tex.swizzle,
+        max_anisotropy: 1,
     };
     params.validate().map_err(|_| inv())?;
     let key = SamplerKey {

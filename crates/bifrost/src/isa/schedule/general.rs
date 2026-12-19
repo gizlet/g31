@@ -316,6 +316,7 @@ enum MsgKind {
     },
     EmitDepth(u8),
     Blend(u8),
+    BlendDual(u8),
     BlendF16(u8),
     BranchZ {
         cond: u8,
@@ -343,7 +344,7 @@ impl MsgKind {
             StoreVarying(_) | StoreIdvsPosition => 6,
             AlphaTest | AlphaTestF16 { .. } => 13,
             EmitDepth(_) => 12,
-            Blend(_) | BlendF16(_) => 9,
+            Blend(_) | BlendDual(_) | BlendF16(_) => 9,
             Discard { .. } | BranchZ { .. } | Jump { .. } => 0,
         }
     }
@@ -364,6 +365,7 @@ impl MsgKind {
             | StoreIdvsPosition
             | Discard { .. }
             | Blend(_)
+            | BlendDual(_)
             | BlendF16(_)
             | BranchZ { .. }
             | Jump { .. } => 0,
@@ -403,6 +405,7 @@ impl MsgKind {
             AlphaTestF16 { src, .. } => 1u64 << src,
             EmitDepth(z) => 1u64 << z,
             Blend(_) => 0x000f,
+            BlendDual(_) => 0x00ff,
             BlendF16(_) => 0x0003,
             _ => 0,
         }
@@ -441,6 +444,7 @@ impl MsgKind {
             StoreVarying(n) => (1u64 << n) - 1,
             StoreIdvsPosition => 0x000f,
             Blend(_) => 0x000f,
+            BlendDual(_) => 0x00ff,
             BlendF16(_) => 0x0003,
             Texc {
                 dst_base, sr_count, ..
@@ -453,7 +457,7 @@ impl MsgKind {
     fn reg_write(self) -> Option<u8> {
         match self {
             MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } => Some(60),
-            MsgKind::Blend(_) | MsgKind::BlendF16(_) => Some(48),
+            MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => Some(48),
             _ => None,
         }
     }
@@ -468,6 +472,7 @@ impl MsgKind {
                 | MsgKind::Discard { .. }
                 | MsgKind::EmitDepth(_)
                 | MsgKind::Blend(_)
+                | MsgKind::BlendDual(_)
                 | MsgKind::BlendF16(_)
                 | MsgKind::BranchZ { .. }
                 | MsgKind::Jump { .. }
@@ -827,6 +832,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         EmitDepth(z) if z < 60 => Lowered::Msg(MsgKind::EmitDepth(z)),
         Blend => Lowered::Msg(MsgKind::Blend(0)),
         BlendTarget(s) if s < 8 => Lowered::Msg(MsgKind::Blend(s)),
+        BlendTargetDual(s) if s < 8 => Lowered::Msg(MsgKind::BlendDual(s)),
         BlendTargetF16(s) if s < 8 => Lowered::Msg(MsgKind::BlendF16(s)),
         Label(id) => Lowered::Label(id),
         BranchIfZero {
@@ -1978,7 +1984,7 @@ fn pack_tuple_bits(
                 | MsgKind::Discard { .. }
                 | MsgKind::AlphaTest
                 | MsgKind::AlphaTestF16 { .. } => &srcs[..2],
-                MsgKind::Blend(_) | MsgKind::BlendF16(_) => &srcs[..1],
+                MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => &srcs[..1],
                 MsgKind::BranchZ { .. } => &srcs[..1],
                 MsgKind::Jump { .. } => &srcs[..0],
                 MsgKind::Interpolate
@@ -2337,7 +2343,7 @@ fn pack_tuple_bits(
                 let s2 = sel_of(srcs[2]); // r60 coverage
                 0xd7c00 | s0 | (s1 << 3) | (s2 << 6)
             }
-            MsgKind::Blend(_) | MsgKind::BlendF16(_) => {
+            MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => {
                 let s0 = sel_of(srcs[0]); // r60 coverage
                 0xca960 | s0
             }
@@ -2795,7 +2801,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::None,
         ),
-        MsgKind::Blend(slot) | MsgKind::BlendF16(slot) => (
+        MsgKind::Blend(slot) | MsgKind::BlendDual(slot) | MsgKind::BlendF16(slot) => (
             [
                 ResolvedSrc::Reg(60),
                 ResolvedSrc::Reg(0),
@@ -4532,7 +4538,7 @@ pub fn encode(
                     slot_of[ci] = 0;
                     pending_w[0] = u64::MAX; // force BLEND (or next op) to wait on ATEST slot 0
                 }
-                MsgKind::Blend(_) | MsgKind::BlendF16(_) => {
+                MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => {
                     // BLEND waits on all pending slots plus ZS (6) & Color (7).
                     for s in 0..6 {
                         if pending_w[s] != 0 || pending_r[s] != 0 {
@@ -4693,6 +4699,7 @@ pub fn encode(
                     MsgKind::StoreVarying(_)
                         | MsgKind::StoreIdvsPosition
                         | MsgKind::Blend(_)
+                        | MsgKind::BlendDual(_)
                         | MsgKind::BlendF16(_)
                 )
             ) || succ1.is_some_and(next_needs_sb)
@@ -4744,7 +4751,8 @@ pub fn encode(
         debug_assert_eq!(code.len() - base_code_len, clause_byte_off[ci + 1]);
         total_tuples += n;
 
-        if let Some(MsgKind::Blend(slot) | MsgKind::BlendF16(slot)) = c.msg
+        if let Some(MsgKind::Blend(slot) | MsgKind::BlendDual(slot) | MsgKind::BlendF16(slot)) =
+            c.msg
             && succ1.is_some()
         {
             returns[usize::from(slot)] = code.len();

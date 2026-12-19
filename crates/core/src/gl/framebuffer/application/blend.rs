@@ -174,7 +174,8 @@ fn separate_equations_and_constant_bits_are_frozen_at_draw_time() {
             gl!(c"glEnable", Cap)(LOGIC);
             expect(INVALID_ENUM);
             functions(SRC1, 0, 1, 0);
-            expect(INVALID_ENUM);
+            expect(0);
+            assert_eq!(query(0x88fc), 1);
             gl!(c"glBlendEquationSeparatei", extern "C" fn(u32, u32, u32))(7, 0x800b, 0x8006);
             let get = gl!(c"glGetIntegeri_v", unsafe extern "C" fn(u32, u32, *mut i32));
             let mut value = [-1; 2];

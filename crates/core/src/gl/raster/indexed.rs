@@ -169,7 +169,7 @@ impl ColorUpdate {
             Self::Factors([s, d, a, b]) => {
                 let factor = |f| {
                     let v = value(&FACTORS, f)?;
-                    if v.uses_src1() && (c.client == Client::Es || c.compatibility) {
+                    if v.uses_src1() && c.compatibility {
                         return Err(INVALID_ENUM);
                     }
                     Ok(v)

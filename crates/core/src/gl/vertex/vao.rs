@@ -1459,7 +1459,9 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glBindVertexArray" | b"glBindVertexArrayOES" => bind as _,
         b"glDeleteVertexArrays" | b"glDeleteVertexArraysOES" => delete_vao as _,
         b"glIsVertexArray" | b"glIsVertexArrayOES" => is_vao as _,
-        b"glVertexAttribDivisor" | b"glVertexAttribDivisorARB" => divisor as _,
+        b"glVertexAttribDivisor" | b"glVertexAttribDivisorARB" | b"glVertexAttribDivisorEXT" => {
+            divisor as _
+        }
         b"glVertexAttribIPointer" => integer_pointer as _,
         b"glGetVertexAttribiv" => query::<i32> as _,
         b"glGetVertexAttribIiv" => query_signed as _,

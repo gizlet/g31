@@ -434,6 +434,7 @@ struct Reader<'a> {
     path_conds: Vec<(usize, bool)>,
     loop_tmp_bounds: Vec<(u8, i64, i64)>,
     globals_len: usize,
+    ext_blend_func_extended: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -482,7 +483,10 @@ impl<'a> Reader<'a> {
             let slot = match token.text {
                 "location" => &mut location,
                 "index"
-                    if self.stage == Stage::Fragment && self.language == Language::Desktop(330) =>
+                    if self.stage == Stage::Fragment
+                        && (self.language == Language::Desktop(330)
+                            || (matches!(self.language, Language::Es(300..))
+                                && self.ext_blend_func_extended)) =>
                 {
                     &mut index
                 }
@@ -1599,7 +1603,11 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn preamble(stage: Stage, source: &str, allow_numeric: bool) -> Result<(Parser<'_>, Language)> {
+fn preamble(
+    stage: Stage,
+    source: &str,
+    allow_numeric: bool,
+) -> Result<(Parser<'_>, Language, bool)> {
     let max_nodes = if allow_numeric {
         general::MAX_GENERAL_NODES
     } else {
@@ -1641,8 +1649,9 @@ fn preamble(stage: Stage, source: &str, allow_numeric: bool) -> Result<(Parser<'
         Language::Desktop(v) => (false, v),
         Language::Spirv => (false, 310),
     };
-    directives::apply(&mut p, ver_num, is_es, stage == Stage::Fragment && is_es)?;
-    Ok((p, language))
+    let ext_blend_func_extended =
+        directives::apply(&mut p, ver_num, is_es, stage == Stage::Fragment && is_es)?;
+    Ok((p, language, ext_blend_func_extended))
 }
 
 pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
@@ -1674,7 +1683,7 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
 }
 
 fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Shader<'_>> {
-    let (p, language) = preamble(stage, source, false)?;
+    let (p, language, ext_blend_func_extended) = preamble(stage, source, false)?;
     let compat_fragment = stage == Stage::Fragment && profile == Profile::Compatibility;
     if profile == Profile::Compatibility {
         if !matches!(language, Language::Desktop(110 | 120 | 130 | 140)) {
@@ -1766,6 +1775,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),
         globals_len: 0,
+        ext_blend_func_extended,
     }
     .parse()
 }

@@ -16,6 +16,7 @@ pub(super) const SWIZZLE_G: u32 = 0x8e43;
 pub(super) const SWIZZLE_B: u32 = 0x8e44;
 pub(super) const SWIZZLE_A: u32 = 0x8e45;
 pub(super) const SWIZZLE_RGBA: u32 = 0x8e46;
+pub(super) const MAX_ANISOTROPY: u32 = 0x84fe;
 
 fn gl_to_swizzle(v: i32) -> Result<u8> {
     Ok(match v {

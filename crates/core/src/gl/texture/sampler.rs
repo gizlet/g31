@@ -1,8 +1,8 @@
 //! A name is shared by the GL share group, its binding by no other context.
 //! Recordings copy the parameter values, so they never follow later edits.
 use super::parameter::{
-    BORDER, BORDER_COLOR, COMPARE_FUNC, COMPARE_MODE, Color, LOD_BIAS, MAX_LOD, MIN_LOD, Value,
-    WRAP_R,
+    BORDER, BORDER_COLOR, COMPARE_FUNC, COMPARE_MODE, Color, LOD_BIAS, MAX_ANISOTROPY, MAX_LOD,
+    MIN_LOD, Value, WRAP_R,
 };
 use super::*;
 
@@ -17,6 +17,7 @@ pub(super) struct Sampling {
     compare: i32,
     function: i32,
     border: Color,
+    max_anisotropy: f32,
 }
 impl Default for Sampling {
     fn default() -> Self {
@@ -30,6 +31,7 @@ impl Default for Sampling {
             compare: 0,
             function: 0x0203,
             border: Color::Float([0.; 4]),
+            max_anisotropy: 1.0,
         }
     }
 }
@@ -45,6 +47,7 @@ impl Sampling {
             && self.compare == other.compare
             && self.function == other.function
             && self.border.same_key(other.border)
+            && self.max_anisotropy.to_bits() == other.max_anisotropy.to_bits()
     }
     pub(super) fn integer_complete(&self) -> bool {
         self.mag == NEAREST && matches!(self.min, NEAREST | 0x2700)
@@ -71,6 +74,13 @@ impl Sampling {
             COMPARE_MODE => self.compare = checked(|v| matches!(v, 0 | 0x884e))?,
             COMPARE_FUNC => self.function = checked(|v| matches!(v, 0x0200..=0x0207))?,
             BORDER_COLOR => self.border = value.color()?,
+            MAX_ANISOTROPY => {
+                let v = value.float()?;
+                if v < 1.0 {
+                    return Err(INVALID_VALUE);
+                }
+                self.max_anisotropy = v.min(16.0);
+            }
             _ => return Err(INVALID_ENUM),
         }
         Ok(())
@@ -88,6 +98,7 @@ impl Sampling {
             MAX_LOD => return Ok(Value::Float(self.max_lod)),
             LOD_BIAS if client == Client::Desktop => return Ok(Value::Float(self.bias)),
             BORDER_COLOR => return Ok(Value::Border(self.border)),
+            MAX_ANISOTROPY => return Ok(Value::Float(self.max_anisotropy)),
             _ => return Err(INVALID_ENUM),
         }))
     }
@@ -129,6 +140,7 @@ impl Sampling {
             bias: self.bias,
             border: self.border.normalized(),
             swizzle: [0, 1, 2, 3],
+            max_anisotropy: self.max_anisotropy.clamp(1.0, 16.0).round() as u8,
         })
     }
 }

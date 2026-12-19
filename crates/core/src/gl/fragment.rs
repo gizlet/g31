@@ -46,9 +46,15 @@ impl Bindings {
     }
 }
 
-unsafe fn request(program: u32, slot: u32, index: Option<u32>, name: *const c_char) {
+unsafe fn request(
+    program: u32,
+    slot: u32,
+    index: Option<u32>,
+    name: *const c_char,
+    allow_es: bool,
+) {
     current(|c| {
-        if c.client != Client::Desktop
+        if (!allow_es && c.client != Client::Desktop)
             || c.legacy.in_begin()
             || (index.is_some() && c.compatibility)
         {
@@ -66,14 +72,17 @@ unsafe fn request(program: u32, slot: u32, index: Option<u32>, name: *const c_ch
     })
 }
 unsafe extern "C" fn bind(program: u32, slot: u32, name: *const c_char) {
-    unsafe { request(program, slot, None, name) }
+    unsafe { request(program, slot, None, name, false) }
+}
+unsafe extern "C" fn bind_ext(program: u32, slot: u32, name: *const c_char) {
+    unsafe { request(program, slot, None, name, true) }
 }
 unsafe extern "C" fn indexed(program: u32, slot: u32, index: u32, name: *const c_char) {
-    unsafe { request(program, slot, Some(index), name) }
+    unsafe { request(program, slot, Some(index), name, true) }
 }
 unsafe extern "C" fn location<const INDEX: bool>(program: u32, name: *const c_char) -> i32 {
     current(|c| {
-        if c.legacy.in_begin() || (INDEX && (c.client != Client::Desktop || c.compatibility)) {
+        if c.legacy.in_begin() || (INDEX && c.compatibility) {
             return Err(INVALID_OPERATION);
         }
         if name.is_null() {
@@ -97,13 +106,28 @@ unsafe extern "C" fn location<const INDEX: bool>(program: u32, name: *const c_ch
     })
     .unwrap_or(-1)
 }
+unsafe extern "C" fn resource_location_index(
+    program: u32,
+    interface: u32,
+    name: *const c_char,
+) -> i32 {
+    if interface != 0x92e4 {
+        super::dispatch::record_error(0x500);
+        return -1;
+    }
+    unsafe { location::<true>(program, name) }
+}
 
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
-        b"glBindFragDataLocation" | b"glBindFragDataLocationEXT" => bind as _,
-        b"glBindFragDataLocationIndexed" => indexed as _,
+        b"glBindFragDataLocation" => bind as _,
+        b"glBindFragDataLocationEXT" => bind_ext as _,
+        b"glBindFragDataLocationIndexed" | b"glBindFragDataLocationIndexedEXT" => indexed as _,
         b"glGetFragDataLocation" | b"glGetFragDataLocationEXT" => location::<false> as _,
-        b"glGetFragDataIndex" => location::<true> as _,
+        b"glGetFragDataIndex" | b"glGetFragDataIndexEXT" => location::<true> as _,
+        b"glGetProgramResourceLocationIndex" | b"glGetProgramResourceLocationIndexEXT" => {
+            resource_location_index as _
+        }
         _ => std::ptr::null(),
     }
 }

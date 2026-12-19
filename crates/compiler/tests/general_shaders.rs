@@ -1096,3 +1096,65 @@ void main() {
     assert!(prog3.reads_tile());
     assert!(prog3.fragment_config().reads_tile);
 }
+
+#[test]
+fn blend_func_extended_and_frag_depth_ext_compile() {
+    let vs2 = r#"#version 100
+attribute vec2 aPos;
+attribute vec2 aUv;
+varying vec2 vUv;
+void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }"#;
+    let fs2_dual = r#"#version 100
+#extension GL_EXT_blend_func_extended : require
+precision highp float;
+varying vec2 vUv;
+void main() {
+    gl_FragColor = vec4(vUv, 0.25, 0.5);
+    gl_SecondaryFragColorEXT = vec4(1.0 - vUv.x, 1.0 - vUv.y, 0.75, 1.0);
+}"#;
+    let p2 = link(
+        &compile_general_shader(Stage::Vertex, vs2).unwrap(),
+        &compile_general_shader(Stage::Fragment, fs2_dual).unwrap(),
+    )
+    .unwrap();
+    assert!(p2.dual_source());
+    assert_eq!(p2.output_mask(), 1);
+
+    let fs2_depth = r#"#version 100
+#extension GL_EXT_frag_depth : require
+precision highp float;
+varying vec2 vUv;
+void main() {
+    gl_FragDepthEXT = vUv.x;
+    gl_FragColor = vec4(vUv, 0.0, 1.0);
+}"#;
+    let p2d = link(
+        &compile_general_shader(Stage::Vertex, vs2).unwrap(),
+        &compile_general_shader(Stage::Fragment, fs2_depth).unwrap(),
+    )
+    .unwrap();
+    assert!(p2d.writes_depth());
+
+    let vs3 = r#"#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }"#;
+    let fs3_dual = r#"#version 300 es
+#extension GL_EXT_blend_func_extended : require
+precision highp float;
+in vec2 vUv;
+layout(location = 0, index = 0) out vec4 fragOut0;
+layout(location = 0, index = 1) out vec4 fragOut1;
+void main() {
+    fragOut0 = vec4(vUv, 0.25, 0.5);
+    fragOut1 = vec4(1.0 - vUv.x, 1.0 - vUv.y, 0.75, 1.0);
+}"#;
+    let p3 = link(
+        &compile_general_shader(Stage::Vertex, vs3).unwrap(),
+        &compile_general_shader(Stage::Fragment, fs3_dual).unwrap(),
+    )
+    .unwrap();
+    assert!(p3.dual_source());
+    assert_eq!(p3.output_mask(), 1);
+}
