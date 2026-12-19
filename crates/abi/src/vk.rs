@@ -282,6 +282,14 @@ pub struct PassDesc {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
+pub struct BlitRect {
+    /// `[x0, y0, x1, y1]`.
+    pub src_rect: [i32; 4],
+    pub dst_rect: [i32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
 pub struct BlitDesc {
     pub src_bo: Handle,
     pub src_offset: u64,
@@ -300,7 +308,9 @@ pub struct BlitDesc {
     pub dst_rect: [i32; 4],
     /// `0 = NEAREST, 1 = LINEAR`.
     pub filter: u32,
-    pub reserved: u32,
+    /// Additional batched rectangles sharing the same src/dst image, mip, and filter.
+    pub extra_count: u32,
+    pub extra_rects: *const BlitRect,
 }
 
 #[repr(C)]

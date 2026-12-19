@@ -60,7 +60,7 @@ fn validate_uncached(p: &Program) -> io::Result<()> {
     let Some(ordinary) = streams.checked_sub(clip) else {
         return Err(invalid("missing clip varying"));
     };
-    if streams > 3 || ordinary > 3 || p.flat_mask() >> ordinary != 0 {
+    if streams > 6 || ordinary > 6 || p.flat_mask() >> ordinary != 0 {
         return Err(invalid("invalid flat interpolation mask"));
     }
     if p.fast_scheduled() {

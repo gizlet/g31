@@ -48,8 +48,9 @@ impl Color {
             return BlendMode::Advanced(mode);
         }
         // Map any channel pair representable in Bifrost v7's native A+B*C
-        // fixed-function blender; keep all others in full-precision blend shaders.
-        if let Some(mode) = BlendMode::from_channels(self.rgb, self.alpha) {
+        // fixed-function blender (including scalar ConstantColor/ConstantAlpha);
+        // keep all others in full-precision blend shaders.
+        if let Some(mode) = BlendMode::from_channels_const(self.rgb, self.alpha, constant) {
             return mode;
         }
         BlendMode::Arithmetic(Arithmetic {

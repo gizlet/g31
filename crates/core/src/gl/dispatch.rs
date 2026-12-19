@@ -982,14 +982,11 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
         if count == 0 || location == -1 {
             return Ok(());
         }
-        if count != 1 {
-            return Err(INVALID_OPERATION);
-        }
         if data.is_null() {
             return Err(INVALID_VALUE);
         }
-        // SAFETY: the caller supplies one 4 by 4 float matrix for the call.
-        unsafe { ctx.uniform_matrix4_ptr(location, transpose != 0, data) }
+        // SAFETY: the caller supplies `count` 4 by 4 float matrices for the call.
+        unsafe { ctx.uniform_matrix4_ptr(location, count as usize, transpose != 0, data) }
     })
 }
 const EXTENSIONS_STR: &std::ffi::CStr =

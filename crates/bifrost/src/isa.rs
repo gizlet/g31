@@ -898,7 +898,7 @@ impl GraphicsOp {
             // Special varying zero, f32 vec2, center with clobber update.
             PointCoord => clause(34 << 25, FMA_NOP, 0x528a4, header | (8 << 18)),
             InterpolateFlat(slot) => {
-                if slot >= 3 {
+                if slot >= 6 {
                     return Err(Error::InvalidTarget);
                 }
                 // LD_VAR_FLAT_IMM has no offset operand. Function NONE
@@ -911,7 +911,7 @@ impl GraphicsOp {
                 )
             }
             InterpolateClip(slot) => {
-                if slot >= 3 {
+                if slot >= 6 {
                     return Err(Error::InvalidTarget);
                 }
                 clause(

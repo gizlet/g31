@@ -141,7 +141,7 @@ struct GenEmitter<'a> {
     /// For FS: declared varying index -> (hardware varying slot 0..3, lane offset 0..4).
     var_loc: Vec<Option<(u8, u8)>>,
     /// For FS: whether hardware varying slot `s` is flat-interpolated.
-    var_slot_flat: [bool; 3],
+    var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
     /// For FS: lookup index -> compacted sampler unit (0..4).
     lookup_unit: Vec<Option<u8>>,
     live_nodes: Vec<bool>,
@@ -152,7 +152,7 @@ struct GenEmitter<'a> {
     /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
     frag_coord_y_slot: Option<u8>,
     attr_done: [bool; 8],
-    var_done: [bool; 3],
+    var_done: [bool; MAX_GENERAL_FS_VARYINGS],
     lookup_done: [bool; MAX_GENERAL_LOOKUPS],
     /// Dead-lane register bits for in-flight texture lookups (cleared when any
     /// live lane of lookup `k` is materialized, avoiding WAW scoreboard stalls).
@@ -306,9 +306,11 @@ impl<'a> GenEmitter<'a> {
         }
         let mut vals = Vec::with_capacity(nodes.len());
         for &n in nodes {
-            let v = match self.shader.nodes[n] {
+            let expr = self.shader.nodes[n];
+            let v = match expr {
                 Expr::Literal(_, bits) => SrcVal::Lit(bits),
                 Expr::Input(_, slot @ 4..=59) => SrcVal::Push(self.push_map[usize::from(slot - 4)]),
+                _ if let Some(slot) = self.promoted_push_slot(expr) => SrcVal::Push(slot),
                 _ => {
                     let r = self.node_reg[n]
                         .ok_or(error(line, "branch/loop value missing register"))?;
@@ -3962,7 +3964,7 @@ fn build_general_stage(
     ubo_linked_word: Vec<u16>,
     packed_vs_varyings: &[PackedVarying],
     fs_var_loc: &[Option<(u8, u8)>],
-    fs_var_slot_flat: [bool; 3],
+    fs_var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
     vs_attr_hw_slot: &[Option<u8>],
     lookup_unit: &[Option<u8>],
     live_nodes: Vec<bool>,
@@ -4198,7 +4200,7 @@ fn build_general_stage(
             reserved_mask: if plan.needs_frag_pos { 1u64 << 59 } else { 0 },
             frag_coord_y_slot,
             attr_done: [false; 8],
-            var_done: [false; 3],
+            var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -4500,7 +4502,7 @@ fn build_general_idvs(
             ubuf_slots,
             attr_hw_slot: vs_attr_hw_slot.to_vec(),
             var_loc: Vec::new(),
-            var_slot_flat: [false; 3],
+            var_slot_flat: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_unit: Vec::new(),
             live_nodes: pos_live_base.clone(),
             rem_uses: pos_rem_base.clone(),
@@ -4509,7 +4511,7 @@ fn build_general_idvs(
             reserved_mask: (1u64 << 58) | (1u64 << 59),
             frag_coord_y_slot: None,
             attr_done: [false; 8],
-            var_done: [false; 3],
+            var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -4620,7 +4622,7 @@ fn build_general_idvs(
             ubuf_slots,
             attr_hw_slot: vs_attr_hw_slot.to_vec(),
             var_loc: Vec::new(),
-            var_slot_flat: [false; 3],
+            var_slot_flat: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_unit: Vec::new(),
             live_nodes: var_live_base.clone(),
             rem_uses: var_rem_base.clone(),
@@ -4629,7 +4631,7 @@ fn build_general_idvs(
             reserved_mask: 0,
             frag_coord_y_slot: None,
             attr_done: [false; 8],
-            var_done: [false; 3],
+            var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
@@ -5148,7 +5150,7 @@ pub(super) fn link_general(
     // interpolation into shared 4-lane hardware slots (e.g. vec3 + float -> 1 vec4).
     let mut fs_var_loc: Vec<Option<(u8, u8)>> = vec![None; fragment.general_varyings_in.len()];
     let mut packed_vs_varyings: Vec<PackedVarying> = Vec::new();
-    let mut fs_var_slot_flat = [false; 3];
+    let mut fs_var_slot_flat = [false; MAX_GENERAL_FS_VARYINGS];
     let mut first_varying_name: Option<String> = None;
     let mut flat_mask: u8 = 0;
     for (k, &(decl, cls)) in fragment.general_varyings_in.iter().enumerate() {
@@ -5184,8 +5186,8 @@ pub(super) fn link_general(
             fs_var_loc[k] = Some((slot_idx as u8, lane_off));
         } else {
             let hw_slot = packed_vs_varyings.len() as u8;
-            if hw_slot >= 3 {
-                return Err(error(decl.line, "more than 3 active varyings unsupported"));
+            if usize::from(hw_slot) >= MAX_GENERAL_FS_VARYINGS {
+                return Err(error(decl.line, "more than 5 active varyings unsupported"));
             }
             if decl.interpolation == Interpolation::Flat {
                 flat_mask |= 1 << hw_slot;
@@ -5386,7 +5388,7 @@ pub(super) fn link_general(
         vs_ubo_linked_word,
         &packed_vs_varyings,
         &[],
-        [false; 3],
+        [false; MAX_GENERAL_FS_VARYINGS],
         &vs_attr_hw_slot,
         &[],
         vs_live,

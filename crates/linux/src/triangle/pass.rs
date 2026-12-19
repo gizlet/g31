@@ -742,6 +742,7 @@ impl Device {
             && external.is_none()
             && mode == SampleMode::Single
             && fs_waits.is_empty()
+            && dst.buffer.storage_layout() == crate::StorageLayout::Linear
         {
             let mut bytes = initial;
             if dst.bgra {

@@ -69,7 +69,7 @@ struct Value {
     // A raw integer texel can be swizzled or named, but must reach a
     // legal float conversion before any floating-point arithmetic.
     class: Class,
-    idx: [usize; 16],
+    idx: [usize; 32],
     len: usize,
     // One column for scalars and vectors. A mat2 and a vec4 both have
     // four scalar nodes, so length alone cannot describe an operand.
@@ -81,7 +81,7 @@ impl Value {
     fn floats(len: usize, columns: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [0; 16],
+            idx: [0; 32],
             len,
             columns,
             struct_id: None,
@@ -90,7 +90,7 @@ impl Value {
     fn single(i: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [i; 16],
+            idx: [i; 32],
             len: 1,
             columns: 1,
             struct_id: None,
@@ -854,6 +854,42 @@ impl<'a> Reader<'a> {
             // frame per argument at the expression depth limit.
             self.p.take()?;
             self.math_call(t.text, depth, t.line)?
+        } else if t.text == "(" {
+            self.p.take()?;
+            let v = self.expr(0, depth + 1)?;
+            self.p.expect(")")?;
+            v
+        } else if t.text == "-" {
+            self.p.take()?;
+            if self.integer_texels() && self.p.eat("2147483648") {
+                let mut literal = Value::single(
+                    self.p
+                        .push(Expr::Literal(Type::U32, i32::MIN as u32), t.line)?,
+                );
+                literal.class = Class::Sint;
+                literal
+            } else {
+                let v = self.expr(7, depth + 1)?;
+                if v.class != Class::Float {
+                    let mut zero = Value::single(self.p.push(Expr::Literal(Type::U32, 0), t.line)?);
+                    zero.class = v.class;
+                    self.integer_binary("-", zero, v, t.line)?
+                } else {
+                    let mut result = v;
+                    let minus_one = self
+                        .p
+                        .push(Expr::Literal(Type::F32, (-1.0f32).to_bits()), t.line)?;
+                    for i in 0..v.len {
+                        result.idx[i] = match self.p.nodes[v.idx[i]] {
+                            Expr::Literal(Type::F32, bits) => self
+                                .p
+                                .push(Expr::Literal(Type::F32, bits ^ 0x8000_0000), t.line)?,
+                            _ => self.p.push(Expr::FMul(v.idx[i], minus_one), t.line)?,
+                        };
+                    }
+                    result
+                }
+            }
         } else {
             self.primary(depth)?
         };
@@ -982,6 +1018,7 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
+    #[inline(never)]
     fn primary(&mut self, depth: usize) -> Result<Value> {
         let t = self.p.take()?;
         Ok(match t.text {
@@ -1014,40 +1051,6 @@ impl<'a> Reader<'a> {
             "texelFetch" if self.profile == Profile::Sampled => self.buffer_fetch(t.line)?,
             "texture" | "texture2D" if self.profile == Profile::Sampled => {
                 self.sample(t.line, t.text == "texture", depth)?
-            }
-            "(" => {
-                let v = self.expr(0, depth + 1)?;
-                self.p.expect(")")?;
-                v
-            }
-            "-" => {
-                if self.integer_texels() && self.p.eat("2147483648") {
-                    let mut literal = Value::single(
-                        self.p
-                            .push(Expr::Literal(Type::U32, i32::MIN as u32), t.line)?,
-                    );
-                    literal.class = Class::Sint;
-                    return Ok(literal);
-                }
-                let v = self.expr(7, depth + 1)?;
-                if v.class != Class::Float {
-                    let mut zero = Value::single(self.p.push(Expr::Literal(Type::U32, 0), t.line)?);
-                    zero.class = v.class;
-                    return self.integer_binary("-", zero, v, t.line);
-                }
-                let mut result = v;
-                let minus_one = self
-                    .p
-                    .push(Expr::Literal(Type::F32, (-1.0f32).to_bits()), t.line)?;
-                for i in 0..v.len {
-                    result.idx[i] = match self.p.nodes[v.idx[i]] {
-                        Expr::Literal(Type::F32, bits) => self
-                            .p
-                            .push(Expr::Literal(Type::F32, bits ^ 0x80000000), t.line)?,
-                        _ => self.p.push(Expr::FMul(v.idx[i], minus_one), t.line)?,
-                    };
-                }
-                result
             }
             ty if width(ty).is_some() => {
                 self.constructor(width(ty).unwrap(), depth, t.line, Class::Float)?
@@ -1227,7 +1230,7 @@ impl<'a> Reader<'a> {
         }
         self.p.expect(")")?;
         if v.len == 1 {
-            v.idx = [v.idx[0]; 16];
+            v.idx = [v.idx[0]; 32];
             v.len = n;
         }
         if v.len != n {

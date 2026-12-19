@@ -514,14 +514,31 @@ unsafe fn image_copy<const RESOLVE: bool>(
             let mut target_mask = 0;
             let mut list = Vec::new();
             let mut rects = Vec::new();
+            let mut copy_mips = Vec::new();
             rects.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
+            copy_mips
+                .try_reserve_exact(regions.len())
+                .map_err(|_| OOM)?;
+            let use_afbc_blit = !RESOLVE
+                && (a.afbc || b.afbc)
+                && a.samples == Samples::TYPE_1
+                && !Arc::ptr_eq(a, b)
+                && matches!(
+                    a.format,
+                    vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+                )
+                && matches!(
+                    b.format,
+                    vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+                );
             for region in regions {
                 let r = region?;
                 let src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
+                let src_mip = r.src_subresource.mip_level;
                 let mip = r.dst_subresource.mip_level;
                 let extent = r.extent;
                 let dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
-                source_mask |= 1 << r.src_subresource.mip_level;
+                source_mask |= 1 << src_mip;
                 target_mask |= 1 << mip;
                 let region = GraphicsRegion {
                     src: [r.src_offset.x as u32, r.src_offset.y as u32],
@@ -532,7 +549,8 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     return Err(INVALID);
                 }
                 rects.push((mip, region));
-                if !RESOLVE {
+                copy_mips.push(src_mip);
+                if !RESOLVE && !use_afbc_blit {
                     for sample in 0..a.samples.as_raw() {
                         src.sample(a, sample).rows(
                             dst.sample(b, sample),
@@ -557,6 +575,50 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     stream
                         .graphics(graphics::Recorded::explicit_resolve_mip(a, b, r, mip))
                         .map_err(error)?;
+                }
+                Ok(())
+            } else if use_afbc_blit {
+                let mut batch: Option<graphics::vk_fast::RecordedBlit> = None;
+                for ((dst_mip, r), src_mip) in rects.into_iter().zip(copy_mips) {
+                    let srect = [
+                        r.src[0] as i32,
+                        r.src[1] as i32,
+                        (r.src[0] + r.extent[0]) as i32,
+                        (r.src[1] + r.extent[1]) as i32,
+                    ];
+                    let drect = [
+                        r.dst[0] as i32,
+                        r.dst[1] as i32,
+                        (r.dst[0] + r.extent[0]) as i32,
+                        (r.dst[1] + r.extent[1]) as i32,
+                    ];
+                    if let Some(cur) = batch.as_mut()
+                        && cur.src_mip == src_mip
+                        && cur.dst_mip == dst_mip
+                    {
+                        cur.extra_rects.push(g31_abi::vk::BlitRect {
+                            src_rect: srect,
+                            dst_rect: drect,
+                        });
+                        continue;
+                    }
+                    if let Some(prev) = batch.take() {
+                        stream.vk_blit(prev).map_err(error)?;
+                    }
+                    batch = Some(graphics::vk_fast::RecordedBlit {
+                        src: Arc::downgrade(a),
+                        src_mip,
+                        src_layout: old,
+                        dst: Arc::downgrade(b),
+                        dst_mip,
+                        src_rect: srect,
+                        dst_rect: drect,
+                        extra_rects: Vec::new(),
+                        filter: 0,
+                    });
+                }
+                if let Some(prev) = batch {
+                    stream.vk_blit(prev).map_err(error)?;
                 }
                 Ok(())
             } else {

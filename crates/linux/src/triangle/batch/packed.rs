@@ -361,7 +361,7 @@ impl Inputs {
         if p.is_general() {
             let attrs = p.general_attributes().len();
             let streams = p.general_streams();
-            return ((1..=8).contains(&attrs) && streams <= 3).then_some(Self::General {
+            return ((1..=8).contains(&attrs) && streams <= 6).then_some(Self::General {
                 attrs: attrs as u8,
                 streams,
             });

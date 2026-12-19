@@ -127,6 +127,7 @@ impl Op {
                         dst_mip: target_mip,
                         src_rect: src,
                         dst_rect: dst,
+                        extra_rects: Vec::new(),
                         filter: u32::from(self.filter == vk::Filter::LINEAR),
                     })
                     .map_err(error)?;

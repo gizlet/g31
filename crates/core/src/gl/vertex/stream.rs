@@ -328,12 +328,12 @@ pub(super) fn pass_tile_bounds(
     if ux0 >= ux1 || uy0 >= uy1 {
         return None;
     }
-    let tx0 = (ux0 as u32) >> 4;
-    let ty0 = (uy0 as u32) >> 4;
-    let tx1 = ((ux1 as u32) - 1) >> 4;
-    let ty1 = ((uy1 as u32) - 1) >> 4;
     let last_x = (size[0] - 1) >> 4;
     let last_y = (size[1] - 1) >> 4;
+    let tx0 = ((ux0 as u32) >> 4) & !1;
+    let ty0 = ((uy0 as u32) >> 4) & !1;
+    let tx1 = ((((ux1 as u32) - 1) >> 4) | 1).min(last_x);
+    let ty1 = ((((uy1 as u32) - 1) >> 4) | 1).min(last_y);
     if tx0 == 0 && ty0 == 0 && tx1 == last_x && ty1 == last_y {
         return None;
     }

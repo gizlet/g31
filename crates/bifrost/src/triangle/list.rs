@@ -85,9 +85,9 @@ impl Layout {
         Self::with_inputs(vertices, Inputs::Four)
     }
 
-    /// General `1..=8` vec4 attribute slots and `0..=3` smooth varying streams.
+    /// General `1..=8` vec4 attribute slots and `0..=6` smooth varying streams.
     pub fn general(vertices: usize, attrs: u8, streams: u8) -> Result<Self, Error> {
-        if !(1..=8).contains(&attrs) || streams > 3 {
+        if !(1..=8).contains(&attrs) || streams > 6 {
             return Err(Error::InvalidTarget);
         }
         Self::with_inputs(vertices, Inputs::General { attrs, streams })
@@ -146,8 +146,8 @@ impl Layout {
     fn varying_table(self) -> usize {
         match self.streams() {
             0 => OUTPUT_BUFFER,
-            3 => CLIP_BUFFERS,
-            _ => VARYING_BUFFERS,
+            1 | 2 => VARYING_BUFFERS,
+            _ => CLIP_BUFFERS,
         }
     }
     fn span(self) -> usize {
@@ -720,7 +720,7 @@ impl GeneralMeshLayout {
     ) -> Result<Self, Error> {
         let mask_valid = ((1u16 << attrs) - 1) as u8;
         if !(1..=8).contains(&attrs)
-            || streams > 3
+            || streams > 6
             || instances == 0
             || (inst_mask & !mask_valid) != 0
             || (instances == 1 && inst_mask != 0)
@@ -867,8 +867,8 @@ impl GeneralMeshLayout {
     fn varying_table(self) -> usize {
         match self.streams {
             0 => OUTPUT_BUFFER,
-            3 => CLIP_BUFFERS,
-            _ => VARYING_BUFFERS,
+            1 | 2 => VARYING_BUFFERS,
+            _ => CLIP_BUFFERS,
         }
     }
 

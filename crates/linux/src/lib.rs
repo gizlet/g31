@@ -164,6 +164,11 @@ struct Render {
     /// earlier JS0 completion so Panfrost `mmu->as_count` stays `<= 3` (avoiding
     /// `panfrost_mmu_as_get` `WARN_ON` while keeping JS0 and JS1 overlapped).
     slot_gate: submit::SlotGate,
+    /// Serializes a brand-new unfaulted `PANFROST_BO_HEAP`'s one-time initial
+    /// 2 MiB MMU page fault against concurrent submits, BO maps, and worker
+    /// unmaps (avoids Panfrost 7.x `panfrost_mmu_map_fault_addr` vs
+    /// `AS_COMMAND_FLUSH_PT` races that wedge `JS1` with `Soft-stop failed`).
+    heap_fault_gate: std::sync::RwLock<()>,
     mesh_arena: std::sync::Mutex<Vec<MeshSlab>>,
     linear_scratch: std::sync::Mutex<Option<Buffer>>,
     linear_pool: std::sync::OnceLock<BatchPool>,
@@ -221,6 +226,7 @@ impl Device {
                         progress: Default::default(),
                         syncobj_pool: Default::default(),
                         slot_gate: Default::default(),
+                        heap_fault_gate: std::sync::RwLock::new(()),
                         mesh_arena: Default::default(),
                         linear_scratch: Default::default(),
                         linear_pool: std::sync::OnceLock::new(),

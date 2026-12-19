@@ -380,7 +380,15 @@ impl FastCache {
                 dropped.push(guard.baked.remove(0));
             }
         }
-        drop(dropped);
+        if let Some(first) = dropped.first() {
+            let dev = first.heap.owner_device();
+            let _fault_guard = dev
+                .0
+                .heap_fault_gate
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            drop(dropped);
+        }
     }
 
     fn push_data(
@@ -478,7 +486,15 @@ impl FastCache {
                 }
             }
         }
-        drop(dropped);
+        if let Some(first) = dropped.first() {
+            let dev = first.owner_device();
+            let _fault_guard = dev
+                .0
+                .heap_fault_gate
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            drop(dropped);
+        }
     }
 
     fn purge(cache: &Mutex<Self>) -> bool {

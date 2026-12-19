@@ -8,10 +8,10 @@ use g31_compiler::graphics::{
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     Compare, DepthStencil, DepthTest, Device, Equation, Factor, Fence, Filter, GeneralMesh,
-    ImageWrite, ListDraw, MAX_PACKED_DRAWS, MrtColor, MrtOp, PreparedLists, Primitive, RasterDraw,
-    RasterState, RenderOp, SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest,
-    StorageLayout, TextureCharge, TextureFormat, Triangle, Wrap, afbc_tiled_layout,
-    utiled_texture_bytes,
+    ImageWrite, ListDraw, ListSubmitOpts, MAX_PACKED_DRAWS, MrtColor, MrtOp, PreparedLists,
+    Primitive, RasterDraw, RasterState, RenderOp, SampledImage, Sampler, SamplerParams, Status,
+    StencilOp, StencilTest, StorageLayout, TextureCharge, TextureFormat, Triangle, TriangleArrays,
+    Wrap, afbc_tiled_layout, color_preload_program, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -31,12 +31,21 @@ const MESH_CACHE_CAP: usize = 64;
 const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
 
 const VK_FMT_R8_UNORM: u32 = 9;
+const VK_FMT_R8_SNORM: u32 = 10;
 const VK_FMT_R8G8_UNORM: u32 = 16;
+const VK_FMT_R8G8_SNORM: u32 = 17;
 const VK_FMT_R8G8B8A8_UNORM: u32 = 37;
+const VK_FMT_R8G8B8A8_SNORM: u32 = 38;
 const VK_FMT_R8G8B8A8_SRGB: u32 = 43;
 const VK_FMT_B8G8R8A8_UNORM: u32 = 44;
+const VK_FMT_R16_UNORM: u32 = 70;
+const VK_FMT_R16_SNORM: u32 = 71;
 const VK_FMT_R16_SFLOAT: u32 = 76;
+const VK_FMT_R16G16_UNORM: u32 = 77;
+const VK_FMT_R16G16_SNORM: u32 = 78;
 const VK_FMT_R16G16_SFLOAT: u32 = 83;
+const VK_FMT_R16G16B16A16_UNORM: u32 = 91;
+const VK_FMT_R16G16B16A16_SNORM: u32 = 92;
 const VK_FMT_R16G16B16A16_SFLOAT: u32 = 97;
 const VK_FMT_R32_UINT: u32 = 98;
 const VK_FMT_R32_SINT: u32 = 99;
@@ -950,14 +959,20 @@ fn resolve_draw_texture(
 
 fn attr_size(fmt: u32) -> io::Result<usize> {
     Ok(match fmt {
-        VK_FMT_R8_UNORM => 1,
-        VK_FMT_R8G8_UNORM | VK_FMT_R16_SFLOAT => 2,
+        VK_FMT_R8_UNORM | VK_FMT_R8_SNORM => 1,
+        VK_FMT_R8G8_UNORM | VK_FMT_R8G8_SNORM | VK_FMT_R16_UNORM | VK_FMT_R16_SNORM
+        | VK_FMT_R16_SFLOAT => 2,
         VK_FMT_R8G8B8A8_UNORM
+        | VK_FMT_R8G8B8A8_SNORM
+        | VK_FMT_R16G16_UNORM
+        | VK_FMT_R16G16_SNORM
         | VK_FMT_R16G16_SFLOAT
         | VK_FMT_R32_UINT
         | VK_FMT_R32_SINT
         | VK_FMT_R32_SFLOAT => 4,
-        VK_FMT_R16G16B16A16_SFLOAT
+        VK_FMT_R16G16B16A16_UNORM
+        | VK_FMT_R16G16B16A16_SNORM
+        | VK_FMT_R16G16B16A16_SFLOAT
         | VK_FMT_R32G32_UINT
         | VK_FMT_R32G32_SINT
         | VK_FMT_R32G32_SFLOAT => 8,
@@ -1025,13 +1040,63 @@ fn decode_attr_bytes(fmt: u32, src: &[u8], is_int: bool) -> [u8; 16] {
         VK_FMT_R8_UNORM => {
             put_f(&mut out, 0, f32::from(src[0]) / 255.0);
         }
+        VK_FMT_R8_SNORM => {
+            put_f(&mut out, 0, (f32::from(src[0] as i8) / 127.0).max(-1.0));
+        }
         VK_FMT_R8G8_UNORM => {
             put_f(&mut out, 0, f32::from(src[0]) / 255.0);
             put_f(&mut out, 1, f32::from(src[1]) / 255.0);
         }
+        VK_FMT_R8G8_SNORM => {
+            put_f(&mut out, 0, (f32::from(src[0] as i8) / 127.0).max(-1.0));
+            put_f(&mut out, 1, (f32::from(src[1] as i8) / 127.0).max(-1.0));
+        }
         VK_FMT_R8G8B8A8_UNORM => {
             for (i, &byte) in src.iter().take(4).enumerate() {
                 put_f(&mut out, i, f32::from(byte) / 255.0);
+            }
+        }
+        VK_FMT_R8G8B8A8_SNORM => {
+            for (i, &byte) in src.iter().take(4).enumerate() {
+                put_f(&mut out, i, (f32::from(byte as i8) / 127.0).max(-1.0));
+            }
+        }
+        VK_FMT_R16_UNORM => {
+            put_f(
+                &mut out,
+                0,
+                f32::from(u16::from_le_bytes([src[0], src[1]])) / 65535.0,
+            );
+        }
+        VK_FMT_R16_SNORM => {
+            put_f(
+                &mut out,
+                0,
+                (f32::from(i16::from_le_bytes([src[0], src[1]])) / 32767.0).max(-1.0),
+            );
+        }
+        VK_FMT_R16G16_UNORM => {
+            for i in 0..2 {
+                let v = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                put_f(&mut out, i, f32::from(v) / 65535.0);
+            }
+        }
+        VK_FMT_R16G16_SNORM => {
+            for i in 0..2 {
+                let v = i16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                put_f(&mut out, i, (f32::from(v) / 32767.0).max(-1.0));
+            }
+        }
+        VK_FMT_R16G16B16A16_UNORM => {
+            for i in 0..4 {
+                let v = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                put_f(&mut out, i, f32::from(v) / 65535.0);
+            }
+        }
+        VK_FMT_R16G16B16A16_SNORM => {
+            for i in 0..4 {
+                let v = i16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
+                put_f(&mut out, i, (f32::from(v) / 32767.0).max(-1.0));
             }
         }
         _ => {}
@@ -1116,13 +1181,14 @@ fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
         dst: map_factor(b.dst_a),
         equation: map_blend_op(b.op_a),
     };
-    if let Some(mode) = BlendMode::from_channels(rgb, alpha) {
+    let const_bits = constants.map(|v| v.clamp(0.0, 1.0).to_bits());
+    if let Some(mode) = BlendMode::from_channels_const(rgb, alpha, const_bits) {
         return mode;
     }
     BlendMode::Arithmetic(Arithmetic {
         rgb,
         alpha,
-        constant: constants.map(|v| v.clamp(0.0, 1.0).to_bits()),
+        constant: const_bits,
     })
 }
 
@@ -2442,54 +2508,53 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     let sh = b.src_height as f32;
     let dw = b.dst_width as f32;
     let dh = b.dst_height as f32;
-    let u0 = b.src_rect[0] as f32 / sw;
-    let v0 = b.src_rect[1] as f32 / sh;
-    let u1 = b.src_rect[2] as f32 / sw;
-    let v1 = b.src_rect[3] as f32 / sh;
-    let x0 = b.dst_rect[0] as f32 / dw * 2.0 - 1.0;
-    let y0 = b.dst_rect[1] as f32 / dh * 2.0 - 1.0;
-    let x1 = b.dst_rect[2] as f32 / dw * 2.0 - 1.0;
-    let y1 = b.dst_rect[3] as f32 / dh * 2.0 - 1.0;
-    let pts = [
-        [[x0, y0], [x1, y0], [x0, y1]],
-        [[x1, y0], [x1, y1], [x0, y1]],
-    ];
-    let uvs = [
-        [[u0, v0], [u1, v0], [u0, v1]],
-        [[u1, v0], [u1, v1], [u0, v1]],
-    ];
-    let dst_size = [b.dst_width, b.dst_height];
-    let ops: [RenderOp<'_>; 2] = [0, 1].map(|i| {
-        RenderOp::Draw(RasterDraw {
-            extra: None,
-            occlusion: None,
-            draw: BatchDraw {
-                program: prog,
-                uniforms: &[],
-                triangle: Triangle {
-                    size: dst_size,
-                    stride: b.dst_stride,
-                    clear: [0; 4],
-                    points: pts[i],
-                    color: [0; 4],
-                },
-            },
-            state: RasterState {
-                uv: Some(uvs[i]),
-                ..RasterState::default()
-            },
-            texture: Some(&view),
-        })
-    });
-    let full = b.dst_rect[0].min(b.dst_rect[2]) == 0
-        && b.dst_rect[1].min(b.dst_rect[3]) == 0
-        && b.dst_rect[0].max(b.dst_rect[2]) == b.dst_width as i32
-        && b.dst_rect[1].max(b.dst_rect[3]) == b.dst_height as i32;
-    let load = if full {
-        ColorLoad::Clear([0; 4])
+    let extra_rects: &[abi::BlitRect] = if b.extra_count > 0 {
+        if b.extra_rects.is_null() || !b.extra_rects.is_aligned() || b.extra_count > 4096 {
+            return Err(inv());
+        }
+        // SAFETY: caller supplies `extra_count` valid `BlitRect` items.
+        unsafe { std::slice::from_raw_parts(b.extra_rects, b.extra_count as usize) }
     } else {
-        ColorLoad::Keep
+        &[]
     };
+    let n_rects = 1 + extra_rects.len();
+    let mut pts: Vec<[[f32; 2]; 3]> = Vec::with_capacity(n_rects * 2);
+    let mut uvs: Vec<[[f32; 2]; 3]> = Vec::with_capacity(n_rects * 2);
+    let mut ux0 = i32::MAX;
+    let mut uy0 = i32::MAX;
+    let mut ux1 = i32::MIN;
+    let mut uy1 = i32::MIN;
+    let mut any_full = false;
+    let mut push_rect = |sr: [i32; 4], dr: [i32; 4]| {
+        let u0 = sr[0] as f32 / sw;
+        let v0 = sr[1] as f32 / sh;
+        let u1 = sr[2] as f32 / sw;
+        let v1 = sr[3] as f32 / sh;
+        let x0 = dr[0] as f32 / dw * 2.0 - 1.0;
+        let y0 = dr[1] as f32 / dh * 2.0 - 1.0;
+        let x1 = dr[2] as f32 / dw * 2.0 - 1.0;
+        let y1 = dr[3] as f32 / dh * 2.0 - 1.0;
+        pts.push([[x0, y0], [x1, y0], [x0, y1]]);
+        pts.push([[x1, y0], [x1, y1], [x0, y1]]);
+        uvs.push([[u0, v0], [u1, v0], [u0, v1]]);
+        uvs.push([[u1, v0], [u1, v1], [u0, v1]]);
+        let rx0 = dr[0].min(dr[2]);
+        let ry0 = dr[1].min(dr[3]);
+        let rx1 = dr[0].max(dr[2]);
+        let ry1 = dr[1].max(dr[3]);
+        ux0 = ux0.min(rx0);
+        uy0 = uy0.min(ry0);
+        ux1 = ux1.max(rx1);
+        uy1 = uy1.max(ry1);
+        if rx0 <= 0 && ry0 <= 0 && rx1 >= b.dst_width as i32 && ry1 >= b.dst_height as i32 {
+            any_full = true;
+        }
+    };
+    push_rect(b.src_rect, b.dst_rect);
+    for er in extra_rects {
+        push_rect(er.src_rect, er.dst_rect);
+    }
+    let dst_size = [b.dst_width, b.dst_height];
     let target = ColorAttachment {
         buffer: dst_bo,
         size: dst_size,
@@ -2517,17 +2582,134 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     }
     let wait_refs: Vec<&Fence> = waits.iter().collect();
     let pooled = session.device.with_batch_pool(&session.pool);
-    match pooled.render_pass_streamed_chained(
-        target,
-        b.dst_offset,
-        load,
-        &ops,
-        None,
-        false,
-        &[],
-        &wait_refs,
-        &st.active_writes,
-    ) {
+    // Pack all sub-rect quads into ONE single render pass (with 32x32-aligned
+    // tile_bounds for partial Keep copies) to eliminate per-rect pass/AFBC overhead.
+    let mut submitted = None;
+    if b.dst_format != VK_FMT_R16G16_SFLOAT && b.dst_offset <= u64::from(u32::MAX) {
+        const FULL_TRI_PTS: [[[f32; 2]; 3]; 1] = [[[-1., -1.], [3., -1.], [-1., 3.]]];
+        const FULL_TRI_UV: [[[f32; 2]; 3]; 1] = [[[0., 0.], [2., 0.], [0., 2.]]];
+        let preload_view = if !any_full {
+            Some(target.load_view(&session.device, b.dst_offset as u32)?)
+        } else {
+            None
+        };
+        let mut draws: Vec<ListDraw<'_>> = Vec::with_capacity(2);
+        if let Some(pv) = preload_view.as_ref() {
+            let pprog = color_preload_program()?;
+            draws.push(ListDraw::Arrays(TriangleArrays {
+                program: pprog,
+                uniforms: &[],
+                texture: Some(pv),
+                state: RasterState::default(),
+                per_instance: 1,
+                points: &FULL_TRI_PTS,
+                z: None,
+                uv: Some(&FULL_TRI_UV),
+                colors: None,
+                extra: None,
+            }));
+        }
+        draws.push(ListDraw::Arrays(TriangleArrays {
+            program: prog,
+            uniforms: &[],
+            texture: Some(&view),
+            state: RasterState::default(),
+            per_instance: pts.len(),
+            points: &pts,
+            z: None,
+            uv: Some(&uvs),
+            colors: None,
+            extra: None,
+        }));
+        if let Ok(Some(batch)) =
+            PreparedLists::prepare_draws(dst_size, b.dst_stride, [0; 4], &draws, false)
+        {
+            let tile_bounds = if !any_full {
+                let last_x = b.dst_width.saturating_sub(1) / 16;
+                let last_y = b.dst_height.saturating_sub(1) / 16;
+                let cx0 = ux0.clamp(0, b.dst_width as i32) as u32;
+                let cy0 = uy0.clamp(0, b.dst_height as i32) as u32;
+                let cx1 = ux1.clamp(0, b.dst_width as i32) as u32;
+                let cy1 = uy1.clamp(0, b.dst_height as i32) as u32;
+                if cx0 < cx1 && cy0 < cy1 {
+                    let tx0 = (cx0 / 16) & !1;
+                    let ty0 = (cy0 / 16) & !1;
+                    let tx1 = (((cx1 - 1) / 16) | 1).min(last_x);
+                    let ty1 = (((cy1 - 1) / 16) | 1).min(last_y);
+                    (tx0 > 0 || ty0 > 0 || tx1 < last_x || ty1 < last_y)
+                        .then_some([tx0, ty0, tx1, ty1])
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            submitted = Some(pooled.submit_lists_deferred_waits_opts(
+                batch,
+                target,
+                b.dst_offset,
+                None,
+                &[],
+                &wait_refs,
+                None,
+                &st.active_writes,
+                None,
+                ListSubmitOpts {
+                    store_zs: false,
+                    allow_crc: any_full,
+                    tile_bounds,
+                },
+            ));
+        }
+    }
+    let fence_res = match submitted {
+        Some(r) => r,
+        None => {
+            let load = if any_full {
+                ColorLoad::Clear([0; 4])
+            } else {
+                ColorLoad::Keep
+            };
+            let ops: Vec<RenderOp<'_>> = pts
+                .iter()
+                .zip(&uvs)
+                .map(|(&p, &u)| {
+                    RenderOp::Draw(RasterDraw {
+                        extra: None,
+                        occlusion: None,
+                        draw: BatchDraw {
+                            program: prog,
+                            uniforms: &[],
+                            triangle: Triangle {
+                                size: dst_size,
+                                stride: b.dst_stride,
+                                clear: [0; 4],
+                                points: p,
+                                color: [0; 4],
+                            },
+                        },
+                        state: RasterState {
+                            uv: Some(u),
+                            ..RasterState::default()
+                        },
+                        texture: Some(&view),
+                    })
+                })
+                .collect();
+            pooled.render_pass_streamed_chained(
+                target,
+                b.dst_offset,
+                load,
+                &ops,
+                None,
+                false,
+                &[],
+                &wait_refs,
+                &st.active_writes,
+            )
+        }
+    };
+    match fence_res {
         Ok(fence) => {
             st.record_fence(fence, &[src_res, dst_res]);
             Ok(())

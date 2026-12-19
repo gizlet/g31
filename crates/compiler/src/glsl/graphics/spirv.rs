@@ -29,6 +29,7 @@ enum Ty {
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
 enum Place {
     Input,
     Draw(u8),

@@ -151,7 +151,7 @@ fn fixed_function_blend_matches_factor_equations() {
                     AdditiveOpaque => src,
                     ReplaceAdditiveAlpha if shift == 0 => src,
                     ReplaceAdditiveAlpha => src + dst,
-                    Fixed(..) => unreachable!("named fixed-function cases only"),
+                    Fixed(..) | FixedConst(..) => unreachable!("named fixed-function cases only"),
                     Logic(_) | Arithmetic(_) | Advanced(_) => {
                         unreachable!("fixed-function cases only")
                     }

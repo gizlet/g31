@@ -699,8 +699,8 @@ impl<'a> Reader<'a> {
             };
             let fname = self.language.identifier(&mut self.p)?;
             self.p.expect(";")?;
-            if offset + width > 16 {
-                return Err(error(fty.line, "struct exceeds 16 scalar components"));
+            if offset + width > 32 {
+                return Err(error(fty.line, "struct exceeds 32 scalar components"));
             }
             fields.push(StructField {
                 name: fname,
@@ -2789,6 +2789,9 @@ impl<'a> Reader<'a> {
 
     fn general_unary(&mut self, depth: usize) -> Result<Value> {
         let t = self.p.current();
+        if depth >= MAX_DEPTH {
+            return Err(error(t.line, "expression nesting limit"));
+        }
         let mut val = if t.text == "!" {
             self.p.take()?;
             let v = self.general_unary(depth + 1)?;
@@ -2836,6 +2839,11 @@ impl<'a> Reader<'a> {
                 }
                 result
             }
+        } else if t.text == "(" {
+            self.p.take()?;
+            let v = self.general_expr(0, depth + 1)?;
+            self.p.expect(")")?;
+            v
         } else {
             self.general_primary(depth)?
         };
@@ -2972,6 +2980,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    #[inline(never)]
     fn general_primary(&mut self, depth: usize) -> Result<Value> {
         let t = self.p.current();
         if math::builtin(t.text)

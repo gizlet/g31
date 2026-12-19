@@ -503,7 +503,7 @@ fn batch_graph(
             return Err(invalid("invalid primitive invocation or vertex range"));
         }
         let smooth = streams > 0;
-        if streams > 3
+        if streams > 6
             || (ptr(g, 456) >> 48) as usize != outputs
             || (ptr(g, 520) >> 48) as usize != streams
         {
@@ -511,7 +511,7 @@ fn batch_graph(
         }
         let table = if size_output
             || program.is_some_and(|p| p.clip_distance_mask() != 0)
-            || streams == 3
+            || streams >= 3
         {
             triangle::CLIP_BUFFERS
         } else if smooth {

@@ -211,6 +211,29 @@ impl SlotGate {
         }
         self.wake.notify_one();
     }
+
+    /// Wait for all previously submitted GPU work tracked by `SlotGate` to
+    /// retire so an unfaulted `PANFROST_BO_HEAP` completes its one-time 2 MiB
+    /// MMU fault with the GPU otherwise quiescent. Caller holds
+    /// `heap_fault_gate.write()`, so no new submitters can enter concurrently.
+    fn drain(&self) {
+        loop {
+            let pending: Vec<Fence> = {
+                let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                while s.submitting > 0 {
+                    s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                }
+                s.active.retain(|f| f.status() == Status::Active);
+                if s.active.is_empty() {
+                    return;
+                }
+                s.active.iter().cloned().collect()
+            };
+            for f in pending {
+                let _ = f.wait(Duration::from_secs(5));
+            }
+        }
+    }
 }
 
 fn acquire_syncobj(device: &Device) -> io::Result<u32> {
@@ -1811,6 +1834,29 @@ impl Device {
             requirements: 1,
             ..Default::default()
         };
+        let fresh_heap = buffers
+            .iter()
+            .find(|b| b.is_heap() && !b.is_heap_warm())
+            .cloned();
+        let (_fault_read, _fault_write) = if fresh_heap.is_some() {
+            let w = self
+                .0
+                .heap_fault_gate
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            self.0.slot_gate.drain();
+            (None, Some(w))
+        } else {
+            (
+                Some(
+                    self.0
+                        .heap_fault_gate
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner()),
+                ),
+                None,
+            )
+        };
         let mut stack_locks: [Option<_>; 16] = std::array::from_fn(|_| None);
         let mut heap_locks = Vec::new();
         if buffers.len() <= stack_locks.len() {
@@ -1928,6 +1974,17 @@ impl Device {
             export_attempts: 0,
         };
         progress.enqueue_quiet(pending)?;
+        if let Some(heap_bo) = fresh_heap {
+            // Complete this brand-new `PANFROST_BO_HEAP`'s one-time 2 MiB MMU
+            // page fault while holding `_fault_write` so concurrent submits,
+            // CREATE_BO maps, and worker GEM_CLOSE unmaps cannot race with
+            // `panfrost_mmu_map_fault_addr`.
+            if fence.wait(Duration::from_secs(5)).is_ok() {
+                heap_bo.mark_heap_warm();
+            }
+        }
+        drop(_fault_write);
+        drop(_fault_read);
         Ok(fence)
     }
 
@@ -2027,6 +2084,34 @@ impl Device {
                 &pending.buffers,
             )
         });
+        let fresh_heap = if stage == Stage::VertexTiler {
+            pending
+                .buffers
+                .iter()
+                .find(|b| b.is_heap() && !b.is_heap_warm())
+                .cloned()
+        } else {
+            None
+        };
+        let (_fault_read, _fault_write) = if fresh_heap.is_some() {
+            let w = self
+                .0
+                .heap_fault_gate
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            self.0.slot_gate.drain();
+            (None, Some(w))
+        } else {
+            (
+                Some(
+                    self.0
+                        .heap_fault_gate
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner()),
+                ),
+                None,
+            )
+        };
         // Hold map locks in handle order so a CPU transfer cannot start
         // between its WAIT_BO check and the job entering the reservation.
         let locks = pending
@@ -2084,6 +2169,13 @@ impl Device {
         drop(spare);
         pending.file = fence.export().ok();
         progress.enqueue(pending)?;
+        if let Some(heap_bo) = fresh_heap
+            && fence.wait(Duration::from_secs(5)).is_ok()
+        {
+            heap_bo.mark_heap_warm();
+        }
+        drop(_fault_write);
+        drop(_fault_read);
         Ok(fence)
     }
 }
@@ -2297,6 +2389,7 @@ pub(crate) mod faults {
             progress: Default::default(),
             syncobj_pool: Default::default(),
             slot_gate: Default::default(),
+            heap_fault_gate: std::sync::RwLock::new(()),
             mesh_arena: Default::default(),
             linear_scratch: Default::default(),
             linear_pool: std::sync::OnceLock::new(),

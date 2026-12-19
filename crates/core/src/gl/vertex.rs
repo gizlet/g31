@@ -3596,7 +3596,7 @@ fn submit_bound_with(
                     None,
                     stream::Preload {
                         color: preload_color.as_ref(),
-                        color_scissor: tile_clip.map(|(sc, _)| sc),
+                        color_scissor: None,
                         depth_only: preload_depth.as_ref(),
                         depth_full: full_zs_restore,
                     },

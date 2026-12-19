@@ -473,7 +473,7 @@ fn execute_fbo_work(
             Some(&work.rasters),
             stream::Preload {
                 color: preload_color.as_ref(),
-                color_scissor: tile_clip.map(|(sc, _)| sc),
+                color_scissor: None,
                 depth_only: preload_depth.as_ref(),
                 depth_full: work.full_zs_restore,
             },

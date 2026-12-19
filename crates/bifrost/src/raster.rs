@@ -213,6 +213,10 @@ pub enum BlendMode {
     ReplaceAdditiveAlpha,
     /// General Bifrost v7 fixed-function `A + B*C` 12-bit channel encodings `(rgb, alpha)`.
     Fixed(u16, u16),
+    /// Fixed-function `A + B*C` equation with a scalar 16-bit UNORM blend
+    /// constant in Bifrost v7 `Blend` Word 0 bits `16..31` (RGBA8 tilebuffer:
+    /// `(c * 65280.0).round() as u16`).
+    FixedConst(u16, u16, u16),
     Logic(LogicOp),
     Arithmetic(Arithmetic),
     Advanced(Advanced),
@@ -243,7 +247,13 @@ impl BlendMode {
         const C_DST: u16 = 3;
         const C_SA: u16 = 5;
         const C_DA: u16 = 6;
-        let bits = match (ch.equation, ch.src, ch.dst) {
+        const C_CONST: u16 = 7;
+        let norm = |f: crate::blend::Factor| match f {
+            ConstantAlpha => ConstantColor,
+            OneMinusConstantAlpha => OneMinusConstantColor,
+            other => other,
+        };
+        let bits = match (ch.equation, norm(ch.src), norm(ch.dst)) {
             (Add | Subtract | ReverseSubtract, Zero, Zero) => {
                 pack(A_ZERO, false, B_SRC, false, C_ZERO, false)
             }
@@ -312,16 +322,157 @@ impl BlendMode {
             (ReverseSubtract, SrcAlpha, One) => pack(A_DST, false, B_SRC, true, C_SA, false), // D - S*As
             (Subtract, One, SrcAlpha) => pack(A_SRC, false, B_DST, true, C_SA, false), // S - D*As
             (ReverseSubtract, One, SrcAlpha) => pack(A_SRC, true, B_DST, false, C_SA, false), // -S + D*As
+            (Add | Subtract, ConstantColor, Zero) => {
+                pack(A_ZERO, false, B_SRC, false, C_CONST, false)
+            }
+            (Add | Subtract, OneMinusConstantColor, Zero) => {
+                pack(A_ZERO, false, B_SRC, false, C_CONST, true)
+            }
+            (Add | ReverseSubtract, Zero, ConstantColor) => {
+                pack(A_ZERO, false, B_DST, false, C_CONST, false)
+            }
+            (Add | ReverseSubtract, Zero, OneMinusConstantColor) => {
+                pack(A_ZERO, false, B_DST, false, C_CONST, true)
+            }
+            (Add, ConstantColor, One) => pack(A_DST, false, B_SRC, false, C_CONST, false),
+            (Add, OneMinusConstantColor, One) => pack(A_DST, false, B_SRC, false, C_CONST, true),
+            (Add, One, ConstantColor) => pack(A_SRC, false, B_DST, false, C_CONST, false),
+            (Add, One, OneMinusConstantColor) => pack(A_SRC, false, B_DST, false, C_CONST, true),
+            (Add, ConstantColor, OneMinusConstantColor) => {
+                pack(A_DST, false, B_SUB, false, C_CONST, false)
+            }
+            (Add, OneMinusConstantColor, ConstantColor) => {
+                pack(A_SRC, false, B_SUB, true, C_CONST, false)
+            }
+            (Subtract, ConstantColor, One) => pack(A_DST, true, B_SRC, false, C_CONST, false),
+            (ReverseSubtract, ConstantColor, One) => {
+                pack(A_DST, false, B_SRC, true, C_CONST, false)
+            }
+            (Subtract, One, ConstantColor) => pack(A_SRC, false, B_DST, true, C_CONST, false),
+            (ReverseSubtract, One, ConstantColor) => {
+                pack(A_SRC, true, B_DST, false, C_CONST, false)
+            }
+            (Subtract, OneMinusConstantColor, One) => {
+                pack(A_DST, true, B_SRC, false, C_CONST, true)
+            }
+            (ReverseSubtract, OneMinusConstantColor, One) => {
+                pack(A_DST, false, B_SRC, true, C_CONST, true)
+            }
+            (Subtract, One, OneMinusConstantColor) => {
+                pack(A_SRC, false, B_DST, true, C_CONST, true)
+            }
+            (ReverseSubtract, One, OneMinusConstantColor) => {
+                pack(A_SRC, true, B_DST, false, C_CONST, true)
+            }
             _ => return None,
         };
         Some(bits)
     }
 
     /// Resolve a separate RGB/alpha blend equation to a canonical fixed-function
-    /// `BlendMode` when expressible in Bifrost v7's `A + B*C` unit.
+    /// `BlendMode` when expressible in Bifrost v7's `A + B*C` unit without a
+    /// blend constant.
     pub fn from_channels(rgb: crate::blend::Channel, alpha: crate::blend::Channel) -> Option<Self> {
+        let uses_const = |ch: crate::blend::Channel| {
+            use crate::blend::Factor::*;
+            matches!(
+                ch.src,
+                ConstantColor | OneMinusConstantColor | ConstantAlpha | OneMinusConstantAlpha
+            ) || matches!(
+                ch.dst,
+                ConstantColor | OneMinusConstantColor | ConstantAlpha | OneMinusConstantAlpha
+            )
+        };
+        if uses_const(rgb) || uses_const(alpha) {
+            return None;
+        }
+        Self::pack_fixed(rgb, alpha, None)
+    }
+
+    /// Resolve a separate RGB/alpha blend equation (including scalar
+    /// `ConstantColor`/`ConstantAlpha`) to a fixed-function `BlendMode`.
+    /// Folds exact `0.0`/`1.0` constant lanes and packs a single homogeneous
+    /// scalar constant into Bifrost v7's 16-bit hardware `Blend Constant`.
+    pub fn from_channels_const(
+        mut rgb: crate::blend::Channel,
+        mut alpha: crate::blend::Channel,
+        constant_bits: [u32; 4],
+    ) -> Option<Self> {
+        use crate::blend::Factor::*;
+        let c = constant_bits.map(f32::from_bits);
+        let mut scalar: Option<f32> = None;
+        let mut record = |v: f32| -> Option<()> {
+            if !v.is_finite() {
+                return None;
+            }
+            let vc = v.clamp(0.0, 1.0);
+            match scalar {
+                Some(prev) if prev.to_bits() != vc.to_bits() => None,
+                Some(_) => Some(()),
+                None => {
+                    scalar = Some(vc);
+                    Some(())
+                }
+            }
+        };
+        let mut fold = |f: &mut crate::blend::Factor, is_alpha: bool| -> Option<()> {
+            match *f {
+                ConstantColor | OneMinusConstantColor if !is_alpha => {
+                    if !c[0].is_finite() || !c[1].is_finite() || !c[2].is_finite() {
+                        return None;
+                    }
+                    let c0 = c[0].clamp(0.0, 1.0);
+                    let c1 = c[1].clamp(0.0, 1.0);
+                    let c2 = c[2].clamp(0.0, 1.0);
+                    if c0.to_bits() != c1.to_bits() || c1.to_bits() != c2.to_bits() {
+                        return None;
+                    }
+                    let inv = *f == OneMinusConstantColor;
+                    if c0 == 0.0 {
+                        *f = if inv { One } else { Zero };
+                    } else if c0 == 1.0 {
+                        *f = if inv { Zero } else { One };
+                    } else {
+                        record(c0)?;
+                    }
+                }
+                ConstantColor | OneMinusConstantColor | ConstantAlpha | OneMinusConstantAlpha => {
+                    if !c[3].is_finite() {
+                        return None;
+                    }
+                    let ca = c[3].clamp(0.0, 1.0);
+                    let inv = matches!(*f, OneMinusConstantColor | OneMinusConstantAlpha);
+                    if ca == 0.0 {
+                        *f = if inv { One } else { Zero };
+                    } else if ca == 1.0 {
+                        *f = if inv { Zero } else { One };
+                    } else {
+                        record(ca)?;
+                    }
+                }
+                _ => {}
+            }
+            Some(())
+        };
+        fold(&mut rgb.src, false)?;
+        fold(&mut rgb.dst, false)?;
+        fold(&mut alpha.src, true)?;
+        fold(&mut alpha.dst, true)?;
+        let const_u16 = scalar.map(|v| (v * 65280.0).round() as u16);
+        Self::pack_fixed(rgb, alpha, const_u16)
+    }
+
+    fn pack_fixed(
+        rgb: crate::blend::Channel,
+        alpha: crate::blend::Channel,
+        const_u16: Option<u16>,
+    ) -> Option<Self> {
         let r = Self::fixed_channel(rgb)?;
         let a = Self::fixed_channel(alpha)?;
+        let uses_c = ((r >> 8) & 7) == 7 || ((a >> 8) & 7) == 7;
+        if uses_c {
+            return Some(Self::FixedConst(r, a, const_u16?));
+        }
         Some(match (r, a) {
             (0x122, 0x122) => Self::Replace,
             (0x503, 0x503) => Self::SrcAlpha,
@@ -343,7 +494,7 @@ impl BlendMode {
     /// True if a fixed-function `BlendMode` samples destination alpha (C = 6),
     /// which requires implicit alpha = 1.0 on opaque XRGB/XBGR surfaces.
     pub fn reads_dst_alpha(self) -> bool {
-        matches!(self, Self::Fixed(r, a) if ((r >> 8) & 7) == 6 || ((a >> 8) & 7) == 6)
+        matches!(self, Self::Fixed(r, a) | Self::FixedConst(r, a, _) if ((r >> 8) & 7) == 6 || ((a >> 8) & 7) == 6)
     }
     fn equation(self, mask: u8) -> u32 {
         // A + B*C. The low 12 bits apply to RGB and the next 12 to A.
@@ -359,7 +510,9 @@ impl BlendMode {
             Self::SrcAlphaOpaque => (0x503, 0x122),
             Self::AdditiveOpaque => (0x932, 0x122),
             Self::ReplaceAdditiveAlpha => (0x122, 0x932),
-            Self::Fixed(rgb, alpha) => (u32::from(rgb & 0x0fff), u32::from(alpha & 0x0fff)),
+            Self::Fixed(rgb, alpha) | Self::FixedConst(rgb, alpha, _) => {
+                (u32::from(rgb & 0x0fff), u32::from(alpha & 0x0fff))
+            }
             Self::Logic(_) | Self::Arithmetic(_) | Self::Advanced(_) => return 0,
         };
         rgb | alpha << 12 | u32::from(mask) << 28
@@ -444,8 +597,12 @@ impl ColorState {
         // only by the corresponding JS0 writeback descriptor.
         let load = self.blend != BlendMode::Replace || self.mask != 15;
         let mem_fmt = if rg16f { 207 << 12 } else { 237 << 12 };
+        let const_bits = match self.blend {
+            BlendMode::FixedConst(_, _, c) => u32::from(c) << 16,
+            _ => 0,
+        };
         Ok([
-            (1 << 9) | (1 << 11) | (u32::from(alpha_to_one) << 8) | u32::from(load),
+            const_bits | (1 << 9) | (1 << 11) | (u32::from(alpha_to_one) << 8) | u32::from(load),
             self.blend.equation(self.mask),
             (u32::from(target) << 16) | (3 << 3) | if load { 2 } else { 1 },
             mem_fmt | (1 << 24),

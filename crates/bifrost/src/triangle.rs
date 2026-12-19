@@ -123,7 +123,7 @@ pub fn bind_point_size_in_place(b: &mut [u8; GEOMETRY_BYTES], gpu: u64) -> Resul
     let addr = |offset: usize| gpu + offset as u64;
     let streams = usize::from(u16::from_le_bytes([b[526], b[527]]));
     let slot = streams + 1;
-    if streams > 3 || usize::from(u16::from_le_bytes([b[462], b[463]])) != slot {
+    if streams > 5 || usize::from(u16::from_le_bytes([b[462], b[463]])) != slot {
         return Err(Error::InvalidTarget);
     }
     // The last attributes overlap part of the fixed shader's legacy
@@ -179,10 +179,10 @@ pub fn bind_general_streams_in_place(
     gpu: u64,
     streams: usize,
 ) -> Result<(), Error> {
-    if !(1..=3).contains(&streams) {
+    if !(1..=6).contains(&streams) {
         return Err(Error::InvalidTarget);
     }
-    let table = if streams == 3 {
+    let table = if streams >= 3 {
         CLIP_BUFFERS
     } else {
         VARYING_BUFFERS
@@ -230,7 +230,12 @@ fn bind_streams_in_place(
         let base = table + slot * 16;
         word(b, OUTPUT + 8 * slot, (191 << 22) | slot as u32);
         word(b, OUTPUT + 8 * slot + 4, 0);
-        double(b, base, addr(VARYING_DATA + 64 * i) | 1);
+        let data_off = if streams <= 3 {
+            VARYING_DATA + 64 * i
+        } else {
+            VARYING_DATA + 48 * (i % 4)
+        };
+        double(b, base, addr(data_off) | 1);
         word(b, base + 8, 16);
         word(b, base + 12, 48);
     }
@@ -931,8 +936,8 @@ pub fn relocate_packed_general(
     double(b, 128, dst_gpu + INPUT_BUFFER as u64);
     let vtable = match streams {
         0 => OUTPUT_BUFFER,
-        3 => CLIP_BUFFERS,
-        _ => VARYING_BUFFERS,
+        1 | 2 => VARYING_BUFFERS,
+        _ => CLIP_BUFFERS,
     };
     double(b, 144, dst_gpu + vtable as u64);
     if streams > 0 {

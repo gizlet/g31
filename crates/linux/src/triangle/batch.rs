@@ -1418,6 +1418,9 @@ impl<'a> Plan<'a> {
                     triangle::bind_general_input_table(geom, geometry, attr_count)
                         .map_err(io::Error::other)?;
                 } else {
+                    if attr_count > 4 {
+                        return Err(invalid("unpacked general draw exceeds 4 attributes"));
+                    }
                     let mut rows = [[[0.0f32; 4]; 3]; 4];
                     for v in 0..3 {
                         rows[0][v] = [
@@ -2602,6 +2605,9 @@ impl<'a> Plan<'a> {
                     triangle::bind_general_input_table(geom, geometry, attr_count)
                         .map_err(io::Error::other)?;
                 } else {
+                    if attr_count > 4 {
+                        return Err(invalid("unpacked general draw exceeds 4 attributes"));
+                    }
                     let mut rows = [[[0.0f32; 4]; 3]; 4];
                     for v in 0..3 {
                         rows[0][v] = [

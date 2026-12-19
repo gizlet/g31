@@ -1465,14 +1465,15 @@ impl Binding {
         Ok(())
     }
 
-    /// Direct upload for `glUniformMatrix4fv` (count == 1) avoiding an
+    /// Direct upload for `glUniformMatrix4fv` (`count >= 1`) avoiding an
     /// intermediate stack copy in the common non-transposed case.
     ///
     /// # Safety
-    /// `data` must be non-null and point to 16 readable `f32` values.
+    /// `data` must be non-null and point to `16 * count` readable `f32` values.
     pub unsafe fn uniform_matrix4_ptr(
         &self,
         location: i32,
+        count: usize,
         transpose: bool,
         data: *const f32,
     ) -> Result<()> {
@@ -1490,27 +1491,31 @@ impl Binding {
         if u.name.starts_with("gl_")
             || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
             || u.components != 16
+            || (count > 1 && u.array_len <= 1)
             || elem >= usize::from(u.array_len)
         {
             return Err(INVALID_OPERATION);
         }
+        let write_elems = count.min(usize::from(u.array_len) - elem);
         let start = usize::from(u.word) + elem * 16;
         let mut guard = lock(&bin.values);
-        let dst = &mut guard.numeric[start..start + 16];
+        let dst = &mut guard.numeric[start..start + write_elems * 16];
         if !transpose {
-            // SAFETY: caller verified `data` has 16 readable `f32`s.
+            // SAFETY: caller verified `data` has `16 * count` readable `f32`s.
             unsafe {
-                std::ptr::copy_nonoverlapping(data, dst.as_mut_ptr(), 16);
+                std::ptr::copy_nonoverlapping(data, dst.as_mut_ptr(), write_elems * 16);
             }
         } else {
-            // SAFETY: caller verified `data` has 16 readable `f32`s.
-            let mut value = unsafe { data.cast::<[f32; 16]>().read_unaligned() };
-            for i in 0..4 {
-                for j in 0..i {
-                    value.swap(i * 4 + j, j * 4 + i);
+            for k in 0..write_elems {
+                // SAFETY: caller verified `data` has `16 * count` readable `f32`s.
+                let mut value = unsafe { data.add(k * 16).cast::<[f32; 16]>().read_unaligned() };
+                for i in 0..4 {
+                    for j in 0..i {
+                        value.swap(i * 4 + j, j * 4 + i);
+                    }
                 }
+                dst[k * 16..(k + 1) * 16].copy_from_slice(&value);
             }
-            dst.copy_from_slice(&value);
         }
         Ok(())
     }

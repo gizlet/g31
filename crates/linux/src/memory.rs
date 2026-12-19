@@ -221,6 +221,9 @@ pub(super) struct Storage {
     // Tracks whether this private BO may have been submitted to the GPU since
     // allocation or proven fence completion, avoiding redundant WAIT_BO ioctls.
     submitted: AtomicBool,
+    // True once a `PANFROST_BO_HEAP` BO has completed at least one GPU pass
+    // (its initial 2 MiB granule is faulted into the GPU MMU).
+    heap_warm: AtomicBool,
     // Storage layout of this private render target / depth plane (Linear, UTiled, or AFBC).
     storage_layout: AtomicU8,
 }
@@ -265,6 +268,11 @@ impl Device {
             flags,
             ..Default::default()
         };
+        let _fault_guard = self
+            .0
+            .heap_fault_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
         drm::CREATE_BO.call(&self.0.fd, &mut arg)?;
         self.register(
@@ -378,6 +386,7 @@ impl Device {
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
             submitted: AtomicBool::new(imported),
+            heap_warm: AtomicBool::new(flags & HEAP == 0),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         });
         table.insert(a.handle, Arc::downgrade(&storage));
@@ -498,6 +507,7 @@ impl Buffer {
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
             submitted: AtomicBool::new(false),
+            heap_warm: AtomicBool::new(true),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         }))
     }
@@ -610,6 +620,12 @@ impl Buffer {
     }
     pub fn is_heap(&self) -> bool {
         self.0.flags & HEAP != 0
+    }
+    pub(crate) fn is_heap_warm(&self) -> bool {
+        self.0.heap_warm.load(Ordering::Acquire)
+    }
+    pub(crate) fn mark_heap_warm(&self) {
+        self.0.heap_warm.store(true, Ordering::Release);
     }
     pub(super) fn transfer_data(&self) -> bool {
         self.0.flags & (HEAP | NOEXEC) == NOEXEC && !self.image_failed()

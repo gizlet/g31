@@ -973,14 +973,15 @@ impl ResolvedPass {
 }
 
 pub(crate) struct RecordedBlit {
-    pub(super) src: Weak<image::Binding>,
-    pub(super) src_mip: u32,
-    pub(super) src_layout: vk::ImageLayout,
-    pub(super) dst: Weak<image::Binding>,
-    pub(super) dst_mip: u32,
-    pub(super) src_rect: [i32; 4],
-    pub(super) dst_rect: [i32; 4],
-    pub(super) filter: u32,
+    pub(crate) src: Weak<image::Binding>,
+    pub(crate) src_mip: u32,
+    pub(crate) src_layout: vk::ImageLayout,
+    pub(crate) dst: Weak<image::Binding>,
+    pub(crate) dst_mip: u32,
+    pub(crate) src_rect: [i32; 4],
+    pub(crate) dst_rect: [i32; 4],
+    pub(crate) extra_rects: Vec<abi::BlitRect>,
+    pub(crate) filter: u32,
 }
 
 pub(crate) struct ResolvedBlit {
@@ -991,6 +992,7 @@ pub(crate) struct ResolvedBlit {
     dst_mip: u32,
     src_rect: [i32; 4],
     dst_rect: [i32; 4],
+    extra_rects: Vec<abi::BlitRect>,
     filter: u32,
 }
 
@@ -1014,6 +1016,7 @@ impl RecordedBlit {
             dst_mip: self.dst_mip,
             src_rect: self.src_rect,
             dst_rect: self.dst_rect,
+            extra_rects: self.extra_rects.clone(),
             filter: self.filter,
         })
     }
@@ -1061,7 +1064,12 @@ impl ResolvedBlit {
             src_rect: self.src_rect,
             dst_rect: self.dst_rect,
             filter: self.filter,
-            reserved: 0,
+            extra_count: self.extra_rects.len() as u32,
+            extra_rects: if self.extra_rects.is_empty() {
+                std::ptr::null()
+            } else {
+                self.extra_rects.as_ptr()
+            },
         };
         session.blit(&desc)?;
         self.dst.generation.fetch_add(1, Ordering::AcqRel);

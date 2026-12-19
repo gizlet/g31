@@ -121,6 +121,7 @@ impl FeedbackProgram {
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
 enum Source {
     Vector(Value),
     Attribute(u8),

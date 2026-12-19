@@ -678,13 +678,13 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         StoreVaryingN(n) if (1..=4).contains(&n) => Lowered::Msg(MsgKind::StoreVarying(n)),
         StoreIdvsPosition => Lowered::Msg(MsgKind::StoreIdvsPosition),
         Interpolate => Lowered::Msg(MsgKind::Interpolate),
-        InterpolateClip(s) if s < 3 => Lowered::Msg(MsgKind::InterpolateClip(s)),
-        InterpolateFlat(s) if s < 3 => Lowered::Msg(MsgKind::InterpolateFlat(s)),
+        InterpolateClip(s) if s < 6 => Lowered::Msg(MsgKind::InterpolateClip(s)),
+        InterpolateFlat(s) if s < 6 => Lowered::Msg(MsgKind::InterpolateFlat(s)),
         InterpolateInto {
             slot,
             dst_base,
             flat,
-        } if slot < 3 && dst_base <= 56 => Lowered::Msg(MsgKind::InterpolateInto {
+        } if slot < 6 && dst_base <= 56 => Lowered::Msg(MsgKind::InterpolateInto {
             slot,
             dst_base,
             flat,
