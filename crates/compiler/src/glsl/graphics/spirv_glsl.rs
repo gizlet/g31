@@ -124,6 +124,7 @@ struct Function {
 struct Decs {
     builtin: Option<u32>,
     location: Option<u32>,
+    index: Option<u32>,
     binding: Option<u32>,
     set: Option<u32>,
     flat: bool,
@@ -247,6 +248,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     11 if a.len() >= 3 => d.builtin = Some(a[2]),
                     14 => d.flat = true,
                     30 if a.len() >= 3 => d.location = Some(a[2]),
+                    32 if a.len() >= 3 => d.index = Some(a[2]),
                     33 if a.len() >= 3 => d.binding = Some(a[2]),
                     34 if a.len() >= 3 => d.set = Some(a[2]),
                     _ => {}
@@ -1094,7 +1096,10 @@ impl<'a> Emitter<'a> {
                         let loc = d.location.unwrap_or(0);
                         let name = match self.m.stage {
                             Stage::Vertex => format!("_v{loc}"),
-                            _ => format!("_o{loc}"),
+                            _ => match d.index.unwrap_or(0) {
+                                0 => format!("_o{loc}"),
+                                idx => format!("_o{loc}_{idx}"),
+                            },
                         };
                         Addr::Expr(name, g.pointee)
                     }
@@ -2424,7 +2429,17 @@ impl<'a> Emitter<'a> {
         self.emit_call(self.m.entry_id, &[], &empty, None, "    ", false)?;
 
         let mut out = String::new();
-        out.push_str("#version 300 es\nprecision highp float;\nprecision highp int;\n");
+        out.push_str("#version 300 es\n");
+        if self.m.stage == Stage::Fragment
+            && self
+                .m
+                .globals
+                .iter()
+                .any(|g| g.sc == 3 && self.m.dec(g.id).is_some_and(|d| d.index.is_some()))
+        {
+            out.push_str("#extension GL_EXT_blend_func_extended : require\n");
+        }
+        out.push_str("precision highp float;\nprecision highp int;\n");
         if self.m.stage == Stage::Fragment {
             out.push_str("precision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp samplerCube;\n");
         }
@@ -2484,11 +2499,20 @@ impl<'a> Emitter<'a> {
                 let loc = d.location.unwrap_or(0);
                 let flat = if d.flat { "flat " } else { "" };
                 let t = self.m.glsl_type(g.pointee, &mut self.structs)?;
+                let idx = d.index.unwrap_or(0);
                 let name = match self.m.stage {
                     Stage::Vertex => format!("_v{loc}"),
-                    _ => format!("_o{loc}"),
+                    _ if idx == 0 => format!("_o{loc}"),
+                    _ => format!("_o{loc}_{idx}"),
                 };
-                let _ = writeln!(out, "layout(location = {loc}) {flat}out {t} {name};");
+                if self.m.stage == Stage::Fragment && d.index.is_some() {
+                    let _ = writeln!(
+                        out,
+                        "layout(location = {loc}, index = {idx}) {flat}out {t} {name};"
+                    );
+                } else {
+                    let _ = writeln!(out, "layout(location = {loc}) {flat}out {t} {name};");
+                }
             }
         }
         out.push_str("void main() {\n");

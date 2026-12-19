@@ -1102,7 +1102,7 @@ impl Arrays {
                 }) {
                     *existing = entry;
                 } else {
-                    if cache.len() >= 8 {
+                    if cache.len() >= 128 {
                         cache.remove(0);
                     }
                     cache.push(entry);

@@ -441,6 +441,7 @@ pub(super) unsafe extern "system" fn open(
             || enabled.imageless
             || enabled.etc2
             || enabled.astc
+            || enabled.dual_src_blend
             || enabled.sampled_update)
             && graphics::table(&physical.render).is_none()
         {

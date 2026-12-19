@@ -483,6 +483,7 @@ pub(super) struct Inputs {
     clear: Option<u32>,
     load_dirty: bool,
     reset_zs: bool,
+    pub(super) discard_zs: bool,
     clears: Vec<(usize, super::raster::State, u32, [u8; 4])>,
     depth: f32,
     stencil: u8,
@@ -913,6 +914,7 @@ fn admit(c: &mut Binding, n: usize) -> Result<()> {
     if c.inputs.copy_target.is_some() {
         flush_copy_target(c, true)?;
     }
+    c.inputs.discard_zs = false;
     if c.inputs.submission_failed || pending_indirect(c) {
         return Err(INVALID_OPERATION);
     }
@@ -1031,6 +1033,12 @@ fn enqueue(c: &mut Binding, packet: Packet) -> Result<()> {
         c.frames.set_stencil_dirty(true);
     }
     c.inputs.push_packet(packet, page)
+}
+
+/// Resolve server waits and drain storage/compute producers, as a terminal
+/// framebuffer flush would, before a synchronous transfer job reads memory.
+pub(super) fn settle_producers(c: &mut Binding) -> Result<()> {
+    storage::progress(c, true)
 }
 
 pub(super) fn can_defer_blit(c: &Binding) -> bool {
@@ -1569,6 +1577,10 @@ impl Draw {
         if pending_indirect(c) {
             return Err(INVALID_OPERATION);
         }
+        if c.inputs.copy_target.is_some() {
+            flush_copy_target(c, true)?;
+        }
+        c.inputs.discard_zs = false;
         if first < 0 || count < 0 || instances < 0 {
             return Err(INVALID_VALUE);
         }
@@ -1892,8 +1904,8 @@ impl Draw {
         } else if general && state.program.general_attributes().len() > 1 {
             let attr_count = state.program.general_attributes().len();
             let mut data = zeros::<[[[f32; 4]; 3]; 3]>(n)?;
-            for slot in 0..attr_count - 1 {
-                let loc = usize::from(state.locations[slot + 1]);
+            for slot in 0..(attr_count - 1).min(3) {
+                let loc = usize::from(state.all_locations[slot + 1]);
                 let mut dst = data.iter_mut();
                 // SAFETY: the VAO is pinned through the draw.
                 unsafe {
@@ -2146,6 +2158,9 @@ pub(super) fn clear_bound(
     if c.inputs.copy_target.is_some() {
         flush_copy_target(c, true)?;
     }
+    if mask & 0x500 != 0 {
+        c.inputs.discard_zs = false;
+    }
     if mask & !0x4500 != 0 {
         return Err(INVALID_VALUE);
     }
@@ -2368,6 +2383,7 @@ impl Inputs {
         self.copy_target = None;
         self.load_dirty = false;
         self.reset_zs = false;
+        self.discard_zs = false;
         self.submission_failed |= !success;
     }
 }
@@ -3839,7 +3855,7 @@ fn submit_bound_with(
                 chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
                 deferred_owned,
                 g31_linux::ListSubmitOpts {
-                    store_zs: !depth_only_restore,
+                    store_zs: !depth_only_restore && !i.discard_zs,
                     allow_crc: !keep_color && !full_zs_restore && i.clears.is_empty(),
                     tile_bounds: tile_bounds_opt,
                 },

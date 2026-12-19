@@ -524,6 +524,7 @@ pub struct Program {
     raster_validated: std::sync::atomic::AtomicBool,
     uniform_guards: Vec<UniformGuard>,
     vs_spec_uniform: Option<VsSpecUniform>,
+    fs_spec_uniform: Option<VsSpecUniform>,
     mrt_preserves_regs: bool,
     push_flags: PushFlags,
     id: u64,
@@ -549,6 +550,9 @@ impl Program {
     }
     pub fn vs_spec_uniform(&self) -> Option<VsSpecUniform> {
         self.vs_spec_uniform
+    }
+    pub fn fs_spec_uniform(&self) -> Option<VsSpecUniform> {
+        self.fs_spec_uniform
     }
     pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
         self.fragment_config
@@ -2885,6 +2889,7 @@ fn link_bound(
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         uniform_guards: Vec::new(),
         vs_spec_uniform: None,
+        fs_spec_uniform: None,
         mrt_preserves_regs: false,
         push_flags,
         id: next_program_id(),

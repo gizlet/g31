@@ -176,6 +176,7 @@ struct FboWork {
     keep_color: bool,
     depth_only_restore: bool,
     full_zs_restore: bool,
+    discard_zs: bool,
     clear_rgba: [u8; 4],
     clear_depth: f32,
     clear_stencil: u8,
@@ -576,7 +577,7 @@ fn execute_fbo_work(
         owned_writes,
         has_deferred_reads.then_some(&work.deferred_read_owned),
         g31_linux::ListSubmitOpts {
-            store_zs: !work.depth_only_restore,
+            store_zs: !work.depth_only_restore && !work.discard_zs,
             allow_crc: !work.keep_color && !work.full_zs_restore && work.clears.is_empty(),
             tile_bounds: tile_clip.map(|(_, tb)| tb),
         },
@@ -2733,6 +2734,7 @@ fn try_submit_offload(
         .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
         .clone();
     let clear_rgba = c.inputs.clear.map_or([0; 4], u32::to_le_bytes);
+    let discard_zs = c.inputs.discard_zs;
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
@@ -2758,6 +2760,7 @@ fn try_submit_offload(
         keep_color,
         depth_only_restore,
         full_zs_restore,
+        discard_zs,
         clear_rgba,
         clear_depth,
         clear_stencil,

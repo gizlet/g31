@@ -826,7 +826,7 @@ fn compatible(p: &Program) -> bool {
         && !p.buffer_sampler()
         && ((p.output_mask() == 1 && !p.restores_depth())
             || (!super::strict_audit() && p.output_mask() == 0 && p.restores_depth()))
-        && !p.dual_source()
+        && (!p.dual_source() || !super::strict_audit())
         && !p.vertex_only()
         && !p.polygon_input()
         && !p.writes_point_size()

@@ -219,6 +219,7 @@ fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     let indirect = physical.is_some_and(Physical::indirect_draw);
     vk::PhysicalDeviceFeatures::default()
         .robust_buffer_access(physical.is_some())
+        .dual_src_blend(sampled)
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(physical.is_some())

@@ -5026,6 +5026,43 @@ fn detect_uniform_guards(
             }
         }
     };
+    let heavy_alu_branch = |yes: usize, no: usize| -> bool {
+        if yes == no {
+            return false;
+        }
+        // Count non-trivial ALU nodes reachable from one arm (up to a small cap)
+        // without crossing the other arm, so heavy ubershader blocks (e.g.
+        // multi-light specular / ACES tonemap) qualify for specialization.
+        let mut stack = [0usize; 32];
+        let count_excl = |root: usize, other: usize, st: &mut [usize; 32]| {
+            let mut visited = [usize::MAX; 32];
+            let mut vlen = 0usize;
+            let mut sp = 1usize;
+            st[0] = root;
+            while sp > 0 && vlen < 16 {
+                sp -= 1;
+                let id = st[sp];
+                if id >= n || id == other || visited[..vlen].contains(&id) {
+                    continue;
+                }
+                if matches!(fragment.nodes[id], Expr::Literal(..) | Expr::Input(..)) {
+                    continue;
+                }
+                visited[vlen] = id;
+                vlen += 1;
+                for s in fragment.nodes[id].sources() {
+                    if s < n && sp < st.len() {
+                        st[sp] = s;
+                        sp += 1;
+                    }
+                }
+            }
+            vlen
+        };
+        let cy = count_excl(yes, no, &mut stack);
+        let cn = count_excl(no, yes, &mut stack);
+        cy.max(cn) >= 12
+    };
     for (i, &e) in fragment.nodes.iter().enumerate() {
         if !fs_live[i] {
             continue;
@@ -5033,7 +5070,9 @@ fn detect_uniform_guards(
         if let Expr::FSelect { cond, yes, no } = e
             && lks[cond] == 0
             && !has_dyn[cond]
-            && ((lks[yes] ^ lks[no]) != 0 || (has_dyn[yes] ^ has_dyn[no]))
+            && ((lks[yes] ^ lks[no]) != 0
+                || (has_dyn[yes] ^ has_dyn[no])
+                || (n >= 64 && heavy_alu_branch(yes, no)))
         {
             visit_cond(cond, &mut guards);
             if guards.len() >= 6 {
@@ -5044,21 +5083,21 @@ fn detect_uniform_guards(
     guards
 }
 
-/// Detect a scalar `uint`/`int` vertex-stage control uniform (e.g. an
-/// ubershader feature/light bitmask) that gates multiple live `FSelect` nodes
-/// solely through integer/bitwise/compare/boolean expressions.
-fn detect_vs_spec_uniform(
-    vertex: &Shader<'_>,
-    vs_live: &[bool],
-    vs_plan: &StageUniformPlan,
+/// Detect a scalar `uint`/`int` stage control uniform (e.g. an ubershader
+/// feature/light bitmask) that gates multiple live `FSelect` nodes solely
+/// through integer/bitwise/compare/boolean expressions.
+fn detect_spec_uniform(
+    stage: &Shader<'_>,
+    live: &[bool],
+    plan: &StageUniformPlan,
 ) -> Option<super::VsSpecUniform> {
     use super::super::Class;
-    let n = vertex.nodes.len();
+    let n = stage.nodes.len();
     if n < 64 {
         return None;
     }
     let mut cands: Vec<(usize, Option<u8>, bool)> = Vec::new();
-    for (u_idx, &u) in vertex.general_uniforms.iter().enumerate() {
+    for (u_idx, &u) in stage.general_uniforms.iter().enumerate() {
         if u.width == 1
             && u.array_len == 1
             && matches!(u.class, Class::Uint | Class::Sint)
@@ -5072,7 +5111,7 @@ fn detect_vs_spec_uniform(
     }
     let mut pure = vec![0u16; n];
     let mut tainted = vec![false; n];
-    for (i, &e) in vertex.nodes.iter().enumerate() {
+    for (i, &e) in stage.nodes.iter().enumerate() {
         match e {
             Expr::Literal(..) => {}
             Expr::Input(_, slot @ 4..=59) => {
@@ -5123,8 +5162,8 @@ fn detect_vs_spec_uniform(
         }
     }
     let mut hits = [0u32; 16];
-    for (i, &e) in vertex.nodes.iter().enumerate() {
-        if !vs_live[i] {
+    for (i, &e) in stage.nodes.iter().enumerate() {
+        if !live[i] {
             continue;
         }
         if let Expr::FSelect { cond, yes, no } = e
@@ -5145,7 +5184,7 @@ fn detect_vs_spec_uniform(
     }
     let (u_idx, _, unsigned) = cands[best_k];
     Some(super::VsSpecUniform {
-        word: vs_plan.uniform_linked_word[u_idx],
+        word: plan.uniform_linked_word[u_idx],
         vs_uniform_idx: u_idx as u16,
         unsigned,
     })
@@ -5211,10 +5250,41 @@ pub(super) fn link_general(
     };
     let mut opt_fs = crate::glsl::graphics::opt::optimize(fragment);
     let guard_specs = &fragment.uniform_guard_specs;
-    let is_specialized = !guard_specs.is_empty();
+    let fs_const_specs = &fragment.vs_const_specs;
+    let is_specialized = !guard_specs.is_empty() || !fs_const_specs.is_empty();
     let opt_fs2;
     let fragment = if is_specialized && let Some(ref mut fs_mut) = opt_fs {
         let mut sub_any = false;
+        for &(u_idx, unsigned, bits) in fs_const_specs {
+            if let Some(u) = fs_mut.general_uniforms.get(usize::from(u_idx)).copied() {
+                let lit = Expr::Literal(
+                    if unsigned {
+                        crate::Type::U32
+                    } else {
+                        crate::Type::I32
+                    },
+                    bits,
+                );
+                for node in &mut fs_mut.nodes {
+                    match *node {
+                        Expr::Input(_, slot) if u.push_slot == Some(slot) => {
+                            *node = lit;
+                            sub_any = true;
+                        }
+                        Expr::UniformLoad {
+                            base_word,
+                            dynamic_index: None,
+                            lane: 0,
+                            ..
+                        } if base_word == u_idx => {
+                            *node = lit;
+                            sub_any = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let len = fs_mut.nodes.len();
         for i in 0..len {
             if let Expr::FCompare(cmp, a, b) = fs_mut.nodes[i] {
@@ -5529,7 +5599,17 @@ pub(super) fn link_general(
         && vertex.language != Language::Spirv
         && blocks.blocks.is_empty()
     {
-        detect_vs_spec_uniform(vertex, &vs_live, &vs_plan)
+        detect_spec_uniform(vertex, &vs_live, &vs_plan)
+    } else {
+        None
+    };
+    let fs_spec_cand = if fragment.fast_opt
+        && !is_specialized
+        && fragment.general_loops.is_empty()
+        && fragment.language != Language::Spirv
+        && blocks.blocks.is_empty()
+    {
+        detect_spec_uniform(fragment, &fs_live, &fs_plan)
     } else {
         None
     };
@@ -5619,6 +5699,7 @@ pub(super) fn link_general(
     let general_streams = packed_vs_varyings.len() as u8;
 
     let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push);
+    let fs_code_len = code.len().saturating_sub(fragment_entry);
     Ok(Program {
         code,
         fragment_entry,
@@ -5677,6 +5758,7 @@ pub(super) fn link_general(
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         uniform_guards,
         vs_spec_uniform: vs_spec_cand.filter(|_| vs_built.wide_regs || fragment_entry >= 2048),
+        fs_spec_uniform: fs_spec_cand.filter(|_| fs_built.wide_regs || fs_code_len >= 768),
         mrt_preserves_regs: fs_built.mrt_reused_lit,
         push_flags,
         id: next_program_id(),

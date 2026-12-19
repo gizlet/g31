@@ -1312,7 +1312,7 @@ impl<'a> Reader<'a> {
             self.declaration(location, index)?;
         }
         if self.stage == Stage::Fragment && matches!(self.language, Language::Es(_)) {
-            self.outputs.validate_es()?;
+            self.outputs.validate_es(self.ext_blend_func_extended)?;
         }
         if self.profile == Profile::Compatibility && self.input.is_none() {
             // Conventional input aliases hardware position index zero.

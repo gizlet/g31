@@ -48,6 +48,7 @@ pub(super) struct Enabled {
     pub(super) sampled_update: bool,
     pub(super) etc2: bool,
     pub(super) astc: bool,
+    pub(super) dual_src_blend: bool,
     pub(super) synchronization2: bool,
     pub(super) dynamic_rendering: bool,
     pub(super) imageless: bool,
@@ -237,6 +238,9 @@ pub(super) unsafe fn requested(info: &vk::DeviceCreateInfo<'_>) -> Result<Enable
                     ) =>
                 {
                     enabled.astc = true
+                }
+                n if n == std::mem::offset_of!(vk::PhysicalDeviceFeatures, dual_src_blend) => {
+                    enabled.dual_src_blend = true
                 }
                 _ => return Err(UNSUPPORTED),
             }

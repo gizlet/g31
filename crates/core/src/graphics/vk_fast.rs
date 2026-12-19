@@ -1527,6 +1527,7 @@ fn build_or_get_mesh(
         first_instance: draw.first_instance,
     };
     let key_hash = mesh_key_hash(&key);
+    let mut evicted_dynamic = false;
     if let Some(pos) = st
         .mesh_cache
         .iter()
@@ -1548,13 +1549,15 @@ fn build_or_get_mesh(
             return Ok(Some((e.mesh.clone(), e.xy_pair)));
         } else {
             st.mesh_cache.remove(pos);
+            st.mesh_seen.retain(|&h| h != key_hash);
+            evicted_dynamic = true;
         }
     }
 
     // Read index buffer if indexed. Use a 2-hit admission filter so one-shot
     // streaming vertex buffers do not churn `mesh_cache` or clone snapshots.
-    let seen_before = st.mesh_seen.contains(&key_hash);
-    if !seen_before {
+    let seen_before = !evicted_dynamic && st.mesh_seen.contains(&key_hash);
+    if !seen_before && !evicted_dynamic {
         if st.mesh_seen.len() >= MESH_CACHE_CAP {
             st.mesh_seen.pop_front();
         }
@@ -1589,11 +1592,14 @@ fn build_or_get_mesh(
     if tris.is_empty() {
         return Ok(None);
     }
-    if usize::from(u16::MAX) <= max_v as usize {
-        // Fallback to non-indexed expansion when vertex index exceeds u16::MAX.
+    let min_v = tris.iter().copied().min().unwrap_or(0);
+    let span_v = (max_v - min_v) as usize;
+    if usize::from(u16::MAX) <= span_v {
+        // Fallback to non-indexed expansion when vertex index span exceeds u16::MAX.
         return Ok(None);
     }
-    let n_verts = (max_v as usize + 1).max(3);
+    let count_v = span_v + 1;
+    let n_verts = count_v.max(3);
     let instances = draw.instances as usize;
 
     // Map each shader input `(loc, hw_idx, comps, is_int)` to `(vb_idx, attr)`.
@@ -1613,7 +1619,7 @@ fn build_or_get_mesh(
         slot_bind.push((vb_idx, attr, is_int));
     }
 
-    // Read needed contiguous slice of each referenced VB.
+    // Read needed contiguous slice of each referenced VB (`min_v..=max_v`).
     let mut vb_data: [Option<(u64, InlineBuf)>; abi::MAX_VERTEX_BINDINGS] =
         std::array::from_fn(|_| None);
     for &(vb_idx, attr, _) in &slot_bind {
@@ -1635,7 +1641,7 @@ fn build_or_get_mesh(
             let div = vb.divisor.max(1);
             draw.first_instance / div
         } else {
-            0
+            min_v
         };
         let asz = attr_size(attr.format)? as u64;
         // Find widest attr end on this VB.
@@ -1667,6 +1673,126 @@ fn build_or_get_mesh(
     }
 
     let indices_len = tris.len();
+    // Fast compact hardware-format `RawMesh` path: skip CPU float unpacking for
+    // single-instance draws whose attributes map directly to native Bifrost v7
+    // hardware attribute formats (`F32_1..4`, `RGBA8_UNORM`, `RGBA8_SNORM`).
+    if instances == 1 && !want_xy_pair && count_v >= 3 && n_attrs <= 8 {
+        use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
+        let mut raw_ok = true;
+        let mut raw_attrs = [RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        }; 8];
+        let mut vb_to_raw = [None::<u8>; abi::MAX_VERTEX_BINDINGS];
+        let mut raw_buf_count = 0u8;
+        for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
+            let vb = &draw.vbs[vb_idx];
+            let fmt = if is_int || vb.rate != 0 {
+                None
+            } else {
+                match attr.format {
+                    VK_FMT_R32_SFLOAT => Some(RawAttrFmt::F32_1),
+                    VK_FMT_R32G32_SFLOAT => Some(RawAttrFmt::F32_2),
+                    VK_FMT_R32G32B32_SFLOAT => Some(RawAttrFmt::F32_3),
+                    VK_FMT_R32G32B32A32_SFLOAT => Some(RawAttrFmt::F32_4),
+                    VK_FMT_R8G8B8A8_UNORM => Some(RawAttrFmt::U8N4),
+                    VK_FMT_R8G8B8A8_SNORM => Some(RawAttrFmt::I8N4),
+                    _ => None,
+                }
+            };
+            let Some(fmt) = fmt else {
+                raw_ok = false;
+                break;
+            };
+            let bi = match vb_to_raw[vb_idx] {
+                Some(b) => b,
+                None => {
+                    let b = raw_buf_count;
+                    vb_to_raw[vb_idx] = Some(b);
+                    raw_buf_count += 1;
+                    b
+                }
+            };
+            raw_attrs[slot] = RawAttrSpec {
+                fmt,
+                buf_idx: bi,
+                offset: attr.offset as usize,
+                stride: vb.stride as usize,
+            };
+        }
+        if raw_ok
+            && let Ok((_, _, _, idx_off, input_bytes)) =
+                GeneralMesh::staged_layout_instanced(n_verts, indices_len, 1, n_attrs as u8, 0)
+        {
+            let mut bufs: Vec<RawBuf> = Vec::with_capacity(usize::from(raw_buf_count));
+            for bi in 0..raw_buf_count {
+                let vb_idx = vb_to_raw.iter().position(|&x| x == Some(bi)).unwrap();
+                let (_, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
+                let slice = buf_ref.as_slice();
+                let mut v = GeneralMesh::take_staged_buf(slice.len())?;
+                v.extend_from_slice(slice);
+                bufs.push(RawBuf::Owned(v));
+            }
+            let mut idx_bytes = GeneralMesh::take_staged_buf(indices_len * 2)?;
+            for &vi in &tris {
+                idx_bytes.extend_from_slice(&((vi - min_v) as u16).to_le_bytes());
+            }
+            let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+            for v in 0..3 {
+                let vi = (tris[v] - min_v) as usize;
+                for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
+                    let vb = &draw.vbs[vb_idx];
+                    let (_, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
+                    let rel = vi * (vb.stride as usize) + (attr.offset as usize);
+                    let raw = decode_attr_bytes(attr.format, &buf_ref.as_slice()[rel..], is_int);
+                    for lane in 0..4 {
+                        first_tri[slot][v][lane] =
+                            f32::from_le_bytes(raw[lane * 4..lane * 4 + 4].try_into().unwrap());
+                    }
+                }
+            }
+            let mut raw = RawMesh {
+                bufs,
+                raw_indices: RawBuf::Owned(idx_bytes),
+                min_id: 0,
+                unique: Vec::new(),
+                attrs: raw_attrs,
+                n_attrs: n_attrs as u8,
+                n_verts,
+                indices_len,
+                index_offset: idx_off,
+                input_bytes,
+                compact: None,
+            };
+            if raw.enable_compact()
+                && let Ok(mesh) = GeneralMesh::new_raw_with_mode(raw, first_tri, !cacheable)
+            {
+                let mesh = Arc::new(mesh);
+                if cacheable {
+                    if st.mesh_cache.len() >= MESH_CACHE_CAP {
+                        st.mesh_cache.pop();
+                    }
+                    st.mesh_cache.insert(
+                        0,
+                        CachedMesh {
+                            key_hash,
+                            key,
+                            mesh: mesh.clone(),
+                            xy_pair: None,
+                            snapshot: MeshSnapshot {
+                                spans,
+                                last_submit_id: submit_id,
+                            },
+                        },
+                    );
+                }
+                return Ok(Some((mesh, None)));
+            }
+        }
+    }
+
     let Ok((v_stride, i_stride, i_off, idx_off, total_bytes)) =
         GeneralMesh::staged_layout_instanced(
             n_verts,
@@ -1711,10 +1837,8 @@ fn build_or_get_mesh(
             }
             v_slot += 1;
         } else {
-            // Fast path for tightly packed R32G32B32A32 / R32G32B32 / R32G32.
-            let count_v = (max_v as usize) + 1;
             for v in 0..count_v {
-                let rel = v * stride + aoff - *base_rel as usize;
+                let rel = (min_v as usize + v) * stride + aoff - *base_rel as usize;
                 let packed = decode_attr_bytes(attr.format, &buf[rel..], is_int);
                 let dst = v * v_stride + v_slot * 16;
                 staged[dst..dst + 16].copy_from_slice(&packed);
@@ -1723,15 +1847,15 @@ fn build_or_get_mesh(
         }
     }
 
-    // Write u16 indices.
+    // Write rebased u16 indices (`vi - min_v`).
     for (i, &vi) in tris.iter().enumerate() {
         let off = idx_off + i * 2;
-        staged[off..off + 2].copy_from_slice(&(vi as u16).to_le_bytes());
+        staged[off..off + 2].copy_from_slice(&((vi - min_v) as u16).to_le_bytes());
     }
 
     let mut first_tri = [[[0.0f32; 4]; 3]; 8];
     for v in 0..3 {
-        let vi = tris[v] as usize;
+        let vi = (tris[v] - min_v) as usize;
         let mut vs = 0usize;
         let mut is_ = 0usize;
         for (slot, &(_, _, is_int)) in slot_bind.iter().enumerate() {
@@ -1768,7 +1892,7 @@ fn build_or_get_mesh(
             let mut pair = [[[0.0f32; 2]; 3]; 2];
             for ti in 0..2 {
                 for vi in 0..3 {
-                    let idx = tris[ti * 3 + vi] as usize;
+                    let idx = (tris[ti * 3 + vi] - min_v) as usize;
                     let at = idx * v_stride + vslot * 16;
                     pair[ti][vi] = [
                         f32::from_le_bytes(staged[at..at + 4].try_into().unwrap()),

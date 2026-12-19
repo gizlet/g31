@@ -377,6 +377,11 @@ impl Batch {
                         Some(resolved.src_layout),
                         None,
                     ))?;
+                    if let Some(Work::VkBlit(prev)) = self.work.last_mut()
+                        && prev.try_merge(&resolved)
+                    {
+                        continue;
+                    }
                     self.work.push(Work::VkBlit(resolved));
                 }
                 Op::VkCopy(copy) => {

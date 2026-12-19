@@ -100,6 +100,7 @@ impl Capture {
         let raster = c
             .raster
             .for_primitive(c.client, TRIANGLES, false)?
+            .with_secondary(state.program.dual_source())
             .routed(active);
         if raster.expands() || raster.passes() != 1 {
             return Err(INVALID_OPERATION);
@@ -253,7 +254,6 @@ fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
         && !p.writes_point_size()
         && !p.reads_point_coord()
         && p.feedback().is_none()
-        && !p.dual_source()
         && p.output_mask() == 1
         && c.inputs.queries.can_detach()
 }
@@ -430,6 +430,7 @@ impl GeneralCapture {
         let raster = c
             .raster
             .for_primitive(c.client, TRIANGLES, false)?
+            .with_secondary(state.program.dual_source())
             .routed(active);
         if raster.expands() || raster.passes() != 1 {
             return Err(INVALID_OPERATION);

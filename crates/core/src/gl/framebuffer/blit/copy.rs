@@ -117,11 +117,58 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
     if plan.empty() {
         return Ok(());
     }
+    // Fast zero-wait coalescing GPU blit quad path for offscreen RGBA8
+    // `glCopyTexSubImage2D` (e.g. PPSSPP bloom / framebuffer-to-texture copies).
+    if !cfg!(any(test, debug_assertions))
+        && req.sub
+        && req.target == TEXTURE_2D
+        && c.frames.read != 0
+        && let Ok(f) = c.frames.frame(READ)
+        && f.samples() == 0
+        && let Some(Attachment::Texture(src_slot, sl)) = f.read_attachment()
+        && let Some((src_size, src_fmt)) = texture::info(src_slot, *sl)
+        && matches!(src_fmt, RGBA8 | 0x1908)
+        && let Ok(dst_slot) = c.textures.active(TEXTURE_2D)
+        && let Some((dst_size, dst_fmt)) = texture::info(dst_slot, req.level)
+        && matches!(dst_fmt, RGBA8 | 0x1908)
+        && req.rect[0] >= 0
+        && req.rect[1] >= 0
+        && i64::from(req.rect[0]) + i64::from(req.rect[2]) <= i64::from(src_size[0])
+        && i64::from(req.rect[1]) + i64::from(req.rect[3]) <= i64::from(src_size[1])
+    {
+        let src_slot = src_slot.clone();
+        let sl = *sl;
+        let dst_slot = dst_slot.clone();
+        let copy_req = Request {
+            src: [
+                req.rect[0],
+                req.rect[1],
+                req.rect[0].saturating_add(req.rect[2]),
+                req.rect[1].saturating_add(req.rect[3]),
+            ],
+            dst: [
+                req.dst[0],
+                req.dst[1],
+                req.dst[0].saturating_add(req.rect[2]),
+                req.dst[1].saturating_add(req.rect[3]),
+            ],
+            mask: COLOR,
+            filter: 0x2600,
+        };
+        if let Some(area) = Region::clip(copy_req, src_size, dst_size, false, false, None) {
+            drop(plan);
+            if try_enqueue_tex_copy(c, &src_slot, sl, &dst_slot, req.level, dst_size, area)? {
+                return Ok(());
+            }
+            plan = select(c)?;
+        }
+    }
     // Direct core callers can still have a prior render-to-texture
     // writer even when the current draw framebuffer is clean.
     if c.inputs.copy_target.is_some() {
         vertex::flush_copy_target(c, false)?;
     }
+    vertex::settle_producers(c)?;
     vertex::handoff::join(c)?;
     if vertex::has_work(c) {
         // The owner of a default draw surface must flush it first.

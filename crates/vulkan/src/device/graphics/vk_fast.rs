@@ -988,12 +988,12 @@ pub(crate) struct ResolvedBlit {
     pub(crate) src: Arc<image::Binding>,
     pub(crate) src_mip: u32,
     pub(crate) src_layout: vk::ImageLayout,
-    dst: Arc<image::Binding>,
-    dst_mip: u32,
-    src_rect: [i32; 4],
-    dst_rect: [i32; 4],
-    extra_rects: Vec<abi::BlitRect>,
-    filter: u32,
+    pub(crate) dst: Arc<image::Binding>,
+    pub(crate) dst_mip: u32,
+    pub(crate) src_rect: [i32; 4],
+    pub(crate) dst_rect: [i32; 4],
+    pub(crate) extra_rects: Vec<abi::BlitRect>,
+    pub(crate) filter: u32,
 }
 
 impl RecordedBlit {
@@ -1023,6 +1023,25 @@ impl RecordedBlit {
 }
 
 impl ResolvedBlit {
+    pub(crate) fn try_merge(&mut self, next: &ResolvedBlit) -> bool {
+        if !Arc::ptr_eq(&self.src, &next.src)
+            || self.src_mip != next.src_mip
+            || !Arc::ptr_eq(&self.dst, &next.dst)
+            || self.dst_mip != next.dst_mip
+            || self.filter != next.filter
+            || (Arc::ptr_eq(&self.src, &self.dst) && self.src_mip == self.dst_mip)
+            || self.extra_rects.len() + 1 + next.extra_rects.len() > 256
+        {
+            return false;
+        }
+        self.extra_rects.push(abi::BlitRect {
+            src_rect: next.src_rect,
+            dst_rect: next.dst_rect,
+        });
+        self.extra_rects.extend_from_slice(&next.extra_rects);
+        true
+    }
+
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
         self.src
             .backing

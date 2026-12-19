@@ -139,6 +139,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         idvs_wide: (false, false),
         uniform_guards: Vec::new(),
         vs_spec_uniform: None,
+        fs_spec_uniform: None,
         mrt_preserves_regs: false,
         push_flags: super::PushFlags::default(),
         id: super::next_program_id(),

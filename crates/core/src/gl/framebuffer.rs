@@ -1495,24 +1495,37 @@ unsafe fn invalidate_inner(
         } else {
             unsafe { std::slice::from_raw_parts(attachments, count as usize) }
         };
+        let mut discard_depth = false;
         let mut discard_stencil = false;
         for &att in list {
             if id == 0 {
                 match att {
-                    0x1800 | 0x1801 => {}
+                    0x1800 => {}
+                    0x1801 => discard_depth = true,
                     0x1802 => discard_stencil = true,
                     _ => return Err(INVALID_ENUM),
                 }
             } else {
                 match att {
-                    COLOR0..=COLOR7 | DEPTH => {}
-                    STENCIL | DEPTH_STENCIL => discard_stencil = true,
+                    COLOR0..=COLOR7 => {}
+                    DEPTH => discard_depth = true,
+                    STENCIL => discard_stencil = true,
+                    DEPTH_STENCIL => {
+                        discard_depth = true;
+                        discard_stencil = true;
+                    }
                     _ => return Err(INVALID_ENUM),
                 }
             }
         }
-        if discard_stencil && sub.is_none() && target != READ {
-            c.frames.set_stencil_dirty(false);
+        if sub.is_none() && target != READ {
+            if discard_stencil {
+                c.frames.set_stencil_dirty(false);
+            }
+            let (has_d, has_s) = c.frames.aspects();
+            if (has_d || has_s) && (!has_d || discard_depth) && (!has_s || discard_stencil) {
+                c.inputs.discard_zs = true;
+            }
         }
         Ok(())
     });

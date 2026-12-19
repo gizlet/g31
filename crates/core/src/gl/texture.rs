@@ -1566,7 +1566,7 @@ impl Units {
     fn array_unit(&self, i: usize) -> &Slot {
         self.arrays[i].as_ref().unwrap_or(&self.default_array)
     }
-    fn active(&self, target: u32) -> Result<&Slot> {
+    pub(in crate::gl) fn active(&self, target: u32) -> Result<&Slot> {
         match target {
             TARGET => Ok(self.unit(self.active)),
             TEXTURE_CUBE_MAP | TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z => {

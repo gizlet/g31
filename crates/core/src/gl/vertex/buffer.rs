@@ -118,10 +118,29 @@ impl Bytes {
         const MAX_CACHED_STAGING: usize = 8 << 20;
         let mut map = self.mapping.take().ok_or(INVALID_OPERATION)?;
         if map.access & (WRITE | EXPLICIT) == WRITE {
-            if map.offset == 0 && map.len == self.data.len() && map.start == 0 {
+            if self.usage != 0x88e4 && (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&map.len) {
+                if map.offset == 0 && map.len == self.data.len() && map.start == 0 {
+                    map.staging.truncate(map.len);
+                    self.clear_overlays();
+                    let v = std::mem::take(&mut map.staging);
+                    self.push_fresh_overlay(0, v);
+                } else {
+                    // SAFETY: `map.staging` has at least `map.start + map.len` bytes
+                    // and `map.offset + map.len <= self.data.len()`.
+                    unsafe {
+                        self.write_subdata(
+                            map.offset,
+                            map.staging.as_ptr().add(map.start).cast(),
+                            map.len,
+                        );
+                    }
+                }
+            } else if map.offset == 0 && map.len == self.data.len() && map.start == 0 {
+                self.clear_overlays();
                 map.staging.truncate(map.len);
                 std::mem::swap(&mut self.data, &mut map.staging);
             } else {
+                self.flush_overlays();
                 map.publish(&mut self.data, 0..map.len);
             }
             self.bump();
@@ -159,7 +178,15 @@ fn bound(c: &mut Binding, target: u32) -> Result<Store> {
 extern "C" fn map_range(target: u32, offset: isize, len: isize, flags: u32) -> Handle {
     command(|c| {
         let store = bound(c, target)?;
-        let mut data = lock(&store);
+        let mut data = if flags & READ == 0 && flags & (INVALIDATE_RANGE | INVALIDATE_BUFFER) != 0 {
+            let mut g = lock_raw(&store);
+            if flags & INVALIDATE_BUFFER != 0 {
+                g.clear_overlays();
+            }
+            g
+        } else {
+            lock(&store)
+        };
         let r = range(offset, len, data.data.len())?;
         data.map(r, flags)
     })
@@ -181,7 +208,7 @@ extern "C" fn map(target: u32, access: u32) -> Handle {
 extern "C" fn unmap(target: u32) -> u8 {
     command(|c| {
         let store = bound(c, target)?;
-        lock(&store).unmap()?;
+        lock_raw(&store).unmap()?;
         Ok(1)
     })
 }

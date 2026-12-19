@@ -247,7 +247,7 @@ struct Executable {
     gather: Vec<blocks::Gather>,
     values: Mutex<Values>,
 }
-type SpecEntry = ((u8, u32), Option<SpecVariant>);
+type SpecEntry = ((u8, u32, u32), Option<SpecVariant>);
 #[derive(Clone)]
 struct SpecVariant {
     program: Arc<Program>,
@@ -409,14 +409,14 @@ impl Executable {
     }
 }
 impl Executable {
-    fn try_cached_specialize(&self, key: (u8, u32)) -> Option<Option<SpecVariant>> {
+    fn try_cached_specialize(&self, key: (u8, u32, u32)) -> Option<Option<SpecVariant>> {
         let cache = lock(&self.spec_variants);
         cache
             .iter()
             .find(|(k, _)| *k == key)
             .map(|(_, entry)| entry.clone())
     }
-    fn specialize(&self, key: (u8, u32)) -> Option<SpecVariant> {
+    fn specialize(&self, key: (u8, u32, u32)) -> Option<SpecVariant> {
         {
             let cache = lock(&self.spec_variants);
             if let Some((_, entry)) = cache.iter().find(|(k, _)| *k == key) {
@@ -426,7 +426,7 @@ impl Executable {
                 return None;
             }
         }
-        let (spec_mask, vs_bits) = key;
+        let (spec_mask, vs_bits, fs_bits) = key;
         let guards = self.program.uniform_guards();
         let specs: Vec<(u8, u8, u32, bool, bool)> = guards
             .iter()
@@ -450,6 +450,9 @@ impl Executable {
         }
         if let Some(vs_spec) = self.program.vs_spec_uniform() {
             gvs.set_vs_const_specs(vec![(vs_spec.vs_uniform_idx, vs_spec.unsigned, vs_bits)]);
+        }
+        if let Some(fs_spec) = self.program.fs_spec_uniform() {
+            gfs.set_vs_const_specs(vec![(fs_spec.vs_uniform_idx, fs_spec.unsigned, fs_bits)]);
         }
         let mut slots = [("", 0, 0); 8];
         for (dest, (slot, index, name)) in slots.iter_mut().zip(self.program.indexed_targets()) {
@@ -1663,17 +1666,19 @@ impl Binding {
             && self.raster.needs_fp32_blend();
         let base_guards = bin.program.uniform_guards();
         let base_vs_spec = bin.program.vs_spec_uniform();
-        let can_spec = (!base_guards.is_empty() || base_vs_spec.is_some())
-            && !discard
-            && bin.fast_opt
-            && bin.geometry.is_none()
-            && alpha.is_none()
-            && !fp32_blend
-            && self.clip_mask == 0
-            && !bin.program.broadcast_color()
-            && bin.gather.is_empty()
-            && !bin.program.vertex_only()
-            && bin.builtin_mvp.is_none();
+        let base_fs_spec = bin.program.fs_spec_uniform();
+        let can_spec =
+            (!base_guards.is_empty() || base_vs_spec.is_some() || base_fs_spec.is_some())
+                && !discard
+                && bin.fast_opt
+                && bin.geometry.is_none()
+                && alpha.is_none()
+                && !fp32_blend
+                && self.clip_mask == 0
+                && !bin.program.broadcast_color()
+                && bin.gather.is_empty()
+                && !bin.program.vertex_only()
+                && bin.builtin_mvp.is_none();
         let mut program = if can_spec {
             None
         } else if discard {
@@ -1702,7 +1707,12 @@ impl Binding {
         } else {
             enum SpecCapture {
                 Ready(Vec<f32>, [i32; 8], Option<[u32; 24]>, SpecVariant),
-                Raw(Vec<f32>, [i32; 8], Option<[u32; 24]>, Option<(u8, u32)>),
+                Raw(
+                    Vec<f32>,
+                    [i32; 8],
+                    Option<[u32; 24]>,
+                    Option<(u8, u32, u32)>,
+                ),
             }
             let captured = {
                 let src = lock(&bin.values);
@@ -1729,7 +1739,17 @@ impl Binding {
                     } else {
                         0
                     };
-                    ok.then_some((m, vs_bits))
+                    let fs_bits = if let Some(fs_spec) = base_fs_spec {
+                        if let Some(&v) = src.numeric.get(usize::from(fs_spec.word)) {
+                            v.to_bits()
+                        } else {
+                            ok = false;
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    ok.then_some((m, vs_bits, fs_bits))
                 } else {
                     None
                 };

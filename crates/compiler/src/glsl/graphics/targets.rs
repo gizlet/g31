@@ -134,15 +134,22 @@ impl<'a> Outputs<'a> {
     }
 
     /// GLSL ES 3.00 through 3.20 require every fragment location in
-    /// the source once more than one output variable is declared.
-    pub fn validate_es(&self) -> Result<()> {
+    /// the source once more than one output variable is declared,
+    /// unless `GL_EXT_blend_func_extended` allows link-time binding via
+    /// `glBindFragDataLocationIndexedEXT`.
+    pub fn validate_es(&self, allow_unlocated: bool) -> Result<()> {
         if self.entries.len() > 1 {
             let mut reserved = 0u16;
             for output in &self.entries {
-                let location = output.location.ok_or(error(
-                    output.line,
-                    "multiple ES fragment outputs require explicit locations",
-                ))?;
+                let Some(location) = output.location else {
+                    if allow_unlocated {
+                        continue;
+                    }
+                    return Err(error(
+                        output.line,
+                        "multiple ES fragment outputs require explicit locations",
+                    ));
+                };
                 let bit = 1u16 << (u16::from(location) + 8 * u16::from(output.index));
                 if reserved & bit != 0 {
                     return Err(error(output.line, "conflicting fragment output locations"));

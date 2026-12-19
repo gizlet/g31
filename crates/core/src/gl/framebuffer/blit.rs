@@ -591,6 +591,105 @@ fn copy_image_info(
     }
 }
 
+/// Fast coalescing GPU quad path for 2D RGBA8 texture-to-texture copies
+/// (shared by `glCopyImageSubData` and `glCopyTexSubImage2D`).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_enqueue_tex_copy(
+    c: &mut Binding,
+    src_slot: &Slot,
+    sl: i32,
+    dst_slot: &Slot,
+    dl: i32,
+    dst_size: [u32; 2],
+    region: Region,
+) -> Result<bool> {
+    if cfg!(any(test, debug_assertions))
+        || c.fbo_handoff == vertex::handoff::Mode::Off
+        || !vertex::can_defer_blit(c)
+        || (Arc::ptr_eq(src_slot, dst_slot) && sl == dl)
+        || !texture::local_target(dst_slot, dl)
+    {
+        return Ok(false);
+    }
+    let Some(device) = c.frames.device.clone() else {
+        return Ok(false);
+    };
+    let same_copy_target = c
+        .inputs
+        .copy_target
+        .as_ref()
+        .is_some_and(|(s, l)| Arc::ptr_eq(s, dst_slot) && *l == dl);
+    let bound_as_draw0 = c.inputs.copy_target.is_none()
+        && c.frames.draw != 0
+        && c.frames.frame(DRAW).ok().is_some_and(|f| {
+            f.samples() == 0
+                && matches!(
+                    f.draw_attachment(0),
+                    Some(Attachment::Texture(dt, dlev))
+                        if Arc::ptr_eq(dt, dst_slot) && *dlev == dl
+                )
+                && !f.colors.iter().any(|a| {
+                    matches!(
+                        a,
+                        Some(Attachment::Texture(t, l))
+                            if Arc::ptr_eq(t, src_slot) && *l == sl
+                    )
+                })
+        });
+    let mut can_enqueue = same_copy_target || bound_as_draw0;
+    let mut set_copy_target = false;
+    if !can_enqueue {
+        if c.inputs.copy_target.is_some() {
+            vertex::flush_copy_target(c, true)?;
+            can_enqueue = true;
+            set_copy_target = true;
+        } else if !vertex::has_work(c) {
+            can_enqueue = true;
+            set_copy_target = true;
+        } else if c.frames.draw != 0 {
+            match handoff::flush_draw_async(c)? {
+                0 => {
+                    can_enqueue = true;
+                    set_copy_target = true;
+                }
+                -1 => return Err(LOST),
+                g31_abi::NO_MEMORY => return Err(OUT_OF_MEMORY),
+                g31_abi::FRAME_DECLINED => {
+                    flush_current(c)?;
+                    can_enqueue = true;
+                    set_copy_target = true;
+                }
+                _ => return Err(INVALID_OPERATION),
+            }
+        }
+    }
+    if can_enqueue {
+        let mut src_sample = texture::blit_sample(src_slot, sl, false);
+        if src_sample.is_none() && texture::local_target(src_slot, sl) {
+            let _ = texture::render_target(src_slot, sl, &device)?;
+            src_sample = texture::blit_sample(src_slot, sl, false);
+        }
+        if let Some(sample) = src_sample
+            && vertex::handoff::storage_ready(c)?
+        {
+            // Promote CPU-owned destination texture to a persistent GPU render
+            // target BO once so repeated copies reuse the same BO with zero
+            // per-copy BO allocation/destruction.
+            if !texture::has_gpu_storage(dst_slot) {
+                let _ = texture::render_target(dst_slot, dl, &device)?;
+            }
+            let program = deferred_blit_program()?;
+            if set_copy_target {
+                c.inputs.copy_target = Some((dst_slot.clone(), dl));
+            }
+            let full = region.area == [0, 0, dst_size[0] as i32, dst_size[1] as i32];
+            vertex::enqueue_blit_quad(c, program, sample, region.area, region.uv, full)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_image_inner(
     c: &mut Binding,
@@ -671,85 +770,14 @@ fn copy_image_inner(
     };
 
     // Fast coalescing GPU quad path for 2D RGBA8 texture-to-texture copies.
-    if !cfg!(any(test, debug_assertions))
-        && c.fbo_handoff != vertex::handoff::Mode::Off
-        && vertex::can_defer_blit(c)
-        && !src_depth
+    if !src_depth
         && src_fmt == RGBA8
         && dst_fmt == RGBA8
         && let (CopyImageObj::Tex(src_slot, sl), CopyImageObj::Tex(dst_slot, dl)) =
             (&src_obj, &dst_obj)
-        && !(Arc::ptr_eq(src_slot, dst_slot) && *sl == *dl)
-        && texture::local_target(dst_slot, *dl)
-        && let Some(device) = c.frames.device.clone()
+        && try_enqueue_tex_copy(c, src_slot, *sl, dst_slot, *dl, dst_size, region)?
     {
-        let same_copy_target = c
-            .inputs
-            .copy_target
-            .as_ref()
-            .is_some_and(|(s, l)| Arc::ptr_eq(s, dst_slot) && *l == *dl);
-        let bound_as_draw0 = c.inputs.copy_target.is_none()
-            && c.frames.draw != 0
-            && c.frames.frame(DRAW).ok().is_some_and(|f| {
-                f.samples() == 0
-                    && matches!(
-                        f.draw_attachment(0),
-                        Some(Attachment::Texture(dt, dlev))
-                            if Arc::ptr_eq(dt, dst_slot) && *dlev == *dl
-                    )
-                    && !f.colors.iter().any(|a| {
-                        matches!(
-                            a,
-                            Some(Attachment::Texture(t, l))
-                                if Arc::ptr_eq(t, src_slot) && *l == *sl
-                        )
-                    })
-            });
-        let mut can_enqueue = same_copy_target || bound_as_draw0;
-        let mut set_copy_target = false;
-        if !can_enqueue {
-            if c.inputs.copy_target.is_some() {
-                vertex::flush_copy_target(c, true)?;
-                can_enqueue = true;
-                set_copy_target = true;
-            } else if !vertex::has_work(c) {
-                can_enqueue = true;
-                set_copy_target = true;
-            } else if c.frames.draw != 0 {
-                match handoff::flush_draw_async(c)? {
-                    0 => {
-                        can_enqueue = true;
-                        set_copy_target = true;
-                    }
-                    -1 => return Err(LOST),
-                    g31_abi::NO_MEMORY => return Err(OUT_OF_MEMORY),
-                    g31_abi::FRAME_DECLINED => {
-                        flush_current(c)?;
-                        can_enqueue = true;
-                        set_copy_target = true;
-                    }
-                    _ => return Err(INVALID_OPERATION),
-                }
-            }
-        }
-        if can_enqueue {
-            let mut src_sample = texture::blit_sample(src_slot, *sl, false);
-            if src_sample.is_none() && texture::local_target(src_slot, *sl) {
-                let _ = texture::render_target(src_slot, *sl, &device)?;
-                src_sample = texture::blit_sample(src_slot, *sl, false);
-            }
-            if let Some(sample) = src_sample
-                && vertex::handoff::storage_ready(c)?
-            {
-                let program = deferred_blit_program()?;
-                if set_copy_target {
-                    c.inputs.copy_target = Some((dst_slot.clone(), *dl));
-                }
-                let full = region.area == [0, 0, dst_size[0] as i32, dst_size[1] as i32];
-                vertex::enqueue_blit_quad(c, program, sample, region.area, region.uv, full)?;
-                return Ok(());
-            }
-        }
+        return Ok(());
     }
 
     // General synchronous fallback (RBOs, self-copies, non-RGBA8, depth, debug/test builds).

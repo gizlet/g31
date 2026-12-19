@@ -1157,4 +1157,31 @@ void main() {
     .unwrap();
     assert!(p3.dual_source());
     assert_eq!(p3.output_mask(), 1);
+
+    let vs31 = r#"#version 310 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }"#;
+    let fs3_unlocated_dual = r#"#version 310 es
+#extension GL_EXT_blend_func_extended : require
+#extension GL_EXT_shader_framebuffer_fetch : require
+precision lowp float;
+in vec2 vUv;
+out vec4 fragColor0;
+out vec4 fragColor1;
+void main() {
+    fragColor0 = vec4(vUv, 0.25, 0.5);
+    fragColor1 = vec4(0.0, 0.0, 0.0, vUv.x);
+}"#;
+    let p3_bound = g31_compiler::graphics::link_with_indexed_targets(
+        &compile_general_shader(Stage::Vertex, vs31).unwrap(),
+        &compile_general_shader(Stage::Fragment, fs3_unlocated_dual).unwrap(),
+        0,
+        &[("fragColor0", 0, 0), ("fragColor1", 0, 1)],
+        1,
+    )
+    .unwrap();
+    assert!(p3_bound.dual_source());
+    assert_eq!(p3_bound.output_mask(), 1);
 }

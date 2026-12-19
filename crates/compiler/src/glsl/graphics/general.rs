@@ -585,7 +585,7 @@ impl<'a> Reader<'a> {
         }
 
         if !vertex && matches!(self.language, Language::Es(_)) {
-            self.outputs.validate_es()?;
+            self.outputs.validate_es(self.ext_blend_func_extended)?;
         }
         self.globals_len = self.names.len();
 
