@@ -25,6 +25,7 @@ pub(crate) const FIXED_FRAGMENT: u32 = (2 << 8) | (2 << 12);
 const QUAD_HELPERS: u32 = 1 << 11;
 const COVERAGE: u32 = 1 << 16;
 const FORCE_LATE: u32 = (3 << 21) | (3 << 23);
+const DEPTH_WRITE_FRAGMENT: u32 = (3 << 8) | (2 << 12) | FORCE_LATE;
 const RESTORE_FRAGMENT: u32 = (3 << 8) | (2 << 12) | FORCE_LATE | (1 << 28);
 
 pub(crate) fn late_fragment(b: &mut [u8; GEOMETRY_BYTES], discard: bool) {
@@ -54,6 +55,12 @@ pub struct FragmentConfig {
     pub preload_frag_pos: bool,
     /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
     pub frag_coord_y_slot: Option<u8>,
+    /// Use Bifrost v7 64-register-per-thread mode (`0 << 12`) for the vertex stage.
+    pub vs_wide_regs: bool,
+    /// Use Bifrost v7 64-register-per-thread mode (`0 << 12`) for the fragment stage.
+    pub fs_wide_regs: bool,
+    /// Fragment shader writes `gl_FragDepth` via `ZS_EMIT` (depth source = Shader, force late).
+    pub writes_depth: bool,
 }
 
 impl FragmentConfig {
@@ -84,6 +91,9 @@ impl FragmentConfig {
             && !self.fp16_blend
             && !self.preload_frag_pos
             && self.frag_coord_y_slot.is_none()
+            && !self.vs_wide_regs
+            && !self.fs_wide_regs
+            && !self.writes_depth
     }
 
     /// Apply fragment RSD configuration after `apply_linked` and `forward_pixels.apply_shader`.
@@ -96,9 +106,19 @@ impl FragmentConfig {
             word(b, FS + 48, p | (1 << 11));
         }
         let waits = (u32::from(self.wait_6) << 30) | (u32::from(self.wait_7) << 31);
-        if waits != 0 {
-            let p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap());
-            word(b, FS + 16, p | waits);
+        if waits != 0 || self.fs_wide_regs || self.writes_depth {
+            let mut p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap()) | waits;
+            if self.writes_depth {
+                p = (p & !((3 << 8) | (0x3f << 19))) | (3 << 8) | FORCE_LATE;
+            }
+            if self.fs_wide_regs {
+                p &= !(3 << 12);
+            }
+            word(b, FS + 16, p);
+        }
+        if self.vs_wide_regs {
+            let p = u32::from_le_bytes(b[VS + 16..VS + 20].try_into().unwrap());
+            word(b, VS + 16, p & !(3 << 12));
         }
         if self.fp16_blend {
             let internal0 = u32::from_le_bytes(b[BLENDS + 8..BLENDS + 12].try_into().unwrap());
@@ -832,18 +852,23 @@ impl RasterState {
         cfg: FragmentConfig,
     ) -> Result<(), Error> {
         let (_, alpha) = self.coverage(mode != SampleMode::Single);
-        let expected = match (depth_restore, discard, alpha) {
-            (true, false, false) => RESTORE_FRAGMENT,
-            (true, _, _) => return Err(Error::InvalidJob),
-            (false, true, _) => FIXED_FRAGMENT | COVERAGE | FORCE_LATE,
-            (false, false, true) => FIXED_FRAGMENT | FORCE_LATE,
-            (false, false, false) => FIXED_FRAGMENT,
+        let expected = match (depth_restore, cfg.writes_depth, discard, alpha) {
+            (true, _, false, false) => RESTORE_FRAGMENT,
+            (true, _, _, _) => return Err(Error::InvalidJob),
+            (false, true, true, _) => DEPTH_WRITE_FRAGMENT | COVERAGE,
+            (false, true, false, _) => DEPTH_WRITE_FRAGMENT,
+            (false, false, true, _) => FIXED_FRAGMENT | COVERAGE | FORCE_LATE,
+            (false, false, false, true) => FIXED_FRAGMENT | FORCE_LATE,
+            (false, false, false, false) => FIXED_FRAGMENT,
         };
-        let expected = expected
+        let mut expected = expected
             | (u32::from(self.point_origin_max_y()) << 27)
             | if helpers { QUAD_HELPERS } else { 0 }
             | (u32::from(cfg.wait_6) << 30)
             | (u32::from(cfg.wait_7) << 31);
+        if cfg.fs_wide_regs {
+            expected &= !(3 << 12);
+        }
         if b[FS + 16..FS + 20] != expected.to_le_bytes() {
             return Err(Error::InvalidJob);
         }

@@ -205,11 +205,14 @@ impl ForwardPixels {
         if self == Self::Disabled {
             return s.validate_properties(b, mode, discard, restore, helpers, cfg);
         }
-        let expected = FIXED_FRAGMENT
+        let mut expected = FIXED_FRAGMENT
             | self.bits()
             | if helpers { QUAD_HELPERS } else { 0 }
             | (u32::from(cfg.wait_6) << 30)
             | (u32::from(cfg.wait_7) << 31);
+        if cfg.fs_wide_regs {
+            expected &= !(3 << 12);
+        }
         if mode != SampleMode::Single
             || discard
             || restore

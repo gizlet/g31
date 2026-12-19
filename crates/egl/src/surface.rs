@@ -513,6 +513,14 @@ impl Surface {
             if !current.publish() {
                 return Err(BAD_NATIVE_WINDOW);
             }
+            if !cfg!(any(test, debug_assertions))
+                && let Some(d) = &mut self.depth
+            {
+                // EGL_SWAP_BEHAVIOR is EGL_BUFFER_DESTROYED, so the default
+                // depth/stencil contents are undefined after publishing a swap.
+                d.initialized = false;
+                d.submitted = false;
+            }
             self.swaps = self.swaps.wrapping_add(1);
         }
         Ok(())

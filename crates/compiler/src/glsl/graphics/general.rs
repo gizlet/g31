@@ -15,8 +15,8 @@ use g31_bifrost::isa::{Bitwise, DiscardComparison, FloatCmp};
 pub(super) const MAX_GENERAL_NODES: usize = 16384;
 
 /// Disjoint Fragment/Vertex `Expr::Input` slot ranges in `Profile::General`.
-pub(super) const GENERAL_VARYING_BASE: u8 = 72; // 72..84 (3 varyings * 4 lanes)
-pub(super) const GENERAL_LOOKUP_BASE: u8 = 84; // 84..148 (16 lookups * 4 lanes)
+pub(super) const GENERAL_VARYING_BASE: u8 = 72; // 72..92 (5 varyings * 4 lanes, packed into <=3 hw slots)
+pub(super) const GENERAL_LOOKUP_BASE: u8 = 92; // 92..156 (16 lookups * 4 lanes)
 pub(super) const MAX_GENERAL_LOOKUPS: usize = 16;
 pub(super) const GENERAL_LOOKUP_END: u8 = GENERAL_LOOKUP_BASE + (MAX_GENERAL_LOOKUPS as u8) * 4;
 pub(super) const GENERAL_FRAG_COORD_X: u8 = GENERAL_LOOKUP_END;
@@ -45,7 +45,7 @@ pub(super) struct GeneralLoop {
 }
 pub(super) const MAX_GENERAL_SAMPLERS: usize = 8;
 pub(super) const MAX_GENERAL_VS_ATTRS: usize = 8;
-pub(super) const MAX_GENERAL_FS_VARYINGS: usize = 3;
+pub(super) const MAX_GENERAL_FS_VARYINGS: usize = 5;
 /// Tag bit in `Expr::UniformLoad::base_word` distinguishing UBO block members
 /// (`GENERAL_UBO_TAG + member_idx`) from default uniform-array / overflow entries.
 pub(super) const GENERAL_UBO_TAG: u16 = 0x8000;
@@ -54,7 +54,7 @@ pub(super) const GENERAL_UBO_TAG: u16 = 0x8000;
 /// fragcoord Y-flip, and uniform buffer lo/hi; literals use embedded clause
 /// constants in `general::encode`).
 const MAX_GENERAL_VS_PUSH_WORDS: usize = 56;
-const MAX_GENERAL_FS_PUSH_WORDS: usize = 58;
+const MAX_GENERAL_FS_PUSH_WORDS: usize = 56;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct GeneralUniform<'a> {
@@ -62,6 +62,7 @@ pub(super) struct GeneralUniform<'a> {
     pub width: usize,
     pub array_len: usize,
     pub line: usize,
+    pub class: Class,
     /// `Some(slot)` in `4..58` when carried in FAU push, `None` when loaded
     /// from the draw's uniform buffer (`Expr::UniformLoad`).
     pub push_slot: Option<u8>,
@@ -180,6 +181,7 @@ pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> 
         general_attrs: Vec::new(),
         general_varyings_in: Vec::new(),
         general_varyings_out: Vec::new(),
+        general_out_values: Vec::new(),
         general_samplers: Vec::new(),
         general_uniforms: Vec::new(),
         general_ubo_members: Vec::new(),
@@ -221,9 +223,11 @@ fn parse_type_spec(ty: &str) -> Option<(Class, usize, usize)> {
     }
 }
 
+#[derive(Clone)]
 struct MainOutputs<'a> {
     main: Option<Value>,
     point_size: Option<Value>,
+    frag_depth: Option<Value>,
     discards: Vec<Predicate>,
     varyings_out: Vec<(Decl<'a>, Class, Option<Value>)>,
 }
@@ -295,8 +299,73 @@ impl<'a> Reader<'a> {
     // ---- Predicated control-flow helpers ----
 
     pub(super) fn const_bool(&self, node: usize) -> Option<bool> {
+        self.eval_const_bool(node, 0)
+    }
+
+    fn eval_const_u32(&self, node: usize, depth: u8) -> Option<u32> {
+        if depth >= 48 {
+            return None;
+        }
+        match self.p.nodes[node] {
+            Expr::Literal(Type::U32 | Type::I32, bits) => Some(bits),
+            Expr::ToSigned(a) | Expr::ToUnsigned(a) => self.eval_const_u32(a, depth + 1),
+            Expr::IAdd(a, b) | Expr::SAdd(a, b) => Some(
+                self.eval_const_u32(a, depth + 1)?
+                    .wrapping_add(self.eval_const_u32(b, depth + 1)?),
+            ),
+            Expr::ISub(a, b) | Expr::SSub(a, b) => Some(
+                self.eval_const_u32(a, depth + 1)?
+                    .wrapping_sub(self.eval_const_u32(b, depth + 1)?),
+            ),
+            Expr::IMul(a, b) | Expr::SMul(a, b) => Some(
+                self.eval_const_u32(a, depth + 1)?
+                    .wrapping_mul(self.eval_const_u32(b, depth + 1)?),
+            ),
+            Expr::Bitwise(op, a, b) => {
+                let x = self.eval_const_u32(a, depth + 1)?;
+                let y = self.eval_const_u32(b, depth + 1)?;
+                Some(match op {
+                    Bitwise::And => x & y,
+                    Bitwise::Or => x | y,
+                    Bitwise::Xor => x ^ y,
+                    Bitwise::Shl => x.wrapping_shl(y & 31),
+                    Bitwise::Shr => x.wrapping_shr(y & 31),
+                    Bitwise::AShr => (x as i32).wrapping_shr(y & 31) as u32,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn eval_const_bool(&self, node: usize, depth: u8) -> Option<bool> {
+        if depth >= 48 {
+            return None;
+        }
         match self.p.nodes[node] {
             Expr::Literal(Type::F32, bits) => Some(f32::from_bits(bits) > 0.0),
+            Expr::FSub(one, inner) => {
+                if let Expr::Literal(Type::F32, bits) = self.p.nodes[one]
+                    && f32::from_bits(bits) == 1.0
+                {
+                    return Some(!self.eval_const_bool(inner, depth + 1)?);
+                }
+                None
+            }
+            Expr::FCompare(cmp, a, b) => {
+                if matches!(cmp, FloatCmp::IEq | FloatCmp::SGt | FloatCmp::SGe | FloatCmp::UGt | FloatCmp::UGe) {
+                    let x = self.eval_const_u32(a, depth + 1)?;
+                    let y = self.eval_const_u32(b, depth + 1)?;
+                    return Some(match cmp {
+                        FloatCmp::IEq => x == y,
+                        FloatCmp::SGt => (x as i32) > (y as i32),
+                        FloatCmp::SGe => (x as i32) >= (y as i32),
+                        FloatCmp::UGt => x > y,
+                        FloatCmp::UGe => x >= y,
+                        _ => unreachable!(),
+                    });
+                }
+                None
+            }
             _ => None,
         }
     }
@@ -527,6 +596,7 @@ impl<'a> Reader<'a> {
         let mut out = MainOutputs {
             main: None,
             point_size: None,
+            frag_depth: None,
             discards: Vec::new(),
             varyings_out,
         };
@@ -571,6 +641,7 @@ impl<'a> Reader<'a> {
             staged_tint: false,
             mesh_alu: false,
             fast_opt: true,
+            uniform_guard_specs: Vec::new(),
             disable_fp16_blend: false,
             fragment_alu: FragmentAlu::default(),
             sample_alu: SampleAlu::default(),
@@ -578,6 +649,7 @@ impl<'a> Reader<'a> {
             trig: None,
             trig_ops: self.trig_ops,
             point_size: out.point_size.map(|v| v.idx[0]),
+            frag_depth: out.frag_depth.map(|v| v.idx[0]),
             sample_point: self.sample_point,
             varying: None,
             sampler: first_sampler,
@@ -767,9 +839,6 @@ impl<'a> Reader<'a> {
             line,
         };
         if !is_in && !is_out {
-            if class != Class::Float {
-                return Err(error(line, "non-float default uniforms unsupported"));
-            }
             if self.general_uniforms.iter().any(|u| u.name == name)
                 || self.general_samplers.iter().any(|(n, _)| *n == name)
             {
@@ -788,16 +857,18 @@ impl<'a> Reader<'a> {
                     width,
                     array_len: 1,
                     line,
+                    class,
                     push_slot: Some(first_slot),
                 });
                 self.uniform_words += width;
-                self.leaf(decl, usize::from(first_slot))?;
+                self.leaf_with_class(decl, usize::from(first_slot), class)?;
             } else {
                 self.general_uniforms.push(GeneralUniform {
                     name,
                     width,
                     array_len,
                     line,
+                    class,
                     push_slot: None,
                 });
                 if array_len == 1 {
@@ -807,6 +878,7 @@ impl<'a> Reader<'a> {
                         _ => 1,
                     };
                     let mut v = Value::floats(width, cols);
+                    v.class = class;
                     for (lane, dst) in v.idx.iter_mut().enumerate().take(width) {
                         *dst = self.p.push(
                             Expr::UniformLoad {
@@ -1217,6 +1289,16 @@ impl<'a> Reader<'a> {
             if swizzle_len > 0 || op.text != "=" {
                 return Err(error(target.line, "fragment output requires plain ="));
             }
+            if target.text == "gl_FragDepth" {
+                if rhs.len != 1 || rhs.columns != 1 {
+                    return Err(error(target.line, "gl_FragDepth must be float"));
+                }
+                out.frag_depth = Some(match out.frag_depth {
+                    None => rhs,
+                    Some(prev) => self.predicate_value(prev, rhs, target.line)?,
+                });
+                return Ok(());
+            }
             self.assign_general_fragment_output(target.text, rhs, target.line)?;
             return Ok(());
         }
@@ -1260,6 +1342,15 @@ impl<'a> Reader<'a> {
             Some(old) => self.predicate_value(old, new_val, target.line)?,
         };
         *slot = Some(merged);
+        if let Some((_, v)) = self
+            .general_out_values
+            .iter_mut()
+            .find(|(n, _)| *n == target.text)
+        {
+            *v = merged;
+        } else {
+            self.general_out_values.push((target.text, merged));
+        }
         Ok(())
     }
 
@@ -1623,6 +1714,130 @@ impl<'a> Reader<'a> {
             self.skip_statement_or_block()?;
         }
         let after_pos = self.p.at;
+
+        // Speculatively unroll simple constant-trip `while` loops (such as SPIR-V
+        // lowered counted `for` loops) when the loop finishes within `MAX_WHILE_UNROLL`
+        // compile-time-constant trips and its post-fold runtime node count stays small,
+        // so loop-index-only math (`sin`/`cos`/scale/phase) constant-folds cleanly.
+        let body_toks = &self.p.tokens[body_pos..after_pos];
+        if self.cf.active.is_none()
+            && self.path_conds.is_empty()
+            && !self.cf.in_loop
+            && !body_toks.iter().any(|t| {
+                matches!(
+                    t.text,
+                    "break" | "continue" | "for" | "while" | "discard" | "texture" | "texture2D"
+                        | "textureLod" | "texelFetch"
+                )
+            })
+        {
+            const MAX_UNROLL_RUNTIME_NODES: usize = 2400;
+            let snap_nodes = self.p.nodes.len();
+            let snap_lines = self.p.lines.len();
+            let snap_p_names = self.p.names.len();
+            let snap_names = self.names.clone();
+            let snap_locals = self.general_locals;
+            let snap_arrays = self.local_arrays.clone();
+            let snap_cf = self.cf;
+            let snap_iter = *iterations;
+            let snap_out = out.as_ref().map(|o| (**o).clone());
+            let snap_ret = *ret;
+            let snap_out_vals = self.general_out_values.clone();
+            let snap_lookups = self.lookups.len();
+            let snap_loops = self.general_loops.len();
+            let snap_trig = self.trig_ops.len();
+            let snap_block_nodes = self.block_nodes.len();
+            let snap_path_conds = self.path_conds.len();
+            let snap_tmp_bounds = self.loop_tmp_bounds.len();
+            let scope = self.names.len();
+            let arr_scope = self.local_arrays.len();
+            let mut ok_const = false;
+            for _ in 0..=MAX_WHILE_UNROLL {
+                if self.p.nodes.len().saturating_sub(snap_nodes) > 8192 {
+                    break;
+                }
+                self.cf.in_loop = true;
+                self.cf.broken = None;
+                self.cf.continued = None;
+                self.cf.active = None;
+                self.p.at = cond_pos;
+                let Ok(cond) = self.general_expr(0, depth + 1) else {
+                    break;
+                };
+                if self.p.expect(")").is_err()
+                    || cond.len != 1
+                    || cond.columns != 1
+                    || cond.class != Class::Float
+                {
+                    break;
+                }
+                match self.const_bool(cond.idx[0]) {
+                    Some(false) => {
+                        ok_const = true;
+                        break;
+                    }
+                    Some(true) => {}
+                    None => break,
+                }
+                let Some(rem) = iterations.checked_sub(1) else {
+                    break;
+                };
+                *iterations = rem;
+                self.p.at = body_pos;
+                let step = if braced {
+                    self.general_block(iterations, out.as_deref_mut(), ret, depth + 1)
+                } else {
+                    self.general_stmt(iterations, out.as_deref_mut(), ret, depth + 1)
+                };
+                if step.is_err() || self.cf.broken.is_some() || self.cf.returned.is_some() {
+                    break;
+                }
+                self.general_locals[scope..self.names.len()].fill(false);
+                self.names.truncate(scope);
+                self.local_arrays.truncate(arr_scope);
+            }
+            if ok_const {
+                let total = self.p.nodes.len();
+                let mut is_const = vec![false; total];
+                for (k, &ek) in self.p.nodes.iter().enumerate() {
+                    is_const[k] = match ek {
+                        Expr::Literal(..) => true,
+                        Expr::Input(..)
+                        | Expr::UniformLoad { .. }
+                        | Expr::GlobalInvocationX
+                        | Expr::LaneId
+                        | Expr::ClperOld(..) => false,
+                        _ => ek.sources().all(|s| is_const[s]),
+                    };
+                }
+                let runtime_added = (snap_nodes..total).filter(|&k| !is_const[k]).count();
+                if runtime_added <= MAX_UNROLL_RUNTIME_NODES {
+                    self.p.at = after_pos;
+                    self.cf = snap_cf;
+                    self.recompute_active(snap_cf.active, line)?;
+                    return Ok(());
+                }
+            }
+            self.p.nodes.truncate(snap_nodes);
+            self.p.lines.truncate(snap_lines);
+            self.p.names.truncate(snap_p_names);
+            self.names = snap_names;
+            self.general_locals = snap_locals;
+            self.local_arrays = snap_arrays;
+            self.cf = snap_cf;
+            *iterations = snap_iter;
+            if let (Some(dst), Some(src)) = (out.as_deref_mut(), snap_out) {
+                *dst = src;
+            }
+            *ret = snap_ret;
+            self.general_out_values = snap_out_vals;
+            self.lookups.truncate(snap_lookups);
+            self.general_loops.truncate(snap_loops);
+            self.trig_ops.truncate(snap_trig);
+            self.block_nodes.truncate(snap_block_nodes);
+            self.path_conds.truncate(snap_path_conds);
+            self.loop_tmp_bounds.truncate(snap_tmp_bounds);
+        }
 
         if self.cf.active.is_none()
             && self.path_conds.is_empty()
@@ -2162,24 +2377,39 @@ impl<'a> Reader<'a> {
             if braced {
                 self.p.expect("}")?;
             }
-            if !self.p.eat("else") {
-                let eff = self.full_discard_active(Some(cond.idx[0]), line)?;
-                let zero = self.p.push(Expr::Literal(Type::F32, 0), line)?;
-                out.discards.push(Predicate {
+            let has_else = self.p.eat("else");
+            let eff = self.full_discard_active(Some(cond.idx[0]), line)?;
+            let pred_node = eff.unwrap_or(cond.idx[0]);
+            let pred = match self.p.nodes[pred_node] {
+                Expr::FCompare(FloatCmp::Gt, a, b) => Predicate {
                     cmp: DiscardComparison::Less,
-                    left: zero,
-                    right: eff.unwrap_or(cond.idx[0]),
-                });
+                    left: b,
+                    right: a,
+                },
+                Expr::FCompare(FloatCmp::Ge, a, b) => Predicate {
+                    cmp: DiscardComparison::LessEqual,
+                    left: b,
+                    right: a,
+                },
+                Expr::FCompare(FloatCmp::Eq, a, b) => Predicate {
+                    cmp: DiscardComparison::Equal,
+                    left: a,
+                    right: b,
+                },
+                _ => {
+                    let zero = self.p.push(Expr::Literal(Type::F32, 0), line)?;
+                    Predicate {
+                        cmp: DiscardComparison::Less,
+                        left: zero,
+                        right: pred_node,
+                    }
+                }
+            };
+            out.discards.push(pred);
+            if !has_else {
                 return Ok(());
             }
             // If there is an `else`, fall back cleanly by running the else branch under `!cond`.
-            let eff = self.full_discard_active(Some(cond.idx[0]), line)?;
-            let zero = self.p.push(Expr::Literal(Type::F32, 0), line)?;
-            out.discards.push(Predicate {
-                cmp: DiscardComparison::Less,
-                left: zero,
-                right: eff.unwrap_or(cond.idx[0]),
-            });
             let before_cf = self.cf;
             let not_c = self.not_pred(cond.idx[0], line)?;
             self.cf.active = self.and_pred(before_cf.active, Some(not_c), line)?;
@@ -2200,6 +2430,7 @@ impl<'a> Reader<'a> {
             .collect();
         let before_ret = *ret;
         let before_out_main = out.as_ref().and_then(|o| o.main);
+        let before_out_depth = out.as_ref().and_then(|o| o.frag_depth);
         let before_out_vars: Vec<Option<Value>> = out
             .as_ref()
             .map(|o| o.varyings_out.iter().map(|(_, _, v)| *v).collect())
@@ -2223,6 +2454,7 @@ impl<'a> Reader<'a> {
             .collect();
         let then_ret = *ret;
         let then_out_main = out.as_ref().and_then(|o| o.main);
+        let then_out_depth = out.as_ref().and_then(|o| o.frag_depth);
         let then_out_vars: Vec<Option<Value>> = out
             .as_ref()
             .map(|o| o.varyings_out.iter().map(|(_, _, v)| *v).collect())
@@ -2245,6 +2477,7 @@ impl<'a> Reader<'a> {
         *ret = before_ret;
         if let Some(o) = out.as_deref_mut() {
             o.main = before_out_main;
+            o.frag_depth = before_out_depth;
             for (slot, val) in o.varyings_out.iter_mut().zip(&before_out_vars) {
                 slot.2 = *val;
             }
@@ -2253,41 +2486,50 @@ impl<'a> Reader<'a> {
             entry.value = before_fs_outs.get(i).copied().flatten();
         }
 
-        let (else_cf, else_vals, else_arrs, else_ret, else_out_main, else_out_vars, else_fs_outs) =
-            if self.p.eat("else") {
-                self.path_conds.push((cond_id, false));
-                let else_res = self.exec_branch(iterations, out.as_deref_mut(), ret, depth + 1);
-                self.path_conds.pop();
-                else_res?;
-                let ecf = self.cf;
-                let ev: Vec<Value> = self.names[..outer_len].iter().map(|(_, v)| *v).collect();
-                let ea: Vec<Vec<Value>> = self.local_arrays[..outer_arr_len]
-                    .iter()
-                    .map(|a| a.elems.clone())
-                    .collect();
-                let eret = *ret;
-                let em = out.as_ref().and_then(|o| o.main);
-                let evars: Vec<Option<Value>> = out
-                    .as_ref()
-                    .map(|o| o.varyings_out.iter().map(|(_, _, v)| *v).collect())
-                    .unwrap_or_default();
-                let efs: Vec<Option<Value>> =
-                    self.outputs.entries.iter().map(|e| e.value).collect();
-                self.general_locals[outer_len..self.names.len()].fill(false);
-                self.names.truncate(outer_len);
-                self.local_arrays.truncate(outer_arr_len);
-                (ecf, ev, ea, eret, em, evars, efs)
-            } else {
-                (
-                    before_cf,
-                    before,
-                    before_arrs,
-                    before_ret,
-                    before_out_main,
-                    before_out_vars,
-                    before_fs_outs,
-                )
-            };
+        let (
+            else_cf,
+            else_vals,
+            else_arrs,
+            else_ret,
+            else_out_main,
+            else_out_depth,
+            else_out_vars,
+            else_fs_outs,
+        ) = if self.p.eat("else") {
+            self.path_conds.push((cond_id, false));
+            let else_res = self.exec_branch(iterations, out.as_deref_mut(), ret, depth + 1);
+            self.path_conds.pop();
+            else_res?;
+            let ecf = self.cf;
+            let ev: Vec<Value> = self.names[..outer_len].iter().map(|(_, v)| *v).collect();
+            let ea: Vec<Vec<Value>> = self.local_arrays[..outer_arr_len]
+                .iter()
+                .map(|a| a.elems.clone())
+                .collect();
+            let eret = *ret;
+            let em = out.as_ref().and_then(|o| o.main);
+            let ed = out.as_ref().and_then(|o| o.frag_depth);
+            let evars: Vec<Option<Value>> = out
+                .as_ref()
+                .map(|o| o.varyings_out.iter().map(|(_, _, v)| *v).collect())
+                .unwrap_or_default();
+            let efs: Vec<Option<Value>> = self.outputs.entries.iter().map(|e| e.value).collect();
+            self.general_locals[outer_len..self.names.len()].fill(false);
+            self.names.truncate(outer_len);
+            self.local_arrays.truncate(outer_arr_len);
+            (ecf, ev, ea, eret, em, ed, evars, efs)
+        } else {
+            (
+                before_cf,
+                before,
+                before_arrs,
+                before_ret,
+                before_out_main,
+                before_out_depth,
+                before_out_vars,
+                before_fs_outs,
+            )
+        };
 
         // Merge all locals (float, int, uint, struct), local arrays, return value, and outputs.
         for i in 0..outer_len {
@@ -2308,6 +2550,7 @@ impl<'a> Reader<'a> {
         *ret = self.merge_opt_value(cond_id, then_ret, else_ret, line)?;
         if let Some(o) = out {
             o.main = self.merge_opt_value(cond_id, then_out_main, else_out_main, line)?;
+            o.frag_depth = self.merge_opt_value(cond_id, then_out_depth, else_out_depth, line)?;
             for (idx, (_, _, slot)) in o.varyings_out.iter_mut().enumerate() {
                 *slot =
                     self.merge_opt_value(cond_id, then_out_vars[idx], else_out_vars[idx], line)?;
@@ -2971,10 +3214,20 @@ impl<'a> Reader<'a> {
             s if s.as_bytes().first().is_some_and(u8::is_ascii_digit) => {
                 self.integer_literal(s, t.line)?
             }
-            name => self.lookup(name).ok_or(error(
-                t.line,
-                "undeclared variable or unsupported expression",
-            ))?,
+            name => self
+                .lookup(name)
+                .or_else(|| {
+                    (self.stage == Stage::Vertex).then(|| {
+                        self.general_out_values
+                            .iter()
+                            .rev()
+                            .find_map(|&(n, v)| (n == name).then_some(v))
+                    })?
+                })
+                .ok_or(error(
+                    t.line,
+                    "undeclared variable or unsupported expression",
+                ))?,
         })
     }
 

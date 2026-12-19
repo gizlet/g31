@@ -115,6 +115,15 @@ pub(super) unsafe extern "C" fn image(
     ty: u32,
     src: *const c_void,
 ) {
+    struct TexUpGuard(Option<std::time::Instant>);
+    impl Drop for TexUpGuard {
+        fn drop(&mut self) {
+            if let Some(t) = self.0 {
+                crate::gl::vertex::handoff::trace_pp_add(14, t.elapsed().as_micros() as u64);
+            }
+        }
+    }
+    let _tg = TexUpGuard(crate::gl::vertex::handoff::trace_pp_win().then(std::time::Instant::now));
     current(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
@@ -146,9 +155,25 @@ pub(super) unsafe extern "C" fn image(
         if (is_half && ty != HALF_FLOAT) || (!is_half && ty == HALF_FLOAT) {
             return Err(INVALID_OPERATION);
         }
+        let is_depth = matches!(
+            (internal, format, ty),
+            (DEPTH_COMPONENT | DEPTH16, DEPTH_COMPONENT, U16 | UINT)
+                | (DEPTH24, DEPTH_COMPONENT, UINT)
+                | (DEPTH32F, DEPTH_COMPONENT, FLOAT)
+                | (
+                    DEPTH_STENCIL | D24S8,
+                    DEPTH_STENCIL,
+                    UNSIGNED_INT_24_8
+                )
+                | (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV)
+        );
+        if is_depth_format(internal) && !is_depth {
+            return Err(INVALID_OPERATION);
+        }
         let accepted = legacy
             || rgtc.is_some()
             || word_type(internal).is_some()
+            || is_depth
             || matches!(
                 (internal, format),
                 (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
@@ -168,34 +193,84 @@ pub(super) unsafe extern "C" fn image(
             return Err(INVALID_OPERATION);
         }
         let size = extent(w, h)?;
-        let signed = rgtc.is_some() && ty == 0x1400;
-        let rows = c
-            .textures
-            .unpack
-            .rows(size, format, if signed { U8 } else { ty })?;
         let budget = lock(&c.objects).textures.budget.clone();
         let record = legacy::recording_upload(c);
         if !record && lock(slot).immutable {
             return Err(INVALID_OPERATION);
         }
         let mut bytes = blank(&budget, size, internal).map_err(|_| legacy::upload_oom(c))?;
-        vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
-            if !source.is_null() {
-                // SAFETY: the helper checks a bound unpack buffer, otherwise
-                // the application supplies the validated row layout.
-                unsafe {
-                    rows.copy(
-                        source,
-                        size,
-                        &mut bytes.bytes,
-                        [0; 2],
-                        size[0],
-                        components(internal),
-                    );
+        if is_depth {
+            if !src.is_null() {
+                if vertex::has_unpack(c) {
+                    return Err(INVALID_OPERATION);
+                }
+                let src_bpp = match ty {
+                    U16 => 2usize,
+                    UINT | FLOAT | UNSIGNED_INT_24_8 => 4usize,
+                    FLOAT_32_UNSIGNED_INT_24_8_REV => 8usize,
+                    _ => return Err(INVALID_ENUM),
+                };
+                let [uw, uh] = size.map(|n| n as usize);
+                let pitch = (uw * src_bpp).next_multiple_of(c.textures.unpack.alignment);
+                let total = pitch.checked_mul(uh).ok_or(INVALID_VALUE)?;
+                // SAFETY: caller supplied a depth/depth-stencil upload buffer matching `(w, h, ty)`.
+                let raw = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), total) };
+                for y in 0..uh {
+                    for x in 0..uw {
+                        let s = &raw[y * pitch + x * src_bpp..];
+                        let d = (y * uw + x) * 4;
+                        let packed: u32 = match ty {
+                            U16 => {
+                                let v = u16::from_le_bytes([s[0], s[1]]) as u32;
+                                (v << 8) | (v >> 8)
+                            }
+                            UINT => u32::from_le_bytes([s[0], s[1], s[2], s[3]]) >> 8,
+                            UNSIGNED_INT_24_8 => {
+                                let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                                (v >> 8) | ((v & 0xff) << 24)
+                            }
+                            FLOAT | FLOAT_32_UNSIGNED_INT_24_8_REV => {
+                                let f = f32::from_le_bytes([s[0], s[1], s[2], s[3]])
+                                    .clamp(0.0, 1.0);
+                                let z24 = (f * 16_777_215.0).round() as u32;
+                                let st = if ty == FLOAT_32_UNSIGNED_INT_24_8_REV {
+                                    u32::from(s[4])
+                                } else {
+                                    0
+                                };
+                                (z24 & 0x00ff_ffff) | (st << 24)
+                            }
+                            _ => 0,
+                        };
+                        bytes.bytes[d..d + 4].copy_from_slice(&packed.to_le_bytes());
+                    }
                 }
             }
-            Ok(())
-        })?;
+        } else {
+            let signed = rgtc.is_some() && ty == 0x1400;
+            let rows = c
+                .textures
+                .unpack
+                .rows(size, format, if signed { U8 } else { ty })?;
+            vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
+                if !source.is_null() {
+                    // SAFETY: the helper checks a bound unpack buffer, otherwise
+                    // the application supplies the validated row layout.
+                    unsafe {
+                        rows.copy(
+                            source,
+                            size,
+                            &mut bytes.bytes,
+                            [0; 2],
+                            size[0],
+                            components(internal),
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let signed = rgtc.is_some() && ty == 0x1400;
         let source = if let Some(spec) = rgtc {
             Source::Blocks(
                 blocks::rgtc::encode(&mut bytes, spec, size, signed).map_err(|code| {
@@ -232,6 +307,15 @@ pub(super) unsafe extern "C" fn sub(
     ty: u32,
     src: *const c_void,
 ) {
+    struct TexUpGuard(Option<std::time::Instant>);
+    impl Drop for TexUpGuard {
+        fn drop(&mut self) {
+            if let Some(t) = self.0 {
+                crate::gl::vertex::handoff::trace_pp_add(14, t.elapsed().as_micros() as u64);
+            }
+        }
+    }
+    let _tg = TexUpGuard(crate::gl::vertex::handoff::trace_pp_win().then(std::time::Instant::now));
     current(|c| {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);

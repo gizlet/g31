@@ -165,6 +165,7 @@ fn combine_defaults(raw: &mut Program, api: &mut Program) -> Result<()> {
             *word = map.get(*word as usize).copied().flatten().ok_or(bad)?;
         }
     }
+    api.refresh_push_flags();
     api.words = raw.words;
     for u in &raw.uniforms {
         api.uniforms.push(Uniform {
@@ -172,6 +173,7 @@ fn combine_defaults(raw: &mut Program, api: &mut Program) -> Result<()> {
             components: u.components,
             array_len: u.array_len,
             word: u.word,
+            scalar: u.scalar,
         });
     }
     Ok(())

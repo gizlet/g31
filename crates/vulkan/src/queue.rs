@@ -235,7 +235,12 @@ impl Queue {
             if !Arc::ptr_eq(&self.domain, &buffer.domain) || buffer.level != Level::PRIMARY {
                 return Err(Error::InvalidSync);
             }
-            batch.collect(buffer)?;
+            if let Err(err) = batch.collect(buffer) {
+                if matches!(err, Error::StaleObject) {
+                    buffer.data.lock().unwrap().generation.store(false, Ordering::Release);
+                }
+                return Err(err);
+            }
         }
         if let Some(render) = &self.render
             && batch.work.iter().any(|work| !work.belongs_to(render))
@@ -354,12 +359,7 @@ impl Batch {
                     let resolved = pass.resolve()?;
                     for (image, levels, layout) in resolved.sampled_levels() {
                         for mip in levels {
-                            self.layouts.apply(&layouts::Transition::new(
-                                image,
-                                mip,
-                                Some(layout),
-                                None,
-                            ))?;
+                            self.layouts.apply_ref(image, mip, Some(layout), None)?;
                         }
                     }
                     self.work.push(Work::VkPass(resolved));
@@ -478,6 +478,12 @@ pub struct Buffer {
 impl Buffer {
     pub(crate) fn primary(&self) -> bool {
         self.level == Level::PRIMARY
+    }
+    pub(crate) fn is_recording(&self) -> bool {
+        matches!(self.data.lock().unwrap().recording, Recording::Open(_))
+    }
+    pub(crate) fn quick_state(&self) -> State {
+        self.data.lock().unwrap().state()
     }
     pub fn state(&self) -> State {
         let _lock = self.domain.lock().unwrap();

@@ -242,13 +242,15 @@ impl Texture2D<'_> {
         for (i, level) in self.mips.iter().enumerate() {
             let mip = i % level_count;
             if let Layout::AfbcTiled { ytr } = level.layout {
-                if self.mips.len() != 1
+                if layers != 1
                     || matches!(self.format, Format::Block(_))
                     || self.format.block_bytes() != 4
+                    || (i > 0 && layout != 12)
                 {
                     return Err(Error::InvalidTarget);
                 }
-                let afbc = crate::afbc_tiled_layout([w, h], 4)?;
+                let afbc =
+                    crate::afbc_tiled_layout([(w >> mip).max(1), (h >> mip).max(1)], 4)?;
                 if u64::from(afbc.total_bytes) > level.bytes {
                     return Err(Error::InvalidAddress);
                 }

@@ -261,6 +261,7 @@ impl Recipe {
         project(&mut ops, &mut push, true)?;
         encode_ops(&ops, &mut out.code)?;
         out.vertex_push = push;
+        out.refresh_push_flags();
         out.fragment_entry = out.code.len();
         out.fragment_schedule = p.fragment_schedule.clone();
         out.fragment_tuples = p
@@ -321,6 +322,7 @@ fn metadata(p: &Program) -> Result<Program> {
             word: u.word,
             components: u.components,
             array_len: u.array_len,
+            scalar: u.scalar,
         });
     }
     Ok(Program {
@@ -330,6 +332,8 @@ fn metadata(p: &Program) -> Result<Program> {
         fast_scheduled: false,
         fragment_config: Default::default(),
         idvs_entries: None,
+        uniform_guards: Vec::new(),
+        push_flags: super::PushFlags::default(),
         id: super::next_program_id(),
         fragment_schedule: Default::default(),
         reused_literals: 0,

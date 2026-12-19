@@ -61,6 +61,17 @@ const BGRA: u32 = 0x80e1;
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
 const U8: u32 = 0x1401;
+const U16: u32 = 0x1403;
+const FLOAT: u32 = 0x1406;
+const UNSIGNED_INT_24_8: u32 = 0x84fa;
+const FLOAT_32_UNSIGNED_INT_24_8_REV: u32 = 0x8dad;
+const DEPTH_COMPONENT: u32 = 0x1902;
+const DEPTH_STENCIL: u32 = 0x84f9;
+const DEPTH16: u32 = 0x81a5;
+const DEPTH24: u32 = 0x81a6;
+const DEPTH32F: u32 = 0x8cac;
+const D24S8: u32 = 0x88f0;
+const D32FS8: u32 = 0x8cad;
 pub(super) const MAX_STORAGE: usize = 96 << 20;
 const NEAREST: i32 = 0x2600;
 const LINEAR: i32 = 0x2601;
@@ -160,6 +171,7 @@ impl Level {
                 || self.internal == other.internal)
             && word_type(self.internal) == word_type(other.internal)
             && half_float_bpp(self.internal) == half_float_bpp(other.internal)
+            && is_depth_format(self.internal) == is_depth_format(other.internal)
             && self.srgb() == other.srgb()
             && self.block() == other.block()
     }
@@ -189,6 +201,22 @@ pub(super) fn half_float_bpp(internal: u32) -> Option<usize> {
         _ => None,
     }
 }
+pub(super) fn is_depth_format(internal: u32) -> bool {
+    matches!(
+        internal,
+        DEPTH_COMPONENT | DEPTH16 | DEPTH24 | DEPTH32F | DEPTH_STENCIL | D24S8 | D32FS8
+    )
+}
+pub(super) fn canonical_depth_format(internal: u32) -> u32 {
+    match internal {
+        DEPTH_COMPONENT | DEPTH24 => DEPTH24,
+        DEPTH16 => DEPTH16,
+        DEPTH32F => DEPTH32F,
+        DEPTH_STENCIL | D24S8 => D24S8,
+        D32FS8 => D32FS8,
+        other => other,
+    }
+}
 fn legacy_color(format: u32) -> bool {
     matches!(format, ALPHA | LUMINANCE | LUMINANCE_ALPHA)
 }
@@ -197,6 +225,7 @@ fn components(format: u32) -> u32 {
         ALPHA | LUMINANCE | RED | R8 | R32I | R32UI => 1,
         LUMINANCE_ALPHA | RG | RG8 | RG16F => 2,
         RGB | RGB8 | SRGB8 => 3,
+        _ if is_depth_format(format) => 1,
         _ => 4,
     }
 }
@@ -210,6 +239,7 @@ fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pix
     }
     let mut pixels = Pixels::new(budget, size)?;
     if word_type(internal).is_none()
+        && !is_depth_format(internal)
         && components(internal) < 4
         && !matches!(internal, ALPHA | LUMINANCE_ALPHA)
     {
@@ -282,7 +312,10 @@ impl Sample {
         mips.first == 0
             && mips.levels.len() == levels_for(self.level.size)
             && mips.levels.iter().enumerate().all(|(i, l)| {
-                matches!(l.internal, RGBA | RGBA8)
+                matches!(
+                    l.internal,
+                    RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
+                ) && l.srgb() == self.level.srgb()
                     && matches!(l.source, Source::Owned(_))
                     && texture
                         .at(i)
@@ -297,7 +330,10 @@ impl Sample {
         self.chain.is_none()
             && self.level.size[0] >= 32
             && self.level.size[1] >= 32
-            && matches!(self.level.internal, RGBA | RGBA8)
+            && matches!(
+                self.level.internal,
+                RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
+            )
             && matches!(self.level.source, Source::Owned(_))
             && texture
                 .at(0)
@@ -313,13 +349,16 @@ impl Sample {
         let Source::Owned(base) = &self.level.source else {
             return Err(invalid.into());
         };
-        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len())?;
+        let srgb = self.level.srgb();
         let mut sources = [&[][..]; 15];
         for (i, l) in levels.iter().enumerate() {
             let Source::Owned(p) = &l.source else {
                 return Err(invalid.into());
             };
-            if !matches!(l.internal, RGBA | RGBA8)
+            if !matches!(
+                l.internal,
+                RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
+            ) || l.srgb() != srgb
                 || l.size != mip_extent(self.level.size, i)
                 || !Arc::ptr_eq(&p.budget, &base.budget)
             {
@@ -327,17 +366,19 @@ impl Sample {
             }
             sources[i] = &p.bytes;
         }
+        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len())?;
         let charge = g31_linux::TextureCharge::reserve(
             &base.budget,
             MAX_STORAGE,
             bytes,
             device.info().page_size,
         )?;
-        let image = device.upload_utiled_rgba8(
+        let image = device.upload_utiled_rgba8_srgb(
             self.level.size,
             &sources[..levels.len()],
             self.sampler,
             self.params,
+            srgb,
             &charge,
         )?;
         Ok(blocks::gpu::View {
@@ -607,6 +648,16 @@ impl Sample {
                         false,
                     );
                 }
+                if is_depth_format(level.internal) {
+                    return device.upload_levels_with_format(
+                        level.size,
+                        &src[..levels.len()],
+                        self.sampler,
+                        self.params,
+                        g31_linux::TextureFormat::Z24X8,
+                        false,
+                    );
+                }
                 return device.upload_levels_with_encoding(
                     level.size,
                     &src[..levels.len()],
@@ -632,6 +683,15 @@ impl Sample {
                     self.params,
                 );
             }
+            Source::Rendered(p) if is_depth_format(level.internal) => device
+                .sample_linear_with_sampler(
+                    &p.buffer,
+                    p.offset,
+                    level.size,
+                    p.stride,
+                    super::framebuffer::Z24X8_FOURCC,
+                    self.sampler,
+                )?,
             Source::Rendered(p) => device.sample_linear_with_sampler(
                 &p.buffer,
                 p.offset,
@@ -798,7 +858,9 @@ impl Texture {
             plane.stride,
             plane.offset,
             plane.bgra(),
-            word_type(image.internal).is_none() && image.channels() < 4,
+            word_type(image.internal).is_none()
+                && !is_depth_format(image.internal)
+                && image.channels() < 4,
             |offset, dst| plane.read_linear(offset, dst),
         )?;
         Ok(Arc::new(Level::new(
@@ -1098,6 +1160,46 @@ fn image_plane(old: &Level, device: &Device, immutable: bool) -> Result<Plane> {
     }
 }
 
+pub(super) fn depth_state(
+    slot: &Slot,
+    level: i32,
+) -> Option<Arc<super::framebuffer::DepthState>> {
+    let tex = lock(slot);
+    let image = tex.at(level as usize)?;
+    match &image.source {
+        Source::Rendered(plane) => Some(plane.initialized.clone()),
+        _ => None,
+    }
+}
+pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
+    let mut tex = lock(slot);
+    let old = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
+    if !is_depth_format(old.internal) || old.size.contains(&0) {
+        return Err(INVALID_OPERATION);
+    }
+    let plane = match &old.source {
+        Source::Rendered(plane) => return plane.local(device),
+        Source::Owned(store) => {
+            let mut plane = Plane::storage_for_format(device, old.size, 0, false)?;
+            plane.format = super::framebuffer::Z24X8_FOURCC;
+            if store.bytes.iter().any(|&b| b != 0) && !plane.buffer.is_afbc() {
+                plane.write_linear_rect([0, 0], old.size, &store.bytes)?;
+                plane.initialized.set_materialized();
+            }
+            tex.plane_budget = Some(store.budget.clone());
+            plane
+        }
+        _ => return Err(INVALID_OPERATION),
+    };
+    tex.chain = None;
+    *tex.at_mut(level)? = Some(Arc::new(Level::new(
+        old.size,
+        old.internal,
+        Source::Rendered(plane.clone()),
+    )));
+    super::framebuffer::invalidate_completeness();
+    Ok(plane)
+}
 pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
     let mut tex = lock(slot);
     // Invalidate the sampled chain but only replace this attachment.
@@ -1440,6 +1542,73 @@ impl Units {
         }
         Ok(snapshot)
     }
+    /// Single-lock fast path combining `needs_mip_sync` + `capture` for `Tex2D`.
+    /// Returns `Ok(None)` only when `check_mip_sync` is true and a GPU-backed
+    /// mipmap chain must synchronize detached handoff passes before materializing.
+    pub(super) fn capture_tex2d_or_sync(
+        &self,
+        index: i32,
+        check_mip_sync: bool,
+    ) -> Result<Option<Sample>> {
+        if !(0..UNITS as i32).contains(&index) {
+            return Err(INVALID_OPERATION);
+        }
+        let state = self.samplers[index as usize]
+            .as_ref()
+            .map(|s| *lock(&s.state));
+        let mut texture = lock(self.unit(index as usize));
+        if check_mip_sync {
+            let sampling = state.unwrap_or(texture.params.sampling);
+            if sampling.min >= 0x2700 {
+                let (first, last) = texture.window();
+                if let Some(base) = texture.at(first)
+                    && !base.size.contains(&0)
+                    && first <= last
+                {
+                    let n = levels_for(base.size).min(last - first + 1);
+                    if n > 1 {
+                        let needs_chain = texture.chain.as_ref().is_none_or(|chain| {
+                            chain.levels.len() != n
+                                || chain.first != first
+                                || matches!(base.source, Source::External(_))
+                        });
+                        if needs_chain
+                            && (0..n)
+                                .any(|i| texture.at(first + i).is_some_and(|v| v.source.buffer().is_some()))
+                        {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        let mut snapshot = texture.snapshot(state)?;
+        if self.utiled
+            && let Some(ref mut sample) = snapshot
+        {
+            sample.utiled = sample.owned_utiled(&texture);
+        }
+        drop(texture);
+        if let Some(sample) = snapshot {
+            return Ok(Some(sample));
+        }
+        if self.black.get().is_none() {
+            let mut data = Pixels::new(&Arc::default(), [1, 1])?;
+            data.bytes[3] = 255;
+            let _ = self
+                .black
+                .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
+        }
+        Ok(Some(Sample {
+            utiled: false,
+            texels: None,
+            level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
+            chain: None,
+            array: None,
+            sampler: Sampler::NEAREST,
+            params: SamplerParams::default(),
+        }))
+    }
     pub(super) fn capture(&self, index: i32) -> Result<Sample> {
         if let Some(sample) = self.selected(index)? {
             return Ok(sample);
@@ -1757,7 +1926,18 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
             && !(word_type(format).is_some() && c.client == Client::Es)
             && !matches!(
                 format,
-                R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 | RG16F | RGBA16F
+                R8 | RG8
+                    | RGB8
+                    | RGBA8
+                    | SRGB8
+                    | SRGB8_ALPHA8
+                    | RG16F
+                    | RGBA16F
+                    | DEPTH16
+                    | DEPTH24
+                    | DEPTH32F
+                    | D24S8
+                    | D32FS8
             )
         {
             return Err(INVALID_ENUM);

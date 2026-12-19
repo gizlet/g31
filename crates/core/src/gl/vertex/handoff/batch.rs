@@ -141,6 +141,7 @@ impl MeshLane {
             leases_transferred: false,
             deferred_write: false,
             held_deferred_steal: false,
+            superseded: false,
         })
     }
 }
@@ -352,6 +353,7 @@ fn packed_quad_packet(p: &Packet) -> bool {
         && prog.flat_mask() == 0
         && !prog.may_discard()
         && !prog.restores_depth()
+        && !prog.writes_depth()
         && !prog.reads_instance_id()
         && !prog.reads_primitive_id()
         && prog.flat_integer_attribute().is_none()

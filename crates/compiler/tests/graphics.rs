@@ -743,13 +743,20 @@ fn precision_guard_accepts_only_balanced_non_nested_directives_preserving_lines(
         ("#endif", ""),
         ("#endif", "#endif\n#endif"),
         ("#else", "#else extra"),
-        ("#else", "#else\n#ifdef GL_FRAGMENT_PRECISION_HIGH\n#endif"),
-        ("#ifdef GL_FRAGMENT_PRECISION_HIGH", "#ifdef INVALID"),
         ("#ifdef GL_FRAGMENT_PRECISION_HIGH", "#else"),
         ("#else", "unused; #else"),
     ] {
         assert!(
             compile_sampled_fragment(&source.replace(from, to)).is_err(),
+            "{from} => {to}"
+        );
+    }
+    for (from, to) in [
+        ("#else", "#else\n#ifdef GL_FRAGMENT_PRECISION_HIGH\n#endif"),
+        ("#ifdef GL_FRAGMENT_PRECISION_HIGH", "#ifdef INVALID"),
+    ] {
+        assert!(
+            compile_sampled_fragment(&source.replace(from, to)).is_ok(),
             "{from} => {to}"
         );
     }

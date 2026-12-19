@@ -486,3 +486,59 @@ fn frozen_textured_arrays_match_row_jobs_in_both_layouts_and_reject_bad_tails() 
         }
     }
 }
+
+#[test]
+fn preload_programs_match_packed_quad_inputs() {
+    let color = color_preload_program().unwrap();
+    assert_eq!(Inputs::for_program(color), Some(Inputs::Quad));
+    assert_eq!(color.output_mask(), 1);
+    assert!(color.needs_sampled_image());
+    assert!(!color.restores_depth());
+    assert!(compatible(color));
+
+    let depth = depth_only_restore_program().unwrap();
+    assert_eq!(Inputs::for_program(depth), Some(Inputs::Quad));
+    assert_eq!(depth.output_mask(), 0);
+    assert!(depth.needs_sampled_image());
+    assert!(depth.restores_depth());
+    assert!(RasterState::depth_only_restore().validate_raster([64, 64], true).is_ok());
+
+    let clear = clear_quad_program().unwrap();
+    assert_eq!(
+        Inputs::for_program(clear),
+        Some(Inputs::General {
+            attrs: 1,
+            streams: 0
+        })
+    );
+    assert_eq!(clear.uniform_words(), 4);
+    assert_eq!(clear.output_mask(), 1);
+    assert!(!clear.needs_sampled_image());
+    assert!(!clear.restores_depth());
+    assert!(compatible(clear));
+    let pts = [
+        [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+        [[1.0f32, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+    ];
+    let fill = [0.25f32, 0.5, 0.75, 1.0];
+    let draw = ListDraw::Arrays(TriangleArrays {
+        program: clear,
+        uniforms: &fill,
+        texture: None,
+        state: RasterState {
+            scissor: Some([4, 4, 16, 16]),
+            ..Default::default()
+        },
+        per_instance: 2,
+        points: &pts,
+        z: None,
+        uv: None,
+        colors: None,
+        extra: None,
+    });
+    assert!(
+        PreparedLists::prepare_draws([64, 64], 256, [0; 4], &[draw], false)
+            .unwrap()
+            .is_some()
+    );
+}

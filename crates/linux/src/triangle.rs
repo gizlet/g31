@@ -724,9 +724,12 @@ fn batch_graph(
                 let pointer = ptr(bytes, 16);
                 first.reference(tex_region, level, pointer);
                 second.reference(tex_region, level, pointer);
-                let mut base = info
-                    .plane()
-                    .map_or(sampled::PIXELS as u64, |p| u64::from(p.offset));
+                let default_off = match info.source {
+                    raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
+                    raster::TextureSource::UTiled(_) => sampled::UTILED_PIXELS as u64,
+                    _ => sampled::PIXELS as u64,
+                };
+                let mut base = info.plane().map_or(default_off, |p| u64::from(p.offset));
                 for surf in 0..surface_count {
                     if let Some(external) = info.external(surf) {
                         base = external.offset.into();
@@ -782,12 +785,14 @@ fn batch_graph(
                 }
                 let bo = space.insert(m).map_err(io::Error::other)?;
                 let paired = info.plane().is_some_and(|p| p.depth_pair);
+                let depth_only_preload = paired
+                    && program.is_some_and(|p| p.fragment_config().message_preload != 0);
                 if program.is_some_and(Program::restores_depth) != paired
                     || paired && depth.is_none()
                     || ptr(g, 520) as u32
                         != if views.is_some() {
                             0x20002
-                        } else if paired {
+                        } else if paired && !depth_only_preload {
                             0x20001
                         } else {
                             0x10001
@@ -801,6 +806,8 @@ fn batch_graph(
                         geo(pair::TEXTURES as u64, 64),
                         geo(pair::SAMPLERS as u64, 64),
                     )
+                } else if depth_only_preload {
+                    (Address::new(bo, 32, 32), Address::new(bo, 64, 32))
                 } else {
                     (
                         Address::new(bo, 0, table_size),
@@ -830,9 +837,12 @@ fn batch_graph(
                 } else {
                     bo
                 };
-                let offset = info
-                    .plane()
-                    .map_or(sampled::PIXELS as u64, |p| u64::from(p.offset));
+                let default_off = match info.source {
+                    raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
+                    raster::TextureSource::UTiled(_) => sampled::UTILED_PIXELS as u64,
+                    _ => sampled::PIXELS as u64,
+                };
+                let offset = info.plane().map_or(default_off, |p| u64::from(p.offset));
                 if unit == 0 {
                     first.reference(tiler, texture, ptr(g, 352));
                     first.reference(tiler, sampler, ptr(g, 360));

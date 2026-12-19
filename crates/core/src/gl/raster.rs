@@ -202,8 +202,26 @@ impl State {
             self.blend_color.map(f32::to_bits),
         )
     }
-    pub(super) fn blends(self) -> [BlendMode; 8] {
+    pub(super) fn blends(&self) -> [BlendMode; 8] {
+        if !self.logic_enabled && !self.colors.iter().any(|s| s.blend) {
+            return [BlendMode::Replace; 8];
+        }
         self.colors.map(|slot| self.blend_mode(slot))
+    }
+    #[inline]
+    pub(super) fn any_advanced_blend(&self) -> bool {
+        self.colors.iter().any(|s| s.blend && s.advanced.is_some())
+    }
+    #[inline]
+    pub(super) fn needs_fp32_blend(&self) -> bool {
+        self.logic_enabled
+            || self.colors.iter().any(|&slot| {
+                slot.blend
+                    && matches!(
+                        self.blend_mode(slot),
+                        BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
+                    )
+            })
     }
     /// Validate routing against draw selectors before masking out missing
     /// images or unwritten channels. GLES 3.2 15.1.5.3 permits only slot 0.
@@ -351,6 +369,32 @@ impl State {
         let is_front = (signed_area > 0.0) == (self.winding == CCW);
         (self.face == BACK && is_front) || (self.face == FRONT && !is_front)
     }
+    pub(super) fn covers_full_scissor(&self, size: [u32; 2]) -> bool {
+        !self.scissor
+            || self.clip.is_none_or(|r| {
+                r[0] <= 0
+                    && r[1] <= 0
+                    && i64::from(r[0]) + i64::from(r[2]) >= i64::from(size[0])
+                    && i64::from(r[1]) + i64::from(r[3]) >= i64::from(size[1])
+            })
+    }
+    pub(super) fn full_color_mask(&self, slots: u8) -> bool {
+        slots != 0
+            && self
+                .colors
+                .iter()
+                .enumerate()
+                .all(|(i, v)| slots & (1 << i) == 0 || v.mask == 15)
+    }
+    pub(super) fn color_mask(&self, slot: usize) -> u8 {
+        self.colors[slot].mask
+    }
+    pub(super) fn depth_write(self) -> bool {
+        self.depth_test.write
+    }
+    pub(super) fn stencil_write_mask(self) -> u8 {
+        self.stencil_test.write_mask
+    }
     pub(super) fn full_clear(&self, slots: u8) -> bool {
         self.scissor_box().is_none()
             && self
@@ -374,6 +418,9 @@ impl State {
     }
     pub(super) fn uses_stencil(self) -> bool {
         self.stencil
+    }
+    pub(super) fn writes_zs(self) -> bool {
+        (self.depth && self.depth_test.write) || self.stencil
     }
     pub(super) fn rect_clear(
         self,

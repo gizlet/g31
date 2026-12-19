@@ -213,6 +213,11 @@ impl Inputs {
         Ok(())
     }
 
+    pub(super) fn remove_leading_clear(&mut self) {
+        self.clears.remove(0);
+        self.budget.triangles = self.budget.triangles.saturating_sub(2);
+    }
+
     pub(super) fn push_barrier(&mut self) -> Result<()> {
         // The load clear is op zero. A masked clear occupies one position
         // even though the Linux pass may expand it to several triangles.

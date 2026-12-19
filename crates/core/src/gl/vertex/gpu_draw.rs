@@ -179,13 +179,29 @@ impl Submission {
 }
 
 #[derive(Debug)]
-pub(super) struct Running(Arc<(std::sync::Mutex<Option<bool>>, std::sync::Condvar)>);
+struct RunningInner {
+    state: std::sync::atomic::AtomicU8,
+    done: std::sync::Mutex<Option<bool>>,
+    wake: std::sync::Condvar,
+}
+
+#[derive(Debug)]
+pub(super) struct Running(Arc<RunningInner>);
 impl Running {
     pub(super) fn pair() -> (Self, impl FnOnce(bool) + Send + 'static) {
-        let shared = Arc::new((std::sync::Mutex::new(None), std::sync::Condvar::new()));
+        let shared = Arc::new(RunningInner {
+            state: std::sync::atomic::AtomicU8::new(0),
+            done: std::sync::Mutex::new(None),
+            wake: std::sync::Condvar::new(),
+        });
         (Self(shared.clone()), move |ok| {
-            *shared.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(ok);
-            shared.1.notify_all();
+            let mut guard = shared.done.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ok);
+            shared
+                .state
+                .store(if ok { 1 } else { 2 }, Ordering::Release);
+            drop(guard);
+            shared.wake.notify_all();
         })
     }
     #[cfg(test)]
@@ -201,19 +217,27 @@ impl Running {
     }
 
     pub(super) fn poll(&self) -> io::Result<bool> {
-        match self.0.0.try_lock() {
-            Ok(value) => Self::result(*value),
-            Err(std::sync::TryLockError::WouldBlock) => Ok(false),
-            Err(_) => Err(io::Error::other("interrupted graphics completion")),
+        match self.0.state.load(Ordering::Acquire) {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(io::Error::other("graphics pass failed")),
         }
     }
 
     pub(super) fn wait(&self, timeout: Duration) -> io::Result<()> {
-        let (lock, ready) = self.0.as_ref();
-        let guard = lock
+        match self.0.state.load(Ordering::Acquire) {
+            1 => return Ok(()),
+            2 => return Err(io::Error::other("graphics pass failed")),
+            _ => {}
+        }
+        let guard = self
+            .0
+            .done
             .lock()
             .map_err(|_| io::Error::other("interrupted graphics completion"))?;
-        let (value, _) = ready
+        let (value, _) = self
+            .0
+            .wake
             .wait_timeout_while(guard, timeout, |v| v.is_none())
             .map_err(|_| io::Error::other("interrupted graphics wait"))?;
         if Self::result(*value)? {

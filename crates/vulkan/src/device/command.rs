@@ -261,7 +261,7 @@ pub(super) unsafe fn record_graphics(
 ) {
     unsafe {
         record(cmd, |stream, state| {
-            if stream.state() != queue::State::Recording {
+            if !stream.is_recording() {
                 return Err(INVALID);
             }
             f(stream, &mut state.graphics, state.scope.as_mut())
@@ -626,7 +626,7 @@ pub(super) unsafe extern "system" fn barrier(
     // barrier APIs share validation for the scopes actually implemented.
     unsafe {
         record_op(cmd, |stream, sync2| {
-            if stream.state() != queue::State::Recording {
+            if !stream.is_recording() {
                 return Err(INVALID);
             }
             if !vk::DependencyFlags::BY_REGION.contains(flags) {

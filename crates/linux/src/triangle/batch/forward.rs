@@ -75,6 +75,7 @@ impl Plan<'_> {
         let p = self.draws[i].program;
         if p.may_discard()
             || p.restores_depth()
+            || p.writes_depth()
             || p.output_mask() != 1
             || p.dual_source()
             || p.broadcast_color()

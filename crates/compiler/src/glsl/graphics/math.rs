@@ -322,7 +322,48 @@ impl Reader<'_> {
         self.p.push(Expr::FMin(x, hi), line)
     }
 
-    fn dot(&mut self, x: Value, y: Value, line: usize) -> Result<usize> {
+    fn dot(&mut self, mut x: Value, mut y: Value, line: usize) -> Result<usize> {
+        // Factor a shared `rsqrt` scale out of `dot(normalize(a), b)` into
+        // `dot(a, b) * rsqrt(dot(a, a))`, saving `len - 1` multiplies and
+        // allowing `dot(a, b)` to overlap `rsqrt` latency.
+        let mut factors = [None; 2];
+        if self.profile == Profile::General && x.len >= 2 {
+            let common_rsqrt = |v: Value, exprs: &[Expr]| -> Option<(Value, usize)> {
+                let cands = match *exprs.get(v.idx[0])? {
+                    Expr::FMul(a, b) => [a, b],
+                    _ => return None,
+                };
+                for s in cands {
+                    if !matches!(exprs.get(s), Some(Expr::ReciprocalSqrt(_))) {
+                        continue;
+                    }
+                    let mut stripped = v;
+                    let mut ok = true;
+                    for i in 0..v.len {
+                        match exprs.get(v.idx[i]) {
+                            Some(&Expr::FMul(a, b)) if a == s => stripped.idx[i] = b,
+                            Some(&Expr::FMul(a, b)) if b == s => stripped.idx[i] = a,
+                            _ => {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        return Some((stripped, s));
+                    }
+                }
+                None
+            };
+            if let Some((sx, s)) = common_rsqrt(x, &self.p.nodes) {
+                x = sx;
+                factors[0] = Some(s);
+            }
+            if let Some((sy, s)) = common_rsqrt(y, &self.p.nodes) {
+                y = sy;
+                factors[1] = Some(s);
+            }
+        }
         let mut sum = None;
         for i in 0..x.len {
             sum = Some(match sum {
@@ -336,7 +377,11 @@ impl Reader<'_> {
                 }
             });
         }
-        sum.ok_or(error(line, "expected a nonempty vector"))
+        let mut out = sum.ok_or(error(line, "expected a nonempty vector"))?;
+        for f in factors.into_iter().flatten() {
+            out = self.p.push(Expr::FMul(out, f), line)?;
+        }
+        Ok(out)
     }
 
     fn abs_scalar(&mut self, v: usize, line: usize) -> Result<usize> {

@@ -21,6 +21,42 @@ pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_f
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
 pub use polygon::PolygonProgram;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniformGuard {
+    /// Linked word offset in the caller's packed numeric uniform slice.
+    pub word: u16,
+    /// Fragment `Expr::Input` push slot (`4..=59`).
+    pub slot: u8,
+    /// `FloatCmp as u8` (`0=Eq, 1=Gt, 2=Ge, 3=IEq, 4=SGt, 5=SGe, 6=UGt, 7=UGe`).
+    pub cmp: u8,
+    /// Raw 32-bit literal operand bits.
+    pub rhs_bits: u32,
+    /// True when the literal is the LHS (`rhs <cmp> uniform`).
+    pub rhs_on_left: bool,
+}
+
+impl UniformGuard {
+    #[inline]
+    pub fn eval(self, val: f32) -> bool {
+        let (a_bits, b_bits) = if self.rhs_on_left {
+            (self.rhs_bits, val.to_bits())
+        } else {
+            (val.to_bits(), self.rhs_bits)
+        };
+        match self.cmp {
+            0 => f32::from_bits(a_bits) == f32::from_bits(b_bits),
+            1 => f32::from_bits(a_bits) > f32::from_bits(b_bits),
+            2 => f32::from_bits(a_bits) >= f32::from_bits(b_bits),
+            3 => a_bits == b_bits,
+            4 => (a_bits as i32) > (b_bits as i32),
+            5 => (a_bits as i32) >= (b_bits as i32),
+            6 => a_bits > b_bits,
+            7 => a_bits >= b_bits,
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Uniform {
     pub name: String,
@@ -29,8 +65,10 @@ pub struct Uniform {
     pub components: u8,
     /// Array element count (`1` for non-array uniforms, `> 1` for uniform arrays).
     pub array_len: u16,
-    /// Uniform offset in the caller's packed f32 input slice.
+    /// Uniform offset in the caller's packed 32-bit word input slice.
     pub word: u16,
+    /// Element scalar type (`Float`, `Int`, or `Uint`).
+    pub scalar: super::blocks::Scalar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -372,6 +410,43 @@ pub(super) fn detect_affine_pos2d_with(
     })
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PushFlags {
+    uses_uniform_buffer: bool,
+    reads_primitive_id: bool,
+    reads_instance_id: bool,
+    buffer_sampler: bool,
+    extent_slot: Option<u8>,
+    draw_slots: [Option<u8>; 3],
+}
+
+impl PushFlags {
+    fn from_pushes(vertex_push: &[Push], fragment_push: &[Push]) -> Self {
+        Self {
+            uses_uniform_buffer: vertex_push.contains(&Push::UniformBufferLo)
+                || fragment_push.contains(&Push::UniformBufferLo),
+            reads_primitive_id: fragment_push.contains(&Push::PrimitiveId),
+            reads_instance_id: vertex_push.contains(&Push::InstanceId)
+                || fragment_push
+                    .iter()
+                    .any(|p| matches!(p, Push::FlatInstance(_))),
+            buffer_sampler: fragment_push
+                .iter()
+                .any(|p| matches!(p, Push::TexelCount | Push::TexelExtent)),
+            extent_slot: fragment_push
+                .iter()
+                .position(|p| *p == Push::TexelExtent)
+                .map(|i| i as u8),
+            draw_slots: std::array::from_fn(|i| {
+                vertex_push
+                    .iter()
+                    .position(|slot| *slot == Push::Draw(i as u8))
+                    .map(|j| j as u8)
+            }),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Program {
     code: Vec<u8>,
@@ -431,6 +506,8 @@ pub struct Program {
     /// appended after the fragment stage inside `code`.
     idvs_entries: Option<(usize, usize)>,
     raster_validated: std::sync::atomic::AtomicBool,
+    uniform_guards: Vec<UniformGuard>,
+    push_flags: PushFlags,
     id: u64,
 }
 
@@ -445,6 +522,9 @@ impl Program {
     }
     pub fn fast_scheduled(&self) -> bool {
         self.fast_scheduled
+    }
+    pub fn uniform_guards(&self) -> &[UniformGuard] {
+        &self.uniform_guards
     }
     pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
         self.fragment_config
@@ -580,9 +660,13 @@ impl Program {
         self.general_streams
     }
     /// Whether either stage loads uniforms from the draw's uniform buffer (`LOAD.i32`/`LOAD.i128`).
+    #[inline]
+    fn refresh_push_flags(&mut self) {
+        self.push_flags = PushFlags::from_pushes(&self.vertex_push, &self.fragment_push);
+    }
+
     pub fn uses_uniform_buffer(&self) -> bool {
-        self.vertex_push.contains(&Push::UniformBufferLo)
-            || self.fragment_push.contains(&Push::UniformBufferLo)
+        self.push_flags.uses_uniform_buffer
     }
     pub fn position_components(&self) -> u8 {
         self.position_width
@@ -694,6 +778,10 @@ impl Program {
     pub fn writes_point_size(&self) -> bool {
         self.point_size
     }
+    /// A fragment shader writes `gl_FragDepth` via `ZS_EMIT` (force-late depth).
+    pub fn writes_depth(&self) -> bool {
+        self.fragment_config.writes_depth
+    }
     /// LD_VAR_SPECIAL reads the hardware point coordinate, with no extra
     /// interpolation descriptor or vertex output.
     pub fn reads_point_coord(&self) -> bool {
@@ -733,15 +821,13 @@ impl Program {
     }
 
     /// Only a live fragment use requests the application primitive number.
+    #[inline]
     pub fn reads_primitive_id(&self) -> bool {
-        self.fragment_push.contains(&Push::PrimitiveId)
+        self.push_flags.reads_primitive_id
     }
+    #[inline]
     pub fn reads_instance_id(&self) -> bool {
-        self.vertex_push.contains(&Push::InstanceId)
-            || self
-                .fragment_push
-                .iter()
-                .any(|p| matches!(p, Push::FlatInstance(_)))
+        self.push_flags.reads_instance_id
     }
     /// This signed scalar is supplied as a per-primitive raw word. It
     /// does not consume a position, UV or color attribute stream.
@@ -796,15 +882,15 @@ impl Program {
             Class::Uint => 0x8dd8,  // GL_UNSIGNED_INT_SAMPLER_BUFFER
         })
     }
+    #[inline]
     pub fn buffer_sampler(&self) -> bool {
-        self.fragment_push
-            .iter()
-            .any(|p| matches!(p, Push::TexelCount | Push::TexelExtent))
+        self.push_flags.buffer_sampler
     }
     /// The sampler remains active for GL reflection and unit assignment.
     /// Only the draw-time count is required by the physical program.
+    #[inline]
     pub fn size_only(&self) -> bool {
-        self.fragment_push.contains(&Push::TexelExtent)
+        self.push_flags.extent_slot.is_some()
     }
     /// Keep a size-only draw on the ordinary view path for comparison.
     /// This changes how the existing count is supplied. The instructions,
@@ -812,19 +898,19 @@ impl Program {
     pub fn require_texel_storage(&mut self) {
         if let Some(slot) = self.extent_slot() {
             self.fragment_push[usize::from(slot)] = Push::TexelCount;
+            self.refresh_push_flags();
             if let Some(recipe) = self.polygon.as_mut() {
                 recipe.require_texel_storage();
             }
         }
     }
+    #[inline]
     pub fn needs_sampled_image(&self) -> bool {
         self.sampler.is_some() && !self.size_only()
     }
+    #[inline]
     pub fn extent_slot(&self) -> Option<u8> {
-        self.fragment_push
-            .iter()
-            .position(|p| *p == Push::TexelExtent)
-            .map(|i| i as u8)
+        self.push_flags.extent_slot
     }
     /// Use a count captured from the bound view. A live fetch always
     /// requires the descriptor-backed path including its bounds check.
@@ -917,13 +1003,9 @@ impl Program {
     }
     /// Stage-local word offsets in BaseVertex, BaseInstance, DrawIndex order.
     /// An unused field has no storage. These are distinct from literals.
+    #[inline]
     pub fn draw_slots(&self) -> [Option<u8>; 3] {
-        std::array::from_fn(|i| {
-            self.vertex_push
-                .iter()
-                .position(|slot| *slot == Push::Draw(i as u8))
-                .map(|j| j as u8)
-        })
+        self.push_flags.draw_slots
     }
     pub fn push_for_draw(&self, viewport: [u32; 2], params: DrawParameters) -> Result<Vec<u32>> {
         self.resolve_push(Stage::Vertex, viewport, &[], None, Some(params), None)
@@ -1603,6 +1685,27 @@ impl Emitter<'_> {
             return Ok(false);
         }
         let nodes = &self.shader.nodes;
+        let can_var_tex_fp16 = self.shader.fast_opt
+            && !self.shader.disable_fp16_blend
+            && !self.shader.sample_point
+            && self.shader.color_varying.is_none()
+            && self.shader.alpha_test.is_none()
+            && self.instructions.is_empty()
+            && !self
+                .shader
+                .input
+                .is_some_and(|d| d.interpolation == Interpolation::Flat);
+        if can_var_tex_fp16
+            && (0..4).all(|i| nodes[value.idx[i]] == Expr::Input(crate::Type::F32, i as u8))
+        {
+            self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                0, 0, true, true, false,
+            ));
+            self.fp16_blend = true;
+            self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+            self.emit(Op::BlendTargetF16(0))?;
+            return Ok(true);
+        }
         let mut words = [0; 4];
         for (i, word) in words.iter_mut().enumerate() {
             let Expr::FMul(left, right) = nodes[value.idx[i]] else {
@@ -2074,6 +2177,7 @@ fn prepare<'a>(
                 components: u.width as u8,
                 array_len: 1,
                 word,
+                scalar: super::blocks::Scalar::Float,
             });
             *words += u.width;
             word
@@ -2733,6 +2837,7 @@ fn link_bound(
     } else {
         None
     };
+    let push_flags = PushFlags::from_pushes(&vs.push, &fs.push);
     Ok(Program {
         code,
         depth_restore: false,
@@ -2746,6 +2851,8 @@ fn link_bound(
         fragment_config: fs.fragment_config,
         idvs_entries,
         raster_validated: std::sync::atomic::AtomicBool::new(false),
+        uniform_guards: Vec::new(),
+        push_flags,
         id: next_program_id(),
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),
@@ -2817,10 +2924,29 @@ fn link_bound(
 /// byte through A, the Z24X8 view returns normalized depth directly.
 /// This shader exports only depth and stencil. It cannot write color.
 pub fn depth_restore() -> Result<Program> {
-    let vs = super::compile_shader(
-        Stage::Vertex,
-        include_str!("../../../tests/shaders/sampled.vert"),
-    )?;
+    depth_restore_inner(false)
+}
+
+/// Full D24S8 depth+stencil restore program taking explicit `(position, coords)`
+/// vertex attributes so it matches the packed `Inputs::Quad` list path.
+pub fn depth_restore_uv() -> Result<Program> {
+    depth_restore_inner(true)
+}
+
+fn depth_restore_inner(with_uv: bool) -> Result<Program> {
+    let mut vs = if with_uv {
+        super::compile_uv_vertex(
+            "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
+        )?
+    } else {
+        super::compile_shader(
+            Stage::Vertex,
+            include_str!("../../../tests/shaders/sampled.vert"),
+        )?
+    };
+    if with_uv {
+        vs.enable_fast_opt();
+    }
     let fs = super::compile_sampled_fragment(include_str!("../../../tests/shaders/sampled.frag"))?;
     let mut program = link(&vs, &fs)?;
     program.code.truncate(program.fragment_entry);
@@ -2855,6 +2981,7 @@ pub fn depth_restore() -> Result<Program> {
     program
         .fragment_push
         .push(Push::Literal(255.0f32.to_bits()));
+    program.refresh_push_flags();
     program.targets.clear();
     program.output_mask = 0;
     program.depth_restore = true;
@@ -2867,21 +2994,44 @@ pub fn depth_restore() -> Result<Program> {
 /// float-to-u8 conversion, emitting only `Interpolate`, `SampleDepth`,
 /// `AlphaTest`, and `EmitDepthStencil`.
 pub fn depth_only_restore() -> Result<Program> {
-    let mut vs = super::compile_shader(
-        Stage::Vertex,
-        include_str!("../../../tests/shaders/sampled.vert"),
-    )?;
+    depth_only_restore_inner(false)
+}
+
+/// Depth-only D24S8 restore program taking explicit `(position, coords)` vertex
+/// attributes so it matches the packed `Inputs::Quad` list path.
+pub fn depth_only_restore_uv() -> Result<Program> {
+    depth_only_restore_inner(true)
+}
+
+fn depth_only_restore_inner(with_uv: bool) -> Result<Program> {
+    let mut vs = if with_uv {
+        super::compile_uv_vertex(
+            "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
+        )?
+    } else {
+        super::compile_shader(
+            Stage::Vertex,
+            include_str!("../../../tests/shaders/sampled.vert"),
+        )?
+    };
     vs.enable_fast_opt();
     let fs = super::compile_sampled_fragment(include_str!("../../../tests/shaders/sampled.frag"))?;
     let mut program = link(&vs, &fs)?;
     program.code.truncate(program.fragment_entry);
     program.idvs_entries = None;
-    let instructions = [
+    let preload_depth = with_uv;
+    let instructions_preload = [Op::AlphaTest, Op::EmitDepthOnly];
+    let instructions_legacy = [
         Op::Interpolate,
         Op::SampleDepth,
         Op::AlphaTest,
         Op::EmitDepthStencil,
     ];
+    let instructions: &[Op] = if preload_depth {
+        &instructions_preload
+    } else {
+        &instructions_legacy
+    };
     program
         .code
         .try_reserve_exact(instructions.len() * 16 + PREFETCH_PADDING)
@@ -2900,6 +3050,11 @@ pub fn depth_only_restore() -> Result<Program> {
     program.output_mask = 0;
     program.depth_restore = true;
     program.polygon = None;
+    if preload_depth {
+        program.fragment_config.message_preload =
+            g31_bifrost::raster::FragmentConfig::var_tex(0, 0, false, true, true);
+        program.fragment_config.wait_6 = true;
+    }
     Ok(program)
 }
 

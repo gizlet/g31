@@ -486,6 +486,36 @@ impl Device {
         fs_waits: &[&Fence],
         owned_writes: &[crate::ImageWrite],
     ) -> io::Result<Fence> {
+        self.render_pass_streamed_mrt_ordered_chained_deferred(
+            colors,
+            ops,
+            depth,
+            restore,
+            samples,
+            inputs,
+            barriers,
+            fs_waits,
+            None,
+            owned_writes,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pass_streamed_mrt_ordered_chained_deferred(
+        &self,
+        colors: &[Option<MrtColor<'_>>],
+        ops: &[MrtOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        samples: u32,
+        inputs: &[&Fence],
+        barriers: &[usize],
+        fs_waits: &[&Fence],
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
+        owned_writes: &[crate::ImageWrite],
+        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
+    ) -> io::Result<Fence> {
         let pass = Pass::new(self, colors, depth, restore, samples, ops)?;
         pass.budget.run(
             ops,
@@ -494,6 +524,7 @@ impl Device {
             |f| f.wait(Duration::from_secs(5)),
             |ops, continued, count, deps| {
                 let waits: &[&Fence] = if continued { &[] } else { fs_waits };
+                let wait_fn = if continued { None } else { fs_wait_fn };
                 pass.submit(
                     self,
                     ops,
@@ -502,7 +533,9 @@ impl Device {
                     count,
                     deps,
                     waits,
+                    wait_fn,
                     owned_writes,
+                    deferred_owned,
                 )
             },
         )
@@ -563,7 +596,9 @@ impl Device {
                 count,
                 deps,
                 &[],
+                None,
                 &[],
+                None,
             )
         })
     }

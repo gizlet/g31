@@ -58,6 +58,7 @@ pub(super) struct Array {
     mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
     general_mesh_cache: std::cell::RefCell<Vec<indexed::CachedGeneralMesh>>,
     index_remap_cache: std::cell::RefCell<Vec<indexed::CachedIndexRemap>>,
+    last_dyn_remap: std::cell::Cell<(usize, u64, usize, usize, usize, i32)>,
     quad_ebo_cache: std::cell::RefCell<Option<indexed::CachedQuadEbo>>,
 }
 
@@ -945,11 +946,11 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
         }
         format.validate(c.client)?;
         require(c)?;
-        let buffer = c.inputs.array.clone();
-        let client = buffer.is_none() && offset != 0;
+        let client = c.inputs.array.is_none() && offset != 0;
         if client && (c.inputs.vaos.bound != 0 || offset < CLIENT_MIN) {
             return Err(INVALID_OPERATION);
         }
+        let array_ref = &c.inputs.array;
         let attr = &mut c.inputs.vaos.active_mut()?.attrs[index];
         let Format {
             size,
@@ -957,18 +958,33 @@ pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
             normalized,
             integer,
         } = format;
-        *attr = Attribute {
-            buffer,
-            client,
-            offset,
-            size,
-            ty,
-            normalized,
-            integer,
-            stride: stride as usize,
-            enabled: attr.enabled,
-            divisor: attr.divisor,
+        let stride = stride as usize;
+        let same_buf = match (&attr.buffer, array_ref) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
         };
+        if same_buf
+            && attr.client == client
+            && attr.offset == offset
+            && attr.size == size
+            && attr.ty == ty
+            && attr.normalized == normalized
+            && attr.integer == integer
+            && attr.stride == stride
+        {
+            return Ok(());
+        }
+        if !same_buf {
+            attr.buffer = array_ref.clone();
+        }
+        attr.client = client;
+        attr.offset = offset;
+        attr.size = size;
+        attr.ty = ty;
+        attr.normalized = normalized;
+        attr.integer = integer;
+        attr.stride = stride;
         Ok(())
     })
 }

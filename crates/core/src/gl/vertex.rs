@@ -72,6 +72,7 @@ struct Bytes {
     usage: u32,
     version: u64,
     data: Vec<u8>,
+    cached_staging: Vec<u8>,
     budget: Arc<AtomicUsize>,
 }
 impl Bytes {
@@ -98,6 +99,9 @@ impl Bytes {
             self.data.shrink_to_fit();
             self.budget.fetch_sub(old - n, Ordering::AcqRel);
         }
+        if n == 0 && !self.cached_staging.is_empty() {
+            self.cached_staging = Vec::new();
+        }
         Ok(())
     }
 }
@@ -109,6 +113,7 @@ impl Drop for Bytes {
 struct StoreCell {
     version: std::sync::atomic::AtomicU64,
     dirty: std::sync::atomic::AtomicBool,
+    is_static: std::sync::atomic::AtomicBool,
     inner: Mutex<Bytes>,
 }
 #[cfg(test)]
@@ -116,13 +121,18 @@ impl StoreCell {
     fn try_lock(&self) -> std::sync::TryLockResult<StoreGuard<'_>> {
         self.inner
             .try_lock()
-            .map(|guard| StoreGuard { cell: self, guard })
+            .map(|guard| StoreGuard {
+                cell: self,
+                guard,
+                mutated: false,
+            })
             .map_err(|e| match e {
                 std::sync::TryLockError::WouldBlock => std::sync::TryLockError::WouldBlock,
                 std::sync::TryLockError::Poisoned(p) => {
                     std::sync::TryLockError::Poisoned(std::sync::PoisonError::new(StoreGuard {
                         cell: self,
                         guard: p.into_inner(),
+                        mutated: false,
                     }))
                 }
             })
@@ -131,6 +141,7 @@ impl StoreCell {
 struct StoreGuard<'a> {
     cell: &'a StoreCell,
     guard: std::sync::MutexGuard<'a, Bytes>,
+    mutated: bool,
 }
 impl std::ops::Deref for StoreGuard<'_> {
     type Target = Bytes;
@@ -142,12 +153,16 @@ impl std::ops::Deref for StoreGuard<'_> {
 impl std::ops::DerefMut for StoreGuard<'_> {
     #[inline]
     fn deref_mut(&mut self) -> &mut Bytes {
+        self.mutated = true;
         &mut self.guard
     }
 }
 impl Drop for StoreGuard<'_> {
     #[inline]
     fn drop(&mut self) {
+        if !self.mutated {
+            return;
+        }
         self.cell
             .version
             .store(self.guard.version, Ordering::Release);
@@ -155,6 +170,9 @@ impl Drop for StoreGuard<'_> {
             self.guard.mapping.is_some() || !self.guard.writes.is_empty(),
             Ordering::Release,
         );
+        self.cell
+            .is_static
+            .store(self.guard.usage == 0x88e4, Ordering::Release);
     }
 }
 impl super::objects::LockTarget for StoreCell {
@@ -164,6 +182,7 @@ impl super::objects::LockTarget for StoreCell {
         StoreGuard {
             cell: self,
             guard: self.inner.lock().unwrap_or_else(|p| p.into_inner()),
+            mutated: false,
         }
     }
 }
@@ -261,6 +280,7 @@ impl Names {
                 Arc::new(StoreCell {
                     version: std::sync::atomic::AtomicU64::new(0),
                     dirty: std::sync::atomic::AtomicBool::new(false),
+                    is_static: std::sync::atomic::AtomicBool::new(true),
                     inner: Mutex::new(Bytes {
                         texels: Default::default(),
                         mapping: None,
@@ -270,6 +290,7 @@ impl Names {
                         usage: 0x88e4,
                         version: 0,
                         data: Vec::new(),
+                        cached_staging: Vec::new(),
                         budget: self.budget.clone(),
                     }),
                 })
@@ -289,6 +310,10 @@ pub(super) struct Inputs {
     flight: Option<stream::Flight>,
     detached: handoff::Queue,
     open_batches: handoff::OpenBatches,
+    server_waits: Vec<g31_linux::Fence>,
+    had_server_wait: bool,
+    recent_fbo_outputs: [u64; 32],
+    recent_fbo_cursor: u8,
     client_unit: u32,
     vaos: vao::Arrays,
     array: Option<Store>,
@@ -363,6 +388,17 @@ impl Packet {
     }
 }
 impl Inputs {
+    pub(super) fn record_fbo_output(&mut self, id: u64) {
+        if id == 0 || self.recent_fbo_outputs.contains(&id) {
+            return;
+        }
+        let idx = usize::from(self.recent_fbo_cursor) & 31;
+        self.recent_fbo_outputs[idx] = id;
+        self.recent_fbo_cursor = self.recent_fbo_cursor.wrapping_add(1);
+    }
+    pub(super) fn is_recent_fbo(&self, id: u64) -> bool {
+        id != 0 && self.recent_fbo_outputs.contains(&id)
+    }
     #[cfg(test)]
     pub(in crate::gl) fn pending_edges(&self) -> Vec<u8> {
         self.pending
@@ -567,6 +603,7 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
     })
 }
 unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u32) {
+    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
     command(|c| {
         if !matches!(usage,0x88e0..=0x88e2|0x88e4..=0x88e6|0x88e8..=0x88ea) {
             return Err(INVALID_ENUM);
@@ -584,7 +621,13 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
         b.writes.clear();
         b.usage = usage;
         if src.is_null() {
-            b.data.fill(0)
+            // GL leaves `data(NULL)` contents undefined; `resize` already
+            // zero-extended any growth. Skip re-zeroing dynamic/stream buffers
+            // to avoid multi-megabyte memset on per-frame orphaning (bytes are
+            // strictly this buffer's own prior data).
+            if usage == 0x88e4 {
+                b.data.fill(0);
+            }
         } else if n > 0 {
             // SAFETY: the source is a caller-owned byte span. Retain the
             // previous mapping through this copy in case src aliases it.
@@ -593,9 +636,13 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
         b.mapping = None;
         b.bump();
         Ok(())
-    })
+    });
+    if let Some(t) = t0 {
+        handoff::trace_pp_add(10, t.elapsed().as_micros() as u64);
+    }
 }
 unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *const c_void) {
+    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
     command(|c| {
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let from = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
@@ -624,6 +671,9 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
         }
         Ok(())
     });
+    if let Some(t) = t0 {
+        handoff::trace_pp_add(11, t.elapsed().as_micros() as u64);
+    }
 }
 unsafe extern "C" fn attribute(
     index: u32,
@@ -806,19 +856,44 @@ pub(super) fn enqueue_blit_quad(
         extra_textures: Vec::new(),
         texel_extent: None,
     };
+    let single_tri = full
+        && !cfg!(any(test, debug_assertions))
+        && (uv[0][0] + uv[3][0] - uv[1][0] - uv[2][0]).abs() <= 1e-6
+        && (uv[0][1] + uv[3][1] - uv[1][1] - uv[2][1]).abs() <= 1e-6;
+    let (per_instance, uv_tris, vertices) = if single_tri {
+        let u1 = [
+            uv[0][0] + 2.0 * (uv[1][0] - uv[0][0]),
+            uv[0][1] + 2.0 * (uv[1][1] - uv[0][1]),
+        ];
+        let u2 = [
+            uv[0][0] + 2.0 * (uv[2][0] - uv[0][0]),
+            uv[0][1] + 2.0 * (uv[2][1] - uv[0][1]),
+        ];
+        (
+            1,
+            vec![[uv[0], u1, u2]],
+            vec![[[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]],
+        )
+    } else {
+        (
+            2,
+            vec![[uv[0], uv[1], uv[2]], [uv[1], uv[3], uv[2]]],
+            vec![
+                [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+                [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+            ],
+        )
+    };
     let packet = Packet {
         occlusion: None,
         generated: None,
-        per_instance: 2,
+        per_instance,
         edges: polygon::Edges::Uniform(7),
         blends: raster.blends(),
         state,
         raster,
-        uv: Some(vec![[uv[0], uv[1], uv[2]], [uv[1], uv[3], uv[2]]]),
-        vertices: vec![
-            [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
-            [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
-        ],
+        uv: Some(uv_tris),
+        vertices,
         position_z: None,
         position_w: None,
         colors: None,
@@ -894,6 +969,121 @@ fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
     })
 }
 
+/// Promote leading inline clears (`at == 0`) whose scissor covers the full
+/// attachment extent into hardware FBD load-op clears (`clear` / `reset_zs`).
+/// `clear_bound` conservatively defers any scissored clear because the bound
+/// target size is finalized at submission time.
+pub(super) fn try_promote_leading_clear(
+    c: &mut Binding,
+    colors: &super::framebuffer::Colors,
+    flip_y: bool,
+    has_depth_plane: bool,
+    zs_prior_dead: bool,
+) {
+    if cfg!(any(test, debug_assertions))
+        || c.inputs.clears.is_empty()
+        || c.inputs.observed()
+        || !c.inputs.barriers.is_empty()
+        || c.inputs.gpu_draw.is_some()
+    {
+        return;
+    }
+    let Some(dst) = colors.iter().flatten().next() else {
+        return;
+    };
+    if dst.samples != 0 || !colors.iter().flatten().all(|p| p.size == dst.size) {
+        return;
+    }
+    let slots = colors
+        .iter()
+        .enumerate()
+        .fold(0u8, |mask, (i, p)| mask | (u8::from(p.is_some()) << i));
+    let zs_attached = if flip_y {
+        c.frames.default_zs
+    } else {
+        has_depth_plane
+    };
+    let (has_depth, has_stencil) = c.frames.aspects();
+    let full_zs_view = c.frames.full_zs_view();
+    while let Some(&(at, state, mask, rgba)) = c.inputs.clears.first() {
+        if at != 0 || !state.covers_full_scissor(dst.size) {
+            break;
+        }
+        let mut rem = mask;
+        if rem & 0x4000 != 0 && state.full_color_mask(slots) {
+            c.inputs.clear = Some(u32::from_le_bytes(rgba));
+            c.inputs.load_dirty = true;
+            rem &= !0x4000;
+        }
+        if !zs_attached {
+            rem &= !0x500;
+        } else if rem & 0x500 != 0 {
+            if rem & 0x100 != 0 && !state.depth_write() {
+                rem &= !0x100;
+            }
+            if rem & 0x400 != 0 && state.stencil_write_mask() == 0 {
+                rem &= !0x400;
+            }
+            let zs_mask = rem & 0x500;
+            if zs_mask != 0 && full_zs_view {
+                let clears_depth = zs_mask & 0x100 != 0 && state.depth_write();
+                let clears_stencil = zs_mask & 0x400 != 0 && state.stencil_write_mask() == 0xff;
+                let (d_val, s_val) = state.ds_clear();
+                if (!has_depth || clears_depth) && (!has_stencil || clears_stencil) {
+                    c.inputs.reset_zs = true;
+                    c.inputs.depth = d_val;
+                    c.inputs.stencil = s_val;
+                    rem &= !0x500;
+                } else if has_depth
+                    && has_stencil
+                    && clears_depth
+                    && zs_mask & 0x400 == 0
+                    && (c.frames.stencil_clean() || zs_prior_dead)
+                {
+                    c.inputs.reset_zs = true;
+                    c.inputs.depth = d_val;
+                    c.inputs.stencil = 0;
+                    rem &= !0x500;
+                } else if has_depth
+                    && has_stencil
+                    && clears_stencil
+                    && zs_mask & 0x100 == 0
+                    && zs_prior_dead
+                {
+                    c.inputs.reset_zs = true;
+                    c.inputs.depth = 1.0;
+                    c.inputs.stencil = s_val;
+                    rem &= !0x500;
+                } else if has_depth
+                    && has_stencil
+                    && clears_depth
+                    && zs_mask & 0x400 == 0
+                    && c.inputs.reset_zs
+                {
+                    c.inputs.depth = d_val;
+                    rem &= !0x100;
+                } else if has_depth
+                    && has_stencil
+                    && clears_stencil
+                    && zs_mask & 0x100 == 0
+                    && c.inputs.reset_zs
+                {
+                    c.inputs.stencil = s_val;
+                    rem &= !0x400;
+                }
+            }
+        }
+        if rem == 0 {
+            c.inputs.remove_leading_clear();
+        } else if rem != mask {
+            c.inputs.clears[0].2 = rem;
+            break;
+        } else {
+            break;
+        }
+    }
+}
+
 /// TBDR load-op elimination: when a `ColorLoad::Keep` pass begins with an
 /// opaque, unclipped, full-viewport draw that covers `[-1, 1]^2` and writes all
 /// channels of every active color attachment without `discard`, prior color
@@ -924,6 +1114,7 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         || first.per_instance != 2
         || prog.may_discard()
         || prog.restores_depth()
+        || prog.writes_depth()
         || (prog.output_mask() & slots) != slots
         || !first.raster.covers_full_target_geometry(dst.size, slots)
     {
@@ -1237,16 +1428,21 @@ impl Draw {
         {
             return Err(OUT_OF_MEMORY);
         }
+        static TR_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let tr_on = *TR_ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some());
+        let tr0 = tr_on.then(std::time::Instant::now);
         if !discard {
             admit(c, if restart { 0 } else { maximum })?;
         } else if lost(c) {
             return Err(0x507);
         }
+        let tr1 = tr_on.then(std::time::Instant::now);
         let state = if discard {
             c.record_discard()?
         } else {
             c.record()?
         };
+        let tr2 = tr_on.then(std::time::Instant::now);
         if !discard && state.program.vertex_only() {
             return Err(INVALID_OPERATION);
         }
@@ -1320,7 +1516,24 @@ impl Draw {
                 c.inputs
                     .check_draw(&state, capture.mesh.triangles(), scratch)?;
             }
-            capture.enqueue(c, state)?;
+            let tr3 = tr_on.then(std::time::Instant::now);
+            capture.enqueue(c, state, !restart)?;
+            if let (Some(a), Some(b), Some(c_), Some(d)) = (tr0, tr1, tr2, tr3) {
+                let tot = a.elapsed().as_micros();
+                handoff::trace_pp_add(8, tot as u64);
+                static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if (count == 130 || count == 523)
+                    || (tot >= 80 && (count == 14007 || count == 4335 || count == 630 || count == 6))
+                    || (tot >= 600 && handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 15)
+                {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if (200..225).contains(&k) || handoff::trace_pp_win() {
+                        eprintln!("TR_DE cnt={count} path=cached({_static_hit}) gen={general} c3={color3} tot={tot} adm={} rec={} mesh={} enq={}",
+                            (b-a).as_micros(), (c_-b).as_micros(), (d-c_).as_micros(), d.elapsed().as_micros());
+                    }
+                }
+            }
             return Ok(());
         }
         if dense
@@ -1338,11 +1551,13 @@ impl Draw {
             capture.enqueue(c, state)?;
             return Ok(());
         }
+        let tr2a = tr_on.then(std::time::Instant::now);
         let arrays = &c.inputs.vaos;
         // SAFETY: the GL client retains the indices and arrays through draw.
         let mut order = unsafe {
             vao::VertexOrder::primitives(c, mode, first as usize, count, index, instances, base)?
         };
+        let tr2b = tr_on.then(std::time::Instant::now);
         let total = order.indices.len() * order.instances;
         if total == 0 {
             return Ok(());
@@ -1386,7 +1601,28 @@ impl Draw {
             )?
         {
             let old = c.inputs.budget;
-            capture.enqueue(c, state)?;
+            let tr3 = tr_on.then(std::time::Instant::now);
+            capture.enqueue(c, state, !restart)?;
+            if let (Some(a), Some(b), Some(c_), Some(d)) = (tr0, tr1, tr2, tr3) {
+                let tot = a.elapsed().as_micros();
+                handoff::trace_pp_add(8, tot as u64);
+                static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if (count == 130 || count == 523)
+                    || (tot >= 80 && (count == 14007 || count == 4335 || count == 630 || count == 6))
+                    || (tot >= 600 && handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 15)
+                {
+                    static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k < 25 || handoff::trace_pp_win() {
+                        let (tc, ord, gm) = match (tr2a, tr2b) {
+                            (Some(ta), Some(tb)) => ((ta - c_).as_micros(), (tb - ta).as_micros(), (d - tb).as_micros()),
+                            _ => (0, 0, 0),
+                        };
+                        eprintln!("TR_DE cnt={count} path=cap_gen gen={general} c3={color3} tot={tot} adm={} rec={} ord+mesh={} (tc={tc} ord={ord} gm={gm}) enq={}",
+                            (b-a).as_micros(), (c_-b).as_micros(), (d-c_).as_micros(), d.elapsed().as_micros());
+                    }
+                }
+            }
             return Self::complete(c, old, plan, &order, n / order.instances);
         }
         if dense
@@ -1522,6 +1758,21 @@ impl Draw {
             flat_integer,
             extra,
         )?;
+        if let (Some(a), Some(b), Some(c_)) = (tr0, tr1, tr2) {
+            let tot = a.elapsed().as_micros();
+            handoff::trace_pp_add(8, tot as u64);
+            static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if (tot >= 80 && (count == 14007 || count == 4335 || count == 630 || count == 6))
+                || (tot >= 50 && handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20)
+            {
+                static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k < 25 {
+                    eprintln!("TR_DE cnt={count} path=SLOW gen={general} c3={color3} tot={tot} adm={} rec={} rest={}",
+                        (b-a).as_micros(), (c_-b).as_micros(), c_.elapsed().as_micros());
+                }
+            }
+        }
         Self::complete(c, old, plan, &order, n / instances)
     }
 
@@ -1816,7 +2067,12 @@ impl Inputs {
         let release = !cfg!(any(test, debug_assertions));
         if release && !self.pending.is_empty() {
             return self
-                .triangle_runs(ops, &mut [0; g31_linux::MAX_PACKED_DRAWS], mesh)
+                .triangle_runs_inner(
+                    ops,
+                    &mut [0; g31_linux::MAX_PACKED_DRAWS],
+                    mesh,
+                    !indexed::strict_audit(),
+                )
                 .is_some();
         }
         let scissored = release
@@ -1853,6 +2109,16 @@ impl Inputs {
         sizes: &'a mut [usize],
         enable_mesh: bool,
     ) -> Option<&'a [usize]> {
+        self.triangle_runs_inner(ops, sizes, enable_mesh, false)
+    }
+
+    fn triangle_runs_inner<'a>(
+        &self,
+        ops: usize,
+        sizes: &'a mut [usize],
+        enable_mesh: bool,
+        allow_clears: bool,
+    ) -> Option<&'a [usize]> {
         use g31_linux::{
             MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
             MAX_PACKED_TRIANGLES,
@@ -1877,9 +2143,9 @@ impl Inputs {
             (MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES)
         };
         let min_tris = if release { 1 } else { 2 };
-        if self.clear.is_none()
+        if (self.clear.is_none() && (!release || indexed::strict_audit()))
             || self.pending.is_empty()
-            || !self.clears.is_empty()
+            || (!self.clears.is_empty() && !allow_clears)
             || !self.barriers.is_empty()
             || self.gpu_draw.is_some()
             || ops > pass_limit
@@ -1907,7 +2173,12 @@ impl Inputs {
             total = total.checked_add(n)?;
             *slot = n;
         }
-        (total == ops).then_some(sizes)
+        let expected = if allow_clears {
+            total + self.clears.len()
+        } else {
+            total
+        };
+        (expected == ops).then_some(sizes)
     }
 
     fn observed(&self) -> bool {
@@ -1958,6 +2229,9 @@ pub(super) fn has_work(c: &Binding) -> bool {
     c.inputs.has_work()
 }
 pub(super) fn lose(c: &mut Binding) {
+    if handoff::trace_on() && !c.inputs.submission_failed {
+        eprintln!("TR_LOSE sec={}", handoff::trace_pp_sec());
+    }
     c.inputs.submission_failed = true;
 }
 pub(super) fn lost(c: &Binding) -> bool {
@@ -1998,12 +2272,18 @@ pub(super) unsafe extern "C" fn flush_depth(
     aux: Handle,
     preserve: bool,
 ) -> i32 {
+    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
     // SAFETY: the current surface lends these handles through this call.
-    unsafe {
+    let rc = unsafe {
         surface(
             render, storage, width, height, stride, format, aux, preserve, true,
         )
+    };
+    if let Some(t) = t0 {
+        handoff::trace_pp_add(0, t.elapsed().as_micros() as u64);
     }
+    handoff::trace_pp_maybe_dump();
+    rc
 }
 
 pub(super) unsafe extern "C" fn poll_occlusion(
@@ -2220,6 +2500,29 @@ pub(super) fn flush_target_mode(
     if !wait {
         return stream::launch(device, colors, depth, flip_y);
     }
+    let dbg_fl = if handoff::trace_pp_win() {
+        current(|c| {
+            let c0 = c.inputs.clears.first().map(|cl| {
+                (
+                    cl.0,
+                    cl.2,
+                    cl.1.color_mask(0),
+                    cl.1.scissor_box(),
+                    cl.1.depth_write(),
+                    cl.1.stencil_write_mask(),
+                )
+            });
+            Ok(Some((
+                c.inputs.clear.is_some(),
+                c.inputs.pending.len(),
+                c.inputs.clears.len(),
+                handoff::trace_dlen(c),
+                c0,
+            )))
+        })
+    } else {
+        None
+    };
     let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y, false)))) {
         Some(Ok(job)) => job,
         Some(Err(error)) => {
@@ -2232,13 +2535,26 @@ pub(super) fn flush_target_mode(
         }
         None => return g31_abi::INVALID_LAYOUT,
     };
+    handoff::trace_pp_maybe_dump();
+    let fl_t0 = handoff::trace_pp_win().then(std::time::Instant::now);
     // The public API releases the binding lock before the terminal wait.
-    job.wait(depth, || {
+    let rc = job.wait(depth, || {
         current(|c| {
             c.inputs.submission_failed = true;
             Ok(())
         })
-    })
+    });
+    if let Some(t) = fl_t0 {
+        let us = t.elapsed().as_micros() as u64;
+        handoff::trace_pp_add(1, us);
+        if us >= 1000 && let Some((clr, pend, clrs, dlen, c0)) = dbg_fl {
+            let sz = colors[0].as_ref().map(|p| p.size).unwrap_or([0, 0]);
+            let out = colors[0].as_ref().map(|p| p.buffer.mapping().reservation).unwrap_or(0);
+            let afbc = colors[0].as_ref().is_some_and(|p| p.buffer.is_afbc());
+            eprintln!("TR_FL us={us} out={out} sz={sz:?} afbc={afbc} clr={clr} pend={pend} clrs={clrs} dlen={dlen} c0={c0:?}");
+        }
+    }
+    rc
 }
 
 /// Flush from inside a current-binding operation. Do not retain shared
@@ -2261,19 +2577,27 @@ pub(super) fn flush_bound(
         return g31_abi::INVALID_LAYOUT;
     }
     match submit_bound(c, device, colors, depth, flip_y, false) {
-        Ok(job) => job.wait(depth, || c.inputs.submission_failed = true),
+        Ok(job) => {
+            handoff::trace_pp_maybe_dump();
+            let wt = handoff::trace_pp_win().then(std::time::Instant::now);
+            let rc = job.wait(depth, || c.inputs.submission_failed = true);
+            if let Some(t) = wt {
+                handoff::trace_pp_add(2, t.elapsed().as_micros() as u64);
+            }
+            rc
+        }
         Err(OUT_OF_MEMORY) => g31_abi::NO_MEMORY,
         Err(_) => g31_abi::INVALID_LAYOUT,
     }
 }
 
 #[derive(Clone)]
-enum WaitSource {
+pub(crate) enum WaitSource {
     Ready(g31_linux::Fence),
     Pending(Arc<handoff::WorkerSlot>),
 }
 impl WaitSource {
-    fn resolve(&self) -> std::io::Result<g31_linux::Fence> {
+    pub(crate) fn resolve(&self) -> std::io::Result<g31_linux::Fence> {
         match self {
             Self::Ready(f) => Ok(f.clone()),
             Self::Pending(slot) => slot
@@ -2281,12 +2605,137 @@ impl WaitSource {
                 .ok_or_else(|| std::io::Error::other("offscreen worker failed")),
         }
     }
-    fn as_ready(&self) -> Option<&g31_linux::Fence> {
+    pub(crate) fn as_ready(&self) -> Option<&g31_linux::Fence> {
         match self {
             Self::Ready(f) => Some(f),
             Self::Pending(_) => None,
         }
     }
+    pub(crate) fn poll_status(&self) -> i32 {
+        match self {
+            Self::Ready(f) => match f.status() {
+                g31_linux::Status::Success => 1,
+                g31_linux::Status::Active => 0,
+                _ => -1,
+            },
+            Self::Pending(slot) => match slot.poll_submitted() {
+                None => 0,
+                Some(None) => -1,
+                Some(Some(f)) => match f.status() {
+                    g31_linux::Status::Success => 1,
+                    g31_linux::Status::Active => 0,
+                    _ => -1,
+                },
+            },
+        }
+    }
+    pub(crate) fn wait_status(&self, timeout: std::time::Duration) -> i32 {
+        let start = std::time::Instant::now();
+        let fence = match self {
+            Self::Ready(f) => f.clone(),
+            Self::Pending(slot) => {
+                if timeout.is_zero() {
+                    return self.poll_status();
+                }
+                match slot.wait_submitted_timeout(timeout) {
+                    None => return 0,
+                    Some(None) => return -1,
+                    Some(Some(f)) => f,
+                }
+            }
+        };
+        if !timeout.is_zero() && fence.status() == g31_linux::Status::Active {
+            let rem = timeout.saturating_sub(start.elapsed());
+            if !rem.is_zero() {
+                let _ = fence.wait(rem);
+            }
+        }
+        match fence.status() {
+            g31_linux::Status::Success => 1,
+            g31_linux::Status::Active => 0,
+            _ => -1,
+        }
+    }
+}
+
+pub(crate) fn snapshot_current_fences(device: &g31_linux::Device) -> Option<Vec<WaitSource>> {
+    current(|c| Ok(handoff::snapshot_fences(c, device.id())))
+}
+
+pub(crate) fn push_server_wait(fence: g31_linux::Fence) -> bool {
+    current(|c| {
+        if lost(c) {
+            return Ok(false);
+        }
+        c.inputs
+            .server_waits
+            .retain(|f| f.status() != g31_linux::Status::Success);
+        if c.inputs
+            .server_waits
+            .iter()
+            .any(|f| f.status() != g31_linux::Status::Active)
+        {
+            lose(c);
+            return Ok(false);
+        }
+        if c.inputs.server_waits.iter().any(|f| f.id() == fence.id()) {
+            return Ok(true);
+        }
+        if c.inputs.server_waits.len() >= 4 {
+            return Ok(false);
+        }
+        c.inputs.had_server_wait = true;
+        c.inputs.server_waits.push(fence);
+        Ok(true)
+    })
+}
+
+pub(super) fn active_server_waits(
+    c: &mut Binding,
+    device_id: u64,
+) -> Result<Vec<g31_linux::Fence>> {
+    if c.inputs.server_waits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut keep = Vec::new();
+    let mut foreign = Vec::new();
+    let existing = std::mem::take(&mut c.inputs.server_waits);
+    for f in existing {
+        match f.status() {
+            g31_linux::Status::Success => (),
+            g31_linux::Status::Active if f.file_id() == device_id => keep.push(f),
+            g31_linux::Status::Active => foreign.push(f),
+            _ => {
+                lose(c);
+                return Err(0x507);
+            }
+        }
+    }
+    for f in foreign {
+        if f.wait(std::time::Duration::from_secs(5)).is_err() {
+            lose(c);
+            return Err(0x507);
+        }
+    }
+    let out = keep.clone();
+    c.inputs.server_waits = keep;
+    Ok(out)
+}
+
+pub(super) fn drain_server_waits(c: &mut Binding) -> Result<()> {
+    if c.inputs.server_waits.is_empty() {
+        return Ok(());
+    }
+    let existing = std::mem::take(&mut c.inputs.server_waits);
+    for f in existing {
+        if f.status() != g31_linux::Status::Success
+            && f.wait(std::time::Duration::from_secs(5)).is_err()
+        {
+            lose(c);
+            return Err(0x507);
+        }
+    }
+    Ok(())
 }
 
 struct DeferredRead {
@@ -2295,6 +2744,8 @@ struct DeferredRead {
 }
 struct ChainedWrite {
     target_leases: Option<Vec<g31_linux::ImageWrite>>,
+    deferred_war: Mutex<Option<(handoff::WriteSlot, Vec<g31_linux::Buffer>)>>,
+    deferred_target_leases: Mutex<Vec<g31_linux::ImageWrite>>,
     read_leases: Option<Vec<g31_linux::ImageWrite>>,
     fs_waits: Vec<WaitSource>,
     deferred_reads: Mutex<Vec<DeferredRead>>,
@@ -2306,6 +2757,25 @@ impl ChainedWrite {
     fn new(leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) -> Self {
         Self {
             target_leases: Some(leases),
+            deferred_war: Mutex::new(None),
+            deferred_target_leases: Mutex::new(Vec::new()),
+            read_leases: None,
+            fs_waits: vec![fs_wait],
+            deferred_reads: Mutex::new(Vec::new()),
+            deferred_skip_ids: Vec::new(),
+            deferred_owned: Mutex::new(Vec::new()),
+            deferred_resolved_ids: None,
+        }
+    }
+    fn new_war_deferred(
+        slot: handoff::WriteSlot,
+        targets: Vec<g31_linux::Buffer>,
+        fs_wait: WaitSource,
+    ) -> Self {
+        Self {
+            target_leases: None,
+            deferred_war: Mutex::new(Some((slot, targets))),
+            deferred_target_leases: Mutex::new(Vec::new()),
             read_leases: None,
             fs_waits: vec![fs_wait],
             deferred_reads: Mutex::new(Vec::new()),
@@ -2317,6 +2787,8 @@ impl ChainedWrite {
     fn new_read(leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) -> Self {
         Self {
             target_leases: None,
+            deferred_war: Mutex::new(None),
+            deferred_target_leases: Mutex::new(Vec::new()),
             read_leases: Some(leases),
             fs_waits: vec![fs_wait],
             deferred_reads: Mutex::new(Vec::new()),
@@ -2328,6 +2800,8 @@ impl ChainedWrite {
     fn new_read_only(leases: Vec<g31_linux::ImageWrite>) -> Self {
         Self {
             target_leases: None,
+            deferred_war: Mutex::new(None),
+            deferred_target_leases: Mutex::new(Vec::new()),
             read_leases: Some(leases),
             fs_waits: Vec::new(),
             deferred_reads: Mutex::new(Vec::new()),
@@ -2349,6 +2823,8 @@ impl ChainedWrite {
         }
         Self {
             target_leases: None,
+            deferred_war: Mutex::new(None),
+            deferred_target_leases: Mutex::new(Vec::new()),
             read_leases: (!leases.is_empty()).then_some(leases),
             fs_waits,
             deferred_reads: Mutex::new(reads),
@@ -2359,6 +2835,67 @@ impl ChainedWrite {
     }
     fn deferred_skip_ids(&self) -> &[u64] {
         &self.deferred_skip_ids
+    }
+    fn has_deferred_war(&self) -> bool {
+        self.deferred_war
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+    fn resolve_deferred_war(&self) -> std::io::Result<()> {
+        let Some((src_slot, targets)) = self
+            .deferred_war
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        else {
+            return Ok(());
+        };
+        let mut acquired = Vec::with_capacity(targets.len());
+        {
+            let mut guard = src_slot.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(leases) = guard.leases.as_mut() {
+                let mut keep = Vec::with_capacity(leases.len());
+                for w in leases.drain(..) {
+                    if targets.iter().any(|b| w.owns(b)) {
+                        acquired.push(w);
+                    } else {
+                        keep.push(w);
+                    }
+                }
+                *leases = keep;
+            }
+        }
+        for b in &targets {
+            if !acquired.iter().any(|w| w.owns(b)) {
+                match b.begin_image_write(None) {
+                    Ok(lease) => acquired.push(lease),
+                    Err(e) => {
+                        handoff::restore_write_slot(&src_slot, acquired);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        *self
+            .deferred_target_leases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = acquired;
+        Ok(())
+    }
+    fn merge_deferred_war(&mut self) {
+        let extra = std::mem::take(
+            &mut *self
+                .deferred_target_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        if !extra.is_empty() {
+            match &mut self.target_leases {
+                Some(existing) => existing.extend(extra),
+                None => self.target_leases = Some(extra),
+            }
+        }
     }
     fn has_deferred_reads(&self) -> bool {
         !self
@@ -2433,6 +2970,10 @@ impl ChainedWrite {
             None => self.read_leases = Some(vec![lease]),
         }
     }
+    fn set_target(&mut self, leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) {
+        self.target_leases = Some(leases);
+        self.fs_waits.push(fs_wait);
+    }
     fn add_read(&mut self, leases: Vec<g31_linux::ImageWrite>, fs_wait: WaitSource) {
         match &mut self.read_leases {
             Some(existing) => existing.extend(leases),
@@ -2445,8 +2986,15 @@ impl ChainedWrite {
     }
     fn has_target_leases(&self) -> bool {
         self.target_leases.is_some()
+            || self.has_deferred_war()
+            || !self
+                .deferred_target_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
     }
     fn take_target_leases(&mut self) -> Vec<g31_linux::ImageWrite> {
+        self.merge_deferred_war();
         self.target_leases.take().unwrap_or_default()
     }
     fn take_read_leases(&mut self) -> Vec<g31_linux::ImageWrite> {
@@ -2454,16 +3002,37 @@ impl ChainedWrite {
         self.read_leases.take().unwrap_or_default()
     }
     fn finish_sync(mut self) -> Result<()> {
+        let mut resolved = Vec::with_capacity(self.fs_waits.len());
+        if self.target_leases.is_some()
+            || self.read_leases.is_some()
+            || self.has_deferred_war()
+            || self.has_deferred_reads()
+            || !self
+                .deferred_target_leases
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+            || !self
+                .deferred_owned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty()
+        {
+            for w in &self.fs_waits {
+                let Ok(fence) = w.resolve() else {
+                    return Err(0x507);
+                };
+                resolved.push(fence);
+            }
+        }
+        let _ = self.resolve_deferred_war();
+        let _ = self.resolve_deferred_reads();
+        self.merge_deferred_war();
         self.merge_deferred_reads();
         let target = self.target_leases.take();
         let read = self.read_leases.take();
         if target.is_some() || read.is_some() {
-            for w in &self.fs_waits {
-                let Ok(fence) = w.resolve() else {
-                    drop(target);
-                    drop(read);
-                    return Err(0x507);
-                };
+            for fence in &resolved {
                 if fence.wait(std::time::Duration::from_secs(5)).is_err() {
                     drop(target);
                     drop(read);
@@ -2483,6 +3052,7 @@ impl ChainedWrite {
 }
 impl Drop for ChainedWrite {
     fn drop(&mut self) {
+        self.merge_deferred_war();
         self.merge_deferred_reads();
         let mut all = self.target_leases.take().unwrap_or_default();
         if let Some(reads) = self.read_leases.take() {
@@ -2551,6 +3121,11 @@ fn submit_bound_with(
     chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
     use g31_linux::{ColorLoad, MrtColor};
+    static SBW_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let sbt0 = (flip_y && !deferred && *SBW_ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some()))
+        .then(std::time::Instant::now);
+    let zs_prior_dead = flip_y && depth.is_some_and(|p| !p.initialized.is_materialized());
+    try_promote_leading_clear(c, colors, flip_y, depth.is_some(), zs_prior_dead);
     try_promote_fullscreen_clear(c, colors);
     let dst = colors.iter().flatten().next().ok_or(INVALID_OPERATION)?;
     let count = colors
@@ -2559,6 +3134,7 @@ fn submit_bound_with(
         .ok_or(INVALID_OPERATION)?
         + 1;
     if pending_indirect(c) {
+        drain_server_waits(c)?;
         // The Linux group, including its Keep snapshots, owns the write
         // lease. Acquiring a second one below would conflict with itself.
         return gpu_draw::take(c, device, colors, flip_y);
@@ -2590,6 +3166,13 @@ fn submit_bound_with(
         }
         bytes
     };
+    let server_waits = if deferred {
+        drain_server_waits(c)?;
+        Vec::new()
+    } else {
+        active_server_waits(c, device.id())?
+    };
+    let server_refs: Vec<&g31_linux::Fence> = server_waits.iter().collect();
     let target = stream::color(dst);
     let (has_depth, has_stencil) = c.frames.aspects();
     let i = &mut c.inputs;
@@ -2650,8 +3233,9 @@ fn submit_bound_with(
             depth.is_some_and(|p| p.initialized.is_materialized()),
         )
     };
+    let clears_touch_zs = i.clears.iter().any(|cl| cl.2 & 0x500 != 0);
     let no_zs_use = dst.samples == 0
-        && i.clears.is_empty()
+        && !clears_touch_zs
         && depth.is_some_and(|p| !p.buffer.is_imported())
         && i.pending.iter().all(|p| !p.raster.uses_zs());
     let elide_reset_zs =
@@ -2747,6 +3331,7 @@ fn submit_bound_with(
             }
         }
     }
+    let sbt1 = sbt0.map(|_| std::time::Instant::now());
     let permit = if deferred {
         match device.reserve_stream() {
             Ok(value) => Some(if multi { value } else { value.single_target() }),
@@ -2802,9 +3387,11 @@ fn submit_bound_with(
         && c.batch_pool.is_some()
         && c.batch_encoder.is_none()
         && !i.observed()
+        && server_refs.is_empty()
         && (ds.is_none() || effective_reset_zs)
         && chained.as_ref().is_none_or(|ch| {
             ch.has_target_leases()
+                && !ch.has_deferred_war()
                 && ch.read_leases.is_none()
                 && ch.fs_waits.len() == 1
                 && ch.fs_waits[0].as_ready().is_some()
@@ -2892,35 +3479,120 @@ fn submit_bound_with(
             }
         }
     }
+    let sbt2 = sbt0.map(|_| std::time::Instant::now());
+    let keep_color = i.clear.is_none();
+    let can_preload = !cfg!(any(test, debug_assertions)) && !indexed::strict_audit();
+    let restore_zs = can_preload && ds.is_some() && !effective_reset_zs && prior_materialized;
+    let depth_only_restore = restore_zs
+        && !clears_touch_zs
+        && i.pending
+            .iter()
+            .all(|p| !p.raster.writes_zs() && !p.raster.uses_stencil());
+    let full_zs_restore = restore_zs && !depth_only_restore;
+    let preload_extra = usize::from(keep_color) + usize::from(restore_zs) + i.clears.len();
+    let mut preload_color: Option<g31_linux::SampledImage> = None;
+    let mut preload_depth: Option<g31_linux::SampledImage> = None;
+    let prepared_clears: Vec<stream::PreparedClear>;
     let commands = if deferred {
         None
     } else {
+        let mut dbg_arr = false;
+        let mut dbg_pre = false;
+        let mut dbg_res = 0u8;
         let lists = if (c.mesh_lists || c.packed_arrays)
             && c.packed_triangles
             && !multi
             && dst.samples == 0
-            && (!dst.bgra() || (!cfg!(any(test, debug_assertions)) && !indexed::strict_audit()))
+            && (!dst.bgra() || can_preload)
             && !needs_bands
             && !c.force_tile_rows
-            && (ds.is_none() || effective_reset_zs)
-            && let Some(color) = i.clear
-            && i.prepare_arrays(
-                layout.operations,
-                c.mesh_lists,
-                c.trace_lists,
-                c.packed_arrays,
-            ) {
-            layout.lists(dst.size, dst.stride, clear_rgba(color), &i.pending, &images)?
+            && !i.pending.is_empty()
+            && i.pending.len() + preload_extra <= g31_linux::MAX_PACKED_DRAWS
+            && (ds.is_none() || effective_reset_zs || restore_zs)
+            && (!keep_color || can_preload)
+            && {
+                dbg_arr = i.prepare_arrays(
+                    layout.operations,
+                    c.mesh_lists,
+                    c.trace_lists,
+                    c.packed_arrays,
+                );
+                dbg_arr
+            } {
+            let color_rgba = i.clear.map_or([0; 4], clear_rgba);
+            let mut preload_ok = true;
+            if keep_color {
+                match stream::color(dst).load_view(device, dst.offset) {
+                    Ok(v) => preload_color = Some(v),
+                    Err(_) => preload_ok = false,
+                }
+            }
+            if preload_ok
+                && restore_zs
+                && let Some(d) = ds
+            {
+                match device.depth_restore_view(&d, dst.size) {
+                    Ok(v) => preload_depth = Some(v),
+                    Err(_) => preload_ok = false,
+                }
+            }
+            dbg_pre = preload_ok;
+            if preload_ok {
+                prepared_clears = layout.prepare_clears(dst.size[1], &i.clears)?;
+                let r = layout.lists_with_preload(
+                    dst.size,
+                    dst.stride,
+                    color_rgba,
+                    &i.pending,
+                    &prepared_clears,
+                    &images,
+                    None,
+                    stream::Preload {
+                        color: preload_color.as_ref(),
+                        depth_only: preload_depth.as_ref(),
+                        depth_full: full_zs_restore,
+                    },
+                )?;
+                dbg_res = if r.is_some() { 1 } else { 2 };
+                r
+            } else {
+                None
+            }
         } else {
             None
         };
         Some(match lists {
             Some(batch) => Direct::Lists(batch),
             None => {
+                static TR_ORD_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                if *TR_ORD_ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some())
+                    && !i.pending.is_empty()
+                {
+                    static ON: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let k = ON.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k < 32 || (handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 20) {
+                        eprintln!("TR_ORD pend={} ops={} clr={} clrs={} ds={} rzs={} arr={} pre={} res={} bgra={} bar={}",
+                            i.pending.len(), layout.operations, i.clear.is_some(), i.clears.len(), ds.is_some(), effective_reset_zs, dbg_arr, dbg_pre, dbg_res, dst.bgra(), i.barriers.len());
+                    }
+                }
                 Direct::Ordered(layout.commands(dst, &i.pending, &i.clears, &images, &expanded)?)
             }
         })
     };
+    let sbt3 = sbt0.map(|_| std::time::Instant::now());
+    if let (Some(a), Some(b), Some(c_), Some(d)) = (sbt0, sbt1, sbt2, sbt3) {
+        static SN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let k = SN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if (150..160).contains(&k) || (handoff::trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 25) {
+            let c0 = i.clears.first().map(|cl| (cl.0, cl.2, cl.1.color_mask(0), cl.1.scissor_box(), cl.1.depth_write(), cl.1.stencil_write_mask()));
+            eprintln!("TR_SBW dr={} lists={} tot={} tex={} poly={} lst={} kc={} rzs={} dor={} clrs={} eff={} ds={} c0={c0:?}",
+                i.pending.len(), matches!(commands, Some(Direct::Lists(_))),
+                a.elapsed().as_micros(), (b-a).as_micros(), (c_-b).as_micros(), (d-c_).as_micros(),
+                keep_color, restore_zs, depth_only_restore, i.clears.len(), effective_reset_zs, ds.is_some());
+        }
+    }
     let load = i
         .clear
         .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(clear_rgba(v)));
@@ -2988,7 +3660,13 @@ fn submit_bound_with(
     // The pool belongs to this context, not its share group. Only pass
     // the view to an entire packed submission. Ordered fallback and
     // deferred continuations still use the original device.
-    let forward = (c.forward_pixels && !multi && dst.samples == 0 && !i.observed() && !restore)
+    let forward = (c.forward_pixels
+        && !multi
+        && dst.samples == 0
+        && !i.observed()
+        && !restore
+        && !keep_color
+        && i.clears.is_empty())
         .then(|| device.with_forward_pixel_kill());
     let device = forward.as_ref().unwrap_or(device);
     let pooled = c
@@ -3013,9 +3691,9 @@ fn submit_bound_with(
                     }
                 }
             }
-            let has_deferred = chained
-                .as_ref()
-                .is_some_and(ChainedWrite::has_deferred_reads);
+            let has_deferred = chained.as_ref().is_some_and(|ch| {
+                ch.has_deferred_reads() || ch.has_deferred_war()
+            });
             let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
                 let mut out = Vec::new();
                 if let Some(prev) = chained.as_ref() {
@@ -3024,6 +3702,7 @@ fn submit_bound_with(
                             out.push(w.resolve()?);
                         }
                     }
+                    prev.resolve_deferred_war()?;
                     prev.resolve_deferred_reads()?;
                 }
                 Ok(out)
@@ -3034,45 +3713,72 @@ fn submit_bound_with(
                 .as_ref()
                 .filter(|_| has_deferred)
                 .map(|prev| &prev.deferred_owned);
-            packed_device.submit_lists_deferred_waits(
+            let list_ds = if restore_zs {
+                ds.map(|d| g31_linux::DepthStencil {
+                    clear_depth: 1.0,
+                    clear_stencil: 0,
+                    ..d
+                })
+            } else {
+                ds
+            };
+            packed_device.submit_lists_deferred_waits_opts(
                 batch,
                 target,
                 u64::from(dst.offset),
-                ds,
-                &[],
+                list_ds,
+                &server_refs,
                 &ready_waits,
                 wait_fn,
                 chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
                 deferred_owned,
+                g31_linux::ListSubmitOpts {
+                    store_zs: !depth_only_restore,
+                    allow_crc: !keep_color && !full_zs_restore && i.clears.is_empty(),
+                },
             )
         }
         Direct::Ordered(stream::Commands { ops, mrt }) => {
-            let mut resolved_waits: Vec<g31_linux::Fence> = Vec::new();
-            if use_chained && let Some(prev) = chained.as_mut() {
-                for w in &prev.fs_waits {
-                    match w.resolve() {
-                        Ok(f) => resolved_waits.push(f),
-                        Err(_) => {
-                            drop(expanded);
-                            i.submitted(false);
-                            return Ok(Flush::Rejected(-1));
+            if multi {
+                let mut ready_waits: Vec<&g31_linux::Fence> = Vec::new();
+                let mut has_pending = false;
+                if use_chained && let Some(prev) = chained.as_ref() {
+                    for w in &prev.fs_waits {
+                        if let Some(f) = w.as_ready() {
+                            ready_waits.push(f);
+                        } else {
+                            has_pending = true;
                         }
                     }
                 }
-                if prev.resolve_deferred_reads().is_err() {
-                    drop(expanded);
-                    i.submitted(false);
-                    return Ok(Flush::Rejected(-1));
-                }
-                prev.merge_deferred_reads();
-            }
-            let wait_refs: Vec<&g31_linux::Fence> = resolved_waits.iter().collect();
-            let owned_writes = if use_chained {
-                chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes)
-            } else {
-                &[]
-            };
-            if multi {
+                let has_deferred = use_chained
+                    && chained
+                        .as_ref()
+                        .is_some_and(|ch| ch.has_deferred_reads() || ch.has_deferred_war());
+                let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
+                    let mut out = Vec::new();
+                    if let Some(prev) = chained.as_ref() {
+                        for w in &prev.fs_waits {
+                            if w.as_ready().is_none() {
+                                out.push(w.resolve()?);
+                            }
+                        }
+                        prev.resolve_deferred_war()?;
+                        prev.resolve_deferred_reads()?;
+                    }
+                    Ok(out)
+                };
+                let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
+                    (has_pending || has_deferred).then_some(&resolve_waits as _);
+                let deferred_owned = chained
+                    .as_ref()
+                    .filter(|_| has_deferred)
+                    .map(|prev| &prev.deferred_owned);
+                let owned_writes = if use_chained {
+                    chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes)
+                } else {
+                    &[]
+                };
                 let targets = colors.each_ref().map(|p| {
                     p.as_ref().map(|plane| MrtColor {
                         opaque: plane.opaque(),
@@ -3082,18 +3788,58 @@ fn submit_bound_with(
                         load,
                     })
                 });
-                packed_device.render_pass_streamed_mrt_ordered_chained(
+                let mt0 = handoff::trace_on().then(std::time::Instant::now);
+                let res = packed_device.render_pass_streamed_mrt_ordered_chained_deferred(
                     &targets[..count],
                     &mrt,
                     ds,
                     restore,
                     dst.samples,
-                    &[],
+                    &server_refs,
                     &i.barriers,
-                    &wait_refs,
+                    &ready_waits,
+                    wait_fn,
                     owned_writes,
-                )
-            } else if dst.samples == 4 {
+                    deferred_owned,
+                );
+                if let Some(t0) = mt0 {
+                    static MN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                    let k = MN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if (300..312).contains(&k) {
+                        eprintln!("TR_MRT cpu={} tot={} pend={} def={}", handoff::current_cpu(), t0.elapsed().as_micros(), has_pending as u8, has_deferred as u8);
+                    }
+                }
+                res
+            } else {
+                let mut resolved_waits: Vec<g31_linux::Fence> = Vec::new();
+                if use_chained && let Some(prev) = chained.as_mut() {
+                    for w in &prev.fs_waits {
+                        match w.resolve() {
+                            Ok(f) => resolved_waits.push(f),
+                            Err(_) => {
+                                drop(expanded);
+                                i.submitted(false);
+                                return Ok(Flush::Rejected(-1));
+                            }
+                        }
+                    }
+                    if prev.resolve_deferred_war().is_err()
+                        || prev.resolve_deferred_reads().is_err()
+                    {
+                        drop(expanded);
+                        i.submitted(false);
+                        return Ok(Flush::Rejected(-1));
+                    }
+                    prev.merge_deferred_war();
+                    prev.merge_deferred_reads();
+                }
+                let wait_refs: Vec<&g31_linux::Fence> = resolved_waits.iter().collect();
+                let owned_writes = if use_chained {
+                    chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes)
+                } else {
+                    &[]
+                };
+                if dst.samples == 4 {
                 device.render_pass_streamed_msaa4(
                     target,
                     u64::from(dst.offset),
@@ -3101,7 +3847,7 @@ fn submit_bound_with(
                     &ops,
                     ds,
                     restore,
-                    &[],
+                    &server_refs,
                 )
             } else {
                 let offset = u64::from(dst.offset);
@@ -3114,7 +3860,7 @@ fn submit_bound_with(
                         &ops,
                         ds,
                         restore,
-                        &[],
+                        &server_refs,
                         c.force_tile_rows,
                         c.tile_row_limit,
                     )
@@ -3127,6 +3873,7 @@ fn submit_bound_with(
                         if !use_chained
                             && c.packed_triangles
                             && !restore
+                            && i.clear.is_some()
                             && (!dst.bgra()
                                 || (!cfg!(any(test, debug_assertions))
                                     && !indexed::strict_audit()))
@@ -3141,7 +3888,7 @@ fn submit_bound_with(
                             runs,
                             ds,
                             restore,
-                            &[],
+                            &server_refs,
                         )
                     }
                     other => other,
@@ -3157,12 +3904,13 @@ fn submit_bound_with(
                         &ops,
                         ds,
                         restore,
-                        &[],
+                        &server_refs,
                         &wait_refs,
                         owned_writes,
                     ),
                     Err(e) => Err(e),
                 }
+            }
             }
         }
     };
@@ -3179,6 +3927,12 @@ fn submit_bound_with(
         handoff::offload_drop(old);
     }
     i.submitted(submitted.is_ok());
+    if submitted.is_ok() && !flip_y {
+        c.inputs.record_fbo_output(dst.buffer.mapping().reservation);
+        if let Some(d) = depth {
+            c.inputs.record_fbo_output(d.buffer.mapping().reservation);
+        }
+    }
     if submitted.is_ok() && flip_y {
         if elide_reset_zs {
             c.frames.default_zs_clear = Some((clear_depth, clear_stencil));

@@ -67,6 +67,7 @@ pub struct Sync {
     table: &'static Interop,
     key: usize,
     kind: u32,
+    async_fence: bool,
     original: Option<OwnedFd>,
     submitted: Arc<Published>,
 }
@@ -80,6 +81,11 @@ impl Sync {
     fn wait(&self, ns: u64) -> Result<bool> {
         let Some(left) = self.submitted.wait(ns)? else {
             return Ok(false);
+        };
+        let left = if left == g31_abi::interop::ATTACH_SERVER_WAIT {
+            left - 1
+        } else {
+            left
         };
         match (self.table.wait_fence)(self.key as P, left) {
             1 => Ok(true),
@@ -109,20 +115,28 @@ pub(super) fn failed_dependency(table: &'static Interop) -> Arc<Sync> {
         table,
         key: 0,
         kind: FENCE,
+        async_fence: false,
         original: None,
         submitted,
     })
 }
 
 #[derive(Default)]
-pub(super) struct Markers(Vec<Weak<Published>>);
+pub(super) struct Markers(Vec<(Weak<Published>, bool)>);
 impl Markers {
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
+    pub fn has_blocking(&self) -> bool {
+        self.0
+            .iter()
+            .any(|(w, async_f)| !async_f && w.strong_count() > 0)
+    }
     pub fn settle(&mut self, result: Result<()>) {
-        for marker in self.0.drain(..).filter_map(|w| w.upgrade()) {
-            marker.settle(result)
+        for (marker, _) in self.0.drain(..) {
+            if let Some(m) = marker.upgrade() {
+                m.settle(result);
+            }
         }
     }
 }
@@ -166,25 +180,53 @@ unsafe fn create<T: Copy + TryInto<i32>>(d: P, kind: u32, attrs: *const T) -> P 
         let fd = unsafe { attributes(kind, attrs) }?;
         let context = state::bound(d)?;
         let table = state::interop()?;
+        let mut async_key: P = null_mut();
         if fd < 0 {
-            // Complete the prior render pass and compute writes. Publish
-            // its native sync_file only at a subsequent client flush.
-            state::finish_current()?;
+            if !cfg!(any(test, debug_assertions)) {
+                state::async_flush_current()?;
+                // SAFETY: device is pinned by the EGLDisplay; CURRENT_FENCE_FD
+                // snapshots the current context's in-flight detached GPU fences.
+                async_key = unsafe {
+                    (table.create_fence)(device.handle, g31_abi::interop::CURRENT_FENCE_FD)
+                };
+            }
+            if async_key.is_null() {
+                // Complete the prior render pass and compute writes. Publish
+                // its native sync_file only at a subsequent client flush.
+                state::finish_current()?;
+            }
+            if std::env::var_os("G31_TRACE").is_some() {
+                static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+                if T0.get_or_init(Instant::now).elapsed().as_secs() == 25 {
+                    eprintln!("TR_SYNC kind={kind:#x} async={}", !async_key.is_null());
+                }
+            }
             let mut state = lock(&context);
-            state.markers.0.retain(|m| m.strong_count() > 0);
-            state.markers.0.try_reserve(1).map_err(|_| BAD_ALLOC)?;
+            state.markers.0.retain(|(m, _)| m.strong_count() > 0);
+            if state.markers.0.try_reserve(1).is_err() {
+                if !async_key.is_null() {
+                    (table.destroy_fence)(async_key);
+                }
+                return Err(BAD_ALLOC);
+            }
         }
-        display(d, |s| {
+        let async_fence = !async_key.is_null();
+        let inserted = display(d, |s| {
             if !Arc::ptr_eq(&device, &s.ready()?) {
                 return Err(BAD_DISPLAY);
             }
             s.syncs.try_reserve(1).map_err(|_| BAD_ALLOC)?;
-            // SAFETY: core duplicates and validates any input fd before
-            // we accept ownership of the caller's original descriptor.
-            let key = unsafe { (table.create_fence)(device.handle, fd) };
-            if key.is_null() {
-                return Err(if fd < 0 { BAD_ALLOC } else { BAD_ATTRIBUTE });
-            }
+            let key = if async_fence {
+                async_key
+            } else {
+                // SAFETY: core duplicates and validates any input fd before
+                // we accept ownership of the caller's original descriptor.
+                let k = unsafe { (table.create_fence)(device.handle, fd) };
+                if k.is_null() {
+                    return Err(if fd < 0 { BAD_ALLOC } else { BAD_ATTRIBUTE });
+                }
+                k
+            };
             let original = if fd < 0 {
                 None
             } else {
@@ -195,6 +237,7 @@ unsafe fn create<T: Copy + TryInto<i32>>(d: P, kind: u32, attrs: *const T) -> P 
                 table,
                 key: key as usize,
                 kind,
+                async_fence,
                 original,
                 submitted: Arc::default(),
             });
@@ -202,13 +245,17 @@ unsafe fn create<T: Copy + TryInto<i32>>(d: P, kind: u32, attrs: *const T) -> P 
                 lock(&context)
                     .markers
                     .0
-                    .push(Arc::downgrade(&sync.submitted))
+                    .push((Arc::downgrade(&sync.submitted), async_fence))
             } else {
                 sync.submitted.settle(Ok(()))
             }
             s.syncs.insert(key as usize, sync);
             Ok(key)
-        })
+        });
+        if inserted.is_err() && async_fence {
+            (table.destroy_fence)(async_key);
+        }
+        inserted
     };
     accept(make())
 }
@@ -234,13 +281,22 @@ extern "C" fn client_wait(d: P, key: P, flags: i32, timeout: u64) -> i32 {
             return Err(BAD_PARAMETER);
         }
         if flags == 1 && !sync.wait(0)? && state::bound(d).is_ok() {
-            state::flush_current()?
+            if sync.async_fence {
+                state::async_flush_current()?
+            } else {
+                state::flush_current()?
+            }
         }
-        Ok(if sync.wait(timeout)? {
-            SATISFIED
-        } else {
-            TIMEOUT
-        })
+        let cw_t0 = std::env::var_os("G31_TRACE").is_some().then(Instant::now);
+        let ready = sync.wait(timeout)?;
+        if let Some(t) = cw_t0 {
+            static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            let us = t.elapsed().as_micros();
+            if us >= 100 && T0.get_or_init(Instant::now).elapsed().as_secs() == 25 {
+                eprintln!("TR_CW us={us} ready={ready} async={} flags={flags}", sync.async_fence);
+            }
+        }
+        Ok(if ready { SATISFIED } else { TIMEOUT })
     }))
 }
 extern "C" fn server_wait(d: P, key: P, flags: i32) -> u32 {
@@ -251,10 +307,26 @@ extern "C" fn server_wait(d: P, key: P, flags: i32) -> u32 {
         let ctx = state::bound(d)?;
         // Seal preceding work and any local fence issued before this wait.
         // Never call a blocking wait on the incoming fence at this entry.
+        let has_blocking = lock(&ctx).markers.has_blocking();
         if (state::dispatch()?.pending)() || !lock(&ctx).markers.is_empty() {
-            state::flush_current()?
+            if !cfg!(any(test, debug_assertions)) && !has_blocking {
+                state::async_flush_current()?
+            } else {
+                state::flush_current()?
+            }
         }
-        if !sync.wait(0)? {
+        let ready0 = sync.wait(0)?;
+        let attached = !ready0
+            && !cfg!(any(test, debug_assertions))
+            && sync.original.is_some()
+            && (sync.table.wait_fence)(sync.key as P, g31_abi::interop::ATTACH_SERVER_WAIT) == 1;
+        if std::env::var_os("G31_TRACE").is_some() {
+            static T0: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+            if T0.get_or_init(Instant::now).elapsed().as_secs() == 25 {
+                eprintln!("TR_SRVW ready0={ready0} blk={has_blocking} att={attached}");
+            }
+        }
+        if !ready0 && !attached {
             let mut context = lock(&ctx);
             context.dependencies.try_reserve(1).map_err(|_| BAD_ALLOC)?;
             context.dependencies.push(sync);
@@ -357,6 +429,7 @@ mod tests {
             table,
             key: 0,
             kind: FENCE,
+            async_fence: false,
             original: None,
             submitted: producer.clone(),
         }));
@@ -365,7 +438,7 @@ mod tests {
                 .switch_with(|_| panic!("unresolved dependency"))
                 .is_none()
         );
-        context.markers.0.push(Arc::downgrade(&marker));
+        context.markers.0.push((Arc::downgrade(&marker), false));
         context
             .poll_raster(|_| panic!("unpublished producer"))
             .unwrap();
@@ -388,7 +461,7 @@ mod tests {
         assert_eq!(context.switch_with(|_| Some(0)), Some(Ok(())));
         assert_eq!(marker.wait(0), Ok(Some(0)));
         let failed = Arc::new(Published::default());
-        context.markers.0.push(Arc::downgrade(&failed));
+        context.markers.0.push((Arc::downgrade(&failed), false));
         context.dependencies.push(failed_dependency(table));
         assert_eq!(
             context.poll_raster(|_| panic!("lost dependency")),
@@ -432,7 +505,7 @@ mod tests {
         for destroy in [false, true] {
             let mut context = state::Context::default();
             let marker = Arc::new(Published::default());
-            context.markers.0.push(Arc::downgrade(&marker));
+            context.markers.0.push((Arc::downgrade(&marker), false));
             let (tx, rx) = std::sync::mpsc::channel();
             let waiters = [FOREVER, FOREVER].map(|timeout| {
                 let marker = marker.clone();

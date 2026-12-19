@@ -387,14 +387,18 @@ fn copy_uv_shader() -> io::Result<&'static Program> {
     if let Some(p) = COPY_UV.get() {
         return Ok(p);
     }
-    let vs = compile_uv_vertex(
+    let mut vs = compile_uv_vertex(
         "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
     )
     .map_err(io::Error::other)?;
-    let fs = compile_sampled_fragment(
+    let mut fs = compile_sampled_fragment(
         "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 color; void main(){color=texture(source,uv);}",
     )
     .map_err(io::Error::other)?;
+    if !cfg!(any(test, debug_assertions)) {
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+    }
     let program = link(&vs, &fs).map_err(io::Error::other)?;
     Ok(COPY_UV.get_or_init(|| program))
 }
@@ -669,10 +673,7 @@ fn resolve_single_texture(
     // Check exact cache hit.
     if let Some(pos) = st.tex_cache.iter().position(|e| e.key == key) {
         if pos != 0 {
-            let e = st.tex_cache.remove(pos);
-            let view = e.view.clone();
-            st.tex_cache.insert(0, e);
-            return Ok((view, key, None));
+            st.tex_cache[..=pos].rotate_right(1);
         }
         return Ok((st.tex_cache[0].view.clone(), key, None));
     }
@@ -757,7 +758,6 @@ fn resolve_single_texture(
         }
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         let use_utiled = fmt == TextureFormat::Rgba8
-            && !srgb
             && tex.width >= 32
             && tex.height >= 32
             && (tex.mip_count == 1 || tex.mip_count == levels_for([tex.width, tex.height]));
@@ -765,8 +765,14 @@ fn resolve_single_texture(
             && let Ok(bytes) = utiled_texture_bytes([tex.width, tex.height], mips)
             && let Ok(charge) =
                 TextureCharge::reserve(budget, TEX_BUDGET_BYTES, bytes, device.info().page_size)
-            && let Ok(img) =
-                device.upload_utiled_rgba8([tex.width, tex.height], &refs, sampler, params, &charge)
+            && let Ok(img) = device.upload_utiled_rgba8_srgb(
+                [tex.width, tex.height],
+                &refs,
+                sampler,
+                params,
+                srgb,
+                &charge,
+            )
         {
             (img, Some(charge))
         } else {
@@ -815,6 +821,98 @@ fn resolve_draw_texture(
         }
         return Ok(Some(view));
     }
+    if textures.len() <= 8 {
+        let mut keys_buf = [std::mem::MaybeUninit::<TexKey>::uninit(); 8];
+        if textures.iter().all(|t| t.is_render_target == 0) {
+            let mut keys_ok = true;
+            for (idx, t) in textures.iter().enumerate() {
+                if let Ok((_, _, skey)) = map_sampler(t) {
+                    keys_buf[idx].write(TexKey {
+                        image: TexImageKey {
+                            uid: t.image_uid,
+                            generation: t.image_gen,
+                            base_offset: t.mip_offsets[0],
+                            width: t.width,
+                            height: t.height,
+                            mip_count: t.mip_count,
+                            base_layer: t.base_layer,
+                            layer_count: t.layer_count,
+                            format: t.format,
+                            view_type: t.view_type,
+                        },
+                        sampler: skey,
+                    });
+                } else {
+                    keys_ok = false;
+                    break;
+                }
+            }
+            if keys_ok {
+                // SAFETY: all `textures.len()` entries were initialized above and `TexKey: Copy`.
+                let keys_slice: &[TexKey] = unsafe {
+                    std::slice::from_raw_parts(keys_buf.as_ptr().cast::<TexKey>(), textures.len())
+                };
+                if let Some(pos) = st
+                    .multi_tex_cache
+                    .iter()
+                    .position(|e| e.keys.as_slice() == keys_slice)
+                {
+                    if pos != 0 {
+                        st.multi_tex_cache[..=pos].rotate_right(1);
+                    }
+                    return Ok(Some(st.multi_tex_cache[0].view.clone()));
+                }
+            }
+        }
+        let mut views_buf: [Option<SampledImage>; 8] = std::array::from_fn(|_| None);
+        let mut all_static = true;
+        for (idx, t) in textures.iter().enumerate() {
+            let (v, k, rt) = resolve_single_texture(device, budget, st, t)?;
+            if let Some(r) = rt {
+                sampled_rt_res.push((r, t.bo));
+                all_static = false;
+            }
+            views_buf[idx] = Some(v);
+            keys_buf[idx].write(k);
+        }
+        // SAFETY: `0..textures.len()` were initialized in the loop above and `TexKey: Copy`.
+        let keys_slice: &[TexKey] = unsafe {
+            std::slice::from_raw_parts(keys_buf.as_ptr().cast::<TexKey>(), textures.len())
+        };
+        if all_static
+            && let Some(pos) = st
+                .multi_tex_cache
+                .iter()
+                .position(|e| e.keys.as_slice() == keys_slice)
+        {
+            if pos != 0 {
+                st.multi_tex_cache[..=pos].rotate_right(1);
+            }
+            return Ok(Some(st.multi_tex_cache[0].view.clone()));
+        }
+        let mut refs_buf = [std::mem::MaybeUninit::<&SampledImage>::uninit(); 8];
+        for idx in 0..textures.len() {
+            refs_buf[idx].write(views_buf[idx].as_ref().unwrap());
+        }
+        // SAFETY: `0..textures.len()` initialized above.
+        let refs: &[&SampledImage] = unsafe {
+            std::slice::from_raw_parts(refs_buf.as_ptr().cast::<&SampledImage>(), textures.len())
+        };
+        let combined = device.sample_multi(refs)?;
+        if all_static {
+            if st.multi_tex_cache.len() >= MULTI_TEX_CACHE_CAP {
+                st.multi_tex_cache.pop();
+            }
+            st.multi_tex_cache.insert(
+                0,
+                CachedMultiTex {
+                    keys: keys_slice.to_vec(),
+                    view: combined.clone(),
+                },
+            );
+        }
+        return Ok(Some(combined));
+    }
     let mut views = Vec::with_capacity(textures.len());
     let mut keys = Vec::with_capacity(textures.len());
     let mut all_static = true;
@@ -829,10 +927,7 @@ fn resolve_draw_texture(
     }
     if all_static && let Some(pos) = st.multi_tex_cache.iter().position(|e| e.keys == keys) {
         if pos != 0 {
-            let e = st.multi_tex_cache.remove(pos);
-            let v = e.view.clone();
-            st.multi_tex_cache.insert(0, e);
-            return Ok(Some(v));
+            st.multi_tex_cache[..=pos].rotate_right(1);
         }
         return Ok(Some(st.multi_tex_cache[0].view.clone()));
     }
@@ -1380,10 +1475,7 @@ fn build_or_get_mesh(
         if valid {
             st.mesh_cache[pos].snapshot.last_submit_id = submit_id;
             if pos != 0 {
-                let e = st.mesh_cache.remove(pos);
-                let out = (e.mesh.clone(), e.xy_pair);
-                st.mesh_cache.insert(0, e);
-                return Ok(Some(out));
+                st.mesh_cache[..=pos].rotate_right(1);
             }
             let e = &st.mesh_cache[0];
             return Ok(Some((e.mesh.clone(), e.xy_pair)));
@@ -1792,7 +1884,11 @@ fn expand_draw_tris(prog: &VkProgram, draw: &abi::DrawDesc) -> io::Result<Expand
 fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usize) -> bool {
     let prog = &first.prog.inner.program;
     let slots = ((1u16 << color_count) - 1) as u8;
-    if prog.may_discard() || prog.restores_depth() || (prog.output_mask() & slots) != slots {
+    if prog.may_discard()
+        || prog.restores_depth()
+        || prog.writes_depth()
+        || (prog.output_mask() & slots) != slots
+    {
         return false;
     }
     if first.state.depth.is_some()
@@ -1861,8 +1957,14 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
     };
     let size = [pass.width, pass.height];
 
+    let vk_tr = {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some())
+    };
+    let vt0 = vk_tr.then(Instant::now);
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     st.throttle()?;
+    let vt1 = vk_tr.then(Instant::now);
 
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
     let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
@@ -2014,7 +2116,6 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             return Err(inv());
         }
         let bo = unsafe { &*d.bo.cast::<Buffer>() };
-        touched_res.push(bo.mapping().reservation);
         Some(bo)
     } else {
         None
@@ -2042,6 +2143,9 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             && st.depth_uniform.get(&generation) == Some(&(d_bits, s_val))
         {
             elide_depth = true;
+        }
+        if !elide_depth {
+            touched_res.push(dbo.mapping().reservation);
         }
     }
 
@@ -2151,6 +2255,27 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
                     owned_writes,
                     None,
                 ));
+            }
+        }
+        let vt2 = vk_tr.then(Instant::now);
+        let used_list = submitted.is_some();
+        if let (Some(a), Some(b), Some(c)) = (vt0, vt1, vt2) {
+            static VN: AtomicUsize = AtomicUsize::new(0);
+            let k = VN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if (20..28).contains(&k) {
+                eprintln!(
+                    "TR_VK tot={} thr={} prep+sub={} dr={} ds={} elide={} afbc={} list={} w={} inf={}",
+                    a.elapsed().as_micros(),
+                    (b - a).as_micros(),
+                    (c - b).as_micros(),
+                    prepared.len(),
+                    ds.is_some() as u8,
+                    elide_depth as u8,
+                    color_bos[0].is_afbc() as u8,
+                    used_list as u8,
+                    wait_refs.len(),
+                    st.inflight.len(),
+                );
             }
         }
         match submitted {
@@ -2450,11 +2575,11 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     let buf_bo = unsafe { &*c.buffer_bo.cast::<Buffer>() };
     let img_bo = unsafe { &*c.image_bo.cast::<Buffer>() };
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.drain_all()?;
     let row_bytes = (c.width as usize) * (c.bpp as usize);
     let h = c.height as usize;
     let bp = c.buffer_row_pitch as usize;
     let ip = c.image_row_pitch as usize;
+    st.drain_all()?;
     if c.upload != 0 {
         if img_bo.is_afbc() {
             return Err(io::Error::from(io::ErrorKind::Unsupported));

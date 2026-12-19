@@ -4,14 +4,14 @@
 use crate::duplicate;
 use g31_abi::{
     Handle,
-    interop::{INVALID, ImageDesc, Interop},
+    interop::{ATTACH_SERVER_WAIT, CURRENT_FENCE_FD, INVALID, ImageDesc, Interop},
 };
 use g31_linux::{Buffer, Device, Fence, Status};
 use std::{
     collections::HashMap,
     fs::File,
     os::{
-        fd::{AsFd, IntoRawFd},
+        fd::{AsFd, IntoRawFd, OwnedFd},
         unix::fs::MetadataExt,
     },
     ptr::{null_mut, without_provenance_mut},
@@ -19,7 +19,7 @@ use std::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 static TABLE: Interop = Interop {
@@ -93,8 +93,13 @@ struct Linear {
     desc: ImageDesc,
     _pin: File,
 }
+enum InteropFence {
+    Single(Fence),
+    Group(Vec<crate::gl::WaitSource>),
+}
+
 static IMAGES: LazyLock<Registry<Image>> = LazyLock::new(Registry::new);
-static FENCES: LazyLock<Registry<Fence>> = LazyLock::new(Registry::new);
+static FENCES: LazyLock<Registry<InteropFence>> = LazyLock::new(Registry::new);
 static LINEAR: LazyLock<Registry<Linear>> = LazyLock::new(Registry::new);
 
 pub fn image(key: Handle) -> Option<Arc<Image>> {
@@ -234,6 +239,22 @@ unsafe extern "C" fn create_fence(device: Handle, fd: i32) -> Handle {
     let Some(d) = (unsafe { device.cast::<Device>().as_ref() }) else {
         return null_mut();
     };
+    if fd == CURRENT_FENCE_FD {
+        let Some(fences) = crate::gl::snapshot_current_fences(d) else {
+            return null_mut();
+        };
+        if fences.is_empty() {
+            return d
+                .import_fence(None)
+                .map_or(null_mut(), |f| FENCES.add(InteropFence::Single(f)));
+        }
+        if fences.len() == 1
+            && let Some(f) = fences[0].as_ready()
+        {
+            return FENCES.add(InteropFence::Single(f.clone()));
+        }
+        return FENCES.add(InteropFence::Group(fences));
+    }
     let owned = if fd == -1 {
         None
     } else if let Some(f) = duplicate(fd) {
@@ -242,25 +263,134 @@ unsafe extern "C" fn create_fence(device: Handle, fd: i32) -> Handle {
         return null_mut();
     };
     d.import_fence(owned.as_ref().map(AsFd::as_fd))
-        .map_or(null_mut(), |f| FENCES.add(f))
+        .map_or(null_mut(), |f| FENCES.add(InteropFence::Single(f)))
 }
+
+#[cfg(target_os = "linux")]
+fn merge_sync_fds(a: OwnedFd, b: OwnedFd) -> Option<OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    #[repr(C)]
+    struct SyncMergeData {
+        name: [u8; 32],
+        fd2: i32,
+        fence: i32,
+        flags: u32,
+        pad: u32,
+    }
+    const SYNC_IOC_MERGE: u32 = 0xc030_3e03;
+    let mut data = SyncMergeData {
+        name: [0; 32],
+        fd2: b.as_raw_fd(),
+        fence: -1,
+        flags: 0,
+        pad: 0,
+    };
+    // SAFETY: valid Linux sync_file fds and LP64 sync_merge_data struct.
+    let rc = unsafe { libc::ioctl(a.as_raw_fd(), SYNC_IOC_MERGE as _, &mut data) };
+    if rc == 0 && data.fence >= 0 {
+        // SAFETY: SYNC_IOC_MERGE returns a new owned sync_file fd in `data.fence`.
+        Some(unsafe { OwnedFd::from_raw_fd(data.fence) })
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn merge_sync_fds(_a: OwnedFd, _b: OwnedFd) -> Option<OwnedFd> {
+    None
+}
+
 extern "C" fn export_fence(key: Handle) -> i32 {
-    FENCES
-        .get(key)
-        .and_then(|f| f.export().ok())
-        .map_or(-1, IntoRawFd::into_raw_fd)
-}
-extern "C" fn wait_fence(key: Handle, ns: u64) -> i32 {
-    let Some(fence) = FENCES.get(key) else {
+    let Some(entry) = FENCES.get(key) else {
         return -1;
     };
-    if ns != 0 && fence.status() == Status::Active {
-        let _ = fence.wait(Duration::from_nanos(ns));
+    match entry.as_ref() {
+        InteropFence::Single(f) => f.export().ok().map_or(-1, IntoRawFd::into_raw_fd),
+        InteropFence::Group(list) => {
+            let mut merged: Option<OwnedFd> = None;
+            let mut fallback_ready: Option<g31_linux::Fence> = None;
+            for ws in list.iter().rev() {
+                let Ok(f) = ws.resolve() else {
+                    return -1;
+                };
+                if f.status() == Status::Success {
+                    if fallback_ready.is_none() {
+                        fallback_ready = Some(f);
+                    }
+                    continue;
+                }
+                let Ok(fd) = f.export() else {
+                    return -1;
+                };
+                merged = match merged {
+                    None => Some(fd),
+                    Some(prev) => match merge_sync_fds(prev, fd) {
+                        Some(m) => Some(m),
+                        None => return -1,
+                    },
+                };
+            }
+            if merged.is_none()
+                && let Some(f) = fallback_ready
+            {
+                merged = f.export().ok();
+            }
+            merged.map_or(-1, IntoRawFd::into_raw_fd)
+        }
     }
-    match fence.status() {
-        Status::Success => 1,
-        Status::Active => 0,
-        _ => -1,
+}
+extern "C" fn wait_fence(key: Handle, ns: u64) -> i32 {
+    let Some(entry) = FENCES.get(key) else {
+        return -1;
+    };
+    if ns == ATTACH_SERVER_WAIT {
+        return match entry.as_ref() {
+            InteropFence::Single(fence) => match fence.status() {
+                Status::Success => 1,
+                Status::Active => i32::from(crate::gl::push_server_wait(fence.clone())),
+                _ => -1,
+            },
+            InteropFence::Group(_) => 0,
+        };
+    }
+    match entry.as_ref() {
+        InteropFence::Single(fence) => {
+            if ns != 0 && fence.status() == Status::Active {
+                let _ = fence.wait(Duration::from_nanos(ns));
+            }
+            match fence.status() {
+                Status::Success => 1,
+                Status::Active => 0,
+                _ => -1,
+            }
+        }
+        InteropFence::Group(list) => {
+            if ns == 0 {
+                let mut active = false;
+                for ws in list.iter().rev() {
+                    match ws.poll_status() {
+                        1 => (),
+                        0 => active = true,
+                        _ => return -1,
+                    }
+                }
+                return if active { 0 } else { 1 };
+            }
+            let start = Instant::now();
+            for ws in list.iter().rev() {
+                let rem = if ns == u64::MAX {
+                    Duration::from_nanos(u64::MAX)
+                } else {
+                    Duration::from_nanos(ns).saturating_sub(start.elapsed())
+                };
+                match ws.wait_status(rem) {
+                    1 => (),
+                    0 => return 0,
+                    _ => return -1,
+                }
+            }
+            1
+        }
     }
 }
 extern "C" fn destroy_fence(key: Handle) -> bool {

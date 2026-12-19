@@ -387,14 +387,114 @@ impl Arrays {
         if let Some((offset, width)) = index
             && let Some(el) = array.element.as_ref()
         {
-            let (el_ver, el_static) = {
-                let b = lock(el);
-                if b.mapping.is_some() || !b.writes.is_empty() {
-                    return Ok(None);
+            if el.dirty.load(Ordering::Acquire) {
+                return Ok(None);
+            }
+            let el_ver = el.version.load(Ordering::Acquire);
+            let el_static = el.is_static.load(Ordering::Acquire);
+            if !el_static
+                && width == 2
+                && base_vertex == 0
+                && count >= 6
+                && count.is_multiple_of(6)
+                && count <= 384
+            {
+                let n_quads = count / 6;
+                let nbytes = count * 2;
+                let matched = {
+                    let b = lock(el);
+                    if offset
+                        .checked_add(nbytes)
+                        .is_some_and(|e| e <= b.data.len())
+                    {
+                        let slice = &b.data[offset..offset + nbytes];
+                        let mut first6 = [0u16; 6];
+                        let mut base = u16::MAX;
+                        for (k, slot) in first6.iter_mut().enumerate() {
+                            let v = u16::from_le_bytes([slice[k * 2], slice[k * 2 + 1]]);
+                            *slot = v;
+                            base = base.min(v);
+                        }
+                        let mut pat = [0u16; 6];
+                        let mut mask = 0u8;
+                        let mut ok = true;
+                        for k in 0..6 {
+                            let d = first6[k] - base;
+                            if d >= 4 {
+                                ok = false;
+                                break;
+                            }
+                            pat[k] = d;
+                            mask |= 1u8 << d;
+                        }
+                        ok &= mask == 0b1111;
+                        if ok {
+                            for q in 1..n_quads {
+                                let Some(qb) = base.checked_add((q * 4) as u16) else {
+                                    ok = false;
+                                    break;
+                                };
+                                let qo = q * 12;
+                                for (k, &p) in pat.iter().enumerate() {
+                                    let v = u16::from_le_bytes([
+                                        slice[qo + k * 2],
+                                        slice[qo + k * 2 + 1],
+                                    ]);
+                                    if qb.checked_add(p) != Some(v) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if !ok {
+                                    break;
+                                }
+                            }
+                        }
+                        ok.then_some((usize::from(base), pat))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((base, pat)) = matched {
+                    let mut idx_arr = [0u16; 384];
+                    let mut byte_arr = [0u8; 768];
+                    for q in 0..n_quads {
+                        let qb = (q * 4) as u16;
+                        for (k, &p) in pat.iter().enumerate() {
+                            let v = qb + p;
+                            idx_arr[q * 6 + k] = v;
+                            let le = v.to_le_bytes();
+                            byte_arr[(q * 6 + k) * 2] = le[0];
+                            byte_arr[(q * 6 + k) * 2 + 1] = le[1];
+                        }
+                    }
+                    return Ok(self
+                        .pack_general_mesh_fast(
+                            array,
+                            attr_count,
+                            loc,
+                            index,
+                            first,
+                            count,
+                            1,
+                            4,
+                            None,
+                            base_vertex,
+                            Some((el, el_ver, el_static)),
+                            SourceVerts::Contiguous {
+                                base,
+                                count: n_quads * 4,
+                            },
+                            IndexSource::PreEncoded {
+                                bytes: &byte_arr[..count * 2],
+                                indices: &idx_arr[..count],
+                            },
+                        )?
+                        .map(|m| (m, false)));
                 }
-                (b.version, b.usage == 0x88e4)
-            };
-            if offset.is_multiple_of(12)
+            }
+            if (el_static || el_ver <= 4)
+                && offset.is_multiple_of(12)
                 && width == 2
                 && base_vertex == 0
                 && count >= 6
@@ -417,19 +517,40 @@ impl Arrays {
                     let quad_limit = match cached_limit {
                         Some(lim) => lim,
                         None => {
-                            let lim = {
+                            let (lim, prefix_bytes, prefix_indices) = {
                                 let b = lock(el);
-                                scan_quad_ebo_limit(&b.data)
+                                let lim = scan_quad_ebo_limit(&b.data);
+                                let cap_quads = lim.min(512);
+                                let cap_bytes = cap_quads * 12;
+                                let bytes = b.data[..cap_bytes].to_vec();
+                                let indices: Vec<u16> = bytes
+                                    .chunks_exact(2)
+                                    .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                                    .collect();
+                                (lim, bytes, indices)
                             };
                             *array.quad_ebo_cache.borrow_mut() = Some(CachedQuadEbo {
                                 element: Arc::downgrade(el),
                                 element_version: el_ver,
                                 quad_limit: lim,
+                                prefix_bytes,
+                                prefix_indices,
                             });
                             lim
                         }
                     };
                     if start_quad + n_quads <= quad_limit {
+                        let qguard = array.quad_ebo_cache.borrow();
+                        let idx_src = if let Some(q) = qguard.as_ref()
+                            && count * 2 <= q.prefix_bytes.len()
+                        {
+                            IndexSource::PreEncoded {
+                                bytes: &q.prefix_bytes[..count * 2],
+                                indices: &q.prefix_indices[..count],
+                            }
+                        } else {
+                            IndexSource::EboPrefix { store: el, count }
+                        };
                         return Ok(self
                             .pack_general_mesh_fast(
                                 array,
@@ -447,7 +568,7 @@ impl Arrays {
                                     base: start_quad * 4,
                                     count: n_verts,
                                 },
-                                IndexSource::EboPrefix { store: el, count },
+                                idx_src,
                             )?
                             .map(|m| (m, false)));
                     }
@@ -493,6 +614,208 @@ impl Arrays {
                         },
                     )?
                     .map(|m| (m, false)));
+            }
+            if !el_static
+                && el_ver > 4
+                && width == 2
+                && base_vertex == 0
+                && count >= 3
+                && count.is_multiple_of(3)
+                && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
+            {
+                thread_local! {
+                    static DYN_SEEN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                    static DYN_RAW_IDX: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                    static DYN_REMAP: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+                    static DYN_UNIQUE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+                    static DYN_INDICES: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+                }
+                enum DynRemapOut {
+                    Dense { min_id: u16, count_verts: usize },
+                    Sparse { max_id: usize, contig: Option<usize> },
+                }
+                let nbytes = count * 2;
+                let remapped: Option<DynRemapOut> = {
+                    let b = lock(el);
+                    if b.mapping.is_none()
+                        && b.writes.is_empty()
+                        && offset
+                            .checked_add(nbytes)
+                            .is_some_and(|e| e <= b.data.len())
+                    {
+                        let slice = &b.data[offset..offset + nbytes];
+                        let mut min_id = u16::MAX;
+                        let mut max_id = 0u16;
+                        for ch in slice.chunks_exact(2) {
+                            let v = u16::from_le_bytes([ch[0], ch[1]]);
+                            min_id = min_id.min(v);
+                            max_id = max_id.max(v);
+                        }
+                        let span = usize::from(max_id - min_id);
+                        let min_u = usize::from(min_id);
+                        if span + 1 < 3 || span >= usize::from(u16::MAX) {
+                            None
+                        } else {
+                            let unique_cnt = DYN_SEEN.with_borrow_mut(|seen| -> Option<usize> {
+                                if seen.len() <= span {
+                                    if seen.try_reserve(span + 1 - seen.len()).is_err() {
+                                        return None;
+                                    }
+                                    seen.resize(span + 1, 0);
+                                }
+                                let mut cnt = 0usize;
+                                for ch in slice.chunks_exact(2) {
+                                    let k = usize::from(u16::from_le_bytes([ch[0], ch[1]])) - min_u;
+                                    // SAFETY: `min_id <= v <= max_id`, so `k <= span < seen.len()`.
+                                    let s = unsafe { seen.get_unchecked_mut(k) };
+                                    cnt += usize::from(*s == 0);
+                                    *s = 1;
+                                }
+                                seen[..=span].fill(0);
+                                Some(cnt)
+                            });
+                            match unique_cnt {
+                                Some(uc) if uc < 3 || uc >= usize::from(u16::MAX) => None,
+                                Some(uc) if uc == span + 1 => {
+                                    DYN_RAW_IDX.with_borrow_mut(|raw| {
+                                        raw.clear();
+                                        if raw.capacity() < nbytes
+                                            && raw.try_reserve(nbytes - raw.capacity()).is_err()
+                                        {
+                                            return None;
+                                        }
+                                        raw.extend_from_slice(slice);
+                                        Some(DynRemapOut::Dense {
+                                            min_id,
+                                            count_verts: uc,
+                                        })
+                                    })
+                                }
+                                Some(uc) => DYN_REMAP.with_borrow_mut(|remap| {
+                                    DYN_UNIQUE.with_borrow_mut(|unique| {
+                                        DYN_INDICES.with_borrow_mut(|indices| {
+                                            if remap.len() <= span {
+                                                if remap.try_reserve(span + 1 - remap.len()).is_err() {
+                                                    return None;
+                                                }
+                                                remap.resize(span + 1, u16::MAX);
+                                            }
+                                            unique.clear();
+                                            indices.clear();
+                                            if unique.capacity() < uc
+                                                && unique.try_reserve(uc - unique.capacity()).is_err()
+                                            {
+                                                return None;
+                                            }
+                                            if indices.capacity() < count
+                                                && indices.try_reserve(count - indices.capacity()).is_err()
+                                            {
+                                                return None;
+                                            }
+                                            // SAFETY: `unique` has cap >= `uc`, `indices` has cap >= `count`,
+                                            // and every `k = id - min_u <= span < remap.len()`.
+                                            unsafe {
+                                                let u_ptr = unique.as_mut_ptr();
+                                                let i_ptr = indices.as_mut_ptr();
+                                                let mut u_len = 0usize;
+                                                for (idx_pos, ch) in slice.chunks_exact(2).enumerate() {
+                                                    let id = usize::from(u16::from_le_bytes([ch[0], ch[1]]));
+                                                    let slot = remap.get_unchecked_mut(id - min_u);
+                                                    let mapped = if *slot == u16::MAX {
+                                                        let next = u_len as u16;
+                                                        *slot = next;
+                                                        u_ptr.add(u_len).write(id);
+                                                        u_len += 1;
+                                                        next
+                                                    } else {
+                                                        *slot
+                                                    };
+                                                    i_ptr.add(idx_pos).write(mapped);
+                                                }
+                                                unique.set_len(u_len);
+                                                indices.set_len(count);
+                                                for &u in unique.iter() {
+                                                    *remap.get_unchecked_mut(u - min_u) = u16::MAX;
+                                                }
+                                            }
+                                            Some(DynRemapOut::Sparse {
+                                                max_id: usize::from(max_id),
+                                                contig: None,
+                                            })
+                                        })
+                                    })
+                                }),
+                                None => None,
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                };
+                match remapped {
+                    Some(DynRemapOut::Dense {
+                        min_id,
+                        count_verts,
+                    }) => {
+                        return DYN_RAW_IDX.with_borrow(|raw| {
+                            Ok(self
+                                .pack_general_mesh_fast(
+                                    array,
+                                    attr_count,
+                                    loc,
+                                    index,
+                                    first,
+                                    count,
+                                    1,
+                                    4,
+                                    None,
+                                    base_vertex,
+                                    Some((el, el_ver, el_static)),
+                                    SourceVerts::Contiguous {
+                                        base: usize::from(min_id),
+                                        count: count_verts,
+                                    },
+                                    IndexSource::RawU16Shift {
+                                        bytes: raw.as_slice(),
+                                        min_id,
+                                        count,
+                                    },
+                                )?
+                                .map(|m| (m, false)))
+                        });
+                    }
+                    Some(DynRemapOut::Sparse { max_id, contig }) => {
+                        return DYN_UNIQUE.with_borrow(|unique| {
+                            DYN_INDICES.with_borrow(|indices| {
+                                let verts = match contig {
+                                    Some(base) => SourceVerts::Contiguous {
+                                        base,
+                                        count: unique.len(),
+                                    },
+                                    None => SourceVerts::Indexed(unique.as_slice(), max_id),
+                                };
+                                Ok(self
+                                    .pack_general_mesh_fast(
+                                        array,
+                                        attr_count,
+                                        loc,
+                                        index,
+                                        first,
+                                        count,
+                                        1,
+                                        4,
+                                        None,
+                                        base_vertex,
+                                        Some((el, el_ver, el_static)),
+                                        verts,
+                                        IndexSource::Indices(indices.as_slice()),
+                                    )?
+                                    .map(|m| (m, false)))
+                            })
+                        });
+                    }
+                    None => {}
+                }
             }
         } else if index.is_none()
             && count >= 3
@@ -580,23 +903,50 @@ impl Arrays {
             indices
                 .try_reserve_exact(order.indices.len())
                 .map_err(|_| OUT_OF_MEMORY)?;
-            if span < 65536 {
-                let mut remap = Vec::new();
-                remap
-                    .try_reserve_exact(span + 1)
-                    .map_err(|_| OUT_OF_MEMORY)?;
-                remap.resize(span + 1, u16::MAX);
+            if order.indices.len() <= 64 && span > order.indices.len() * 8 {
                 for &id in &order.indices {
-                    let slot = &mut remap[id - min_id];
-                    if *slot == u16::MAX {
-                        let next = unique.len();
-                        if next >= usize::from(u16::MAX) {
-                            return Ok(None);
-                        }
-                        *slot = next as u16;
+                    let slot = if let Some(pos) = unique.iter().position(|&u| u == id) {
+                        pos as u16
+                    } else {
+                        let next = unique.len() as u16;
                         unique.push(id);
+                        next
+                    };
+                    indices.push(slot);
+                }
+            } else if span < 65536 {
+                thread_local! {
+                    static REMAP: std::cell::RefCell<Vec<u16>> = std::cell::RefCell::new(Vec::new());
+                }
+                let ok = REMAP.with_borrow_mut(|remap| -> Result<bool> {
+                    if remap.len() <= span {
+                        remap
+                            .try_reserve(span + 1 - remap.len())
+                            .map_err(|_| OUT_OF_MEMORY)?;
+                        remap.resize(span + 1, u16::MAX);
                     }
-                    indices.push(*slot);
+                    for &id in &order.indices {
+                        let slot = &mut remap[id - min_id];
+                        if *slot == u16::MAX {
+                            let next = unique.len();
+                            if next >= usize::from(u16::MAX) {
+                                for &u in &unique {
+                                    remap[u - min_id] = u16::MAX;
+                                }
+                                return Ok(false);
+                            }
+                            *slot = next as u16;
+                            unique.push(id);
+                        }
+                        indices.push(*slot);
+                    }
+                    for &u in &unique {
+                        remap[u - min_id] = u16::MAX;
+                    }
+                    Ok(true)
+                })?;
+                if !ok {
+                    return Ok(None);
                 }
             } else {
                 let mut map: HashMap<usize, u16> = HashMap::new();
@@ -623,7 +973,18 @@ impl Arrays {
             if mode == 4
                 && restart.is_none()
                 && order.instances == 1
-                && let Some((el, el_ver, _)) = element_info
+                && let Some((el, el_ver, el_static)) = element_info
+                && (el_static || {
+                    let key = (
+                        Arc::as_ptr(el) as usize,
+                        el_ver,
+                        idx_spec.0,
+                        idx_spec.1,
+                        count,
+                        base_vertex,
+                    );
+                    array.last_dyn_remap.replace(key) == key
+                })
             {
                 let mut index_bytes = Vec::new();
                 index_bytes
@@ -809,6 +1170,30 @@ impl Arrays {
         else {
             return Ok(None);
         };
+        if !cfg!(any(test, debug_assertions))
+            && !all_static
+            && instances == 1
+            && n_verts >= 16
+            && input_bytes >= 2048
+            && !super::super::indexed::strict_audit()
+            && (0..n_attrs).all(|s| !inputs[s].is_some_and(|(a, _)| a.integer))
+            && let Some(raw_mesh) = try_build_raw_mesh(
+                n_attrs,
+                n_unique,
+                &enabled,
+                &constants,
+                &inputs,
+                &slot_store,
+                &guards,
+                verts,
+                idx_src,
+                index_offset,
+                input_bytes,
+            )?
+        {
+            drop(guards);
+            return Ok(Some(raw_mesh));
+        }
         let mut staged: Vec<u8> = if !all_static {
             g31_linux::GeneralMesh::take_staged_buf(input_bytes).map_err(|_| OUT_OF_MEMORY)?
         } else {
@@ -824,33 +1209,59 @@ impl Arrays {
                 versions[slot] = guards[slot_store[slot]].as_ref().unwrap().version;
             }
         }
+        if !all_static && n_verts >= 2000 && crate::gl::vertex::handoff::trace_pp_win() {
+            static VN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if VN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+                let u0 = guards[slot_store[0]].as_ref().map_or(0, |g| g.usage);
+                let p0 = unique_stores[0].map_or(0, |s| Arc::as_ptr(s) as usize);
+                let elv = element_info.map_or(0, |(_, v, _)| v);
+                eprintln!("TR_DE_V nv={n_verts} na={n_attrs} cnt={count} idx={indices_len} mode={mode} u={u0:#x} p0={p0:#x} v0={} elv={elv} nu={n_unique}", versions[0]);
+            }
+        }
 
         let fused_done =
             if instances == 1 && (0..n_attrs).all(|s| !inputs[s].is_some_and(|(a, _)| a.integer)) {
-                if n_attrs == 4 && enabled[0] && enabled[1] && enabled[2] && enabled[3] {
-                    let (a0, _) = inputs[0].unwrap();
-                    let (a1, _) = inputs[1].unwrap();
-                    let (a2, _) = inputs[2].unwrap();
-                    let (a3, _) = inputs[3].unwrap();
-                    let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
-                    let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
-                    let d2 = guards[slot_store[2]].as_ref().unwrap().data.as_slice();
-                    let d3 = guards[slot_store[3]].as_ref().unwrap().data.as_slice();
-                    try_pack_fused_4(a0, d0, a1, d1, a2, d2, a3, d3, verts, out)?
-                } else if n_attrs == 3 && enabled[0] && enabled[1] && enabled[2] {
-                    let (a0, _) = inputs[0].unwrap();
-                    let (a1, _) = inputs[1].unwrap();
-                    let (a2, _) = inputs[2].unwrap();
-                    let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
-                    let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
-                    let d2 = guards[slot_store[2]].as_ref().unwrap().data.as_slice();
-                    try_pack_fused_3(a0, d0, a1, d1, a2, d2, verts, out)?
-                } else if n_attrs == 2 && enabled[0] && enabled[1] {
-                    let (a0, _) = inputs[0].unwrap();
-                    let (a1, _) = inputs[1].unwrap();
-                    let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
-                    let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
-                    try_pack_fused_2(a0, d0, a1, d1, verts, out)?
+                let specialized =
+                    if n_attrs == 4 && enabled[0] && enabled[1] && enabled[2] && enabled[3] {
+                        let (a0, _) = inputs[0].unwrap();
+                        let (a1, _) = inputs[1].unwrap();
+                        let (a2, _) = inputs[2].unwrap();
+                        let (a3, _) = inputs[3].unwrap();
+                        let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
+                        let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
+                        let d2 = guards[slot_store[2]].as_ref().unwrap().data.as_slice();
+                        let d3 = guards[slot_store[3]].as_ref().unwrap().data.as_slice();
+                        try_pack_fused_4(a0, d0, a1, d1, a2, d2, a3, d3, verts, out)?
+                    } else if n_attrs == 3 && enabled[0] && enabled[1] && enabled[2] {
+                        let (a0, _) = inputs[0].unwrap();
+                        let (a1, _) = inputs[1].unwrap();
+                        let (a2, _) = inputs[2].unwrap();
+                        let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
+                        let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
+                        let d2 = guards[slot_store[2]].as_ref().unwrap().data.as_slice();
+                        try_pack_fused_3(a0, d0, a1, d1, a2, d2, verts, out)?
+                    } else if n_attrs == 2 && enabled[0] && enabled[1] {
+                        let (a0, _) = inputs[0].unwrap();
+                        let (a1, _) = inputs[1].unwrap();
+                        let d0 = guards[slot_store[0]].as_ref().unwrap().data.as_slice();
+                        let d1 = guards[slot_store[1]].as_ref().unwrap().data.as_slice();
+                        try_pack_fused_2(a0, d0, a1, d1, verts, out)?
+                    } else {
+                        false
+                    };
+                if specialized {
+                    true
+                } else if n_attrs >= 2 {
+                    try_pack_fused_any(
+                        n_attrs,
+                        &enabled,
+                        &constants,
+                        &inputs,
+                        &slot_store,
+                        &guards,
+                        verts,
+                        out,
+                    )?
                 } else {
                     false
                 }
@@ -858,6 +1269,15 @@ impl Arrays {
                 false
             };
 
+        if !fused_done && n_verts >= 2000 && crate::gl::vertex::handoff::trace_pp_win() {
+            static FN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if FN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 4 {
+                let desc: Vec<_> = (0..n_attrs)
+                    .map(|s| inputs[s].map(|(a, _)| (a.ty, a.size, a.normalized)))
+                    .collect();
+                eprintln!("TR_FUSED_MISS nv={n_verts} na={n_attrs} {desc:?}");
+            }
+        }
         if !fused_done {
             let mut v_slot = 0usize;
             let mut i_slot = 0usize;
@@ -964,13 +1384,46 @@ impl Arrays {
                 index_offset + nbytes
             }
             IndexSource::Indices(indices) => {
+                let nbytes = indices.len() * 2;
+                #[cfg(target_endian = "little")]
+                // SAFETY: `u16` is little-endian and `out[index_offset..]` holds `nbytes`.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        indices.as_ptr().cast::<MaybeUninit<u8>>(),
+                        out.as_mut_ptr().add(index_offset),
+                        nbytes,
+                    );
+                }
+                #[cfg(not(target_endian = "little"))]
                 for (i, &id) in indices.iter().enumerate() {
                     let off = index_offset + i * 2;
                     let le = id.to_le_bytes();
                     out[off] = MaybeUninit::new(le[0]);
                     out[off + 1] = MaybeUninit::new(le[1]);
                 }
-                index_offset + indices.len() * 2
+                index_offset + nbytes
+            }
+            IndexSource::RawU16Shift {
+                bytes,
+                min_id,
+                count: cnt,
+            } => {
+                let nbytes = cnt * 2;
+                if min_id == 0 {
+                    // SAFETY: `&[u8]` and `&[MaybeUninit<u8>]` have identical layout.
+                    let src = unsafe {
+                        std::slice::from_raw_parts(bytes.as_ptr().cast::<MaybeUninit<u8>>(), nbytes)
+                    };
+                    out[index_offset..index_offset + nbytes].copy_from_slice(src);
+                } else {
+                    for (i, ch) in bytes[..nbytes].chunks_exact(2).enumerate() {
+                        let v = u16::from_le_bytes([ch[0], ch[1]]).wrapping_sub(min_id);
+                        let le = v.to_le_bytes();
+                        out[index_offset + i * 2] = MaybeUninit::new(le[0]);
+                        out[index_offset + i * 2 + 1] = MaybeUninit::new(le[1]);
+                    }
+                }
+                index_offset + nbytes
             }
         };
         if input_bytes > idx_end {
@@ -987,6 +1440,10 @@ impl Arrays {
                 IndexSource::None => v,
                 IndexSource::PreEncoded { indices, .. } | IndexSource::Indices(indices) => {
                     usize::from(indices[v])
+                }
+                IndexSource::RawU16Shift { bytes, min_id, .. } => {
+                    let off = v * 2;
+                    usize::from(u16::from_le_bytes([bytes[off], bytes[off + 1]]).wrapping_sub(min_id))
                 }
                 IndexSource::EboPrefix { .. } => {
                     let off = index_offset + v * 2;
@@ -1055,7 +1512,7 @@ impl Arrays {
                     };
                     if let Some(existing) = cache.iter_mut().find(|e| {
                         e.attr_count == attr_count
-                            && e.loc == loc
+                            && e.loc[..n_attrs] == loc[..n_attrs]
                             && e.index == index
                             && e.first == first
                             && e.count == count
@@ -1063,6 +1520,19 @@ impl Arrays {
                             && e.mode == mode
                             && e.restart == restart
                             && e.base_vertex == base_vertex
+                            && e.element.as_ref().map(Weak::as_ptr)
+                                == element_info.map(|(el, _, _)| Arc::as_ptr(el))
+                            && (0..n_attrs).all(|s| {
+                                e.enabled[s] == enabled[s]
+                                    && if enabled[s] {
+                                        e.attrs[s] == attr_meta[s]
+                                            && e.buffers[s].as_ref().map(Weak::as_ptr)
+                                                == inputs[s].map(|(_, b)| Arc::as_ptr(b))
+                                    } else {
+                                        e.constants[s].map(f32::to_bits)
+                                            == constants[s].map(f32::to_bits)
+                                    }
+                            })
                     }) {
                         *existing = entry;
                     } else {
@@ -1109,6 +1579,7 @@ enum IndexSource<'a> {
     PreEncoded { bytes: &'a [u8], indices: &'a [u16] },
     EboPrefix { store: &'a Store, count: usize },
     Indices(&'a [u16]),
+    RawU16Shift { bytes: &'a [u8], min_id: u16, count: usize },
 }
 
 impl IndexSource<'_> {
@@ -1117,8 +1588,273 @@ impl IndexSource<'_> {
         match *self {
             Self::None => 0,
             Self::PreEncoded { indices, .. } | Self::Indices(indices) => indices.len(),
-            Self::EboPrefix { count, .. } => count,
+            Self::EboPrefix { count, .. } | Self::RawU16Shift { count, .. } => count,
         }
+    }
+}
+
+/// Capture compact raw VBO + index slices on the main thread so the submission
+/// worker unpacks vertices directly into the GPU geometry BO in a single pass.
+#[allow(clippy::too_many_arguments)]
+fn try_build_raw_mesh(
+    n_attrs: usize,
+    n_unique: usize,
+    enabled: &[bool; 8],
+    constants: &[[f32; 4]; 8],
+    inputs: &[Option<(&Attribute, &Store)>; 8],
+    slot_store: &[usize; 8],
+    guards: &[Option<StoreGuard<'_>>; 8],
+    verts: SourceVerts<'_>,
+    idx_src: IndexSource<'_>,
+    index_offset: usize,
+    input_bytes: usize,
+) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
+    use g31_linux::{RawAttrFmt, RawAttrSpec, RawMesh};
+    if matches!(idx_src, IndexSource::EboPrefix { .. }) {
+        return Ok(None);
+    }
+    let (min_v, max_v) = match verts {
+        SourceVerts::Contiguous { base, count } => (base, base + count.saturating_sub(1)),
+        SourceVerts::Indexed(unique, max_id) => {
+            let min_id = unique.iter().copied().min().unwrap_or(0);
+            if max_id.saturating_sub(min_id) > usize::from(u16::MAX) {
+                return Ok(None);
+            }
+            (min_id, max_id)
+        }
+    };
+    let mut attrs = [RawAttrSpec {
+        fmt: RawAttrFmt::Const([0; 4]),
+        buf_idx: 0,
+        offset: 0,
+        stride: 0,
+    }; 8];
+    let mut lo = [usize::MAX; 8];
+    let mut hi = [0usize; 8];
+    for s in 0..n_attrs {
+        if !enabled[s] {
+            attrs[s].fmt = RawAttrFmt::Const(constants[s].map(|f| f.to_bits().to_le()));
+            continue;
+        }
+        let (attr, _) = inputs[s].unwrap();
+        let (fmt, elem_bytes) = match (attr.ty, attr.size, attr.normalized) {
+            (FLOAT, 1, _) => (RawAttrFmt::F32_1, 4),
+            (FLOAT, 2, _) => (RawAttrFmt::F32_2, 8),
+            (FLOAT, 3, _) => (RawAttrFmt::F32_3, 12),
+            (FLOAT, 4, _) => (RawAttrFmt::F32_4, 16),
+            (0x1401, 3, true) => (RawAttrFmt::U8N3, 3),
+            (0x1401, 4, true) => (RawAttrFmt::U8N4, 4),
+            (0x1400, 3, true) => (RawAttrFmt::I8N3, 3),
+            (0x1400, 4, true) => (RawAttrFmt::I8N4, 4),
+            _ => return Ok(None),
+        };
+        let ui = slot_store[s];
+        let data = guards[ui].as_ref().unwrap().data.as_slice();
+        let stride = attr_stride_and_bounds(attr, elem_bytes, max_v, data.len())?;
+        let start = attr
+            .offset
+            .checked_add(min_v.checked_mul(stride).ok_or(INVALID_OPERATION)?)
+            .ok_or(INVALID_OPERATION)?;
+        let end = attr
+            .offset
+            .checked_add(max_v.checked_mul(stride).ok_or(INVALID_OPERATION)?)
+            .and_then(|v| v.checked_add(elem_bytes))
+            .ok_or(INVALID_OPERATION)?;
+        lo[ui] = lo[ui].min(start);
+        hi[ui] = hi[ui].max(end);
+        attrs[s] = RawAttrSpec {
+            fmt,
+            buf_idx: ui as u8,
+            offset: start,
+            stride,
+        };
+    }
+    let mut total_raw = 0usize;
+    for ui in 0..n_unique {
+        if hi[ui] > lo[ui] {
+            total_raw = total_raw.saturating_add(hi[ui] - lo[ui]);
+        }
+    }
+    // Only defer unpack when raw slices are strictly smaller than expanded output
+    // (skip non-interleaved huge-gap SoA layouts sharing one VBO).
+    if total_raw >= input_bytes {
+        return Ok(None);
+    }
+    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(n_unique);
+    for ui in 0..n_unique {
+        if hi[ui] > lo[ui] {
+            let len = hi[ui] - lo[ui];
+            let mut v = g31_linux::GeneralMesh::take_staged_buf(len).map_err(|_| OUT_OF_MEMORY)?;
+            let data = guards[ui].as_ref().unwrap().data.as_slice();
+            v.extend_from_slice(&data[lo[ui]..hi[ui]]);
+            bufs.push(v);
+        } else {
+            bufs.push(Vec::new());
+        }
+    }
+    for s in 0..n_attrs {
+        if !matches!(attrs[s].fmt, RawAttrFmt::Const(_)) {
+            attrs[s].offset -= lo[usize::from(attrs[s].buf_idx)];
+        }
+    }
+    let (raw_indices, min_id) = match idx_src {
+        IndexSource::None => (Vec::new(), 0u16),
+        IndexSource::PreEncoded { bytes, .. } => {
+            let mut v =
+                g31_linux::GeneralMesh::take_staged_buf(bytes.len()).map_err(|_| OUT_OF_MEMORY)?;
+            v.extend_from_slice(bytes);
+            (v, 0u16)
+        }
+        IndexSource::EboPrefix { store, count } => {
+            let nbytes = count * 2;
+            let b = lock(store);
+            if b.data.len() < nbytes {
+                return Err(INVALID_OPERATION);
+            }
+            let mut v =
+                g31_linux::GeneralMesh::take_staged_buf(nbytes).map_err(|_| OUT_OF_MEMORY)?;
+            v.extend_from_slice(&b.data[..nbytes]);
+            (v, 0u16)
+        }
+        IndexSource::Indices(indices) => {
+            let nbytes = indices.len() * 2;
+            let mut v =
+                g31_linux::GeneralMesh::take_staged_buf(nbytes).map_err(|_| OUT_OF_MEMORY)?;
+            #[cfg(target_endian = "little")]
+            // SAFETY: `u16` is little-endian and `v` has capacity >= `nbytes`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    indices.as_ptr().cast::<u8>(),
+                    v.as_mut_ptr(),
+                    nbytes,
+                );
+                v.set_len(nbytes);
+            }
+            #[cfg(not(target_endian = "little"))]
+            for &id in indices {
+                v.extend_from_slice(&id.to_le_bytes());
+            }
+            (v, 0u16)
+        }
+        IndexSource::RawU16Shift {
+            bytes,
+            min_id,
+            count,
+        } => {
+            let nbytes = count * 2;
+            let mut v =
+                g31_linux::GeneralMesh::take_staged_buf(nbytes).map_err(|_| OUT_OF_MEMORY)?;
+            v.extend_from_slice(&bytes[..nbytes]);
+            (v, min_id)
+        }
+    };
+    let unique = match verts {
+        SourceVerts::Contiguous { .. } => Vec::new(),
+        SourceVerts::Indexed(u, _) => {
+            let mut out = Vec::new();
+            out.try_reserve_exact(u.len()).map_err(|_| OUT_OF_MEMORY)?;
+            for &id in u {
+                out.push((id - min_v) as u16);
+            }
+            out
+        }
+    };
+    // Decode just the first 3 vertices for template head metadata.
+    let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+    for v in 0..3 {
+        let local_vi = if idx_src.len() == 0 {
+            v
+        } else {
+            let raw_i = u16::from_le_bytes([raw_indices[v * 2], raw_indices[v * 2 + 1]]);
+            usize::from(if unique.is_empty() {
+                raw_i.wrapping_sub(min_id)
+            } else {
+                raw_i
+            })
+        };
+        let src_vi = if unique.is_empty() {
+            local_vi
+        } else {
+            usize::from(unique[local_vi])
+        };
+        for s in 0..n_attrs {
+            let spec = attrs[s];
+            first_tri[s][v] = match spec.fmt {
+                RawAttrFmt::Const(c) => c.map(|b| f32::from_bits(u32::from_le(b))),
+                _ => {
+                    let buf = &bufs[usize::from(spec.buf_idx)];
+                    let at = spec.offset + src_vi * spec.stride;
+                    match spec.fmt {
+                        RawAttrFmt::F32_1 => [
+                            f32::from_le_bytes(buf[at..at + 4].try_into().unwrap()),
+                            0.0,
+                            0.0,
+                            1.0,
+                        ],
+                        RawAttrFmt::F32_2 => [
+                            f32::from_le_bytes(buf[at..at + 4].try_into().unwrap()),
+                            f32::from_le_bytes(buf[at + 4..at + 8].try_into().unwrap()),
+                            0.0,
+                            1.0,
+                        ],
+                        RawAttrFmt::F32_3 => [
+                            f32::from_le_bytes(buf[at..at + 4].try_into().unwrap()),
+                            f32::from_le_bytes(buf[at + 4..at + 8].try_into().unwrap()),
+                            f32::from_le_bytes(buf[at + 8..at + 12].try_into().unwrap()),
+                            1.0,
+                        ],
+                        RawAttrFmt::F32_4 => [
+                            f32::from_le_bytes(buf[at..at + 4].try_into().unwrap()),
+                            f32::from_le_bytes(buf[at + 4..at + 8].try_into().unwrap()),
+                            f32::from_le_bytes(buf[at + 8..at + 12].try_into().unwrap()),
+                            f32::from_le_bytes(buf[at + 12..at + 16].try_into().unwrap()),
+                        ],
+                        RawAttrFmt::U8N3 => [
+                            f32::from_bits(U8_NORM_BITS[buf[at] as usize]),
+                            f32::from_bits(U8_NORM_BITS[buf[at + 1] as usize]),
+                            f32::from_bits(U8_NORM_BITS[buf[at + 2] as usize]),
+                            1.0,
+                        ],
+                        RawAttrFmt::U8N4 => [
+                            f32::from_bits(U8_NORM_BITS[buf[at] as usize]),
+                            f32::from_bits(U8_NORM_BITS[buf[at + 1] as usize]),
+                            f32::from_bits(U8_NORM_BITS[buf[at + 2] as usize]),
+                            f32::from_bits(U8_NORM_BITS[buf[at + 3] as usize]),
+                        ],
+                        RawAttrFmt::I8N3 => [
+                            f32::from_bits(I8_NORM_BITS[buf[at] as usize]),
+                            f32::from_bits(I8_NORM_BITS[buf[at + 1] as usize]),
+                            f32::from_bits(I8_NORM_BITS[buf[at + 2] as usize]),
+                            1.0,
+                        ],
+                        RawAttrFmt::I8N4 => [
+                            f32::from_bits(I8_NORM_BITS[buf[at] as usize]),
+                            f32::from_bits(I8_NORM_BITS[buf[at + 1] as usize]),
+                            f32::from_bits(I8_NORM_BITS[buf[at + 2] as usize]),
+                            f32::from_bits(I8_NORM_BITS[buf[at + 3] as usize]),
+                        ],
+                        RawAttrFmt::Const(_) => unreachable!(),
+                    }
+                }
+            };
+        }
+    }
+    let raw = RawMesh {
+        bufs,
+        raw_indices,
+        min_id,
+        unique,
+        attrs,
+        n_attrs: n_attrs as u8,
+        n_verts: verts.len(),
+        indices_len: idx_src.len(),
+        index_offset,
+        input_bytes,
+    };
+    match g31_linux::GeneralMesh::new_raw(raw, first_tri) {
+        Ok(mesh) => Ok(Some(Arc::new(mesh))),
+        Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Err(OUT_OF_MEMORY),
+        Err(_) => Ok(None),
     }
 }
 
@@ -1175,6 +1911,18 @@ const U8_NORM_BITS: [u32; 256] = {
     table
 };
 
+const I8_NORM_BITS: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let v = (i as u8 as i8 as f64) / 127.0;
+        let clamped = if v < -1.0 { -1.0 } else { v };
+        table[i] = (clamped as f32).to_bits();
+        i += 1;
+    }
+    table
+};
+
 #[inline]
 fn attr_stride_and_bounds(
     attr: &Attribute,
@@ -1196,6 +1944,444 @@ fn attr_stride_and_bounds(
         return Err(INVALID_OPERATION);
     }
     Ok(stride)
+}
+
+#[derive(Clone, Copy)]
+enum FusedFmt {
+    F32_1,
+    F32_2,
+    F32_3,
+    F32_4,
+    U8N3,
+    U8N4,
+    I8N3,
+    I8N4,
+    Const([u32; 4]),
+}
+
+#[derive(Clone, Copy)]
+struct FusedSpec {
+    fmt: FusedFmt,
+    ptr: *const u8,
+    stride: usize,
+}
+
+/// Single-pass sequential fused vertex packer for arbitrary `2..=8` float /
+/// normalized-byte / constant attribute layouts so large dynamic meshes stream
+/// once through L1/L2 instead of striding across `staged` `n_attrs` times.
+#[allow(clippy::too_many_arguments)]
+fn try_pack_fused_any(
+    n_attrs: usize,
+    enabled: &[bool; 8],
+    constants: &[[f32; 4]; 8],
+    inputs: &[Option<(&Attribute, &Store)>; 8],
+    slot_store: &[usize; 8],
+    guards: &[Option<StoreGuard<'_>>; 8],
+    verts: SourceVerts<'_>,
+    staged: &mut [std::mem::MaybeUninit<u8>],
+) -> Result<bool> {
+    const EXP_MASK: u32 = 0x7f80_0000;
+    let max_id = verts.max_id();
+    let mut specs = [FusedSpec {
+        fmt: FusedFmt::Const([0; 4]),
+        ptr: std::ptr::null(),
+        stride: 0,
+    }; 8];
+    for s in 0..n_attrs {
+        if !enabled[s] {
+            specs[s].fmt = FusedFmt::Const(constants[s].map(|f| f.to_bits().to_le()));
+            continue;
+        }
+        let (attr, _) = inputs[s].unwrap();
+        let (fmt, elem_bytes) = match (attr.ty, attr.size, attr.normalized) {
+            (FLOAT, 1, _) => (FusedFmt::F32_1, 4),
+            (FLOAT, 2, _) => (FusedFmt::F32_2, 8),
+            (FLOAT, 3, _) => (FusedFmt::F32_3, 12),
+            (FLOAT, 4, _) => (FusedFmt::F32_4, 16),
+            (0x1401, 3, true) => (FusedFmt::U8N3, 3),
+            (0x1401, 4, true) => (FusedFmt::U8N4, 4),
+            (0x1400, 3, true) => (FusedFmt::I8N3, 3),
+            (0x1400, 4, true) => (FusedFmt::I8N4, 4),
+            _ => return Ok(false),
+        };
+        let data = guards[slot_store[s]].as_ref().unwrap().data.as_slice();
+        let stride = attr_stride_and_bounds(attr, elem_bytes, max_id, data.len())?;
+        specs[s] = FusedSpec {
+            fmt,
+            ptr: data.as_ptr().wrapping_add(attr.offset),
+            stride,
+        };
+    }
+    if verts.len() >= 300 && crate::gl::vertex::handoff::trace_pp_win() {
+        static FF: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        if FF.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+            let desc: Vec<_> = (0..n_attrs)
+                .map(|s| inputs[s].map(|(a, _)| (a.ty, a.size, a.normalized, a.stride, a.offset)))
+                .collect();
+            let contig = matches!(verts, SourceVerts::Contiguous { .. });
+            eprintln!("TR_FUSED_FMT nv={} na={n_attrs} contig={contig} {desc:?}", verts.len());
+        }
+    }
+    let one_bits = 1.0f32.to_bits().to_le();
+    let mut dst = staged.as_mut_ptr().cast::<u32>();
+    let mut ok = true;
+    #[inline(always)]
+    unsafe fn write_attr(spec: FusedSpec, q: *const u8, dst: *mut u32, one_bits: u32) -> bool {
+        // SAFETY: caller verified bounds for `q` and 16 bytes at `dst`.
+        unsafe {
+            match spec.fmt {
+                FusedFmt::F32_1 => {
+                    let x = u32::from_le(q.cast::<u32>().read_unaligned());
+                    dst.write_unaligned(x.to_le());
+                    dst.add(1).write_unaligned(0);
+                    dst.add(2).write_unaligned(0);
+                    dst.add(3).write_unaligned(one_bits);
+                    (x & EXP_MASK) != EXP_MASK
+                }
+                FusedFmt::F32_2 => {
+                    let x = u32::from_le(q.cast::<u32>().read_unaligned());
+                    let y = u32::from_le(q.add(4).cast::<u32>().read_unaligned());
+                    dst.write_unaligned(x.to_le());
+                    dst.add(1).write_unaligned(y.to_le());
+                    dst.add(2).write_unaligned(0);
+                    dst.add(3).write_unaligned(one_bits);
+                    ((x & EXP_MASK) != EXP_MASK) & ((y & EXP_MASK) != EXP_MASK)
+                }
+                FusedFmt::F32_3 => {
+                    let x = u32::from_le(q.cast::<u32>().read_unaligned());
+                    let y = u32::from_le(q.add(4).cast::<u32>().read_unaligned());
+                    let z = u32::from_le(q.add(8).cast::<u32>().read_unaligned());
+                    dst.write_unaligned(x.to_le());
+                    dst.add(1).write_unaligned(y.to_le());
+                    dst.add(2).write_unaligned(z.to_le());
+                    dst.add(3).write_unaligned(one_bits);
+                    ((x & EXP_MASK) != EXP_MASK)
+                        & ((y & EXP_MASK) != EXP_MASK)
+                        & ((z & EXP_MASK) != EXP_MASK)
+                }
+                FusedFmt::F32_4 => {
+                    let x = u32::from_le(q.cast::<u32>().read_unaligned());
+                    let y = u32::from_le(q.add(4).cast::<u32>().read_unaligned());
+                    let z = u32::from_le(q.add(8).cast::<u32>().read_unaligned());
+                    let w = u32::from_le(q.add(12).cast::<u32>().read_unaligned());
+                    dst.write_unaligned(x.to_le());
+                    dst.add(1).write_unaligned(y.to_le());
+                    dst.add(2).write_unaligned(z.to_le());
+                    dst.add(3).write_unaligned(w.to_le());
+                    ((x & EXP_MASK) != EXP_MASK)
+                        & ((y & EXP_MASK) != EXP_MASK)
+                        & ((z & EXP_MASK) != EXP_MASK)
+                        & ((w & EXP_MASK) != EXP_MASK)
+                }
+                FusedFmt::U8N3 => {
+                    dst.write_unaligned(U8_NORM_BITS[*q as usize].to_le());
+                    dst.add(1)
+                        .write_unaligned(U8_NORM_BITS[*q.add(1) as usize].to_le());
+                    dst.add(2)
+                        .write_unaligned(U8_NORM_BITS[*q.add(2) as usize].to_le());
+                    dst.add(3).write_unaligned(one_bits);
+                    true
+                }
+                FusedFmt::U8N4 => {
+                    dst.write_unaligned(U8_NORM_BITS[*q as usize].to_le());
+                    dst.add(1)
+                        .write_unaligned(U8_NORM_BITS[*q.add(1) as usize].to_le());
+                    dst.add(2)
+                        .write_unaligned(U8_NORM_BITS[*q.add(2) as usize].to_le());
+                    dst.add(3)
+                        .write_unaligned(U8_NORM_BITS[*q.add(3) as usize].to_le());
+                    true
+                }
+                FusedFmt::I8N3 => {
+                    dst.write_unaligned(I8_NORM_BITS[*q as usize].to_le());
+                    dst.add(1)
+                        .write_unaligned(I8_NORM_BITS[*q.add(1) as usize].to_le());
+                    dst.add(2)
+                        .write_unaligned(I8_NORM_BITS[*q.add(2) as usize].to_le());
+                    dst.add(3).write_unaligned(one_bits);
+                    true
+                }
+                FusedFmt::I8N4 => {
+                    dst.write_unaligned(I8_NORM_BITS[*q as usize].to_le());
+                    dst.add(1)
+                        .write_unaligned(I8_NORM_BITS[*q.add(1) as usize].to_le());
+                    dst.add(2)
+                        .write_unaligned(I8_NORM_BITS[*q.add(2) as usize].to_le());
+                    dst.add(3)
+                        .write_unaligned(I8_NORM_BITS[*q.add(3) as usize].to_le());
+                    true
+                }
+                FusedFmt::Const(c) => {
+                    dst.write_unaligned(c[0]);
+                    dst.add(1).write_unaligned(c[1]);
+                    dst.add(2).write_unaligned(c[2]);
+                    dst.add(3).write_unaligned(c[3]);
+                    true
+                }
+            }
+        }
+    }
+    // Branchless fast paths for common 6-attribute skinned layouts:
+    //  - (F32×3, F32×3, F32×2, U8N×4, U8N×4, U8N×4)
+    //  - (F32×3, I8N×4, F32×2, U8N×4, U8N×4, U8N×4)
+    if n_attrs == 6
+        && matches!(
+            [
+                specs[0].fmt,
+                specs[2].fmt,
+                specs[3].fmt,
+                specs[4].fmt,
+                specs[5].fmt,
+            ],
+            [
+                FusedFmt::F32_3,
+                FusedFmt::F32_2,
+                FusedFmt::U8N4,
+                FusedFmt::U8N4,
+                FusedFmt::U8N4,
+            ]
+        )
+        && matches!(specs[1].fmt, FusedFmt::F32_3 | FusedFmt::I8N4)
+    {
+        let i8_nrm = matches!(specs[1].fmt, FusedFmt::I8N4);
+        let (s0, s1, s2, s3, s4, s5) = (
+            specs[0].stride,
+            specs[1].stride,
+            specs[2].stride,
+            specs[3].stride,
+            specs[4].stride,
+            specs[5].stride,
+        );
+        #[inline(always)]
+        unsafe fn pack_skin6_f32(
+            p0: *const u8,
+            p1: *const u8,
+            p2: *const u8,
+            p3: *const u8,
+            p4: *const u8,
+            p5: *const u8,
+            dst: *mut u32,
+            one_bits: u32,
+        ) -> bool {
+            const EXP_MASK: u32 = 0x7f80_0000;
+            // SAFETY: caller verified bounds for all 6 attribute pointers and 96B at `dst`.
+            unsafe {
+                let x0 = p0.cast::<u32>().read_unaligned();
+                let y0 = p0.add(4).cast::<u32>().read_unaligned();
+                let z0 = p0.add(8).cast::<u32>().read_unaligned();
+                let x1 = p1.cast::<u32>().read_unaligned();
+                let y1 = p1.add(4).cast::<u32>().read_unaligned();
+                let z1 = p1.add(8).cast::<u32>().read_unaligned();
+                let x2 = p2.cast::<u32>().read_unaligned();
+                let y2 = p2.add(4).cast::<u32>().read_unaligned();
+                let ok = ((u32::from_le(x0) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(y0) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(z0) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(x1) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(y1) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(z1) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(x2) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(y2) & EXP_MASK) != EXP_MASK);
+                dst.write_unaligned(x0);
+                dst.add(1).write_unaligned(y0);
+                dst.add(2).write_unaligned(z0);
+                dst.add(3).write_unaligned(one_bits);
+                dst.add(4).write_unaligned(x1);
+                dst.add(5).write_unaligned(y1);
+                dst.add(6).write_unaligned(z1);
+                dst.add(7).write_unaligned(one_bits);
+                dst.add(8).write_unaligned(x2);
+                dst.add(9).write_unaligned(y2);
+                dst.add(10).write_unaligned(0);
+                dst.add(11).write_unaligned(one_bits);
+                dst.add(12).write_unaligned(U8_NORM_BITS[*p3 as usize].to_le());
+                dst.add(13).write_unaligned(U8_NORM_BITS[*p3.add(1) as usize].to_le());
+                dst.add(14).write_unaligned(U8_NORM_BITS[*p3.add(2) as usize].to_le());
+                dst.add(15).write_unaligned(U8_NORM_BITS[*p3.add(3) as usize].to_le());
+                dst.add(16).write_unaligned(U8_NORM_BITS[*p4 as usize].to_le());
+                dst.add(17).write_unaligned(U8_NORM_BITS[*p4.add(1) as usize].to_le());
+                dst.add(18).write_unaligned(U8_NORM_BITS[*p4.add(2) as usize].to_le());
+                dst.add(19).write_unaligned(U8_NORM_BITS[*p4.add(3) as usize].to_le());
+                dst.add(20).write_unaligned(U8_NORM_BITS[*p5 as usize].to_le());
+                dst.add(21).write_unaligned(U8_NORM_BITS[*p5.add(1) as usize].to_le());
+                dst.add(22).write_unaligned(U8_NORM_BITS[*p5.add(2) as usize].to_le());
+                dst.add(23).write_unaligned(U8_NORM_BITS[*p5.add(3) as usize].to_le());
+                ok
+            }
+        }
+        #[inline(always)]
+        unsafe fn pack_skin6_i8(
+            p0: *const u8,
+            p1: *const u8,
+            p2: *const u8,
+            p3: *const u8,
+            p4: *const u8,
+            p5: *const u8,
+            dst: *mut u32,
+            one_bits: u32,
+        ) -> bool {
+            const EXP_MASK: u32 = 0x7f80_0000;
+            // SAFETY: caller verified bounds for all 6 attribute pointers and 96B at `dst`.
+            unsafe {
+                let x0 = p0.cast::<u32>().read_unaligned();
+                let y0 = p0.add(4).cast::<u32>().read_unaligned();
+                let z0 = p0.add(8).cast::<u32>().read_unaligned();
+                let x2 = p2.cast::<u32>().read_unaligned();
+                let y2 = p2.add(4).cast::<u32>().read_unaligned();
+                let ok = ((u32::from_le(x0) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(y0) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(z0) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(x2) & EXP_MASK) != EXP_MASK)
+                    & ((u32::from_le(y2) & EXP_MASK) != EXP_MASK);
+                dst.write_unaligned(x0);
+                dst.add(1).write_unaligned(y0);
+                dst.add(2).write_unaligned(z0);
+                dst.add(3).write_unaligned(one_bits);
+                dst.add(4).write_unaligned(I8_NORM_BITS[*p1 as usize].to_le());
+                dst.add(5).write_unaligned(I8_NORM_BITS[*p1.add(1) as usize].to_le());
+                dst.add(6).write_unaligned(I8_NORM_BITS[*p1.add(2) as usize].to_le());
+                dst.add(7).write_unaligned(I8_NORM_BITS[*p1.add(3) as usize].to_le());
+                dst.add(8).write_unaligned(x2);
+                dst.add(9).write_unaligned(y2);
+                dst.add(10).write_unaligned(0);
+                dst.add(11).write_unaligned(one_bits);
+                dst.add(12).write_unaligned(U8_NORM_BITS[*p3 as usize].to_le());
+                dst.add(13).write_unaligned(U8_NORM_BITS[*p3.add(1) as usize].to_le());
+                dst.add(14).write_unaligned(U8_NORM_BITS[*p3.add(2) as usize].to_le());
+                dst.add(15).write_unaligned(U8_NORM_BITS[*p3.add(3) as usize].to_le());
+                dst.add(16).write_unaligned(U8_NORM_BITS[*p4 as usize].to_le());
+                dst.add(17).write_unaligned(U8_NORM_BITS[*p4.add(1) as usize].to_le());
+                dst.add(18).write_unaligned(U8_NORM_BITS[*p4.add(2) as usize].to_le());
+                dst.add(19).write_unaligned(U8_NORM_BITS[*p4.add(3) as usize].to_le());
+                dst.add(20).write_unaligned(U8_NORM_BITS[*p5 as usize].to_le());
+                dst.add(21).write_unaligned(U8_NORM_BITS[*p5.add(1) as usize].to_le());
+                dst.add(22).write_unaligned(U8_NORM_BITS[*p5.add(2) as usize].to_le());
+                dst.add(23).write_unaligned(U8_NORM_BITS[*p5.add(3) as usize].to_le());
+                ok
+            }
+        }
+        // SAFETY: bounds verified above for all ids <= max_id.
+        unsafe {
+            match (i8_nrm, verts) {
+                (false, SourceVerts::Contiguous { base, count }) => {
+                    let mut p0 = specs[0].ptr.add(base * s0);
+                    let mut p1 = specs[1].ptr.add(base * s1);
+                    let mut p2 = specs[2].ptr.add(base * s2);
+                    let mut p3 = specs[3].ptr.add(base * s3);
+                    let mut p4 = specs[4].ptr.add(base * s4);
+                    let mut p5 = specs[5].ptr.add(base * s5);
+                    for _ in 0..count {
+                        ok &= pack_skin6_f32(p0, p1, p2, p3, p4, p5, dst, one_bits);
+                        p0 = p0.wrapping_add(s0);
+                        p1 = p1.wrapping_add(s1);
+                        p2 = p2.wrapping_add(s2);
+                        p3 = p3.wrapping_add(s3);
+                        p4 = p4.wrapping_add(s4);
+                        p5 = p5.wrapping_add(s5);
+                        dst = dst.add(24);
+                    }
+                }
+                (false, SourceVerts::Indexed(unique, _)) => {
+                    let (b0, b1, b2, b3, b4, b5) = (
+                        specs[0].ptr,
+                        specs[1].ptr,
+                        specs[2].ptr,
+                        specs[3].ptr,
+                        specs[4].ptr,
+                        specs[5].ptr,
+                    );
+                    for &id in unique {
+                        ok &= pack_skin6_f32(
+                            b0.wrapping_add(id * s0),
+                            b1.wrapping_add(id * s1),
+                            b2.wrapping_add(id * s2),
+                            b3.wrapping_add(id * s3),
+                            b4.wrapping_add(id * s4),
+                            b5.wrapping_add(id * s5),
+                            dst,
+                            one_bits,
+                        );
+                        dst = dst.add(24);
+                    }
+                }
+                (true, SourceVerts::Contiguous { base, count }) => {
+                    let mut p0 = specs[0].ptr.add(base * s0);
+                    let mut p1 = specs[1].ptr.add(base * s1);
+                    let mut p2 = specs[2].ptr.add(base * s2);
+                    let mut p3 = specs[3].ptr.add(base * s3);
+                    let mut p4 = specs[4].ptr.add(base * s4);
+                    let mut p5 = specs[5].ptr.add(base * s5);
+                    for _ in 0..count {
+                        ok &= pack_skin6_i8(p0, p1, p2, p3, p4, p5, dst, one_bits);
+                        p0 = p0.wrapping_add(s0);
+                        p1 = p1.wrapping_add(s1);
+                        p2 = p2.wrapping_add(s2);
+                        p3 = p3.wrapping_add(s3);
+                        p4 = p4.wrapping_add(s4);
+                        p5 = p5.wrapping_add(s5);
+                        dst = dst.add(24);
+                    }
+                }
+                (true, SourceVerts::Indexed(unique, _)) => {
+                    let (b0, b1, b2, b3, b4, b5) = (
+                        specs[0].ptr,
+                        specs[1].ptr,
+                        specs[2].ptr,
+                        specs[3].ptr,
+                        specs[4].ptr,
+                        specs[5].ptr,
+                    );
+                    for &id in unique {
+                        ok &= pack_skin6_i8(
+                            b0.wrapping_add(id * s0),
+                            b1.wrapping_add(id * s1),
+                            b2.wrapping_add(id * s2),
+                            b3.wrapping_add(id * s3),
+                            b4.wrapping_add(id * s4),
+                            b5.wrapping_add(id * s5),
+                            dst,
+                            one_bits,
+                        );
+                        dst = dst.add(24);
+                    }
+                }
+            }
+        }
+        return if ok { Ok(true) } else { Err(INVALID_OPERATION) };
+    }
+    let active = &mut specs[..n_attrs];
+    // SAFETY: bounds verified above for all ids <= max_id; staged holds `n_verts * n_attrs * 16`.
+    unsafe {
+        match verts {
+            SourceVerts::Contiguous { base, count } => {
+                for spec in active.iter_mut() {
+                    if !matches!(spec.fmt, FusedFmt::Const(_)) {
+                        spec.ptr = spec.ptr.add(base * spec.stride);
+                    }
+                }
+                for _ in 0..count {
+                    for spec in active.iter_mut() {
+                        ok &= write_attr(*spec, spec.ptr, dst, one_bits);
+                        spec.ptr = spec.ptr.wrapping_add(spec.stride);
+                        dst = dst.add(4);
+                    }
+                }
+            }
+            SourceVerts::Indexed(unique, _) => {
+                for &id in unique {
+                    for &spec in active.iter() {
+                        let q = spec.ptr.wrapping_add(id * spec.stride);
+                        ok &= write_attr(spec, q, dst, one_bits);
+                        dst = dst.add(4);
+                    }
+                }
+            }
+        }
+    }
+    if !ok {
+        return Err(INVALID_OPERATION);
+    }
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1358,9 +2544,9 @@ fn try_pack_fused_3(
     let one_bits = 1.0f32.to_bits().to_le();
     let max_id = verts.max_id();
     let is_pos_uv_col = a0.ty == FLOAT
-        && a0.size == 3
+        && (a0.size == 3 || a0.size == 4)
         && a1.ty == FLOAT
-        && a1.size == 2
+        && (a1.size == 2 || a1.size == 3)
         && a2.ty == 0x1401
         && a2.size == 4
         && a2.normalized;
@@ -1373,8 +2559,8 @@ fn try_pack_fused_3(
     if !is_pos_uv_col && !is_pos_nrm_uv {
         return Ok(false);
     }
-    let s0 = attr_stride_and_bounds(a0, 12, max_id, d0.len())?;
-    let s1 = attr_stride_and_bounds(a1, if is_pos_uv_col { 8 } else { 12 }, max_id, d1.len())?;
+    let s0 = attr_stride_and_bounds(a0, (a0.size as usize) * 4, max_id, d0.len())?;
+    let s1 = attr_stride_and_bounds(a1, (a1.size as usize) * 4, max_id, d1.len())?;
     let s2 = attr_stride_and_bounds(a2, if is_pos_uv_col { 4 } else { 8 }, max_id, d2.len())?;
     let p0 = d0.as_ptr().wrapping_add(a0.offset);
     let p1 = d1.as_ptr().wrapping_add(a1.offset);
@@ -1384,6 +2570,8 @@ fn try_pack_fused_3(
     // SAFETY: bounds verified above for all ids <= max_id; staged has >= n_verts * 48 bytes.
     unsafe {
         if is_pos_uv_col {
+            let a0_is4 = a0.size == 4;
+            let a1_is3 = a1.size == 3;
             match verts {
                 SourceVerts::Contiguous { base, count } => {
                     let mut q0 = p0.add(base * s0);
@@ -1393,21 +2581,33 @@ fn try_pack_fused_3(
                         let x = u32::from_le(q0.cast::<u32>().read_unaligned());
                         let y = u32::from_le(q0.add(4).cast::<u32>().read_unaligned());
                         let z = u32::from_le(q0.add(8).cast::<u32>().read_unaligned());
+                        let w = if a0_is4 {
+                            u32::from_le(q0.add(12).cast::<u32>().read_unaligned())
+                        } else {
+                            0x3f80_0000
+                        };
                         let u = u32::from_le(q1.cast::<u32>().read_unaligned());
                         let v = u32::from_le(q1.add(4).cast::<u32>().read_unaligned());
+                        let t = if a1_is3 {
+                            u32::from_le(q1.add(8).cast::<u32>().read_unaligned())
+                        } else {
+                            0
+                        };
                         let px = q2.cast::<[u8; 4]>().read();
                         ok &= (x & EXP_MASK) != EXP_MASK
                             && (y & EXP_MASK) != EXP_MASK
                             && (z & EXP_MASK) != EXP_MASK
+                            && (w & EXP_MASK) != EXP_MASK
                             && (u & EXP_MASK) != EXP_MASK
-                            && (v & EXP_MASK) != EXP_MASK;
+                            && (v & EXP_MASK) != EXP_MASK
+                            && (t & EXP_MASK) != EXP_MASK;
                         dst.write_unaligned(x.to_le());
                         dst.add(1).write_unaligned(y.to_le());
                         dst.add(2).write_unaligned(z.to_le());
-                        dst.add(3).write_unaligned(one_bits);
+                        dst.add(3).write_unaligned(w.to_le());
                         dst.add(4).write_unaligned(u.to_le());
                         dst.add(5).write_unaligned(v.to_le());
-                        dst.add(6).write_unaligned(0);
+                        dst.add(6).write_unaligned(t.to_le());
                         dst.add(7).write_unaligned(one_bits);
                         dst.add(8)
                             .write_unaligned(U8_NORM_BITS[px[0] as usize].to_le());
@@ -1431,21 +2631,33 @@ fn try_pack_fused_3(
                         let x = u32::from_le(q0.cast::<u32>().read_unaligned());
                         let y = u32::from_le(q0.add(4).cast::<u32>().read_unaligned());
                         let z = u32::from_le(q0.add(8).cast::<u32>().read_unaligned());
+                        let w = if a0_is4 {
+                            u32::from_le(q0.add(12).cast::<u32>().read_unaligned())
+                        } else {
+                            0x3f80_0000
+                        };
                         let u = u32::from_le(q1.cast::<u32>().read_unaligned());
                         let v = u32::from_le(q1.add(4).cast::<u32>().read_unaligned());
+                        let t = if a1_is3 {
+                            u32::from_le(q1.add(8).cast::<u32>().read_unaligned())
+                        } else {
+                            0
+                        };
                         let px = q2.cast::<[u8; 4]>().read();
                         ok &= (x & EXP_MASK) != EXP_MASK
                             && (y & EXP_MASK) != EXP_MASK
                             && (z & EXP_MASK) != EXP_MASK
+                            && (w & EXP_MASK) != EXP_MASK
                             && (u & EXP_MASK) != EXP_MASK
-                            && (v & EXP_MASK) != EXP_MASK;
+                            && (v & EXP_MASK) != EXP_MASK
+                            && (t & EXP_MASK) != EXP_MASK;
                         dst.write_unaligned(x.to_le());
                         dst.add(1).write_unaligned(y.to_le());
                         dst.add(2).write_unaligned(z.to_le());
-                        dst.add(3).write_unaligned(one_bits);
+                        dst.add(3).write_unaligned(w.to_le());
                         dst.add(4).write_unaligned(u.to_le());
                         dst.add(5).write_unaligned(v.to_le());
-                        dst.add(6).write_unaligned(0);
+                        dst.add(6).write_unaligned(t.to_le());
                         dst.add(7).write_unaligned(one_bits);
                         dst.add(8)
                             .write_unaligned(U8_NORM_BITS[px[0] as usize].to_le());
@@ -1555,8 +2767,11 @@ fn try_pack_fused_2(
 ) -> Result<bool> {
     const EXP_MASK: u32 = 0x7f80_0000;
     let one_bits = 1.0f32.to_bits().to_le();
-    let is_pos_col =
-        a0.ty == FLOAT && a0.size == 3 && a1.ty == 0x1401 && a1.size == 4 && a1.normalized;
+    let is_pos_col = a0.ty == FLOAT
+        && (a0.size == 3 || a0.size == 4)
+        && a1.ty == 0x1401
+        && a1.size == 4
+        && a1.normalized;
     let is_float_pair = a0.ty == FLOAT
         && (2..=4).contains(&a0.size)
         && a1.ty == FLOAT
@@ -1580,6 +2795,7 @@ fn try_pack_fused_2(
     // SAFETY: bounds verified above for all ids <= max_id; staged has >= n_verts * 32 bytes.
     unsafe {
         if is_pos_col {
+            let a0_is4 = a0.size == 4;
             match verts {
                 SourceVerts::Contiguous { base, count } => {
                     let mut q0 = p0.add(base * s0);
@@ -1588,14 +2804,20 @@ fn try_pack_fused_2(
                         let x = u32::from_le(q0.cast::<u32>().read_unaligned());
                         let y = u32::from_le(q0.add(4).cast::<u32>().read_unaligned());
                         let z = u32::from_le(q0.add(8).cast::<u32>().read_unaligned());
+                        let w = if a0_is4 {
+                            u32::from_le(q0.add(12).cast::<u32>().read_unaligned())
+                        } else {
+                            0x3f80_0000
+                        };
                         let px = q1.cast::<[u8; 4]>().read();
                         ok &= (x & EXP_MASK) != EXP_MASK
                             && (y & EXP_MASK) != EXP_MASK
-                            && (z & EXP_MASK) != EXP_MASK;
+                            && (z & EXP_MASK) != EXP_MASK
+                            && (w & EXP_MASK) != EXP_MASK;
                         dst.write_unaligned(x.to_le());
                         dst.add(1).write_unaligned(y.to_le());
                         dst.add(2).write_unaligned(z.to_le());
-                        dst.add(3).write_unaligned(one_bits);
+                        dst.add(3).write_unaligned(w.to_le());
                         dst.add(4)
                             .write_unaligned(U8_NORM_BITS[px[0] as usize].to_le());
                         dst.add(5)
@@ -1616,14 +2838,20 @@ fn try_pack_fused_2(
                         let x = u32::from_le(q0.cast::<u32>().read_unaligned());
                         let y = u32::from_le(q0.add(4).cast::<u32>().read_unaligned());
                         let z = u32::from_le(q0.add(8).cast::<u32>().read_unaligned());
+                        let w = if a0_is4 {
+                            u32::from_le(q0.add(12).cast::<u32>().read_unaligned())
+                        } else {
+                            0x3f80_0000
+                        };
                         let px = q1.cast::<[u8; 4]>().read();
                         ok &= (x & EXP_MASK) != EXP_MASK
                             && (y & EXP_MASK) != EXP_MASK
-                            && (z & EXP_MASK) != EXP_MASK;
+                            && (z & EXP_MASK) != EXP_MASK
+                            && (w & EXP_MASK) != EXP_MASK;
                         dst.write_unaligned(x.to_le());
                         dst.add(1).write_unaligned(y.to_le());
                         dst.add(2).write_unaligned(z.to_le());
-                        dst.add(3).write_unaligned(one_bits);
+                        dst.add(3).write_unaligned(w.to_le());
                         dst.add(4)
                             .write_unaligned(U8_NORM_BITS[px[0] as usize].to_le());
                         dst.add(5)
@@ -1663,6 +2891,41 @@ fn try_pack_fused_2(
             let n0 = a0.size;
             let n1 = a1.size;
             match verts {
+                SourceVerts::Contiguous { base, count } if n0 == 3 && n1 == 4 => {
+                    const EXP_MASK: u32 = 0x7f80_0000;
+                    let mut q0 = p0.add(base * s0);
+                    let mut q1 = p1.add(base * s1);
+                    let one_le = one_bits.to_le();
+                    let mut bad = false;
+                    for _ in 0..count {
+                        let x0 = q0.cast::<u32>().read_unaligned();
+                        let y0 = q0.add(4).cast::<u32>().read_unaligned();
+                        let z0 = q0.add(8).cast::<u32>().read_unaligned();
+                        let x1 = q1.cast::<u32>().read_unaligned();
+                        let y1 = q1.add(4).cast::<u32>().read_unaligned();
+                        let z1 = q1.add(8).cast::<u32>().read_unaligned();
+                        let w1 = q1.add(12).cast::<u32>().read_unaligned();
+                        bad |= (u32::from_le(x0) & EXP_MASK) == EXP_MASK
+                            || (u32::from_le(y0) & EXP_MASK) == EXP_MASK
+                            || (u32::from_le(z0) & EXP_MASK) == EXP_MASK
+                            || (u32::from_le(x1) & EXP_MASK) == EXP_MASK
+                            || (u32::from_le(y1) & EXP_MASK) == EXP_MASK
+                            || (u32::from_le(z1) & EXP_MASK) == EXP_MASK
+                            || (u32::from_le(w1) & EXP_MASK) == EXP_MASK;
+                        dst.write_unaligned(x0);
+                        dst.add(1).write_unaligned(y0);
+                        dst.add(2).write_unaligned(z0);
+                        dst.add(3).write_unaligned(one_le);
+                        dst.add(4).write_unaligned(x1);
+                        dst.add(5).write_unaligned(y1);
+                        dst.add(6).write_unaligned(z1);
+                        dst.add(7).write_unaligned(w1);
+                        q0 = q0.add(s0);
+                        q1 = q1.add(s1);
+                        dst = dst.add(8);
+                    }
+                    ok &= !bad;
+                }
                 SourceVerts::Contiguous { base, count } => {
                     let mut q0 = p0.add(base * s0);
                     let mut q1 = p1.add(base * s1);
@@ -1737,7 +3000,8 @@ fn pack_attr_fast(
     }
     let fast_float = attr.ty == FLOAT && matches!(attr.size, 2..=4);
     let fast_u8n = attr.ty == 0x1401 && attr.size == 4 && attr.normalized;
-    if fast_float || fast_u8n {
+    let fast_i8n = attr.ty == 0x1400 && attr.size == 4 && attr.normalized;
+    if fast_float || fast_u8n || fast_i8n {
         let elem_bytes = if fast_float {
             attr.size as usize * 4
         } else {
@@ -1890,6 +3154,11 @@ fn pack_attr_fast(
                 }
                 return Ok(());
             } else {
+                let lut = if fast_u8n {
+                    &U8_NORM_BITS
+                } else {
+                    &I8_NORM_BITS
+                };
                 match verts {
                     SourceVerts::Contiguous { base, count } => {
                         let mut src = base_ptr.add(base * src_stride);
@@ -1897,16 +3166,16 @@ fn pack_attr_fast(
                         for _ in 0..count {
                             let px = src.cast::<[u8; 4]>().read();
                             dst.cast::<u32>()
-                                .write_unaligned(U8_NORM_BITS[px[0] as usize].to_le());
+                                .write_unaligned(lut[px[0] as usize].to_le());
                             dst.add(4)
                                 .cast::<u32>()
-                                .write_unaligned(U8_NORM_BITS[px[1] as usize].to_le());
+                                .write_unaligned(lut[px[1] as usize].to_le());
                             dst.add(8)
                                 .cast::<u32>()
-                                .write_unaligned(U8_NORM_BITS[px[2] as usize].to_le());
+                                .write_unaligned(lut[px[2] as usize].to_le());
                             dst.add(12)
                                 .cast::<u32>()
-                                .write_unaligned(U8_NORM_BITS[px[3] as usize].to_le());
+                                .write_unaligned(lut[px[3] as usize].to_le());
                             src = src.add(src_stride);
                             dst = dst.add(dst_stride);
                         }
@@ -1916,16 +3185,16 @@ fn pack_attr_fast(
                         for &id in unique {
                             let px = base_ptr.add(id * src_stride).cast::<[u8; 4]>().read();
                             dst.cast::<u32>()
-                                .write_unaligned(U8_NORM_BITS[px[0] as usize].to_le());
+                                .write_unaligned(lut[px[0] as usize].to_le());
                             dst.add(4)
                                 .cast::<u32>()
-                                .write_unaligned(U8_NORM_BITS[px[1] as usize].to_le());
+                                .write_unaligned(lut[px[1] as usize].to_le());
                             dst.add(8)
                                 .cast::<u32>()
-                                .write_unaligned(U8_NORM_BITS[px[2] as usize].to_le());
+                                .write_unaligned(lut[px[2] as usize].to_le());
                             dst.add(12)
                                 .cast::<u32>()
-                                .write_unaligned(U8_NORM_BITS[px[3] as usize].to_le());
+                                .write_unaligned(lut[px[3] as usize].to_le());
                             dst = dst.add(dst_stride);
                         }
                     }
@@ -1959,6 +3228,8 @@ pub(super) struct CachedQuadEbo {
     element: Weak<StoreCell>,
     element_version: u64,
     quad_limit: usize,
+    prefix_bytes: Vec<u8>,
+    prefix_indices: Vec<u16>,
 }
 
 pub(super) struct CachedIndexRemap {

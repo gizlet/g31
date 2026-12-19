@@ -131,7 +131,7 @@ impl ColorAttachment<'_> {
 
     // Includes the temporary copy of an aliased blit source. The owner
     // can already hold the destination's exclusive lease during this read.
-    pub(super) fn load_view(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
+    pub fn load_view(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
         let mut view = self.sample_at(device, offset, Sampler::NEAREST)?;
         view.attachment_load = true;
         Ok(view)
@@ -144,7 +144,7 @@ impl ColorAttachment<'_> {
 }
 
 impl RectClear {
-    pub(super) fn state(self, zs: bool) -> io::Result<RasterState> {
+    pub fn state(self, zs: bool) -> io::Result<RasterState> {
         if self.color_mask > 15
             || self.scissor.is_some_and(|r| r[2] < 0 || r[3] < 0)
             || self.depth.is_some_and(|d| !(0.0..=1.0).contains(&d))
@@ -191,6 +191,29 @@ pub(super) fn clear_shader() -> io::Result<&'static Program> {
     Ok(CLEAR.get_or_init(|| program))
 }
 
+pub(super) fn clear_uv_shader() -> io::Result<&'static Program> {
+    static CLEAR_UV: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = CLEAR_UV.get() {
+        return Ok(p);
+    }
+    let mut vs = g31_compiler::graphics::compile_general_shader(
+        ShaderStage::Vertex,
+        "#version 300 es\nlayout(location=0) in vec2 position;void main(){gl_Position=vec4(position,0.0,1.0);}",
+    )
+    .map_err(io::Error::other)?;
+    let mut fs = g31_compiler::graphics::compile_general_shader(
+        ShaderStage::Fragment,
+        "#version 300 es\nprecision highp float;uniform vec4 fill;layout(location=0) out vec4 result;void main(){result=fill;}",
+    )
+    .map_err(io::Error::other)?;
+    if !super::batch::strict_audit() {
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+    }
+    let program = super::link(&vs, &fs).map_err(io::Error::other)?;
+    Ok(CLEAR_UV.get_or_init(|| program))
+}
+
 fn copy_shader() -> io::Result<&'static Program> {
     static COPY: OnceLock<Program> = OnceLock::new();
     if let Some(p) = COPY.get() {
@@ -200,7 +223,7 @@ fn copy_shader() -> io::Result<&'static Program> {
     Ok(COPY.get_or_init(|| program))
 }
 
-fn copy_uv_shader() -> io::Result<&'static Program> {
+pub(super) fn copy_uv_shader() -> io::Result<&'static Program> {
     static COPY_UV: OnceLock<Program> = OnceLock::new();
     if let Some(p) = COPY_UV.get() {
         return Ok(p);
@@ -230,6 +253,15 @@ pub(super) fn restore_shader() -> io::Result<&'static Program> {
     Ok(RESTORE.get_or_init(|| program))
 }
 
+pub(super) fn restore_uv_shader() -> io::Result<&'static Program> {
+    static RESTORE_UV: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = RESTORE_UV.get() {
+        return Ok(p);
+    }
+    let program = g31_compiler::graphics::depth_restore_uv().map_err(io::Error::other)?;
+    Ok(RESTORE_UV.get_or_init(|| program))
+}
+
 fn depth_only_restore_shader() -> io::Result<&'static Program> {
     static RESTORE_DEPTH: OnceLock<Program> = OnceLock::new();
     if let Some(p) = RESTORE_DEPTH.get() {
@@ -237,6 +269,15 @@ fn depth_only_restore_shader() -> io::Result<&'static Program> {
     }
     let program = g31_compiler::graphics::depth_only_restore().map_err(io::Error::other)?;
     Ok(RESTORE_DEPTH.get_or_init(|| program))
+}
+
+pub(super) fn depth_only_restore_uv_shader() -> io::Result<&'static Program> {
+    static RESTORE_DEPTH_UV: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = RESTORE_DEPTH_UV.get() {
+        return Ok(p);
+    }
+    let program = g31_compiler::graphics::depth_only_restore_uv().map_err(io::Error::other)?;
+    Ok(RESTORE_DEPTH_UV.get_or_init(|| program))
 }
 
 pub(super) fn quad<'a>(

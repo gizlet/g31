@@ -153,6 +153,7 @@ fn empty_command_reserves_one_private_page_and_rolls_back_on_failure() {
         usage: 0x88e4,
         version: 0,
         data: Vec::new(),
+        cached_staging: Vec::new(),
         budget: Arc::default(),
     };
     let l = Launch::Indirect(7);
@@ -207,6 +208,7 @@ fn word_stream_index_zero_is_a_result_not_a_counter() {
         usage: 0x88e4,
         version: 0,
         data: Vec::new(),
+        cached_staging: Vec::new(),
         budget: Arc::default(),
     };
     b.resize(320).unwrap();

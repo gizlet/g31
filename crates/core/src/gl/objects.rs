@@ -80,7 +80,18 @@ fn compile_stage(
                 .map_err(|_| initial),
             Stage::Fragment => graphics::compile_sampled_fragment(source).map_err(|_| initial),
         })
-        .or_else(|initial| graphics::compile_general_shader(stage, source).map_err(|_| initial))
+        .or_else(|initial| {
+            graphics::compile_general_shader(stage, source).map_err(|gen_err| {
+                // Keep the plain-profile diagnostic when general compilation fails
+                // on an earlier or identical line (e.g. `#version` / preprocessor),
+                // otherwise surface the general compiler's actual reason.
+                if gen_err.line >= initial.line {
+                    gen_err
+                } else {
+                    initial
+                }
+            })
+        })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -235,8 +246,17 @@ struct Executable {
     // attachment list. Shader objects can be deleted immediately after link.
     sources: [Arc<str>; 2],
     variants: Mutex<Vec<(VariantKey, Arc<Program>)>>,
+    spec_variants: Mutex<Vec<(u8, Option<SpecVariant>)>>,
     gather: Vec<blocks::Gather>,
     values: Mutex<Values>,
+}
+#[derive(Clone)]
+struct SpecVariant {
+    program: Arc<Program>,
+    word_map: Arc<[u16]>,
+    sampler_map: [u8; 8],
+    locations: [u8; 4],
+    all_locations: [u8; 8],
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VariantKey {
@@ -320,10 +340,14 @@ impl Executable {
             .flat_map(|f| f.varyings().iter().map(|v| v.name.as_str()))
             .collect();
         let mut compiled = if self.program.is_general() {
-            let gvs = graphics::compile_general_shader(Stage::Vertex, &self.sources[0])
+            let mut gvs = graphics::compile_general_shader(Stage::Vertex, &self.sources[0])
                 .map_err(|_| INVALID_OPERATION)?;
-            let gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1])
+            let mut gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1])
                 .map_err(|_| INVALID_OPERATION)?;
+            if self.fast_opt {
+                gvs.enable_fast_opt();
+                gfs.enable_fast_opt();
+            }
             graphics::link_with_indexed_targets(
                 &gvs,
                 &gfs,
@@ -377,6 +401,117 @@ impl Executable {
         Ok(compiled)
     }
 }
+impl Executable {
+    fn try_cached_specialize(&self, spec_mask: u8) -> Option<Option<SpecVariant>> {
+        let cache = lock(&self.spec_variants);
+        cache
+            .iter()
+            .find(|(m, _)| *m == spec_mask)
+            .map(|(_, entry)| entry.clone())
+    }
+    fn specialize(&self, spec_mask: u8) -> Option<SpecVariant> {
+        {
+            let cache = lock(&self.spec_variants);
+            if let Some((_, entry)) = cache.iter().find(|(m, _)| *m == spec_mask) {
+                return entry.clone();
+            }
+            if cache.len() >= 8 {
+                return None;
+            }
+        }
+        let guards = self.program.uniform_guards();
+        let specs: Vec<(u8, u8, u32, bool, bool)> = guards
+            .iter()
+            .enumerate()
+            .map(|(i, g)| {
+                (
+                    g.slot,
+                    g.cmp,
+                    g.rhs_bits,
+                    g.rhs_on_left,
+                    (spec_mask & (1u8 << i)) != 0,
+                )
+            })
+            .collect();
+        let mut gvs = graphics::compile_general_shader(Stage::Vertex, &self.sources[0]).ok()?;
+        let mut gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1]).ok()?;
+        gvs.enable_fast_opt();
+        gfs.enable_fast_opt();
+        gfs.set_uniform_guard_specs(specs);
+        let mut slots = [("", 0, 0); 8];
+        for (dest, (slot, index, name)) in slots.iter_mut().zip(self.program.indexed_targets()) {
+            *dest = (name, u32::from(slot), u32::from(index));
+        }
+        let compiled = graphics::link_with_indexed_targets(
+            &gvs,
+            &gfs,
+            0,
+            &slots[..self.program.indexed_targets().len()],
+            1,
+        )
+        .ok()?;
+        let build = || -> Option<SpecVariant> {
+            if !compiled.blocks().blocks.is_empty()
+                || compiled.sampler_count() > 8
+                || !compiled.indexed_targets().eq(self.program.indexed_targets())
+            {
+                return None;
+            }
+            let mut word_map = vec![u16::MAX; compiled.uniform_words()];
+            for cu in compiled.uniforms() {
+                let bu = self.program.uniforms().iter().find(|u| u.name == cu.name)?;
+                let len = usize::from(cu.components) * usize::from(cu.array_len);
+                let blen = usize::from(bu.components) * usize::from(bu.array_len);
+                if len != blen
+                    || usize::from(cu.word) + len > word_map.len()
+                    || usize::from(bu.word) + len > self.program.uniform_words()
+                {
+                    return None;
+                }
+                for k in 0..len {
+                    word_map[usize::from(cu.word) + k] = bu.word + k as u16;
+                }
+            }
+            if word_map.contains(&u16::MAX) {
+                return None;
+            }
+            let mut sampler_map = [0u8; 8];
+            for si in 0..compiled.sampler_count() {
+                let sname = compiled.sampler_at(si)?;
+                let bi = (0..self.program.sampler_count())
+                    .find(|&j| self.program.sampler_at(j) == Some(sname))?;
+                sampler_map[si] = bi as u8;
+            }
+            let mut all_locations = [0u8; 8];
+            let base_attrs = self.program.general_attributes();
+            for (ai, (aname, _, _)) in compiled.general_attributes().iter().enumerate() {
+                let bi = base_attrs.iter().position(|(n, _, _)| n == aname)?;
+                all_locations[ai] = self.all_locations[bi];
+            }
+            let locations = [
+                all_locations[0],
+                all_locations[1],
+                all_locations[2],
+                all_locations[3],
+            ];
+            Some(SpecVariant {
+                program: Arc::new(compiled),
+                word_map: Arc::from(word_map),
+                sampler_map,
+                locations,
+                all_locations,
+            })
+        };
+        let built = build();
+        let mut cache = lock(&self.spec_variants);
+        if let Some((_, entry)) = cache.iter().find(|(m, _)| *m == spec_mask) {
+            return entry.clone();
+        }
+        cache.push((spec_mask, built.clone()));
+        built
+    }
+}
+
 struct Values {
     bindings: [u32; blocks::COMBINED],
     numeric: Vec<f32>,
@@ -504,6 +639,17 @@ impl Link {
         }
         let count = usize::from(u.components);
         let start = usize::from(u.word) + elem * count;
+        if count == 1 {
+            match u.scalar {
+                g31_compiler::graphics::blocks::Scalar::Int => {
+                    return Ok(UniformValue::Int(values.numeric[start].to_bits() as i32));
+                }
+                g31_compiler::graphics::blocks::Scalar::Uint => {
+                    return Ok(UniformValue::Uint(values.numeric[start].to_bits()));
+                }
+                _ => {}
+            }
+        }
         let mut out = [0.; 16];
         out[..count].copy_from_slice(&values.numeric[start..start + count]);
         Ok(UniformValue::Numeric(out, count))
@@ -900,6 +1046,7 @@ pub struct Binding {
     pub(super) batch_pool: Option<g31_linux::BatchPool>,
     pub(super) fbo_worker_pools: [Option<g31_linux::BatchPool>; 4],
     pub(super) fbo_small_lane: u8,
+    pub(super) fbo_large_lane: u8,
     pub(super) clear_pool: bool,
     pub(super) clear_work: bool,
     pub(super) clip_budget: bool,
@@ -990,6 +1137,7 @@ impl Binding {
             batch_pool: None,
             fbo_worker_pools: [None, None, None, None],
             fbo_small_lane: 0,
+            fbo_large_lane: 0,
             clear_pool: false,
             clear_work: false,
             clip_budget: false,
@@ -1178,6 +1326,7 @@ impl Binding {
                     all_locations: locations,
                     sources,
                     variants: Mutex::default(),
+                    spec_variants: Mutex::default(),
                     gather,
                     values: Mutex::new(Values {
                         bindings,
@@ -1250,6 +1399,7 @@ impl Binding {
         let idx = ((location as u32) & 0xffff) as usize;
         let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
         if u.name.starts_with("gl_")
+            || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
             || width != usize::from(u.components)
             || elem >= usize::from(u.array_len)
             || (u.array_len == 1 && count != 1)
@@ -1294,6 +1444,7 @@ impl Binding {
         let idx = ((location as u32) & 0xffff) as usize;
         let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
         if u.name.starts_with("gl_")
+            || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
             || width != usize::from(u.components)
             || elem >= usize::from(u.array_len)
             || (u.array_len == 1 && count != 1)
@@ -1311,7 +1462,49 @@ impl Binding {
             // Never take a signed uniform through the f32 graphics bank.
             return program.set(location, g31_compiler::Type::I32, value as u32);
         }
+        if location == -1 {
+            return Ok(());
+        }
+        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = bin.graphics()?;
+        let elem = ((location as u32) >> 16) as usize;
+        let idx = ((location as u32) & 0xffff) as usize;
+        if let Some(u) = bin.program.uniforms().get(idx) {
+            if u.name.starts_with("gl_")
+                || u.scalar != g31_compiler::graphics::blocks::Scalar::Int
+                || u.components != 1
+                || elem >= usize::from(u.array_len)
+            {
+                return Err(INVALID_OPERATION);
+            }
+            let start = usize::from(u.word) + elem;
+            lock(&bin.values).numeric[start] = f32::from_bits(value as u32);
+            return Ok(());
+        }
         self.sampler(location, value)
+    }
+    pub(super) fn uint_uniform(&self, location: i32, value: u32) -> Result<()> {
+        if let Some((_, Installed::Compute(program))) = &self.bound {
+            return program.set(location, g31_compiler::Type::U32, value);
+        }
+        if location == -1 {
+            return Ok(());
+        }
+        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = bin.graphics()?;
+        let elem = ((location as u32) >> 16) as usize;
+        let idx = ((location as u32) & 0xffff) as usize;
+        let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
+        if u.name.starts_with("gl_")
+            || u.scalar != g31_compiler::graphics::blocks::Scalar::Uint
+            || u.components != 1
+            || elem >= usize::from(u.array_len)
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let start = usize::from(u.word) + elem;
+        lock(&bin.values).numeric[start] = f32::from_bits(value);
+        Ok(())
     }
     pub(super) fn sampler(&self, location: i32, value: i32) -> Result<()> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
@@ -1330,6 +1523,7 @@ impl Binding {
     /// relink and later changes to shader objects must not affect old draws.
     pub(super) fn validate_blend(&self) -> Result<()> {
         if self.client == Client::Es
+            && self.raster.any_advanced_blend()
             && let Some(mode) = self.raster.advanced_blend(self.frames.selected_slots())?
         {
             let (_, installed) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
@@ -1355,29 +1549,135 @@ impl Binding {
         };
         let fp32_blend = !discard
             && bin.program.fragment_config().fp16_blend
-            && self.raster.blends().iter().any(|&b| {
-                matches!(
-                    b,
-                    g31_linux::BlendMode::Logic(_)
-                        | g31_linux::BlendMode::Arithmetic(_)
-                        | g31_linux::BlendMode::Advanced(_)
-                )
-            });
-        let program = if discard {
+            && self.raster.needs_fp32_blend();
+        let base_guards = bin.program.uniform_guards();
+        let can_spec = !base_guards.is_empty()
+            && !discard
+            && bin.fast_opt
+            && bin.geometry.is_none()
+            && alpha.is_none()
+            && !fp32_blend
+            && self.clip_mask == 0
+            && !bin.program.broadcast_color()
+            && bin.gather.is_empty()
+            && !bin.program.vertex_only()
+            && bin.builtin_mvp.is_none();
+        let mut program = if discard || can_spec {
             bin.program.clone()
-        } else if alpha.is_some() || fp32_blend {
-            bin.variant_with_options(self.clip_mask, self.frames.draw_slots(), alpha, fp32_blend)?
         } else {
-            bin.variant(self.clip_mask, self.frames.draw_slots())?
-        };
-        let mut values = take_values_buf(program.uniform_words())?;
-        let (samplers, bindings) = {
-            let src = lock(&bin.values);
-            values.extend_from_slice(&src.numeric);
-            if alpha.is_some() {
-                values.push(self.legacy.alpha.reference);
+            let slots = if bin.program.broadcast_color() {
+                self.frames.draw_slots()
+            } else {
+                1
+            };
+            if alpha.is_some() || fp32_blend {
+                bin.variant_with_options(self.clip_mask, slots, alpha, fp32_blend)?
+            } else {
+                bin.variant(self.clip_mask, slots)?
             }
-            (src.samplers, (!bin.gather.is_empty()).then(|| src.bindings))
+        };
+        let mut locations = bin.locations;
+        let mut all_locations = bin.all_locations;
+        let (mut values, samplers, bindings) = if program.uniform_words() == 0
+            && program.sampler_count() == 0
+            && bin.gather.is_empty()
+            && alpha.is_none()
+        {
+            (take_values_buf(0)?, Default::default(), None)
+        } else {
+            enum SpecCapture {
+                Ready(Vec<f32>, [i32; 8], Option<[u32; 24]>, SpecVariant),
+                Raw(Vec<f32>, [i32; 8], Option<[u32; 24]>, Option<u8>),
+            }
+            let captured = {
+                let src = lock(&bin.values);
+                let mask = if can_spec {
+                    let mut m = 0u8;
+                    let mut ok = true;
+                    for (i, g) in base_guards.iter().enumerate() {
+                        if let Some(&v) = src.numeric.get(usize::from(g.word)) {
+                            if g.eval(v) {
+                                m |= 1u8 << i;
+                            }
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    ok.then_some(m)
+                } else {
+                    None
+                };
+                if let Some(m) = mask
+                    && let Some(cached) = bin.try_cached_specialize(m)
+                {
+                    if let Some(sv) = cached {
+                        let mut sv_vals = take_values_buf(sv.word_map.len())?;
+                        for &w in sv.word_map.iter() {
+                            sv_vals.push(src.numeric[usize::from(w)]);
+                        }
+                        let mut mapped_samplers = [0i32; 8];
+                        for si in 0..sv.program.sampler_count() {
+                            mapped_samplers[si] = src.samplers[usize::from(sv.sampler_map[si])];
+                        }
+                        SpecCapture::Ready(
+                            sv_vals,
+                            mapped_samplers,
+                            (!bin.gather.is_empty()).then(|| src.bindings),
+                            sv,
+                        )
+                    } else {
+                        let mut v = take_values_buf(program.uniform_words())?;
+                        v.extend_from_slice(&src.numeric);
+                        SpecCapture::Raw(
+                            v,
+                            src.samplers,
+                            (!bin.gather.is_empty()).then(|| src.bindings),
+                            None,
+                        )
+                    }
+                } else {
+                    let mut v = take_values_buf(program.uniform_words())?;
+                    v.extend_from_slice(&src.numeric);
+                    if alpha.is_some() {
+                        v.push(self.legacy.alpha.reference);
+                    }
+                    SpecCapture::Raw(
+                        v,
+                        src.samplers,
+                        (!bin.gather.is_empty()).then(|| src.bindings),
+                        mask,
+                    )
+                }
+            };
+            match captured {
+                SpecCapture::Ready(sv_vals, mapped_samplers, raw_bindings, sv) => {
+                    locations = sv.locations;
+                    all_locations = sv.all_locations;
+                    program = sv.program;
+                    (sv_vals, mapped_samplers, raw_bindings)
+                }
+                SpecCapture::Raw(raw_values, raw_samplers, raw_bindings, spec_mask) => {
+                    if let Some(m) = spec_mask
+                        && let Some(sv) = bin.specialize(m)
+                    {
+                        let mut sv_vals = take_values_buf(sv.word_map.len())?;
+                        for &w in sv.word_map.iter() {
+                            sv_vals.push(raw_values[usize::from(w)]);
+                        }
+                        let mut mapped_samplers = [0i32; 8];
+                        for si in 0..sv.program.sampler_count() {
+                            mapped_samplers[si] = raw_samplers[usize::from(sv.sampler_map[si])];
+                        }
+                        locations = sv.locations;
+                        all_locations = sv.all_locations;
+                        program = sv.program;
+                        (sv_vals, mapped_samplers, raw_bindings)
+                    } else {
+                        (raw_values, raw_samplers, raw_bindings)
+                    }
+                }
+            }
         };
         let sampler = samplers[0];
         let other = samplers[1];
@@ -1396,6 +1696,17 @@ impl Binding {
                 .ok_or(INVALID_OPERATION)?
                 .copy_from_slice(&self.legacy.model_view_projection());
         }
+        let capture_unit = |unit: i32, kind: g31_compiler::graphics::SamplerKind| -> Result<super::texture::Sample> {
+            if kind == g31_compiler::graphics::SamplerKind::Tex2D {
+                let pend = super::vertex::handoff::pending(self);
+                if let Some(sample) = self.textures.capture_tex2d_or_sync(unit, pend)? {
+                    return Ok(sample);
+                }
+                super::vertex::handoff::wait_mip_sync(self)?;
+                return self.textures.capture(unit);
+            }
+            self.textures.capture_kind(unit, kind)
+        };
         let (texture, texel_extent) = if discard || program.sampler().is_none() {
             (None, None)
         } else if program.size_only() {
@@ -1409,11 +1720,7 @@ impl Binding {
                 let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
                 super::texture::capture_texels(self, sampler, class)?
             } else {
-                let kind0 = program.sampler_kind(0);
-                if kind0 == g31_compiler::graphics::SamplerKind::Tex2D {
-                    super::vertex::handoff::before_sample(self, sampler)?;
-                }
-                self.textures.capture_kind(sampler, kind0)?
+                capture_unit(sampler, program.sampler_kind(0))?
             };
             (Some(image), None)
         } else {
@@ -1422,30 +1729,22 @@ impl Binding {
         // Capture both levels and sampler parameters at the same draw
         // boundary. Later active-unit and uniform changes cannot redirect it.
         let second_texture = if !discard && program.sampler_count() >= 2 {
-            let kind1 = program.sampler_kind(1);
-            if kind1 == g31_compiler::graphics::SamplerKind::Tex2D {
-                super::vertex::handoff::before_sample(self, other)?;
-            }
-            Some(Box::new(self.textures.capture_kind(other, kind1)?))
+            Some(Box::new(capture_unit(other, program.sampler_kind(1))?))
         } else {
             None
         };
         let mut extra_textures = Vec::new();
         if !discard && program.sampler_count() > 2 {
             for (offset, &unit) in samplers[2..program.sampler_count()].iter().enumerate() {
-                let kind = program.sampler_kind(2 + offset);
-                if kind == g31_compiler::graphics::SamplerKind::Tex2D {
-                    super::vertex::handoff::before_sample(self, unit)?;
-                }
-                extra_textures.push(self.textures.capture_kind(unit, kind)?);
+                extra_textures.push(capture_unit(unit, program.sampler_kind(2 + offset))?);
             }
         }
         Ok(Recorded {
             second_texture,
             extra_textures,
             program,
-            locations: bin.locations,
-            all_locations: bin.all_locations,
+            locations,
+            all_locations,
             values,
             texture,
             texel_extent,

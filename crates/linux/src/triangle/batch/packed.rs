@@ -151,6 +151,54 @@ impl Device {
         )
     }
 
+}
+
+/// Cached fullscreen `Inputs::Quad` program that copies an attachment load view.
+pub fn color_preload_program() -> io::Result<&'static Program> {
+    pass::copy_uv_shader()
+}
+
+/// Cached fullscreen `Inputs::Quad` program that writes a solid clear color.
+pub fn clear_quad_program() -> io::Result<&'static Program> {
+    pass::clear_uv_shader()
+}
+
+/// Cached fullscreen `Inputs::Quad` program that restores depth-only D24S8.
+pub fn depth_only_restore_program() -> io::Result<&'static Program> {
+    pass::depth_only_restore_uv_shader()
+}
+
+/// Cached fullscreen `Inputs::Quad` program that restores full depth+stencil D24S8.
+pub fn depth_restore_program() -> io::Result<&'static Program> {
+    pass::restore_uv_shader()
+}
+
+/// Submission toggles for packed list batches.
+#[derive(Clone, Copy, Debug)]
+pub struct ListSubmitOpts {
+    pub store_zs: bool,
+    pub allow_crc: bool,
+}
+
+impl Default for ListSubmitOpts {
+    fn default() -> Self {
+        Self {
+            store_zs: true,
+            allow_crc: true,
+        }
+    }
+}
+
+impl Device {
+    /// Build a depth-pair `SampledImage` for in-pass depth-only restore.
+    pub fn depth_restore_view(
+        &self,
+        depth: &DepthStencil<'_>,
+        size: [u32; 2],
+    ) -> io::Result<crate::SampledImage> {
+        self.depth_pair(depth.buffer, 0, size, depth.stride)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn submit_lists_deferred_waits(
         &self,
@@ -163,6 +211,34 @@ impl Device {
         fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
         owned_writes: &[crate::ImageWrite],
         deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
+    ) -> io::Result<Fence> {
+        self.submit_lists_deferred_waits_opts(
+            batch,
+            dst,
+            offset,
+            depth,
+            inputs,
+            fs_waits,
+            fs_wait_fn,
+            owned_writes,
+            deferred_owned,
+            ListSubmitOpts::default(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_lists_deferred_waits_opts(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
+        owned_writes: &[crate::ImageWrite],
+        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
+        opts: ListSubmitOpts,
     ) -> io::Result<Fence> {
         if (dst.bgra && super::strict_audit())
             || dst.size != batch.size
@@ -217,6 +293,8 @@ impl Device {
         plan.deferred_owned = deferred_owned;
         plan.output_offset = offset;
         plan.depth = depth.map(DepthInfo::from);
+        plan.store_zs = opts.store_zs;
+        plan.allow_crc = opts.allow_crc;
         self.submit_plan(plan, &draws, dst.buffer, depth, inputs, None)
             .map(|s| s.finish)
     }
@@ -229,7 +307,7 @@ mod arrays;
 use arrays::Group;
 pub use arrays::{PreparedLists, TriangleArrays};
 mod general;
-pub use general::GeneralMesh;
+pub use general::{GeneralMesh, RawAttrFmt, RawAttrSpec, RawMesh};
 mod heap;
 mod indexed;
 pub(super) mod trace;
@@ -535,7 +613,7 @@ impl UploadRanges {
         self.copy(dst, headers, lists.staged_bytes());
         for &(at, block_idx, length) in &self.inline_spans[..self.inline_count] {
             if let Some(mesh) = lists.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) {
-                dst[at..at + length].copy_from_slice(&mesh.staged()[..length]);
+                let _ = mesh.write_payload_into(&mut dst[at..at + length]);
             }
         }
     }
@@ -584,7 +662,7 @@ impl Lists {
                     .inline_meshes
                     .get(block_idx)
                     .and_then(|o| o.as_ref())
-                    .map_or(0, |m| m.staged().len());
+                    .map_or(0, |m| m.bytes());
                 if length > block.bytes()? || length > staged_len {
                     return Err(invalid("general vertex upload exceeds its arena"));
                 }
@@ -619,16 +697,17 @@ impl Lists {
                     continue;
                 }
                 let length = layout.input_bytes();
-                let staged = self
+                let Some(mesh) = self
                     .inline_meshes
                     .get(block_idx)
                     .and_then(|o| o.as_ref())
-                    .map(|m| m.staged())
-                    .unwrap_or(&[]);
-                if length > block.bytes()? || length > staged.len() {
+                else {
+                    return Err(invalid("missing inline general mesh"));
+                };
+                if length > block.bytes()? || length > mesh.bytes() {
                     return Err(invalid("general vertex upload exceeds its arena"));
                 }
-                dst[block.start..block.start + length].copy_from_slice(&staged[..length]);
+                mesh.write_payload_into(&mut dst[block.start..block.start + length])?;
                 continue;
             }
             let length = if let Some(layout) = block.native {
@@ -742,7 +821,8 @@ pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
 fn compatible(p: &Program) -> bool {
     Inputs::for_program(p).is_some()
         && !p.buffer_sampler()
-        && p.output_mask() == 1
+        && ((p.output_mask() == 1 && !p.restores_depth())
+            || (!super::strict_audit() && p.output_mask() == 0 && p.restores_depth()))
         && !p.dual_source()
         && !p.vertex_only()
         && !p.polygon_input()
@@ -751,7 +831,6 @@ fn compatible(p: &Program) -> bool {
         && p.clip_distance_mask() == 0
         && (p.flat_mask() == 0 || (p.is_general() && !super::strict_audit()))
         && (!p.may_discard() || (p.is_general() && !super::strict_audit()))
-        && !p.restores_depth()
         && !p.reads_instance_id()
         && !p.reads_primitive_id()
         && p.flat_integer_attribute().is_none()
@@ -924,7 +1003,7 @@ fn pack<'a>(
             || first.texture.is_some() != p.needs_sampled_image()
             || first
                 .texture
-                .is_some_and(|s| s.attachment_load || s.info.texels().is_some())
+                .is_some_and(|s| (s.attachment_load && super::strict_audit()) || s.info.texels().is_some())
             || !prim_ok
             || (state.position_w.is_some() && !p.is_general())
             || state.flat_integer.is_some()

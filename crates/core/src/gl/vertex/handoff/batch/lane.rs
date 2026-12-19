@@ -324,6 +324,7 @@ impl Lane {
             leases_transferred: false,
             deferred_write: false,
             held_deferred_steal: false,
+            superseded: false,
         })
     }
 }

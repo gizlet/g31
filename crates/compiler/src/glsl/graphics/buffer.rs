@@ -168,16 +168,20 @@ impl Reader<'_> {
             self.p.push(Expr::FMul(rcp, guard), line)?
         };
         let one_u = self.p.push(Expr::Literal(Type::U32, 1), line)?;
+        let mut exact_uf_q0f = None;
         let q0 = if const_d {
             // db >= 3 here, so u * inv_d < 2^32 / 3 < 2^31 — no u32 overflow.
+            // Prefer `signed: true` when `u` fits in `0..=i32::MAX` so `u_f`
+            // CSEs with `float(i)` on signed loop counters.
             let u_f = self.p.push(
                 Expr::IntegerToFloat {
                     input: u,
-                    signed: false,
+                    signed: 0 <= u_lo && u_hi <= i32::MAX as i64,
                 },
                 line,
             )?;
             let q0_f = self.p.push(Expr::FMul(u_f, inv_d), line)?;
+            exact_uf_q0f = Some((u_f, q0_f));
             self.p.push(
                 Expr::FloatToInt {
                     input: q0_f,
@@ -205,6 +209,32 @@ impl Reader<'_> {
             self.p
                 .push(Expr::Bitwise(Bitwise::Shl, q0_half, one_u), line)?
         };
+        if exact_inv.is_some()
+            && let Some((u_f, q0_f)) = exact_uf_q0f
+            && let Expr::Literal(_, db) = self.p.nodes[d]
+            && db < (1 << 20)
+            && 0 <= u_lo
+            && u_hi < (1 << 24)
+        {
+            // Both `u` and `db` are exact f32 integers and `exact_inv` gives
+            // `floor(u_f * inv_d) == u / db`, so `u_f - db * floor(q0_f)` is
+            // the exact integer remainder in `[0, db)` (avoiding `F32_TO_U32`
+            // + `IMul` + `ISub` when only `%` is live, and matching `opt`'s
+            // direct float equality fold on `rem == k`).
+            let d_f = self
+                .p
+                .push(Expr::Literal(Type::F32, (db as f32).to_bits()), line)?;
+            let q_fl = self.p.push(Expr::Floor(q0_f), line)?;
+            let r_f = self.p.push(Expr::FNma(d_f, q_fl, u_f), line)?;
+            let r1 = self.p.push(
+                Expr::FloatToInt {
+                    input: r_f,
+                    signed: false,
+                },
+                line,
+            )?;
+            return Ok((q0, r1));
+        }
         let p0 = self.p.push(Expr::IMul(q0, d), line)?;
         let r1 = self.p.push(Expr::ISub(u, p0), line)?;
         if exact_inv.is_some() {

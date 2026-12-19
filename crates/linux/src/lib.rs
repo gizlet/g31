@@ -49,8 +49,11 @@ pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
     BatchDraw, BatchPool, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,
-    MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
-    MeshFrame, OpaqueBudget, PackedClearOp, PreparedLists, TriangleArrays, is_packable_draw,
+    RawAttrFmt, RawAttrSpec, RawMesh,
+    ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
+    MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedLists, TriangleArrays,
+    clear_quad_program, color_preload_program, depth_only_restore_program, depth_restore_program,
+    is_packable_draw,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{
@@ -64,7 +67,7 @@ pub use triangle::pass::{
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
     BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, texture_bytes,
-    utiled_texture_bytes, validate_mips,
+    afbc_texture_bytes, utiled_texture_bytes, validate_mips,
 };
 pub use triangle::vertices::{PreparedIndirectGroup, VertexBatch, validate_gles_indirect};
 pub use triangle::{MarkedTriangle, TriangleCode, TriangleTiming};
@@ -158,6 +161,10 @@ struct Render {
     image_scratch: Arc<std::sync::atomic::AtomicUsize>,
     progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
     syncobj_pool: std::sync::Mutex<Vec<u32>>,
+    /// Up to 3 active fragment-chain tips used to gate JS1 submissions onto an
+    /// earlier JS0 completion so Panfrost `mmu->as_count` stays `<= 3` (avoiding
+    /// `panfrost_mmu_as_get` `WARN_ON` while keeping JS0 and JS1 overlapped).
+    slot_gate: submit::SlotGate,
     mesh_arena: std::sync::Mutex<Vec<MeshSlab>>,
     linear_scratch: std::sync::Mutex<Option<Buffer>>,
     linear_pool: std::sync::OnceLock<BatchPool>,
@@ -214,6 +221,7 @@ impl Device {
                         image_scratch: Default::default(),
                         progress: Default::default(),
                         syncobj_pool: Default::default(),
+                        slot_gate: Default::default(),
                         mesh_arena: Default::default(),
                         linear_scratch: Default::default(),
                         linear_pool: std::sync::OnceLock::new(),

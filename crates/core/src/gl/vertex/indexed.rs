@@ -394,10 +394,38 @@ impl GeneralCapture {
         Some(tris)
     }
 
-    pub(super) fn enqueue(self, c: &mut Binding, state: Recorded) -> Result<()> {
+    pub(super) fn for_each_xyz(
+        &self,
+        slot: usize,
+        max_tris: usize,
+        mut f: impl FnMut([f32; 3]) -> bool,
+    ) -> bool {
+        let tris = self.mesh.triangles();
+        if tris == 0
+            || tris > max_tris
+            || self.mesh.instances() > 1
+            || slot >= usize::from(self.mesh.attrs())
+        {
+            return false;
+        }
+        for ti in 0..tris {
+            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            for &v in &verts {
+                let p = self.read_vec4(v, inst, slot);
+                if !f([p[0], p[1], p[2]]) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn enqueue(self, c: &mut Binding, state: Recorded, admitted: bool) -> Result<()> {
         let tris = self.mesh.triangles();
         let per_instance = tris / self.mesh.instances().max(1);
-        admit(c, tris)?;
+        if !admitted {
+            admit(c, tris)?;
+        }
         let active = c.frames.draw_slots() & state.program.output_mask();
         let raster = c
             .raster

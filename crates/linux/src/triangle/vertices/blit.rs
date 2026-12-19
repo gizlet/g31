@@ -9,12 +9,16 @@ fn shader() -> io::Result<&'static Program> {
     if let Some(p) = COPY.get() {
         return Ok(p);
     }
-    let vs=graphics::compile_uv_vertex(
+    let mut vs=graphics::compile_uv_vertex(
         "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}"
     ).map_err(io::Error::other)?;
-    let fs=graphics::compile_sampled_fragment(
+    let mut fs=graphics::compile_sampled_fragment(
         "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D image; layout(location=0) out vec4 result;void main(){result=texture(image,uv);}"
     ).map_err(io::Error::other)?;
+    if !crate::triangle::batch::strict_audit() {
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+    }
     let p = graphics::link(&vs, &fs).map_err(io::Error::other)?;
     Ok(COPY.get_or_init(|| p))
 }

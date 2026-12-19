@@ -301,6 +301,10 @@ pub(super) fn raster_ready(c: &mut Binding) -> Result<bool> {
 }
 
 pub(super) fn progress(c: &mut Binding, all: bool) -> Result<()> {
+    if all && super::drain_server_waits(c).is_err() {
+        super::lose(c);
+        return Err(CONTEXT_LOST);
+    }
     super::handoff::ready(c, all)?;
     progress_storage_only(c, all)
 }
@@ -329,7 +333,22 @@ pub(in crate::gl) fn retire_images(c: &mut Binding) {
 }
 
 pub(in crate::gl) extern "C" fn finish() -> u32 {
-    current(|c| Ok(progress(c, true).err().unwrap_or(0)))
+    let t0 = super::handoff::trace_pp_win().then(std::time::Instant::now);
+    let mut dbg = (0usize, false, false);
+    let rc = current(|c| {
+        if t0.is_some() {
+            dbg = (super::handoff::trace_dlen(c), super::has_work(c), false);
+        }
+        Ok(progress(c, true).err().unwrap_or(0))
+    });
+    if let Some(t) = t0 {
+        let us = t.elapsed().as_micros() as u64;
+        super::handoff::trace_pp_add(4, us);
+        if us >= 1000 {
+            eprintln!("TR_FIN us={us} dlen={} hw={} fbo={}", dbg.0, dbg.1, dbg.2);
+        }
+    }
+    rc
 }
 
 fn bind(target: u32, index: u32, name: u32, range: Option<(isize, isize)>) {

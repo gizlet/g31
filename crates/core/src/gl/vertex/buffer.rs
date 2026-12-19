@@ -23,6 +23,7 @@ pub(super) fn any_mapped() -> bool {
 
 pub(super) struct Mapping {
     staging: Vec<u8>,
+    budget_len: usize,
     start: usize,
     offset: usize,
     len: usize,
@@ -32,7 +33,7 @@ pub(super) struct Mapping {
 impl Drop for Mapping {
     fn drop(&mut self) {
         MAPPED_BUFFERS.fetch_sub(1, Ordering::AcqRel);
-        self.budget.fetch_sub(self.staging.len(), Ordering::AcqRel);
+        self.budget.fetch_sub(self.budget_len, Ordering::AcqRel);
     }
 }
 fn range(offset: isize, len: isize, capacity: usize) -> Result<Range<usize>> {
@@ -46,7 +47,7 @@ fn range(offset: isize, len: isize, capacity: usize) -> Result<Range<usize>> {
 }
 
 impl Mapping {
-    fn new(store: &Bytes, r: Range<usize>, access: u32) -> Result<Self> {
+    fn new(store: &mut Bytes, r: Range<usize>, access: u32) -> Result<Self> {
         if access
             & !(READ | WRITE | INVALIDATE_RANGE | INVALIDATE_BUFFER | EXPLICIT | UNSYNCHRONIZED)
             != 0
@@ -71,12 +72,23 @@ impl Mapping {
                 n.checked_add(size).filter(|&total| total <= LIMIT)
             })
             .map_err(|_| OUT_OF_MEMORY)?;
-        let mut staging = Vec::new();
-        if staging.try_reserve_exact(size).is_err() {
-            budget.fetch_sub(size, Ordering::AcqRel);
-            return Err(OUT_OF_MEMORY);
+        // Reuse this buffer's own staging allocation across map/unmap cycles
+        // to avoid per-frame mmap/munmap + demand-zero page faults while never
+        // exposing bytes from another buffer.
+        let mut staging = std::mem::take(&mut store.cached_staging);
+        if staging.capacity() < size {
+            let need = size - staging.len();
+            if staging.try_reserve_exact(need).is_err() {
+                budget.fetch_sub(size, Ordering::AcqRel);
+                store.cached_staging = staging;
+                return Err(OUT_OF_MEMORY);
+            }
         }
-        staging.resize(size, 0);
+        if staging.len() < size {
+            staging.resize(size, 0);
+        } else {
+            staging.truncate(size);
+        }
         let start = r.start.wrapping_sub(staging.as_ptr() as usize) & 63;
         if access & (INVALIDATE_RANGE | INVALIDATE_BUFFER) == 0 {
             staging[start..start + r.len()].copy_from_slice(&store.data[r.clone()]);
@@ -84,6 +96,7 @@ impl Mapping {
         MAPPED_BUFFERS.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             staging,
+            budget_len: size,
             start,
             offset: r.start,
             len: r.len(),
@@ -102,10 +115,21 @@ impl Mapping {
 
 impl Bytes {
     pub(super) fn unmap(&mut self) -> Result<()> {
-        let map = self.mapping.take().ok_or(INVALID_OPERATION)?;
+        const MAX_CACHED_STAGING: usize = 8 << 20;
+        let mut map = self.mapping.take().ok_or(INVALID_OPERATION)?;
         if map.access & (WRITE | EXPLICIT) == WRITE {
-            map.publish(&mut self.data, 0..map.len);
+            if map.offset == 0 && map.len == self.data.len() && map.start == 0 {
+                map.staging.truncate(map.len);
+                std::mem::swap(&mut self.data, &mut map.staging);
+            } else {
+                map.publish(&mut self.data, 0..map.len);
+            }
             self.bump();
+        }
+        if map.staging.capacity() <= MAX_CACHED_STAGING
+            && map.staging.capacity() > self.cached_staging.capacity()
+        {
+            self.cached_staging = std::mem::take(&mut map.staging);
         }
         Ok(())
     }
@@ -133,15 +157,21 @@ fn bound(c: &mut Binding, target: u32) -> Result<Store> {
 }
 
 extern "C" fn map_range(target: u32, offset: isize, len: isize, flags: u32) -> Handle {
-    command(|c| {
+    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
+    let h = command(|c| {
         let store = bound(c, target)?;
         let mut data = lock(&store);
         let r = range(offset, len, data.data.len())?;
         data.map(r, flags)
-    })
+    });
+    if let Some(t) = t0 {
+        handoff::trace_pp_add(12, t.elapsed().as_micros() as u64);
+    }
+    h
 }
 extern "C" fn map(target: u32, access: u32) -> Handle {
-    command(|c| {
+    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
+    let h = command(|c| {
         let flags = match access {
             READ_ONLY if c.client == Client::Desktop => READ,
             READ_WRITE if c.client == Client::Desktop => READ | WRITE,
@@ -152,14 +182,23 @@ extern "C" fn map(target: u32, access: u32) -> Handle {
         let mut b = lock(&store);
         let n = b.data.len();
         b.map(0..n, flags)
-    })
+    });
+    if let Some(t) = t0 {
+        handoff::trace_pp_add(12, t.elapsed().as_micros() as u64);
+    }
+    h
 }
 extern "C" fn unmap(target: u32) -> u8 {
-    command(|c| {
+    let t0 = handoff::trace_pp_win().then(std::time::Instant::now);
+    let ok = command(|c| {
         let store = bound(c, target)?;
         lock(&store).unmap()?;
         Ok(1)
-    })
+    });
+    if let Some(t) = t0 {
+        handoff::trace_pp_add(13, t.elapsed().as_micros() as u64);
+    }
+    ok
 }
 
 extern "C" fn flush_range(target: u32, offset: isize, len: isize) {

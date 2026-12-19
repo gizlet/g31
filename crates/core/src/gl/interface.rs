@@ -143,7 +143,16 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
         .enumerate()
         .map(|(index, u)| Variable {
             name: &u.name,
-            ty: float_type(u.components),
+            ty: match u.scalar {
+                g31_compiler::graphics::blocks::Scalar::Float => float_type(u.components),
+                g31_compiler::graphics::blocks::Scalar::Int if (1..=4).contains(&u.components) => {
+                    [0x1404, 0x8b53, 0x8b54, 0x8b55][usize::from(u.components - 1)]
+                }
+                g31_compiler::graphics::blocks::Scalar::Uint if (1..=4).contains(&u.components) => {
+                    [0x1405, 0x8dc6, 0x8dc7, 0x8dc8][usize::from(u.components - 1)]
+                }
+                _ => float_type(u.components),
+            },
             index,
         })
         .chain((0..p.sampler_count()).filter_map(|i| {

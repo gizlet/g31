@@ -114,7 +114,7 @@ impl<'a> Side<'a> {
                     size,
                     samples,
                     color: if color == 0x1908 { RGBA8 } else { color },
-                    depth: f.depth.as_ref().map_or(0, |b| lock(b).format),
+                    depth: f.depth.as_ref().map_or(0, Attachment::zs_format),
                     stencil: f.stencil.is_some(),
                     top_down: false,
                 })
@@ -139,14 +139,12 @@ impl<'a> Side<'a> {
                 }
             }
             .local(d)?,
-            Self::Object(f) if zs => {
-                let object = f
-                    .depth
-                    .as_ref()
-                    .or(f.stencil.as_ref())
-                    .ok_or(INVALID_FRAMEBUFFER)?;
-                Attachment::Buffer(object.clone()).resolve(d)?
-            }
+            Self::Object(f) if zs => f
+                .depth
+                .as_ref()
+                .or(f.stencil.as_ref())
+                .ok_or(INVALID_FRAMEBUFFER)?
+                .resolve_depth(d)?,
             Self::Object(f) => match Self::attachment(f, slot).ok_or(INVALID_FRAMEBUFFER)? {
                 Attachment::Texture(t, level) if slot.is_none() => {
                     texture::blit_source(t, *level, d)?
@@ -173,7 +171,7 @@ impl<'a> Side<'a> {
             (Self::Object(a), Self::Object(b)) if slot.is_none() => {
                 let left = a.depth.as_ref().or(a.stencil.as_ref());
                 let right = b.depth.as_ref().or(b.stencil.as_ref());
-                left.zip(right).is_some_and(|(x, y)| Arc::ptr_eq(x, y))
+                left.zip(right).is_some_and(|(x, y)| x.same_image(y))
             }
             (Self::Object(a), Self::Object(b)) => a
                 .read_attachment()
@@ -343,14 +341,18 @@ fn deferred_blit_program() -> Result<Arc<g31_compiler::graphics::Program>> {
     if let Some(p) = PROG.get() {
         return Ok(p.clone());
     }
-    let vertex = g31_compiler::graphics::compile_uv_vertex(
+    let mut vertex = g31_compiler::graphics::compile_uv_vertex(
         "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
     )
     .map_err(|_| INVALID_OPERATION)?;
-    let fragment = g31_compiler::graphics::compile_sampled_fragment(
+    let mut fragment = g31_compiler::graphics::compile_sampled_fragment(
         "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 dst0; void main(){dst0=texture(source,uv);}",
     )
     .map_err(|_| INVALID_OPERATION)?;
+    if !cfg!(any(test, debug_assertions)) {
+        vertex.enable_fast_opt();
+        fragment.enable_fast_opt();
+    }
     let linked = g31_compiler::graphics::link(&vertex, &fragment).map_err(|_| INVALID_OPERATION)?;
     Ok(PROG.get_or_init(|| Arc::new(linked)).clone())
 }

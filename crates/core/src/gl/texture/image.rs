@@ -393,9 +393,14 @@ pub(super) fn seed_word(device: &Device, level: &Level, dst: &Plane) -> Result<(
                     INVALID_OPERATION
                 }
             })?;
-        fence
+        let t0 = crate::gl::vertex::handoff::trace_pp_win().then(std::time::Instant::now);
+        let r = fence
             .wait(std::time::Duration::from_secs(5))
-            .map_err(|_| 0x507u32)
+            .map_err(|_| 0x507u32);
+        if let Some(t) = t0 {
+            crate::gl::vertex::handoff::trace_pp_add(7, t.elapsed().as_micros() as u64);
+        }
+        r
     } else if matches!(level.source, Source::Owned(_)) {
         copy::seed(device, level, dst)
     } else {

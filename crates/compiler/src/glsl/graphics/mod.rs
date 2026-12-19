@@ -20,7 +20,8 @@ mod spirv_glsl;
 mod targets;
 pub use emit::{
     AlphaTest, DrawParameters, FeedbackOutput, FeedbackProgram, FeedbackVarying, PolygonProgram,
-    Program, Uniform, clear_target, copy_target, depth_only_restore, depth_restore, link,
+    Program, Uniform, UniformGuard, clear_target, copy_target, depth_only_restore, depth_only_restore_uv,
+    depth_restore, depth_restore_uv, link,
     link_evaluation, link_geometry, link_with_broadcast, link_with_clip_distances,
     link_with_feedback, link_with_indexed_targets, link_with_targets,
 };
@@ -197,6 +198,7 @@ pub struct Shader<'a> {
     staged_tint: bool,
     mesh_alu: bool,
     fast_opt: bool,
+    uniform_guard_specs: Vec<(u8, u8, u32, bool, bool)>,
     disable_fp16_blend: bool,
     fragment_alu: FragmentAlu,
     sample_alu: SampleAlu,
@@ -204,6 +206,7 @@ pub struct Shader<'a> {
     trig: Option<TrigTable>,
     trig_ops: Vec<(usize, usize, bool)>,
     point_size: Option<usize>,
+    frag_depth: Option<usize>,
     sample_point: bool,
     varying: Option<Value>,
     sampler: Option<&'a str>,
@@ -252,6 +255,12 @@ impl Shader<'_> {
         if self.language != Language::Spirv {
             self.fast_opt = true;
         }
+    }
+
+    /// Pin canonical uniform comparison nodes `(slot, cmp, rhs_bits, rhs_on_left)`
+    /// to constant `1.0` (`taken == true`) or `0.0` before re-optimizing in `link_general`.
+    pub fn set_uniform_guard_specs(&mut self, specs: Vec<(u8, u8, u32, bool, bool)>) {
+        self.uniform_guard_specs = specs;
     }
 
     /// Opt in to single-tuple FP32 forwarding for pure GLSL fragments.
@@ -395,6 +404,7 @@ struct Reader<'a> {
     general_attrs: Vec<(Decl<'a>, Option<u8>)>,
     general_varyings_in: Vec<(Decl<'a>, Class)>,
     general_varyings_out: Vec<(Decl<'a>, Class, Option<Value>)>,
+    general_out_values: Vec<(&'a str, Value)>,
     general_samplers: Vec<(&'a str, SamplerKind)>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
     general_ubo_members: Vec<blocks::GeneralMember>,
@@ -1492,6 +1502,7 @@ impl<'a> Reader<'a> {
             staged_tint: false,
             mesh_alu: false,
             fast_opt: false,
+            uniform_guard_specs: Vec::new(),
             disable_fp16_blend: false,
             fragment_alu: FragmentAlu::default(),
             sample_alu: SampleAlu::default(),
@@ -1499,6 +1510,7 @@ impl<'a> Reader<'a> {
             trig: None,
             trig_ops: self.trig_ops,
             point_size: point_size.map(|v| v.idx[0]),
+            frag_depth: None,
             sample_point: self.sample_point,
             varying,
             sampler: self.sampler,
@@ -1590,11 +1602,17 @@ fn preamble(stage: Stage, source: &str, allow_numeric: bool) -> Result<(Parser<'
     if p.tokens[p.at - 1].line != first || p.current().line == first {
         return Err(error(first, "malformed version directive"));
     }
+    let _ = allow_numeric;
+    let (is_es, ver_num) = match language {
+        Language::Es(v) => (true, v),
+        Language::Desktop(v) => (false, v),
+        Language::Spirv => (false, 310),
+    };
     directives::apply(
         &mut p,
-        source,
-        stage == Stage::Fragment && matches!(language, Language::Es(_)),
-        allow_numeric,
+        ver_num,
+        is_es,
+        stage == Stage::Fragment && is_es,
     )?;
     Ok((p, language))
 }
@@ -1707,6 +1725,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         general_attrs: Vec::new(),
         general_varyings_in: Vec::new(),
         general_varyings_out: Vec::new(),
+        general_out_values: Vec::new(),
         general_samplers: Vec::new(),
         general_uniforms: Vec::new(),
         general_ubo_members: Vec::new(),

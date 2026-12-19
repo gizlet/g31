@@ -609,15 +609,39 @@ impl RecordedPass {
         for d in &self.draws {
             let p = d.pipeline.upgrade().ok_or(Error::StaleObject)?;
             let pinfo = &p.program.info;
+            let mut set_mask = 0u32;
+            for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
+                if (u.set as usize) >= d.sets.len() || (u.set as usize) >= 32 {
+                    return Err(Error::StaleObject);
+                }
+                set_mask |= 1u32 << u.set;
+            }
+            for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
+                if (s.img_set as usize) >= d.sets.len() || (s.img_set as usize) >= 32 {
+                    return Err(Error::StaleObject);
+                }
+                set_mask |= 1u32 << s.img_set;
+                if s.has_sampler != 0 {
+                    if (s.smp_set as usize) >= d.sets.len() || (s.smp_set as usize) >= 32 {
+                        return Err(Error::StaleObject);
+                    }
+                    set_mask |= 1u32 << s.smp_set;
+                }
+            }
+            let mut locked: [Option<binding::LockedBound<'_>>; crate::device::pipeline::MAX_SETS] =
+                std::array::from_fn(|_| None);
+            for (si, slot) in locked.iter_mut().enumerate() {
+                if set_mask & (1u32 << si) != 0 {
+                    let bound = d.sets[si].as_ref().ok_or(Error::StaleObject)?;
+                    *slot = Some(bound.lock_for(&p.layout, si).map_err(|_| Error::StaleObject)?);
+                }
+            }
             let mut ubos = Vec::with_capacity(pinfo.ubo_count as usize);
             for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
-                let bound = d
-                    .sets
-                    .get(u.set as usize)
-                    .and_then(Option::as_ref)
-                    .ok_or(Error::StaleObject)?;
-                let view = bound
-                    .uniform_buffer(&p.layout, u.set as usize, u.binding)
+                let view = locked[u.set as usize]
+                    .as_ref()
+                    .unwrap()
+                    .uniform_buffer(u.binding)
                     .map_err(|_| Error::StaleObject)?;
                 ubos.push(ResolvedUbo {
                     set: u.set,
@@ -628,32 +652,29 @@ impl RecordedPass {
                 });
             }
             let mut textures = Vec::with_capacity(pinfo.sampler_count as usize);
+            let mut last_smp: Option<(u32, u32, super::super::sampling::Settings)> = None;
             for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
-                let ibound = d
-                    .sets
-                    .get(s.img_set as usize)
-                    .and_then(Option::as_ref)
-                    .ok_or(Error::StaleObject)?;
-                let (view, layout) = ibound
-                    .image_view(&p.layout, s.img_set as usize, s.img_binding)
+                let (view, layout) = locked[s.img_set as usize]
+                    .as_ref()
+                    .unwrap()
+                    .image_view(s.img_binding)
                     .map_err(|_| Error::StaleObject)?;
                 let image = view.sample_vk(p.device).map_err(|_| Error::StaleObject)?;
                 let sampler = if s.has_sampler != 0 {
-                    let sbound = d
-                        .sets
-                        .get(s.smp_set as usize)
-                        .and_then(Option::as_ref)
-                        .ok_or(Error::StaleObject)?;
-                    Some(
-                        sbound
-                            .sampler_settings(
-                                &p.layout,
-                                s.smp_set as usize,
-                                s.smp_binding,
-                                p.device,
-                            )
-                            .map_err(|_| Error::StaleObject)?,
-                    )
+                    if let Some((ps, pb, settings)) = last_smp
+                        && ps == s.smp_set
+                        && pb == s.smp_binding
+                    {
+                        Some(settings)
+                    } else {
+                        let settings = locked[s.smp_set as usize]
+                            .as_ref()
+                            .unwrap()
+                            .sampler_settings(s.smp_binding, p.device)
+                            .map_err(|_| Error::StaleObject)?;
+                        last_smp = Some((s.smp_set, s.smp_binding, settings));
+                        Some(settings)
+                    }
                 } else {
                     None
                 };
@@ -664,6 +685,7 @@ impl RecordedPass {
                     sampler,
                 });
             }
+            drop(locked);
             let mut vbs = Vec::with_capacity(p.bindings.len());
             for &bi in &p.bindings {
                 let rv = d

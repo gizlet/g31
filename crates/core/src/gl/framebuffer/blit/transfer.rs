@@ -26,9 +26,14 @@ fn error(e: io::Error) -> u32 {
 fn wait(result: io::Result<Fence>) -> Result<()> {
     // An error after admission cannot be replayed safely. No partial
     // transfer may become a later source through a successful write lease.
-    result
+    let t0 = crate::gl::vertex::handoff::trace_pp_win().then(std::time::Instant::now);
+    let r = result
         .and_then(|f| f.wait(Duration::from_secs(5)))
-        .map_err(|_| LOST)
+        .map_err(|_| LOST);
+    if let Some(t) = t0 {
+        crate::gl::vertex::handoff::trace_pp_add(6, t.elapsed().as_micros() as u64);
+    }
+    r
 }
 fn attachment(p: &Plane) -> ColorAttachment<'_> {
     ColorAttachment {
@@ -58,7 +63,7 @@ fn program(count: usize) -> Result<&'static Program> {
     if let Some(p) = entry.get() {
         return Ok(p);
     }
-    let vertex=graphics::compile_uv_vertex(
+    let mut vertex=graphics::compile_uv_vertex(
         "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}"
     ).map_err(|_|INVALID_OPERATION)?;
     // The blit has no user shader. Pack the selected draw images in
@@ -76,7 +81,11 @@ fn program(count: usize) -> Result<&'static Program> {
         write!(src, "dst{index}=pixel;").map_err(|_| OUT_OF_MEMORY)?;
     }
     src.push('}');
-    let fragment = graphics::compile_sampled_fragment(&src).map_err(|_| INVALID_OPERATION)?;
+    let mut fragment = graphics::compile_sampled_fragment(&src).map_err(|_| INVALID_OPERATION)?;
+    if !cfg!(any(test, debug_assertions)) {
+        vertex.enable_fast_opt();
+        fragment.enable_fast_opt();
+    }
     let p = graphics::link(&vertex, &fragment).map_err(|_| INVALID_OPERATION)?;
     Ok(entry.get_or_init(|| p))
 }

@@ -152,7 +152,7 @@ pub(super) unsafe extern "system" fn record(
             if !sync2 {
                 return Err(UNSUPPORTED);
             }
-            if stream.state() != queue::State::Recording {
+            if !stream.is_recording() {
                 return Err(INVALID);
             }
             let device = cmd.get()?.device;

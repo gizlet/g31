@@ -24,6 +24,7 @@ fn attach() -> impl FnOnce(bool) + Send + 'static {
             leases_transferred: false,
             deferred_write: false,
             held_deferred_steal: false,
+            superseded: false,
         });
         Ok(())
     });
@@ -213,6 +214,7 @@ fn in_flight(outputs: Option<Outputs>) -> (Pass, impl FnOnce(bool)) {
             leases_transferred: false,
             deferred_write: false,
             held_deferred_steal: false,
+            superseded: false,
         },
         done,
     )

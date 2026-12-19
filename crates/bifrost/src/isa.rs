@@ -579,6 +579,7 @@ pub enum GraphicsOp {
         unit: u8,
         dst_base: u8,
         uv: [u8; 2],
+        skip: bool,
     },
     /// General `TEXC` message (`0xd7000 | s0 | s1<<3 | s2<<6`): reads `(uv[0], uv[1], desc_reg)`
     /// plus `sr_count` (`0..=4`) staging regs at `dst_base..dst_base+sr_count` and writes 4 regs
@@ -621,6 +622,8 @@ pub enum GraphicsOp {
     StencilInteger,
     /// Export depth r4 and stencil r5 using r60 coverage.
     EmitDepthStencil,
+    EmitDepthOnly,
+    EmitDepth(u8),
     Move {
         dst: u8,
         src: u8,
@@ -774,7 +777,7 @@ impl GraphicsOp {
             | Self::Sample2DInto { .. }
             | Self::Texc { .. }
             | Self::SampleDepth => 3,
-            Self::EmitDepthStencil => 12,
+            Self::EmitDepthStencil | Self::EmitDepthOnly | Self::EmitDepth(_) => 12,
             Self::StoreVarying | Self::StoreVaryingN(_) | Self::StoreIdvsPosition => 6,
             Self::AlphaTest => 13,
             Self::Blend | Self::BlendTarget(_) => 9,
@@ -848,6 +851,8 @@ impl GraphicsOp {
                 | BlendTarget(_)
                 | AlphaTest
                 | EmitDepthStencil
+                | EmitDepthOnly
+                | EmitDepth(_)
         ) {
             return Err(Error::InvalidJob);
         }
@@ -1138,7 +1143,10 @@ impl GraphicsOp {
             }
             AlphaTest => {
                 if !restart
-                    && !matches!(next, None | Some(Blend | BlendTarget(_) | EmitDepthStencil))
+                    && !matches!(
+                        next,
+                        None | Some(Blend | BlendTarget(_) | EmitDepthStencil | EmitDepthOnly)
+                    )
                 {
                     return Err(Error::InvalidJob);
                 }
@@ -1167,20 +1175,21 @@ impl GraphicsOp {
                     header,
                 )
             }
-            EmitDepthStencil => {
+            EmitDepthStencil | EmitDepthOnly => {
                 if next.is_some() {
                     return Err(Error::InvalidJob);
                 }
+                let (r0, r1) = if self == EmitDepthOnly { (0, 1) } else { (4, 5) };
                 // Slot 2 is a third read, the result coverage uses the
                 // staging port. Both depth and stencil output bits are set.
                 clause(
-                    (60 << 8) | (60 << 14) | (4 << 20) | (5 << 25) | (12 << 31),
+                    (60 << 8) | (60 << 14) | (r0 << 20) | (r1 << 25) | (12 << 31),
                     FMA_NOP,
                     0xd7e88,
                     header | (60 << 18),
                 )
             }
-            StoreIdvsPosition => return Err(Error::InvalidJob),
+            EmitDepth(_) | StoreIdvsPosition => return Err(Error::InvalidJob),
         })
     }
 }

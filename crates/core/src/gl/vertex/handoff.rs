@@ -8,16 +8,59 @@ use std::collections::VecDeque;
 use std::time::Duration;
 mod batch;
 pub(super) use batch::OpenBatches;
+pub(super) fn trace_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("G31_TRACE").is_some())
+}
+// TEMP B12 PPSSPP TRACE
+pub(in crate::gl) fn trace_pp_sec() -> u64 {
+    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    T0.get_or_init(std::time::Instant::now).elapsed().as_secs()
+}
+pub(in crate::gl) fn trace_dlen(c: &Binding) -> usize {
+    c.inputs.detached.len()
+}
+pub(in crate::gl) fn trace_pp_win() -> bool {
+    trace_on() && trace_pp_sec() == 25
+}
+static PP_CNT: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+static PP_US: [std::sync::atomic::AtomicU64; 16] = [const { std::sync::atomic::AtomicU64::new(0) }; 16];
+pub(in crate::gl) fn trace_pp_add(idx: usize, us: u64) {
+    if trace_pp_win() && idx < 16 {
+        PP_CNT[idx].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        PP_US[idx].fetch_add(us, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+pub(in crate::gl) fn trace_pp_maybe_dump() {
+    if !trace_on() || trace_pp_sec() < 26 {
+        return;
+    }
+    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        let names = [
+            "flush", "fl_w", "flb_w", "ho_w", "fin", "rdpx", "blit", "texcp", "de", "hos_w",
+            "bdata", "bsub", "map", "unmap", "texup", "off",
+        ];
+        let mut s = String::from("PP_SUM[25]");
+        for (i, nm) in names.iter().enumerate() {
+            let c = PP_CNT[i].load(std::sync::atomic::Ordering::Relaxed);
+            let u = PP_US[i].load(std::sync::atomic::Ordering::Relaxed);
+            s.push_str(&format!(" {nm}={c}/{u}us"));
+        }
+        eprintln!("{s}");
+    }
+}
+
 const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_INFLIGHT: usize = 4;
 /// Total detached passes allowed when earlier entries have already transferred
 /// their write leases via GPU WAR/RAW `fs_wait` chaining (e.g. multi-pass bloom).
 /// Same-FBO chains stay capped at `MAX_INFLIGHT` (4) to avoid Panfrost JS1 queue
 /// starvation/timeouts on heavy geometry rings.
-const MAX_CHAINED_INFLIGHT: usize = 12;
+const MAX_CHAINED_INFLIGHT: usize = 16;
 
 pub(super) struct LeaseSlot {
-    leases: Option<Vec<g31_linux::ImageWrite>>,
+    pub(super) leases: Option<Vec<g31_linux::ImageWrite>>,
     retired_ok: Option<bool>,
 }
 
@@ -59,7 +102,7 @@ fn release_write_slot(slot: &WriteSlot, ok: bool) {
 
 /// Return temporarily taken leases to `slot`, or immediately retire them if
 /// `on_complete` already fired while they were out of the slot.
-fn restore_write_slot(slot: &WriteSlot, leases: Vec<g31_linux::ImageWrite>) {
+pub(super) fn restore_write_slot(slot: &WriteSlot, leases: Vec<g31_linux::ImageWrite>) {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(ok) = guard.retired_ok {
         finish_leases(leases, ok);
@@ -76,7 +119,7 @@ enum WorkerState {
     Failed,
 }
 
-pub(super) struct WorkerSlot {
+pub(crate) struct WorkerSlot {
     state: Mutex<WorkerState>,
     wake: std::sync::Condvar,
 }
@@ -100,6 +143,38 @@ impl WorkerSlot {
         }
     }
 
+    pub(super) fn poll_submitted(&self) -> Option<Option<g31_linux::Fence>> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        match &*state {
+            WorkerState::Building => None,
+            WorkerState::Submitted { fence } => Some(Some(fence.clone())),
+            WorkerState::Failed => Some(None),
+        }
+    }
+
+    pub(super) fn wait_submitted_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Option<Option<g31_linux::Fence>> {
+        let start = std::time::Instant::now();
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while matches!(*state, WorkerState::Building) {
+            let rem = timeout.saturating_sub(start.elapsed());
+            if rem.is_zero() {
+                return None;
+            }
+            state = self
+                .wake
+                .wait_timeout(state, rem)
+                .unwrap_or_else(|e| e.into_inner())
+                .0;
+        }
+        match &*state {
+            WorkerState::Submitted { fence } => Some(Some(fence.clone())),
+            WorkerState::Failed | WorkerState::Building => Some(None),
+        }
+    }
+
     fn finish(&self, next: WorkerState) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *state = next;
@@ -114,6 +189,9 @@ struct FboWork {
     dst: Plane,
     depth: Option<Plane>,
     elide_zs: bool,
+    keep_color: bool,
+    depth_only_restore: bool,
+    full_zs_restore: bool,
     clear_rgba: [u8; 4],
     clear_depth: f32,
     clear_stencil: u8,
@@ -121,13 +199,15 @@ struct FboWork {
     layout: stream::Layout,
     rasters: Vec<g31_linux::RasterState>,
     pending: Vec<Packet>,
+    clears: Vec<stream::Clear>,
     write_slot: WriteSlot,
     held_slot: Option<WriteSlot>,
     deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])>,
-    deferred_reads: Mutex<Vec<(WriteSlot, g31_linux::Buffer)>>,
+    deferred_reads: Mutex<Vec<(WriteSlot, Vec<g31_linux::Buffer>)>>,
     deferred_skip_ids: Vec<u64>,
     deferred_read_owned: Mutex<Vec<g31_linux::ImageWrite>>,
     fs_waits: Vec<WaitSource>,
+    server_waits: Vec<g31_linux::Fence>,
     worker_slot: Arc<WorkerSlot>,
     done: Box<dyn FnOnce(bool) + Send>,
     caller_cpu: i32,
@@ -140,40 +220,92 @@ enum WorkerMsg {
 }
 
 #[cfg(target_os = "linux")]
-fn current_cpu() -> i32 {
+pub(super) fn current_cpu() -> i32 {
     // SAFETY: standard glibc/Linux sched_getcpu syscall wrapper.
     unsafe { libc::sched_getcpu() }
 }
 
 #[cfg(not(target_os = "linux"))]
-fn current_cpu() -> i32 {
+pub(super) fn current_cpu() -> i32 {
     -1
 }
 
+static PENDING_POOL: std::sync::Mutex<Vec<Vec<Packet>>> = std::sync::Mutex::new(Vec::new());
+static RASTERS_POOL: std::sync::Mutex<Vec<Vec<g31_linux::RasterState>>> =
+    std::sync::Mutex::new(Vec::new());
+
+fn take_pending_buf() -> Vec<Packet> {
+    PENDING_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default()
+}
+
+fn put_pending_buf(mut v: Vec<Packet>) {
+    v.clear();
+    if v.capacity() > 0 && v.capacity() <= 128 {
+        let mut pool = PENDING_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 8 {
+            pool.push(v);
+        }
+    }
+}
+
+fn take_rasters_buf(needed: usize) -> Option<Vec<g31_linux::RasterState>> {
+    let mut v = RASTERS_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default();
+    v.clear();
+    if v.capacity() < needed && v.try_reserve_exact(needed).is_err() {
+        return None;
+    }
+    Some(v)
+}
+
+fn put_rasters_buf(mut v: Vec<g31_linux::RasterState>) {
+    v.clear();
+    if v.capacity() > 0 && v.capacity() <= 256 {
+        let mut pool = RASTERS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 8 {
+            pool.push(v);
+        }
+    }
+}
+
 #[cfg(target_os = "linux")]
-fn ensure_worker_off_cpu(avoid_cpu: i32, lane: usize, allowed: &[usize]) {
+fn ensure_worker_off_cpu(avoid_cpu: i32, last_avoid: &mut i32, lane: usize, allowed: &[usize]) {
     if avoid_cpu < 0 || allowed.len() < 2 {
         return;
     }
     let me = current_cpu();
-    if me != avoid_cpu {
+    if avoid_cpu == *last_avoid && me != avoid_cpu {
         return;
     }
-    let mut cands = allowed
+    let n_cands = allowed.iter().filter(|&&c| c as i32 != avoid_cpu).count();
+    if n_cands == 0 {
+        return;
+    }
+    let pick = lane % n_cands;
+    if let Some(target) = allowed
         .iter()
         .rev()
         .copied()
-        .filter(|&c| c as i32 != avoid_cpu);
-    let pick = if lane >= 3 { 1 } else { lane };
-    let target = cands.clone().nth(pick).or_else(|| cands.next());
-    if let Some(target) = target {
-        // SAFETY: stack cpu_set_t with valid CPU index from initial process affinity.
-        unsafe {
-            let mut set: libc::cpu_set_t = std::mem::zeroed();
-            libc::CPU_ZERO(&mut set);
-            libc::CPU_SET(target, &mut set);
-            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+        .filter(|&c| c as i32 != avoid_cpu)
+        .nth(pick)
+    {
+        if me != target as i32 {
+            // SAFETY: stack cpu_set_t with valid CPU index from initial process affinity.
+            unsafe {
+                let mut set: libc::cpu_set_t = std::mem::zeroed();
+                libc::CPU_ZERO(&mut set);
+                libc::CPU_SET(target, &mut set);
+                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+            }
         }
+        *last_avoid = avoid_cpu;
     }
 }
 
@@ -200,10 +332,11 @@ fn initial_allowed_cpus() -> Vec<usize> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn ensure_worker_off_cpu(_avoid_cpu: i32, _lane: usize, _allowed: &[usize]) {}
+fn ensure_worker_off_cpu(_avoid_cpu: i32, _last_avoid: &mut i32, _lane: usize, _allowed: &[usize]) {}
 
 pub(super) fn offload_drop(pending: Vec<Packet>) {
-    if let Some(tx) = fbo_worker(3) {
+    if let Some(workers) = fbo_workers() {
+        let tx = &workers[3];
         let _ = tx.send(WorkerMsg::DropPackets(pending));
     }
 }
@@ -225,6 +358,8 @@ fn execute_fbo_work(
         .as_ref()
         .and_then(|g| g.leases.as_deref())
         .unwrap_or(&[]);
+    let tr_on = trace_on();
+    let wt0 = tr_on.then(std::time::Instant::now);
     let mut images: Vec<Option<super::super::texture::Prepared>> = Vec::new();
     if images.try_reserve_exact(work.pending.len()).is_err() {
         return Err(());
@@ -268,18 +403,6 @@ fn execute_fbo_work(
         }
         images.push(prep);
     }
-    let batch = work
-        .layout
-        .lists_with_rasters(
-            work.dst.size,
-            work.dst.stride,
-            work.clear_rgba,
-            &work.pending,
-            &images,
-            Some(&work.rasters),
-        )
-        .map_err(|_| ())?
-        .ok_or(())?;
     let ds = if work.elide_zs {
         None
     } else {
@@ -291,6 +414,43 @@ fn execute_fbo_work(
         })
     };
     let target = stream::color(&work.dst);
+    let preload_color = if work.keep_color {
+        Some(target.load_view(&work.device, work.dst.offset).map_err(|_| ())?)
+    } else {
+        None
+    };
+    let preload_depth = if work.depth_only_restore || work.full_zs_restore {
+        let d = ds.as_ref().ok_or(())?;
+        Some(
+            work.device
+                .depth_restore_view(d, work.dst.size)
+                .map_err(|_| ())?,
+        )
+    } else {
+        None
+    };
+    let prepared_clears = work
+        .layout
+        .prepare_clears(work.dst.size[1], &work.clears)
+        .map_err(|_| ())?;
+    let batch = work
+        .layout
+        .lists_with_preload(
+            work.dst.size,
+            work.dst.stride,
+            work.clear_rgba,
+            &work.pending,
+            &prepared_clears,
+            &images,
+            Some(&work.rasters),
+            stream::Preload {
+                color: preload_color.as_ref(),
+                depth_only: preload_depth.as_ref(),
+                depth_full: work.full_zs_restore,
+            },
+        )
+        .map_err(|_| ())?
+        .ok_or(())?;
     let forward = work
         .forward_pixels
         .then(|| work.device.with_forward_pixel_kill());
@@ -356,12 +516,14 @@ fn execute_fbo_work(
                 .deferred_read_owned
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for (src_slot, buf) in pending_reads {
+            for (src_slot, bufs) in pending_reads {
                 let (taken, retired_ok) = take_write_slot(&src_slot);
                 if let Some(leases) = taken {
                     owned.extend(leases);
                 } else if retired_ok == Some(true) {
-                    owned.push(buf.begin_image_write(None)?);
+                    for buf in bufs {
+                        owned.push(buf.begin_image_write(None)?);
+                    }
                 } else {
                     return Err(std::io::Error::other("deferred fbo read lease unavailable"));
                 }
@@ -373,16 +535,22 @@ fn execute_fbo_work(
     let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
         (has_pending || work.deferred_war.is_some() || has_deferred_reads)
             .then_some(&resolve_waits as _);
-    let submit_res = pooled.submit_lists_deferred_waits(
+    let wt1 = tr_on.then(std::time::Instant::now);
+    let server_refs: Vec<&g31_linux::Fence> = work.server_waits.iter().collect();
+    let submit_res = pooled.submit_lists_deferred_waits_opts(
         batch,
         target,
         u64::from(work.dst.offset),
         ds,
-        &[],
+        &server_refs,
         &ready_waits,
         wait_fn,
         owned_writes,
         has_deferred_reads.then_some(&work.deferred_read_owned),
+        g31_linux::ListSubmitOpts {
+            store_zs: !work.depth_only_restore,
+            allow_crc: !work.keep_color && !work.full_zs_restore && work.clears.is_empty(),
+        },
     );
     if has_deferred_reads {
         let mut extra = work
@@ -399,6 +567,16 @@ fn execute_fbo_work(
         }
     }
     let fence = submit_res.map_err(|_| ())?;
+    if let (Some(a), Some(b)) = (wt0, wt1) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if (600..620).contains(&k) || (trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30) {
+            eprintln!("TR_WRK lane={} cpu={} dr={} out={} tot={} prep+lst={} sub={}",
+                work.lane, current_cpu(), work.pending.len(), work.dst.buffer.mapping().reservation,
+                a.elapsed().as_micros(), (b-a).as_micros(), b.elapsed().as_micros());
+        }
+    }
     drop(held_guard);
     Ok((fence, images))
 }
@@ -423,7 +601,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     .rev()
                     .copied()
                     .filter(|&c| c as i32 != _init_avoid);
-                let pick = if lane >= 3 { 1 } else { lane };
+                let pick = lane % 3;
                 if let Some(target) = cands.clone().nth(pick).or_else(|| cands.next()) {
                     // SAFETY: valid CPU from process affinity mask.
                     unsafe {
@@ -438,21 +616,41 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     }
                 }
             }
-            for msg in rx {
+            let mut last_avoid = _init_avoid;
+            loop {
+                let mut got = None;
+                for _ in 0..128 {
+                    match rx.try_recv() {
+                        Ok(m) => {
+                            got = Some(m);
+                            break;
+                        }
+                        Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
+                    }
+                }
+                let msg = match got {
+                    Some(m) => m,
+                    None => match rx.recv() {
+                        Ok(m) => m,
+                        Err(_) => return,
+                    },
+                };
                 let work = match msg {
                     WorkerMsg::DropPackets(packets) => {
-                        drop(packets);
+                        put_pending_buf(packets);
                         continue;
                     }
                     WorkerMsg::Submit(work) => *work,
                 };
-                ensure_worker_off_cpu(work.caller_cpu, work.lane, &allowed);
+                ensure_worker_off_cpu(work.caller_cpu, &mut last_avoid, work.lane, &allowed);
                 match execute_fbo_work(&work) {
                     Ok((fence, reads)) => {
                         let FboWork {
                             depth,
                             depth_publish,
                             pending,
+                            rasters,
                             write_slot,
                             held_slot,
                             worker_slot,
@@ -475,11 +673,13 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                             done(ok);
                         });
                         worker_slot.finish(WorkerState::Submitted { fence: pass_fence });
-                        drop(pending);
+                        put_pending_buf(pending);
+                        put_rasters_buf(rasters);
                     }
                     Err(()) => {
                         let FboWork {
                             pending,
+                            rasters,
                             write_slot,
                             held_slot,
                             worker_slot,
@@ -492,7 +692,8 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         }
                         worker_slot.finish(WorkerState::Failed);
                         done(false);
-                        drop(pending);
+                        put_pending_buf(pending);
+                        put_rasters_buf(rasters);
                     }
                 }
             }
@@ -501,22 +702,18 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
     Some(tx)
 }
 
-fn fbo_worker(lane: usize) -> Option<&'static std::sync::mpsc::Sender<WorkerMsg>> {
-    static TX0: std::sync::OnceLock<Option<std::sync::mpsc::Sender<WorkerMsg>>> =
+fn fbo_workers() -> Option<&'static [std::sync::mpsc::Sender<WorkerMsg>; 4]> {
+    static WORKERS: std::sync::OnceLock<Option<[std::sync::mpsc::Sender<WorkerMsg>; 4]>> =
         std::sync::OnceLock::new();
-    static TX1: std::sync::OnceLock<Option<std::sync::mpsc::Sender<WorkerMsg>>> =
-        std::sync::OnceLock::new();
-    static TX2: std::sync::OnceLock<Option<std::sync::mpsc::Sender<WorkerMsg>>> =
-        std::sync::OnceLock::new();
-    static TX3: std::sync::OnceLock<Option<std::sync::mpsc::Sender<WorkerMsg>>> =
-        std::sync::OnceLock::new();
-    let slot = match lane {
-        0 => &TX0,
-        1 => &TX1,
-        2 => &TX2,
-        _ => &TX3,
-    };
-    slot.get_or_init(|| spawn_fbo_worker(lane)).as_ref()
+    WORKERS
+        .get_or_init(|| {
+            let w0 = spawn_fbo_worker(0)?;
+            let w1 = spawn_fbo_worker(1)?;
+            let w2 = spawn_fbo_worker(2)?;
+            let w3 = spawn_fbo_worker(3)?;
+            Some([w0, w1, w2, w3])
+        })
+        .as_ref()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -574,6 +771,7 @@ struct Pass {
     leases_transferred: bool,
     deferred_write: bool,
     held_deferred_steal: bool,
+    superseded: bool,
 }
 impl Pass {
     fn wait_source(&self) -> Option<WaitSource> {
@@ -681,9 +879,11 @@ impl Queue {
                         || next_extra.iter().any(|id| p.reads.contains(id))
                 })
         });
-        let active_now = self.active_len();
-        let has_read_chain = self.0.iter().any(|p| !p.extra_held.is_empty());
-        let total_cap = if cap >= MAX_INFLIGHT && active_now < MAX_INFLIGHT && has_read_chain {
+        let has_chained = self
+            .0
+            .iter()
+            .any(|p| p.leases_transferred || !p.extra_held.is_empty());
+        let total_cap = if cap >= MAX_INFLIGHT && has_chained {
             chained_cap.max(cap)
         } else {
             cap
@@ -729,6 +929,13 @@ impl Queue {
                     || p.wait_source().is_none()
                     || match_len >= match_idxs.len()
                 {
+                    if trace_pp_win() {
+                        eprintln!(
+                            "TR_RD_WHY why=held hs={} hds={} ws={} ml={match_len} p_out={:?} eh={:?} samp={sampled:?}",
+                            p.held_slot.is_some(), p.held_deferred_steal, p.wait_source().is_some(),
+                            p.outputs.map(|o| (o.color, o.depth)), p.extra_held
+                        );
+                    }
                     return ReadChain::Cannot;
                 }
                 match_idxs[match_len] = (idx, true);
@@ -739,13 +946,21 @@ impl Queue {
                 if p.leases_transferred {
                     continue;
                 }
-                let produces_sampled_color = sampled.contains(&out.color)
+                let produces_sampled = sampled.contains(&out.color)
+                    || out.depth.is_some_and(|d| sampled.contains(&d))
                     || p.extra_outputs.iter().any(|id| sampled.contains(id));
-                if !produces_sampled_color
+                if !produces_sampled
                     || p.wait_source().is_none()
                     || p.write_slot.is_none()
                     || match_len >= match_idxs.len()
                 {
+                    if trace_pp_win() {
+                        eprintln!(
+                            "TR_RD_WHY why=prod ps={produces_sampled} ws={} wr={} ml={match_len} p_out={:?} samp={sampled:?}",
+                            p.wait_source().is_some(), p.write_slot.is_some(),
+                            p.outputs.map(|o| (o.color, o.depth))
+                        );
+                    }
                     return ReadChain::Cannot;
                 }
                 match_idxs[match_len] = (idx, false);
@@ -785,8 +1000,15 @@ impl Queue {
                 DeferRead::DeferredWriteOnly => {
                     !from_held
                         && self.0[idx].deferred_write
-                        && self.0[idx].extra_outputs.is_empty()
-                        && self.0[idx].outputs.is_some_and(|o| o.depth.is_none())
+                        && self.0[idx].outputs.is_some_and(|o| {
+                            o.depth.is_none_or(|d| !sampled.contains(&d))
+                                && (self.0[idx].extra_outputs.is_empty()
+                                    || (sampled.contains(&o.color)
+                                        && self.0[idx]
+                                            .extra_outputs
+                                            .iter()
+                                            .all(|id| sampled.contains(id))))
+                        })
                 }
             };
             if can_defer
@@ -836,6 +1058,12 @@ impl Queue {
                     retired.push((idx, from_held));
                     continue;
                 }
+                if trace_pp_win() {
+                    eprintln!(
+                        "TR_RD_WHY why=take_none from_held={from_held} ret={retired_ok:?} p_out={:?} samp={sampled:?}",
+                        self.0[idx].outputs.map(|o| (o.color, o.depth))
+                    );
+                }
                 rollback(&self.0, stolen);
                 return ReadChain::Cannot;
             };
@@ -857,6 +1085,7 @@ impl Queue {
         let mut held = Vec::new();
         for (idx, from_held, leases, wait_src) in stolen {
             let prod = &mut self.0[idx];
+            prod.superseded = true;
             if from_held {
                 all_leases.extend(leases);
                 all_waits.push(wait_src);
@@ -881,6 +1110,7 @@ impl Queue {
         let mut def_list = Vec::with_capacity(deferred.len());
         for (idx, from_held, slot, wait_src) in deferred {
             let prod = &mut self.0[idx];
+            prod.superseded = true;
             all_waits.push(wait_src);
             if from_held {
                 let ids: Vec<u64> = std::mem::take(&mut prod.extra_held);
@@ -908,52 +1138,192 @@ impl Queue {
 
     /// True if every in-flight pass either is independent of `next` or writes
     /// the exact same local color/depth reservation(s) with a chainable lease.
+    /// When `allow_add_depth` is true, also permits chaining onto a color-only
+    /// pass whose depth attachment was absent (provided `next.depth` is idle).
     fn can_chain_same_fbo(&self, next: Outputs, next_extra: &[u64]) -> bool {
-        let mut has_matching = false;
-        let ok = self.0.iter().all(|p| {
-            let held_conflict = p.extra_held.contains(&next.color)
-                || next.depth.is_some_and(|d| p.extra_held.contains(&d))
+        self.can_chain_same_fbo_opts(next, next_extra, false)
+    }
+
+    fn can_chain_same_fbo_opts(
+        &self,
+        next: Outputs,
+        next_extra: &[u64],
+        allow_add_depth: bool,
+    ) -> bool {
+        let mut owner_idx = None;
+        let mut depth_holder_idx = None;
+        for (idx, p) in self.0.iter().enumerate() {
+            let color_or_read_conflict = p.extra_held.contains(&next.color)
                 || next_extra.iter().any(|id| p.extra_held.contains(id))
                 || p.reads.contains(&next.color)
                 || next.depth.is_some_and(|d| p.reads.contains(&d))
                 || next_extra.iter().any(|id| p.reads.contains(id));
-            if held_conflict {
+            if color_or_read_conflict {
                 return false;
             }
-            if p.outputs_independent(next, next_extra) {
-                true
-            } else if p.outputs_equal(next, next_extra) {
-                if !p.leases_transferred {
-                    has_matching = true;
+            if next.depth.is_some_and(|d| p.extra_held.contains(&d)) {
+                if allow_add_depth
+                    && next_extra.is_empty()
+                    && depth_holder_idx.is_none()
+                    && p.outputs.is_some_and(|o| o.file == next.file)
+                    && p.held_slot.is_some()
+                    && !p.held_deferred_steal
+                    && p.wait_source().is_some()
+                {
+                    depth_holder_idx = Some(idx);
+                } else {
+                    return false;
                 }
-                p.leases_transferred
-                    || (p.write_slot.is_some() && (p.fence.is_some() || p.worker.is_some()))
-            } else {
-                false
             }
-        });
-        ok && has_matching
+            if p.outputs_independent(next, next_extra) {
+                continue;
+            }
+            if p.leases_transferred
+                && owner_idx.is_none()
+                && p.outputs.is_some_and(|o| o.file == next.file)
+            {
+                continue;
+            }
+            let same_or_add_depth = p.outputs_equal(next, next_extra)
+                || (allow_add_depth
+                    && next.depth.is_some()
+                    && next_extra.is_empty()
+                    && p.extra_outputs.is_empty()
+                    && p.outputs.is_some_and(|o| {
+                        o.file == next.file && o.color == next.color && o.depth.is_none()
+                    }));
+            if same_or_add_depth
+                && !p.leases_transferred
+                && owner_idx.is_none()
+                && p.write_slot.is_some()
+                && (p.fence.is_some() || p.worker.is_some())
+            {
+                owner_idx = Some(idx);
+            } else {
+                return false;
+            }
+        }
+        let Some(oi) = owner_idx else {
+            return false;
+        };
+        if depth_holder_idx.is_some()
+            && !self.0[oi].outputs.is_some_and(|o| o.depth.is_none())
+        {
+            return false;
+        }
+        true
     }
 
     fn steal_chain(&mut self, next: Outputs, next_extra: &[u64]) -> Option<ChainedWrite> {
-        let prev = self
-            .0
-            .iter_mut()
-            .rev()
-            .find(|p| p.outputs_equal(next, next_extra) && !p.leases_transferred)?;
-        if prev.deferred_write && prev.fence.is_none() {
-            let f = prev.worker.as_ref()?.wait_submitted()?;
-            prev.fence = Some(f);
+        self.steal_chain_with_depth(next, next_extra, None)
+    }
+
+    fn steal_chain_with_depth(
+        &mut self,
+        next: Outputs,
+        next_extra: &[u64],
+        fresh_depth: Option<&g31_linux::Buffer>,
+    ) -> Option<ChainedWrite> {
+        let allow_add_depth =
+            fresh_depth.is_some() && next.depth.is_some() && next_extra.is_empty();
+        let prev_idx = self.0.iter().rposition(|p| {
+            !p.leases_transferred
+                && (p.outputs_equal(next, next_extra)
+                    || (allow_add_depth
+                        && p.extra_outputs.is_empty()
+                        && p.outputs.is_some_and(|o| {
+                            o.file == next.file && o.color == next.color && o.depth.is_none()
+                        })))
+        })?;
+        let needs_depth =
+            allow_add_depth && self.0[prev_idx].outputs.is_some_and(|o| o.depth.is_none());
+        if needs_depth && fresh_depth.is_none() {
+            return None;
         }
-        let wait_src = prev.wait_source()?;
-        let slot = prev.write_slot.as_ref()?;
-        let leases = slot
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .leases
-            .take()?;
-        prev.leases_transferred = true;
-        Some(ChainedWrite::new(leases, wait_src))
+        let depth_holder_idx = if needs_depth {
+            let d = next.depth.unwrap();
+            self.0.iter().position(|p| p.extra_held.contains(&d))
+        } else {
+            None
+        };
+        let mut extra_depth_wait = None;
+        if let Some(hi) = depth_holder_idx {
+            let fence = match &self.0[hi].fence {
+                Some(f) => f.clone(),
+                None => {
+                    let f = self.0[hi].worker.as_ref()?.wait_submitted()?;
+                    self.0[hi].fence = Some(f.clone());
+                    f
+                }
+            };
+            extra_depth_wait = Some(WaitSource::Ready(fence));
+        }
+        if self.0[prev_idx].deferred_write && self.0[prev_idx].fence.is_none() {
+            let f = self.0[prev_idx].worker.as_ref()?.wait_submitted()?;
+            self.0[prev_idx].fence = Some(f);
+        }
+        let wait_src = self.0[prev_idx].wait_source()?;
+        let prev_slot = self.0[prev_idx].write_slot.clone()?;
+        let mut leases = {
+            let mut g = prev_slot.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(l) = g.leases.take() else {
+                if trace_pp_win() {
+                    eprintln!(
+                        "TR_HO_W site=steal_none out={} defw={}",
+                        next.color, self.0[prev_idx].deferred_write
+                    );
+                }
+                return None;
+            };
+            l
+        };
+        if needs_depth {
+            let z = fresh_depth.unwrap();
+            let depth_lease = if let Some(hi) = depth_holder_idx {
+                let mut found = None;
+                if let Some(hslot) = self.0[hi].held_slot.as_ref() {
+                    let mut hg = hslot.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(hl) = hg.leases.as_mut() {
+                        let mut keep = Vec::with_capacity(hl.len());
+                        for w in hl.drain(..) {
+                            if found.is_none() && w.owns(z) {
+                                found = Some(w);
+                            } else {
+                                keep.push(w);
+                            }
+                        }
+                        *hl = keep;
+                    }
+                }
+                match found {
+                    Some(dl) => Ok(dl),
+                    None => z.begin_image_write(None),
+                }
+            } else {
+                z.begin_image_write(None)
+            };
+            match depth_lease {
+                Ok(dl) => {
+                    leases.push(dl);
+                    if let Some(hi) = depth_holder_idx {
+                        let d = next.depth.unwrap();
+                        self.0[hi].extra_held.retain(|&id| id != d);
+                        self.0[hi].superseded = true;
+                    }
+                }
+                Err(_) => {
+                    restore_write_slot(&prev_slot, leases);
+                    return None;
+                }
+            }
+        }
+        self.0[prev_idx].leases_transferred = true;
+        self.0[prev_idx].superseded = true;
+        let mut ch = ChainedWrite::new(leases, wait_src);
+        if let Some(dw) = extra_depth_wait {
+            ch.fs_waits.push(dw);
+        }
+        Some(ch)
     }
 
     /// True if a single downstream reader pass currently holds all of `next`'s
@@ -979,7 +1349,6 @@ impl Queue {
                 || next_extra.iter().any(|id| p.extra_held.contains(id));
             if holds_any {
                 if holder_idx.is_some()
-                    || !p.extra_held.contains(&next.color)
                     || p.wait_source().is_none()
                     || p.held_slot.is_none()
                     || !p.outputs_independent(next, next_extra)
@@ -1018,12 +1387,22 @@ impl Queue {
         if holder.fence.is_some() {
             return None;
         }
+        // Only defer-steal when `holder` will have no remaining `extra_held`
+        // leases after extracting `next`; otherwise a subsequent reader of
+        // another held texture would see `held_deferred_steal == true` and
+        // fall back to a full pipeline drain (`ReadChain::Cannot`).
+        if holder.extra_held.iter().any(|&id| {
+            id != next.color && next.depth != Some(id) && !next_extra.contains(&id)
+        }) {
+            return None;
+        }
         let wait_src = holder.wait_source()?;
         let slot = holder.held_slot.clone()?;
         holder
             .extra_held
             .retain(|&id| id != next.color && next.depth != Some(id) && !next_extra.contains(&id));
         holder.held_deferred_steal = true;
+        holder.superseded = true;
         Some((slot, wait_src))
     }
 
@@ -1036,10 +1415,11 @@ impl Queue {
         if !self.can_chain_war(next, next_extra) {
             return None;
         }
-        let holder = self
-            .0
-            .iter_mut()
-            .find(|p| p.extra_held.contains(&next.color))?;
+        let holder = self.0.iter_mut().find(|p| {
+            p.extra_held.contains(&next.color)
+                || next.depth.is_some_and(|d| p.extra_held.contains(&d))
+                || next_extra.iter().any(|id| p.extra_held.contains(id))
+        })?;
         // Ensure a worker-offloaded reader has finished acquiring textures and
         // submitting its GPU ioctl before we take ownership of its held leases.
         let fence = match &holder.fence {
@@ -1096,13 +1476,18 @@ impl Queue {
         holder
             .extra_held
             .retain(|&id| id != next.color && next.depth != Some(id) && !next_extra.contains(&id));
+        holder.superseded = true;
         Some(ChainedWrite::new(stolen, wait_src))
     }
 
     fn wait(&self, count: usize) -> std::io::Result<()> {
         let start = std::time::Instant::now();
+        let tr = trace_pp_win();
         for pass in self.0.iter().take(count) {
             pass.token.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
+        }
+        if tr && count > 0 {
+            trace_pp_add(3, start.elapsed().as_micros() as u64);
         }
         Ok(())
     }
@@ -1166,12 +1551,17 @@ pub(in crate::gl) fn join(c: &mut Binding) -> Result<()> {
 /// before the next submission. Never wait while holding a texture lock.
 pub(in crate::gl) fn before_sample(c: &Binding, unit: i32) -> Result<()> {
     if pending(c) && c.textures.needs_mip_sync(unit) {
-        if lost(c) {
-            return Err(0x507);
-        }
-        c.inputs.open_batches.finish()?;
-        c.inputs.detached.wait_all().map_err(|_| 0x507u32)?;
+        wait_mip_sync(c)?;
     }
+    Ok(())
+}
+
+pub(in crate::gl) fn wait_mip_sync(c: &Binding) -> Result<()> {
+    if lost(c) {
+        return Err(0x507);
+    }
+    c.inputs.open_batches.finish()?;
+    c.inputs.detached.wait_all().map_err(|_| 0x507u32)?;
     Ok(())
 }
 
@@ -1275,6 +1665,7 @@ pub(in crate::gl) fn submit(
     depth: Option<&Plane>,
 ) -> i32 {
     let release = !cfg!(any(test, debug_assertions));
+    try_promote_leading_clear(c, colors, false, depth.is_some(), false);
     try_promote_fullscreen_clear(c, colors);
     let no_zs_use = release
         && depth.is_some_and(|p| !p.buffer.is_imported())
@@ -1299,6 +1690,7 @@ pub(in crate::gl) fn submit(
     };
     if c.fbo_handoff == Mode::Batch
         && !multi_rt
+        && c.inputs.server_waits.is_empty()
         && c.inputs.clear.is_some()
         && (depth.is_none() || c.inputs.reset_zs)
         && let (Some(key), Some(plane)) = (single_outputs, &colors[0])
@@ -1375,24 +1767,47 @@ pub(in crate::gl) fn submit(
         && depth_chainable
     {
         if c.inputs.detached.can_chain_same_fbo(out, &extra_outputs) {
-            if c.inputs.detached.len() >= cap && advance(c, 1).is_err() {
+            if c.inputs
+                .detached
+                .needs_drain(cap, MAX_CHAINED_INFLIGHT)
+                && advance(c, 1).is_err()
+            {
                 return -1;
             }
             chained = c.inputs.detached.steal_chain(out, &extra_outputs);
         } else if c.inputs.detached.can_chain_war(out, &extra_outputs) {
-            if c.inputs.detached.len() >= cap && advance(c, 1).is_err() {
+            if c.inputs
+                .detached
+                .needs_drain(cap, MAX_CHAINED_INFLIGHT)
+                && advance(c, 1).is_err()
+            {
                 return -1;
             }
-            let target_bufs: Vec<&g31_linux::Buffer> = colors
-                .iter()
-                .flatten()
-                .map(|p| &p.buffer)
-                .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
-                .collect();
-            chained = c
-                .inputs
-                .detached
-                .steal_war_chain(out, &extra_outputs, &target_bufs);
+            if let Some((src_slot, ws)) = c.inputs.detached.defer_war_chain(out, &extra_outputs) {
+                let target_owned: Vec<g31_linux::Buffer> = colors
+                    .iter()
+                    .flatten()
+                    .map(|p| p.buffer.clone())
+                    .chain(
+                        (!elide_zs)
+                            .then_some(depth)
+                            .flatten()
+                            .map(|z| z.buffer.clone()),
+                    )
+                    .collect();
+                chained = Some(ChainedWrite::new_war_deferred(src_slot, target_owned, ws));
+            } else {
+                let target_bufs: Vec<&g31_linux::Buffer> = colors
+                    .iter()
+                    .flatten()
+                    .map(|p| &p.buffer)
+                    .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
+                    .collect();
+                chained = c
+                    .inputs
+                    .detached
+                    .steal_war_chain(out, &extra_outputs, &target_bufs);
+            }
         }
     }
     if chained.is_none() {
@@ -1507,7 +1922,12 @@ pub(in crate::gl) fn submit(
         _reads,
     } = job
     else {
-        return job.wait(depth, || lose(c));
+        let wt = trace_pp_win().then(std::time::Instant::now);
+        let rc = job.wait(depth, || lose(c));
+        if let Some(t) = wt {
+            trace_pp_add(9, t.elapsed().as_micros() as u64);
+        }
+        return rc;
     };
     let (token, done) = gpu_draw::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
@@ -1551,6 +1971,7 @@ pub(in crate::gl) fn submit(
         leases_transferred: false,
         deferred_write: false,
         held_deferred_steal: false,
+        superseded: false,
     });
     0
 }
@@ -1576,17 +1997,16 @@ fn try_submit_offload(
         || lost(c)
         || c.inputs.observed()
         || c.inputs.pending.is_empty()
-        || c.inputs.pending.len() > g31_linux::MAX_PACKED_DRAWS
-        || !c.inputs.clears.is_empty()
+        || c.inputs.pending.len() + c.inputs.clears.len() > g31_linux::MAX_PACKED_DRAWS
         || !c.inputs.barriers.is_empty()
     {
         return None;
     }
-    let is_small = c.inputs.pending.len() < 8;
-    let _ = fbo_worker(0)?;
-    let _ = fbo_worker(1)?;
-    let _ = fbo_worker(2)?;
-    let _ = fbo_worker(3)?;
+    let tr_on = trace_on();
+    let ft0 = tr_on.then(std::time::Instant::now);
+    let ndr = c.inputs.pending.len();
+    let is_small = ndr < 8;
+    let workers = fbo_workers()?;
     let dst = colors[0].as_ref()?;
     if dst.buffer.is_imported()
         || dst.buffer.file_id() != device.id()
@@ -1599,23 +2019,56 @@ fn try_submit_offload(
         color: dst.buffer.mapping().reservation,
         depth: depth.map(|z| z.buffer.mapping().reservation),
     };
+    if !c.inputs.clears.is_empty() {
+        super::try_promote_leading_clear(c, colors, false, depth.is_some(), false);
+    }
     if c.inputs.clear.is_none() {
         super::try_promote_fullscreen_clear(c, colors);
     }
-    let clear = c.inputs.clear?;
+    let keep_color = c.inputs.clear.is_none();
+    let clears_touch_zs = c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0);
     let no_zs_use = dst.samples == 0
         && depth.is_some_and(|p| !p.buffer.is_imported())
+        && !clears_touch_zs
         && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
-    if depth.is_some() && !effective_reset_zs && !no_zs_use {
+    let prior_materialized = depth.is_some_and(|p| p.initialized.is_materialized());
+    let restore_zs = depth.is_some()
+        && !effective_reset_zs
+        && !no_zs_use
+        && prior_materialized
+        && !indexed::strict_audit();
+    let depth_only_restore = restore_zs
+        && !clears_touch_zs
+        && c.inputs
+            .pending
+            .iter()
+            .all(|p| !p.raster.writes_zs() && !p.raster.uses_stencil());
+    let full_zs_restore = restore_zs && !depth_only_restore;
+    if keep_color && indexed::strict_audit() {
+        return None;
+    }
+    if depth.is_some() && !effective_reset_zs && !no_zs_use && !restore_zs {
+        return None;
+    }
+    let preload_extra =
+        usize::from(keep_color) + usize::from(restore_zs) + c.inputs.clears.len();
+    if c.inputs.pending.len() + preload_extra > g31_linux::MAX_PACKED_DRAWS {
         return None;
     }
     if dst.bgra() && indexed::strict_audit() {
         return None;
     }
     let ops = c.inputs.operation_count();
-    if ops > g31_linux::MAX_MESH_PASS_TRIANGLES
+    let total_jobs: usize = c
+        .inputs
+        .pending
+        .iter()
+        .map(|p| if p.mesh() { 1 } else { p.primitives().div_ceil(1024) })
+        .sum();
+    if ops + preload_extra * 2 > g31_linux::MAX_MESH_PASS_TRIANGLES
+        || total_jobs + preload_extra > g31_linux::MAX_PACKED_DRAWS
         || !c
             .inputs
             .prepare_arrays(ops, c.mesh_lists, c.trace_lists, c.packed_arrays)
@@ -1633,10 +2086,7 @@ fn try_submit_offload(
         has_stencil: has_stencil && !elide_zs,
         operations: ops,
     };
-    let mut rasters = Vec::new();
-    if rasters.try_reserve_exact(c.inputs.pending.len()).is_err() {
-        return None;
-    }
+    let mut rasters = take_rasters_buf(c.inputs.pending.len())?;
     let all_listable = c.inputs.pending.iter().all(|p| {
         if p.occlusion.is_some()
             || p.generated.is_some()
@@ -1698,26 +2148,62 @@ fn try_submit_offload(
     {
         return None;
     }
+    let ft1 = tr_on.then(std::time::Instant::now);
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
     let mut chained = None;
     let mut deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])> = None;
     let mut deferred_war_wait: Option<WaitSource> = None;
-    let same_ok = c.inputs.detached.can_chain_same_fbo(eff_outputs, &[]);
+    let active_cap = if c.inputs.had_server_wait {
+        8
+    } else {
+        MAX_INFLIGHT
+    };
+    let chained_cap = if c.inputs.had_server_wait {
+        56
+    } else {
+        MAX_CHAINED_INFLIGHT
+    };
+    let same_ok = c.inputs.detached.can_chain_same_fbo_opts(
+        eff_outputs,
+        &[],
+        eff_depth_buf.is_some(),
+    );
     let war_ok = !same_ok && c.inputs.detached.can_chain_war(eff_outputs, &[]);
     if same_ok {
-        if c.inputs.detached.len() >= MAX_INFLIGHT && advance(c, 1).is_err() {
-            return Some(-1);
+        if c.inputs.detached.needs_drain(active_cap, chained_cap) {
+            let wt = trace_pp_win().then(std::time::Instant::now);
+            let dl = c.inputs.detached.len();
+            let al = c.inputs.detached.active_len();
+            if advance(c, 1).is_err() {
+                return Some(-1);
+            }
+            if let Some(t) = wt {
+                let us = t.elapsed().as_micros();
+                if us >= 500 {
+                    eprintln!("TR_HO_W site=same_drain us={us} d={dl} a={al} out={}", eff_outputs.color);
+                }
+            }
         }
-        chained = c.inputs.detached.steal_chain(eff_outputs, &[]);
-    } else if war_ok {
-        if c.inputs
+        chained = c
+            .inputs
             .detached
-            .needs_drain(MAX_INFLIGHT, MAX_CHAINED_INFLIGHT)
-            && advance(c, 1).is_err()
-        {
-            return Some(-1);
+            .steal_chain_with_depth(eff_outputs, &[], eff_depth_buf);
+    } else if war_ok {
+        if c.inputs.detached.needs_drain(active_cap, chained_cap) {
+            let wt = trace_pp_win().then(std::time::Instant::now);
+            let dl = c.inputs.detached.len();
+            let al = c.inputs.detached.active_len();
+            if advance(c, 1).is_err() {
+                return Some(-1);
+            }
+            if let Some(t) = wt {
+                let us = t.elapsed().as_micros();
+                if us >= 500 {
+                    eprintln!("TR_HO_W site=war_drain us={us} d={dl} a={al} out={}", eff_outputs.color);
+                }
+            }
         }
         if let Some((src_slot, ws)) = c.inputs.detached.defer_war_chain(eff_outputs, &[]) {
             deferred_war = Some((src_slot, [Some(dst.buffer.clone()), eff_depth_buf.cloned()]));
@@ -1737,12 +2223,30 @@ fn try_submit_offload(
         }
     }
     if chained.is_none() && deferred_war.is_none() {
-        let prefix = c
-            .inputs
-            .detached
-            .prefix_capped(Some(eff_outputs), MAX_INFLIGHT);
+        let dlen = c.inputs.detached.0.len();
+        let alen = c.inputs.detached.active_len();
+        let prefix = c.inputs.detached.prefix_capped_limit(
+            Some(eff_outputs),
+            &[],
+            active_cap,
+            chained_cap,
+        );
+        let at0 = (trace_pp_win() && prefix > 0).then(std::time::Instant::now);
+        let dbg_conf = if at0.is_some() {
+            c.inputs.detached.0.iter().take(prefix).map(|p| {
+                format!("({:?},lt={},eh={:?},rd={:?})", p.outputs.map(|o| (o.color, o.depth)), p.leases_transferred as u8, p.extra_held, p.reads)
+            }).collect::<Vec<_>>().join(";")
+        } else {
+            String::new()
+        };
         if advance(c, prefix).is_err() {
             return Some(-1);
+        }
+        if let Some(t) = at0 {
+            let us = t.elapsed().as_micros();
+            if us >= 1000 {
+                eprintln!("TR_ADV out=({},{:?}) us={us} pfx={prefix} dlen={dlen} alen={alen} same={same_ok} war={war_ok} conf=[{dbg_conf}]", eff_outputs.color, eff_outputs.depth);
+            }
         }
     }
     if device.is_lost() {
@@ -1750,6 +2254,7 @@ fn try_submit_offload(
         lose(c);
         return Some(-1);
     }
+    let ft2 = tr_on.then(std::time::Instant::now);
     let (write, mut fs_waits) = if let Some(mut ch) = chained {
         let leases = ch.take_target_leases();
         let waits = std::mem::take(&mut ch.fs_waits);
@@ -1767,9 +2272,13 @@ fn try_submit_offload(
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock && !c.inputs.detached.is_empty() =>
             {
+                let wt = trace_pp_win().then(std::time::Instant::now);
                 let len = c.inputs.detached.len();
                 if advance(c, len).is_err() {
                     return Some(-1);
+                }
+                if let Some(t) = wt {
+                    eprintln!("TR_HO_W site=acq_wb us={} d={len} out={}", t.elapsed().as_micros(), eff_outputs.color);
                 }
                 match acquire(depth) {
                     Ok(w) => w,
@@ -1780,13 +2289,14 @@ fn try_submit_offload(
         };
         (Some(leases), Vec::new())
     };
+    let ft2b = tr_on.then(std::time::Instant::now);
     let touches_sampled = !sampled_ids.is_empty()
         && c.inputs.detached.0.iter().any(|p| {
             p.outputs.is_none()
                 || p.extra_held.iter().any(|id| sampled_ids.contains(id))
                 || sampled_ids.iter().any(|&id| p.outputs_contain(id))
         });
-    let (held_slot, extra_held, deferred_reads, deferred_skip_ids) = if touches_sampled {
+    let (mut held_slot, mut extra_held, deferred_reads, deferred_skip_ids) = if touches_sampled {
         match c
             .inputs
             .detached
@@ -1798,29 +2308,45 @@ fn try_submit_offload(
                 let mut def_reads = Vec::with_capacity(raw_def.len());
                 let mut def_skip = Vec::with_capacity(raw_def.len());
                 let mut missing_buf = false;
+                let mut def_held = Vec::with_capacity(raw_def.len() * 2);
                 for (slot, ids) in raw_def {
-                    let Some(&id) = ids.first().filter(|_| ids.len() == 1) else {
-                        missing_buf = true;
-                        break;
-                    };
-                    let found = c.inputs.pending.iter().find_map(|p| {
-                        [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
-                            .into_iter()
-                            .flatten()
-                            .chain(p.state.extra_textures.iter())
-                            .find_map(|s| {
-                                s.gpu_buffer()
-                                    .filter(|b| b.mapping().reservation == id)
-                                    .cloned()
-                            })
-                    });
-                    if let Some(buf) = found {
-                        def_reads.push((slot, buf));
-                        def_skip.push(id);
-                    } else {
+                    if ids.is_empty() {
                         missing_buf = true;
                         break;
                     }
+                    let mut bufs = Vec::with_capacity(ids.len());
+                    for &id in &ids {
+                        def_held.push(id);
+                        if !sampled_ids.contains(&id) {
+                            // Unsampled companion output (e.g. producer depth):
+                            // tracked in `extra_held` for WAR ordering and
+                            // transferred if still live, without needing a
+                            // fresh re-acquire if the producer already retired.
+                            continue;
+                        }
+                        let found = c.inputs.pending.iter().find_map(|p| {
+                            [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
+                                .into_iter()
+                                .flatten()
+                                .chain(p.state.extra_textures.iter())
+                                .find_map(|s| {
+                                    s.gpu_buffer()
+                                        .filter(|b| b.mapping().reservation == id)
+                                        .cloned()
+                                })
+                        });
+                        if let Some(buf) = found {
+                            bufs.push(buf);
+                            def_skip.push(id);
+                        } else {
+                            missing_buf = true;
+                            break;
+                        }
+                    }
+                    if missing_buf {
+                        break;
+                    }
+                    def_reads.push((slot, bufs));
                 }
                 if missing_buf {
                     drop(held_leases);
@@ -1829,7 +2355,7 @@ fn try_submit_offload(
                     return Some(-1);
                 }
                 fs_waits.extend(std::mem::take(&mut read_chain.fs_waits));
-                held_ids.extend_from_slice(&def_skip);
+                held_ids.extend_from_slice(&def_held);
                 let slot = (!held_leases.is_empty() || !def_reads.is_empty())
                     .then(|| new_write_slot((!held_leases.is_empty()).then_some(held_leases)));
                 (slot, held_ids, def_reads, def_skip)
@@ -1850,6 +2376,7 @@ fn try_submit_offload(
                     }
                 }
                 fs_waits.clear();
+                let wt = trace_pp_win().then(std::time::Instant::now);
                 let len = c.inputs.detached.len();
                 if advance(c, len).is_err() {
                     if let Some(leases) = write {
@@ -1859,13 +2386,60 @@ fn try_submit_offload(
                     }
                     return Some(-1);
                 }
+                if let Some(t) = wt {
+                    eprintln!("TR_HO_W site=rd_cannot us={} d={len} out={} samp={sampled_ids:?}", t.elapsed().as_micros(), eff_outputs.color);
+                }
                 (None, Vec::new(), Vec::new(), Vec::new())
             }
         }
     } else {
         (None, Vec::new(), Vec::new(), Vec::new())
     };
-    let (clear_depth, clear_stencil) = if c.inputs.reset_zs {
+    // Claim idle recently-rendered private FBO textures sampled by this pass
+    // via an owned `ImageWrite` lease (mirroring `submit_default_async`) so a
+    // subsequent pass writing the same FBO can WAR-chain instead of stalling
+    // on `ImageRead` retirement while gated on a server-wait fence.
+    if !sampled_ids.is_empty() && sampled_ids.len() <= 4 {
+        for p in &c.inputs.pending {
+            for s in [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
+                .into_iter()
+                .flatten()
+                .chain(p.state.extra_textures.iter())
+            {
+                if let Some(buf) = s.gpu_buffer()
+                    && !buf.is_imported()
+                    && buf.file_id() == device.id()
+                {
+                    let id = buf.mapping().reservation;
+                    if c.inputs.is_recent_fbo(id)
+                        && id != eff_outputs.color
+                        && eff_outputs.depth != Some(id)
+                        && !extra_held.contains(&id)
+                        && !deferred_skip_ids.contains(&id)
+                        && !c.inputs.detached.0.iter().any(|dp| {
+                            dp.extra_held.contains(&id)
+                                || dp.reads.contains(&id)
+                                || (!dp.leases_transferred && dp.outputs_contain(id))
+                        })
+                        && let Ok(lease) = buf.begin_image_write(None)
+                    {
+                        match held_slot.as_ref() {
+                            Some(slot) => {
+                                let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
+                                g.leases.get_or_insert_with(Vec::new).push(lease);
+                            }
+                            None => held_slot = Some(new_write_slot(Some(vec![lease]))),
+                        }
+                        extra_held.push(id);
+                    }
+                }
+            }
+        }
+    }
+    let ft3 = tr_on.then(std::time::Instant::now);
+    let (clear_depth, clear_stencil) = if restore_zs {
+        (1.0, 0)
+    } else if c.inputs.reset_zs {
         (c.inputs.depth, c.inputs.stencil)
     } else if let Some((d, s)) = depth.and_then(|p| p.initialized.uniform_clear()) {
         (d, s)
@@ -1878,47 +2452,59 @@ fn try_submit_offload(
         } else {
             super::super::framebuffer::DepthPublish::Keep
         }
+    } else if depth_only_restore {
+        super::super::framebuffer::DepthPublish::Keep
     } else {
         super::super::framebuffer::DepthPublish::Materialized
     };
     let lane = if is_small {
-        if fs_waits.is_empty() && deferred_war.is_none() && deferred_reads.is_empty() {
-            3
-        } else {
-            let l = 1 + usize::from(c.fbo_small_lane & 1);
-            c.fbo_small_lane ^= 1;
-            l
-        }
+        let l = if c.fbo_small_lane == 0 { 1 } else { 3 };
+        c.fbo_small_lane ^= 1;
+        l
     } else {
-        0
+        let l = if c.fbo_large_lane == 0 { 0 } else { 2 };
+        c.fbo_large_lane ^= 1;
+        l
     };
-    let Some(tx) = fbo_worker(lane) else {
-        lose(c);
-        return Some(-1);
-    };
+    let tx = &workers[lane];
     let worker_pool = c.fbo_worker_pools[lane]
         .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
         .clone();
-    let pending = std::mem::take(&mut c.inputs.pending);
+    let clear_rgba = c.inputs.clear.map_or([0; 4], u32::to_le_bytes);
+    let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
+    let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
     let (token, done) = gpu_draw::Running::pair();
     let worker_slot = WorkerSlot::new();
     let has_deferred_war = deferred_war.is_some();
+    let has_deferred_rd = !deferred_skip_ids.is_empty();
     let write_slot: WriteSlot = new_write_slot(write);
+    let no_clears = clears.is_empty();
+    let Ok(server_waits) = super::active_server_waits(c, device.id()) else {
+        release_write_slot(&write_slot, false);
+        if let Some(s) = &held_slot {
+            release_write_slot(s, false);
+        }
+        return Some(-1);
+    };
     let work = FboWork {
         device: device.clone(),
         pool: worker_pool,
-        forward_pixels: c.forward_pixels,
+        forward_pixels: c.forward_pixels && !keep_color && !restore_zs && no_clears,
         dst: dst.clone(),
         depth: depth.cloned(),
         elide_zs,
-        clear_rgba: clear.to_le_bytes(),
+        keep_color,
+        depth_only_restore,
+        full_zs_restore,
+        clear_rgba,
         clear_depth,
         clear_stencil,
         depth_publish,
         layout,
         rasters,
         pending,
+        clears,
         write_slot: write_slot.clone(),
         held_slot: held_slot.clone(),
         deferred_war,
@@ -1926,6 +2512,7 @@ fn try_submit_offload(
         deferred_skip_ids,
         deferred_read_owned: Mutex::new(Vec::new()),
         fs_waits,
+        server_waits,
         worker_slot: worker_slot.clone(),
         done: Box::new(done),
         caller_cpu: current_cpu(),
@@ -1935,10 +2522,29 @@ fn try_submit_offload(
         lose(c);
         return Some(-1);
     }
+    if let (Some(a), Some(b), Some(c_), Some(cb), Some(d)) = (ft0, ft1, ft2, ft2b, ft3) {
+        trace_pp_add(15, a.elapsed().as_micros() as u64);
+        static PREV_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static T_BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        let now_us = T_BASE.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64;
+        let dt = now_us.saturating_sub(PREV_US.swap(now_us, std::sync::atomic::Ordering::Relaxed));
+        let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if (600..620).contains(&k) || (trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30) {
+            eprintln!("TR_OFF dt={dt} cpu={} lane={lane} dr={ndr} out={} tot={} prep={} adv={} acq={} rd={} send={} dw={} drd={}",
+                current_cpu(), eff_outputs.color, a.elapsed().as_micros(), (b-a).as_micros(), (c_-b).as_micros(), (cb-c_).as_micros(), (d-cb).as_micros(), d.elapsed().as_micros(),
+                has_deferred_war as u8, has_deferred_rd as u8);
+        }
+    }
     let reads: Vec<u64> = sampled_ids
         .into_iter()
         .filter(|id| !extra_held.contains(id))
         .collect();
+    c.inputs.record_fbo_output(eff_outputs.color);
+    if let Some(d) = eff_outputs.depth {
+        c.inputs.record_fbo_output(d);
+    }
     c.inputs.detached.push(Pass {
         token,
         outputs: Some(eff_outputs),
@@ -1952,6 +2558,7 @@ fn try_submit_offload(
         leases_transferred: false,
         deferred_write: has_deferred_war,
         held_deferred_steal: false,
+        superseded: false,
     });
     Some(0)
 }
@@ -1970,24 +2577,51 @@ pub(super) fn submit_default_async(
         || c.fbo_handoff == Mode::Off
         || c.trace_lists
         || lost(c)
-        || !has_work(c)
         || c.inputs.flight.is_some()
         || c.inputs.feedback_running()
         || !c.inputs.queries.can_detach()
         || c.inputs.gpu_draw.is_some()
-        || c.inputs.clear.is_none()
-        || c.inputs.pending.is_empty()
-        || !c.inputs.clears.is_empty()
+    {
+        return None;
+    }
+    if !has_work(c) {
+        if c.inputs.detached.is_empty() {
+            return None;
+        }
+        if dispatch_batches(c).is_err()
+            || storage::progress_storage_only(c, true).is_err()
+            || advance(c, 0).is_err()
+        {
+            return Some(-1);
+        }
+        return Some(0);
+    }
+    let dst = colors[0].as_ref()?;
+    if dst.samples != 0 || !valid_target(device, dst) {
+        return None;
+    }
+    let zs_prior_dead = depth.is_some_and(|p| !p.initialized.is_materialized());
+    super::try_promote_leading_clear(c, colors, true, depth.is_some(), zs_prior_dead);
+    super::try_promote_fullscreen_clear(c, colors);
+    let strict = indexed::strict_audit();
+    if c.inputs.pending.is_empty()
+        || (strict && (c.inputs.clear.is_none() || !c.inputs.clears.is_empty()))
         || !c.inputs.barriers.is_empty()
         || c.inputs.observed()
         || c.inputs.pending.iter().any(|p| {
             p.generated.is_some() || p.raster.expands() || p.state.program.output_mask() != 1
         })
     {
-        return None;
-    }
-    let dst = colors[0].as_ref()?;
-    if dst.samples != 0 || !valid_target(device, dst) {
+        if trace_pp_win() {
+            static DN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if DN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+                let exp = c.inputs.pending.iter().any(|p| p.generated.is_some() || p.raster.expands() || p.state.program.output_mask() != 1);
+                let c0 = c.inputs.clears.first().map(|cl| (cl.0, cl.2, cl.1.color_mask(0), cl.1.scissor_box(), cl.1.depth_write(), cl.1.stencil_write_mask()));
+                eprintln!("TR_DEF_NO clr={} pend={} clrs={} strict={strict} bar={} obs={} exp={} c0={c0:?}",
+                    c.inputs.clear.is_some(), c.inputs.pending.len(), c.inputs.clears.len(),
+                    c.inputs.barriers.len(), c.inputs.observed(), exp);
+            }
+        }
         return None;
     }
     if dispatch_batches(c).is_err() {
@@ -1996,10 +2630,17 @@ pub(super) fn submit_default_async(
     if storage::progress_storage_only(c, true).is_err() {
         return Some(-1);
     }
+    let st0 = trace_on().then(std::time::Instant::now);
+    let dlen0 = c.inputs.detached.len();
+    let alen0 = c.inputs.detached.active_len();
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
+    let st1 = st0.map(|_| std::time::Instant::now());
+    let dlen1 = c.inputs.detached.len();
+    let alen1 = c.inputs.detached.active_len();
     let will_elide_zs = depth.is_some_and(|p| !p.buffer.is_imported())
+        && !c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0)
         && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
     let next_outputs = Outputs {
         file: device.id(),
@@ -2010,13 +2651,43 @@ pub(super) fn submit_default_async(
             depth.map(|z| z.buffer.mapping().reservation)
         },
     };
-    let prefix = c
-        .inputs
-        .detached
-        .prefix_capped(Some(next_outputs), MAX_INFLIGHT);
+    let active_cap = if c.inputs.had_server_wait {
+        8
+    } else {
+        MAX_INFLIGHT
+    };
+    let chained_cap = if c.inputs.had_server_wait {
+        60
+    } else {
+        MAX_CHAINED_INFLIGHT + 4
+    };
+    let mut target_chain: Option<ChainedWrite> = None;
+    if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
+        && c.inputs.detached.can_chain_same_fbo(next_outputs, &[])
+    {
+        if c.inputs
+            .detached
+            .needs_drain(active_cap, chained_cap)
+            && advance(c, 1).is_err()
+        {
+            return Some(-1);
+        }
+        target_chain = c.inputs.detached.steal_chain(next_outputs, &[]);
+    }
+    let prefix = if target_chain.is_none() {
+        c.inputs.detached.prefix_capped_limit(
+            Some(next_outputs),
+            &[],
+            active_cap,
+            chained_cap,
+        )
+    } else {
+        0
+    };
     if prefix > 0 && advance(c, prefix).is_err() {
         return Some(-1);
     }
+    let st2 = st0.map(|_| std::time::Instant::now());
     let mut sampled_ids = Vec::new();
     for p in &c.inputs.pending {
         for s in [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
@@ -2031,6 +2702,7 @@ pub(super) fn submit_default_async(
             }
         }
     }
+    let mut steal_cannot = false;
     let (mut chained, mut extra_held) = if !c.inputs.detached.is_empty() && !sampled_ids.is_empty()
     {
         match c
@@ -2038,9 +2710,24 @@ pub(super) fn submit_default_async(
             .detached
             .steal_read_chain_inner(&sampled_ids, DeferRead::All)
         {
-            ReadChain::Chained(chain, held) => (Some(chain), held),
-            ReadChain::AllRetired => (None, Vec::new()),
+            ReadChain::Chained(mut chain, held) => {
+                if let Some(mut tc) = target_chain.take() {
+                    let leases = tc.take_target_leases();
+                    let first_wait = tc.fs_waits.remove(0);
+                    chain.set_target(leases, first_wait);
+                    chain.fs_waits.extend(std::mem::take(&mut tc.fs_waits));
+                }
+                (Some(chain), held)
+            }
+            ReadChain::AllRetired => (target_chain.take(), Vec::new()),
             ReadChain::Cannot => {
+                steal_cannot = true;
+                if let Some(tc) = target_chain.take()
+                    && tc.finish_sync().is_err()
+                {
+                    lose(c);
+                    return Some(-1);
+                }
                 let len = c.inputs.detached.len();
                 if advance(c, len).is_err() {
                     return Some(-1);
@@ -2049,8 +2736,9 @@ pub(super) fn submit_default_async(
             }
         }
     } else {
-        (None, Vec::new())
+        (target_chain.take(), Vec::new())
     };
+    let st3 = st0.map(|_| std::time::Instant::now());
     let deferred_skip: Vec<u64> = chained
         .as_ref()
         .map_or_else(Vec::new, |ch| ch.deferred_skip_ids().to_vec());
@@ -2094,6 +2782,9 @@ pub(super) fn submit_default_async(
         lose(c);
         return Some(-1);
     }
+    let st4 = st0.map(|_| std::time::Instant::now());
+    let def_ndr = c.inputs.pending.len();
+    let n_waits = chained.as_ref().map_or(0, |ch| ch.fs_waits.len());
     let mut job = match submit_bound_with(c, device, colors, depth, true, false, &mut chained) {
         Ok(job) => job,
         Err(OUT_OF_MEMORY) => {
@@ -2122,6 +2813,16 @@ pub(super) fn submit_default_async(
     if let Some(handle) = &deferred_ids_handle {
         let mut g = handle.lock().unwrap_or_else(|e| e.into_inner());
         held.extend(g.drain(..));
+    }
+    if let (Some(a), Some(b), Some(c_), Some(d), Some(e)) = (st0, st1, st2, st3, st4) {
+        static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        static WN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let k = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if (150..165).contains(&k) || (trace_pp_win() && WN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 30) {
+            eprintln!("TR_DEF dr={def_ndr} out={} d={dlen0}->{dlen1} a={alen0}->{alen1} pfx={prefix} cant={steal_cannot} nw={n_waits} busy={} tot={} adv0={} advp={} steal={} own={} sub={}",
+                next_outputs.color, matches!(job, Flush::Rejected(g31_abi::BUSY)),
+                a.elapsed().as_micros(), (b-a).as_micros(), (c_-b).as_micros(), (d-c_).as_micros(), (e-d).as_micros(), e.elapsed().as_micros());
+        }
     }
     if matches!(job, Flush::Rejected(g31_abi::BUSY)) && !c.inputs.detached.is_empty() {
         if let Some(ch) = chained.take()
@@ -2159,7 +2860,11 @@ pub(super) fn submit_default_async(
             let len = c.inputs.detached.len();
             let _ = advance(c, len);
         }
+        let wt = trace_pp_win().then(std::time::Instant::now);
         let rc = job.wait(depth, || lose(c));
+        if let Some(t) = wt {
+            trace_pp_add(9, t.elapsed().as_micros() as u64);
+        }
         return Some(rc);
     };
     let (token, done) = gpu_draw::Running::pair();
@@ -2205,8 +2910,51 @@ pub(super) fn submit_default_async(
         leases_transferred: false,
         deferred_write: false,
         held_deferred_steal: false,
+        superseded: false,
     });
     Some(0)
+}
+
+pub(super) fn snapshot_fences(c: &mut Binding, device_id: u64) -> Option<Vec<WaitSource>> {
+    if lost(c)
+        || c.inputs.flight.is_some()
+        || c.inputs.feedback_running()
+        || !c.inputs.queries.can_detach()
+        || c.inputs.gpu_draw.is_some()
+        || has_work(c)
+    {
+        return None;
+    }
+    if dispatch_batches(c).is_err() || storage::progress_storage_only(c, true).is_err() {
+        return None;
+    }
+    if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
+        return None;
+    }
+    let mut out = Vec::new();
+    for f in &c.inputs.server_waits {
+        match f.status() {
+            g31_linux::Status::Success => (),
+            g31_linux::Status::Active if f.file_id() == device_id => {
+                out.push(WaitSource::Ready(f.clone()));
+            }
+            _ => return None,
+        }
+    }
+    for p in &c.inputs.detached.0 {
+        if p.outputs.is_none_or(|o| o.file != device_id) {
+            return None;
+        }
+        if p.superseded {
+            continue;
+        }
+        let ws = p.wait_source()?;
+        if ws.poll_status() == 1 {
+            continue;
+        }
+        out.push(ws);
+    }
+    Some(out)
 }
 
 pub(in crate::gl) fn storage_ready(c: &mut Binding) -> Result<bool> {

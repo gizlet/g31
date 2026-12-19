@@ -63,7 +63,8 @@ pub(super) unsafe extern "C" fn read_pixels(
     opaque: g31_abi::Handle,
     fetch: g31_abi::pixel::Fetch,
 ) -> u32 {
-    super::dispatch::current(|c| {
+    let t0 = super::vertex::handoff::trace_pp_win().then(std::time::Instant::now);
+    let rc = super::dispatch::current(|c| {
         if !c.frames.read_color() {
             return Ok(Some(INVALID_OPERATION));
         }
@@ -77,7 +78,11 @@ pub(super) unsafe extern "C" fn read_pixels(
         };
         Ok(Some(result.err().unwrap_or(0)))
     })
-    .unwrap_or(INVALID_OPERATION)
+    .unwrap_or(INVALID_OPERATION);
+    if let Some(t) = t0 {
+        super::vertex::handoff::trace_pp_add(5, t.elapsed().as_micros() as u64);
+    }
+    rc
 }
 
 #[cfg(test)]

@@ -131,15 +131,25 @@ impl Pass<'_> {
         count: usize,
         inputs: &[&Fence],
         fs_waits: &[&Fence],
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
         owned_writes: &[crate::ImageWrite],
+        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
     ) -> io::Result<Fence> {
         let dst = self.primary.target;
         let mut frame = self.frame;
         let needs_snapshot = self.mode != SampleMode::Single || super::super::batch::strict_audit();
+        let resolved_snap;
         let mut snap_inputs = Vec::new();
-        let load_inputs: &[&Fence] = if needs_snapshot && !fs_waits.is_empty() {
+        let mut active_wait_fn = fs_wait_fn;
+        if needs_snapshot && (!fs_waits.is_empty() || active_wait_fn.is_some()) {
             snap_inputs.extend_from_slice(inputs);
             snap_inputs.extend_from_slice(fs_waits);
+            if let Some(resolve) = active_wait_fn.take() {
+                resolved_snap = resolve()?;
+                snap_inputs.extend(resolved_snap.iter());
+            }
+        }
+        let load_inputs: &[&Fence] = if !snap_inputs.is_empty() {
             &snap_inputs
         } else {
             inputs
@@ -318,13 +328,17 @@ impl Pass<'_> {
             polygons,
         };
         let wait;
-        let (deps, pass_fs_waits): (&[&Fence], &[&Fence]) = if let Some(f) = &loads.previous {
+        let (deps, pass_fs_waits, pass_wait_fn): (
+            &[&Fence],
+            &[&Fence],
+            Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
+        ) = if let Some(f) = &loads.previous {
             wait = [f];
-            (&wait[..], &[])
+            (&wait[..], &[], None)
         } else {
-            (inputs, fs_waits)
+            (inputs, fs_waits, active_wait_fn)
         };
-        d.submit_raster_at_chained(
+        d.submit_raster_at_chained_deferred(
             &draws,
             dst.buffer,
             self.primary.offset as u32,
@@ -336,7 +350,9 @@ impl Pass<'_> {
             Some(&batch),
             Default::default(),
             pass_fs_waits,
+            pass_wait_fn,
             owned_writes,
+            deferred_owned,
         )
         .map(|s| s.finish)
     }

@@ -15,7 +15,7 @@ mod upload;
 mod utiled;
 pub use mips::{LinearMip, validate_mips};
 pub use upload::{BlockSupport, texture_bytes};
-pub use utiled::utiled_texture_bytes;
+pub use utiled::{afbc_texture_bytes, utiled_texture_bytes};
 
 #[derive(Clone, Debug)]
 pub struct SampledImage {
@@ -82,7 +82,10 @@ impl SampledImage {
         self.validate_view(device)
     }
     fn validate_view(&self, device: &Device) -> io::Result<()> {
-        if matches!(self.info.source, TextureSource::UTiled(_))
+        if matches!(
+            self.info.source,
+            TextureSource::UTiled(_) | TextureSource::Afbc(_)
+        )
             && (self.attachment_load
                 || self.buffer.is_imported()
                 || self.source.as_ref().is_some_and(Buffer::is_imported))
@@ -316,6 +319,8 @@ pub(super) enum TextureSource {
     Array(Option<Mapping>, Format, u16),
     /// Private RGBA8 mip chain. A separate descriptor holds the original mapping.
     UTiled(Option<Mapping>),
+    /// Private AFBC Tiled (YTR) RGBA8 mip chain starting at `UTILED_PIXELS`.
+    Afbc(Option<Mapping>),
     Mips(Mapping, Format, [LinearMip; MAX_MIPS]),
     Plane(Plane),
     Texels(
@@ -343,6 +348,7 @@ fn fourcc(value: u32) -> io::Result<Format> {
         b"AR24" => Ok(Format::Bgra8),
         b"XR24" => Ok(Format::Bgrx8),
         b"RF16" => Ok(Format::Rg16Float),
+        b"Z24X" => Ok(Format::Z24X8),
         _ => Err(invalid("unsupported linear texture FourCC")),
     }
 }
@@ -391,7 +397,7 @@ impl TextureInfo {
             | TextureSource::Levels(_, format)
             | TextureSource::Array(_, format, _)
             | TextureSource::Mips(_, format, _) => format,
-            TextureSource::UTiled(_) => Format::Rgba8,
+            TextureSource::UTiled(_) | TextureSource::Afbc(_) => Format::Rgba8,
             TextureSource::Plane(p) => p.format,
             TextureSource::Texels(..) => {
                 return Err(invalid(
@@ -407,7 +413,7 @@ impl TextureInfo {
             TextureSource::Levels(m, _)
             | TextureSource::Mips(m, _, _)
             | TextureSource::Texels(m, ..) => Some(m),
-            TextureSource::Array(m, _, _) | TextureSource::UTiled(m) => m,
+            TextureSource::Array(m, _, _) | TextureSource::UTiled(m) | TextureSource::Afbc(m) => m,
             TextureSource::Inline(_) => None,
         }
     }
@@ -435,6 +441,7 @@ impl TextureInfo {
                 TextureSource::Array(Some(self.mapping), format, layers)
             }
             TextureSource::UTiled(None) => TextureSource::UTiled(Some(self.mapping)),
+            TextureSource::Afbc(None) => TextureSource::Afbc(Some(self.mapping)),
             source => source,
         };
         Self {
@@ -465,6 +472,21 @@ impl TextureInfo {
                 || strides >> 32 != u64::from(afbc.total_bytes)
             {
                 return Err(invalid("AFBC texture surface tag or stride mismatch"));
+            }
+            return Ok((tagged & !63, u64::from(afbc.total_bytes)));
+        }
+        if matches!(self.source, TextureSource::Afbc(_)) {
+            let expected_tag = 1u64 | 8 | 16 | 32;
+            let afbc = g31_bifrost::afbc_tiled_layout(
+                [(self.size[0] >> mip).max(1), (self.size[1] >> mip).max(1)],
+                4,
+            )
+            .map_err(io::Error::other)?;
+            if tagged & 63 != expected_tag
+                || strides as u32 != afbc.tex_row_stride
+                || strides >> 32 != u64::from(afbc.total_bytes)
+            {
+                return Err(invalid("AFBC mip surface tag or stride mismatch"));
             }
             return Ok((tagged & !63, u64::from(afbc.total_bytes)));
         }
@@ -504,6 +526,7 @@ impl TextureInfo {
         let layers = self.layers();
         let format = self.format()?;
         let tiled = matches!(self.source, TextureSource::UTiled(_));
+        let afbc = matches!(self.source, TextureSource::Afbc(_));
         let allocation = if let TextureSource::Array(_, _, n) = self.source {
             if count != 1 || n == 0 || usize::from(n) > MAX_MIPS {
                 return Err(invalid("invalid 2D array texture layout"));
@@ -517,10 +540,15 @@ impl TextureInfo {
                 )
                 .ok_or_else(|| invalid("array storage overflow"))?
         } else if tiled {
-            if self.clamped || self.srgb {
+            if self.clamped {
                 return Err(invalid("invalid tiled upload interpretation"));
             }
             utiled_texture_bytes(self.size, count)?
+        } else if afbc {
+            if self.clamped {
+                return Err(invalid("invalid AFBC upload interpretation"));
+            }
+            utiled::afbc_texture_bytes(self.size, count)?
         } else {
             upload::chain_size(self.size, count, self.sampler, self.clamped, format)?
         };
@@ -543,6 +571,7 @@ impl TextureInfo {
                         | Format::Rgbx8
                         | Format::Bgrx8
                         | Format::Rg16Float
+                        | Format::Z24X8
                 )
             {
                 return Err(invalid("external image must be a linear 8-bit color plane"));
@@ -608,8 +637,30 @@ impl TextureInfo {
             if upload.size < u64::from(allocation) {
                 return Err(invalid("incomplete mip storage"));
             }
-            let mut offset = sampled::PIXELS as u64;
+            let mut offset = if afbc {
+                sampled::AFBC_PIXELS as u64
+            } else if tiled {
+                sampled::UTILED_PIXELS as u64
+            } else {
+                sampled::PIXELS as u64
+            };
             for (i, s) in surfaces[..count].iter_mut().enumerate() {
+                if afbc {
+                    let mw = (self.size[0] >> i).max(1);
+                    let mh = (self.size[1] >> i).max(1);
+                    let lay = g31_bifrost::afbc_tiled_layout([mw, mh], 4)
+                        .map_err(io::Error::other)?;
+                    *s = Surface {
+                        gpu: upload
+                            .gpu_va
+                            .checked_add(offset)
+                            .ok_or_else(|| invalid("AFBC mip address overflow"))?,
+                        bytes: u64::from(lay.total_bytes),
+                        layout: Layout::AfbcTiled { ytr: true },
+                    };
+                    offset += u64::from(lay.total_bytes);
+                    continue;
+                }
                 let upload::Level {
                     pitch,
                     bytes: length,
@@ -925,6 +976,8 @@ impl Device {
         upload::available(self.info(), old.format()?, old.srgb, sampler)?;
         if matches!(old.source, TextureSource::UTiled(_)) {
             utiled_texture_bytes(old.size, usize::from(old.levels))?;
+        } else if matches!(old.source, TextureSource::Afbc(_)) {
+            utiled::afbc_texture_bytes(old.size, usize::from(old.levels))?;
         } else {
             upload::chain_size(
                 old.size,

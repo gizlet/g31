@@ -443,9 +443,21 @@ pub fn before_gpu() -> Result<()> {
         // The display registry and context lock remain available to other
         // threads, including the owner materializing an outstanding fence.
         for wait in waits {
+            let bt0 = std::env::var_os("G31_TRACE")
+                .is_some()
+                .then(std::time::Instant::now);
             if let Err(e) = wait.before_gpu() {
                 lock(&c.context).lose();
                 return Err(e);
+            }
+            if let Some(t) = bt0 {
+                let us = t.elapsed().as_micros();
+                if us >= 100 {
+                    static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                    if T0.get_or_init(std::time::Instant::now).elapsed().as_secs() == 25 {
+                        eprintln!("TR_BG us={us}");
+                    }
+                }
             }
         }
         Ok(())
@@ -564,7 +576,7 @@ fn poll_query_using(query: &'static g31_abi::GlOcclusion) -> Result<()> {
     })
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SubmitMode {
     Flush,
     AsyncFlush,
@@ -605,27 +617,53 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
         let fbo = frames(table);
         let fbo_bound = (fbo.bound)(false);
         if !cfg!(any(test, debug_assertions))
-            && mode == SubmitMode::AsyncFlush
+            && matches!(mode, SubmitMode::AsyncFlush | SubmitMode::AsyncSwap)
             && !indirect
-            && fbo_bound
-            && let Some(result) = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, 0)
+            && !context.indirect_pending
+            && !context.markers.has_blocking()
+            && (fbo_bound
+                || mode == SubmitMode::AsyncSwap
+                || current.draw.as_ref().is_some_and(|s| lock(s).is_native()))
         {
-            return result;
+            let saved = std::mem::take(&mut context.markers);
+            let switched = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, 0);
+            context.markers = saved;
+            if let Some(result) = switched {
+                if result.is_ok() {
+                    context.markers.settle(Ok(()));
+                } else if result == Err(CONTEXT_LOST) {
+                    context.markers.settle(Err(CONTEXT_LOST));
+                }
+                return result;
+            }
         }
-        let defer_swap = mode == SubmitMode::AsyncSwap
+        let has_blocking_markers = context.markers.has_blocking();
+        let defer_swap = !cfg!(any(test, debug_assertions))
+            && matches!(mode, SubmitMode::AsyncSwap | SubmitMode::AsyncFlush)
             && !fbo_bound
             && !context.indirect_pending
-            && context.markers.is_empty();
+            && !has_blocking_markers
+            && (mode == SubmitMode::AsyncSwap
+                || current.draw.as_ref().is_some_and(|s| lock(s).is_native()));
         // Compute dispatches submit immediately. Drain them before a render
         // pass or sync marker can signal completion of preceding commands.
-        // For pipelined native swaps, vertex::surface drains compute/storage
+        // For pipelined native swaps/flushes, vertex::surface drains compute/storage
         // directly while preserving in-flight FBO passes for GPU fs_wait chaining.
-        if !defer_swap
-            && (mode == SubmitMode::Finish || pending || !context.markers.is_empty())
-            && (table.finish_compute)() != 0
-        {
-            context.lose();
-            return Err(CONTEXT_LOST);
+        if !defer_swap && (mode == SubmitMode::Finish || pending || !context.markers.is_empty()) {
+            if std::env::var_os("G31_TRACE").is_some() {
+                static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                if T0.get_or_init(std::time::Instant::now).elapsed().as_secs() == 25 {
+                    eprintln!(
+                        "TR_EGL_FIN mode={mode:?} fbo={fbo_bound} pend={pending} ind={} mk={}",
+                        context.indirect_pending,
+                        !context.markers.is_empty()
+                    );
+                }
+            }
+            if (table.finish_compute)() != 0 {
+                context.lose();
+                return Err(CONTEXT_LOST);
+            }
         }
         if fbo_bound {
             context.framebuffer_result((fbo.flush)())?;
@@ -678,6 +716,12 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
         display(handle, |_| Ok(()))?;
         if !draw.is_null() || !read.is_null() {
             return Err(BAD_MATCH);
+        }
+        if std::env::var_os("G31_TRACE").is_some() {
+            static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+            if T0.get_or_init(std::time::Instant::now).elapsed().as_secs() == 25 {
+                eprintln!("TR_MC");
+            }
         }
         let result = flush_current();
         if result.is_ok() || result == Err(CONTEXT_LOST) {

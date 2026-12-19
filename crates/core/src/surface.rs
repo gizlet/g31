@@ -100,49 +100,58 @@ enum Phase {
     Held,
 }
 
-struct Ring([Phase; SLOTS]);
+struct Ring {
+    slots: [Phase; SLOTS],
+    cursor: usize,
+}
 
 impl Ring {
     fn new() -> Self {
-        Self([Phase::Free; SLOTS])
+        Self {
+            slots: [Phase::Free; SLOTS],
+            cursor: 0,
+        }
     }
     fn begin(&mut self, ticket: u64) -> Option<usize> {
-        let index = self.0.iter().position(|s| *s == Phase::Free)?;
-        self.0[index] = Phase::Rendering(ticket);
+        let index = (0..SLOTS)
+            .map(|k| (self.cursor + k) % SLOTS)
+            .find(|&i| self.slots[i] == Phase::Free)?;
+        self.slots[index] = Phase::Rendering(ticket);
+        self.cursor = (index + 1) % SLOTS;
         Some(index)
     }
     fn finish(&mut self, ticket: u64, publish: bool) -> bool {
-        let Some(i) = self.0.iter().position(|s| *s == Phase::Rendering(ticket)) else {
+        let Some(i) = self.slots.iter().position(|s| *s == Phase::Rendering(ticket)) else {
             return false;
         };
         if publish {
             // A newer swap supersedes an unlocked front. Never recycle a
             // buffer held by a KMS page flip until the app releases it.
-            for s in &mut self.0 {
+            for s in &mut self.slots {
                 if *s == Phase::Published {
                     *s = Phase::Free;
                 }
             }
-            self.0[i] = Phase::Published;
+            self.slots[i] = Phase::Published;
         } else {
-            self.0[i] = Phase::Free;
+            self.slots[i] = Phase::Free;
         }
         true
     }
     fn lock(&mut self) -> Option<usize> {
-        let i = self.0.iter().position(|s| *s == Phase::Published)?;
-        self.0[i] = Phase::Held;
+        let i = self.slots.iter().position(|s| *s == Phase::Published)?;
+        self.slots[i] = Phase::Held;
         Some(i)
     }
     fn release(&mut self, index: usize) -> bool {
-        if self.0[index] != Phase::Held {
+        if self.slots[index] != Phase::Held {
             return false;
         }
-        self.0[index] = Phase::Free;
+        self.slots[index] = Phase::Free;
         true
     }
     fn busy(&self) -> bool {
-        self.0.iter().any(|s| matches!(s, Phase::Rendering(_)))
+        self.slots.iter().any(|s| matches!(s, Phase::Rendering(_)))
     }
 }
 
@@ -376,7 +385,7 @@ extern "C" fn has_free(key: Handle, generation: u64) -> bool {
         w.live
             && w.key == key as usize
             && w.generation == generation
-            && w.ring.0.contains(&Phase::Free)
+            && w.ring.slots.contains(&Phase::Free)
     })
 }
 

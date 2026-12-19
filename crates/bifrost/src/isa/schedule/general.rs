@@ -31,6 +31,9 @@ pub struct Encoded {
     /// True when the shader uses cross-lane quad operations (`CLPER_OLD`) and
     /// needs RSD `QUAD_HELPERS` enabled.
     pub has_quad_helpers: bool,
+    /// True when the scheduled stage touches `r16..=r47` and requires Bifrost
+    /// 64-register-per-thread mode (`0 << 12` in RSD Properties).
+    pub wide_regs: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,6 +66,7 @@ enum AluKind {
     FMulV2F16,
     IMul,
     Bitwise(Bitwise),
+    BitwiseEquiv,
     ShiftBitwise { right: bool, op: ShiftBitOp },
     FAbs,
     FCompare(FloatCmp),
@@ -84,6 +88,7 @@ enum AluKind {
     SinTable,
     CosTable,
     IntegerToFloat { signed: bool },
+    U8ToF32,
     FloatToInt { signed: bool, round: u8 },
     FloatToIntNearest,
     FExp,
@@ -105,6 +110,7 @@ impl AluKind {
             | FMulV2F16
             | IMul
             | Bitwise(_)
+            | BitwiseEquiv
             | ShiftBitwise { .. }
             | FCompare(_)
             | FSelect
@@ -122,6 +128,7 @@ impl AluKind {
             | SinTable
             | CosTable
             | IntegerToFloat { .. }
+            | U8ToF32
             | FloatToInt { .. }
             | FloatToIntNearest
             | FExp
@@ -168,6 +175,7 @@ impl AluKind {
                 | FAdd
                 | FSub
                 | Bitwise(_)
+                | BitwiseEquiv
                 | ShiftBitwise { .. }
                 | FCompare(_)
                 | FSelect
@@ -194,6 +202,7 @@ impl AluKind {
                 | ISub
                 | IMul
                 | Bitwise(_)
+                | BitwiseEquiv
                 | ShiftBitwise { .. }
                 | FAbs
                 | FCompare(_)
@@ -219,7 +228,7 @@ struct AluInst {
 
 #[inline]
 const fn is_work_reg(r: u8) -> bool {
-    r < 16 || (r >= 48 && r <= 60)
+    r <= 60
 }
 
 impl AluInst {
@@ -268,6 +277,7 @@ enum MsgKind {
         unit: u8,
         dst_base: u8,
         uv: [u8; 2],
+        skip: bool,
     },
     Texc {
         dst_base: u8,
@@ -299,6 +309,7 @@ enum MsgKind {
         src: u8,
         hi: bool,
     },
+    EmitDepth(u8),
     Blend(u8),
     BlendF16(u8),
     BranchZ {
@@ -325,6 +336,7 @@ impl MsgKind {
             LoadUniform { .. } => 5,
             StoreVarying(_) | StoreIdvsPosition => 6,
             AlphaTest | AlphaTestF16 { .. } => 13,
+            EmitDepth(_) => 12,
             Blend(_) | BlendF16(_) => 9,
             Discard { .. } | BranchZ { .. } | Jump { .. } => 0,
         }
@@ -349,7 +361,7 @@ impl MsgKind {
             | BranchZ { .. }
             | Jump { .. } => 0,
             Sample2DF16 { dst_pair, .. } => u64::from(dst_pair),
-            AlphaTest | AlphaTestF16 { .. } => 60,
+            AlphaTest | AlphaTestF16 { .. } | EmitDepth(_) => 60,
         }
     }
 
@@ -381,6 +393,7 @@ impl MsgKind {
             Jump { .. } => 0,
             AlphaTest => 1u64 << 3,
             AlphaTestF16 { src, .. } => 1u64 << src,
+            EmitDepth(z) => 1u64 << z,
             Blend(_) => 0x000f,
             BlendF16(_) => 0x0003,
             _ => 0,
@@ -443,6 +456,7 @@ impl MsgKind {
             MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
                 | MsgKind::Discard { .. }
+                | MsgKind::EmitDepth(_)
                 | MsgKind::Blend(_)
                 | MsgKind::BlendF16(_)
                 | MsgKind::BranchZ { .. }
@@ -461,7 +475,6 @@ impl MsgKind {
                     implicit_lod: true,
                     ..
                 }
-                | MsgKind::SampleDepth
         )
     }
 }
@@ -657,9 +670,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         }
         Attribute => Lowered::Msg(MsgKind::Attribute(0)),
         AttributeAt(i) if i < 16 => Lowered::Msg(MsgKind::Attribute(i)),
-        AttributeInto { index, dst_base }
-            if index < 16 && (dst_base <= 12 || (48..=56).contains(&dst_base)) =>
-        {
+        AttributeInto { index, dst_base } if index < 16 && dst_base <= 56 => {
             Lowered::Msg(MsgKind::AttributeInto { index, dst_base })
         }
         VaryingAddress(i) if i < 16 => Lowered::Msg(MsgKind::VaryingAddress(i)),
@@ -673,7 +684,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             slot,
             dst_base,
             flat,
-        } if slot < 3 && (dst_base <= 12 || (48..=56).contains(&dst_base)) => {
+        } if slot < 3 && dst_base <= 56 => {
             Lowered::Msg(MsgKind::InterpolateInto {
                 slot,
                 dst_base,
@@ -683,13 +694,22 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         PointCoord => Lowered::Msg(MsgKind::PointCoord),
         Sample2D => Lowered::Msg(MsgKind::Sample2D(0)),
         Sample2DAt(i) if i < 8 => Lowered::Msg(MsgKind::Sample2D(i)),
-        Sample2DInto { unit, dst_base, uv }
-            if unit < 8
-                && (dst_base <= 12 || (48..=56).contains(&dst_base))
-                && is_work_reg(uv[0])
-                && is_work_reg(uv[1]) =>
+        Sample2DInto {
+            unit,
+            dst_base,
+            uv,
+            skip,
+        } if unit < 8
+            && dst_base <= 56
+            && is_work_reg(uv[0])
+            && is_work_reg(uv[1]) =>
         {
-            Lowered::Msg(MsgKind::Sample2DInto { unit, dst_base, uv })
+            Lowered::Msg(MsgKind::Sample2DInto {
+                unit,
+                dst_base,
+                uv,
+                skip,
+            })
         }
         Texc {
             dst_base,
@@ -697,7 +717,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             desc_reg,
             sr_count,
             implicit_lod,
-        } if (dst_base <= 12 || (48..=56).contains(&dst_base))
+        } if dst_base <= 56
             && is_work_reg(uv[0])
             && is_work_reg(uv[1])
             && is_work_reg(desc_reg)
@@ -732,7 +752,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         } if is_work_reg(addr_lo)
             && hi_word < 64
             && if quad {
-                dst_base <= 12 || (48..=56).contains(&dst_base)
+                dst_base <= 56
             } else {
                 is_work_reg(dst_base) && dst_base != 60
             } =>
@@ -789,6 +809,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         }
         AlphaTest => Lowered::Msg(MsgKind::AlphaTest),
         AlphaTestF16 { src, hi } if src < 16 => Lowered::Msg(MsgKind::AlphaTestF16 { src, hi }),
+        EmitDepth(z) if z < 60 => Lowered::Msg(MsgKind::EmitDepth(z)),
         Blend => Lowered::Msg(MsgKind::Blend(0)),
         BlendTarget(s) if s < 8 => Lowered::Msg(MsgKind::Blend(s)),
         BlendTargetF16(s) if s < 8 => Lowered::Msg(MsgKind::BlendF16(s)),
@@ -943,6 +964,31 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         i += 1;
     }
 
+    // 2a. Forward copy-propagate `Move(d <- s)` so `FCompare -> FSelect` fusion
+    // sees the true compare/value sources instead of intermediate copy temps.
+    for i in 0..ops.len() {
+        if ops[i].kind != AluKind::Move {
+            continue;
+        }
+        let Src::Reg(s) = ops[i].srcs[0] else {
+            continue;
+        };
+        let d = ops[i].dst;
+        if !is_work_reg(s) || s == d {
+            continue;
+        }
+        for next in ops.iter_mut().skip(i + 1) {
+            for src in next.srcs_mut() {
+                if *src == Src::Reg(d) {
+                    *src = Src::Reg(s);
+                }
+            }
+            if next.dst == d || next.dst == s {
+                break;
+            }
+        }
+    }
+
     // 2b. Fuse `FCompare(cmp, a, b)` -> `FSelect(c, yes, no)` into single-op
     // `FCondSelect(cmp, a, b, yes, no)` and `FCompare(cmp, a, b)` -> `FMul(c, k)`
     // (for finite literal `k`) into `FCondSelect(cmp, a, b, k, 0.0)`.
@@ -1008,6 +1054,8 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                     || (!ops[j + 1..].iter().any(|x| x.dst == c) && (live_out & (1 << c)) != 0);
                 if later_use {
                     ok = false;
+                } else {
+                    overwritten = true;
                 }
                 break;
             }
@@ -1086,6 +1134,76 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         }
     }
 
+    // 2b2a. Fuse `Bitwise(Xor, x, u32::MAX)` -> consumer `Bitwise(Xor, a, r)`
+    // into `BitwiseEquiv(a, x)` (`LSHIFT_XOR.i32.not`, `0x327000`).
+    for i in 0..ops.len() {
+        if ops[i].kind != AluKind::Bitwise(Bitwise::Xor) {
+            continue;
+        }
+        let x = if ops[i].srcs[1] == Src::Lit(u32::MAX) {
+            ops[i].srcs[0]
+        } else if ops[i].srcs[0] == Src::Lit(u32::MAX) {
+            ops[i].srcs[1]
+        } else {
+            continue;
+        };
+        let Src::Reg(xr) = x else {
+            continue;
+        };
+        let r = ops[i].dst;
+        for next in ops.iter_mut().skip(i + 1) {
+            if next.reg_mask() & (1 << r) != 0 {
+                if next.kind == AluKind::Bitwise(Bitwise::Xor)
+                    && (next.srcs[0] == Src::Reg(r) || next.srcs[1] == Src::Reg(r))
+                {
+                    let other = if next.srcs[0] == Src::Reg(r) {
+                        next.srcs[1]
+                    } else {
+                        next.srcs[0]
+                    };
+                    if matches!(other, Src::Reg(o) if o != r) {
+                        next.kind = AluKind::BitwiseEquiv;
+                        next.srcs[0] = other;
+                        next.srcs[1] = x;
+                    }
+                }
+            }
+            if next.dst == r || next.dst == xr {
+                break;
+            }
+        }
+    }
+
+    // 2b2b. Fuse `Bitwise(And, x, 0xFF)` -> consumer `IntegerToFloat { signed: false }(r)`
+    // into `U8ToF32(x)` (`0x3cb88 | s0` on the ADD pipe).
+    for i in 0..ops.len() {
+        if ops[i].kind != AluKind::Bitwise(Bitwise::And) {
+            continue;
+        }
+        let x = if ops[i].srcs[1] == Src::Lit(0xFF) {
+            ops[i].srcs[0]
+        } else if ops[i].srcs[0] == Src::Lit(0xFF) {
+            ops[i].srcs[1]
+        } else {
+            continue;
+        };
+        let Src::Reg(xr) = x else {
+            continue;
+        };
+        let r = ops[i].dst;
+        for next in ops.iter_mut().skip(i + 1) {
+            if next.kind == (AluKind::IntegerToFloat { signed: false })
+                && next.srcs[0] == Src::Reg(r)
+            {
+                next.kind = AluKind::U8ToF32;
+                next.srcs[0] = x;
+            }
+            if next.dst == r || next.dst == xr {
+                break;
+            }
+        }
+    }
+
     // 2b3. Fold `FAbs(x)` (no clamp) into consumer source `.abs` modifiers
     // when all consumers support `.abs` and `x` is not overwritten in between.
     for i in 0..ops.len() {
@@ -1121,6 +1239,8 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                         && (live_out & (1 << r)) != 0);
                 if later_use {
                     ok = false;
+                } else {
+                    overwritten = true;
                 }
                 break;
             }
@@ -1177,6 +1297,8 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                         && (live_out & (1 << r)) != 0);
                 if later_use {
                     ok = false;
+                } else {
+                    overwritten = true;
                 }
                 break;
             }
@@ -1283,6 +1405,67 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 ops[j].abs = 0;
             }
         }
+        // Coalesce standalone `FMax(x, 0.0)` + `FMin(r, 1.0)` (or reversed) when `x`
+        // came from outside the block (or a non-ALU message like `TEXS_2D`) into a
+        // single `FAdd.clamp_0_1(x, -0.0)` on `Pipe::Either` instead of 2 `AddOnly` ops.
+        if pass == 1 {
+            let zero = 0.0f32.to_bits();
+            let one = 1.0f32.to_bits();
+            let neg_zero = (-0.0f32).to_bits();
+            let match_const = |op: &AluInst, kind: AluKind, lit: u32| -> Option<u8> {
+                if op.kind != kind || op.clamp != 0 || op.abs != 0 {
+                    return None;
+                }
+                match (op.srcs[0], op.srcs[1]) {
+                    (Src::Reg(r), Src::Lit(l)) | (Src::Lit(l), Src::Reg(r)) if l == lit => Some(r),
+                    _ => None,
+                }
+            };
+            for i in 0..ops.len() {
+                let (x, second_kind, second_lit) = if let Some(x) =
+                    match_const(&ops[i], AluKind::FMax, zero)
+                {
+                    (x, AluKind::FMin, one)
+                } else if let Some(x) = match_const(&ops[i], AluKind::FMin, one) {
+                    (x, AluKind::FMax, zero)
+                } else {
+                    continue;
+                };
+                let r = ops[i].dst;
+                let mut single: Option<usize> = None;
+                let mut multiple = false;
+                let mut overwritten = false;
+                for (j, next) in ops.iter().enumerate().skip(i + 1) {
+                    if next.reg_mask() & (1 << r) != 0 {
+                        if single.is_some() {
+                            multiple = true;
+                            break;
+                        }
+                        single = Some(j);
+                    }
+                    if next.dst == r {
+                        overwritten = true;
+                        break;
+                    }
+                }
+                if !multiple
+                    && (overwritten || (live_out & (1 << r)) == 0)
+                    && let Some(j) = single
+                    && match_const(&ops[j], second_kind, second_lit) == Some(r)
+                {
+                    ops[i].kind = AluKind::FAdd;
+                    ops[i].srcs = [Src::Reg(x), Src::Lit(neg_zero), Src::Reg(0), Src::Reg(0)];
+                    ops[i].nsrcs = 2;
+                    ops[i].clamp = 3;
+                    ops[i].abs = 0;
+                    ops[j].kind = AluKind::Move;
+                    ops[j].srcs = [Src::Reg(r), Src::Reg(0), Src::Reg(0), Src::Reg(0)];
+                    ops[j].nsrcs = 1;
+                    ops[j].clamp = 0;
+                    ops[j].abs = 0;
+                }
+            }
+        }
         // Coalesce `Move(d <- r)` produced by pass 0 so pass 1 sees the updated producer.
         ops.retain(|inst| !(inst.kind == AluKind::Move && inst.srcs[0] == Src::Reg(inst.dst)));
         let n = ops.len();
@@ -1353,24 +1536,41 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
             if t == d || (live_after[m] & (1 << t)) != 0 {
                 continue;
             }
-            // Find the immediately preceding writer `k` of `t`, ensuring neither
-            // `t` nor `d` is read or written strictly between `k` and `m`.
+            // Find the immediately preceding writer `k` of `t`. If `d` is written or
+            // `t` is read strictly between `k` and `m`, we cannot coalesce directly.
+            // If only `d` is *read* between `k` and `m`, we can still sink `k` right
+            // before `m` (when `k`'s source registers are not overwritten in `k..m`)
+            // and retarget it directly to `d`, eliminating back-edge loop moves.
             let mut producer = None;
+            let mut d_read_between = false;
+            let mut written_between = 0u64;
             let mut ok = true;
             for k in (0..m).rev() {
                 if ops[k].dst == t {
                     // `k` itself may read `d` (fine, reads happen before write).
-                    producer = Some(k);
+                    if !d_read_between || (ops[k].reg_mask() & written_between) == 0 {
+                        producer = Some(k);
+                    }
                     break;
                 }
-                if ops[k].dst == d || (ops[k].reg_mask() & ((1 << t) | (1 << d))) != 0 {
+                if ops[k].dst == d || (ops[k].reg_mask() & (1 << t)) != 0 {
                     ok = false;
                     break;
                 }
+                if (ops[k].reg_mask() & (1 << d)) != 0 {
+                    d_read_between = true;
+                }
+                written_between |= 1u64 << ops[k].dst;
             }
             if ok && let Some(k) = producer {
-                ops[k].dst = d;
-                ops.remove(m);
+                if d_read_between {
+                    let mut inst = ops.remove(k);
+                    inst.dst = d;
+                    ops[m - 1] = inst;
+                } else {
+                    ops[k].dst = d;
+                    ops.remove(m);
+                }
                 changed = true;
                 break;
             }
@@ -1752,9 +1952,10 @@ fn pack_tuple_bits(
                 MsgKind::Attribute(_)
                 | MsgKind::AttributeInto { .. }
                 | MsgKind::VaryingAddress(_) => &srcs[..2],
-                MsgKind::StoreVarying(_) | MsgKind::StoreIdvsPosition | MsgKind::Texc { .. } => {
-                    &srcs[..3]
-                }
+                MsgKind::StoreVarying(_)
+                | MsgKind::StoreIdvsPosition
+                | MsgKind::Texc { .. }
+                | MsgKind::EmitDepth(_) => &srcs[..3],
                 MsgKind::Sample2D(_)
                 | MsgKind::Sample2DInto { .. }
                 | MsgKind::Sample2DF16 { .. }
@@ -1943,6 +2144,7 @@ fn pack_tuple_bits(
                     Bitwise::Or => 0x317000 | s0 | (s1 << 3) | (3 << 6),
                     Bitwise::Xor => 0x325000 | s0 | (s1 << 3) | (3 << 6),
                 },
+                AluKind::BitwiseEquiv => 0x327000 | s0 | (s1 << 3) | (3 << 6),
                 AluKind::ShiftBitwise { right, op } => {
                     let base = match (right, op) {
                         (false, ShiftBitOp::And) => 0x319000,
@@ -2002,6 +2204,7 @@ fn pack_tuple_bits(
                 AluKind::SinTable => 0x67a80 | s0,
                 AluKind::CosTable => 0x67a88 | s0,
                 AluKind::IntegerToFloat { signed } => (if signed { 0x3cbc0 } else { 0x3cbc8 }) | s0,
+                AluKind::U8ToF32 => 0x3cb88 | s0,
                 AluKind::FloatToInt { signed, round } => {
                     (if signed { 0x3c980 } else { 0x3c988 }) | (u32::from(round) << 4) | s0
                 }
@@ -2043,10 +2246,22 @@ fn pack_tuple_bits(
                 (if flat { 0x53b03 } else { 0x50304 }) | (u32::from(slot) << 3)
             }
             MsgKind::PointCoord => 0x528a4,
-            MsgKind::Sample2D(idx) | MsgKind::Sample2DInto { unit: idx, .. } => {
+            MsgKind::Sample2D(idx) => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
                 0x58000 | s0 | (s1 << 3) | (u32::from(idx) << 6) | (u32::from(idx) << 10)
+            }
+            MsgKind::Sample2DInto {
+                unit: idx, skip, ..
+            } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                0x58000
+                    | s0
+                    | (s1 << 3)
+                    | (u32::from(idx) << 6)
+                    | (u32::from(skip) << 9)
+                    | (u32::from(idx) << 10)
             }
             MsgKind::Texc { .. } => {
                 let s0 = sel_of(srcs[0]);
@@ -2095,6 +2310,12 @@ fn pack_tuple_bits(
                 let s1 = sel_of(srcs[1]); // FP16 reg (or T0/T1)
                 let widen = if hi { 3u32 } else { 2u32 };
                 0xc8f00 | (widen << 6) | s0 | (s1 << 3)
+            }
+            MsgKind::EmitDepth(_) => {
+                let s0 = sel_of(srcs[0]); // depth (f32)
+                let s1 = sel_of(srcs[1]); // unused stencil slot (z-only)
+                let s2 = sel_of(srcs[2]); // r60 coverage
+                0xd7c00 | s0 | (s1 << 3) | (s2 << 6)
             }
             MsgKind::Blend(_) | MsgKind::BlendF16(_) => {
                 let s0 = sel_of(srcs[0]); // r60 coverage
@@ -2538,6 +2759,14 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::Special(5),
         ),
+        MsgKind::EmitDepth(z) => (
+            [
+                ResolvedSrc::Reg(z),
+                ResolvedSrc::Reg(z),
+                ResolvedSrc::Reg(60),
+            ],
+            FauUse::None,
+        ),
         MsgKind::Blend(slot) | MsgKind::BlendF16(slot) => (
             [
                 ResolvedSrc::Reg(60),
@@ -2572,7 +2801,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         | MsgKind::AlphaTest
         | MsgKind::AlphaTestF16 { .. } => 2,
         MsgKind::Texc { sr_count: 0, .. } => 3,
-        MsgKind::LoadUniform { .. } => 1,
+        MsgKind::LoadUniform { .. } | MsgKind::BranchZ { .. } => 1,
         _ => 0,
     };
     if n > 0 && !apply_prev_passthrough(&mut srcs[..n], prev_logical, Some(60)) {
@@ -2919,6 +3148,7 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
 
             // Try building the best valid tuple for slot `ti`.
             let mut chosen: Option<(ScheduledTuple, ConstPool, [Option<u8>; 2])> = None;
+            let mut chosen_height: u32 = 0;
 
             // First try picking an FMA-capable primary from `ready`, then pairing an ADD op.
             for &fma_id in &ready {
@@ -3016,8 +3246,20 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     }
                 }
 
-                if best_pair.is_some() {
-                    chosen = best_pair;
+                if let Some(bp) = best_pair {
+                    if bp.0.add.is_some() {
+                        chosen = Some(bp);
+                        break;
+                    }
+                    if chosen.is_none() {
+                        chosen_height = height[fma_id];
+                        chosen = Some(bp);
+                        if ti == 7 || (remaining == 2 && tail_standalone) {
+                            break;
+                        }
+                    }
+                }
+                if chosen.is_some() && height[fma_id] + 2 < chosen_height {
                     break;
                 }
             }
@@ -3058,9 +3300,11 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     ready.retain(|&x| x != id);
                     cur.sync_reads |= ops[id].reg_mask();
                     cur.sync_writes |= 1 << ops[id].dst;
+                }
+                for id in tuple.alu_ids.into_iter().flatten() {
                     for &v in &succs[id] {
                         in_deg[v] -= 1;
-                        if in_deg[v] == 0 {
+                        if !scheduled[v] && in_deg[v] == 0 {
                             ready.push(v);
                         }
                     }
@@ -3091,20 +3335,110 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
         // All ALU ops in the block are scheduled. Attach or emit the tail message.
         if let Some(msg) = block.tail {
             let mut attached = false;
+            let is_branch = matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. });
+            // Try co-issuing `msg` in the ADD slot of a trailing FMA-only tuple
+            // when `msg` has no synchronous register write or hazard with it.
+            if !msg.standalone()
+                && !is_branch
+                && msg.reg_write().is_none()
+                && let Some(&last) = cur.tuples.last()
+                && last.fma.is_some()
+                && last.add.is_none()
+                && last.alu_ids[1].is_none()
+                && let Some(fid) = last.alu_ids[0]
+            {
+                let f_dst_mask = 1u64 << ops[fid].dst;
+                let f_rd_mask = ops[fid].reg_mask();
+                let no_hazard = f_dst_mask
+                    & (msg.read_mask() | msg.async_read_mask() | msg.async_write_mask())
+                    == 0
+                    && f_rd_mask & msg.async_write_mask() == 0;
+                if no_hazard {
+                    let n = cur.tuples.len();
+                    let first_if_popped = n == 1;
+                    let pp_logical = if n >= 2 {
+                        cur.tuples[n - 2].logical_wr
+                    } else {
+                        [None, None]
+                    };
+                    let pp_phys = if n >= 2 {
+                        cur.tuples[n - 2].phys_wr
+                    } else {
+                        [None, None]
+                    };
+                    if let Some(mt) = build_msg_tuple(msg, pp_logical) {
+                        let merged_fau = if last.fau == FauUse::None || last.fau == mt.fau {
+                            Some(mt.fau)
+                        } else if mt.fau == FauUse::None {
+                            Some(last.fau)
+                        } else {
+                            None
+                        };
+                        if let Some(fau) = merged_fau {
+                            let merged = ScheduledTuple {
+                                fma: last.fma,
+                                add: mt.add,
+                                fau,
+                                logical_wr: [last.logical_wr[0], None],
+                                phys_wr: [last.phys_wr[0], None],
+                                alu_ids: [Some(fid), None],
+                            };
+                            let fau_of = |f: FauUse| match f {
+                                FauUse::None | FauUse::Zero => 0,
+                                FauUse::Uniform(p) => 0x80 + p,
+                                FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+                                FauUse::Special(v) => v,
+                            };
+                            let fau_b = fau_of(fau);
+                            let ok = if first_if_popped {
+                                pack_tuple_bits(&merged, merged.phys_wr, true, fau_b).is_some()
+                            } else {
+                                let t0 = &cur.tuples[0];
+                                pack_tuple_bits(&merged, pp_phys, false, fau_b).is_some()
+                                    && pack_tuple_bits(t0, merged.phys_wr, true, fau_of(t0.fau))
+                                        .is_some()
+                            };
+                            if ok {
+                                cur.tuples[n - 1] = merged;
+                                cur.msg = Some(msg);
+                                cur.sync_reads |= msg.read_mask();
+                                attached = true;
+                            }
+                        }
+                    }
+                }
+            }
             // Clause 0 ATEST propagates wait(6) through RSD Renderer Properties (`wait_6`).
-            let can_attach = !msg.standalone() && cur.tuples.len() < 8;
+            let can_attach = !attached
+                && (!msg.standalone() || (is_branch && !cur.tuples.is_empty()))
+                && cur.tuples.len() < 8;
             if can_attach {
                 let first = cur.tuples.is_empty();
+                let next_n = cur.tuples.len() + 1;
                 let prev_logical = cur.tuples.last().map_or([None, None], |t| t.logical_wr);
                 let prev_phys = cur.tuples.last().map_or([None, None], |t| t.phys_wr);
-                let limit = max_const_slots(cur.tuples.len() + 1);
-                if cur.consts.slots.len() <= limit
-                    && let Some(msg_tuple) = build_msg_tuple(msg, prev_logical)
-                {
-                    let fau_b = match msg_tuple.fau {
-                        FauUse::Special(v) => v,
-                        FauUse::Uniform(p) => 0x80 + p,
-                        _ => 0,
+                let limit = max_const_slots(next_n);
+                let branch_slot = if is_branch {
+                    let start = usize::from(ec0_packed(next_n));
+                    let bs = start + cur.consts.slots.len().saturating_sub(start).next_multiple_of(2);
+                    (bs < limit && bs + 1 < 6).then_some(bs)
+                } else {
+                    None
+                };
+                let consts_ok = if is_branch {
+                    branch_slot.is_some()
+                } else {
+                    cur.consts.slots.len() <= limit
+                };
+                if consts_ok && let Some(msg_tuple) = build_msg_tuple(msg, prev_logical) {
+                    let fau_b = if let Some(bs) = branch_slot {
+                        CONST_FAU_BASE[bs]
+                    } else {
+                        match msg_tuple.fau {
+                            FauUse::Special(v) => v,
+                            FauUse::Uniform(p) => 0x80 + p,
+                            _ => 0,
+                        }
                     };
                     // Also verify tuple 0 can encode `msg_tuple.phys_wr`!
                     let t0_ok = if first {
@@ -3121,6 +3455,11 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                             && pack_tuple_bits(t0, msg_tuple.phys_wr, true, t0_fau).is_some()
                     };
                     if t0_ok {
+                        if let Some(bs) = branch_slot {
+                            while cur.consts.slots.len() <= bs {
+                                cur.consts.slots.push((0, Some(0)));
+                            }
+                        }
                         cur.tuples.push(msg_tuple);
                         cur.msg = Some(msg);
                         cur.sync_reads |= msg.read_mask();
@@ -3407,7 +3746,19 @@ pub fn encode(
         }
     }
 
-    // 2. Exact backward inter-block liveness across Bifrost 32-per-thread banks (`r0..15`, `r48..60`).
+    // 2. Exact backward inter-block liveness across Bifrost work registers (`r0..60`).
+    let mut reg_used_mask = 0u64;
+    for b in &blocks {
+        for inst in &b.alu {
+            reg_used_mask |= inst.reg_mask() | (1u64 << inst.dst);
+        }
+        if let Some(tail) = b.tail {
+            reg_used_mask |= tail.read_mask()
+                | tail.async_write_mask()
+                | tail.reg_write().map_or(0, |r| 1u64 << r);
+        }
+    }
+    let wide_regs = (reg_used_mask & 0x0000_ffff_ffff_0000) != 0;
     if !has_cfg {
         let mut live_in_next = 0u64;
         for b in blocks.iter_mut().rev() {
@@ -3576,8 +3927,8 @@ pub fn encode(
                 MsgKind::Discard { .. } | MsgKind::BranchZ { .. } | MsgKind::Jump { .. } => {
                     slot_of[ci] = 0;
                 }
-                MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } => {
-                    // ATEST requires ZS wait (slot 6) and runs on slot 0.
+                MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } | MsgKind::EmitDepth(_) => {
+                    // ATEST and ZS_EMIT require ZS wait (slot 6) and run on slot 0.
                     if pending_w[0] != 0 || pending_r[0] != 0 {
                         wmask |= 1 << 0;
                         pending_w[0] = 0;
@@ -3670,6 +4021,25 @@ pub fn encode(
         }
     }
 
+    #[cfg(debug_assertions)]
+    if std::env::var_os("G31_DUMP_TUPLES").is_some() {
+        eprintln!(
+            "=== ENCODE frag={is_fragment} clauses={n_clauses} wide={wide_regs} preload={ld_var_preload:?} ==="
+        );
+        for (ci, c) in clauses.iter().enumerate() {
+            eprintln!(
+                "  C{ci} labels={:?} slot={} wait=0x{:x} drain=0x{:x} msg={:?} n={}",
+                c.labels, slot_of[ci], wait_before[ci], drain_after[ci], c.msg, c.tuples.len()
+            );
+            for (ti, t) in c.tuples.iter().enumerate() {
+                eprintln!(
+                    "    T{ti}: FMA={:?} | ADD={:?} | fau={:?} wr={:?}",
+                    t.fma, t.add, t.fau, t.phys_wr
+                );
+            }
+        }
+    }
+
     // 6. Bit-pack every clause and record MRT blend return offsets.
     let mut returns = [0usize; 8];
     let mut total_tuples = 0usize;
@@ -3741,20 +4111,26 @@ pub fn encode(
 
         let n = c.tuples.len();
         let (mut const_words, mut const_count, remap) = c.consts.finalize(n);
-        if let Some(target_ci) = branch_target {
-            debug_assert_eq!(n, 1);
+        let branch_slot = if let Some(target_ci) = branch_target {
+            let bs = c.consts.slots.len() - 1;
+            debug_assert!(bs < 5 && (bs - usize::from(ec0_packed(n))).is_multiple_of(2));
             let bytes = (clause_byte_off[target_ci] as i32) - (clause_byte_off[ci] as i32);
             let raw = (bytes as u32) & !0xF000_0000;
             // Format 12 constant pair with M1 = 4 (`A1 = 4`, `B1 = 0`): E0.hi is PC-relative.
-            const_words[0] = (u64::from(raw) << 32) | (4u64 << 60);
-            const_words[1] = 0;
-            const_count = 1;
-        }
+            const_words[bs] = (u64::from(raw) << 32) | (4u64 << 60);
+            const_words[bs + 1] = 0;
+            const_count = const_count.max(bs + 1);
+            Some(bs)
+        } else {
+            None
+        };
         let mut packed_tuples = [0u128; 8];
         for i in 0..n {
             let prev = if i == 0 { n - 1 } else { i - 1 };
-            let fau_byte = if branch_target.is_some() {
-                CONST_FAU_BASE[0]
+            let fau_byte = if i + 1 == n
+                && let Some(bs) = branch_slot
+            {
+                CONST_FAU_BASE[bs]
             } else {
                 match c.tuples[i].fau {
                     FauUse::None | FauUse::Zero => 0,
@@ -3791,5 +4167,6 @@ pub fn encode(
         wait_7: (wait_before[0] & (1 << 7)) != 0,
         ld_var_preload,
         has_quad_helpers,
+        wide_regs,
     }))
 }

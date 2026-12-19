@@ -40,7 +40,7 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 pub(in crate::device) struct Layout {
     pub device: vk::Device,
     // Existing compute and sampling pipelines reflect a single output
@@ -56,6 +56,22 @@ pub(in crate::device) struct Layout {
     pub(super) charge: pool::Counts,
     pub(super) values: u8,
     pub(super) words: u16,
+}
+impl PartialEq for Layout {
+    fn eq(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.binding == other.binding
+            && self.late == other.late
+            && self.sampled == other.sampled
+            && self.update_pool == other.update_pool
+            && self.sampler == other.sampler
+            && self.immutable == other.immutable
+            && self.len == other.len
+            && self.charge == other.charge
+            && self.values == other.values
+            && self.words == other.words
+            && self.slots() == other.slots()
+    }
 }
 impl Default for Layout {
     fn default() -> Self {

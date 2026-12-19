@@ -46,10 +46,10 @@ mod ordered;
 
 const FAST_DATA_BUDGET: u64 = 64 << 20;
 const FAST_CODE_BUDGET: u64 = 16 << 20;
-const FAST_HEAP_BUDGET: u64 = 512 << 20;
-const FAST_DATA_SLOTS: usize = 48;
-const FAST_CODE_SLOTS: usize = 24;
-const FAST_HEAP_SLOTS: usize = 12;
+const FAST_HEAP_BUDGET: u64 = 1024 << 20;
+const FAST_DATA_SLOTS: usize = 64;
+const FAST_CODE_SLOTS: usize = 32;
+const FAST_HEAP_SLOTS: usize = 32;
 const FAST_BAKED_SLOTS: usize = 6;
 
 struct RetiredBo {
@@ -1124,6 +1124,7 @@ impl Device {
                         || (program.flat_mask() != 0 && !program.is_general())
                         || program.may_discard()
                         || program.restores_depth()
+                        || program.writes_depth()
                         || program.reads_instance_id()
                         || program.reads_primitive_id()
                         || program.flat_integer_attribute().is_some()
@@ -1793,7 +1794,8 @@ impl Device {
             stride: dst.stride,
             has_depth: depth.is_some(),
             fpk: self.1.forward_pixels,
-            idvs: super::use_idvs(program) && mesh.layout().idvs_aligned(),
+            idvs: super::use_idvs(program, state.cull_front || state.cull_back)
+                && mesh.layout().idvs_aligned(),
             state: packed::fixed(state),
         };
         let Some(mut slot) = FastCache::take_baked(fast, self, &key) else {
@@ -2329,7 +2331,7 @@ fn eligible(plan: &Plan<'_>, external: bool, inputs: &[&Fence], ordered: bool) -
 fn eligible_fast(plan: &Plan<'_>, external: bool, inputs: &[&Fence]) -> bool {
     !external
         && !plan.packed.is_some_and(|lists| lists.trace)
-        && inputs.is_empty()
+        && inputs.len() <= 4
         && plan.mode == SampleMode::Single
         && plan.mrt.is_none_or(|m| m.polygons.sources.is_empty())
         && !plan.suballocated

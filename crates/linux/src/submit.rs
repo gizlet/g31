@@ -136,6 +136,95 @@ fn read_sync_file(fd: &OwnedFd) -> io::Result<Status> {
 }
 
 const SYNCOBJ_POOL_LIMIT: usize = 64;
+const MAX_SLOT_CHAINS: usize = 3;
+
+#[derive(Debug, Default)]
+struct SlotGateState {
+    active: std::collections::VecDeque<Fence>,
+    submitting: usize,
+}
+
+/// Limits concurrent un-chained fragment tips to `MAX_SLOT_CHAINS` without
+/// holding its mutex across `drm::SUBMIT` ioctls so multiple worker lanes
+/// submit in parallel.
+#[derive(Debug, Default)]
+pub(crate) struct SlotGate {
+    state: Mutex<SlotGateState>,
+    wake: Condvar,
+}
+
+fn max_slot_chains() -> usize {
+    static LIM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LIM.get_or_init(|| {
+        std::env::var("G31_SLOT_CHAINS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .filter(|&n| (1..=8).contains(&n))
+            .unwrap_or(MAX_SLOT_CHAINS)
+    })
+}
+
+impl SlotGate {
+    fn acquire_pair(&self) -> Option<Fence> {
+        let limit = max_slot_chains();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            s.active.retain(|f| f.status() == Status::Active);
+            if s.active.len() + s.submitting < limit {
+                s.submitting += 1;
+                return None;
+            }
+            if let Some(dep) = s.active.pop_front() {
+                s.submitting += 1;
+                return Some(dep);
+            }
+            s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn acquire_stage(&self, stage: Stage, inputs: &[&Fence]) -> (Option<Fence>, Option<Fence>) {
+        let limit = max_slot_chains();
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            s.active.retain(|f| f.status() == Status::Active);
+            if stage == Stage::Fragment
+                && let Some(pos) = s
+                    .active
+                    .iter()
+                    .position(|f| inputs.iter().any(|inp| inp.id() == f.id()))
+            {
+                let replaced = s.active.remove(pos);
+                s.submitting += 1;
+                return (None, replaced);
+            }
+            if s.active.len() + s.submitting < limit {
+                s.submitting += 1;
+                return (None, None);
+            }
+            if let Some(dep) = s.active.pop_front() {
+                s.submitting += 1;
+                return (Some(dep), None);
+            }
+            s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn finish(&self, fence: Fence) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.submitting -= 1;
+        s.active.push_back(fence);
+        self.wake.notify_one();
+    }
+
+    fn abort(&self, restore: Option<Fence>) {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.submitting -= 1;
+        if let Some(dep) = restore {
+            s.active.push_front(dep);
+        }
+        self.wake.notify_one();
+    }
+}
 
 fn acquire_syncobj(device: &Device) -> io::Result<u32> {
     if let Ok(mut pool) = device.0.syncobj_pool.lock()
@@ -250,6 +339,10 @@ impl Fence {
 
     pub fn id(&self) -> u64 {
         self.0.id
+    }
+
+    pub fn file_id(&self) -> u64 {
+        self.0.render.id
     }
 
     pub(super) fn belongs_to(&self, device: &Device) -> bool {
@@ -916,6 +1009,19 @@ struct Accepted {
 }
 
 impl Accepted {
+    fn should_check(&self, fd_ready: bool) -> bool {
+        if fd_ready || self.stream.is_some() {
+            return true;
+        }
+        let Some(job) = self.job.as_ref() else {
+            return true;
+        };
+        job.file.is_none()
+            || job.observed != Status::Active
+            || job.fence.0.render.lost.load(Ordering::Acquire)
+            || (job.buffers.is_empty() && Arc::strong_count(&job.fence.0) == 1)
+    }
+
     fn advance(&mut self) -> bool {
         if let Some(stream) = self.stream.as_mut() {
             return stream.advance();
@@ -1098,19 +1204,30 @@ impl Progress {
 }
 
 fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
-    let mut jobs: Vec<Accepted> = Vec::with_capacity(2 * MAX_PENDING);
+    let mut jobs: Vec<(Accepted, bool)> = Vec::with_capacity(2 * MAX_PENDING);
     let mut fds = Vec::with_capacity(MAX_PENDING + 1);
+    let mut fd_jobs: Vec<usize> = Vec::with_capacity(MAX_PENDING);
     loop {
         if jobs.is_empty() {
             let Ok(first) = receiver.recv() else { return };
-            jobs.push(first);
+            jobs.push((first, true));
         }
-        jobs.extend(receiver.try_iter());
-        // Revisit a child whose predecessor finished later in the same
-        // pass. Such a child has no readable fd of its own left to wake us.
+        for job in receiver.try_iter() {
+            jobs.push((job, true));
+        }
+        // Only issue sync_file ioctls for newly arrived jobs or fds signaled by
+        // poll(). Revisit children whose predecessor finished in the same pass
+        // (they have `observed != Status::Active` so `should_check(false)` is true).
         loop {
             let pending = jobs.len();
-            jobs.retain_mut(|job| !job.advance());
+            jobs.retain_mut(|(job, fd_ready)| {
+                let check = job.should_check(*fd_ready);
+                *fd_ready = false;
+                if !check {
+                    return true;
+                }
+                !job.advance()
+            });
             if jobs.is_empty() || jobs.len() == pending {
                 break;
             }
@@ -1124,15 +1241,19 @@ fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc
             revents: 0,
         };
         fds.clear();
+        fd_jobs.clear();
         fds.push(poll(wake.raw_fd()));
-        for job in jobs.iter().filter_map(|owner| owner.job.as_ref()) {
-            if let Some(fd) = &job.file {
+        for (idx, (owner, _)) in jobs.iter().enumerate() {
+            if let Some(job) = owner.job.as_ref()
+                && let Some(fd) = &job.file
+            {
                 fds.push(poll(fd.as_raw_fd()));
+                fd_jobs.push(idx);
             }
         }
         let ms = if jobs
             .iter()
-            .filter_map(|owner| owner.job.as_ref())
+            .filter_map(|(owner, _)| owner.job.as_ref())
             .any(|j| j.observed == Status::Active && j.file.is_none())
         {
             2
@@ -1141,12 +1262,12 @@ fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc
         };
         let ms = jobs
             .iter()
-            .filter_map(|job| job.stream.as_deref())
+            .filter_map(|(job, _)| job.stream.as_deref())
             .fold(ms, |limit, stream| stream.poll_ms(limit));
         in_poll.store(true, Ordering::SeqCst);
         let mut arrived = false;
         while let Ok(job) = receiver.try_recv() {
-            jobs.push(job);
+            jobs.push((job, true));
             arrived = true;
         }
         if arrived {
@@ -1156,8 +1277,19 @@ fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc
         // SAFETY: poll receives a contiguous array of live, borrowed fds.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as _, ms) };
         in_poll.store(false, Ordering::Release);
-        if ready > 0 && fds[0].revents != 0 {
-            wake.drain();
+        if ready > 0 {
+            if fds[0].revents != 0 {
+                wake.drain();
+            }
+            for (pfd, &job_idx) in fds[1..].iter().zip(&fd_jobs) {
+                if pfd.revents != 0 {
+                    jobs[job_idx].1 = true;
+                }
+            }
+        } else if ready == 0 {
+            for (_, fd_ready) in &mut jobs {
+                *fd_ready = true;
+            }
         }
     }
 }
@@ -1317,7 +1449,7 @@ impl Device {
             None => &[],
         };
         self.submit_graphics_pair_waits(
-            vt_jc, vt_handles, fs_jc, fs_handles, buffers, samples, waits,
+            vt_jc, vt_handles, fs_jc, fs_handles, buffers, samples, &[], waits,
         )
     }
 
@@ -1330,14 +1462,34 @@ impl Device {
         fs_handles: &[u32],
         buffers: Vec<Buffer>,
         samples: SampleReads,
+        vt_waits: &[&Fence],
         fs_waits: &[&Fence],
     ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
+        let mut vt_in_syncs = [0u32; 9];
+        let mut vt_in_count = 0usize;
         let mut fs_in_syncs = [0u32; 12];
         let mut fs_in_count = 1usize;
         let mut deps = Vec::new();
+        for &prev in vt_waits {
+            if prev.0.render.id != self.id() {
+                return Err(invalid("foreign syncobj"));
+            }
+            prev.require_attached()?;
+            let status = prev.status();
+            if status != Status::Active {
+                status.result()?;
+            } else if !vt_in_syncs[..vt_in_count].contains(&prev.0.handle) {
+                if vt_in_count + 1 >= vt_in_syncs.len() {
+                    return Err(invalid("too many vertex wait fences"));
+                }
+                vt_in_syncs[vt_in_count] = prev.0.handle;
+                vt_in_count += 1;
+                deps.push(prev.clone());
+            }
+        }
         for &prev in fs_waits {
             if prev.0.render.id != self.id() {
                 return Err(invalid("foreign syncobj"));
@@ -1424,12 +1576,26 @@ impl Device {
             bo.mark_submitted();
         }
         memory::memory_barrier();
+        let gate_dep = self.0.slot_gate.acquire_pair();
+        if let Some(f) = gate_dep.as_ref()
+            && !vt_in_syncs[..vt_in_count].contains(&f.0.handle)
+        {
+            vt_in_syncs[vt_in_count] = f.0.handle;
+            vt_in_count += 1;
+        }
+        if vt_in_count > 0 {
+            vt_req.in_syncs = vt_in_syncs.as_ptr() as u64;
+            vt_req.in_sync_count = vt_in_count as u32;
+        }
         if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut vt_req) {
+            self.0.slot_gate.abort(gate_dep);
             drop((stack_locks, heap_locks));
             release_syncobj(&self.0, vt_sync, true);
             return Err(e);
         }
         if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut fs_req) {
+            self.0.slot_gate.abort(None);
+            drop(gate_dep);
             drop((stack_locks, heap_locks));
             // JS1 was accepted by the kernel; keep its BOs pinned until JS1 finishes.
             if let Ok(id) = next_id() {
@@ -1465,6 +1631,8 @@ impl Device {
             }
             return Err(e);
         }
+        self.0.slot_gate.finish(fence.clone());
+        drop(gate_dep);
         drop((stack_locks, heap_locks));
         // Offload sync_file export (DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) to the
         // g31-retire background thread; Pending::advance() exports it before polling.
@@ -1560,7 +1728,7 @@ impl Device {
             self.id(),
             &buffers.iter().map(Buffer::mapping).collect::<Vec<_>>(),
         )?;
-        let (in_syncs, deps) = dependencies(self.id(), inputs)?;
+        let (mut in_syncs, deps) = dependencies(self.id(), inputs)?;
         let progress = self.progress()?;
         let reservation = match reservation {
             Some(r)
@@ -1603,6 +1771,19 @@ impl Device {
             bo.mark_submitted();
         }
         memory::memory_barrier();
+        let mut gate_guard = if trace.is_none() {
+            let (dep, replaced) = self.0.slot_gate.acquire_stage(stage, inputs);
+            if let Some(ref f) = dep
+                && !in_syncs.contains(&f.0.handle)
+            {
+                in_syncs.push(f.0.handle);
+                req.in_syncs = in_syncs.as_ptr() as u64;
+                req.in_sync_count = in_syncs.len() as u32;
+            }
+            Some((dep, replaced))
+        } else {
+            None
+        };
         let mut submit = || drm::SUBMIT.call(&self.0.fd, &mut req);
         let result = if let Some(trace) = trace {
             let (result, ticket) = trace.issue(submit);
@@ -1612,10 +1793,18 @@ impl Device {
             submit()
         };
         if let Err(error) = result {
+            if let Some((dep, replaced)) = gate_guard.take() {
+                self.0.slot_gate.abort(replaced.or(dep));
+            }
             // Cancel only this ioctl's reservations. A visibility write
             // accepted by an earlier job retains its unpublished state.
             std::mem::take(&mut pending.leases).release(true);
             return Err(error);
+        }
+        if let Some((dep, replaced)) = gate_guard.take() {
+            self.0.slot_gate.finish(fence.clone());
+            drop(dep);
+            drop(replaced);
         }
         pending.leases.accepted();
         pending.fence.0.deferred.store(false, Ordering::Release);
@@ -1835,6 +2024,7 @@ pub(crate) mod faults {
             image_scratch: Default::default(),
             progress: Default::default(),
             syncobj_pool: Default::default(),
+            slot_gate: Default::default(),
             mesh_arena: Default::default(),
             linear_scratch: Default::default(),
             linear_pool: std::sync::OnceLock::new(),

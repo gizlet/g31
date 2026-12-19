@@ -114,7 +114,7 @@ impl Bound {
     ) -> Result<Self> {
         let set = unsafe { handle.get()? };
         let layout = pipeline.sets.get(index).ok_or(INVALID)?;
-        if set.layout.as_ref() != layout {
+        if !std::ptr::eq(set.layout.as_ref(), layout) && set.layout.as_ref() != layout {
             return Err(INVALID);
         }
         let mut deltas = [0; layout::DYNAMIC + 1];
@@ -238,66 +238,20 @@ impl Bound {
             _ => Err(INVALID),
         }
     }
-    pub(super) fn uniform_buffer(
-        &self,
-        pipeline: &PipelineLayout,
+    pub(super) fn lock_for<'a>(
+        &'a self,
+        pipeline: &'a PipelineLayout,
         index: usize,
-        binding: u32,
-    ) -> Result<View> {
-        let s = pipeline
-            .sets
-            .get(index)
-            .ok_or(INVALID)?
-            .slot(binding)
-            .ok_or(INVALID)?;
-        if !s.uniform() {
-            return Err(INVALID);
-        }
+    ) -> Result<LockedBound<'a>> {
+        let set_layout = pipeline.sets.get(index).ok_or(INVALID)?;
         let data = self.contents(pipeline, index)?;
-        match &data.values[usize::from(s.first)] {
-            Some(Value::Buffer(v)) => v.shifted(self.delta(s)),
-            _ => Err(INVALID),
-        }
+        Ok(LockedBound {
+            bound: self,
+            layout: set_layout,
+            data,
+        })
     }
-    pub(super) fn image_view(
-        &self,
-        pipeline: &PipelineLayout,
-        index: usize,
-        binding: u32,
-    ) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
-        let s = pipeline
-            .sets
-            .get(index)
-            .ok_or(INVALID)?
-            .slot(binding)
-            .ok_or(INVALID)?;
-        let data = self.contents(pipeline, index)?;
-        match &data.values[usize::from(s.first)] {
-            Some(Value::SampledImage(v, layout)) => Ok((v.upgrade().ok_or(INVALID)?, *layout)),
-            Some(Value::Texture(t)) => t.view_and_layout(),
-            _ => Err(INVALID),
-        }
-    }
-    pub(super) fn sampler_settings(
-        &self,
-        pipeline: &PipelineLayout,
-        index: usize,
-        binding: u32,
-        device: vk::Device,
-    ) -> Result<sampling::Settings> {
-        let s = pipeline
-            .sets
-            .get(index)
-            .ok_or(INVALID)?
-            .slot(binding)
-            .ok_or(INVALID)?;
-        let data = self.contents(pipeline, index)?;
-        match &data.values[usize::from(s.first)] {
-            Some(Value::Sampler(smp)) => smp.upgrade().ok_or(INVALID)?.settings(device),
-            Some(Value::Texture(t)) => t.resolve().map(|r| r.settings),
-            _ => Err(INVALID),
-        }
-    }
+
     pub(super) fn late(&self) -> bool {
         self.set.as_ref().is_some_and(|set| set.layout.late)
     }
@@ -366,6 +320,44 @@ unsafe extern "system" fn layout_support(
         // SAFETY: the application owns both structures during this call.
         // Leave the caller's header and any unrecognized output chain intact.
         unsafe { (*out).supported = parse_layout(device, info).is_ok().into() };
+    }
+}
+
+pub(super) struct LockedBound<'a> {
+    bound: &'a Bound,
+    layout: &'a Layout,
+    data: std::sync::MutexGuard<'a, Contents>,
+}
+impl LockedBound<'_> {
+    pub(super) fn uniform_buffer(&self, binding: u32) -> Result<View> {
+        let s = self.layout.slot(binding).ok_or(INVALID)?;
+        if !s.uniform() {
+            return Err(INVALID);
+        }
+        match &self.data.values[usize::from(s.first)] {
+            Some(Value::Buffer(v)) => v.shifted(self.bound.delta(s)),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn image_view(&self, binding: u32) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
+        let s = self.layout.slot(binding).ok_or(INVALID)?;
+        match &self.data.values[usize::from(s.first)] {
+            Some(Value::SampledImage(v, layout)) => Ok((v.upgrade().ok_or(INVALID)?, *layout)),
+            Some(Value::Texture(t)) => t.view_and_layout(),
+            _ => Err(INVALID),
+        }
+    }
+    pub(super) fn sampler_settings(
+        &self,
+        binding: u32,
+        device: vk::Device,
+    ) -> Result<sampling::Settings> {
+        let s = self.layout.slot(binding).ok_or(INVALID)?;
+        match &self.data.values[usize::from(s.first)] {
+            Some(Value::Sampler(smp)) => smp.upgrade().ok_or(INVALID)?.settings(device),
+            Some(Value::Texture(t)) => t.resolve().map(|r| r.settings),
+            _ => Err(INVALID),
+        }
     }
 }
 

@@ -10,6 +10,10 @@ use g31_bifrost::{
 use std::{io, time::Duration};
 
 pub(super) const PIXELS: usize = 320;
+/// Payload offset for U-tiled RGBA8 textures (matches header+surface end `PIXELS`).
+pub(super) const UTILED_PIXELS: usize = PIXELS;
+/// 4 KiB-aligned payload offset required by AFBC tiled textures.
+pub(super) const AFBC_PIXELS: usize = 4096;
 pub(super) const BYTES: usize = PIXELS + 512;
 
 pub(super) fn descriptor(gpu: u64) -> io::Result<[u8; TEXTURE_BYTES]> {

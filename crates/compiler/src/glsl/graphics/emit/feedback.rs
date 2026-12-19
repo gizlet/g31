@@ -135,6 +135,8 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         fast_scheduled: false,
         fragment_config: Default::default(),
         idvs_entries: None,
+        uniform_guards: Vec::new(),
+        push_flags: super::PushFlags::default(),
         id: super::next_program_id(),
         fragment_schedule: Default::default(),
         reused_literals: 0,

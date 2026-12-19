@@ -243,6 +243,7 @@ fn schedule(size: [u32; 2], ops: &[RenderOp<'_>], force: bool) -> io::Result<Opt
             || p.writes_point_size()
             || p.clip_distance_mask() != 0
             || p.restores_depth()
+            || p.writes_depth()
             || p.vertex_only()
             || p.may_discard()
             || blends::single(&d.state)[0].is_some_and(|c| c.needs_shader())

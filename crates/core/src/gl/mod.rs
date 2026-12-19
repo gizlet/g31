@@ -15,3 +15,4 @@ mod resources;
 mod texture;
 mod vertex;
 pub use dispatch::table;
+pub(crate) use vertex::{WaitSource, push_server_wait, snapshot_current_fences};

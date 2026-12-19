@@ -74,6 +74,9 @@ pub struct Module<'a> {
 struct Token<'a> {
     text: &'a str,
     line: usize,
+    logical_line: usize,
+    leading_space: bool,
+    spliced_prev: bool,
 }
 
 fn compute_identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
@@ -95,14 +98,56 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
         .map_err(|_| error(1, "token allocation failed"))?;
     let mut b = source.as_bytes();
     let mut line = 1;
+    let mut logical_line = 1;
+    let mut leading_space = false;
+    let mut spliced_prev = false;
     while let Some(&c) = b.first() {
+        if b.starts_with(b"\\\n") {
+            line += 1;
+            if !leading_space {
+                spliced_prev = true;
+            }
+            b = &b[2..];
+            continue;
+        }
+        if b.starts_with(b"\\\r\n") {
+            line += 1;
+            if !leading_space {
+                spliced_prev = true;
+            }
+            b = &b[3..];
+            continue;
+        }
         if c.is_ascii_whitespace() {
-            line += usize::from(c == b'\n');
+            if c == b'\n' {
+                line += 1;
+                logical_line += 1;
+            }
+            leading_space = true;
+            spliced_prev = false;
             b = &b[1..];
             continue;
         }
         if b.starts_with(b"//") {
-            let n = b.iter().position(|&v| v == b'\n').unwrap_or(b.len());
+            let mut n = 2;
+            while n < b.len() {
+                if b[n] == b'\\' && b.get(n + 1) == Some(&b'\n') {
+                    line += 1;
+                    n += 2;
+                    continue;
+                }
+                if b[n] == b'\\' && b.get(n + 1) == Some(&b'\r') && b.get(n + 2) == Some(&b'\n') {
+                    line += 1;
+                    n += 3;
+                    continue;
+                }
+                if b[n] == b'\n' {
+                    break;
+                }
+                n += 1;
+            }
+            leading_space = true;
+            spliced_prev = false;
             b = &b[n..];
             continue;
         }
@@ -113,6 +158,8 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
                 .ok_or(error(line, "unterminated comment"))?
                 + 4;
             line += b[..n].iter().filter(|&&v| v == b'\n').count();
+            leading_space = true;
+            spliced_prev = false;
             b = &b[n..];
             continue;
         }
@@ -197,10 +244,24 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
             return Err(error(line, "token size limit"));
         }
         let text = std::str::from_utf8(&b[..end]).map_err(|_| error(line, "invalid token"))?;
-        tokens.push(Token { text, line });
+        tokens.push(Token {
+            text,
+            line,
+            logical_line,
+            leading_space,
+            spliced_prev,
+        });
+        leading_space = false;
+        spliced_prev = false;
         b = &b[end..];
     }
-    tokens.push(Token { text: "", line });
+    tokens.push(Token {
+        text: "",
+        line,
+        logical_line,
+        leading_space: true,
+        spliced_prev: false,
+    });
     Ok(tokens)
 }
 

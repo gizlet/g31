@@ -77,10 +77,19 @@ pub(in crate::glsl) fn parse(source: &str) -> Result<Parser<'_>> {
         tokens.push(Token {
             text: &s[..n],
             line,
+            logical_line: line,
+            leading_space: false,
+            spliced_prev: false,
         });
         s = &s[n..];
     }
-    tokens.push(Token { text: "", line });
+    tokens.push(Token {
+        text: "",
+        line,
+        logical_line: line,
+        leading_space: true,
+        spliced_prev: false,
+    });
     Ok(Parser {
         tokens,
         at: 0,

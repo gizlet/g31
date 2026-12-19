@@ -183,6 +183,7 @@ impl Program {
         resolve(&mut self.vertex_push, &offsets[0])?;
         resolve(before_expansion, &offsets[0])?;
         resolve(&mut self.fragment_push, &offsets[1])?;
+        self.refresh_push_flags();
         if let Some(f) = self.capture.as_mut() {
             f.words = self.words;
             resolve(&mut f.push, &offsets[0])?;

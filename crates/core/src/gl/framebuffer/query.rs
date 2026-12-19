@@ -85,23 +85,24 @@ impl Attached {
     }
 
     fn at(frame: &Frame, point: u32) -> Result<Option<Self>> {
+        let from_att = |att: &Attachment| match att {
+            Attachment::Buffer(b) => Self::buffer(b),
+            Attachment::Texture(t, level) => Self {
+                kind: TEXTURE,
+                name: texture::name(t),
+                format: texture::info(t, *level).map_or(0, |(_, format)| format),
+                level: *level as u32,
+            },
+        };
         Ok(match point {
             COLOR0..=COLOR7 => frame.colors[(point - COLOR0) as usize]
                 .as_ref()
-                .map(|color| match color {
-                    Attachment::Buffer(b) => Self::buffer(b),
-                    Attachment::Texture(t, level) => Self {
-                        kind: TEXTURE,
-                        name: texture::name(t),
-                        format: texture::info(t, *level).map_or(0, |(_, format)| format),
-                        level: *level as u32,
-                    },
-                }),
-            DEPTH => frame.depth.as_ref().map(Self::buffer),
-            STENCIL => frame.stencil.as_ref().map(Self::buffer),
+                .map(from_att),
+            DEPTH => frame.depth.as_ref().map(from_att),
+            STENCIL => frame.stencil.as_ref().map(from_att),
             DEPTH_STENCIL => match (&frame.depth, &frame.stencil) {
                 (None, None) => None,
-                (Some(d), Some(s)) if Arc::ptr_eq(d, s) => Some(Self::buffer(d)),
+                (Some(d), Some(s)) if d.same_image(s) => Some(from_att(d)),
                 _ => return Err(INVALID_OPERATION),
             },
             COLOR8..=COLOR31 => return Err(INVALID_OPERATION),

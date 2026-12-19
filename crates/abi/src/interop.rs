@@ -11,6 +11,12 @@ pub const FORMATS: [u32; 5] = [
     NV12,
 ];
 pub const INVALID: u64 = 0x00ff_ffff_ffff_ffff;
+/// Sentinel passed to `Interop::create_fence` by `g31-egl` to snapshot the
+/// current thread's already-submitted detached GL fences without blocking.
+pub const CURRENT_FENCE_FD: i32 = -2;
+/// Sentinel timeout passed to `Interop::wait_fence` by `g31-egl` to attach a
+/// published native fence as a GPU-side server wait on the current GL context.
+pub const ATTACH_SERVER_WAIT: u64 = u64::MAX - 1;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

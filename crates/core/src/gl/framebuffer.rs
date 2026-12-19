@@ -41,9 +41,12 @@ const RGBA8: u32 = 0x8058;
 const D24S8: u32 = 0x88f0;
 const DEPTH16: u32 = 0x81a5;
 const DEPTH24: u32 = 0x81a6;
+const DEPTH32F: u32 = 0x8cac;
+const D32FS8: u32 = 0x8cad;
 const STENCIL8: u32 = 0x8d48;
 const COMPLETE: u32 = 0x8cd5;
 pub(super) const RG16F_FOURCC: u32 = u32::from_le_bytes(*b"RF16");
+pub(super) const Z24X8_FOURCC: u32 = u32::from_le_bytes(*b"Z24X");
 const MISSING: u32 = 0x8cd7;
 const INCOMPLETE: u32 = 0x8cd6;
 const INCOMPLETE_DRAW_BUFFER: u32 = 0x8cdb;
@@ -619,6 +622,33 @@ impl Attachment {
             }
         }
     }
+    fn resolve_depth(&self, device: &Device) -> Result<Plane> {
+        match self {
+            Self::Texture(tex, level) => texture::depth_target(tex, *level, device),
+            Self::Buffer(_) => self.resolve(device),
+        }
+    }
+    fn zs_info(&self) -> Option<([u32; 2], u32, u32)> {
+        match self {
+            Self::Buffer(buf) => {
+                let b = lock(buf);
+                Some((b.size, b.samples, b.format))
+            }
+            Self::Texture(tex, level) => {
+                let (size, fmt) = texture::info(tex, *level)?;
+                Some((size, 0, texture::canonical_depth_format(fmt)))
+            }
+        }
+    }
+    fn zs_format(&self) -> u32 {
+        self.zs_info().map_or(0, |(_, _, f)| f)
+    }
+    fn depth_state(&self) -> Option<Arc<DepthState>> {
+        match self {
+            Self::Buffer(buf) => lock(buf).plane.as_ref().map(|p| p.initialized.clone()),
+            Self::Texture(tex, level) => texture::depth_state(tex, *level),
+        }
+    }
 }
 static COMPLETE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -631,8 +661,8 @@ struct Frame {
     desktop: bool,
     routes: routing::Routes,
     colors: [Option<Attachment>; 8],
-    depth: Option<Shared>,
-    stencil: Option<Shared>,
+    depth: Option<Attachment>,
+    stencil: Option<Attachment>,
     complete_epoch: std::cell::Cell<u64>,
 }
 impl Frame {
@@ -640,8 +670,8 @@ impl Frame {
         if let Some(color) = self.colors.iter().flatten().next() {
             return color.color_extent();
         }
-        let aux = lock(self.depth.as_ref().or(self.stencil.as_ref())?);
-        Some((aux.size, aux.samples))
+        let (size, samples, _) = self.depth.as_ref().or(self.stencil.as_ref())?.zs_info()?;
+        Some((size, samples))
     }
     fn samples(&self) -> u32 {
         self.extent().map_or(0, |(_, n)| n)
@@ -696,9 +726,16 @@ impl Frame {
         // ES 3.2 §9.4.1 applies mip completeness to mutable non-base
         // attachments. This is a recording-time constraint. Later changes
         // to other levels must not invalidate a previously recorded pass.
-        if !self.desktop && self.colors.iter().flatten().any(|a| {
-            matches!(a, Attachment::Texture(t, level) if !texture::es_attachment_complete(t, *level))
-        }) {
+        if !self.desktop
+            && self
+                .colors
+                .iter()
+                .chain([&self.depth, &self.stencil])
+                .flatten()
+                .any(|a| {
+                    matches!(a, Attachment::Texture(t, level) if !texture::es_attachment_complete(t, *level))
+                })
+        {
             return INCOMPLETE;
         }
         if self.aliases(self.routes.active) {
@@ -737,25 +774,27 @@ impl Frame {
             }
         }
         for (i, other) in [&self.depth, &self.stencil].iter().enumerate() {
-            if let Some(buf) = other {
-                let b = lock(buf);
-                if b.size.contains(&0)
-                    || !(b.format == D24S8
-                        || (i == 0 && matches!(b.format, DEPTH24 | DEPTH16))
-                        || (i == 1 && b.format == STENCIL8))
+            if let Some(att) = other {
+                let Some((b_size, b_samples, b_format)) = att.zs_info() else {
+                    return INCOMPLETE;
+                };
+                if b_size.contains(&0)
+                    || !(matches!(b_format, D24S8 | D32FS8)
+                        || (i == 0 && matches!(b_format, DEPTH24 | DEPTH16 | DEPTH32F))
+                        || (i == 1 && b_format == STENCIL8))
                 {
                     return INCOMPLETE;
                 }
-                if b.samples != samples {
+                if b_samples != samples {
                     return INCOMPLETE_MULTISAMPLE;
                 }
-                if size != b.size {
+                if size != b_size {
                     return UNSUPPORTED;
                 }
             }
         }
         if let (Some(a), Some(b)) = (&self.depth, &self.stencil)
-            && !Arc::ptr_eq(a, b)
+            && !a.same_image(b)
         {
             return UNSUPPORTED;
         }
@@ -791,7 +830,7 @@ impl Frame {
             .depth
             .as_ref()
             .or(self.stencil.as_ref())
-            .map(|r| Attachment::Buffer(r.clone()).resolve(d))
+            .map(|a| a.resolve_depth(d))
             .transpose()?;
         if depth
             .as_ref()
@@ -855,12 +894,11 @@ impl Bindings {
             self.default_zs && !self.default_stencil_dirty
         } else {
             self.frame(DRAW).ok().is_some_and(|f| {
-                f.depth.as_ref().or(f.stencil.as_ref()).is_some_and(|rb| {
-                    lock(rb)
-                        .plane
-                        .as_ref()
-                        .is_some_and(|p| !p.initialized.is_stencil_dirty())
-                })
+                f.depth
+                    .as_ref()
+                    .or(f.stencil.as_ref())
+                    .and_then(Attachment::depth_state)
+                    .is_some_and(|st| !st.is_stencil_dirty())
             })
         }
     }
@@ -868,10 +906,13 @@ impl Bindings {
         if self.draw == 0 {
             self.default_stencil_dirty = dirty;
         } else if let Ok(f) = self.frame(DRAW)
-            && let Some(rb) = f.depth.as_ref().or(f.stencil.as_ref())
-            && let Some(p) = lock(rb).plane.as_ref()
+            && let Some(st) = f
+                .depth
+                .as_ref()
+                .or(f.stencil.as_ref())
+                .and_then(Attachment::depth_state)
         {
-            p.initialized.set_stencil_dirty(dirty);
+            st.set_stencil_dirty(dirty);
         }
     }
     pub(super) fn samples(&self) -> Result<u32> {
@@ -932,8 +973,8 @@ impl Bindings {
         }
         self.frame(DRAW)
             .is_ok_and(|f| match (&f.depth, &f.stencil) {
-                (Some(z), None) => matches!(lock(z).format, DEPTH24 | DEPTH16),
-                (None, Some(s)) => lock(s).format == STENCIL8,
+                (Some(z), None) => matches!(z.zs_format(), DEPTH24 | DEPTH16 | DEPTH32F),
+                (None, Some(s)) => s.zs_format() == STENCIL8,
                 _ => true,
             })
     }
@@ -964,7 +1005,7 @@ impl Bindings {
     pub fn forget_texture(&mut self, tex: &Slot) {
         for id in [self.draw, self.read] {
             if let Some(Some(f)) = self.names.map.get_mut(&id) {
-                for slot in &mut f.colors {
+                for slot in f.colors.iter_mut().chain([&mut f.depth, &mut f.stencil]) {
                     if matches!(slot, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, tex)) {
                         *slot = None;
                         f.complete_epoch.set(0);
@@ -981,15 +1022,9 @@ impl Bindings {
             let Some(Some(f)) = self.names.map.get_mut(&id) else {
                 continue;
             };
-            for slot in &mut f.colors {
+            for slot in f.colors.iter_mut().chain([&mut f.depth, &mut f.stencil]) {
                 if matches!(slot,Some(Attachment::Buffer(b)) if Arc::ptr_eq(b,buf)) {
                     *slot = None;
-                    f.complete_epoch.set(0);
-                }
-            }
-            for other in [&mut f.depth, &mut f.stencil] {
-                if other.as_ref().is_some_and(|b| Arc::ptr_eq(b, buf)) {
-                    *other = None;
                     f.complete_epoch.set(0);
                 }
             }
@@ -1074,13 +1109,13 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()>
     if !vertex::has_work(c) || c.frames.draw == 0 {
         return Ok(());
     }
-    if !c
-        .frames
-        .frame(DRAW)?
-        .colors
-        .iter()
-        .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i)))
-    {
+    if !{
+        let f = c.frames.frame(DRAW)?;
+        f.colors
+            .iter()
+            .chain([&f.depth, &f.stencil])
+            .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i)))
+    } {
         return Ok(());
     }
     flush_current(c)
@@ -1356,15 +1391,14 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
             )
         };
         let f = c.frames.frame_mut(target)?;
+        let att = buf.map(Attachment::Buffer);
         match attachment {
-            COLOR0..=COLOR7 => {
-                f.colors[(attachment - COLOR0) as usize] = buf.map(Attachment::Buffer)
-            }
-            DEPTH => f.depth = buf,
-            STENCIL => f.stencil = buf,
+            COLOR0..=COLOR7 => f.colors[(attachment - COLOR0) as usize] = att,
+            DEPTH => f.depth = att,
+            STENCIL => f.stencil = att,
             DEPTH_STENCIL => {
-                f.depth = buf.clone();
-                f.stencil = buf
+                f.depth = att.clone();
+                f.stencil = att
             }
             _ => return Err(INVALID_ENUM),
         }
@@ -1379,7 +1413,9 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
         if (COLOR0 + 8..=COLOR0 + 31).contains(&attachment) {
             return Err(INVALID_OPERATION);
         }
-        if !(COLOR0..=COLOR7).contains(&attachment) {
+        if !(COLOR0..=COLOR7).contains(&attachment)
+            && !matches!(attachment, DEPTH | STENCIL | DEPTH_STENCIL)
+        {
             return Err(INVALID_ENUM);
         }
         let slot = if id == 0 {
@@ -1393,7 +1429,17 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
             texture::attachment_level(&tex, level, c.client)?;
             Some(Attachment::Texture(tex, level))
         };
-        c.frames.frame_mut(target)?.colors[(attachment - COLOR0) as usize] = slot;
+        let f = c.frames.frame_mut(target)?;
+        match attachment {
+            COLOR0..=COLOR7 => f.colors[(attachment - COLOR0) as usize] = slot,
+            DEPTH => f.depth = slot,
+            STENCIL => f.stencil = slot,
+            DEPTH_STENCIL => {
+                f.depth = slot.clone();
+                f.stencil = slot;
+            }
+            _ => unreachable!(),
+        }
         Ok(())
     })
 }
@@ -1478,7 +1524,7 @@ mod tests {
         state.names.map.insert(
             1,
             Some(Frame {
-                depth: Some(packed.clone()),
+                depth: Some(Attachment::Buffer(packed.clone())),
                 ..Frame::default()
             }),
         );
@@ -1489,7 +1535,7 @@ mod tests {
         assert!(state.full_zs_view());
         lock(&packed).format = D24S8;
         let f = state.frame_mut(DRAW).unwrap();
-        f.stencil = Some(packed);
+        f.stencil = Some(Attachment::Buffer(packed));
         assert_eq!(state.aspects(), (true, true));
         assert!(state.full_zs_view());
         state.frame_mut(DRAW).unwrap().depth = None;
