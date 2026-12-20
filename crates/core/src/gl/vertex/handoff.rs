@@ -1630,7 +1630,7 @@ impl Queue {
                 && !p.leases_transferred
                 && owner_idx.is_none()
                 && p.write_slot.is_some()
-                && (p.fence.is_some() || p.worker.is_some())
+                && p.has_wait_source()
             {
                 owner_idx = Some(idx);
             } else {
