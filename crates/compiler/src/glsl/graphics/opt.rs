@@ -14,6 +14,7 @@ use super::*;
 mod byte_select;
 #[cfg(test)]
 mod selector_tests;
+mod shifted;
 use crate::Type;
 use std::collections::HashMap;
 
@@ -1074,6 +1075,9 @@ impl Builder {
                 self.push(SAdd(a, b), line)
             }
             ISub(a, b) => {
+                if let Some(result) = self.shifted_rem(a, b, line, uses) {
+                    return Some(result);
+                }
                 // Subtracting a subset of the set bits never borrows. This
                 // also folds x - (x / d) * d after power-of-two lowering.
                 use g31_bifrost::isa::Bitwise as Bw;

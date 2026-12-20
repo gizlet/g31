@@ -111,17 +111,9 @@ impl Reader<'_> {
         } else {
             bits
         };
-        // The initial reciprocal has a downward bias of 5e-7. Even allowing
-        // one f32 epsilon each for rounding the constant, converting a and
-        // multiplying, the magnitude of the product lies strictly between
-        // (1 - 2^-20) * |a/d| and |a/d| for a != 0. Thus q0 cannot overshoot
-        // and the exact integer residual has the sign of a and magnitude
-        // < |d| + 2^32 * 2^-20. Only use this path if the existing exact
-        // reciprocal proof covers that entire interval, including multiples.
-        let Some(correction) = exact_const_rcp_f32(magnitude, u64::from(magnitude) + 4096) else {
+        let Some([estimate, correction]) = corrected_const_scales(magnitude) else {
             return Ok(None);
         };
-        let estimate = (0.9999995f64 / f64::from(magnitude)) as f32;
         let mut step = |input, inv: f32| {
             let inv = if signed && (bits as i32) < 0 {
                 -inv
@@ -626,6 +618,19 @@ impl Reader<'_> {
         )?;
         Ok(true)
     }
+}
+
+// The initial reciprocal has a downward bias of 5e-7. Even allowing
+// one f32 epsilon each for rounding the constant, converting a and
+// multiplying, the magnitude of the product lies strictly between
+// (1 - 2^-20) * |a/d| and |a/d| for a != 0. Thus q0 cannot overshoot
+// and the exact integer residual has the sign of a and magnitude
+// < |d| + 2^32 * 2^-20. Only use this path if the existing exact
+// reciprocal proof covers that entire interval, including multiples.
+pub(super) fn corrected_const_scales(magnitude: u32) -> Option<[f32; 2]> {
+    let correction = exact_const_rcp_f32(magnitude, u64::from(magnitude) + 4096)?;
+    let estimate = (0.9999995f64 / f64::from(magnitude)) as f32;
+    Some([estimate, correction])
 }
 
 /// Returns a rounded-up `f32` reciprocal `inv` of integer `d >= 3` such that
