@@ -1,7 +1,7 @@
 //! Restrict single-sample color LOAD writeback to complete tiles. A full
 //! viewport is independent of the draw scissors. The preload must cover every
 //! selected tile, including partial edges and gaps between draws.
-use super::{ColorLoad, ListSubmitOpts, Program, RasterState, XyPair, preload};
+use super::{ColorLoad, ListSubmitOpts, Primitive, Program, RasterState, XyPair, preload};
 use g31_linux::{RawAttrFmt, RawMesh};
 
 #[derive(Clone, Copy)]
@@ -82,7 +82,11 @@ pub(super) fn draw_bounds(
     let Some(Coverage::Clip { slot, bounds }) = coverage else {
         return state.scissor;
     };
-    if state.viewport.is_some() || state.flip_y || direct_xy(program) != Some(slot) {
+    if state.primitive != Primitive::Triangles
+        || state.viewport.is_some()
+        || state.flip_y
+        || direct_xy(program) != Some(slot)
+    {
         return state.scissor;
     }
     let mut rect = state
@@ -192,7 +196,16 @@ mod tests {
             Some([20, 31, 13, 18])
         );
         assert_eq!(state.scissor, Some([20, 15, 100, 70]));
+        for primitive in [Primitive::Lines, Primitive::Points] {
+            state.primitive = primitive;
+            assert_eq!(
+                draw_bounds([128, 96], &state, &direct, coverage),
+                state.scissor
+            );
+        }
+        state.primitive = Primitive::Triangles;
         for other in [program("pos + shift"), program("pos * 0.5")] {
+            assert_ne!(other.id(), direct.id());
             assert!(Coverage::from_mesh(&other, &raw).is_none());
             assert_eq!(
                 draw_bounds([128, 96], &state, &other, coverage),

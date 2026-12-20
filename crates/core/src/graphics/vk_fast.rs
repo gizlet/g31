@@ -121,9 +121,12 @@ struct CachedMultiTex {
 
 #[derive(Clone, PartialEq, Eq)]
 struct MeshKey {
-    prog_id: usize,
+    // The allocator can reuse a destroyed VkProgram's address while its
+    // vertex interpretation and coverage proof remain cached.
+    prog_id: u64,
     vb_gens: [u64; abi::MAX_VERTEX_BINDINGS],
     vb_offsets: [u64; abi::MAX_VERTEX_BINDINGS],
+    vb_ends: [u64; abi::MAX_VERTEX_BINDINGS],
     vb_strides: [u32; abi::MAX_VERTEX_BINDINGS],
     vb_rates: [u32; abi::MAX_VERTEX_BINDINGS],
     vb_divisors: [u32; abi::MAX_VERTEX_BINDINGS],
@@ -132,6 +135,7 @@ struct MeshKey {
     attr_count: u32,
     ib_gen: u64,
     ib_offset: u64,
+    ib_end: u64,
     index_width: u32,
     topology: u32,
     primitive_restart: u32,
@@ -163,7 +167,7 @@ fn mesh_key_hash(k: &MeshKey) -> u64 {
         *h ^= v;
         *h = h.wrapping_mul(0x0000_0100_0000_01b3);
     };
-    mix(&mut h, k.prog_id as u64);
+    mix(&mut h, k.prog_id);
     mix(&mut h, k.vb_gens[0]);
     mix(&mut h, k.vb_offsets[0]);
     mix(&mut h, k.ib_gen);
@@ -1613,6 +1617,7 @@ fn build_or_get_mesh(
     let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
     let mut vb_gens = [0u64; abi::MAX_VERTEX_BINDINGS];
     let mut vb_offsets = [0u64; abi::MAX_VERTEX_BINDINGS];
+    let mut vb_ends = [0u64; abi::MAX_VERTEX_BINDINGS];
     let mut vb_strides = [0u32; abi::MAX_VERTEX_BINDINGS];
     let mut vb_rates = [0u32; abi::MAX_VERTEX_BINDINGS];
     let mut vb_divisors = [0u32; abi::MAX_VERTEX_BINDINGS];
@@ -1623,6 +1628,7 @@ fn build_or_get_mesh(
             vb_gens[i] = unsafe { &*vb.bo.cast::<Buffer>() }.generation();
         }
         vb_offsets[i] = vb.offset;
+        vb_ends[i] = vb.end;
         vb_strides[i] = vb.stride;
         vb_rates[i] = vb.rate;
         vb_divisors[i] = vb.divisor.max(1);
@@ -1636,9 +1642,10 @@ fn build_or_get_mesh(
     let mut attrs_norm = [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS];
     attrs_norm[..attr_count].copy_from_slice(&draw.attrs[..attr_count]);
     let key = MeshKey {
-        prog_id: std::ptr::from_ref(prog) as usize,
+        prog_id: prog.inner.program.id(),
         vb_gens,
         vb_offsets,
+        vb_ends,
         vb_strides,
         vb_rates,
         vb_divisors,
@@ -1647,6 +1654,7 @@ fn build_or_get_mesh(
         attr_count: attr_count as u32,
         ib_gen,
         ib_offset: draw.ib_offset,
+        ib_end: draw.ib_end,
         index_width: draw.index_width,
         topology: draw.topology,
         primitive_restart: draw.primitive_restart,
@@ -2220,7 +2228,8 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     {
         return false;
     }
-    if first.state.depth.is_some()
+    if first.state.primitive != Primitive::Triangles
+        || first.state.depth.is_some()
         || first.state.stencil.is_some()
         || first.state.cull_front
         || first.state.cull_back
