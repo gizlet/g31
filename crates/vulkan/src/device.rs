@@ -231,6 +231,7 @@ struct Logical {
     pub(super) vk_fast: bool,
     etc2: bool,
     astc: bool,
+    dual_src_blend: bool,
     timeline: bool,
     synchronization2: bool,
     dynamic_rendering: bool,
@@ -338,6 +339,7 @@ impl Logical {
             sampled_update: false,
             etc2: sampled,
             astc: sampled,
+            dual_src_blend: false,
             compute,
             max_buffer_size: u64::from(u32::MAX),
             queue: Queue {
@@ -437,11 +439,13 @@ pub(super) unsafe extern "system" fn open(
         if enabled.zero_workgroup && !physical.workgroup() {
             return Err(UNSUPPORTED);
         }
+        if enabled.dual_src_blend && !physical.dual_src_blend() {
+            return Err(UNSUPPORTED);
+        }
         if (enabled.dynamic_rendering
             || enabled.imageless
             || enabled.etc2
             || enabled.astc
-            || enabled.dual_src_blend
             || enabled.sampled_update)
             && graphics::table(&physical.render).is_none()
         {
@@ -494,6 +498,7 @@ pub(super) unsafe extern "system" fn open(
         logical.sampled_update = enabled.sampled_update;
         logical.etc2 = enabled.etc2;
         logical.astc = enabled.astc;
+        logical.dual_src_blend = enabled.dual_src_blend;
         logical.synchronization2 = enabled.synchronization2;
         logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.imageless = enabled.imageless;

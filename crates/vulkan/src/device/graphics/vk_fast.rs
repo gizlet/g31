@@ -300,6 +300,27 @@ pub(super) unsafe fn try_compile(
         }
         let mut blends = Vec::with_capacity(color_formats.len());
         for a in items(cb.p_attachments, cb.attachment_count)? {
+            if a.blend_enable != 0
+                && [
+                    a.src_color_blend_factor,
+                    a.dst_color_blend_factor,
+                    a.src_alpha_blend_factor,
+                    a.dst_alpha_blend_factor,
+                ]
+                .iter()
+                .any(|&factor| {
+                    matches!(
+                        factor,
+                        vk::BlendFactor::SRC1_COLOR
+                            | vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+                            | vk::BlendFactor::SRC1_ALPHA
+                            | vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+                    )
+                })
+                && (!request.logical.dual_src_blend || cb.attachment_count != 1)
+            {
+                return Err(UNSUPPORTED);
+            }
             blends.push(abi::BlendDesc {
                 enable: u8::from(a.blend_enable != 0),
                 src_rgb: a.src_color_blend_factor.as_raw() as u8,

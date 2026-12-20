@@ -56,6 +56,9 @@ impl Physical {
     pub(super) fn vk_fast(&self) -> bool {
         crate::device::graphics::vk_table(&self.render).is_some()
     }
+    pub(super) fn dual_src_blend(&self) -> bool {
+        self.graphics() && self.transfers() && self.vk_fast()
+    }
     fn transfers(&self) -> bool {
         self.render.api.header.supports(
             g31_abi::MAJOR,
@@ -219,7 +222,7 @@ fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     let indirect = physical.is_some_and(Physical::indirect_draw);
     vk::PhysicalDeviceFeatures::default()
         .robust_buffer_access(physical.is_some())
-        .dual_src_blend(sampled)
+        .dual_src_blend(physical.is_some_and(Physical::dual_src_blend))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(physical.is_some())
@@ -345,6 +348,7 @@ unsafe extern "system" fn properties(
         l.max_vertex_input_binding_stride = 2048;
         l.max_vertex_output_components = 4;
         l.max_fragment_input_components = 4;
+        l.max_fragment_dual_src_attachments = u32::from(device.dual_src_blend());
         l.max_fragment_output_attachments = 1;
         l.max_color_attachments = 1;
         l.max_framebuffer_width = l.max_image_dimension2_d;
@@ -551,6 +555,8 @@ mod tests {
             features(p, &mut f);
         }
         assert_eq!(out.limits.max_draw_indirect_count, 1);
+        assert_eq!(out.limits.max_fragment_dual_src_attachments, 0);
+        assert_eq!(f.dual_src_blend, vk::FALSE);
         assert_eq!(f.multi_draw_indirect, 0);
         assert_eq!(f.draw_indirect_first_instance, 0);
         assert_eq!(out.api_version, 0);

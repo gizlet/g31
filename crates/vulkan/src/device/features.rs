@@ -463,6 +463,37 @@ mod tests {
     }
 
     #[test]
+    fn dual_source_blend_is_opt_in_in_both_base_feature_forms() {
+        let read = |info: &vk::DeviceCreateInfo| unsafe { requested(info) };
+        let flags = vk::PhysicalDeviceFeatures::default().dual_src_blend(true);
+        let mut extended = vk::PhysicalDeviceFeatures2::default().features(flags);
+        let enabled = Enabled {
+            dual_src_blend: true,
+            ..Enabled::default()
+        };
+        assert_eq!(
+            read(&vk::DeviceCreateInfo::default()),
+            Ok(Enabled::default())
+        );
+        assert_eq!(
+            read(&vk::DeviceCreateInfo::default().enabled_features(&flags)),
+            Ok(enabled)
+        );
+        assert_eq!(
+            read(&vk::DeviceCreateInfo::default().push_next(&mut extended)),
+            Ok(enabled)
+        );
+        let invalid = vk::PhysicalDeviceFeatures {
+            dual_src_blend: 2,
+            ..flags
+        };
+        assert_eq!(
+            read(&vk::DeviceCreateInfo::default().enabled_features(&invalid)),
+            Err(INVALID)
+        );
+    }
+
+    #[test]
     fn feature_forms_agree_and_bad_chains_cannot_enable_a_partial_configuration() {
         let mut a = vk::PhysicalDeviceVulkan12Features::default()
             .timeline_semaphore(true)
