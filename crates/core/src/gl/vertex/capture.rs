@@ -807,3 +807,72 @@ fn full_instanced_draw(indexed: bool) {
     });
 }
 mod legacy_texture;
+
+#[test]
+fn mixed_primitive_counts_match_the_packed_pass_budget() {
+    let (_ctx, error) = open_program(
+        0x30a0,
+        [9, 0, 0],
+        include_str!("../../../../compiler/tests/shaders/position3.vert"),
+        include_str!("../../../../compiler/tests/shaders/position3.frag"),
+        false,
+    );
+    let limit = g31_linux::MAX_MESH_PASS_TRIANGLES;
+    for (mode, count, n) in [
+        (0, 3, 3),
+        (1, 7, 3),
+        (2, 3, 3),
+        (3, 4, 3),
+        (4, 9, 3),
+        (5, 5, 3),
+        (6, 5, 3),
+    ] {
+        let before = current(|c| Ok(c.inputs.operation_count()));
+        // SAFETY: disabled arrays use the current vertex attribute values.
+        unsafe { arrays(mode, 0, count) };
+        assert_eq!(error(), 0, "draw mode {mode}");
+        current(|c| {
+            let actual = c.inputs.operation_count() - before;
+            assert_eq!(actual, n, "draw mode {mode}");
+            assert!(!crosses_mesh_limit(limit - 3, actual, false, false));
+            assert!(crosses_mesh_limit(limit - 2, actual, false, false));
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn packable_textured_program_still_requires_an_eligible_draw() {
+    let (_ctx, error) = open([0, 1, 3]);
+    current(|c| {
+        let state = c.record()?;
+        let program = &state.program;
+        assert!(g31_linux::is_packable_program(program));
+        assert!(g31_linux::is_packable_draw(program, &Default::default()));
+        let raster = g31_linux::RasterState {
+            programmable_point_size: true,
+            ..Default::default()
+        };
+        assert!(!g31_linux::is_packable_draw(program, &raster));
+        Ok(())
+    });
+    assert_eq!(error(), 0);
+}
+
+#[test]
+fn mesh_prefix_detects_an_ordinary_only_draw_before_expansion() {
+    let (_ctx, error) = open_program(
+        0x30a0,
+        [0, 0, 0],
+        "#version 300 es\nlayout(location=0) in vec3 position;void main(){gl_Position=vec4(position,1.0);}",
+        "#version 300 es\nprecision highp float;out vec4 color;void main(){color=vec4(0.,0.,1.,1.);}",
+        false,
+    );
+    current(|c| {
+        let program = c.record()?.program.clone();
+        assert!(!g31_linux::is_packable_program(&program));
+        assert!(!g31_linux::is_packable_draw(&program, &Default::default()));
+        Ok(())
+    });
+    assert_eq!(error(), 0);
+}

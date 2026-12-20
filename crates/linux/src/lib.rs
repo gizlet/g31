@@ -54,6 +54,7 @@ pub use triangle::batch::{
     MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedLists, RawAttrFmt,
     RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
     color_preload_program, depth_only_restore_program, depth_restore_program, is_packable_draw,
+    is_packable_program,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{

@@ -150,8 +150,10 @@ A cleared, single-sample pass with four-input geometry can also contain
 untextured XYZ draws with one varying and the ordinary textured layouts.
 The recorder preserves draw boundaries and instance order. An eligible
 program cannot observe primitive or instance IDs. Each list holds up to
-1,024 complete triangles, with at most 64 lists and 32,768 primitives per
-pass. Unsupported passes retain the existing path. A successful packed
+1,024 complete primitives. A linear list charges one entry for each
+point, pair of line vertices or triple of triangle vertices. Indexed and
+general mesh layouts require triangles. A packed pass is limited to 32,768
+primitives. Unsupported passes retain the existing path. A successful packed
 pass uses one geometry chain and one fragment chain without intermediate
 attachment snapshots.
 
@@ -212,6 +214,8 @@ For a separate diagnostic run, add `G31_GL_LIST_TRACE=1` to either
 list setting. Eligible passes emit `G31_LIST_TRACE` records on stderr.
 Each record contains submission IDs, layout sizes, counts computed from
 the verified descriptors and three GPU-written system timestamps.
+`triangles` counts only complete triangles. `primitives` includes points
+and lines and is the total used for tiler heap accounting.
 The two ordered intervals include queueing, dependencies and marker
 overhead. They do not give active shader cycles. Keep the trace disabled
 for throughput comparisons because it adds submissions and a terminal wait.
@@ -439,15 +443,21 @@ This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
 in the kernel. A shorter CPU wait alone does not prove GPU overlap.
 
-Before recording another complete GLES triangle draw, the release
-[recorder](../crates/core/src/gl/vertex.rs) checks whether it would exceed
-the packed mesh budget of 32,768 triangles. The check reserves two
-triangles for each potential color or depth/stencil reload. On an eligible
-local single-sample offscreen target with paired or batch handoff, the
-recorder submits the existing prefix and joins its completion before
-capturing the next draw. The next pass can then reload the published
-attachment contents. This avoids expanding the whole queue into individual
-triangles when one additional draw crosses the limit.
+For ordinary GLES draws the release [recorder](../crates/core/src/gl/vertex.rs)
+counts assembled primitives across instances. This includes points, lines,
+line loops, strips, triangle lists and fans. It reserves two triangles for
+each potential color or depth/stencil reload against the limit of 32,768
+primitives. When the next draw crosses the limit, the recorder can finish
+an existing mesh batch on a local single-sample offscreen target with
+paired or batch handoff. It waits for attachment publication before
+recording the next draw so the next pass can reload the stored contents.
+
+The same split protects a mesh batch larger than 2,048 primitives when
+the next linked program cannot use packed lists. For example, a position
+shader with no interpolators may require the ordinary path. The recorder
+checks the captured program before opening rollback state for the next
+draw. A compatible program still needs the usual raster, image and
+resource checks at submission.
 
 The split preserves draw boundaries and the 64 MiB tiler heap limit.
 A pre-submit decline leaves the recorded draws on the original path.

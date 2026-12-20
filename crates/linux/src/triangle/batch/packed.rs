@@ -587,6 +587,20 @@ pub(in crate::triangle) struct Block {
 }
 
 impl Block {
+    // Linear list entries use one, two or three vertices per primitive.
+    // Indexed and general mesh layouts always describe triangles.
+    fn primitive_count(self) -> io::Result<usize> {
+        let width = usize::from(self.verts_per_prim);
+        if !(1..=3).contains(&width)
+            || self.vertices == 0
+            || !self.vertices.is_multiple_of(width)
+            || (width != 3 && (self.native.is_some() || self.general_mesh.is_some()))
+        {
+            return Err(invalid("incomplete packed primitive"));
+        }
+        Ok(self.vertices / width)
+    }
+
     fn staged_bytes(self) -> io::Result<usize> {
         if self.general_mesh.is_some() {
             return Ok(0);
@@ -909,14 +923,16 @@ impl Lists {
         }
         let mut next = draws * GEOMETRY_BYTES;
         let mut staged = 0;
-        let mut total = 0;
+        let mut total = 0usize;
         for &block in &self.blocks {
             if next != block.start || staged != block.source {
                 return Err(invalid("overlapping or missing packed arrays"));
             }
             next += block.bytes()?;
             staged += block.staged_bytes()?;
-            total += block.vertices / 3;
+            total = total
+                .checked_add(block.primitive_count()?)
+                .ok_or_else(|| invalid("packed primitive count overflow"))?;
         }
         let limit = if !super::strict_audit()
             || self
@@ -984,7 +1000,9 @@ pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
         && blend_ok
 }
 
-fn compatible(p: &Program) -> bool {
+/// Program-only eligibility for a packed list. A positive answer still
+/// requires the draw's raster, image and resource checks at submission.
+pub fn compatible(p: &Program) -> bool {
     Inputs::for_program(p).is_some()
         && !p.buffer_sampler()
         && ((p.output_mask() == 1 && !p.restores_depth())

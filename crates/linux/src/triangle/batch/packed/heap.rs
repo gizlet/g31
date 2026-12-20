@@ -27,11 +27,11 @@ impl super::Block {
                 },
             );
         }
-        let n = if self.vertices.is_multiple_of(3) && self.vertices / 3 <= input::MAX_BATCH_DRAWS {
-            self.vertices / 3
-        } else {
-            0
-        };
+        let n = self
+            .primitive_count()
+            .ok()
+            .filter(|&n| n <= input::MAX_BATCH_DRAWS)
+            .unwrap_or(0);
         (mesh, n)
     }
 }

@@ -52,10 +52,15 @@ impl<'a> Markers<'a> {
         let [vt, fs] = intervals(ticks)?;
         self.guard.validate(vt + fs)?;
         let mut triangles = 0;
+        let mut primitives = 0;
         let mut indexed = 0;
         let mut vertices = 0;
         for b in &self.lists.blocks {
-            triangles += b.vertices / 3;
+            let count = b.primitive_count()?;
+            primitives += count;
+            if b.verts_per_prim == 3 {
+                triangles += count;
+            }
             if let Some(layout) = b.general_mesh {
                 if layout.indices > 0 {
                     indexed += 1;
@@ -80,7 +85,7 @@ impl<'a> Markers<'a> {
         ];
         let _ = writeln!(
             std::io::stderr().lock(),
-            "G31_LIST_TRACE draws={} indexed={indexed} triangles={triangles} vertex_invocations={vertices} headers={headers} payload={payload} geometry={} hz={} vt_ticks={vt} fs_ticks={fs} ticks={ticks:?} ids={ids:?}",
+            "G31_LIST_TRACE draws={} indexed={indexed} triangles={triangles} vertex_invocations={vertices} headers={headers} payload={payload} geometry={} hz={} vt_ticks={vt} fs_ticks={fs} ticks={ticks:?} ids={ids:?} primitives={primitives}",
             self.lists.blocks.len(),
             self.lists.validate(self.lists.blocks.len())?,
             self.frequency

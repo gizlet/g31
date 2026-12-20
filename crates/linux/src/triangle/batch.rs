@@ -9,6 +9,7 @@ mod host;
 pub use host::HostBatch;
 mod indirect;
 pub(super) mod packed;
+pub use packed::compatible as is_packable_program;
 pub use packed::{
     GeneralMesh, IndexedMesh, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
     MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt, RawAttrSpec,

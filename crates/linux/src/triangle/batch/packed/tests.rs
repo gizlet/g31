@@ -645,6 +645,14 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
             general_mesh: Some(gm_layout),
             general_inline: true,
         };
+        assert_eq!(block.primitive_count().unwrap(), m.triangles());
+        for width in [1, 2] {
+            let malformed = Block {
+                verts_per_prim: width,
+                ..block
+            };
+            assert!(malformed.primitive_count().is_err());
+        }
         end += block.bytes().unwrap();
         blocks.push(block);
         draws.push(
@@ -1061,5 +1069,43 @@ fn d16_vulkan_general_mesh_reuses_the_shader_with_independent_depth_state() {
         let word = u32::from_le_bytes(buf[rsd + 32..rsd + 36].try_into().unwrap());
         assert_eq!(word >> 27 & 1, u32::from(state.depth.unwrap().write));
         assert_eq!(word >> 24 & 7, crate::Compare::Less as u32);
+    }
+}
+
+#[test]
+fn primitive_budget_counts_point_line_and_triangle_vertices_by_width() {
+    let block = |vertices, verts_per_prim| Block {
+        start: GEOMETRY_BYTES,
+        source: 0,
+        inputs: Inputs::Position,
+        vertices,
+        verts_per_prim,
+        native: None,
+        general_mesh: None,
+        general_inline: false,
+    };
+    for width in [1u8, 2, 3] {
+        for n in [1, 2, 3, 6, 7, 8, 9, 29, 1024] {
+            let b = block(n * usize::from(width), width);
+            assert_eq!(b.primitive_count().unwrap(), n);
+            assert_eq!(b.heap_load(false), (false, n));
+            let load = [(true, 1025 - n), b.heap_load(false)];
+            assert_eq!(heap_bytes(load.into_iter()).unwrap(), 2 * HEAP_BYTES);
+            assert!(
+                heap_bytes(
+                    [(true, MAX_MESH_PASS_TRIANGLES + 1 - n), b.heap_load(false)].into_iter()
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            block(1025 * usize::from(width), width).heap_load(false),
+            (false, 0)
+        );
+    }
+    for (vertices, width) in [(0, 1), (4, 0), (4, 3), (7, 2), (16, 4)] {
+        let b = block(vertices, width);
+        assert!(b.primitive_count().is_err());
+        assert_eq!(b.heap_load(false), (false, 0));
     }
 }

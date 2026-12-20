@@ -1577,9 +1577,20 @@ fn crosses_mesh_limit(queued: usize, next: usize, keep_color: bool, keep_zs: boo
     queued > 0 && queued <= capacity && next <= limit && next > capacity - queued
 }
 
-fn split_mesh_prefix(c: &mut Binding, next: usize) -> Result<()> {
+fn split_mesh_prefix(
+    c: &mut Binding,
+    next: usize,
+    program: &g31_compiler::graphics::Program,
+) -> Result<()> {
     let i = &c.inputs;
-    if i.operation_count().saturating_add(next) <= g31_linux::MAX_MESH_PASS_TRIANGLES - 4
+    let queued = i.operation_count();
+    let near_limit = queued.saturating_add(next) > g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
+    // A single ordinary-only program would expand all earlier meshes. Bound
+    // the extra attachment store to prefixes already larger than a normal
+    // unscissored pass. All other compatibility checks still run as usual.
+    let incompatible =
+        queued > g31_linux::MAX_PACKED_PASS_TRIANGLES && !g31_linux::is_packable_program(program);
+    if !(near_limit || incompatible)
         || c.frames.draw_name() == 0
         || c.frames.draw_slots() != 1
         || !matches!(c.fbo_handoff, handoff::Mode::Pair | handoff::Mode::Batch)
@@ -1598,12 +1609,14 @@ fn split_mesh_prefix(c: &mut Binding, next: usize) -> Result<()> {
         return Ok(());
     }
     let (depth, stencil) = c.frames.aspects();
-    if crosses_mesh_limit(
-        i.operation_count(),
-        next,
-        i.clear.is_none(),
-        (depth || stencil) && !i.reset_zs,
-    ) {
+    if incompatible
+        || crosses_mesh_limit(
+            queued,
+            next,
+            i.clear.is_none(),
+            (depth || stencil) && !i.reset_zs,
+        )
+    {
         super::framebuffer::finish_mesh_prefix(c)?;
     }
     Ok(())
@@ -1720,15 +1733,6 @@ impl Draw {
         }
         if !discard {
             admit(c, if restart { 0 } else { maximum })?;
-            // No client arrays or per-draw rollback state are live here.
-            if !cfg!(any(test, debug_assertions))
-                && c.client == Client::Es
-                && mode == TRIANGLES
-                && !restart
-                && geometry.is_none()
-            {
-                split_mesh_prefix(c, maximum)?;
-            }
         } else if lost(c) {
             return Err(0x507);
         }
@@ -1783,6 +1787,18 @@ impl Draw {
                 || state.program.position_components() != 2)
         {
             return Err(INVALID_OPERATION);
+        }
+        // A packed list charges one entry per assembled primitive, including
+        // points and lines. Restart markers make maximum only an upper bound.
+        // Capture the program before testing eligibility, and finish the
+        // prefix before creating rollback state for this draw.
+        if !cfg!(any(test, debug_assertions))
+            && c.client == Client::Es
+            && !discard
+            && !restart
+            && geometry.is_none()
+        {
+            split_mesh_prefix(c, maximum, &state.program)?;
         }
         let rotations = if matches!(mode, 5 | 6) && c.raster.first_provoking() && !discard {
             primitives.div_ceil(size_of::<usize>())
