@@ -232,3 +232,42 @@ fn rejected_allocation_refunds_reserved_pages_before_returning() {
     drop(dst);
     assert_eq!(budget.load(Ordering::Acquire), 0);
 }
+
+#[test]
+fn recycled_texture_requires_the_original_charge_and_exclusive_idle_storage() {
+    let d = fixture();
+    let foreign = fixture();
+    let budget = Arc::new(AtomicUsize::new(0));
+    let mut b = Buffer::batch_fixture(&d, 10, crate::MemoryKind::Data, 4096);
+    assert!(!b.reusable_image_store(&d, 4096, &budget));
+    let charge = crate::TextureCharge::reserve(&budget, 8192, 4096, 4096).unwrap();
+    b.charge_texture(&charge, None).unwrap();
+    assert!(!b.reusable_image_store(&d, 4096, &budget));
+    drop(charge);
+    assert!(b.reusable_image_store(&d, 4096, &budget));
+    assert!(!b.private_batch_storage(&d, 4096, crate::MemoryKind::Data));
+    assert!(!b.reusable_image_store(&foreign, 4096, &budget));
+    assert!(!b.reusable_image_store(&d, 4096, &Arc::default()));
+    assert!(!b.reusable_image_store(&d, 8192, &budget));
+    let reader = b.image_read().unwrap();
+    assert!(!b.reusable_image_store(&d, 4096, &budget));
+    drop(reader);
+    let writer = b.begin_image_write(None).unwrap();
+    assert!(!b.reusable_image_store(&d, 4096, &budget));
+    writer.complete();
+    let snapshot = b.clone();
+    assert!(!b.reusable_image_store(&d, 4096, &budget));
+    drop(snapshot);
+    let weak = Arc::downgrade(&b.0);
+    assert!(!b.reusable_image_store(&d, 4096, &budget));
+    drop(weak);
+    b.set_utiled(true);
+    assert!(!b.reusable_image_store(&d, 4096, &budget));
+    b.set_utiled(false);
+    assert!(b.reusable_image_store(&d, 4096, &budget));
+    assert_eq!(budget.load(Ordering::Acquire), 4096);
+    drop(b.begin_image_write(None).unwrap());
+    assert!(!b.reusable_image_store(&d, 4096, &budget));
+    drop(b);
+    assert_eq!(budget.load(Ordering::Acquire), 0);
+}

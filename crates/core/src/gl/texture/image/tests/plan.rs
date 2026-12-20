@@ -203,3 +203,47 @@ fn offscreen_reads_follow_the_published_mip_only_after_completion() {
         assert_eq!(read(), before);
     });
 }
+
+#[test]
+fn spare_generation_is_bounded_and_preserves_live_snapshots() {
+    let group = Mutex::default();
+    let active = Arc::new(1u32);
+    let captured = active.clone();
+    let prior = reserve_retired(&group, active).unwrap();
+    assert!(reserve_retired(&group, Arc::new(2)).is_none());
+    // The device path must allocate afresh while any reader is alive.
+    let pinned = Arc::try_unwrap(prior).unwrap_err();
+    assert_eq!(*captured, 1);
+    drop(captured);
+    assert_eq!(Arc::try_unwrap(pinned).unwrap(), 1);
+    let next = reserve_retired(&group, Arc::new(3)).unwrap();
+    assert_eq!(Arc::strong_count(&next), 1);
+    drop(next);
+    assert_eq!(lock(&group).strong_count(), 0);
+}
+
+#[test]
+fn single_level_publication_unpins_only_the_obsolete_texture_cache() {
+    session(ES, |_| {
+        let id = rgba();
+        let parameter = gl!(c"glTexParameteri", extern "C" fn(u32, u32, i32));
+        parameter(TARGET, MIN_FILTER, NEAREST);
+        image(UNIT, id, 0);
+        let captured = || current(|c| Ok(Some(c.textures.capture(0)?))).unwrap();
+        let old = captured();
+        let before = pixels(&old.level).to_vec();
+        let write = target(UNIT);
+        let slot = write.slot.clone();
+        let stale = target(UNIT);
+        assert!(lock(&slot).cached_sample.is_some());
+        complete(write, 89).unwrap();
+        assert!(lock(&slot).cached_sample.is_none());
+        let new = captured();
+        assert!(!Arc::ptr_eq(&new.level, &old.level));
+        assert_eq!(pixels(&old.level), before);
+        assert_eq!(&pixels(&new.level)[..4], &[89; 4]);
+        assert_eq!(complete(stale, 27), Err(INVALID_OPERATION));
+        assert!(lock(&slot).cached_sample.is_some());
+        assert!(Arc::ptr_eq(&captured().level, &new.level));
+    });
+}

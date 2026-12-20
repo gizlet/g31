@@ -790,6 +790,9 @@ pub(super) struct Texture {
     // The outer option fixes the target. Detaching only resets the view.
     buffer: Option<buffer::State>,
     plane_budget: Option<Arc<AtomicUsize>>,
+    // At most one texture in the share group owns a superseded compute
+    // level. Dropping this texture also returns its spare's page charge.
+    retired_store: Option<Arc<Level>>,
     params: Params,
     level: Option<Arc<Level>>,
     higher: [Option<Arc<Level>>; 14],
@@ -1326,6 +1329,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
 #[derive(Default)]
 pub(super) struct Names {
     names: super::FastMap<Option<Slot>>,
+    retired_store: Arc<Mutex<std::sync::Weak<Level>>>,
     samplers: sampler::Names,
     last: u32,
     budget: Arc<AtomicUsize>,

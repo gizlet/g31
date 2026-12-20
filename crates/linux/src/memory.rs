@@ -539,6 +539,29 @@ impl Buffer {
         bytes: u32,
         kind: MemoryKind,
     ) -> bool {
+        self.0.texture_charge.get().is_none() && self.private_storage(device, bytes, kind)
+    }
+
+    /// Reuse an unpublished, fully superseded linear image. The original
+    /// page charge stays attached. A descriptor, imported alias, live GPU
+    /// job, host map or even a weak external BO reference prevents reuse.
+    pub fn reusable_image_store(
+        &mut self,
+        device: &Device,
+        bytes: u32,
+        budget: &Arc<AtomicUsize>,
+    ) -> bool {
+        !device.is_lost()
+            && self.storage_layout() == StorageLayout::Linear
+            && self.0.texture_charge.get().is_some_and(|charge| {
+                Arc::ptr_eq(&charge.budget, budget)
+                    && charge.backing.is_none()
+                    && Arc::strong_count(charge) == 1
+            })
+            && self.private_storage(device, bytes, MemoryKind::Data)
+    }
+
+    fn private_storage(&mut self, device: &Device, bytes: u32, kind: MemoryKind) -> bool {
         let Ok((size, flags)) = kind.layout(bytes, device.info().page_size) else {
             return false;
         };
@@ -546,7 +569,6 @@ impl Buffer {
             || self.0.flags != flags
             || self.0.size != size
             || self.is_imported()
-            || self.0.texture_charge.get().is_some()
             || self.image_failed()
             || self.0.map.is_poisoned()
         {
