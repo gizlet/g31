@@ -71,6 +71,8 @@ pub const GL_OCCLUSION: u64 = 1 << 43;
 /// The framebuffer replay table appends an optional FBO binding operation.
 pub const GL_FRAME_HANDOFF: u64 = 1 << 44;
 pub const COMPUTE_SCATTER: u64 = 1 << 45;
+/// Optional direct vector dispatch on the private compute table.
+pub const COMPUTE_VECTOR: u64 = 1 << 52;
 pub const GRAPHICS_CLEAR: u64 = 1 << 46;
 pub const GRAPHICS_SCISSOR: u64 = 1 << 47;
 pub const GRAPHICS_VK: u64 = 1 << 48;
@@ -91,6 +93,9 @@ pub const OCCLUSION_PENDING: i32 = 1;
 pub const OCCLUSION_RETRY: i32 = 2;
 pub const ATOMIC_FEATURES: u64 = INDIRECT_FEATURES | COMPUTE_ATOMIC;
 pub const SCATTER_FEATURES: u64 = ATOMIC_FEATURES | COMPUTE_SCATTER;
+pub const VECTOR_FEATURES: u64 = SCATTER_FEATURES | COMPUTE_VECTOR;
+pub const VECTOR_UNIFORM: u32 = 1;
+pub const VECTOR_IMAGE: u32 = 2;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 pub const GRAPHICS_CLEAR_FEATURES: u64 = GRAPHICS_COUNT_FEATURES | GRAPHICS_CLEAR;
 pub const GRAPHICS_SCISSOR_FEATURES: u64 = GRAPHICS_CLEAR_FEATURES | GRAPHICS_SCISSOR;
@@ -1018,7 +1023,69 @@ pub struct ComputeScatter {
     pub destroy_scatter: unsafe extern "C" fn(Handle),
 }
 
+/// Each descriptor is [set, binding]. An inactive optional binding is zero.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VectorInfo {
+    pub storage: [u32; 2],
+    pub uniform: [u32; 2],
+    pub image: [u32; 2],
+    pub local: [u32; 2],
+    pub shared_bytes: u32,
+    pub flags: u32,
+}
+
+/// The caller initializes every field. Missing image and uniform bindings
+/// have zero sizes. The private program, BOs and device stay live until
+/// submission returns. Returned fences own the GPU allocation references.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct VectorDispatch {
+    pub storage: Handle,
+    pub offset: u64,
+    pub range: u64,
+    pub image: Handle,
+    pub image_offset: u64,
+    pub size: [u32; 2],
+    pub stride: u32,
+    pub groups: [u32; 2],
+    pub word_count: u32,
+    pub words: [u32; 4],
+}
+#[repr(C)]
+pub struct ComputeVector {
+    pub base: ComputeScatter,
+    pub compile_vector: unsafe extern "C" fn(
+        *const u32,
+        usize,
+        *const std::ffi::c_char,
+        *const u32,
+        usize,
+        *mut VectorInfo,
+    ) -> Handle,
+    /// Zero means the launch or its address proof was rejected.
+    pub vector_storage_bytes: unsafe extern "C" fn(Handle, u32, u32) -> u64,
+    pub submit_vector: unsafe extern "C" fn(Handle, Handle, *const VectorDispatch) -> Handle,
+    pub destroy_vector: unsafe extern "C" fn(Handle),
+}
+
 impl Api {
+    /// # Safety
+    /// The negotiated table must remain immutable and live for this borrow.
+    pub unsafe fn compute_vector(&self) -> Option<&ComputeVector> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, VECTOR_FEATURES)
+        {
+            return None;
+        }
+        let table = (self.compute)().cast::<ComputeVector>();
+        if !table.is_aligned() {
+            return None;
+        }
+        unsafe { table.as_ref() }
+    }
+
     /// # Safety
     /// The negotiated table must remain immutable and live for this borrow.
     pub unsafe fn compute_scatter(&self) -> Option<&ComputeScatter> {
@@ -1638,6 +1705,21 @@ mod tests {
             416
         );
         assert_eq!(std::mem::offset_of!(ComputeAtomic, destroy_atomic), 424);
+        assert_eq!(COMPUTE_VECTOR, 1 << 52);
+        assert_eq!(size_of::<VectorInfo>(), 40);
+        assert_eq!(size_of::<VectorDispatch>(), 80);
+        assert_eq!(std::mem::offset_of!(VectorDispatch, image), 24);
+        assert_eq!(std::mem::offset_of!(VectorDispatch, groups), 52);
+        assert_eq!(std::mem::offset_of!(VectorDispatch, words), 64);
+        assert_eq!(size_of::<ComputeVector>(), 488);
+        assert_eq!(std::mem::offset_of!(ComputeVector, base), 0);
+        assert_eq!(std::mem::offset_of!(ComputeVector, compile_vector), 456);
+        assert_eq!(
+            std::mem::offset_of!(ComputeVector, vector_storage_bytes),
+            464
+        );
+        assert_eq!(std::mem::offset_of!(ComputeVector, submit_vector), 472);
+        assert_eq!(std::mem::offset_of!(ComputeVector, destroy_vector), 480);
         assert_eq!(COMPUTE_SCATTER, 1 << 45);
         assert_eq!(size_of::<ScatterInfo>(), 24);
         assert_eq!(std::mem::offset_of!(ScatterInfo, set), 0);

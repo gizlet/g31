@@ -41,6 +41,7 @@ static TABLE: Api = Api {
             | g31_abi::COMPUTE_INDIRECT
             | g31_abi::COMPUTE_ATOMIC
             | g31_abi::COMPUTE_SCATTER
+            | g31_abi::COMPUTE_VECTOR
             | g31_abi::FRAMEBUFFER
             | g31_abi::SURFACE_DEPTH
             | g31_abi::LEGACY_STATE

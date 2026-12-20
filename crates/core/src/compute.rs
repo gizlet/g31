@@ -19,10 +19,18 @@ mod robust;
 mod scatter;
 mod subgroup;
 mod timestamp;
+mod vector;
 mod visibility;
 mod workgroup;
 
-static TABLE: g31_abi::ComputeScatter = g31_abi::ComputeScatter {
+static TABLE: g31_abi::ComputeVector = g31_abi::ComputeVector {
+    base: SCATTER,
+    compile_vector: vector::compile,
+    vector_storage_bytes: vector::storage_bytes,
+    submit_vector: vector::submit,
+    destroy_vector: vector::destroy,
+};
+const SCATTER: g31_abi::ComputeScatter = g31_abi::ComputeScatter {
     base: ATOMIC,
     compile_scatter: scatter::compile,
     submit_scatter: scatter::submit,
