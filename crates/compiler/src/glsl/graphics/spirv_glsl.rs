@@ -7,6 +7,7 @@
 use super::{Program, Result, SamplerKind, Stage, emit, error};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+mod variants;
 
 /// One combined `(image, sampler)` pair referenced by a linked Vulkan program.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,9 +44,10 @@ pub struct SpirvProgram {
     pub uniform_copies: Vec<SpirvUniformCopy>,
     /// Vertex attribute `(location, hw_stream_index, components, is_int)` list.
     pub inputs: Vec<(u32, u8, u8, bool)>,
-    /// Optional generated GLSL (empty in release builds; populated by `link_spirv_general_debug`).
+    /// Retain translated source for eligible guard variants and debug builds.
     pub vertex_glsl: String,
     pub fragment_glsl: String,
+    variants: variants::Variants,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2856,21 +2858,16 @@ pub fn link_spirv_general(
         inputs.push((loc, hw_idx as u8, comps, is_int));
     }
 
+    let variants = variants::Variants::new(&program);
+    let retain = cfg!(debug_assertions) || variants.enabled();
     Ok(SpirvProgram {
+        variants,
         program,
         samplers: ordered_samplers,
         uniform_copies: coalesced,
         inputs,
-        vertex_glsl: if cfg!(debug_assertions) {
-            vs_glsl
-        } else {
-            String::new()
-        },
-        fragment_glsl: if cfg!(debug_assertions) {
-            fs_glsl
-        } else {
-            String::new()
-        },
+        vertex_glsl: if retain { vs_glsl } else { String::new() },
+        fragment_glsl: if retain { fs_glsl } else { String::new() },
     })
 }
 

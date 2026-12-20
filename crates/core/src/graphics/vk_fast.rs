@@ -952,7 +952,28 @@ fn resolve_draw_texture(
     st: &mut SessionState,
     textures: &[abi::BoundTexture],
     sampled_rt_res: &mut Vec<(u64, Handle)>,
+    sampler_map: Option<&[usize]>,
 ) -> io::Result<Option<SampledImage>> {
+    if let Some(slots) = sampler_map {
+        // Resolve every original resource before compacting the sampler table.
+        // Even inactive views retain the original RAW/WAR reservation fences.
+        let mut views = Vec::with_capacity(textures.len());
+        for t in textures {
+            let (view, _, rt) = resolve_single_texture(device, budget, st, t)?;
+            if let Some(res) = rt {
+                sampled_rt_res.push((res, t.bo));
+            }
+            views.push(view);
+        }
+        if slots.is_empty() {
+            return Ok(None);
+        }
+        let selected = slots
+            .iter()
+            .map(|&i| views.get(i).ok_or(io::ErrorKind::InvalidInput))
+            .collect::<Result<Vec<_>, _>>()?;
+        return device.sample_multi(&selected).map(Some);
+    }
     if textures.is_empty() {
         return Ok(None);
     }
@@ -1562,6 +1583,7 @@ fn read_indices_as_tris(
 
 struct PreparedDraw<'a> {
     prog: &'a VkProgram,
+    shader: &'a Program,
     desc: &'a abi::DrawDesc,
     uniforms: Vec<f32>,
     texture: Option<SampledImage>,
@@ -2218,7 +2240,7 @@ fn expand_draw_tris(prog: &VkProgram, draw: &abi::DrawDesc) -> io::Result<Expand
 }
 
 fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usize) -> bool {
-    let prog = &first.prog.inner.program;
+    let prog = first.shader;
     let slots = ((1u16 << color_count) - 1) as u8;
     if prog.may_discard()
         || prog.restores_depth()
@@ -2324,7 +2346,7 @@ fn packed_draws<'a>(
     for p in prepared {
         list_draws.push(ListDraw::GeneralMesh {
             mesh: p.mesh.as_ref()?,
-            program: &p.prog.inner.program,
+            program: p.shader,
             uniforms: &p.uniforms,
             texture: p.texture.as_ref(),
             state: p.state,
@@ -2425,7 +2447,8 @@ fn submit_pass_inner(
         } else {
             unsafe { std::slice::from_raw_parts(d.ubos, d.ubo_count as usize) }
         };
-        let uniforms = build_uniforms(prog, ubos, &mut st.scratch)?;
+        let mut uniforms = build_uniforms(prog, ubos, &mut st.scratch)?;
+        let (shader, sampler_map) = prog.inner.select_fragment(&mut uniforms);
         let tex_slice = if d.texture_count == 0 {
             &[][..]
         } else {
@@ -2437,6 +2460,7 @@ fn submit_pass_inner(
             &mut st,
             tex_slice,
             &mut sampled_rt_res,
+            sampler_map,
         )?;
         let depth_test = if depth.is_some() && d.depth_test != 0 {
             any_zs_used = true;
@@ -2539,6 +2563,7 @@ fn submit_pass_inner(
         };
         prepared.push(PreparedDraw {
             prog,
+            shader,
             desc: d,
             uniforms,
             texture,
@@ -2698,7 +2723,7 @@ fn submit_pass_inner(
     };
 
     let any_blend_or_mask = prepared.iter().any(|p| {
-        p.prog.inner.program.may_discard()
+        p.shader.may_discard()
             || (0..color_count)
                 .any(|i| p.blends[i] != BlendMode::Replace || (p.masks[i] & 0xf) != 0xf)
     });
@@ -2787,7 +2812,7 @@ fn submit_pass_inner(
                 size,
                 prepared
                     .iter()
-                    .map(|p| keep::draw_bounds(size, &p.state, &p.prog.inner.program, p.coverage)),
+                    .map(|p| keep::draw_bounds(size, &p.state, p.shader, p.coverage)),
             );
             submitted = Some(pooled.submit_lists_deferred_waits_opts(
                 batch,
@@ -2827,14 +2852,14 @@ fn submit_pass_inner(
                     }));
                 }
                 for (p, ex) in prepared.iter().zip(&expanded) {
-                    let pos_c = p.prog.inner.program.position_components();
-                    let has_extra = p.prog.inner.program.general_attributes().len() > 1;
+                    let pos_c = p.shader.position_components();
+                    let has_extra = p.shader.general_attributes().len() > 1;
                     for ti in 0..ex.points.len() {
                         ops.push(RenderOp::Draw(RasterDraw {
                             extra: has_extra.then(|| &ex.extra[ti]),
                             occlusion: None,
                             draw: BatchDraw {
-                                program: &p.prog.inner.program,
+                                program: p.shader,
                                 uniforms: &p.uniforms,
                                 triangle: Triangle {
                                     size,
@@ -2909,15 +2934,15 @@ fn submit_pass_inner(
         let stride0 = colors[0].stride;
         let mut ops: Vec<MrtOp<'_>> = Vec::with_capacity(total_tris);
         for (p, ex) in prepared.iter().zip(&expanded) {
-            let pos_c = p.prog.inner.program.position_components();
-            let has_extra = p.prog.inner.program.general_attributes().len() > 1;
+            let pos_c = p.shader.position_components();
+            let has_extra = p.shader.general_attributes().len() > 1;
             for ti in 0..ex.points.len() {
                 ops.push(MrtOp::Draw {
                     draw: RasterDraw {
                         extra: has_extra.then(|| &ex.extra[ti]),
                         occlusion: None,
                         draw: BatchDraw {
-                            program: &p.prog.inner.program,
+                            program: p.shader,
                             uniforms: &p.uniforms,
                             triangle: Triangle {
                                 size,
