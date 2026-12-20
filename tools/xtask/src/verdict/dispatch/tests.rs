@@ -25,10 +25,14 @@ impl Lab {
             board != "h700" && matches!(case.as_str(), "BUF-01" | "BO-LIFE" | "CACHE-08")
         });
         assert_eq!(matrix.tasks.len(), 6);
-        let runs = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target")
-            .join(format!("dispatch-{}", stamp().unwrap()));
-        fs::create_dir_all(&runs).unwrap();
+        // Parallel fixtures can share a process and a clock tick. Each Drop
+        // must remove only the directory created by its own Lab.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT_LAB: AtomicUsize = AtomicUsize::new(0);
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+        fs::create_dir_all(&parent).unwrap();
+        let id = NEXT_LAB.fetch_add(1, Ordering::Relaxed);
+        let runs = unique(&parent, &format!("dispatch-{}-{id}", stamp().unwrap())).unwrap();
         let candidate = Candidate {
             digest: build::digest(b"in-memory"),
             abi: BTreeMap::new(),
