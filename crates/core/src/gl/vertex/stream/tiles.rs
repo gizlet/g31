@@ -1,6 +1,30 @@
 //! Additional coverage bounds for small, single-instance triangle draws.
 use super::Packet;
 
+/// A direct XY export has no cross-axis terms. For a static indexed draw,
+/// two cached opposite corners suffice even when the viewport flips Y.
+/// Clamp only these outer bounds to the clip volume before pixel conversion.
+pub(super) fn direct_xy(
+    packet: &Packet,
+    max_tris: usize,
+    mut push: impl FnMut(f32, f32) -> bool,
+) -> bool {
+    if let Some(capture) = &packet.general_mesh {
+        return capture.mesh.xyuv_bounds().is_some_and(|bounds| {
+            bounds
+                .into_iter()
+                .all(|[x, y]| push(x.clamp(-1., 1.), y.clamp(-1., 1.)))
+        });
+    }
+    !packet.vertices.is_empty()
+        && packet.vertices.len() <= max_tris
+        && packet.position_w.is_none()
+        && packet
+            .vertices
+            .iter()
+            .all(|t| t.iter().all(|&[x, y]| push(x, y)))
+}
+
 pub(super) fn narrow(
     packet: &Packet,
     viewport: [i32; 4],

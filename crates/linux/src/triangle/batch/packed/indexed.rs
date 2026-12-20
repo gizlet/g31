@@ -223,6 +223,8 @@ impl<'a> PreparedLists<'a> {
                 } => {
                     let ok_prog = if program.is_general() {
                         program.general_attributes().len() == usize::from(mesh.attrs())
+                    } else if GeneralMesh::supports_xyuv(program) {
+                        mesh.xyuv_bounds().is_some()
                     } else {
                         Inputs::for_program(program) == Some(Inputs::Color) && mesh.attrs() == 3
                     };

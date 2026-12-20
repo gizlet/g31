@@ -1181,7 +1181,12 @@ fn pack<'a>(
             return Ok(None);
         };
         remaining = left;
-        let fast_gm = !super::strict_audit() && group.general_mesh().is_some();
+        let Some(inputs) = Inputs::for_program(p) else {
+            return Ok(None);
+        };
+        // Keep all raster, blend and binding checks for legacy packed XYUV.
+        let fast_gm =
+            !super::strict_audit() && group.general_mesh().is_some() && inputs != Inputs::Quad;
         if !fast_gm {
             state
                 .validate_raster(size, depth)
@@ -1190,9 +1195,6 @@ fn pack<'a>(
         } else if colors[0].is_some_and(|c| c.needs_shader()) {
             blends::validate(p, &colors, 1)?;
         }
-        let Some(inputs) = Inputs::for_program(p) else {
-            return Ok(None);
-        };
         if matches!(inputs, Inputs::General { attrs, .. } if attrs > 4)
             && group.general_mesh().is_none()
         {
@@ -1220,7 +1222,7 @@ fn pack<'a>(
             };
             let general_mesh = group
                 .general_mesh()
-                .map(|m| m.layout(inputs.streams() as u8))
+                .map(|m| m.draw_layout(inputs))
                 .transpose()?;
             let general_inline = group.general_mesh().is_some_and(|m| m.is_inline());
             let vpp = state.primitive.vertices();

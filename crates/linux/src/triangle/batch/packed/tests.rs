@@ -1,5 +1,6 @@
 use super::*;
 mod outputs;
+mod xyuv;
 use crate::{
     BlendMode, SampledImage,
     submit::faults,

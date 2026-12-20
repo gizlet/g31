@@ -1678,7 +1678,20 @@ impl Draw {
         }
         let dense = state.program.four_attributes().is_some();
         let general = state.program.is_general();
-        let color3 = indexed::is_color3(&state.program);
+        let mesh_program = general
+            || indexed::is_color3(&state.program)
+            || (c.mesh_lists
+                && !cfg!(any(test, debug_assertions))
+                && !indexed::strict_audit()
+                && mode == TRIANGLES
+                && index.is_some()
+                && instances == 1
+                && !restart
+                && !c.raster.polygon_mode()
+                && !c.inputs.feedback_running()
+                && state.texture.is_some()
+                && state.program.direct_clip_xy()
+                && c.inputs.vaos.static_xyuv(state.all_locations, count));
         if dense
             && (mode != TRIANGLES
                 || geometry.is_some()
@@ -1723,7 +1736,7 @@ impl Draw {
             c.inputs.check_draw(&state, maximum, scratch)?
         }
         let restart_key = index.and_then(|(_, width)| c.inputs.feedback.restart(c.client, width));
-        if (general || color3)
+        if mesh_program
             && matches!(mode, TRIANGLES | 5 | 6)
             && !discard
             && geometry.is_none()
@@ -1795,7 +1808,7 @@ impl Draw {
             + rotations
             + plan.vertices * size_of::<g31_linux::Vertex>() / size_of::<usize>();
         c.inputs.check_draw(&state, n, scratch.max(work))?;
-        if (general || color3)
+        if mesh_program
             && matches!(mode, TRIANGLES | 5 | 6)
             && c.mesh_lists
             && let Some(capture) = indexed::capture_general(

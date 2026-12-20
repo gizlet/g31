@@ -236,6 +236,8 @@ fn mesh_attr_count(p: &g31_compiler::graphics::Program) -> Option<u8> {
         (1..=8).contains(&n).then_some(n as u8)
     } else if is_color3(p) {
         Some(3)
+    } else if g31_linux::GeneralMesh::supports_xyuv(p) {
+        Some(2)
     } else {
         None
     }
@@ -245,7 +247,6 @@ fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
     let p = &state.program;
     !cfg!(any(test, debug_assertions))
         && !strict_audit()
-        && mesh_attr_count(p).is_some()
         && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
         && !p.reads_primitive_id()
         && !p.reads_instance_id()
@@ -300,10 +301,7 @@ pub(super) fn try_cached_general(
     if !tris_ok {
         return Ok(None);
     }
-    let capture = GeneralCapture::new(mesh);
-    Ok(c.inputs
-        .general_mesh_fits(state, &capture)
-        .then_some((capture, static_hit)))
+    Ok(GeneralCapture::checked(c, state, mesh).map(|capture| (capture, static_hit)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -342,13 +340,22 @@ pub(super) fn capture_general(
     if mesh.triangles() != triangles {
         return Ok(None);
     }
-    let capture = GeneralCapture::new(mesh);
-    Ok(c.inputs
-        .general_mesh_fits(state, &capture)
-        .then_some(capture))
+    Ok(GeneralCapture::checked(c, state, mesh))
 }
 
 impl GeneralCapture {
+    fn checked(c: &Binding, state: &Recorded, mesh: Arc<g31_linux::GeneralMesh>) -> Option<Self> {
+        // Both fresh and cached XY and UV slots must form one checked
+        // hardware attribute. Otherwise retain the original array gather.
+        if mesh.attrs() == 2 && !state.program.is_general() {
+            mesh.xyuv_bounds()?;
+        }
+        let capture = Self::new(mesh);
+        c.inputs
+            .general_mesh_fits(state, &capture)
+            .then_some(capture)
+    }
+
     pub(super) fn new(mesh: Arc<g31_linux::GeneralMesh>) -> Self {
         Self {
             mesh,

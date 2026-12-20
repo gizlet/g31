@@ -3,7 +3,10 @@
 use super::*;
 use g31_linux::IndexedMesh;
 use std::sync::Weak;
+#[cfg(test)]
+mod xyuv;
 type Row = [[f32; 4]; 2];
+const MIN_RAW_VERTICES: usize = 16;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AttrMeta {
@@ -248,6 +251,32 @@ impl Arrays {
             Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => Err(OUT_OF_MEMORY),
             Err(_) => Ok(None),
         }
+    }
+
+    /// The legacy XYUV shader reads adjacent vec2s. Reject client memory,
+    /// constants, instancing and conversions before attempting any new capture.
+    /// Normal cache lookup still checks mappings, versions and byte ranges.
+    pub(in crate::gl::vertex) fn static_xyuv(&self, loc: [u8; 8], count: usize) -> bool {
+        if count < MIN_RAW_VERTICES {
+            return false;
+        }
+        let ready =
+            |s: &Store| s.is_static.load(Ordering::Acquire) && !s.dirty.load(Ordering::Acquire);
+        self.active().is_ok_and(|array| {
+            array.element.as_ref().is_some_and(ready)
+                && loc[0] != loc[1]
+                && loc[..2].iter().all(|&slot| {
+                    array.attrs.get(usize::from(slot)).is_some_and(|a| {
+                        a.enabled
+                            && !a.client
+                            && !a.integer
+                            && a.divisor == 0
+                            && a.size == 2
+                            && a.ty == FLOAT
+                            && a.buffer.as_ref().is_some_and(ready)
+                    })
+                })
+        })
     }
 
     /// Fast-path VAO cache check for static single-instance general shaders
@@ -1270,7 +1299,7 @@ impl Arrays {
         };
         if !cfg!(any(test, debug_assertions))
             && instances == 1
-            && n_verts >= 16
+            && n_verts >= MIN_RAW_VERTICES
             && (all_static || input_bytes >= 2048)
             && !super::super::indexed::strict_audit()
             && (0..n_attrs).all(|s| !inputs[s].is_some_and(|(a, _)| a.integer))

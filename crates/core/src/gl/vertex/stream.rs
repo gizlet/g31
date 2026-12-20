@@ -96,15 +96,8 @@ fn depth_read_bbox(
                 true
             };
             let prog = &packet.state.program;
-            let ok = if prog.direct_clip_xy()
-                && !packet.vertices.is_empty()
-                && packet.vertices.len() <= 64
-                && packet.position_w.is_none()
-            {
-                packet
-                    .vertices
-                    .iter()
-                    .all(|t| t.iter().all(|&[x, y]| push_ndc(x, y)))
+            let ok = if prog.direct_clip_xy() {
+                tiles::direct_xy(packet, 64, &mut push_ndc)
             } else if let Some(aff) = prog.affine_pos2d() {
                 if let Some(gm) = &packet.general_mesh {
                     gm.for_each_xyz(usize::from(aff.attr), 64, |[x, y, _]| {
@@ -256,15 +249,8 @@ pub(super) fn pass_tile_bounds(
                 true
             };
             let prog = &packet.state.program;
-            let ok = if prog.direct_clip_xy()
-                && !packet.vertices.is_empty()
-                && packet.vertices.len() <= 128
-                && packet.position_w.is_none()
-            {
-                packet
-                    .vertices
-                    .iter()
-                    .all(|t| t.iter().all(|&[x, y]| push_ndc(x, y)))
+            let ok = if prog.direct_clip_xy() {
+                tiles::direct_xy(packet, 128, &mut push_ndc)
             } else if let Some(aff) = prog.affine_pos2d() {
                 if let Some(gm) = &packet.general_mesh {
                     gm.for_each_xyz(usize::from(aff.attr), 128, |[x, y, _]| {

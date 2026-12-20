@@ -936,6 +936,7 @@ pub struct GeneralMesh {
     staged: Vec<u8>,
     raw: Option<Box<RawMesh>>,
     materialized: OnceLock<Vec<u8>>,
+    xyuv_bounds: OnceLock<Option<[[f32; 2]; 2]>>,
     first_points: [[f32; 2]; 3],
     first_z: [f32; 3],
     first_w: [f32; 3],
@@ -1117,6 +1118,7 @@ impl GeneralMesh {
             staged,
             raw: None,
             materialized: OnceLock::new(),
+            xyuv_bounds: OnceLock::new(),
             first_points,
             first_z,
             first_w,
@@ -1188,6 +1190,7 @@ impl GeneralMesh {
             staged,
             raw: stored_raw,
             materialized: OnceLock::new(),
+            xyuv_bounds: OnceLock::new(),
             first_points,
             first_z,
             first_w,
@@ -1327,6 +1330,92 @@ impl GeneralMesh {
             }
             value
         }))
+    }
+
+    /// Legacy two-vec2 programs read one physical XYUV attribute. Require direct
+    /// clip XY so position cannot depend on the UV lanes or on draw uniforms.
+    pub fn supports_xyuv(p: &Program) -> bool {
+        p.direct_clip_xy()
+            && Inputs::for_program(p) == Some(Inputs::Quad)
+            && compatible(p)
+            && p.active_attribute().is_some()
+            && p.needs_sampled_image()
+            && p.sampler_count() == 1
+            && p.sampler_kind(0) == g31_compiler::graphics::SamplerKind::Tex2D
+            && p.feedback().is_none()
+            && !p.dual_source()
+            && !p.writes_depth()
+            && !p.reads_tile()
+    }
+
+    /// Verify the immutable logical slots and all staged vertices and indices
+    /// once. A mesh reused by a general program retains its two RG descriptors.
+    pub fn xyuv_bounds(&self) -> Option<[[f32; 2]; 2]> {
+        *self.xyuv_bounds.get_or_init(|| {
+            if self.inline_staged
+                || self.attrs != 2
+                || self.instances != 1
+                || self.indices_len == 0
+                || self.first_z != [0.; 3]
+                || self.first_w != [1.; 3]
+            {
+                return None;
+            }
+            let c = self.compact?;
+            if c.formats[..2] != [AttrFormat::Rg32F; 2]
+                || c.offsets[0].checked_add(8)? != c.offsets[1]
+                || !c.offsets[0].is_multiple_of(4)
+                || !c.stride.is_multiple_of(4)
+            {
+                return None;
+            }
+            let layout = self.layout(1).ok()?;
+            let mut lo = [f32::MAX; 2];
+            let mut hi = [f32::MIN; 2];
+            for (pos, uv) in self.float_vertices(0)?.zip(self.float_vertices(1)?) {
+                for axis in 0..2 {
+                    if !pos[axis].is_finite() || !uv[axis].is_finite() {
+                        return None;
+                    }
+                    lo[axis] = lo[axis].min(pos[axis]);
+                    hi[axis] = hi[axis].max(pos[axis]);
+                }
+            }
+            for (i, &word) in self.staged[layout.index_offset()..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                let v = usize::from(u16::from_le_bytes(word));
+                if v >= self.vertices {
+                    return None;
+                }
+                if i < 3 {
+                    let [x, y, _, _] = self.read_vec4(v, 0, 0);
+                    if self.first_points[i] != [x, y]
+                        || self.first_extra[0][i] != self.read_vec4(v, 0, 1)
+                    {
+                        return None;
+                    }
+                }
+            }
+            Some([lo, hi])
+        })
+    }
+
+    pub(super) fn draw_layout(&self, inputs: Inputs) -> io::Result<GeneralMeshLayout> {
+        if inputs != Inputs::Quad {
+            return self.layout(inputs.streams() as u8);
+        }
+        self.xyuv_bounds()
+            .ok_or_else(|| invalid("invalid packed XYUV mesh"))?;
+        let mut compact = self.compact.ok_or_else(|| invalid("missing XYUV layout"))?;
+        compact.formats[0] = AttrFormat::Rgba32F;
+        // The same payload, stride and EBO offset serve both physical layouts.
+        GeneralMeshLayout::new(self.vertices, self.indices_len, 1, 1)
+            .and_then(|layout| layout.with_compact(compact))
+            .map_err(io::Error::other)
     }
 
     pub fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
