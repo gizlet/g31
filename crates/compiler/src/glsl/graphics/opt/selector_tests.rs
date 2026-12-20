@@ -149,3 +149,80 @@ fn integer_key_range_requires_no_gaps_and_one_shared_operand() {
         assert!(matches!(b.nodes[result], FMax(..)));
     }
 }
+
+#[test]
+fn range_select_with_matching_fallback_requires_all_inner_keys_in_range() {
+    use Expr::{FCompare, FSelect, Input, Literal};
+    use FloatCmp::{IEq, UGe};
+    let mut b = Builder::new(64, 128).unwrap();
+    let x = b.push(Input(Type::U32, 4), 1).unwrap();
+    let y = b.push(Input(Type::U32, 5), 1).unwrap();
+    let one = b.push(Literal(Type::U32, 1), 1).unwrap();
+    let two = b.push(Literal(Type::U32, 2), 1).unwrap();
+    let large = b.push(Literal(Type::U32, u32::MAX), 1).unwrap();
+    let guard = b.push(FCompare(UGe, two, x), 1).unwrap();
+    let p = b.push(FCompare(IEq, x, one), 1).unwrap();
+    for (key, tag, fallback, ok) in [
+        (x, two, x, true),
+        (x, large, x, false),
+        (y, two, x, false),
+        (x, two, y, false),
+    ] {
+        let end = b.push(FCompare(IEq, tag, key), 1).unwrap();
+        let last = b
+            .push(
+                FSelect {
+                    cond: end,
+                    yes: one,
+                    no: x,
+                },
+                1,
+            )
+            .unwrap();
+        let chain = b
+            .push(
+                FSelect {
+                    cond: p,
+                    yes: y,
+                    no: last,
+                },
+                1,
+            )
+            .unwrap();
+        let r = b
+            .simplify(
+                FSelect {
+                    cond: guard,
+                    yes: chain,
+                    no: fallback,
+                },
+                1,
+                &[],
+            )
+            .unwrap();
+        assert_eq!(r == chain, ok);
+    }
+}
+
+#[test]
+fn literal_offsets_only_reassociate_around_existing_wrapping_sums() {
+    use Expr::{IAdd, Input, Literal};
+    let mut b = Builder::new(32, 64).unwrap();
+    let x = b.push(Input(Type::U32, 4), 1).unwrap();
+    let y = b.push(Input(Type::U32, 5), 1).unwrap();
+    let n = b.push(Literal(Type::U32, u32::MAX), 1).unwrap();
+    let shifted = b.push(IAdd(n, x), 1).unwrap();
+    let unchanged = b.simplify(IAdd(shifted, y), 1, &[]).unwrap();
+    assert_eq!(b.nodes[unchanged], IAdd(shifted, y));
+    let pair = b.push(IAdd(y, x), 1).unwrap();
+    let result = b.simplify(IAdd(shifted, y), 1, &[]).unwrap();
+    assert_eq!(b.nodes[result], IAdd(pair, n));
+    for a in [0, 1, i32::MAX as u32, i32::MIN as u32, u32::MAX] {
+        for b in [0, 1, 7, 0x8000_0000, u32::MAX] {
+            assert_eq!(
+                a.wrapping_sub(1).wrapping_add(b),
+                b.wrapping_add(a).wrapping_sub(1)
+            );
+        }
+    }
+}

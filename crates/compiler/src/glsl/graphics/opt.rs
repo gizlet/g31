@@ -512,6 +512,34 @@ impl Builder {
                 if let Some(c) = self.f32_val(cond) {
                     return Some(if c > 0.0 { yes } else { no });
                 }
+                // For the high unsigned tail all equality tests below the
+                // upper bound fail. Drop the outer check if their fallback
+                // already agrees with the outside value.
+                if let FCompare(g31_bifrost::isa::FloatCmp::UGe, bound, key) = self.nodes[cond]
+                    && let Literal(Type::U32 | Type::I32, limit) = self.nodes[bound]
+                {
+                    let mut tail = yes;
+                    for _ in 0..8 {
+                        let FSelect {
+                            cond: next,
+                            no: next_no,
+                            ..
+                        } = self.nodes[tail]
+                        else {
+                            break;
+                        };
+                        let Some((other, tag)) = self.equality_test(next) else {
+                            break;
+                        };
+                        if key != other || tag > limit {
+                            break;
+                        }
+                        tail = next_no;
+                        if tail == no {
+                            return Some(yes);
+                        }
+                    }
+                }
                 // A distinct integer equality cannot be true on the selected
                 // branch. If falling through that chain already returns the
                 // same value, the outer select is redundant.
@@ -1062,6 +1090,23 @@ impl Builder {
                 }
                 if matches!(self.nodes[a], Literal(_, 0)) {
                     return Some(b);
+                }
+                // Keep the constant on the outside when that shares an
+                // already available 32-bit sum. All additions wrap identically.
+                for (nested, other) in [(a, b), (b, a)] {
+                    if let IAdd(x, y) = self.nodes[nested] {
+                        for (base, offset) in [(x, y), (y, x)] {
+                            if matches!(self.nodes[offset], Literal(Type::U32 | Type::I32, _))
+                                && !matches!(self.nodes[other], Literal(..))
+                                && let Some(&sum) = self
+                                    .gvn
+                                    .get(&IAdd(base, other))
+                                    .or_else(|| self.gvn.get(&IAdd(other, base)))
+                            {
+                                return self.push(IAdd(sum, offset), line);
+                            }
+                        }
+                    }
                 }
                 self.push(IAdd(a, b), line)
             }
