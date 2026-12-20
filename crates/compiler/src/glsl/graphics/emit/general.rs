@@ -5267,6 +5267,17 @@ fn guard_expression(nodes: &[Expr], a: usize, b: usize) -> Option<(u8, GuardInpu
     Some((slot, input, literal, left))
 }
 
+fn zero_bias_guard(slot: u8, word: u16) -> UniformGuard {
+    UniformGuard {
+        word,
+        slot,
+        input: GuardInput::Raw,
+        cmp: g31_bifrost::isa::FloatCmp::Eq as u8,
+        rhs_bits: 0,
+        rhs_on_left: false,
+    }
+}
+
 fn detect_uniform_guards(
     fragment: &Shader<'_>,
     fs_live: &[bool],
@@ -5424,6 +5435,19 @@ fn detect_uniform_guards(
         && !guards.contains(&g)
     {
         guards.push(g);
+    }
+    // One bit covers both signed zeros. No per-value cache key is needed.
+    if guards.len() < 6
+        && let [lk] = fragment.lookups.as_slice()
+        && let lookups::LookupKind::Bias { bias } = lk.kind
+        && let Expr::Input(Type::F32, slot @ 4..=59) = fragment.nodes[bias]
+        && fs_live[bias]
+        && let Some(word) = word_of_slot(slot)
+    {
+        let guard = zero_bias_guard(slot, word);
+        if !guards.contains(&guard) {
+            guards.push(guard);
+        }
     }
     guards
 }
@@ -5651,6 +5675,20 @@ pub(super) fn link_general(
                         0.0f32.to_bits()
                     },
                 );
+                sub_any = true;
+            }
+        }
+        // A zero bias preserves implicit derivatives and sampler LOD state.
+        // Keep the original uniform live for its other uses and never fold
+        // explicit-LOD, transformed bias or nonzero bias into this opcode.
+        for lk in &mut fs_mut.lookups {
+            if let lookups::LookupKind::Bias { bias } = lk.kind
+                && let Expr::Input(Type::F32, slot @ 4..=59) = fs_mut.nodes[bias]
+                && guard_specs
+                    .iter()
+                    .any(|&(g, taken)| taken && g == zero_bias_guard(slot, g.word))
+            {
+                lk.kind = lookups::LookupKind::Sample2D;
                 sub_any = true;
             }
         }
