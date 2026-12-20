@@ -3449,9 +3449,12 @@ impl Device {
             if let Some(e) = encode_err {
                 return Err(e);
             }
+            // The existing CRC key describes a packed D24S8 clear. A Z16
+            // plane at the same allocation cannot reuse that history.
             let crc_key = depth.and_then(|z| {
                 let d = plan.depth?;
-                (d.offset == 0
+                (d.format == crate::DepthFormat::D24S8
+                    && d.offset == 0
                     && crc_enabled()
                     && plan.allow_crc
                     && plan.store_zs
@@ -3654,9 +3657,12 @@ impl Device {
         plan.bind_tls(&mut image, mappings[0])?;
         let fast_path = !strict_audit() && external.is_none() && patches.is_none();
         if fast_path {
+            // The existing CRC key describes a packed D24S8 clear. A Z16
+            // plane at the same allocation cannot reuse that history.
             let crc_key = depth.and_then(|z| {
                 let d = plan.depth?;
-                (d.offset == 0
+                (d.format == crate::DepthFormat::D24S8
+                    && d.offset == 0
                     && crc_enabled()
                     && plan.allow_crc
                     && plan.store_zs

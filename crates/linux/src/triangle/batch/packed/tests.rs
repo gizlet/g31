@@ -869,3 +869,76 @@ fn four_sample_lists_preserve_masks_and_require_the_last_color_and_depth_planes(
             .unwrap();
     }
 }
+
+#[test]
+fn packed_d16_depth_tests_write_one_plane_in_both_encoders() {
+    let first = shader(true);
+    let second = shader(false);
+    let texture = image(6);
+    let mut ops = group(&first, &texture, &[1.; 20], 2);
+    ops.extend(group(&second, &texture, &[1.; 20], 2));
+    for (i, op) in ops.iter_mut().enumerate() {
+        let state = &mut item(op).state;
+        state.primitive_id = (i % 2) as u32;
+        state.depth = Some(crate::DepthTest {
+            compare: crate::Compare::Less,
+            write: i < 2,
+        });
+        state.color_mask = 0;
+    }
+    let (draws, lists) = capture(INPUT.size, INPUT.stride, INPUT.clear, &ops, &[2, 2], true)
+        .unwrap()
+        .unwrap();
+    let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.packed = Some(&lists);
+    plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D16,
+        mapping: mapping(7, 128 + 8192),
+        offset: 128,
+        stride: 128,
+        depth: 0.75,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    });
+    for (i, d) in draws.iter().enumerate() {
+        plan.states[i] = d.state;
+        plan.bind_texture(i, d.texture.unwrap()).unwrap();
+    }
+    plan.link_blends().unwrap();
+    let packet = plan.encode(VA, 0x809).unwrap();
+    let maps = [
+        mapping(1, 65536),
+        mapping(2, 4096),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 16384),
+    ];
+    let pins = check(&plan, &packet, maps).unwrap();
+    assert!(pins[1].contains(&7));
+    let bytes = lists.validate(draws.len()).unwrap();
+    let mut buf = vec![0u8; bytes];
+    let mut fs = [0; g31_bifrost::MAX_CLEAR_BYTES];
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut fs,
+        VA,
+        0x809,
+        &[None, None],
+        &lists,
+        bytes,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        &fs[..plan.fragment_bytes()],
+        &packet.fragment[..plan.fragment_bytes()]
+    );
+    assert_eq!(ptr(&fs, 208), mapping(7, 0).gpu_va + 128);
+    assert_eq!(ptr(&fs, 216), (8192 << 32) | 128);
+    plan.store_zs = false;
+    assert!(plan.encode(VA, 0x809).is_err());
+    plan.store_zs = true;
+    plan.depth.as_mut().unwrap().mapping.size -= 1;
+    assert!(check(&plan, &packet, maps).is_err());
+}

@@ -610,3 +610,87 @@ fn fragment_spills_follow_relocated_mrt_storage() {
     image.draws[0][triangle::MRT_TLS + 8] ^= 8;
     assert!(!valid(&plan, &image, maps));
 }
+
+#[test]
+fn d16_mrt_restore_masks_all_color_outputs_and_uses_an_independent_plane() {
+    use crate::triangle::{
+        pass::d16,
+        raster::{Plane as SamplePlane, TextureSource},
+    };
+    let mode = SampleMode::Single;
+    let mut frame = Frame {
+        extent: INPUT.size,
+        count: 2,
+        slots: [None; 8],
+    };
+    let first = plane(5, 0, mode);
+    let second = plane(6, 1, mode);
+    frame.slots[0] = Some(first);
+    frame.slots[1] = Some(second);
+    let z = DepthInfo {
+        format: crate::DepthFormat::D16,
+        mapping: memory(7, 64 + 8192),
+        offset: 64,
+        stride: 128,
+        depth: 1.,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    };
+    let state = RasterState::depth_only_restore();
+    let shader = d16::compile(true).unwrap();
+    let draws = sampled::quad(&shader).map(|mut d| {
+        d.triangle.clear = first.clear;
+        d
+    });
+    let route = frame.routes(
+        shader.output_mask(),
+        [state.color_mask; 8],
+        [BlendMode::Replace; 8],
+    );
+    assert!(route.iter().all(Option::is_none));
+    let batch = Batch {
+        frame,
+        routes: vec![route; 2],
+        extra: vec![],
+        polygons: Default::default(),
+    };
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.mrt = Some(&batch);
+    plan.output_offset = first.offset;
+    plan.depth = Some(z);
+    plan.states.fill(state);
+    let mut texture = TextureInfo::probe(memory(9, 4096));
+    texture.size = INPUT.size;
+    texture.source = TextureSource::Plane(SamplePlane {
+        mapping: memory(8, 8192),
+        depth_pair: false,
+        layout: crate::StorageLayout::Linear,
+        offset: 0,
+        stride: 128,
+        format: g31_bifrost::texture::Format::Z16,
+    });
+    plan.textures.fill(Some(texture));
+    let mut maps = map();
+    maps[2].size = plan.code_bytes.max(4096).next_power_of_two() as u64;
+    maps[4] = first.mapping;
+    let mut packet = plan.encode(BASE, 0x809).unwrap();
+    let (space, vt, fs) = plan.graph(&packet, maps).unwrap();
+    space.check(&vt).unwrap();
+    let handles = space.check(&fs).unwrap();
+    for id in 5..=9 {
+        assert!(handles.handles().contains(&id));
+    }
+    assert_eq!(word(&packet.fragment, 204), 0x421);
+    assert_eq!(ptr(&packet.fragment, 208), z.mapping.gpu_va + 64);
+    assert_eq!(ptr(&packet.fragment, 216), (8192 << 32) | 128);
+    for (i, p) in [first, second].iter().enumerate() {
+        assert_eq!(
+            ptr(&packet.fragment, 288 + 64 * i),
+            p.mapping.gpu_va + u64::from(p.offset)
+        );
+        assert_eq!(word(&packet.draws[0], 576 + 16 * i), 0);
+        assert_eq!(word(&packet.draws[0], 584 + 16 * i), 3);
+    }
+    packet.draws[0][576] ^= 1;
+    assert!(!valid(&plan, &packet, maps));
+}
