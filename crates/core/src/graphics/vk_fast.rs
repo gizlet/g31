@@ -3063,6 +3063,8 @@ pub(super) unsafe extern "C" fn program_vk_info(
                 SamplerKind::Tex2D => 0,
                 SamplerKind::Tex2DArray => 1,
                 SamplerKind::Cube => 2,
+                SamplerKind::Tex3D => 3,
+                SamplerKind::Tex2DShadow => 4,
             },
         };
     }

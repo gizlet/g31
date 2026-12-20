@@ -818,6 +818,8 @@ impl<'a> Reader<'a> {
         if let Some(kind) = match ty.text {
             "sampler2D" => Some(SamplerKind::Tex2D),
             "sampler2DArray" => Some(SamplerKind::Tex2DArray),
+            "sampler3D" if modern => Some(SamplerKind::Tex3D),
+            "sampler2DShadow" if modern => Some(SamplerKind::Tex2DShadow),
             "samplerCube" => Some(SamplerKind::Cube),
             _ => None,
         } {
@@ -3966,6 +3968,29 @@ impl<'a> Reader<'a> {
                             lookups::LookupKind::Sample2D
                         };
                         self.emit_general_lookup(unit, [coords.idx[0], coords.idx[1]], kind, line)
+                    }
+                    SamplerKind::Tex3D | SamplerKind::Tex2DShadow => {
+                        if coords.len != 3 || coords.columns != 1 || bias.is_some() {
+                            return Err(error(
+                                line,
+                                "volume and shadow lookups expect vec3 coordinates without bias",
+                            ));
+                        }
+                        let uv = [coords.idx[0], coords.idx[1]];
+                        if skind == SamplerKind::Tex3D {
+                            self.emit_general_lookup(
+                                unit,
+                                uv,
+                                lookups::LookupKind::Volume { z: coords.idx[2] },
+                                line,
+                            )
+                        } else {
+                            let kind = lookups::LookupKind::Shadow {
+                                reference: coords.idx[2],
+                            };
+                            let result = self.emit_general_lookup(unit, uv, kind, line)?;
+                            Ok(Value::single(result.idx[0]))
+                        }
                     }
                     SamplerKind::Tex2DArray => {
                         if coords.len != 3 || coords.columns != 1 || bias.is_some() {

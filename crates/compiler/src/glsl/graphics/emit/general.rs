@@ -2659,6 +2659,38 @@ impl<'a> GenEmitter<'a> {
                     dst_base
                 }
             }
+            lookups::LookupKind::Volume { z } | lookups::LookupKind::Shadow { reference: z } => {
+                // Mesa pan_nir_lower_tex.c, BI_TEX_SR_Z_COORD / BI_TEX_SR_SHADOW.
+                // Each uses one FP32 staging register with implicit LOD. The
+                // shadow operation writes only the scalar comparison result.
+                let desc = match lookup.kind {
+                    lookups::LookupKind::Volume { .. } => 0xf47c_7800,
+                    _ => 0x1479_7800,
+                } | u_bits;
+                let (rz, tz) = self.materialize(z, pin_uv | reserved_quad_mask)?;
+                let dst_base = self.alloc_quad(pin_uv | (1u64 << rz), lookup.line)?;
+                self.emit(Op::Move {
+                    dst: dst_base,
+                    src: rz,
+                })?;
+                self.emit(Op::Literal {
+                    dst: dst_base + 1,
+                    bits: desc,
+                })?;
+                self.emit(Op::Texc {
+                    dst_base,
+                    uv: [ru, rv],
+                    desc_reg: dst_base + 1,
+                    sr_count: 1,
+                    implicit_lod: true,
+                })?;
+                if tz {
+                    self.free_temp(rz);
+                } else {
+                    self.dec_use(z);
+                }
+                dst_base
+            }
             lookups::LookupKind::Array { layer, zero_lod } => {
                 let desc = (if zero_lod { 0xf46a_7800 } else { 0xf47a_7800 }) | u_bits;
                 if let Expr::Literal(Type::F32, bits) = self.shader.nodes[layer] {
@@ -4343,8 +4375,13 @@ fn build_general_stage(
         }
         let mut dep_uv = 0u32;
         for lk in &shader.lookups {
-            if matches!(lk.kind, lookups::LookupKind::Sample2D) {
-                dep_uv |= lks[lk.uv[0]] | lks[lk.uv[1]];
+            if matches!(
+                lk.kind,
+                lookups::LookupKind::Sample2D
+                    | lookups::LookupKind::Volume { .. }
+                    | lookups::LookupKind::Shadow { .. }
+            ) {
+                lk.for_each_source(|src| dep_uv |= lks[src]);
             }
         }
         let all = if shader.lookups.len() >= 32 {

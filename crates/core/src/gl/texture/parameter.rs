@@ -173,7 +173,10 @@ fn apply<const OBJECT: bool>(c: &mut Binding, name: u32, p: u32, value: Value) -
         let object = sampler_object(c, name)?;
         return lock(&object.state).set(c.client, p, value);
     }
-    if !matches!(name, TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY) {
+    if !matches!(
+        name,
+        TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D
+    ) {
         return Err(INVALID_ENUM);
     }
     if c.compatibility {
@@ -190,7 +193,7 @@ fn query<const OBJECT: bool>(c: &Binding, name: u32, p: u32) -> Result<Value> {
         let object = sampler_object(c, name)?;
         return lock(&object.state).get(c.client, p);
     }
-    let texture = lock(c.textures.active(name)?);
+    let texture = lock(c.textures.sampling_target(name)?);
     Ok(match p {
         BASE_LEVEL => Value::Integer(texture.params.base_level),
         MAX_LEVEL => Value::Integer(texture.params.max_level),

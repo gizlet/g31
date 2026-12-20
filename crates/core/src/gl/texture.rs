@@ -35,6 +35,8 @@ const TEXTURE_CUBE_MAP: u32 = 0x8513;
 const TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
 const TEXTURE_CUBE_MAP_NEGATIVE_Z: u32 = 0x851a;
 const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
+const TEXTURE_3D: u32 = 0x806f;
+const MAX_3D: i32 = 2048;
 pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 32;
 const RGBA: u32 = 0x1908;
@@ -260,6 +262,7 @@ pub(super) struct Sample {
     params: SamplerParams,
 }
 struct ArrayLayers {
+    volume: bool,
     size: [u32; 2],
     internal: u32,
     layers: Vec<Arc<Level>>,
@@ -512,20 +515,23 @@ impl Sample {
                 self.sampler,
                 self.params,
                 || {
-                    let mut slices: [&[u8]; 15] = [&[]; 15];
-                    if arr.layers.is_empty() || arr.layers.len() > slices.len() {
-                        return Err(std::io::ErrorKind::InvalidInput.into());
-                    }
-                    for (dst, layer) in slices.iter_mut().zip(&arr.layers) {
+                    let mut slices = Vec::with_capacity(arr.layers.len());
+                    for layer in &arr.layers {
                         let Source::Owned(p) = &layer.source else {
                             return Err(std::io::ErrorKind::Unsupported.into());
                         };
-                        *dst = &p.bytes;
+                        slices.push(p.bytes.as_slice());
                     }
+                    let upload = if arr.volume {
+                        Device::upload_volume_with_format
+                    } else {
+                        Device::upload_array_with_format
+                    };
                     Ok(blocks::gpu::View {
-                        image: device.upload_array_with_format(
+                        image: upload(
+                            device,
                             arr.size,
-                            &slices[..arr.layers.len()],
+                            &slices,
                             self.sampler,
                             self.params,
                             fmt,
@@ -779,7 +785,7 @@ impl<T: Clone, P> Cache<T, P> {
 #[derive(Default)]
 pub(super) struct Texture {
     name: u32,
-    // Non-zero once bound to TEXTURE_CUBE_MAP or TEXTURE_2D_ARRAY.
+    // Binding a texture name fixes its target.
     target: u32,
     // The outer option fixes the target. Detaching only resets the view.
     buffer: Option<buffer::State>,
@@ -1021,6 +1027,7 @@ impl Texture {
                 layers.push(face.clone().unwrap());
             }
             self.cube_cache = Some(Arc::new(ArrayLayers {
+                volume: false,
                 size: first.size,
                 internal: first.internal,
                 layers,
@@ -1055,6 +1062,17 @@ impl Texture {
             return Ok(None);
         }
         let mut params = sampling.params()?;
+        if arr.volume {
+            let (first, last) = self.window();
+            if first != 0
+                || (sampling.min >= 0x2700
+                    && last > 0
+                    && (arr.size != [1, 1] || arr.layers.len() > 1))
+            {
+                return Ok(None);
+            }
+            params.wrap_r = sampling.wrap_r();
+        }
         params.swizzle = self.params.swizzle;
         Ok(Some(Sample {
             utiled: false,
@@ -1373,6 +1391,8 @@ struct Unpack {
     row_length: usize,
     skip_pixels: usize,
     skip_rows: usize,
+    image_height: usize,
+    skip_images: usize,
 }
 impl Default for Unpack {
     fn default() -> Self {
@@ -1381,6 +1401,8 @@ impl Default for Unpack {
             row_length: 0,
             skip_pixels: 0,
             skip_rows: 0,
+            image_height: 0,
+            skip_images: 0,
         }
     }
 }
@@ -1549,6 +1571,8 @@ pub(super) struct Units {
     default_texture: Slot,
     default_cube: Slot,
     default_array: Slot,
+    default_volume: Slot,
+    volumes: [Option<Slot>; UNITS],
     textures: [Option<Slot>; UNITS],
     cubes: [Option<Slot>; UNITS],
     arrays: [Option<Slot>; UNITS],
@@ -1565,6 +1589,16 @@ impl Units {
     }
     fn array_unit(&self, i: usize) -> &Slot {
         self.arrays[i].as_ref().unwrap_or(&self.default_array)
+    }
+    fn volume_unit(&self, i: usize) -> &Slot {
+        self.volumes[i].as_ref().unwrap_or(&self.default_volume)
+    }
+    fn sampling_target(&self, target: u32) -> Result<&Slot> {
+        if target == TEXTURE_3D {
+            Ok(self.volume_unit(self.active))
+        } else {
+            self.active(target)
+        }
     }
     pub(in crate::gl) fn active(&self, target: u32) -> Result<&Slot> {
         match target {
@@ -1719,7 +1753,25 @@ impl Units {
         use g31_compiler::graphics::SamplerKind;
         match kind {
             SamplerKind::Tex2D => self.capture(index),
-            SamplerKind::Cube | SamplerKind::Tex2DArray => {
+            SamplerKind::Tex2DShadow => {
+                if !(0..UNITS as i32).contains(&index) {
+                    return Err(INVALID_OPERATION);
+                }
+                let state = self.samplers[index as usize]
+                    .as_ref()
+                    .map(|s| *lock(&s.state));
+                let mut texture = lock(self.unit(index as usize));
+                let (sampling, compare) = state.unwrap_or(texture.params.sampling).shadow()?;
+                let mut sample = texture
+                    .snapshot(Some(sampling), false)?
+                    .ok_or(INVALID_OPERATION)?;
+                if !is_depth_format(sample.level.internal) {
+                    return Err(INVALID_OPERATION);
+                }
+                sample.params.compare = Some(compare);
+                Ok(sample)
+            }
+            SamplerKind::Cube | SamplerKind::Tex2DArray | SamplerKind::Tex3D => {
                 if !(0..UNITS as i32).contains(&index) {
                     return Err(INVALID_OPERATION);
                 }
@@ -1728,6 +1780,8 @@ impl Units {
                     .map(|s| *lock(&s.state));
                 let slot = if kind == SamplerKind::Cube {
                     self.cube_unit(index as usize)
+                } else if kind == SamplerKind::Tex3D {
+                    self.volume_unit(index as usize)
                 } else {
                     self.array_unit(index as usize)
                 };
@@ -1751,6 +1805,7 @@ impl Units {
                 }
                 let lvl = self.black.get().ok_or(OUT_OF_MEMORY)?.clone();
                 let arr = Arc::new(ArrayLayers {
+                    volume: kind == SamplerKind::Tex3D,
                     size: [1, 1],
                     internal: RGBA8,
                     layers: vec![lvl.clone(); fallback_layers],
@@ -1823,6 +1878,11 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                         c.textures.cube_ids[unit] = 0;
                     }
                 }
+                for slot in &mut c.textures.volumes {
+                    if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
+                        *slot = None;
+                    }
+                }
                 for (unit, slot) in c.textures.arrays.iter_mut().enumerate() {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
@@ -1850,7 +1910,7 @@ extern "C" fn bind(target: u32, id: u32) {
     current(|c| {
         if !matches!(
             target,
-            TARGET | buffer::TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY
+            TARGET | buffer::TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D
         ) {
             return Err(INVALID_ENUM);
         }
@@ -1891,6 +1951,10 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
     if target == TEXTURE_CUBE_MAP {
         c.textures.cubes[c.textures.active] = tex;
         c.textures.cube_ids[c.textures.active] = id;
+        return Ok(());
+    }
+    if target == TEXTURE_3D {
+        c.textures.volumes[c.textures.active] = tex;
         return Ok(());
     }
     if target == TEXTURE_2D_ARRAY {
@@ -1941,13 +2005,15 @@ extern "C" fn pixel_store(name: u32, value: i32) {
             0x0cf2 => unpack.row_length = n,
             0x0cf3 => unpack.skip_rows = n,
             0x0cf4 => unpack.skip_pixels = n,
+            0x806d => unpack.skip_images = n,
+            0x806e => unpack.image_height = n,
             _ => return Err(INVALID_ENUM),
         }
         Ok(())
     })
 }
 pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: Value) -> Result<()> {
-    lock(c.textures.active(target)?)
+    lock(c.textures.sampling_target(target)?)
         .params
         .set(c.client, p, v)?;
     if matches!(p, BASE_LEVEL | MAX_LEVEL) {
@@ -1967,10 +2033,16 @@ pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
         0x0cf3 => units.unpack.skip_rows as i32,
         0x0cf4 => units.unpack.skip_pixels as i32,
         0x0cf5 => units.unpack.alignment as i32,
+        0x806d => units.unpack.skip_images as i32,
+        0x806e => units.unpack.image_height as i32,
         0x0d33 => 16384,
         0x8b4d => UNITS as i32,
         0x84e0 => (UNIT0 + active as u32) as i32,
         0x8069 => units.ids[active] as i32,
+        0x806a => name(units.volume_unit(active)) as i32,
+        0x8073 => MAX_3D,
+        0x8514 => units.cube_ids[active] as i32,
+        0x8c1d => units.array_ids[active] as i32,
         0x8c2c => units.buffers[active]
             .as_ref()
             .map_or(0, |v| lock(v).name as i32),
@@ -2206,6 +2278,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glTexImage3D" => image_3d as _,
         b"glTexSubImage3D" => sub_3d as _,
         b"glTexStorage2D" => storage as _,
+        b"glTexStorage3D" => upload::storage_3d as _,
         b"glGenerateMipmap" | b"glGenerateMipmapEXT" => generate_mipmap as _,
         b"glEGLImageTargetTexture2DOES" => image_target as _,
         _ => sampler::lookup(name),
@@ -2219,6 +2292,7 @@ mod tests {
     mod samplers;
     mod uploads;
     mod utiled;
+    mod volume;
     use super::super::dispatch::table;
     use super::*;
     use std::ptr::null_mut;
@@ -2423,7 +2497,7 @@ mod tests {
             alignment: 8,
             row_length: i32::MAX as usize,
             skip_rows: i32::MAX as usize,
-            skip_pixels: 0,
+            ..Default::default()
         };
         assert!(huge.rows([3, 2], RGBA, U8).is_err());
         assert!(Pixels::new(&Arc::default(), [16384, 16384]).is_err());

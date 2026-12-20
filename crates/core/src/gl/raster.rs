@@ -142,7 +142,7 @@ impl Default for State {
         }
     }
 }
-fn compare(x: u32) -> Result<Compare> {
+pub(super) fn compare(x: u32) -> Result<Compare> {
     let values = [
         Compare::Never,
         Compare::Less,

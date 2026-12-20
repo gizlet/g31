@@ -1,0 +1,144 @@
+use g31_compiler::graphics::{
+    SamplerKind, Stage, compile_general_shader, link, link_spirv_general,
+};
+
+#[test]
+fn mixed_sampler_program_keeps_dynamic_z_and_reference_live() {
+    let vs = "#version 300 es\nin vec2 pos; out vec2 uv; void main(){uv=pos; gl_Position=vec4(pos,0.,1.);}";
+    let fs = "#version 300 es\nprecision highp float;
+        in vec2 uv; out vec4 color; uniform highp sampler3D volume;
+        uniform highp sampler2DArray planes; uniform highp samplerCube environment;
+        uniform highp sampler2DShadow shadow; uniform float z;
+        void main() {
+            vec4 a = texture(volume, vec3(uv, z*0.5));
+            vec4 b = texture(planes, vec3(uv, z));
+            vec4 c = texture(environment, vec3(uv, 1.0));
+            float d = texture(shadow, vec3(uv, a.r));
+            color = mix(b, c, d) + a;
+        }";
+    for fast in [false, true] {
+        let mut v = compile_general_shader(Stage::Vertex, vs).unwrap();
+        let mut f = compile_general_shader(Stage::Fragment, fs).unwrap();
+        if fast {
+            v.enable_fast_opt();
+            f.enable_fast_opt();
+        }
+        let program = link(&v, &f).unwrap();
+        assert_eq!(program.sampler_count(), 4);
+        assert_eq!(
+            [0, 1, 2, 3].map(|i| program.sampler_kind(i)),
+            [
+                SamplerKind::Tex3D,
+                SamplerKind::Tex2DArray,
+                SamplerKind::Cube,
+                SamplerKind::Tex2DShadow
+            ]
+        );
+    }
+    for bad in [
+        fs.replace("vec3(uv, z*0.5)", "uv"),
+        fs.replace("vec3(uv, a.r)", "uv"),
+        fs.replace("vec3(uv, a.r)", "vec3(uv,a.r), 0.5"),
+    ] {
+        assert!(compile_general_shader(Stage::Fragment, &bad).is_err());
+    }
+}
+
+// Small SPIR-V 1.0 modules with separate image and sampler bindings.
+fn module(fragment: bool, shadow: bool) -> Vec<u32> {
+    let mut words = vec![0x07230203, 0x00010000, 0, 32, 0];
+    let mut op = |code: u32, args: &[u32]| {
+        words.push((((args.len() + 1) as u32) << 16) | code);
+        words.extend_from_slice(args);
+    };
+    op(17, &[1]);
+    op(14, &[0, 1]);
+    if fragment {
+        op(15, &[4, 10, 0x6e69616d, 0, 7]);
+        op(16, &[10, 7]);
+        op(71, &[7, 30, 0]);
+        for (var, binding) in [(16, 1), (17, 9)] {
+            op(71, &[var, 34, 0]);
+            op(71, &[var, 33, binding]);
+        }
+    } else {
+        op(15, &[0, 10, 0x6e69616d, 0, 7, 9]);
+        op(71, &[7, 11, 0]);
+        op(71, &[9, 30, 0]);
+    }
+    op(19, &[1]);
+    op(33, &[2, 1]);
+    op(22, &[3, 32]);
+    op(23, &[4, 3, 4]);
+    op(32, &[6, 3, 4]);
+    op(59, &[6, 7, 3]);
+    if fragment {
+        op(23, &[5, 3, if shadow { 2 } else { 3 }]);
+        op(
+            25,
+            &[
+                11,
+                3,
+                if shadow { 1 } else { 2 },
+                u32::from(shadow),
+                0,
+                0,
+                1,
+                0,
+            ],
+        );
+        op(26, &[12]);
+        op(27, &[13, 11]);
+        op(32, &[14, 0, 11]);
+        op(32, &[15, 0, 12]);
+        op(59, &[14, 16, 0]);
+        op(59, &[15, 17, 0]);
+        op(43, &[3, 18, 0.25f32.to_bits()]);
+        if shadow {
+            op(44, &[5, 19, 18, 18]);
+        } else {
+            op(44, &[5, 19, 18, 18, 18]);
+        }
+    } else {
+        op(32, &[8, 1, 4]);
+        op(59, &[8, 9, 1]);
+    }
+    op(54, &[1, 10, 0, 2]);
+    op(248, &[20]);
+    if fragment {
+        op(61, &[11, 21, 16]);
+        op(61, &[12, 22, 17]);
+        op(86, &[13, 23, 21, 22]);
+        if shadow {
+            op(89, &[3, 24, 23, 19, 18]);
+            op(80, &[4, 25, 24, 24, 24, 24]);
+        } else {
+            op(87, &[4, 25, 23, 19]);
+        }
+    } else {
+        op(61, &[4, 25, 9]);
+    }
+    op(62, &[7, 25]);
+    op(253, &[]);
+    op(56, &[]);
+    words
+}
+
+#[test]
+fn spirv_3d_and_dref_implicit_lod_keep_separate_bindings() {
+    let vs = module(false, false);
+    for (shadow, expected) in [
+        (false, SamplerKind::Tex3D),
+        (true, SamplerKind::Tex2DShadow),
+    ] {
+        let fs = module(true, shadow);
+        let p = link_spirv_general(&vs, "main", &fs, "main").unwrap();
+        assert_eq!(p.samplers.len(), 1);
+        assert_eq!(
+            (p.samplers[0].img_binding, p.samplers[0].smp_binding),
+            (1, 9)
+        );
+        assert_eq!(p.samplers[0].kind, expected);
+        assert_eq!(p.program.sampler_kind(0), expected);
+    }
+}

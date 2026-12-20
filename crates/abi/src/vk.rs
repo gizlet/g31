@@ -25,7 +25,7 @@ pub struct SamplerBinding {
     pub smp_set: u32,
     pub smp_binding: u32,
     pub has_sampler: u32,
-    /// `0 = 2D, 1 = 2DArray, 2 = Cube`.
+    /// `0 = 2D, 1 = 2DArray, 2 = Cube, 3 = 3D, 4 = 2DShadow`.
     pub kind: u32,
 }
 

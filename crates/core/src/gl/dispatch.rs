@@ -1106,6 +1106,12 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         | 0x8b4d
         | 0x84e0
         | 0x8069
+        | 0x806a
+        | 0x806d
+        | 0x806e
+        | 0x8073
+        | 0x8514
+        | 0x8c1d
         | 0x8919
         | 0x84fd
         | 0x84ff

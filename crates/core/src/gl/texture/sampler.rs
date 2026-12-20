@@ -102,13 +102,27 @@ impl Sampling {
             _ => return Err(INVALID_ENUM),
         }))
     }
-    pub fn sampler(self, mip: bool) -> Sampler {
-        let wrap = |v| match v {
+    fn wrap_axis(v: i32) -> Wrap {
+        match v {
             CLAMP => Wrap::Clamp,
             MIRRORED => Wrap::Mirrored,
             BORDER => Wrap::Border,
             _ => Wrap::Repeat,
-        };
+        }
+    }
+    pub(super) fn wrap_r(self) -> Wrap {
+        Self::wrap_axis(self.wrap[2])
+    }
+    /// Keep immutable storage selection independent of the sampler comparison.
+    pub(super) fn shadow(mut self) -> Result<(Self, g31_linux::Compare)> {
+        if self.compare != 0x884e {
+            return Err(INVALID_OPERATION);
+        }
+        let func = super::super::raster::compare(self.function as u32)?;
+        self.compare = 0;
+        Ok((self, func))
+    }
+    pub fn sampler(self, mip: bool) -> Sampler {
         Sampler {
             min: if matches!(self.min, NEAREST | 0x2700 | 0x2702) {
                 Filter::Nearest
@@ -120,7 +134,7 @@ impl Sampling {
             } else {
                 Filter::Nearest
             },
-            wrap: [wrap(self.wrap[0]), wrap(self.wrap[1])],
+            wrap: [Self::wrap_axis(self.wrap[0]), Self::wrap_axis(self.wrap[1])],
             mip: mip.then_some(if self.min >= 0x2702 {
                 Filter::Linear
             } else {
@@ -129,8 +143,7 @@ impl Sampling {
         }
     }
     pub fn params(self) -> Result<SamplerParams> {
-        // Only normalized 2D color surfaces are supported. A shadow compare
-        // requires depth storage and an appropriate shader.
+        // Only a validated shadow lookup may consume comparison state.
         if self.compare != 0 || self.min_lod > self.max_lod {
             return Err(INVALID_OPERATION);
         }

@@ -150,6 +150,8 @@ pub enum SamplerKind {
     Tex2D,
     Tex2DArray,
     Cube,
+    Tex3D,
+    Tex2DShadow,
 }
 
 /// Independent opt-ins for pure GLSL fragment arithmetic.

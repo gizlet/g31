@@ -59,7 +59,7 @@ enum Ty {
     Scalar(ScalarTy),
     Vec(u32, u32), // (elem_ty_id, count)
     Mat(u32, u32), // (col_ty_id, cols)
-    Image { dim: u32, arrayed: bool },
+    Image { dim: u32, arrayed: bool, ms: bool },
     Sampler,
     SampledImage,
     Array { elem: u32, len: u32 },
@@ -295,6 +295,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     Ty::Image {
                         dim: a[2],
                         arrayed: a[4] != 0,
+                        ms: a[5] != 0,
                     },
                 );
             }
@@ -668,14 +669,22 @@ impl SpvModule {
             Some(Ty::Image {
                 dim: 1,
                 arrayed: false,
+                ms: false,
             }) => Ok(SamplerKind::Tex2D),
             Some(Ty::Image {
                 dim: 1,
                 arrayed: true,
+                ms: false,
             }) => Ok(SamplerKind::Tex2DArray),
+            Some(Ty::Image {
+                dim: 2,
+                arrayed: false,
+                ms: false,
+            }) => Ok(SamplerKind::Tex3D),
             Some(Ty::Image {
                 dim: 3,
                 arrayed: false,
+                ms: false,
             }) => Ok(SamplerKind::Cube),
             _ => Err(error(1, "unsupported SPIR-V image dimension")),
         }
@@ -762,6 +771,8 @@ fn kind_tag(k: SamplerKind) -> u8 {
         SamplerKind::Tex2D => 0,
         SamplerKind::Tex2DArray => 1,
         SamplerKind::Cube => 2,
+        SamplerKind::Tex3D => 3,
+        SamplerKind::Tex2DShadow => 4,
     }
 }
 
@@ -770,6 +781,8 @@ fn kind_glsl(k: SamplerKind) -> &'static str {
         SamplerKind::Tex2D => "sampler2D",
         SamplerKind::Tex2DArray => "sampler2DArray",
         SamplerKind::Cube => "samplerCube",
+        SamplerKind::Tex3D => "sampler3D",
+        SamplerKind::Tex2DShadow => "sampler2DShadow",
     }
 }
 
@@ -1277,7 +1290,7 @@ impl<'a> Emitter<'a> {
                 if let Some(&bi) = ctx.f.block_idx.get(&body_lbl) {
                     let bblk = &ctx.f.blocks[bi];
                     let pure = bblk.insns.iter().all(|ins| {
-                        !matches!(ins.op, 57 | 62 | 87 | 88 | 95 | 207 | 208 | 209 | 252)
+                        !matches!(ins.op, 57 | 62 | 87 | 88 | 89 | 95 | 207 | 208 | 209 | 252)
                     });
                     if pure
                         && let Some(after) = bblk.merge_sel
@@ -1882,8 +1895,8 @@ impl<'a> Emitter<'a> {
                         _ => return Err(error(1, "invalid OpSampledImage operands")),
                     }
                 }
-                87 | 88 if w.len() >= 4 => {
-                    // OpImageSampleImplicitLod / OpImageSampleExplicitLod
+                87..=89 if w.len() >= 4 => {
+                    // OpImageSampleImplicitLod, ExplicitLod and DrefImplicitLod.
                     let (ty_id, res, si_id, coord_id) = (w[0], w[1], w[2], w[3]);
                     let sname = match self.resolve_val(si_id, &ctx.env)? {
                         Val::Sampled {
@@ -1893,12 +1906,34 @@ impl<'a> Emitter<'a> {
                             smp_binding,
                             kind,
                         } => {
+                            // Vulkan image types may have an unknown Depth operand.
+                            // The consuming Dref instruction selects comparison sampling.
+                            let kind = if ins.op == 89 {
+                                if kind != SamplerKind::Tex2D
+                                    || !(w.len() == 5 || (w.len() == 6 && w[5] == 0))
+                                {
+                                    return Err(error(1, "unsupported SPIR-V depth comparison"));
+                                }
+                                SamplerKind::Tex2DShadow
+                            } else {
+                                if kind == SamplerKind::Tex3D
+                                    && (ins.op != 87
+                                        || w.len() > 5
+                                        || w.get(4).is_some_and(|&m| m != 0))
+                                {
+                                    return Err(error(1, "unsupported SPIR-V 3D image operands"));
+                                }
+                                kind
+                            };
                             self.get_sampler(img_set, img_binding, smp_set, smp_binding, true, kind)
                         }
                         _ => return Err(error(1, "expected OpSampledImage")),
                     };
                     let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
-                    let call = if ins.op == 87 {
+                    let call = if ins.op == 89 {
+                        let (reference, _) = self.val_expr(w[4], &ctx.env)?;
+                        format!("texture({sname}, vec3(({coord}).xy, {reference}))")
+                    } else if ins.op == 87 {
                         format!("texture({sname}, {coord})")
                     } else {
                         let mask = *w.get(4).unwrap_or(&0);
@@ -2441,7 +2476,7 @@ impl<'a> Emitter<'a> {
         }
         out.push_str("precision highp float;\nprecision highp int;\n");
         if self.m.stage == Stage::Fragment {
-            out.push_str("precision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp samplerCube;\n");
+            out.push_str("precision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp samplerCube;\nprecision highp sampler3D;\nprecision highp sampler2DShadow;\n");
         }
         for s in self.structs.values() {
             out.push_str(s);

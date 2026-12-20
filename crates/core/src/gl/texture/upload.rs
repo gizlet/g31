@@ -491,6 +491,93 @@ fn patch(
     Ok(())
 }
 
+impl Unpack {
+    fn slices(
+        self,
+        size: [u32; 2],
+        depth: usize,
+        format: u32,
+        ty: u32,
+    ) -> Result<(Rows, usize, usize)> {
+        let mut rows = self.rows(size, format, ty)?;
+        if size.contains(&0) || depth == 0 {
+            return Ok((rows, 0, 0));
+        }
+        let height = if self.image_height == 0 {
+            size[1] as usize
+        } else {
+            self.image_height
+        };
+        let pitch = rows.pitch.checked_mul(height).ok_or(INVALID_VALUE)?;
+        let skip = pitch.checked_mul(self.skip_images).ok_or(INVALID_VALUE)?;
+        let total = pitch
+            .checked_mul(depth - 1)
+            .and_then(|v| v.checked_add(skip))
+            .and_then(|v| v.checked_add(rows.span))
+            .filter(|&v| v <= isize::MAX as usize)
+            .ok_or(INVALID_VALUE)?;
+        rows.start += skip;
+        Ok((rows, pitch, total))
+    }
+}
+
+pub(super) extern "C" fn storage_3d(
+    target: u32,
+    levels: i32,
+    internal: u32,
+    w: i32,
+    h: i32,
+    d: i32,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if !matches!(target, TEXTURE_3D | TEXTURE_2D_ARRAY) {
+            return Err(INVALID_ENUM);
+        }
+        if w <= 0 || h <= 0 || d <= 0 || levels <= 0 {
+            return Err(INVALID_VALUE);
+        }
+        if levels != 1 {
+            return Err(INVALID_OPERATION);
+        }
+        if !matches!(
+            internal,
+            R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 | RG16F | RGBA16F
+        ) {
+            return Err(INVALID_ENUM);
+        }
+        let volume = target == TEXTURE_3D;
+        if (volume && w.max(h).max(d) > MAX_3D) || (!volume && d > 15) {
+            return Err(INVALID_VALUE);
+        }
+        let size = extent(w, h)?;
+        let budget = lock(&c.objects).textures.budget.clone();
+        let mut texture = lock(c.textures.sampling_target(target)?);
+        if texture.immutable || texture.name == 0 {
+            return Err(INVALID_OPERATION);
+        }
+        let mut layers = Vec::with_capacity(d as usize);
+        for _ in 0..d {
+            layers.push(Arc::new(Level::new(
+                size,
+                internal,
+                Source::Owned(blank(&budget, size, internal)?),
+            )));
+        }
+        texture.array_layers = Some(Arc::new(ArrayLayers {
+            volume,
+            size,
+            internal,
+            layers,
+            gpu: Mutex::default(),
+        }));
+        texture.immutable = true;
+        Ok(())
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe extern "C" fn image_3d(
     target: u32,
@@ -508,13 +595,16 @@ pub(super) unsafe extern "C" fn image_3d(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        if target != TEXTURE_2D_ARRAY {
+        if !matches!(target, TEXTURE_2D_ARRAY | TEXTURE_3D) {
             return Err(INVALID_ENUM);
         }
-        let slot = c.textures.active(target)?.clone();
+        let slot = c.textures.sampling_target(target)?.clone();
+        let volume = target == TEXTURE_3D;
         if !(0..=14).contains(&level)
             || border != 0
-            || !(0..=15).contains(&depth)
+            || depth < 0
+            || (volume && w.max(h).max(depth) > MAX_3D >> level)
+            || (!volume && depth > 15)
             || w > 16384 >> level
             || h > 16384 >> level
         {
@@ -538,23 +628,15 @@ pub(super) unsafe extern "C" fn image_3d(
             return Err(INVALID_OPERATION);
         }
         let size = extent(w, h)?;
-        if level != 0 || depth == 0 {
+        if lock(&slot).immutable || (volume && level != 0) {
+            return Err(INVALID_OPERATION);
+        }
+        if level != 0 {
             return Ok(());
         }
         let layers_n = depth as usize;
-        let rows = c.textures.unpack.rows(size, format, ty)?;
-        let slice_bytes = rows
-            .pitch
-            .checked_mul(size[1] as usize)
-            .ok_or(INVALID_VALUE)?;
-        let total_span = if size.contains(&0) {
-            0
-        } else {
-            slice_bytes
-                .checked_mul(layers_n.saturating_sub(1))
-                .and_then(|v| v.checked_add(rows.span))
-                .ok_or(INVALID_VALUE)?
-        };
+        let (rows, slice_bytes, total_span) =
+            c.textures.unpack.slices(size, layers_n, format, ty)?;
         let budget = lock(&c.objects).textures.budget.clone();
         let mut layers = Vec::with_capacity(layers_n);
         vertex::unpack(c, src.expose_provenance(), total_span, |source| {
@@ -583,6 +665,7 @@ pub(super) unsafe extern "C" fn image_3d(
             return Err(INVALID_OPERATION);
         }
         tex.array_layers = Some(Arc::new(ArrayLayers {
+            volume,
             size,
             internal,
             layers,
@@ -610,7 +693,7 @@ pub(super) unsafe extern "C" fn sub_3d(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        if target != TEXTURE_2D_ARRAY {
+        if !matches!(target, TEXTURE_2D_ARRAY | TEXTURE_3D) {
             return Err(INVALID_ENUM);
         }
         if level != 0 || x < 0 || y < 0 || z < 0 || depth < 0 {
@@ -620,17 +703,10 @@ pub(super) unsafe extern "C" fn sub_3d(
         if size.contains(&0) || depth == 0 {
             return Ok(());
         }
-        let rows = c.textures.unpack.rows(size, format, ty)?;
-        let slice_bytes = rows
-            .pitch
-            .checked_mul(size[1] as usize)
-            .ok_or(INVALID_VALUE)?;
         let d = depth as usize;
-        let total_span = slice_bytes
-            .checked_mul(d.saturating_sub(1))
-            .and_then(|v| v.checked_add(rows.span))
-            .ok_or(INVALID_VALUE)?;
-        let slot = c.textures.active(target)?.clone();
+        let (rows, slice_bytes, total_span) = c.textures.unpack.slices(size, d, format, ty)?;
+        let slot = c.textures.sampling_target(target)?.clone();
+        let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(&slot);
         let old = tex.array_layers.as_ref().ok_or(INVALID_OPERATION)?;
         let full = old.size;
@@ -640,7 +716,9 @@ pub(super) unsafe extern "C" fn sub_3d(
         {
             return Err(INVALID_VALUE);
         }
-        let budget = lock(&c.objects).textures.budget.clone();
+        if half_float_bpp(internal).is_some() != rows.half_float || rows.integer.is_some() {
+            return Err(INVALID_OPERATION);
+        }
         let mut new_layers = old.layers.clone();
         vertex::unpack(c, src.expose_provenance(), total_span, |source| {
             if source.is_null() {
@@ -668,6 +746,7 @@ pub(super) unsafe extern "C" fn sub_3d(
             Ok(())
         })?;
         tex.array_layers = Some(Arc::new(ArrayLayers {
+            volume: old.volume,
             size: full,
             internal,
             layers: new_layers,
