@@ -969,7 +969,9 @@ fn d16_vulkan_general_mesh_reuses_the_shader_with_independent_depth_state() {
     let (_, _, bytes) = GeneralMesh::staged_layout(3, 0, 1).unwrap();
     let mut payload = vec![0; bytes];
     for (dst, val) in payload
-        .chunks_exact_mut(4)
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
         .zip(first[0].into_iter().flatten())
     {
         dst.copy_from_slice(&val.to_le_bytes());
