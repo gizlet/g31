@@ -237,7 +237,9 @@ impl Binary {
         }
         self.barrier()
     }
-    fn image(&mut self, lanes: [u8; 4]) -> Result<(), Error> {
+    fn image(&mut self, lanes: [u8; 4], clamped: [bool; 4]) -> Result<(), Error> {
+        self.flush();
+        let start = self.bytes.len();
         self.literal(4, 0)?;
         self.literal(1, 1f32.to_bits())?;
         self.literal(2, 255f32.to_bits())?;
@@ -251,6 +253,11 @@ impl Binary {
             let (r, s) = full_ports(4, &[4, 0], false)?;
             self.push(extended(r, 0x317000 | s | 4 << 6, ADD_NOP, NEXT, 8))?;
         }
+        // Keep the complete scalar packing sequence if a register or
+        // constant-port constraint prevents packing all four components.
+        if let Some(last) = Window::rgba8(lanes, clamped).pack(&mut self.bytes, start) {
+            self.last = Some(last);
+        }
         self.alu(0, Alu::Uniform(2))?;
         self.alu(0, Alu::Mul(0, 61))?;
         let (r, s) = full_ports(1, &[60], false)?;
@@ -263,6 +270,18 @@ impl Binary {
             0x62c68,
             4 << 18 | STORE << 35,
         ))
+    }
+}
+
+// UNORM conversion already clamps to [0,1]. Only remove this second
+// clamp for finite in-range literals or the exact same ordered clamp.
+fn unit_interval(ops: &[Op], id: usize) -> bool {
+    match ops[id] {
+        Op::Literal(x) => (0.0..=1.0).contains(&f32::from_bits(x)),
+        Op::FMin(x, hi) if ops[hi] == Op::Literal(1f32.to_bits()) => {
+            matches!(ops[x],Op::FMax(_,lo) if ops[lo]==Op::Literal(0))
+        }
+        _ => false,
     }
 }
 
@@ -418,7 +437,7 @@ pub(super) fn compile(
                 }
                 b.vector(space, r(index), true, stage)?;
             }
-            Image(v) => b.image(v.map(r))?,
+            Image(v) => b.image(v.map(r), v.map(|id| unit_interval(ops, id)))?,
             Barrier => b.barrier()?,
         }
         for id in op.inputs() {
@@ -428,4 +447,26 @@ pub(super) fn compile(
         }
     }
     b.finish()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Op::*, unit_interval};
+    #[test]
+    fn only_an_equivalent_clamp_or_a_finite_unit_literal_skips_normalization() {
+        let ops = [
+            Literal(0),
+            Literal(1f32.to_bits()),
+            Input(0),
+            FMax(2, 0),
+            FMin(3, 1),
+            FMin(2, 1),
+            Literal(f32::NAN.to_bits()),
+            Literal(1.5f32.to_bits()),
+            FMin(3, 7),
+        ];
+        for i in 0..ops.len() {
+            assert_eq!(unit_interval(&ops, i), matches!(i, 0 | 1 | 4));
+        }
+    }
 }

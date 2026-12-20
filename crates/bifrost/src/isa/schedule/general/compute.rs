@@ -22,6 +22,56 @@ impl Window {
     pub(crate) fn clear(&mut self) {
         self.0.clear();
     }
+    // Separate component temporaries leave independent conversions for
+    // the ADD pipe while the FMA pipe scales and packs neighboring lanes.
+    // The terminal bytes have exactly the same round-to-even semantics as
+    // the one-tuple sequence. Components are combined from alpha to red.
+    pub(crate) fn rgba8(lanes: [u8; 4], clamped: [bool; 4]) -> Self {
+        use Src::{Lit, Reg};
+        let mut ops = Vec::with_capacity(19);
+        let mut emit = |dst, kind, srcs: &[Src]| {
+            let mut src = [Reg(0); 4];
+            src[..srcs.len()].copy_from_slice(srcs);
+            ops.push(AluInst {
+                dst,
+                kind,
+                srcs: src,
+                nsrcs: srcs.len() as u8,
+                clamp: 0,
+                abs: 0,
+            });
+        };
+        for (dst, (&lane, done)) in (0u8..4).zip(lanes.iter().zip(clamped)) {
+            if !done {
+                emit(dst, AluKind::FMax, &[Reg(lane), Lit(0)]);
+                emit(dst, AluKind::FMin, &[Reg(dst), Lit(1f32.to_bits())]);
+            }
+            emit(
+                dst,
+                AluKind::FMul,
+                &[Reg(if done { lane } else { dst }), Lit(255f32.to_bits())],
+            );
+            emit(
+                dst,
+                AluKind::FloatToInt {
+                    signed: false,
+                    round: 0,
+                },
+                &[Reg(dst)],
+            );
+        }
+        for (high, low) in [(3, 2), (4, 1), (4, 0)] {
+            emit(
+                4,
+                AluKind::ShiftBitwise {
+                    right: false,
+                    op: ShiftBitOp::Or,
+                },
+                &[Reg(high), Reg(low), Lit(8)],
+            );
+        }
+        Self(ops)
+    }
     /// Replace the tail only when the complete packed version fits and
     /// saves at least one quadword. The final header is always at the start
     /// of its first quadword, independent of tuple and constant counts.
@@ -76,5 +126,40 @@ impl Window {
         code.truncate(start);
         code.extend_from_slice(&candidate);
         Some(last)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn rgba8_keeps_unsigned_rounding_and_high_to_low_byte_order() {
+        let mut w = Window::rgba8([12, 14, 14, 51], [true, false, false, true]);
+        let count = |kind| w.0.iter().filter(|i| i.kind == kind).count();
+        assert_eq!(count(AluKind::FMax), 2);
+        assert_eq!(count(AluKind::FMin), 2);
+        assert_eq!(count(AluKind::FMul), 4);
+        assert_eq!(
+            count(AluKind::FloatToInt {
+                signed: false,
+                round: 0
+            }),
+            4
+        );
+        for (op, (high, low)) in w.0.iter().rev().take(3).zip([(4, 0), (4, 1), (3, 2)]) {
+            assert_eq!(op.dst, 4);
+            assert_eq!(
+                op.kind,
+                AluKind::ShiftBitwise {
+                    right: false,
+                    op: ShiftBitOp::Or
+                }
+            );
+            assert_eq!(op.srcs(), [Src::Reg(high), Src::Reg(low), Src::Lit(8)]);
+        }
+        let mut bytes = vec![0xa5; 400];
+        let last = w.pack(&mut bytes, 16).unwrap();
+        assert_eq!(&bytes[..16], &[0xa5; 16]);
+        assert!(last >= 16 && last < bytes.len() && bytes.len() < 400);
     }
 }
