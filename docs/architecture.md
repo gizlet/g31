@@ -24,9 +24,12 @@ Implementation and test modules serve different parts of the pipeline.
 
 1. [Compiler](../crates/compiler/src/lib.rs) parses a limited set of GLSL ES,
    desktop GLSL and SPIR-V. Typed SSA is lowered to Bifrost instructions.
-   Unsupported types, register pressure and incompatible stages produce
-   diagnostics. Host fixtures cover scalar and indexed compute kernels
-   and a subset of linked graphics programs.
+   Straight-line fragment programs that run out of physical registers can
+   spill to bounded per-thread storage. The scheduler can overlap independent
+   fills with arithmetic while preserving memory order and waiting for any
+   slot or word conflict. Unsupported types, remaining register pressure
+   and incompatible stages produce diagnostics. Host fixtures also cover
+   scalar, indexed and vector compute kernels.
 2. [Execution](../crates/execution/src/lib.rs) models versioned updates,
    per-submission bindings, ordering, timelines, binary synchronization and
    in-flight resource ownership. Each [job chain](../crates/execution/src/chain.rs)
@@ -406,13 +409,13 @@ framebuffer. EGL and GLX negotiate the optional `G31_GL_FRAME_HANDOFF`
 tail of the framebuffer table. Older tables retain ordinary synchronous
 binding. Only a pre-submit decline can retry through the existing bind.
 
-The [binding check](../crates/core/src/gl/framebuffer/handoff.rs) requires
-a combined read/draw change from a local single-sample texture target to
-framebuffer zero. The pass must start with a full clear, including depth
-and stencil when attached. There must be no active queries, queued
-indirect draws, pending vendor markers or unresolved external waits.
-Rebinding an existing user framebuffer can proceed during retirement
-when the default target has no pending draws.
+Release builds default to paired handoff. The [binding check](../crates/core/src/gl/framebuffer/handoff.rs)
+accepts transitions between existing local single-sample texture targets
+and back to framebuffer zero. Read-only binds leave the draw target in
+place. A pass that keeps previous pixels may use a nearest preload of the
+old color and, where needed, a depth or stencil restore. A supported
+fully cleared depth texture uses a private masked color plane. Observed
+passes and ineligible draws take the ordered path.
 
 The [completion service](../crates/linux/src/submit/streams.rs) observes
 the submitted fence without reserving another hardware job. The
@@ -422,15 +425,15 @@ joins its predecessor. An availability poll can retry without marking
 a default surface as submitted. Failed completion leaves the writer
 invalid and reports context loss.
 
-With diagnostics enabled, `G31_GL_FBO_HANDOFF=2` allows two outstanding
-passes on the same render file. Both must use local targets and sample
-only immutable host snapshots, including every mip level. The queue
-compares the actual reservation identities of color and depth in both
-directions after storage, image and timer publication. A conflict drains
-through its last owner. A full queue also waits for its oldest pass.
-Imported planes, GPU-backed sampled images and timestamp traces use
-the ordered path. Reads of GPU-backed levels, updates and explicit
-finishes still join all outstanding passes under a single deadline.
+`G31_GL_FBO_HANDOFF=2` selects paired mode explicitly. Draw recording
+can overlap worker preparation and GPU execution. The queue compares
+color, depth and sampled buffer reservations before transferring ownership.
+When an earlier pass wrote the sampled texture, the consumer can acquire
+its lease and attach the producer fence to the fragment job. A later
+writer must also account for outstanding readers. Unresolved ownership
+conflicts drain the required prefix. A bounded queue limits both active
+writers and chained jobs. Explicit finishes join outstanding passes and
+report any failed predecessor.
 
 This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
@@ -1899,6 +1902,13 @@ glGenTextures remains invalid until it identifies an object. An invalid
 access enum yields INVALID_ENUM. The reference driver can differ on
 these errors. See [ES 3.2 §§7.6, 7.11, 8.23](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=235)
 and [ESSL 3.20 workgroup layout](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=76).
+
+For complete RGBA8 overwrites, a share group can keep one superseded
+private linear image as a spare. It retains its existing budget charge.
+Reuse requires exclusive ownership of the level and backing allocation,
+retired GPU access, matching layout and the same device and budget. The
+current image stays observable until successful publication. Partial writes
+keep the original preservation path.
 
 The [v7 job](../crates/bifrost/src/image.rs) uses two-dimensional groups.
 A missing local axis defaults to one. The local product is at most 64,

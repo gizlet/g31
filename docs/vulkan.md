@@ -146,6 +146,25 @@ clears in split passes remain unsupported. The
 [host regression](../crates/vulkan/src/device/rendering/tests/subpass.rs)
 exercises real shader compilation and queue admission without a GPU.
 
+## Copy destinations and color attachment loads
+
+A successful GPU image blit marks its destination binding and advances
+its generation. A compatible sampled view can then reference the live
+image plane. The core tracks its reservation through the fragment fence,
+including any later writer. One-time buffer uploads can still use the
+static texture cache. The `TRANSFER_DST` usage bit alone does not identify
+a GPU-rendered copy destination.
+
+A single-sample color `LOAD` pass without depth or stencil can prepend a
+nearest preload to its packed draw list. The [coverage check](../crates/core/src/graphics/vk_fast/keep.rs)
+uses the union of the application scissors. Direct clip-space XY positions
+with a full viewport may further restrict that union to a padded bound of
+the validated mesh. Missing or unsupported proofs retain the scissor or
+full target. Each selected tile loads its old color, including any gaps or
+partially covered edges. Draw order, blending and per-channel masks still
+apply to the original geometry. Clear operations and depth initialization
+keep their own coverage rules.
+
 ## Volume images and depth-only passes
 
 `GRAPHICS_VK_VOLUME` (bit 50) enables single-level 3D images and comparison
