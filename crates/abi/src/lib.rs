@@ -76,6 +76,8 @@ pub const GRAPHICS_SCISSOR: u64 = 1 << 47;
 pub const GRAPHICS_VK: u64 = 1 << 48;
 /// Native 3D image views and comparison sampler fields in `vk::SamplerDesc`.
 pub const GRAPHICS_VK_VOLUME: u64 = 1 << 50;
+/// Vulkan shader reflection distinguishes SubpassData from sampled images.
+pub const GRAPHICS_VK_INPUT: u64 = 1 << 51;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous

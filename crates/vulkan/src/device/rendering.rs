@@ -1,4 +1,4 @@
-//! One UNORM color target, optionally resolved from four samples.
+//! Traditional render passes with explicit subpasses and dynamic rendering.
 //! Render-pass objects and dynamic rendering share the same layout and load
 //! contract. A recorded command pins its image only at queue admission.
 use super::*;
@@ -8,6 +8,10 @@ use vk::{
     ImageUsageFlags as U, SampleCountFlags as Samples,
 };
 
+// Independent limits apply to color outputs, input slots and depth/stencil.
+const MAX_ATTACHMENTS: usize =
+    g31_abi::vk::MAX_COLOR_ATTACHMENTS + g31_abi::vk::MAX_INPUT_ATTACHMENTS as usize + 1;
+
 mod clear;
 mod framebuffer;
 mod pass;
@@ -15,6 +19,7 @@ mod pass;
 mod tests;
 use framebuffer::{Attachments, create_framebuffer};
 use pass::Pass;
+pub(super) use pass::Slot;
 
 fn color_format(format: F) -> Result {
     match format {
@@ -148,6 +153,24 @@ impl View {
         }
         Ok(image)
     }
+    pub(super) fn input_attachment(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
+        let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
+        if self.device != device
+            || self.is_depth
+            || self.view_type != vk::ImageViewType::TYPE_2D
+            || self.first != 0
+            || self.count != 1
+            || self.base_layer != 0
+            || self.layer_count != 1
+            || self.swizzle != [0, 1, 2, 3]
+            || image.samples != Samples::TYPE_1
+            || !image.usage.contains(U::INPUT_ATTACHMENT)
+        {
+            return Err(INVALID);
+        }
+        color_format_vk(image.format)?;
+        Ok(image)
+    }
     pub(super) fn binding(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
         if self.device != device || self.is_depth || self.first != 0 || self.count != 1 {
             return Err(INVALID);
@@ -263,7 +286,7 @@ unsafe extern "system" fn create_view(
         let need_usage = if is_depth {
             U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED
         } else {
-            U::SAMPLED | U::COLOR_ATTACHMENT
+            U::SAMPLED | U::COLOR_ATTACHMENT | U::INPUT_ATTACHMENT
         };
         if info.format != target.format || !target.usage.intersects(need_usage) {
             return Err(INVALID);
@@ -328,7 +351,7 @@ pub(super) unsafe fn pass_format(d: vk::Device, pass: vk::RenderPass) -> Result<
     if pass.device != d {
         return Err(INVALID);
     }
-    Ok(pass.color.description.format)
+    Ok(pass.subpasses[0].color.description.format)
 }
 
 pub(super) unsafe fn pass_samples(d: vk::Device, pass: vk::RenderPass) -> Result<Samples> {
@@ -336,20 +359,27 @@ pub(super) unsafe fn pass_samples(d: vk::Device, pass: vk::RenderPass) -> Result
     if pass.device != d {
         return Err(INVALID);
     }
-    Ok(pass.color.description.samples)
+    // The legacy graphics compiler has no subpass slot or input binding data.
+    if pass.slot(0)?.split() {
+        return Err(UNSUPPORTED);
+    }
+    Ok(pass.subpasses[0].color.description.samples)
 }
 
 pub(super) unsafe fn pass_vk_info(
     d: vk::Device,
     pass: vk::RenderPass,
-) -> Result<(Vec<F>, Option<F>, Samples)> {
+    index: u32,
+) -> Result<(Vec<F>, Option<F>, Samples, Slot)> {
     let pass = unsafe { pass.get()? };
     if pass.device != d {
         return Err(INVALID);
     }
+    let slot = pass.slot(index as usize)?;
+    let pass = &pass.subpasses[index as usize];
     let colors = pass.colors.iter().map(|c| c.description.format).collect();
     let depth = pass.depth.as_ref().map(|z| z.description.format);
-    Ok((colors, depth, pass.color.description.samples))
+    Ok((colors, depth, pass.color.description.samples, slot))
 }
 
 #[derive(Clone)]
@@ -366,6 +396,13 @@ impl Target {
         }
         let view = self.view.upgrade().ok_or(Error::StaleObject)?;
         view.binding(view.device).map_err(|_| Error::StaleObject)
+    }
+    pub(in crate::device) fn resolve_input(
+        &self,
+    ) -> std::result::Result<Arc<image::Binding>, Error> {
+        let view = self.view.upgrade().ok_or(Error::StaleObject)?;
+        view.input_attachment(view.device)
+            .map_err(|_| Error::StaleObject)
     }
     pub(crate) fn resolve_depth(&self) -> std::result::Result<Arc<image::Binding>, Error> {
         if let Some((pass, fb)) = &self.traditional
@@ -398,6 +435,8 @@ pub(super) struct Scope {
     resolve: Option<Resolve>,
     pub(super) extra_layouts: Vec<ExtraLayout>,
     pub(super) vk: Option<graphics::vk_fast::ScopeData>,
+    // Fully captured at begin, so vkCmdNextSubpass borrows no caller arrays.
+    pub(super) remaining: std::collections::VecDeque<Scope>,
 }
 
 struct Resolve {
@@ -584,6 +623,7 @@ unsafe fn dynamic_scope(
         resolve,
         extra_layouts: Vec::new(),
         vk: None,
+        remaining: Default::default(),
     })
 }
 
@@ -611,6 +651,8 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         }
         b"vkCmdBeginRenderPass" => entry!(pass::begin, vk::PFN_vkCmdBeginRenderPass),
         b"vkCmdBeginRenderPass2" => entry!(pass::begin2, vk::PFN_vkCmdBeginRenderPass2),
+        b"vkCmdNextSubpass" => entry!(pass::next, vk::PFN_vkCmdNextSubpass),
+        b"vkCmdNextSubpass2" => entry!(pass::next2, vk::PFN_vkCmdNextSubpass2),
         b"vkCmdEndRenderPass" => entry!(pass::end, vk::PFN_vkCmdEndRenderPass),
         b"vkCmdEndRenderPass2" => entry!(pass::end2, vk::PFN_vkCmdEndRenderPass2),
         b"vkCmdBeginRendering" => entry!(begin_dynamic, vk::PFN_vkCmdBeginRendering),

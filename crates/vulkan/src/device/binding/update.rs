@@ -66,24 +66,33 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
                 &image,
                 dst.layout.immutable,
             )?));
-        } else if s.ty == Ty::SAMPLED_IMAGE {
+        } else if matches!(s.ty, Ty::SAMPLED_IMAGE | Ty::INPUT_ATTACHMENT) {
             let info = w.p_image_info;
             if info.is_null() || !info.is_aligned() {
                 return Err(INVALID);
             }
-            let image_view = ptr::addr_of!((*info).image_view).read();
-            let image_layout = ptr::addr_of!((*info).image_layout).read();
-            if !matches!(
-                image_layout,
-                vk::ImageLayout::GENERAL
-                    | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-                    | vk::ImageLayout::READ_ONLY_OPTIMAL
-            ) {
-                return Err(INVALID);
+            // A single write can continue into consecutive compatible bindings.
+            // Sampler fields are ignored for both descriptor types.
+            for (index, slot) in data.values[span].iter_mut().enumerate() {
+                let info = info.add(index);
+                let image_view = ptr::addr_of!((*info).image_view).read();
+                let image_layout = ptr::addr_of!((*info).image_layout).read();
+                if !matches!(
+                    image_layout,
+                    vk::ImageLayout::GENERAL
+                        | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
+                        | vk::ImageLayout::READ_ONLY_OPTIMAL
+                ) {
+                    return Err(INVALID);
+                }
+                let view = image_view.get()?;
+                if s.ty == Ty::INPUT_ATTACHMENT {
+                    view.input_attachment(d)?;
+                } else {
+                    view.sample_vk(d)?;
+                }
+                *slot = Some(Value::SampledImage(Arc::downgrade(view), image_layout));
             }
-            let view = image_view.get()?;
-            view.sample_vk(d)?;
-            data.values[span.start] = Some(Value::SampledImage(Arc::downgrade(view), image_layout));
         } else if s.ty == Ty::SAMPLER {
             let info = w.p_image_info;
             if info.is_null() || !info.is_aligned() {

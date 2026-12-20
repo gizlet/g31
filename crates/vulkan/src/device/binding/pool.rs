@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::HashSet;
 use vk::DescriptorPoolCreateFlags as Flags;
-const INLINE_BINDINGS: usize = 8;
+const INLINE_BINDINGS: usize = 9;
 
 fn bucket(ty: Ty) -> Result<usize> {
     Ok(match ty {
@@ -15,6 +15,7 @@ fn bucket(ty: Ty) -> Result<usize> {
         Ty::INLINE_UNIFORM_BLOCK => 5,
         Ty::SAMPLED_IMAGE => 6,
         Ty::SAMPLER => 7,
+        Ty::INPUT_ATTACHMENT => 8,
         _ => return Err(UNSUPPORTED),
     })
 }
@@ -180,6 +181,9 @@ pub(super) unsafe extern "system" fn create_pool(
                 return Err(UNSUPPORTED);
             }
             if matches!(size.ty, Ty::SAMPLED_IMAGE | Ty::SAMPLER) && !d.vk_fast {
+                return Err(UNSUPPORTED);
+            }
+            if size.ty == Ty::INPUT_ATTACHMENT && !d.input_attachments {
                 return Err(UNSUPPORTED);
             }
             let amount = &mut sizes[bucket(size.ty)?];

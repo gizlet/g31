@@ -362,6 +362,10 @@ unsafe extern "system" fn properties(
         l.standard_sample_locations = vk::TRUE;
         l.max_sample_mask_words = 1;
         if device.vk_fast() {
+            if crate::device::graphics::input_attachments(&device.render) {
+                l.max_per_stage_descriptor_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
+                l.max_descriptor_set_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
+            }
             l.max_per_stage_descriptor_samplers = 16;
             l.max_per_stage_descriptor_sampled_images = 16;
             l.max_descriptor_set_samplers = 16;
@@ -457,6 +461,11 @@ unsafe extern "system" fn image_properties(
                 | vk::ImageUsageFlags::SAMPLED,
         ))
         && !device.graphics()
+    {
+        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+    }
+    if usage.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT)
+        && !crate::device::graphics::input_attachments(&device.render)
     {
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     }

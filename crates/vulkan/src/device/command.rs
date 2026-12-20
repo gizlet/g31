@@ -282,22 +282,44 @@ pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<renderin
         })
     }
 }
+fn finish_subpass(stream: &queue::Buffer, mut scope: rendering::Scope) -> Result {
+    if let Some(vk_scope) = scope.vk.take().filter(|v| v.should_emit()) {
+        stream.vk_pass(vk_scope.finish()).map_err(error)?;
+    } else {
+        // Also retain empty LOAD passes for object lifetime validation.
+        stream
+            .graphics(graphics::Recorded::finish(&scope))
+            .map_err(error)?;
+    }
+    scope.end(stream)
+}
+
+pub(super) unsafe fn next_subpass(cmd: vk::CommandBuffer, contents: vk::SubpassContents) {
+    unsafe {
+        record(cmd, |stream, state| {
+            if contents != vk::SubpassContents::INLINE {
+                return Err(UNSUPPORTED);
+            }
+            let mut scope = state.scope.take().ok_or(INVALID)?;
+            let mut next = scope.remaining.pop_front().ok_or(INVALID)?;
+            next.remaining = std::mem::take(&mut scope.remaining);
+            finish_subpass(stream, scope)?;
+            next.begin(stream)?;
+            next.begin_load(stream, cmd.get()?.device.get()?)?;
+            state.scope = Some(next);
+            Ok(())
+        })
+    }
+}
+
 pub(super) unsafe fn end_render(cmd: vk::CommandBuffer, dynamic: bool) {
     unsafe {
         record(cmd, |stream, state| {
-            let mut scope = state.scope.take().ok_or(INVALID)?;
-            if scope.dynamic != dynamic {
+            let scope = state.scope.take().ok_or(INVALID)?;
+            if scope.dynamic != dynamic || !scope.remaining.is_empty() {
                 return Err(INVALID);
             }
-            if let Some(vk_scope) = scope.vk.take().filter(|v| v.should_emit()) {
-                stream.vk_pass(vk_scope.finish()).map_err(error)?;
-            } else {
-                // Also retain empty LOAD passes for object lifetime validation.
-                stream
-                    .graphics(graphics::Recorded::finish(&scope))
-                    .map_err(error)?;
-            }
-            scope.end(stream)
+            finish_subpass(stream, scope)
         })
     }
 }

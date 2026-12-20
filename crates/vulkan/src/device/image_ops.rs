@@ -99,7 +99,7 @@ pub(super) unsafe fn validate_transition(
     }
     // With synchronization2, equal layout values express a pure memory
     // dependency. In particular, UNDEFINED -> UNDEFINED discards nothing.
-    let (flags, before, after) = if sync2 && old == new {
+    let (mut flags, before, after) = if sync2 && old == new {
         (U::empty(), None, None)
     } else {
         let mut flags = usage(new, vk_fast)?;
@@ -108,6 +108,15 @@ pub(super) unsafe fn validate_transition(
         }
         (flags, (old != L::UNDEFINED).then_some(old), Some(new))
     };
+    // Shader-read layouts permit either sampled images or input attachments.
+    if flags.contains(U::SAMPLED)
+        && image
+            .binding(device, U::empty())?
+            .usage
+            .contains(U::INPUT_ATTACHMENT)
+    {
+        flags &= !U::SAMPLED;
+    }
     let image = image.binding(device, flags)?;
     Ok(Transition {
         mips: range(image, r)?,

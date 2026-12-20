@@ -37,6 +37,9 @@ impl State {
         &self,
         scope: &rendering::Scope,
     ) -> Result<(Arc<Pipeline>, u32, [u32; 4])> {
+        if scope.vk.as_ref().is_some_and(|v| v.slot.split()) {
+            return Err(UNSUPPORTED);
+        }
         let p = self.pipeline.upgrade().ok_or(INVALID)?;
         if p.dynamic != scope.dynamic
             || p.format != scope.target.format
@@ -84,8 +87,8 @@ unsafe fn record(
             if scope.vk.as_ref().is_some_and(|v| v.used) {
                 return Err(UNSUPPORTED);
             }
-            scope.vk = None;
             let (p, active_stride, rect) = state.draw_state(scope)?;
+            scope.vk = None;
             // Validate against the full command, including any unused last
             // elements. Only complete triangles become physical batches.
             let index = base

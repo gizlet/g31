@@ -2,7 +2,7 @@
 //! captures its own view references, even across concurrent recordings.
 use super::*;
 
-pub(super) type Views = [Weak<View>; 8];
+pub(super) type Views = [Weak<View>; MAX_ATTACHMENTS];
 
 pub(super) enum Attachments {
     Fixed(Views),
@@ -24,7 +24,9 @@ impl Spec {
         format: F,
     ) -> Result<Self> {
         if slot.s_type != vk::StructureType::FRAMEBUFFER_ATTACHMENT_IMAGE_INFO
-            || !slot.usage.contains(U::COLOR_ATTACHMENT)
+            || !slot
+                .usage
+                .intersects(U::COLOR_ATTACHMENT | U::INPUT_ATTACHMENT | U::DEPTH_STENCIL_ATTACHMENT)
             || slot.layer_count == 0
             || slot.width < size[0]
             || slot.height < size[1]
@@ -72,7 +74,7 @@ unsafe fn node<'a, T: vk::TaggedStructure>(link: *const c_void) -> Result<Option
 
 unsafe fn views(p: *const vk::ImageView, count: u32) -> Result<Views> {
     let mut selected = std::array::from_fn(|_| Weak::new());
-    if !(1..=8).contains(&count) {
+    if !(1..=MAX_ATTACHMENTS as u32).contains(&count) {
         return Err(INVALID);
     }
     for (slot, view) in selected.iter_mut().zip(unsafe { items(p, count)? }) {
@@ -105,10 +107,12 @@ impl Framebuffer {
         &self,
         selected: &Views,
         index: usize,
-        is_depth: bool,
+        role: U,
     ) -> Result<Arc<image::Binding>> {
         let view = selected.get(index).and_then(Weak::upgrade).ok_or(INVALID)?;
-        let image = if is_depth {
+        let image = if role == U::INPUT_ATTACHMENT {
+            view.input_attachment(self.device)?
+        } else if role == U::DEPTH_STENCIL_ATTACHMENT {
             view.binding_depth(self.device)?
         } else {
             view.binding(self.device)?
@@ -160,7 +164,7 @@ pub(super) unsafe extern "system" fn create_framebuffer(
             return Err(UNSUPPORTED);
         }
         let pass = info.render_pass.get()?;
-        if pass.device != d || info.attachment_count != pass.compatible.count {
+        if pass.device != d || info.attachment_count as usize != pass.compatible.attachments.len() {
             return Err(INVALID);
         }
         let size = [info.width, info.height];
@@ -183,9 +187,8 @@ pub(super) unsafe extern "system" fn create_framebuffer(
             )?;
             let mut slots = Vec::new();
             slots.try_reserve_exact(entries.len()).map_err(|_| OOM)?;
-            // The only optional second slot resolves to the same format.
-            for entry in entries {
-                slots.push(Spec::parse(entry, size, pass.color.description.format)?);
+            for (entry, &(format, _)) in entries.iter().zip(&pass.compatible.attachments) {
+                slots.push(Spec::parse(entry, size, format)?);
             }
             // pAttachments is ignored for IMAGELESS, including non-null values.
             Attachments::Imageless(slots)
@@ -199,7 +202,7 @@ pub(super) unsafe extern "system" fn create_framebuffer(
             attachments,
         };
         if let Attachments::Fixed(bound) = &fb.attachments {
-            pass.attachments_all(d, &fb, bound)?;
+            pass.validate_framebuffer(&fb, bound)?;
         }
         create(out, alloc, Arc::new(fb))
     })

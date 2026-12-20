@@ -107,6 +107,7 @@ pub(super) struct BindingInfo {
 pub(in crate::device) struct VkPipeline {
     pub(in crate::device) device: vk::Device,
     program: Arc<Program>,
+    slot: rendering::Slot,
     layout: Arc<pipeline::PipelineLayout>,
     bindings: Vec<BindingInfo>,
     attrs: Vec<abi::VertexAttr>,
@@ -147,14 +148,11 @@ pub(super) unsafe fn try_compile(
     if info.s_type != Ty::GRAPHICS_PIPELINE_CREATE_INFO || info.stage_count != 2 {
         return Err(UNSUPPORTED);
     }
-    if info.render_pass == vk::RenderPass::null()
-        || info.subpass != 0
-        || request.rendering.is_some()
-    {
+    if info.render_pass == vk::RenderPass::null() || request.rendering.is_some() {
         return Err(UNSUPPORTED);
     }
-    let (color_formats, depth_format, rp_samples) =
-        unsafe { rendering::pass_vk_info(device, info.render_pass)? };
+    let (color_formats, depth_format, rp_samples, slot) =
+        unsafe { rendering::pass_vk_info(device, info.render_pass, info.subpass)? };
     if rp_samples != vk::SampleCountFlags::TYPE_1 {
         return Err(UNSUPPORTED);
     }
@@ -399,9 +397,37 @@ pub(super) unsafe fn try_compile(
             raw,
             info: pinfo,
         });
+        for binding in pinfo
+            .samplers
+            .get(..pinfo.sampler_count as usize)
+            .ok_or(INVALID)?
+        {
+            let descriptor = layout
+                .sets
+                .get(binding.img_set as usize)
+                .and_then(|s| s.descriptor(binding.img_binding));
+            if binding.kind == abi::KIND_INPUT_ATTACHMENT {
+                if !request.logical.input_attachments
+                    || binding.has_sampler != 0
+                    || !slot.accepts(binding.smp_binding)
+                    || descriptor
+                        != Some((
+                            vk::DescriptorType::INPUT_ATTACHMENT,
+                            1,
+                            vk::ShaderStageFlags::FRAGMENT,
+                        ))
+                {
+                    return Err(INVALID);
+                }
+            } else if descriptor.is_some_and(|(ty, ..)| ty == vk::DescriptorType::INPUT_ATTACHMENT)
+            {
+                return Err(INVALID);
+            }
+        }
         Ok(pipeline::Pipeline::VkGraphics(Arc::new(VkPipeline {
             device,
             program,
+            slot,
             layout: layout.clone(),
             bindings,
             attrs,
@@ -459,7 +485,11 @@ pub(super) struct RecordedDraw {
     first_instance: u32,
 }
 
+type Inputs = Vec<Option<(rendering::Target, vk::ImageLayout)>>;
+
 pub(in crate::device) struct ScopeData {
+    pub(in crate::device) slot: rendering::Slot,
+    inputs: Inputs,
     size: [u32; 2],
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
@@ -474,8 +504,12 @@ impl ScopeData {
         colors: Vec<ColorTarget>,
         depth: Option<DepthTarget>,
         required: bool,
+        slot: rendering::Slot,
+        inputs: Inputs,
     ) -> Self {
         Self {
+            slot,
+            inputs,
             size,
             colors,
             depth,
@@ -496,6 +530,8 @@ impl ScopeData {
 
     pub(in crate::device) fn finish(self) -> RecordedPass {
         RecordedPass {
+            slot: self.slot,
+            inputs: self.inputs,
             size: self.size,
             colors: self.colors,
             depth: self.depth,
@@ -516,7 +552,10 @@ pub(super) fn record_draw(
     first_instance: u32,
 ) -> Result {
     let vk_scope = scope.vk.as_mut().ok_or(UNSUPPORTED)?;
-    if vk_scope.colors.len() != p.color_count || vk_scope.depth.is_some() != p.has_depth {
+    if vk_scope.slot != p.slot
+        || vk_scope.colors.len() != p.color_count
+        || vk_scope.depth.is_some() != p.has_depth
+    {
         return Err(INVALID);
     }
     let viewport = p.static_viewport.or(state.vk_viewport).ok_or(INVALID)?;
@@ -566,6 +605,8 @@ pub(super) fn record_draw(
 }
 
 pub(crate) struct RecordedPass {
+    slot: rendering::Slot,
+    inputs: Inputs,
     size: [u32; 2],
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
@@ -603,6 +644,7 @@ struct ResolvedDraw {
 }
 
 pub(crate) struct ResolvedPass {
+    waits: (bool, bool),
     size: [u32; 2],
     colors: Vec<(Arc<image::Binding>, u32, [u8; 4])>,
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
@@ -626,6 +668,17 @@ impl RecordedPass {
         } else {
             None
         };
+        let inputs = self
+            .inputs
+            .iter()
+            .map(|entry| {
+                entry
+                    .as_ref()
+                    .map(|(target, layout)| target.resolve_input().map(|image| (image, *layout)))
+                    .transpose()
+            })
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut read_mask = 0;
         let mut draws = Vec::with_capacity(self.draws.len());
         for d in &self.draws {
             let p = d.pipeline.upgrade().ok_or(Error::StaleObject)?;
@@ -684,7 +737,24 @@ impl RecordedPass {
                     .unwrap()
                     .image_view(s.img_binding)
                     .map_err(|_| Error::StaleObject)?;
-                let image = view.sample_vk(p.device).map_err(|_| Error::StaleObject)?;
+                let image = if s.kind == abi::KIND_INPUT_ATTACHMENT {
+                    let (target, active) = inputs
+                        .get(s.smp_binding as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or(Error::StaleObject)?;
+                    let image = view
+                        .input_attachment(p.device)
+                        .map_err(|_| Error::StaleObject)?;
+                    if !Arc::ptr_eq(&image, target) || layout != *active {
+                        return Err(Error::InvalidSync);
+                    }
+                    if d.instances != 0 && d.count >= 3 {
+                        read_mask |= 1 << s.smp_binding;
+                    }
+                    image
+                } else {
+                    view.sample_vk(p.device).map_err(|_| Error::StaleObject)?
+                };
                 let sampler = if s.has_sampler != 0 {
                     if let Some((ps, pb, settings)) = last_smp
                         && ps == s.smp_set
@@ -763,6 +833,7 @@ impl RecordedPass {
             });
         }
         Ok(ResolvedPass {
+            waits: self.slot.waits(read_mask),
             size: self.size,
             colors,
             depth,
@@ -905,7 +976,8 @@ impl ResolvedPass {
                     view_type: t.view.view_type.as_raw() as u32,
                     is_render_target: u32::from(t.image.usage.intersects(
                         vk::ImageUsageFlags::COLOR_ATTACHMENT
-                            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
+                            | vk::ImageUsageFlags::INPUT_ATTACHMENT,
                     )),
                     swizzle: t.view.swizzle,
                     has_sampler,
@@ -1004,7 +1076,13 @@ impl ResolvedPass {
                 draw_descs.as_ptr()
             },
         };
+        if self.waits.0 {
+            session.wait()?;
+        }
         session.submit_pass(&pass_desc)?;
+        if self.waits.1 {
+            session.wait()?;
+        }
         for (img, _, _) in &self.colors {
             img.generation.fetch_add(1, Ordering::AcqRel);
         }

@@ -45,6 +45,9 @@ pub(super) unsafe extern "system" fn record(
     unsafe {
         command::record_graphics(cmd, |stream, _, scope| {
             let scope = scope.ok_or(INVALID)?;
+            if scope.vk.as_ref().is_some_and(|v| v.slot.split()) {
+                return Err(UNSUPPORTED);
+            }
             let logical = cmd.get()?.device.get()?;
             if !logical
                 .queue

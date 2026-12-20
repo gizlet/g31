@@ -7,6 +7,9 @@ pub const MAX_UBOS: usize = 8;
 pub const MAX_VERTEX_BINDINGS: usize = 8;
 pub const MAX_VERTEX_ATTRS: usize = 8;
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
+pub const MAX_INPUT_ATTACHMENTS: u32 = 8;
+/// GRAPHICS_VK_INPUT. No sampler, `smp_binding` holds InputAttachmentIndex.
+pub const KIND_INPUT_ATTACHMENT: u32 = 5;
 pub const MAX_MIPS: usize = 15;
 
 pub const LOAD_OP_LOAD: u32 = 0;
@@ -26,7 +29,7 @@ pub struct SamplerBinding {
     pub smp_set: u32,
     pub smp_binding: u32,
     pub has_sampler: u32,
-    /// `0 = 2D, 1 = 2DArray, 2 = Cube, 3 = 3D, 4 = 2DShadow`.
+    /// `0 = 2D, 1 = 2DArray, 2 = Cube, 3 = 3D, 4 = 2DShadow, 5 = input attachment`.
     pub kind: u32,
 }
 

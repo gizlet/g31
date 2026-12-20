@@ -4,6 +4,7 @@ use super::*;
 mod clear;
 mod imageless;
 mod msaa;
+mod subpass;
 
 const SIZE: vk::Extent2D = vk::Extent2D {
     width: 17,

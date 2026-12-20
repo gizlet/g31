@@ -16,6 +16,8 @@ pub struct SpirvSampler {
     pub smp_set: u32,
     pub smp_binding: u32,
     pub has_sampler: bool,
+    /// Fragment input slot from the InputAttachmentIndex decoration.
+    pub input_attachment: Option<u32>,
     pub kind: SamplerKind,
     pub name: String,
 }
@@ -60,6 +62,7 @@ enum Ty {
     Vec(u32, u32), // (elem_ty_id, count)
     Mat(u32, u32), // (col_ty_id, cols)
     Image { dim: u32, arrayed: bool, ms: bool },
+    Subpass,
     Sampler,
     SampledImage,
     Array { elem: u32, len: u32 },
@@ -125,6 +128,7 @@ struct Decs {
     builtin: Option<u32>,
     location: Option<u32>,
     index: Option<u32>,
+    input_attachment: Option<u32>,
     binding: Option<u32>,
     set: Option<u32>,
     flat: bool,
@@ -251,6 +255,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     32 if a.len() >= 3 => d.index = Some(a[2]),
                     33 if a.len() >= 3 => d.binding = Some(a[2]),
                     34 if a.len() >= 3 => d.set = Some(a[2]),
+                    43 if a.len() == 3 => d.input_attachment = Some(a[2]),
                     _ => {}
                 }
             }
@@ -288,6 +293,16 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
             }
             24 if a.len() == 3 => {
                 m.types.insert(a[0], Ty::Mat(a[1], a[2]));
+            }
+            // SubpassData is an opaque input attachment, never a general sampled image.
+            25 if a.len() >= 8 && a[2] == 6 => {
+                if m.stage != Stage::Fragment
+                    || !matches!(m.types.get(&a[1]), Some(Ty::Scalar(ScalarTy::Float(32))))
+                    || a[3..] != [0, 0, 0, 2, 0]
+                {
+                    return Err(error(i, "unsupported SPIR-V input attachment type"));
+                }
+                m.types.insert(a[0], Ty::Subpass);
             }
             25 if a.len() >= 8 => {
                 m.types.insert(
@@ -664,6 +679,27 @@ impl SpvModule {
         }
     }
 
+    fn subpass_coord(&self, id: u32) -> bool {
+        let Some((ty, value)) = self.consts.get(&id) else {
+            return false;
+        };
+        self.is_int_or_ivec(*ty).is_some()
+            && self.vec_len(*ty) == 2
+            && match value {
+                ConstVal::Null => true,
+                ConstVal::Composite(parts) => {
+                    parts.len() == 2
+                        && parts.iter().all(|part| {
+                            matches!(
+                                self.consts.get(part),
+                                Some((_, ConstVal::Null | ConstVal::Bits(0)))
+                            )
+                        })
+                }
+                _ => false,
+            }
+    }
+
     fn image_kind(&self, ty_id: u32) -> Result<SamplerKind> {
         match self.types.get(&ty_id) {
             Some(Ty::Image {
@@ -704,8 +740,23 @@ struct UboPlan {
     push_slots: BTreeSet<u32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InputAttachment {
+    set: u32,
+    binding: u32,
+    index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SampleSource {
+    Sampler(u32, u32),
+    Fetch,
+    Input(u32),
+}
+
 #[derive(Clone, Debug)]
 enum Addr {
+    Input(InputAttachment),
     Expr(String, u32), // (lvalue expr, pointee_ty_id)
     Ubo {
         var_id: u32,
@@ -728,6 +779,7 @@ enum Addr {
 #[derive(Clone, Debug)]
 #[allow(clippy::enum_variant_names)]
 enum Val {
+    Input(InputAttachment),
     Expr(String, u32), // (rvalue expr, ty_id)
     UboVal {
         var_id: u32,
@@ -759,7 +811,7 @@ struct Emitter<'a> {
     structs: BTreeMap<u32, String>,
     ubo_plans: BTreeMap<u32, UboPlan>, // global var_id -> plan
     samplers: Vec<SpirvSampler>,
-    sampler_map: HashMap<(u32, u32, u32, u32, bool, u8), usize>,
+    sampler_map: HashMap<(u32, u32, SampleSource, u8), usize>,
     next_call_id: u32,
     next_tmp: u32,
     body: String,
@@ -875,19 +927,15 @@ impl<'a> Emitter<'a> {
         &mut self,
         img_set: u32,
         img_binding: u32,
-        smp_set: u32,
-        smp_binding: u32,
-        has_sampler: bool,
+        source: SampleSource,
         kind: SamplerKind,
     ) -> String {
-        let key = (
-            img_set,
-            img_binding,
-            smp_set,
-            smp_binding,
-            has_sampler,
-            kind_tag(kind),
-        );
+        let key = (img_set, img_binding, source, kind_tag(kind));
+        let (smp_set, smp_binding, has_sampler, input_attachment) = match source {
+            SampleSource::Sampler(set, binding) => (set, binding, true, None),
+            SampleSource::Fetch => (0, 0, false, None),
+            SampleSource::Input(index) => (0, 0, false, Some(index)),
+        };
         if let Some(&idx) = self.sampler_map.get(&key) {
             return self.samplers[idx].name.clone();
         }
@@ -899,6 +947,7 @@ impl<'a> Emitter<'a> {
             smp_set,
             smp_binding,
             has_sampler,
+            input_attachment,
             kind,
             name: name.clone(),
         });
@@ -1060,6 +1109,15 @@ impl<'a> Emitter<'a> {
             let d = self.m.dec(g.id).cloned().unwrap_or_default();
             return Ok(Val::Addr(match g.sc {
                 0 => match self.m.types.get(&g.pointee) {
+                    Some(Ty::Subpass) => Addr::Input(InputAttachment {
+                        set: d.set.ok_or(error(1, "missing input attachment set"))?,
+                        binding: d
+                            .binding
+                            .ok_or(error(1, "missing input attachment binding"))?,
+                        index: d
+                            .input_attachment
+                            .ok_or(error(1, "missing InputAttachmentIndex"))?,
+                    }),
                     Some(Ty::Image { .. }) => Addr::ImageVar {
                         set: d.set.unwrap_or(0),
                         binding: d.binding.unwrap_or(0),
@@ -1681,6 +1739,7 @@ impl<'a> Emitter<'a> {
                                 Val::Expr(t, ty_id)
                             }
                         }
+                        Val::Addr(Addr::Input(input)) => Val::Input(input),
                         Val::Addr(Addr::ImageVar { set, binding, kind }) => {
                             Val::Image { set, binding, kind }
                         }
@@ -1925,7 +1984,12 @@ impl<'a> Emitter<'a> {
                                 }
                                 kind
                             };
-                            self.get_sampler(img_set, img_binding, smp_set, smp_binding, true, kind)
+                            self.get_sampler(
+                                img_set,
+                                img_binding,
+                                SampleSource::Sampler(smp_set, smp_binding),
+                                kind,
+                            )
                         }
                         _ => return Err(error(1, "expected OpSampledImage")),
                     };
@@ -1968,12 +2032,36 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(self.body, "{indent}{dt} {t} = {call};");
                     ctx.env.insert(res, Val::Expr(t, ty_id));
                 }
+                98 if w.len() == 4 || (w.len() == 5 && w[4] == 0) => {
+                    // OpImageRead on a single-sample SubpassData image uses the
+                    // current framebuffer pixel plus a mandatory zero coordinate.
+                    let Val::Input(input) = self.resolve_val(w[2], &ctx.env)? else {
+                        return Err(error(1, "unsupported OpImageRead source"));
+                    };
+                    if !self.m.subpass_coord(w[3])
+                        || self.m.glsl_type(w[0], &mut self.structs)? != "vec4"
+                    {
+                        return Err(error(1, "unsupported subpass read operands"));
+                    }
+                    let sampler = self.get_sampler(
+                        input.set,
+                        input.binding,
+                        SampleSource::Input(input.index),
+                        SamplerKind::Tex2D,
+                    );
+                    let t = self.fresh_tmp("tx");
+                    let _ = writeln!(
+                        self.body,
+                        "{indent}vec4 {t} = texelFetch({sampler}, ivec2(gl_FragCoord.xy), 0);"
+                    );
+                    ctx.env.insert(w[1], Val::Expr(t, w[0]));
+                }
                 95 if w.len() >= 4 => {
                     // OpImageFetch
                     let (ty_id, res, img_id, coord_id) = (w[0], w[1], w[2], w[3]);
                     let sname = match self.resolve_val(img_id, &ctx.env)? {
                         Val::Image { set, binding, kind } => {
-                            self.get_sampler(set, binding, 0, 0, false, kind)
+                            self.get_sampler(set, binding, SampleSource::Fetch, kind)
                         }
                         Val::Sampled {
                             img_set,
@@ -1981,9 +2069,12 @@ impl<'a> Emitter<'a> {
                             smp_set,
                             smp_binding,
                             kind,
-                        } => {
-                            self.get_sampler(img_set, img_binding, smp_set, smp_binding, true, kind)
-                        }
+                        } => self.get_sampler(
+                            img_set,
+                            img_binding,
+                            SampleSource::Sampler(smp_set, smp_binding),
+                            kind,
+                        ),
                         _ => return Err(error(1, "expected image in OpImageFetch")),
                     };
                     let (coord, _) = self.val_expr(coord_id, &ctx.env)?;

@@ -118,6 +118,34 @@ reader still requires synchronization and completion.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
 
+## Input attachments and inline subpasses
+
+The optional `GRAPHICS_VK_INPUT` core feature (bit 51) enables fragment
+input descriptors on the general graphics path. `InputAttachmentIndex`
+selects a subpass input independently of descriptor set and binding.
+Reflection uses sampler kind 5, `has_sampler = 0` and the otherwise unused
+`smp_binding` for the input index. The compiler lowers single-sample
+floating-point `OpImageRead` on `SubpassData` to a level-zero integer
+texel fetch at the current framebuffer pixel. The application needs
+`INPUT_ATTACHMENT` usage and no sampled-image or sampler descriptor.
+
+Both traditional render-pass APIs support full-area inline subpasses with
+single-sample color inputs. Each subpass uses a separate native render job.
+[Pass normalization](../crates/vulkan/src/device/rendering/pass/sequence.rs)
+applies load ops on first use, retains contents across later uses and
+preserves, and transitions each image from its last active layout to the
+next one. Queue admission checks the input view, layout and backing image.
+The native fragment jobs wait on the previous fence of each shared render
+target. Other explicit dependencies use a full session wait.
+
+The supported inputs are single-layer 2D RGBA8 and BGRA8 UNORM or RG16F
+images at mip zero. Input attachments and regular textures share eight
+shader texture slots. Attachment feedback within one subpass, multisample
+inputs, depth/stencil inputs, in-pass barriers and explicit attachment
+clears in split passes remain unsupported. The
+[host regression](../crates/vulkan/src/device/rendering/tests/subpass.rs)
+exercises real shader compilation and queue admission without a GPU.
+
 ## In-pass color clears
 
 The [attachment clear recorder](../crates/vulkan/src/device/rendering/clear.rs)

@@ -3124,14 +3124,18 @@ pub(super) unsafe extern "C" fn program_vk_info(
             img_set: s.img_set,
             img_binding: s.img_binding,
             smp_set: s.smp_set,
-            smp_binding: s.smp_binding,
+            smp_binding: s.input_attachment.unwrap_or(s.smp_binding),
             has_sampler: u32::from(s.has_sampler),
-            kind: match s.kind {
-                SamplerKind::Tex2D => 0,
-                SamplerKind::Tex2DArray => 1,
-                SamplerKind::Cube => 2,
-                SamplerKind::Tex3D => 3,
-                SamplerKind::Tex2DShadow => 4,
+            kind: if s.input_attachment.is_some() {
+                abi::KIND_INPUT_ATTACHMENT
+            } else {
+                match s.kind {
+                    SamplerKind::Tex2D => 0,
+                    SamplerKind::Tex2DArray => 1,
+                    SamplerKind::Cube => 2,
+                    SamplerKind::Tex3D => 3,
+                    SamplerKind::Tex2DShadow => 4,
+                }
             },
         };
     }

@@ -1,26 +1,19 @@
-//! Normalize both render-pass APIs to one color attachment and an optional
-//! single-sample resolve. Attachment numbers need not follow subpass order.
-//! External dependencies are ordered by the single serial submission queue.
+//! Normalize both render-pass APIs. Each inline subpass becomes a native job.
 use super::*;
+mod sequence;
+pub(in crate::device) use sequence::Slot;
+use sequence::Subpass;
 
 pub(in crate::device) struct Pass {
     pub(in crate::device) device: vk::Device,
-    pub(super) color: Attachment,
-    pub(super) colors: Vec<Attachment>,
-    resolve: Option<Attachment>,
-    pub(super) depth: Option<Attachment>,
-    pub(super) vk_fast: bool,
+    pub(super) subpasses: Vec<Subpass>,
     pub(super) compatible: Arc<Compatibility>,
 }
 
 #[derive(PartialEq, Eq)]
 pub(super) struct Compatibility {
-    format: F,
-    samples: Samples,
-    color_index: usize,
-    colors: Vec<(usize, F)>,
-    depth: Option<(usize, F)>,
-    pub(super) count: u32,
+    pub(super) attachments: Vec<(F, Samples)>,
+    subpasses: Vec<sequence::References>,
     dependencies: Vec<[u32; 7]>,
 }
 #[derive(Clone, Copy)]
@@ -29,7 +22,7 @@ pub(super) struct Attachment {
     pub(super) description: vk::AttachmentDescription,
     active: L,
     usage: U,
-    is_depth: bool,
+    role: U,
 }
 impl Object for vk::RenderPass {
     type Data = Arc<Pass>;
@@ -37,10 +30,11 @@ impl Object for vk::RenderPass {
 
 fn layout_usage(layout: L, sync2: bool, vk_fast: bool) -> Result<U> {
     match layout {
-        L::PRESENT_SRC_KHR => Ok(U::empty()),
+        L::PRESENT_SRC_KHR | L::GENERAL => Ok(U::empty()),
         L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
         L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
         L::SHADER_READ_ONLY_OPTIMAL if vk_fast => Ok(U::SAMPLED),
+        L::READ_ONLY_OPTIMAL if sync2 && vk_fast => Ok(U::SAMPLED),
         L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL if vk_fast => Ok(U::DEPTH_STENCIL_ATTACHMENT),
         _ => {
             attachment_layout(layout, sync2)?;
@@ -53,20 +47,21 @@ impl Attachment {
     fn new(
         sync2: bool,
         vk_fast: bool,
-        is_depth: bool,
+        role: U,
         descriptions: &[vk::AttachmentDescription],
         reference: vk::AttachmentReference,
     ) -> Result<Self> {
         let index = reference.attachment as usize;
         let a = *descriptions.get(index).ok_or(INVALID)?;
         let active = reference.layout;
+        let is_depth = role == U::DEPTH_STENCIL_ATTACHMENT;
         if !a.flags.is_empty()
             || !matches!(a.samples, Samples::TYPE_1 | Samples::TYPE_4)
             || (is_depth && a.samples != Samples::TYPE_1)
         {
             return Err(UNSUPPORTED);
         }
-        let mut usage = if is_depth {
+        if is_depth {
             depth_format_vk(a.format)?;
             load_store(a.load_op, a.store_op)?;
             load_store(a.stencil_load_op, a.stencil_store_op)?;
@@ -75,7 +70,16 @@ impl Attachment {
             {
                 return Err(UNSUPPORTED);
             }
-            U::DEPTH_STENCIL_ATTACHMENT
+        } else if role == U::INPUT_ATTACHMENT {
+            if !vk_fast
+                || a.samples != Samples::TYPE_1
+                || !(matches!(active, L::SHADER_READ_ONLY_OPTIMAL | L::GENERAL)
+                    || sync2 && active == L::READ_ONLY_OPTIMAL)
+            {
+                return Err(UNSUPPORTED);
+            }
+            color_format_vk(a.format)?;
+            load_store(a.load_op, a.store_op)?;
         } else {
             if vk_fast {
                 color_format_vk(a.format)?;
@@ -84,9 +88,8 @@ impl Attachment {
             }
             load_store(a.load_op, a.store_op)?;
             attachment_layout(active, sync2)?;
-            U::COLOR_ATTACHMENT
-        };
-        usage |= layout_usage(a.final_layout, sync2, vk_fast)?;
+        }
+        let mut usage = role | layout_usage(a.final_layout, sync2, vk_fast)?;
         match a.initial_layout {
             L::UNDEFINED
                 if a.load_op == Load::LOAD || (is_depth && a.stencil_load_op == Load::LOAD) =>
@@ -101,21 +104,26 @@ impl Attachment {
             description: a,
             active,
             usage,
-            is_depth,
+            role,
         })
     }
 
     fn binding(&self, fb: &Framebuffer, views: &framebuffer::Views) -> Result<Arc<image::Binding>> {
-        let target = fb.binding_kind(views, self.index, self.is_depth)?;
+        let target = fb.binding_kind(views, self.index, self.role)?;
         let a = self.description;
         if target.acquired.is_none()
             && (a.initial_layout == L::PRESENT_SRC_KHR || a.final_layout == L::PRESENT_SRC_KHR)
         {
             return Err(INVALID);
         }
+        let mut required = self.usage;
+        // Read-only layouts accept either of the two image read usages.
+        if target.usage.contains(U::INPUT_ATTACHMENT) {
+            required &= !U::SAMPLED;
+        }
         if a.format != target.format
             || a.samples != target.samples
-            || !target.usage.contains(self.usage)
+            || !target.usage.contains(required)
         {
             return Err(INVALID);
         }
@@ -129,138 +137,47 @@ impl Attachment {
 }
 
 impl Pass {
-    #[allow(clippy::too_many_arguments)]
-    fn new(
-        d: vk::Device,
-        sync2: bool,
-        vk_fast: bool,
-        descriptions: &[vk::AttachmentDescription],
-        color_refs: &[vk::AttachmentReference],
-        resolve: Option<vk::AttachmentReference>,
-        depth_ref: Option<vk::AttachmentReference>,
-        dependencies: Vec<[u32; 7]>,
-    ) -> Result<Arc<Self>> {
-        if color_refs.is_empty() || (color_refs.len() > 1 && !vk_fast) || color_refs.len() > 8 {
-            return Err(UNSUPPORTED);
-        }
-        let mut colors = Vec::with_capacity(color_refs.len());
-        let mut used = 0u32;
-        for &cref in color_refs {
-            let att = Attachment::new(sync2, vk_fast, false, descriptions, cref)?;
-            let bit = 1u32 << att.index;
-            if used & bit != 0 {
-                return Err(INVALID);
-            }
-            used |= bit;
-            colors.push(att);
-        }
-        let color = colors[0];
-        if colors
-            .iter()
-            .any(|c| c.description.samples != color.description.samples)
-            || (colors.len() > 1 && color.description.samples != Samples::TYPE_1)
-        {
-            return Err(UNSUPPORTED);
-        }
-        let depth = depth_ref
-            .filter(|r| r.attachment != vk::ATTACHMENT_UNUSED)
-            .map(|r| {
-                if !vk_fast || color.description.samples != Samples::TYPE_1 {
-                    return Err(UNSUPPORTED);
-                }
-                let att = Attachment::new(sync2, vk_fast, true, descriptions, r)?;
-                let bit = 1u32 << att.index;
-                if used & bit != 0 {
-                    return Err(INVALID);
-                }
-                used |= bit;
-                Ok(att)
-            })
-            .transpose()?;
-        let resolve = resolve
-            .filter(|r| r.attachment != vk::ATTACHMENT_UNUSED)
-            .map(|r| Attachment::new(sync2, vk_fast, false, descriptions, r))
-            .transpose()?;
-        if let Some(r) = &resolve
-            && (used & (1u32 << r.index) != 0
-                || colors.len() != 1
-                || depth.is_some()
-                || color.description.samples != Samples::TYPE_4
-                || r.description.samples != Samples::TYPE_1
-                || color.description.format != r.description.format)
-        {
-            return Err(INVALID);
-        }
-        if descriptions.len()
-            != colors.len() + usize::from(resolve.is_some()) + usize::from(depth.is_some())
-        {
-            return Err(UNSUPPORTED);
-        }
-        let color_formats = colors
-            .iter()
-            .map(|c| (c.index, c.description.format))
-            .collect();
-        let depth_fmt = depth.map(|z| (z.index, z.description.format));
-        Ok(Arc::new(Self {
-            device: d,
-            compatible: Arc::new(Compatibility {
-                format: color.description.format,
-                samples: color.description.samples,
-                color_index: color.index,
-                colors: color_formats,
-                depth: depth_fmt,
-                count: descriptions.len() as u32,
-                dependencies,
-            }),
-            color,
-            colors,
-            resolve,
-            depth,
-            vk_fast,
-        }))
-    }
-
-    #[allow(clippy::type_complexity)]
-    pub(super) fn attachments_all(
+    pub(super) fn validate_framebuffer(
         &self,
-        d: vk::Device,
         fb: &Framebuffer,
         views: &framebuffer::Views,
-    ) -> Result<(
-        Vec<Arc<image::Binding>>,
-        Option<Arc<image::Binding>>,
-        Option<Arc<image::Binding>>,
-    )> {
-        if self.device != d || fb.device != d || self.compatible != fb.compatible {
+    ) -> Result {
+        if self.device != fb.device || self.compatible != fb.compatible {
             return Err(INVALID);
         }
-        let mut color_imgs = Vec::with_capacity(self.colors.len());
-        for c in &self.colors {
-            color_imgs.push(c.binding(fb, views)?);
+        let mut bound: [Option<Arc<image::Binding>>; MAX_ATTACHMENTS] = Default::default();
+        for subpass in &self.subpasses {
+            for a in subpass.attachments() {
+                let image = a.binding(fb, views)?;
+                if bound[a.index].is_none() {
+                    // MAY_ALIAS is not supported. Views of different images may
+                    // still overlap if their memory was suballocated.
+                    for other in bound.iter().flatten() {
+                        if Arc::ptr_eq(&image.backing.memory, &other.backing.memory)
+                            && image.range().start < other.range().end
+                            && other.range().start < image.range().end
+                        {
+                            return Err(INVALID);
+                        }
+                    }
+                    bound[a.index] = Some(image);
+                }
+            }
         }
-        let resolve = self
-            .resolve
-            .as_ref()
-            .map(|r| r.binding(fb, views))
-            .transpose()?;
-        if let Some(dst) = &resolve {
-            resolve_pair(&color_imgs[0], dst)?;
-        }
-        let depth = self
-            .depth
-            .as_ref()
-            .map(|z| z.binding(fb, views))
-            .transpose()?;
-        Ok((color_imgs, resolve, depth))
+        Ok(())
     }
 }
 
-fn dependency(dep: &vk::SubpassDependency, sync2: bool) -> Result<[u32; 7]> {
-    if !matches!(
-        (dep.src_subpass, dep.dst_subpass),
-        (vk::SUBPASS_EXTERNAL, 0) | (0, vk::SUBPASS_EXTERNAL)
-    ) || !vk::DependencyFlags::BY_REGION.contains(dep.dependency_flags)
+fn dependency(dep: &vk::SubpassDependency, sync2: bool, count: u32) -> Result<[u32; 7]> {
+    let (src, dst) = (dep.src_subpass, dep.dst_subpass);
+    if (src != vk::SUBPASS_EXTERNAL && src >= count)
+        || (dst != vk::SUBPASS_EXTERNAL && dst >= count)
+        || (src != vk::SUBPASS_EXTERNAL && src > dst)
     {
+        return Err(INVALID);
+    }
+    // A self dependency needs in-pass memory barriers, outside this path.
+    if src == dst || !vk::DependencyFlags::BY_REGION.contains(dep.dependency_flags) {
         return Err(UNSUPPORTED);
     }
     for (stage, access) in [
@@ -293,13 +210,19 @@ fn subpass(
     colors: u32,
     preserve: u32,
     vk_fast: bool,
+    input_attachments: bool,
 ) -> Result {
-    let max_colors = if vk_fast { 8 } else { 1 };
+    let max_colors = if vk_fast {
+        g31_abi::vk::MAX_COLOR_ATTACHMENTS as u32
+    } else {
+        1
+    };
     if !flags.is_empty()
         || point != vk::PipelineBindPoint::GRAPHICS
-        || inputs != 0
+        || inputs > g31_abi::vk::MAX_INPUT_ATTACHMENTS
+        || (!input_attachments && (inputs != 0 || preserve != 0))
         || !(1..=max_colors).contains(&colors)
-        || preserve != 0
+        || preserve > MAX_ATTACHMENTS as u32
     {
         return Err(UNSUPPORTED);
     }
@@ -323,11 +246,13 @@ pub(super) unsafe extern "system" fn create1(
         let logical = d.get()?;
         let sync2 = logical.synchronization2;
         let vk_fast = logical.vk_fast;
-        let max_att = if vk_fast { 8 } else { 2 };
+        let max_att = if vk_fast { MAX_ATTACHMENTS as u32 } else { 2 };
         if !info.p_next.is_null()
             || !info.flags.is_empty()
             || !(1..=max_att).contains(&info.attachment_count)
-            || info.subpass_count != 1
+            || info.subpass_count == 0
+            || info.subpass_count as usize > queue::MAX_OPS
+            || (info.subpass_count > 1 && !logical.input_attachments)
         {
             return Err(UNSUPPORTED);
         }
@@ -336,45 +261,45 @@ pub(super) unsafe extern "system" fn create1(
             .try_reserve_exact(info.dependency_count as usize)
             .map_err(|_| OOM)?;
         for dep in items(info.p_dependencies, info.dependency_count)? {
-            dependencies.push(dependency(dep, sync2)?);
+            dependencies.push(dependency(dep, sync2, info.subpass_count)?);
         }
-        let s = &items(info.p_subpasses, 1)?[0];
-        subpass(
-            s.flags,
-            s.pipeline_bind_point,
-            s.input_attachment_count,
-            s.color_attachment_count,
-            s.preserve_attachment_count,
-            vk_fast,
-        )?;
-        let depth = if s.p_depth_stencil_attachment.is_null() {
-            None
-        } else {
-            let dr = items(s.p_depth_stencil_attachment, 1)?[0];
-            if dr.attachment == vk::ATTACHMENT_UNUSED {
+        let descriptions = items(info.p_attachments, info.attachment_count)?;
+        let mut subpasses = Vec::new();
+        subpasses
+            .try_reserve_exact(info.subpass_count as usize)
+            .map_err(|_| OOM)?;
+        for s in items(info.p_subpasses, info.subpass_count)? {
+            subpass(
+                s.flags,
+                s.pipeline_bind_point,
+                s.input_attachment_count,
+                s.color_attachment_count,
+                s.preserve_attachment_count,
+                vk_fast,
+                logical.input_attachments,
+            )?;
+            let depth = if s.p_depth_stencil_attachment.is_null() {
                 None
-            } else if vk_fast {
-                Some(dr)
             } else {
-                return Err(UNSUPPORTED);
-            }
-        };
-        let colors = items(s.p_color_attachments, s.color_attachment_count)?;
-        let resolve = if s.p_resolve_attachments.is_null() {
-            None
-        } else {
-            Some(items(s.p_resolve_attachments, 1)?[0])
-        };
-        let pass = Pass::new(
-            d,
-            sync2,
-            vk_fast,
-            items(info.p_attachments, info.attachment_count)?,
-            colors,
-            resolve,
-            depth,
-            dependencies,
-        )?;
+                Some(items(s.p_depth_stencil_attachment, 1)?[0])
+            };
+            let resolves = if s.p_resolve_attachments.is_null() {
+                &[][..]
+            } else {
+                items(s.p_resolve_attachments, s.color_attachment_count)?
+            };
+            subpasses.push(Subpass::new(
+                sync2,
+                vk_fast,
+                descriptions,
+                items(s.p_color_attachments, s.color_attachment_count)?,
+                resolves,
+                depth,
+                items(s.p_input_attachments, s.input_attachment_count)?,
+                items(s.p_preserve_attachments, s.preserve_attachment_count)?,
+            )?);
+        }
+        let pass = Pass::assemble(d, descriptions, subpasses, dependencies)?;
         create(out, alloc, pass)
     })
 }
@@ -404,15 +329,20 @@ pub(super) unsafe extern "system" fn create2(
         if info.s_type != vk::StructureType::RENDER_PASS_CREATE_INFO_2 {
             return Err(INVALID);
         }
+        let logical = d.get()?;
+        let vk_fast = logical.vk_fast;
+        let max_att = if vk_fast { MAX_ATTACHMENTS as u32 } else { 2 };
         if !info.p_next.is_null()
             || !info.flags.is_empty()
-            || !(1..=2).contains(&info.attachment_count)
-            || info.subpass_count != 1
+            || !(1..=max_att).contains(&info.attachment_count)
+            || info.subpass_count == 0
+            || info.subpass_count as usize > queue::MAX_OPS
+            || (info.subpass_count > 1 && !logical.input_attachments)
             || info.correlated_view_mask_count != 0
         {
             return Err(UNSUPPORTED);
         }
-        let sync2 = d.get()?.synchronization2;
+        let sync2 = logical.synchronization2;
         let mut dependencies = Vec::new();
         dependencies
             .try_reserve_exact(info.dependency_count as usize)
@@ -435,36 +365,10 @@ pub(super) unsafe extern "system" fn create2(
                     dependency_flags: dep.dependency_flags,
                 },
                 sync2,
+                info.subpass_count,
             )?);
         }
-        let s = &items(info.p_subpasses, 1)?[0];
-        if s.s_type != vk::StructureType::SUBPASS_DESCRIPTION_2 {
-            return Err(INVALID);
-        }
-        if !s.p_next.is_null() || s.view_mask != 0 {
-            return Err(UNSUPPORTED);
-        }
-        subpass(
-            s.flags,
-            s.pipeline_bind_point,
-            s.input_attachment_count,
-            s.color_attachment_count,
-            s.preserve_attachment_count,
-            false,
-        )?;
-        if !s.p_depth_stencil_attachment.is_null()
-            && reference(&items(s.p_depth_stencil_attachment, 1)?[0])?.attachment
-                != vk::ATTACHMENT_UNUSED
-        {
-            return Err(UNSUPPORTED);
-        }
-        let color = reference(&items(s.p_color_attachments, 1)?[0])?;
-        let resolve = if s.p_resolve_attachments.is_null() {
-            None
-        } else {
-            Some(reference(&items(s.p_resolve_attachments, 1)?[0])?)
-        };
-        let mut descriptions = [vk::AttachmentDescription::default(); 2];
+        let mut descriptions = [vk::AttachmentDescription::default(); MAX_ATTACHMENTS];
         for (slot, a) in descriptions
             .iter_mut()
             .zip(items(info.p_attachments, info.attachment_count)?)
@@ -487,19 +391,70 @@ pub(super) unsafe extern "system" fn create2(
                 final_layout: a.final_layout,
             };
         }
+        let descriptions = &descriptions[..info.attachment_count as usize];
+        let mut subpasses = Vec::new();
+        subpasses
+            .try_reserve_exact(info.subpass_count as usize)
+            .map_err(|_| OOM)?;
+        for s in items(info.p_subpasses, info.subpass_count)? {
+            if s.s_type != vk::StructureType::SUBPASS_DESCRIPTION_2 {
+                return Err(INVALID);
+            }
+            if !s.p_next.is_null() || s.view_mask != 0 {
+                return Err(UNSUPPORTED);
+            }
+            subpass(
+                s.flags,
+                s.pipeline_bind_point,
+                s.input_attachment_count,
+                s.color_attachment_count,
+                s.preserve_attachment_count,
+                vk_fast,
+                logical.input_attachments,
+            )?;
+            let depth = if s.p_depth_stencil_attachment.is_null() {
+                None
+            } else {
+                Some(reference(&items(s.p_depth_stencil_attachment, 1)?[0])?)
+            };
+            let colors = items(s.p_color_attachments, s.color_attachment_count)?
+                .iter()
+                .map(reference)
+                .collect::<Result<Vec<_>>>()?;
+            let resolves = if s.p_resolve_attachments.is_null() {
+                Vec::new()
+            } else {
+                items(s.p_resolve_attachments, s.color_attachment_count)?
+                    .iter()
+                    .map(reference)
+                    .collect::<Result<Vec<_>>>()?
+            };
+            let inputs = items(s.p_input_attachments, s.input_attachment_count)?
+                .iter()
+                .map(|r| {
+                    if r.attachment != vk::ATTACHMENT_UNUSED
+                        && r.aspect_mask != vk::ImageAspectFlags::COLOR
+                    {
+                        return Err(UNSUPPORTED);
+                    }
+                    reference(r)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            subpasses.push(Subpass::new(
+                sync2,
+                vk_fast,
+                descriptions,
+                &colors,
+                &resolves,
+                depth,
+                &inputs,
+                items(s.p_preserve_attachments, s.preserve_attachment_count)?,
+            )?);
+        }
         create(
             out,
             alloc,
-            Pass::new(
-                d,
-                sync2,
-                false,
-                &descriptions[..info.attachment_count as usize],
-                &[color],
-                resolve,
-                None,
-                dependencies,
-            )?,
+            Pass::assemble(d, descriptions, subpasses, dependencies)?,
         )
     })
 }
@@ -536,13 +491,49 @@ pub(super) unsafe fn scope(
     let pass = unsafe { info.render_pass.get()? };
     let fb = unsafe { info.framebuffer.get()? };
     let views = unsafe { fb.select(info.p_next)? };
-    let (color_imgs, destination, depth_img) = pass.attachments_all(d, fb, &views)?;
-    let target = color_imgs[0].clone();
-    let area = render_area(info.render_area, &target)?;
+    if pass.device != d || fb.device != d || pass.compatible != fb.compatible {
+        return Err(INVALID);
+    }
+    if matches!(fb.attachments, Attachments::Imageless(_)) {
+        pass.validate_framebuffer(fb, &views)?;
+    }
     let values = unsafe { items(info.p_clear_values, info.clear_value_count)? };
+    let mut first = prepare_scope(pass, fb, &views, info.render_area, values, 0)?;
+    first
+        .remaining
+        .try_reserve_exact(pass.subpasses.len() - 1)
+        .map_err(|_| OOM)?;
+    for index in 1..pass.subpasses.len() {
+        first.remaining.push_back(prepare_scope(
+            pass,
+            fb,
+            &views,
+            info.render_area,
+            values,
+            index,
+        )?);
+    }
+    Ok(first)
+}
+
+fn prepare_scope(
+    render_pass: &Arc<Pass>,
+    fb: &Arc<Framebuffer>,
+    views: &framebuffer::Views,
+    area: vk::Rect2D,
+    values: &[vk::ClearValue],
+    index: usize,
+) -> Result<Scope> {
+    let slot = render_pass.slot(index)?;
+    let pass = &render_pass.subpasses[index];
+    let target = pass.color.binding(fb, views)?;
+    let area = render_area(area, &target)?;
+    if slot.split() && area != [0, 0, target.size[0], target.size[1]] {
+        return Err(UNSUPPORTED);
+    }
     let references = |a: &Attachment| Target {
         view: views[a.index].clone(),
-        traditional: Some((Arc::downgrade(pass), Arc::downgrade(fb))),
+        traditional: Some((Arc::downgrade(render_pass), Arc::downgrade(fb))),
     };
     let color = &pass.color;
     let clear = initial_color(color.description.load_op, || {
@@ -552,8 +543,10 @@ pub(super) unsafe fn scope(
         if r.description.load_op == Load::CLEAR && r.index >= values.len() {
             return Err(INVALID);
         }
+        let image = r.binding(fb, views)?;
+        resolve_pair(&target, &image)?;
         Some(Resolve {
-            image: destination.ok_or(INVALID)?,
+            image,
             references: references(r),
             initial: r.initial(),
             active: r.active,
@@ -563,17 +556,16 @@ pub(super) unsafe fn scope(
         None
     };
     let mut extra_layouts = Vec::new();
-    for (att, img) in pass.colors.iter().zip(&color_imgs).skip(1) {
+    for att in pass
+        .colors
+        .iter()
+        .skip(1)
+        .chain(&pass.depth)
+        .chain(pass.inputs.iter().flatten())
+    {
+        let image = att.binding(fb, views)?;
         extra_layouts.push(ExtraLayout {
-            image: img.clone(),
-            initial: att.initial(),
-            active: att.active,
-            final_layout: Some(att.description.final_layout),
-        });
-    }
-    if let (Some(att), Some(img)) = (&pass.depth, &depth_img) {
-        extra_layouts.push(ExtraLayout {
-            image: img.clone(),
+            image,
             initial: att.initial(),
             active: att.active,
             final_layout: Some(att.description.final_layout),
@@ -630,7 +622,13 @@ pub(super) unsafe fn scope(
             } else {
                 None
             };
-            let required = pass.colors.len() > 1
+            let inputs = pass
+                .inputs
+                .iter()
+                .map(|a| a.as_ref().map(|att| (references(att), att.active)))
+                .collect();
+            let required = slot.split()
+                || pass.colors.len() > 1
                 || pass.depth.is_some()
                 || color.description.format == F::R16G16_SFLOAT
                 || target.afbc;
@@ -639,6 +637,8 @@ pub(super) unsafe fn scope(
                 vk_colors,
                 vk_depth,
                 required,
+                slot,
+                inputs,
             ))
         } else {
             None
@@ -655,6 +655,7 @@ pub(super) unsafe fn scope(
         resolve,
         extra_layouts,
         vk: vk_data,
+        remaining: Default::default(),
     })
 }
 
@@ -681,6 +682,32 @@ pub(super) unsafe extern "system" fn begin2(
         command::begin_render(cmd, parsed)
     }
 }
+pub(super) unsafe extern "system" fn next(cmd: vk::CommandBuffer, contents: vk::SubpassContents) {
+    unsafe { command::next_subpass(cmd, contents) }
+}
+
+pub(super) unsafe extern "system" fn next2(
+    cmd: vk::CommandBuffer,
+    begin: *const vk::SubpassBeginInfo<'_>,
+    end: *const vk::SubpassEndInfo<'_>,
+) {
+    unsafe {
+        let (Ok(begin), Ok(end)) = (items(begin, 1), items(end, 1)) else {
+            command::record_op(cmd, |_, _| Err(INVALID));
+            return;
+        };
+        if begin[0].s_type != vk::StructureType::SUBPASS_BEGIN_INFO
+            || !begin[0].p_next.is_null()
+            || end[0].s_type != vk::StructureType::SUBPASS_END_INFO
+            || !end[0].p_next.is_null()
+        {
+            command::record_op(cmd, |_, _| Err(INVALID));
+            return;
+        }
+        next(cmd, begin[0].contents);
+    }
+}
+
 pub(super) unsafe extern "system" fn end(cmd: vk::CommandBuffer) {
     unsafe { command::end_render(cmd, false) }
 }

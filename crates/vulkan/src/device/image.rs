@@ -389,6 +389,9 @@ impl Image {
         {
             return Err(BAD_FORMAT);
         }
+        if info.usage.contains(Usage::INPUT_ATTACHMENT) && !d.input_attachments {
+            return Err(BAD_FORMAT);
+        }
         let limits = if vk_fast {
             properties_vk(
                 info.format,

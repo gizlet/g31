@@ -40,6 +40,16 @@ pub(crate) fn volume_support(render: &Render) -> bool {
     )
 }
 
+pub(crate) fn input_attachments(render: &Render) -> bool {
+    vk_table(render).is_some()
+        && render.api.header.supports(
+            g31_abi::MAJOR,
+            g31_abi::MINOR,
+            g31_abi::API_BYTES,
+            g31_abi::GRAPHICS_VK_INPUT,
+        )
+}
+
 pub(crate) fn vk_table(render: &Render) -> Option<&'static g31_abi::GraphicsVk> {
     if render.device.is_null() {
         return None;

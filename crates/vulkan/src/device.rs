@@ -229,6 +229,7 @@ struct Logical {
     sampled_update: bool,
     sampled: bool,
     pub(super) vk_fast: bool,
+    pub(super) input_attachments: bool,
     etc2: bool,
     astc: bool,
     dual_src_blend: bool,
@@ -328,6 +329,11 @@ impl Logical {
             robust: false,
             sampled,
             vk_fast,
+            input_attachments: vk_fast
+                && backend
+                    .render
+                    .as_ref()
+                    .is_some_and(|r| graphics::input_attachments(r)),
             private: private::State::default(),
             addresses: None,
             arithmetic: arithmetic::Enabled::default(),

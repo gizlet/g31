@@ -822,6 +822,14 @@ pub(crate) fn inspect_addresses(buffer: &Arc<Buffer>) -> Result<Vec<address::Inv
 }
 
 #[cfg(test)]
+pub(crate) fn inspect_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::ResolvedPass>> {
+    inspect_work(buffer, |work| match work {
+        Work::VkPass(pass) => Some(pass),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
 pub(crate) fn inspect_graphics(
     buffer: &Arc<Buffer>,
 ) -> Result<Vec<crate::device::graphics::Invocation>> {

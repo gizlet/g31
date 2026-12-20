@@ -1,0 +1,271 @@
+//! Split inline render passes on subpass boundaries. An attachment is loaded
+//! once, stored between jobs, then transitioned to its final layout once.
+use super::*;
+
+pub(in crate::device::rendering) struct Subpass {
+    pub(in crate::device::rendering) color: Attachment,
+    pub(in crate::device::rendering) colors: Vec<Attachment>,
+    pub(super) resolve: Option<Attachment>,
+    pub(in crate::device::rendering) depth: Option<Attachment>,
+    pub(super) inputs: Vec<Option<Attachment>>,
+    preserve: Vec<u32>,
+    pub(super) vk_fast: bool,
+}
+
+#[derive(PartialEq, Eq)]
+pub(super) struct References {
+    colors: Vec<usize>,
+    inputs: Vec<Option<usize>>,
+    resolve: Option<usize>,
+    depth: Option<usize>,
+    preserve: Vec<u32>,
+}
+
+/// Own the compatibility key independently of the render-pass handle used at
+/// pipeline creation. Vulkan allows that handle to be destroyed before a draw.
+#[derive(PartialEq, Eq)]
+pub(in crate::device) struct Slot {
+    compatible: Arc<Compatibility>,
+    index: usize,
+}
+
+impl Slot {
+    pub(in crate::device) fn accepts(&self, index: u32) -> bool {
+        self.compatible.subpasses[self.index]
+            .inputs
+            .get(index as usize)
+            .is_some_and(Option::is_some)
+    }
+
+    pub(in crate::device) fn split(&self) -> bool {
+        self.compatible.subpasses.len() > 1
+            || !self.compatible.subpasses[self.index].inputs.is_empty()
+    }
+
+    /// Native fragment jobs already wait on the last read/write fence for each
+    /// directly bound render target, including input reads. Stronger stage
+    /// scopes and dependencies without a shared BO require queue-wide ordering.
+    pub(in crate::device) fn waits(&self, read_mask: u32) -> (bool, bool) {
+        if !self.split() {
+            return (false, false);
+        }
+        let stages = vk::PipelineStageFlags::FRAGMENT_SHADER
+            | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT
+            | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+            | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+        let here = self.index as u32;
+        let dst = &self.compatible.subpasses[self.index];
+        let mut before = false;
+        let mut after = false;
+        for &[src, dest, _, dst_stages, ..] in &self.compatible.dependencies {
+            if src == here && dest == vk::SUBPASS_EXTERNAL {
+                after = true;
+            }
+            if dest != here {
+                continue;
+            }
+            if src == vk::SUBPASS_EXTERNAL
+                || !stages.contains(vk::PipelineStageFlags::from_raw(dst_stages))
+            {
+                before = true;
+                continue;
+            }
+            let src = &self.compatible.subpasses[src as usize];
+            let shared = src.colors.iter().any(|color| {
+                dst.colors.contains(color)
+                    || dst
+                        .inputs
+                        .iter()
+                        .enumerate()
+                        .any(|(i, input)| read_mask & (1 << i) != 0 && *input == Some(*color))
+            });
+            before |= !shared;
+        }
+        (before, after)
+    }
+}
+
+impl Subpass {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn new(
+        sync2: bool,
+        vk_fast: bool,
+        descriptions: &[vk::AttachmentDescription],
+        color_refs: &[vk::AttachmentReference],
+        resolves: &[vk::AttachmentReference],
+        depth_ref: Option<vk::AttachmentReference>,
+        input_refs: &[vk::AttachmentReference],
+        preserve: &[u32],
+    ) -> Result<Self> {
+        let mut used = 0u32;
+        let mut output = |role, r| {
+            let att = Attachment::new(sync2, vk_fast, role, descriptions, r)?;
+            let bit = 1u32 << att.index;
+            if used & bit != 0 {
+                return Err(INVALID);
+            }
+            used |= bit;
+            Ok(att)
+        };
+        let colors = color_refs
+            .iter()
+            .map(|&r| output(U::COLOR_ATTACHMENT, r))
+            .collect::<Result<Vec<_>>>()?;
+        let color = *colors.first().ok_or(UNSUPPORTED)?;
+        if colors
+            .iter()
+            .any(|c| c.description.samples != color.description.samples)
+            || (colors.len() > 1 && color.description.samples != Samples::TYPE_1)
+        {
+            return Err(UNSUPPORTED);
+        }
+        let depth = depth_ref
+            .filter(|r| r.attachment != vk::ATTACHMENT_UNUSED)
+            .map(|r| {
+                if !vk_fast || color.description.samples != Samples::TYPE_1 {
+                    return Err(UNSUPPORTED);
+                }
+                output(U::DEPTH_STENCIL_ATTACHMENT, r)
+            })
+            .transpose()?;
+        if resolves
+            .iter()
+            .skip(1)
+            .any(|r| r.attachment != vk::ATTACHMENT_UNUSED)
+        {
+            return Err(UNSUPPORTED);
+        }
+        let resolve = resolves
+            .first()
+            .copied()
+            .filter(|r| r.attachment != vk::ATTACHMENT_UNUSED)
+            .map(|r| output(U::COLOR_ATTACHMENT, r))
+            .transpose()?;
+        if let Some(r) = &resolve
+            && (colors.len() != 1
+                || depth.is_some()
+                || color.description.samples != Samples::TYPE_4
+                || r.description.samples != Samples::TYPE_1
+                || color.description.format != r.description.format)
+        {
+            return Err(INVALID);
+        }
+        let mut inputs = Vec::with_capacity(input_refs.len());
+        for &r in input_refs {
+            if r.attachment == vk::ATTACHMENT_UNUSED {
+                inputs.push(None);
+                continue;
+            }
+            let att = Attachment::new(sync2, vk_fast, U::INPUT_ATTACHMENT, descriptions, r)?;
+            let bit = 1u32 << att.index;
+            // The split-job path needs a stable read-only source. A feedback
+            // loop within one subpass would require a different implementation.
+            if used & bit != 0 {
+                return Err(UNSUPPORTED);
+            }
+            used |= bit;
+            inputs.push(Some(att));
+        }
+        for &index in preserve {
+            if index as usize >= descriptions.len() || used & (1 << index) != 0 {
+                return Err(INVALID);
+            }
+            used |= 1 << index;
+        }
+        Ok(Self {
+            color,
+            colors,
+            resolve,
+            depth,
+            inputs,
+            preserve: preserve.to_vec(),
+            vk_fast,
+        })
+    }
+
+    pub(super) fn attachments(&self) -> impl Iterator<Item = &Attachment> {
+        self.colors
+            .iter()
+            .chain(&self.resolve)
+            .chain(&self.depth)
+            .chain(self.inputs.iter().flatten())
+    }
+
+    fn attachments_mut(&mut self) -> impl Iterator<Item = &mut Attachment> {
+        self.colors
+            .iter_mut()
+            .chain(&mut self.resolve)
+            .chain(&mut self.depth)
+            .chain(self.inputs.iter_mut().flatten())
+    }
+}
+
+impl Pass {
+    pub(in crate::device::rendering) fn slot(&self, index: usize) -> Result<Slot> {
+        self.subpasses.get(index).ok_or(INVALID)?;
+        Ok(Slot {
+            compatible: self.compatible.clone(),
+            index,
+        })
+    }
+
+    pub(super) fn assemble(
+        device: vk::Device,
+        descriptions: &[vk::AttachmentDescription],
+        mut subpasses: Vec<Subpass>,
+        dependencies: Vec<[u32; 7]>,
+    ) -> Result<Arc<Self>> {
+        let split = subpasses.len() > 1 || subpasses.iter().any(|s| !s.inputs.is_empty());
+        let mut previous = [None; MAX_ATTACHMENTS];
+        let mut refs = Vec::with_capacity(subpasses.len());
+        for s in &mut subpasses {
+            if split
+                && (!s.vk_fast
+                    || s.color.description.samples != Samples::TYPE_1
+                    || s.resolve.is_some())
+            {
+                return Err(UNSUPPORTED);
+            }
+            refs.push(References {
+                colors: s.colors.iter().map(|a| a.index).collect(),
+                inputs: s.inputs.iter().map(|a| a.map(|i| i.index)).collect(),
+                resolve: s.resolve.map(|a| a.index),
+                depth: s.depth.map(|a| a.index),
+                preserve: std::mem::take(&mut s.preserve),
+            });
+            for a in s.attachments_mut() {
+                if let Some(layout) = previous[a.index].replace(a.active) {
+                    a.description.initial_layout = layout;
+                    a.description.load_op = Load::LOAD;
+                    if a.role == U::DEPTH_STENCIL_ATTACHMENT {
+                        a.description.stencil_load_op = Load::LOAD;
+                    }
+                } else if a.role == U::INPUT_ATTACHMENT && a.description.load_op == Load::CLEAR {
+                    // An input-only first use cannot perform a load-op clear.
+                    return Err(INVALID);
+                }
+            }
+        }
+        if previous[..descriptions.len()].contains(&None) {
+            return Err(UNSUPPORTED);
+        }
+        let mut seen = [false; MAX_ATTACHMENTS];
+        for s in subpasses.iter_mut().rev() {
+            for a in s.attachments_mut() {
+                if std::mem::replace(&mut seen[a.index], true) {
+                    a.description.final_layout = a.active;
+                }
+            }
+            s.color = s.colors[0];
+        }
+        Ok(Arc::new(Self {
+            device,
+            subpasses,
+            compatible: Arc::new(Compatibility {
+                attachments: descriptions.iter().map(|a| (a.format, a.samples)).collect(),
+                subpasses: refs,
+                dependencies,
+            }),
+        }))
+    }
+}

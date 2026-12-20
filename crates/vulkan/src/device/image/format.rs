@@ -239,7 +239,7 @@ pub(crate) fn properties_vk(
         supported |= Usage::SAMPLED;
     }
     if color {
-        supported |= Usage::COLOR_ATTACHMENT;
+        supported |= Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT;
         if optimal {
             supported |= Usage::TRANSIENT_ATTACHMENT;
         }
@@ -247,7 +247,8 @@ pub(crate) fn properties_vk(
     if features.contains(Feature::DEPTH_STENCIL_ATTACHMENT) {
         supported |= Usage::DEPTH_STENCIL_ATTACHMENT;
     }
-    let allowed_flags = if optimal && !depth {
+    let input = usage.contains(Usage::INPUT_ATTACHMENT);
+    let allowed_flags = if optimal && !depth && !input {
         vk::ImageCreateFlags::CUBE_COMPATIBLE
     } else {
         vk::ImageCreateFlags::empty()
@@ -255,7 +256,9 @@ pub(crate) fn properties_vk(
     if features.is_empty()
         || ty != vk::ImageType::TYPE_2D
         || usage.contains(Usage::TRANSIENT_ATTACHMENT)
-            && usage != (Usage::TRANSIENT_ATTACHMENT | Usage::COLOR_ATTACHMENT)
+            && (!(Usage::TRANSIENT_ATTACHMENT | Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT)
+                .contains(usage)
+                || !usage.intersects(Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT))
         || !allowed_flags.contains(flags)
         || usage.is_empty()
         || !supported.contains(usage)
@@ -275,6 +278,7 @@ pub(crate) fn properties_vk(
     if optimal
         && color
         && matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM)
+        && !input
         && !usage.contains(Usage::SAMPLED)
         && flags.is_empty()
         && max_size >= 4 * ALIGNMENT
@@ -287,12 +291,12 @@ pub(crate) fn properties_vk(
             height,
             depth: 1,
         },
-        max_mip_levels: if optimal && !depth {
+        max_mip_levels: if optimal && !depth && !input {
             width.max(height).ilog2() + 1
         } else {
             1
         },
-        max_array_layers: if optimal && !depth { 15 } else { 1 },
+        max_array_layers: if optimal && !depth && !input { 15 } else { 1 },
         sample_counts: samples,
         max_resource_size: max_size,
     })
