@@ -1,7 +1,7 @@
 //! Preserve the destination of opaque blits only where old pixels can survive.
 //! Work in half-open pixel rectangles. The job covers pairs of 16x16 tiles,
 //! but a single complete tile can independently omit its destination read.
-use super::abi;
+use g31_abi::vk as abi;
 
 const TILE: u32 = 16;
 const MAX_PATCHES: usize = g31_linux::MAX_PACKED_TRIANGLES / 2;
@@ -99,6 +99,17 @@ impl Geometry {
         first: [i32; 4],
         extra: &[abi::BlitRect],
     ) -> Self {
+        Self::for_writes(
+            [w, h],
+            bounds,
+            std::iter::once(first).chain(extra.iter().map(|r| r.dst_rect)),
+        )
+    }
+    pub(super) fn for_writes(
+        [w, h]: [u32; 2],
+        bounds: Option<Rect>,
+        writes: impl Iterator<Item = [i32; 4]>,
+    ) -> Self {
         let area = bounds.map_or([0, 0, w, h], |[l, t, r, b]| {
             [
                 l * TILE,
@@ -107,7 +118,6 @@ impl Geometry {
                 ((b + 1) * TILE).min(h),
             ]
         });
-        let writes = std::iter::once(first).chain(extra.iter().map(|r| r.dst_rect));
         let Some(gaps) = Patches::gaps(area, writes) else {
             return Self {
                 points: vec![[[-1., -1.], [3., -1.], [-1., 3.]]],

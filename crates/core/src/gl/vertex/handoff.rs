@@ -365,6 +365,28 @@ pub(super) fn offload_drop(pending: Vec<Packet>) {
     }
 }
 
+/// The async pass was admitted with space for one preload list. Its shape
+/// may grow to MAX_PACKED_TRIANGLES, but never past the unscissored limit.
+/// Internal copies are the only packets guaranteeing opaque replacement.
+fn copy_preload(
+    size: [u32; 2],
+    bounds: Option<[u32; 4]>,
+    ops: usize,
+    packets: &[Packet],
+) -> Option<crate::preload::Geometry> {
+    if packets.is_empty()
+        || ops > g31_linux::MAX_PACKED_PASS_TRIANGLES - g31_linux::MAX_PACKED_TRIANGLES
+        || packets.iter().any(|p| p.copy_rect.is_none())
+    {
+        return None;
+    }
+    Some(crate::preload::Geometry::for_writes(
+        size,
+        bounds,
+        packets.iter().filter_map(|p| p.copy_rect),
+    ))
+}
+
 fn execute_fbo_work(
     work: &FboWork,
 ) -> std::result::Result<
@@ -437,15 +459,6 @@ fn execute_fbo_work(
         })
     };
     let target = stream::color(&work.dst);
-    let preload_color = if work.keep_color {
-        Some(
-            target
-                .load_view(&work.device, work.dst.offset)
-                .map_err(|_| ())?,
-        )
-    } else {
-        None
-    };
     let preload_depth = if work.depth_only_restore || work.full_zs_restore {
         let d = ds.as_ref().ok_or(())?;
         Some(
@@ -473,6 +486,27 @@ fn execute_fbo_work(
     } else {
         None
     };
+    let copy_geometry =
+        if work.keep_color && ds.is_none() && !work.layout.flip_y && work.clears.is_empty() {
+            copy_preload(
+                work.dst.size,
+                tile_clip.map(|(_, b)| b),
+                work.layout.operations,
+                &work.pending,
+            )
+        } else {
+            None
+        };
+    let preload_color =
+        if work.keep_color && copy_geometry.as_ref().is_none_or(|g| !g.points.is_empty()) {
+            Some(
+                target
+                    .load_view(&work.device, work.dst.offset)
+                    .map_err(|_| ())?,
+            )
+        } else {
+            None
+        };
     let batch = work
         .layout
         .lists_with_preload(
@@ -484,6 +518,7 @@ fn execute_fbo_work(
             &images,
             Some(&work.rasters),
             stream::Preload {
+                color_geometry: copy_geometry.as_ref(),
                 color: preload_color.as_ref(),
                 color_scissor: None,
                 depth_only: preload_depth.as_ref(),

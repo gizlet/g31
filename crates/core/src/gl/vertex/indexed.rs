@@ -106,6 +106,7 @@ impl Capture {
             return Err(INVALID_OPERATION);
         }
         let packet = Packet {
+            copy_rect: None,
             occlusion: None,
             generated: None,
             per_instance: self.mesh.indices().len() / 3,
@@ -436,6 +437,7 @@ impl GeneralCapture {
             return Err(INVALID_OPERATION);
         }
         let packet = Packet {
+            copy_rect: None,
             occlusion: None,
             generated: None,
             per_instance,

@@ -197,6 +197,7 @@ pub(super) fn prepare<'a>(
         .try_reserve_exact(batches.len())
         .map_err(|_| OUT_OF_MEMORY)?;
     let packet = Packet {
+        copy_rect: None,
         indexed: None,
         general_mesh: None,
         extra: None,

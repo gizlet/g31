@@ -5,6 +5,7 @@ mod fence;
 pub mod gl;
 mod graphics;
 pub mod interop;
+mod preload;
 pub mod surface;
 use g31_abi::{Api, Handle, Header, LINEAR, PRIME, allocate, release};
 use g31_linux::{Buffer, Device, MemoryKind};

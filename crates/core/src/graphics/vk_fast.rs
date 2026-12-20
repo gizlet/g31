@@ -22,7 +22,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-mod preload;
+use crate::preload;
 
 const MAX_INFLIGHT: usize = 4;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);

@@ -499,6 +499,9 @@ pub(super) struct Inputs {
 type FlatWords = Vec<[[u32; 1]; 3]>;
 type ExtraStreams = Vec<[[[f32; 4]; 3]; 3]>;
 struct Packet {
+    // Half-open bounds of an internal, opaque replacement. Ordinary draws
+    // and all user-supplied shaders leave this unset.
+    copy_rect: Option<[i32; 4]>,
     // Bind once to this Begin/End generation. A reusable query name
     // must never redirect packets recorded before a restart or deletion.
     occlusion: Option<query::Occlusion>,
@@ -1003,6 +1006,7 @@ fn append(
         .with_secondary(state.program.dual_source())
         .routed(active);
     let packet = Packet {
+        copy_rect: None,
         occlusion: c.inputs.queries.occlusion(),
         generated: None,
         per_instance: vertices.len(),
@@ -1103,7 +1107,14 @@ pub(super) fn enqueue_blit_quad(
             ],
         )
     };
+    let [x, y, w, h] = area;
     let packet = Packet {
+        copy_rect: Some([
+            x,
+            y,
+            x.checked_add(w).ok_or(INVALID_VALUE)?,
+            y.checked_add(h).ok_or(INVALID_VALUE)?,
+        ]),
         occlusion: None,
         generated: None,
         per_instance,
@@ -3703,6 +3714,7 @@ fn submit_bound_with(
                     &images,
                     None,
                     stream::Preload {
+                        color_geometry: None,
                         color: preload_color.as_ref(),
                         color_scissor: None,
                         depth_only: preload_depth.as_ref(),

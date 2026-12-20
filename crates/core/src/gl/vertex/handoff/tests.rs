@@ -497,3 +497,38 @@ fn detached_shadow_reads_track_both_private_output_and_depth_reservations() {
     complete(false);
     assert!(q.advance(0).is_err());
 }
+
+#[test]
+fn copy_preloads_require_all_opaque_internal_packets_and_pass_capacity() {
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    begin(0xff0033aa);
+    // SAFETY: these calls use default generic attributes.
+    unsafe {
+        arrays(TRIANGLES, 0, 6);
+        arrays(TRIANGLES, 0, 6);
+    }
+    assert_eq!(error(), 0);
+    current(|c| {
+        let packets = &mut c.inputs.pending;
+        assert_eq!(packets.len(), 2);
+        let plan = |ps: &[Packet], ops| copy_preload([64, 32], Some([0, 0, 1, 1]), ops, ps);
+        assert!(plan(&[], 0).is_none());
+        assert!(plan(packets, 4).is_none());
+        packets[0].copy_rect = Some([0, 0, 16, 32]);
+        assert!(plan(packets, 4).is_none());
+        packets[1].copy_rect = Some([16, 0, 32, 32]);
+        assert!(plan(packets, 4).unwrap().points.is_empty());
+        packets[1].copy_rect = Some([16, 0, 31, 32]);
+        let limit = g31_linux::MAX_PACKED_PASS_TRIANGLES - g31_linux::MAX_PACKED_TRIANGLES;
+        let edge = plan(packets, limit).unwrap();
+        assert_eq!(edge.points.len(), 2);
+        assert!(
+            edge.uv
+                .iter()
+                .flatten()
+                .all(|xy| (0.25..=0.5).contains(&xy[0]))
+        );
+        assert!(plan(packets, limit + 1).is_none());
+        Ok(())
+    });
+}

@@ -12,6 +12,7 @@ use std::{io, time::Duration};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct Preload<'a> {
+    pub(super) color_geometry: Option<&'a crate::preload::Geometry>,
     pub(super) color: Option<&'a g31_linux::SampledImage>,
     pub(super) color_scissor: Option<[i32; 4]>,
     pub(super) depth_only: Option<&'a g31_linux::SampledImage>,
@@ -632,6 +633,11 @@ impl Layout {
             .try_reserve_exact(packets.len() + extra)
             .map_err(|_| OUT_OF_MEMORY)?;
         if let Some(color_view) = preload.color {
+            let (points, uv) = preload
+                .color_geometry
+                .map_or((full_pts as &[_], full_uv as &[_]), |g| {
+                    (&g.points[..], &g.uv[..])
+                });
             let program = g31_linux::color_preload_program().map_err(|_| INVALID_OPERATION)?;
             arrays.push(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
                 program,
@@ -641,10 +647,10 @@ impl Layout {
                     scissor: preload.color_scissor,
                     ..Default::default()
                 },
-                per_instance: full_n,
-                points: full_pts,
+                per_instance: points.len(),
+                points,
                 z: None,
-                uv: Some(full_uv),
+                uv: Some(uv),
                 colors: None,
                 extra: None,
             }));
