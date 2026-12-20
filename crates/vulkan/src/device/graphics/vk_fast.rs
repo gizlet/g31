@@ -1435,7 +1435,7 @@ impl ResolvedBlit {
             },
         };
         session.blit(&desc)?;
-        self.dst.generation.fetch_add(1, Ordering::AcqRel);
+        self.dst.blit_submitted();
         Ok(())
     }
 }

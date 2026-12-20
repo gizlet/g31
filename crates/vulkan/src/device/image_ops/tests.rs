@@ -690,3 +690,33 @@ fn volume_copy_span_includes_z_pitch_without_padding_the_final_row() {
     r.buffer_image_height = u32::MAX;
     assert!(Plane::buffer(64, u64::MAX, &r, block).is_err());
 }
+
+#[test]
+fn gpu_blit_destinations_bypass_staging_without_reclassifying_static_uploads() {
+    let mut client = Client::new();
+    let usage = U::TRANSFER_DST | U::SAMPLED;
+    let images = [64, 1024].map(|at| client.image(ONE, RGBA, [17, 5], usage, Some(at)));
+    // Two identical descriptions share a BO but live at different offsets.
+    // Only the image actually written by a GPU blit changes its sample path.
+    let [copy, upload] = images.map(|im| unsafe {
+        im.get()
+            .unwrap()
+            .binding(client.api.handle(), usage)
+            .unwrap()
+            .clone()
+    });
+    assert!(!copy.sample_in_place() && !upload.sample_in_place());
+    for generation in 1..=3 {
+        copy.blit_submitted();
+        assert_eq!(
+            copy.generation.load(std::sync::atomic::Ordering::Acquire),
+            generation
+        );
+        assert!(copy.sample_in_place());
+        assert!(!upload.sample_in_place());
+        assert_eq!(
+            (copy.backing.offset, copy.level(0).unwrap().stride),
+            (64, 128)
+        );
+    }
+}

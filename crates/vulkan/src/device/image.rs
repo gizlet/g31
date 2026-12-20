@@ -83,6 +83,7 @@ pub(crate) struct Binding {
     pub(super) view_format: Option<F>,
     pub(crate) uid: u64,
     pub(crate) generation: AtomicU64,
+    blit_destination: AtomicBool,
     pub(crate) array_layers: u32,
     /// Some(1) remains a 3D image and cannot acquire a 2D view.
     pub(crate) volume_depth: Option<u32>,
@@ -93,16 +94,24 @@ pub(crate) struct Binding {
     pub(crate) total_bytes: u64,
 }
 impl Binding {
-    /// GPU-written planes must remain live through sampling. A storage
-    /// image is a linear single-level RGBA8 plane by construction. Treating
-    /// it as static would download and re-upload it on every generation.
+    /// Mark actual GPU writes at execution, after the submission callback
+    /// succeeded. TRANSFER_DST also covers one-time buffer uploads which
+    /// benefit from the static tiled texture cache. Keep these distinct.
+    pub(super) fn blit_submitted(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.blit_destination.store(true, Ordering::Release);
+    }
+
+    /// Let the core sample compatible live planes and include their reservation
+    /// in both the fragment wait set and the resulting fence. It still checks
+    /// view type, format, offset and mip/layer counts before using this path.
     pub(super) fn sample_in_place(&self) -> bool {
         self.usage.intersects(
             Usage::STORAGE
                 | Usage::COLOR_ATTACHMENT
                 | Usage::DEPTH_STENCIL_ATTACHMENT
                 | Usage::INPUT_ATTACHMENT,
-        )
+        ) || self.blit_destination.load(Ordering::Acquire)
     }
     pub(crate) fn live(&self) -> bool {
         self.live.load(Ordering::Acquire) && self.backing.memory.live()
@@ -206,6 +215,7 @@ impl Image {
             view_format: image.view_format,
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
+            blit_destination: AtomicBool::new(false),
             array_layers: 1,
             volume_depth: None,
             layer_stride: 0,
@@ -294,6 +304,7 @@ impl Image {
             view_format: self.view_format,
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
+            blit_destination: AtomicBool::new(false),
             array_layers: self.array_layers,
             volume_depth: self.volume_depth,
             layer_stride: self.layer_stride,
