@@ -562,3 +562,47 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
     }
     assert!(valid(&plan, &packet, maps));
 }
+
+#[test]
+fn fragment_spills_follow_relocated_mrt_storage() {
+    let program = super::spill::pressure_program(false);
+    let first = plane(5, 0, SampleMode::Single);
+    let mut frame = Frame {
+        extent: INPUT.size,
+        count: 2,
+        slots: [None; 8],
+    };
+    frame.slots[0] = Some(first);
+    let routes = frame.routes(program.output_mask(), [15; 8], [BlendMode::Replace; 8]);
+    let batch = Batch {
+        frame,
+        routes: vec![routes],
+        extra: vec![],
+        polygons: Default::default(),
+    };
+    let draws = [BatchDraw {
+        program: &program,
+        uniforms: &[],
+        triangle: INPUT,
+    }];
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.mrt = Some(&batch);
+    plan.output_offset = first.offset;
+    let mut info = crate::submit::faults::fixture().info().clone();
+    info.shader_present = 1;
+    info.thread_tls_alloc = 256;
+    plan.prepare_tls(&info).unwrap();
+    let mut maps = map();
+    maps[0].size = plan.tls.unwrap().allocation().into();
+    maps[2].size = plan.code.len().max(4096).next_power_of_two() as u64;
+    maps[4] = first.mapping;
+    let mut image = plan.encode(BASE, 0x809).unwrap();
+    plan.bind_tls(&mut image, maps[0]).unwrap();
+    assert_eq!(
+        ptr(&image.draws[0], triangle::MRT_TLS + 8),
+        BASE.geometry + 4096
+    );
+    assert!(valid(&plan, &image, maps));
+    image.draws[0][triangle::MRT_TLS + 8] ^= 8;
+    assert!(!valid(&plan, &image, maps));
+}

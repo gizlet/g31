@@ -311,3 +311,27 @@ fn controls_require_a_feature_and_internal_reuse_is_not_an_application_hit() {
         d.destroy_device(None);
     }
 }
+
+#[test]
+fn large_graphics_modules_obey_the_selected_frontend_limit() {
+    // Module construction copies the words. Compilation and opcode validation
+    // take place later, when the caller supplies a pipeline stage.
+    let mut words = vec![0x0001_0000u32; 65537];
+    words[..5].copy_from_slice(&[0x0723_0203, 0x0001_0000, 0, 1, 0]);
+    for (fast, limit) in [(false, 32768), (true, 65536)] {
+        let d = fixture(false, false, |logical, _| logical.vk_fast = fast);
+        // SAFETY: the data and host device live through creation and cleanup.
+        unsafe {
+            let make = |n| {
+                d.create_shader_module(
+                    &vk::ShaderModuleCreateInfo::default().code(&words[..n]),
+                    None,
+                )
+            };
+            let module = make(limit).unwrap();
+            assert!(make(limit + 1).is_err());
+            d.destroy_shader_module(module, None);
+            d.destroy_device(None);
+        }
+    }
+}

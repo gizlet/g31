@@ -431,7 +431,7 @@ struct Reader<'a> {
     helpers: Vec<general::HelperFunc<'a>>,
     structs: Vec<general::StructDef<'a>>,
     local_arrays: Vec<general::LocalArray<'a>>,
-    general_locals: [bool; MAX_NAMES],
+    general_locals: Vec<bool>,
     cf: general::CtrlFlow,
     path_conds: Vec<(usize, bool)>,
     loop_tmp_bounds: Vec<(u8, i64, i64)>,
@@ -702,7 +702,7 @@ impl<'a> Reader<'a> {
     }
 
     fn define(&mut self, d: Decl<'a>, value: Value) -> Result<()> {
-        if self.names.len() >= MAX_NAMES {
+        if self.names.len() >= self.general_locals.len().max(MAX_NAMES) {
             return Err(error(d.line, "too many declarations"));
         }
         self.names.push((d.name, value));
@@ -1374,7 +1374,7 @@ impl<'a> Reader<'a> {
                 self.p.expect(";")?;
                 continue;
             }
-            if self.assign_local(&locals)? {
+            if self.assign_local(Some(&locals))? {
                 self.p.expect(";")?;
                 continue;
             }
@@ -1610,13 +1610,21 @@ fn preamble(
     source: &str,
     allow_numeric: bool,
 ) -> Result<(Parser<'_>, Language, bool)> {
+    preamble_tokens(stage, lex(source)?, allow_numeric)
+}
+
+fn preamble_tokens<'a>(
+    stage: Stage,
+    tokens: Vec<super::Token<'a>>,
+    allow_numeric: bool,
+) -> Result<(Parser<'a>, Language, bool)> {
     let max_nodes = if allow_numeric {
         general::MAX_GENERAL_NODES
     } else {
         MAX_NODES
     };
     let mut p = Parser {
-        tokens: lex(source)?,
+        tokens,
         at: 0,
         version: 0,
         names: Vec::new(),
@@ -1772,7 +1780,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         helpers: Vec::new(),
         structs: Vec::new(),
         local_arrays: Vec::new(),
-        general_locals: [false; MAX_NAMES],
+        general_locals: Vec::new(),
         cf: general::CtrlFlow::default(),
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),

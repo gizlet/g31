@@ -1,10 +1,10 @@
 //! Structured SPIR-V 1.0+ graphics frontend lowering to canonical GLSL ES 3.00
-//! for `compile_general_shader` + `opt::optimize` + `emit::general::link_general`.
+//! for `compile_translated` + `opt::optimize` + `emit::general::link_general`.
 //!
 //! Keeps zero external dependencies and reuses the entire general Bifrost v7
 //! compiler backend (fast-opt, `GeneralLoop`, dual-issue scheduler, IDVS, `LD_VAR`
 //! preload, and affine fullscreen-clear detection).
-use super::{Program, Result, SamplerKind, Stage, compile_general_shader, emit, error};
+use super::{Program, Result, SamplerKind, Stage, emit, error};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
@@ -2640,8 +2640,8 @@ pub fn link_spirv_general(
     let (vs_glsl, _, _vs_ubos, raw_inputs) = Emitter::new(&vm)?.finish()?;
     let (fs_glsl, fs_samplers, _fs_ubos, _) = Emitter::new(&fm)?.finish()?;
 
-    let mut vs = compile_general_shader(Stage::Vertex, &vs_glsl)?;
-    let mut fs = compile_general_shader(Stage::Fragment, &fs_glsl)?;
+    let mut vs = super::general::compile_translated(Stage::Vertex, &vs_glsl)?;
+    let mut fs = super::general::compile_translated(Stage::Fragment, &fs_glsl)?;
     vs.enable_fast_opt();
     fs.enable_fast_opt();
 

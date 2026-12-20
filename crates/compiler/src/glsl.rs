@@ -91,10 +91,14 @@ fn compute_identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
 }
 
 fn lex(source: &str) -> Result<Vec<Token<'_>>> {
-    if source.len() > MAX_SOURCE {
+    lex_bounded(source, MAX_SOURCE, MAX_TOKENS)
+}
+
+fn lex_bounded(source: &str, max_source: usize, max_tokens: usize) -> Result<Vec<Token<'_>>> {
+    if source.len() > max_source {
         return Err(error(1, "source size limit"));
     }
-    let mut tokens = reserve(source.len().min(MAX_TOKENS) + 1)
+    let mut tokens = reserve(source.len().min(max_tokens) + 1)
         .map_err(|_| error(1, "token allocation failed"))?;
     let mut b = source.as_bytes();
     let mut line = 1;
@@ -163,7 +167,7 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
             b = &b[n..];
             continue;
         }
-        if tokens.len() == MAX_TOKENS {
+        if tokens.len() == max_tokens {
             return Err(error(line, "token count limit"));
         }
         let mut end = 1;

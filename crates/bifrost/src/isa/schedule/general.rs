@@ -34,6 +34,8 @@ pub struct Encoded {
     /// True when the scheduled stage touches `r16..=r47` and requires Bifrost
     /// 64-register-per-thread mode (`0 << 12` in RSD Properties).
     pub wide_regs: bool,
+    /// End of the highest scalar TL access, before per-thread rounding.
+    pub tls_per_thread: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -292,6 +294,11 @@ enum MsgKind {
         uv: [u8; 2],
         skip: bool,
     },
+    ThreadLocal {
+        reg: u8,
+        offset: u16,
+        store: bool,
+    },
     LoadUniform {
         quad: bool,
         dst_base: u8,
@@ -339,7 +346,8 @@ impl MsgKind {
             | InterpolateInto { .. }
             | PointCoord => 1,
             Sample2D(_) | Sample2DInto { .. } | Sample2DF16 { .. } | Texc { .. } | SampleDepth => 3,
-            LoadUniform { .. } => 5,
+            ThreadLocal { store: false, .. } | LoadUniform { .. } => 5,
+            ThreadLocal { store: true, .. } => 6,
             LoadTile { .. } => 10,
             StoreVarying(_) | StoreIdvsPosition => 6,
             AlphaTest | AlphaTestF16 { .. } => 13,
@@ -359,6 +367,7 @@ impl MsgKind {
             | Texc { dst_base, .. }
             | LoadUniform { dst_base, .. }
             | LoadTile { dst_base, .. } => u64::from(dst_base),
+            ThreadLocal { reg, .. } => u64::from(reg),
             VaryingAddress(_) | SampleDepth => 4,
             Sample2D(_)
             | StoreVarying(_)
@@ -394,6 +403,9 @@ impl MsgKind {
                 };
                 (1u64 << uv[0]) | (1u64 << uv[1]) | (1u64 << desc_reg) | sr
             }
+            ThreadLocal {
+                store: true, reg, ..
+            } => 1u64 << reg,
             LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
             LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
             StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
@@ -421,6 +433,9 @@ impl MsgKind {
             | Sample2DInto { dst_base, .. }
             | Texc { dst_base, .. }
             | LoadTile { dst_base, .. } => 0xfu64 << dst_base,
+            ThreadLocal {
+                store: false, reg, ..
+            } => 1u64 << reg,
             LoadUniform { quad, dst_base, .. } => {
                 if quad {
                     0xfu64 << dst_base
@@ -441,6 +456,9 @@ impl MsgKind {
     fn async_read_mask(self) -> u64 {
         use MsgKind::*;
         match self {
+            ThreadLocal {
+                store: true, reg, ..
+            } => 1u64 << reg,
             StoreVarying(n) => (1u64 << n) - 1,
             StoreIdvsPosition => 0x000f,
             Blend(_) => 0x000f,
@@ -468,6 +486,7 @@ impl MsgKind {
             self,
             MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
+                | MsgKind::ThreadLocal { .. }
                 | MsgKind::LoadTile { .. }
                 | MsgKind::Discard { .. }
                 | MsgKind::EmitDepth(_)
@@ -752,6 +771,9 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
                 uv,
                 skip,
             })
+        }
+        ThreadLocal { reg, offset, store } if reg < 60 && offset.is_multiple_of(4) => {
+            Lowered::Msg(MsgKind::ThreadLocal { reg, offset, store })
         }
         LoadUniform {
             quad,
@@ -1995,6 +2017,7 @@ fn pack_tuple_bits(
                 | MsgKind::Sample2DInto { .. }
                 | MsgKind::Sample2DF16 { .. }
                 | MsgKind::LoadUniform { .. }
+                | MsgKind::ThreadLocal { .. }
                 | MsgKind::LoadTile { .. }
                 | MsgKind::SampleDepth
                 | MsgKind::Discard { .. }
@@ -2304,6 +2327,12 @@ fn pack_tuple_bits(
                 let s1 = sel_of(srcs[1]);
                 let s2 = sel_of(srcs[2]);
                 0xd7000 | s0 | (s1 << 3) | (s2 << 6)
+            }
+            MsgKind::ThreadLocal { store, .. } => {
+                // v7 ISA.xml LOAD.i32 / STORE.i32, seg=TL (7). EC0 is the
+                // complete 64-bit byte offset, as in polygon::emit::memory.
+                let opcode = if store { 0x62c00 } else { 0x60c00 };
+                opcode | (7 << 6) | sel_of(srcs[0]) | (sel_of(srcs[1]) << 3)
             }
             MsgKind::LoadUniform { quad, .. } => {
                 let s0 = sel_of(srcs[0]);
@@ -2775,6 +2804,14 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::None,
         ),
+        MsgKind::ThreadLocal { .. } => (
+            [
+                ResolvedSrc::Sel(4),
+                ResolvedSrc::Sel(5),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::ConstSlot(0),
+        ),
         MsgKind::LoadUniform {
             addr_lo, hi_word, ..
         } => (
@@ -2880,6 +2917,8 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 c.consts.slots.push((0, Some(0)));
             } else if matches!(msg, MsgKind::LoadTile { .. }) {
                 c.consts.slots.push((0x010e_d000, None));
+            } else if let MsgKind::ThreadLocal { offset, .. } = msg {
+                c.consts.slots.push((u32::from(offset), Some(0)));
             }
             c.tuples.push(t);
             c.msg = Some(msg);
@@ -3578,6 +3617,8 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                     mc.consts.slots.push((0, Some(0)));
                 } else if matches!(msg, MsgKind::LoadTile { .. }) {
                     mc.consts.slots.push((0x010e_d000, None));
+                } else if let MsgKind::ThreadLocal { offset, .. } = msg {
+                    mc.consts.slots.push((u32::from(offset), Some(0)));
                 }
                 mc.tuples.push(mt);
                 mc.msg = Some(msg);
@@ -4227,6 +4268,7 @@ pub fn encode(
     let mut cur_labels: Vec<u16> = Vec::new();
     let mut cur_alu: Vec<AluInst> = Vec::new();
     let mut has_cfg = false;
+    let mut initialized = Vec::new();
     for &op in ops {
         let Some(lowered) = lower_op(op) else {
             return Ok(None);
@@ -4246,6 +4288,17 @@ pub fn encode(
             }
             Lowered::Alu(inst) => cur_alu.push(inst),
             Lowered::Msg(msg) => {
+                if let MsgKind::ThreadLocal { offset, store, .. } = msg {
+                    let slot = usize::from(offset / 4);
+                    if store {
+                        if slot >= initialized.len() {
+                            initialized.resize(slot + 1, false);
+                        }
+                        initialized[slot] = true;
+                    } else if initialized.get(slot) != Some(&true) {
+                        return Err(Error::InvalidScratch);
+                    }
+                }
                 if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
                     has_cfg = true;
                 }
@@ -4266,6 +4319,13 @@ pub fn encode(
             live_out: 0,
         });
     }
+
+    // Store-before-fill is a straight-line property here. Do not accept a
+    // conditional definition without dominance and per-path slot tracking.
+    if !initialized.is_empty() && (!is_fragment || has_cfg) {
+        return Err(Error::InvalidScratch);
+    }
+    let tls_per_thread = initialized.len() as u32 * 4;
 
     // 1b. Promote an entry smooth `Interpolate` (varying 0 -> r8..r11) or
     // `InterpolateInto { slot: 0, flat: false }` (varying 0 -> dst_base..+4) into
@@ -4566,6 +4626,18 @@ pub fn encode(
                     wmask |= (1 << 6) | (1 << 7);
                     slot_of[ci] = 0;
                 }
+                MsgKind::ThreadLocal { .. } => {
+                    // Serialize TL traffic, including same-address hazards with
+                    // disjoint staging registers. Drain slot 0 at the successor
+                    // just like polygon::emit::memory, and protect store payloads.
+                    if pending_w[0] != 0 || pending_r[0] != 0 {
+                        wmask |= 1;
+                        pending_w[0] = 0;
+                        pending_r[0] = 0;
+                    }
+                    slot_of[ci] = 0;
+                    drain_after[ci] |= 1;
+                }
                 MsgKind::LoadTile { .. } => {
                     // LD_TILE waits on Color (7) for draw-order tilebuffer coherence,
                     // then stages 4 f32 lanes asynchronously on an idle slot in 0..=5.
@@ -4713,6 +4785,7 @@ pub fn encode(
                 c.msg,
                 Some(
                     MsgKind::StoreVarying(_)
+                        | MsgKind::ThreadLocal { store: true, .. }
                         | MsgKind::StoreIdvsPosition
                         | MsgKind::Blend(_)
                         | MsgKind::BlendDual(_)
@@ -4785,6 +4858,7 @@ pub fn encode(
         ld_var_preload,
         has_quad_helpers,
         wide_regs,
+        tls_per_thread,
     }))
 }
 
@@ -4797,6 +4871,89 @@ mod tests {
             panic!("expected an ALU instruction");
         };
         inst
+    }
+
+    #[test]
+    fn scalar_spills_match_v7_private_memory_clauses() {
+        use GraphicsOp::*;
+        let scratch = |reg, store| ThreadLocal {
+            reg,
+            offset: 0x1234,
+            store,
+        };
+        let ops = [scratch(53, true), scratch(0, false), AlphaTest, Blend];
+        let mut code = Vec::new();
+        let enc = encode(&ops, true, &mut code).unwrap().unwrap();
+        assert_eq!(enc.tls_per_thread, 0x1238);
+        for (i, reg, msg, next, opcode) in [
+            (0usize, 53u128, 6u128, 5u128, 0x62dec),
+            (32, 0, 5, 13, 0x60dec),
+        ] {
+            let bits = u128::from_le_bytes(code[i..i + 16].try_into().unwrap());
+            let header = bits >> 83;
+            assert_eq!(header >> 18 & 63, reg);
+            assert_eq!(header >> 35 & 31, msg);
+            assert_eq!(header >> 40, next);
+            assert_eq!(header >> 32 & 7, 0);
+            assert_ne!(header & (1 << 24), 0);
+            assert_eq!((header >> 17) & 1, u128::from(msg == 6));
+            let expected = crate::isa::extended(34 << 25, FMA_NOP, opcode, header, 0x1234);
+            assert_eq!(code[i..i + 32], expected);
+        }
+    }
+
+    #[test]
+    fn reject_cross_path_uninitialized_and_invalid_tls_accesses() {
+        use GraphicsOp::*;
+        let store = ThreadLocal {
+            reg: 5,
+            offset: 4,
+            store: true,
+        };
+        let load = ThreadLocal {
+            reg: 6,
+            offset: 4,
+            store: false,
+        };
+        let mut code = Vec::new();
+        for ops in [
+            vec![load, store],
+            vec![store, Label(2), load],
+            vec![
+                store,
+                ThreadLocal {
+                    reg: 6,
+                    offset: 0,
+                    store: false,
+                },
+            ],
+        ] {
+            assert!(matches!(
+                encode(&ops, true, &mut code),
+                Err(Error::InvalidScratch)
+            ));
+        }
+        assert!(matches!(
+            encode(&[store, load], false, &mut code),
+            Err(Error::InvalidScratch)
+        ));
+        assert!(
+            lower_op(ThreadLocal {
+                reg: 60,
+                offset: 0,
+                store: true
+            })
+            .is_none()
+        );
+        assert!(
+            lower_op(ThreadLocal {
+                reg: 5,
+                offset: 2,
+                store: false
+            })
+            .is_none()
+        );
+        assert!(code.is_empty());
     }
 
     #[test]

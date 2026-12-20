@@ -151,7 +151,23 @@ enum CallLValue {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    let (p, language, ext_blend_func_extended) = preamble(stage, source, true)?;
+    compile_tokens(stage, lex(source)?, 1024)
+}
+
+/// The SPIR-V translator names individual SSA values and snapshots loads.
+/// Keep public source and macro budgets unchanged while admitting this
+/// larger internal representation under the same general SSA node bound.
+pub(super) fn compile_translated(stage: Stage, source: &str) -> Result<Shader<'_>> {
+    let tokens = super::super::lex_bounded(source, 512 * 1024, 128 * 1024)?;
+    compile_tokens(stage, tokens, 8192)
+}
+
+fn compile_tokens<'a>(
+    stage: Stage,
+    tokens: Vec<super::super::Token<'a>>,
+    max_names: usize,
+) -> Result<Shader<'a>> {
+    let (p, language, ext_blend_func_extended) = preamble_tokens(stage, tokens, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
     Reader {
         p,
@@ -197,7 +213,7 @@ pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> 
         helpers: Vec::new(),
         structs: Vec::new(),
         local_arrays: Vec::new(),
-        general_locals: [false; MAX_NAMES],
+        general_locals: vec![false; max_names],
         cf: CtrlFlow::default(),
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),
@@ -1283,8 +1299,7 @@ impl<'a> Reader<'a> {
             self.p.expect(";")?;
             return Ok(());
         }
-        let locals_copy = self.general_locals;
-        if self.assign_local(&locals_copy)? {
+        if self.assign_local(None)? {
             self.p.expect(";")?;
             return Ok(());
         }
@@ -1859,7 +1874,7 @@ impl<'a> Reader<'a> {
             let snap_lines = self.p.lines.len();
             let snap_p_names = self.p.names.len();
             let snap_names = self.names.clone();
-            let snap_locals = self.general_locals;
+            let snap_locals = self.general_locals.clone();
             let snap_arrays = self.local_arrays.clone();
             let snap_cf = self.cf;
             let snap_iter = *iterations;
@@ -3505,13 +3520,13 @@ impl<'a> Reader<'a> {
 
         let saved_at = self.p.at;
         let saved_names = std::mem::take(&mut self.names);
-        let saved_locals = self.general_locals;
+        let saved_locals = self.general_locals.clone();
         let saved_arrays = std::mem::take(&mut self.local_arrays);
         let saved_cf = self.cf;
 
         self.names
             .extend_from_slice(&saved_names[..self.globals_len]);
-        self.general_locals = [false; MAX_NAMES];
+        self.general_locals.fill(false);
         self.cf = CtrlFlow::default();
         for (param, val) in helper.params.iter().zip(arg_vals) {
             self.define(

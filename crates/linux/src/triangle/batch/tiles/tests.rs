@@ -505,3 +505,56 @@ fn all_32_roots_fit_next_to_the_va_limit_with_and_without_depth() {
 }
 
 mod bands;
+
+#[test]
+fn split_fragment_jobs_retain_tls_and_extra_attributes() {
+    let program = super::super::tests::spill::pressure_program(true);
+    let mut extra = [[[0.0; 4]; 3]; 3];
+    extra[0][1][0] = 1.0;
+    extra[0][2][1] = 1.0;
+    let size = [640, 480];
+    let commands = [BatchDraw {
+        program: &program,
+        uniforms: &[],
+        triangle: Triangle {
+            size,
+            stride: 2560,
+            ..INPUT
+        },
+    }; 2];
+    let ops = commands.map(|draw| {
+        RenderOp::Draw(RasterDraw {
+            draw,
+            extra: Some(&extra),
+            state: Default::default(),
+            occlusion: None,
+            texture: None,
+        })
+    });
+    let rows = schedule(size, &ops, true).unwrap().unwrap();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.extra = vec![Some(&extra); 2];
+    let mut info = crate::submit::faults::fixture().info().clone();
+    info.shader_present = 1;
+    info.thread_tls_alloc = 256;
+    plan.prepare_tls(&info).unwrap();
+    let maps = [
+        mapping(1, plan.tls.unwrap().allocation().into()),
+        mapping(2, plan.fragment_bytes() as u64 * u64::from(rows.jobs())),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 2560 * 480),
+    ];
+    let image = partition(&plan, rows, maps, 0x809).unwrap();
+    assert_eq!(image.jobs.len(), rows.jobs() as usize);
+    assert_eq!(
+        crate::triangle::ptr(&image.draws[0], triangle::TLS + 8),
+        maps[0].gpu_va + 8192
+    );
+    assert!(
+        image
+            .jobs
+            .iter()
+            .all(|job| job.handles() == [1, 2, 3, 4, 5])
+    );
+}

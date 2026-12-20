@@ -1250,6 +1250,17 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        if program.fragment_config().tls_per_thread != 0 {
+            return self.draw_program_batch(
+                &[batch::BatchDraw {
+                    program,
+                    uniforms,
+                    triangle: draw,
+                }],
+                dst,
+                inputs,
+            );
+        }
         self.submit_triangle(Some((program, uniforms)), None, draw, dst, inputs)
             .map(|s| s.finish)
     }

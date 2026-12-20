@@ -189,16 +189,27 @@ impl Device {
         }
         plan.depth = depth.map(DepthInfo::from);
         plan.output_offset = offset;
-        for (state, op) in plan.states.iter_mut().zip(ops) {
+        for (i, (state, op)) in plan.states.iter_mut().zip(ops).enumerate() {
             let RenderOp::Draw(draw) = op else {
                 return Err(invalid("missing tiled state"));
             };
+            draw.validate_extra()?;
+            if let Some(rows) = draw.extra {
+                if plan.extra.is_empty() {
+                    plan.extra
+                        .try_reserve_exact(ops.len())
+                        .map_err(io::Error::other)?;
+                    plan.extra.resize(ops.len(), None);
+                }
+                plan.extra[i] = Some(rows);
+            }
             draw.state
                 .validate_raster(dst.size, depth.is_some())
                 .map_err(io::Error::other)?;
             *state = draw.state;
         }
         plan.link_blends()?;
+        plan.prepare_tls(self.info())?;
         self.submit_tiled(&plan, regions, dst.buffer, depth.map(|d| d.buffer))
             .map(Some)
     }
@@ -233,7 +244,7 @@ fn schedule(size: [u32; 2], ops: &[RenderOp<'_>], force: bool) -> io::Result<Opt
         };
         let p = d.draw.program;
         if d.texture.is_some()
-            || d.extra.is_some()
+            || (d.extra.is_some() && (!p.is_general() || p.general_attributes().len() > 4))
             || d.occlusion.is_some()
             || d.state.primitive != crate::Primitive::Triangles
             || p.sampler().is_some()
@@ -288,6 +299,7 @@ fn divide(size: [u32; 2], weight: u64) -> io::Result<Option<Rows>> {
 
 struct Partition {
     draws: Vec<[u8; GEOMETRY_BYTES]>,
+    aux: Vec<u8>,
     fragments: Vec<u8>,
     vertex: CheckedChain<'static>,
     jobs: Vec<CheckedChain<'static>>,
@@ -313,6 +325,7 @@ fn partition(
         },
         features,
     )?;
+    plan.bind_tls(&mut packet, geometry)?;
     let stride = plan.fragment_bytes();
     let len = stride * bands.jobs() as usize;
     if len as u64 > fragment.size {
@@ -345,6 +358,7 @@ fn partition(
     }
     Ok(Partition {
         draws: std::mem::take(&mut packet.draws),
+        aux: std::mem::take(&mut packet.aux),
         fragments,
         vertex: vertex.ok_or(invalid("empty fragment schedule"))?,
         jobs,
@@ -352,6 +366,15 @@ fn partition(
 }
 
 impl Partition {
+    fn upload_geometry(&self, geometry: &Buffer) -> io::Result<()> {
+        let bytes = self.draws.as_flattened();
+        geometry.write(0, bytes)?;
+        if !self.aux.is_empty() {
+            geometry.write(bytes.len() as u64, &self.aux)?;
+        }
+        Ok(())
+    }
+
     // Fail before JS1 if any later root would consume a different BO,
     // generation, address, extent or synchronization domain. The submit
     // path independently repeats the same check at each ioctl boundary.
@@ -502,6 +525,7 @@ impl Device {
                 },
                 self.info().tiler_features,
             )?;
+            plan.bind_tls(&mut packet, geometry.mapping())?;
             let stride = plan.fragment_bytes();
             let len = stride * bands.jobs() as usize;
             if len as u64 > fragment.size() {
@@ -546,6 +570,7 @@ impl Device {
             }
             let sealed = Partition {
                 draws: std::mem::take(&mut packet.draws),
+                aux: std::mem::take(&mut packet.aux),
                 fragments,
                 vertex,
                 jobs,
@@ -553,7 +578,7 @@ impl Device {
             let finish = sealed.issue(
                 || self.reserve_job(),
                 || {
-                    geometry.write(0, sealed.draws.as_flattened())?;
+                    sealed.upload_geometry(&geometry)?;
                     fragment.write(0, &sealed.fragments)?;
                     if !cache.code_hit() {
                         plan.write_code(&code)?;
@@ -623,7 +648,7 @@ impl Device {
         let finish = sealed.issue(
             || self.reserve_job(),
             || {
-                geometry.write(0, sealed.draws.as_flattened())?;
+                sealed.upload_geometry(&geometry)?;
                 fragment.write(0, &sealed.fragments)?;
                 if !cache.code_hit() {
                     plan.write_code(&code)?;

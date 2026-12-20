@@ -89,7 +89,7 @@ pub const HEAP_BYTES: u32 = 2 << 20;
 pub const MAX_HEAP_BYTES: u32 = 32 * HEAP_BYTES;
 pub(crate) const VS: usize = 448;
 pub const FS: usize = 512;
-pub(crate) const TLS: usize = 640;
+pub const TLS: usize = 640;
 /// Linked programs move all pushes into VS_PUSH and FS_PUSH, freeing
 /// the old fixed-color slot for an aligned TLS descriptor on MRT draws.
 pub const MRT_TLS: usize = COLOR;

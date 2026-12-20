@@ -599,6 +599,13 @@ pub enum GraphicsOp {
         addr_lo: u8,
         hi_word: u8,
     },
+    /// A scalar spill or fill at an aligned byte offset in the current
+    /// invocation's TL segment. Only encoded by `schedule::general`.
+    ThreadLocal {
+        reg: u8,
+        offset: u16,
+        store: bool,
+    },
     /// Load RGBA8 tilebuffer color (`LD_TILE.v4.f32`) for the current pixel into
     /// `r[dst_base..dst_base+4]` using packed pixel word `pixel` and coverage `cov`.
     /// Waits on slot 7 (`BIFROST_SLOT_ELDEST_COLOUR`). Only encoded by `general::encode`.
@@ -879,6 +886,7 @@ impl GraphicsOp {
             | Sample2DInto { .. }
             | Texc { .. }
             | LoadUniform { .. }
+            | ThreadLocal { .. }
             | LoadTile { .. }
             | Sample2DF16 { .. }
             | FMulV2F16Push { .. }

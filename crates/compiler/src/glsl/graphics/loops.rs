@@ -59,7 +59,7 @@ impl Reader<'_> {
             while !self.p.eat("}") {
                 if self.fragment_local(true)? {
                     locals[self.names.len() - 1] = true;
-                } else if !self.assign_local(locals)? {
+                } else if !self.assign_local(Some(locals))? {
                     return Err(error(
                         self.p.current().line,
                         "expected local declaration or update in loop",

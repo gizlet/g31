@@ -561,8 +561,11 @@ unsafe extern "system" fn shader(
 ) -> vk::Result {
     status(|| unsafe {
         let info = info.as_ref().ok_or(INVALID)?;
+        // Match compile_vk's bounded general-graphics input. The structured
+        // compute and cache paths retain their own smaller stage limits.
+        let max_words = if device.get()?.vk_fast { 65536 } else { 32768 };
         if !info.flags.is_empty()
-            || !(20..=32768 * 4).contains(&info.code_size)
+            || !(20..=max_words * 4).contains(&info.code_size)
             || !info.code_size.is_multiple_of(4)
         {
             return Err(INVALID);

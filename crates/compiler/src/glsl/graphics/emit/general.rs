@@ -7,6 +7,7 @@
 //! `FloatToInt`, and direct encoding through `general::encode`.
 use super::*;
 use crate::Type;
+mod spill;
 use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
@@ -148,6 +149,7 @@ struct GenEmitter<'a> {
     rem_uses: Vec<u32>,
     node_reg: Vec<Option<u8>>,
     owner: [Option<usize>; 64],
+    spills: Option<spill::Spills>,
     reserved_mask: u64,
     /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
     frag_coord_y_slot: Option<u8>,
@@ -1215,6 +1217,13 @@ impl<'a> GenEmitter<'a> {
     }
 
     fn alloc_reg(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
+        if let Some(r) = self.free_reg(avoid_mask) {
+            return Ok(r);
+        }
+        self.spill_reg(avoid_mask, line)
+    }
+
+    fn free_reg(&self, avoid_mask: u64) -> Option<u8> {
         let avoid = avoid_mask | self.reserved_mask;
         let dead = self.pending_dead_mask();
         // Prefer high registers (r48..r59) then r7..r15 then r0..r6 so r0..r6 stay
@@ -1235,34 +1244,26 @@ impl<'a> GenEmitter<'a> {
                     && (strict & (1u64 << r)) == 0
                     && quad_partial(r)
                 {
-                    return Ok(r);
+                    return Some(r);
                 }
             }
             for &r in self.pool().iter().rev() {
                 if self.owner[usize::from(r)].is_none() && (strict & (1u64 << r)) == 0 {
-                    return Ok(r);
+                    return Some(r);
                 }
             }
         }
         for &r in self.pool().iter().rev() {
             if self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0 && quad_partial(r)
             {
-                return Ok(r);
+                return Some(r);
             }
         }
-        for &r in self.pool().iter().rev() {
-            if self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0 {
-                return Ok(r);
-            }
-        }
-        Err(error(
-            line,
-            if self.wide_regs {
-                "register pressure exceeds 60-register general limit"
-            } else {
-                "register pressure exceeds 28-register general limit"
-            },
-        ))
+        self.pool()
+            .iter()
+            .rev()
+            .copied()
+            .find(|&r| self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0)
     }
 
     fn alloc_temp(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
@@ -1296,6 +1297,9 @@ impl<'a> GenEmitter<'a> {
             self.rem_uses[node] -= 1;
             if self.rem_uses[node] == 0 {
                 self.free_node(node);
+                if let Some(spills) = &mut self.spills {
+                    spills.release(node);
+                }
             }
         }
     }
@@ -2162,6 +2166,16 @@ impl<'a> GenEmitter<'a> {
         }
         let expr = self.shader.nodes[node];
         let line = self.shader.lines[node];
+        if let Some(offset) = self.spills.as_ref().and_then(|s| s.offset(node)) {
+            let reg = self.alloc_reg(pinned, line)?;
+            self.emit(Op::ThreadLocal {
+                reg,
+                offset,
+                store: false,
+            })?;
+            self.bind_node(node, reg);
+            return Ok((reg, false));
+        }
         match expr {
             Expr::Literal(_, bits) => {
                 let r = self.alloc_temp(pinned, line)?;
@@ -3756,10 +3770,10 @@ impl<'a> GenEmitter<'a> {
         }
 
         // Release temp regs after emit; pick `dst` outside `cur_pin` (or reuse a dying non-temp src).
-        let dst = match self.alloc_reg(cur_pin, line) {
-            Ok(r) => r,
-            Err(_) => {
-                // If all 28 regs are occupied, reuse a source register whose last use is here.
+        let dst = match self.free_reg(cur_pin) {
+            Some(r) => r,
+            None => {
+                // Prefer a dying source over evicting a live register.
                 let mut reuse = None;
                 for k in 0..nsrcs {
                     let s = srcs[k];
@@ -3773,18 +3787,14 @@ impl<'a> GenEmitter<'a> {
                         break;
                     }
                 }
-                let (r, dying) = reuse.ok_or(error(
-                    line,
-                    if self.wide_regs {
-                        "register pressure exceeds 60-register limit"
-                    } else {
-                        "register pressure exceeds 28-register limit"
-                    },
-                ))?;
-                // Pre-free dying source so `bind_node` owns `r` cleanly.
-                self.owner[usize::from(r)] = None;
-                self.node_reg[dying] = None;
-                r
+                if let Some((r, dying)) = reuse {
+                    // Pre-free dying source so `bind_node` owns `r` cleanly.
+                    self.owner[usize::from(r)] = None;
+                    self.node_reg[dying] = None;
+                    r
+                } else {
+                    self.spill_reg(cur_pin, line)?
+                }
             }
         };
 
@@ -4435,6 +4445,7 @@ fn build_general_stage(
             rem_uses: rem_uses.clone(),
             node_reg: vec![None; n],
             owner: [None; 64],
+            spills: None,
             reserved_mask: if plan.needs_frag_pos { 1u64 << 59 } else { 0 },
             frag_coord_y_slot,
             attr_done: [false; 8],
@@ -4756,6 +4767,7 @@ fn build_general_stage(
                 frag_coord_y_slot,
                 vs_wide_regs: false,
                 fs_wide_regs: enc.wide_regs,
+                tls_per_thread: enc.tls_per_thread,
                 writes_depth: shader.frag_depth.is_some(),
                 reads_tile: emitter.any_tile_load,
             }
@@ -4818,6 +4830,7 @@ fn build_general_idvs(
             rem_uses: pos_rem_base.clone(),
             node_reg: vec![None; n],
             owner: [None; 64],
+            spills: None,
             reserved_mask: (1u64 << 58) | (1u64 << 59),
             frag_coord_y_slot: None,
             attr_done: [false; 8],
@@ -4941,6 +4954,7 @@ fn build_general_idvs(
             rem_uses: var_rem_base.clone(),
             node_reg: vec![None; n],
             owner: [None; 64],
+            spills: None,
             reserved_mask: 0,
             frag_coord_y_slot: None,
             attr_done: [false; 8],

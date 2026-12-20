@@ -55,13 +55,15 @@ pub(super) fn builtin(name: &str) -> bool {
 }
 
 impl Reader<'_> {
-    pub(super) fn assign_local(&mut self, locals: &[bool; MAX_NAMES]) -> Result<bool> {
+    pub(super) fn assign_local(&mut self, locals: Option<&[bool; MAX_NAMES]>) -> Result<bool> {
         let token = self.p.current();
         let Some(index) = self
             .names
             .iter()
             .rposition(|(name, _)| *name == token.text)
-            .filter(|&index| locals[index])
+            .filter(|&index| {
+                locals.map_or_else(|| self.general_locals[index], |flags| flags[index])
+            })
         else {
             return Ok(false);
         };

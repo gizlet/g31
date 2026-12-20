@@ -601,6 +601,7 @@ impl Device {
             || frames.len() > 24
             || dst.bgra
             || program.four_attributes().is_none()
+            || program.fragment_config().tls_per_thread != 0
             || program.output_mask() != 1
             || program.needs_sampled_image()
             || program.may_discard()
@@ -1124,6 +1125,7 @@ impl Device {
                     if !(2..=MAX_PACKED_TRIANGLES).contains(&n)
                         || uv.len() != n
                         || uniforms.len() != program.uniform_words()
+                        || program.fragment_config().tls_per_thread != 0
                         || program.position_components() != 2
                         || program.uv_attribute().is_none()
                         || program.color_attribute().is_some()
@@ -1780,6 +1782,7 @@ impl Device {
     ) -> io::Result<Option<Fence>> {
         if super::strict_audit()
             || self.1.trace.is_some()
+            || program.fragment_config().tls_per_thread != 0
             || uniforms.len() != program.uniform_words()
         {
             return Ok(None);
@@ -2424,8 +2427,13 @@ pub(super) fn acquire_tiled<'a>(
     let cacheable = fast
         || !ordered
         || (ordered_plan(plan) && device.1.pool.as_ref().is_some_and(|pool| pool.ordered));
+    let base = plan.draws.len() * GEOMETRY_BYTES;
+    let used = base
+        .checked_add(plan.aux_bytes(base))
+        .and_then(|n| u32::try_from(n).ok())
+        .ok_or_else(|| invalid("partition geometry allocation overflow"))?;
     let sizes = Lengths {
-        geometry: (plan.draws.len() * GEOMETRY_BYTES) as u32,
+        geometry: plan.tls.map_or(used, super::tls::Layout::allocation),
         fragment: plan.fragment_bytes() as u32 * bands,
         heap: plan.heap_bytes()?,
         ordered,

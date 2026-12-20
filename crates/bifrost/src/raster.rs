@@ -59,6 +59,9 @@ pub struct FragmentConfig {
     pub vs_wide_regs: bool,
     /// Use Bifrost v7 64-register-per-thread mode (`0 << 12`) for the fragment stage.
     pub fs_wide_regs: bool,
+    /// Per-invocation TL byte extent computed from the fragment binary.
+    /// Linux rounds and allocates this separately from the renderer state.
+    pub tls_per_thread: u32,
     /// Fragment shader writes `gl_FragDepth` via `ZS_EMIT` (depth source = Shader, force late).
     pub writes_depth: bool,
     /// Fragment shader reads the tilebuffer via `LD_TILE` (`GL_EXT_shader_framebuffer_fetch`).
@@ -95,6 +98,7 @@ impl FragmentConfig {
             && self.frag_coord_y_slot.is_none()
             && !self.vs_wide_regs
             && !self.fs_wide_regs
+            && self.tls_per_thread == 0
             && !self.writes_depth
             && !self.reads_tile
     }
@@ -658,7 +662,11 @@ fn blends(
 
 // A linked draw uses the separate push banks. Do not repurpose a fixed
 // shader's live color pointer or accept an already patched stale record.
-fn linked_base(b: &[u8; GEOMETRY_BYTES], tls: usize) -> Result<u64, Error> {
+fn linked_base(
+    b: &[u8; GEOMETRY_BYTES],
+    tls: usize,
+    scratch: Option<(crate::Scratch, u64)>,
+) -> Result<u64, Error> {
     let field = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let base = field(120)
         .checked_sub(VS as u64)
@@ -681,9 +689,14 @@ fn linked_base(b: &[u8; GEOMETRY_BYTES], tls: usize) -> Result<u64, Error> {
     {
         return Err(Error::InvalidAddress);
     }
-    let mut no_scratch = [0u8; 32];
-    word(&mut no_scratch, 4, 31);
-    if b[tls..tls + 32] != no_scratch {
+    let expected = if let Some((scratch, base)) = scratch {
+        scratch.encode(base, 0)?
+    } else {
+        let mut empty = [0u8; 32];
+        word(&mut empty, 4, 31);
+        empty
+    };
+    if b[tls..tls + 32] != expected {
         return Err(Error::InvalidScratch);
     }
     Ok(base)
@@ -866,7 +879,7 @@ impl RasterState {
         links: &Links,
         rg16f_mask: u8,
     ) -> Result<(), Error> {
-        let base = linked_base(b, TLS)?;
+        let base = linked_base(b, TLS, None)?;
         let descriptors = blends(
             colors,
             self.alpha_to_one && self.multisample && sample_pattern(b) == 2,
@@ -936,7 +949,27 @@ impl RasterState {
         links: &Links,
         rg16f_mask: u8,
     ) -> Result<(), Error> {
-        linked_base(b, MRT_TLS)?;
+        self.validate_mrt_storage(b, colors, links, rg16f_mask, None, None)
+    }
+    /// Validate both the optional external VS push and the exact fragment
+    /// scratch descriptor against independently planned resources.
+    pub fn validate_mrt_storage(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        colors: &[Option<ColorState>],
+        links: &Links,
+        rg16f_mask: u8,
+        vs_push: Option<u64>,
+        scratch: Option<(crate::Scratch, u64)>,
+    ) -> Result<(), Error> {
+        let original;
+        let b = if let Some(push) = vs_push {
+            original = primitive::original_push(b, push)?;
+            &original
+        } else {
+            b
+        };
+        linked_base(b, MRT_TLS, scratch)?;
         let descriptors = blends(
             colors,
             self.alpha_to_one && self.multisample && b[546] & 1 != 0,

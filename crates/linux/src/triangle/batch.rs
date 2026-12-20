@@ -18,6 +18,7 @@ pub use packed::{
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
 mod tiles;
+mod tls;
 pub(super) use tiles::OpaqueBands;
 
 /// The tiler builds a single polygon list before any JS0 band runs.
@@ -70,7 +71,7 @@ pub(super) fn use_idvs(program: &Program, cull: bool) -> bool {
     // Without face culling, nearly all on-screen vertices survive into the
     // varying shader; non-IDVS overlaps vertex job i+1 with tiler job i and
     // avoids split-shader transform/dispatch overhead (both small and heavy VS).
-    if !cull {
+    if !cull || program.fragment_config().tls_per_thread != 0 {
         return false;
     }
     let Some((pos, _)) = program.idvs_entries() else {
@@ -100,6 +101,7 @@ pub struct BatchDraw<'a> {
 }
 
 struct Plan<'a> {
+    tls: Option<tls::Layout>,
     forward: forward::Policy,
     packed: Option<&'a packed::Lists>,
     fs_waits: &'a [&'a Fence],
@@ -479,6 +481,7 @@ impl<'a> Plan<'a> {
         textures.resize(draws.len(), None);
         states.resize(draws.len(), RasterState::default());
         Ok(Self {
+            tls: None,
             forward: Default::default(),
             packed: None,
             fs_waits: &[],
@@ -788,6 +791,7 @@ impl<'a> Plan<'a> {
             if i > 0
                 && !strict_audit()
                 && !wants_idvs
+                && item.program.fragment_config().tls_per_thread == 0
                 && item.program.is_general()
                 && let Some(lists) = self.packed
                 && self.mrt.is_none()
@@ -2903,12 +2907,13 @@ impl<'a> Plan<'a> {
                     .checked_add(offset.into())
                     .ok_or_else(|| invalid("invalid indirect VS push VA"))?;
                 self.states[i]
-                    .validate_mrt_linked_with_push_formats(
+                    .validate_mrt_storage(
                         geometry,
                         &mrt.routes[i][..mrt.frame.count],
                         &links,
-                        push,
                         mrt.frame.rg16f_mask(),
+                        Some(push),
+                        self.tls_for(i, mappings[0])?,
                     )
                     .map_err(io::Error::other)?;
                 self.states[i]
@@ -2921,11 +2926,13 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             } else if let Some(mrt) = self.mrt {
                 self.states[i]
-                    .validate_mrt_linked_formats(
+                    .validate_mrt_storage(
                         geometry,
                         &mrt.routes[i][..mrt.frame.count],
                         &links,
                         mrt.frame.rg16f_mask(),
+                        None,
+                        self.tls_for(i, mappings[0])?,
                     )
                     .map_err(io::Error::other)?;
             } else {
@@ -2991,7 +2998,7 @@ impl<'a> Plan<'a> {
                 programmable: self.states[i].programmable_point_size,
             });
         }
-        batch_graph(
+        let (space, mut vertex, mut fragment) = batch_graph(
             mappings,
             &records,
             (offset, fragment),
@@ -3004,7 +3011,9 @@ impl<'a> Plan<'a> {
             self.texture_features,
             self.suballocated,
             self.forward.bands.is_some(),
-        )
+        )?;
+        self.reference_tls(image, mappings[0], &mut vertex, &mut fragment)?;
+        Ok((space, vertex, fragment))
     }
     fn fragment_bytes(&self) -> usize {
         CLEAR_BYTES
@@ -3053,6 +3062,7 @@ impl Device {
         plan.textures
             .fill(texture.map(|t| TextureInfo::probe(t.mapping())));
         plan.link_blends()?;
+        plan.prepare_tls(self.info())?;
         self.execute(&plan, dst, inputs, texture.as_slice(), None, None)
     }
 
@@ -3318,6 +3328,7 @@ impl Device {
                 .retain(|source| !source.shares_image(dst));
         }
         plan.link_blends()?;
+        plan.prepare_tls(self.info())?;
         if external.is_some()
             || (plan.mrt.is_some() && strict_audit())
             || plan.stream.is_some()
@@ -3389,6 +3400,7 @@ impl Device {
             .checked_add(aux_bytes)
             .ok_or_else(|| invalid("geometry allocation overflow"))?;
         let size = u32::try_from(bytes).map_err(|_| invalid("geometry allocation overflow"))?;
+        let size = plan.tls.map_or(size, tls::Layout::allocation);
         let pool::Scratch {
             mut geometry,
             fragment,
@@ -3435,6 +3447,7 @@ impl Device {
             }
         }
         let direct_fast = !strict_audit()
+            && plan.tls.is_none()
             && external.is_none()
             && plan.mrt.is_none()
             && plan.stream.is_none()
@@ -3677,6 +3690,7 @@ impl Device {
         )?;
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);
         let mut patches = indirect::Jobs::prepare(self, plan, &mut image, mappings[0])?;
+        plan.bind_tls(&mut image, mappings[0])?;
         let fast_path = !strict_audit() && external.is_none() && patches.is_none();
         if fast_path {
             let crc_key = depth.and_then(|z| {
@@ -4424,6 +4438,7 @@ mod tests {
     mod polygon;
     mod primitives;
     mod sampled_vulkan;
+    pub(super) mod spill;
     mod texels;
     mod threaded;
     use crate::triangle::{INPUT, gradient, ptr};
