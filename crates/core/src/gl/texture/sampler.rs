@@ -141,6 +141,7 @@ impl Sampling {
             border: self.border.normalized(),
             swizzle: [0, 1, 2, 3],
             max_anisotropy: self.max_anisotropy.clamp(1.0, 16.0).round() as u8,
+            ..SamplerParams::default()
         })
     }
 }

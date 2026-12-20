@@ -316,6 +316,8 @@ pub(super) enum TextureSource {
     Levels(Mapping, Format),
     /// Layer-major 2D array (`1..=MAX_MIPS` layers, single mip level 0 per layer).
     Array(Option<Mapping>, Format, u16),
+    /// Linear volume. A single surface describes all Z slices at level zero.
+    Volume(Option<Mapping>, Format, u16),
     /// Private RGBA8 mip chain. A separate descriptor holds the original mapping.
     UTiled(Option<Mapping>),
     /// Private AFBC Tiled (YTR) RGBA8 mip chain starting at `UTILED_PIXELS`.
@@ -395,6 +397,7 @@ impl TextureInfo {
             TextureSource::Inline(format)
             | TextureSource::Levels(_, format)
             | TextureSource::Array(_, format, _)
+            | TextureSource::Volume(_, format, _)
             | TextureSource::Mips(_, format, _) => format,
             TextureSource::UTiled(_) | TextureSource::Afbc(_) => Format::Rgba8,
             TextureSource::Plane(p) => p.format,
@@ -412,7 +415,10 @@ impl TextureInfo {
             TextureSource::Levels(m, _)
             | TextureSource::Mips(m, _, _)
             | TextureSource::Texels(m, ..) => Some(m),
-            TextureSource::Array(m, _, _) | TextureSource::UTiled(m) | TextureSource::Afbc(m) => m,
+            TextureSource::Array(m, _, _)
+            | TextureSource::Volume(m, _, _)
+            | TextureSource::UTiled(m)
+            | TextureSource::Afbc(m) => m,
             TextureSource::Inline(_) => None,
         }
     }
@@ -438,6 +444,9 @@ impl TextureInfo {
             TextureSource::Inline(format) => TextureSource::Levels(self.mapping, format),
             TextureSource::Array(None, format, layers) => {
                 TextureSource::Array(Some(self.mapping), format, layers)
+            }
+            TextureSource::Volume(None, format, depth) => {
+                TextureSource::Volume(Some(self.mapping), format, depth)
             }
             TextureSource::UTiled(None) => TextureSource::UTiled(Some(self.mapping)),
             TextureSource::Afbc(None) => TextureSource::Afbc(Some(self.mapping)),
@@ -512,7 +521,13 @@ impl TextureInfo {
         if strides as u32 != pitch || strides >> 32 != bytes {
             return Err(invalid("texture surface row or layer stride mismatch"));
         }
-        Ok((tagged & !63, bytes))
+        // The stride in the descriptor is for one slice. Keep every slice
+        // resident in the JS1 and JS0 graphs, including padding on the last row.
+        let depth = match self.source {
+            TextureSource::Volume(_, _, d) => u64::from(d),
+            _ => 1,
+        };
+        Ok((tagged & !63, bytes * depth))
     }
 
     pub fn descriptor(self) -> io::Result<[u8; TEXTURE_BYTES]> {
@@ -526,31 +541,37 @@ impl TextureInfo {
         let format = self.format()?;
         let tiled = matches!(self.source, TextureSource::UTiled(_));
         let afbc = matches!(self.source, TextureSource::Afbc(_));
-        let allocation = if let TextureSource::Array(_, _, n) = self.source {
-            if count != 1 || n == 0 || usize::from(n) > MAX_MIPS {
-                return Err(invalid("invalid 2D array texture layout"));
-            }
-            let lvl = upload::layout(self.size, 0, format)?;
-            (sampled::PIXELS as u32)
-                .checked_add(
-                    lvl.bytes
-                        .checked_mul(u32::from(n))
-                        .ok_or_else(|| invalid("array storage overflow"))?,
-                )
-                .ok_or_else(|| invalid("array storage overflow"))?
-        } else if tiled {
-            if self.clamped {
-                return Err(invalid("invalid tiled upload interpretation"));
-            }
-            utiled_texture_bytes(self.size, count)?
-        } else if afbc {
-            if self.clamped {
-                return Err(invalid("invalid AFBC upload interpretation"));
-            }
-            utiled::afbc_texture_bytes(self.size, count)?
-        } else {
-            upload::chain_size(self.size, count, self.sampler, self.clamped, format)?
-        };
+        let allocation =
+            if let TextureSource::Array(_, _, n) | TextureSource::Volume(_, _, n) = self.source {
+                let limit = if matches!(self.source, TextureSource::Volume(..)) {
+                    2048
+                } else {
+                    MAX_MIPS
+                };
+                if count != 1 || n == 0 || usize::from(n) > limit {
+                    return Err(invalid("invalid layered texture layout"));
+                }
+                let lvl = upload::layout(self.size, 0, format)?;
+                (sampled::PIXELS as u32)
+                    .checked_add(
+                        lvl.bytes
+                            .checked_mul(u32::from(n))
+                            .ok_or_else(|| invalid("array storage overflow"))?,
+                    )
+                    .ok_or_else(|| invalid("array storage overflow"))?
+            } else if tiled {
+                if self.clamped {
+                    return Err(invalid("invalid tiled upload interpretation"));
+                }
+                utiled_texture_bytes(self.size, count)?
+            } else if afbc {
+                if self.clamped {
+                    return Err(invalid("invalid AFBC upload interpretation"));
+                }
+                utiled::afbc_texture_bytes(self.size, count)?
+            } else {
+                upload::chain_size(self.size, count, self.sampler, self.clamped, format)?
+            };
         if self.mapping.size < TEXTURE_BYTES as u64 || self.plane().is_some() && count != 1 {
             return Err(invalid(
                 "expected one external level and a complete descriptor",
@@ -605,6 +626,28 @@ impl TextureInfo {
                     },
                 };
             }
+        } else if let TextureSource::Volume(_, _, depth) = self.source {
+            let upload = self.separate_storage().unwrap_or(self.mapping);
+            if upload.size < u64::from(allocation) {
+                return Err(invalid("incomplete volume storage"));
+            }
+            let lvl = upload::layout(self.size, 0, format)?;
+            let surface = Surface {
+                gpu: upload
+                    .gpu_va
+                    .checked_add(sampled::PIXELS as u64)
+                    .ok_or_else(|| invalid("volume address overflow"))?,
+                bytes: u64::from(lvl.bytes) * u64::from(depth),
+                layout: Layout::Linear { pitch: lvl.pitch },
+            };
+            return Texture2D {
+                size: self.size,
+                format,
+                srgb: self.srgb,
+                mips: &[surface],
+            }
+            .encode_volume_with_features(gpu, self.sampler, self.params, features, depth)
+            .map_err(io::Error::other);
         } else if let TextureSource::Array(_, _, n) = self.source {
             let upload = self.separate_storage().unwrap_or(self.mapping);
             if upload.size < u64::from(allocation) {
@@ -806,6 +849,42 @@ impl Device {
         if layers.is_empty() || layers.len() > MAX_MIPS {
             return Err(invalid("unsupported 2D array layer count"));
         }
+        let source = TextureSource::Array(None, format, layers.len() as u16);
+        self.upload_slices(size, layers, sampler, params, source, srgb)
+    }
+
+    /// A volume is one linear surface with continuous Z coordinates. Keep
+    /// slices adjacent at the padded row pitch, even with a single slice.
+    pub fn upload_volume_with_format(
+        &self,
+        size: [u32; 2],
+        slices: &[&[u8]],
+        sampler: Sampler,
+        params: SamplerParams,
+        format: Format,
+        srgb: bool,
+    ) -> io::Result<SampledImage> {
+        if !(1..=2048).contains(&slices.len()) || matches!(format, Format::Block(_) | Format::Z24X8)
+        {
+            return Err(invalid("unsupported volume format or depth"));
+        }
+        let source = TextureSource::Volume(None, format, slices.len() as u16);
+        self.upload_slices(size, slices, sampler, params, source, srgb)
+    }
+
+    fn upload_slices(
+        &self,
+        size: [u32; 2],
+        layers: &[&[u8]],
+        sampler: Sampler,
+        params: SamplerParams,
+        source: TextureSource,
+        srgb: bool,
+    ) -> io::Result<SampledImage> {
+        let format = match source {
+            TextureSource::Array(_, format, _) | TextureSource::Volume(_, format, _) => format,
+            _ => return Err(invalid("expected a layered texture")),
+        };
         upload::available(self.info(), format, srgb, sampler)?;
         params
             .validate()
@@ -835,7 +914,7 @@ impl Device {
             srgb,
             sampler,
             params,
-            source: TextureSource::Array(None, format, layers.len() as u16),
+            source,
         };
         let desc = info.descriptor_with_features(self.info().texture_features)?;
         let mut staging = vec![0u8; total_bytes as usize];
@@ -1192,6 +1271,49 @@ mod tests {
     };
     fn read(b: &[u8], at: usize) -> u32 {
         u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
+    }
+
+    #[test]
+    fn volume_rebinding_preserves_one_pointer_and_the_full_padded_span() {
+        let extent = [7, 3];
+        let bytes = 64 * 3 * 16;
+        let volume = TextureInfo {
+            size: extent,
+            source: TextureSource::Volume(None, Format::Rgba8, 16),
+            clamped: true,
+            ..TextureInfo::probe(SRC)
+        };
+        let d = volume.descriptor().unwrap();
+        let ptr = SRC.gpu_va + sampled::PIXELS as u64;
+        assert_eq!(volume.layers(), 1);
+        assert_eq!(read(&d, 64), ptr as u32);
+        assert_eq!((read(&d, 72), read(&d, 76)), (64, 192));
+        assert_eq!(
+            volume.mip_span(0, ptr, (192 << 32) | 64).unwrap(),
+            (ptr, bytes)
+        );
+        assert!(volume.mip_span(0, ptr, (bytes << 32) | 64).is_err());
+        assert!(volume.mip_span(1, ptr, (192 << 32) | 64).is_err());
+        let rebound = volume.rebound(
+            BO,
+            Sampler::NEAREST,
+            SamplerParams {
+                wrap_r: Wrap::Repeat,
+                ..Default::default()
+            },
+        );
+        assert_eq!(rebound.separate_storage(), Some(SRC));
+        let desc = rebound.descriptor().unwrap();
+        assert_eq!(desc[64..], d[64..]);
+        assert_eq!(read(&desc, 32) >> 8 & 15, 8);
+        let short = TextureInfo {
+            mapping: Mapping {
+                size: sampled::PIXELS as u64 + bytes - 1,
+                ..SRC
+            },
+            ..volume
+        };
+        assert!(short.descriptor().is_err());
     }
 
     #[test]

@@ -15,6 +15,22 @@ type Images = [[u8; TEXTURE_BYTES]; 2];
 fn ptr(b: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
 }
+fn surface_table(input: &[u8; TEXTURE_BYTES]) -> Result<(u64, u64), Error> {
+    let levels = 1 + ((ptr(input, 8) >> 16) & 31);
+    let layers = 1 + (ptr(input, 24) & 0xffff);
+    let depth = 1 + ((ptr(input, 24) >> 32) & 0xffff);
+    let surfaces = levels * layers;
+    let address = ptr(input, 16);
+    let valid = match ptr(input, 0) & 0x3ff {
+        0x22 => depth == 1,
+        0x32 => layers == 1 && depth <= 2048,
+        _ => false,
+    };
+    if !valid || surfaces > MAX_MIPS as u64 || address == 0 {
+        return Err(Error::InvalidSampler);
+    }
+    Ok((address, surfaces))
+}
 fn check(g: &Record, base: u64, inputs: &Images) -> Result<(), Error> {
     let limit = end(base, GEOMETRY_BYTES as u64, 64)?;
     // The clip / point-size layouts also need CLIP_BUFFERS.
@@ -33,13 +49,7 @@ fn check(g: &Record, base: u64, inputs: &Images) -> Result<(), Error> {
         return Err(Error::InvalidTarget);
     }
     for input in inputs {
-        let levels = 1 + ((ptr(input, 8) >> 16) & 31);
-        let layers = 1 + (ptr(input, 24) & 0xffff);
-        let surfaces = levels.saturating_mul(layers);
-        let address = ptr(input, 16);
-        if ptr(input, 0) & 0x3ff != 0x22 || surfaces > MAX_MIPS as u64 || address == 0 {
-            return Err(Error::InvalidSampler);
-        }
+        let (address, surfaces) = surface_table(input)?;
         let stop = end(address, 16 * surfaces, 16)?;
         if address < limit && base < stop {
             return Err(Error::Overlap);
@@ -102,13 +112,7 @@ pub fn encode_multi_table(
     }
     let mut table = [0u8; MULTI_TABLE_BYTES];
     for (i, input) in inputs.iter().enumerate() {
-        let levels = 1 + ((ptr(input, 8) >> 16) & 31);
-        let layers = 1 + (ptr(input, 24) & 0xffff);
-        let surfaces = levels.saturating_mul(layers);
-        let address = ptr(input, 16);
-        if ptr(input, 0) & 0x3ff != 0x22 || surfaces > MAX_MIPS as u64 || address == 0 {
-            return Err(Error::InvalidSampler);
-        }
+        surface_table(input)?;
         let h = 32 * i;
         let s = 256 + 32 * i;
         table[h..h + 32].copy_from_slice(&input[..32]);

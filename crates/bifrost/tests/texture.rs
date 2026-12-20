@@ -449,3 +449,111 @@ fn two_sampler_headers_are_contiguous_but_keep_independent_mip_tables() {
     jobs.bind_clip_streams(a.geometry, 2).unwrap();
     assert!(pair::bind(&mut jobs.geometry, a.geometry, &tables).is_err());
 }
+
+#[test]
+fn v7_volume_has_one_surface_per_level_and_checks_every_slice() {
+    let levels = [
+        Surface {
+            bytes: 65536,
+            ..LEVEL
+        },
+        Surface {
+            gpu: LEVEL.gpu + 65536,
+            bytes: 16384,
+            ..LEVEL
+        },
+    ];
+    let encode = |mips: &[Surface], depth| {
+        Texture2D {
+            size: [32, 32],
+            format: Format::Rgba8,
+            srgb: false,
+            mips,
+        }
+        .encode_volume_with_features(
+            DESC,
+            Sampler::NEAREST,
+            SamplerParams {
+                wrap_r: Wrap::Repeat,
+                ..Default::default()
+            },
+            [0; 4],
+            depth,
+        )
+    };
+    let b = encode(&levels, 16).unwrap();
+    assert_eq!(word(&b, 0), 0x2ec0_0032);
+    assert_eq!(word(&b, 24), 0);
+    assert_eq!(word(&b, 28), 15);
+    assert_eq!(word(&b, 32) >> 8 & 15, 8);
+    assert_eq!(word(&b, 76), 4096);
+    assert_eq!(word(&b, 92), 2048);
+    assert!(b[96..].iter().all(|&n| n == 0));
+    let mut short = levels;
+    short[1].bytes -= 1;
+    assert_eq!(encode(&short, 16), Err(Error::InvalidAddress));
+    let alias = Texture2D {
+        size: [32, 32],
+        format: Format::Rgba8,
+        srgb: false,
+        mips: &levels,
+    };
+    assert_eq!(
+        alias.encode_volume_with_features(
+            LEVEL.gpu + 4096,
+            Sampler::NEAREST,
+            SamplerParams::default(),
+            [0; 4],
+            16
+        ),
+        Err(Error::Overlap)
+    );
+    assert_eq!(encode(&levels, 0), Err(Error::InvalidExtent));
+    let mut malformed = b;
+    malformed[24] = 1;
+    assert!(pair::encode_multi_table(&[b, malformed]).is_err());
+    let table = pair::encode_multi_table(&[b, b]).unwrap();
+    assert_eq!(table[32..64], b[..32]);
+}
+
+#[test]
+fn shadow_compare_reverses_operands_and_preserves_lod_fields() {
+    use g31_bifrost::raster::Compare::*;
+    let sampler = Sampler {
+        min: Filter::Linear,
+        mag: Filter::Linear,
+        ..Sampler::NEAREST
+    };
+    for (func, encoded) in [
+        (Never, 0),
+        (Less, 4),
+        (Equal, 2),
+        (LessEqual, 6),
+        (Greater, 1),
+        (NotEqual, 5),
+        (GreaterEqual, 3),
+        (Always, 7),
+    ] {
+        let p = SamplerParams {
+            compare: Some(func),
+            ..Default::default()
+        };
+        let b = mip_descriptor(Format::Z24X8, sampler, p).unwrap();
+        assert_eq!(word(&b, 36), encoded << 13);
+        assert_eq!(word(&b, 32) >> 27 & 3, 0);
+        let b = mip_descriptor(
+            Format::Z24X8,
+            Sampler {
+                mip: Some(Filter::Linear),
+                ..sampler
+            },
+            p,
+        )
+        .unwrap();
+        assert_eq!(word(&b, 36), 0x0300_0000 | (encoded << 13));
+        assert_eq!(
+            mip_descriptor(Format::Rgba8, sampler, p),
+            Err(Error::InvalidSampler)
+        );
+    }
+}
