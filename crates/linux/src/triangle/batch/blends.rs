@@ -135,7 +135,7 @@ pub(in crate::triangle) fn validate(
         }
         worst = worst
             .checked_add(blend::MAX_BYTES)
-            .ok_or(invalid("shader size overflow"))?;
+            .ok_or_else(|| invalid("shader size overflow"))?;
         if let crate::BlendMode::Arithmetic(a) = color.blend {
             a.validate()
                 .map_err(|_| invalid("invalid blend constant"))?;
@@ -243,7 +243,7 @@ impl Plan<'_> {
                 .routes
                 .get(index)
                 .copied()
-                .ok_or(invalid("missing MRT routes")),
+                .ok_or_else(|| invalid("missing MRT routes")),
         }
     }
 
@@ -301,7 +301,10 @@ impl Plan<'_> {
         let colors = self.colors(index)?;
         let mut links = [None; 8];
         let mut calls = [None; 8];
-        let pointer = |offset: u64| base.checked_add(offset).ok_or(invalid("blend PC overflow"));
+        let pointer = |offset: u64| {
+            base.checked_add(offset)
+                .ok_or_else(|| invalid("blend PC overflow"))
+        };
         for (slot, entry) in colors.into_iter().enumerate() {
             let Some(color) = entry.filter(|c| c.needs_shader()) else {
                 continue;
@@ -311,14 +314,14 @@ impl Plan<'_> {
                 .blends
                 .kernels
                 .get(&key)
-                .ok_or(invalid("missing linked blend shader"))?;
+                .ok_or_else(|| invalid("missing linked blend shader"))?;
             let next = program.blend_return(slot);
             let return_pc = if next == 0 {
                 0
             } else {
                 let off = self.offsets[index]
                     .checked_add(next as u64)
-                    .ok_or(invalid("blend return overflow"))?;
+                    .ok_or_else(|| invalid("blend return overflow"))?;
                 pointer(off)?
             };
             links[slot] = Some(BlendLink {
@@ -342,7 +345,7 @@ impl Plan<'_> {
             let start = usize::try_from(offset).map_err(io::Error::other)?;
             let stop = start
                 .checked_add(bytes.len())
-                .ok_or(invalid("program end overflow"))?;
+                .ok_or_else(|| invalid("program end overflow"))?;
             if start > end
                 || !start.is_multiple_of(CLAUSE)
                 || self.code.get(start..stop) != Some(bytes)

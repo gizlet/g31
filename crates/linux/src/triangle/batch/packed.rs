@@ -471,7 +471,7 @@ impl Block {
     }
     fn arena(self, base: u64) -> io::Result<u64> {
         base.checked_add(self.start as u64)
-            .ok_or(invalid("packed storage address overflow"))
+            .ok_or_else(|| invalid("packed storage address overflow"))
     }
     pub(super) fn bind(
         self,
@@ -488,7 +488,8 @@ impl Block {
                 let outputs_va = inputs_va + layout.input_bytes().next_multiple_of(64) as u64;
                 (inputs_va, outputs_va)
             } else {
-                let inputs_va = external_va.ok_or(invalid("missing general mesh GPU buffer"))?;
+                let inputs_va =
+                    external_va.ok_or_else(|| invalid("missing general mesh GPU buffer"))?;
                 (inputs_va, self.arena(base)?)
             };
             if !super::strict_audit()
@@ -539,7 +540,7 @@ impl Block {
     ) -> io::Result<()> {
         let geometry = base
             .checked_add((index * GEOMETRY_BYTES) as u64)
-            .ok_or(invalid("packed job address overflow"))?;
+            .ok_or_else(|| invalid("packed job address overflow"))?;
         if let Some(layout) = self.native {
             return layout
                 .validate_staged(
@@ -777,7 +778,7 @@ impl Lists {
         self.blocks
             .get(i)
             .copied()
-            .ok_or(invalid("missing packed draw"))
+            .ok_or_else(|| invalid("missing packed draw"))
     }
 }
 
@@ -1124,7 +1125,9 @@ fn pack<'a>(
         for (&group, &n) in groups.iter().zip(sizes) {
             let mut index = 0;
             while index < n {
-                let block = remaining.next().ok_or(invalid("missing packed block"))?;
+                let block = remaining
+                    .next()
+                    .ok_or_else(|| invalid("missing packed block"))?;
                 if block.general_mesh.is_some() {
                     break;
                 }

@@ -20,7 +20,9 @@ impl Block {
         geom: Mapping,
         next: &mut usize,
     ) -> io::Result<Streams> {
-        let p = record.program.ok_or(invalid("missing packed shader"))?;
+        let p = record
+            .program
+            .ok_or_else(|| invalid("missing packed shader"))?;
         if !compatible(p)
             || Inputs::for_program(p) != Some(self.inputs)
             || self.inputs.streams() != p.interpolator_count()
@@ -55,11 +57,11 @@ impl Block {
         let position = self
             .start
             .checked_add(input_bytes.next_multiple_of(64))
-            .ok_or(invalid("packed input overflow"))?;
+            .ok_or_else(|| invalid("packed input overflow"))?;
         let end = position
             .checked_add((1 + p.interpolator_count()) * length.next_multiple_of(64))
             .filter(|end| *end <= LIMIT && *end as u64 <= geom.size)
-            .ok_or(invalid("truncated packed geometry"))?;
+            .ok_or_else(|| invalid("truncated packed geometry"))?;
         if end - self.start != layout.bytes() {
             return Err(invalid("packed draw layout mismatch"));
         }

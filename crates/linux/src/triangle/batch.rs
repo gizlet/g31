@@ -564,7 +564,9 @@ impl<'a> Plan<'a> {
         }
         let start = stream.first_application_draw();
         let draws = &self.draws[start..];
-        let first = draws.first().ok_or(invalid("empty vertex stream"))?;
+        let first = draws
+            .first()
+            .ok_or_else(|| invalid("empty vertex stream"))?;
         if draws
             .iter()
             .any(|draw| !std::ptr::eq(draw.program, first.program))
@@ -576,7 +578,7 @@ impl<'a> Plan<'a> {
         }
         let values = stream
             .draw
-            .ok_or(invalid("missing vertex draw parameters"))?;
+            .ok_or_else(|| invalid("missing vertex draw parameters"))?;
         let words = first
             .program
             .push_for_draw(first.triangle.size, values)
@@ -601,9 +603,12 @@ impl<'a> Plan<'a> {
 
     fn heap_bytes(&self) -> io::Result<u32> {
         if self.forward.bands.is_some() {
-            let first = self.draws.first().ok_or(invalid("empty row pass"))?;
+            let first = self
+                .draws
+                .first()
+                .ok_or_else(|| invalid("empty row pass"))?;
             return band_heap_bytes(first.triangle.size, self.draws.len())
-                .ok_or(invalid("row pass exceeds the tiler heap limit"));
+                .ok_or_else(|| invalid("row pass exceeds the tiler heap limit"));
         }
         let Some(lists) = self.packed else {
             return Ok(HEAP_BYTES);
@@ -691,7 +696,7 @@ impl<'a> Plan<'a> {
             target: addresses
                 .target
                 .checked_add(u64::from(self.output_offset))
-                .ok_or(invalid("output address overflow"))?,
+                .ok_or_else(|| invalid("output address overflow"))?,
             ..addresses
         };
         let base_bytes = match self.packed {
@@ -734,7 +739,7 @@ impl<'a> Plan<'a> {
             let geometry = addresses
                 .geometry
                 .checked_add((i * GEOMETRY_BYTES) as u64)
-                .ok_or(invalid("job address overflow"))?;
+                .ok_or_else(|| invalid("job address overflow"))?;
             let same_base_state = |a: &RasterState, b: &RasterState| -> bool {
                 a.primitive == g31_bifrost::raster::Primitive::Triangles
                     && b.primitive == g31_bifrost::raster::Primitive::Triangles
@@ -849,7 +854,7 @@ impl<'a> Plan<'a> {
                         .map_err(io::Error::other)?;
                 }
                 if program.uses_uniform_buffer() {
-                    let off = ubuf_offs[i].ok_or(invalid("missing uniform buffer slot"))?;
+                    let off = ubuf_offs[i].ok_or_else(|| invalid("missing uniform buffer slot"))?;
                     let rel = off - base_bytes;
                     let nbytes = item.uniforms.len() * 4;
                     // SAFETY: little-endian AArch64/x86_64; aux has exact reserved capacity.
@@ -864,7 +869,7 @@ impl<'a> Plan<'a> {
                     let ubuf_va = addresses
                         .geometry
                         .checked_add(off as u64)
-                        .ok_or(invalid("uniform buffer address overflow"))?;
+                        .ok_or_else(|| invalid("uniform buffer address overflow"))?;
                     let mut vs_buf = [0u32; 64];
                     let mut fs_buf = [0u32; 64];
                     let vs_len = program
@@ -942,7 +947,7 @@ impl<'a> Plan<'a> {
                         multi_table_offs[i] = multi_table_offs[prev_idx];
                     } else {
                         let off = tex_table_offs[i]
-                            .ok_or(invalid("missing general sampler table slot"))?;
+                            .ok_or_else(|| invalid("missing general sampler table slot"))?;
                         let descs =
                             super::raster::pair::multi_descriptors(views, self.texture_features)?;
                         let table = g31_bifrost::texture::pair::encode_multi_table(&descs)
@@ -954,7 +959,7 @@ impl<'a> Plan<'a> {
                         let table_va = addresses
                             .geometry
                             .checked_add(off as u64)
-                            .ok_or(invalid("sampler table address overflow"))?;
+                            .ok_or_else(|| invalid("sampler table address overflow"))?;
                         g31_bifrost::texture::pair::bind_multi_table(cloned, table_va, descs.len())
                             .map_err(io::Error::other)?;
                     }
@@ -1123,7 +1128,7 @@ impl<'a> Plan<'a> {
                 addresses
                     .geometry
                     .checked_add(off as u64)
-                    .ok_or(invalid("uniform buffer address overflow"))?
+                    .ok_or_else(|| invalid("uniform buffer address overflow"))?
             } else {
                 0
             };
@@ -1263,7 +1268,7 @@ impl<'a> Plan<'a> {
             let code = addresses
                 .code
                 .checked_add(self.offsets[i])
-                .ok_or(invalid("code address overflow"))?;
+                .ok_or_else(|| invalid("code address overflow"))?;
             let stages = triangle::Stages {
                 code: item.program.code(),
                 fragment_entry: item.program.fragment_entry(),
@@ -1436,7 +1441,7 @@ impl<'a> Plan<'a> {
                             .get(i)
                             .copied()
                             .flatten()
-                            .ok_or(invalid("unbound general attributes"))?;
+                            .ok_or_else(|| invalid("unbound general attributes"))?;
                         rows[1..attr_count].copy_from_slice(&attrs[..(attr_count - 1)]);
                     }
                     triangle::bind_general_inputs(geom, geometry, &rows[..attr_count])
@@ -1448,7 +1453,7 @@ impl<'a> Plan<'a> {
                     .get(i)
                     .copied()
                     .flatten()
-                    .ok_or(invalid("unbound additional attributes"))?;
+                    .ok_or_else(|| invalid("unbound additional attributes"))?;
                 if self.stream.is_some() || polygon.is_some() {
                     return Err(invalid("conflicting four-attribute fetches"));
                 }
@@ -1467,12 +1472,13 @@ impl<'a> Plan<'a> {
             if let Some(view) = texels {
                 let slot = program
                     .texel_count_slot()
-                    .ok_or(invalid("missing buffer size push"))?;
+                    .ok_or_else(|| invalid("missing buffer size push"))?;
                 view.bind(geom, geometry, slot).map_err(io::Error::other)?;
             } else if program.is_general()
                 && let Some(views) = multi_views
             {
-                let off = tex_table_offs[i].ok_or(invalid("missing general sampler table slot"))?;
+                let off = tex_table_offs[i]
+                    .ok_or_else(|| invalid("missing general sampler table slot"))?;
                 let descs = super::raster::pair::multi_descriptors(views, self.texture_features)?;
                 let table = g31_bifrost::texture::pair::encode_multi_table(&descs)
                     .map_err(io::Error::other)?;
@@ -1483,7 +1489,7 @@ impl<'a> Plan<'a> {
                 let table_va = addresses
                     .geometry
                     .checked_add(off as u64)
-                    .ok_or(invalid("sampler table address overflow"))?;
+                    .ok_or_else(|| invalid("sampler table address overflow"))?;
                 g31_bifrost::texture::pair::bind_multi_table(geom, table_va, descs.len())
                     .map_err(io::Error::other)?;
             } else if let Some(&second) = secondary {
@@ -1661,7 +1667,7 @@ impl<'a> Plan<'a> {
             target: addresses
                 .target
                 .checked_add(u64::from(self.output_offset))
-                .ok_or(invalid("output address overflow"))?,
+                .ok_or_else(|| invalid("output address overflow"))?,
             ..addresses
         };
         let count = self.draws.len();
@@ -1772,7 +1778,7 @@ impl<'a> Plan<'a> {
             let geometry = addresses
                 .geometry
                 .checked_add(base_off as u64)
-                .ok_or(invalid("job address overflow"))?;
+                .ok_or_else(|| invalid("job address overflow"))?;
             let same_base_state = |a: &RasterState, b: &RasterState| -> bool {
                 a.primitive == g31_bifrost::raster::Primitive::Triangles
                     && b.primitive == g31_bifrost::raster::Primitive::Triangles
@@ -1910,7 +1916,7 @@ impl<'a> Plan<'a> {
                 let mut vs_push_len = 0usize;
                 let mut fs_push_len = 0usize;
                 if program.uses_uniform_buffer() {
-                    let off = ubuf_offs[i].ok_or(invalid("missing uniform buffer slot"))?;
+                    let off = ubuf_offs[i].ok_or_else(|| invalid("missing uniform buffer slot"))?;
                     let nbytes = item.uniforms.len() * 4;
                     // SAFETY: little-endian AArch64/x86_64; dst_slice has exact reserved size.
                     unsafe {
@@ -1923,7 +1929,7 @@ impl<'a> Plan<'a> {
                     let ubuf_va = addresses
                         .geometry
                         .checked_add(off as u64)
-                        .ok_or(invalid("uniform buffer address overflow"))?;
+                        .ok_or_else(|| invalid("uniform buffer address overflow"))?;
                     let mut vs_buf = [0u32; 64];
                     let mut fs_buf = [0u32; 64];
                     vs_push_len = program
@@ -2010,7 +2016,7 @@ impl<'a> Plan<'a> {
                             rec[360..368].copy_from_slice(&sampler.to_le_bytes());
                         } else {
                             let off = tex_table_offs[i]
-                                .ok_or(invalid("missing general sampler table slot"))?;
+                                .ok_or_else(|| invalid("missing general sampler table slot"))?;
                             let descs = super::raster::pair::multi_descriptors(
                                 views,
                                 self.texture_features,
@@ -2022,7 +2028,7 @@ impl<'a> Plan<'a> {
                             let table_va = addresses
                                 .geometry
                                 .checked_add(off as u64)
-                                .ok_or(invalid("sampler table address overflow"))?;
+                                .ok_or_else(|| invalid("sampler table address overflow"))?;
                             g31_bifrost::texture::pair::bind_multi_table(
                                 &mut rec,
                                 table_va,
@@ -2040,7 +2046,7 @@ impl<'a> Plan<'a> {
                     let code_va = addresses
                         .code
                         .checked_add(self.offsets[i])
-                        .ok_or(invalid("shader code address overflow"))?;
+                        .ok_or_else(|| invalid("shader code address overflow"))?;
                     let (pw, vw) = program.idvs_wide();
                     program
                         .idvs_entries()
@@ -2374,7 +2380,7 @@ impl<'a> Plan<'a> {
                 addresses
                     .geometry
                     .checked_add(off as u64)
-                    .ok_or(invalid("uniform buffer address overflow"))?
+                    .ok_or_else(|| invalid("uniform buffer address overflow"))?
             } else {
                 0
             };
@@ -2506,7 +2512,7 @@ impl<'a> Plan<'a> {
             let code = addresses
                 .code
                 .checked_add(self.offsets[i])
-                .ok_or(invalid("code address overflow"))?;
+                .ok_or_else(|| invalid("code address overflow"))?;
             let stages = triangle::Stages {
                 code: item.program.code(),
                 fragment_entry: item.program.fragment_entry(),
@@ -2623,7 +2629,7 @@ impl<'a> Plan<'a> {
                             .get(i)
                             .copied()
                             .flatten()
-                            .ok_or(invalid("unbound general attributes"))?;
+                            .ok_or_else(|| invalid("unbound general attributes"))?;
                         rows[1..attr_count].copy_from_slice(&attrs[..(attr_count - 1)]);
                     }
                     triangle::bind_general_inputs(geom, geometry, &rows[..attr_count])
@@ -2635,13 +2641,13 @@ impl<'a> Plan<'a> {
                     .get(i)
                     .copied()
                     .flatten()
-                    .ok_or(invalid("unbound additional attributes"))?;
+                    .ok_or_else(|| invalid("unbound additional attributes"))?;
                 triangle::bind_four_inputs(geom, geometry, attrs).map_err(io::Error::other)?;
             }
             if let Some(view) = texels {
                 let slot = program
                     .texel_count_slot()
-                    .ok_or(invalid("missing buffer size push"))?;
+                    .ok_or_else(|| invalid("missing buffer size push"))?;
                 view.bind(geom, geometry, slot).map_err(io::Error::other)?;
             } else if program.is_general()
                 && let Some(views) = multi_views
@@ -2655,8 +2661,8 @@ impl<'a> Plan<'a> {
                     geom[360..368].copy_from_slice(&sampler.to_le_bytes());
                     geom[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
                 } else {
-                    let off =
-                        tex_table_offs[i].ok_or(invalid("missing general sampler table slot"))?;
+                    let off = tex_table_offs[i]
+                        .ok_or_else(|| invalid("missing general sampler table slot"))?;
                     let descs =
                         super::raster::pair::multi_descriptors(views, self.texture_features)?;
                     let table = g31_bifrost::texture::pair::encode_multi_table(&descs)
@@ -2666,7 +2672,7 @@ impl<'a> Plan<'a> {
                     let table_va = addresses
                         .geometry
                         .checked_add(off as u64)
-                        .ok_or(invalid("sampler table address overflow"))?;
+                        .ok_or_else(|| invalid("sampler table address overflow"))?;
                     g31_bifrost::texture::pair::bind_multi_table(geom, table_va, descs.len())
                         .map_err(io::Error::other)?;
                 }
@@ -2845,7 +2851,7 @@ impl<'a> Plan<'a> {
         let address = mappings[0]
             .gpu_va
             .checked_add(triangle::CONTEXT as u64)
-            .ok_or(invalid("tiler context address overflow"))?;
+            .ok_or_else(|| invalid("tiler context address overflow"))?;
         let expected = g31_bifrost::Tiler {
             extent: self.draws[0].triangle.size,
             samples: self.mode.samples(),
@@ -2891,11 +2897,11 @@ impl<'a> Plan<'a> {
             if let Some((bank, offset)) = indirect {
                 let mrt = self
                     .mrt
-                    .ok_or(invalid("indirect draw requires a geometry stream"))?;
+                    .ok_or_else(|| invalid("indirect draw requires a geometry stream"))?;
                 let push = bank
                     .gpu_va
                     .checked_add(offset.into())
-                    .ok_or(invalid("invalid indirect VS push VA"))?;
+                    .ok_or_else(|| invalid("invalid indirect VS push VA"))?;
                 self.states[i]
                     .validate_mrt_linked_with_push_formats(
                         geometry,
@@ -3338,7 +3344,7 @@ impl Device {
             }
             let rows = budget
                 .rows()
-                .ok_or(invalid("invalid retained row budget"))?;
+                .ok_or_else(|| invalid("invalid retained row budget"))?;
             dst.invalidate_crc();
             return self.submit_bands(&plan, rows, dst, &textures, depth.map(|v| v.buffer));
         }
@@ -3364,7 +3370,7 @@ impl Device {
         let span = plan
             .output_bytes
             .checked_mul(u64::from(plan.mode.color_planes()))
-            .ok_or(invalid("color storage size overflow"))?;
+            .ok_or_else(|| invalid("color storage size overflow"))?;
         if dst.is_heap()
             || dst.file_id() != self.id()
             || !plan.output_offset.is_multiple_of(64)
@@ -3381,7 +3387,7 @@ impl Device {
         let aux_bytes = plan.aux_bytes(base_bytes);
         let bytes = base_bytes
             .checked_add(aux_bytes)
-            .ok_or(invalid("geometry allocation overflow"))?;
+            .ok_or_else(|| invalid("geometry allocation overflow"))?;
         let size = u32::try_from(bytes).map_err(|_| invalid("geometry allocation overflow"))?;
         let pool::Scratch {
             mut geometry,
@@ -4144,7 +4150,7 @@ impl Device {
             }
             let writer = external
                 .and_then(|e| e.writer)
-                .ok_or(invalid("missing indirect target lease"))?;
+                .ok_or_else(|| invalid("missing indirect target lease"))?;
             all.extend(std::iter::once(&geometry).chain(bindings));
             all.extend([src.buffer, &fragment, dst]);
             let BatchDispatch::Direct(assembled) = assembled else {
@@ -4214,7 +4220,7 @@ impl Device {
             }
             let pin = external.as_ref().and_then(|p| p.writer.clone());
             let usage = if src.shares_image(dst) {
-                ImageUse::Geometry(pin.ok_or(invalid("missing suballocation writer"))?)
+                ImageUse::Geometry(pin.ok_or_else(|| invalid("missing suballocation writer"))?)
             } else {
                 ImageUse::Vertex(src, pin)
             };

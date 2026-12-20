@@ -651,9 +651,9 @@ impl Device {
             .checked_add(
                 per_out
                     .checked_mul(k)
-                    .ok_or(invalid("mesh output overflow"))?,
+                    .ok_or_else(|| invalid("mesh output overflow"))?,
             )
-            .ok_or(invalid("mesh geometry overflow"))?;
+            .ok_or_else(|| invalid("mesh geometry overflow"))?;
         let geom_u32 = u32::try_from(geom_bytes).map_err(|_| invalid("mesh geometry overflow"))?;
         let upload_u32 = u32::try_from(inputs_off + staged.len())
             .map_err(|_| invalid("mesh upload overflow"))?;
@@ -716,7 +716,7 @@ impl Device {
             .buffer
             .gpu_va()
             .checked_add(u64::from(offset))
-            .ok_or(invalid("output address overflow"))?;
+            .ok_or_else(|| invalid("output address overflow"))?;
         let geom_va = geometry.gpu_va();
         let frag_va = fragment.gpu_va();
         let code_va = code.gpu_va();
@@ -1269,7 +1269,7 @@ impl Device {
             .buffer
             .gpu_va()
             .checked_add(u64::from(offset))
-            .ok_or(invalid("output address overflow"))?;
+            .ok_or_else(|| invalid("output address overflow"))?;
         let geom_va = geometry.gpu_va();
         let frag_va = fragment.gpu_va();
         let code_va = code.gpu_va();
@@ -1865,7 +1865,7 @@ impl Device {
             .buffer
             .gpu_va()
             .checked_add(u64::from(offset))
-            .ok_or(invalid("output address overflow"))?;
+            .ok_or_else(|| invalid("output address overflow"))?;
         let addrs = Addresses {
             geometry: slot.geometry.gpu_va(),
             fragment: slot.fragment.gpu_va(),
