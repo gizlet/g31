@@ -774,7 +774,7 @@ impl RecordedPass {
                     None
                 };
                 let expected = match s.kind {
-                    0 | 4 => vk::ImageViewType::TYPE_2D,
+                    0 | 4 | abi::KIND_INPUT_ATTACHMENT => vk::ImageViewType::TYPE_2D,
                     1 => vk::ImageViewType::TYPE_2D_ARRAY,
                     2 => vk::ImageViewType::CUBE,
                     3 => vk::ImageViewType::TYPE_3D,
