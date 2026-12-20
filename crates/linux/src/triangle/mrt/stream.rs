@@ -338,17 +338,34 @@ impl<'a> Pass<'a> {
             if !(0.0..=1.0).contains(&z.clear_depth) {
                 return Err(invalid("invalid MRT depth clear"));
             }
-            check(
-                device,
-                ColorAttachment {
-                    buffer: z.buffer,
-                    stride: z.stride,
-                    size,
-                    bgra: false,
-                },
-                u64::from(z.offset),
-                mode,
-            )?;
+            if z.format == crate::DepthFormat::D16 {
+                d16::validate(device, z, size, mode)?;
+                if colors
+                    .iter()
+                    .flatten()
+                    .any(|c| c.target.buffer.shares_image(z.buffer))
+                    || ops.iter().any(|op| match op {
+                        MrtOp::Draw { draw, .. } | MrtOp::Expanded { draw, .. } => {
+                            !d16::valid_draw(draw)
+                        }
+                        MrtOp::Clear { clear, .. } => clear.stencil.is_some(),
+                    })
+                {
+                    return Err(invalid("invalid MRT D16 depth or stencil operation"));
+                }
+            } else {
+                check(
+                    device,
+                    ColorAttachment {
+                        buffer: z.buffer,
+                        stride: z.stride,
+                        size,
+                        bgra: false,
+                    },
+                    u64::from(z.offset),
+                    mode,
+                )?;
+            }
         }
         let active = frame.active();
         let budget = Budget {

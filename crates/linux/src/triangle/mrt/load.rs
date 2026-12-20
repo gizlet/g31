@@ -137,7 +137,12 @@ impl Pass<'_> {
     ) -> io::Result<Fence> {
         let dst = self.primary.target;
         let mut frame = self.frame;
-        let needs_snapshot = self.mode != SampleMode::Single || super::super::batch::strict_audit();
+        let needs_snapshot = self.mode != SampleMode::Single
+            || super::super::batch::strict_audit()
+            || (restore
+                && self
+                    .depth
+                    .is_some_and(|z| z.format == crate::DepthFormat::D16));
         let resolved_snap;
         let mut snap_inputs = Vec::new();
         let mut active_wait_fn = fs_wait_fn;
@@ -208,17 +213,34 @@ impl Pass<'_> {
         }
         if restore {
             let z = self.depth.ok_or(invalid("missing MRT depth attachment"))?;
-            loads.restore(
-                None,
-                ColorAttachment {
-                    buffer: z.buffer,
-                    size: dst.size,
-                    stride: z.stride,
-                    bgra: false,
-                },
-                z.offset,
-                false,
-            )?;
+            if z.format == crate::DepthFormat::D16 {
+                let parent;
+                let waits = if let Some(ready) = &loads.previous {
+                    parent = [ready];
+                    &parent[..]
+                } else {
+                    loads.inputs
+                };
+                let (program, image, ready) = d16::restore(d, z, dst.size, waits)?;
+                loads.previous = Some(ready);
+                loads.seeds.push(Seed {
+                    program,
+                    image,
+                    raster: RasterState::depth_only_restore(),
+                });
+            } else {
+                loads.restore(
+                    None,
+                    ColorAttachment {
+                        buffer: z.buffer,
+                        size: dst.size,
+                        stride: z.stride,
+                        bgra: false,
+                    },
+                    z.offset,
+                    false,
+                )?;
+            }
         }
         let initial = frame
             .slots
@@ -253,7 +275,13 @@ impl Pass<'_> {
                 Some(&seed.image),
                 seed.raster,
             ));
-            routes.extend([frame.routes(seed.program.output_mask(), [15; 8], REPLACE); 2]);
+            routes.extend(
+                [frame.routes(
+                    seed.program.output_mask(),
+                    [seed.raster.color_mask; 8],
+                    REPLACE,
+                ); 2],
+            );
         }
         for (op, rgba) in ops.iter().zip(&uniforms) {
             match op {

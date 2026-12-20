@@ -200,6 +200,9 @@ impl Device {
         depth: &DepthStencil<'_>,
         size: [u32; 2],
     ) -> io::Result<crate::SampledImage> {
+        if depth.format != crate::DepthFormat::D24S8 {
+            return Err(invalid("packed depth-pair load requires D24S8"));
+        }
         self.depth_pair(depth.buffer, depth.offset, size, depth.stride)
     }
 
@@ -394,7 +397,7 @@ impl Device {
                 || !(0.0..=1.0).contains(&d.clear_depth)
                 || !d.fits(dst.size)?)
         {
-            return Err(invalid("invalid packed D24S8 attachment"));
+            return Err(invalid("invalid packed depth attachment"));
         }
         if mode == SampleMode::Layered4 {
             // Prove all four planes, including the last Z/S layer, before

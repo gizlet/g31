@@ -93,6 +93,7 @@ fn sparse_outputs_use_one_geometry_record_and_one_fragment_job() {
         plan.output_offset = first.offset;
         plan.order = StoreOrder::Bgra;
         plan.depth = Some(DepthInfo {
+            format: crate::DepthFormat::D24S8,
             offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: memory(8, 64 * 256 * u64::from(mode.color_planes())),
@@ -343,6 +344,7 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
     };
     let primary = frame.slots[0].unwrap();
     let depth = DepthInfo {
+        format: crate::DepthFormat::D24S8,
         offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: memory(13, 448 * 64 * 4),

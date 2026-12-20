@@ -52,6 +52,7 @@ impl MeshLane {
         let target = stream::color(&self.color);
         let first = self.frames[0].0;
         let ds = self.depth.as_ref().map(|p| DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
             offset: 0,
             buffer: &p.buffer,
             stride: p.stride,
@@ -644,6 +645,7 @@ impl Batch {
 
     fn zbuffer(&self) -> Option<DepthStencil<'_>> {
         self.depth.as_ref().map(|p| DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
             offset: 0,
             buffer: &p.buffer,
             stride: p.stride,

@@ -2,6 +2,7 @@
 //! implemented by drawing a sampled full-screen quad before user geometry.
 //! A same-image load snapshots through a separate GPU BO first, so no pass
 //! ever samples its own writeback target.
+pub(super) mod d16;
 pub(super) mod msaa;
 pub use msaa::ResolveRegion;
 mod probe;
@@ -72,9 +73,13 @@ pub enum RenderOp<'a> {
 }
 
 pub(super) fn footprint(size: [u32; 2], stride: u32) -> io::Result<u32> {
+    plane_bytes(size, stride, 4)
+}
+
+pub(super) fn plane_bytes(size: [u32; 2], stride: u32, cpp: u32) -> io::Result<u32> {
     if size.iter().any(|n| !(1..=16384).contains(n))
         || !stride.is_multiple_of(64)
-        || stride < size[0] * 4
+        || stride < size[0] * cpp
     {
         return Err(invalid("invalid linear attachment size or pitch"));
     }
@@ -85,9 +90,16 @@ pub(super) fn footprint(size: [u32; 2], stride: u32) -> io::Result<u32> {
 
 impl DepthStencil<'_> {
     pub(super) fn fits(self, size: [u32; 2]) -> io::Result<bool> {
+        if self.format == crate::DepthFormat::D16
+            && (self.buffer.storage_layout() != crate::StorageLayout::Linear
+                || self.clear_stencil != 0)
+        {
+            return Ok(false);
+        }
         Ok(self.offset.is_multiple_of(64)
             && (self.offset == 0 || self.buffer.storage_layout() == crate::StorageLayout::Linear)
-            && u64::from(self.offset) + u64::from(footprint(size, self.stride)?)
+            && u64::from(self.offset)
+                + u64::from(plane_bytes(size, self.stride, self.format.bytes())?)
                 <= self.buffer.size())
     }
 }
@@ -159,7 +171,7 @@ impl RectClear {
             || self.depth.is_some_and(|d| !(0.0..=1.0).contains(&d))
             || !zs && (self.depth.is_some() || self.stencil.is_some())
         {
-            return Err(invalid("invalid masked clear or missing D24S8 attachment"));
+            return Err(invalid("invalid masked clear or missing depth attachment"));
         }
         // Clear ignores the current user depth test, stencil test, blend
         // and viewport. The clear mask and scissor still apply.
@@ -563,7 +575,7 @@ impl Device {
     }
 
     /// Submit a complete linear-color pass. The destination's dimensions
-    /// and pitch are authoritative. D24S8 is initialized from DepthStencil
+    /// and pitch are authoritative. Depth is initialized from DepthStencil
     /// on entry, and remains live through all operations in this pass.
     /// Only color has a cross-pass load operation here.
     pub fn render_pass(
@@ -738,7 +750,7 @@ impl Device {
                 || !(0.0..=1.0).contains(&d.clear_depth)
                 || !d.fits(dst.size)?)
         {
-            return Err(invalid("invalid D24S8 pass attachment"));
+            return Err(invalid("invalid depth pass attachment"));
         }
         let count = pass_count(ops, !matches!(load, ColorLoad::Clear(_)), depth.is_some())?;
         let initial = match load {
@@ -940,14 +952,13 @@ impl Device {
 }
 
 impl Device {
-    /// Continue a pass with the previous packed D24S8 plane. The caller
+    /// Continue a pass with the previous depth plane. The caller
     /// must supply the previous writer as a fence or have waited for it.
     /// Color is controlled independently by load. Old Z and S override
     /// DepthStencil's initial values. Use RectClear for selective updates.
     ///
-    /// A native fullscreen copy preserves the raw four bytes of each pixel
-    /// away from the active writeback. A late ZS_EMIT shader restores both
-    /// channels before any caller draw, without a CPU map or shadow image.
+    /// The D16 path snapshots the exact plane on JS1 and restores Z16 with
+    /// a late depth write. Packed D24S8 restores both aspects together.
     pub fn render_pass_keep_depth(
         &self,
         dst: ColorAttachment<'_>,
@@ -973,6 +984,45 @@ impl Device {
         owned_writes: &[crate::ImageWrite],
     ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
+        if depth.format == crate::DepthFormat::D16 {
+            if dst.buffer.shares_image(depth.buffer)
+                || dst.buffer.handle() == depth.buffer.handle()
+                || pass_count(ops, !matches!(load, ColorLoad::Clear(_)), true)?
+                    > MAX_BATCH_DRAWS - 2
+            {
+                return Err(invalid(
+                    "overlapping depth or insufficient D16 restore job space",
+                ));
+            }
+            let mut restored = Vec::new();
+            restored
+                .try_reserve_exact(ops.len() + 2)
+                .map_err(io::Error::other)?;
+            let waits = [inputs, fs_waits].concat();
+            let (shader, image, ready) = d16::restore(self, depth, dst.size, &waits)?;
+            restored.extend(
+                quad(
+                    dst,
+                    [0; 4],
+                    shader,
+                    &[],
+                    Some(&image),
+                    RasterState::depth_only_restore(),
+                )
+                .map(RenderOp::Draw),
+            );
+            restored.extend_from_slice(ops);
+            return self.render_pass_at_chained(
+                dst,
+                offset,
+                load,
+                &restored,
+                Some(depth),
+                &[&ready],
+                &[],
+                owned_writes,
+            );
+        }
         let raw = ColorAttachment {
             buffer: depth.buffer,
             size: dst.size,

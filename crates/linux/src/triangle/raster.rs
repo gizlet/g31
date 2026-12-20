@@ -147,8 +147,25 @@ impl RasterDraw<'_> {
     }
 }
 
+/// Format belongs to the image binding, independently of the BO's layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DepthFormat {
+    D24S8,
+    D16,
+}
+
+impl DepthFormat {
+    pub(crate) fn bytes(self) -> u32 {
+        match self {
+            Self::D16 => 2,
+            Self::D24S8 => 4,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct DepthStencil<'a> {
+    pub format: DepthFormat,
     pub buffer: &'a Buffer,
     /// Byte offset of the first depth sample plane in this BO.
     pub offset: u32,
@@ -159,6 +176,7 @@ pub struct DepthStencil<'a> {
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DepthInfo {
+    pub format: DepthFormat,
     pub mapping: Mapping,
     pub offset: u32,
     pub stride: u32,
@@ -219,6 +237,21 @@ pub(super) fn encode_color_frame(
 }
 
 impl DepthInfo {
+    pub fn attachment(self, mode: SampleMode) -> io::Result<(Surface, Depth)> {
+        let depth = match self.format {
+            DepthFormat::D24S8 => Depth::D24S8(self.depth, self.stencil),
+            DepthFormat::D16
+                if mode == SampleMode::Single
+                    && self.layout == crate::StorageLayout::Linear
+                    && self.stencil == 0 =>
+            {
+                Depth::D16(self.depth)
+            }
+            DepthFormat::D16 => return Err(invalid("invalid D16 surface, stencil or samples")),
+        };
+        Ok((self.surface()?, depth))
+    }
+
     // Keep the original BO mapping for address-space and alias checks. Only
     // the hardware surface starts at the attachment's suballocation.
     pub fn surface(self) -> io::Result<Surface> {
@@ -226,19 +259,19 @@ impl DepthInfo {
         if !offset.is_multiple_of(64)
             || (offset != 0 && self.layout != crate::StorageLayout::Linear)
         {
-            return Err(invalid("invalid D24S8 offset or layout"));
+            return Err(invalid("invalid depth offset or layout"));
         }
         Ok(Surface {
             gpu: self
                 .mapping
                 .gpu_va
                 .checked_add(offset)
-                .ok_or(invalid("D24S8 address overflow"))?,
+                .ok_or(invalid("depth address overflow"))?,
             bytes: self
                 .mapping
                 .size
                 .checked_sub(offset)
-                .ok_or(invalid("D24S8 offset exceeds BO"))?,
+                .ok_or(invalid("depth offset exceeds BO"))?,
             layout: self.layout.to_bifrost(self.stride),
         })
     }
@@ -266,6 +299,9 @@ impl DepthInfo {
         out: &mut [u8],
         store_zs: bool,
     ) -> io::Result<()> {
+        if !store_zs && self.format == DepthFormat::D16 {
+            return Err(invalid("transient D16 storage is unsupported"));
+        }
         let color = Target {
             surface: Surface {
                 gpu: a.target,
@@ -278,12 +314,11 @@ impl DepthInfo {
             },
             resolve: mode.resolve(),
         };
-        let depth = self.surface()?;
         let pass = ClearPass {
             extent: draw.size,
             samples: mode.samples(),
             colors: &[color],
-            depth: Some((depth, Depth::D24S8(self.depth, self.stencil))),
+            depth: Some(self.attachment(mode)?),
         };
         let (n, expected) = if store_zs {
             (
@@ -299,7 +334,7 @@ impl DepthInfo {
             )
         };
         if n != expected {
-            return Err(invalid("bad D24S8 frame length"));
+            return Err(invalid("bad depth frame length"));
         }
         Ok(())
     }
@@ -308,6 +343,7 @@ impl DepthInfo {
 impl From<DepthStencil<'_>> for DepthInfo {
     fn from(v: DepthStencil<'_>) -> Self {
         Self {
+            format: v.format,
             mapping: v.buffer.mapping(),
             offset: v.offset,
             stride: v.stride,

@@ -3016,7 +3016,7 @@ impl Device {
     }
 
     /// Execute mixed textured and solid triangles in order. One full color
-    /// clear and an optional D24S8 clear apply to the entire pass. All
+    /// clear and an optional depth clear apply to the entire pass. All
     /// position, UV, color, texture and uniform references are captured per draw.
     pub fn draw_raster_batch(
         &self,
@@ -3227,6 +3227,17 @@ impl Device {
         inputs: &[&Fence],
         external: Option<External<'_>>,
     ) -> io::Result<super::Submitted> {
+        if let Some(z) = depth.filter(|z| z.format == crate::DepthFormat::D16) {
+            let first = draws.first().ok_or(invalid("empty D16 batch"))?;
+            super::pass::d16::validate(self, z, first.draw.triangle.size, plan.mode)?;
+            if !plan.store_zs
+                || z.buffer.shares_image(dst)
+                || z.buffer.handle() == dst.handle()
+                || !draws.iter().all(super::pass::d16::valid_draw)
+            {
+                return Err(invalid("invalid D16 writeback or stencil operation"));
+            }
+        }
         plan.texture_features = self.info().texture_features;
         plan.color_layout = dst.storage_layout();
         if plan.color_layout.is_afbc() && !draws.is_empty() {
@@ -4675,6 +4686,7 @@ mod tests {
         for depth in [false, true] {
             if depth {
                 plan.depth = Some(DepthInfo {
+                    format: crate::DepthFormat::D24S8,
                     offset: 0,
                     layout: crate::StorageLayout::Linear,
                     mapping: Mapping {
@@ -4935,6 +4947,7 @@ mod tests {
         plan.states.fill(RasterState::depth_restore());
         assert!(plan.encode(BASE, 0x809).is_err());
         plan.depth = Some(DepthInfo {
+            format: crate::DepthFormat::D24S8,
             offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: mapping(8),
@@ -5047,6 +5060,7 @@ mod tests {
         plan.textures[0] = Some(TextureInfo::probe(mapping(6)));
         plan.textures[2] = Some(TextureInfo::probe(mapping(7)));
         plan.depth = Some(DepthInfo {
+            format: crate::DepthFormat::D24S8,
             offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: mapping(8),

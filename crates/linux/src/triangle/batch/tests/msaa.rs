@@ -301,6 +301,7 @@ fn scissored_partial_clear_uses_all_samples_after_coverage_limited_geometry() {
     let mut plan = Plan::new(&draws).unwrap();
     plan.mode = SampleMode::Layered4;
     plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D24S8,
         offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(6, LAYER * 4),
@@ -362,6 +363,7 @@ fn general_spirv_layered_draws_keep_depth_and_source_over_coverage() {
     plan.mode = SampleMode::Layered4;
     plan.output_offset = OFFSET;
     plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D24S8,
         mapping: mapping(6, 4 * LAYER),
         offset: 0,
         stride: 256,
@@ -440,6 +442,7 @@ fn layered_d24s8_and_color_offsets_cover_all_four_planes() {
     configure(&mut plan, false);
     plan.mode = SampleMode::Layered4;
     let depth = DepthInfo {
+        format: crate::DepthFormat::D24S8,
         mapping: mapping(6, 192 + 4 * 384 * 64),
         offset: 192,
         stride: 384,
@@ -478,6 +481,7 @@ fn layered_d24s8_restore_and_color_survive_the_same_pass() {
     plan.mode = SampleMode::Layered4;
     plan.order = StoreOrder::Bgra;
     plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D24S8,
         offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(6, 384 * 64 * 4),
@@ -538,4 +542,103 @@ fn layered_d24s8_restore_and_color_survive_the_same_pass() {
     assert!(valid(&plan, &image, maps));
     plan.depth.as_mut().unwrap().mapping = maps[4];
     assert!(!valid(&plan, &image, maps));
+}
+
+#[test]
+fn d16_single_plane_load_and_store_cover_exact_suballocations() {
+    use crate::{DepthFormat, StorageLayout, triangle::pass::d16};
+    for fast in [false, true] {
+        let shader = d16::compile(fast).unwrap();
+        let draws = sampled::quad(&shader);
+        let mut plan = Plan::new(&draws).unwrap();
+        plan.output_offset = OFFSET;
+        let z = DepthInfo {
+            format: DepthFormat::D16,
+            mapping: mapping(6, 192 + 128 * 64),
+            offset: 192,
+            stride: 128,
+            depth: 0.625,
+            stencil: 0,
+            layout: StorageLayout::Linear,
+        };
+        plan.depth = Some(z);
+        let mut snapshot = view(0, false);
+        let source = Plane {
+            mapping: mapping(8, 128 * 64),
+            depth_pair: false,
+            layout: StorageLayout::Linear,
+            stride: 128,
+            offset: 0,
+            format: Format::Z16,
+        };
+        snapshot.source = TextureSource::Plane(source);
+        let header = snapshot.descriptor().unwrap();
+        assert_eq!(ptr(&header, 64), source.mapping.gpu_va);
+        assert_eq!(word(&header, 72), 128);
+        plan.textures.fill(Some(snapshot));
+        plan.states.fill(RasterState::depth_only_restore());
+        let mut maps = mappings(1);
+        maps[2].size = plan.code_bytes.max(4096).next_power_of_two() as u64;
+        let mut image = plan.encode(BASE, 0x809).unwrap();
+        assert_eq!(word(&image.fragment, 112), 0x24_0000);
+        assert_eq!(word(&image.fragment, 116), z.depth.to_bits());
+        assert_eq!(word(&image.fragment, 204), 0x421);
+        assert_eq!(ptr(&image.fragment, 208), z.mapping.gpu_va + 192);
+        assert_eq!(ptr(&image.fragment, 216), ((128 * 64) << 32) | 128);
+        assert_eq!(ptr(&image.fragment, 288), BASE.target + u64::from(OFFSET));
+        for g in &image.draws {
+            assert_eq!(word(g, 520), 0x10001);
+        }
+        let (space, vt, fs) = plan.graph(&image, maps).unwrap();
+        for job in [space.check(&vt).unwrap(), space.check(&fs).unwrap()] {
+            for id in [8, 10] {
+                assert!(job.handles().contains(&id));
+            }
+        }
+        for field in [112, 116, 204, 208, 216, 220] {
+            image.fragment[field] ^= 1;
+            assert!(!valid(&plan, &image, maps), "field {field}");
+            image.fragment[field] ^= 1;
+        }
+        for bad in [
+            DepthInfo { offset: 1, ..z },
+            DepthInfo { offset: 256, ..z },
+            DepthInfo {
+                mapping: mapping(6, z.mapping.size - 1),
+                ..z
+            },
+            DepthInfo {
+                format: DepthFormat::D24S8,
+                ..z
+            },
+            DepthInfo { stride: 64, ..z },
+            DepthInfo { stencil: 1, ..z },
+            DepthInfo {
+                layout: StorageLayout::UTiled,
+                ..z
+            },
+            DepthInfo {
+                layout: StorageLayout::AfbcDepth,
+                ..z
+            },
+        ] {
+            plan.depth = Some(bad);
+            assert!(plan.encode(BASE, 0x809).is_err());
+            assert!(!valid(&plan, &image, maps));
+        }
+        plan.depth = Some(z);
+        for mode in [SampleMode::Layered4, SampleMode::Resolve4] {
+            plan.mode = mode;
+            assert!(plan.encode(BASE, 0x809).is_err());
+            assert!(!valid(&plan, &image, maps));
+        }
+        plan.mode = SampleMode::Single;
+        snapshot.source = TextureSource::Plane(Plane {
+            mapping: z.mapping,
+            offset: z.offset,
+            ..source
+        });
+        plan.textures.fill(Some(snapshot));
+        assert!(!valid(&plan, &image, maps));
+    }
 }

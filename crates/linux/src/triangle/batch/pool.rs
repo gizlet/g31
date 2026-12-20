@@ -622,7 +622,8 @@ impl Device {
         let offset = u32::try_from(offset).map_err(|_| invalid("packed color offset overflow"))?;
         dst.validate(self, offset)?;
         if let Some(d) = depth
-            && (d.buffer.file_id() != self.id()
+            && (d.format != crate::DepthFormat::D24S8
+                || d.buffer.file_id() != self.id()
                 || d.buffer.is_heap()
                 || d.buffer.handle() == dst.buffer.handle()
                 || d.buffer.shares_image(dst.buffer)
@@ -1069,7 +1070,8 @@ impl Device {
         let offset = u32::try_from(offset).map_err(|_| invalid("packed clear offset overflow"))?;
         dst.validate(self, offset)?;
         if let Some(d) = depth
-            && (d.buffer.file_id() != self.id()
+            && (d.format != crate::DepthFormat::D24S8
+                || d.buffer.file_id() != self.id()
                 || d.buffer.is_heap()
                 || d.buffer.handle() == dst.buffer.handle()
                 || d.buffer.shares_image(dst.buffer)
@@ -1797,7 +1799,8 @@ impl Device {
         let offset = u32::try_from(offset).map_err(|_| invalid("packed color offset overflow"))?;
         dst.validate(self, offset)?;
         if let Some(d) = depth
-            && (d.buffer.file_id() != self.id()
+            && (d.format != crate::DepthFormat::D24S8
+                || d.buffer.file_id() != self.id()
                 || d.buffer.is_heap()
                 || d.buffer.handle() == dst.buffer.handle()
                 || d.buffer.shares_image(dst.buffer)

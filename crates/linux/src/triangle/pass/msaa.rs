@@ -53,7 +53,10 @@ pub(in crate::triangle) fn validate(
 ) -> io::Result<()> {
     checked(device, dst, offset)?;
     if let Some(zs) = depth {
-        if zs.buffer.handle() == dst.buffer.handle() || !(0.0..=1.0).contains(&zs.clear_depth) {
+        if zs.format != crate::DepthFormat::D24S8
+            || zs.buffer.handle() == dst.buffer.handle()
+            || !(0.0..=1.0).contains(&zs.clear_depth)
+        {
             return Err(invalid("aliased or invalid four-sample depth attachment"));
         }
         checked(

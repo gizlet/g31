@@ -25,6 +25,7 @@ fn opaque_pairs_and_interleaved_clear_keep_all_jobs_and_depth_updates() {
     let b = pair::trilinear(7);
     let clear = pass::clear_shader().unwrap();
     let target = DepthInfo {
+        format: crate::DepthFormat::D24S8,
         offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: Mapping {

@@ -2657,6 +2657,7 @@ fn submit_pass_inner(
         None
     } else {
         depth.zip(depth_bo).map(|(d, bo)| DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
             buffer: bo,
             offset: depth_offset,
             stride: d.stride,

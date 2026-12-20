@@ -34,6 +34,7 @@ fn attachment(buffer: &Buffer) -> ColorAttachment<'_> {
 }
 fn depth(buffer: &Buffer) -> DepthStencil<'_> {
     DepthStencil {
+        format: crate::DepthFormat::D24S8,
         offset: 0,
         buffer,
         stride: 2560,

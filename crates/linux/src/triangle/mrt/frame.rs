@@ -3,7 +3,7 @@
 use super::*;
 use crate::triangle::{Addresses, Mapping, ptr, raster::DepthInfo};
 use g31_bifrost::{
-    Color, Depth, MAX_CLEAR_BYTES, MrtPass, Surface, Target, raster::ColorState, triangle::CONTEXT,
+    Color, MAX_CLEAR_BYTES, MrtPass, Surface, Target, raster::ColorState, triangle::CONTEXT,
 };
 use g31_execution::{Address, AddressSpace, Chain};
 
@@ -166,9 +166,7 @@ impl Frame {
         {
             return Err(invalid("MRT primary attachment mismatch"));
         }
-        let zs = depth
-            .map(|z| z.surface().map(|s| (s, Depth::D24S8(z.depth, z.stencil))))
-            .transpose()?;
+        let zs = depth.map(|z| z.attachment(mode)).transpose()?;
         let tiler = a
             .geometry
             .checked_add(CONTEXT as u64)

@@ -6,7 +6,7 @@ mod bands;
 mod corners;
 use crate::triangle::{pass, sampled};
 pub use bands::OpaqueBands;
-use g31_bifrost::{ClearPass, Color, Depth, Surface, Target, raster::ForwardPixels};
+use g31_bifrost::{ClearPass, Color, Surface, Target, raster::ForwardPixels};
 
 /// Let T be the window-space triangle, in units of 16x16 tiles. If all
 /// three vertices are inside a W by H rectangle, T has area <= WH/2
@@ -269,7 +269,7 @@ impl Plan<'_> {
         };
         let depth = self
             .depth
-            .map(|z| z.surface().map(|s| (s, Depth::D24S8(z.depth, z.stencil))))
+            .map(|z| z.attachment(SampleMode::Single))
             .transpose()?;
         let n = ClearPass {
             extent: draw.size,

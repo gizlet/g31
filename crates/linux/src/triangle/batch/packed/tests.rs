@@ -128,6 +128,7 @@ fn both_layouts_cover_exact_ranges_and_both_job_slots() {
         plan.bind_texture(i, item.texture.unwrap()).unwrap();
     }
     plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D24S8,
         offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(8, 16384),
@@ -776,6 +777,7 @@ fn four_sample_lists_preserve_masks_and_require_the_last_color_and_depth_planes(
     plan.mode = SampleMode::Layered4;
     plan.packed = Some(&lists);
     plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D24S8,
         mapping: mapping(7, 4 * 16384),
         offset: 0,
         stride: 256,

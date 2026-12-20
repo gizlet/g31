@@ -48,6 +48,7 @@ fn every_row_has_its_own_checked_job_and_the_same_polygon_list() {
             .for_each(|s| s.blend = crate::BlendMode::SrcAlpha);
         if zs {
             plan.depth = Some(DepthInfo {
+                format: crate::DepthFormat::D24S8,
                 offset: 0,
                 layout: crate::StorageLayout::Linear,
                 mapping: mapping(6, 2560 * 480),
@@ -470,6 +471,7 @@ fn all_32_roots_fit_next_to_the_va_limit_with_and_without_depth() {
         let mut plan = Plan::new(&draws).unwrap();
         if zs {
             plan.depth = Some(DepthInfo {
+                format: crate::DepthFormat::D24S8,
                 offset: 0,
                 layout: crate::StorageLayout::Linear,
                 mapping: mapping(6, 2560 * 512),

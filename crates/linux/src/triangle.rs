@@ -419,7 +419,17 @@ fn batch_graph(
         }
         let offset = u64::from(z.offset);
         if !offset.is_multiple_of(64) || (offset != 0 && z.layout != crate::StorageLayout::Linear) {
-            return Err(invalid("invalid D24S8 attachment offset"));
+            return Err(invalid("invalid depth attachment offset"));
+        }
+        if z.format == crate::DepthFormat::D16
+            && (z.layout != crate::StorageLayout::Linear
+                || mode != SampleMode::Single
+                || !store_zs
+                || z.stencil != 0
+                || word(112) != ((1 << 21) | (1 << 18))
+                || word(116) != z.depth.to_bits())
+        {
+            return Err(invalid("invalid D16 depth descriptor"));
         }
         space.insert(z.mapping).map_err(io::Error::other)?;
         if !store_zs {
@@ -446,8 +456,12 @@ fn batch_graph(
             crate::StorageLayout::AfbcColor | crate::StorageLayout::AfbcDepth => 13u32,
         };
         let layers = if samples == crate::Samples::One { 0 } else { 3 };
-        if word(204) != (1 << 10) | (layers << 8) | (depth_block << 4) | 5 {
-            return Err(invalid("D24S8 descriptor format mismatch"));
+        let format = match z.format {
+            crate::DepthFormat::D16 => 1,
+            crate::DepthFormat::D24S8 => 5,
+        };
+        if word(204) != (1 << 10) | (layers << 8) | (depth_block << 4) | format {
+            return Err(invalid("depth descriptor format mismatch"));
         }
         if z.layout.is_afbc() {
             let afbc = g31_bifrost::afbc_tiled_layout([width as u32, height as u32], 4)
@@ -468,11 +482,11 @@ fn batch_graph(
                 (u64::from(z.stride), height * u64::from(z.stride))
             };
             if !z.stride.is_multiple_of(64)
-                || u64::from(z.stride) < width * 4
+                || u64::from(z.stride) < width * u64::from(z.format.bytes())
                 || ptr(f, 216) != ((size << 32) | row)
                 || size > u64::from(u32::MAX)
             {
-                return Err(invalid("D24S8 descriptor stride mismatch"));
+                return Err(invalid("depth descriptor stride mismatch"));
             }
             second.reference(
                 fb,

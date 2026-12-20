@@ -459,6 +459,7 @@ fn execute_fbo_work(
         None
     } else {
         work.depth.as_ref().map(|p| g31_linux::DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
             offset: 0,
             buffer: &p.buffer,
             stride: p.stride,
@@ -725,6 +726,7 @@ fn execute_mrt_work(
         None
     } else {
         work.depth.as_ref().map(|p| g31_linux::DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
             offset: 0,
             buffer: &p.buffer,
             stride: p.stride,

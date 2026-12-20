@@ -55,6 +55,7 @@ fn mixed_topologies_retain_the_vs_size_output_but_only_points_may_read_it() {
         plan.mode = mode;
         let mappings = maps(mode);
         plan.depth = Some(DepthInfo {
+            format: crate::DepthFormat::D24S8,
             offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: aux(6, mappings[4].size),

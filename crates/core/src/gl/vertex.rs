@@ -3352,6 +3352,7 @@ fn submit_bound_with(
         None
     } else {
         plane.map(|p| g31_linux::DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
             offset: 0,
             buffer: &p.buffer,
             stride: p.stride,
@@ -3815,6 +3816,7 @@ fn submit_bound_with(
                 .map(|prev| &prev.deferred_owned);
             let list_ds = if restore_zs {
                 ds.map(|d| g31_linux::DepthStencil {
+                    format: g31_linux::DepthFormat::D24S8,
                     clear_depth: 1.0,
                     clear_stencil: 0,
                     ..d

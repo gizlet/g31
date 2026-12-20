@@ -191,7 +191,7 @@ impl Device {
                 || !(0.0..=1.0).contains(&d.clear_depth)
                 || !d.fits(dst.size)?)
         {
-            return Err(invalid("invalid tiled D24S8 attachment"));
+            return Err(invalid("invalid tiled depth attachment"));
         }
         let mut commands = Vec::new();
         commands
@@ -507,9 +507,10 @@ impl Device {
                 || bo.shares_image(dst)
                 || !(0.0..=1.0).contains(&z.depth)
                 || z.surface()?.bytes
-                    < u64::from(crate::triangle::pass::footprint(
+                    < u64::from(crate::triangle::pass::plane_bytes(
                         plan.draws[0].triangle.size,
                         z.stride,
+                        z.format.bytes(),
                     )?))
         {
             return Err(invalid("invalid ordered tile depth"));

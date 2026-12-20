@@ -82,6 +82,7 @@ fn run(mode: Mode, mixed: bool, fixed: bool, resize: bool) -> Vec<Vec<u8>> {
         let depth = Buffer::batch_fixture(&d, 101, MemoryKind::Data, 2560 * 480);
         let dst = Buffer::batch_fixture(&d, 96 + step as u32 % 2, MemoryKind::Data, 2560 * 480);
         plan.depth = Some(DepthInfo {
+            format: crate::DepthFormat::D24S8,
             offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: depth.mapping(),

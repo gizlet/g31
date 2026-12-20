@@ -52,7 +52,7 @@ pub(in crate::triangle) struct Identity {
     kind: Kind,
     slots: usize,
     colors: [Option<Plane>; 8],
-    depth: Option<(u64, u32, u32)>,
+    depth: Option<(u64, u32, u32, crate::DepthFormat)>,
     restore: bool,
     len: usize,
 }
@@ -82,7 +82,7 @@ impl Identity {
                     rg16f: c.rg16f,
                 })
             }),
-            depth: depth.map(|z| (z.buffer.generation(), z.stride, z.offset)),
+            depth: depth.map(|z| (z.buffer.generation(), z.stride, z.offset, z.format)),
             restore,
             len,
         }
@@ -217,7 +217,7 @@ impl Pass {
             let done = match previous.as_ref() {
                 None => submit(load, batch, restore, inputs)?,
                 Some(fence) => {
-                    // Backpressure at a complete color + D24S8 boundary.
+                    // Backpressure at a complete color + depth boundary.
                     // Even after the wait, explicitly order the next copy
                     // after the preceding JS0 writer on the DRM timeline.
                     wait(fence)?;
@@ -276,6 +276,18 @@ impl Target<'_> {
         let offset = attachment_offset(self.offset)?;
         if self.mode == SampleMode::Single {
             self.dst.validate(self.device, offset)?;
+            if let Some(z) = self.depth.filter(|z| z.format == crate::DepthFormat::D16) {
+                super::d16::validate(self.device, z, self.dst.size, self.mode)?;
+                if z.buffer.shares_image(self.dst.buffer)
+                    || z.buffer.handle() == self.dst.buffer.handle()
+                    || ops.iter().any(|op| match op {
+                        RenderOp::Draw(draw) => !super::d16::valid_draw(draw),
+                        RenderOp::Clear(clear) => clear.stencil.is_some(),
+                    })
+                {
+                    return Err(invalid("invalid streamed D16 depth or stencil operation"));
+                }
+            }
         } else {
             super::msaa::validate(self.device, self.dst, offset, load, ops, self.depth)?;
         }
@@ -413,7 +425,7 @@ impl Target<'_> {
     }
 }
 impl Device {
-    /// Submit in original order, keeping the previous color and D24S8
+    /// Submit in original order, keeping the previous color and depth
     /// results across batch boundaries. Only the last batch remains
     /// asynchronous. The input fences are dependencies of the first batch.
     ///

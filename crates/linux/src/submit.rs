@@ -2532,6 +2532,7 @@ pub(crate) mod faults {
             bgra: false,
         };
         let zs = DepthStencil {
+            format: crate::DepthFormat::D24S8,
             offset: 0,
             buffer: &bo,
             stride: 64,

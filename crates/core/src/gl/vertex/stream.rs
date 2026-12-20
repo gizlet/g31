@@ -958,6 +958,7 @@ impl Batch {
             )
             .map_err(invalid)?;
         let ds = self.depth.as_ref().map(|z| g31_linux::DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
             offset: 0,
             buffer: &z.buffer,
             stride: z.stride,
