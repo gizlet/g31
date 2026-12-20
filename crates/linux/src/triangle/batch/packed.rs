@@ -273,13 +273,30 @@ impl Device {
         inputs: &[&Fence],
         owned_writes: &[crate::ImageWrite],
     ) -> io::Result<Fence> {
+        self.submit_lists_msaa4_waits(batch, dst, offset, depth, inputs, &[], owned_writes)
+    }
+
+    /// As `submit_lists_msaa4`, with additional fences which gate only the
+    /// fragment job. They must already be signalled or submitted fences; the
+    /// geometry job cannot touch the four-sample planes they protect.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_lists_msaa4_waits(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
         self.submit_lists_mode(
             batch,
             dst,
             offset,
             depth,
             inputs,
-            &[],
+            fs_waits,
             None,
             owned_writes,
             None,

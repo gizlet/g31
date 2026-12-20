@@ -2147,14 +2147,41 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && (slots == 1 || (release && slots != 0) || shadow)
         && i.pending.iter().all(|p| {
             // A renderbuffer can be rebound for a new MSAA draw without a
-            // texture dependency. Finish its layered read before that bind.
-            (p.copy_rect.is_none() || p.state.extra_textures.is_empty())
+            // texture dependency. Outside the paired queue, finish its
+            // layered read before that bind. In the paired queue a detached
+            // reader keeps the 4x planes leased, and the next four-sample
+            // writer either takes those leases with this pass's fence as its
+            // kernel input (`msaa_detachable`) or drains the queue first.
+            (p.copy_rect.is_none()
+                || p.state.extra_textures.is_empty()
+                || (release && c.fbo_handoff == Mode::Pair))
                 && p.occlusion.is_none()
                 && p.generated.is_none()
                 && !p.raster.expands()
                 && (p.state.program.output_mask() == 1
                     || (release && p.state.program.output_mask() != 0))
         })
+}
+
+/// A fully cleared four-sample pass with a reset or absent depth plane uses
+/// the packed layered path. Its chained producers and WAR readers become
+/// kernel input fences of the whole submission, resolved before it starts.
+/// Every other four-sample pass keeps the synchronous flush.
+fn msaa_detachable(c: &Binding, colors: &Colors, depth: Option<&Plane>) -> bool {
+    let i = &c.inputs;
+    !cfg!(any(test, debug_assertions))
+        && c.fbo_handoff == Mode::Pair
+        && colors[1..].iter().all(Option::is_none)
+        && colors[0].as_ref().is_some_and(|p| p.samples == 4)
+        && depth.is_none_or(|z| z.samples == 4)
+        && i.clear.is_some()
+        && (depth.is_none() || i.reset_zs)
+        && i.clears.is_empty()
+        && !i.observed()
+        && !c.trace_lists
+        && !c.force_tile_rows
+        && c.packed_triangles
+        && !indexed::strict_audit()
 }
 
 /// A decline precedes command construction. After a kernel submission
@@ -2187,17 +2214,22 @@ pub(in crate::gl) fn submit_switch(
         c.inputs.clear = Some(0);
     }
     try_promote_fullscreen_clear(c, colors);
+    let msaa = colors.iter().flatten().any(|p| p.samples != 0);
+    if msaa && !msaa_detachable(c, colors, depth) {
+        return g31_abi::FRAME_DECLINED;
+    }
+    // A four-sample pass always stores its depth planes.
     let no_zs_use = release
+        && !msaa
         && depth.is_some_and(|p| !p.buffer.is_imported())
         && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
     let active_colors: usize = colors.iter().flatten().count();
     let multi_rt = colors[1..].iter().any(Option::is_some);
     let bad_color = active_colors == 0
         || (!release && multi_rt)
-        || colors
-            .iter()
-            .flatten()
-            .any(|p| p.samples != 0 || p.opaque() || p.bgra() || !valid_target(device, p));
+        || colors.iter().flatten().any(|p| {
+            (p.samples != 0 && !msaa) || p.opaque() || p.bgra() || !valid_target(device, p)
+        });
     if bad_color || (!release && depth.is_some() && !c.inputs.reset_zs && !no_zs_use) {
         return g31_abi::FRAME_DECLINED;
     }
@@ -2527,13 +2559,20 @@ fn try_submit_offload(
         || c.inputs.pending.is_empty()
         || c.inputs.pending.len() + c.inputs.clears.len() > g31_linux::MAX_PACKED_DRAWS
         || !c.inputs.barriers.is_empty()
+        // Layered resolves and four-sample targets are built on this thread.
+        || c.inputs
+            .pending
+            .iter()
+            .any(|p| p.copy_rect.is_some() && !p.state.extra_textures.is_empty())
     {
         return None;
     }
     let is_small = c.inputs.pending.len() < 8;
     let workers = fbo_workers()?;
     let dst = colors[0].as_ref()?;
-    if dst.buffer.is_imported()
+    if dst.samples != 0
+        || depth.is_some_and(|z| z.samples != 0)
+        || dst.buffer.is_imported()
         || dst.buffer.file_id() != device.id()
         || depth.is_some_and(|z| z.buffer.is_imported() || z.buffer.file_id() != device.id())
     {

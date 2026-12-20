@@ -55,6 +55,27 @@ fn all_local_targets(f: &Frame, slots: u8) -> bool {
         })
 }
 
+/// A private four-sample RGBA8 renderbuffer, unshared with any other
+/// context, may leave its binding like a local texture target. Image leases
+/// and the detached queue order it against earlier readers and later ones.
+fn local_msaa_target(c: &Binding, f: &Frame, slots: u8) -> bool {
+    let private = |a: Option<&Attachment>| {
+        matches!(a, Some(Attachment::Buffer(_)))
+            && a.and_then(Attachment::backing)
+                .is_some_and(|b| b.private_image())
+    };
+    slots == 1
+        && f.samples() == 4
+        && f.attached() == 1
+        && Arc::strong_count(&c.objects) == 2
+        && matches!(f.draw_attachment(0), Some(Attachment::Buffer(rb)) if lock(rb).format == RGBA8)
+        && private(f.draw_attachment(0))
+        && (f.depth.is_none() || private(f.depth.as_ref()))
+        && f.stencil
+            .as_ref()
+            .is_none_or(|s| f.depth.as_ref().is_some_and(|d| d.same_image(s)))
+}
+
 pub(super) fn flush_draw_async(c: &mut Binding) -> Result<i32> {
     flush_to(c, 0)
 }
@@ -72,7 +93,7 @@ fn flush_to(c: &mut Binding, next: u32) -> Result<i32> {
     }
     let slots = vertex::written_slots(c);
     let f = c.frames.frame(DRAW)?;
-    if !all_local_targets(f, slots) {
+    if !all_local_targets(f, slots) && !local_msaa_target(c, f, slots) {
         return Ok(DECLINE);
     }
     // Storage and query publication must precede plane resolution.

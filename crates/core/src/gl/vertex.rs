@@ -1057,8 +1057,11 @@ pub(super) fn can_defer_blit(c: &Binding) -> bool {
 }
 
 pub(super) fn can_record_resolve(c: &Binding) -> bool {
+    // A detached producer of the layers is chained or drained by the
+    // destination pass, exactly like any other sampled FBO output.
+    let chained = !cfg!(any(test, debug_assertions)) && c.fbo_handoff == handoff::Mode::Pair;
     !has_work(c)
-        && !handoff::pending(c)
+        && (chained || !handoff::pending(c))
         && c.inputs.server_waits.is_empty()
         && !c.trace_lists
         && !c.force_tile_rows
@@ -3836,8 +3839,14 @@ fn submit_bound_with(
     // fails without waiting under the context lock or changing storage.
     // Reuse stolen output target leases and chain JS0 on producer/prior fences
     // across Direct::Lists, single-RT Ordered, and MRT Ordered passes.
-    let use_chained =
-        chained.is_some() && !deferred && dst.samples == 0 && !needs_bands && !c.force_tile_rows;
+    // Only the packed layered submission accepts chained fences for a
+    // four-sample target. The streamed fallback finishes them first.
+    let layered_lists = layered_clear && matches!(&commands, Some(Direct::Lists(_)));
+    let use_chained = chained.is_some()
+        && !deferred
+        && (dst.samples == 0 || layered_lists)
+        && !needs_bands
+        && !c.force_tile_rows;
     let same_target_chain = use_chained
         && chained
             .as_ref()
@@ -3912,14 +3921,50 @@ fn submit_bound_with(
         .map(|pool| device.with_batch_pool(pool));
     let packed_device = pooled.as_ref().unwrap_or(device);
     let submitted = match commands {
-        Direct::Lists(batch) if layered_clear => packed_device.submit_lists_msaa4(
-            batch,
-            target,
-            u64::from(dst.offset),
-            ds,
-            &server_refs,
-            &[],
-        ),
+        Direct::Lists(batch) if layered_clear => {
+            // Resolve every chained producer and WAR reader, including one
+            // still on a worker, before anything of this pass is submitted.
+            // They gate its fragment job, the only writer of the planes.
+            let mut resolved: Vec<g31_linux::Fence> = Vec::new();
+            if use_chained && let Some(prev) = chained.as_mut() {
+                let mut ok = true;
+                for w in &prev.fs_waits {
+                    match w.resolve() {
+                        Ok(f) => resolved.push(f),
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok = ok
+                    && prev.resolve_deferred_war().is_ok()
+                    && prev.resolve_deferred_reads().is_ok();
+                if !ok {
+                    drop(batch);
+                    drop(expanded);
+                    i.submitted(false);
+                    return Ok(Flush::Rejected(-1));
+                }
+                prev.merge_deferred_war();
+                prev.merge_deferred_reads();
+            }
+            let fs_waits: Vec<&g31_linux::Fence> = resolved.iter().collect();
+            let owned_writes = if use_chained {
+                chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes)
+            } else {
+                &[]
+            };
+            packed_device.submit_lists_msaa4_waits(
+                batch,
+                target,
+                u64::from(dst.offset),
+                ds,
+                &server_refs,
+                &fs_waits,
+                owned_writes,
+            )
+        }
         Direct::Lists(mut batch) => {
             if c.trace_lists {
                 batch.trace_timestamps();

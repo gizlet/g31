@@ -1454,10 +1454,18 @@ A full GLES color resolve from a private renderbuffer into an idle private
 RGBA8 texture can start the destination draw list. Its first draw averages
 all four stored planes. A later color draw can share the same pass, and the
 source remains available for another resolve. The layer views retain the
-original storage, with their byte ranges checked before recording. The pass
-finishes synchronously on a target switch so a subsequent renderbuffer
-write cannot race its samplers. Shared contexts, pending waits, multiple
-destinations, and clipped or scaled rectangles use the ordinary paths.
+original storage, with their byte ranges checked before recording. In the
+default paired handoff mode the pass detaches like any other FBO pass: it
+takes the four-sample producer's leases and waits on its fence in the
+fragment job. A fully cleared private four-sample pass (single RGBA8
+renderbuffer, reset or absent depth, unshared context) also detaches. It
+takes the reader's leases back and waits on that reader's fence in its own
+fragment job, so a later renderbuffer write cannot race the samplers. If
+the leases cannot be chained, the queue drains first. Every fence is
+resolved before submission. Other modes finish the resolve pass
+synchronously on a target switch. Shared contexts, pending server waits,
+multiple destinations, and clipped or scaled rectangles use the ordinary
+paths.
 
 A scissored resolve uses a private single-sample image, then writes only the surviving
 rectangle. Depth and stencil copies preserve the other channels of the
