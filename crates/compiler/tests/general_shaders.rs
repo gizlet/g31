@@ -820,6 +820,32 @@ void main() {
 }
 
 #[test]
+fn direct_varying_sample_precedes_independent_lighting() {
+    let vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
+    let src = r#"#version 300 es
+precision highp float;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D tex;
+out vec4 color;
+void main() {
+    vec3 n = normalize(fragColor.rgb);
+    float light = max(dot(n, vec3(0.2, 0.5, 0.1)), 0.0);
+    color = texture(tex, fragTexCoord) * light;
+}
+"#;
+    let fs = compile_general_shader(Stage::Fragment, src).unwrap();
+    let program = link(&vs, &fs).unwrap();
+    assert_ne!(program.fragment_config().message_preload, 0);
+    let offset = program.fragment_entry();
+    let first = u128::from_le_bytes(program.code()[offset..offset + 16].try_into().unwrap());
+    // The UV varying is preloaded. The first clause issues TEX, then the
+    // second issues LD_VAR for the independent color calculation.
+    assert_eq!((first >> 118) & 31, 3);
+    assert_eq!((first >> 123) & 31, 1);
+}
+
+#[test]
 fn vs_uint_ubershader_specializes_and_shrinks() {
     let vs_src = r#"#version 310 es
 precision highp float;

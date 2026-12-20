@@ -1761,6 +1761,20 @@ impl<'a> GenEmitter<'a> {
                     }
                 }
                 preissue_tex_wave(self, &need_lookup, &dep_lookup, 0)?;
+            } else if self.shader.stage == Stage::Fragment
+                && !self.in_loop
+                && !self.wide_regs
+                && let Some(k) = need_lookup.iter().position(|&want| want)
+                && matches!(self.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
+                && self.shader.lookups[k].uv.iter().all(|&id| {
+                    matches!(self.shader.nodes[id], Expr::Input(_, slot)
+                        if (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot))
+                })
+            {
+                // A lone sample with direct varying coordinates can run alongside
+                // independent shading math. Leave computed UVs and the high-pressure
+                // fallback on the original lazy path.
+                self.emit_lookup(k, 0)?;
             }
             // Mark pure condition nodes used solely as `FSelect.cond` so long
             // `if/else if` ladders materialize each condition right before its

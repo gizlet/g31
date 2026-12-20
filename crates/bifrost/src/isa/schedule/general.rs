@@ -941,14 +941,10 @@ fn can_fuse_cond_select(srcs: [Src; 4]) -> bool {
     true
 }
 
-/// Peephole-optimize a single basic block of ALU instructions without altering
-/// any live-out register values.
-fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
-    // 1. Remove trivial self-moves.
-    ops.retain(|inst| !(inst.kind == AluKind::Move && inst.srcs[0] == Src::Reg(inst.dst)));
-
-    // 2. Fold Push/Lit moves directly into consumer ALU instructions (single-use
-    // or multi-use when every consumer accepts the FAU source).
+/// Fold moves whose consumers can all encode the FAU source. Report whether
+/// any shared uniform was deferred for a second pass.
+fn fold_fau_moves(ops: &mut Vec<AluInst>, live_out: u64, defer_shared: bool) -> bool {
+    let mut deferred = false;
     let mut i = 0;
     while i < ops.len() {
         if ops[i].kind == AluKind::Move && !matches!(ops[i].srcs[0], Src::Reg(_)) {
@@ -971,6 +967,11 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 }
             }
             if all_ok && !consumers.is_empty() && (overwritten || (live_out & (1 << reg)) == 0) {
+                if defer_shared && consumers.len() > 1 && matches!(val, Src::Push(_)) {
+                    deferred = true;
+                    i += 1;
+                    continue;
+                }
                 for j in consumers {
                     for s in ops[j].srcs_mut() {
                         if *s == Src::Reg(reg) {
@@ -983,6 +984,21 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
             }
         }
         i += 1;
+    }
+    deferred
+}
+
+/// Peephole-optimize a single basic block of ALU instructions without altering
+/// any live-out register values.
+fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
+    // 1. Remove trivial self-moves.
+    ops.retain(|inst| !(inst.kind == AluKind::Move && inst.srcs[0] == Src::Reg(inst.dst)));
+
+    // 2. A tuple can read either a uniform pair or embedded constants. Folding
+    // a hoisted uniform first can force a separate literal move at every use.
+    // Give private moves priority, then fold shared uniforms that still fit.
+    if fold_fau_moves(ops, live_out, true) {
+        fold_fau_moves(ops, live_out, false);
     }
 
     // 2a. Forward copy-propagate `Move(d <- s)` so `FCompare -> FSelect` fusion
@@ -4770,4 +4786,46 @@ pub fn encode(
         has_quad_helpers,
         wide_regs,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alu(op: GraphicsOp) -> AluInst {
+        let Some(Lowered::Alu(inst)) = lower_op(op) else {
+            panic!("expected an ALU instruction");
+        };
+        inst
+    }
+
+    #[test]
+    fn shared_uniform_leaves_fau_available_for_private_literals() {
+        let mut ops = vec![alu(GraphicsOp::Push { dst: 8, word: 3 })];
+        let factors = [0.25f32, -0.5, 1.25].map(f32::to_bits);
+        for (i, bits) in factors.into_iter().enumerate() {
+            ops.push(alu(GraphicsOp::Literal { dst: 9, bits }));
+            ops.push(lower_alu(i as u8, Alu::FMul(8, 9), None).unwrap());
+        }
+        peephole_block(&mut ops, 0b111);
+        assert_eq!(ops.len(), 4);
+        assert_eq!(ops[0].srcs(), &[Src::Push(3)]);
+        for (inst, bits) in ops[1..].iter().zip(factors) {
+            assert_eq!(inst.kind, AluKind::FMul);
+            assert_eq!(inst.srcs(), &[Src::Reg(8), Src::Lit(bits)]);
+        }
+    }
+
+    #[test]
+    fn shared_uniform_still_folds_when_all_consumers_can_read_it() {
+        let mut ops = vec![
+            alu(GraphicsOp::Push { dst: 8, word: 3 }),
+            lower_alu(0, Alu::FMul(8, 4), None).unwrap(),
+            lower_alu(1, Alu::FSub(5, 8), None).unwrap(),
+        ];
+        peephole_block(&mut ops, 0b11);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].srcs(), &[Src::Push(3), Src::Reg(4)]);
+        assert_eq!(ops[1].srcs(), &[Src::Reg(5), Src::Push(3)]);
+    }
 }
