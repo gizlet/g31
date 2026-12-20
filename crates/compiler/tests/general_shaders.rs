@@ -868,8 +868,10 @@ void main() {
     let first = u128::from_le_bytes(program.code()[offset..offset + 16].try_into().unwrap());
     // The UV varying is preloaded. The first clause issues TEX, then the
     // second issues LD_VAR for the independent color calculation.
+    assert_eq!(program.fragment_config().message_preload_2, 0);
     assert_eq!((first >> 118) & 31, 3);
     assert_eq!((first >> 123) & 31, 1);
+    assert_eq!((first >> 107) & 63, 0);
 }
 
 #[test]

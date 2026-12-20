@@ -1417,9 +1417,9 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
-    fn emit_varying_slot(&mut self, hw_slot: u8, pinned: u64, line: usize) -> Result<()> {
+    // Map the same active lanes for an explicit LD_VAR or a renderer preload.
+    fn bind_varying_slot(&mut self, hw_slot: u8, dst_base: u8) -> u8 {
         self.var_done[usize::from(hw_slot)] = true;
-        let flat = self.var_slot_flat[usize::from(hw_slot)];
         let mut lanes = [None; 4];
         for (i, &expr) in self.shader.nodes.iter().enumerate() {
             if self.live_nodes[i]
@@ -1439,6 +1439,74 @@ impl<'a> GenEmitter<'a> {
                 }
             }
         }
+        let mut components = 0;
+        for (lane, node) in lanes.into_iter().enumerate() {
+            if let Some(n) = node {
+                self.bind_node(n, dst_base + lane as u8);
+                components = lane as u8 + 1;
+            }
+        }
+        components
+    }
+
+    // On v7 the second RSD message supplies r4..r7 independently of the
+    // first varying in r0..r3. VAR_TEX consumes the first two smooth lanes
+    // of its hardware slot, with the same implicit LOD and FP32 result as
+    // TEXS_2D. Otherwise preload the next smooth varying directly.
+    fn preload_second(&mut self) -> Result<u16> {
+        use g31_bifrost::raster::FragmentConfig;
+        let [lk] = self.shader.lookups.as_slice() else {
+            return Ok(0);
+        };
+        if self.wide_regs
+            || !self.shader.fast_opt
+            || self.tex_skip_mask != 1
+            || self.lookup_unit[0] != Some(0)
+            || !matches!(
+                lk.kind,
+                lookups::LookupKind::Sample2D | lookups::LookupKind::Bias { .. }
+            )
+        {
+            return Ok(0);
+        }
+        let [u, v] = lk.uv;
+        if lk.kind == lookups::LookupKind::Sample2D
+            && let Expr::Input(Type::F32, x) = self.shader.nodes[u]
+            && (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&x)
+            && (x - GENERAL_VARYING_BASE).is_multiple_of(4)
+            && self.shader.nodes[v] == Expr::Input(Type::F32, x + 1)
+            && self.rem_uses[u] == 1
+            && self.rem_uses[v] == 1
+            && let Some((slot, 0)) = self.var_loc[usize::from(x - GENERAL_VARYING_BASE) / 4]
+            && slot != 0
+            && !self.var_slot_flat[usize::from(slot)]
+        {
+            self.lookup_done[0] = true;
+            self.dec_use(u);
+            self.dec_use(v);
+            self.bind_lookup_lanes(0, 4);
+            self.pending_tex_dead[0] = 0;
+            // Start a remaining color interpolation before the first ALU
+            // operation that reads one of the preloaded results.
+            if slot > 1 && !self.var_slot_flat[1] {
+                self.emit_varying_slot(1, 0, 1)?;
+            }
+            return Ok(FragmentConfig::var_tex(slot, 0, false, true, false));
+        }
+        // When slot 0 already supplies both coordinates, TEX can issue in
+        // the first clause and the other LD_VAR can run while it is pending.
+        if self.node_reg[u].is_some() && self.node_reg[v].is_some() {
+            return Ok(0);
+        }
+        if !self.var_slot_flat[1] && self.var_loc.iter().flatten().any(|&(s, _)| s == 1) {
+            let components = self.bind_varying_slot(1, 4);
+            return Ok(FragmentConfig::ld_var(1, false, components));
+        }
+        Ok(0)
+    }
+
+    fn emit_varying_slot(&mut self, hw_slot: u8, pinned: u64, line: usize) -> Result<()> {
+        let flat = self.var_slot_flat[usize::from(hw_slot)];
         let dst_base = if hw_slot == 0
             && !flat
             && self.ops.is_empty()
@@ -1454,11 +1522,7 @@ impl<'a> GenEmitter<'a> {
             dst_base,
             flat,
         })?;
-        for (l, node_opt) in lanes.into_iter().enumerate() {
-            if let Some(n) = node_opt {
-                self.bind_node(n, dst_base + l as u8);
-            }
-        }
+        self.bind_varying_slot(hw_slot, dst_base);
         Ok(())
     }
 
@@ -2810,6 +2874,11 @@ impl<'a> GenEmitter<'a> {
         } else {
             self.dec_use(lookup.uv[1]);
         }
+        self.bind_lookup_lanes(k, dst_base);
+        Ok(())
+    }
+
+    fn bind_lookup_lanes(&mut self, k: usize, dst_base: u8) {
         // Bind all live lanes of lookup `k` and record dead lanes to avoid WAW stalls.
         let base_slot = GENERAL_LOOKUP_BASE + 4 * k as u8;
         let mut live_lanes_mask = 0u8;
@@ -2832,7 +2901,6 @@ impl<'a> GenEmitter<'a> {
             }
         }
         self.pending_tex_dead[k] = dead_bits;
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4493,6 +4561,7 @@ fn build_general_stage(
             mrt_reused_lit: false,
         };
 
+        let mut message_preload_2 = 0;
         let emit_res: Result<()> = (|| {
             if shader.stage == Stage::Vertex {
                 if joint_varyings {
@@ -4566,6 +4635,7 @@ fn build_general_stage(
                     });
                     if has_slot0 {
                         emitter.emit_varying_slot(0, 0, 1)?;
+                        message_preload_2 = emitter.preload_second()?;
                     }
                 }
                 // Hoist up to one hot scalar push uniform paired repeatedly with literals
@@ -4781,12 +4851,18 @@ fn build_general_stage(
                 "general Bifrost scheduling rejected instruction sequence",
             ))?;
 
+        // Preload 2 requires a valid preload 1. The wide fallback keeps
+        // the original instruction stream if the scheduler declined it.
+        if message_preload_2 != 0 && enc.ld_var_preload.is_none() {
+            continue;
+        }
         let frag_cfg = if shader.stage == Stage::Fragment {
             let message_preload = enc.ld_var_preload.map_or(0, |comps| {
                 g31_bifrost::raster::FragmentConfig::ld_var(0, false, comps)
             });
             g31_bifrost::raster::FragmentConfig {
                 message_preload,
+                message_preload_2,
                 wait_6: enc.wait_6,
                 wait_7: enc.wait_7,
                 fp16_blend: false,

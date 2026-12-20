@@ -45,6 +45,8 @@ pub(crate) fn late_fragment(b: &mut [u8; GEOMETRY_BYTES], discard: bool) {
 pub struct FragmentConfig {
     /// Raw 16-bit `Message Preload 1` word at `FS + 60..62` (0 = disabled).
     pub message_preload: u16,
+    /// Second FP32 preload at `FS + 62..64`, delivered in `r4..r7`.
+    pub message_preload_2: u16,
     /// Set `FS + 16` bit 30 (`Shader wait dependency 6`) when clause 0 runs `ATEST`/`BLEND`.
     pub wait_6: bool,
     /// Set `FS + 16` bit 31 (`Shader wait dependency 7`) when clause 0 runs `BLEND`.
@@ -91,6 +93,7 @@ impl FragmentConfig {
 
     pub const fn is_default(self) -> bool {
         self.message_preload == 0
+            && self.message_preload_2 == 0
             && !self.wait_6
             && !self.wait_7
             && !self.fp16_blend
@@ -107,6 +110,9 @@ impl FragmentConfig {
     pub fn apply(self, b: &mut [u8; GEOMETRY_BYTES]) {
         if self.message_preload != 0 {
             b[FS + 60..FS + 62].copy_from_slice(&self.message_preload.to_le_bytes());
+        }
+        if self.message_preload_2 != 0 {
+            b[FS + 62..FS + 64].copy_from_slice(&self.message_preload_2.to_le_bytes());
         }
         if self.preload_frag_pos {
             let p = u32::from_le_bytes(b[FS + 48..FS + 52].try_into().unwrap());
