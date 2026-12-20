@@ -7,6 +7,7 @@
 //! `FloatToInt`, and direct encoding through `general::encode`.
 use super::*;
 use crate::Type;
+mod offset;
 mod spill;
 use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
@@ -5332,6 +5333,13 @@ fn detect_uniform_guards(
             }
         }
     }
+    if guards.len() < 6
+        && fragment.lookups.len() >= 4
+        && let Some(g) = offset::detect(&fragment.nodes, fs_live, word_of_slot)
+        && !guards.contains(&g)
+    {
+        guards.push(g);
+    }
     guards
 }
 
@@ -5561,6 +5569,7 @@ pub(super) fn link_general(
                 sub_any = true;
             }
         }
+        sub_any |= offset::fold(&mut fs_mut.nodes, guard_specs);
         if sub_any {
             opt_fs2 = crate::glsl::graphics::opt::optimize(fs_mut);
             opt_fs2.as_ref().unwrap_or(fs_mut)
