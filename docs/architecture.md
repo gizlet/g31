@@ -1326,8 +1326,15 @@ The [four-sample pass](../crates/linux/src/triangle/pass/msaa.rs) stores
 four separate planes at a spacing of pitch times height. To resume a pass,
 the GPU snapshots each retained attachment and redraws one masked sample
 at a time. The [GL blit path](../crates/core/src/gl/framebuffer/blit.rs)
-can resolve the full color image to another allocation. A scissored
-resolve uses a private single-sample image, then writes only the surviving
+can resolve the full color image to another allocation. The
+[four-plane shader](../crates/linux/src/triangle/pass/msaa/average.rs)
+uses a single fullscreen triangle and four integer texel fetches per
+pixel. It averages all RGBA channels and leaves the original planes
+available for another blit or draw. The source read and destination
+write leases remain held through completion. The native four-sample
+writeback path is the fallback and the control for the
+[board comparison](../crates/linux/src/triangle/pass/msaa/average/tests.rs).
+A scissored resolve uses a private single-sample image, then writes only the surviving
 rectangle. Depth and stencil copies preserve the other channels of the
 packed storage. A depth or stencil reduction selects sample zero. EGL and
 GLX pin the default surfaces for the duration of each blit.

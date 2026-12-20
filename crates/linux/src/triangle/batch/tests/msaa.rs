@@ -165,6 +165,58 @@ fn external_spirv_vertices_follow_layer_restores_but_do_not_inherit_their_covera
 }
 
 #[test]
+fn one_triangle_reads_all_four_color_planes_and_writes_one_plane() {
+    use crate::triangle::pass::msaa::average;
+    for fast in [false, true] {
+        let p = average::compile(fast).unwrap();
+        assert_eq!(p.sampler_count(), 4);
+        assert_eq!(p.interpolator_count(), 0);
+        assert_eq!(p.position_components(), 2);
+        let draws = [BatchDraw {
+            program: &p,
+            uniforms: &[],
+            triangle: average::triangle(INPUT.size, INPUT.stride),
+        }];
+        let mut plan = Plan::new(&draws).unwrap();
+        let mut views = [view(0, false); g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS];
+        for (i, slot) in views[..4].iter_mut().enumerate() {
+            *slot = view(i, false);
+        }
+        plan.textures[0] = Some(views[0]);
+        plan.multi_textures = vec![Some((views, 4))];
+        plan.output_offset = OFFSET;
+        let mut maps = mappings(1);
+        maps[2].size = plan.code_bytes.max(4096).next_power_of_two() as u64;
+        let packet = plan.encode(BASE, 0x809).unwrap();
+        assert_eq!(packet.draws.len(), 1);
+        assert_eq!(word(&packet.draws[0], 520), 0x40004);
+        assert_eq!(ptr(&packet.fragment, 224), BASE.target + u64::from(OFFSET));
+        assert_eq!((word(&packet.fragment, 196) >> 12) & 3, 0);
+        let (space, vt, fs) = plan.graph(&packet, maps).unwrap();
+        for handles in [space.check(&vt).unwrap(), space.check(&fs).unwrap()] {
+            for id in [8, 10, 11, 12, 13] {
+                assert!(handles.handles().contains(&id));
+            }
+        }
+        maps[4].size -= 1;
+        assert!(!valid(&plan, &packet, maps));
+        maps[4].size += 1;
+        plan.multi_textures[0].as_mut().unwrap().1 = 3;
+        assert!(!valid(&plan, &packet, maps));
+        plan.multi_textures[0].as_mut().unwrap().1 = 4;
+        plan.secondary = vec![Some(&views[1])];
+        assert!(!valid(&plan, &packet, maps));
+        plan.secondary.clear();
+        let last = &mut plan.multi_textures[0].as_mut().unwrap().0[3];
+        let TextureSource::Plane(ref mut plane) = last.source else {
+            unreachable!()
+        };
+        plane.mapping.size -= 1;
+        assert!(!valid(&plan, &packet, maps));
+    }
+}
+
+#[test]
 fn four_masked_views_feed_either_native_resolve_or_layered_store() {
     let copy = sampled::program().unwrap();
     let draws = sampled::quad(&copy).repeat(4);

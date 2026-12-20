@@ -450,10 +450,28 @@ fn batch_graph(
     for (i, record) in records.iter().enumerate() {
         let g = record.geometry;
         let program = record.program;
-        if program.map_or(record.secondary.is_some(), |p| {
-            !raster::pair::matches(p, record.secondary.is_some())
-        }) || record.secondary.is_some()
-            && (record.fetch.is_some() || record.texture.is_none_or(|t| !raster::pair::ordinary(t)))
+        if let Some(views) = record.multi_textures {
+            // General shaders use a contiguous table even for more than two
+            // samplers. The legacy secondary slot is not part of this table.
+            if program
+                .is_none_or(|p| !p.is_general() || !raster::pair::matches_views(p, views.len()))
+                || record.secondary.is_some()
+                || record.fetch.is_some()
+                || record.multi_table_off.is_none()
+                || record.texture.is_none_or(|t| {
+                    !raster::pair::ordinary(t)
+                        || views.first().is_none_or(|v| v.mapping != t.mapping)
+                })
+            {
+                return Err(invalid("mismatched general texture tables"));
+            }
+        } else if record.multi_table_off.is_some()
+            || program.map_or(record.secondary.is_some(), |p| {
+                !raster::pair::matches(p, record.secondary.is_some())
+            })
+            || record.secondary.is_some()
+                && (record.fetch.is_some()
+                    || record.texture.is_none_or(|t| !raster::pair::ordinary(t)))
         {
             return Err(invalid("mismatched linked texture tables"));
         }

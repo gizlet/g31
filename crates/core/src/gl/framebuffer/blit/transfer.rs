@@ -296,7 +296,13 @@ impl Copy {
                 return wait(d.copy_msaa4(src, u64::from(self.src.offset), dst, offset, &[]));
             }
             Route::Resolve => {
-                return wait(d.resolve_msaa4(src, u64::from(self.src.offset), dst, offset, &[]));
+                return wait(d.resolve_color_planes4(
+                    src,
+                    u64::from(self.src.offset),
+                    dst,
+                    offset,
+                    &[],
+                ));
             }
             Route::Draw => {}
         }

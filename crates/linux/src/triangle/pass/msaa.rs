@@ -1,6 +1,7 @@
 //! Native four-sample storage, continuation and explicit resolves.
 //! Each plane is a complete linear image. A restore samples four immutable
 //! views of a GPU snapshot. Each full-screen pair writes exactly one sample.
+pub(in crate::triangle) mod average;
 mod region;
 use super::{
     ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MemoryKind, RasterState, RenderOp,
