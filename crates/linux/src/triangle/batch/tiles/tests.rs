@@ -303,6 +303,16 @@ fn automatic_partition_agrees_with_the_planner_for_real_fragment_code() {
         [(&p, 2)].into_iter()
     ));
     assert!(Device::needs_fragment_bands(size, [(&p, 2)].into_iter()));
+    assert!(!Device::needs_scissored_fragment_bands(
+        size,
+        false,
+        [(&p, 2, Some([0, 128, 640, 16]))].into_iter()
+    ));
+    assert!(Device::needs_scissored_fragment_bands(
+        size,
+        false,
+        (0..30).map(|row| (&p, 2, Some([0, row * 16, 640, 16])))
+    ));
     let ops = [RenderOp::Draw(RasterDraw {
         extra: None,
         occlusion: None,
@@ -557,4 +567,20 @@ fn split_fragment_jobs_retain_tls_and_extra_attributes() {
             .iter()
             .all(|job| job.handles() == [1, 2, 3, 4, 5])
     );
+}
+
+#[test]
+fn scissor_cost_counts_partial_tiles_and_storage_orientation() {
+    let size = [641, 481];
+    assert_eq!(scissor_tiles(size, false, None), 41 * 31);
+    assert_eq!(scissor_tiles(size, false, Some([0, 16, 640, 32])), 40 * 2);
+    assert_eq!(scissor_tiles(size, true, Some([0, 16, 640, 32])), 40 * 3);
+    assert_eq!(scissor_tiles(size, false, Some([15, 15, 2, 2])), 4);
+    assert_eq!(scissor_tiles(size, false, Some([-100, -100, 101, 101])), 1);
+    assert_eq!(
+        scissor_tiles(size, false, Some([640, 480, i32::MAX, i32::MAX])),
+        1
+    );
+    assert_eq!(scissor_tiles(size, true, Some([0, i32::MIN, 100, 25])), 0);
+    assert_eq!(scissor_tiles(size, false, Some([17, 25, 0, 1])), 0);
 }

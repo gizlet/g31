@@ -3318,11 +3318,16 @@ fn submit_bound_with(
     if i.submission_failed {
         return Ok(Flush::Rejected(-1));
     }
-    let needs_bands = g31_linux::Device::needs_fragment_bands(
+    let needs_bands = g31_linux::Device::needs_scissored_fragment_bands(
         dst.size,
-        i.pending
-            .iter()
-            .map(|p| (&*p.state.program, p.primitives() * p.raster.passes())),
+        flip_y,
+        i.pending.iter().map(|p| {
+            (
+                &*p.state.program,
+                p.primitives() * p.raster.passes(),
+                p.raster.scissor_box(),
+            )
+        }),
     );
     if (needs_bands || c.force_tile_rows) && (deferred || multi || dst.samples == 4) {
         return Err(INVALID_OPERATION);

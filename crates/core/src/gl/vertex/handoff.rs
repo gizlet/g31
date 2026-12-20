@@ -2561,12 +2561,16 @@ fn try_submit_offload(
     if !all_listable {
         return None;
     }
-    if g31_linux::Device::needs_fragment_bands(
+    if g31_linux::Device::needs_scissored_fragment_bands(
         dst.size,
-        c.inputs
-            .pending
-            .iter()
-            .map(|p| (&*p.state.program, p.primitives() * p.raster.passes())),
+        false,
+        c.inputs.pending.iter().map(|p| {
+            (
+                &*p.state.program,
+                p.primitives() * p.raster.passes(),
+                p.raster.scissor_box(),
+            )
+        }),
     ) {
         return None;
     }

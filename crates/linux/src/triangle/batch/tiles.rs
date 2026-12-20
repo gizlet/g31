@@ -22,6 +22,27 @@ fn fragment_cost(p: &Program) -> usize {
         .max(p.fragment_tuples())
 }
 
+fn scissor_tiles([width, height]: [u32; 2], flip_y: bool, scissor: Option<[i32; 4]>) -> u64 {
+    let Some([x, y, w, h]) = scissor else {
+        return u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    };
+    let span = |start: i64, len: i32, extent: u32| {
+        let lo = start.clamp(0, i64::from(extent)) as u32;
+        let hi = (start + i64::from(len)).clamp(0, i64::from(extent)) as u32;
+        if hi <= lo {
+            0
+        } else {
+            u64::from(hi.div_ceil(16) - lo / 16)
+        }
+    };
+    let y = if flip_y {
+        i64::from(height) - i64::from(y) - i64::from(h)
+    } else {
+        i64::from(y)
+    };
+    span(i64::from(x), w, width) * span(y, h, height)
+}
+
 fn clear_batch_budget() -> u64 {
     if strict_audit() {
         ROW_BUDGET
@@ -83,22 +104,32 @@ impl Device {
         size: [u32; 2],
         draws: impl Iterator<Item = (&'a Program, usize)>,
     ) -> bool {
+        Self::needs_scissored_fragment_bands(size, false, draws.map(|(p, n)| (p, n, None)))
+    }
+
+    /// Charge every tile intersecting each draw's scissor, including partial
+    /// edge tiles. A pass already restricted by the caller can then retain
+    /// normal Keep/clear semantics without repartitioning the whole target.
+    /// This is admission only. The full viewport and draw state are unchanged.
+    pub fn needs_scissored_fragment_bands<'a>(
+        size: [u32; 2],
+        flip_y: bool,
+        draws: impl Iterator<Item = (&'a Program, usize, Option<[i32; 4]>)>,
+    ) -> bool {
         let mut total = 0u64;
         let mut longest = 0;
-        for (p, count) in draws {
+        for (p, count, scissor) in draws {
             let n = fragment_cost(p) as u64;
             longest = longest.max(n);
-            total = total.saturating_add(n.saturating_mul(count as u64));
+            let tiles = scissor_tiles(size, flip_y, scissor);
+            total = total.saturating_add(n.saturating_mul(count as u64).saturating_mul(tiles));
         }
         let (min_longest, budget) = if strict_audit() {
             (1024, ROW_BUDGET)
         } else {
             (4096, 1 << 22)
         };
-        longest >= min_longest
-            && size.into_iter().fold(total, |n, extent| {
-                n.saturating_mul(u64::from(extent.div_ceil(16)))
-            }) > budget
+        longest >= min_longest && total > budget
     }
 
     /// Try one complete pass. Only a pre-submit decline returns Ok(None).
