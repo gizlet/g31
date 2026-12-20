@@ -142,6 +142,7 @@ const MAX_SLOT_CHAINS: usize = 3;
 struct SlotGateState {
     active: std::collections::VecDeque<Fence>,
     submitting: usize,
+    waiting: usize,
 }
 
 /// Limits concurrent un-chained fragment tips to `MAX_SLOT_CHAINS` without
@@ -166,7 +167,9 @@ impl SlotGate {
                 s.submitting += 1;
                 return Some(dep);
             }
+            s.waiting += 1;
             s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            s.waiting -= 1;
         }
     }
 
@@ -192,7 +195,9 @@ impl SlotGate {
                 s.submitting += 1;
                 return (Some(dep), None);
             }
+            s.waiting += 1;
             s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            s.waiting -= 1;
         }
     }
 
@@ -200,7 +205,10 @@ impl SlotGate {
         let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
         s.submitting -= 1;
         s.active.push_back(fence);
-        self.wake.notify_one();
+        if s.waiting != 0 {
+            drop(s);
+            self.wake.notify_one();
+        }
     }
 
     fn abort(&self, restore: Option<Fence>) {
@@ -209,7 +217,10 @@ impl SlotGate {
         if let Some(dep) = restore {
             s.active.push_front(dep);
         }
-        self.wake.notify_one();
+        if s.waiting != 0 {
+            drop(s);
+            self.wake.notify_one();
+        }
     }
 
     /// Wait for all previously submitted GPU work tracked by `SlotGate` to
@@ -221,7 +232,9 @@ impl SlotGate {
             let pending: Vec<Fence> = {
                 let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 while s.submitting > 0 {
+                    s.waiting += 1;
                     s = self.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+                    s.waiting -= 1;
                 }
                 s.active.retain(|f| f.status() == Status::Active);
                 if s.active.is_empty() {

@@ -348,15 +348,13 @@ impl<'a> Plan<'a> {
         let mut unique_inline: [Option<&Program>; 16] = [None; 16];
         let mut unique_len = 0usize;
         let mut unique_vec: Vec<&Program> = Vec::new();
-        let mut prog_idx_stack = [0usize; packed::MAX_PACKED_DRAWS];
-        let mut prog_idx_vec: Vec<usize> = Vec::new();
-        let use_idx_stack = draws.len() <= packed::MAX_PACKED_DRAWS;
-        if !use_idx_stack {
-            prog_idx_vec
-                .try_reserve_exact(draws.len())
-                .map_err(io::Error::other)?;
-        }
-        for (di, draw) in draws.iter().enumerate() {
+        // Reuse the final offsets allocation to hold the provisional program
+        // indices. Canonicalization below assigns the actual code addresses.
+        let mut offsets = Vec::new();
+        offsets
+            .try_reserve_exact(draws.len())
+            .map_err(io::Error::other)?;
+        for draw in draws {
             let t = draw.triangle;
             if t.size != head.size
                 || t.stride != head.stride
@@ -400,11 +398,7 @@ impl<'a> Plan<'a> {
                     unique_vec.len() - 1
                 }
             };
-            if use_idx_stack {
-                prog_idx_stack[di] = idx;
-            } else {
-                prog_idx_vec.push(idx);
-            }
+            offsets.push(idx as u64);
         }
         let unique_count = if unique_vec.is_empty() {
             unique_len
@@ -458,17 +452,8 @@ impl<'a> Plan<'a> {
             code_ids.push(prog.id());
             code_bytes += bytes.len();
         }
-        let mut offsets = Vec::new();
-        offsets
-            .try_reserve_exact(draws.len())
-            .map_err(io::Error::other)?;
-        let prog_idx: &[usize] = if use_idx_stack {
-            &prog_idx_stack[..draws.len()]
-        } else {
-            &prog_idx_vec
-        };
-        for &idx in prog_idx {
-            offsets.push(unique_offsets[idx]);
+        for slot in &mut offsets {
+            *slot = unique_offsets[*slot as usize];
         }
         let mut textures = Vec::new();
         let mut states = Vec::new();
@@ -636,19 +621,28 @@ impl<'a> Plan<'a> {
         }
     }
 
+    // Both encoders and the size calculation must walk the same aligned
+    // layout. The streaming encoder consumes these offsets in draw order.
+    fn aux_slots(program: &Program, cursor: &mut usize) -> (Option<usize>, Option<usize>) {
+        let mut take = |bytes: usize| {
+            let offset = *cursor;
+            *cursor += bytes;
+            offset
+        };
+        let table = (program.is_general() && program.sampler_count() > 0)
+            .then(|| take(g31_bifrost::texture::pair::MULTI_TABLE_BYTES));
+        let uniforms = program
+            .uses_uniform_buffer()
+            .then(|| take((program.uniform_words() * 4).next_multiple_of(64)));
+        (table, uniforms)
+    }
+
     fn aux_bytes(&self, base_bytes: usize) -> usize {
         let mut cursor = base_bytes.next_multiple_of(64);
         let mut any = false;
         for draw in self.draws {
-            let p = draw.program;
-            if p.is_general() && p.sampler_count() > 0 {
-                cursor += g31_bifrost::texture::pair::MULTI_TABLE_BYTES;
-                any = true;
-            }
-            if p.uses_uniform_buffer() {
-                cursor += (p.uniform_words() * 4).next_multiple_of(64);
-                any = true;
-            }
+            let (t, u) = Self::aux_slots(draw.program, &mut cursor);
+            any |= t.is_some() || u.is_some();
         }
         if any { cursor - base_bytes } else { 0 }
     }
@@ -658,20 +652,12 @@ impl<'a> Plan<'a> {
         if aux_bytes == 0 {
             return (0, Vec::new(), Vec::new());
         }
-        let mut tex_offs = vec![None; self.draws.len()];
-        let mut ubuf_offs = vec![None; self.draws.len()];
         let mut cursor = base_bytes.next_multiple_of(64);
-        for (i, draw) in self.draws.iter().enumerate() {
-            let p = draw.program;
-            if p.is_general() && p.sampler_count() > 0 {
-                tex_offs[i] = Some(cursor);
-                cursor += g31_bifrost::texture::pair::MULTI_TABLE_BYTES;
-            }
-            if p.uses_uniform_buffer() {
-                ubuf_offs[i] = Some(cursor);
-                cursor += (p.uniform_words() * 4).next_multiple_of(64);
-            }
-        }
+        let (tex_offs, ubuf_offs) = self
+            .draws
+            .iter()
+            .map(|d| Self::aux_slots(d.program, &mut cursor))
+            .unzip();
         (aux_bytes, tex_offs, ubuf_offs)
     }
 
@@ -1675,28 +1661,16 @@ impl<'a> Plan<'a> {
             ..addresses
         };
         let count = self.draws.len();
-        let mut tex_table_offs = [None::<usize>; packed::MAX_PACKED_DRAWS];
-        let mut ubuf_offs = [None::<usize>; packed::MAX_PACKED_DRAWS];
-        if has_aux {
-            let mut cursor = base_bytes.next_multiple_of(64);
-            for (i, draw) in self.draws.iter().enumerate() {
-                let p = draw.program;
-                if p.is_general() && p.sampler_count() > 0 {
-                    tex_table_offs[i] = Some(cursor);
-                    cursor += g31_bifrost::texture::pair::MULTI_TABLE_BYTES;
-                }
-                if p.uses_uniform_buffer() {
-                    ubuf_offs[i] = Some(cursor);
-                    cursor += (p.uniform_words() * 4).next_multiple_of(64);
-                }
-            }
-        }
+        let mut aux_cursor = base_bytes.next_multiple_of(64);
         let context_gpu = addresses.geometry + triangle::CONTEXT as u64;
         let mut job_index = 0u32;
         let mut prev_tiler = 0u32;
         struct TplGuard(Vec<[u8; GEOMETRY_BYTES]>);
         impl Drop for TplGuard {
             fn drop(&mut self) {
+                if self.0.capacity() == 0 {
+                    return;
+                }
                 self.0.clear();
                 let v = std::mem::take(&mut self.0);
                 let _ = SCRATCH_TPL.try_with(|c| {
@@ -1708,11 +1682,15 @@ impl<'a> Plan<'a> {
                 });
             }
         }
-        let mut tpl_buf = SCRATCH_TPL
-            .try_with(|c| c.try_borrow_mut().ok().map(|mut s| std::mem::take(&mut *s)))
-            .ok()
-            .flatten()
-            .unwrap_or_default();
+        let mut tpl_buf = if count == 1 {
+            Vec::new()
+        } else {
+            SCRATCH_TPL
+                .try_with(|c| c.try_borrow_mut().ok().map(|mut s| std::mem::take(&mut *s)))
+                .ok()
+                .flatten()
+                .unwrap_or_default()
+        };
         tpl_buf.clear();
         let mut tpl_guard = TplGuard(tpl_buf);
         let templates = &mut tpl_guard.0;
@@ -1777,6 +1755,12 @@ impl<'a> Plan<'a> {
             };
 
         for (i, item) in self.draws.iter().enumerate() {
+            let (tex_table_off, ubuf_off) = if has_aux {
+                Self::aux_slots(item.program, &mut aux_cursor)
+            } else {
+                (None, None)
+            };
+            let save_template = i + 1 < count && templates.len() < tpl_keys.len();
             let state = self.states[i];
             let base_off = i * GEOMETRY_BYTES;
             let geometry = addresses
@@ -1920,7 +1904,7 @@ impl<'a> Plan<'a> {
                 let mut vs_push_len = 0usize;
                 let mut fs_push_len = 0usize;
                 if program.uses_uniform_buffer() {
-                    let off = ubuf_offs[i].ok_or_else(|| invalid("missing uniform buffer slot"))?;
+                    let off = ubuf_off.ok_or_else(|| invalid("missing uniform buffer slot"))?;
                     let nbytes = item.uniforms.len() * 4;
                     // SAFETY: little-endian AArch64/x86_64; dst_slice has exact reserved size.
                     unsafe {
@@ -2019,7 +2003,7 @@ impl<'a> Plan<'a> {
                                 .ok_or_else(|| invalid("sampler pointer overflow"))?;
                             rec[360..368].copy_from_slice(&sampler.to_le_bytes());
                         } else {
-                            let off = tex_table_offs[i]
+                            let off = tex_table_off
                                 .ok_or_else(|| invalid("missing general sampler table slot"))?;
                             let descs = super::raster::pair::multi_descriptors(
                                 views,
@@ -2058,7 +2042,7 @@ impl<'a> Plan<'a> {
                 } else {
                     None
                 };
-                if !exact_fs && templates.len() < 16 {
+                if !exact_fs && save_template {
                     templates.push(rec);
                     tpl_keys[tpl_len] = TplKey {
                         idx: i,
@@ -2272,7 +2256,7 @@ impl<'a> Plan<'a> {
                         .ok_or_else(|| invalid("sampler pointer overflow"))?;
                     rec[360..368].copy_from_slice(&sampler.to_le_bytes());
                 }
-                if !exact_fs && templates.len() < 16 {
+                if !exact_fs && save_template {
                     templates.push(rec);
                     tpl_keys[tpl_len] = TplKey {
                         idx: i,
@@ -2371,7 +2355,7 @@ impl<'a> Plan<'a> {
             if !super::raster::pair::matches_views(program, view_count) {
                 return Err(invalid("shader disagrees with paired texture table"));
             }
-            let ubuf_va = if let Some(off) = ubuf_offs.get(i).copied().flatten() {
+            let ubuf_va = if let Some(off) = ubuf_off {
                 let nbytes = item.uniforms.len() * 4;
                 // SAFETY: little-endian target; dst_slice has exact reserved capacity.
                 unsafe {
@@ -2665,7 +2649,7 @@ impl<'a> Plan<'a> {
                     geom[360..368].copy_from_slice(&sampler.to_le_bytes());
                     geom[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
                 } else {
-                    let off = tex_table_offs[i]
+                    let off = tex_table_off
                         .ok_or_else(|| invalid("missing general sampler table slot"))?;
                     let descs =
                         super::raster::pair::multi_descriptors(views, self.texture_features)?;
@@ -2781,7 +2765,11 @@ impl<'a> Plan<'a> {
                 .apply_window(geom, item.triangle.size[1], state.flip_y);
             // Save template before `bind` so both IDVS and non-IDVS general draws
             // can clone from the canonical pre-IDVS record layout.
-            let pre_bind_tpl = (templates.len() < 16 && idvs.is_some()).then_some(*geom);
+            let pre_bind_tpl = if save_template && idvs.is_some() {
+                Some(*geom)
+            } else {
+                None
+            };
             let external_va = mesh_slices
                 .get(i)
                 .and_then(|o| o.as_ref())
@@ -2802,7 +2790,7 @@ impl<'a> Plan<'a> {
                     is_compact: cur_is_compact,
                 };
                 tpl_len += 1;
-            } else if templates.len() < 16 {
+            } else if save_template {
                 templates.push(*geom);
                 tpl_keys[tpl_len] = TplKey {
                     idx: i,

@@ -171,6 +171,7 @@ impl WorkerSlot {
     fn finish(&self, next: WorkerState) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *state = next;
+        drop(state);
         self.wake.notify_all();
     }
 }
