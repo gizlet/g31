@@ -1567,6 +1567,68 @@ unsafe fn draw(
     })
 }
 
+// A single packed mesh pass is limited by the tiler heap. Crossing that
+// boundary with another whole draw would expand the entire queue into
+// individual triangles. Reserve the same two triangles per possible LOAD
+// as the offscreen worker, without changing the single-draw limits.
+fn crosses_mesh_limit(queued: usize, next: usize, keep_color: bool, keep_zs: bool) -> bool {
+    let limit = g31_linux::MAX_MESH_PASS_TRIANGLES;
+    let capacity = limit - 2 * (usize::from(keep_color) + usize::from(keep_zs));
+    queued > 0 && queued <= capacity && next <= limit && next > capacity - queued
+}
+
+fn split_mesh_prefix(c: &mut Binding, next: usize) -> Result<()> {
+    let i = &c.inputs;
+    if i.operation_count().saturating_add(next) <= g31_linux::MAX_MESH_PASS_TRIANGLES - 4
+        || c.frames.draw_name() == 0
+        || c.frames.draw_slots() != 1
+        || !matches!(c.fbo_handoff, handoff::Mode::Pair | handoff::Mode::Batch)
+        || !c.mesh_lists
+        || !c.packed_triangles
+        || c.force_tile_rows
+        || c.trace_lists
+        || indexed::strict_audit()
+        || i.copy_target.is_some()
+        || i.discard_zs
+        || !i.clears.is_empty()
+        || !i.server_waits.is_empty()
+        || !i.pending.iter().any(Packet::mesh)
+        || !handoff::eligible(c)
+    {
+        return Ok(());
+    }
+    let (depth, stencil) = c.frames.aspects();
+    if crosses_mesh_limit(
+        i.operation_count(),
+        next,
+        i.clear.is_none(),
+        (depth || stencil) && !i.reset_zs,
+    ) {
+        super::framebuffer::finish_mesh_prefix(c)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn mesh_limit_accounts_for_both_reloads_without_splitting_a_draw() {
+    let max = g31_linux::MAX_MESH_PASS_TRIANGLES;
+    for (color, zs, extra) in [
+        (false, false, 0),
+        (true, false, 2),
+        (false, true, 2),
+        (true, true, 4),
+    ] {
+        let n = max - extra - 64;
+        assert!(!crosses_mesh_limit(n, 64, color, zs));
+        assert!(crosses_mesh_limit(n, 65, color, zs));
+        assert!(crosses_mesh_limit(max - extra, 1, color, zs));
+        assert!(!crosses_mesh_limit(max - extra, 0, color, zs));
+        assert!(!crosses_mesh_limit(0, max, color, zs));
+        assert!(!crosses_mesh_limit(max, usize::MAX, color, zs));
+        assert!(!crosses_mesh_limit(max + 1, 1, color, zs));
+    }
+}
+
 impl Draw {
     /// # Safety
     /// Every client stream selected by this draw stays readable until return.
@@ -1658,6 +1720,15 @@ impl Draw {
         }
         if !discard {
             admit(c, if restart { 0 } else { maximum })?;
+            // No client arrays or per-draw rollback state are live here.
+            if !cfg!(any(test, debug_assertions))
+                && c.client == Client::Es
+                && mode == TRIANGLES
+                && !restart
+                && geometry.is_none()
+            {
+                split_mesh_prefix(c, maximum)?;
+            }
         } else if lost(c) {
             return Err(0x507);
         }

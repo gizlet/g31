@@ -1207,6 +1207,17 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()>
     }
     flush_current(c)
 }
+/// Split only a private offscreen pass admitted by the existing transition
+/// path. Wait for publication of the stored depth/stencil before the next
+/// draw can decide which planes to reload. A decline preserves the queue.
+pub(super) fn finish_mesh_prefix(c: &mut Binding) -> Result<()> {
+    match handoff::flush_draw_async(c)? {
+        g31_abi::FRAME_DECLINED => Ok(()),
+        0 => vertex::handoff::join(c),
+        status => flush_result(status),
+    }
+}
+
 fn flush_current(c: &mut Binding) -> Result<()> {
     if vertex::lost(c) {
         return Err(0x507);

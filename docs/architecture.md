@@ -439,6 +439,21 @@ This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
 in the kernel. A shorter CPU wait alone does not prove GPU overlap.
 
+Before recording another complete GLES triangle draw, the release
+[recorder](../crates/core/src/gl/vertex.rs) checks whether it would exceed
+the packed mesh budget of 32,768 triangles. The check reserves two
+triangles for each potential color or depth/stencil reload. On an eligible
+local single-sample offscreen target with paired or batch handoff, the
+recorder submits the existing prefix and joins its completion before
+capturing the next draw. The next pass can then reload the published
+attachment contents. This avoids expanding the whole queue into individual
+triangles when one additional draw crosses the limit.
+
+The split preserves draw boundaries and the 64 MiB tiler heap limit.
+A pre-submit decline leaves the recorded draws on the original path.
+Observed draws, restart indices, pending server waits, inline clears,
+forced tile rows and audited lists retain their existing handling.
+
 ### Coverage and texture reuse
 
 A replacement formed by two triangles can skip the old color only after
