@@ -12,6 +12,8 @@
 //! 5. Reachability-based dead-code elimination and node compaction.
 use super::*;
 mod byte_select;
+#[cfg(test)]
+mod selector_tests;
 use crate::Type;
 use std::collections::HashMap;
 
@@ -103,6 +105,36 @@ impl Builder {
             Expr::FSelect { yes, no, .. } => self.is_bool(yes, d) && self.is_bool(no, d),
             _ => false,
         }
+    }
+
+    fn equality_test(&self, id: usize) -> Option<(usize, u32)> {
+        let Expr::FCompare(g31_bifrost::isa::FloatCmp::IEq, a, b) = self.nodes[id] else {
+            return None;
+        };
+        match (self.nodes[a], self.nodes[b]) {
+            (_, Expr::Literal(Type::U32 | Type::I32, w)) => Some((a, w)),
+            (Expr::Literal(Type::U32 | Type::I32, w), _) => Some((b, w)),
+            _ => None,
+        }
+    }
+
+    // Collect a contiguous set of raw words for a single integer expression.
+    // Refuse gaps, floating equality, heterogeneous keys and deep branches.
+    fn key_range(&self, id: usize, depth: u8) -> Option<(usize, u32, u32)> {
+        if depth == 0 {
+            return None;
+        }
+        if let Some((key, k)) = self.equality_test(id) {
+            return Some((key, k, k));
+        }
+        if let Expr::FMax(a, b) = self.nodes[id] {
+            let (x, al, ah) = self.key_range(a, depth - 1)?;
+            let (y, bl, bh) = self.key_range(b, depth - 1)?;
+            if x == y && al <= bh.saturating_add(1) && bl <= ah.saturating_add(1) {
+                return Some((x, al.min(bl), ah.max(bh)));
+            }
+        }
+        None
     }
 
     fn order_pair(&self, a: usize, b: usize) -> (usize, usize) {
@@ -479,6 +511,32 @@ impl Builder {
                 if let Some(c) = self.f32_val(cond) {
                     return Some(if c > 0.0 { yes } else { no });
                 }
+                // A distinct integer equality cannot be true on the selected
+                // branch. If falling through that chain already returns the
+                // same value, the outer select is redundant.
+                if let Some((key, tag)) = self.equality_test(cond) {
+                    let mut tail = no;
+                    for _ in 0..8 {
+                        let FSelect {
+                            cond: next,
+                            no: next_no,
+                            ..
+                        } = self.nodes[tail]
+                        else {
+                            break;
+                        };
+                        let Some((other_key, other_tag)) = self.equality_test(next) else {
+                            break;
+                        };
+                        if key != other_key || tag == other_tag {
+                            break;
+                        }
+                        tail = next_no;
+                        if tail == yes {
+                            return Some(no);
+                        }
+                    }
+                }
                 if let FSub(one, p) = self.nodes[cond]
                     && self.f32_val(one) == Some(1.0)
                     && self.is_bool(p, 6)
@@ -822,6 +880,18 @@ impl Builder {
                     return Some(b);
                 }
                 let (x, y) = self.order_pair(a, b);
+                // The union of consecutive integer keys starting at zero is
+                // exactly one unsigned comparison, even for signed inputs.
+                for (zero, rest) in [(x, y), (y, x)] {
+                    if let Some((key, 0)) = self.equality_test(zero)
+                        && let Some((other, lo, hi)) = self.key_range(rest, 8)
+                        && other == key
+                        && lo <= 1
+                    {
+                        let limit = self.push(Literal(Type::U32, hi), line)?;
+                        return self.push(FCompare(FloatCmp::UGe, limit, key), line);
+                    }
+                }
                 if self.is_bool(x, 6) {
                     if self.f32_val(y) == Some(0.0) {
                         return Some(x);
