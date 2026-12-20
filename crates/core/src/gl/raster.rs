@@ -402,13 +402,9 @@ impl State {
     pub(super) fn covers_full_target_geometry(&self, size: [u32; 2], slots: u8) -> bool {
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp_ok = self.viewport.is_none_or(|v| v == full);
-        let sc_ok = !self.scissor
-            || self.clip.is_some_and(|r| {
-                r[0] <= 0
-                    && r[1] <= 0
-                    && r[2] >= full[2].saturating_sub(r[0])
-                    && r[3] >= full[3].saturating_sub(r[1])
-            });
+        // An enabled scissor must be known. Evaluate its far edges in i64,
+        // since a saturated required width can admit a rectangle ending at -1.
+        let sc_ok = !self.scissor || (self.clip.is_some() && self.covers_full_scissor(size));
         vp_ok
             && sc_ok
             && !self.depth
@@ -746,6 +742,23 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_target_coverage_rejects_scissors_ending_before_the_viewport() {
+        let covers = |clip| {
+            State {
+                scissor: true,
+                clip,
+                ..Default::default()
+            }
+            .covers_full_target_geometry([64, 32], 1)
+        };
+        assert!(covers(Some([-4, -8, 68, 40])));
+        assert!(!covers(None));
+        assert!(!covers(Some([-4, -8, 67, 40])));
+        assert!(!covers(Some([i32::MIN, 0, i32::MAX, 32])));
+        assert!(!covers(Some([0, i32::MIN, 64, i32::MAX])));
+    }
+
     #[test]
     fn culling_resolves_per_draw_for_window_and_texture_targets() {
         let mut gl = State::default();
