@@ -1629,6 +1629,13 @@ impl<'a> Reader<'a> {
         Ok(true)
     }
 
+    fn loop_bound(&mut self, line: usize) -> Result<i32> {
+        let negative = self.p.eat("-");
+        let magnitude = i64::from(self.p.decimal()?);
+        i32::try_from(if negative { -magnitude } else { magnitude })
+            .map_err(|_| error(line, "loop bound exceeds signed int range"))
+    }
+
     fn general_for(
         &mut self,
         iterations: &mut u32,
@@ -1641,7 +1648,7 @@ impl<'a> Reader<'a> {
         self.p.expect("int")?;
         let name = self.language.identifier(&mut self.p)?;
         self.p.expect("=")?;
-        let start = self.p.decimal()?;
+        let start = self.loop_bound(line)?;
         self.p.expect(";")?;
         let bad = error(line, "expected a bounded ascending int loop");
         if self.p.take()?.text != name {
@@ -1651,12 +1658,16 @@ impl<'a> Reader<'a> {
         if !inclusive {
             self.p.expect("<")?;
         }
-        let end = self.p.decimal()? + u32::from(inclusive);
-        if end < start || end > i32::MAX as u32 {
+        let end = self
+            .loop_bound(line)?
+            .checked_add(i32::from(inclusive))
+            .ok_or(bad)?;
+        if end < start {
             return Err(bad);
         }
+        let span = end.abs_diff(start);
         *iterations = iterations
-            .checked_sub(end - start)
+            .checked_sub(span)
             .ok_or(error(line, "loop iteration limit"))?;
         self.p.expect(";")?;
         let prefix = self.p.eat("++");
@@ -1670,7 +1681,17 @@ impl<'a> Reader<'a> {
         } else {
             return Err(bad);
         };
-        if step == 0 {
+        if step == 0 || step > i32::MAX as u32 {
+            return Err(bad);
+        }
+        // An ascending counter must still be representable at the first
+        // failing comparison, including the final step over a non-unit tail.
+        let trips = span.div_ceil(step);
+        if trips
+            .checked_mul(step)
+            .and_then(|n| start.checked_add_unsigned(n))
+            .is_none()
+        {
             return Err(bad);
         }
         self.p.expect(")")?;
@@ -1696,7 +1717,6 @@ impl<'a> Reader<'a> {
         // For long ascending loops with runtime `break`/`continue`, or large
         // counted loops whose unrolled body would bloat the 4 KB L1 I-cache,
         // emit a real hardware `BRANCHZ` loop (`GeneralLoop`).
-        let trips = (end - start).div_ceil(step);
         if self.cf.active.is_none()
             && self.path_conds.is_empty()
             && !self.cf.in_loop
@@ -1715,7 +1735,7 @@ impl<'a> Reader<'a> {
                 .iter()
                 .any(|t| matches!(t.text, "break" | "continue"));
             let body_tokens = after_pos.saturating_sub(save_scan);
-            let want_loop = (has_jump && (end - start) > 8)
+            let want_loop = (has_jump && span > 8)
                 || (!has_jump && body_tokens.saturating_mul(trips as usize) >= 350);
             if want_loop
                 && self
@@ -1750,7 +1770,7 @@ impl<'a> Reader<'a> {
             self.cf.broken = loop_broken;
             self.cf.continued = None;
             self.recompute_active(outer_cf.active, line)?;
-            let mut v = Value::single(self.p.push(Expr::Literal(Type::U32, k), line)?);
+            let mut v = Value::single(self.p.push(Expr::Literal(Type::U32, k as u32), line)?);
             v.class = Class::Sint;
             self.define(index, v)?;
             if braced {
@@ -1763,7 +1783,7 @@ impl<'a> Reader<'a> {
             self.general_locals[scope..self.names.len()].fill(false);
             self.names.truncate(scope);
             self.local_arrays.truncate(arr_scope);
-            k = k.saturating_add(step);
+            k += step as i32;
         }
         if end_pos == body {
             self.p.at = body;
@@ -2022,7 +2042,7 @@ impl<'a> Reader<'a> {
     #[allow(clippy::too_many_arguments)]
     fn try_general_loop(
         &mut self,
-        for_spec: Option<(Decl<'a>, u32, u32, u32)>,
+        for_spec: Option<(Decl<'a>, i32, i32, u32)>,
         while_cond_pos: Option<usize>,
         body_pos: usize,
         after_pos: usize,
@@ -2160,7 +2180,7 @@ impl<'a> Reader<'a> {
 
         // Push `for` initial value before `node_start` so it is outside the loop body.
         let for_init_node = if let Some((_, start, _, _)) = for_spec {
-            Some(self.p.push(Expr::Literal(Type::U32, start), line)?)
+            Some(self.p.push(Expr::Literal(Type::U32, start as u32), line)?)
         } else {
             None
         };
@@ -2204,7 +2224,7 @@ impl<'a> Reader<'a> {
         // Parse loop condition once against phi nodes.
         let cond_id = if let Some((_, _, end, _)) = for_spec {
             let phi_i = for_phi.unwrap().1;
-            let end_lit = self.p.push(Expr::Literal(Type::U32, end), line)?;
+            let end_lit = self.p.push(Expr::Literal(Type::U32, end as u32), line)?;
             self.p
                 .push(Expr::FCompare(FloatCmp::SGt, end_lit, phi_i), line)?
         } else {
@@ -2232,7 +2252,7 @@ impl<'a> Reader<'a> {
         // non-decreasing from `phi_i` across every path in the body.
         let mut verified_while_inc: Option<usize> = None;
         if let Some((_, start, end, _)) = for_spec {
-            if end > start && end - 1 <= i32::MAX as u32 {
+            if end > start {
                 self.loop_tmp_bounds.push((
                     GENERAL_LOOP_TMP_BASE,
                     i64::from(start),

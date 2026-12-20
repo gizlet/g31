@@ -142,3 +142,45 @@ fn spirv_3d_and_dref_implicit_lod_keep_separate_bindings() {
         assert_eq!(p.program.sampler_kind(0), expected);
     }
 }
+
+#[test]
+fn signed_shadow_kernel_matches_explicit_taps_and_rejects_overflow() {
+    let vs =
+        "#version 300 es\nin vec2 p; out vec2 uv; void main(){uv=p;gl_Position=vec4(p,0.0,1.0);}";
+    let header = "#version 300 es\nprecision highp float; precision highp int; in vec2 uv;
+        uniform highp sampler2DShadow s; uniform float reference; out vec4 color;
+        void main(){float sum=0.0;";
+    let footer = "color=vec4(sum/9.0);}";
+    let sample = "sum += texture(s,vec3(uv+vec2(float(x),float(y))/32.0,reference));";
+    let loops =
+        format!("{header}for(int y=-1;y<=1;y++){{for(int x=-1;x<2;++x){{{sample}}}}}{footer}");
+    let mut explicit = header.to_string();
+    for y in -1..=1 {
+        for x in -1..=1 {
+            explicit.push_str(
+                &sample
+                    .replace("float(x)", &format!("float({x})"))
+                    .replace("float(y)", &format!("float({y})")),
+            );
+        }
+    }
+    explicit.push_str(footer);
+    let build = |src: &str| {
+        let mut v = compile_general_shader(Stage::Vertex, vs).unwrap();
+        let mut f = compile_general_shader(Stage::Fragment, src).unwrap();
+        v.enable_fast_opt();
+        f.enable_fast_opt();
+        link(&v, &f).unwrap()
+    };
+    let compiled = build(&loops);
+    assert_eq!(compiled.code(), build(&explicit).code());
+    for bad in [
+        "int x=-2147483649;x<2;++x",
+        "int x=0;x<=2147483647;++x",
+        "int x=2147483646;x<2147483647;x+=2",
+        "int x=-2147483648;x<2147483647;++x",
+    ] {
+        let invalid = loops.replace("int x=-1;x<2;++x", bad);
+        assert!(compile_general_shader(Stage::Fragment, &invalid).is_err());
+    }
+}
