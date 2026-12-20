@@ -568,3 +568,68 @@ fn signed_i32_specializations_round_trip_without_losing_the_sign_or_low_bits() {
         restored.destroy_device(None);
     }
 }
+
+#[test]
+fn vector_cache_rechecks_its_own_table_and_workgroup_limits() {
+    let d = pipeline::creation::tests::fixture(true, true, |_, _| {});
+    let c = open(&d, &[]);
+    // SAFETY: immutable core tables and cache live until the test releases them.
+    unsafe {
+        let compiler = Compiler::from_device(d.handle().get().unwrap());
+        let (program, cached) = hit(
+            &d,
+            c,
+            key(include_bytes!(
+                "../../../../compiler/tests/shaders/vector/exchange.spv"
+            )),
+            false,
+        )
+        .unwrap();
+        assert!(!cached);
+        let Profile::Vector(info, table) = program.profile else {
+            panic!("wrong compute profile")
+        };
+        let earlier = Compiler {
+            vector: None,
+            ..compiler
+        };
+        assert!(matches!(earlier.check(program.profile), Err(UNSUPPORTED)));
+        for bad in [
+            g31_abi::VectorInfo {
+                local: [8, 9],
+                ..info
+            },
+            g31_abi::VectorInfo {
+                image: [8, 0],
+                ..info
+            },
+            g31_abi::VectorInfo { flags: 8, ..info },
+            g31_abi::VectorInfo {
+                shared_bytes: 1025,
+                ..info
+            },
+        ] {
+            assert!(matches!(
+                compiler.check(Profile::Vector(bad, table)),
+                Err(INVALID)
+            ));
+        }
+        let blob = d.get_pipeline_cache_data(c).unwrap();
+        let copy = open(&d, &blob);
+        assert!(
+            hit(
+                &d,
+                copy,
+                key(include_bytes!(
+                    "../../../../compiler/tests/shaders/vector/exchange.spv"
+                )),
+                true
+            )
+            .unwrap()
+            .1
+        );
+        d.destroy_pipeline_cache(copy, None);
+        d.destroy_pipeline_cache(c, None);
+        d.destroy_device(None);
+    }
+}

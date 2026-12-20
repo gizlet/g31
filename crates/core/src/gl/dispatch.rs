@@ -1154,7 +1154,20 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x90d7 | 0x90db | 0x90dc if c.client == Client::Es => 1,
         0x90eb if c.client == Client::Es => 64,
         0x8263 | 0x8266 if c.client == Client::Es => 62,
-        0x8262 | 0x8264 | 0x8265 | 0x91bb | 0x91bc if c.client == Client::Es => 0,
+        // Shared vectors require a successful query of thread, register
+        // and barrier limits for the associated render file.
+        0x8262 if c.client == Client::Es => {
+            if c.frames
+                .device
+                .as_ref()
+                .is_some_and(|d| d.vector_limit() >= 64)
+            {
+                1024
+            } else {
+                0
+            }
+        }
+        0x8264 | 0x8265 | 0x91bb | 0x91bc if c.client == Client::Es => 0,
         // Binding points are independent of the number of image uniforms
         // currently accepted by a single executable.
         0x8f38 if c.client == Client::Es => super::texture::image::LIMIT as i32,

@@ -357,3 +357,18 @@ fn invalid_bindings_and_device_limits_fail_before_private_storage_is_allocated()
     );
     dst.begin_image_write(None).unwrap().complete();
 }
+
+#[test]
+fn full_register_workgroups_need_double_the_scalar_register_capacity() {
+    let mut d = faults::fixture();
+    assert_eq!(d.vector_limit(), 0);
+    for (registers, limit) in [(2048, 32), (4095, 63), (4096, 64), (16384, 64)] {
+        let caps =
+            Limits::query(&info(), |key| Ok(if key == 13 { registers } else { 256 })).unwrap();
+        assert_eq!(caps.local, 64);
+        assert!(caps.vector_residency(limit).is_ok());
+        assert!(caps.vector_residency(limit + 1).is_err());
+        std::sync::Arc::get_mut(&mut d.0).unwrap().workgroup = Some(caps);
+        assert_eq!(d.vector_limit(), limit);
+    }
+}

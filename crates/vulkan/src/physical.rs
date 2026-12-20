@@ -315,7 +315,7 @@ unsafe extern "system" fn properties(
         l.timestamp_compute_and_graphics = vk::TRUE;
         l.timestamp_period = (1_000_000_000_f64 / clock.frequency_hz as f64) as f32;
     }
-    // Only one shared u32 per invocation is currently lowered.
+    // The original one-dimensional program has one shared u32 per lane.
     if device.workgroup() {
         l.max_compute_shared_memory_size = crate::device::subgroup::MAX_LOCAL * 4;
     }

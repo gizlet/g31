@@ -1732,10 +1732,29 @@ GLSL ES 3.10 or 3.20 stage. Its scalar uniforms use up to 62 words including
 explicit location gaps. One std430 output block can select one of eight
 binding points. Its member holds a single 32-bit float or uint, or a
 trailing array. Ordinary indexed stores use `gl_GlobalInvocationID.x`.
-The SSBO indexed path supports 1–64 invocations per group and up to 65,535
-groups along X. Y and Z must both be one for nonempty work. The scalar
-path writes one word. Arbitrary SSBO indexing, general storage reads,
-shared memory and shader-side barriers remain unsupported.
+The scalar indexed path supports 1–64 invocations per group and up to
+65,535 groups along X. Y and Z must both be one for nonempty scalar work.
+
+The [vector frontend](../crates/compiler/src/glsl/compute/vector.rs) also
+accepts direct 2D grids over one std430 `vec4[]` descriptor. It lowers
+unsigned index arithmetic, FP32 scalar and vector expressions, swizzles,
+uniforms, workgroup-local vectors and unconditional `barrier()` calls.
+`memoryBarrierShared()` immediately followed by `barrier()` uses one
+workgroup interlock. The terminal effect is one vec4 SSBO store or one
+RGBA8 `imageStore` at global XY. The workgroup has up to 64 invocations
+and up to 64 shared vectors. The driver reports 1 KiB of shared storage
+only when the render file confirms full-register residency for 64 lanes.
+
+The [common encoder](../crates/bifrost/src/vector.rs) verifies every
+indexed span over the actual grid. Unsupported bounds, partial terminal
+pixels and indirect vector dispatches fail before submission. The
+[Linux path](../crates/linux/src/image/vector.rs) retains all allocations
+through the Panfrost fence. Reuse of mutable job or workgroup memory
+requires successful retirement and exclusive ownership. A dense SSBO
+write can replace the preceding generation without a copy. Sparse writes
+preserve untouched words. An image reader pins the producing GPU buffer
+or assembles overlapping writes by GPU transfer. The new image becomes
+visible only after its own fence succeeds.
 
 Direct and indirect SSBO dispatch share range and mapping checks. Each job
 owns its GPU output until completion. The [buffer store](../crates/core/src/gl/vertex/storage.rs)

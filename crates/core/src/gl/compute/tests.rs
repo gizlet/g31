@@ -348,6 +348,10 @@ fn direct_counts_are_checked_before_zero_and_never_emulated_on_host() {
     // SAFETY: GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS is one integer.
     unsafe { (gl.integer)(0x90eb, &mut invocations) };
     assert_eq!(invocations, 64);
+    // A headless context has no device on which to establish residency.
+    unsafe { (gl.integer)(0x8262, &mut invocations) };
+    gl.expect(0);
+    assert_eq!(invocations, 0);
     for limit in [0x8263, 0x8266] {
         // SAFETY: each component limit writes a single GLint.
         unsafe { (gl.integer)(limit, &mut invocations) };

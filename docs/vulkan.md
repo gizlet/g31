@@ -799,6 +799,35 @@ Lavapipe independently checks the pixels, compute output, copied query
 bytes and guards at two software vector widths. Neither source measures
 G31 performance.
 
+## Direct vector compute
+
+The optional `G31_COMPUTE_VECTOR` bit 52 appends a 40-byte tail to the
+456-byte `G31_COMPUTE_SCATTER` table. The callbacks compile a vector
+program, check the required SSBO span for an exact XY grid, submit the
+job, release the token and query the full-register workgroup limit.
+The [SPIR-V reader](../crates/compiler/src/spirv/vector.rs) accepts one
+GLCompute entry, nonrecursive single-use helpers and one std430 vec4
+runtime array. A single vec4 UBO and a write-only RGBA8 storage image
+are optional. The [fixtures](../crates/compiler/tests/shaders/vector/README.md)
+include private entry-wrapper variables and shared-array initialization.
+
+With the complete compute table, native Vulkan image support, transfers
+and 64-lane hardware residency, the diagnostic device reports a maximum
+of 65,535 × 512 × 1 groups, at most 64 × 64 × 1 on individual local axes
+and at most 64 total invocations. The local and group coordinates must fit
+the 32-bit v7 invocation field. One workgroup can use 1 KiB of shared
+storage. The original scalar and indirect paths retain their X-only limits.
+
+One storage image binding can accompany the SSBO and dynamic UBO. The
+image must be an optimal `R8G8B8A8_UNORM` 2D resource of at most 4096 ×
+4096, one mip, one sample and one layer. Transfer and sampled uses are
+permitted. The view uses identity swizzles and `GENERAL` layout at the
+write. [Replay](../crates/vulkan/src/device/pipeline/vector.rs) checks
+the complete descriptor span, rejects out-of-bounds writes and retains
+the backing allocation. The worker publishes the new texture generation
+after successful fence completion. The host tests cover descriptor
+revision, dynamic offsets, skipped transitions and stale storage views.
+
 ## Zero-initialized workgroup memory
 
 The diagnostic compute path accepts a [shared array exchange](../crates/compiler/tests/shaders/workgroup/README.md)
@@ -812,8 +841,8 @@ workgroup scope and the required memory semantics.
 
 The optional `G31_COMPUTE_WORKGROUP` table extends the robust compute
 prefix. An older core can still serve the earlier commands. The ICD
-reports `shaderZeroInitializeWorkgroupMemory` and a 256-byte shared
-memory limit only with the complete table and a device limit of at
+reports `shaderZeroInitializeWorkgroupMemory` and at least 256 bytes of
+shared storage only with the complete table and a device limit of at
 least 64 invocations for this program. The feature must be enabled at
 device creation. A specialization using `LocalSizeId` also needs
 `maintenance4`. These checks apply when importing cache entries too.
