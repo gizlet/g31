@@ -93,6 +93,61 @@ impl Reader<'_> {
         Ok(v)
     }
 
+    /// Divide a full-width integer by a nontrivial literal with one exact
+    /// residual correction. Truncation toward zero is symmetric, so neither
+    /// dividend nor remainder needs a branchless absolute value/sign fixup.
+    fn corrected_const_divmod(
+        &mut self,
+        a: usize,
+        d: usize,
+        signed: bool,
+        line: usize,
+    ) -> Result<Option<(usize, usize)>> {
+        let Expr::Literal(Type::U32 | Type::I32, bits) = self.p.nodes[d] else {
+            return Ok(None);
+        };
+        let magnitude = if signed {
+            (bits as i32).unsigned_abs()
+        } else {
+            bits
+        };
+        // The initial reciprocal has a downward bias of 5e-7. Even allowing
+        // one f32 epsilon each for rounding the constant, converting a and
+        // multiplying, the magnitude of the product lies strictly between
+        // (1 - 2^-20) * |a/d| and |a/d| for a != 0. Thus q0 cannot overshoot
+        // and the exact integer residual has the sign of a and magnitude
+        // < |d| + 2^32 * 2^-20. Only use this path if the existing exact
+        // reciprocal proof covers that entire interval, including multiples.
+        let Some(correction) = exact_const_rcp_f32(magnitude, u64::from(magnitude) + 4096) else {
+            return Ok(None);
+        };
+        let estimate = (0.9999995f64 / f64::from(magnitude)) as f32;
+        let mut step = |input, inv: f32| {
+            let inv = if signed && (bits as i32) < 0 {
+                -inv
+            } else {
+                inv
+            };
+            let scale = self.p.push(Expr::Literal(Type::F32, inv.to_bits()), line)?;
+            let x = self.p.push(Expr::IntegerToFloat { input, signed }, line)?;
+            let product = self.p.push(Expr::FMul(x, scale), line)?;
+            let q = self.p.push(
+                Expr::FloatToInt {
+                    input: product,
+                    signed,
+                },
+                line,
+            )?;
+            let multiple = self.p.push(Expr::IMul(q, d), line)?;
+            let r = self.p.push(Expr::ISub(input, multiple), line)?;
+            Ok((q, r))
+        };
+        let (q0, r0) = step(a, estimate)?;
+        let (q1, r) = step(r0, correction)?;
+        let q = self.p.push(Expr::IAdd(q0, q1), line)?;
+        Ok(Some((q, r)))
+    }
+
     /// Exact 32-bit unsigned `(u / d, u % d)` using two-step FP32 reciprocal
     /// refinement + exact unsigned `CSEL.u32.ge` remainder correction.
     /// Exact for all `u in 0..=u32::MAX` and `d in 1..=u32::MAX`.
@@ -147,6 +202,12 @@ impl Reader<'_> {
         } else {
             None
         };
+        if exact_inv.is_none()
+            && const_d
+            && let Some(result) = self.corrected_const_divmod(u, d, false, line)?
+        {
+            return Ok(result);
+        }
         let inv_d = if let Some(inv) = exact_inv {
             self.p.push(Expr::Literal(Type::F32, inv.to_bits()), line)?
         } else if let Expr::Literal(_, db) = self.p.nodes[d] {
@@ -410,6 +471,9 @@ impl Reader<'_> {
         }
         if 0 <= a_lo && 0 < b_lo {
             return self.udivmod32(a, b, line);
+        }
+        if let Some(result) = self.corrected_const_divmod(a, b, true, line)? {
+            return Ok(result);
         }
         let s31 = self.p.push(Expr::Literal(Type::U32, 31), line)?;
         let (sa, ua) = if 0 <= a_lo {
@@ -905,6 +969,9 @@ pub(super) fn int_bounds_with(
         _ => (MIN, MAX),
     }
 }
+
+#[cfg(test)]
+mod constant;
 
 #[cfg(test)]
 mod tests {
