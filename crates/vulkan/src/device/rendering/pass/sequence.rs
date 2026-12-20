@@ -89,9 +89,7 @@ impl Slot {
 impl Subpass {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
-        sync2: bool,
-        vk_fast: bool,
-        msaa: bool,
+        logical: &Logical,
         descriptions: &[vk::AttachmentDescription],
         color_refs: &[vk::AttachmentReference],
         resolves: &[vk::AttachmentReference],
@@ -99,9 +97,11 @@ impl Subpass {
         input_refs: &[vk::AttachmentReference],
         preserve: &[u32],
     ) -> Result<Self> {
+        let vk_fast = logical.vk_fast;
+        let msaa = logical.msaa_support();
         let mut used = 0u32;
         let mut output = |role, r| {
-            let att = Attachment::new(sync2, vk_fast, role, descriptions, r)?;
+            let att = Attachment::new(logical, role, descriptions, r)?;
             let bit = 1u32 << att.index;
             if used & bit != 0 {
                 return Err(INVALID);
@@ -173,7 +173,7 @@ impl Subpass {
                 inputs.push(None);
                 continue;
             }
-            let att = Attachment::new(sync2, vk_fast, U::INPUT_ATTACHMENT, descriptions, r)?;
+            let att = Attachment::new(logical, U::INPUT_ATTACHMENT, descriptions, r)?;
             let bit = 1u32 << att.index;
             // The split-job path needs a stable read-only source. A feedback
             // loop within one subpass would require a different implementation.
@@ -261,7 +261,9 @@ impl Pass {
                 if let Some(layout) = previous[a.index].replace(a.active) {
                     a.description.initial_layout = layout;
                     a.description.load_op = Load::LOAD;
-                    if a.role == U::DEPTH_STENCIL_ATTACHMENT {
+                    if a.role == U::DEPTH_STENCIL_ATTACHMENT
+                        && a.description.format == F::D24_UNORM_S8_UINT
+                    {
                         a.description.stencil_load_op = Load::LOAD;
                     }
                 } else if a.role == U::INPUT_ATTACHMENT && a.description.load_op == Load::CLEAR {

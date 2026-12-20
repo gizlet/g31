@@ -86,6 +86,8 @@ pub const GRAPHICS_VK_INPUT: u64 = 1 << 51;
 pub const GRAPHICS_VK_DEPTH_ONLY: u64 = 1 << 53;
 /// A transient four-sample color pass can consume its own attachment resolve.
 pub const GRAPHICS_VK_TILE_RESOLVE: u64 = 1 << 54;
+/// `vk::DepthAttachment::format` accepts linear, single-sample Z16 storage.
+pub const GRAPHICS_VK_D16: u64 = 1 << 55;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous

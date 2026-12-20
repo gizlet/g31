@@ -35,8 +35,9 @@ fn color_format_vk(format: F) -> Result {
     }
 }
 
-fn depth_format_vk(format: F) -> Result {
+fn depth_format_vk(logical: &Logical, format: F) -> Result {
     match format {
+        F::D16_UNORM if logical.d16_support() => Ok(()),
         F::D24_UNORM_S8_UINT => Ok(()),
         _ => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
     }
@@ -312,7 +313,7 @@ unsafe extern "system" fn create_view(
         }
         if is_depth {
             if target.usage.contains(U::DEPTH_STENCIL_ATTACHMENT) {
-                depth_format_vk(info.format)?;
+                depth_format_vk(d.get()?, info.format)?;
             }
             if info.view_type != vk::ImageViewType::TYPE_2D {
                 return Err(UNSUPPORTED);

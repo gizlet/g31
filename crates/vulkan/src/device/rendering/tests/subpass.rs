@@ -4,18 +4,26 @@ use std::sync::OnceLock;
 use vk::{AccessFlags as Access, PipelineStageFlags as Stage, SubpassContents as Contents};
 
 pub(super) fn recorder() -> App {
+    recorder_with_d16(true)
+}
+
+pub(super) fn recorder_with_d16(d16: bool) -> App {
     // The token is used only to enable the immutable compiler table. No native
     // device or BO is allocated and no job can be executed on this queue.
     unsafe extern "C" fn close(_: g31_abi::Handle) {}
-    static API: OnceLock<g31_abi::Api> = OnceLock::new();
+    static API: [OnceLock<g31_abi::Api>; 2] = [const { OnceLock::new() }; 2];
     unsafe {
-        let api = API.get_or_init(|| {
+        let api = API[usize::from(d16)].get_or_init(|| {
             let root =
                 g31_abi::resolve(g31_core::g31_get_api_v1, g31_abi::GRAPHICS_VK_FEATURES).unwrap();
-            g31_abi::Api {
+            let mut api = g31_abi::Api {
                 close,
                 ..ptr::read(root)
+            };
+            if !d16 {
+                api.header.features &= !g31_abi::GRAPHICS_VK_D16;
             }
+            api
         });
         let mut queue = queue::host_fixture();
         let render = Arc::new(queue::Render {

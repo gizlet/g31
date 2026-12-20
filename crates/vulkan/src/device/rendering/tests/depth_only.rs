@@ -1,6 +1,7 @@
-//! Host-only D24S8 pass recording. No queue submission or GPU allocation.
-use super::subpass::recorder;
+//! Host-only D16 and D24S8 pass recording. No queue submission or GPU allocation.
+use super::subpass::{recorder, recorder_with_d16};
 use super::*;
+use g31_abi::vk as abi;
 use vk::{AccessFlags as Access, ImageAspectFlags as Aspect, PipelineStageFlags as Stage};
 
 const ZS: F = F::D24_UNORM_S8_UINT;
@@ -66,7 +67,8 @@ fn unsupported_or_inconsistent_depth_passes_are_rejected_before_recording() {
     let app = recorder();
     let d = &app.api;
     for bad in [
-        a.format(F::D16_UNORM),
+        a.format(F::D16_UNORM).samples(Samples::TYPE_4),
+        a.format(F::D16_UNORM).load_op(Load::LOAD),
         a.format(RGBA),
         a.samples(Samples::TYPE_4),
         a.load_op(Load::LOAD),
@@ -105,17 +107,19 @@ fn unsupported_or_inconsistent_depth_passes_are_rejected_before_recording() {
         let sub = vk::SubpassDescription2::default()
             .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
             .depth_stencil_attachment(&z);
-        let pass = d
-            .create_render_pass2(
-                &vk::RenderPassCreateInfo2::default()
-                    .attachments(&[attachment])
-                    .subpasses(&[sub]),
-                None,
-            )
-            .unwrap();
-        let (colors, depth, samples, _) = pass_vk_info(d.handle(), pass, 0).unwrap();
-        assert!(colors.is_empty() && depth == Some(ZS) && samples == Samples::TYPE_1);
-        d.destroy_render_pass(pass, None);
+        for format in [ZS, F::D16_UNORM] {
+            let pass = d
+                .create_render_pass2(
+                    &vk::RenderPassCreateInfo2::default()
+                        .attachments(&[attachment.format(format)])
+                        .subpasses(&[sub]),
+                    None,
+                )
+                .unwrap();
+            let (colors, depth, samples, _) = pass_vk_info(d.handle(), pass, 0).unwrap();
+            assert!(colors.is_empty() && depth == Some(format) && samples == Samples::TYPE_1);
+            d.destroy_render_pass(pass, None);
+        }
     }
 }
 
@@ -178,6 +182,14 @@ fn pipeline(d: &ash::Device, pass: vk::RenderPass, layout: vk::PipelineLayout) -
             .multisample_state(&ms)
             .depth_stencil_state(&ds)
             .color_blend_state(&blend);
+        if pass_vk_info(d.handle(), pass, 0).unwrap().1 == Some(F::D16_UNORM) {
+            let stencil = ds.stencil_test_enable(true);
+            let invalid = info.depth_stencil_state(&stencil);
+            assert!(
+                d.create_graphics_pipelines(vk::PipelineCache::null(), &[invalid], None)
+                    .is_err()
+            );
+        }
         let p = d
             .create_graphics_pipelines(vk::PipelineCache::null(), &[info], None)
             .unwrap()[0];
@@ -190,18 +202,34 @@ fn pipeline(d: &ash::Device, pass: vk::RenderPass, layout: vk::PipelineLayout) -
 
 #[test]
 fn depth_only_clear_draw_and_shader_read_transition_preserve_one_real_target() {
+    for (format, aspects, pitch, tag) in [
+        (ZS, Aspect::DEPTH | Aspect::STENCIL, 128, abi::DEPTH_D24S8),
+        (F::D16_UNORM, Aspect::DEPTH, 64, abi::DEPTH_D16),
+    ] {
+        record_depth_only(format, aspects, pitch, tag);
+    }
+}
+
+fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
     let app = recorder();
     let d = &app.api;
     let cmd = app.cmd;
     // SAFETY: the recorder owns all handles. No GPU commands are submitted.
     unsafe {
-        let rp = create(d, attachment_depth(), &dependencies()).unwrap();
-        let img = image(ZS)
+        let mut description = attachment_depth().format(format);
+        if format == F::D16_UNORM {
+            // An ignored stencil LOAD cannot invalidate a depth CLEAR from UNDEFINED.
+            description = description
+                .stencil_load_op(Load::LOAD)
+                .stencil_store_op(Store::STORE);
+        }
+        let rp = create(d, description, &dependencies()).unwrap();
+        let img = image(format)
             .tiling(vk::ImageTiling::OPTIMAL)
             .usage(U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED);
         let make_view = |image, aspects| {
             d.create_image_view(
-                &view(image, ZS).subresource_range(
+                &view(image, format).subresource_range(
                     vk::ImageSubresourceRange::default()
                         .aspect_mask(aspects)
                         .level_count(1)
@@ -209,7 +237,6 @@ fn depth_only_clear_draw_and_shader_read_transition_preserve_one_real_target() {
                 ),
                 None,
             )
-            .unwrap()
         };
         let make_fb = |view| {
             d.create_framebuffer(
@@ -226,16 +253,41 @@ fn depth_only_clear_draw_and_shader_read_transition_preserve_one_real_target() {
         let required = d.get_image_memory_requirements(depth);
         let memory = memory::fixture(required.size + required.alignment);
         d.bind_image_memory(depth, memory, 0).unwrap();
-        let attachment = make_view(depth, Aspect::DEPTH | Aspect::STENCIL);
-        let sampled = make_view(depth, Aspect::DEPTH);
+        let attachment = make_view(depth, aspects).unwrap();
+        let sampled = make_view(depth, Aspect::DEPTH).unwrap();
         let binding = sampled.get().unwrap().sample_vk(d.handle()).unwrap();
-        assert!(attachment.get().unwrap().sample_vk(d.handle()).is_err());
+        assert_eq!(binding.stride, u64::from(pitch));
+        assert!(binding.sample_in_place());
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(Aspect::DEPTH)
+            .level_count(1)
+            .layer_count(1);
+        let transition = |r, old, new, sync2| {
+            image_ops::validate_transition(d.handle(), depth, r, old, new, sync2)
+        };
+        assert!(transition(range, ACTIVE, READ, false).is_ok());
+        assert!(transition(range, READ, L::ATTACHMENT_OPTIMAL, true).is_ok());
+        assert!(transition(range, READ, L::ATTACHMENT_OPTIMAL, false).is_err());
+        assert!(transition(range, L::ATTACHMENT_OPTIMAL, L::READ_ONLY_OPTIMAL, true).is_ok());
+        assert!(transition(range, READ, L::COLOR_ATTACHMENT_OPTIMAL, true).is_err());
+        if format == F::D16_UNORM {
+            assert_eq!(binding.level(0).unwrap().bytes, 3 * 64);
+            assert_eq!(required.size, 3 * 64);
+            assert!(!binding.afbc);
+            assert!(transition(range.aspect_mask(Aspect::STENCIL), READ, ACTIVE, false).is_err());
+            assert!(make_view(depth, Aspect::STENCIL).is_err());
+            assert!(make_view(depth, Aspect::DEPTH | Aspect::STENCIL).is_err());
+            assert!(make_view(depth, Aspect::COLOR).is_err());
+            assert!(attachment.get().unwrap().sample_vk(d.handle()).is_ok());
+        } else {
+            assert!(attachment.get().unwrap().sample_vk(d.handle()).is_err());
+        }
         assert!(make_fb(app.view).is_err());
         let fb = make_fb(attachment).unwrap();
         let clear = [vk::ClearValue {
             depth_stencil: vk::ClearDepthStencilValue {
-                depth: 1.0,
-                stencil: 0,
+                depth: 0.875,
+                stencil: 0x55,
             },
         }];
         let begin = vk::RenderPassBeginInfo::default()
@@ -281,11 +333,36 @@ fn depth_only_clear_draw_and_shader_read_transition_preserve_one_real_target() {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
             d.cmd_bind_vertex_buffers(cmd, 0, &[vb], &[0]);
             d.cmd_draw(cmd, 3, 1, 0, 0);
+            d.cmd_draw(cmd, 3, 2, 0, 0);
             d.cmd_end_render_pass(cmd);
         })
         .unwrap();
         let stream = &cmd.get().unwrap().stream;
-        assert_eq!(queue::inspect_vk_passes(stream).unwrap().len(), 1);
+        let recorded = queue::inspect_vk_passes(stream).unwrap();
+        assert_eq!(recorded.len(), 1);
+        recorded[0]
+            .with_pass_desc(0, |pass, coverage| {
+                assert!(coverage.is_none());
+                assert_eq!((pass.color_count, pass.draw_count), (0, 2));
+                let z = pass.depth.as_ref().unwrap();
+                assert_eq!((z.format, z.stride, z.offset), (tag, pitch, 0));
+                assert_eq!(z.reserved, [0; 2]);
+                assert_eq!(z.load_op, abi::LOAD_OP_CLEAR);
+                assert_eq!(z.clear_depth, 0.875);
+                assert_eq!(
+                    (z.stencil_load_op, z.clear_stencil),
+                    (abi::LOAD_OP_DONT_CARE, 0)
+                );
+                for draw in std::slice::from_raw_parts(pass.draws, 2) {
+                    assert_eq!(
+                        (draw.depth_write, draw.depth_test, draw.stencil_test),
+                        (1, 1, 0)
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(recorded);
         d.destroy_image_view(attachment, None);
         assert!(queue::inspect_vk_passes(stream).is_err());
         d.destroy_buffer(vb, None);
@@ -297,15 +374,174 @@ fn depth_only_clear_draw_and_shader_read_transition_preserve_one_real_target() {
         let shifted = d.create_image(&img, None).unwrap();
         d.bind_image_memory(shifted, memory, required.alignment)
             .unwrap();
-        let shifted_view = make_view(shifted, Aspect::DEPTH | Aspect::STENCIL);
+        let shifted_view = make_view(shifted, aspects).unwrap();
         let offset_fb = make_fb(shifted_view).unwrap();
         let shifted_begin = begin.framebuffer(offset_fb);
         let scope = pass::scope(d.handle(), &shifted_begin, vk::SubpassContents::INLINE).unwrap();
         assert_eq!(scope.target.backing.offset, required.alignment);
         drop(scope);
+        let load_pass = create(
+            d,
+            description
+                .initial_layout(READ)
+                .load_op(Load::LOAD)
+                .stencil_load_op(Load::DONT_CARE),
+            &dependencies(),
+        )
+        .unwrap();
+        let load_begin = shifted_begin.render_pass(load_pass).clear_values(&[]);
+        let scope = pass::scope(d.handle(), &load_begin, vk::SubpassContents::INLINE).unwrap();
+        let loaded = scope.vk.unwrap().finish().resolve().unwrap();
+        loaded
+            .with_pass_desc(0, |pass, coverage| {
+                assert!(coverage.is_none());
+                let z = pass.depth.as_ref().unwrap();
+                assert_eq!(
+                    (z.format, z.stride, z.offset),
+                    (tag, pitch, required.alignment)
+                );
+                assert_eq!(
+                    (z.load_op, z.stencil_load_op),
+                    (abi::LOAD_OP_LOAD, abi::LOAD_OP_DONT_CARE)
+                );
+                Ok(())
+            })
+            .unwrap();
+        drop(loaded);
+        d.destroy_render_pass(load_pass, None);
         d.destroy_framebuffer(offset_fb, None);
         d.destroy_image_view(shifted_view, None);
         d.destroy_image(shifted, None);
+        d.free_memory(memory, None);
+        d.destroy_render_pass(rp, None);
+    }
+}
+
+#[test]
+fn older_vulkan_provider_keeps_d16_sampling_and_d24s8_attachments() {
+    let app = recorder_with_d16(false);
+    let d = &app.api;
+    assert!(create(d, attachment_depth().format(F::D16_UNORM), &dependencies()).is_err());
+    let img = image(F::D16_UNORM).tiling(vk::ImageTiling::OPTIMAL);
+    // SAFETY: valid near-current ABI fixture, recording without a GPU.
+    unsafe {
+        let z = d
+            .create_image(&img.usage(U::SAMPLED | U::TRANSFER_DST), None)
+            .unwrap();
+        d.destroy_image(z, None);
+        assert!(
+            d.create_image(&img.usage(U::SAMPLED | U::DEPTH_STENCIL_ATTACHMENT), None)
+                .is_err()
+        );
+        let pass = create(d, attachment_depth(), &dependencies()).unwrap();
+        d.destroy_render_pass(pass, None);
+    }
+}
+
+#[test]
+fn d16_color_subpasses_clear_once_then_load_without_stencil_or_shared_writes() {
+    let app = recorder();
+    let d = &app.api;
+    let z = vk::AttachmentReference::default()
+        .attachment(1)
+        .layout(ACTIVE);
+    let c = [vk::AttachmentReference::default()
+        .attachment(0)
+        .layout(L::COLOR_ATTACHMENT_OPTIMAL)];
+    let sub = vk::SubpassDescription::default()
+        .color_attachments(&c)
+        .depth_stencil_attachment(&z);
+    let desc = [
+        attachment(RGBA),
+        attachment_depth()
+            .format(F::D16_UNORM)
+            .stencil_load_op(Load::CLEAR),
+    ];
+    let img = image(F::D16_UNORM)
+        .tiling(vk::ImageTiling::OPTIMAL)
+        .usage(U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED);
+    // SAFETY: all handles belong to this recorder. The disjoint shared memory
+    // fixture exercises admission and never reaches a GPU command queue.
+    unsafe {
+        let rp = d
+            .create_render_pass(
+                &vk::RenderPassCreateInfo::default()
+                    .attachments(&desc)
+                    .subpasses(&[sub, sub]),
+                None,
+            )
+            .unwrap();
+        let make_z = |memory, at| {
+            let depth = d.create_image(&img, None).unwrap();
+            d.bind_image_memory(depth, memory, at).unwrap();
+            let range = vk::ImageSubresourceRange::default()
+                .aspect_mask(Aspect::DEPTH)
+                .level_count(1)
+                .layer_count(1);
+            let zv = d
+                .create_image_view(&view(depth, F::D16_UNORM).subresource_range(range), None)
+                .unwrap();
+            (depth, zv)
+        };
+        let make_fb = |depth| {
+            d.create_framebuffer(
+                &vk::FramebufferCreateInfo::default()
+                    .render_pass(rp)
+                    .attachments(&[app.view, depth])
+                    .width(SIZE.width)
+                    .height(SIZE.height)
+                    .layers(1),
+                None,
+            )
+        };
+        let (shared, view) = make_z(app.memory, 512);
+        assert!(make_fb(view).is_err());
+        d.destroy_image_view(view, None);
+        d.destroy_image(shared, None);
+        let memory = memory::fixture(4096);
+        let (depth, view) = make_z(memory, 128);
+        let fb = make_fb(view).unwrap();
+        let values = [
+            COLOR,
+            vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: 0.375,
+                    stencil: 0x93,
+                },
+            },
+        ];
+        let begin = vk::RenderPassBeginInfo::default()
+            .framebuffer(fb)
+            .render_pass(rp)
+            .render_area(AREA)
+            .clear_values(&values);
+        let mut first = pass::scope(d.handle(), &begin, vk::SubpassContents::INLINE).unwrap();
+        let second = first.remaining.pop_front().unwrap();
+        for (scope, op) in [(first, abi::LOAD_OP_CLEAR), (second, abi::LOAD_OP_LOAD)] {
+            assert_eq!(scope.extra_layouts.len(), 1);
+            let recorded = scope.vk.unwrap().finish();
+            let resolved = recorded.resolve().unwrap();
+            resolved
+                .with_pass_desc(0, |pass, coverage| {
+                    assert_eq!(pass.color_count, 1);
+                    assert!(coverage.is_none());
+                    let z = pass.depth.as_ref().unwrap();
+                    assert_eq!((z.format, z.stride, z.offset), (abi::DEPTH_D16, 64, 128));
+                    assert_eq!(z.load_op, op);
+                    assert_eq!(
+                        (z.stencil_load_op, z.clear_stencil),
+                        (abi::LOAD_OP_DONT_CARE, 0)
+                    );
+                    if op == abi::LOAD_OP_CLEAR {
+                        assert_eq!(z.clear_depth, 0.375);
+                    }
+                    Ok(())
+                })
+                .unwrap();
+        }
+        d.destroy_framebuffer(fb, None);
+        d.destroy_image_view(view, None);
+        d.destroy_image(depth, None);
         d.free_memory(memory, None);
         d.destroy_render_pass(rp, None);
     }

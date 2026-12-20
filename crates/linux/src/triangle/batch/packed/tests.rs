@@ -942,3 +942,122 @@ fn packed_d16_depth_tests_write_one_plane_in_both_encoders() {
     plan.depth.as_mut().unwrap().mapping.size -= 1;
     assert!(check(&plan, &packet, maps).is_err());
 }
+
+#[test]
+fn d16_vulkan_general_mesh_reuses_the_shader_with_independent_depth_state() {
+    let words = |b: &[u8]| {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.vert.spv"
+    ));
+    let fs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.frag.spv"
+    ));
+    let shader = g31_compiler::graphics::link_spirv_general(&vs, "main", &fs, "main")
+        .unwrap()
+        .program;
+    assert!(shader.is_general());
+    let inputs = Inputs::for_program(&shader).unwrap();
+    let mut first = [[[0.0f32; 4]; 3]; 8];
+    first[0] = INPUT.points.map(|[x, y]| [x, y, 0., 1.]);
+    let (_, _, bytes) = GeneralMesh::staged_layout(3, 0, 1).unwrap();
+    let mut payload = vec![0; bytes];
+    for (dst, val) in payload
+        .chunks_exact_mut(4)
+        .zip(first[0].into_iter().flatten())
+    {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+    let mesh = std::sync::Arc::new(GeneralMesh::new(3, 1, 0, payload, first, true).unwrap());
+    let uniforms = vec![0.; shader.uniform_words()];
+    let states = [true, false, false].map(|write| RasterState {
+        depth: Some(crate::DepthTest {
+            compare: crate::Compare::Less,
+            write,
+        }),
+        color_mask: 0,
+        ..Default::default()
+    });
+    // Build the inline GeneralMesh blocks that the fast Vulkan packer emits.
+    // Unit builds otherwise select the strict streamed path at admission.
+    let mut end = GEOMETRY_BYTES * states.len();
+    let mut blocks = Vec::new();
+    let mut draws = Vec::new();
+    for state in &states {
+        let block = Block {
+            start: end,
+            source: 0,
+            inputs,
+            vertices: 3,
+            verts_per_prim: 3,
+            native: None,
+            general_mesh: Some(mesh.draw_layout(inputs).unwrap()),
+            general_inline: true,
+        };
+        end += block.bytes().unwrap();
+        blocks.push(block);
+        draws.push(
+            general::GeneralDraw {
+                mesh: &mesh,
+                program: &shader,
+                uniforms: &uniforms,
+                texture: None,
+                state,
+            }
+            .head(INPUT.size, INPUT.stride),
+        );
+    }
+    let lists = Lists {
+        trace: false,
+        scissored: false,
+        blocks,
+        data: vec![],
+        shared: None,
+        external_meshes: vec![],
+        inline_meshes: vec![Some(mesh.clone()); states.len()],
+    };
+    let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.states = draws.iter().map(|d| d.state).collect();
+    plan.packed = Some(&lists);
+    plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D16,
+        mapping: mapping(7, 8192),
+        offset: 0,
+        stride: 128,
+        depth: 1.,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    });
+    plan.link_blends().unwrap();
+    plan.materialize_code().unwrap();
+    let aux = plan.aux_bytes(end);
+    let mut buf = vec![0; end + aux];
+    let mut frame = [0; g31_bifrost::MAX_CLEAR_BYTES];
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut frame,
+        VA,
+        0x809,
+        &[None, None, None],
+        &lists,
+        end,
+        aux > 0,
+    )
+    .unwrap();
+    assert_eq!(ptr(&frame, 208), mapping(7, 0).gpu_va);
+    assert_eq!(ptr(&frame, 216), (8192 << 32) | 128);
+    for (i, state) in states.iter().enumerate() {
+        let at = i * GEOMETRY_BYTES;
+        let rsd = (ptr(&buf, at + 376) - VA.geometry) as usize;
+        let word = u32::from_le_bytes(buf[rsd + 32..rsd + 36].try_into().unwrap());
+        assert_eq!(word >> 27 & 1, u32::from(state.depth.unwrap().write));
+        assert_eq!(word >> 24 & 7, crate::Compare::Less as u32);
+    }
+}

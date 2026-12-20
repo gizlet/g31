@@ -325,6 +325,7 @@ pub(super) unsafe fn try_compile(
                     || !ds.flags.is_empty()
                     || !ds.p_next.is_null()
                     || ds.depth_bounds_test_enable != 0
+                    || (depth_format == Some(vk::Format::D16_UNORM) && ds.stencil_test_enable != 0)
                 {
                     return Err(UNSUPPORTED);
                 }
@@ -1123,18 +1124,32 @@ impl ResolvedPass {
                 image_uid: img.uid,
             })
             .collect();
-        let depth_desc = self.depth.as_ref().map(
-            |(img, load_op, stencil_load_op, clear_depth, clear_stencil)| abi::DepthAttachment {
+        let depth_desc = if let Some((img, load, stencil_load, clear, stencil)) = &self.depth {
+            // Partial passes request LOAD on every bound aspect. D16 has
+            // no stencil aspect, including when a later subpass resumes it.
+            let (format, stencil_load_op, clear_stencil) = match img.format {
+                vk::Format::D16_UNORM
+                    if img.samples == vk::SampleCountFlags::TYPE_1 && !img.afbc =>
+                {
+                    (abi::DEPTH_D16, abi::LOAD_OP_DONT_CARE, 0)
+                }
+                vk::Format::D24_UNORM_S8_UINT => (abi::DEPTH_D24S8, *stencil_load, *stencil),
+                _ => return Err(Error::InvalidRange),
+            };
+            Some(abi::DepthAttachment {
                 bo: img.backing.memory.bo,
                 offset: img.backing.offset,
                 stride: img.stride as u32,
-                load_op: *load_op,
-                stencil_load_op: *stencil_load_op,
-                clear_depth: *clear_depth,
-                clear_stencil: *clear_stencil,
-                reserved: [0; 3],
-            },
-        );
+                load_op: *load,
+                stencil_load_op,
+                clear_depth: *clear,
+                clear_stencil,
+                format,
+                reserved: [0; 2],
+            })
+        } else {
+            None
+        };
         let mut all_ubos: Vec<abi::BoundUbo> = Vec::new();
         let mut all_texs: Vec<abi::BoundTexture> = Vec::new();
         let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(self.draws.len());

@@ -16,6 +16,11 @@ pub const LOAD_OP_LOAD: u32 = 0;
 pub const LOAD_OP_CLEAR: u32 = 1;
 pub const LOAD_OP_DONT_CARE: u32 = 2;
 
+/// Zero preserves the D24S8 ABI of callers that clear the old reserved bytes.
+pub const DEPTH_D24S8: u8 = 0;
+/// Requires GRAPHICS_VK_D16, one sample and no stencil operations.
+pub const DEPTH_D16: u8 = 1;
+
 pub const VIEW_TYPE_2D: u32 = 1;
 pub const VIEW_TYPE_3D: u32 = 2;
 pub const VIEW_TYPE_CUBE: u32 = 3;
@@ -235,8 +240,16 @@ pub struct DepthAttachment {
     pub stencil_load_op: u32,
     pub clear_depth: f32,
     pub clear_stencil: u8,
-    pub reserved: [u8; 3],
+    pub format: u8,
+    pub reserved: [u8; 2],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    size_of::<DepthAttachment>() == 40
+        && std::mem::offset_of!(DepthAttachment, clear_stencil) == 32
+        && std::mem::offset_of!(DepthAttachment, format) == 33
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

@@ -1,7 +1,7 @@
 //! Linear transfer images use the same BO allocations as buffers. Row pitch
 //! and binding alignment are explicit. A subresource offset is relative to
 //! the start of the image, never the start of its DeviceMemory.
-//! Optimal color and D24S8 attachments are opaque to the application. Each 4x
+//! Optimal color and depth attachments are opaque to the application. Each 4x
 //! image reserves four full, independently padded G31 sample planes.
 //! Single-sample optimal images are stored in mip order with a 64-byte
 //! pitch per block row, including at least one block in the final levels.
@@ -426,6 +426,7 @@ impl Image {
                 d.max_buffer_size,
                 ImageCaps {
                     volume: d.volume_support(),
+                    d16: d.d16_support(),
                     vector: d.vector_ops().is_some(),
                     msaa: d.msaa_support(),
                 },
@@ -476,6 +477,8 @@ impl Image {
         let mut bytes = single_layer
             .checked_mul(u64::from(volume_depth.unwrap_or(info.array_layers)))
             .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+        // The native AFBC layout below uses four bytes per pixel. Z16 stays
+        // linear in its BO, including optimal images with attachment usage.
         let mut afbc = false;
         if vk_fast
             && info.tiling == vk::ImageTiling::OPTIMAL

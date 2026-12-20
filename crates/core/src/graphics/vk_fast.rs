@@ -8,11 +8,11 @@ use g31_compiler::graphics::{
 };
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
-    Compare, DepthStencil, DepthTest, Device, Equation, Factor, Fence, Filter, GeneralMesh,
-    ImageWrite, ListDraw, ListSubmitOpts, MAX_PACKED_DRAWS, MrtColor, MrtOp, PreparedLists,
-    Primitive, RasterDraw, RasterState, RenderOp, SampledImage, Sampler, SamplerParams, Status,
-    StencilOp, StencilTest, StorageLayout, TextureCharge, TextureFormat, Triangle, TriangleArrays,
-    Wrap, afbc_tiled_layout, color_preload_program, utiled_texture_bytes,
+    Compare, DepthFormat, DepthStencil, DepthTest, Device, Equation, Factor, Fence, Filter,
+    GeneralMesh, ImageWrite, ListDraw, ListSubmitOpts, MAX_PACKED_DRAWS, MrtColor, MrtOp,
+    PreparedLists, Primitive, RasterDraw, RasterState, RenderOp, SampledImage, Sampler,
+    SamplerParams, Status, StencilOp, StencilTest, StorageLayout, TextureCharge, TextureFormat,
+    Triangle, TriangleArrays, Wrap, afbc_tiled_layout, color_preload_program, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -2237,6 +2237,39 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     two_tris_cover_unit_square(out)
 }
 
+fn depth_format(d: &abi::DepthAttachment, msaa: bool) -> io::Result<DepthFormat> {
+    if d.reserved == [0; 2]
+        && d.offset.is_multiple_of(64)
+        && d.load_op <= abi::LOAD_OP_DONT_CARE
+        && d.stencil_load_op <= abi::LOAD_OP_DONT_CARE
+        && (0.0..=1.0).contains(&d.clear_depth)
+    {
+        match d.format {
+            abi::DEPTH_D24S8 => return Ok(DepthFormat::D24S8),
+            abi::DEPTH_D16
+                if !msaa && d.stencil_load_op == abi::LOAD_OP_DONT_CARE && d.clear_stencil == 0 =>
+            {
+                return Ok(DepthFormat::D16);
+            }
+            _ => (),
+        }
+    }
+    Err(io::ErrorKind::InvalidInput.into())
+}
+
+// Validate the exact suballocation before acquiring any image leases. Depth
+// sampling and writeback must agree even for odd widths and the last row.
+fn d16_span(d: &abi::DepthAttachment, size: [u32; 2], layout: StorageLayout, bytes: u64) -> bool {
+    layout == StorageLayout::Linear
+        && size.into_iter().all(|n| (1..=16384).contains(&n))
+        && d.stride.is_multiple_of(64)
+        && d.stride >= 2 * size[0]
+        && d.stride
+            .checked_mul(size[1])
+            .and_then(|plane| d.offset.checked_add(u64::from(plane)))
+            .is_some_and(|end| end <= bytes)
+}
+
 fn valid_msaa4(
     size: [u32; 2],
     colors: &[abi::ColorAttachment],
@@ -2247,11 +2280,7 @@ fn valid_msaa4(
     [c.width, c.height] == size
         && matches!(c.format, VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM)
         && c.load_op <= abi::LOAD_OP_DONT_CARE
-        && depth.is_none_or(|d| {
-            d.load_op <= abi::LOAD_OP_DONT_CARE
-                && d.stencil_load_op <= abi::LOAD_OP_DONT_CARE
-                && (0.0..=1.0).contains(&d.clear_depth)
-        })
+        && depth.is_none_or(|d| depth_format(d, true).is_ok())
         && coverage
             .iter()
             .all(|s| s.mask <= 15 && s.alpha_to_coverage <= 1)
@@ -2318,11 +2347,12 @@ fn submit_pass_inner(
     }
     // SAFETY: the caller borrows every non-null attachment for this call.
     let depth = unsafe { pass.depth.as_ref() };
+    let format = depth
+        .map(|d| depth_format(d, coverage.is_some()))
+        .transpose()?;
+    let d16 = format == Some(DepthFormat::D16);
     if let Some(d) = depth
-        && (!d.offset.is_multiple_of(64)
-            || d.bo.is_null()
-            || !d.bo.cast::<Buffer>().is_aligned()
-            || (depth_only && (d.reserved != [0; 3] || !(0.0..=1.0).contains(&d.clear_depth))))
+        && (d.bo.is_null() || !d.bo.cast::<Buffer>().is_aligned())
     {
         return Err(inv());
     }
@@ -2336,13 +2366,16 @@ fn submit_pass_inner(
     };
     let size = [pass.width, pass.height];
     let msaa = coverage.is_some();
+    if d16 && draws.iter().any(|draw| draw.stencil_test != 0) {
+        return Err(inv());
+    }
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     st.throttle()?;
 
     // The Linux single-target path requires a color plane even when every
     // color write is disabled. Bind private storage and submit the actual
-    // shader, geometry, depth tests and D24S8 writeback without a client RT.
+    // shader, geometry, depth tests and depth writeback without a client RT.
     let private;
     let masked;
     let colors = if depth_only {
@@ -2538,7 +2571,16 @@ fn submit_pass_inner(
             return Err(inv());
         }
         let bo = unsafe { &*d.bo.cast::<Buffer>() };
-        if msaa && bo.storage_layout() != StorageLayout::Linear {
+        if (msaa && bo.storage_layout() != StorageLayout::Linear)
+            || (d16
+                && (!d16_span(d, size, bo.storage_layout(), bo.size())
+                    || color_bos
+                        .iter()
+                        .any(|c| c.mapping().reservation == bo.mapping().reservation)
+                    || sampled_rt_res
+                        .iter()
+                        .any(|(res, _)| *res == bo.mapping().reservation)))
+        {
             return Err(inv());
         }
         Some(bo)
@@ -2557,8 +2599,8 @@ fn submit_pass_inner(
         let generation = dbo.generation();
         let d_bits = d.clear_depth.clamp(0.0, 1.0).to_bits();
         let s_val = d.clear_stencil;
-        if msaa {
-            // Four planes are never interchangeable with a uniform single-sample clear.
+        if msaa || d16 {
+            // Only single-sample D24S8 entries participate in the uniform-clear cache.
             restore_depth =
                 d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD;
         } else if d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD {
@@ -2656,14 +2698,17 @@ fn submit_pass_inner(
     let ds = if elide_depth {
         None
     } else {
-        depth.zip(depth_bo).map(|(d, bo)| DepthStencil {
-            format: g31_linux::DepthFormat::D24S8,
-            buffer: bo,
-            offset: depth_offset,
-            stride: d.stride,
-            clear_depth: d.clear_depth.clamp(0.0, 1.0),
-            clear_stencil: d.clear_stencil,
-        })
+        depth
+            .zip(depth_bo)
+            .zip(format)
+            .map(|((d, bo), format)| DepthStencil {
+                format,
+                buffer: bo,
+                offset: depth_offset,
+                stride: d.stride,
+                clear_depth: d.clear_depth.clamp(0.0, 1.0),
+                clear_stencil: d.clear_stencil,
+            })
     };
 
     let any_blend_or_mask = prepared.iter().any(|p| {
@@ -2925,7 +2970,7 @@ fn submit_pass_inner(
         Ok(fence) => {
             if let (Some(d), Some(dbo)) = (depth, depth_bo) {
                 let generation = dbo.generation();
-                if msaa || any_zs_written || depth_offset != 0 || depth_only {
+                if msaa || d16 || any_zs_written || depth_offset != 0 || depth_only {
                     st.depth_uniform.remove(&generation);
                 } else if !elide_depth
                     && d.load_op == abi::LOAD_OP_CLEAR
@@ -3577,6 +3622,98 @@ mod msaa_tests {
     }
 
     #[test]
+    fn negotiated_d16_descriptor_constrains_storage_and_has_no_stencil_or_msaa() {
+        let d = abi::DepthAttachment {
+            bo: null_mut(),
+            offset: 128,
+            stride: 64,
+            load_op: abi::LOAD_OP_LOAD,
+            stencil_load_op: abi::LOAD_OP_DONT_CARE,
+            clear_depth: 0.75,
+            clear_stencil: 0,
+            format: abi::DEPTH_D16,
+            reserved: [0; 2],
+        };
+        assert_ne!(crate::TABLE.header.features & g31_abi::GRAPHICS_VK_D16, 0);
+        for op in [
+            abi::LOAD_OP_CLEAR,
+            abi::LOAD_OP_DONT_CARE,
+            abi::LOAD_OP_LOAD,
+        ] {
+            let z = abi::DepthAttachment { load_op: op, ..d };
+            assert_eq!(depth_format(&z, false).unwrap(), DepthFormat::D16);
+            assert!(depth_format(&z, true).is_err());
+        }
+        let d24 = abi::DepthAttachment { format: 0, ..d };
+        for msaa in [false, true] {
+            assert_eq!(depth_format(&d24, msaa).unwrap(), DepthFormat::D24S8);
+        }
+        for bad in [
+            abi::DepthAttachment { format: 2, ..d },
+            abi::DepthAttachment {
+                reserved: [1, 0],
+                ..d
+            },
+            abi::DepthAttachment {
+                reserved: [0, 1],
+                ..d
+            },
+            abi::DepthAttachment { offset: 127, ..d },
+            abi::DepthAttachment { load_op: 3, ..d },
+            abi::DepthAttachment {
+                stencil_load_op: abi::LOAD_OP_LOAD,
+                ..d
+            },
+            abi::DepthAttachment {
+                stencil_load_op: abi::LOAD_OP_CLEAR,
+                ..d
+            },
+            abi::DepthAttachment {
+                clear_depth: f32::NAN,
+                ..d
+            },
+            abi::DepthAttachment {
+                clear_depth: -0.01,
+                ..d
+            },
+            abi::DepthAttachment {
+                clear_stencil: 1,
+                ..d
+            },
+        ] {
+            assert!(depth_format(&bad, false).is_err());
+        }
+        let size = [17, 3];
+        let exact = 128 + 3 * 64;
+        let linear = StorageLayout::Linear;
+        assert!(d16_span(&d, size, linear, exact));
+        assert!(!d16_span(&d, size, linear, exact - 1));
+        for other in [[33, 3], [17, 4], [0, 3], [17, 0], [u32::MAX, 1]] {
+            assert!(!d16_span(&d, other, linear, exact));
+        }
+        for layout in [
+            StorageLayout::AfbcDepth,
+            StorageLayout::AfbcColor,
+            StorageLayout::UTiled,
+        ] {
+            assert!(!d16_span(&d, size, layout, exact));
+        }
+        for bad in [
+            abi::DepthAttachment { stride: 34, ..d },
+            abi::DepthAttachment {
+                stride: u32::MAX - 63,
+                ..d
+            },
+            abi::DepthAttachment {
+                offset: u64::MAX - 63,
+                ..d
+            },
+        ] {
+            assert!(!d16_span(&bad, size, linear, u64::MAX));
+        }
+    }
+
+    #[test]
     fn four_sample_descriptors_reject_wrong_format_dimensions_and_coverage() {
         let color = abi::ColorAttachment {
             bo: null_mut(),
@@ -3597,7 +3734,8 @@ mod msaa_tests {
             stencil_load_op: abi::LOAD_OP_LOAD,
             clear_depth: 1.,
             clear_stencil: 0,
-            reserved: [0; 3],
+            format: abi::DEPTH_D24S8,
+            reserved: [0; 2],
         };
         let state = abi::Coverage4 {
             mask: 5,

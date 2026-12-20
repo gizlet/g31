@@ -430,6 +430,7 @@ unsafe extern "system" fn format_properties(
                 super::device::image::formats_vk(
                     format,
                     crate::device::graphics::volume_support(&dev.render),
+                    crate::device::graphics::d16_support(&dev.render),
                 )
             } else {
                 super::device::image::formats(format)
@@ -509,6 +510,7 @@ unsafe extern "system" fn image_properties(
             device.buffer_limit(),
             super::device::image::ImageCaps {
                 volume: crate::device::graphics::volume_support(&device.render),
+                d16: crate::device::graphics::d16_support(&device.render),
                 vector: device.vector(),
                 msaa: crate::device::graphics::msaa_support(&device.render),
             },

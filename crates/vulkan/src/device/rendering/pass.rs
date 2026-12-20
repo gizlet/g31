@@ -46,14 +46,15 @@ fn layout_usage(layout: L, sync2: bool, vk_fast: bool) -> Result<U> {
 
 impl Attachment {
     fn new(
-        sync2: bool,
-        vk_fast: bool,
+        logical: &Logical,
         role: U,
         descriptions: &[vk::AttachmentDescription],
         reference: vk::AttachmentReference,
     ) -> Result<Self> {
+        let sync2 = logical.synchronization2;
+        let vk_fast = logical.vk_fast;
         let index = reference.attachment as usize;
-        let a = *descriptions.get(index).ok_or(INVALID)?;
+        let mut a = *descriptions.get(index).ok_or(INVALID)?;
         let active = reference.layout;
         let is_depth = role == U::DEPTH_STENCIL_ATTACHMENT;
         if !a.flags.is_empty()
@@ -63,7 +64,16 @@ impl Attachment {
             return Err(UNSUPPORTED);
         }
         if is_depth {
-            depth_format_vk(a.format)?;
+            depth_format_vk(logical, a.format)?;
+            if a.format == F::D16_UNORM {
+                if a.samples != Samples::TYPE_1 {
+                    return Err(UNSUPPORTED);
+                }
+                // Vulkan ignores both stencil operations for depth-only formats.
+                // Normalize before initial-layout and mixed-aspect validation.
+                a.stencil_load_op = Load::DONT_CARE;
+                a.stencil_store_op = Store::DONT_CARE;
+            }
             load_store(a.load_op, a.store_op)?;
             load_store(a.stencil_load_op, a.stencil_store_op)?;
             if !matches!(active, L::GENERAL | L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL)
@@ -172,6 +182,20 @@ impl Pass {
                         }
                     }
                     bound[a.index] = Some(image);
+                }
+            }
+            // A depth write owns the BO reservation. A nonzero binding offset
+            // is fine, but another attachment in this job cannot share it.
+            if let Some(z) = subpass
+                .depth
+                .filter(|z| z.description.format == F::D16_UNORM)
+            {
+                let depth = bound[z.index].as_ref().ok_or(INVALID)?;
+                for a in subpass.attachments().filter(|a| a.index != z.index) {
+                    let other = bound[a.index].as_ref().ok_or(INVALID)?;
+                    if Arc::ptr_eq(&depth.backing.memory, &other.backing.memory) {
+                        return Err(UNSUPPORTED);
+                    }
                 }
             }
         }
@@ -311,9 +335,7 @@ pub(super) unsafe extern "system" fn create1(
                 items(s.p_resolve_attachments, s.color_attachment_count)?
             };
             subpasses.push(Subpass::new(
-                sync2,
-                vk_fast,
-                logical.msaa_support(),
+                logical,
                 descriptions,
                 items(s.p_color_attachments, s.color_attachment_count)?,
                 resolves,
@@ -463,9 +485,7 @@ pub(super) unsafe extern "system" fn create2(
                 })
                 .collect::<Result<Vec<_>>>()?;
             subpasses.push(Subpass::new(
-                sync2,
-                vk_fast,
-                logical.msaa_support(),
+                logical,
                 descriptions,
                 &colors,
                 &resolves,

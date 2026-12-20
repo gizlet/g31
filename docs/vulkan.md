@@ -188,16 +188,42 @@ filtering performs percentage-closer filtering on the texture unit.
 
 `GRAPHICS_VK_DEPTH_ONLY` (bit 53) accepts a full-area single-sample D24S8
 subpass with zero color attachments. Use a depth-aspect view to sample the
-result after transitioning to `SHADER_READ_ONLY_OPTIMAL`. D16 supports
-sampling and buffer transfers. Only D24S8 supports attachment writeback.
-The core uses one private color plane with all color writes disabled for
-its single-target raster path. When the extent changes, the session retires
-the plane before replacing it. Mixed depth/stencil LOAD and CLEAR operations
-on the same depth-only attachment are unsupported.
+result after transitioning to `SHADER_READ_ONLY_OPTIMAL`. The core uses one
+private color plane with all color writes disabled for its single-target
+raster path. When the extent changes, the session retires the plane before
+replacing it. A packed depth-only D24S8 pass cannot mix LOAD and CLEAR
+across the two aspects.
+
+### Single-sample D16 attachments
+
+`GRAPHICS_VK_D16` (bit 55) requires a live Vulkan table and both bits 50
+and 53. The ICD then exposes `DEPTH_STENCIL_ATTACHMENT` for optimal 2D
+`D16_UNORM` images, including combined `SAMPLED` usage. The image has one
+mip, one layer and one sample. Use `DEPTH` for attachment and sampling
+views. Stencil load and store operations are ignored. Stencil tests,
+transient D16 attachments and multisampling are unsupported. A core with
+only bit 50 retains D16 sampling and buffer transfers. The ABI reuses one
+reserved byte of `DepthAttachment` for the format tag. Zero keeps D24S8.
+
+The [native frame](../crates/linux/src/triangle/raster.rs) stores Z16 at
+two bytes per pixel, with 64-byte row and binding alignment. Other attachments
+in that subpass need a separate memory allocation. A 17 × 3 image
+uses 192 bytes and a 128 × 128 image uses 32768 bytes. The texture unit reads
+the same plane for filtering and depth comparisons. A full-area CLEAR sets
+the depth value in the framebuffer descriptor. An explicit LOAD or a batch
+continuation [copies the plane on JS1](../crates/linux/src/triangle/pass/d16.rs)
+after earlier readers and writers. The render pass waits for that copy and
+restores each depth value using `texelFetch` and `gl_FragDepth` with every
+color route masked. No CPU readback or pixel conversion occurs during
+rendering or sampling. Depth-only and split subpasses require the full
+render area. A single subpass with color can preserve depth outside a partial
+render area using LOAD.
 
 The [host tests](../crates/vulkan/src/device/rendering/tests/depth_only.rs)
-check both render-pass APIs, external shader-read dependencies, colorless
-pipeline recording, depth views, suballocations and view lifetime.
+check both render-pass APIs, feature negotiation, external shader-read
+dependencies, colorless pipeline recording, depth views, suballocations
+and view lifetime. The [job tests](../crates/linux/src/triangle/batch/tests/msaa.rs)
+verify both job slots and reject altered formats, pitches and spans.
 
 ## In-pass color clears
 

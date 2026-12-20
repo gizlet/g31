@@ -102,9 +102,22 @@ pub(super) unsafe fn validate_transition(
     let (mut flags, before, after) = if sync2 && old == new {
         (U::empty(), None, None)
     } else {
-        let mut flags = usage(new, vk_fast)?;
+        // Synchronization2's generic attachment layout follows the selected
+        // aspect. The binding and range checks below still verify its format.
+        let required = |layout| {
+            if vk_fast
+                && layout == L::ATTACHMENT_OPTIMAL
+                && r.aspect_mask
+                    .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+            {
+                Ok(U::DEPTH_STENCIL_ATTACHMENT)
+            } else {
+                usage(layout, vk_fast)
+            }
+        };
+        let mut flags = required(new)?;
         if !matches!(old, L::UNDEFINED | L::PREINITIALIZED) {
-            flags |= usage(old, vk_fast)?;
+            flags |= required(old)?;
         }
         (flags, (old != L::UNDEFINED).then_some(old), Some(new))
     };

@@ -59,7 +59,8 @@ static TABLE: Api = Api {
             | g31_abi::GRAPHICS_VK_TILE_RESOLVE
             | g31_abi::GRAPHICS_VK_VOLUME
             | g31_abi::GRAPHICS_VK_INPUT
-            | g31_abi::GRAPHICS_VK_DEPTH_ONLY,
+            | g31_abi::GRAPHICS_VK_DEPTH_ONLY
+            | g31_abi::GRAPHICS_VK_D16,
     ),
     open,
     close,
