@@ -36,6 +36,7 @@ fn exercise(input: &PreparedLists<'_>, native_at: usize, pages: u64, has_texture
         }
     }
     plan.depth = Some(DepthInfo {
+        offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(8, 2560 * 480),
         stride: 2560,

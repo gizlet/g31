@@ -150,6 +150,8 @@ impl RasterDraw<'_> {
 #[derive(Debug, Clone, Copy)]
 pub struct DepthStencil<'a> {
     pub buffer: &'a Buffer,
+    /// Byte offset of the first depth sample plane in this BO.
+    pub offset: u32,
     pub stride: u32,
     pub clear_depth: f32,
     pub clear_stencil: u8,
@@ -158,6 +160,7 @@ pub struct DepthStencil<'a> {
 #[derive(Debug, Clone, Copy)]
 pub(super) struct DepthInfo {
     pub mapping: Mapping,
+    pub offset: u32,
     pub stride: u32,
     pub depth: f32,
     pub stencil: u8,
@@ -216,6 +219,30 @@ pub(super) fn encode_color_frame(
 }
 
 impl DepthInfo {
+    // Keep the original BO mapping for address-space and alias checks. Only
+    // the hardware surface starts at the attachment's suballocation.
+    pub fn surface(self) -> io::Result<Surface> {
+        let offset = u64::from(self.offset);
+        if !offset.is_multiple_of(64)
+            || (offset != 0 && self.layout != crate::StorageLayout::Linear)
+        {
+            return Err(invalid("invalid D24S8 offset or layout"));
+        }
+        Ok(Surface {
+            gpu: self
+                .mapping
+                .gpu_va
+                .checked_add(offset)
+                .ok_or(invalid("D24S8 address overflow"))?,
+            bytes: self
+                .mapping
+                .size
+                .checked_sub(offset)
+                .ok_or(invalid("D24S8 offset exceeds BO"))?,
+            layout: self.layout.to_bifrost(self.stride),
+        })
+    }
+
     pub fn frame(
         self,
         draw: Triangle,
@@ -251,11 +278,7 @@ impl DepthInfo {
             },
             resolve: mode.resolve(),
         };
-        let depth = Surface {
-            gpu: self.mapping.gpu_va,
-            bytes: self.mapping.size,
-            layout: self.layout.to_bifrost(self.stride),
-        };
+        let depth = self.surface()?;
         let pass = ClearPass {
             extent: draw.size,
             samples: mode.samples(),
@@ -286,6 +309,7 @@ impl From<DepthStencil<'_>> for DepthInfo {
     fn from(v: DepthStencil<'_>) -> Self {
         Self {
             mapping: v.buffer.mapping(),
+            offset: v.offset,
             stride: v.stride,
             depth: v.clear_depth,
             stencil: v.clear_stencil,

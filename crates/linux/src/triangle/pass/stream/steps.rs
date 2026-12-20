@@ -25,6 +25,7 @@ fn target<'a>(
         },
         offset: 0,
         depth: Some(DepthStencil {
+            offset: 0,
             buffer: depth,
             stride: 64,
             clear_depth: 1.,

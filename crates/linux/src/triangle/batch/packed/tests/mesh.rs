@@ -143,6 +143,7 @@ fn instance_lists_split_only_between_complete_primitives_and_keep_both_chains() 
         *s = d.state;
     }
     plan.depth = Some(DepthInfo {
+        offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(8, 2560 * 480),
         stride: 2560,
@@ -450,6 +451,7 @@ fn mesh_command_profile() {
                 *state = draw.state;
             }
             plan.depth = Some(DepthInfo {
+                offset: 0,
                 layout: crate::StorageLayout::Linear,
                 mapping: mapping(8, 2560 * 480),
                 stride: 2560,

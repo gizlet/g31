@@ -244,6 +244,7 @@ fn scissored_partial_clear_uses_all_samples_after_coverage_limited_geometry() {
     let mut plan = Plan::new(&draws).unwrap();
     plan.mode = SampleMode::Layered4;
     plan.depth = Some(DepthInfo {
+        offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(6, LAYER * 4),
         stride: 256,
@@ -276,6 +277,41 @@ fn scissored_partial_clear_uses_all_samples_after_coverage_limited_geometry() {
 }
 
 #[test]
+fn layered_d24s8_and_color_offsets_cover_all_four_planes() {
+    let copy = sampled::program().unwrap();
+    let draws = sampled::quad(&copy).repeat(4);
+    let mut plan = Plan::new(&draws).unwrap();
+    configure(&mut plan, false);
+    plan.mode = SampleMode::Layered4;
+    let depth = DepthInfo {
+        mapping: mapping(6, 192 + 4 * 384 * 64),
+        offset: 192,
+        stride: 384,
+        depth: 1.0,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    };
+    plan.depth = Some(depth);
+    let mut image = plan.encode(BASE, 0x809).unwrap();
+    let maps = mappings(4);
+    assert!(valid(&plan, &image, maps));
+    assert_eq!(ptr(&image.fragment, 208), depth.mapping.gpu_va + 192);
+    assert_eq!(ptr(&image.fragment, 288), BASE.target + u64::from(OFFSET));
+    image.fragment[208] ^= 64;
+    assert!(!valid(&plan, &image, maps));
+    image.fragment[208] ^= 64;
+    for offset in [1, 256, u32::MAX] {
+        plan.depth = Some(DepthInfo { offset, ..depth });
+        assert!(plan.encode(BASE, 0x809).is_err());
+        assert!(!valid(&plan, &image, maps));
+    }
+    plan.depth = Some(depth);
+    plan.depth.as_mut().unwrap().mapping.size -= 1;
+    assert!(plan.encode(BASE, 0x809).is_err());
+    assert!(!valid(&plan, &image, maps));
+}
+
+#[test]
 fn layered_d24s8_restore_and_color_survive_the_same_pass() {
     let copy = sampled::program().unwrap();
     let zs = g31_compiler::graphics::depth_restore().unwrap();
@@ -286,6 +322,7 @@ fn layered_d24s8_restore_and_color_survive_the_same_pass() {
     plan.mode = SampleMode::Layered4;
     plan.order = StoreOrder::Bgra;
     plan.depth = Some(DepthInfo {
+        offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(6, 384 * 64 * 4),
         stride: 384,

@@ -166,16 +166,9 @@ impl Frame {
         {
             return Err(invalid("MRT primary attachment mismatch"));
         }
-        let zs = depth.map(|z| {
-            (
-                Surface {
-                    gpu: z.mapping.gpu_va,
-                    bytes: z.mapping.size,
-                    layout: z.layout.to_bifrost(z.stride),
-                },
-                Depth::D24S8(z.depth, z.stencil),
-            )
-        });
+        let zs = depth
+            .map(|z| z.surface().map(|s| (s, Depth::D24S8(z.depth, z.stencil))))
+            .transpose()?;
         let tiler = a
             .geometry
             .checked_add(CONTEXT as u64)

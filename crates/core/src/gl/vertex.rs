@@ -3390,6 +3390,7 @@ fn submit_bound_with(
         None
     } else {
         plane.map(|p| g31_linux::DepthStencil {
+            offset: 0,
             buffer: &p.buffer,
             stride: p.stride,
             clear_depth,

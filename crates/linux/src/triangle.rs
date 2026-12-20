@@ -361,6 +361,10 @@ fn batch_graph(
         if [a, b, c, d].contains(&z.mapping.bo()) || writes(z.mapping.bo()) {
             return Err(invalid("aliased depth attachment"));
         }
+        let offset = u64::from(z.offset);
+        if !offset.is_multiple_of(64) || (offset != 0 && z.layout != crate::StorageLayout::Linear) {
+            return Err(invalid("invalid D24S8 attachment offset"));
+        }
         let bo = space.insert(z.mapping).map_err(io::Error::other)?;
         let depth_block = match z.layout {
             crate::StorageLayout::Linear => 2u32,
@@ -396,7 +400,11 @@ fn batch_graph(
             {
                 return Err(invalid("D24S8 descriptor stride mismatch"));
             }
-            second.reference(fb, Address::new(bo, 0, size * samples as u64), ptr(f, 208));
+            second.reference(
+                fb,
+                Address::new(bo, offset, size * samples as u64),
+                ptr(f, 208),
+            );
         }
     }
     let base = records[0].geometry;

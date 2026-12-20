@@ -124,6 +124,7 @@ impl Device {
             ..mask(GREEN_ALPHA, 10, [17, 6, 14, 11])
         };
         let attachment = DepthStencil {
+            offset: 0,
             buffer: &z,
             stride: PITCH as u32,
             clear_depth: 1.,

@@ -52,7 +52,7 @@ pub(in crate::triangle) struct Identity {
     kind: Kind,
     slots: usize,
     colors: [Option<Plane>; 8],
-    depth: Option<(u64, u32)>,
+    depth: Option<(u64, u32, u32)>,
     restore: bool,
     len: usize,
 }
@@ -82,7 +82,7 @@ impl Identity {
                     rg16f: c.rg16f,
                 })
             }),
-            depth: depth.map(|z| (z.buffer.generation(), z.stride)),
+            depth: depth.map(|z| (z.buffer.generation(), z.stride, z.offset)),
             restore,
             len,
         }
@@ -465,7 +465,7 @@ impl Device {
     /// Render into four consecutive linear color and optional D24S8 planes.
     /// One plane occupies stride × height bytes. Keep and restore preserve
     /// the four individual samples. From/FromAt seed all samples from one
-    /// single-sample image. Depth storage starts at offset zero.
+    /// single-sample image. Both attachments can have aligned offsets.
     ///
     /// As with render_pass_streamed, retain exclusive access to the outputs
     /// through the final fence. A partial submission cannot be replayed.

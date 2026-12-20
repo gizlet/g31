@@ -63,7 +63,7 @@ pub(in crate::triangle) fn validate(
                 stride: zs.stride,
                 bgra: false,
             },
-            0,
+            zs.offset,
         )?;
     }
     let feedback = |bo: &crate::Buffer| {
@@ -229,7 +229,7 @@ pub(in crate::triangle) fn submit(
             stride: d.stride,
             bgra: false,
         };
-        zs = snapshot(device, raw, 0, true, deps, None)?;
+        zs = snapshot(device, raw, d.offset, true, deps, None)?;
         append(&mut combined, dst, &zs.0, true)?;
         depth_wait = [&zs.1];
         deps = &depth_wait;

@@ -267,16 +267,10 @@ impl Plan<'_> {
             clear: Color::Rgba8(draw.clear),
             resolve: SampleMode::Single.resolve(),
         };
-        let depth = self.depth.map(|z| {
-            (
-                Surface {
-                    gpu: z.mapping.gpu_va,
-                    bytes: z.mapping.size,
-                    layout: z.layout.to_bifrost(z.stride),
-                },
-                Depth::D24S8(z.depth, z.stencil),
-            )
-        });
+        let depth = self
+            .depth
+            .map(|z| z.surface().map(|s| (s, Depth::D24S8(z.depth, z.stencil))))
+            .transpose()?;
         let n = ClearPass {
             extent: draw.size,
             samples: SampleMode::Single.samples(),

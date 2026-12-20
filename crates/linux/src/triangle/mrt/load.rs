@@ -216,7 +216,7 @@ impl Pass<'_> {
                     stride: z.stride,
                     bgra: false,
                 },
-                0,
+                z.offset,
                 false,
             )?;
         }

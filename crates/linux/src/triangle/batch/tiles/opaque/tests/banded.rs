@@ -157,6 +157,7 @@ fn band_graph_recomputes_weight_and_checks_every_relocated_record() {
         let mut plan = Plan::new(&draws).unwrap();
         plan.forward = policy;
         plan.depth = depth.then_some(DepthInfo {
+            offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: mapping(6),
             stride: 2560,

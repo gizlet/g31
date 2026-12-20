@@ -627,7 +627,7 @@ impl Device {
                 || d.buffer.handle() == dst.buffer.handle()
                 || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || d.buffer.size() < u64::from(super::super::pass::footprint(dst.size, d.stride)?))
+                || !d.fits(dst.size)?)
         {
             return Err(invalid("invalid packed D24S8 attachment"));
         }
@@ -955,6 +955,7 @@ impl Device {
         }
         let last_clear = frames[k - 1].clear;
         let crc_binding = if let Some(d) = depth
+            && d.offset == 0
             && super::crc_enabled()
             && offset == 0
             && dst.buffer.crc_eligible()
@@ -1073,7 +1074,7 @@ impl Device {
                 || d.buffer.handle() == dst.buffer.handle()
                 || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || d.buffer.size() < u64::from(super::super::pass::footprint(dst.size, d.stride)?))
+                || !d.fits(dst.size)?)
         {
             return Err(invalid("invalid packed clear D24S8 attachment"));
         }
@@ -1801,7 +1802,7 @@ impl Device {
                 || d.buffer.handle() == dst.buffer.handle()
                 || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || d.buffer.size() < u64::from(super::super::pass::footprint(dst.size, d.stride)?))
+                || !d.fits(dst.size)?)
         {
             return Err(invalid("invalid packed D24S8 attachment"));
         }
@@ -1935,6 +1936,7 @@ impl Device {
             }
         }
         let crc_binding = if let Some(d) = depth
+            && d.offset == 0
             && super::crc_enabled()
             && offset == 0
             && dst.buffer.crc_eligible()

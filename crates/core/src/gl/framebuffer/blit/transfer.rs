@@ -371,6 +371,7 @@ fn materialize_uniform_depth(device: &Device, plane: &Plane) -> Result<()> {
     let dummy = Plane::storage(device, plane.size, plane.samples)?;
     let target = attachment(&dummy);
     let ds = g31_linux::DepthStencil {
+        offset: 0,
         buffer: &plane.buffer,
         stride: plane.stride,
         clear_depth: d,

@@ -2406,6 +2406,7 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
         color_bos.push(bo);
         touched_res.push(bo.mapping().reservation);
     }
+    let depth_offset = u32::try_from(depth.map_or(0, |d| d.offset)).map_err(|_| inv())?;
     let depth_bo = if let Some(d) = depth {
         if d.bo.is_null() || !d.bo.cast::<Buffer>().is_aligned() {
             return Err(inv());
@@ -2435,6 +2436,7 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             }
         } else if !any_zs_used
             && !any_zs_written
+            && depth_offset == 0
             && st.depth_uniform.get(&generation) == Some(&(d_bits, s_val))
         {
             elide_depth = true;
@@ -2479,6 +2481,7 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
     } else {
         depth.zip(depth_bo).map(|(d, bo)| DepthStencil {
             buffer: bo,
+            offset: depth_offset,
             stride: d.stride,
             clear_depth: d.clear_depth.clamp(0.0, 1.0),
             clear_stencil: d.clear_stencil,
@@ -2679,7 +2682,7 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
         Ok(fence) => {
             if let (Some(d), Some(dbo)) = (depth, depth_bo) {
                 let generation = dbo.generation();
-                if any_zs_written {
+                if any_zs_written || depth_offset != 0 {
                     st.depth_uniform.remove(&generation);
                 } else if !elide_depth
                     && d.load_op == abi::LOAD_OP_CLEAR

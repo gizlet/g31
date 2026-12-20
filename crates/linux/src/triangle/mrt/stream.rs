@@ -346,7 +346,7 @@ impl<'a> Pass<'a> {
                     size,
                     bgra: false,
                 },
-                0,
+                u64::from(z.offset),
                 mode,
             )?;
         }

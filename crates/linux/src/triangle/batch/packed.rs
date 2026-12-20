@@ -200,7 +200,7 @@ impl Device {
         depth: &DepthStencil<'_>,
         size: [u32; 2],
     ) -> io::Result<crate::SampledImage> {
-        self.depth_pair(depth.buffer, 0, size, depth.stride)
+        self.depth_pair(depth.buffer, depth.offset, size, depth.stride)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -260,7 +260,7 @@ impl Device {
                 || d.buffer.handle() == dst.buffer.handle()
                 || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || d.buffer.size() < u64::from(pass::footprint(dst.size, d.stride)?))
+                || !d.fits(dst.size)?)
         {
             return Err(invalid("invalid packed D24S8 attachment"));
         }

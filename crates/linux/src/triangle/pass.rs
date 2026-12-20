@@ -83,6 +83,15 @@ pub(super) fn footprint(size: [u32; 2], stride: u32) -> io::Result<u32> {
         .ok_or(invalid("attachment byte size overflow"))
 }
 
+impl DepthStencil<'_> {
+    pub(super) fn fits(self, size: [u32; 2]) -> io::Result<bool> {
+        Ok(self.offset.is_multiple_of(64)
+            && (self.offset == 0 || self.buffer.storage_layout() == crate::StorageLayout::Linear)
+            && u64::from(self.offset) + u64::from(footprint(size, self.stride)?)
+                <= self.buffer.size())
+    }
+}
+
 impl ColorAttachment<'_> {
     pub(super) fn validate(self, device: &Device, offset: u32) -> io::Result<()> {
         if self.buffer.file_id() != device.id()
@@ -727,7 +736,7 @@ impl Device {
                 || d.buffer.is_heap()
                 || d.buffer.handle() == dst.buffer.handle()
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || d.buffer.size() < u64::from(footprint(dst.size, d.stride)?))
+                || !d.fits(dst.size)?)
         {
             return Err(invalid("invalid D24S8 pass attachment"));
         }
@@ -970,7 +979,7 @@ impl Device {
             stride: depth.stride,
             bgra: false,
         };
-        raw.validate(self, 0)?;
+        raw.validate(self, depth.offset)?;
         if dst.buffer.handle() == raw.buffer.handle()
             || pass_count(ops, !matches!(load, ColorLoad::Clear(_)), true)? > MAX_BATCH_DRAWS - 2
         {
@@ -1040,7 +1049,7 @@ impl Device {
             } else {
                 RasterState::depth_restore()
             };
-            let snapshot = self.depth_pair(depth.buffer, 0, dst.size, depth.stride)?;
+            let snapshot = self.depth_pair(depth.buffer, depth.offset, dst.size, depth.stride)?;
             let mut restored = Vec::new();
             restored
                 .try_reserve_exact(ops.len() + 2)
@@ -1107,7 +1116,13 @@ impl Device {
         let mut copy_inputs: Vec<&Fence> = Vec::with_capacity(inputs.len() + fs_waits.len());
         copy_inputs.extend_from_slice(inputs);
         copy_inputs.extend_from_slice(fs_waits);
-        let copied = self.render_pass(scratch, ColorLoad::From(raw), &[], None, &copy_inputs)?;
+        let copied = self.render_pass(
+            scratch,
+            ColorLoad::FromAt(raw, depth.offset),
+            &[],
+            None,
+            &copy_inputs,
+        )?;
         let initialized = DepthStencil {
             clear_depth: 1.,
             clear_stencil: 0,

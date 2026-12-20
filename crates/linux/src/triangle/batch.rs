@@ -3491,7 +3491,8 @@ impl Device {
             }
             let crc_key = depth.and_then(|z| {
                 let d = plan.depth?;
-                (crc_enabled()
+                (d.offset == 0
+                    && crc_enabled()
                     && plan.allow_crc
                     && plan.store_zs
                     && plan.order == StoreOrder::Rgba
@@ -3695,7 +3696,8 @@ impl Device {
         if fast_path {
             let crc_key = depth.and_then(|z| {
                 let d = plan.depth?;
-                (crc_enabled()
+                (d.offset == 0
+                    && crc_enabled()
                     && plan.allow_crc
                     && plan.store_zs
                     && plan.order == StoreOrder::Rgba
@@ -4724,6 +4726,7 @@ mod tests {
         for depth in [false, true] {
             if depth {
                 plan.depth = Some(DepthInfo {
+                    offset: 0,
                     layout: crate::StorageLayout::Linear,
                     mapping: Mapping {
                         handle: 6,
@@ -4944,6 +4947,7 @@ mod tests {
         plan.states.fill(RasterState::depth_restore());
         assert!(plan.encode(BASE, 0x809).is_err());
         plan.depth = Some(DepthInfo {
+            offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: mapping(8),
             stride: 256,
@@ -5055,6 +5059,7 @@ mod tests {
         plan.textures[0] = Some(TextureInfo::probe(mapping(6)));
         plan.textures[2] = Some(TextureInfo::probe(mapping(7)));
         plan.depth = Some(DepthInfo {
+            offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: mapping(8),
             stride: 256,

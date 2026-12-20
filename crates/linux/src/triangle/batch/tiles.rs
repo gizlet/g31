@@ -189,8 +189,7 @@ impl Device {
                 || d.buffer.is_heap()
                 || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || d.buffer.size()
-                    < u64::from(crate::triangle::pass::footprint(dst.size, d.stride)?))
+                || !d.fits(dst.size)?)
         {
             return Err(invalid("invalid tiled D24S8 attachment"));
         }
@@ -507,7 +506,7 @@ impl Device {
             && (!local(bo)
                 || bo.shares_image(dst)
                 || !(0.0..=1.0).contains(&z.depth)
-                || bo.size()
+                || z.surface()?.bytes
                     < u64::from(crate::triangle::pass::footprint(
                         plan.draws[0].triangle.size,
                         z.stride,

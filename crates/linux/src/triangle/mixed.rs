@@ -197,6 +197,7 @@ impl Device {
         dst.write(0, &color)?;
         depth.write(0, &zs)?;
         let attachment = DepthStencil {
+            offset: 0,
             buffer: &depth,
             stride: 256,
             clear_depth: 1.,

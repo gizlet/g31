@@ -428,6 +428,7 @@ fn execute_fbo_work(
         None
     } else {
         work.depth.as_ref().map(|p| g31_linux::DepthStencil {
+            offset: 0,
             buffer: &p.buffer,
             stride: p.stride,
             clear_depth: work.clear_depth,
@@ -680,6 +681,7 @@ fn execute_mrt_work(
         None
     } else {
         work.depth.as_ref().map(|p| g31_linux::DepthStencil {
+            offset: 0,
             buffer: &p.buffer,
             stride: p.stride,
             clear_depth: work.clear_depth,

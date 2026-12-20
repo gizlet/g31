@@ -34,6 +34,7 @@ fn attachment(buffer: &Buffer) -> ColorAttachment<'_> {
 }
 fn depth(buffer: &Buffer) -> DepthStencil<'_> {
     DepthStencil {
+        offset: 0,
         buffer,
         stride: 2560,
         clear_depth: 1.,
