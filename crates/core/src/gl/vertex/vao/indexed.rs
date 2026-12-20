@@ -8,6 +8,81 @@ mod xyuv;
 type Row = [[f32; 4]; 2];
 const MIN_RAW_VERTICES: usize = 16;
 
+// try_reserve counts additional elements from the current length. After
+// clear the entire next draw must fit, even when an earlier draw was smaller.
+fn prepare_indices<T>(scratch: &mut Vec<T>, count: usize) -> Option<()> {
+    scratch.clear();
+    scratch.try_reserve(count).ok()
+}
+
+fn remap_sparse(
+    words: &[[u8; 2]],
+    min_id: usize,
+    distinct: usize,
+    remap: &mut [u16],
+    unique: &mut Vec<usize>,
+    indices: &mut Vec<u16>,
+) -> Option<()> {
+    prepare_indices(unique, distinct)?;
+    prepare_indices(indices, words.len())?;
+    // The preceding pass counted the distinct IDs and checked their span.
+    // Preserve first-use order and reset only the entries we touched.
+    for &word in words {
+        let id = usize::from(u16::from_le_bytes(word));
+        let slot = &mut remap[id - min_id];
+        if *slot == u16::MAX {
+            *slot = unique.len() as u16;
+            unique.push(id);
+        }
+        indices.push(*slot);
+    }
+    for &id in unique.iter() {
+        remap[id - min_id] = u16::MAX;
+    }
+    debug_assert_eq!(unique.len(), distinct);
+    Some(())
+}
+
+#[test]
+fn growing_index_draws_keep_first_use_order_and_reuse_clean_scratch() {
+    let mut raw = Vec::with_capacity(24);
+    let mut unique = Vec::with_capacity(8);
+    let mut indices = Vec::with_capacity(12);
+    let mut remap = vec![u16::MAX; 256];
+    for count in [12usize, 15, 18, 12, 30, 48, 24, 63] {
+        let n = count * 2 / 3;
+        let ids: Vec<_> = (0..count).map(|i| (300 + 3 * (i % n)) as u16).collect();
+        prepare_indices(&mut raw, 2 * count).unwrap();
+        assert!(raw.is_empty() && raw.capacity() >= 2 * count);
+        raw.extend(ids.iter().flat_map(|x| x.to_le_bytes()));
+        remap_sparse(
+            raw.as_chunks().0,
+            300,
+            n,
+            &mut remap,
+            &mut unique,
+            &mut indices,
+        )
+        .unwrap();
+        assert!(
+            unique
+                .iter()
+                .copied()
+                .eq(ids[..n].iter().copied().map(usize::from))
+        );
+        assert!(
+            indices
+                .iter()
+                .copied()
+                .map(usize::from)
+                .eq((0..count).map(|i| i % n))
+        );
+        assert!(remap.iter().all(|&slot| slot == u16::MAX));
+    }
+    assert!(prepare_indices(&mut indices, usize::MAX).is_none());
+    assert!(indices.is_empty());
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AttrMeta {
     offset: usize,
@@ -763,12 +838,7 @@ impl Arrays {
                                         })
                                     } else {
                                         DYN_RAW_IDX.with_borrow_mut(|raw| {
-                                            raw.clear();
-                                            if raw.capacity() < nbytes
-                                                && raw.try_reserve(nbytes - raw.capacity()).is_err()
-                                            {
-                                                return None;
-                                            }
+                                            prepare_indices(raw, nbytes)?;
                                             raw.extend_from_slice(slice);
                                             Some(DynRemapOut::Dense {
                                                 min_id,
@@ -789,50 +859,14 @@ impl Arrays {
                                                 }
                                                 remap.resize(span + 1, u16::MAX);
                                             }
-                                            unique.clear();
-                                            indices.clear();
-                                            if unique.capacity() < uc
-                                                && unique
-                                                    .try_reserve(uc - unique.capacity())
-                                                    .is_err()
-                                            {
-                                                return None;
-                                            }
-                                            if indices.capacity() < count
-                                                && indices
-                                                    .try_reserve(count - indices.capacity())
-                                                    .is_err()
-                                            {
-                                                return None;
-                                            }
-                                            // SAFETY: `unique` has cap >= `uc`, `indices` has cap >= `count`,
-                                            // and every `k = id - min_u <= span < remap.len()`.
-                                            unsafe {
-                                                let u_ptr = unique.as_mut_ptr();
-                                                let i_ptr = indices.as_mut_ptr();
-                                                let mut u_len = 0usize;
-                                                for (idx_pos, ch) in
-                                                    slice.as_chunks::<2>().0.iter().enumerate()
-                                                {
-                                                    let id = usize::from(u16::from_le_bytes(*ch));
-                                                    let slot = remap.get_unchecked_mut(id - min_u);
-                                                    let mapped = if *slot == u16::MAX {
-                                                        let next = u_len as u16;
-                                                        *slot = next;
-                                                        u_ptr.add(u_len).write(id);
-                                                        u_len += 1;
-                                                        next
-                                                    } else {
-                                                        *slot
-                                                    };
-                                                    i_ptr.add(idx_pos).write(mapped);
-                                                }
-                                                unique.set_len(u_len);
-                                                indices.set_len(count);
-                                                for &u in unique.iter() {
-                                                    *remap.get_unchecked_mut(u - min_u) = u16::MAX;
-                                                }
-                                            }
+                                            remap_sparse(
+                                                slice.as_chunks::<2>().0,
+                                                min_u,
+                                                uc,
+                                                remap,
+                                                unique,
+                                                indices,
+                                            )?;
                                             Some(DynRemapOut::Sparse {
                                                 max_id: usize::from(max_id),
                                                 contig: None,
