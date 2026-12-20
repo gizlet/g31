@@ -76,6 +76,8 @@ pub const COMPUTE_VECTOR: u64 = 1 << 52;
 pub const GRAPHICS_CLEAR: u64 = 1 << 46;
 pub const GRAPHICS_SCISSOR: u64 = 1 << 47;
 pub const GRAPHICS_VK: u64 = 1 << 48;
+/// The Vulkan table appends four-sample color and D24S8 pass submission.
+pub const GRAPHICS_VK_MSAA: u64 = 1 << 49;
 /// Native 3D image views and comparison sampler fields in `vk::SamplerDesc`.
 pub const GRAPHICS_VK_VOLUME: u64 = 1 << 50;
 /// Vulkan shader reflection distinguishes SubpassData from sampled images.
@@ -441,7 +443,34 @@ pub struct GraphicsVk {
         unsafe extern "C" fn(bo: Handle, width: u32, height: u32, depth: u32) -> i32,
 }
 
+/// The original Vulkan table and its pass/draw descriptors keep their
+/// layout. The tail borrows one coverage record per draw, in draw order.
+#[repr(C)]
+pub struct GraphicsVkMsaa {
+    pub base: GraphicsVk,
+    pub submit_vk_pass_msaa4:
+        unsafe extern "C" fn(Handle, *const vk::PassDesc, *const vk::Coverage4) -> i32,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk_msaa(&self) -> Option<&GraphicsVkMsaa> {
+        if !self.header.supports(
+            MAJOR,
+            MINOR,
+            API_BYTES,
+            GRAPHICS_VK_FEATURES | GRAPHICS_VK_MSAA,
+        ) {
+            return None;
+        }
+        let t = (self.graphics)().cast::<GraphicsVkMsaa>();
+        if !t.is_aligned() {
+            return None;
+        }
+        unsafe { t.as_ref() }
+    }
+
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_vk(&self) -> Option<&GraphicsVk> {

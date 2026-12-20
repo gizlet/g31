@@ -48,12 +48,16 @@ pub(super) unsafe extern "system" fn record(
             // A separate clear job cannot be inserted into a pending native
             // batch or target storage that requires the native path.
             if !scope.target.usage.contains(U::COLOR_ATTACHMENT)
-                || scope
-                    .vk
-                    .as_ref()
-                    .is_some_and(|v| v.slot.split() || scope.partial() && v.should_emit())
+                || scope.vk.as_ref().is_some_and(|v| {
+                    v.slot.split()
+                        || (scope.partial() || scope.target.samples == Samples::TYPE_4)
+                            && v.should_emit()
+                })
             {
                 return Err(UNSUPPORTED);
+            }
+            if scope.target.samples == Samples::TYPE_4 {
+                scope.vk = None;
             }
             let logical = cmd.get()?.device.get()?;
             if !logical

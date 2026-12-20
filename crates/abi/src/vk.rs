@@ -281,6 +281,16 @@ pub struct DrawDesc {
     pub blend_constants: [f32; 4],
 }
 
+/// Per-draw coverage for `GraphicsVkMsaa::submit_vk_pass_msaa4`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coverage4 {
+    /// Low four bits, one per sample.
+    pub mask: u8,
+    /// 0 or 1.
+    pub alpha_to_coverage: u8,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PassDesc {

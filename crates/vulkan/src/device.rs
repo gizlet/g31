@@ -296,6 +296,16 @@ impl Queue {
 }
 
 impl Logical {
+    fn msaa_support(&self) -> bool {
+        self.vk_fast
+            && self
+                .queue
+                .backend
+                .render
+                .as_deref()
+                .is_some_and(graphics::msaa_support)
+    }
+
     fn volume_support(&self) -> bool {
         self.vk_fast
             && self

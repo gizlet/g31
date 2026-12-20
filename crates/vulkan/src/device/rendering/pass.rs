@@ -31,6 +31,7 @@ impl Object for vk::RenderPass {
 fn layout_usage(layout: L, sync2: bool, vk_fast: bool) -> Result<U> {
     match layout {
         L::PRESENT_SRC_KHR | L::GENERAL => Ok(U::empty()),
+        L::ATTACHMENT_OPTIMAL if sync2 => Ok(U::empty()),
         L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
         L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
         L::SHADER_READ_ONLY_OPTIMAL if vk_fast => Ok(U::SAMPLED),
@@ -57,7 +58,7 @@ impl Attachment {
         let is_depth = role == U::DEPTH_STENCIL_ATTACHMENT;
         if !a.flags.is_empty()
             || !matches!(a.samples, Samples::TYPE_1 | Samples::TYPE_4)
-            || (is_depth && a.samples != Samples::TYPE_1)
+            || (is_depth && !vk_fast)
         {
             return Err(UNSUPPORTED);
         }
@@ -81,7 +82,7 @@ impl Attachment {
             color_format_vk(a.format)?;
             load_store(a.load_op, a.store_op)?;
         } else {
-            if vk_fast {
+            if vk_fast && a.samples == Samples::TYPE_1 {
                 color_format_vk(a.format)?;
             } else {
                 color_format(a.format)?;
@@ -153,8 +154,18 @@ impl Pass {
                     // MAY_ALIAS is not supported. Views of different images may
                     // still overlap if their memory was suballocated.
                     for other in bound.iter().flatten() {
-                        if Arc::ptr_eq(&image.backing.memory, &other.backing.memory)
-                            && image.range().start < other.range().end
+                        if !Arc::ptr_eq(&image.backing.memory, &other.backing.memory) {
+                            continue;
+                        }
+                        // Layered color and depth require separate BOs. A
+                        // disjoint single-sample resolve may share the BO only
+                        // if both ranges use linear storage.
+                        if (image.samples == Samples::TYPE_4 || other.samples == Samples::TYPE_4)
+                            && (image.afbc || other.afbc || image.samples == other.samples)
+                        {
+                            return Err(UNSUPPORTED);
+                        }
+                        if image.range().start < other.range().end
                             && other.range().start < image.range().end
                         {
                             return Err(INVALID);
@@ -302,6 +313,7 @@ pub(super) unsafe extern "system" fn create1(
             subpasses.push(Subpass::new(
                 sync2,
                 vk_fast,
+                logical.msaa_support(),
                 descriptions,
                 items(s.p_color_attachments, s.color_attachment_count)?,
                 resolves,
@@ -453,6 +465,7 @@ pub(super) unsafe extern "system" fn create2(
             subpasses.push(Subpass::new(
                 sync2,
                 vk_fast,
+                logical.msaa_support(),
                 descriptions,
                 &colors,
                 &resolves,
@@ -558,6 +571,10 @@ fn prepare_scope(
             return Err(INVALID);
         }
         let image = r.binding(fb, views)?;
+        if image.afbc && area != [0, 0, target.size[0], target.size[1]] {
+            // Partial resolves use a linear row copy after the GPU reduction.
+            return Err(UNSUPPORTED);
+        }
         resolve_pair(&target, &image)?;
         Some(Resolve {
             image,
@@ -585,92 +602,91 @@ fn prepare_scope(
             final_layout: Some(att.description.final_layout),
         });
     }
-    let vk_data =
-        if pass.vk_fast && pass.resolve.is_none() && primary.description.samples == Samples::TYPE_1
-        {
-            let mut vk_colors = Vec::with_capacity(pass.colors.len());
-            for att in &pass.colors {
-                let load_op = match att.description.load_op {
-                    Load::CLEAR => g31_abi::vk::LOAD_OP_CLEAR,
-                    Load::DONT_CARE => g31_abi::vk::LOAD_OP_DONT_CARE,
-                    _ => g31_abi::vk::LOAD_OP_LOAD,
-                };
-                let clear_rgba = if att.description.load_op == Load::CLEAR {
-                    clear_word(values.get(att.index).copied().ok_or(INVALID)?)?.to_le_bytes()
-                } else {
-                    [0; 4]
-                };
-                vk_colors.push(graphics::vk_fast::ColorTarget {
-                    target: references(att),
-                    load_op,
-                    clear_rgba,
-                });
-            }
-            let vk_depth = if let Some(att) = &pass.depth {
-                let load_op = match att.description.load_op {
-                    Load::CLEAR => g31_abi::vk::LOAD_OP_CLEAR,
-                    Load::DONT_CARE => g31_abi::vk::LOAD_OP_DONT_CARE,
-                    _ => g31_abi::vk::LOAD_OP_LOAD,
-                };
-                let stencil_load_op = match att.description.stencil_load_op {
-                    Load::CLEAR => g31_abi::vk::LOAD_OP_CLEAR,
-                    Load::DONT_CARE => g31_abi::vk::LOAD_OP_DONT_CARE,
-                    _ => g31_abi::vk::LOAD_OP_LOAD,
-                };
-                let (clear_depth, clear_stencil) = if att.description.load_op == Load::CLEAR
-                    || att.description.stencil_load_op == Load::CLEAR
-                {
-                    let cv = values.get(att.index).copied().ok_or(INVALID)?;
-                    // SAFETY: depth/stencil attachment uses `depth_stencil` member.
-                    let ds = unsafe { cv.depth_stencil };
-                    let z = if att.description.load_op == Load::CLEAR {
-                        ds.depth
-                    } else {
-                        1.0
-                    };
-                    if !(0.0..=1.0).contains(&z) {
-                        return Err(INVALID);
-                    }
-                    let stencil = if att.description.stencil_load_op == Load::CLEAR {
-                        ds.stencil as u8
-                    } else {
-                        0
-                    };
-                    (z, stencil)
-                } else {
-                    (1.0, 0)
-                };
-                Some(graphics::vk_fast::DepthTarget {
-                    target: references(att),
-                    load_op,
-                    stencil_load_op,
-                    clear_depth,
-                    clear_stencil,
-                })
-            } else {
-                None
+    let vk_data = if pass.vk_fast {
+        let mut vk_colors = Vec::with_capacity(pass.colors.len());
+        for att in &pass.colors {
+            let load_op = match att.description.load_op {
+                Load::CLEAR => g31_abi::vk::LOAD_OP_CLEAR,
+                Load::DONT_CARE => g31_abi::vk::LOAD_OP_DONT_CARE,
+                _ => g31_abi::vk::LOAD_OP_LOAD,
             };
-            let inputs = pass
-                .inputs
-                .iter()
-                .map(|a| a.as_ref().map(|att| (references(att), att.active)))
-                .collect();
-            let required = slot.split()
-                || pass.colors.len() > 1
-                || pass.depth.is_some()
-                || primary.description.format == F::R16G16_SFLOAT
-                || target.afbc;
-            Some(graphics::vk_fast::ScopeData::new(
-                target.size,
-                vk_colors,
-                vk_depth,
-                required,
-                slot,
-                inputs,
-            ))
+            let clear_rgba = if att.description.load_op == Load::CLEAR {
+                clear_word(values.get(att.index).copied().ok_or(INVALID)?)?.to_le_bytes()
+            } else {
+                [0; 4]
+            };
+            vk_colors.push(graphics::vk_fast::ColorTarget {
+                target: references(att),
+                load_op,
+                clear_rgba,
+            });
+        }
+        let vk_depth = if let Some(att) = &pass.depth {
+            let load_op = match att.description.load_op {
+                Load::CLEAR => g31_abi::vk::LOAD_OP_CLEAR,
+                Load::DONT_CARE => g31_abi::vk::LOAD_OP_DONT_CARE,
+                _ => g31_abi::vk::LOAD_OP_LOAD,
+            };
+            let stencil_load_op = match att.description.stencil_load_op {
+                Load::CLEAR => g31_abi::vk::LOAD_OP_CLEAR,
+                Load::DONT_CARE => g31_abi::vk::LOAD_OP_DONT_CARE,
+                _ => g31_abi::vk::LOAD_OP_LOAD,
+            };
+            let (clear_depth, clear_stencil) = if att.description.load_op == Load::CLEAR
+                || att.description.stencil_load_op == Load::CLEAR
+            {
+                let cv = values.get(att.index).copied().ok_or(INVALID)?;
+                // SAFETY: depth/stencil attachment uses `depth_stencil` member.
+                let ds = unsafe { cv.depth_stencil };
+                let z = if att.description.load_op == Load::CLEAR {
+                    ds.depth
+                } else {
+                    1.0
+                };
+                if !(0.0..=1.0).contains(&z) {
+                    return Err(INVALID);
+                }
+                let stencil = if att.description.stencil_load_op == Load::CLEAR {
+                    ds.stencil as u8
+                } else {
+                    0
+                };
+                (z, stencil)
+            } else {
+                (1.0, 0)
+            };
+            Some(graphics::vk_fast::DepthTarget {
+                target: references(att),
+                load_op,
+                stencil_load_op,
+                clear_depth,
+                clear_stencil,
+            })
         } else {
             None
         };
+        let inputs = pass
+            .inputs
+            .iter()
+            .map(|a| a.as_ref().map(|att| (references(att), att.active)))
+            .collect();
+        let required = slot.split()
+            || pass.colors.len() > 1
+            || pass.depth.is_some()
+            || primary.description.format == F::R16G16_SFLOAT
+            || target.afbc;
+        Some(graphics::vk_fast::ScopeData::new(
+            target.size,
+            target.samples,
+            vk_colors,
+            vk_depth,
+            required,
+            slot,
+            inputs,
+        ))
+    } else {
+        None
+    };
     Ok(Scope {
         area,
         target,

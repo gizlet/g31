@@ -714,6 +714,7 @@ impl Device {
                 false,
                 inputs,
                 Some(pass),
+                &[],
             );
         }
         if matches!(load, ColorLoad::Keep) {

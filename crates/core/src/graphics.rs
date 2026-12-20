@@ -50,7 +50,7 @@ const SCISSOR: g31_abi::GraphicsScissor = g31_abi::GraphicsScissor {
     base: CLEAR,
     submit_scissored,
 };
-static VK: g31_abi::GraphicsVk = g31_abi::GraphicsVk {
+const VK: g31_abi::GraphicsVk = g31_abi::GraphicsVk {
     base: SCISSOR,
     compile_vk: vk_fast::compile_vk,
     destroy_vk_program: vk_fast::destroy_vk_program,
@@ -64,8 +64,12 @@ static VK: g31_abi::GraphicsVk = g31_abi::GraphicsVk {
     afbc_bytes: vk_fast::afbc_bytes,
     mark_image_afbc: vk_fast::mark_image_afbc,
 };
+static VK_MSAA: g31_abi::GraphicsVkMsaa = g31_abi::GraphicsVkMsaa {
+    base: VK,
+    submit_vk_pass_msaa4: vk_fast::submit_vk_pass_msaa4,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&VK).cast()
+    std::ptr::from_ref(&VK_MSAA).cast()
 }
 
 unsafe extern "C" fn clear_attachment(

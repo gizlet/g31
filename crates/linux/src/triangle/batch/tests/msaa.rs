@@ -277,6 +277,64 @@ fn scissored_partial_clear_uses_all_samples_after_coverage_limited_geometry() {
 }
 
 #[test]
+fn general_spirv_layered_draws_keep_depth_and_source_over_coverage() {
+    let words = |src: &[u8]| {
+        src.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.vert.spv"
+    ));
+    let fs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.frag.spv"
+    ));
+    let program = g31_compiler::graphics::link_spirv_general(&vs, "main", &fs, "main")
+        .unwrap()
+        .program;
+    let uniforms = vec![0.0; program.uniform_words()];
+    let draws = [BatchDraw {
+        triangle: INPUT,
+        program: &program,
+        uniforms: &uniforms,
+    }; 2];
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.mode = SampleMode::Layered4;
+    plan.output_offset = OFFSET;
+    plan.depth = Some(DepthInfo {
+        mapping: mapping(6, 4 * LAYER),
+        offset: 0,
+        stride: 256,
+        depth: 1.0,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    });
+    for (i, state) in plan.states.iter_mut().enumerate() {
+        state.sample_mask = if i == 0 { 15 } else { 5 };
+        state.depth = Some(crate::DepthTest {
+            compare: crate::Compare::Less,
+            write: i == 0,
+        });
+        if i != 0 {
+            state.blend = crate::BlendMode::SrcOver;
+        }
+    }
+    plan.link_blends().unwrap();
+    let image = plan.encode(BASE, 0x809).unwrap();
+    let mut maps = mappings(4);
+    maps[2].size = plan.code_bytes.max(4096).next_power_of_two() as u64;
+    let (space, vt, fs) = plan.graph(&image, maps).unwrap();
+    space.check(&vt).unwrap();
+    space.check(&fs).unwrap();
+    assert_eq!(word(&image.draws[0], 544) & 0x7ffff, 0x1000f);
+    assert_eq!(word(&image.draws[1], 544) & 0x7ffff, 0x10005);
+    assert_ne!(word(&image.draws[0], 580), word(&image.draws[1], 580));
+}
+
+#[test]
 fn layered_d24s8_and_color_offsets_cover_all_four_planes() {
     let copy = sampled::program().unwrap();
     let draws = sampled::quad(&copy).repeat(4);

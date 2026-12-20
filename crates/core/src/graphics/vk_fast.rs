@@ -2252,12 +2252,37 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     two_tris_cover_unit_square(out)
 }
 
-fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()> {
+fn valid_msaa4(
+    size: [u32; 2],
+    colors: &[abi::ColorAttachment],
+    depth: Option<&abi::DepthAttachment>,
+    coverage: &[abi::Coverage4],
+) -> bool {
+    let [c] = colors else { return false };
+    [c.width, c.height] == size
+        && matches!(c.format, VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM)
+        && c.load_op <= abi::LOAD_OP_DONT_CARE
+        && depth.is_none_or(|d| {
+            d.load_op <= abi::LOAD_OP_DONT_CARE
+                && d.stencil_load_op <= abi::LOAD_OP_DONT_CARE
+                && (0.0..=1.0).contains(&d.clear_depth)
+        })
+        && coverage
+            .iter()
+            .all(|s| s.mask <= 15 && s.alpha_to_coverage <= 1)
+}
+
+fn submit_pass_inner(
+    session: &VkSession,
+    pass: &abi::PassDesc,
+    coverage: Option<&[abi::Coverage4]>,
+) -> io::Result<()> {
     let inv = || io::Error::from(io::ErrorKind::InvalidInput);
     let depth_only = pass.color_count == 0;
     if pass.color_count as usize > abi::MAX_COLOR_ATTACHMENTS
         || (!depth_only && (pass.colors.is_null() || !pass.colors.is_aligned()))
-        || (depth_only && pass.depth.is_null())
+        || (depth_only && (pass.depth.is_null() || coverage.is_some()))
+        || !pass.draws.is_aligned()
         || !pass.depth.is_aligned()
     {
         return Err(inv());
@@ -2281,6 +2306,7 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
         unsafe { std::slice::from_raw_parts(pass.draws, pass.draw_count as usize) }
     };
     let size = [pass.width, pass.height];
+    let msaa = coverage.is_some();
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     st.throttle()?;
@@ -2310,16 +2336,22 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
         unsafe { std::slice::from_raw_parts(pass.colors, pass.color_count as usize) }
     };
     let color_count = colors.len();
+    if let Some(samples) = coverage
+        && (samples.len() != draws.len() || !valid_msaa4(size, colors, depth, samples))
+    {
+        return Err(inv());
+    }
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
     let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
     let mut any_zs_used = depth_only;
     let mut any_zs_written = false;
 
-    for d in draws.iter() {
+    for (index, d) in draws.iter().enumerate() {
+        let sample = coverage.map(|samples| samples[index]);
         if d.program.is_null() || !d.program.cast::<VkProgram>().is_aligned() {
             return Err(inv());
         }
-        if d.instances == 0 || d.count < 3 {
+        if d.instances == 0 || d.count < 3 || sample.is_some_and(|s| s.mask == 0) {
             continue;
         }
         let di = prepared.len();
@@ -2414,14 +2446,21 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             ],
             blend: blends[0],
             color_mask: masks[0],
+            sample_mask: sample.map_or(u16::MAX, |s| u16::from(s.mask)),
+            alpha_to_coverage: sample.is_some_and(|s| s.alpha_to_coverage != 0),
             depth: depth_test,
             stencil: stencil_test,
             stencil_back,
             first_provoking: true,
             ..RasterState::default()
         };
-        let want_xy = di == 0 && colors.iter().all(|c| c.load_op == abi::LOAD_OP_LOAD);
+        let want_xy = !msaa && di == 0 && colors.iter().all(|c| c.load_op == abi::LOAD_OP_LOAD);
         let mesh_res = if color_count == 1
+            && (!msaa
+                || (colors[0].load_op != abi::LOAD_OP_LOAD
+                    && depth.is_none_or(|d| {
+                        d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
+                    })))
             && colors[0].format != VK_FMT_R16G16_SFLOAT
             && d.instances > 0
             && d.count >= 3
@@ -2455,6 +2494,9 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             return Err(inv());
         }
         let bo = unsafe { &*c.bo.cast::<Buffer>() };
+        if msaa && bo.storage_layout() != StorageLayout::Linear {
+            return Err(inv());
+        }
         color_bos.push(bo);
         touched_res.push(bo.mapping().reservation);
     }
@@ -2464,6 +2506,9 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             return Err(inv());
         }
         let bo = unsafe { &*d.bo.cast::<Buffer>() };
+        if msaa && bo.storage_layout() != StorageLayout::Linear {
+            return Err(inv());
+        }
         Some(bo)
     } else {
         None
@@ -2480,7 +2525,11 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
         let generation = dbo.generation();
         let d_bits = d.clear_depth.clamp(0.0, 1.0).to_bits();
         let s_val = d.clear_stencil;
-        if d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD {
+        if msaa {
+            // Four planes are never interchangeable with a uniform single-sample clear.
+            restore_depth =
+                d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD;
+        } else if d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD {
             if !any_zs_used && !any_zs_written {
                 elide_depth = true;
             } else {
@@ -2566,7 +2615,8 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             abi::LOAD_OP_DONT_CARE => ColorLoad::Clear([0; 4]),
             _ => ColorLoad::Keep,
         };
-        if matches!(load, ColorLoad::Keep)
+        if !msaa
+            && matches!(load, ColorLoad::Keep)
             && let Some(first) = prepared.first()
             && try_promote_clear(first, size, 1)
         {
@@ -2594,17 +2644,23 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             if let Ok(Some(batch)) =
                 PreparedLists::prepare_draws(size, c.stride, clear_rgba, &list_draws, ds.is_some())
             {
-                submitted = Some(pooled.submit_lists_deferred_waits(
-                    batch,
-                    target,
-                    c.offset,
-                    ds,
-                    &[],
-                    &wait_refs,
-                    None,
-                    owned_writes,
-                    None,
-                ));
+                submitted = Some(if msaa {
+                    // The first job must see all preceding writers, including
+                    // the sampled render targets still owned by this session.
+                    pooled.submit_lists_msaa4(batch, target, c.offset, ds, &wait_refs, owned_writes)
+                } else {
+                    pooled.submit_lists_deferred_waits(
+                        batch,
+                        target,
+                        c.offset,
+                        ds,
+                        &[],
+                        &wait_refs,
+                        None,
+                        owned_writes,
+                        None,
+                    )
+                });
             }
         }
         match submitted {
@@ -2617,6 +2673,20 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
                     .collect::<io::Result<Vec<_>>>()?;
                 let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
                 let mut ops: Vec<RenderOp<'_>> = Vec::with_capacity(total_tris);
+                // A packed D24S8 LOAD restores both aspects. Apply an independent
+                // clear of the other aspect before any of the user's geometry.
+                if msaa
+                    && restore_depth
+                    && let Some(d) = depth
+                    && (d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR)
+                {
+                    ops.push(RenderOp::Clear(g31_linux::RectClear {
+                        depth: (d.load_op == abi::LOAD_OP_CLEAR).then_some(d.clear_depth),
+                        stencil: (d.stencil_load_op == abi::LOAD_OP_CLEAR)
+                            .then_some((d.clear_stencil, 255)),
+                        ..Default::default()
+                    }));
+                }
                 for (p, ex) in prepared.iter().zip(&expanded) {
                     let pos_c = p.prog.inner.program.position_components();
                     let has_extra = p.prog.inner.program.general_attributes().len() > 1;
@@ -2644,17 +2714,30 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
                         }));
                     }
                 }
-                pooled.render_pass_streamed_chained(
-                    target,
-                    c.offset,
-                    load,
-                    &ops,
-                    ds,
-                    restore_depth,
-                    &[],
-                    &wait_refs,
-                    owned_writes,
-                )
+                if msaa {
+                    pooled.render_pass_streamed_msaa4_chained(
+                        target,
+                        c.offset,
+                        load,
+                        &ops,
+                        ds,
+                        restore_depth,
+                        &wait_refs,
+                        owned_writes,
+                    )
+                } else {
+                    pooled.render_pass_streamed_chained(
+                        target,
+                        c.offset,
+                        load,
+                        &ops,
+                        ds,
+                        restore_depth,
+                        &[],
+                        &wait_refs,
+                        owned_writes,
+                    )
+                }
             }
         }
     } else {
@@ -2734,7 +2817,7 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
         Ok(fence) => {
             if let (Some(d), Some(dbo)) = (depth, depth_bo) {
                 let generation = dbo.generation();
-                if any_zs_written || depth_offset != 0 || depth_only {
+                if msaa || any_zs_written || depth_offset != 0 || depth_only {
                     st.depth_uniform.remove(&generation);
                 } else if !elide_depth
                     && d.load_op == abi::LOAD_OP_CLEAR
@@ -3252,7 +3335,37 @@ pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let p = unsafe { &*pass };
-    if submit_pass_inner(s, p).is_ok() {
+    if submit_pass_inner(s, p, None).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+pub(super) unsafe extern "C" fn submit_vk_pass_msaa4(
+    session: Handle,
+    pass: *const abi::PassDesc,
+    coverage: *const abi::Coverage4,
+) -> i32 {
+    if session.is_null()
+        || !session.cast::<VkSession>().is_aligned()
+        || pass.is_null()
+        || !pass.is_aligned()
+    {
+        return -1;
+    }
+    // SAFETY: the negotiated callback borrows the pass and its parallel
+    // per-draw coverage array until it has captured all raster state.
+    let s = unsafe { &*session.cast::<VkSession>() };
+    let p = unsafe { &*pass };
+    let samples = if p.draw_count == 0 {
+        &[][..]
+    } else if coverage.is_null() || !coverage.is_aligned() {
+        return -1;
+    } else {
+        unsafe { std::slice::from_raw_parts(coverage, p.draw_count as usize) }
+    };
+    if submit_pass_inner(s, p, Some(samples)).is_ok() {
         0
     } else {
         -1
@@ -3318,6 +3431,96 @@ pub(super) unsafe extern "C" fn mark_image_afbc(
         StorageLayout::AfbcColor
     });
     0
+}
+
+#[cfg(test)]
+mod msaa_tests {
+    use super::*;
+    use std::ptr;
+
+    #[test]
+    fn four_sample_callback_requires_the_complete_prefix_and_preserves_single_sample_abi() {
+        let mut old = unsafe { ptr::read(&crate::TABLE) };
+        let current = unsafe { old.graphics_vk_msaa().unwrap() };
+        assert!(ptr::eq(&current.base, unsafe {
+            old.graphics_vk().unwrap()
+        }));
+        old.header.features &= !g31_abi::GRAPHICS_VK_MSAA;
+        assert!(unsafe { old.graphics_vk_msaa() }.is_none());
+        assert!(unsafe { old.graphics_vk() }.is_some());
+        old.header.features |= g31_abi::GRAPHICS_VK_MSAA;
+        old.header.features &= !g31_abi::GRAPHICS_VK;
+        assert!(unsafe { old.graphics_vk_msaa() }.is_none());
+    }
+
+    #[test]
+    fn four_sample_descriptors_reject_wrong_format_dimensions_and_coverage() {
+        let color = abi::ColorAttachment {
+            bo: null_mut(),
+            offset: 64,
+            width: 31,
+            height: 9,
+            stride: 128,
+            format: VK_FMT_R8G8B8A8_UNORM,
+            load_op: abi::LOAD_OP_CLEAR,
+            clear_rgba: [0; 4],
+            image_uid: 1,
+        };
+        let depth = abi::DepthAttachment {
+            bo: null_mut(),
+            offset: 128,
+            stride: 128,
+            load_op: abi::LOAD_OP_CLEAR,
+            stencil_load_op: abi::LOAD_OP_LOAD,
+            clear_depth: 1.,
+            clear_stencil: 0,
+            reserved: [0; 3],
+        };
+        let state = abi::Coverage4 {
+            mask: 5,
+            alpha_to_coverage: 1,
+        };
+        let valid =
+            |colors: &[abi::ColorAttachment], z: abi::DepthAttachment, s: abi::Coverage4| {
+                valid_msaa4([31, 9], colors, Some(&z), &[s])
+            };
+        assert!(valid(&[color], depth, state));
+        assert!(!valid(&[color, color], depth, state));
+        assert!(!valid(
+            &[abi::ColorAttachment { width: 30, ..color }],
+            depth,
+            state
+        ));
+        assert!(!valid(
+            &[abi::ColorAttachment {
+                format: VK_FMT_R16G16_SFLOAT,
+                ..color
+            }],
+            depth,
+            state
+        ));
+        assert!(!valid(
+            &[color],
+            abi::DepthAttachment {
+                clear_depth: f32::NAN,
+                ..depth
+            },
+            state
+        ));
+        assert!(!valid(
+            &[color],
+            depth,
+            abi::Coverage4 { mask: 16, ..state }
+        ));
+        assert!(!valid(
+            &[color],
+            depth,
+            abi::Coverage4 {
+                alpha_to_coverage: 2,
+                ..state
+            }
+        ));
+    }
 }
 
 #[cfg(test)]

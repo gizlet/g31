@@ -110,6 +110,9 @@ pub(crate) fn formats_vk(format: F, volume: bool) -> vk::FormatProperties {
         | Feature::SAMPLED_IMAGE_FILTER_LINEAR
         | Feature::BLIT_SRC;
     match format {
+        F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM => {
+            result.optimal_tiling_features |= Feature::COLOR_ATTACHMENT_BLEND;
+        }
         F::R8_UNORM | F::R8G8_UNORM | F::R16G16B16A16_SFLOAT => {
             result.optimal_tiling_features |= sample;
         }
@@ -184,6 +187,7 @@ pub(crate) fn formats(format: F) -> vk::FormatProperties {
 pub(crate) struct ImageCaps {
     pub volume: bool,
     pub vector: bool,
+    pub msaa: bool,
 }
 
 pub(crate) fn properties_vk(
@@ -193,7 +197,11 @@ pub(crate) fn properties_vk(
     usage: Usage,
     flags: vk::ImageCreateFlags,
     max_bytes: u64,
-    ImageCaps { volume, vector }: ImageCaps,
+    ImageCaps {
+        volume,
+        vector,
+        msaa,
+    }: ImageCaps,
 ) -> Result<vk::ImageFormatProperties> {
     let block = Block::of_vk(format)?;
     if usage.contains(Usage::STORAGE) {
@@ -277,6 +285,9 @@ pub(crate) fn properties_vk(
     }
     if features.contains(Feature::DEPTH_STENCIL_ATTACHMENT) {
         supported |= Usage::DEPTH_STENCIL_ATTACHMENT;
+        if optimal && msaa {
+            supported |= Usage::TRANSIENT_ATTACHMENT;
+        }
     }
     let input = usage.contains(Usage::INPUT_ATTACHMENT);
     let allowed_flags = if optimal && !depth && !input {
@@ -287,6 +298,7 @@ pub(crate) fn properties_vk(
     if features.is_empty()
         || ty != vk::ImageType::TYPE_2D
         || usage.contains(Usage::TRANSIENT_ATTACHMENT)
+            && usage != (Usage::TRANSIENT_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT)
             && (!(Usage::TRANSIENT_ATTACHMENT | Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT)
                 .contains(usage)
                 || !usage.intersects(Usage::COLOR_ATTACHMENT | Usage::INPUT_ATTACHMENT))
@@ -306,9 +318,15 @@ pub(crate) fn properties_vk(
     let width = (max_size / block.bytes * u64::from(block.width)).min(dimension.into()) as u32;
     let height = (max_size / ALIGNMENT * u64::from(block.height)).min(dimension.into()) as u32;
     let mut samples = vk::SampleCountFlags::TYPE_1;
+    let layered_color = color && matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM);
+    // D24S8 multisampling is attachment-only. No depth resolve, sampled
+    // multisample or multisample depth transfers are exposed.
+    let layered_depth = msaa
+        && format == F::D24_UNORM_S8_UINT
+        && usage.contains(Usage::DEPTH_STENCIL_ATTACHMENT)
+        && (Usage::DEPTH_STENCIL_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT).contains(usage);
     if optimal
-        && color
-        && matches!(format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM)
+        && (layered_color || layered_depth)
         && !input
         && !usage.contains(Usage::SAMPLED)
         && flags.is_empty()
@@ -409,6 +427,71 @@ pub(crate) fn properties(
 mod tests {
     use super::*;
     use vk::{ImageCreateFlags as Flags, ImageTiling as Tiling, ImageType as Ty};
+
+    #[test]
+    fn msaa4_depth_queries_require_the_new_core_and_attachment_only_usage() {
+        let usage = Usage::DEPTH_STENCIL_ATTACHMENT;
+        let transient = usage | Usage::TRANSIENT_ATTACHMENT;
+        let query = |format, usage, msaa| {
+            properties_vk(
+                format,
+                Ty::TYPE_2D,
+                Tiling::OPTIMAL,
+                usage,
+                Flags::empty(),
+                1 << 20,
+                ImageCaps {
+                    volume: true,
+                    msaa,
+                    ..Default::default()
+                },
+            )
+        };
+        let four = vk::SampleCountFlags::TYPE_4;
+        let z = F::D24_UNORM_S8_UINT;
+        assert!(!query(z, usage, false).unwrap().sample_counts.contains(four));
+        assert!(query(z, transient, false).is_err());
+        assert!(
+            query(z, transient, true)
+                .unwrap()
+                .sample_counts
+                .contains(four)
+        );
+        assert!(query(z, usage, true).unwrap().sample_counts.contains(four));
+        for extra in [Usage::TRANSFER_SRC, Usage::TRANSFER_DST, Usage::SAMPLED] {
+            assert!(
+                !query(z, usage | extra, true)
+                    .unwrap()
+                    .sample_counts
+                    .contains(four)
+            );
+            assert!(query(z, transient | extra, true).is_err());
+        }
+        assert!(query(F::D16_UNORM, transient, true).is_err());
+        assert!(query(z, Usage::TRANSIENT_ATTACHMENT, true).is_err());
+        let p = Level::new([17, 3], 0, Block::of_vk(z).unwrap(), four);
+        assert_eq!((p.stride, p.bytes), (128, 4 * 3 * 128));
+        let color = Usage::COLOR_ATTACHMENT | Usage::TRANSIENT_ATTACHMENT;
+        for fmt in [F::R8G8B8A8_UNORM, F::B8G8R8A8_UNORM] {
+            assert!(
+                query(fmt, color, false)
+                    .unwrap()
+                    .sample_counts
+                    .contains(four)
+            );
+            assert!(
+                formats_vk(fmt, false)
+                    .optimal_tiling_features
+                    .contains(Feature::COLOR_ATTACHMENT_BLEND)
+            );
+        }
+        assert!(
+            !query(F::R16G16_SFLOAT, color, true)
+                .unwrap()
+                .sample_counts
+                .contains(four)
+        );
+    }
 
     #[test]
     fn volume_queries_require_negotiated_single_level_linear_storage() {

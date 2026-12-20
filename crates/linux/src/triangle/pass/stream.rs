@@ -301,6 +301,7 @@ impl Target<'_> {
                 restore,
                 deps,
                 None,
+                self.owned_writes,
             )
         } else if restore {
             let zs = self
@@ -483,6 +484,24 @@ impl Device {
         restore: bool,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.render_pass_streamed_msaa4_chained(dst, offset, load, ops, depth, restore, inputs, &[])
+    }
+
+    /// As for `render_pass_streamed_msaa4`, with render-to-texture leases
+    /// held through retirement. Wait before the first job, since a LOAD may
+    /// read a previous writer from a JS1 snapshot before the fragment job.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pass_streamed_msaa4_chained(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        inputs: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
         Target {
             device: self,
             dst,
@@ -491,7 +510,7 @@ impl Device {
             restore,
             mode: SampleMode::Layered4,
             fs_waits: &[],
-            owned_writes: &[],
+            owned_writes,
         }
         .run(load, ops, inputs)
     }

@@ -669,7 +669,25 @@ B and A in order. For four samples the resolve is attachment zero. The
 loader verifies buffer identities, offsets and clears. Lavapipe checks
 pixels and guards, including that B survives the final draw into A.
 
-## Four-sample color
+## Four-sample color and D24S8
+
+The general Vulkan draw path negotiates `GRAPHICS_VK_MSAA` (bit 49)
+with the core. With this callback, a full-area render pass can use one
+four-sample RGBA8 or BGRA8 UNORM color attachment, matching D24S8 and
+an optional one-sample color resolve. Both attachment images may be
+transient. Depth storage occupies four pitched planes, with an aligned
+byte offset in a separate BO. Multisample depth sampling, transfers,
+depth resolves and sample shading remain unsupported.
+
+The [Vulkan pass recorder](../crates/vulkan/src/device/rendering/tests/msaa/depth.rs)
+checks both render-pass APIs, color and depth clears, per-draw masks,
+alpha-to-coverage, blend state and the resolve order. Eligible clear passes
+use packed draw lists. Loads, restores and other unsupported list shapes
+use the streamed renderer. A layered render job
+writes the four color and depth samples. The queue retires its writes
+before the GPU resolve reads the four color planes and averages them at
+writeback. A subsequent `LOAD` restores individual samples from a GPU
+snapshot. Older cores keep the original Vulkan ABI and color-only resolve.
 
 The diagnostic device accepts optimal RGBA8 and BGRA8 UNORM color
 and transfer images at one or four samples. Linear transfer and presentation

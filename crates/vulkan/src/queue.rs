@@ -676,7 +676,11 @@ impl Buffer {
     }
 
     pub(crate) fn vk_pass(&self, operation: vk_fast::RecordedPass) -> Result<()> {
-        self.data.lock().unwrap().push(Op::VkPass(operation), &[])
+        let accesses = operation.attachment_accesses()?;
+        self.data
+            .lock()
+            .unwrap()
+            .push(Op::VkPass(operation), &accesses)
     }
 
     pub(crate) fn vk_blit(&self, operation: vk_fast::RecordedBlit) -> Result<()> {
@@ -848,6 +852,20 @@ pub(crate) fn inspect_graphics(
         Work::Graphics(draw) => Some(draw),
         _ => None,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_msaa_resolve(
+    buffer: &Arc<Buffer>,
+) -> Result<(vk_fast::ResolvedPass, crate::device::graphics::Invocation)> {
+    let _lock = buffer.domain.lock().unwrap();
+    let mut batch = Batch::default();
+    batch.collect(buffer)?;
+    let mut work = batch.work.into_iter();
+    match (work.next(), work.next(), work.next()) {
+        (Some(Work::VkPass(pass)), Some(Work::Graphics(resolve)), None) => Ok((pass, resolve)),
+        _ => Err(Error::InvalidSync),
+    }
 }
 
 #[cfg(test)]

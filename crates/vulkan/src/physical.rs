@@ -404,8 +404,13 @@ unsafe extern "system" fn properties(
             l.max_fragment_input_components = 32;
             l.max_fragment_output_attachments = 8;
             l.max_color_attachments = 8;
-            l.framebuffer_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
-            l.framebuffer_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
+            let zs_samples = if crate::device::graphics::msaa_support(&device.render) {
+                vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4
+            } else {
+                vk::SampleCountFlags::TYPE_1
+            };
+            l.framebuffer_depth_sample_counts = zs_samples;
+            l.framebuffer_stencil_sample_counts = zs_samples;
         }
     }
     l.max_push_constants_size = 248;
@@ -505,6 +510,7 @@ unsafe extern "system" fn image_properties(
             super::device::image::ImageCaps {
                 volume: crate::device::graphics::volume_support(&device.render),
                 vector: device.vector(),
+                msaa: crate::device::graphics::msaa_support(&device.render),
             },
         )
     } else {

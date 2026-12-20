@@ -184,6 +184,7 @@ pub(in crate::triangle) fn submit(
     restore: bool,
     inputs: &[&Fence],
     external: Option<External<'_>>,
+    owned_writes: &[crate::ImageWrite],
 ) -> io::Result<Fence> {
     let pin = if matches!(load, ColorLoad::Keep) {
         external.as_ref().and_then(|e| e.writer.clone())
@@ -191,7 +192,7 @@ pub(in crate::triangle) fn submit(
         None
     };
     let draw = |load, batch: &[RenderOp<'_>], deps: &[&Fence]| {
-        device.render_pass_inner(
+        device.issue_pass_chained(
             dst,
             offset,
             load,
@@ -200,6 +201,9 @@ pub(in crate::triangle) fn submit(
             deps,
             external,
             SampleMode::Layered4,
+            super::Work::Ordinary,
+            &[],
+            owned_writes,
         )
     };
     if !matches!(load, ColorLoad::Keep) && !restore {

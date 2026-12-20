@@ -7,7 +7,7 @@ use std::sync::{Weak, atomic::Ordering};
 use vk::StructureType as Ty;
 
 pub(crate) struct Session {
-    _render: Arc<Render>,
+    render: Arc<Render>,
     ops: &'static GraphicsVk,
     raw: Token,
 }
@@ -27,11 +27,7 @@ impl Session {
         if raw.is_null() {
             return None;
         }
-        Some(Arc::new(Self {
-            _render: render,
-            ops,
-            raw,
-        }))
+        Some(Arc::new(Self { render, ops, raw }))
     }
 
     pub(crate) fn wait(&self) -> std::result::Result<(), Error> {
@@ -43,8 +39,28 @@ impl Session {
         }
     }
 
-    pub(crate) fn submit_pass(&self, desc: &abi::PassDesc) -> std::result::Result<(), Error> {
-        let rc = unsafe { (self.ops.submit_vk_pass)(self.raw, desc) };
+    fn submit_pass(
+        &self,
+        desc: &abi::PassDesc,
+        coverage: Option<&[abi::Coverage4]>,
+    ) -> std::result::Result<(), Error> {
+        let rc = if let Some(samples) = coverage {
+            if samples.len() != desc.draw_count as usize {
+                return Err(Error::InvalidRange);
+            }
+            // SAFETY: the feature-gated tail borrows the same pass descriptor
+            // and one captured sample mask per draw, including an empty pass.
+            unsafe {
+                let ops = self
+                    .render
+                    .api
+                    .graphics_vk_msaa()
+                    .ok_or(Error::DeviceLost)?;
+                (ops.submit_vk_pass_msaa4)(self.raw, desc, samples.as_ptr())
+            }
+        } else {
+            unsafe { (self.ops.submit_vk_pass)(self.raw, desc) }
+        };
         if rc == 0 {
             Ok(())
         } else {
@@ -127,6 +143,8 @@ pub(in crate::device) struct VkPipeline {
     static_scissor: Option<[u32; 4]>,
     color_count: usize,
     has_depth: bool,
+    samples: vk::SampleCountFlags,
+    coverage: abi::Coverage4,
 }
 
 unsafe impl Send for VkPipeline {}
@@ -157,7 +175,11 @@ pub(super) unsafe fn try_compile(
     {
         return Err(INVALID);
     }
-    if rp_samples != vk::SampleCountFlags::TYPE_1 {
+    if rp_samples != vk::SampleCountFlags::TYPE_1
+        && !(rp_samples == vk::SampleCountFlags::TYPE_4
+            && color_formats.len() == 1
+            && msaa_support(render))
+    {
         return Err(UNSUPPORTED);
     }
     let layout = unsafe { info.layout.get()? };
@@ -248,18 +270,34 @@ pub(super) unsafe fn try_compile(
         };
 
         let ms = &items(info.p_multisample_state, 1)?[0];
-        if ms.rasterization_samples != vk::SampleCountFlags::TYPE_1
+        if ms.s_type != Ty::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
+            || !ms.flags.is_empty()
+            || !ms.p_next.is_null()
+            || ms.rasterization_samples != rp_samples
             || ms.sample_shading_enable != 0
-            || ms.alpha_to_coverage_enable != 0
+            || ms.alpha_to_coverage_enable > 1
+            || (rp_samples == vk::SampleCountFlags::TYPE_1 && ms.alpha_to_coverage_enable != 0)
             || ms.alpha_to_one_enable != 0
+            || (depth_format.is_some() && info.p_depth_stencil_state.is_null())
         {
             return Err(UNSUPPORTED);
         }
+        let mask = if ms.p_sample_mask.is_null() {
+            u32::MAX
+        } else {
+            items(ms.p_sample_mask, 1)?[0]
+        };
+        let coverage = abi::Coverage4 {
+            mask: (mask & ((1 << rp_samples.as_raw()) - 1)) as u8,
+            alpha_to_coverage: ms.alpha_to_coverage_enable as u8,
+        };
 
         let (depth_test, depth_write, depth_compare, stencil_test, stencil, stencil_back) =
             if depth_format.is_some() && !info.p_depth_stencil_state.is_null() {
                 let ds = &items(info.p_depth_stencil_state, 1)?[0];
                 if ds.s_type != Ty::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
+                    || !ds.flags.is_empty()
+                    || !ds.p_next.is_null()
                     || ds.depth_bounds_test_enable != 0
                 {
                     return Err(UNSUPPORTED);
@@ -450,6 +488,8 @@ pub(super) unsafe fn try_compile(
             static_scissor,
             color_count: color_formats.len(),
             has_depth: depth_format.is_some(),
+            samples: rp_samples,
+            coverage,
         })))
     }
 }
@@ -494,6 +534,7 @@ pub(in crate::device) struct ScopeData {
     pub(in crate::device) slot: rendering::Slot,
     inputs: Inputs,
     size: [u32; 2],
+    samples: vk::SampleCountFlags,
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
     draws: Vec<RecordedDraw>,
@@ -504,6 +545,7 @@ pub(in crate::device) struct ScopeData {
 impl ScopeData {
     pub(in crate::device) fn new(
         size: [u32; 2],
+        samples: vk::SampleCountFlags,
         colors: Vec<ColorTarget>,
         depth: Option<DepthTarget>,
         required: bool,
@@ -514,6 +556,7 @@ impl ScopeData {
             slot,
             inputs,
             size,
+            samples,
             colors,
             depth,
             draws: Vec::new(),
@@ -562,6 +605,7 @@ impl ScopeData {
             slot: self.slot,
             inputs: self.inputs,
             size: self.size,
+            samples: self.samples,
             colors: self.colors,
             depth: self.depth,
             draws: self.draws,
@@ -582,6 +626,7 @@ pub(super) fn record_draw(
 ) -> Result {
     let vk_scope = scope.vk.as_mut().ok_or(UNSUPPORTED)?;
     if vk_scope.slot != p.slot
+        || vk_scope.samples != p.samples
         || vk_scope.colors.len() != p.color_count
         || vk_scope.depth.is_some() != p.has_depth
     {
@@ -621,6 +666,10 @@ pub(super) fn record_draw(
         Some((bk, off, end, w, b)) => (Some((bk, off, end, w)), b),
         None => (None, 0),
     };
+    if p.coverage.mask == 0 {
+        // The attachment load and resolve still run for an empty pass.
+        return Ok(());
+    }
     vk_scope.push_draw(RecordedDraw {
         pipeline: Arc::downgrade(p),
         sets: state.sets.clone(),
@@ -641,6 +690,7 @@ pub(crate) struct RecordedPass {
     slot: rendering::Slot,
     inputs: Inputs,
     size: [u32; 2],
+    samples: vk::SampleCountFlags,
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
     draws: Vec<RecordedDraw>,
@@ -679,12 +729,45 @@ struct ResolvedDraw {
 pub(crate) struct ResolvedPass {
     waits: (bool, bool),
     size: [u32; 2],
+    samples: vk::SampleCountFlags,
     colors: Vec<(Arc<image::Binding>, u32, [u8; 4])>,
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
     draws: Vec<ResolvedDraw>,
 }
 
 impl RecordedPass {
+    pub(crate) fn attachment_accesses(&self) -> std::result::Result<Vec<Access>, Error> {
+        let mut accesses =
+            Vec::with_capacity(self.colors.len() + usize::from(self.depth.is_some()));
+        let mut add = |image: Arc<image::Binding>, stage, load| {
+            let id = Arc::as_ptr(&image.backing.memory) as u64;
+            accesses.push(Access {
+                allocation: id,
+                reservation: id,
+                bytes: image.range(),
+                image: None,
+                stage,
+                mode: if load { Mode::ReadWrite } else { Mode::Write },
+                owner: Some(0),
+            });
+        };
+        for c in &self.colors {
+            add(
+                c.target.resolve()?,
+                Stage::ColorOutput,
+                c.load_op == abi::LOAD_OP_LOAD,
+            );
+        }
+        if let Some(d) = &self.depth {
+            add(
+                d.target.resolve_depth()?,
+                Stage::DepthStencil,
+                d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD,
+            );
+        }
+        Ok(accesses)
+    }
+
     pub(crate) fn resolve(&self) -> std::result::Result<ResolvedPass, Error> {
         let mut colors = Vec::with_capacity(self.colors.len());
         for c in &self.colors {
@@ -701,6 +784,15 @@ impl RecordedPass {
         } else {
             None
         };
+        if colors
+            .iter()
+            .any(|(c, ..)| c.samples != self.samples || c.size != self.size)
+            || depth
+                .as_ref()
+                .is_some_and(|(z, ..)| z.samples != self.samples || z.size != self.size)
+        {
+            return Err(Error::InvalidRange);
+        }
         let inputs = self
             .inputs
             .iter()
@@ -715,6 +807,9 @@ impl RecordedPass {
         let mut draws = Vec::with_capacity(self.draws.len());
         for d in &self.draws {
             let p = d.pipeline.upgrade().ok_or(Error::StaleObject)?;
+            if p.samples != self.samples {
+                return Err(Error::InvalidRange);
+            }
             let pinfo = &p.program.info;
             let mut set_mask = 0u32;
             for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
@@ -868,6 +963,7 @@ impl RecordedPass {
         Ok(ResolvedPass {
             waits: self.slot.waits(read_mask),
             size: self.size,
+            samples: self.samples,
             colors,
             depth,
             draws,
@@ -919,6 +1015,30 @@ impl ResolvedPass {
         session: &Session,
         submit_id: u64,
     ) -> std::result::Result<(), Error> {
+        if self.waits.0 {
+            session.wait()?;
+        }
+        self.with_pass_desc(submit_id, |desc, coverage| {
+            session.submit_pass(desc, coverage)
+        })?;
+        if self.waits.1 {
+            session.wait()?;
+        }
+        if let Some((img, ..)) = &self.depth {
+            img.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        for (img, _, _) in &self.colors {
+            img.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(())
+    }
+
+    /// All referenced arrays live until the synchronous ABI callback returns.
+    pub(in crate::device) fn with_pass_desc<T>(
+        &self,
+        submit_id: u64,
+        submit: impl FnOnce(&abi::PassDesc, Option<&[abi::Coverage4]>) -> std::result::Result<T, Error>,
+    ) -> std::result::Result<T, Error> {
         let color_descs: Vec<abi::ColorAttachment> = self
             .colors
             .iter()
@@ -1121,20 +1241,13 @@ impl ResolvedPass {
                 draw_descs.as_ptr()
             },
         };
-        if self.waits.0 {
-            session.wait()?;
-        }
-        session.submit_pass(&pass_desc)?;
-        if self.waits.1 {
-            session.wait()?;
-        }
-        for (img, _, _) in &self.colors {
-            img.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        if let Some((depth, ..)) = &self.depth {
-            depth.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        Ok(())
+        let coverage = (self.samples == vk::SampleCountFlags::TYPE_4).then(|| {
+            self.draws
+                .iter()
+                .map(|d| d.pipeline.coverage)
+                .collect::<Vec<_>>()
+        });
+        submit(&pass_desc, coverage.as_deref())
     }
 }
 

@@ -91,6 +91,7 @@ impl Subpass {
     pub(super) fn new(
         sync2: bool,
         vk_fast: bool,
+        msaa: bool,
         descriptions: &[vk::AttachmentDescription],
         color_refs: &[vk::AttachmentReference],
         resolves: &[vk::AttachmentReference],
@@ -130,6 +131,10 @@ impl Subpass {
         {
             return Err(UNSUPPORTED);
         }
+        let four = primary.description.samples == Samples::TYPE_4;
+        if four && (colors.is_empty() || (depth.is_some() && !msaa)) {
+            return Err(UNSUPPORTED);
+        }
         if colors.is_empty() {
             // D24S8 restore reloads both aspects together. Mixing LOAD and
             // CLEAR would expose the wrong data on the cleared aspect.
@@ -156,8 +161,7 @@ impl Subpass {
             .transpose()?;
         if let Some(r) = &resolve
             && (colors.len() != 1
-                || depth.is_some()
-                || primary.description.samples != Samples::TYPE_4
+                || !four
                 || r.description.samples != Samples::TYPE_1
                 || primary.description.format != r.description.format)
         {
@@ -191,7 +195,7 @@ impl Subpass {
             depth,
             inputs,
             preserve: preserve.to_vec(),
-            vk_fast,
+            vk_fast: vk_fast && (!four || msaa),
         })
     }
 

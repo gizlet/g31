@@ -1,7 +1,7 @@
 //! Linear transfer images use the same BO allocations as buffers. Row pitch
 //! and binding alignment are explicit. A subresource offset is relative to
 //! the start of the image, never the start of its DeviceMemory.
-//! Optimal color attachments are opaque to the application. Each 4x
+//! Optimal color and D24S8 attachments are opaque to the application. Each 4x
 //! image reserves four full, independently padded G31 sample planes.
 //! Single-sample optimal images are stored in mip order with a 64-byte
 //! pitch per block row, including at least one block in the final levels.
@@ -405,6 +405,7 @@ impl Image {
                 ImageCaps {
                     volume: d.volume_support(),
                     vector: d.vector_ops().is_some(),
+                    msaa: d.msaa_support(),
                 },
             )?
         } else {

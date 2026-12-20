@@ -31,6 +31,12 @@ pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
     unsafe { (api.graphics)().as_ref() }
 }
 
+pub(crate) fn msaa_support(render: &Render) -> bool {
+    // SAFETY: the root table is immutable and the accessor checks the entire
+    // Vulkan prefix and the new feature before touching the appended callback.
+    unsafe { render.api.graphics_vk_msaa().is_some() }
+}
+
 pub(crate) fn volume_support(render: &Render) -> bool {
     render.api.header.supports(
         g31_abi::MAJOR,
@@ -260,10 +266,16 @@ pub(super) fn resolve_fits_mip(
     if read.samples != Samples::TYPE_4
         || target.samples != Samples::TYPE_1
         || read.format != target.format
+        || read.afbc
+        || (target.afbc && region.is_some_and(|r| r.extent != read.size || r.extent != level.size))
     {
         return false;
     }
     if Arc::ptr_eq(&read.backing.memory, &target.backing.memory) {
+        if target.afbc {
+            // AFBC storage layout belongs to the whole underlying BO.
+            return false;
+        }
         let a = read.range();
         let start = target.backing.offset + level.offset;
         let b = start..start + level.bytes;
@@ -368,6 +380,7 @@ impl Recorded {
                 Some(Region::Resolve(r)) => Some(r),
                 Some(Region::AttachmentResolve(r))
                     if self.target_mip == 0
+                        && !target.afbc
                         && r.src == r.dst
                         && g31_abi::rect_fits(
                             [r.src[0], r.src[1], r.extent[0], r.extent[1]],
@@ -588,6 +601,7 @@ impl Invocation {
             });
         let b = &self.target.backing;
         let written = match self.region {
+            _ if self.target.afbc => self.target.range(),
             Some(Region::Resolve(r) | Region::AttachmentResolve(r)) => {
                 let start = b.offset
                     + self.level.offset
@@ -670,6 +684,10 @@ impl Invocation {
             return if fence.is_null() {
                 Err(Error::DeviceLost)
             } else {
+                // Invalidate cached sampled views when a resolve ring wraps.
+                image
+                    .generation
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 Ok((device.api, fence))
             };
         }
