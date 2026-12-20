@@ -469,7 +469,9 @@ fn batch_graph(
         let size_output = program.is_some_and(Program::writes_point_size);
         let outputs = streams + 1 + usize::from(size_output);
         let arrays = if let Some(block) = record.packed {
-            if mode != SampleMode::Single
+            // Packed vertex ranges are identical for one and four samples.
+            // Attachment bounds and sample state are checked separately.
+            if !matches!(mode, SampleMode::Single | SampleMode::Layered4)
                 || mrt.is_some()
                 || suballocated
                 || records.len() > batch::MAX_PACKED_DRAWS

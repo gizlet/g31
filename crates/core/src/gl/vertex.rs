@@ -3637,13 +3637,22 @@ fn submit_bound_with(
     let mut preload_depth: Option<g31_linux::SampledImage> = None;
     let mut tile_bounds_opt: Option<[u32; 4]> = None;
     let prepared_clears: Vec<stream::PreparedClear>;
+    // A cleared MSAA target needs no per-sample preload. Keep existing
+    // color or depth, observations and mid-pass clears on the ordered path.
+    let layered_clear = dst.samples == 4
+        && !keep_color
+        && (ds.is_none() || effective_reset_zs)
+        && !i.observed()
+        && i.clears.is_empty()
+        && !c.trace_lists
+        && !indexed::strict_audit();
     let commands = if deferred {
         None
     } else {
         let lists = if (c.mesh_lists || c.packed_arrays)
             && c.packed_triangles
             && !multi
-            && dst.samples == 0
+            && (dst.samples == 0 || layered_clear)
             && (!dst.bgra() || can_preload)
             && !needs_bands
             && !c.force_tile_rows
@@ -3792,10 +3801,18 @@ fn submit_bound_with(
     let pooled = c
         .batch_pool
         .as_ref()
-        .filter(|_| dst.samples == 0 && !i.observed())
+        .filter(|_| !i.observed())
         .map(|pool| device.with_batch_pool(pool));
     let packed_device = pooled.as_ref().unwrap_or(device);
     let submitted = match commands {
+        Direct::Lists(batch) if layered_clear => packed_device.submit_lists_msaa4(
+            batch,
+            target,
+            u64::from(dst.offset),
+            ds,
+            &server_refs,
+            &[],
+        ),
         Direct::Lists(mut batch) => {
             if c.trace_lists {
                 batch.trace_timestamps();
@@ -3952,7 +3969,7 @@ fn submit_bound_with(
                     &[]
                 };
                 if dst.samples == 4 {
-                    device.render_pass_streamed_msaa4(
+                    packed_device.render_pass_streamed_msaa4(
                         target,
                         u64::from(dst.offset),
                         load,

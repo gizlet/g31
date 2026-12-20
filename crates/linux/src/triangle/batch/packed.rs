@@ -1,4 +1,4 @@
-//! A single-sample GL list keeps each draw's ordering and frozen state.
+//! A packed list keeps each draw's ordering and frozen state.
 use super::*;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
 
@@ -244,6 +244,65 @@ impl Device {
         deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
         opts: ListSubmitOpts,
     ) -> io::Result<Fence> {
+        self.submit_lists_mode(
+            batch,
+            dst,
+            offset,
+            depth,
+            inputs,
+            fs_waits,
+            fs_wait_fn,
+            owned_writes,
+            deferred_owned,
+            opts,
+            SampleMode::Single,
+        )
+    }
+
+    /// Submit a cleared four-plane color pass with optional four-plane D24S8.
+    /// LOAD needs per-sample snapshots and stays on the streamed path.
+    pub fn submit_lists_msaa4(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        self.submit_lists_mode(
+            batch,
+            dst,
+            offset,
+            depth,
+            inputs,
+            &[],
+            None,
+            owned_writes,
+            None,
+            ListSubmitOpts {
+                allow_crc: false,
+                ..Default::default()
+            },
+            SampleMode::Layered4,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_lists_mode(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
+        owned_writes: &[crate::ImageWrite],
+        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
+        opts: ListSubmitOpts,
+        mode: SampleMode,
+    ) -> io::Result<Fence> {
         if (dst.bgra && super::strict_audit())
             || dst.size != batch.size
             || dst.stride != batch.stride
@@ -263,6 +322,32 @@ impl Device {
                 || !d.fits(dst.size)?)
         {
             return Err(invalid("invalid packed D24S8 attachment"));
+        }
+        if mode == SampleMode::Layered4 {
+            // Prove all four planes, including the last Z/S layer, before
+            // uploading geometry or admitting any work to either job slot.
+            if dst.buffer.storage_layout() != crate::StorageLayout::Linear
+                || depth.is_some_and(|z| z.buffer.storage_layout() != crate::StorageLayout::Linear)
+                || draws
+                    .iter()
+                    .any(|d| d.draw.program.restores_depth() || d.occlusion.is_some())
+            {
+                return Err(invalid("invalid layered list attachments or operations"));
+            }
+            pass::msaa::validate(self, dst, offset, ColorLoad::Clear([0; 4]), &[], depth)?;
+            for view in draws
+                .iter()
+                .filter_map(|d| d.texture)
+                .flat_map(|t| t.views())
+            {
+                for bo in std::iter::once(&view.buffer).chain(view.source.iter()) {
+                    if bo.shares_image(dst.buffer)
+                        || depth.is_some_and(|z| bo.shares_image(z.buffer))
+                    {
+                        return Err(invalid("layered list attachment feedback"));
+                    }
+                }
+            }
         }
         let mut commands_stack =
             [std::mem::MaybeUninit::<BatchDraw<'_>>::uninit(); MAX_PACKED_DRAWS];
@@ -286,6 +371,7 @@ impl Device {
             &commands_vec
         };
         let mut plan = Plan::new(commands)?;
+        plan.mode = mode;
         if dst.bgra {
             plan.order = StoreOrder::Bgra;
         }

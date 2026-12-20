@@ -498,3 +498,31 @@ fn ordered_tile_hits_require_the_exact_job_count_and_no_interrupted_checkout() {
     assert!(pool.take(&device, sizes, &plan.code).is_none());
     assert!(device.0.buffers.lock().unwrap().is_empty());
 }
+
+#[test]
+fn multisample_fast_pool_only_reuses_private_storage_after_success() {
+    let d = fixture().with_batch_pool(&BatchPool::new().with_fast_cache());
+    let program = crate::triangle::sampled::program().unwrap();
+    let draws = crate::triangle::sampled::quad(&program);
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.mode = SampleMode::Layered4;
+    assert!(!eligible_fast(&plan, true, &[]));
+    let mut id = 16;
+    let mut alloc = |bytes, kind| {
+        id += 1;
+        Ok(Buffer::batch_fixture(&d, id, kind, bytes))
+    };
+    let a = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let first = ids(&a);
+    let (f, complete) = batch_retirement(&d, &pins(&a), vec![]);
+    store(a, &f);
+    plan.mode = SampleMode::Resolve4;
+    let b = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    for i in [0, 1, 3] {
+        assert_ne!(ids(&b)[i], first[i]);
+    }
+    complete(Status::Success);
+    let c = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert_eq!(ids(&c)[3], first[3]);
+    assert!(c.cache.hit());
+}

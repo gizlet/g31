@@ -751,3 +751,81 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
         );
     }
 }
+
+#[test]
+fn four_sample_lists_preserve_masks_and_require_the_last_color_and_depth_planes() {
+    let program = shader(true);
+    let tex = image(6);
+    let values = [1.; 20];
+    let mut ops = group(&program, &tex, &values, 4);
+    for (i, op) in ops.iter_mut().enumerate() {
+        let state = &mut item(op).state;
+        state.primitive_id = (i % 2) as u32;
+        state.sample_mask = if i < 2 { 0b1010 } else { 0b0101 };
+        state.depth = Some(crate::DepthTest {
+            compare: crate::Compare::Less,
+            write: i < 2,
+        });
+    }
+    let (draws, lists) = capture(INPUT.size, INPUT.stride, INPUT.clear, &ops, &[2, 2], true)
+        .unwrap()
+        .unwrap();
+    let heads: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&heads).unwrap();
+    plan.mode = SampleMode::Layered4;
+    plan.packed = Some(&lists);
+    plan.depth = Some(DepthInfo {
+        mapping: mapping(7, 4 * 16384),
+        offset: 0,
+        stride: 256,
+        depth: 1.,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    });
+    for (i, d) in draws.iter().enumerate() {
+        plan.states[i] = d.state;
+        plan.bind_texture(i, d.texture.unwrap()).unwrap();
+    }
+    plan.link_blends().unwrap();
+    let image = plan.encode(VA, 0x809).unwrap();
+    let mut maps = [
+        mapping(1, 65536),
+        mapping(2, 4096),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 4 * 16384),
+    ];
+    let pins = check(&plan, &image, maps).unwrap();
+    assert!(pins[1].contains(&5) && pins[1].contains(&7));
+    let bytes = lists.validate(draws.len()).unwrap();
+    let mut buf = vec![0u8; bytes];
+    let mut fs = [0; g31_bifrost::MAX_CLEAR_BYTES];
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut fs,
+        VA,
+        0x809,
+        &[None, None],
+        &lists,
+        bytes,
+        false,
+    )
+    .unwrap();
+    for (i, state) in plan.states.iter().enumerate() {
+        let start = i * GEOMETRY_BYTES;
+        let d = &buf[start..start + GEOMETRY_BYTES];
+        state
+            .validate_samples(d.try_into().unwrap(), SampleMode::Layered4)
+            .unwrap();
+        assert_eq!(&d[544..552], &image.draws[i][544..552]);
+    }
+    assert_eq!(
+        &fs[..plan.fragment_bytes()],
+        &image.fragment[..plan.fragment_bytes()]
+    );
+    maps[4].size -= 1;
+    assert!(check(&plan, &image, maps).is_err());
+    maps[4].size += 1;
+    plan.depth.as_mut().unwrap().mapping.size -= 1;
+    assert!(check(&plan, &image, maps).is_err());
+}

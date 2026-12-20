@@ -2354,7 +2354,10 @@ fn eligible_fast(plan: &Plan<'_>, external: bool, inputs: &[&Fence]) -> bool {
     !external
         && !plan.packed.is_some_and(|lists| lists.trace)
         && inputs.len() <= 4
-        && plan.mode == SampleMode::Single
+        // The fast pool reuses retired raw allocations only. All writeback,
+        // tile layout and sample-mask descriptors are rebuilt on every pass.
+        // Baked descriptor reuse is separately restricted to single sampling.
+        && (plan.mode == SampleMode::Single || plan.mrt.is_none())
         && plan.mrt.is_none_or(|m| m.polygons.sources.is_empty())
         && !plan.suballocated
         && plan.stream.is_none()
