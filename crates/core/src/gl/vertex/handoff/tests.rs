@@ -596,3 +596,61 @@ fn unpublished_pass_never_creates_a_wait_on_its_build_queue() {
     worker.finish(WorkerState::Failed);
     finish(false);
 }
+
+#[test]
+fn interrupted_color_and_depth_keep_separate_ownership_until_dispatch() {
+    let color = Outputs { depth: None, ..B };
+    let mut queue = Queue::default();
+    let (mut main, complete_main) = in_flight(Some(A));
+    let (mut side, complete_side) = in_flight(Some(color));
+    for pass in [&mut main, &mut side] {
+        let worker = WorkerSlot::new();
+        worker.finish(WorkerState::Parked);
+        pass.worker = Some(worker);
+        pass.write_slot = Some(new_write_slot(None));
+        pass.deferred_write = true;
+    }
+    queue.push(main);
+    queue.push(side);
+    assert_eq!(queue.active_len(), 2);
+    for out in [A, color] {
+        assert!(!queue.can_chain_same_fbo(out, &[]));
+        assert!(queue.defer_same_fbo_chain(out, &[]).is_none());
+        assert!(matches!(
+            queue.steal_read_chain_inner(&[out.color], DeferRead::All),
+            ReadChain::Cannot
+        ));
+    }
+    assert!(
+        queue
+            .0
+            .iter()
+            .all(|p| !p.leases_transferred && !p.superseded)
+    );
+    let worker = queue.0[0].worker.as_ref().unwrap();
+    worker.finish(WorkerState::Building);
+    // Starting just the main pass must not allow a combined read to steal
+    // either image before the independent color pass has a wait source.
+    assert!(matches!(
+        queue.steal_read_chain_inner(&[A.color, color.color], DeferRead::All),
+        ReadChain::Cannot
+    ));
+    assert_eq!(queue.active_len(), 2);
+    queue.0[1]
+        .worker
+        .as_ref()
+        .unwrap()
+        .finish(WorkerState::Building);
+    let ReadChain::Chained(set) =
+        queue.steal_read_chain_inner(&[A.color, color.color], DeferRead::All)
+    else {
+        panic!("both workers should now accept dependencies");
+    };
+    assert_eq!(set.waits.len(), 2);
+    assert_eq!(set.deferred.len(), 2);
+    assert_eq!(set.deferred[0].1, [A.color, A.depth.unwrap()]);
+    assert_eq!(set.deferred[1].1, [color.color]);
+    complete_main(true);
+    complete_side(false);
+    assert!(queue.advance(0).is_err());
+}

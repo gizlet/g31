@@ -481,6 +481,15 @@ The combined pass checks shader and storage limits and the fragment job
 budget again. Only the redundant internal color and depth reloads between
 segments disappear.
 
+The first intervening color draw can also keep its own queue entry and
+original dependencies. Each later crossing rechecks that its target is
+independent of the depth pass, that the same private planes and generation
+remain bound, and that no new server wait or observable operation has
+appeared. At most three such color draws share a pass. They retain their
+order even where their scissor rectangles overlap. A read, sampling either
+result, a target change, a flush or a failed admission dispatches the
+retained work before continuing. Cancellation fails both completion tokens.
+
 ### Repeated clears and opaque overdraw
 
 With diagnostics enabled, `G31_GL_FBO_HANDOFF=batch` keeps up to two

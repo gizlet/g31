@@ -2948,6 +2948,12 @@ fn try_submit_offload(
             .1
             .save(Box::new(work), c.frames.draw_name(), next, bytes)
             .is_ok()
+    } else if next != 0 && !layout.attached {
+        c.inputs
+            .detached
+            .1
+            .submit_color(Box::new(work), bytes)
+            .is_ok()
     } else {
         tx.send(WorkerMsg::Submit(Box::new(work))).is_ok()
     };

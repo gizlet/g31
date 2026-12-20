@@ -8,14 +8,19 @@ use std::cell::RefCell;
 pub(super) struct Deferred(RefCell<Option<Segment>>);
 
 struct Segment {
-    work: Box<FboWork>,
+    main: Retained,
+    color: Option<Retained>,
     path: Switches,
+}
+
+struct Retained {
+    work: Box<FboWork>,
     bytes: usize,
 }
 
-/// The current GL context can own only one deferred pass. In between two
-/// segments the only allowed transition is an immediate return from the
-/// other FBO. Its actual image reservations are checked independently.
+/// The current GL context can hold one depth pass and the independent
+/// color pass that interrupts it. The only accepted transition is a direct
+/// return to the depth pass. Validate both image reservations on each visit.
 #[derive(Clone, Copy)]
 struct Switches {
     fbo: u32,
@@ -121,17 +126,67 @@ pub(super) struct Incoming<'a> {
     pub(super) target: u32,
 }
 
+impl Segment {
+    fn launch(self) -> std::io::Result<()> {
+        // Neither pass may wait on the other. Retire the second token on
+        // failure even if the first queue is already closed.
+        let result = launch(self.main.work);
+        if let Some(color) = self.color {
+            if result.is_err() {
+                fail(*color.work);
+            } else {
+                launch(color.work)?;
+            }
+        }
+        result
+    }
+}
+
 impl Deferred {
     pub(super) fn cancel(&self) {
         if let Some(s) = self.0.take() {
-            fail(*s.work);
+            fail(*s.main.work);
+            if let Some(color) = s.color {
+                fail(*color.work);
+            }
         }
     }
     pub(super) fn dispatch(&self) -> std::io::Result<()> {
         if let Some(s) = self.0.take() {
-            launch(s.work)?;
+            s.launch()?;
         }
         Ok(())
+    }
+
+    // Only the first crossing gets here. Its original queue entry retains
+    // all waits and leases, including a possible earlier writer. A drain
+    // during lease acquisition may already have dispatched the depth pass.
+    pub(super) fn submit_color(&self, work: Box<FboWork>, bytes: usize) -> std::io::Result<()> {
+        let mut saved = self.0.borrow_mut();
+        if let Some(s) = saved.as_mut()
+            && s.path.returning
+            && s.path.segments == 1
+            && s.color.is_none()
+            && !work.layout.attached
+            && work.keep_color
+            && work.pending.len() == 1
+            && bytes <= 4 << 20
+            && work.depth.as_ref().is_none_or(|z| {
+                work.elide_zs
+                    && z.buffer.private_image()
+                    && matches!(
+                        work.depth_publish,
+                        crate::gl::framebuffer::DepthPublish::Keep
+                    )
+            })
+        {
+            work.worker_slot.finish(WorkerState::Parked);
+            s.color = Some(Retained { work, bytes });
+            Ok(())
+        } else {
+            drop(saved);
+            launch(work)
+        }
     }
     pub(super) fn save(
         &self,
@@ -143,8 +198,8 @@ impl Deferred {
         self.dispatch()?;
         work.worker_slot.finish(WorkerState::Parked);
         self.0.replace(Some(Segment {
-            work,
-            bytes,
+            main: Retained { work, bytes },
+            color: None,
             path: Switches::start(fbo, other),
         }));
         Ok(())
@@ -154,6 +209,48 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+impl Retained {
+    fn knows_waits(&self, c: &Binding) -> bool {
+        c.inputs.server_waits.iter().all(|f| {
+            self.work
+                .server_waits
+                .iter()
+                .any(|prior| f.id() == prior.id() && f.file_id() == prior.file_id())
+        })
+    }
+
+    fn append(
+        &mut self,
+        c: &mut Binding,
+        layout: &stream::Layout,
+        rasters: &mut Vec<g31_linux::RasterState>,
+    ) -> bool {
+        let w = &mut self.work;
+        let packets = w.pending.iter().chain(c.inputs.pending.iter());
+        let ops = w.layout.operations + layout.operations;
+        if !fits(
+            w.pending.len() + c.inputs.pending.len(),
+            ops,
+            self.bytes + c.inputs.packet_bytes(),
+            packets.clone().map(|p| p.state.program.code().len()).sum(),
+        ) || g31_linux::Device::needs_scissored_fragment_bands(
+            w.dst.size,
+            false,
+            packets.map(|p| (&*p.state.program, p.primitives(), p.raster.scissor_box())),
+        ) || w.pending.try_reserve_exact(c.inputs.pending.len()).is_err()
+            || w.rasters.try_reserve_exact(rasters.len()).is_err()
+        {
+            return false;
+        }
+        self.bytes += c.inputs.packet_bytes();
+        w.layout.operations = ops;
+        w.pending.append(&mut c.inputs.pending);
+        w.rasters.append(rasters);
+        c.inputs.submitted(true);
+        true
     }
 }
 
@@ -175,18 +272,13 @@ pub(super) fn resume(
         layout,
         target,
     } = incoming;
-    let w = &mut s.work;
+    let w = &s.main.work;
     // Never move a newer server dependency ahead of an older draw.
-    let waits_known = c.inputs.server_waits.iter().all(|f| {
-        w.server_waits
-            .iter()
-            .any(|prior| f.id() == prior.id() && f.file_id() == prior.file_id())
-    });
     let neutral = c.inputs.clear.is_none()
         && !c.inputs.reset_zs
         && !c.inputs.discard_zs
         && c.inputs.clears.is_empty()
-        && waits_known
+        && s.main.knows_waits(c)
         && Arc::strong_count(&c.objects) == 2
         && dst.buffer.private_image()
         && c.inputs.pending.iter().all(frozen);
@@ -205,9 +297,29 @@ pub(super) fn resume(
             })
             .is_some_and(|p| disjoint(p, out))
     {
+        let appended = if let Some(color) = &mut s.color {
+            // Even an unused depth attachment must retain its identity. A
+            // different backing image or a changed wait set closes both passes.
+            let same_depth = match (&color.work.depth, depth) {
+                (None, None) => true,
+                (Some(a), Some(b)) => same_plane(a, b) && b.buffer.private_image(),
+                _ => false,
+            };
+            if !same_depth
+                || !same_plane(&color.work.dst, dst)
+                || !color.knows_waits(c)
+                || !color.append(c, layout, rasters)
+            {
+                s.launch()?;
+                return Ok(false);
+            }
+            true
+        } else {
+            false
+        };
         s.path.returning = true;
         c.inputs.detached.1.0.replace(Some(s));
-        return Ok(false);
+        return Ok(appended);
     }
     let compatible = neutral
         && s.path.resumes(c.frames.draw_name())
@@ -223,35 +335,15 @@ pub(super) fn resume(
                 .pending
                 .iter()
                 .all(|p| !p.raster.writes_zs() && !p.raster.uses_stencil()));
-    if compatible {
-        let packets = w.pending.iter().chain(c.inputs.pending.iter());
-        let ops = w.layout.operations + layout.operations;
-        if fits(
-            w.pending.len() + c.inputs.pending.len(),
-            ops,
-            s.bytes + c.inputs.packet_bytes(),
-            packets.clone().map(|p| p.state.program.code().len()).sum(),
-        ) && !g31_linux::Device::needs_scissored_fragment_bands(
-            dst.size,
-            false,
-            packets.map(|p| (&*p.state.program, p.primitives(), p.raster.scissor_box())),
-        ) && w.pending.try_reserve_exact(c.inputs.pending.len()).is_ok()
-            && w.rasters.try_reserve_exact(rasters.len()).is_ok()
-        {
-            s.bytes += c.inputs.packet_bytes();
-            w.layout.operations = ops;
-            w.pending.append(&mut c.inputs.pending);
-            w.rasters.append(rasters);
-            c.inputs.submitted(true);
-            if s.path.continue_to(target) {
-                c.inputs.detached.1.0.replace(Some(s));
-            } else {
-                launch(s.work)?;
-            }
-            return Ok(true);
+    if compatible && s.main.append(c, layout, rasters) {
+        if s.path.continue_to(target) {
+            c.inputs.detached.1.0.replace(Some(s));
+        } else {
+            s.launch()?;
         }
+        return Ok(true);
     }
-    launch(s.work)?;
+    s.launch()?;
     Ok(false)
 }
 
