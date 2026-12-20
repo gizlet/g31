@@ -124,6 +124,52 @@ struct Tree {
     last_read: Option<usize>,
 }
 
+impl Tree {
+    // Sink computations toward their first consumer while extending at
+    // most one low-fanout input. A delayed result saves one register
+    // throughout the gap, offsetting that operand. Bound both movement and
+    // per-input fanout so work stays linear in the size of the SSA graph.
+    fn sink(trees: &[Self], schedule: &mut [usize]) {
+        const DISTANCE: usize = 64;
+        let mut pos = vec![0; trees.len()];
+        for (i, &id) in schedule.iter().enumerate() {
+            pos[id] = i;
+        }
+        for _ in 0..2 {
+            for i in (0..schedule.len()).rev() {
+                let tree = &trees[schedule[i]];
+                let Some(first_use) = tree.users.iter().map(|&u| pos[u]).min() else {
+                    continue;
+                };
+                debug_assert!(first_use > i);
+                let mut to = (first_use - 1).min(i + DISTANCE);
+                // The second earliest last use marks the first point where
+                // two inputs would outlive their previous consumers.
+                let mut earliest = to;
+                for &s in &tree.inputs {
+                    let users = &trees[s].users;
+                    // Widely shared inputs usually stay live. Do not rescan
+                    // unbounded use lists in this per-operand heuristic.
+                    if users.len() > 16 {
+                        continue;
+                    }
+                    let last = users.iter().map(|&u| pos[u]).max().unwrap();
+                    if last < to {
+                        to = earliest.max(last);
+                        earliest = earliest.min(last);
+                    }
+                }
+                if to > i {
+                    schedule[i..=to].rotate_left(1);
+                    for j in i..=to {
+                        pos[schedule[j]] = j;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl GenEmitter<'_> {
     /// Retry a spilling straight-line fragment shader. Grouping single-use
     /// chains keeps their temporaries local. Schedule the ready tree that
@@ -181,7 +227,7 @@ impl GenEmitter<'_> {
                 ready.push(i);
             }
         }
-        let mut order = Vec::with_capacity(n);
+        let mut schedule = Vec::with_capacity(n);
         let mut step = 0;
         while !ready.is_empty() {
             const WINDOW: usize = 32;
@@ -207,12 +253,14 @@ impl GenEmitter<'_> {
                 .max_by_key(priority)
                 .unwrap();
             let i = ready.swap_remove(pick);
-            order.extend_from_slice(&trees[i].members);
-            for s in core::mem::take(&mut trees[i].inputs) {
+            schedule.push(i);
+            for j in 0..trees[i].inputs.len() {
+                let s = trees[i].inputs[j];
                 trees[s].remaining -= 1;
                 trees[s].last_read = Some(step);
             }
-            for u in core::mem::take(&mut trees[i].users) {
+            for j in 0..trees[i].users.len() {
+                let u = trees[i].users[j];
                 trees[u].waiting -= 1;
                 if trees[u].waiting == 0 {
                     ready.push(u);
@@ -220,7 +268,54 @@ impl GenEmitter<'_> {
             }
             step += 1;
         }
+        Tree::sink(&trees, &mut schedule);
+        let mut order = Vec::with_capacity(n);
+        for i in schedule {
+            order.extend_from_slice(&trees[i].members);
+        }
         self.spills = Some(Spills::new(nodes, order.iter().copied()));
         order
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Tree;
+
+    #[test]
+    fn sink_producers_until_the_first_use_or_two_dying_inputs() {
+        // 0 and 1 can wait until the independent 2+3 tree completes. Moving
+        // that sum past 5 would keep both of its inputs live across 5.
+        let mut trees = vec![Tree::default(); 7];
+        let edges = [(0, 6), (1, 5), (2, 4), (3, 4), (4, 6)];
+        for (input, user) in edges {
+            trees[input].users.push(user);
+            trees[user].inputs.push(input);
+        }
+        let mut order = [0, 1, 2, 3, 4, 5, 6];
+        Tree::sink(&trees, &mut order);
+        assert_eq!(order, [2, 3, 4, 1, 5, 0, 6]);
+    }
+
+    #[test]
+    fn retiming_keeps_every_edge_of_a_shared_expression() {
+        let mut trees = vec![Tree::default(); 200];
+        for i in 4..trees.len() {
+            for input in [i / 4, (i - 1) / 2, 0] {
+                if !trees[i].inputs.contains(&input) {
+                    trees[i].inputs.push(input);
+                    trees[input].users.push(i);
+                }
+            }
+        }
+        let mut order: Vec<_> = (0..trees.len()).collect();
+        Tree::sink(&trees, &mut order);
+        let mut seen = vec![false; trees.len()];
+        for i in order {
+            assert!(!seen[i]);
+            assert!(trees[i].inputs.iter().all(|&s| seen[s]));
+            seen[i] = true;
+        }
+        assert!(seen.into_iter().all(|v| v));
     }
 }
