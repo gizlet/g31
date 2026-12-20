@@ -98,7 +98,7 @@ pub struct BoundTexture {
     pub format: u32,
     /// `VIEW_TYPE_2D`, `VIEW_TYPE_3D`, `VIEW_TYPE_CUBE`, or `VIEW_TYPE_2D_ARRAY`.
     pub view_type: u32,
-    /// Non-zero when the source image may be written as a color attachment.
+    /// GPU-written attachment or storage plane. Sample the live BO when eligible.
     pub is_render_target: u32,
     /// Post-sample swizzle (`0=R, 1=G, 2=B, 3=A, 4=ZERO, 5=ONE`).
     pub swizzle: [u8; 4],

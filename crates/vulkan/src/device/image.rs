@@ -93,6 +93,17 @@ pub(crate) struct Binding {
     pub(crate) total_bytes: u64,
 }
 impl Binding {
+    /// GPU-written planes must remain live through sampling. A storage
+    /// image is a linear single-level RGBA8 plane by construction. Treating
+    /// it as static would download and re-upload it on every generation.
+    pub(super) fn sample_in_place(&self) -> bool {
+        self.usage.intersects(
+            Usage::STORAGE
+                | Usage::COLOR_ATTACHMENT
+                | Usage::DEPTH_STENCIL_ATTACHMENT
+                | Usage::INPUT_ATTACHMENT,
+        )
+    }
     pub(crate) fn live(&self) -> bool {
         self.live.load(Ordering::Acquire) && self.backing.memory.live()
     }

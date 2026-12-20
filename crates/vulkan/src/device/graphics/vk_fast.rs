@@ -1204,11 +1204,7 @@ impl ResolvedPass {
                     layer_count: t.image.volume_depth.unwrap_or(t.view.layer_count),
                     format: t.image.format.as_raw() as u32,
                     view_type: t.view.view_type.as_raw() as u32,
-                    is_render_target: u32::from(t.image.usage.intersects(
-                        vk::ImageUsageFlags::COLOR_ATTACHMENT
-                            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT
-                            | vk::ImageUsageFlags::INPUT_ATTACHMENT,
-                    )),
+                    is_render_target: u32::from(t.image.sample_in_place()),
                     swizzle: t.view.swizzle,
                     has_sampler,
                     layer_stride: t.image.layer_stride,

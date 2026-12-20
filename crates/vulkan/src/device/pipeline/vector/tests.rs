@@ -224,7 +224,24 @@ fn replay_retains_two_axes_dynamic_uniform_and_general_image() {
         );
         assert!(pair[0].storage_image.is_none());
         assert!(pair[1].reads.is_empty());
-        assert_eq!(pair[1].storage_image.as_ref().unwrap().backing.offset, 64);
+        let output = pair[1].storage_image.as_ref().unwrap();
+        assert_eq!((output.backing.offset, output.stride), (64, 64));
+        assert!(output.sample_in_place());
+        // Static sampled uploads still use the texture cache. A storage
+        // image keeps its own BO and pitched rows across generations.
+        let static_image = d.create_image(&info.usage(U::SAMPLED), None).unwrap();
+        let static_mem = memory::fixture(4096);
+        d.bind_image_memory(static_image, static_mem, 128).unwrap();
+        assert!(
+            !static_image
+                .get()
+                .unwrap()
+                .binding(d.handle(), U::SAMPLED)
+                .unwrap()
+                .sample_in_place()
+        );
+        d.destroy_image(static_image, None);
+        d.free_memory(static_mem, None);
         for call in &pair {
             assert_eq!((call.groups_x, call.groups_y, call.offset()), (3, 3, 256));
         }
