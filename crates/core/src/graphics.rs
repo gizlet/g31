@@ -64,12 +64,16 @@ const VK: g31_abi::GraphicsVk = g31_abi::GraphicsVk {
     afbc_bytes: vk_fast::afbc_bytes,
     mark_image_afbc: vk_fast::mark_image_afbc,
 };
-static VK_MSAA: g31_abi::GraphicsVkMsaa = g31_abi::GraphicsVkMsaa {
+const VK_MSAA: g31_abi::GraphicsVkMsaa = g31_abi::GraphicsVkMsaa {
     base: VK,
     submit_vk_pass_msaa4: vk_fast::submit_vk_pass_msaa4,
 };
+static VK_TILE_RESOLVE: g31_abi::GraphicsVkTileResolve = g31_abi::GraphicsVkTileResolve {
+    base: VK_MSAA,
+    submit_vk_tile_resolve4: vk_fast::submit_vk_tile_resolve4,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&VK_MSAA).cast()
+    std::ptr::from_ref(&VK_TILE_RESOLVE).cast()
 }
 
 unsafe extern "C" fn clear_attachment(

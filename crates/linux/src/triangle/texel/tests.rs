@@ -138,6 +138,7 @@ fn checked(
         N,
         crate::StorageLayout::Linear,
         None,
+        true,
         SampleMode::Single,
         None,
         [0; 4],

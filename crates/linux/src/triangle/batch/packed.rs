@@ -288,6 +288,79 @@ impl Device {
         )
     }
 
+    /// Full clear, four tile samples and one resolved writeback. The caller
+    /// has proved that both multisample attachments can be discarded. Keep
+    /// their leases and check their entire ranges even though no sample
+    /// planes will be materialized in memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_lists_tile_resolve4(
+        &self,
+        batch: PreparedLists<'_>,
+        src: ColorAttachment<'_>,
+        src_offset: u64,
+        dst: ColorAttachment<'_>,
+        dst_offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        let owns = |bo: &Buffer| owned_writes.iter().any(|w| w.owns(bo));
+        if src.size != dst.size
+            || src.bgra != dst.bgra
+            || src.buffer.shares_image(dst.buffer)
+            || src.buffer.storage_layout() != crate::StorageLayout::Linear
+            || !matches!(
+                dst.buffer.storage_layout(),
+                crate::StorageLayout::Linear | crate::StorageLayout::AfbcColor
+            )
+            || !dst.buffer.transfer_data()
+            || (dst.buffer.is_afbc() && dst_offset != 0)
+            || !owns(src.buffer)
+            || !owns(dst.buffer)
+            || depth.is_some_and(|z| {
+                !owns(z.buffer)
+                    || z.buffer.shares_image(src.buffer)
+                    || z.buffer.storage_layout() != crate::StorageLayout::Linear
+            })
+        {
+            return Err(invalid("invalid transient resolve attachment or lease"));
+        }
+        let from = u32::try_from(src_offset).map_err(|_| invalid("MSAA source offset overflow"))?;
+        pass::msaa::validate(self, src, from, ColorLoad::Clear([0; 4]), &[], depth)?;
+        for draw in &batch.draws {
+            if draw.draw.program.restores_depth() || draw.occlusion.is_some() {
+                return Err(invalid("cannot discard restored depth or query results"));
+            }
+            for view in draw.texture.into_iter().flat_map(|t| t.views()) {
+                for bo in std::iter::once(&view.buffer).chain(view.source.iter()) {
+                    if bo.shares_image(src.buffer)
+                        || bo.shares_image(dst.buffer)
+                        || depth.is_some_and(|z| bo.shares_image(z.buffer))
+                    {
+                        return Err(invalid("transient resolve feedback"));
+                    }
+                }
+            }
+        }
+        self.submit_lists_mode(
+            batch,
+            dst,
+            dst_offset,
+            depth,
+            inputs,
+            &[],
+            None,
+            owned_writes,
+            None,
+            ListSubmitOpts {
+                store_zs: false,
+                allow_crc: false,
+                tile_bounds: None,
+            },
+            SampleMode::Resolve4,
+        )
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn submit_lists_mode(
         &self,

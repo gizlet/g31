@@ -85,6 +85,7 @@ fn graph(
         output_bytes,
         crate::StorageLayout::Linear,
         None,
+        true,
         SampleMode::Single,
         None,
         [0; 4],
@@ -185,6 +186,7 @@ fn batch_graph(
     output_bytes: u64,
     color_layout: crate::StorageLayout,
     depth: Option<raster::DepthInfo>,
+    store_zs: bool,
     mode: SampleMode,
     mrt: Option<&mrt::Frame>,
     texture_features: [u64; 4],
@@ -210,7 +212,8 @@ fn batch_graph(
     if !(1..=8).contains(&count) {
         return Err(invalid("invalid MRT slot count"));
     }
-    let extra = 64 * (usize::from(depth.is_some()) + count - 1);
+    let emit_zs = depth.is_some() && store_zs;
+    let extra = 64 * (usize::from(emit_zs) + count - 1);
     if f.len() != CLEAR_BYTES + extra {
         return Err(invalid("unexpected attachment image length"));
     }
@@ -262,7 +265,7 @@ fn batch_graph(
     } else {
         (Chain::new(vertex), Chain::new(fragment))
     };
-    let tag = 1 | (u64::from(depth.is_some()) << 1) | (((count - 1) as u64) << 2);
+    let tag = 1 | (u64::from(emit_zs) << 1) | (((count - 1) as u64) << 2);
     if ptr(f, 40) & 63 != tag {
         return Err(invalid("invalid FBD tag"));
     }
@@ -365,7 +368,25 @@ fn batch_graph(
         if !offset.is_multiple_of(64) || (offset != 0 && z.layout != crate::StorageLayout::Linear) {
             return Err(invalid("invalid D24S8 attachment offset"));
         }
-        let bo = space.insert(z.mapping).map_err(io::Error::other)?;
+        space.insert(z.mapping).map_err(io::Error::other)?;
+        if !store_zs {
+            // In-tile depth has no external writeback pointer. Check its
+            // exact control word and clear values, and still validate the
+            // full four-plane allocation and the attachment's alias roles.
+            let bytes = u64::from(pass::footprint([width as u32, height as u32], z.stride)?) * 4;
+            if mode != SampleMode::Resolve4
+                || z.layout != crate::StorageLayout::Linear
+                || offset + bytes > z.mapping.size
+                || word(112) != ((1 << 18) | (1 << 16) | u32::from(z.stencil))
+                || word(116) != z.depth.to_bits()
+            {
+                return Err(invalid("invalid transient four-sample D24S8"));
+            }
+        }
+    }
+    if let Some(z) = depth.filter(|_| store_zs) {
+        let offset = u64::from(z.offset);
+        let bo = z.mapping.bo();
         let depth_block = match z.layout {
             crate::StorageLayout::Linear => 2u32,
             crate::StorageLayout::UTiled => 1u32,
@@ -471,7 +492,9 @@ fn batch_graph(
         let arrays = if let Some(block) = record.packed {
             // Packed vertex ranges are identical for one and four samples.
             // Attachment bounds and sample state are checked separately.
-            if !matches!(mode, SampleMode::Single | SampleMode::Layered4)
+            // Packed Resolve4 is valid only for the checked transient path,
+            // which has no external depth writeback or query reports.
+            if (mode == SampleMode::Resolve4 && (store_zs || record.counter.is_some()))
                 || mrt.is_some()
                 || suballocated
                 || records.len() > batch::MAX_PACKED_DRAWS

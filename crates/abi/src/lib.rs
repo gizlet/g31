@@ -84,6 +84,8 @@ pub const GRAPHICS_VK_VOLUME: u64 = 1 << 50;
 pub const GRAPHICS_VK_INPUT: u64 = 1 << 51;
 /// `vk::PassDesc` accepts zero colors with one single-sample depth attachment.
 pub const GRAPHICS_VK_DEPTH_ONLY: u64 = 1 << 53;
+/// A transient four-sample color pass can consume its own attachment resolve.
+pub const GRAPHICS_VK_TILE_RESOLVE: u64 = 1 << 54;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
@@ -452,7 +454,41 @@ pub struct GraphicsVkMsaa {
         unsafe extern "C" fn(Handle, *const vk::PassDesc, *const vk::Coverage4) -> i32,
 }
 
+/// Only full, discarded transient attachments may use this callback. Zero
+/// confirms that the destination was written directly. VK_RESOLVE_LAYERED
+/// confirms the source was rendered and the ordinary resolve must run next.
+#[repr(C)]
+pub struct GraphicsVkTileResolve {
+    pub base: GraphicsVkMsaa,
+    pub submit_vk_tile_resolve4: unsafe extern "C" fn(
+        Handle,
+        *const vk::PassDesc,
+        *const vk::Coverage4,
+        *const vk::ColorAttachment,
+    ) -> i32,
+}
+
+pub const VK_RESOLVE_LAYERED: i32 = 1;
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk_tile_resolve(&self) -> Option<&GraphicsVkTileResolve> {
+        if !self.header.supports(
+            MAJOR,
+            MINOR,
+            API_BYTES,
+            GRAPHICS_VK_FEATURES | GRAPHICS_VK_MSAA | GRAPHICS_VK_TILE_RESOLVE,
+        ) {
+            return None;
+        }
+        let t = (self.graphics)().cast::<GraphicsVkTileResolve>();
+        if !t.is_aligned() {
+            return None;
+        }
+        unsafe { t.as_ref() }
+    }
+
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_vk_msaa(&self) -> Option<&GraphicsVkMsaa> {

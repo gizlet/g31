@@ -2994,6 +2994,7 @@ impl<'a> Plan<'a> {
             self.output_bytes,
             self.color_layout,
             self.depth,
+            self.store_zs,
             self.mode,
             self.mrt.map(|m| &m.frame),
             self.texture_features,

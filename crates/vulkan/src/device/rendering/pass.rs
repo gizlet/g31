@@ -603,6 +603,40 @@ fn prepare_scope(
         });
     }
     let vk_data = if pass.vk_fast {
+        // Only full, discard-only multisample attachments can live in tile
+        // memory for the whole pass. Record the original resolve as well so
+        // admission and non-packed draws keep their ordinary fallback.
+        let tile_resolve = resolve
+            .as_ref()
+            .filter(|r| {
+                target.samples == Samples::TYPE_4
+                    && area == [0, 0, target.size[0], target.size[1]]
+                    && !slot.split()
+                    && target.usage == (U::COLOR_ATTACHMENT | U::TRANSIENT_ATTACHMENT)
+                    && primary.description.load_op != Load::LOAD
+                    && primary.description.store_op == Store::DONT_CARE
+                    && pass.resolve.as_ref().is_some_and(|a| {
+                        a.description.load_op == Load::DONT_CARE
+                            && a.description.store_op == Store::STORE
+                    })
+                    && !Arc::ptr_eq(&target.backing.memory, &r.image.backing.memory)
+                    && pass.depth.as_ref().is_none_or(|z| {
+                        let d = z.description;
+                        d.load_op != Load::LOAD
+                            && d.stencil_load_op != Load::LOAD
+                            && d.store_op == Store::DONT_CARE
+                            && d.stencil_store_op == Store::DONT_CARE
+                            && extra_layouts.first().is_some_and(|e| {
+                                e.image.usage
+                                    == (U::DEPTH_STENCIL_ATTACHMENT | U::TRANSIENT_ATTACHMENT)
+                                    && !Arc::ptr_eq(
+                                        &e.image.backing.memory,
+                                        &r.image.backing.memory,
+                                    )
+                            })
+                    })
+            })
+            .map(|r| r.image.uid);
         let mut vk_colors = Vec::with_capacity(pass.colors.len());
         for att in &pass.colors {
             let load_op = match att.description.load_op {
@@ -617,6 +651,7 @@ fn prepare_scope(
             };
             vk_colors.push(graphics::vk_fast::ColorTarget {
                 target: references(att),
+                tile_resolve,
                 load_op,
                 clear_rgba,
             });

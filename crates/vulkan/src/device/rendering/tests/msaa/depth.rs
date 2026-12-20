@@ -35,13 +35,23 @@ fn recorder(msaa: bool) -> App {
 }
 
 fn pass_with_depth(api: &ash::Device, modern: bool, samples: Samples) -> Result<vk::RenderPass> {
+    pass_with_stores(api, modern, samples, Store::DONT_CARE, Store::DONT_CARE)
+}
+
+fn pass_with_stores(
+    api: &ash::Device,
+    modern: bool,
+    samples: Samples,
+    color_store: Store,
+    depth_store: Store,
+) -> Result<vk::RenderPass> {
     let [color, resolve] = descriptions(RGBA);
     let attachments = [
-        color.store_op(Store::DONT_CARE).final_layout(ACTIVE),
+        color.store_op(color_store).final_layout(ACTIVE),
         attachment(ZS)
             .samples(samples)
             .stencil_load_op(Load::CLEAR)
-            .store_op(Store::DONT_CARE)
+            .store_op(depth_store)
             .stencil_store_op(Store::DONT_CARE)
             .final_layout(DEPTH_LAYOUT),
         resolve.final_layout(ACTIVE),
@@ -315,6 +325,8 @@ fn both_pass_apis_capture_depth_blend_and_coverage_then_resolve_the_full_image()
                 })
                 .unwrap();
                 let (pass, resolve) = queue::inspect_msaa_resolve(&stream(&app)).unwrap();
+                // This fixture suballocates the source and resolve in one BO.
+                assert!(pass.tile_destination(&resolve).is_none());
                 check_order(&[resolve], false);
                 pass.with_pass_desc(17, |desc, samples| {
                     assert_eq!(desc.submit_id, 17);
@@ -371,5 +383,109 @@ fn both_pass_apis_capture_depth_blend_and_coverage_then_resolve_the_full_image()
         api.free_memory(zs_mem, None);
         api.destroy_image_view(color, None);
         api.destroy_image(color_image, None);
+    }
+}
+
+#[test]
+fn only_discarded_full_transient_draws_can_consume_their_matching_resolve() {
+    let app = recorder(true);
+    let api = &app.api;
+    // SAFETY: all native objects are borrowed through collection. This test
+    // builds the ordinary render and resolve jobs without submitting them.
+    unsafe {
+        let mut images = Vec::new();
+        for (format, usage, aspects) in [
+            (RGBA, U::COLOR_ATTACHMENT, vk::ImageAspectFlags::COLOR),
+            (
+                ZS,
+                U::DEPTH_STENCIL_ATTACHMENT,
+                vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL,
+            ),
+        ] {
+            let image = api.create_image(&transient(format, usage), None).unwrap();
+            let memory = memory::fixture(2048);
+            api.bind_image_memory(image, memory, 64).unwrap();
+            let mut desc = view(image, format);
+            desc.subresource_range.aspect_mask = aspects;
+            images.push((image, api.create_image_view(&desc, None).unwrap(), memory));
+        }
+        let vertex = api
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(64)
+                    .usage(vk::BufferUsageFlags::VERTEX_BUFFER),
+                None,
+            )
+            .unwrap();
+        let vertex_mem = memory::fixture(256);
+        api.bind_buffer_memory(vertex, vertex_mem, 0).unwrap();
+        let layout = api
+            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+            .unwrap();
+        for (color, depth, tile) in [
+            (Store::STORE, Store::DONT_CARE, false),
+            (Store::DONT_CARE, Store::STORE, false),
+            (Store::DONT_CARE, Store::DONT_CARE, true),
+        ] {
+            let rp = pass_with_stores(api, false, FOUR, color, depth).unwrap();
+            let fb = framebuffer(api, rp, &[images[0].1, images[1].1, app.view]).unwrap();
+            let pipes = pipelines(api, rp, layout);
+            let clears = [
+                COLOR,
+                vk::ClearValue {
+                    depth_stencil: vk::ClearDepthStencilValue {
+                        depth: 1.0,
+                        stencil: 0,
+                    },
+                },
+            ];
+            let info = app
+                .begin()
+                .render_pass(rp)
+                .framebuffer(fb)
+                .clear_values(&clears);
+            for draw in [false, true] {
+                app.record(|| {
+                    api.cmd_begin_render_pass(app.cmd, &info, vk::SubpassContents::INLINE);
+                    if draw {
+                        api.cmd_bind_vertex_buffers(app.cmd, 0, &[vertex], &[0]);
+                        api.cmd_bind_pipeline(app.cmd, vk::PipelineBindPoint::GRAPHICS, pipes[0]);
+                        api.cmd_draw(app.cmd, 3, 1, 0, 0);
+                    }
+                    api.cmd_end_render_pass(app.cmd);
+                })
+                .unwrap();
+                let (pass, resolve) = queue::inspect_msaa_resolve(&stream(&app)).unwrap();
+                assert_eq!(pass.tile_destination(&resolve).is_some(), tile && draw);
+                if tile && draw {
+                    let scope =
+                        pass::scope(api.handle(), &info, vk::SubpassContents::INLINE).unwrap();
+                    // Even with the same image identities, a regional resolve
+                    // must preserve the surrounding pixels.
+                    let partial = graphics::Recorded::resolve_color(
+                        scope.capture(),
+                        scope.resolve.as_ref().unwrap().references.clone(),
+                        Some([0, 0, 8, 2]),
+                    )
+                    .resolve()
+                    .unwrap()
+                    .unwrap();
+                    assert!(pass.tile_destination(&partial).is_none());
+                }
+            }
+            for p in pipes {
+                api.destroy_pipeline(p, None);
+            }
+            api.destroy_framebuffer(fb, None);
+            api.destroy_render_pass(rp, None);
+        }
+        api.destroy_pipeline_layout(layout, None);
+        api.destroy_buffer(vertex, None);
+        api.free_memory(vertex_mem, None);
+        for (image, view, memory) in images {
+            api.destroy_image_view(view, None);
+            api.destroy_image(image, None);
+            api.free_memory(memory, None);
+        }
     }
 }

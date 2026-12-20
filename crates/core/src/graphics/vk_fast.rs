@@ -2274,11 +2274,37 @@ fn valid_msaa4(
             .all(|s| s.mask <= 15 && s.alpha_to_coverage <= 1)
 }
 
+fn packed_clear<'a>(
+    prepared: &'a [PreparedDraw<'_>],
+    size: [u32; 2],
+    stride: u32,
+    clear: [u8; 4],
+    depth: bool,
+) -> Option<PreparedLists<'a>> {
+    if prepared.is_empty() || prepared.len() > MAX_PACKED_DRAWS {
+        return None;
+    }
+    let mut list_draws = Vec::with_capacity(prepared.len());
+    for p in prepared {
+        list_draws.push(ListDraw::GeneralMesh {
+            mesh: p.mesh.as_ref()?,
+            program: &p.prog.inner.program,
+            uniforms: &p.uniforms,
+            texture: p.texture.as_ref(),
+            state: p.state,
+        });
+    }
+    PreparedLists::prepare_draws(size, stride, clear, &list_draws, depth)
+        .ok()
+        .flatten()
+}
+
 fn submit_pass_inner(
     session: &VkSession,
     pass: &abi::PassDesc,
     coverage: Option<&[abi::Coverage4]>,
-) -> io::Result<()> {
+    resolve: Option<&abi::ColorAttachment>,
+) -> io::Result<bool> {
     let inv = || io::Error::from(io::ErrorKind::InvalidInput);
     let depth_only = pass.color_count == 0;
     if pass.color_count as usize > abi::MAX_COLOR_ATTACHMENTS
@@ -2549,8 +2575,52 @@ fn submit_pass_inner(
         }
     }
 
+    // Decide before leasing the resolve target. A declined pack retains the
+    // ordinary layered pass and its separately recorded resolve. A GPU error
+    // after submission is terminal and must never replay the draw list.
+    let tile = if let Some(dst) = resolve {
+        if !msaa
+            || dst.bo.is_null()
+            || !dst.bo.cast::<Buffer>().is_aligned()
+            || [dst.width, dst.height] != size
+            || dst.format != colors[0].format
+            || !dst.offset.is_multiple_of(64)
+            || dst.load_op != abi::LOAD_OP_DONT_CARE
+        {
+            return Err(inv());
+        }
+        // SAFETY: the matched attachment reference pins this native BO
+        // through the callback, then the session retains its image lease.
+        let bo = unsafe { &*dst.bo.cast::<Buffer>() };
+        let clear = match colors[0].load_op {
+            abi::LOAD_OP_CLEAR => Some(colors[0].clear_rgba),
+            abi::LOAD_OP_DONT_CARE => Some([0; 4]),
+            _ => None,
+        };
+        clear
+            .filter(|_| {
+                !restore_depth
+                    && !bo.shares_image(color_bos[0])
+                    && depth_bo.is_none_or(|z| !bo.shares_image(z))
+                    && !sampled_rt_res
+                        .iter()
+                        .any(|&(res, _)| res == bo.mapping().reservation)
+                    && matches!(
+                        bo.storage_layout(),
+                        StorageLayout::Linear | StorageLayout::AfbcColor
+                    )
+            })
+            .and_then(|rgba| packed_clear(&prepared, size, dst.stride, rgba, depth.is_some()))
+            .map(|batch| (dst, bo, batch))
+    } else {
+        None
+    };
+    let resolved = tile.is_some();
+    if let Some((_, bo, _)) = &tile {
+        touched_res.push(bo.mapping().reservation);
+    }
     let old_writes = st.active_writes.len();
-    for &bo in &color_bos {
+    for &bo in color_bos.iter().chain(tile.iter().map(|(_, bo, _)| bo)) {
         if let Err(e) = st.ensure_write(bo, true) {
             st.rollback_new_writes(old_writes);
             return Err(e);
@@ -2627,43 +2697,43 @@ fn submit_pass_inner(
 
         // Fast `PreparedLists` (`GeneralMesh`) path for single-RT clear passes.
         let mut submitted = None;
-        if let ColorLoad::Clear(clear_rgba) = load
+        if let Some((dst, bo, batch)) = tile {
+            let output = ColorAttachment {
+                buffer: bo,
+                stride: dst.stride,
+                ..target
+            };
+            submitted = Some(pooled.submit_lists_tile_resolve4(
+                batch,
+                target,
+                c.offset,
+                output,
+                dst.offset,
+                ds,
+                &wait_refs,
+                owned_writes,
+            ));
+        } else if let ColorLoad::Clear(clear_rgba) = load
             && !restore_depth
-            && !prepared.is_empty()
-            && prepared.len() <= MAX_PACKED_DRAWS
-            && prepared.iter().all(|p| p.mesh.is_some())
+            && let Some(batch) = packed_clear(&prepared, size, c.stride, clear_rgba, ds.is_some())
         {
-            let mut list_draws: Vec<ListDraw<'_>> = Vec::with_capacity(prepared.len());
-            for p in &prepared {
-                list_draws.push(ListDraw::GeneralMesh {
-                    mesh: p.mesh.as_ref().unwrap(),
-                    program: &p.prog.inner.program,
-                    uniforms: &p.uniforms,
-                    texture: p.texture.as_ref(),
-                    state: p.state,
-                });
-            }
-            if let Ok(Some(batch)) =
-                PreparedLists::prepare_draws(size, c.stride, clear_rgba, &list_draws, ds.is_some())
-            {
-                submitted = Some(if msaa {
-                    // The first job must see all preceding writers, including
-                    // the sampled render targets still owned by this session.
-                    pooled.submit_lists_msaa4(batch, target, c.offset, ds, &wait_refs, owned_writes)
-                } else {
-                    pooled.submit_lists_deferred_waits(
-                        batch,
-                        target,
-                        c.offset,
-                        ds,
-                        &[],
-                        &wait_refs,
-                        None,
-                        owned_writes,
-                        None,
-                    )
-                });
-            }
+            submitted = Some(if msaa {
+                // The first job must see all preceding writers, including
+                // the sampled render targets still owned by this session.
+                pooled.submit_lists_msaa4(batch, target, c.offset, ds, &wait_refs, owned_writes)
+            } else {
+                pooled.submit_lists_deferred_waits(
+                    batch,
+                    target,
+                    c.offset,
+                    ds,
+                    &[],
+                    &wait_refs,
+                    None,
+                    owned_writes,
+                    None,
+                )
+            });
         }
         match submitted {
             Some(r) => r,
@@ -2832,7 +2902,7 @@ fn submit_pass_inner(
                 }
             }
             st.record_fence(fence, &touched_res);
-            Ok(())
+            Ok(resolved)
         }
         Err(e) => {
             st.rollback_new_writes(old_writes);
@@ -3323,7 +3393,7 @@ pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let p = unsafe { &*pass };
-    if submit_pass_inner(s, p, None).is_ok() {
+    if submit_pass_inner(s, p, None, None).is_ok() {
         0
     } else {
         -1
@@ -3334,6 +3404,28 @@ pub(super) unsafe extern "C" fn submit_vk_pass_msaa4(
     session: Handle,
     pass: *const abi::PassDesc,
     coverage: *const abi::Coverage4,
+) -> i32 {
+    unsafe { submit_msaa4(session, pass, coverage, None) }
+}
+
+pub(super) unsafe extern "C" fn submit_vk_tile_resolve4(
+    session: Handle,
+    pass: *const abi::PassDesc,
+    coverage: *const abi::Coverage4,
+    dst: *const abi::ColorAttachment,
+) -> i32 {
+    if dst.is_null() || !dst.is_aligned() {
+        return -1;
+    }
+    // SAFETY: the gated callback borrows the resolve descriptor for this call.
+    unsafe { submit_msaa4(session, pass, coverage, Some(&*dst)) }
+}
+
+unsafe fn submit_msaa4(
+    session: Handle,
+    pass: *const abi::PassDesc,
+    coverage: *const abi::Coverage4,
+    dst: Option<&abi::ColorAttachment>,
 ) -> i32 {
     if session.is_null()
         || !session.cast::<VkSession>().is_aligned()
@@ -3353,10 +3445,10 @@ pub(super) unsafe extern "C" fn submit_vk_pass_msaa4(
     } else {
         unsafe { std::slice::from_raw_parts(coverage, p.draw_count as usize) }
     };
-    if submit_pass_inner(s, p, Some(samples)).is_ok() {
-        0
-    } else {
-        -1
+    match submit_pass_inner(s, p, Some(samples), dst) {
+        Ok(false) if dst.is_some() => g31_abi::VK_RESOLVE_LAYERED,
+        Ok(_) => 0,
+        Err(_) => -1,
     }
 }
 
@@ -3430,10 +3522,17 @@ mod msaa_tests {
     fn four_sample_callback_requires_the_complete_prefix_and_preserves_single_sample_abi() {
         let mut old = unsafe { ptr::read(&crate::TABLE) };
         let current = unsafe { old.graphics_vk_msaa().unwrap() };
+        let tile = unsafe { old.graphics_vk_tile_resolve().unwrap() };
+        assert!(ptr::eq(&tile.base, current));
         assert!(ptr::eq(&current.base, unsafe {
             old.graphics_vk().unwrap()
         }));
+        old.header.features &= !g31_abi::GRAPHICS_VK_TILE_RESOLVE;
+        assert!(unsafe { old.graphics_vk_tile_resolve() }.is_none());
+        assert!(unsafe { old.graphics_vk_msaa() }.is_some());
+        old.header.features |= g31_abi::GRAPHICS_VK_TILE_RESOLVE;
         old.header.features &= !g31_abi::GRAPHICS_VK_MSAA;
+        assert!(unsafe { old.graphics_vk_tile_resolve() }.is_none());
         assert!(unsafe { old.graphics_vk_msaa() }.is_none());
         assert!(unsafe { old.graphics_vk() }.is_some());
         old.header.features |= g31_abi::GRAPHICS_VK_MSAA;

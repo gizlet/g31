@@ -203,6 +203,7 @@ unsafe impl Send for Active {}
 impl Active {
     fn begin(
         mut work: Work,
+        rest: &mut std::vec::IntoIter<Work>,
         submit_id: u64,
         vk_session: Option<&Arc<vk_fast::Session>>,
         vk_dirty: &mut bool,
@@ -210,7 +211,15 @@ impl Active {
         match &work {
             Work::VkPass(pass) => {
                 let s = vk_session.ok_or(Error::DeviceLost)?;
-                pass.execute(s, submit_id)?;
+                // Both operations have already passed normal queue admission.
+                // Do not search past a barrier or consume a declined resolve.
+                let next = match rest.as_slice().first() {
+                    Some(Work::Graphics(resolve)) => Some(resolve),
+                    _ => None,
+                };
+                if pass.execute(s, submit_id, next)? {
+                    rest.next();
+                }
                 *vk_dirty = true;
                 return Ok(None);
             }
@@ -328,7 +337,13 @@ pub(super) fn execute(
     let mut vk_dirty = false;
     cancel.check()?;
     let mut active = match rest.next() {
-        Some(first) => Active::begin(first, submit_id, vk_session.as_ref(), &mut vk_dirty)?,
+        Some(first) => Active::begin(
+            first,
+            &mut rest,
+            submit_id,
+            vk_session.as_ref(),
+            &mut vk_dirty,
+        )?,
         None if layouts.is_some() => None,
         None => return Err(Error::InvalidRange),
     };
@@ -360,7 +375,13 @@ pub(super) fn execute(
             };
             let is_vk = next.is_vk_fast();
             cancel.check()?;
-            active = Active::begin(next, submit_id, vk_session.as_ref(), &mut vk_dirty)?;
+            active = Active::begin(
+                next,
+                &mut rest,
+                submit_id,
+                vk_session.as_ref(),
+                &mut vk_dirty,
+            )?;
             if !is_vk {
                 non_vk += 1;
             }

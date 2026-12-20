@@ -828,4 +828,41 @@ fn four_sample_lists_preserve_masks_and_require_the_last_color_and_depth_planes(
     maps[4].size += 1;
     plan.depth.as_mut().unwrap().mapping.size -= 1;
     assert!(check(&plan, &image, maps).is_err());
+
+    plan.depth.as_mut().unwrap().mapping.size += 1;
+    maps[4].size = 16384;
+    plan.mode = SampleMode::Resolve4;
+    let with_store = plan.encode(VA, 0x809).unwrap();
+    assert!(check(&plan, &with_store, maps).is_err());
+    plan.store_zs = false;
+    let tile = plan.encode(VA, 0x809).unwrap();
+    let pins = check(&plan, &tile, maps).unwrap();
+    assert!(pins[1].contains(&5) && pins[1].contains(&6));
+    assert!(!pins[1].contains(&7));
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut fs,
+        VA,
+        0x809,
+        &[None, None],
+        &lists,
+        bytes,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        &fs[..plan.fragment_bytes()],
+        &tile.fragment[..plan.fragment_bytes()]
+    );
+    assert_eq!(ptr(&fs, 40) & 63, 1);
+    assert_eq!(ptr(&fs, 224), VA.target);
+    for (i, state) in plan.states.iter().enumerate() {
+        let at = i * GEOMETRY_BYTES;
+        state
+            .validate_samples(
+                buf[at..at + GEOMETRY_BYTES].try_into().unwrap(),
+                SampleMode::Resolve4,
+            )
+            .unwrap();
+    }
 }

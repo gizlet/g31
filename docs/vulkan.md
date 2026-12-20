@@ -682,8 +682,17 @@ depth resolves and sample shading remain unsupported.
 The [Vulkan pass recorder](../crates/vulkan/src/device/rendering/tests/msaa/depth.rs)
 checks both render-pass APIs, color and depth clears, per-draw masks,
 alpha-to-coverage, blend state and the resolve order. Eligible clear passes
-use packed draw lists. Loads, restores and other unsupported list shapes
-use the streamed renderer. A layered render job
+use packed draw lists. With `GRAPHICS_VK_TILE_RESOLVE` (bit 54), a full
+packed pass with discarded, transient color and optional discarded,
+transient D24S8 can average four tile samples directly into a separate
+single-sample linear or AFBC destination. The hardware keeps depth and
+stencil on chip. All three images retain their write leases and predecessor
+fences. Queue admission still checks both recorded operations, their
+layouts and lifetimes. The queue consumes the adjacent resolve only after
+the core acknowledges direct submission.
+
+Loads, restores and shapes that cannot use packed draw lists use the
+streamed renderer. A layered render job
 writes the four color and depth samples. The queue retires its writes
 before the GPU resolve reads the four color planes and averages them at
 writeback. A subsequent `LOAD` restores individual samples from a GPU

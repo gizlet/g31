@@ -43,7 +43,8 @@ impl Session {
         &self,
         desc: &abi::PassDesc,
         coverage: Option<&[abi::Coverage4]>,
-    ) -> std::result::Result<(), Error> {
+        resolve: Option<&image::Binding>,
+    ) -> std::result::Result<bool, Error> {
         let rc = if let Some(samples) = coverage {
             if samples.len() != desc.draw_count as usize {
                 return Err(Error::InvalidRange);
@@ -51,6 +52,31 @@ impl Session {
             // SAFETY: the feature-gated tail borrows the same pass descriptor
             // and one captured sample mask per draw, including an empty pass.
             unsafe {
+                if let Some(dst) = resolve
+                    && let Some(ops) = self.render.api.graphics_vk_tile_resolve()
+                {
+                    let output = abi::ColorAttachment {
+                        bo: dst.backing.memory.bo,
+                        offset: dst.backing.offset,
+                        width: dst.size[0],
+                        height: dst.size[1],
+                        stride: dst.stride as u32,
+                        format: dst.format.as_raw() as u32,
+                        load_op: abi::LOAD_OP_DONT_CARE,
+                        clear_rgba: [0; 4],
+                        image_uid: dst.uid,
+                    };
+                    return match (ops.submit_vk_tile_resolve4)(
+                        self.raw,
+                        desc,
+                        samples.as_ptr(),
+                        &output,
+                    ) {
+                        0 => Ok(true),
+                        g31_abi::VK_RESOLVE_LAYERED => Ok(false),
+                        _ => Err(Error::DeviceLost),
+                    };
+                }
                 let ops = self
                     .render
                     .api
@@ -62,7 +88,7 @@ impl Session {
             unsafe { (self.ops.submit_vk_pass)(self.raw, desc) }
         };
         if rc == 0 {
-            Ok(())
+            Ok(false)
         } else {
             Err(Error::DeviceLost)
         }
@@ -496,6 +522,7 @@ pub(super) unsafe fn try_compile(
 
 pub(in crate::device) struct ColorTarget {
     pub target: rendering::Target,
+    pub tile_resolve: Option<u64>,
     pub load_op: u32,
     pub clear_rgba: [u8; 4],
 }
@@ -728,6 +755,7 @@ struct ResolvedDraw {
 
 pub(crate) struct ResolvedPass {
     waits: (bool, bool),
+    tile_resolve: Option<u64>,
     size: [u32; 2],
     samples: vk::SampleCountFlags,
     colors: Vec<(Arc<image::Binding>, u32, [u8; 4])>,
@@ -962,6 +990,7 @@ impl RecordedPass {
         }
         Ok(ResolvedPass {
             waits: self.slot.waits(read_mask),
+            tile_resolve: self.colors.first().and_then(|c| c.tile_resolve),
             size: self.size,
             samples: self.samples,
             colors,
@@ -1010,16 +1039,51 @@ impl ResolvedPass {
             })
     }
 
+    pub(in crate::device) fn tile_destination<'a>(
+        &self,
+        next: &'a Invocation,
+    ) -> Option<&'a image::Binding> {
+        let uid = self.tile_resolve?;
+        let [(src, ..)] = self.colors.as_slice() else {
+            return None;
+        };
+        let dst = &next.target;
+        let aliases = |memory: &Arc<memory::Allocation>| Arc::ptr_eq(memory, &dst.backing.memory);
+        if self.draws.is_empty()
+            || next.region.is_some()
+            || dst.uid != uid
+            || !Arc::ptr_eq(next.resolve_src.as_ref()?, src)
+            || !resolve_fits(src, dst, None)
+            || aliases(&src.backing.memory)
+            || self
+                .depth
+                .as_ref()
+                .is_some_and(|(z, ..)| aliases(&z.backing.memory))
+            || self.draws.iter().any(|d| {
+                d.textures.iter().any(|t| aliases(&t.image.backing.memory))
+                    || d.ubos.iter().any(|u| aliases(&u.memory))
+                    || d.vbs.iter().any(|(_, m, ..)| aliases(m))
+                    || d.index.as_ref().is_some_and(|(m, ..)| aliases(m))
+            })
+        {
+            return None;
+        }
+        Some(dst)
+    }
+
+    /// True only on an acknowledged single-job write to the adjacent resolve.
     pub(crate) fn execute(
         &self,
         session: &Session,
         submit_id: u64,
-    ) -> std::result::Result<(), Error> {
+        next: Option<&Invocation>,
+    ) -> std::result::Result<bool, Error> {
+        let dst = next.and_then(|r| self.tile_destination(r));
         if self.waits.0 {
             session.wait()?;
         }
-        self.with_pass_desc(submit_id, |desc, coverage| {
-            session.submit_pass(desc, coverage)
+        let resolved = self.with_pass_desc(submit_id, |desc, coverage| {
+            session.submit_pass(desc, coverage, dst)
         })?;
         if self.waits.1 {
             session.wait()?;
@@ -1030,7 +1094,12 @@ impl ResolvedPass {
         for (img, _, _) in &self.colors {
             img.generation.fetch_add(1, Ordering::AcqRel);
         }
-        Ok(())
+        if resolved {
+            dst.ok_or(Error::DeviceLost)?
+                .generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(resolved)
     }
 
     /// All referenced arrays live until the synchronous ABI callback returns.

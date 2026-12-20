@@ -332,6 +332,47 @@ fn general_spirv_layered_draws_keep_depth_and_source_over_coverage() {
     assert_eq!(word(&image.draws[0], 544) & 0x7ffff, 0x1000f);
     assert_eq!(word(&image.draws[1], 544) & 0x7ffff, 0x10005);
     assert_ne!(word(&image.draws[0], 580), word(&image.draws[1], 580));
+
+    // Four tile samples, one color writeback plane and no D24S8 store.
+    // The shader, mask, blend and depth-test descriptors are unchanged.
+    plan.mode = SampleMode::Resolve4;
+    plan.store_zs = false;
+    let mut resolved = plan.encode(BASE, 0x809).unwrap();
+    maps[4].size = u64::from(OFFSET) + LAYER;
+    let (space, vt, fs) = plan.graph(&resolved, maps).unwrap();
+    space.check(&vt).unwrap();
+    let fs = space.check(&fs).unwrap();
+    assert!(fs.handles().contains(&5));
+    assert!(!fs.handles().contains(&6));
+    assert_eq!(plan.fragment_bytes(), CLEAR_BYTES);
+    assert_eq!(ptr(&resolved.fragment, 40) & 63, 1);
+    assert_eq!((word(&resolved.fragment, 196) >> 12) & 3, 1);
+    assert_eq!(word(&resolved.fragment, 112), (1 << 18) | (1 << 16));
+    assert_eq!(word(&resolved.fragment, 116), 1.0f32.to_bits());
+    for (a, b) in resolved.draws.iter().zip(&image.draws) {
+        assert_eq!(&a[544..592], &b[544..592]);
+    }
+    for (at, mask) in [(40, 2), (114, 32), (116, 64), (197, 16), (224, 64)] {
+        resolved.fragment[at] ^= mask;
+        assert!(!valid(&plan, &resolved, maps));
+        resolved.fragment[at] ^= mask;
+    }
+    maps[4].size -= 1;
+    assert!(!valid(&plan, &resolved, maps));
+    plan.color_layout = crate::StorageLayout::AfbcColor;
+    plan.output_offset = 0;
+    plan.output_bytes = u64::from(
+        g31_bifrost::afbc_tiled_layout(INPUT.size, 4)
+            .unwrap()
+            .total_bytes,
+    );
+    maps[4].size = plan.output_bytes;
+    let afbc = plan.encode(BASE, 0x809).unwrap();
+    assert!(valid(&plan, &afbc, maps));
+    assert_eq!((word(&afbc.fragment, 196) >> 12) & 3, 1);
+    assert_eq!(ptr(&afbc.fragment, 208), BASE.target);
+    plan.depth.as_mut().unwrap().mapping.size -= 1;
+    assert!(!valid(&plan, &afbc, maps));
 }
 
 #[test]
