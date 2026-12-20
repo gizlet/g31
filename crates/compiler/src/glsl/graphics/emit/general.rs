@@ -2020,7 +2020,13 @@ impl<'a> GenEmitter<'a> {
                     .iter()
                     .enumerate()
                     .all(|(k, &want)| !want || self.lookup_done[k]))
-            .then(|| self.compact_alu_order(&need));
+            .then(|| {
+                if self.wide_regs {
+                    self.spill_order(&need)
+                } else {
+                    self.compact_alu_order(&need)
+                }
+            });
             for &tile_pass in passes {
                 for pos in 0..order.as_ref().map_or(n, Vec::len) {
                     let i = order.as_ref().map_or(pos, |ids| ids[pos]);
@@ -4422,23 +4428,24 @@ fn build_general_stage(
     };
     let mut last_reg_err = None;
     let code_start = code.len();
-    // Retry straight-line ALU with shorter live ranges only when the first
-    // narrow allocation failed. The normal wide fallback stays available.
+    let mut fallback: Option<(StageBuilt, Vec<u8>, usize)> = None;
+    let can_reorder = shader.stage == Stage::Fragment
+        && shader.general_loops.is_empty()
+        && ubuf_slots.is_none()
+        && shader.discards.is_empty()
+        && shader.frag_depth.is_none()
+        && colors.iter().count() == 1
+        && colors.secondary.is_none();
+    // Retry narrow allocation on register exhaustion. The wide retry targets
+    // spill traffic and only runs after saving a working wide program.
     for (wide_regs, joint_varyings, compact_alu) in [
         (false, false, false),
         (false, false, true),
         (true, false, false),
+        (true, false, true),
         (true, true, false),
     ] {
-        if compact_alu
-            && (shader.stage != Stage::Fragment
-                || !shader.general_loops.is_empty()
-                || ubuf_slots.is_some()
-                || !shader.discards.is_empty()
-                || shader.frag_depth.is_some()
-                || colors.iter().count() != 1
-                || colors.secondary.is_some())
-        {
+        if compact_alu && (!can_reorder || (wide_regs && fallback.is_none())) {
             continue;
         }
         if joint_varyings && (shader.stage != Stage::Vertex || packed_vs_varyings.len() <= 1) {
@@ -4792,7 +4799,7 @@ fn build_general_stage(
             Default::default()
         };
 
-        return Ok(StageBuilt {
+        let built = StageBuilt {
             push: emitter.slots,
             push_map: emitter.push_map,
             promoted_push: emitter.promoted_push,
@@ -4802,7 +4809,38 @@ fn build_general_stage(
             quad_helpers: enc.has_quad_helpers,
             wide_regs: enc.wide_regs,
             mrt_reused_lit: emitter.mrt_reused_lit,
-        });
+        };
+        if enc.tls_per_thread != 0 || fallback.is_some() {
+            let traffic = emitter
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::ThreadLocal { .. }))
+                .count();
+            if let Some((original, bytes, accesses)) = &fallback {
+                if traffic >= *accesses
+                    || enc.tls_per_thread > original.fragment_config.tls_per_thread
+                    || enc.tuples > original.tuples
+                    || code.len() - code_start > bytes.len()
+                {
+                    break;
+                }
+            } else if can_reorder
+                && traffic >= 16
+                && shader.lookups.is_empty()
+                && !emitter.any_tile_load
+            {
+                // Keep the successfully encoded stage until a second schedule
+                // proves it reduces TL traffic without raising other costs.
+                fallback = Some((built, code.split_off(code_start), traffic));
+                continue;
+            }
+        }
+        return Ok(built);
+    }
+    if let Some((original, bytes, _)) = fallback {
+        code.truncate(code_start);
+        code.extend_from_slice(&bytes);
+        return Ok(original);
     }
     Err(last_reg_err.unwrap_or_else(|| error(1, "register pressure exceeds 60-register limit")))
 }

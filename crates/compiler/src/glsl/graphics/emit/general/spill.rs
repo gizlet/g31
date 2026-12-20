@@ -11,10 +11,10 @@ pub(super) struct Spills {
 }
 
 impl Spills {
-    fn new(nodes: &[Expr]) -> Self {
+    fn new(nodes: &[Expr], order: impl Iterator<Item = usize>) -> Self {
         let mut readers = vec![Vec::new(); nodes.len()];
-        for (i, node) in nodes.iter().enumerate() {
-            for s in node.sources() {
+        for (i, id) in order.enumerate() {
+            for s in nodes[id].sources() {
                 readers[s].push(i);
             }
         }
@@ -84,7 +84,7 @@ impl GenEmitter<'_> {
         let pool = self.pool();
         let spills = self
             .spills
-            .get_or_insert_with(|| Spills::new(&self.shader.nodes));
+            .get_or_insert_with(|| Spills::new(&self.shader.nodes, 0..self.shader.nodes.len()));
         let (reg, node) = pool
             .iter()
             .filter_map(|&r| {
@@ -109,5 +109,118 @@ impl GenEmitter<'_> {
         }
         self.free_node(node);
         Ok(reg)
+    }
+}
+
+/// A small tree of single-use ALU expressions ending at a shared value or an
+/// output. Dependencies refer to other groups and are counted once per tree.
+#[derive(Clone, Default)]
+struct Tree {
+    members: Vec<usize>,
+    inputs: Vec<usize>,
+    users: Vec<usize>,
+    waiting: usize,
+    remaining: usize,
+    last_read: Option<usize>,
+}
+
+impl GenEmitter<'_> {
+    /// Retry a spilling straight-line fragment shader. Grouping single-use
+    /// chains keeps their temporaries local. Schedule the ready tree that
+    /// retires the most inputs while touching few new ones. Reusing recent
+    /// inputs also reduces reloads when the live set exceeds the register file.
+    pub(super) fn spill_order(&mut self, need: &[bool]) -> Vec<usize> {
+        let nodes = &self.shader.nodes;
+        let n = nodes.len();
+        let pending = |i: usize| {
+            need[i]
+                && self.rem_uses[i] != 0
+                && self.node_reg[i].is_none()
+                && !self.is_remat(nodes[i])
+        };
+        // Break long reductions into bounded pieces so different chains can
+        // consume common inputs before they are spilled.
+        const TREE_LIMIT: usize = 8;
+        let mut size = vec![0; n];
+        for (i, expr) in nodes.iter().enumerate() {
+            if pending(i) && self.rem_uses[i] == 1 {
+                let count = 1 + expr.sources().map(|s| size[s]).sum::<usize>();
+                if count < TREE_LIMIT {
+                    size[i] = count;
+                }
+            }
+        }
+        let mut root: Vec<_> = (0..n).collect();
+        for (i, expr) in nodes.iter().enumerate().rev() {
+            if pending(i) {
+                for s in expr.sources().filter(|&s| size[s] > 0) {
+                    root[s] = root[i];
+                }
+            }
+        }
+        let mut trees = vec![Tree::default(); n];
+        for (i, expr) in nodes.iter().enumerate() {
+            if !pending(i) {
+                continue;
+            }
+            let t = root[i];
+            trees[t].members.push(i);
+            for s in expr.sources().filter(|&s| pending(s)) {
+                let dep = root[s];
+                if dep != t && !trees[t].inputs.contains(&dep) {
+                    trees[t].inputs.push(dep);
+                    trees[dep].users.push(t);
+                }
+            }
+        }
+        let mut ready = Vec::new();
+        for (i, tree) in trees.iter_mut().enumerate() {
+            tree.waiting = tree.inputs.len();
+            tree.remaining = tree.users.len();
+            if tree.waiting == 0 && !tree.members.is_empty() {
+                ready.push(i);
+            }
+        }
+        let mut order = Vec::with_capacity(n);
+        let mut step = 0;
+        while !ready.is_empty() {
+            const WINDOW: usize = 32;
+            let priority = |&(_, &id): &(usize, &usize)| {
+                let mut score = 0i32;
+                for &s in &trees[id].inputs {
+                    let input = &trees[s];
+                    if input.remaining == 1 {
+                        score += WINDOW as i32;
+                    }
+                    if let Some(last) = input.last_read {
+                        score += WINDOW.saturating_sub(step - last) as i32;
+                    } else {
+                        score -= WINDOW as i32;
+                    }
+                }
+                (score, core::cmp::Reverse(id))
+            };
+            let (pick, _) = ready
+                .iter()
+                .enumerate()
+                .take(128)
+                .max_by_key(priority)
+                .unwrap();
+            let i = ready.swap_remove(pick);
+            order.extend_from_slice(&trees[i].members);
+            for s in core::mem::take(&mut trees[i].inputs) {
+                trees[s].remaining -= 1;
+                trees[s].last_read = Some(step);
+            }
+            for u in core::mem::take(&mut trees[i].users) {
+                trees[u].waiting -= 1;
+                if trees[u].waiting == 0 {
+                    ready.push(u);
+                }
+            }
+            step += 1;
+        }
+        self.spills = Some(Spills::new(nodes, order.iter().copied()));
+        order
     }
 }
