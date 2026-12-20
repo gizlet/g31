@@ -176,6 +176,27 @@ triangle records and lists built from arrays. It uses identical assembled
 input, the two job chain checks and rotating order. It excludes GL recording,
 device uploads, kernel submission, GPU execution and presentation.
 
+### Compact two-buffer vertex uploads
+
+For a validated compact mesh, the [upload writer](../crates/linux/src/triangle/batch/packed/general.rs)
+first checks for an interleaved single buffer. It can also repack two
+streams by copying fixed-size slices from each selected row. The table
+lists byte ranges in destination order. The last eight bytes always come
+from the second stream, which has an eight-byte stride.
+
+| First stride | Ranges from the first stream | Output stride |
+| ---: | --- | ---: |
+| 24 | `12..24`, `0..12` | 32 |
+| 28 | `16..28`, `0..12` | 32 |
+| 36 | `24..36`, `12..24`, `0..12` | 44 |
+
+The writer checks buffer identities, field widths, strides and offsets
+once per draw. It verifies complete source rows for the dense range or
+all sparse IDs before the first write. A mismatch leaves the destination
+untouched for the general attribute writer. Both paths preserve attribute
+formats, snapshot lifetimes and sparse vertex order. They share the same
+index and alignment writer.
+
 ### Indexed instancing on v7
 
 With `G31_DIAGNOSTIC=1` and `G31_GL_PACKED=indexed`, eligible indexed

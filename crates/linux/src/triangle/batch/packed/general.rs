@@ -153,6 +153,52 @@ fn raw_fmt_hw(fmt: RawAttrFmt) -> (AttrFormat, usize) {
     }
 }
 
+// Group complete, independently strided source rows before starting the
+// vertex loop. Decline incomplete selected rows before writing any bytes.
+fn interleave_rows<const SRC: usize, const DST: usize>(
+    vertices: &[u8],
+    tail: &[u8],
+    unique: &[u16],
+    dst: &mut [u8],
+) -> bool {
+    let rows = vertices.as_chunks::<SRC>().0;
+    let extras = tail.as_chunks::<8>().0;
+    let (output, rest) = dst.as_chunks_mut::<DST>();
+    if !rest.is_empty() {
+        return false;
+    }
+    #[inline(always)]
+    fn copy<const A: usize, const B: usize>(src: &[u8; A], extra: &[u8; 8], dst: &mut [u8; B]) {
+        dst[..12].copy_from_slice(&src[A - 12..]);
+        if A == 36 {
+            dst[12..24].copy_from_slice(&src[12..24]);
+        }
+        dst[B - 20..B - 8].copy_from_slice(&src[..12]);
+        dst[B - 8..].copy_from_slice(extra);
+    }
+    if unique.is_empty() {
+        if rows.len() < output.len() || extras.len() < output.len() {
+            return false;
+        }
+        for ((src, extra), out) in rows.iter().zip(extras).zip(output) {
+            copy(src, extra, out);
+        }
+    } else {
+        if unique.len() != output.len()
+            || unique
+                .iter()
+                .any(|&i| usize::from(i) >= rows.len().min(extras.len()))
+        {
+            return false;
+        }
+        for (&id, out) in unique.iter().zip(output) {
+            let i = usize::from(id);
+            copy(&rows[i], &extras[i], out);
+        }
+    }
+    true
+}
+
 impl RawMesh {
     /// Detect if all `0..n_attrs` come directly from one interleaved VBO with a
     /// shared 4-byte-aligned stride matching `compact` (zero per-attr unpack).
@@ -349,6 +395,49 @@ impl RawMesh {
         Ok(())
     }
 
+    // Match byte ranges, independent of shader input semantics. The first
+    // stream contributes its final 12 bytes, an optional middle 12 and its
+    // first 12 bytes. Two adjacent words from a second stream complete the
+    // row. Leave constants and other layouts to the general writer.
+    fn write_compact_runs(&self, compact: CompactAttrs, dst: &mut [u8]) -> bool {
+        let n = usize::from(self.n_attrs);
+        let first = self.attrs[0];
+        let (vbo, stride) = (first.buf_idx, first.stride);
+        if !matches!((n, stride, compact.stride), (5, 24 | 28, 32) | (6, 36, 44)) {
+            return false;
+        }
+        let extra = self.attrs[n - 1].buf_idx;
+        if extra == vbo {
+            return false;
+        }
+        let mut out = 0;
+        for (i, s) in self.attrs[..n].iter().enumerate() {
+            let expected = match n - i {
+                1 => (extra, 8, 4, 4),
+                2 => (extra, 8, 0, 4),
+                3 => (vbo, stride, 8, 4),
+                4 => (vbo, stride, 0, 8),
+                5 if n == 6 => (vbo, stride, 12, 12),
+                _ => (vbo, stride, stride - 12, 12),
+            };
+            let width = raw_fmt_hw(s.fmt).1;
+            if (s.buf_idx, s.stride, s.offset, width) != expected
+                || usize::from(compact.offsets[i]) != out
+            {
+                return false;
+            }
+            out += width;
+        }
+        let vertices = &self.bufs[usize::from(vbo)];
+        let tail = &self.bufs[usize::from(extra)];
+        match stride {
+            24 => interleave_rows::<24, 32>(vertices, tail, &self.unique, dst),
+            28 => interleave_rows::<28, 32>(vertices, tail, &self.unique, dst),
+            36 => interleave_rows::<36, 44>(vertices, tail, &self.unique, dst),
+            _ => false,
+        }
+    }
+
     /// Unpack compact raw attributes and indices sequentially into `dst` (which
     /// may be write-combined GPU memory — writes strictly forward, never reads).
     pub fn write_into(&self, dst_bytes: &mut [u8]) -> io::Result<()> {
@@ -391,7 +480,7 @@ impl RawMesh {
                         }
                     }
                 }
-            } else {
+            } else if !self.write_compact_runs(compact, &mut dst_bytes[..vertex_bytes]) {
                 // Multi-VBO / non-interleaved / Const compact repack: zero float
                 // conversion, raw byte copy into hardware-native compact stride.
                 let mut ptrs = [std::ptr::null::<u8>(); 8];
@@ -1749,6 +1838,163 @@ mod raw_tests {
                 assert_eq!(got_u8, U8_NORM_BITS[byte], "u8 mismatch at byte {byte}");
             }
         }
+    }
+
+    #[test]
+    fn compact_runs_preserve_every_attribute_and_sparse_order() {
+        use RawAttrFmt::*;
+        for (stride, with_normal) in [(24, false), (28, false), (36, true)] {
+            for sparse in [false, true] {
+                let order: Vec<u16> = if sparse {
+                    vec![12, 3, 0, 2, 6, 7]
+                } else {
+                    (0..6).collect()
+                };
+                let records = usize::from(*order.iter().max().unwrap()) + 1;
+                let bytes = |n: usize| (0..n).map(|i| (i * 71 + 5) as u8).collect::<Vec<_>>();
+                let attr = |fmt, offset| RawAttrSpec {
+                    fmt,
+                    buf_idx: 0,
+                    stride,
+                    offset,
+                };
+                let mut attrs = [attr(F32_3, stride - 12); 8];
+                let next = if with_normal {
+                    attrs[1] = attr(F32_3, 12);
+                    2
+                } else {
+                    1
+                };
+                attrs[next] = attr(F32_2, 0);
+                attrs[next + 1] = attr(U8N4, 8);
+                for i in 0..2 {
+                    attrs[next + 2 + i] = RawAttrSpec {
+                        fmt: U8N4,
+                        buf_idx: 1,
+                        offset: i * 4,
+                        stride: 8,
+                    };
+                }
+                let mut mesh = RawMesh {
+                    bufs: vec![
+                        RawBuf::Shared {
+                            data: SharedBuf::from_vec(bytes(3 + records * stride)),
+                            start: 3,
+                            len: records * stride,
+                        },
+                        RawBuf::Owned(bytes(records * 8)),
+                    ],
+                    raw_indices: RawBuf::Owned(
+                        [2u16, 0, 1, 4, 5, 3]
+                            .into_iter()
+                            .flat_map(u16::to_le_bytes)
+                            .collect(),
+                    ),
+                    min_id: 0,
+                    unique: if sparse { order.clone() } else { Vec::new() },
+                    attrs,
+                    n_attrs: (next + 4) as u8,
+                    n_verts: 6,
+                    indices_len: 6,
+                    index_offset: 0,
+                    input_bytes: 0,
+                    compact: None,
+                };
+                assert!(mesh.enable_compact());
+                mesh.validate().unwrap();
+                let layout = mesh.compact.unwrap();
+                let width = usize::from(layout.stride);
+                let mut out = vec![0x5a; mesh.input_bytes + 9];
+                assert!(mesh.write_compact_runs(layout, &mut out[..width * 6]));
+                let mut expected = vec![0x5a; out.len()];
+                for (j, &vertex) in order.iter().enumerate() {
+                    for (i, a) in mesh.attrs[..usize::from(mesh.n_attrs)].iter().enumerate() {
+                        let from = usize::from(vertex) * a.stride + a.offset;
+                        let dest = j * width + usize::from(layout.offsets[i]);
+                        let len = raw_fmt_hw(a.fmt).1;
+                        expected[dest..dest + len]
+                            .copy_from_slice(&mesh.bufs[usize::from(a.buf_idx)][from..from + len]);
+                    }
+                }
+                assert_eq!(out, expected);
+                out.fill(0x5a);
+                assert!(mesh.write_into(&mut out[..mesh.input_bytes - 1]).is_err());
+                assert!(out.iter().all(|&b| b == 0x5a));
+                mesh.write_into(&mut out).unwrap();
+                expected[width * 6..mesh.index_offset].fill(0);
+                expected[mesh.index_offset..mesh.index_offset + 12]
+                    .copy_from_slice(&mesh.raw_indices);
+                expected[mesh.index_offset + 12..mesh.input_bytes].fill(0);
+                assert_eq!(out, expected);
+                let mut changed = layout;
+                changed.offsets[1] += 1;
+                assert!(!mesh.write_compact_runs(changed, &mut out[..width * 6]));
+                mesh.attrs[next + 3].stride = 7;
+                assert!(!mesh.write_compact_runs(layout, &mut out[..width * 6]));
+                mesh.attrs[next + 3].stride = 8;
+                mesh.attrs[next + 3].fmt = Const([0; 4]);
+                assert!(!mesh.write_compact_runs(layout, &mut out[..width * 6]));
+                assert_eq!(out, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_rows_preflight_never_partially_writes() {
+        fn check<const SRC: usize, const DST: usize>() {
+            let main = vec![0x12; 3 * SRC];
+            let tail = [0x34; 24];
+            let mut out = vec![0xa5; 3 * DST + 2];
+            for order in [&[][..], &[2, 0, 1]] {
+                for (width, extra, len) in [
+                    (main.len() - 1, tail.len(), 3 * DST),
+                    (main.len(), tail.len() - 1, 3 * DST),
+                    (main.len(), tail.len(), 3 * DST - 1),
+                ] {
+                    assert!(!interleave_rows::<SRC, DST>(
+                        &main[..width],
+                        &tail[..extra],
+                        order,
+                        &mut out[1..1 + len],
+                    ));
+                    assert!(out.iter().all(|&x| x == 0xa5));
+                }
+            }
+            for order in [&[0, 1][..], &[0, 1, 3], &[0, 1, u16::MAX]] {
+                assert!(!interleave_rows::<SRC, DST>(
+                    &main,
+                    &tail,
+                    order,
+                    &mut out[1..1 + 3 * DST],
+                ));
+                assert!(out.iter().all(|&x| x == 0xa5));
+            }
+        }
+        check::<24, 32>();
+        check::<28, 32>();
+        check::<36, 44>();
+    }
+
+    #[test]
+    fn compact_rows_keep_unaligned_bounds_and_skip_padding() {
+        let data: Vec<u8> = (0..60).collect();
+        let extra: Vec<u8> = (80..99).collect();
+        let mut out = [0xff; 66];
+        // Start both streams on odd byte boundaries. A partial third row
+        // following the two selected rows cannot affect the result.
+        assert!(interleave_rows::<28, 32>(
+            &data[1..],
+            &extra[1..],
+            &[1, 0],
+            &mut out[1..65],
+        ));
+        assert_eq!((out[0], out[65]), (0xff, 0xff));
+        assert_eq!(&out[1..13], &data[45..57]);
+        assert_eq!(&out[13..25], &data[29..41]);
+        assert_eq!(&out[25..33], &extra[9..17]);
+        assert_eq!(&out[33..45], &data[17..29]);
+        assert_eq!(&out[45..57], &data[1..13]);
+        assert_eq!(&out[57..65], &extra[1..9]);
     }
 
     #[test]
