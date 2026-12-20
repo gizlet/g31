@@ -965,8 +965,34 @@ fn can_fuse_cond_select(srcs: [Src; 4]) -> bool {
     true
 }
 
+// Two nonzero immediates share one 64-bit FAU constant pair. Folding the
+// uniform first would leave two literal MOVs, versus one uniform MOV.
+fn has_literal_pair(ops: &[AluInst], i: usize) -> bool {
+    let fma = &ops[i];
+    matches!(fma.kind, AluKind::Fma | AluKind::FNma)
+        && fma
+            .srcs()
+            .iter()
+            .filter(|&&s| {
+                let Src::Reg(r) = s else {
+                    return false;
+                };
+                ops[..i]
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .find(|def| def.dst == r)
+                    .is_some_and(|def| {
+                        def.kind == AluKind::Move
+                            && matches!(def.srcs[0], Src::Lit(bits) if bits != 0)
+                    })
+            })
+            .count()
+            == 2
+}
+
 /// Fold moves whose consumers can all encode the FAU source. Report whether
-/// any shared uniform was deferred for a second pass.
+/// any uniform was deferred for a second pass.
 fn fold_fau_moves(ops: &mut Vec<AluInst>, live_out: u64, defer_shared: bool) -> bool {
     let mut deferred = false;
     let mut i = 0;
@@ -991,7 +1017,10 @@ fn fold_fau_moves(ops: &mut Vec<AluInst>, live_out: u64, defer_shared: bool) -> 
                 }
             }
             if all_ok && !consumers.is_empty() && (overwritten || (live_out & (1 << reg)) == 0) {
-                if defer_shared && consumers.len() > 1 && matches!(val, Src::Push(_)) {
+                if defer_shared
+                    && matches!(val, Src::Push(_))
+                    && (consumers.len() > 1 || has_literal_pair(ops, consumers[0]))
+                {
                     deferred = true;
                     i += 1;
                     continue;
@@ -5108,6 +5137,33 @@ mod tests {
             .is_none()
         );
         assert!(code.is_empty());
+    }
+
+    #[test]
+    fn a_single_push_yields_to_two_constants_in_one_fma() {
+        let mut ops = vec![
+            alu(GraphicsOp::Push { dst: 8, word: 3 }),
+            alu(GraphicsOp::Literal {
+                dst: 9,
+                bits: 2.75f32.to_bits(),
+            }),
+            alu(GraphicsOp::Literal {
+                dst: 10,
+                bits: (-1.5f32).to_bits(),
+            }),
+            lower_alu(0, Alu::Fma(8, 9, 10), None).unwrap(),
+        ];
+        peephole_block(&mut ops, 1);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].srcs(), &[Src::Push(3)]);
+        assert_eq!(
+            ops[1].srcs(),
+            &[
+                Src::Reg(8),
+                Src::Lit(2.75f32.to_bits()),
+                Src::Lit((-1.5f32).to_bits())
+            ]
+        );
     }
 
     #[test]
