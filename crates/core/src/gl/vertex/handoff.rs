@@ -7,6 +7,7 @@ use g31_linux::Device;
 use std::collections::VecDeque;
 use std::time::Duration;
 mod batch;
+mod continuation;
 pub(super) use batch::OpenBatches;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -107,6 +108,7 @@ pub(super) fn restore_write_slot(slot: &WriteSlot, leases: Vec<g31_linux::ImageW
 }
 
 enum WorkerState {
+    Parked,
     Building,
     Submitted { fence: g31_linux::Fence },
     Failed,
@@ -125,6 +127,12 @@ impl WorkerSlot {
         })
     }
 
+    fn parked(&self) -> bool {
+        matches!(
+            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            WorkerState::Parked
+        )
+    }
     pub(super) fn wait_submitted(&self) -> Option<g31_linux::Fence> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         while matches!(*state, WorkerState::Building) {
@@ -132,14 +140,14 @@ impl WorkerSlot {
         }
         match &*state {
             WorkerState::Submitted { fence } => Some(fence.clone()),
-            WorkerState::Failed | WorkerState::Building => None,
+            WorkerState::Parked | WorkerState::Failed | WorkerState::Building => None,
         }
     }
 
     pub(super) fn poll_submitted(&self) -> Option<Option<g31_linux::Fence>> {
         let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         match &*state {
-            WorkerState::Building => None,
+            WorkerState::Building | WorkerState::Parked => None,
             WorkerState::Submitted { fence } => Some(Some(fence.clone())),
             WorkerState::Failed => Some(None),
         }
@@ -164,7 +172,7 @@ impl WorkerSlot {
         }
         match &*state {
             WorkerState::Submitted { fence } => Some(Some(fence.clone())),
-            WorkerState::Failed | WorkerState::Building => Some(None),
+            WorkerState::Parked | WorkerState::Failed | WorkerState::Building => Some(None),
         }
     }
 
@@ -1106,7 +1114,7 @@ struct Pass {
 }
 impl Pass {
     fn has_wait_source(&self) -> bool {
-        self.fence.is_some() || self.worker.is_some()
+        self.fence.is_some() || self.worker.as_ref().is_some_and(|w| !w.parked())
     }
     fn wait_source(&self) -> Option<WaitSource> {
         if let Some(f) = &self.fence {
@@ -1114,6 +1122,7 @@ impl Pass {
         } else {
             self.worker
                 .as_ref()
+                .filter(|s| !s.parked())
                 .map(|slot| WaitSource::Pending(slot.clone()))
         }
     }
@@ -1262,7 +1271,7 @@ fn worker_reads(
 }
 
 #[derive(Default)]
-pub(super) struct Queue(VecDeque<Pass>);
+pub(super) struct Queue(VecDeque<Pass>, continuation::Deferred);
 
 impl Queue {
     pub(super) fn is_empty(&self) -> bool {
@@ -1904,6 +1913,7 @@ impl Queue {
     }
 
     fn wait(&self, count: usize) -> std::io::Result<()> {
+        self.1.dispatch()?;
         let start = std::time::Instant::now();
         for pass in self.0.iter().take(count) {
             pass.token.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
@@ -2149,6 +2159,16 @@ pub(in crate::gl) fn submit(
     colors: &Colors,
     depth: Option<&Plane>,
 ) -> i32 {
+    submit_switch(c, device, colors, depth, 0)
+}
+
+pub(in crate::gl) fn submit_switch(
+    c: &mut Binding,
+    device: &Device,
+    colors: &Colors,
+    depth: Option<&Plane>,
+    next: u32,
+) -> i32 {
     let release = !cfg!(any(test, debug_assertions));
     let shadow = release && depth.is_some() && !c.inputs.clears.is_empty() && depth_only_draw(c);
     try_promote_leading_clear(c, colors, false, depth.is_some(), false);
@@ -2205,14 +2225,20 @@ pub(in crate::gl) fn submit(
             }
         }
     }
-    if dispatch_batches(c).is_err() {
+    let switching =
+        next != 0 && c.frames.draw_name() != 0 && c.fbo_handoff == Mode::Pair && !multi_rt;
+    if !switching && dispatch_batches(c).is_err() {
         return -1;
     }
     if !multi_rt
         && colors[0].as_ref().is_some_and(|p| !p.rg16f())
-        && let Some(code) = try_submit_offload(c, device, colors, depth)
+        && let Some(code) =
+            try_submit_offload(c, device, colors, depth, if switching { next } else { 0 })
     {
         return code;
+    }
+    if switching && dispatch_batches(c).is_err() {
+        return -1;
     }
     if multi_rt && let Some(code) = try_submit_mrt_offload(c, device, colors, depth) {
         return code;
@@ -2480,6 +2506,7 @@ fn try_submit_offload(
     device: &Device,
     colors: &Colors,
     depth: Option<&Plane>,
+    next: u32,
 ) -> Option<i32> {
     if cfg!(any(test, debug_assertions))
         || !matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
@@ -2652,6 +2679,29 @@ fn try_submit_offload(
         }),
     ) {
         return None;
+    }
+    if next != 0 {
+        match continuation::resume(
+            c,
+            continuation::Incoming {
+                dst,
+                depth,
+                out: eff_outputs,
+                layout: &layout,
+                target: next,
+            },
+            &mut rasters,
+        ) {
+            Ok(true) => {
+                put_rasters_buf(rasters);
+                return Some(0);
+            }
+            Ok(false) => (),
+            Err(_) => {
+                lose(c);
+                return Some(-1);
+            }
+        }
     }
     let eff_depth_buf = (!elide_zs).then_some(depth).flatten().map(|z| &z.buffer);
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
@@ -2844,6 +2894,7 @@ fn try_submit_offload(
         .clone();
     let clear_rgba = c.inputs.clear.map_or([0; 4], u32::to_le_bytes);
     let discard_zs = c.inputs.discard_zs;
+    let bytes = c.inputs.packet_bytes();
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
@@ -2891,7 +2942,16 @@ fn try_submit_offload(
         caller_cpu: current_cpu(),
         lane,
     };
-    if tx.send(WorkerMsg::Submit(Box::new(work))).is_err() {
+    let ok = if next != 0 && continuation::may_save(&work, bytes, c) {
+        c.inputs
+            .detached
+            .1
+            .save(Box::new(work), c.frames.draw_name(), next, bytes)
+            .is_ok()
+    } else {
+        tx.send(WorkerMsg::Submit(Box::new(work))).is_ok()
+    };
+    if !ok {
         lose(c);
         return Some(-1);
     }
@@ -3657,6 +3717,13 @@ pub(in crate::gl) fn prior(c: &mut Binding) -> Result<()> {
 }
 
 pub(in crate::gl) fn dispatch_batches(c: &mut Binding) -> Result<()> {
+    if lost(c) {
+        c.inputs.detached.1.cancel();
+    }
+    if c.inputs.detached.1.dispatch().is_err() {
+        lose(c);
+        return Err(0x507);
+    }
     dispatch_open(c, true)
 }
 

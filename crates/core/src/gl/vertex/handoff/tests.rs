@@ -532,3 +532,67 @@ fn copy_preloads_require_all_opaque_internal_packets_and_pass_capacity() {
         Ok(())
     });
 }
+
+#[test]
+fn continuation_rejects_color_depth_and_reader_aliases() {
+    let (mut p, done) = in_flight(Some(Outputs {
+        file: 1,
+        color: 10,
+        depth: Some(11),
+    }));
+    p.reads.push(12);
+    p.extra_held.push(13);
+    let color = |v| Outputs {
+        file: 1,
+        color: v,
+        depth: None,
+    };
+    for id in 10..=13 {
+        assert!(!continuation::disjoint(&p, color(id)));
+    }
+    assert!(continuation::disjoint(&p, color(14)));
+    assert!(!continuation::disjoint(
+        &p,
+        Outputs {
+            file: 2,
+            ..color(14)
+        }
+    ));
+    assert!(!continuation::disjoint(
+        &p,
+        Outputs {
+            depth: Some(15),
+            ..color(14)
+        }
+    ));
+    p.leases_transferred = true;
+    assert!(!continuation::disjoint(&p, color(14)));
+    done(true);
+}
+
+#[test]
+fn continuation_bounds_combined_packets_and_preserves_both_preload_slots() {
+    use continuation::fits;
+    let n = g31_linux::MAX_MESH_PASS_TRIANGLES / 2;
+    assert!(fits(64, n, 4 << 20, 2 << 20));
+    assert!(!fits(65, n, 0, 0));
+    assert!(!fits(2, n + 1, 0, 0));
+    assert!(!fits(2, n, (4 << 20) + 1, 0));
+    assert!(!fits(2, n, 0, (2 << 20) + 1));
+}
+
+#[test]
+fn unpublished_pass_never_creates_a_wait_on_its_build_queue() {
+    let (mut pass, finish) = in_flight(None);
+    let worker = WorkerSlot::new();
+    pass.worker = Some(worker.clone());
+    worker.finish(WorkerState::Parked);
+    assert!(!pass.has_wait_source());
+    assert!(pass.wait_source().is_none());
+    assert!(worker.wait_submitted().is_none());
+    worker.finish(WorkerState::Building);
+    assert!(pass.has_wait_source());
+    assert!(pass.wait_source().is_some());
+    worker.finish(WorkerState::Failed);
+    finish(false);
+}

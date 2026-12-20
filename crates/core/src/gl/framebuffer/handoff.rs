@@ -24,6 +24,10 @@ impl Frame {
 }
 
 impl Bindings {
+    pub(in crate::gl) fn draw_name(&self) -> u32 {
+        self.draw
+    }
+
     pub(in crate::gl) fn local_depth_extent(&self) -> Option<[u32; 2]> {
         self.frame(DRAW).ok()?.local_depth_extent()
     }
@@ -52,6 +56,9 @@ fn all_local_targets(f: &Frame, slots: u8) -> bool {
 }
 
 pub(super) fn flush_draw_async(c: &mut Binding) -> Result<i32> {
+    flush_to(c, 0)
+}
+fn flush_to(c: &mut Binding, next: u32) -> Result<i32> {
     if c.inputs.copy_target.is_some() {
         return match vertex::flush_copy_target(c, true) {
             Ok(()) => Ok(0),
@@ -89,11 +96,12 @@ pub(super) fn flush_draw_async(c: &mut Binding) -> Result<i32> {
     {
         return Ok(DECLINE);
     }
-    Ok(vertex::handoff::submit(
+    Ok(vertex::handoff::submit_switch(
         c,
         &device,
         &out.colors,
         out.depth.as_ref(),
+        next,
     ))
 }
 
@@ -110,6 +118,7 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
             }
         }
         if target == g31_abi::FRAME_FLUSH_ASYNC {
+            vertex::handoff::dispatch_batches(c)?;
             if c.frames.draw == 0 {
                 if !vertex::has_work(c) && !vertex::lost(c) && vertex::handoff::storage_ready(c)? {
                     let _ = vertex::handoff::dispatch_batches(c);
@@ -167,7 +176,7 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
                 if !vertex::has_work(c) {
                     vertex::handoff::ready(c, false)?;
                 } else {
-                    let status = flush_draw_async(c)?;
+                    let status = flush_to(c, name)?;
                     if status != 0 {
                         return Ok(status);
                     }

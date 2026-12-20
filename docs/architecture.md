@@ -463,6 +463,24 @@ issue independent volume, array or comparison samples before their results
 are consumed. The dependency analysis includes the layer, Z and reference
 operands as well as XY.
 
+### Returning to a private depth attachment
+
+Paired mode can keep one [depth pass](../crates/core/src/gl/vertex/handoff/continuation.rs)
+open across a draw to a different color target. Both targets must be local.
+The intervening draw must return directly to the original framebuffer,
+use immutable inputs and have no depth or stencil access. The renderer
+checks the color, depth, sampled reservations and original wait set before
+continuing. New dependencies, explicit flushes, observations and resource
+conflicts force submission of the earlier packets. The waiting worker slot
+cannot be exported as a dependency until the work has been dispatched.
+
+At most four segments, 64 draw packets and 16,384 triangles share one
+pass. The first segment keeps ownership of its attachments and original
+completion token. Later segments append all their draw packets in order.
+The combined pass checks shader and storage limits and the fragment job
+budget again. Only the redundant internal color and depth reloads between
+segments disappear.
+
 ### Repeated clears and opaque overdraw
 
 With diagnostics enabled, `G31_GL_FBO_HANDOFF=batch` keeps up to two

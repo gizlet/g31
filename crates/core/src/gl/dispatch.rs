@@ -60,6 +60,14 @@ pub(super) fn valid_copy_owner() -> bool {
 struct Bound(Arc<Session>);
 impl Drop for Bound {
     fn drop(&mut self) {
+        // Finish handing off frozen offscreen packets while this thread still
+        // owns the context. Do not wait for their hardware completion here.
+        if CURRENT_STATE
+            .try_with(|ptr| ptr.get() == self.0.state.get())
+            .unwrap_or(false)
+        {
+            current(super::vertex::handoff::dispatch_batches);
+        }
         CURRENT_STATE.set(null_mut());
         if COPY_PHASE.get() == CopyPhase::Active {
             COPY_PHASE.set(CopyPhase::Interrupted);

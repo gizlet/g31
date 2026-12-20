@@ -271,9 +271,12 @@ impl Buffer {
         self.0.image.write(depth.map(|buffer| &buffer.0.image))
     }
 
-    /// True if this color BO is strictly process-private (neither imported nor
-    /// exported via PRIME) and thus eligible for hardware CRC tracking.
     pub(crate) fn crc_eligible(&self) -> bool {
+        self.private_image()
+    }
+    /// Neither imported nor exported via PRIME. Shared GL contexts must
+    /// still separately account for their common texture namespace.
+    pub fn private_image(&self) -> bool {
         !self.is_imported() && self.0.image.pin.get().is_none()
     }
 
