@@ -1,9 +1,11 @@
-//! One tuple per clause. r0..3 are temporaries, r4..7 are the staging
+//! Pure ALU runs use the common v7 tuple scheduler. Memory and barrier
+//! clauses stand alone. r0..3 are temporaries, r4..7 are the staging
 //! vector. Values live in r8..54. Never allocate into a preload register.
 use super::{Error, Op, RESERVED, Space};
 use crate::isa::{
     ADD_NOP, Alu, Bitwise, FMA_NOP, PREFETCH_PADDING, clause, extended, full_alu, full_ports,
 };
+use crate::isa::{GraphicsOp, schedule::general::compute::Window};
 
 const NEXT: u128 = 3 << 11 | 1 << 16;
 const WAIT: u128 = 1 << 24;
@@ -18,9 +20,33 @@ struct Binary {
     bytes: Vec<u8>,
     last: Option<usize>,
     cached: Option<(Space, usize)>,
+    window: Window,
+    start: usize,
 }
 impl Binary {
+    fn flush(&mut self) {
+        if self.window.len() >= 3 {
+            if let Some(last) = self.window.pack(&mut self.bytes, self.start) {
+                self.last = Some(last);
+            }
+        } else {
+            self.window.clear();
+        }
+    }
+    fn append<const N: usize>(&mut self, op: GraphicsOp, bytes: [u8; N]) -> Result<(), Error> {
+        if self.window.len() == 0 {
+            self.start = self.bytes.len();
+        }
+        if !self.window.try_append(op) {
+            self.flush();
+        }
+        self.write(bytes)
+    }
     fn push<const N: usize>(&mut self, bytes: [u8; N]) -> Result<(), Error> {
+        self.flush();
+        self.write(bytes)
+    }
+    fn write<const N: usize>(&mut self, bytes: [u8; N]) -> Result<(), Error> {
         if self.bytes.len() + N + PREFETCH_PADDING > MAX_BYTES {
             return Err(Error::InvalidJob);
         }
@@ -55,15 +81,31 @@ impl Binary {
         Ok(self.bytes)
     }
     fn alu(&mut self, d: u8, op: Alu) -> Result<(), Error> {
-        self.push(full_alu(d, op)?)
+        let inst = match op {
+            Alu::Uniform(slot) => GraphicsOp::Push {
+                dst: d,
+                word: slot + 2,
+            },
+            _ => GraphicsOp::Arithmetic { dst: d, op },
+        };
+        self.append(inst, full_alu(d, op)?)
     }
     fn literal(&mut self, d: u8, value: u32) -> Result<(), Error> {
         let (r, _) = full_ports(d, &[], false)?;
-        self.push(extended(r, 0x70196c, ADD_NOP, NEXT, value.into()))
+        self.append(
+            GraphicsOp::Literal {
+                dst: d,
+                bits: value,
+            },
+            extended(r, 0x70196c, ADD_NOP, NEXT, value.into()),
+        )
     }
     fn mov(&mut self, d: u8, src: u8) -> Result<(), Error> {
         let (r, s) = full_ports(d, &[src], false)?;
-        self.push(clause(r, 0x701968 | s, ADD_NOP, NEXT))
+        self.append(
+            GraphicsOp::Move { dst: d, src },
+            clause(r, 0x701968 | s, ADD_NOP, NEXT),
+        )
     }
     fn local(&mut self, d: u8, y: bool) -> Result<(), Error> {
         let (r, s) = full_ports(d, &[55], false)?;

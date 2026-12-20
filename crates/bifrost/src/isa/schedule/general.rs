@@ -16,6 +16,7 @@ use super::super::{
     ADD_NOP, Alu, Bitwise, DiscardComparison, FMA_NOP, FloatCmp, GraphicsOp, PREFETCH_PADDING,
 };
 use crate::Error;
+pub(crate) mod compute;
 
 /// Result of scheduling and encoding one shader stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

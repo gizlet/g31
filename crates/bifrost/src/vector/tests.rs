@@ -63,7 +63,15 @@ fn headers(k: &Kernel) -> Vec<(u32, u128)> {
         let bits = u128::from_le_bytes(bytes[i..i + 16].try_into().unwrap());
         let add = (((bits >> 66) & 0x1ffff) | ((bits & 7) << 17)) as u32;
         ops.push((add, bits >> 83));
-        i += if bits & 0x40 != 0 { 16 } else { 32 };
+        // Format 7 has a fixed 110xxxxx tag and formats 5/10 carry
+        // upper tuple bits. Other terminating quads set Z at bit six.
+        loop {
+            let tag = bytes[i];
+            i += 16;
+            if tag & 0xc0 == 0x40 && tag & 0xf8 != 0x60 {
+                break;
+            }
+        }
     }
     assert_eq!(bytes[i..], [0; isa::PREFETCH_PADDING]);
     for pair in ops.windows(2) {
@@ -338,5 +346,28 @@ fn dense_write_proof_rejects_gaps_aliases_reads_and_early_peer_access() {
             .filter(|(op, _)| *op == 0xd7874)
             .count(),
         2
+    );
+}
+
+#[test]
+fn scheduled_constant_runs_relocate_only_the_last_successor_header() {
+    let mut ops = vec![X, Load(Storage, 0, 0), Literal(0.25f32.to_bits())];
+    for _ in 0..48 {
+        let prev = ops.len() - 1;
+        ops.push(FMul(prev, 1));
+        ops.push(FAdd(prev, prev + 1));
+    }
+    let result = ops.len() - 1;
+    ops.push(Store(Storage, 0, [result; 4]));
+    let k = Kernel::new([4, 1], 0, &ops).unwrap();
+    let clauses = headers(&k);
+    assert!(clauses.len() < 48);
+    assert_eq!(
+        clauses
+            .iter()
+            .filter(|(_, h)| h >> 35 & 31 != 0)
+            .map(|(op, _)| *op)
+            .collect::<Vec<_>>(),
+        [0x61068, 0x61268]
     );
 }
