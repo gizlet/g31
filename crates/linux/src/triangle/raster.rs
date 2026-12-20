@@ -908,7 +908,7 @@ impl Device {
                     .ok_or_else(|| invalid("array storage overflow"))?,
             )
             .ok_or_else(|| invalid("array storage overflow"))?;
-        let buffer = self.allocate(total_bytes, MemoryKind::Data)?;
+        let mut buffer = self.allocate(total_bytes, MemoryKind::Data)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
@@ -920,19 +920,20 @@ impl Device {
             source,
         };
         let desc = info.descriptor_with_features(self.info().texture_features)?;
-        let mut staging = vec![0u8; total_bytes as usize];
-        staging[..TEXTURE_BYTES].copy_from_slice(&desc);
-        let mut at = sampled::PIXELS;
-        for layer in layers {
-            for y in 0..lvl.rows as usize {
-                let s0 = y * lvl.row as usize;
-                let d0 = at + y * lvl.pitch as usize;
-                staging[d0..d0 + lvl.row as usize]
-                    .copy_from_slice(&layer[s0..s0 + lvl.row as usize]);
+        // Populate the private mapping directly. Large volumes otherwise
+        // require an extra CPU copy of every padded slice at once.
+        buffer.initialize_data(total_bytes, |dst| {
+            dst[..TEXTURE_BYTES].copy_from_slice(&desc);
+            dst[TEXTURE_BYTES..sampled::PIXELS].fill(0);
+            let slices = dst[sampled::PIXELS..].chunks_exact_mut(lvl.bytes as usize);
+            for (slice, layer) in slices.zip(layers) {
+                let src_rows = layer.chunks_exact(lvl.row as usize);
+                for (row, src) in slice.chunks_exact_mut(lvl.pitch as usize).zip(src_rows) {
+                    row[..src.len()].copy_from_slice(src);
+                    row[src.len()..].fill(0);
+                }
             }
-            at += lvl.bytes as usize;
-        }
-        buffer.write(0, &staging)?;
+        })?;
         Ok(SampledImage {
             second: None,
             buffer,

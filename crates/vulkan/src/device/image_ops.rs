@@ -191,7 +191,9 @@ unsafe extern "system" fn clear(
             for mip in selected(mask) {
                 let level = dst.level(mip)?;
                 let bytes = 4 * u64::from(level.size[0]);
-                let rows = u64::from(level.size[1]) * u64::from(dst.samples.as_raw());
+                let rows = u64::from(level.size[1])
+                    * u64::from(dst.samples.as_raw())
+                    * u64::from(dst.volume_depth.unwrap_or(1));
                 let offset = dst.backing.offset + level.offset;
                 if bytes == level.stride {
                     transfer::fill_span(stream, &dst.backing, offset, bytes * rows, word)?;

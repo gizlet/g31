@@ -191,7 +191,13 @@ unsafe extern "system" fn format2(
             if tag == vk::StructureType::FORMAT_PROPERTIES_3 {
                 let v = (*out).format_properties;
                 let flags = |f: vk::FormatFeatureFlags| {
-                    vk::FormatFeatureFlags2::from_raw(u64::from(f.as_raw()))
+                    let mut bits = vk::FormatFeatureFlags2::from_raw(u64::from(f.as_raw()));
+                    if matches!(fmt, vk::Format::D16_UNORM | vk::Format::D24_UNORM_S8_UINT)
+                        && f.contains(vk::FormatFeatureFlags::SAMPLED_IMAGE)
+                    {
+                        bits |= vk::FormatFeatureFlags2::SAMPLED_IMAGE_DEPTH_COMPARISON;
+                    }
+                    bits
                 };
                 p.cast::<vk::FormatProperties3>()
                     .write(vk::FormatProperties3 {

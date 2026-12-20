@@ -874,15 +874,15 @@ impl ResolvedPass {
                             min_filter: s.min.as_raw() as u32,
                             mag_filter: s.mag.as_raw() as u32,
                             mipmap_mode: s.mip.as_raw() as u32,
-                            address_u: s.wrap[0].as_raw() as u32,
-                            address_v: s.wrap[1].as_raw() as u8,
+                            address_u: u32::from(s.wrap[0]),
+                            address_v: s.wrap[1],
                             address_w: if t.image.volume_depth.is_some() {
-                                s.wrap[2].as_raw() as u8
+                                s.wrap[2]
                             } else {
                                 0
                             },
                             compare_enable: u8::from(s.compare.is_some()),
-                            compare_op: s.compare.map_or(0, |op| op.as_raw() as u8),
+                            compare_op: s.compare.unwrap_or(0),
                             border_color: s.border.as_raw() as u32,
                             min_lod: f32::from_bits(s.min_lod),
                             max_lod: f32::from_bits(s.max_lod),

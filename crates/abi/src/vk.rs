@@ -71,6 +71,12 @@ pub struct SamplerDesc {
     pub mip_lod_bias: f32,
 }
 
+// `BoundTexture` is passed by array across the core/ICD boundary. Keep
+// both its stride and the offsets of fields following `address_v` stable.
+const _: () = assert!(
+    size_of::<SamplerDesc>() == 36 && std::mem::offset_of!(SamplerDesc, border_color) == 20
+);
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct BoundTexture {
