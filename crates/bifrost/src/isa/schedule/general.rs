@@ -2725,6 +2725,29 @@ impl Clause {
     }
 }
 
+// TL fills always occupy a standalone clause. Start a fill before independent
+// arithmetic, preserving all message order and all accesses to its register.
+// A bounded scan keeps the pass linear even for very long shaders.
+fn hoist_private_loads(clauses: &mut [Clause]) {
+    for i in 1..clauses.len() {
+        let Some(MsgKind::ThreadLocal {
+            reg, store: false, ..
+        }) = clauses[i].msg
+        else {
+            continue;
+        };
+        let mut start = i;
+        while start > i.saturating_sub(4) {
+            let prev = &clauses[start - 1];
+            if prev.msg.is_some() || (prev.sync_reads | prev.sync_writes) & (1 << reg) != 0 {
+                break;
+            }
+            start -= 1;
+        }
+        clauses[start..=i].rotate_right(1);
+    }
+}
+
 fn clause_quadwords(n_tuples: usize, const_count: usize) -> usize {
     let instr_quads = n_tuples
         - if n_tuples >= 7 {
@@ -4533,6 +4556,10 @@ pub fn encode(
         return Ok(None);
     }
 
+    if tls_per_thread != 0 {
+        hoist_private_loads(&mut clauses);
+    }
+
     let mut label_to_clause = std::collections::HashMap::<u16, usize>::new();
     for (ci, c) in clauses.iter().enumerate() {
         for &lbl in &c.labels {
@@ -4588,6 +4615,7 @@ pub fn encode(
     let mut drain_after = vec![0u8; n_clauses];
     let mut pending_w = [0u64; 6];
     let mut pending_r = [0u64; 6];
+    let mut pending_tl = [None; 6];
     let mut next_slot = 0usize;
 
     for (ci, c) in clauses.iter().enumerate() {
@@ -4595,10 +4623,25 @@ pub fn encode(
         let reads = c.sync_reads;
         let writes = c.sync_writes | c.msg.map_or(0, MsgKind::async_write_mask);
         for s in 0..6 {
-            if (pending_w[s] & (reads | writes)) != 0 || (pending_r[s] & writes) != 0 {
+            // A standalone TL store always carries a staging barrier on the
+            // edge to its successor, so its payload register may be reused.
+            // Keep the memory operation outstanding until another access to
+            // that aligned word, slot reuse or a non-TL message. TL fills
+            // also participate in the ordinary register RAW/WAW checks.
+            let hazard = if let Some(offset) = pending_tl[s] {
+                match c.msg {
+                    None => false,
+                    Some(MsgKind::ThreadLocal { offset: next, .. }) => offset == next,
+                    Some(_) => true,
+                }
+            } else {
+                pending_r[s] & writes != 0
+            };
+            if (pending_w[s] & (reads | writes)) != 0 || hazard {
                 wmask |= 1 << s;
                 pending_w[s] = 0;
                 pending_r[s] = 0;
+                pending_tl[s] = None;
             }
         }
         if let Some(msg) = c.msg {
@@ -4628,18 +4671,6 @@ pub fn encode(
                     }
                     wmask |= (1 << 6) | (1 << 7);
                     slot_of[ci] = 0;
-                }
-                MsgKind::ThreadLocal { .. } => {
-                    // Serialize TL traffic, including same-address hazards with
-                    // disjoint staging registers. Drain slot 0 at the successor
-                    // just like polygon::emit::memory, and protect store payloads.
-                    if pending_w[0] != 0 || pending_r[0] != 0 {
-                        wmask |= 1;
-                        pending_w[0] = 0;
-                        pending_r[0] = 0;
-                    }
-                    slot_of[ci] = 0;
-                    drain_after[ci] |= 1;
                 }
                 MsgKind::LoadTile { .. } => {
                     // LD_TILE waits on Color (7) for draw-order tilebuffer coherence,
@@ -4673,6 +4704,9 @@ pub fn encode(
                     next_slot = (slot + 1) % 6;
                     slot_of[ci] = slot as u64;
                     pending_w[slot] = msg.async_write_mask();
+                    if let MsgKind::ThreadLocal { offset, .. } = msg {
+                        pending_tl[slot] = Some(offset);
+                    }
                     pending_r[slot] = msg.async_read_mask();
                 }
             }
@@ -4939,6 +4973,87 @@ mod tests {
             let expected = crate::isa::extended(34 << 25, FMA_NOP, opcode, header, 0x1234);
             assert_eq!(code[i..i + 32], expected);
         }
+    }
+
+    #[test]
+    fn private_messages_wait_for_word_and_staging_hazards() {
+        use GraphicsOp::*;
+        let st = |reg, offset| ThreadLocal {
+            reg,
+            offset,
+            store: true,
+        };
+        let ld = |reg, offset| ThreadLocal {
+            reg,
+            offset,
+            store: false,
+        };
+        let ops = [
+            st(3, 0),
+            st(4, 4),
+            ld(7, 0),
+            ld(8, 4),
+            st(7, 8),
+            st(9, 8),
+            ld(10, 8),
+            ld(10, 0),
+            AlphaTest,
+            Blend,
+        ];
+        let mut code = Vec::new();
+        let enc = encode(&ops, true, &mut code).unwrap().unwrap();
+        assert_eq!(enc.tls_per_thread, 12);
+        let header = |i: usize| {
+            let bytes = &code[32 * i..32 * i + 16];
+            u128::from_le_bytes(bytes.try_into().unwrap()) >> 83
+        };
+        let slot = |i| (header(i) >> 32) & 7;
+        let wait = |i| (header(i) >> 24) & 63;
+        // Independent stores can overlap. Each following fill must wait
+        // for its own address even when its register differs from the store.
+        assert_eq!(wait(0), 0);
+        assert_ne!(slot(0), slot(1));
+        assert_eq!(wait(1), 1 << slot(0));
+        assert_eq!(wait(2), 1 << slot(1));
+        assert_eq!(wait(3), 1 << slot(2)); // store consumes the first fill
+        assert_eq!(wait(4), 1 << slot(4)); // two stores to the same word
+        assert_eq!(wait(5), 1 << slot(5)); // fill reads the latest store
+        assert_eq!(wait(6), 1 << slot(6)); // both fills target r10
+        assert_eq!(wait(7), (1 << slot(3)) | (1 << slot(7))); // drain at ATEST
+    }
+
+    #[test]
+    fn early_fill_preserves_all_register_and_message_order() {
+        let mut load = Clause::new();
+        load.msg = Some(MsgKind::ThreadLocal {
+            reg: 7,
+            offset: 0,
+            store: false,
+        });
+        let mut independent = Clause::new();
+        independent.sync_writes = 1 << 8;
+        let mut stop = Clause::new();
+        stop.sync_reads = 1 << 7;
+        let mut clauses = [stop, independent, load];
+        hoist_private_loads(&mut clauses);
+        assert_eq!(clauses[0].sync_reads, 1 << 7);
+        assert!(matches!(clauses[1].msg, Some(MsgKind::ThreadLocal { .. })));
+        assert_eq!(clauses[2].sync_writes, 1 << 8);
+        clauses[0].sync_reads = 0;
+        clauses[0].sync_writes = 1 << 7;
+        hoist_private_loads(&mut clauses);
+        assert_eq!(clauses[0].sync_writes, 1 << 7);
+        clauses[0].sync_writes = 0;
+        clauses[0].msg = Some(MsgKind::ThreadLocal {
+            reg: 5,
+            offset: 0,
+            store: true,
+        });
+        hoist_private_loads(&mut clauses);
+        assert!(matches!(
+            clauses[0].msg,
+            Some(MsgKind::ThreadLocal { store: true, .. })
+        ));
     }
 
     #[test]

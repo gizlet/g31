@@ -43,34 +43,56 @@ fn high_pressure_reuses_initialized_slots_and_preserves_the_small_shader_path() 
     assert!(bytes > 0 && bytes.is_multiple_of(4));
     assert!(p.fragment_config().fs_wide_regs);
     let mut initialized = vec![false; bytes as usize / 4];
+    let mut pending = [None; 6];
+    let mut overlap = false;
     let mut stores = 0;
     let mut loads = 0;
     let fs = &p.code()[p.fragment_entry()..p.fragment_end()];
     for words in fs.as_chunks::<16>().0.windows(2) {
         let q = u128::from_le_bytes(words[0]);
-        let add = ((q >> 66) & 0x1ffff) | ((q & 7) << 17);
-        if q & 0xf8 != 8 || !matches!(add, 0x60dec | 0x62dec) {
+        // Only format 0 carries a clause header. A successor wait in this
+        // header retires slots *after* this clause has issued its message.
+        if !matches!(q & 0xf8, 0x08 | 0x28 | 0x48) {
             continue;
         }
-        // V7 one-tuple message, EC0 low nibble in FAU, upper 60 bits in format 12.
-        let ec = u128::from_le_bytes(words[1]);
-        assert_eq!(ec & 255, 0x70);
-        assert_eq!((q >> 12) & 15, 4);
-        let offset = ((ec >> 8 & ((1 << 60) - 1)) << 4) | (q >> 8 & 15);
-        assert!(offset.is_multiple_of(4) && offset + 4 <= u128::from(bytes));
-        let live = &mut initialized[offset as usize / 4];
-        assert_ne!(q & (1 << 107), 0);
-        if add == 0x62dec {
-            assert_eq!(q >> 118 & 31, 6);
-            assert_ne!(q & (1 << 100), 0);
-            *live = true;
-            stores += 1;
-        } else {
-            assert_eq!(q >> 118 & 31, 5);
-            assert!(*live);
-            loads += 1;
+        let add = ((q >> 66) & 0x1ffff) | ((q & 7) << 17);
+        if q & 0xf8 == 8 && matches!(add, 0x60dec | 0x62dec) {
+            // V7 one-tuple message, EC0 low nibble in FAU, upper 60 bits in format 12.
+            let ec = u128::from_le_bytes(words[1]);
+            assert_eq!(ec & 255, 0x70);
+            assert_eq!((q >> 12) & 15, 4);
+            let offset = ((ec >> 8 & ((1 << 60) - 1)) << 4) | (q >> 8 & 15);
+            assert!(offset.is_multiple_of(4) && offset + 4 <= u128::from(bytes));
+            let live = &mut initialized[offset as usize / 4];
+            let slot = (q >> 115 & 7) as usize;
+            let reg = q >> 101 & 63;
+            assert!(slot < pending.len() && pending[slot].is_none());
+            for &(other, dst) in pending.iter().flatten() {
+                assert_ne!(other, offset, "outstanding access to the same TL word");
+                assert_ne!(dst, Some(reg), "pending fill register reused");
+                overlap = true;
+            }
+            pending[slot] = Some((offset, (add == 0x60dec).then_some(reg)));
+            if add == 0x62dec {
+                assert_eq!(q >> 118 & 31, 6);
+                assert_ne!(q & (1 << 100), 0);
+                *live = true;
+                stores += 1;
+            } else {
+                assert_eq!(q >> 118 & 31, 5);
+                assert!(*live);
+                loads += 1;
+            }
+        } else if q >> 118 & 31 != 0 {
+            assert!(pending.iter().all(Option::is_none));
+        }
+        for (i, access) in pending.iter_mut().enumerate() {
+            if q & (1 << (107 + i)) != 0 {
+                *access = None;
+            }
         }
     }
+    assert!(overlap && pending.iter().all(Option::is_none));
     assert!(initialized.into_iter().all(|x| x));
     assert!(loads > 0 && stores > bytes / 4);
 }
