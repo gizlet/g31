@@ -184,3 +184,56 @@ fn signed_shadow_kernel_matches_explicit_taps_and_rejects_overflow() {
         assert!(compile_general_shader(Stage::Fragment, &invalid).is_err());
     }
 }
+
+#[test]
+fn transformed_uniform_conditions_select_only_the_live_texture_branch() {
+    let vs = "#version 300 es\nin vec2 pos; out vec2 uv; void main(){uv=pos; gl_Position=vec4(pos,0.,1.);}";
+    let fs = "#version 300 es\nprecision highp float;
+        in vec2 uv; out vec4 color; uniform highp sampler3D volume;
+        uniform highp sampler2DArray planes; uniform highp samplerCube environment;
+        uniform highp sampler2DShadow shadow; uniform vec4 selector;
+        void main() {
+            int mode = int(selector.z + 0.5);
+            if (mode == 0) color = texture(volume,vec3(uv,selector.w));
+            else if (mode == 1) color = texture(planes,vec3(uv,selector.x));
+            else if (mode == 2) color = texture(environment,vec3(uv,1.0));
+            else color = vec4(texture(shadow,vec3(uv,selector.y)));
+        }";
+    let v = compile_general_shader(Stage::Vertex, vs).unwrap();
+    let mut f = compile_general_shader(Stage::Fragment, fs).unwrap();
+    let base = link(&v, &f).unwrap();
+    let guards = base.uniform_guards();
+    assert_eq!(guards.len(), 3);
+    let u = base
+        .uniforms()
+        .iter()
+        .find(|u| u.name == "selector")
+        .unwrap();
+    for guard in guards {
+        assert_eq!(guard.word, u.word + 2);
+        for unsafe_value in [
+            f32::NAN,
+            f32::INFINITY,
+            f32::MAX,
+            f32::from_bits(1),
+            0.5f32.next_down(),
+        ] {
+            assert_eq!(guard.try_eval(unsafe_value), None);
+        }
+    }
+    for (mode, kind) in [
+        (-1.0, SamplerKind::Tex3D),
+        (0.5, SamplerKind::Tex2DArray),
+        (2.25, SamplerKind::Cube),
+        (3.0, SamplerKind::Tex2DShadow),
+    ] {
+        let mask = guards.iter().enumerate().fold(0, |m, (i, g)| {
+            m | (u8::from(g.try_eval(mode).unwrap()) << i)
+        });
+        f.set_guard_outcomes(guards, mask);
+        let compiled = link(&v, &f).unwrap();
+        assert_eq!(compiled.sampler_count(), 1);
+        assert_eq!(compiled.sampler_kind(0), kind);
+        assert!(compiled.fragment_tuples() < base.fragment_tuples());
+    }
+}

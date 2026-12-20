@@ -5100,6 +5100,36 @@ fn detect_affine_pos2d(
     )
 }
 
+/// Recognize only a single, draw-uniform lane compared with a literal.
+/// The same matcher runs when discovering and applying a specialization,
+/// so distinct conversions and offsets on the same lane cannot alias.
+fn guard_expression(nodes: &[Expr], a: usize, b: usize) -> Option<(u8, GuardInput, u32, bool)> {
+    let (value, literal, left) = match (nodes.get(a)?, nodes.get(b)?) {
+        (expr, Expr::Literal(_, bits)) => (*expr, *bits, false),
+        (Expr::Literal(_, bits), expr) => (*expr, *bits, true),
+        _ => return None,
+    };
+    let (slot, input) = match value {
+        Expr::Input(_, slot @ 4..=59) => (slot, GuardInput::Raw),
+        Expr::FloatToInt { input, signed } => {
+            let (slot, bias_bits) = match nodes[input] {
+                Expr::Input(Type::F32, slot @ 4..=59) => (slot, 0),
+                Expr::FAdd(l, r) => match (nodes[l], nodes[r]) {
+                    (Expr::Input(Type::F32, slot @ 4..=59), Expr::Literal(Type::F32, bits))
+                    | (Expr::Literal(Type::F32, bits), Expr::Input(Type::F32, slot @ 4..=59)) => {
+                        (slot, bits)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            (slot, GuardInput::Truncate { signed, bias_bits })
+        }
+        _ => return None,
+    };
+    Some((slot, input, literal, left))
+}
+
 fn detect_uniform_guards(
     fragment: &Shader<'_>,
     fs_live: &[bool],
@@ -5155,23 +5185,13 @@ fn detect_uniform_guards(
             steps += 1;
             match fragment.nodes[id] {
                 Expr::FCompare(cmp, a, b) => {
-                    let matched = match (
-                        fragment.nodes.get(a).copied(),
-                        fragment.nodes.get(b).copied(),
-                    ) {
-                        (Some(Expr::Input(_, slot @ 4..=59)), Some(Expr::Literal(_, bits))) => {
-                            Some((slot, bits, false))
-                        }
-                        (Some(Expr::Literal(_, bits)), Some(Expr::Input(_, slot @ 4..=59))) => {
-                            Some((slot, bits, true))
-                        }
-                        _ => None,
-                    };
-                    if let Some((slot, rhs_bits, rhs_on_left)) = matched
+                    if let Some((slot, input, rhs_bits, rhs_on_left)) =
+                        guard_expression(&fragment.nodes, a, b)
                         && let Some(word) = word_of_slot(slot)
                     {
                         let g = super::UniformGuard {
                             word,
+                            input,
                             slot,
                             cmp: cmp as u8,
                             rhs_bits,
@@ -5468,32 +5488,26 @@ pub(super) fn link_general(
         }
         let len = fs_mut.nodes.len();
         for i in 0..len {
-            if let Expr::FCompare(cmp, a, b) = fs_mut.nodes[i] {
-                let matched = match (fs_mut.nodes.get(a).copied(), fs_mut.nodes.get(b).copied()) {
-                    (Some(Expr::Input(_, slot @ 4..=59)), Some(Expr::Literal(_, bits))) => {
-                        Some((slot, bits, false))
-                    }
-                    (Some(Expr::Literal(_, bits)), Some(Expr::Input(_, slot @ 4..=59))) => {
-                        Some((slot, bits, true))
-                    }
-                    _ => None,
-                };
-                if let Some((slot, rhs_bits, rhs_on_left)) = matched
-                    && let Some(&(_, _, _, _, taken)) =
-                        guard_specs.iter().find(|&&(s, c, r, rol, _)| {
-                            s == slot && c == cmp as u8 && r == rhs_bits && rol == rhs_on_left
-                        })
-                {
-                    fs_mut.nodes[i] = Expr::Literal(
-                        crate::Type::F32,
-                        if taken {
-                            1.0f32.to_bits()
-                        } else {
-                            0.0f32.to_bits()
-                        },
-                    );
-                    sub_any = true;
-                }
+            if let Expr::FCompare(cmp, a, b) = fs_mut.nodes[i]
+                && let Some((slot, input, rhs_bits, rhs_on_left)) =
+                    guard_expression(&fs_mut.nodes, a, b)
+                && let Some(&(_, taken)) = guard_specs.iter().find(|(g, _)| {
+                    g.slot == slot
+                        && g.input == input
+                        && g.cmp == cmp as u8
+                        && g.rhs_bits == rhs_bits
+                        && g.rhs_on_left == rhs_on_left
+                })
+            {
+                fs_mut.nodes[i] = Expr::Literal(
+                    crate::Type::F32,
+                    if taken {
+                        1.0f32.to_bits()
+                    } else {
+                        0.0f32.to_bits()
+                    },
+                );
+                sub_any = true;
             }
         }
         if sub_any {

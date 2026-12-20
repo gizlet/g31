@@ -22,6 +22,16 @@ use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
 pub use polygon::PolygonProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardInput {
+    Raw,
+    /// GLSL int/uint conversion, optionally after a constant FP32 add.
+    Truncate {
+        signed: bool,
+        bias_bits: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UniformGuard {
     /// Linked word offset in the caller's packed numeric uniform slice.
     pub word: u16,
@@ -33,17 +43,46 @@ pub struct UniformGuard {
     pub rhs_bits: u32,
     /// True when the literal is the LHS (`rhs <cmp> uniform`).
     pub rhs_on_left: bool,
+    pub(super) input: GuardInput,
 }
 
 impl UniformGuard {
-    #[inline]
-    pub fn eval(self, val: f32) -> bool {
-        let (a_bits, b_bits) = if self.rhs_on_left {
-            (self.rhs_bits, val.to_bits())
-        } else {
-            (val.to_bits(), self.rhs_bits)
+    /// A guard can only eliminate a shader comparison if the CPU can
+    /// reproduce its operands. Keep the unspecialized program for NaNs,
+    /// out-of-range conversions and rounding-sensitive additions.
+    pub fn try_eval(self, val: f32) -> Option<bool> {
+        let bits = match self.input {
+            GuardInput::Raw => val.to_bits(),
+            GuardInput::Truncate { signed, bias_bits } => {
+                let bias = f32::from_bits(bias_bits);
+                let sum = val + bias;
+                if !sum.is_finite()
+                    || val.is_subnormal()
+                    || bias.is_subnormal()
+                    || sum.is_subnormal()
+                    || f64::from(sum) != f64::from(val) + f64::from(bias)
+                {
+                    return None;
+                }
+                if signed {
+                    if !(-2147483648.0..2147483648.0).contains(&sum) {
+                        return None;
+                    }
+                    sum as i32 as u32
+                } else {
+                    if !(0.0..4294967296.0).contains(&sum) {
+                        return None;
+                    }
+                    sum as u32
+                }
+            }
         };
-        match self.cmp {
+        let (a_bits, b_bits) = if self.rhs_on_left {
+            (self.rhs_bits, bits)
+        } else {
+            (bits, self.rhs_bits)
+        };
+        Some(match self.cmp {
             0 => f32::from_bits(a_bits) == f32::from_bits(b_bits),
             1 => f32::from_bits(a_bits) > f32::from_bits(b_bits),
             2 => f32::from_bits(a_bits) >= f32::from_bits(b_bits),
@@ -52,8 +91,12 @@ impl UniformGuard {
             5 => (a_bits as i32) >= (b_bits as i32),
             6 => a_bits > b_bits,
             7 => a_bits >= b_bits,
-            _ => false,
-        }
+            _ => return None,
+        })
+    }
+
+    pub fn eval(self, val: f32) -> bool {
+        self.try_eval(val).unwrap_or(false)
     }
 }
 

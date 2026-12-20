@@ -428,25 +428,12 @@ impl Executable {
         }
         let (spec_mask, vs_bits, fs_bits) = key;
         let guards = self.program.uniform_guards();
-        let specs: Vec<(u8, u8, u32, bool, bool)> = guards
-            .iter()
-            .enumerate()
-            .map(|(i, g)| {
-                (
-                    g.slot,
-                    g.cmp,
-                    g.rhs_bits,
-                    g.rhs_on_left,
-                    (spec_mask & (1u8 << i)) != 0,
-                )
-            })
-            .collect();
         let mut gvs = graphics::compile_general_shader(Stage::Vertex, &self.sources[0]).ok()?;
         let mut gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1]).ok()?;
         gvs.enable_fast_opt();
         gfs.enable_fast_opt();
-        if !specs.is_empty() {
-            gfs.set_uniform_guard_specs(specs);
+        if !guards.is_empty() {
+            gfs.set_guard_outcomes(guards, spec_mask);
         }
         if let Some(vs_spec) = self.program.vs_spec_uniform() {
             gvs.set_vs_const_specs(vec![(vs_spec.vs_uniform_idx, vs_spec.unsigned, vs_bits)]);
@@ -1720,11 +1707,28 @@ impl Binding {
             let captured = {
                 let src = lock(&bin.values);
                 let spec_key = if can_spec {
+                    // A variant can drop every use of a sampler. The linked
+                    // executable still determines which unit values are legal.
+                    let active = &src.samplers[..bin.program.sampler_count()];
+                    for (i, &unit) in active.iter().enumerate() {
+                        if unit as usize >= super::texture::UNITS
+                            || active[..i].iter().enumerate().any(|(j, &other)| {
+                                unit == other
+                                    && bin.program.sampler_kind(i) != bin.program.sampler_kind(j)
+                            })
+                        {
+                            return Err(INVALID_OPERATION);
+                        }
+                    }
                     let mut m = 0u8;
                     let mut ok = true;
                     for (i, g) in base_guards.iter().enumerate() {
-                        if let Some(&v) = src.numeric.get(usize::from(g.word)) {
-                            if g.eval(v) {
+                        if let Some(taken) = src
+                            .numeric
+                            .get(usize::from(g.word))
+                            .and_then(|&v| g.try_eval(v))
+                        {
+                            if taken {
                                 m |= 1u8 << i;
                             }
                         } else {

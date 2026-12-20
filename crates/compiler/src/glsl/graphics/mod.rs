@@ -200,7 +200,7 @@ pub struct Shader<'a> {
     staged_tint: bool,
     mesh_alu: bool,
     fast_opt: bool,
-    uniform_guard_specs: Vec<(u8, u8, u32, bool, bool)>,
+    uniform_guard_specs: Vec<(UniformGuard, bool)>,
     vs_const_specs: Vec<(u16, bool, u32)>,
     disable_fp16_blend: bool,
     fixed_function_mrt: bool,
@@ -264,7 +264,32 @@ impl Shader<'_> {
     /// Pin canonical uniform comparison nodes `(slot, cmp, rhs_bits, rhs_on_left)`
     /// to constant `1.0` (`taken == true`) or `0.0` before re-optimizing in `link_general`.
     pub fn set_uniform_guard_specs(&mut self, specs: Vec<(u8, u8, u32, bool, bool)>) {
-        self.uniform_guard_specs = specs;
+        self.uniform_guard_specs = specs
+            .into_iter()
+            .map(|(slot, cmp, rhs_bits, rhs_on_left, taken)| {
+                (
+                    UniformGuard {
+                        word: 0,
+                        slot,
+                        cmp,
+                        rhs_bits,
+                        rhs_on_left,
+                        input: emit::GuardInput::Raw,
+                    },
+                    taken,
+                )
+            })
+            .collect();
+    }
+
+    /// Preserve the exact transformed source expression for each comparison.
+    pub fn set_guard_outcomes(&mut self, guards: &[UniformGuard], mask: u8) {
+        self.uniform_guard_specs = guards
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(i, &g)| (g, mask & (1 << i) != 0))
+            .collect();
     }
 
     /// Pin scalar integer vertex uniforms `(vs_uniform_idx, unsigned, bits)`

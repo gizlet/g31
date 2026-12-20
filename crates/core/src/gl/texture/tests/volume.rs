@@ -126,3 +126,93 @@ fn immutable_volume_and_depth_comparison_are_distinct_sampler_types() {
         Ok(())
     });
 }
+
+#[test]
+fn specialized_draws_remap_sampler_units_and_fall_back_for_unsafe_guards() {
+    use g31_compiler::graphics::Stage;
+    let _session = Session::open();
+    let vs =
+        "#version 300 es\nin vec2 p; out vec2 uv; void main(){uv=p;gl_Position=vec4(p,0.,1.);}";
+    let fs = "#version 300 es\nprecision highp float; in vec2 uv; out vec4 frag;
+        uniform highp sampler3D a; uniform highp sampler2DShadow b; uniform vec4 control;
+        void main(){if(int(control.z+0.5)==2) frag=texture(a,vec3(uv,control.x));
+            else frag=vec4(texture(b,vec3(uv,control.w)));}";
+    let program = current(|c| {
+        c.fast_opt = true;
+        let p = {
+            let mut objects = lock(&c.objects);
+            let p = objects.new_program()?;
+            for (stage, src) in [(Stage::Vertex, vs), (Stage::Fragment, fs)] {
+                let shader = objects.new_shader(stage)?;
+                let s = objects.shader_mut(shader)?;
+                s.source = src.into();
+                s.compile(c.client);
+                assert!(s.compiled(), "{}", s.log);
+                objects.attach(p, shader, c.client)?;
+                objects.delete_shader(shader)?;
+            }
+            p
+        };
+        c.link(p)?;
+        c.use_program(p)?;
+        c.sampler(1, 5)?;
+        c.sampler(2, 3)?;
+        Ok(p)
+    });
+    assert_ne!(program, 0);
+    let mut names = [0; 2];
+    // SAFETY: two writable names, subsequent images have no client source.
+    unsafe { generate(2, names.as_mut_ptr()) };
+    active(UNIT0 + 5);
+    bind(TEXTURE_3D, names[0]);
+    upload::storage_3d(TEXTURE_3D, 1, RGBA8, 2, 2, 7);
+    active(UNIT0 + 3);
+    bind(TARGET, names[1]);
+    storage(TARGET, 1, DEPTH16, 4, 4);
+    param(TARGET, MIN_FILTER, LINEAR);
+    param(TARGET, parameter::COMPARE_MODE, 0x884e);
+    let draw = |mode, z| {
+        current(|c| {
+            c.uniform(0, &[z, 1.0, mode, 0.4])?;
+            c.record().map(Some)
+        })
+        .unwrap()
+    };
+    let volume = draw(2.0, 0.1);
+    assert_eq!(volume.program.sampler_count(), 1);
+    assert_eq!(volume.program.sampler_kind(0), SamplerKind::Tex3D);
+    assert_eq!(
+        volume
+            .texture
+            .as_ref()
+            .unwrap()
+            .array
+            .as_ref()
+            .unwrap()
+            .layers
+            .len(),
+        7
+    );
+    let shadow = draw(1.0, 0.3);
+    assert_eq!(shadow.program.sampler_count(), 1);
+    assert_eq!(shadow.program.sampler_kind(0), SamplerKind::Tex2DShadow);
+    assert_eq!(
+        shadow.texture.as_ref().unwrap().params.compare,
+        Some(g31_linux::Compare::LessEqual)
+    );
+    let same_arm = draw(2.25, 0.9);
+    assert!(Arc::ptr_eq(&same_arm.program, &volume.program));
+    assert_eq!(volume.values[0], 0.1);
+    assert_eq!(same_arm.values[0], 0.9);
+    let generic = draw(f32::NAN, 0.25);
+    assert_eq!(generic.program.sampler_count(), 2);
+    assert!(generic.second_texture.is_some());
+    current(|c| {
+        c.uniform(0, &[0.0, 0.0, 2.0, 0.5])?;
+        c.sampler(2, UNITS as i32)?;
+        assert!(matches!(c.record(), Err(INVALID_OPERATION)));
+        c.sampler(2, 5)?;
+        assert!(matches!(c.record(), Err(INVALID_OPERATION)));
+        Ok(())
+    });
+}
