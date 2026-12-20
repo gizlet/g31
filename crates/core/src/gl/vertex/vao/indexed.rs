@@ -593,17 +593,29 @@ impl Arrays {
             }
             let remap_idx = {
                 let guard = array.index_remap_cache.borrow();
-                guard.iter().rposition(|r| {
+                // Streamed VBOs commonly repeat the same sequence of EBO
+                // ranges. A hint avoids a reverse scan on each draw, but
+                // never substitutes for checking the full cache key.
+                let matches = |r: &CachedIndexRemap| {
                     r.index == (offset, width)
                         && r.count == count
                         && r.base_vertex == base_vertex
                         && r.element.as_ptr() == Arc::as_ptr(el)
                         && r.element_version == el_ver
-                })
+                };
+                let hint = array.next_remap.get();
+                if guard.get(hint).is_some_and(matches) {
+                    Some(hint)
+                } else {
+                    guard.iter().rposition(matches)
+                }
             };
             if let Some(ri) = remap_idx {
                 let guard = array.index_remap_cache.borrow();
                 let r = &guard[ri];
+                array
+                    .next_remap
+                    .set(if ri + 1 == guard.len() { 0 } else { ri + 1 });
                 let verts = match r.contiguous_base {
                     Some(base) => SourceVerts::Contiguous {
                         base,

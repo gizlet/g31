@@ -625,6 +625,19 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
                 return result;
             }
         }
+        // Queue the last user FBO before waiting for earlier passes. A
+        // synchronous flush/finish still drains compute, all detached jobs
+        // and the framebuffer below. An unavailable handoff or a decline
+        // leaves the original synchronous path in charge of this pass.
+        if !cfg!(any(test, debug_assertions))
+            && matches!(mode, SubmitMode::Flush | SubmitMode::Finish)
+            && fbo_bound
+            && pending
+            && !indirect
+            && let Some(result) = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, 0)
+        {
+            result?;
+        }
         let has_blocking_markers = context.markers.has_blocking();
         let defer_swap = !cfg!(any(test, debug_assertions))
             && matches!(mode, SubmitMode::AsyncSwap | SubmitMode::AsyncFlush)

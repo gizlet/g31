@@ -40,6 +40,15 @@ pub(super) fn take_write_slot_ids(
     let Some(leases) = guard.leases.as_mut() else {
         return (None, retired);
     };
+    // The common render-to-texture dependency transfers the whole set.
+    // Keep the allocation with its leases, including companion Z/S.
+    if !leases.is_empty()
+        && leases
+            .iter()
+            .all(|w| w.reservation().is_some_and(|id| ids.contains(&id)))
+    {
+        return (guard.leases.take(), retired);
+    }
     let mut matched = Vec::with_capacity(ids.len());
     let mut keep = Vec::with_capacity(leases.len());
     for w in leases.drain(..) {
@@ -1058,6 +1067,9 @@ struct Pass {
     superseded: bool,
 }
 impl Pass {
+    fn has_wait_source(&self) -> bool {
+        self.fence.is_some() || self.worker.is_some()
+    }
     fn wait_source(&self) -> Option<WaitSource> {
         if let Some(f) = &self.fence {
             Some(WaitSource::Ready(f.clone()))
@@ -1096,11 +1108,119 @@ enum DeferRead {
     DeferredWriteOnly,
 }
 
-#[allow(clippy::large_enum_variant)]
+// Transfer these directly into the work packet. Only the default surface
+// needs the late resolution machinery of a full ChainedWrite.
+struct ReadSet {
+    leases: Vec<g31_linux::ImageWrite>,
+    waits: Vec<WaitSource>,
+    deferred: Vec<(WriteSlot, Vec<u64>)>,
+    held: Vec<u64>,
+}
+
 enum ReadChain {
-    Chained(ChainedWrite, Vec<u64>),
+    Chained(ReadSet),
     AllRetired,
     Cannot,
+}
+
+#[derive(Default)]
+struct WorkerReads {
+    slot: Option<WriteSlot>,
+    held: Vec<u64>,
+    deferred: Vec<DeferredRead>,
+    skip: Vec<u64>,
+}
+
+fn worker_reads(
+    c: &mut Binding,
+    sampled: &[u64],
+    write: &mut Option<Vec<g31_linux::ImageWrite>>,
+    waits: &mut Vec<WaitSource>,
+) -> Result<WorkerReads> {
+    let set = match c
+        .inputs
+        .detached
+        .steal_read_chain_inner(sampled, DeferRead::DeferredWriteOnly)
+    {
+        ReadChain::AllRetired => return Ok(WorkerReads::default()),
+        ReadChain::Chained(set) => set,
+        ReadChain::Cannot => {
+            // An unchainable texture cannot be acquired until the old
+            // writers retire. Keep target ownership across the wait.
+            for w in waits.drain(..) {
+                w.resolve()
+                    .and_then(|f| f.wait(TIMEOUT))
+                    .map_err(|_| 0x507u32)?;
+            }
+            let len = c.inputs.detached.len();
+            if let Err(e) = advance(c, len) {
+                if let Some(leases) = write.take() {
+                    finish_leases(leases, true);
+                }
+                return Err(e);
+            }
+            return Ok(WorkerReads::default());
+        }
+    };
+    let ReadSet {
+        leases,
+        waits: dependencies,
+        deferred,
+        mut held,
+    } = set;
+    let mut reads = Vec::with_capacity(deferred.len());
+    let mut skip = Vec::with_capacity(deferred.len());
+    for (slot, ids) in deferred {
+        if ids.is_empty() {
+            return Err(0x507);
+        }
+        let mut buffers = Vec::with_capacity(ids.len());
+        // Unsampled companion attachments still participate in WAR
+        // ordering but need no new lease if the producer already retired.
+        held.extend_from_slice(&ids);
+        for &id in &ids {
+            if sampled.contains(&id) {
+                let buffer = c
+                    .inputs
+                    .pending
+                    .iter()
+                    .find_map(|p| {
+                        [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
+                            .into_iter()
+                            .flatten()
+                            .chain(p.state.extra_textures.iter())
+                            .find_map(|s| s.gpu_buffer().filter(|b| b.mapping().reservation == id))
+                    })
+                    .ok_or(0x507u32)?;
+                buffers.push(buffer.clone());
+                skip.push(id);
+            }
+        }
+        reads.push((slot, buffers, ids));
+    }
+    if waits.is_empty() {
+        *waits = dependencies;
+    } else {
+        for dependency in dependencies {
+            // A ping-pong pass reads the previous output and writes its
+            // input. Both ownership transfers wait on the same submission.
+            if !waits.iter().any(|other| match (other, &dependency) {
+                (WaitSource::Pending(a), WaitSource::Pending(b)) => Arc::ptr_eq(a, b),
+                (WaitSource::Ready(a), WaitSource::Ready(b)) => a.id() == b.id(),
+                _ => false,
+            }) {
+                waits.push(dependency);
+            }
+        }
+    }
+    let slot = (!leases.is_empty() || !reads.is_empty())
+        .then(|| new_write_slot((!leases.is_empty()).then_some(leases)));
+    Ok(WorkerReads {
+        slot,
+        held,
+        deferred: reads,
+        skip,
+    })
 }
 
 #[derive(Default)]
@@ -1208,10 +1328,7 @@ impl Queue {
             };
             let touches_held = p.extra_held.iter().any(|id| sampled.contains(id));
             if touches_held {
-                if p.held_slot.is_none()
-                    || p.wait_source().is_none()
-                    || match_len >= match_idxs.len()
-                {
+                if p.held_slot.is_none() || !p.has_wait_source() || match_len >= match_idxs.len() {
                     return ReadChain::Cannot;
                 }
                 match_idxs[match_len] = (idx, true);
@@ -1222,7 +1339,7 @@ impl Queue {
                     || out.depth.is_some_and(|d| sampled.contains(&d))
                     || p.extra_outputs.iter().any(|id| sampled.contains(id));
                 if !produces_sampled
-                    || p.wait_source().is_none()
+                    || !p.has_wait_source()
                     || p.write_slot.is_none()
                     || match_len >= match_idxs.len()
                 {
@@ -1368,11 +1485,6 @@ impl Queue {
                 }
             }
         }
-        if deferred.is_empty() {
-            let mut chain = ChainedWrite::new_read(all_leases, all_waits.remove(0));
-            chain.fs_waits.extend(all_waits);
-            return ReadChain::Chained(chain, held);
-        }
         let mut def_list = Vec::with_capacity(deferred.len());
         for (idx, from_held, slot, wait_src) in deferred {
             let prod = &mut self.0[idx];
@@ -1396,10 +1508,12 @@ impl Queue {
                 def_list.push((slot, ids));
             }
         }
-        ReadChain::Chained(
-            ChainedWrite::new_read_deferred(all_leases, all_waits, def_list),
+        ReadChain::Chained(ReadSet {
+            leases: all_leases,
+            waits: all_waits,
+            deferred: def_list,
             held,
-        )
+        })
     }
 
     /// True if every in-flight pass either is independent of `next` or writes
@@ -1441,7 +1555,7 @@ impl Queue {
                     && depth_holder_idx.is_none()
                     && p.outputs.is_some_and(|o| o.file == next.file)
                     && p.held_slot.is_some()
-                    && p.wait_source().is_some()
+                    && p.has_wait_source()
                 {
                     depth_holder_idx = Some(idx);
                 } else {
@@ -1628,7 +1742,7 @@ impl Queue {
                 || next_extra.iter().any(|id| p.extra_held.contains(id));
             if holds_any {
                 if holder_idx.is_some()
-                    || p.wait_source().is_none()
+                    || !p.has_wait_source()
                     || p.held_slot.is_none()
                     || !p.outputs_independent(next, next_extra)
                 {
@@ -1985,13 +2099,16 @@ pub(in crate::gl) fn submit(
     if bad_color || (!release && depth.is_some() && !c.inputs.reset_zs && !no_zs_use) {
         return g31_abi::FRAME_DECLINED;
     }
-    let single_outputs = if !multi_rt && c.inputs.clear.is_some() {
-        colors[0]
-            .as_ref()
-            .and_then(|color| local_outputs(c, device, color, depth))
-    } else {
-        None
-    };
+    // Only the batch builder and the diagnostic fallback need the
+    // host-only test. The paired path collects GPU reads below.
+    let single_outputs =
+        if (!release || c.fbo_handoff == Mode::Batch) && !multi_rt && c.inputs.clear.is_some() {
+            colors[0]
+                .as_ref()
+                .and_then(|color| local_outputs(c, device, color, depth))
+        } else {
+            None
+        };
     if c.fbo_handoff == Mode::Batch
         && !multi_rt
         && c.inputs.server_waits.is_empty()
@@ -2128,9 +2245,13 @@ pub(in crate::gl) fn submit(
     if touches_sampled {
         if !feedback && matches!(c.fbo_handoff, Mode::Pair | Mode::Batch) {
             match c.inputs.detached.steal_read_chain(&sampled_ids) {
-                ReadChain::Chained(mut read_chain, held_ids) => {
-                    let read_leases = read_chain.take_read_leases();
-                    let mut waits = std::mem::take(&mut read_chain.fs_waits);
+                ReadChain::Chained(ReadSet {
+                    leases: read_leases,
+                    mut waits,
+                    deferred,
+                    held: held_ids,
+                }) => {
+                    debug_assert!(deferred.is_empty());
                     let first_wait = waits.remove(0);
                     match &mut chained {
                         Some(ch) => {
@@ -2311,12 +2432,8 @@ fn try_submit_offload(
         color: dst.buffer.mapping().reservation,
         depth: depth.map(|z| z.buffer.mapping().reservation),
     };
-    if !c.inputs.clears.is_empty() {
-        super::try_promote_leading_clear(c, colors, false, depth.is_some(), false);
-    }
-    if c.inputs.clear.is_none() {
-        super::try_promote_fullscreen_clear(c, colors);
-    }
+    // `submit` already ran both clear promotions with these exact
+    // arguments and no recorded state changes in between.
     let keep_color = c.inputs.clear.is_none();
     let clears_touch_zs = c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0);
     let mut any_uses_zs = false;
@@ -2523,7 +2640,7 @@ fn try_submit_offload(
         lose(c);
         return Some(-1);
     }
-    let (write, mut fs_waits) = if let Some(mut ch) = chained {
+    let (mut write, mut fs_waits) = if let Some(mut ch) = chained {
         let leases = ch.take_target_leases();
         let waits = std::mem::take(&mut ch.fs_waits);
         (Some(leases), waits)
@@ -2553,106 +2670,15 @@ fn try_submit_offload(
         };
         (Some(leases), Vec::new())
     };
-    let touches_sampled = !sampled_ids.is_empty()
-        && c.inputs.detached.0.iter().any(|p| {
-            p.outputs.is_none()
-                || p.extra_held.iter().any(|id| sampled_ids.contains(id))
-                || (!p.leases_transferred && sampled_ids.iter().any(|&id| p.outputs_contain(id)))
-        });
-    let (mut held_slot, mut extra_held, deferred_reads, deferred_skip_ids) = if touches_sampled {
-        match c
-            .inputs
-            .detached
-            .steal_read_chain_inner(sampled_ids, DeferRead::DeferredWriteOnly)
-        {
-            ReadChain::Chained(mut read_chain, mut held_ids) => {
-                let held_leases = read_chain.take_read_leases();
-                let raw_def = read_chain.take_deferred_reads();
-                let mut def_reads = Vec::with_capacity(raw_def.len());
-                let mut def_skip = Vec::with_capacity(raw_def.len());
-                let mut missing_buf = false;
-                let mut def_held = Vec::with_capacity(raw_def.len() * 2);
-                for (slot, ids) in raw_def {
-                    if ids.is_empty() {
-                        missing_buf = true;
-                        break;
-                    }
-                    let mut bufs = Vec::with_capacity(ids.len());
-                    for &id in &ids {
-                        def_held.push(id);
-                        if !sampled_ids.contains(&id) {
-                            // Unsampled companion output (e.g. producer depth):
-                            // tracked in `extra_held` for WAR ordering and
-                            // transferred if still live, without needing a
-                            // fresh re-acquire if the producer already retired.
-                            continue;
-                        }
-                        let found = c.inputs.pending.iter().find_map(|p| {
-                            [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
-                                .into_iter()
-                                .flatten()
-                                .chain(p.state.extra_textures.iter())
-                                .find_map(|s| {
-                                    s.gpu_buffer()
-                                        .filter(|b| b.mapping().reservation == id)
-                                        .cloned()
-                                })
-                        });
-                        if let Some(buf) = found {
-                            bufs.push(buf);
-                            def_skip.push(id);
-                        } else {
-                            missing_buf = true;
-                            break;
-                        }
-                    }
-                    if missing_buf {
-                        break;
-                    }
-                    def_reads.push((slot, bufs, ids));
-                }
-                if missing_buf {
-                    drop(held_leases);
-                    drop(write);
-                    lose(c);
-                    return Some(-1);
-                }
-                fs_waits.extend(std::mem::take(&mut read_chain.fs_waits));
-                held_ids.extend_from_slice(&def_held);
-                let slot = (!held_leases.is_empty() || !def_reads.is_empty())
-                    .then(|| new_write_slot((!held_leases.is_empty()).then_some(held_leases)));
-                (slot, held_ids, def_reads, def_skip)
-            }
-            ReadChain::AllRetired => (None, Vec::new(), Vec::new(), Vec::new()),
-            ReadChain::Cannot => {
-                // Drain remaining passes; first wait on any target wait fences before completing leases.
-                for w in &fs_waits {
-                    let Ok(f) = w.resolve() else {
-                        drop(write);
-                        lose(c);
-                        return Some(-1);
-                    };
-                    if f.wait(TIMEOUT).is_err() {
-                        drop(write);
-                        lose(c);
-                        return Some(-1);
-                    }
-                }
-                fs_waits.clear();
-                let len = c.inputs.detached.len();
-                if advance(c, len).is_err() {
-                    if let Some(leases) = write {
-                        for lease in leases {
-                            lease.complete();
-                        }
-                    }
-                    return Some(-1);
-                }
-                (None, Vec::new(), Vec::new(), Vec::new())
-            }
-        }
-    } else {
-        (None, Vec::new(), Vec::new(), Vec::new())
+    let Ok(WorkerReads {
+        slot: mut held_slot,
+        held: mut extra_held,
+        deferred: deferred_reads,
+        skip: deferred_skip_ids,
+    }) = worker_reads(c, sampled_ids, &mut write, &mut fs_waits)
+    else {
+        lose(c);
+        return Some(-1);
     };
     // Claim idle recently-rendered private FBO textures sampled by this pass
     // via an owned `ImageWrite` lease (mirroring `submit_default_async`) so a
@@ -3031,7 +3057,7 @@ fn try_submit_mrt_offload(
         lose(c);
         return Some(-1);
     }
-    let (write, mut fs_waits) = if let Some(mut ch) = chained {
+    let (mut write, mut fs_waits) = if let Some(mut ch) = chained {
         let leases = ch.take_target_leases();
         let waits = std::mem::take(&mut ch.fs_waits);
         (Some(leases), waits)
@@ -3064,101 +3090,15 @@ fn try_submit_mrt_offload(
         };
         (Some(leases), Vec::new())
     };
-    let touches_sampled = !sampled_ids.is_empty()
-        && c.inputs.detached.0.iter().any(|p| {
-            p.outputs.is_none()
-                || p.extra_held.iter().any(|id| sampled_ids.contains(id))
-                || (!p.leases_transferred && sampled_ids.iter().any(|&id| p.outputs_contain(id)))
-        });
-    let (held_slot, extra_held, deferred_reads, deferred_skip_ids) = if touches_sampled {
-        match c
-            .inputs
-            .detached
-            .steal_read_chain_inner(sampled_ids, DeferRead::DeferredWriteOnly)
-        {
-            ReadChain::Chained(mut read_chain, mut held_ids) => {
-                let held_leases = read_chain.take_read_leases();
-                let raw_def = read_chain.take_deferred_reads();
-                let mut def_reads = Vec::with_capacity(raw_def.len());
-                let mut def_skip = Vec::with_capacity(raw_def.len());
-                let mut missing_buf = false;
-                let mut def_held = Vec::with_capacity(raw_def.len() * 2);
-                for (slot, ids) in raw_def {
-                    if ids.is_empty() {
-                        missing_buf = true;
-                        break;
-                    }
-                    let mut bufs = Vec::with_capacity(ids.len());
-                    for &id in &ids {
-                        def_held.push(id);
-                        if !sampled_ids.contains(&id) {
-                            continue;
-                        }
-                        let found = c.inputs.pending.iter().find_map(|p| {
-                            [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
-                                .into_iter()
-                                .flatten()
-                                .chain(p.state.extra_textures.iter())
-                                .find_map(|s| {
-                                    s.gpu_buffer()
-                                        .filter(|b| b.mapping().reservation == id)
-                                        .cloned()
-                                })
-                        });
-                        if let Some(buf) = found {
-                            bufs.push(buf);
-                            def_skip.push(id);
-                        } else {
-                            missing_buf = true;
-                            break;
-                        }
-                    }
-                    if missing_buf {
-                        break;
-                    }
-                    def_reads.push((slot, bufs, ids));
-                }
-                if missing_buf {
-                    drop(held_leases);
-                    drop(write);
-                    lose(c);
-                    return Some(-1);
-                }
-                fs_waits.extend(std::mem::take(&mut read_chain.fs_waits));
-                held_ids.extend_from_slice(&def_held);
-                let slot = (!held_leases.is_empty() || !def_reads.is_empty())
-                    .then(|| new_write_slot((!held_leases.is_empty()).then_some(held_leases)));
-                (slot, held_ids, def_reads, def_skip)
-            }
-            ReadChain::AllRetired => (None, Vec::new(), Vec::new(), Vec::new()),
-            ReadChain::Cannot => {
-                for w in &fs_waits {
-                    let Ok(f) = w.resolve() else {
-                        drop(write);
-                        lose(c);
-                        return Some(-1);
-                    };
-                    if f.wait(TIMEOUT).is_err() {
-                        drop(write);
-                        lose(c);
-                        return Some(-1);
-                    }
-                }
-                fs_waits.clear();
-                let len = c.inputs.detached.len();
-                if advance(c, len).is_err() {
-                    if let Some(leases) = write {
-                        for lease in leases {
-                            lease.complete();
-                        }
-                    }
-                    return Some(-1);
-                }
-                (None, Vec::new(), Vec::new(), Vec::new())
-            }
-        }
-    } else {
-        (None, Vec::new(), Vec::new(), Vec::new())
+    let Ok(WorkerReads {
+        slot: held_slot,
+        held: extra_held,
+        deferred: deferred_reads,
+        skip: deferred_skip_ids,
+    }) = worker_reads(c, sampled_ids, &mut write, &mut fs_waits)
+    else {
+        lose(c);
+        return Some(-1);
     };
     let (clear_depth, clear_stencil) = if restore {
         (1.0, 0)
@@ -3383,7 +3323,19 @@ pub(super) fn submit_default_async(
             .detached
             .steal_read_chain_inner(&sampled_ids, DeferRead::All)
         {
-            ReadChain::Chained(mut chain, held) => {
+            ReadChain::Chained(ReadSet {
+                leases,
+                waits,
+                deferred,
+                held,
+            }) => {
+                let mut chain = if deferred.is_empty() {
+                    let mut ch = ChainedWrite::new_read_only(leases);
+                    ch.fs_waits = waits;
+                    ch
+                } else {
+                    ChainedWrite::new_read_deferred(leases, waits, deferred)
+                };
                 if let Some(mut tc) = target_chain.take() {
                     let leases = tc.take_target_leases();
                     let first_wait = tc.fs_waits.remove(0);

@@ -674,7 +674,19 @@ impl Frame {
         Some((size, samples))
     }
     fn samples(&self) -> u32 {
-        self.extent().map_or(0, |(_, n)| n)
+        // Texture attachments in this binding are always single-sample.
+        // Only renderbuffers can carry a multisample count.
+        match self
+            .colors
+            .iter()
+            .flatten()
+            .next()
+            .or(self.depth.as_ref())
+            .or(self.stencil.as_ref())
+        {
+            Some(Attachment::Buffer(b)) => lock(b).samples,
+            _ => 0,
+        }
     }
     // Each FBD writeback needs exclusive ownership of its plane. Never
     // mistake two references to our own destination for external contention.
@@ -803,7 +815,13 @@ impl Frame {
     fn resolve(&self, d: &Device, writes: u8) -> Result<Output> {
         // Commands passed completeness checks when recorded. New selectors
         // can invalidate subsequent draws without invalidating this prefix.
-        if self.storage_status() != COMPLETE || self.aliases(writes) {
+        // A successful recording-time completeness check already covered
+        // every attachment. Revalidate storage if any definition changed,
+        // and still compare the resolved extents and actual write routes.
+        let current = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if (self.complete_epoch.get() != current && self.storage_status() != COMPLETE)
+            || self.aliases(writes)
+        {
             return Err(INVALID_FRAMEBUFFER);
         }
         let extent = self.extent().ok_or(INVALID_FRAMEBUFFER)?;

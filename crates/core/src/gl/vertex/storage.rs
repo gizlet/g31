@@ -124,6 +124,9 @@ impl Bindings {
         Ok(true)
     }
     fn poll(&mut self, drain: bool) -> Result<()> {
+        if self.pending.is_empty() && self.generated.is_empty() {
+            return Ok(());
+        }
         let start = Instant::now();
         retire_generated(
             &mut self.generated,

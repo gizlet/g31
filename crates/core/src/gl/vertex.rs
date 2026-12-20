@@ -3057,14 +3057,6 @@ impl ChainedWrite {
     fn resolved_ids_handle(&self) -> Option<Arc<Mutex<Vec<u64>>>> {
         self.deferred_resolved_ids.clone()
     }
-    fn take_deferred_reads(&mut self) -> Vec<(handoff::WriteSlot, Vec<u64>)> {
-        let mut g = self
-            .deferred_reads
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        self.deferred_skip_ids.clear();
-        g.drain(..).map(|dr| (dr.slot, dr.ids)).collect()
-    }
     fn resolve_deferred_reads(&self) -> std::io::Result<()> {
         let pending = {
             let mut g = self

@@ -221,6 +221,61 @@ fn in_flight(outputs: Option<Outputs>) -> (Pass, impl FnOnce(bool)) {
 }
 
 #[test]
+fn deferred_texture_reads_retain_companion_outputs_and_the_producer_fence() {
+    let mut queue = Queue::default();
+    let (mut producer, complete) = in_flight(Some(A));
+    let owner = new_write_slot(None);
+    let worker = WorkerSlot::new();
+    producer.write_slot = Some(owner.clone());
+    producer.worker = Some(worker.clone());
+    producer.deferred_write = true;
+    queue.push(producer);
+    let ReadChain::Chained(set) =
+        queue.steal_read_chain_inner(&[A.color], DeferRead::DeferredWriteOnly)
+    else {
+        panic!("missing deferred producer");
+    };
+    assert!(matches!(&set.waits[..], [WaitSource::Pending(w)] if Arc::ptr_eq(w, &worker)));
+    assert_eq!(set.deferred.len(), 1);
+    assert!(Arc::ptr_eq(&owner, &set.deferred[0].0));
+    assert_eq!(set.deferred[0].1, [A.color, A.depth.unwrap()]);
+    assert!(set.leases.is_empty());
+    assert!(queue.0[0].leases_transferred && queue.0[0].superseded);
+    assert!(matches!(
+        queue.steal_read_chain(&[A.color]),
+        ReadChain::AllRetired
+    ));
+    complete(false);
+    assert!(queue.advance(0).is_err());
+}
+
+#[test]
+fn missing_wait_source_declines_before_any_transfer() {
+    let mut queue = Queue::default();
+    let (mut a, done_a) = in_flight(Some(A));
+    let (b, done_b) = in_flight(Some(B));
+    a.worker = Some(WorkerSlot::new());
+    a.write_slot = Some(new_write_slot(None));
+    a.deferred_write = true;
+    queue.push(a);
+    queue.push(b);
+    assert!(matches!(
+        queue.steal_read_chain_inner(&[A.color, B.color], DeferRead::DeferredWriteOnly),
+        ReadChain::Cannot
+    ));
+    assert!(
+        queue
+            .0
+            .iter()
+            .all(|p| !p.leases_transferred && !p.superseded)
+    );
+    done_a(true);
+    done_b(true);
+    queue.advance(0).unwrap();
+    assert!(queue.is_empty());
+}
+
+#[test]
 fn two_pass_mode_requires_an_explicit_diagnostic_choice() {
     for (value, mode) in [
         ("1", Mode::Single),

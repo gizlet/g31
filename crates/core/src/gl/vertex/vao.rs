@@ -75,6 +75,7 @@ pub(super) struct Array {
     mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
     general_mesh_cache: std::cell::RefCell<Vec<indexed::CachedGeneralMesh>>,
     index_remap_cache: std::cell::RefCell<Vec<indexed::CachedIndexRemap>>,
+    next_remap: std::cell::Cell<usize>,
     last_dyn_remap: std::cell::Cell<(usize, u64, usize, usize, usize, i32)>,
     quad_ebo_cache: std::cell::RefCell<Option<indexed::CachedQuadEbo>>,
 }
