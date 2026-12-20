@@ -208,7 +208,7 @@ impl AffinePos2D {
     pub fn z_in_clip(self, values: &[f32]) -> bool {
         self.z
             .eval(values)
-            .is_some_and(|z| (z * self.inv_w).abs() <= 1.0 + 1e-5)
+            .is_some_and(|z| (z * self.inv_w).abs() <= 1.0)
     }
     pub fn eval(self, xy: [f32; 2], values: &[f32]) -> Option<[f32; 2]> {
         let sx = self.sx.eval(values)?;

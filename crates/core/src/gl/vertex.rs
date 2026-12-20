@@ -1135,68 +1135,23 @@ pub(super) fn enqueue_blit_quad(
     enqueue(c, packet)
 }
 
+// Sharing an outside edge can leave a hole even with four distinct corners
+// and the correct total area. Only an exact shared diagonal proves coverage.
 fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
-    let mut xs = [0.0f32; 2];
-    let mut xn = 0usize;
-    let mut ys = [0.0f32; 2];
-    let mut yn = 0usize;
-    let eps = 1e-4f32;
-    for tri in &tris {
-        for &[x, y] in tri {
-            if !x.is_finite() || !y.is_finite() {
+    let mut masks = [0u8; 2];
+    for (mask, tri) in masks.iter_mut().zip(tris) {
+        for [x, y] in tri {
+            if x.abs() != 1.0 || y.abs() != 1.0 {
                 return false;
             }
-            if !xs[..xn].iter().any(|&v| (v - x).abs() <= eps) {
-                if xn >= 2 {
-                    return false;
-                }
-                xs[xn] = x;
-                xn += 1;
-            }
-            if !ys[..yn].iter().any(|&v| (v - y).abs() <= eps) {
-                if yn >= 2 {
-                    return false;
-                }
-                ys[yn] = y;
-                yn += 1;
-            }
+            let corner = u8::from(x > 0.) | (u8::from(y > 0.) << 1);
+            *mask |= 1 << corner;
+        }
+        if mask.count_ones() != 3 {
+            return false;
         }
     }
-    if xn != 2 || yn != 2 {
-        return false;
-    }
-    let (x0, x1) = if xs[0] < xs[1] {
-        (xs[0], xs[1])
-    } else {
-        (xs[1], xs[0])
-    };
-    let (y0, y1) = if ys[0] < ys[1] {
-        (ys[0], ys[1])
-    } else {
-        (ys[1], ys[0])
-    };
-    if x0 > -1.0 + eps || x1 < 1.0 - eps || y0 > -1.0 + eps || y1 < 1.0 - eps {
-        return false;
-    }
-    let area = |t: [[f32; 2]; 3]| -> f32 {
-        0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
-            - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]))
-            .abs()
-    };
-    let a0 = area(tris[0]);
-    let a1 = area(tris[1]);
-    let rect_area = (x1 - x0) * (y1 - y0);
-    if a0 <= eps || a1 <= eps || ((a0 + a1) - rect_area).abs() > eps * rect_area.max(1.0) {
-        return false;
-    }
-    // Verify all 4 corners appear across the two triangles so a duplicated
-    // triangle with equal area can never pass.
-    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    corners.iter().all(|c| {
-        tris.iter()
-            .flatten()
-            .any(|p| (p[0] - c[0]).abs() <= eps && (p[1] - c[1]).abs() <= eps)
-    })
+    matches!(masks[0] & masks[1], 0b1001 | 0b0110)
 }
 
 /// Promote leading inline clears (`at == 0`) whose scissor covers the full
@@ -1340,7 +1295,8 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
     }
     let first = &c.inputs.pending[0];
     let prog = &first.state.program;
-    if first.primitives() != 2
+    if first.raster.primitive_vertices() != 3
+        || first.primitives() != 2
         || first.per_instance != 2
         || prog.may_discard()
         || prog.restores_depth()
@@ -1396,7 +1352,7 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
             for ti in 0..2 {
                 for vi in 0..3 {
                     let ndc = lin.eval_ndc(tris[ti][vi], &first.state.values)?;
-                    if ndc[2].abs() > 1.0 + 1e-5 {
+                    if ndc[2].abs() > 1.0 {
                         return None;
                     }
                     out[ti][vi] = [ndc[0], ndc[1]];
@@ -4177,6 +4133,59 @@ mod tests {
     use super::super::dispatch::table;
     use super::*;
     use std::ptr::null_mut;
+
+    #[test]
+    fn fullscreen_triangles_require_a_diagonal_in_either_winding() {
+        let corners = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+        let [a, b, c, d] = corners;
+        // Both triangles have half the area and the pair contains all four
+        // corners, but their common bottom edge leaves a hole at the top.
+        assert!(!two_tris_cover_unit_square([[a, b, c], [a, b, d]]));
+        // Exhaust all six corner choices, including independent reversed
+        // windings, swapped triangles, duplicates and every shared side.
+        for mut code in 0..4usize.pow(6) {
+            let mut ids: [[usize; 3]; 2] = std::array::from_fn(|_| {
+                std::array::from_fn(|_| {
+                    let id = code % 4;
+                    code /= 4;
+                    id
+                })
+            });
+            let tris = ids.map(|t| t.map(|i| corners[i]));
+            for tri in &mut ids {
+                tri.sort_unstable();
+            }
+            ids.sort_unstable();
+            let expected = matches!(ids, [[0, 1, 2], [0, 2, 3]] | [[0, 1, 3], [1, 2, 3]]);
+            assert_eq!(two_tris_cover_unit_square(tris), expected, "{tris:?}");
+        }
+    }
+
+    #[test]
+    fn fullscreen_triangles_reject_even_one_inexact_corner_coordinate() {
+        let [a, b, c, d] = [[-1f32, -1.], [1., -1.], [1., 1.], [-1., 1.]];
+        let pair = [[a, b, c], [c, d, a]];
+        for i in 0..2 {
+            for j in 0..3 {
+                for axis in 0..2 {
+                    let x = pair[i][j][axis];
+                    for bad in [
+                        x.next_down(),
+                        x.next_up(),
+                        0.,
+                        f32::INFINITY,
+                        f32::NEG_INFINITY,
+                        f32::NAN,
+                    ] {
+                        let mut changed = pair;
+                        changed[i][j][axis] = bad;
+                        assert!(!two_tris_cover_unit_square(changed), "{changed:?}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn captures_interleaved_vertices_shared_with_element_indices() {
         let mut names = Names::default();

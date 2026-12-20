@@ -138,3 +138,20 @@ fn displaced_attribute_and_fused_or_split_rounding_stay_inside() {
         }
     }
 }
+
+#[test]
+fn affine_coverage_requires_depth_inside_both_clip_planes() {
+    let p = program(
+        "#version 300 es\nin vec2 p; uniform float depth;
+        void main() { gl_Position = vec4(p, depth, 1.0); }",
+        true,
+    );
+    let affine = p.affine_pos2d().unwrap();
+    for z in [-1., 0., 1.] {
+        assert!(affine.z_in_clip(&[z]));
+    }
+    for z in [(-1f32).next_down(), 1f32.next_up(), f32::INFINITY, f32::NAN] {
+        assert!(!affine.z_in_clip(&[z]));
+    }
+    assert!(!affine.z_in_clip(&[]));
+}
