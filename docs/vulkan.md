@@ -196,8 +196,10 @@ across the two aspects.
 
 ### Single-sample D16 attachments
 
-`GRAPHICS_VK_D16` (bit 55) requires a live Vulkan table and both bits 50
-and 53. The ICD then exposes `DEPTH_STENCIL_ATTACHMENT` for optimal 2D
+`GRAPHICS_VK_D16` (bit 55) selects the native depth format. The ICD requires
+that bit, comparison sampling, depth-only rendering and the ordered clear
+callback `GRAPHICS_VK_DEPTH_CLEAR` (bit 56) with its complete table prefix.
+The ICD then exposes `DEPTH_STENCIL_ATTACHMENT` for optimal 2D
 `D16_UNORM` images, including combined `SAMPLED` usage. The image has one
 mip, one layer and one sample. Use `DEPTH` for attachment and sampling
 views. Stencil load and store operations are ignored. Stencil tests,
@@ -225,14 +227,21 @@ dependencies, colorless pipeline recording, depth views, suballocations
 and view lifetime. The [job tests](../crates/linux/src/triangle/batch/tests/msaa.rs)
 verify both job slots and reject altered formats, pitches and spans.
 
-## In-pass color clears
+## In-pass attachment clears
 
 The [attachment clear recorder](../crates/vulkan/src/device/rendering/clear.rs)
-accepts `vkCmdClearAttachments` inside an inline render pass or dynamic
-rendering. The supported scope has one RGBA8 or BGRA8 UNORM attachment
-at color index zero and one layer. Each rectangle must lie within the
-active render area. Only one or four samples are supported. Depth,
-stencil and additional layers remain outside this path.
+accepts one `vkCmdClearAttachments` attachment and one or more rectangles
+in layer zero. Every nonempty rectangle must lie within the active render
+area. A single-sample D16 depth clear in an inline render pass records its
+value, framebuffer rectangle and position in the draw stream. The core
+checks the complete list and emits scissored depth writes at those positions,
+including before the first draw and after the last. These writes use the
+pass's original load, store and dependency chain, with color writes disabled.
+The callback also handles depth-only passes with zero application draws.
+Stencil and packed D24S8 rectangle clears are unsupported.
+
+The color path accepts an RGBA8 or BGRA8 UNORM attachment at index zero
+in an inline render pass or dynamic rendering, with one or four samples.
 
 The optional `G31_GRAPHICS_CLEAR` feature (bit 46) appends a callback
 after the counted draw table. Each operation copies its rectangle and

@@ -36,12 +36,14 @@ impl Budget {
     fn after(&self, op: &Op) -> Result<Self> {
         let extra = match op {
             Op::Transfer(t) => t.retained_bytes(),
+            Op::VkPass(p) => p.clear_count() * size_of::<g31_abi::vk::DepthClear>(),
             Op::Compute(c) => c.retained_bytes(),
             Op::Event(e) => e.retained_bytes(),
             _ => 0,
         };
         let ops = 1 + match op {
             Op::Graphics(packet) => packet.preparation_ops(),
+            Op::VkPass(p) => p.clear_count(),
             Op::Query(q) => q.extra_ops(),
             Op::Event(e) => e.extra_ops(),
             _ => 0,
@@ -842,6 +844,27 @@ pub(crate) fn inspect_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::Res
         Work::VkPass(pass) => Some(pass),
         _ => None,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_vk_readback(
+    buffer: &Arc<Buffer>,
+) -> Result<(Vec<vk_fast::ResolvedPass>, vk_fast::ResolvedCopy)> {
+    let _lock = buffer.domain.lock().unwrap();
+    let mut batch = Batch::default();
+    batch.collect(buffer)?;
+    let Some(Work::VkCopy(copy)) = batch.work.pop() else {
+        return Err(Error::InvalidSync);
+    };
+    let passes = batch
+        .work
+        .into_iter()
+        .map(|w| match w {
+            Work::VkPass(pass) => Ok(pass),
+            _ => Err(Error::InvalidSync),
+        })
+        .collect::<Result<_>>()?;
+    Ok((passes, copy))
 }
 
 #[cfg(test)]

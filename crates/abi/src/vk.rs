@@ -294,6 +294,18 @@ pub struct DrawDesc {
     pub blend_constants: [f32; 4],
 }
 
+/// Ordered depth-only rectangles in framebuffer coordinates. A clear at
+/// `draw_count` runs after the final draw. Equal positions keep array order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthClear {
+    pub before_draw: u32,
+    pub rect: [u32; 4],
+    pub depth: f32,
+}
+
+pub const MAX_DEPTH_CLEARS: usize = 65_536;
+
 /// Per-draw coverage for `GraphicsVkMsaa::submit_vk_pass_msaa4`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

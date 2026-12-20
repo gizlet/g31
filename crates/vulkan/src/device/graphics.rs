@@ -46,18 +46,10 @@ pub(crate) fn volume_support(render: &Render) -> bool {
     )
 }
 
-/// Z16 attachment loads and comparison sampling both use the native Vulkan table.
+/// Advertise D16 attachments only with the complete native depth callback.
 pub(crate) fn d16_support(render: &Render) -> bool {
-    vk_table(render).is_some()
-        && render.api.header.supports(
-            g31_abi::MAJOR,
-            g31_abi::MINOR,
-            g31_abi::API_BYTES,
-            g31_abi::GRAPHICS_VK_FEATURES
-                | g31_abi::GRAPHICS_VK_VOLUME
-                | g31_abi::GRAPHICS_VK_DEPTH_ONLY
-                | g31_abi::GRAPHICS_VK_D16,
-        )
+    // SAFETY: the immutable root accessor validates every required prefix.
+    !render.device.is_null() && unsafe { render.api.graphics_vk_depth_clear().is_some() }
 }
 
 pub(crate) fn input_attachments(render: &Render) -> bool {

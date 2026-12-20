@@ -88,6 +88,8 @@ pub const GRAPHICS_VK_DEPTH_ONLY: u64 = 1 << 53;
 pub const GRAPHICS_VK_TILE_RESOLVE: u64 = 1 << 54;
 /// `vk::DepthAttachment::format` accepts linear, single-sample Z16 storage.
 pub const GRAPHICS_VK_D16: u64 = 1 << 55;
+/// Ordered, single-sample D16 depth clears in a native Vulkan pass.
+pub const GRAPHICS_VK_DEPTH_CLEAR: u64 = 1 << 56;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
@@ -472,7 +474,39 @@ pub struct GraphicsVkTileResolve {
 
 pub const VK_RESOLVE_LAYERED: i32 = 1;
 
+/// The previous Vulkan callbacks and every pass and draw retain their layout.
+#[repr(C)]
+pub struct GraphicsVkDepthClear {
+    pub base: GraphicsVkTileResolve,
+    pub submit_vk_depth_clears:
+        unsafe extern "C" fn(Handle, *const vk::PassDesc, *const vk::DepthClear, u32) -> i32,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk_depth_clear(&self) -> Option<&GraphicsVkDepthClear> {
+        if !self.header.supports(
+            MAJOR,
+            MINOR,
+            API_BYTES,
+            GRAPHICS_VK_FEATURES
+                | GRAPHICS_VK_MSAA
+                | GRAPHICS_VK_TILE_RESOLVE
+                | GRAPHICS_VK_VOLUME
+                | GRAPHICS_VK_DEPTH_ONLY
+                | GRAPHICS_VK_D16
+                | GRAPHICS_VK_DEPTH_CLEAR,
+        ) {
+            return None;
+        }
+        let t = (self.graphics)().cast::<GraphicsVkDepthClear>();
+        if !t.is_aligned() {
+            return None;
+        }
+        unsafe { t.as_ref() }
+    }
+
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_vk_tile_resolve(&self) -> Option<&GraphicsVkTileResolve> {

@@ -44,8 +44,29 @@ impl Session {
         desc: &abi::PassDesc,
         coverage: Option<&[abi::Coverage4]>,
         resolve: Option<&image::Binding>,
+        depth_clears: &[abi::DepthClear],
     ) -> std::result::Result<bool, Error> {
-        let rc = if let Some(samples) = coverage {
+        let rc = if !depth_clears.is_empty() {
+            if coverage.is_some() || resolve.is_some() || depth_clears.len() > abi::MAX_DEPTH_CLEARS
+            {
+                return Err(Error::InvalidRange);
+            }
+            // SAFETY: the gated callback borrows this immutable command list
+            // and all descriptor arrays only for the duration of this call.
+            unsafe {
+                let ops = self
+                    .render
+                    .api
+                    .graphics_vk_depth_clear()
+                    .ok_or(Error::DeviceLost)?;
+                (ops.submit_vk_depth_clears)(
+                    self.raw,
+                    desc,
+                    depth_clears.as_ptr(),
+                    depth_clears.len() as u32,
+                )
+            }
+        } else if let Some(samples) = coverage {
             if samples.len() != desc.draw_count as usize {
                 return Err(Error::InvalidRange);
             }
@@ -565,6 +586,7 @@ pub(in crate::device) struct ScopeData {
     samples: vk::SampleCountFlags,
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
+    depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedDraw>,
     pub required: bool,
     pub used: bool,
@@ -587,6 +609,7 @@ impl ScopeData {
             samples,
             colors,
             depth,
+            depth_clears: Vec::new(),
             draws: Vec::new(),
             required,
             used: false,
@@ -619,6 +642,38 @@ impl ScopeData {
         self.colors[0].load_op
     }
 
+    pub(in crate::device) fn clear_depth(&mut self, rects: &[[u32; 4]], depth: f32) -> Result {
+        let target = self
+            .depth
+            .as_ref()
+            .ok_or(UNSUPPORTED)?
+            .target
+            .resolve_depth()
+            .map_err(error)?;
+        if target.format != vk::Format::D16_UNORM || self.samples != vk::SampleCountFlags::TYPE_1 {
+            return Err(UNSUPPORTED);
+        }
+        if rects.is_empty()
+            || !(0.0..=1.0).contains(&depth)
+            || rects.len() > abi::MAX_DEPTH_CLEARS - self.depth_clears.len()
+            || !rects.iter().all(|r| g31_abi::rect_fits(*r, self.size))
+        {
+            return Err(INVALID);
+        }
+        let before_draw = u32::try_from(self.draws.len()).map_err(|_| INVALID)?;
+        self.depth_clears
+            .try_reserve(rects.len())
+            .map_err(|_| OOM)?;
+        self.depth_clears
+            .extend(rects.iter().map(|&rect| abi::DepthClear {
+                before_draw,
+                rect,
+                depth,
+            }));
+        self.used = true;
+        Ok(())
+    }
+
     pub(super) fn push_draw(&mut self, draw: RecordedDraw) {
         self.used = true;
         self.draws.push(draw);
@@ -636,6 +691,7 @@ impl ScopeData {
             samples: self.samples,
             colors: self.colors,
             depth: self.depth,
+            depth_clears: self.depth_clears,
             draws: self.draws,
         }
     }
@@ -721,6 +777,7 @@ pub(crate) struct RecordedPass {
     samples: vk::SampleCountFlags,
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
+    depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedDraw>,
 }
 
@@ -761,10 +818,15 @@ pub(crate) struct ResolvedPass {
     samples: vk::SampleCountFlags,
     colors: Vec<(Arc<image::Binding>, u32, [u8; 4])>,
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
+    depth_clears: Vec<abi::DepthClear>,
     draws: Vec<ResolvedDraw>,
 }
 
 impl RecordedPass {
+    pub(crate) fn clear_count(&self) -> usize {
+        self.depth_clears.len()
+    }
+
     pub(crate) fn attachment_accesses(&self) -> std::result::Result<Vec<Access>, Error> {
         let mut accesses =
             Vec::with_capacity(self.colors.len() + usize::from(self.depth.is_some()));
@@ -996,12 +1058,18 @@ impl RecordedPass {
             samples: self.samples,
             colors,
             depth,
+            depth_clears: self.depth_clears.clone(),
             draws,
         })
     }
 }
 
 impl ResolvedPass {
+    #[cfg(test)]
+    pub(in crate::device) fn depth_clears(&self) -> &[abi::DepthClear] {
+        &self.depth_clears
+    }
+
     #[cfg(test)]
     pub(in crate::device) fn draw_rectangles(&self) -> Vec<([f32; 4], [i32; 4])> {
         self.draws
@@ -1084,7 +1152,7 @@ impl ResolvedPass {
             session.wait()?;
         }
         let resolved = self.with_pass_desc(submit_id, |desc, coverage| {
-            session.submit_pass(desc, coverage, dst)
+            session.submit_pass(desc, coverage, dst, &self.depth_clears)
         })?;
         if self.waits.1 {
             session.wait()?;
@@ -1535,8 +1603,8 @@ impl ResolvedCopy {
                 .is_some_and(|r| Arc::ptr_eq(r, render))
     }
 
-    pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
-        let desc = abi::ImageBufferCopy {
+    pub(in crate::device) fn descriptor(&self) -> abi::ImageBufferCopy {
+        abi::ImageBufferCopy {
             upload: u32::from(self.upload),
             bpp: self.bpp,
             buffer_bo: self.buffer.bo,
@@ -1553,8 +1621,11 @@ impl ResolvedCopy {
             height: self.height,
             format: self.format,
             reserved: 0,
-        };
-        session.copy_image_buffer(&desc)?;
+        }
+    }
+
+    pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
+        session.copy_image_buffer(&self.descriptor())?;
         if self.upload {
             self.image.generation.fetch_add(1, Ordering::AcqRel);
         }

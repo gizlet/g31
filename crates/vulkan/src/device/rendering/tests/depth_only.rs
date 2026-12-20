@@ -333,6 +333,16 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
             d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipe);
             d.cmd_bind_vertex_buffers(cmd, 0, &[vb], &[0]);
             d.cmd_draw(cmd, 3, 1, 0, 0);
+            if format == F::D16_UNORM {
+                let edge = vk::ClearRect::default().layer_count(1).rect(vk::Rect2D {
+                    offset: vk::Offset2D { x: 16, y: 2 },
+                    extent: vk::Extent2D {
+                        width: 1,
+                        height: 1,
+                    },
+                });
+                d.cmd_clear_attachments(cmd, &[depth_clear(0.5)], &[edge.rect(AREA), edge]);
+            }
             d.cmd_draw(cmd, 3, 2, 0, 0);
             d.cmd_end_render_pass(cmd);
         })
@@ -340,6 +350,25 @@ fn record_depth_only(format: F, aspects: Aspect, pitch: u32, tag: u8) {
         let stream = &cmd.get().unwrap().stream;
         let recorded = queue::inspect_vk_passes(stream).unwrap();
         assert_eq!(recorded.len(), 1);
+        if format == F::D16_UNORM {
+            assert_eq!(
+                recorded[0].depth_clears(),
+                &[
+                    abi::DepthClear {
+                        before_draw: 1,
+                        rect: [0, 0, 17, 3],
+                        depth: 0.5
+                    },
+                    abi::DepthClear {
+                        before_draw: 1,
+                        rect: [16, 2, 1, 1],
+                        depth: 0.5
+                    },
+                ]
+            );
+        } else {
+            assert!(recorded[0].depth_clears().is_empty());
+        }
         recorded[0]
             .with_pass_desc(0, |pass, coverage| {
                 assert!(coverage.is_none());
@@ -544,5 +573,223 @@ fn d16_color_subpasses_clear_once_then_load_without_stencil_or_shared_writes() {
         d.destroy_image(depth, None);
         d.free_memory(memory, None);
         d.destroy_render_pass(rp, None);
+    }
+}
+
+fn depth_clear(depth: f32) -> vk::ClearAttachment {
+    vk::ClearAttachment::default()
+        .aspect_mask(Aspect::DEPTH)
+        .clear_value(vk::ClearValue {
+            depth_stencil: vk::ClearDepthStencilValue { depth, stencil: 0 },
+        })
+}
+
+#[test]
+fn d16_clear_load_rectangles_and_pitched_transfer_record_without_draws() {
+    for (w, h) in [(64, 64), (97, 63)] {
+        let app = recorder();
+        let d = &app.api;
+        let cmd = app.cmd;
+        let rect = |[x, y, width, height]: [u32; 4]| vk::Rect2D {
+            offset: vk::Offset2D {
+                x: x as i32,
+                y: y as i32,
+            },
+            extent: vk::Extent2D { width, height },
+        };
+        let range = vk::ImageSubresourceRange::default()
+            .aspect_mask(Aspect::DEPTH)
+            .layer_count(1)
+            .level_count(1);
+        let extent = vk::Extent3D {
+            width: w,
+            height: h,
+            depth: 1,
+        };
+        let size = u64::from(2 * w * h + 64);
+        let tests = Stage::EARLY_FRAGMENT_TESTS | Stage::LATE_FRAGMENT_TESTS;
+        let write = Access::DEPTH_STENCIL_ATTACHMENT_WRITE;
+        let clears = [
+            abi::DepthClear {
+                before_draw: 0,
+                rect: [3, 5, 41, 33],
+                depth: 0.25,
+            },
+            abi::DepthClear {
+                before_draw: 0,
+                rect: [22, 9, 21, 35],
+                depth: 0.625,
+            },
+        ];
+        // SAFETY: all descriptors remain live through recording and collection.
+        // This fixture uses no native GPU and cannot execute a hardware job.
+        unsafe {
+            let image = d
+                .create_image(
+                    &image(F::D16_UNORM)
+                        .extent(extent)
+                        .tiling(vk::ImageTiling::OPTIMAL)
+                        .usage(U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED | U::TRANSFER_SRC),
+                    None,
+                )
+                .unwrap();
+            let mem = memory::fixture(d.get_image_memory_requirements(image).size);
+            d.bind_image_memory(image, mem, 0).unwrap();
+            let view = d
+                .create_image_view(&view(image, F::D16_UNORM).subresource_range(range), None)
+                .unwrap();
+            let dst = d
+                .create_buffer(
+                    &vk::BufferCreateInfo::default()
+                        .size(size)
+                        .usage(vk::BufferUsageFlags::TRANSFER_DST),
+                    None,
+                )
+                .unwrap();
+            let bmem = memory::fixture(d.get_buffer_memory_requirements(dst).size);
+            d.bind_buffer_memory(dst, bmem, 0).unwrap();
+            let passes = [Load::CLEAR, Load::LOAD].map(|load| {
+                let rp = create(
+                    d,
+                    attachment_depth()
+                        .format(F::D16_UNORM)
+                        .load_op(load)
+                        .initial_layout(if load == Load::LOAD {
+                            ACTIVE
+                        } else {
+                            L::UNDEFINED
+                        })
+                        .final_layout(ACTIVE),
+                    &[],
+                )
+                .unwrap();
+                let fb = d
+                    .create_framebuffer(
+                        &vk::FramebufferCreateInfo::default()
+                            .render_pass(rp)
+                            .attachments(&[view])
+                            .width(w)
+                            .height(h)
+                            .layers(1),
+                        None,
+                    )
+                    .unwrap();
+                (rp, fb)
+            });
+            let initial = [depth_clear(0.875).clear_value];
+            let begin = |i: usize| {
+                vk::RenderPassBeginInfo::default()
+                    .render_pass(passes[i].0)
+                    .framebuffer(passes[i].1)
+                    .render_area(rect([0, 0, w, h]))
+                    .clear_values(&initial)
+            };
+            let region = |area| vk::ClearRect::default().rect(rect(area)).layer_count(1);
+            for (patch, invalid) in [
+                (depth_clear(f32::NAN), region([0, 0, 1, 1])),
+                (depth_clear(0.1), region([w, h - 1, 1, 1])),
+                (depth_clear(0.1), region([0, 0, 1, 1]).base_array_layer(1)),
+                (
+                    depth_clear(0.1).aspect_mask(Aspect::STENCIL),
+                    region([0, 0, 1, 1]),
+                ),
+            ] {
+                assert!(
+                    app.record(|| {
+                        d.cmd_begin_render_pass(cmd, &begin(0), vk::SubpassContents::INLINE);
+                        d.cmd_clear_attachments(cmd, &[patch], &[region([0, 0, 1, 1]), invalid]);
+                        d.cmd_end_render_pass(cmd);
+                    })
+                    .is_err()
+                );
+            }
+            app.record(|| {
+                for (i, c) in clears.iter().enumerate() {
+                    d.cmd_begin_render_pass(cmd, &begin(i), vk::SubpassContents::INLINE);
+                    d.cmd_clear_attachments(cmd, &[depth_clear(c.depth)], &[region(c.rect)]);
+                    d.cmd_end_render_pass(cmd);
+                    let (stage, access, next) = if i == 0 {
+                        (tests, write | Access::DEPTH_STENCIL_ATTACHMENT_READ, ACTIVE)
+                    } else {
+                        (
+                            Stage::TRANSFER,
+                            Access::TRANSFER_READ,
+                            L::TRANSFER_SRC_OPTIMAL,
+                        )
+                    };
+                    let barrier = vk::ImageMemoryBarrier::default()
+                        .src_access_mask(write)
+                        .dst_access_mask(access)
+                        .old_layout(ACTIVE)
+                        .new_layout(next)
+                        .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                        .image(image)
+                        .subresource_range(range);
+                    d.cmd_pipeline_barrier(
+                        cmd,
+                        tests,
+                        stage,
+                        vk::DependencyFlags::empty(),
+                        &[],
+                        &[],
+                        &[barrier],
+                    );
+                }
+                let copy = vk::BufferImageCopy::default()
+                    .buffer_offset(32)
+                    .image_extent(extent)
+                    .image_subresource(
+                        vk::ImageSubresourceLayers::default()
+                            .aspect_mask(Aspect::DEPTH)
+                            .layer_count(1),
+                    );
+                d.cmd_copy_image_to_buffer(cmd, image, L::TRANSFER_SRC_OPTIMAL, dst, &[copy]);
+                d.cmd_pipeline_barrier(
+                    cmd,
+                    Stage::TRANSFER,
+                    Stage::HOST,
+                    vk::DependencyFlags::empty(),
+                    &[vk::MemoryBarrier::default()
+                        .src_access_mask(Access::TRANSFER_WRITE)
+                        .dst_access_mask(Access::HOST_READ)],
+                    &[],
+                    &[],
+                );
+            })
+            .unwrap();
+            let (jobs, readback) = queue::inspect_vk_readback(&cmd.get().unwrap().stream).unwrap();
+            let cp = readback.descriptor();
+            assert_eq!((cp.upload, cp.bpp, cp.buffer_offset), (0, 2, 32));
+            assert_eq!((cp.width, cp.height, cp.buffer_row_pitch), (w, h, 2 * w));
+            assert_eq!(cp.image_row_pitch, (2 * w).next_multiple_of(64));
+            assert_eq!(
+                cp.buffer_offset + u64::from(cp.buffer_row_pitch * cp.height),
+                size - 32
+            );
+            assert_eq!(jobs.len(), 2);
+            for (i, job) in jobs.iter().enumerate() {
+                assert_eq!(job.depth_clears(), &clears[i..i + 1]);
+                job.with_pass_desc(0, |p, _| {
+                    assert_eq!((p.color_count, p.draw_count), (0, 0));
+                    let z = p.depth.as_ref().unwrap();
+                    assert_eq!(z.format, abi::DEPTH_D16);
+                    assert_eq!(z.stride, (2 * w).next_multiple_of(64));
+                    assert_eq!(z.load_op, [abi::LOAD_OP_CLEAR, abi::LOAD_OP_LOAD][i]);
+                    Ok(())
+                })
+                .unwrap();
+            }
+            drop((jobs, readback));
+            for (rp, fb) in passes {
+                d.destroy_framebuffer(fb, None);
+                d.destroy_render_pass(rp, None);
+            }
+            d.destroy_buffer(dst, None);
+            d.free_memory(bmem, None);
+            d.destroy_image_view(view, None);
+            d.destroy_image(image, None);
+            d.free_memory(mem, None);
+        }
     }
 }

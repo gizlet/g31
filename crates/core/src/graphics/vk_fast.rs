@@ -1521,6 +1521,7 @@ fn read_indices_as_tris(
 }
 
 struct PreparedDraw<'a> {
+    ordinal: u32,
     prog: &'a VkProgram,
     shader: &'a Program,
     desc: &'a abi::DrawDesc,
@@ -2329,11 +2330,51 @@ fn packed_draws<'a>(
         .flatten()
 }
 
+// The native pass keeps its initial load and final store. Rectangle positions
+// refer to original draws, even when zero-count draws disappear in preparation.
+struct DepthClears<'a>(&'a [abi::DepthClear]);
+
+impl<'a> DepthClears<'a> {
+    fn new(
+        clears: &'a [abi::DepthClear],
+        size: [u32; 2],
+        draws: u32,
+        d16: bool,
+    ) -> io::Result<Self> {
+        if !clears.is_empty()
+            && (!d16
+                || clears.len() > abi::MAX_DEPTH_CLEARS
+                || size.into_iter().any(|n| !(1..=16384).contains(&n))
+                || !clears.is_sorted_by_key(|c| c.before_draw)
+                || clears.iter().any(|c| {
+                    c.before_draw > draws
+                        || !(0.0..=1.0).contains(&c.depth)
+                        || !g31_abi::rect_fits(c.rect, size)
+                }))
+        {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(Self(clears))
+    }
+
+    fn through(&mut self, draw: u32) -> impl Iterator<Item = g31_linux::RectClear> + 'a {
+        let n = self.0.iter().take_while(|c| c.before_draw <= draw).count();
+        let (head, tail) = self.0.split_at(n);
+        self.0 = tail;
+        head.iter().map(|c| g31_linux::RectClear {
+            depth: Some(c.depth),
+            scissor: Some(c.rect.map(|n| n as i32)),
+            ..Default::default()
+        })
+    }
+}
+
 fn submit_pass_inner(
     session: &VkSession,
     pass: &abi::PassDesc,
     coverage: Option<&[abi::Coverage4]>,
     resolve: Option<&abi::ColorAttachment>,
+    clears: &[abi::DepthClear],
 ) -> io::Result<bool> {
     let inv = || io::Error::from(io::ErrorKind::InvalidInput);
     let depth_only = pass.color_count == 0;
@@ -2366,6 +2407,7 @@ fn submit_pass_inner(
     };
     let size = [pass.width, pass.height];
     let msaa = coverage.is_some();
+    let mut depth_clears = DepthClears::new(clears, size, pass.draw_count, d16)?;
     if d16 && draws.iter().any(|draw| draw.stencil_test != 0) {
         return Err(inv());
     }
@@ -2519,7 +2561,8 @@ fn submit_pass_inner(
             ..RasterState::default()
         };
         let want_xy = !msaa && di == 0 && colors.iter().all(|c| c.load_op == abi::LOAD_OP_LOAD);
-        let mesh_res = if color_count == 1
+        let mesh_res = if clears.is_empty()
+            && color_count == 1
             && (!msaa
                 || (colors[0].load_op != abi::LOAD_OP_LOAD
                     && depth.is_none_or(|d| {
@@ -2538,6 +2581,7 @@ fn submit_pass_inner(
             None => (None, None),
         };
         prepared.push(PreparedDraw {
+            ordinal: index as u32,
             prog,
             shader,
             desc: d,
@@ -2738,6 +2782,7 @@ fn submit_pass_inner(
             _ => ColorLoad::Keep,
         };
         if !msaa
+            && clears.is_empty()
             && matches!(load, ColorLoad::Keep)
             && let Some(first) = prepared.first()
             && try_promote_clear(first, size, 1)
@@ -2764,6 +2809,7 @@ fn submit_pass_inner(
                 owned_writes,
             ));
         } else if let ColorLoad::Clear(clear_rgba) = load
+            && clears.is_empty()
             && !restore_depth
             && let Some(batch) =
                 packed_draws(&prepared, size, c.stride, clear_rgba, ds.is_some(), None)
@@ -2825,7 +2871,7 @@ fn submit_pass_inner(
                     .map(|p| expand_draw_tris(p.prog, p.desc))
                     .collect::<io::Result<Vec<_>>>()?;
                 let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
-                let mut ops: Vec<RenderOp<'_>> = Vec::with_capacity(total_tris);
+                let mut ops: Vec<RenderOp<'_>> = Vec::with_capacity(total_tris + clears.len());
                 // A packed D24S8 LOAD restores both aspects. Apply an independent
                 // clear of the other aspect before any of the user's geometry.
                 if msaa
@@ -2841,6 +2887,7 @@ fn submit_pass_inner(
                     }));
                 }
                 for (p, ex) in prepared.iter().zip(&expanded) {
+                    ops.extend(depth_clears.through(p.ordinal).map(RenderOp::Clear));
                     let pos_c = p.shader.position_components();
                     let has_extra = p.shader.general_attributes().len() > 1;
                     for ti in 0..ex.points.len() {
@@ -2867,6 +2914,7 @@ fn submit_pass_inner(
                         }));
                     }
                 }
+                ops.extend(depth_clears.through(pass.draw_count).map(RenderOp::Clear));
                 if msaa {
                     pooled.render_pass_streamed_msaa4_chained(
                         target,
@@ -2921,8 +2969,13 @@ fn submit_pass_inner(
             .collect::<io::Result<Vec<_>>>()?;
         let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
         let stride0 = colors[0].stride;
-        let mut ops: Vec<MrtOp<'_>> = Vec::with_capacity(total_tris);
+        let mut ops: Vec<MrtOp<'_>> = Vec::with_capacity(total_tris + clears.len());
+        let depth_only_clear = |clear| MrtOp::Clear {
+            clear,
+            masks: [0; 8],
+        };
         for (p, ex) in prepared.iter().zip(&expanded) {
+            ops.extend(depth_clears.through(p.ordinal).map(depth_only_clear));
             let pos_c = p.shader.position_components();
             let has_extra = p.shader.general_attributes().len() > 1;
             for ti in 0..ex.points.len() {
@@ -2953,6 +3006,7 @@ fn submit_pass_inner(
                 });
             }
         }
+        ops.extend(depth_clears.through(pass.draw_count).map(depth_only_clear));
         pooled.render_pass_streamed_mrt_ordered_chained(
             &targets[..color_count],
             &ops,
@@ -3474,7 +3528,39 @@ pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let p = unsafe { &*pass };
-    if submit_pass_inner(s, p, None, None).is_ok() {
+    if submit_pass_inner(s, p, None, None, &[]).is_ok() {
+        0
+    } else {
+        -1
+    }
+}
+
+pub(super) unsafe extern "C" fn submit_vk_depth_clears(
+    session: Handle,
+    pass: *const abi::PassDesc,
+    clears: *const abi::DepthClear,
+    count: u32,
+) -> i32 {
+    if session.is_null()
+        || !session.cast::<VkSession>().is_aligned()
+        || pass.is_null()
+        || !pass.is_aligned()
+        || clears.is_null()
+        || !clears.is_aligned()
+        || !(1..=abi::MAX_DEPTH_CLEARS).contains(&(count as usize))
+    {
+        return -1;
+    }
+    // SAFETY: the negotiated callback borrows the session, pass and ordered
+    // rectangle list until the synchronous submission has copied all state.
+    let (s, p, ops) = unsafe {
+        (
+            &*session.cast::<VkSession>(),
+            &*pass,
+            std::slice::from_raw_parts(clears, count as usize),
+        )
+    };
+    if submit_pass_inner(s, p, None, None, ops).is_ok() {
         0
     } else {
         -1
@@ -3526,7 +3612,7 @@ unsafe fn submit_msaa4(
     } else {
         unsafe { std::slice::from_raw_parts(coverage, p.draw_count as usize) }
     };
-    match submit_pass_inner(s, p, Some(samples), dst) {
+    match submit_pass_inner(s, p, Some(samples), dst, &[]) {
         Ok(false) if dst.is_some() => g31_abi::VK_RESOLVE_LAYERED,
         Ok(_) => 0,
         Err(_) => -1,
@@ -3619,6 +3705,93 @@ mod msaa_tests {
         old.header.features |= g31_abi::GRAPHICS_VK_MSAA;
         old.header.features &= !g31_abi::GRAPHICS_VK;
         assert!(unsafe { old.graphics_vk_msaa() }.is_none());
+    }
+
+    #[test]
+    fn ordered_depth_clears_require_the_complete_table_and_preserve_skipped_draws() {
+        // SAFETY: TABLE owns its immutable function pointers for process life.
+        unsafe {
+            let mut root = ptr::read(&crate::TABLE);
+            let tail = root.graphics_vk_depth_clear().unwrap();
+            assert!(ptr::eq(
+                &tail.base,
+                root.graphics_vk_tile_resolve().unwrap()
+            ));
+            for feature in [
+                g31_abi::GRAPHICS_VK_DEPTH_CLEAR,
+                g31_abi::GRAPHICS_VK_D16,
+                g31_abi::GRAPHICS_VK_DEPTH_ONLY,
+                g31_abi::GRAPHICS_VK_VOLUME,
+                g31_abi::GRAPHICS_VK_TILE_RESOLVE,
+                g31_abi::GRAPHICS_VK_MSAA,
+                g31_abi::GRAPHICS_VK,
+            ] {
+                root.header.features &= !feature;
+                assert!(root.graphics_vk_depth_clear().is_none());
+                root.header.features |= feature;
+            }
+        }
+        let first = abi::DepthClear {
+            before_draw: 0,
+            rect: [3, 5, 41, 33],
+            depth: 0.25,
+        };
+        let last = abi::DepthClear {
+            before_draw: 3,
+            rect: [22, 9, 21, 35],
+            depth: 0.625,
+        };
+        let patches = [
+            first,
+            abi::DepthClear {
+                before_draw: 1,
+                ..last
+            },
+            abi::DepthClear {
+                before_draw: 1,
+                ..first
+            },
+            last,
+        ];
+        let mut clears = DepthClears::new(&patches, [64; 2], 3, true).unwrap();
+        let capture = |c: g31_linux::RectClear| {
+            assert_eq!((c.color_mask, c.stencil), (0, None));
+            (c.depth.unwrap(), c.scissor.unwrap())
+        };
+        let a = (0.25, [3, 5, 41, 33]);
+        let b = (0.625, [22, 9, 21, 35]);
+        assert_eq!(clears.through(0).map(capture).collect::<Vec<_>>(), [a]);
+        assert_eq!(clears.through(2).map(capture).collect::<Vec<_>>(), [b, a]);
+        assert_eq!(clears.through(3).map(capture).collect::<Vec<_>>(), [b]);
+        assert_eq!(clears.through(3).count(), 0);
+        assert!(DepthClears::new(&[first], [64; 2], 0, true).is_ok());
+        assert!(DepthClears::new(&[first], [64; 2], 0, false).is_err());
+        assert!(DepthClears::new(&[last, first], [64; 2], 3, true).is_err());
+        for bad in [
+            last,
+            abi::DepthClear {
+                rect: [0, 0, 0, 1],
+                ..first
+            },
+            abi::DepthClear {
+                rect: [u32::MAX, 0, 1, 1],
+                ..first
+            },
+            abi::DepthClear {
+                rect: [0, 62, 1, 3],
+                ..first
+            },
+            abi::DepthClear {
+                depth: f32::NAN,
+                ..first
+            },
+            abi::DepthClear {
+                depth: 1.1,
+                ..first
+            },
+        ] {
+            assert!(DepthClears::new(&[first, bad], [64; 2], 2, true).is_err());
+        }
     }
 
     #[test]
