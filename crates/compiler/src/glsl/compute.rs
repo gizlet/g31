@@ -1,10 +1,12 @@
 //! One std430 scalar store, a one-dimensional runtime-array store, or
 //! an atomic update with an optional per-invocation old-value stream.
 mod atomic;
+mod vector;
 mod word;
 use super::*;
 use crate::{compile, compile_indexed};
 pub use atomic::{AtomicKernel, AtomicModule};
+pub use vector::{VectorModule, VectorUniform};
 pub use word::{WordCoordinates, WordModule, WordStream};
 
 const SLOTS: usize = g31_bifrost::isa::MAX_INPUT_WORDS as usize;
@@ -486,13 +488,16 @@ pub enum ComputeStage<'a> {
     Atomic(Box<AtomicModule<'a>>),
     Image(ImageStore<'a>),
     Word(Box<WordModule<'a>>),
+    Vector(Box<VectorModule<'a>>),
 }
 
 /// Parse the version and tokenize only once. Each supported output
 /// interface owns its own layout and address validation.
 pub fn compile_compute_stage(source: &str) -> Result<ComputeStage<'_>> {
     let p = parser(source)?;
-    if p.tokens.iter().any(|t| t.text == "image2D") {
+    if p.tokens.iter().any(|t| t.text == "buffer") && p.tokens.iter().any(|t| t.text == "vec4") {
+        vector::compile(p).map(Box::new).map(ComputeStage::Vector)
+    } else if p.tokens.iter().any(|t| t.text == "image2D") {
         super::image::compile(p).map(ComputeStage::Image)
     } else if p
         .tokens

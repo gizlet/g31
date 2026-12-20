@@ -12,6 +12,7 @@ pub use glsl::graphics;
 pub mod spirv;
 pub mod subgroup;
 pub mod tessellation;
+mod vector;
 pub mod visibility;
 pub mod workgroup;
 

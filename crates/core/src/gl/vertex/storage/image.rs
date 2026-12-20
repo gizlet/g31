@@ -30,6 +30,8 @@ struct Pending {
     // Pin a CPU-backed source generation (and its upload charge) until
     // the kernel has finished reading. Later subuploads must copy on write.
     _source: Option<LoadPlan>,
+    // Keep a frozen SSBO and its GL page charge through the image fence.
+    _storage: Option<draw::Frozen>,
     write: Option<(StorePlan, Plane)>,
     fence: Fence,
 }
@@ -303,6 +305,7 @@ fn issue(
     c.inputs.storage.images.0.push_back(Pending {
         indirect,
         _source: load,
+        _storage: None,
         write: Some((plan, plane)),
         fence,
     });
@@ -387,6 +390,7 @@ fn issue_word(
     c.inputs.storage.images.0.push_back(Pending {
         indirect,
         _source: source,
+        _storage: None,
         write: destination,
         fence,
     });
@@ -479,4 +483,86 @@ fn stale_level_does_not_discard_other_completed_targets() {
     assert_eq!(r, Err(INVALID_OPERATION));
     assert_eq!(done, [2, 4]);
     assert!(writes.is_empty());
+}
+
+pub(in crate::gl) fn dispatch_vector(
+    c: &mut Binding,
+    slot: u32,
+    kernel: &g31_linux::VectorKernel,
+    grid: ImageStoreGrid,
+    image: Option<u32>,
+    words: &[u32],
+) -> Result<()> {
+    let result = if let Some(unit) = image {
+        issue_vector_image(c, slot, kernel, grid, unit, words)
+    } else {
+        let [x, y] = grid.dimensions().0;
+        atomic::issue(
+            c,
+            slot,
+            atomic::Operand::Vector(kernel, words),
+            kernel.local()[0],
+            Dispatch::Direct([x, y, 1]),
+        )
+        .map(|_| ())
+    };
+    observe(c, result)
+}
+fn issue_vector_image(
+    c: &mut Binding,
+    slot: u32,
+    kernel: &g31_linux::VectorKernel,
+    grid: ImageStoreGrid,
+    unit: u32,
+    words: &[u32],
+) -> Result<()> {
+    super::super::handoff::join(c)?;
+    progress(c, false)?;
+    let Some(mut plan) = StorePlan::new(c, unit)? else {
+        return Ok(());
+    };
+    if c.inputs
+        .storage
+        .images
+        .before_access(|p| plan.same_target(p))?
+    {
+        drop(plan);
+        let Some(current) = StorePlan::new(c, unit)? else {
+            return Ok(());
+        };
+        plan = current;
+    }
+    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+    let len = usize::try_from(kernel.storage_bytes(grid).map_err(|_| INVALID_OPERATION)?)
+        .map_err(|_| OUT_OF_MEMORY)?;
+    let binding = c
+        .inputs
+        .storage
+        .slots
+        .get(slot as usize)
+        .and_then(Option::as_ref)
+        .ok_or(INVALID_OPERATION)?;
+    let span = binding.output(lock(&binding.store).data.len(), len)?;
+    // Preserve a live GPU-produced interval as-is. Mixed histories use the
+    // same GPU overlays as indirect draws, never a host SSBO readback.
+    let source = draw::freeze_command(device, &binding.store, span)?;
+    let plane = plan.prepare(device, grid.covered() == plan.size())?;
+    let fence = device
+        .dispatch_vector(
+            kernel,
+            grid,
+            words,
+            (&source.buffer, source.offset, source.bytes),
+            Some(texture_image::view(&plane)),
+            &[],
+        )
+        .map_err(|e| classify(device, e))?;
+    c.inputs.storage.images.0.push_back(Pending {
+        indirect: None,
+        _source: None,
+        _storage: Some(source),
+        write: Some((plan, plane)),
+        fence,
+    });
+    Ok(())
 }

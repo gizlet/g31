@@ -1434,15 +1434,18 @@ impl Binding {
             return Err(INVALID_OPERATION);
         }
         if let Installed::Compute(program) = bin {
-            if width != 1 || count != 1 {
+            if !(1..=4).contains(&width) || count != 1 {
                 return Err(INVALID_OPERATION);
             }
             if value.is_null() {
                 return Err(INVALID_VALUE);
             }
-            // SAFETY: caller guarantees `count * width == 1` readable float.
-            let v = unsafe { *value };
-            return program.set(location, g31_compiler::Type::F32, v.to_bits());
+            let mut data = [0.0; 4];
+            for (index, out) in data[..width].iter_mut().enumerate() {
+                // SAFETY: caller guarantees one vector of `width` floats.
+                *out = unsafe { value.add(index).read_unaligned() };
+            }
+            return program.set_float(location, &data[..width]);
         }
         let bin = bin.graphics()?;
         let elem = ((location as u32) >> 16) as usize;
@@ -1548,10 +1551,10 @@ impl Binding {
             return Err(INVALID_OPERATION);
         }
         if let Installed::Compute(program) = bin {
-            if width != 1 || count != 1 || values.len() != 1 {
+            if count != 1 || values.len() != width {
                 return Err(INVALID_OPERATION);
             }
-            return program.set(location, g31_compiler::Type::F32, values[0].to_bits());
+            return program.set_float(location, values);
         }
         let bin = bin.graphics()?;
         let elem = ((location as u32) >> 16) as usize;

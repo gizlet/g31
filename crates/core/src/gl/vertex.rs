@@ -36,8 +36,8 @@ pub(in crate::gl) use storage::uniform::{
     UniformRead, gather_uniforms, points as uniform_binding_limit,
 };
 pub(super) use storage::{
-    dispatch, dispatch_atomic, dispatch_image, dispatch_indirect, dispatch_word, finish, indirect,
-    retire_images,
+    dispatch, dispatch_atomic, dispatch_image, dispatch_indirect, dispatch_vector, dispatch_word,
+    finish, indirect, retire_images,
 };
 pub(super) use vao::{CurrentAttribute, CurrentValues};
 

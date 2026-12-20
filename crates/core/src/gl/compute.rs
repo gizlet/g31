@@ -40,7 +40,7 @@ enum BufferKernel {
 pub(super) struct Storage {
     pub block: String,
     pub member: String,
-    pub member_type: Type,
+    pub member_type: u32,
     pub indexed: bool,
 }
 
@@ -56,7 +56,7 @@ impl Storage {
         block: &str,
         instance: Option<&str>,
         member: &str,
-        member_type: Type,
+        member_type: u32,
         indexed: bool,
     ) -> Self {
         let mut name = if instance.is_some() {
@@ -86,6 +86,11 @@ pub(super) struct WordTarget {
 
 enum Output {
     Buffer(BufferKernel, Storage),
+    Vector {
+        kernel: g31_linux::VectorKernel,
+        storage: Storage,
+        image: Option<u32>,
+    },
     Word {
         kernel: Option<glsl::AtomicKernel>,
         unit: u32,
@@ -109,7 +114,7 @@ pub(super) struct ComputeProgram {
 impl ComputeProgram {
     pub fn storage(&self) -> Option<&Storage> {
         match &self.output {
-            Output::Buffer(_, b) => Some(b),
+            Output::Buffer(_, b) | Output::Vector { storage: b, .. } => Some(b),
             Output::Word { stream, .. } => stream.as_ref(),
             Output::Image { .. } => None,
         }
@@ -124,6 +129,46 @@ impl ComputeProgram {
         };
         let mut words = [0; 62];
         let (slot, local, uniforms, output) = match module {
+            glsl::ComputeStage::Vector(m) => {
+                if m.binding >= 8
+                    || m.image
+                        .is_some_and(|u| u.binding >= super::texture::image::LIMIT)
+                {
+                    return Err("vector storage or image binding exceeds device limits".into());
+                }
+                let storage = Storage::new(m.block, m.instance, m.member, 0x8b52, true);
+                let mut uniforms = m
+                    .uniforms
+                    .into_iter()
+                    .map(|u| Uniform {
+                        name: u.name.to_owned(),
+                        location: u.location,
+                        ty: if u.width == 1 {
+                            0x1406
+                        } else {
+                            0x8b50 + u32::from(u.width - 2)
+                        },
+                    })
+                    .collect::<Vec<_>>();
+                if let Some(u) = m.image {
+                    words[usize::from(u.location)] = u.binding;
+                    uniforms.push(Uniform {
+                        name: u.name.to_owned(),
+                        location: u.location,
+                        ty: IMAGE_2D,
+                    });
+                }
+                (
+                    m.binding,
+                    m.local_size,
+                    uniforms,
+                    Output::Vector {
+                        kernel: m.kernel,
+                        storage,
+                        image: m.image.map(|u| u.binding),
+                    },
+                )
+            }
             glsl::ComputeStage::Storage(m) => {
                 if m.binding >= 8 {
                     return Err("storage block binding exceeds the device limit".into());
@@ -132,7 +177,13 @@ impl ComputeProgram {
                 {
                     return Err("compute uniform layout exceeds the push-word budget".into());
                 }
-                let storage = Storage::new(m.block, m.instance, m.member, m.member_type, m.indexed);
+                let storage = Storage::new(
+                    m.block,
+                    m.instance,
+                    m.member,
+                    gl_type(m.member_type),
+                    m.indexed,
+                );
                 (
                     m.binding,
                     m.local_size,
@@ -144,7 +195,7 @@ impl ComputeProgram {
                 if m.binding >= 8 || m.uniforms.iter().any(|u| u.location >= 62) {
                     return Err("atomic block binding or location exceeds device limits".into());
                 }
-                let storage = Storage::new(m.block, m.instance, m.member, m.ty, m.indexed);
+                let storage = Storage::new(m.block, m.instance, m.member, gl_type(m.ty), m.indexed);
                 (
                     m.binding,
                     m.local_size,
@@ -170,7 +221,7 @@ impl ComputeProgram {
                 let slot = m.stream.as_ref().map_or(0, |s| s.binding);
                 let stream = m
                     .stream
-                    .map(|s| Storage::new(s.block, s.instance, s.member, m.ty, true));
+                    .map(|s| Storage::new(s.block, s.instance, s.member, gl_type(m.ty), true));
                 (
                     slot,
                     m.local_size,
@@ -253,17 +304,43 @@ impl ComputeProgram {
         lock(&self.words)[usize::from(u.location)] = word;
         Ok(())
     }
+    pub fn set_float(&self, location: i32, values: &[f32]) -> Result<()> {
+        let u = self.uniform(location)?;
+        let width = match u.ty {
+            0x1406 => 1,
+            0x8b50..=0x8b52 => (u.ty - 0x8b50 + 2) as usize,
+            _ => return Err(INVALID_OPERATION),
+        };
+        if width != values.len() {
+            return Err(INVALID_OPERATION);
+        }
+        let start = usize::from(u.location);
+        let mut words = lock(&self.words);
+        for (dst, v) in words[start..start + width].iter_mut().zip(values) {
+            *dst = v.to_bits();
+        }
+        Ok(())
+    }
     pub fn value(&self, location: i32) -> Result<UniformValue> {
         let u = self.uniform(location)?;
-        let word = lock(&self.words)[usize::from(u.location)];
+        let words = lock(&self.words);
+        let word = words[usize::from(u.location)];
         match u.ty {
             IMAGE_2D | UINT_IMAGE_2D | INT_IMAGE_2D => Ok(UniformValue::Sampler(word as i32)),
             0x1404 => Ok(UniformValue::Int(word as i32)),
             0x1405 => Ok(UniformValue::Uint(word)),
-            0x1406 => {
+            0x1406 | 0x8b50..=0x8b52 => {
                 let mut data = [0.; 16];
-                data[0] = f32::from_bits(word);
-                Ok(UniformValue::Numeric(data, 1))
+                let width = if u.ty == 0x1406 {
+                    1
+                } else {
+                    (u.ty - 0x8b50 + 2) as usize
+                };
+                let start = usize::from(u.location);
+                for (dst, &bits) in data.iter_mut().zip(&words[start..start + width]) {
+                    *dst = f32::from_bits(bits);
+                }
+                Ok(UniformValue::Numeric(data, width))
             }
             _ => Err(INVALID_OPERATION),
         }
@@ -282,6 +359,21 @@ impl ComputeProgram {
         // any wait for a previous GPU producer.
         let words = *lock(&self.words);
         match &self.output {
+            Output::Vector { kernel, image, .. } => {
+                let Dispatch::Direct([x, y, 1]) = request else {
+                    return Err(INVALID_OPERATION);
+                };
+                let grid = g31_linux::ImageStoreGrid::new([x, y], kernel.local())
+                    .map_err(|_| INVALID_OPERATION)?;
+                vertex::dispatch_vector(
+                    c,
+                    self.slot,
+                    kernel,
+                    grid,
+                    *image,
+                    &words[..kernel.input_words()],
+                )
+            }
             Output::Word {
                 kernel,
                 unit,

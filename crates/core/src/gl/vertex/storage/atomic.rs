@@ -13,6 +13,7 @@ mod tests;
 #[derive(Clone, Copy)]
 pub(super) enum Operand<'a> {
     Counter(AtomicProgram),
+    Vector(&'a g31_linux::VectorKernel, &'a [u32]),
     Image {
         program: g31_linux::ImageWord,
         image: Option<g31_linux::ImageStoreSource<'a>>,
@@ -27,7 +28,7 @@ impl<'a> From<AtomicProgram> for Operand<'a> {
 impl Operand<'_> {
     fn needs_buffer(self) -> bool {
         match self {
-            Self::Counter(_) => true,
+            Self::Counter(_) | Self::Vector(..) => true,
             Self::Image { program, .. } => program.return_values(),
         }
     }
@@ -40,6 +41,16 @@ impl Operand<'_> {
         deps: &[&Fence],
     ) -> Result<(Fence, Option<g31_linux::IndirectImageResult>)> {
         match (self, launch, args) {
+            (Self::Vector(kernel, words), Launch::Vector(grid), None) => device
+                .dispatch_vector(
+                    kernel,
+                    grid,
+                    words,
+                    out.ok_or(INVALID_OPERATION)?,
+                    None,
+                    deps,
+                )
+                .map(|f| (f, None)),
             (Self::Counter(p), Launch::Direct(grid), None) => {
                 let (buffer, off, len) = out.ok_or(INVALID_OPERATION)?;
                 device
@@ -85,6 +96,7 @@ impl Operand<'_> {
 #[derive(Clone, Copy)]
 enum Launch {
     Direct(Dispatch1D),
+    Vector(g31_linux::ImageStoreGrid),
     Indirect(u32),
 }
 
@@ -111,12 +123,26 @@ impl Launch {
             // still retire a legal NULL without reading the command here.
             return match self {
                 Self::Indirect(_) => Ok(0..0),
-                Self::Direct(_) => Err(INVALID_OPERATION),
+                Self::Direct(_) | Self::Vector(_) => Err(INVALID_OPERATION),
             };
         }
         let program = match program {
+            Operand::Vector(kernel, _) => {
+                let Self::Vector(grid) = self else {
+                    return Err(INVALID_OPERATION);
+                };
+                let len =
+                    usize::try_from(kernel.storage_bytes(grid).map_err(|_| INVALID_OPERATION)?)
+                        .map_err(|_| OUT_OF_MEMORY)?;
+                return if len <= n {
+                    Ok(start..start + len)
+                } else {
+                    Err(INVALID_OPERATION)
+                };
+            }
             Operand::Image { program, .. } => {
                 let len = match self {
+                    Self::Vector(_) => return Err(INVALID_OPERATION),
                     Self::Direct(grid) => {
                         usize::try_from(program.output_bytes(grid)).map_err(|_| OUT_OF_MEMORY)?
                     }
@@ -134,6 +160,7 @@ impl Launch {
             Operand::Counter(p) => p,
         };
         let len = match self {
+            Self::Vector(_) => return Err(INVALID_OPERATION),
             Self::Direct(grid) => {
                 usize::try_from(program.output_bytes(grid)).map_err(|_| OUT_OF_MEMORY)?
             }
@@ -323,17 +350,25 @@ pub(super) fn issue(
     local: u32,
     request: Dispatch,
 ) -> Result<(Fence, Option<image::Indirect>)> {
-    let (launch, command) = match request {
-        Dispatch::Direct([x, 1, 1]) => (
+    let (launch, command) = match (program, request) {
+        (Operand::Vector(kernel, _), Dispatch::Direct([x, y, 1])) => (
+            Launch::Vector(
+                g31_linux::ImageStoreGrid::new([x, y], kernel.local())
+                    .map_err(|_| INVALID_OPERATION)?,
+            ),
+            None,
+        ),
+        (Operand::Vector(..), _) => return Err(INVALID_OPERATION),
+        (_, Dispatch::Direct([x, 1, 1])) => (
             Launch::Direct(Dispatch1D::new(x, local).map_err(|_| INVALID_OPERATION)?),
             None,
         ),
-        Dispatch::Indirect(offset) if (1..=LOCAL[0]).contains(&local) => {
+        (_, Dispatch::Indirect(offset)) if (1..=LOCAL[0]).contains(&local) => {
             (Launch::Indirect(local), Some(arguments(c, offset)?))
         }
         _ => return Err(INVALID_OPERATION),
     };
-    if matches!(program, Operand::Counter(_)) {
+    if matches!(program, Operand::Counter(_) | Operand::Vector(..)) {
         progress(c, false)?;
     }
     let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;

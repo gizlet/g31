@@ -7,7 +7,7 @@ pub(in crate::gl) use atomic::dispatch_atomic;
 mod draw;
 mod geometry;
 mod image;
-pub(in crate::gl) use image::{dispatch_image, dispatch_word};
+pub(in crate::gl) use image::{dispatch_image, dispatch_vector, dispatch_word};
 mod indirect;
 mod texels;
 pub(super) mod uniform;
