@@ -2,6 +2,7 @@
 //! inspect captured state without ever sending a graphics job to hardware.
 use super::*;
 mod clear;
+mod depth_only;
 mod imageless;
 mod msaa;
 mod subpass;

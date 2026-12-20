@@ -209,10 +209,22 @@ fn subpass(
     inputs: u32,
     colors: u32,
     preserve: u32,
-    vk_fast: bool,
-    input_attachments: bool,
+    logical: &Logical,
 ) -> Result {
-    let max_colors = if vk_fast {
+    if colors == 0
+        && !(logical.vk_fast
+            && logical.queue.backend.render.as_ref().is_some_and(|r| {
+                r.api.header.supports(
+                    g31_abi::MAJOR,
+                    g31_abi::MINOR,
+                    g31_abi::API_BYTES,
+                    g31_abi::GRAPHICS_VK_FEATURES | g31_abi::GRAPHICS_VK_DEPTH_ONLY,
+                )
+            }))
+    {
+        return Err(UNSUPPORTED);
+    }
+    let max_colors = if logical.vk_fast {
         g31_abi::vk::MAX_COLOR_ATTACHMENTS as u32
     } else {
         1
@@ -220,8 +232,8 @@ fn subpass(
     if !flags.is_empty()
         || point != vk::PipelineBindPoint::GRAPHICS
         || inputs > g31_abi::vk::MAX_INPUT_ATTACHMENTS
-        || (!input_attachments && (inputs != 0 || preserve != 0))
-        || !(1..=max_colors).contains(&colors)
+        || (!logical.input_attachments && (inputs != 0 || preserve != 0))
+        || colors > max_colors
         || preserve > MAX_ATTACHMENTS as u32
     {
         return Err(UNSUPPORTED);
@@ -275,8 +287,7 @@ pub(super) unsafe extern "system" fn create1(
                 s.input_attachment_count,
                 s.color_attachment_count,
                 s.preserve_attachment_count,
-                vk_fast,
-                logical.input_attachments,
+                logical,
             )?;
             let depth = if s.p_depth_stencil_attachment.is_null() {
                 None
@@ -409,8 +420,7 @@ pub(super) unsafe extern "system" fn create2(
                 s.input_attachment_count,
                 s.color_attachment_count,
                 s.preserve_attachment_count,
-                vk_fast,
-                logical.input_attachments,
+                logical,
             )?;
             let depth = if s.p_depth_stencil_attachment.is_null() {
                 None
@@ -466,7 +476,7 @@ pub(super) unsafe extern "system" fn granularity(
 ) {
     // The G31 tile extent is a performance hint. Full-target edge tiles
     // can be incomplete on either axis.
-    if !out.is_null() && out.is_aligned() && unsafe { pass_format(d, pass) }.is_ok() {
+    if !out.is_null() && out.is_aligned() && unsafe { pass.get() }.is_ok_and(|p| p.device == d) {
         unsafe {
             out.write(vk::Extent2D {
                 width: 16,
@@ -526,19 +536,23 @@ fn prepare_scope(
 ) -> Result<Scope> {
     let slot = render_pass.slot(index)?;
     let pass = &render_pass.subpasses[index];
-    let target = pass.color.binding(fb, views)?;
+    let primary = pass.primary()?;
+    let target = primary.binding(fb, views)?;
     let area = render_area(area, &target)?;
-    if slot.split() && area != [0, 0, target.size[0], target.size[1]] {
+    if (slot.split() || pass.colors.is_empty()) && area != [0, 0, target.size[0], target.size[1]] {
         return Err(UNSUPPORTED);
     }
     let references = |a: &Attachment| Target {
         view: views[a.index].clone(),
         traditional: Some((Arc::downgrade(render_pass), Arc::downgrade(fb))),
     };
-    let color = &pass.color;
-    let clear = initial_color(color.description.load_op, || {
-        values.get(color.index).copied().ok_or(INVALID)
-    })?;
+    let clear = if primary.role == U::DEPTH_STENCIL_ATTACHMENT {
+        None
+    } else {
+        initial_color(primary.description.load_op, || {
+            values.get(primary.index).copied().ok_or(INVALID)
+        })?
+    };
     let resolve = if let Some(r) = &pass.resolve {
         if r.description.load_op == Load::CLEAR && r.index >= values.len() {
             return Err(INVALID);
@@ -559,8 +573,8 @@ fn prepare_scope(
     for att in pass
         .colors
         .iter()
-        .skip(1)
         .chain(&pass.depth)
+        .skip(1)
         .chain(pass.inputs.iter().flatten())
     {
         let image = att.binding(fb, views)?;
@@ -572,7 +586,8 @@ fn prepare_scope(
         });
     }
     let vk_data =
-        if pass.vk_fast && pass.resolve.is_none() && color.description.samples == Samples::TYPE_1 {
+        if pass.vk_fast && pass.resolve.is_none() && primary.description.samples == Samples::TYPE_1
+        {
             let mut vk_colors = Vec::with_capacity(pass.colors.len());
             for att in &pass.colors {
                 let load_op = match att.description.load_op {
@@ -608,7 +623,20 @@ fn prepare_scope(
                     let cv = values.get(att.index).copied().ok_or(INVALID)?;
                     // SAFETY: depth/stencil attachment uses `depth_stencil` member.
                     let ds = unsafe { cv.depth_stencil };
-                    (ds.depth, ds.stencil as u8)
+                    let z = if att.description.load_op == Load::CLEAR {
+                        ds.depth
+                    } else {
+                        1.0
+                    };
+                    if !(0.0..=1.0).contains(&z) {
+                        return Err(INVALID);
+                    }
+                    let stencil = if att.description.stencil_load_op == Load::CLEAR {
+                        ds.stencil as u8
+                    } else {
+                        0
+                    };
+                    (z, stencil)
                 } else {
                     (1.0, 0)
                 };
@@ -630,7 +658,7 @@ fn prepare_scope(
             let required = slot.split()
                 || pass.colors.len() > 1
                 || pass.depth.is_some()
-                || color.description.format == F::R16G16_SFLOAT
+                || primary.description.format == F::R16G16_SFLOAT
                 || target.afbc;
             Some(graphics::vk_fast::ScopeData::new(
                 target.size,
@@ -648,10 +676,10 @@ fn prepare_scope(
         target,
         clear,
         dynamic: false,
-        initial: color.initial(),
-        active: color.active,
-        final_layout: Some(color.description.final_layout),
-        references: references(color),
+        initial: primary.initial(),
+        active: primary.active,
+        final_layout: Some(primary.description.final_layout),
+        references: references(primary),
         resolve,
         extra_layouts,
         vk: vk_data,

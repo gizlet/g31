@@ -288,8 +288,10 @@ pub struct PassDesc {
     pub submit_id: u64,
     pub width: u32,
     pub height: u32,
+    /// Zero only for a negotiated GRAPHICS_VK_DEPTH_ONLY pass.
     pub color_count: u32,
     pub draw_count: u32,
+    /// May be null when `color_count` is zero.
     pub colors: *const ColorAttachment,
     /// Null when the pass has no depth/stencil attachment.
     pub depth: *const DepthAttachment,

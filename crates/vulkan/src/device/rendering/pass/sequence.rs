@@ -3,7 +3,6 @@
 use super::*;
 
 pub(in crate::device::rendering) struct Subpass {
-    pub(in crate::device::rendering) color: Attachment,
     pub(in crate::device::rendering) colors: Vec<Attachment>,
     pub(super) resolve: Option<Attachment>,
     pub(in crate::device::rendering) depth: Option<Attachment>,
@@ -46,7 +45,10 @@ impl Slot {
     /// directly bound render target, including input reads. Stronger stage
     /// scopes and dependencies without a shared BO require queue-wide ordering.
     pub(in crate::device) fn waits(&self, read_mask: u32) -> (bool, bool) {
-        if !self.split() {
+        let dst = &self.compatible.subpasses[self.index];
+        // A depth-only producer may be surrounded by external shader reads.
+        // Honor their declared ordering even when there is only one subpass.
+        if !self.split() && !dst.colors.is_empty() {
             return (false, false);
         }
         let stages = vk::PipelineStageFlags::FRAGMENT_SHADER
@@ -54,7 +56,6 @@ impl Slot {
             | vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
             | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
         let here = self.index as u32;
-        let dst = &self.compatible.subpasses[self.index];
         let mut before = false;
         let mut after = false;
         for &[src, dest, _, dst_stages, ..] in &self.compatible.dependencies {
@@ -111,23 +112,35 @@ impl Subpass {
             .iter()
             .map(|&r| output(U::COLOR_ATTACHMENT, r))
             .collect::<Result<Vec<_>>>()?;
-        let color = *colors.first().ok_or(UNSUPPORTED)?;
-        if colors
-            .iter()
-            .any(|c| c.description.samples != color.description.samples)
-            || (colors.len() > 1 && color.description.samples != Samples::TYPE_1)
-        {
-            return Err(UNSUPPORTED);
-        }
         let depth = depth_ref
             .filter(|r| r.attachment != vk::ATTACHMENT_UNUSED)
             .map(|r| {
-                if !vk_fast || color.description.samples != Samples::TYPE_1 {
+                if !vk_fast {
                     return Err(UNSUPPORTED);
                 }
                 output(U::DEPTH_STENCIL_ATTACHMENT, r)
             })
             .transpose()?;
+        let primary = colors.first().or(depth.as_ref()).ok_or(UNSUPPORTED)?;
+        if colors
+            .iter()
+            .chain(&depth)
+            .any(|a| a.description.samples != primary.description.samples)
+            || (colors.len() > 1 && primary.description.samples != Samples::TYPE_1)
+        {
+            return Err(UNSUPPORTED);
+        }
+        if colors.is_empty() {
+            // D24S8 restore reloads both aspects together. Mixing LOAD and
+            // CLEAR would expose the wrong data on the cleared aspect.
+            let a = primary.description;
+            if matches!(
+                (a.load_op, a.stencil_load_op),
+                (Load::LOAD, Load::CLEAR) | (Load::CLEAR, Load::LOAD)
+            ) {
+                return Err(UNSUPPORTED);
+            }
+        }
         if resolves
             .iter()
             .skip(1)
@@ -144,9 +157,9 @@ impl Subpass {
         if let Some(r) = &resolve
             && (colors.len() != 1
                 || depth.is_some()
-                || color.description.samples != Samples::TYPE_4
+                || primary.description.samples != Samples::TYPE_4
                 || r.description.samples != Samples::TYPE_1
-                || color.description.format != r.description.format)
+                || primary.description.format != r.description.format)
         {
             return Err(INVALID);
         }
@@ -173,7 +186,6 @@ impl Subpass {
             used |= 1 << index;
         }
         Ok(Self {
-            color,
             colors,
             resolve,
             depth,
@@ -181,6 +193,14 @@ impl Subpass {
             preserve: preserve.to_vec(),
             vk_fast,
         })
+    }
+
+    /// Resolve after load/store transitions have been assigned during assembly.
+    pub(in crate::device::rendering) fn primary(&self) -> Result<&Attachment> {
+        self.colors
+            .first()
+            .or(self.depth.as_ref())
+            .ok_or(UNSUPPORTED)
     }
 
     pub(super) fn attachments(&self) -> impl Iterator<Item = &Attachment> {
@@ -221,7 +241,7 @@ impl Pass {
         for s in &mut subpasses {
             if split
                 && (!s.vk_fast
-                    || s.color.description.samples != Samples::TYPE_1
+                    || s.primary()?.description.samples != Samples::TYPE_1
                     || s.resolve.is_some())
             {
                 return Err(UNSUPPORTED);
@@ -256,7 +276,6 @@ impl Pass {
                     a.description.final_layout = a.active;
                 }
             }
-            s.color = s.colors[0];
         }
         Ok(Arc::new(Self {
             device,

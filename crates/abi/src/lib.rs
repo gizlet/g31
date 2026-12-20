@@ -78,6 +78,8 @@ pub const GRAPHICS_VK: u64 = 1 << 48;
 pub const GRAPHICS_VK_VOLUME: u64 = 1 << 50;
 /// Vulkan shader reflection distinguishes SubpassData from sampled images.
 pub const GRAPHICS_VK_INPUT: u64 = 1 << 51;
+/// `vk::PassDesc` accepts zero colors with one single-sample depth attachment.
+pub const GRAPHICS_VK_DEPTH_ONLY: u64 = 1 << 53;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous

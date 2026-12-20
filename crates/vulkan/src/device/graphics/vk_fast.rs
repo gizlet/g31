@@ -153,6 +153,10 @@ pub(super) unsafe fn try_compile(
     }
     let (color_formats, depth_format, rp_samples, slot) =
         unsafe { rendering::pass_vk_info(device, info.render_pass, info.subpass)? };
+    if color_formats.is_empty() && (depth_format.is_none() || info.p_depth_stencil_state.is_null())
+    {
+        return Err(INVALID);
+    }
     if rp_samples != vk::SampleCountFlags::TYPE_1 {
         return Err(UNSUPPORTED);
     }
@@ -289,7 +293,12 @@ pub(super) unsafe fn try_compile(
                 )
             };
 
-        let cb = &items(info.p_color_blend_state, 1)?[0];
+        let empty_blend = vk::PipelineColorBlendStateCreateInfo::default();
+        let cb = if color_formats.is_empty() && info.p_color_blend_state.is_null() {
+            &empty_blend
+        } else {
+            &items(info.p_color_blend_state, 1)?[0]
+        };
         if cb.s_type != Ty::PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
             || cb.logic_op_enable != 0
             || cb.attachment_count as usize != color_formats.len()
@@ -1100,7 +1109,11 @@ impl ResolvedPass {
             height: self.size[1],
             color_count: color_descs.len() as u32,
             draw_count: draw_descs.len() as u32,
-            colors: color_descs.as_ptr(),
+            colors: if color_descs.is_empty() {
+                ptr::null()
+            } else {
+                color_descs.as_ptr()
+            },
             depth: depth_desc.as_ref().map_or(ptr::null(), ptr::from_ref),
             draws: if draw_descs.is_empty() {
                 ptr::null()
@@ -1117,6 +1130,9 @@ impl ResolvedPass {
         }
         for (img, _, _) in &self.colors {
             img.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        if let Some((depth, ..)) = &self.depth {
+            depth.generation.fetch_add(1, Ordering::AcqRel);
         }
         Ok(())
     }

@@ -351,7 +351,13 @@ pub(super) unsafe fn pass_format(d: vk::Device, pass: vk::RenderPass) -> Result<
     if pass.device != d {
         return Err(INVALID);
     }
-    Ok(pass.subpasses[0].color.description.format)
+    // The legacy graphics pipeline always writes a color target.
+    Ok(pass.subpasses[0]
+        .colors
+        .first()
+        .ok_or(UNSUPPORTED)?
+        .description
+        .format)
 }
 
 pub(super) unsafe fn pass_samples(d: vk::Device, pass: vk::RenderPass) -> Result<Samples> {
@@ -363,7 +369,7 @@ pub(super) unsafe fn pass_samples(d: vk::Device, pass: vk::RenderPass) -> Result
     if pass.slot(0)?.split() {
         return Err(UNSUPPORTED);
     }
-    Ok(pass.subpasses[0].color.description.samples)
+    Ok(pass.subpasses[0].primary()?.description.samples)
 }
 
 pub(super) unsafe fn pass_vk_info(
@@ -379,7 +385,7 @@ pub(super) unsafe fn pass_vk_info(
     let pass = &pass.subpasses[index as usize];
     let colors = pass.colors.iter().map(|c| c.description.format).collect();
     let depth = pass.depth.as_ref().map(|z| z.description.format);
-    Ok((colors, depth, pass.color.description.samples, slot))
+    Ok((colors, depth, pass.primary()?.description.samples, slot))
 }
 
 #[derive(Clone)]

@@ -208,6 +208,8 @@ struct SessionState {
     /// Tracks exact uniform `(clear_depth_bits, clear_stencil)` for depth BOs
     /// when no draw has modified depth/stencil since the clear.
     depth_uniform: HashMap<u64, (u32, u8)>,
+    /// One private, masked color plane for single-sample depth-only passes.
+    depth_only_color: Option<([u32; 2], Buffer, u32)>,
     tex_cache: Vec<CachedTex>,
     multi_tex_cache: Vec<CachedMultiTex>,
     mesh_cache: Vec<CachedMesh>,
@@ -231,6 +233,21 @@ impl Drop for VkSession {
 }
 
 impl SessionState {
+    fn depth_only_target(&mut self, device: &Device, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
+        if let Some((extent, bo, stride)) = &self.depth_only_color {
+            if *extent == size && !bo.image_failed() {
+                return Ok((bo.clone(), *stride));
+            }
+            // The session retains write leases until drain. Retire the old
+            // plane before replacing it so alternating extents stay bounded.
+            self.drain_all()?;
+            self.depth_only_color = None;
+        }
+        let (bo, stride) = device.allocate_color(size)?;
+        self.depth_only_color = Some((size, bo.clone(), stride));
+        Ok((bo, stride))
+    }
+
     fn release_writes(&mut self, ok: bool) {
         for (w, dirty) in self
             .active_writes
@@ -2237,17 +2254,24 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
 
 fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()> {
     let inv = || io::Error::from(io::ErrorKind::InvalidInput);
-    let color_count = pass.color_count as usize;
-    if !(1..=abi::MAX_COLOR_ATTACHMENTS).contains(&color_count) || pass.colors.is_null() {
+    let depth_only = pass.color_count == 0;
+    if pass.color_count as usize > abi::MAX_COLOR_ATTACHMENTS
+        || (!depth_only && (pass.colors.is_null() || !pass.colors.is_aligned()))
+        || (depth_only && pass.depth.is_null())
+        || !pass.depth.is_aligned()
+    {
         return Err(inv());
     }
-    // SAFETY: caller borrows color, depth, and draw slices for this call.
-    let colors = unsafe { std::slice::from_raw_parts(pass.colors, color_count) };
-    let depth = if pass.depth.is_null() {
-        None
-    } else {
-        Some(unsafe { &*pass.depth })
-    };
+    // SAFETY: the caller borrows every non-null attachment for this call.
+    let depth = unsafe { pass.depth.as_ref() };
+    if let Some(d) = depth
+        && (!d.offset.is_multiple_of(64)
+            || d.bo.is_null()
+            || !d.bo.cast::<Buffer>().is_aligned()
+            || (depth_only && (d.reserved != [0; 3] || !(0.0..=1.0).contains(&d.clear_depth))))
+    {
+        return Err(inv());
+    }
     let draws = if pass.draw_count == 0 {
         &[][..]
     } else {
@@ -2261,9 +2285,34 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     st.throttle()?;
 
+    // The Linux single-target path requires a color plane even when every
+    // color write is disabled. Bind private storage and submit the actual
+    // shader, geometry, depth tests and D24S8 writeback without a client RT.
+    let private;
+    let masked;
+    let colors = if depth_only {
+        let (bo, stride) = st.depth_only_target(&session.device, size)?;
+        private = bo;
+        masked = abi::ColorAttachment {
+            bo: std::ptr::from_ref(&private).cast_mut().cast(),
+            offset: 0,
+            width: size[0],
+            height: size[1],
+            stride,
+            format: VK_FMT_R8G8B8A8_UNORM,
+            load_op: abi::LOAD_OP_DONT_CARE,
+            clear_rgba: [0; 4],
+            image_uid: 0,
+        };
+        std::slice::from_ref(&masked)
+    } else {
+        // SAFETY: validated non-null, non-empty attachment array.
+        unsafe { std::slice::from_raw_parts(pass.colors, pass.color_count as usize) }
+    };
+    let color_count = colors.len();
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
     let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
-    let mut any_zs_used = false;
+    let mut any_zs_used = depth_only;
     let mut any_zs_written = false;
 
     for d in draws.iter() {
@@ -2328,7 +2377,10 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
             (None, None)
         };
         let mut blends = [BlendMode::Replace; 8];
-        let mut masks = [0xfu8; 8];
+        let mut masks = if depth_only { [0; 8] } else { [0xfu8; 8] };
+        if depth_only && d.blend_count != 0 {
+            return Err(inv());
+        }
         let bc = (d.blend_count as usize).min(8);
         for i in 0..bc {
             blends[i] = map_blend(d.blends[i], d.blend_constants);
@@ -2682,7 +2734,7 @@ fn submit_pass_inner(session: &VkSession, pass: &abi::PassDesc) -> io::Result<()
         Ok(fence) => {
             if let (Some(d), Some(dbo)) = (depth, depth_bo) {
                 let generation = dbo.generation();
-                if any_zs_written || depth_offset != 0 {
+                if any_zs_written || depth_offset != 0 || depth_only {
                     st.depth_uniform.remove(&generation);
                 } else if !elide_depth
                     && d.load_op == abi::LOAD_OP_CLEAR
@@ -3166,6 +3218,7 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             active_write_dirty: Vec::new(),
             last_fence: HashMap::new(),
             depth_uniform: HashMap::new(),
+            depth_only_color: None,
             tex_cache: Vec::new(),
             multi_tex_cache: Vec::new(),
             mesh_cache: Vec::new(),

@@ -54,7 +54,8 @@ static TABLE: Api = Api {
             | g31_abi::BUFFER_TRANSFER
             | g31_abi::GRAPHICS_VK_FEATURES
             | g31_abi::GRAPHICS_VK_VOLUME
-            | g31_abi::GRAPHICS_VK_INPUT,
+            | g31_abi::GRAPHICS_VK_INPUT
+            | g31_abi::GRAPHICS_VK_DEPTH_ONLY,
     ),
     open,
     close,

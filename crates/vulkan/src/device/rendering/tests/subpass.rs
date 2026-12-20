@@ -3,7 +3,7 @@ use super::*;
 use std::sync::OnceLock;
 use vk::{AccessFlags as Access, PipelineStageFlags as Stage, SubpassContents as Contents};
 
-fn recorder() -> App {
+pub(super) fn recorder() -> App {
     // The token is used only to enable the immutable compiler table. No native
     // device or BO is allocated and no job can be executed on this queue.
     unsafe extern "C" fn close(_: g31_abi::Handle) {}

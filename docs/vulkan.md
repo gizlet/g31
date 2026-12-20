@@ -146,6 +146,29 @@ clears in split passes remain unsupported. The
 [host regression](../crates/vulkan/src/device/rendering/tests/subpass.rs)
 exercises real shader compilation and queue admission without a GPU.
 
+## Volume images and depth-only passes
+
+`GRAPHICS_VK_VOLUME` (bit 50) enables single-level 3D images and comparison
+samplers. Buffer copies account for every Z slice, including row and image
+height padding. A 3D view uses a single surface with an independent slice
+stride and W address mode. The fragment compiler preserves the floating-point
+Z coordinate for hardware filtering. `OpImageSampleDrefImplicitLod` takes a
+separate reference value and returns the scalar comparison result. Linear
+filtering performs percentage-closer filtering on the texture unit.
+
+`GRAPHICS_VK_DEPTH_ONLY` (bit 53) accepts a full-area single-sample D24S8
+subpass with zero color attachments. Use a depth-aspect view to sample the
+result after transitioning to `SHADER_READ_ONLY_OPTIMAL`. D16 supports
+sampling and buffer transfers. Only D24S8 supports attachment writeback.
+The core uses one private color plane with all color writes disabled for
+its single-target raster path. When the extent changes, the session retires
+the plane before replacing it. Mixed depth/stencil LOAD and CLEAR operations
+on the same depth-only attachment are unsupported.
+
+The [host tests](../crates/vulkan/src/device/rendering/tests/depth_only.rs)
+check both render-pass APIs, external shader-read dependencies, colorless
+pipeline recording, depth views, suballocations and view lifetime.
+
 ## In-pass color clears
 
 The [attachment clear recorder](../crates/vulkan/src/device/rendering/clear.rs)
