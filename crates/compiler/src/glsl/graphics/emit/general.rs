@@ -1814,9 +1814,29 @@ impl<'a> GenEmitter<'a> {
                         }
                     }
                 }
+                // TEXC also carries a Z coordinate, layer or reference value.
+                // Issue a wave only if every source is independent. Keep the
+                // wide-register fallback lazy if the extra results do not fit.
+                let staged = !this.in_loop
+                    && !this.wide_regs
+                    && total_indep == 0
+                    && need_lookup.iter().enumerate().all(|(k, &want)| {
+                        if !want {
+                            return true;
+                        }
+                        let lk = this.shader.lookups[k];
+                        let mut independent = matches!(
+                            lk.kind,
+                            lookups::LookupKind::Volume { .. }
+                                | lookups::LookupKind::Shadow { .. }
+                                | lookups::LookupKind::Array { .. }
+                        );
+                        lk.for_each_source(|s| independent &= !dep_lookup[s]);
+                        independent
+                    });
                 let split_by_unit = total_indep >= 4 && unit_mask.count_ones() >= 2;
                 let paired = split_by_unit && !this.wide_regs;
-                let wave_cap = if paired {
+                let wave_cap = if paired || staged {
                     4
                 } else if split_by_unit {
                     2
@@ -1830,7 +1850,8 @@ impl<'a> GenEmitter<'a> {
                     if want
                         && !this.lookup_done[k]
                         && batch_len < wave_cap
-                        && matches!(this.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
+                        && (staged
+                            || matches!(this.shader.lookups[k].kind, lookups::LookupKind::Sample2D))
                         && !dep_lookup[this.shader.lookups[k].uv[0]]
                         && !dep_lookup[this.shader.lookups[k].uv[1]]
                     {
@@ -1857,14 +1878,12 @@ impl<'a> GenEmitter<'a> {
                         if this.lookup_done[k] {
                             continue;
                         }
-                        let [u, v] = this.shader.lookups[k].uv;
                         let mut one_need = vec![false; n];
-                        if this.node_reg[u].is_none() && this.rem_uses[u] > 0 {
-                            one_need[u] = true;
-                        }
-                        if this.node_reg[v].is_none() && this.rem_uses[v] > 0 {
-                            one_need[v] = true;
-                        }
+                        this.shader.lookups[k].for_each_source(|src| {
+                            if this.node_reg[src].is_none() && this.rem_uses[src] > 0 {
+                                one_need[src] = true;
+                            }
+                        });
                         for i in (0..n).rev() {
                             if one_need[i] && this.node_reg[i].is_none() {
                                 for s in this.shader.nodes[i].sources() {

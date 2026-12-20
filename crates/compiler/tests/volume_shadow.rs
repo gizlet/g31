@@ -237,3 +237,52 @@ fn transformed_uniform_conditions_select_only_the_live_texture_branch() {
         assert!(compiled.fragment_tuples() < base.fragment_tuples());
     }
 }
+
+#[test]
+fn independent_shadow_references_overlap_but_dependent_ones_wait() {
+    let vs = compile_general_shader(Stage::Vertex,
+        "#version 300 es\nin vec2 pos; out vec2 uv; void main(){uv=pos;gl_Position=vec4(pos,0.,1.);}").unwrap();
+    for (reference, dependent) in [("refValue", false), ("a", true)] {
+        let source = format!(
+            "#version 300 es
+            precision highp float; in vec2 uv; out vec4 color;
+            uniform highp sampler2DShadow depth; uniform float refValue;
+            void main() {{
+                float a = texture(depth,vec3(uv,refValue));
+                float b = texture(depth,vec3(uv+0.25,{reference}));
+                float c = texture(depth,vec3(uv+0.5,refValue));
+                float d = texture(depth,vec3(uv+0.75,refValue));
+                color = vec4(a+b+c+d);
+            }}"
+        );
+        let fs = compile_general_shader(Stage::Fragment, &source).unwrap();
+        let program = link(&vs, &fs).unwrap();
+        let mut active = 0u8;
+        let mut issued = 0;
+        let mut first_wait = None;
+        for q in program.code()[program.fragment_entry()..program.fragment_end()]
+            .as_chunks::<16>()
+            .0
+        {
+            let word = u128::from_le_bytes(*q);
+            if !matches!(word & 0xf8, 0x08 | 0x28 | 0x48) {
+                continue;
+            }
+            if (word >> 118) & 31 == 3 {
+                let slot = (word >> 115) & 7;
+                assert!(slot < 6);
+                assert_eq!(active & (1 << slot), 0);
+                active |= 1 << slot;
+                issued += 1;
+            }
+            let wait = (word >> 107) as u8;
+            if wait & active != 0 {
+                first_wait.get_or_insert(issued);
+                active &= !wait;
+            }
+        }
+        assert_eq!(issued, 4);
+        assert_eq!(first_wait, Some(if dependent { 1 } else { 4 }));
+        assert_eq!(active, 0);
+    }
+}
