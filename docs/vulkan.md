@@ -146,6 +146,17 @@ clears in split passes remain unsupported. The
 [host regression](../crates/vulkan/src/device/rendering/tests/subpass.rs)
 exercises real shader compilation and queue admission without a GPU.
 
+## Draw-uniform branches
+
+For supported translated fragment shaders, the [variant cache](../crates/compiler/src/glsl/graphics/spirv_glsl/variants.rs)
+records at most six binary branch outcomes. Each draw reads current uniform
+values and checks the exact comparison or conversion before selecting a
+variant. The base program defines descriptor validation and image hazards.
+The selected program receives its live values and sampler bindings in link
+order. A failed relink, incompatible interface or uncertain condition keeps
+the original program. The mesh cache keys include the linked program identity
+and the ends of the bound vertex and index ranges.
+
 ## Copy destinations and color attachment loads
 
 A successful GPU image blit marks its destination binding and advances

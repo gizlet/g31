@@ -439,6 +439,30 @@ This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
 in the kernel. A shorter CPU wait alone does not prove GPU overlap.
 
+### Coverage and texture reuse
+
+A replacement formed by two triangles can skip the old color only after
+both triangles pass the raster and shader checks. The shared [coverage
+proof](../crates/core/src/preload.rs) requires three distinct clip-square
+corners per triangle and a common diagonal. Triangles sharing an outer
+edge can include all four corners and still leave a hole. Internal opaque
+copies use a separate rectangle proof. A partial tile preserves its old
+texels and an overly fragmented preload falls back to a full load.
+
+For small homogeneous transforms the [vertex bounds](../crates/core/src/gl/vertex/stream/tiles.rs)
+can narrow the fragment job inside a larger scissor. Unknown inputs retain
+the original execution range. This bound cannot authorize a clear. Static
+indexed XY and UV pairs can share one hardware vertex fetch when the
+validated compact mesh matches the linked attribute layout.
+
+The v7 fragment compiler can request two FP32 preload messages. A direct
+2D sample with a uniform bias can use implicit sampling only for an exact
+zero. The original sampler, implicit derivatives and texture levels stay
+active. Other bias values retain the biased sample. The compiler can also
+issue independent volume, array or comparison samples before their results
+are consumed. The dependency analysis includes the layer, Z and reference
+operands as well as XY.
+
 ### Repeated clears and opaque overdraw
 
 With diagnostics enabled, `G31_GL_FBO_HANDOFF=batch` keeps up to two
