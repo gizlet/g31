@@ -368,6 +368,10 @@ unsafe extern "system" fn properties(
             l.max_descriptor_set_sampled_images = 16;
             l.max_per_stage_resources = 48;
             l.max_image_array_layers = 15;
+            if crate::device::graphics::volume_support(&device.render) {
+                l.max_image_dimension3_d = 2048;
+                l.sampled_image_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
+            }
             l.max_vertex_input_attributes = 8;
             l.max_vertex_input_bindings = 8;
             l.max_vertex_output_components = 32;
@@ -392,7 +396,10 @@ unsafe extern "system" fn format_properties(
     if !out.is_null() {
         let props = if let Some(dev) = unsafe { get(device) }.filter(|d| d.transfers()) {
             let mut v = if dev.vk_fast() {
-                super::device::image::formats_vk(format)
+                super::device::image::formats_vk(
+                    format,
+                    crate::device::graphics::volume_support(&dev.render),
+                )
             } else {
                 super::device::image::formats(format)
             };
@@ -454,7 +461,15 @@ unsafe extern "system" fn image_properties(
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     }
     let res = if device.vk_fast() {
-        super::device::image::properties_vk(format, ty, tiling, usage, flags, device.buffer_limit())
+        super::device::image::properties_vk(
+            format,
+            ty,
+            tiling,
+            usage,
+            flags,
+            device.buffer_limit(),
+            crate::device::graphics::volume_support(&device.render),
+        )
     } else {
         super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())
     };

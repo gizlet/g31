@@ -664,3 +664,29 @@ fn resolve_uses_per_level_range_pitch_and_destination_overlap_checks() {
         }
     }
 }
+
+#[test]
+fn volume_copy_span_includes_z_pitch_without_padding_the_final_row() {
+    let mut r = vk::BufferImageCopy::default()
+        .image_subresource(layers())
+        .image_extent(vk::Extent3D {
+            width: 5,
+            height: 2,
+            depth: 16,
+        })
+        .buffer_offset(8)
+        .buffer_row_length(8)
+        .buffer_image_height(3);
+    let block = Block::of_vk(RGBA).unwrap();
+    let exact = 8 + (15 * 3 + 1) * 32 + 20;
+    let good = Plane::buffer(64, exact, &r, block).unwrap();
+    assert_eq!((good.start, good.pitch), (72, 32));
+    assert!(Plane::buffer(64, exact - 1, &r, block).is_err());
+    r.image_extent.depth = 1;
+    r.image_subresource.layer_count = 16;
+    assert!(Plane::buffer(64, exact, &r, block).is_ok());
+    assert!(Plane::buffer(64, exact - 1, &r, block).is_err());
+    r.image_extent.depth = u32::MAX;
+    r.buffer_image_height = u32::MAX;
+    assert!(Plane::buffer(64, u64::MAX, &r, block).is_err());
+}

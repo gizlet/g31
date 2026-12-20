@@ -557,3 +557,36 @@ fn shadow_compare_reverses_operands_and_preserves_lod_fields() {
         );
     }
 }
+
+#[test]
+fn native_z16_does_not_reinterpret_the_rows_as_z24x8() {
+    let surface = Surface {
+        bytes: 2048,
+        layout: Layout::Linear { pitch: 64 },
+        ..LEVEL
+    };
+    let tex = Texture2D {
+        size: [32, 32],
+        format: Format::Z16,
+        srgb: false,
+        mips: &[surface],
+    };
+    let params = SamplerParams {
+        compare: Some(g31_bifrost::raster::Compare::LessEqual),
+        ..Default::default()
+    };
+    let b = tex
+        .encode_with_params(DESC, Sampler::NEAREST, params)
+        .unwrap();
+    assert_eq!(word(&b, 0), 0x22 | (75 << 22));
+    assert_eq!(word(&b, 36), 6 << 13);
+    assert_eq!((word(&b, 72), word(&b, 76)), (64, 2048));
+    assert_eq!(
+        Texture2D {
+            format: Format::Z24X8,
+            ..tex
+        }
+        .encode_with_params(DESC, Sampler::NEAREST, params),
+        Err(Error::InvalidStride)
+    );
+}

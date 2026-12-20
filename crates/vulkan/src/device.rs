@@ -288,6 +288,15 @@ impl Queue {
 }
 
 impl Logical {
+    fn volume_support(&self) -> bool {
+        self.vk_fast
+            && self
+                .queue
+                .backend
+                .render
+                .as_deref()
+                .is_some_and(graphics::volume_support)
+    }
     fn new(
         backend: queue::Queue,
         compute: &'static g31_abi::Compute,

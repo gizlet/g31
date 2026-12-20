@@ -18,7 +18,9 @@ fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<u32> {
         count => r.base_mip_level.checked_add(count).ok_or(INVALID)?,
     };
     let is_depth = image.format == vk::Format::D24_UNORM_S8_UINT;
-    let aspect_ok = if is_depth && image.vk_fast {
+    let aspect_ok = if image.vk_fast && image.format == vk::Format::D16_UNORM {
+        r.aspect_mask == vk::ImageAspectFlags::DEPTH
+    } else if is_depth && image.vk_fast {
         let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
         !r.aspect_mask.is_empty() && ds.contains(r.aspect_mask)
     } else {
@@ -288,8 +290,17 @@ impl Plane {
         if pitch > i32::MAX as u64 {
             return Err(INVALID);
         }
-        let last = u64::from(e.height.div_ceil(block.height) - 1)
-            .checked_mul(pitch)
+        // Include all layers or Z slices. Only the last active row is
+        // required in the final slice. The padding may be absent there.
+        let slices = u64::from(r.image_subresource.layer_count)
+            .checked_mul(u64::from(e.depth))
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(INVALID)?;
+        let image_rows = r.buffer_image_height.max(e.height).div_ceil(block.height);
+        let last = slices
+            .checked_mul(u64::from(image_rows))
+            .and_then(|n| n.checked_add(u64::from(e.height.div_ceil(block.height) - 1)))
+            .and_then(|n| n.checked_mul(pitch))
             .and_then(|n| n.checked_add(block.row_bytes(e.width)))
             .and_then(|n| n.checked_add(r.buffer_offset))
             .ok_or(INVALID)?;
@@ -366,14 +377,25 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 for r in regions {
                     let r = r?;
                     let sub = r.image_subresource;
-                    if sub.aspect_mask != vk::ImageAspectFlags::COLOR
+                    let aspect = if i.format == vk::Format::D16_UNORM {
+                        vk::ImageAspectFlags::DEPTH
+                    } else if i.format == vk::Format::D24_UNORM_S8_UINT {
+                        // Packed D24S8 copies need an aspect-preserving read-modify-write.
+                        return Err(UNSUPPORTED);
+                    } else {
+                        vk::ImageAspectFlags::COLOR
+                    };
+                    if sub.aspect_mask != aspect
                         || sub.layer_count == 0
                         || sub
                             .base_array_layer
                             .checked_add(sub.layer_count)
                             .is_none_or(|e| e > i.array_layers)
-                        || r.image_offset.z != 0
-                        || r.image_extent.depth != 1
+                        || r.image_extent.depth == 0
+                        || u32::try_from(r.image_offset.z)
+                            .ok()
+                            .and_then(|z| z.checked_add(r.image_extent.depth))
+                            .is_none_or(|end| end > i.volume_depth.unwrap_or(1))
                         || r.image_extent.width == 0
                         || r.image_extent.height == 0
                     {
@@ -396,8 +418,16 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                         r.buffer_image_height
                     };
                     let buf_layer_bytes = buf.pitch * u64::from(img_h);
+                    let (first, count) = if i.volume_depth.is_some() {
+                        (r.image_offset.z as u32, r.image_extent.depth)
+                    } else {
+                        (sub.base_array_layer, sub.layer_count)
+                    };
+                    if ops.len().saturating_add(count as usize) > queue::MAX_OPS {
+                        return Err(INVALID);
+                    }
                     mask |= 1 << sub.mip_level;
-                    for li in 0..sub.layer_count {
+                    for li in 0..count {
                         ops.push(graphics::vk_fast::RecordedCopy {
                             upload: UPLOAD,
                             bpp: block.bytes as u32,
@@ -407,7 +437,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                             image: Arc::downgrade(i),
                             image_offset: i.backing.offset
                                 + level.offset
-                                + u64::from(sub.base_array_layer + li) * i.layer_stride,
+                                + u64::from(first + li) * i.layer_stride,
                             image_row_pitch: level.stride as u32,
                             image_size: level.size,
                             x,

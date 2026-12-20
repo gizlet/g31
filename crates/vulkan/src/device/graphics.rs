@@ -31,6 +31,15 @@ pub(crate) fn table(render: &Render) -> Option<&'static Graphics> {
     unsafe { (api.graphics)().as_ref() }
 }
 
+pub(crate) fn volume_support(render: &Render) -> bool {
+    render.api.header.supports(
+        g31_abi::MAJOR,
+        g31_abi::MINOR,
+        g31_abi::API_BYTES,
+        g31_abi::GRAPHICS_VK_FEATURES | g31_abi::GRAPHICS_VK_VOLUME,
+    )
+}
+
 pub(crate) fn vk_table(render: &Render) -> Option<&'static g31_abi::GraphicsVk> {
     if render.device.is_null() {
         return None;

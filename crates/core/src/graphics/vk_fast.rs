@@ -57,6 +57,8 @@ const VK_FMT_R32G32B32_SFLOAT: u32 = 106;
 const VK_FMT_R32G32B32A32_UINT: u32 = 107;
 const VK_FMT_R32G32B32A32_SINT: u32 = 108;
 const VK_FMT_R32G32B32A32_SFLOAT: u32 = 109;
+const VK_FMT_D16_UNORM: u32 = 124;
+const VK_FMT_D24_UNORM_S8_UINT: u32 = 129;
 
 struct VkProgram {
     inner: SpirvProgram,
@@ -75,6 +77,8 @@ struct SamplerKey {
     mip: u8,
     wu: u8,
     wv: u8,
+    ww: u8,
+    compare: Option<u8>,
     border: u8,
     min_lod: u32,
     max_lod: u32,
@@ -466,6 +470,8 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
             mip: u8::from(has_mips),
             wu: 2,
             wv: 2,
+            ww: 2,
+            compare: None,
             border: 0,
             min_lod: params.min_lod.to_bits(),
             max_lod: params.max_lod.to_bits(),
@@ -493,7 +499,22 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
         4 => [1.0; 4],
         _ => [0.0; 4],
     };
-    let wrap = [wrap(s.address_u)?, wrap(s.address_v)?];
+    let wrap_r = if tex.view_type == abi::VIEW_TYPE_3D {
+        wrap(u32::from(s.address_w))?
+    } else {
+        Wrap::Clamp
+    };
+    let compare = match s.compare_enable {
+        0 => None,
+        1 if s.compare_op <= 7
+            && tex.view_type == abi::VIEW_TYPE_2D
+            && matches!(tex.format, VK_FMT_D16_UNORM | VK_FMT_D24_UNORM_S8_UINT) =>
+        {
+            Some(s.compare_op)
+        }
+        _ => return Err(inv()),
+    };
+    let wrap = [wrap(s.address_u)?, wrap(u32::from(s.address_v))?];
     let sampler = Sampler {
         min: filter(s.min_filter)?,
         mag: filter(s.mag_filter)?,
@@ -505,7 +526,7 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
     } else {
         (-1000.0, 1000.0, 0.0)
     };
-    let border = if wrap[0] == Wrap::Border || wrap[1] == Wrap::Border {
+    let border = if wrap.contains(&Wrap::Border) || wrap_r == Wrap::Border {
         border
     } else {
         [0.0; 4]
@@ -515,6 +536,8 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
         max_lod,
         bias,
         border,
+        wrap_r,
+        compare: compare.map(|v| map_compare(u32::from(v))),
         swizzle: tex.swizzle,
         ..SamplerParams::default()
     };
@@ -528,7 +551,9 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
             0
         },
         wu: s.address_u as u8,
-        wv: s.address_v as u8,
+        wv: s.address_v,
+        ww: s.address_w,
+        compare,
         border: s.border_color as u8,
         min_lod: s.min_lod.to_bits(),
         max_lod: s.max_lod.to_bits(),
@@ -679,24 +704,31 @@ fn resolve_single_texture(
         image: ikey,
         sampler: skey,
     };
-    let rt_direct = tex.is_render_target != 0
+    let rt_direct = (tex.is_render_target != 0
+        || matches!(tex.format, VK_FMT_D16_UNORM | VK_FMT_D24_UNORM_S8_UINT))
         && tex.view_type == abi::VIEW_TYPE_2D
         && tex.mip_count == 1
         && tex.layer_count == 1
         && tex.base_layer == 0
         && matches!(
             tex.format,
-            VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM | VK_FMT_R16G16_SFLOAT
+            VK_FMT_R8G8B8A8_UNORM
+                | VK_FMT_B8G8R8A8_UNORM
+                | VK_FMT_R16G16_SFLOAT
+                | VK_FMT_D16_UNORM
+                | VK_FMT_D24_UNORM_S8_UINT
         );
     if rt_direct {
         let fourcc = match tex.format {
             VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
             VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
+            VK_FMT_D16_UNORM => u32::from_le_bytes(*b"Z16 "),
+            VK_FMT_D24_UNORM_S8_UINT => u32::from_le_bytes(*b"Z24X"),
             _ => u32::from_le_bytes(*b"AB24"),
         };
         let mut view = device.sample_linear_with_sampler(
             bo,
-            tex.mip_offsets[0] as u32,
+            u32::try_from(tex.mip_offsets[0]).map_err(|_| io::ErrorKind::InvalidInput)?,
             [tex.width, tex.height],
             tex.mip_pitches[0],
             fourcc,
@@ -750,20 +782,49 @@ fn resolve_single_texture(
             params,
         )?;
         (view, None)
-    } else if matches!(tex.view_type, abi::VIEW_TYPE_2D_ARRAY | abi::VIEW_TYPE_CUBE) {
+    } else if matches!(
+        tex.view_type,
+        abi::VIEW_TYPE_2D_ARRAY | abi::VIEW_TYPE_CUBE | abi::VIEW_TYPE_3D
+    ) {
         let (fmt, srgb) = target_tex_format(tex.format)?;
+        let volume = tex.view_type == abi::VIEW_TYPE_3D;
         let layers = tex.layer_count as usize;
-        if !(1..=abi::MAX_MIPS).contains(&layers) {
+        let limit = if volume { 2048 } else { abi::MAX_MIPS };
+        if !(1..=limit).contains(&layers) || (volume && (tex.base_layer != 0 || tex.mip_count != 1))
+        {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         let w = tex.width as usize;
         let h = tex.height as usize;
         let pitch = tex.mip_pitches[0] as usize;
         let mut owned = Vec::with_capacity(layers);
-        let plane_bytes = pitch * h;
+        let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
+        let plane_bytes = pitch.checked_mul(h).ok_or_else(invalid)?;
+        if w == 0
+            || h == 0
+            || pitch
+                < w.checked_mul(format_src_bpp(tex.format)?)
+                    .ok_or_else(invalid)?
+            || (volume && tex.layer_stride != plane_bytes as u64)
+        {
+            return Err(invalid());
+        }
+        let layer_offset = |l: usize| {
+            u64::from(tex.base_layer)
+                .checked_add(l as u64)
+                .and_then(|v| v.checked_mul(tex.layer_stride))
+                .and_then(|v| tex.mip_offsets[0].checked_add(v))
+                .ok_or_else(invalid)
+        };
+        if layer_offset(layers - 1)?
+            .checked_add(plane_bytes as u64)
+            .is_none_or(|end| end > bo.mapping().size)
+        {
+            return Err(invalid());
+        }
         st.scratch.resize(plane_bytes, 0);
         for l in 0..layers {
-            let off = tex.mip_offsets[0] + u64::from(tex.base_layer + l as u32) * tex.layer_stride;
+            let off = layer_offset(l)?;
             bo.read(off, &mut st.scratch[..plane_bytes])?;
             owned.push(convert_texels(
                 tex.format,
@@ -774,7 +835,13 @@ fn resolve_single_texture(
             )?);
         }
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-        let img = device.upload_array_with_format(
+        let upload = if volume {
+            Device::upload_volume_with_format
+        } else {
+            Device::upload_array_with_format
+        };
+        let img = upload(
+            device,
             [tex.width, tex.height],
             &refs,
             sampler,
@@ -3223,5 +3290,48 @@ mod block_tests {
         assert!(block_mips(&t).is_err());
         t.layer_stride = u64::from(u32::MAX);
         assert!(block_mips(&t).is_err());
+    }
+}
+
+#[cfg(test)]
+mod texture_tests {
+    use super::*;
+
+    #[test]
+    fn volume_wrap_and_compare_samplers_have_distinct_cache_keys() {
+        let mut texture = abi::BoundTexture {
+            format: VK_FMT_R8G8B8A8_UNORM,
+            view_type: abi::VIEW_TYPE_3D,
+            has_sampler: 1,
+            sampler: abi::SamplerDesc {
+                min_filter: 1,
+                mag_filter: 1,
+                address_w: 0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let (_, p, repeat) = map_sampler(&texture).unwrap();
+        assert_eq!(p.wrap_r, Wrap::Repeat);
+        texture.sampler.address_w = 2;
+        let (_, p, clamp) = map_sampler(&texture).unwrap();
+        assert_eq!(p.wrap_r, Wrap::Clamp);
+        assert!(repeat != clamp);
+        texture.sampler.compare_enable = 1;
+        texture.sampler.compare_op = 3;
+        assert!(map_sampler(&texture).is_err());
+        texture.view_type = abi::VIEW_TYPE_2D;
+        assert!(map_sampler(&texture).is_err());
+        for fmt in [VK_FMT_D16_UNORM, VK_FMT_D24_UNORM_S8_UINT] {
+            texture.format = fmt;
+            texture.sampler.compare_op = 3;
+            let (sampler, p, le) = map_sampler(&texture).unwrap();
+            assert_eq!(sampler.min, Filter::Linear);
+            assert_eq!(p.compare, Some(Compare::LessEqual));
+            texture.sampler.compare_op = 6;
+            let (_, p, ge) = map_sampler(&texture).unwrap();
+            assert_eq!(p.compare, Some(Compare::GreaterEqual));
+            assert!(le != ge);
+        }
     }
 }

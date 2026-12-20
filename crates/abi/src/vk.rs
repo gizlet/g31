@@ -14,6 +14,7 @@ pub const LOAD_OP_CLEAR: u32 = 1;
 pub const LOAD_OP_DONT_CARE: u32 = 2;
 
 pub const VIEW_TYPE_2D: u32 = 1;
+pub const VIEW_TYPE_3D: u32 = 2;
 pub const VIEW_TYPE_CUBE: u32 = 3;
 pub const VIEW_TYPE_2D_ARRAY: u32 = 5;
 
@@ -57,7 +58,12 @@ pub struct SamplerDesc {
     pub mipmap_mode: u32,
     /// Vulkan `VkSamplerAddressMode`.
     pub address_u: u32,
-    pub address_v: u32,
+    /// The legacy little-endian `address_v` word held values 0..=3. Its
+    /// upper bytes are zero unless GRAPHICS_VK_VOLUME has been negotiated.
+    pub address_v: u8,
+    pub address_w: u8,
+    pub compare_enable: u8,
+    pub compare_op: u8,
     /// Vulkan `VkBorderColor`.
     pub border_color: u32,
     pub min_lod: f32,
@@ -78,9 +84,10 @@ pub struct BoundTexture {
     pub height: u32,
     pub mip_count: u32,
     pub base_layer: u32,
+    /// Slice count for a 3D view. `layer_stride` is the byte stride in Z.
     pub layer_count: u32,
     pub format: u32,
-    /// `VIEW_TYPE_2D`, `VIEW_TYPE_CUBE`, or `VIEW_TYPE_2D_ARRAY`.
+    /// `VIEW_TYPE_2D`, `VIEW_TYPE_3D`, `VIEW_TYPE_CUBE`, or `VIEW_TYPE_2D_ARRAY`.
     pub view_type: u32,
     /// Non-zero when the source image may be written as a color attachment.
     pub is_render_target: u32,

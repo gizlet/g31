@@ -270,7 +270,7 @@ impl Texture2D<'_> {
                 if !(1..=2048).contains(&d) {
                     return Err(Error::InvalidExtent);
                 }
-                if matches!(self.format, Format::Block(_) | Format::Z24X8)
+                if matches!(self.format, Format::Block(_) | Format::Z16 | Format::Z24X8)
                     || self
                         .mips
                         .iter()
@@ -285,7 +285,7 @@ impl Texture2D<'_> {
             return Err(Error::InvalidSampler);
         }
         params.validate()?;
-        if params.compare.is_some() && self.format != Format::Z24X8 {
+        if params.compare.is_some() && !matches!(self.format, Format::Z16 | Format::Z24X8) {
             return Err(Error::InvalidSampler);
         }
         let last = end(gpu, TEXTURE_BYTES as u64, 32)?;

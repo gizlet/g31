@@ -703,6 +703,19 @@ impl RecordedPass {
                 } else {
                     None
                 };
+                let expected = match s.kind {
+                    0 | 4 => vk::ImageViewType::TYPE_2D,
+                    1 => vk::ImageViewType::TYPE_2D_ARRAY,
+                    2 => vk::ImageViewType::CUBE,
+                    3 => vk::ImageViewType::TYPE_3D,
+                    _ => return Err(Error::InvalidRange),
+                };
+                if view.view_type != expected
+                    || (s.kind == 4 && !view.is_depth)
+                    || (s.kind == 4) != sampler.is_some_and(|s| s.compare.is_some())
+                {
+                    return Err(Error::InvalidRange);
+                }
                 textures.push(ResolvedTex {
                     image,
                     view,
@@ -862,7 +875,14 @@ impl ResolvedPass {
                             mag_filter: s.mag.as_raw() as u32,
                             mipmap_mode: s.mip.as_raw() as u32,
                             address_u: s.wrap[0].as_raw() as u32,
-                            address_v: s.wrap[1].as_raw() as u32,
+                            address_v: s.wrap[1].as_raw() as u8,
+                            address_w: if t.image.volume_depth.is_some() {
+                                s.wrap[2].as_raw() as u8
+                            } else {
+                                0
+                            },
+                            compare_enable: u8::from(s.compare.is_some()),
+                            compare_op: s.compare.map_or(0, |op| op.as_raw() as u8),
                             border_color: s.border.as_raw() as u32,
                             min_lod: f32::from_bits(s.min_lod),
                             max_lod: f32::from_bits(s.max_lod),
@@ -880,14 +900,13 @@ impl ResolvedPass {
                     height: base_size[1],
                     mip_count: cnt as u32,
                     base_layer: t.view.base_layer,
-                    layer_count: t.view.layer_count,
+                    layer_count: t.image.volume_depth.unwrap_or(t.view.layer_count),
                     format: t.image.format.as_raw() as u32,
                     view_type: t.view.view_type.as_raw() as u32,
-                    is_render_target: u32::from(
-                        t.image
-                            .usage
-                            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
-                    ),
+                    is_render_target: u32::from(t.image.usage.intersects(
+                        vk::ImageUsageFlags::COLOR_ATTACHMENT
+                            | vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT,
+                    )),
                     swizzle: t.view.swizzle,
                     has_sampler,
                     layer_stride: t.image.layer_stride,

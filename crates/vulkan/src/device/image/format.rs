@@ -14,7 +14,7 @@ impl Block {
     pub(in crate::device) fn of_vk(format: F) -> Result<Self> {
         let (width, height, bytes) = match format {
             F::R8_UNORM => (1, 1, 1),
-            F::R8G8_UNORM => (1, 1, 2),
+            F::R8G8_UNORM | F::D16_UNORM => (1, 1, 2),
             F::R16G16_SFLOAT | F::D24_UNORM_S8_UINT => (1, 1, 4),
             F::R16G16B16A16_SFLOAT => (1, 1, 8),
             _ => return Self::of(format),
@@ -93,11 +93,16 @@ pub(crate) fn sampled_vk(format: F) -> bool {
     sampled(format)
         || matches!(
             format,
-            F::R8_UNORM | F::R8G8_UNORM | F::R16G16_SFLOAT | F::R16G16B16A16_SFLOAT
+            F::R8_UNORM
+                | F::R8G8_UNORM
+                | F::R16G16_SFLOAT
+                | F::R16G16B16A16_SFLOAT
+                | F::D16_UNORM
+                | F::D24_UNORM_S8_UINT
         )
 }
 
-pub(crate) fn formats_vk(format: F) -> vk::FormatProperties {
+pub(crate) fn formats_vk(format: F, volume: bool) -> vk::FormatProperties {
     let mut result = formats(format);
     let transfer = Feature::TRANSFER_SRC | Feature::TRANSFER_DST;
     let sample = transfer
@@ -112,8 +117,16 @@ pub(crate) fn formats_vk(format: F) -> vk::FormatProperties {
             result.optimal_tiling_features |=
                 sample | Feature::COLOR_ATTACHMENT | Feature::BLIT_DST;
         }
+        F::D16_UNORM if volume => {
+            result.optimal_tiling_features |=
+                transfer | Feature::SAMPLED_IMAGE | Feature::SAMPLED_IMAGE_FILTER_LINEAR;
+        }
         F::D24_UNORM_S8_UINT => {
             result.optimal_tiling_features |= transfer | Feature::DEPTH_STENCIL_ATTACHMENT;
+            if volume {
+                result.optimal_tiling_features |=
+                    Feature::SAMPLED_IMAGE | Feature::SAMPLED_IMAGE_FILTER_LINEAR;
+            }
         }
         _ => {}
     }
@@ -174,16 +187,53 @@ pub(crate) fn properties_vk(
     usage: Usage,
     flags: vk::ImageCreateFlags,
     max_bytes: u64,
+    volume: bool,
 ) -> Result<vk::ImageFormatProperties> {
     let block = Block::of_vk(format)?;
     let optimal = tiling == vk::ImageTiling::OPTIMAL;
     let features = match tiling {
-        vk::ImageTiling::OPTIMAL => formats_vk(format).optimal_tiling_features,
-        vk::ImageTiling::LINEAR => formats_vk(format).linear_tiling_features,
+        vk::ImageTiling::OPTIMAL => formats_vk(format, volume).optimal_tiling_features,
+        vk::ImageTiling::LINEAR => formats_vk(format, volume).linear_tiling_features,
         _ => return Err(BAD_FORMAT),
     };
+    if ty == vk::ImageType::TYPE_3D {
+        // A single linear volume, repacked into private padded storage on
+        // first use. The public image still uses OPTIMAL tiling.
+        if !volume
+            || !optimal
+            || !flags.is_empty()
+            || usage.is_empty()
+            || !(Usage::TRANSFER_SRC | Usage::TRANSFER_DST | Usage::SAMPLED).contains(usage)
+            || !matches!(
+                format,
+                F::R8G8B8A8_UNORM
+                    | F::R8G8B8A8_SRGB
+                    | F::B8G8R8A8_UNORM
+                    | F::R8_UNORM
+                    | F::R8G8_UNORM
+                    | F::R16G16_SFLOAT
+                    | F::R16G16B16A16_SFLOAT
+            )
+            || max_bytes < ALIGNMENT
+        {
+            return Err(BAD_FORMAT);
+        }
+        let max_resource_size = max_bytes.min(u32::MAX as u64) & !(ALIGNMENT - 1);
+        let rows = (max_resource_size / ALIGNMENT).min(2048) as u32;
+        return Ok(vk::ImageFormatProperties {
+            max_extent: vk::Extent3D {
+                width: (max_resource_size / block.bytes).min(2048) as u32,
+                height: rows,
+                depth: rows,
+            },
+            max_mip_levels: 1,
+            max_array_layers: 1,
+            sample_counts: vk::SampleCountFlags::TYPE_1,
+            max_resource_size,
+        });
+    }
     let color = features.contains(Feature::COLOR_ATTACHMENT);
-    let depth = features.contains(Feature::DEPTH_STENCIL_ATTACHMENT);
+    let depth = matches!(format, F::D16_UNORM | F::D24_UNORM_S8_UINT);
     let mut supported = Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
     if features.contains(Feature::SAMPLED_IMAGE) {
         supported |= Usage::SAMPLED;
@@ -194,7 +244,7 @@ pub(crate) fn properties_vk(
             supported |= Usage::TRANSIENT_ATTACHMENT;
         }
     }
-    if depth {
+    if features.contains(Feature::DEPTH_STENCIL_ATTACHMENT) {
         supported |= Usage::DEPTH_STENCIL_ATTACHMENT;
     }
     let allowed_flags = if optimal && !depth {
@@ -318,4 +368,79 @@ pub(crate) fn properties(
         sample_counts: samples,
         max_resource_size: max_size,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vk::{ImageCreateFlags as Flags, ImageTiling as Tiling, ImageType as Ty};
+
+    #[test]
+    fn volume_queries_require_negotiated_single_level_linear_storage() {
+        let query = |ty, usage, flags, volume| {
+            properties_vk(
+                F::R8G8B8A8_UNORM,
+                ty,
+                Tiling::OPTIMAL,
+                usage,
+                flags,
+                1 << 24,
+                volume,
+            )
+        };
+        let usage = Usage::TRANSFER_DST | Usage::SAMPLED;
+        let flags = Flags::empty();
+        assert!(query(Ty::TYPE_3D, usage, flags, false).is_err());
+        assert!(query(Ty::TYPE_3D, usage | Usage::COLOR_ATTACHMENT, flags, true).is_err());
+        assert!(query(Ty::TYPE_3D, usage, Flags::CUBE_COMPATIBLE, true).is_err());
+        let v = query(Ty::TYPE_3D, usage, flags, true).unwrap();
+        assert_eq!(
+            (v.max_extent.depth, v.max_mip_levels, v.max_array_layers),
+            (2048, 1, 1)
+        );
+        assert!(v.sample_counts == vk::SampleCountFlags::TYPE_1);
+        let a = query(Ty::TYPE_2D, usage, flags, true).unwrap();
+        assert_eq!((a.max_extent.depth, a.max_array_layers), (1, 15));
+        assert!(
+            properties(
+                F::R8G8B8A8_UNORM,
+                Ty::TYPE_3D,
+                Tiling::OPTIMAL,
+                usage,
+                flags,
+                1 << 24
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn depth_sampling_requires_capability_and_preserves_native_element_sizes() {
+        let usage = Usage::SAMPLED | Usage::DEPTH_STENCIL_ATTACHMENT;
+        for (fmt, bytes) in [(F::D16_UNORM, 2), (F::D24_UNORM_S8_UINT, 4)] {
+            let query = |usage, volume| {
+                properties_vk(
+                    fmt,
+                    Ty::TYPE_2D,
+                    Tiling::OPTIMAL,
+                    usage,
+                    Flags::empty(),
+                    1 << 24,
+                    volume,
+                )
+            };
+            assert!(query(Usage::SAMPLED, false).is_err());
+            assert!(query(Usage::SAMPLED, true).is_ok());
+            assert_eq!(query(usage, true).is_ok(), fmt == F::D24_UNORM_S8_UINT);
+            assert!(
+                formats_vk(fmt, true)
+                    .optimal_tiling_features
+                    .contains(Feature::SAMPLED_IMAGE_FILTER_LINEAR)
+            );
+            let block = Block::of_vk(fmt).unwrap();
+            assert_eq!(block.bytes, bytes);
+            let surface = Level::new([128, 128], 0, block, vk::SampleCountFlags::TYPE_1);
+            assert_eq!(surface.bytes, 128 * 128 * bytes);
+        }
+    }
 }

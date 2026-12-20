@@ -116,6 +116,7 @@ pub(super) struct View {
     pub(super) layer_count: u32,
     pub(super) swizzle: [u8; 4],
     pub(super) is_depth: bool,
+    pub(super) aspects: vk::ImageAspectFlags,
     pub(super) device: vk::Device,
     image: Weak<image::Binding>,
 }
@@ -138,7 +139,7 @@ impl View {
     pub(super) fn sample_vk(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
         let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
         if self.device != device
-            || self.is_depth
+            || (self.is_depth && self.aspects != vk::ImageAspectFlags::DEPTH)
             || !image.usage.contains(U::SAMPLED)
             || image.samples != Samples::TYPE_1
             || !image::sampled_vk(image.format)
@@ -198,15 +199,22 @@ unsafe extern "system" fn create_view(
             || (vk_fast
                 && matches!(
                     info.view_type,
-                    vk::ImageViewType::TYPE_2D_ARRAY | vk::ImageViewType::CUBE
+                    vk::ImageViewType::TYPE_2D_ARRAY
+                        | vk::ImageViewType::CUBE
+                        | vk::ImageViewType::TYPE_3D
                 ));
         if !info.flags.is_empty() || !info.p_next.is_null() || !vt_ok {
             return Err(UNSUPPORTED);
         }
         let target = info.image.get()?.binding(d, U::empty())?;
-        let is_depth = vk_fast && info.format == F::D24_UNORM_S8_UINT;
+        if target.volume_depth.is_some() != (info.view_type == vk::ImageViewType::TYPE_3D) {
+            return Err(INVALID);
+        }
+        let is_depth = vk_fast && matches!(info.format, F::D16_UNORM | F::D24_UNORM_S8_UINT);
         let r = info.subresource_range;
-        let aspect_ok = if is_depth {
+        let aspect_ok = if is_depth && info.format == F::D16_UNORM {
+            r.aspect_mask == vk::ImageAspectFlags::DEPTH
+        } else if is_depth {
             let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
             !r.aspect_mask.is_empty() && ds.contains(r.aspect_mask)
         } else {
@@ -253,7 +261,7 @@ unsafe extern "system" fn create_view(
             [0, 1, 2, 3]
         };
         let need_usage = if is_depth {
-            U::DEPTH_STENCIL_ATTACHMENT
+            U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED
         } else {
             U::SAMPLED | U::COLOR_ATTACHMENT
         };
@@ -261,7 +269,12 @@ unsafe extern "system" fn create_view(
             return Err(INVALID);
         }
         if is_depth {
-            depth_format_vk(info.format)?;
+            if target.usage.contains(U::DEPTH_STENCIL_ATTACHMENT) {
+                depth_format_vk(info.format)?;
+            }
+            if info.view_type != vk::ImageViewType::TYPE_2D {
+                return Err(UNSUPPORTED);
+            }
         } else if !target.usage.contains(U::SAMPLED) {
             if vk_fast {
                 color_format_vk(info.format)?;
@@ -292,6 +305,7 @@ unsafe extern "system" fn create_view(
                 layer_count,
                 swizzle,
                 is_depth,
+                aspects: r.aspect_mask,
                 device: d,
                 image: Arc::downgrade(target),
             }),

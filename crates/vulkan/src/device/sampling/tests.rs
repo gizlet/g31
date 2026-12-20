@@ -566,3 +566,18 @@ fn invalid_layouts_sampler_parameters_and_cross_device_handles_never_resolve() {
         }
     }
 }
+
+#[test]
+fn negotiated_volume_sampler_keeps_wrap_w_and_depth_compare() {
+    let info = sampler_info()
+        .address_mode_w(Wrap::MIRRORED_REPEAT)
+        .compare_enable(true)
+        .compare_op(vk::CompareOp::LESS_OR_EQUAL);
+    assert!(Settings::from_info(&info, false).is_err());
+    let settings = Settings::from_info(&info, true).unwrap();
+    assert!(settings.wrap[2] == Wrap::MIRRORED_REPEAT);
+    assert!(settings.compare == Some(vk::CompareOp::LESS_OR_EQUAL));
+    assert!(Settings::from_info(&info.compare_op(vk::CompareOp::from_raw(8)), true).is_err());
+    let plain = Settings::from_info(&info.compare_enable(false), true).unwrap();
+    assert!(plain.compare.is_none());
+}

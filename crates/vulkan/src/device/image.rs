@@ -82,6 +82,8 @@ pub(crate) struct Binding {
     pub(crate) uid: u64,
     pub(crate) generation: AtomicU64,
     pub(crate) array_layers: u32,
+    /// Some(1) remains a 3D image and cannot acquire a 2D view.
+    pub(crate) volume_depth: Option<u32>,
     pub(crate) layer_stride: u64,
     pub(crate) cube_compatible: bool,
     pub(crate) vk_fast: bool,
@@ -135,6 +137,7 @@ pub(super) struct Image {
     bytes: u64,
     mip_levels: u32,
     array_layers: u32,
+    volume_depth: Option<u32>,
     layer_stride: u64,
     cube_compatible: bool,
     vk_fast: bool,
@@ -173,6 +176,7 @@ impl Image {
             stride: u64::from(stride),
             mip_levels: 1,
             array_layers: 1,
+            volume_depth: None,
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: false,
@@ -190,6 +194,7 @@ impl Image {
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
             array_layers: 1,
+            volume_depth: None,
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: false,
@@ -277,6 +282,7 @@ impl Image {
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
             array_layers: self.array_layers,
+            volume_depth: self.volume_depth,
             layer_stride: self.layer_stride,
             cube_compatible: self.cube_compatible,
             vk_fast: self.vk_fast,
@@ -391,6 +397,7 @@ impl Image {
                 info.usage,
                 info.flags,
                 d.max_buffer_size,
+                d.volume_support(),
             )?
         } else {
             properties(
@@ -411,7 +418,7 @@ impl Image {
         if !limits.sample_counts.contains(info.samples)
             || info.mip_levels > limits.max_mip_levels
             || info.array_layers > limits.max_array_layers
-            || depth != 1
+            || !(1..=limits.max_extent.depth).contains(&depth)
             || !(1..=limits.max_extent.width).contains(&width)
             || !(1..=limits.max_extent.height).contains(&height)
             || (cube_compatible && (width != height || info.array_layers < 6))
@@ -429,13 +436,14 @@ impl Image {
         let base = Level::new([width, height], 0, block, info.samples);
         let last = (1..info.mip_levels).fold(base, |level, _| level.next(block));
         let single_layer = last.offset + last.bytes;
-        let layer_stride = if info.array_layers > 1 {
+        let volume_depth = (info.image_type == vk::ImageType::TYPE_3D).then_some(depth);
+        let layer_stride = if info.array_layers > 1 || volume_depth.is_some() {
             single_layer
         } else {
             0
         };
         let mut bytes = single_layer
-            .checked_mul(u64::from(info.array_layers))
+            .checked_mul(u64::from(volume_depth.unwrap_or(info.array_layers)))
             .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
         let mut afbc = false;
         if vk_fast
@@ -475,6 +483,7 @@ impl Image {
             stride: base.stride,
             mip_levels: info.mip_levels,
             array_layers: info.array_layers,
+            volume_depth,
             layer_stride,
             cube_compatible,
             vk_fast,

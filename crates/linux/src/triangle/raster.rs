@@ -349,6 +349,7 @@ fn fourcc(value: u32) -> io::Result<Format> {
         b"AR24" => Ok(Format::Bgra8),
         b"XR24" => Ok(Format::Bgrx8),
         b"RF16" => Ok(Format::Rg16Float),
+        b"Z16 " => Ok(Format::Z16),
         b"Z24X" => Ok(Format::Z24X8),
         _ => Err(invalid("unsupported linear texture FourCC")),
     }
@@ -591,6 +592,7 @@ impl TextureInfo {
                         | Format::Rgbx8
                         | Format::Bgrx8
                         | Format::Rg16Float
+                        | Format::Z16
                         | Format::Z24X8
                 )
             {
@@ -864,7 +866,8 @@ impl Device {
         format: Format,
         srgb: bool,
     ) -> io::Result<SampledImage> {
-        if !(1..=2048).contains(&slices.len()) || matches!(format, Format::Block(_) | Format::Z24X8)
+        if !(1..=2048).contains(&slices.len())
+            || matches!(format, Format::Block(_) | Format::Z16 | Format::Z24X8)
         {
             return Err(invalid("unsupported volume format or depth"));
         }
