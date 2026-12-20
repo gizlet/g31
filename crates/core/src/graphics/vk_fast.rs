@@ -624,6 +624,33 @@ fn target_tex_format(fmt: u32) -> io::Result<(TextureFormat, bool)> {
     }
 }
 
+/// The Vulkan image already contains aligned block rows. Point the v7
+/// descriptor at those same rows, including a possible nonzero base layer.
+/// The image binding supplied the base mip offset but not the layer offset.
+fn block_mips(
+    tex: &abi::BoundTexture,
+) -> io::Result<([g31_linux::LinearMip; abi::MAX_MIPS], usize)> {
+    let count = tex.mip_count as usize;
+    if tex.view_type != abi::VIEW_TYPE_2D
+        || tex.layer_count != 1
+        || !(1..=abi::MAX_MIPS).contains(&count)
+    {
+        return Err(io::ErrorKind::Unsupported.into());
+    }
+    let layer = u64::from(tex.base_layer)
+        .checked_mul(tex.layer_stride)
+        .ok_or(io::ErrorKind::InvalidInput)?;
+    let mut levels = [g31_linux::LinearMip::default(); abi::MAX_MIPS];
+    for (i, level) in levels[..count].iter_mut().enumerate() {
+        level.offset = tex.mip_offsets[i]
+            .checked_add(layer)
+            .and_then(|v| u32::try_from(v).ok())
+            .ok_or(io::ErrorKind::InvalidInput)?;
+        level.row_pitch = tex.mip_pitches[i];
+    }
+    Ok((levels, count))
+}
+
 fn resolve_single_texture(
     device: &Device,
     budget: &Arc<AtomicUsize>,
@@ -709,8 +736,22 @@ fn resolve_single_texture(
     if st.active_writes.iter().any(|w| w.owns(bo)) {
         st.drain_all()?;
     }
-    let (fmt, srgb) = target_tex_format(tex.format)?;
-    let (view, charge) = if matches!(tex.view_type, abi::VIEW_TYPE_2D_ARRAY | abi::VIEW_TYPE_CUBE) {
+    let (view, charge) = if let Some((format @ TextureFormat::Block(_), srgb)) =
+        g31_blocks::vulkan_format(tex.format)
+    {
+        let (levels, count) = block_mips(tex)?;
+        let view = device.sample_mips(
+            bo,
+            [tex.width, tex.height],
+            &levels[..count],
+            format,
+            srgb,
+            sampler,
+            params,
+        )?;
+        (view, None)
+    } else if matches!(tex.view_type, abi::VIEW_TYPE_2D_ARRAY | abi::VIEW_TYPE_CUBE) {
+        let (fmt, srgb) = target_tex_format(tex.format)?;
         let layers = tex.layer_count as usize;
         if !(1..=abi::MAX_MIPS).contains(&layers) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -743,6 +784,7 @@ fn resolve_single_texture(
         )?;
         (img, None)
     } else {
+        let (fmt, srgb) = target_tex_format(tex.format)?;
         let mips = tex.mip_count as usize;
         if !(1..=abi::MAX_MIPS).contains(&mips) {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
@@ -3147,4 +3189,37 @@ pub(super) unsafe extern "C" fn mark_image_afbc(
         StorageLayout::AfbcColor
     });
     0
+}
+
+#[cfg(test)]
+mod block_tests {
+    use super::*;
+    #[test]
+    fn compressed_mips_keep_padding_and_check_the_full_source_span() {
+        let mut t = abi::BoundTexture {
+            width: 17,
+            height: 9,
+            mip_count: 2,
+            base_layer: 1,
+            layer_count: 1,
+            layer_stride: 512,
+            ..Default::default()
+        };
+        t.mip_offsets[..2].copy_from_slice(&[64, 448]);
+        t.mip_pitches[..2].copy_from_slice(&[128, 64]);
+        for token in [147, 148, 151, 152, 157, 158, 183, 184] {
+            let (format, _) = g31_blocks::vulkan_format(token).unwrap();
+            let (levels, n) = block_mips(&t).unwrap();
+            assert_eq!((n, levels[0].offset, levels[1].offset), (2, 576, 960));
+            assert!(g31_linux::validate_mips([17, 9], &levels[..n], format, 1024).is_ok());
+            assert!(g31_linux::validate_mips([17, 9], &levels[..n], format, 1023).is_err());
+        }
+        t.mip_count = 0;
+        assert!(block_mips(&t).is_err());
+        t.mip_count = 1;
+        t.layer_stride = u64::MAX;
+        assert!(block_mips(&t).is_err());
+        t.layer_stride = u64::from(u32::MAX);
+        assert!(block_mips(&t).is_err());
+    }
 }

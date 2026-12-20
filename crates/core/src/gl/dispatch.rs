@@ -989,7 +989,6 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
         unsafe { ctx.uniform_matrix4_ptr(location, count as usize, transpose != 0, data) }
     })
 }
-const EXTENSIONS_STR: &std::ffi::CStr = c"GL_OES_EGL_image GL_OES_packed_depth_stencil GL_OES_standard_derivatives GL_EXT_instanced_arrays GL_EXT_shader_framebuffer_fetch GL_EXT_shader_framebuffer_fetch_non_coherent GL_EXT_copy_image GL_OES_copy_image GL_EXT_blend_func_extended GL_OES_vertex_array_object GL_EXT_map_buffer_range GL_OES_mapbuffer GL_EXT_draw_elements_base_vertex GL_OES_draw_elements_base_vertex GL_EXT_frag_depth GL_EXT_discard_framebuffer GL_EXT_texture_filter_anisotropic";
 const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_OES_EGL_image",
     c"GL_OES_packed_depth_stencil",
@@ -1008,7 +1007,39 @@ const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_EXT_frag_depth",
     c"GL_EXT_discard_framebuffer",
     c"GL_EXT_texture_filter_anisotropic",
+    c"GL_KHR_texture_compression_astc_ldr",
 ];
+
+fn extensions(c: &Binding) -> &'static [&'static CStr] {
+    // All 14 ASTC footprints, including their sRGB variants, share the
+    // same v7 feature bit. Do not advertise a host conversion as native.
+    let astc = g31_linux::BlockFormat::Astc {
+        width: 4,
+        height: 4,
+    };
+    let native = c.client == Client::Es
+        && c.frames.device.as_ref().is_some_and(|d| {
+            [false, true].into_iter().all(|srgb| {
+                let caps = d.info().block_support(astc, srgb);
+                caps.sampled && caps.filterable
+            })
+        });
+    &EXTENSIONS_LIST[..EXTENSIONS_LIST.len() - usize::from(!native)]
+}
+
+fn extension_string(names: &'static [&'static CStr]) -> &'static CStr {
+    // Both glGetString and glGetStringi must enumerate the same names.
+    static STRINGS: [std::sync::OnceLock<std::ffi::CString>; 2] =
+        [const { std::sync::OnceLock::new() }; 2];
+    STRINGS[usize::from(names.len() == EXTENSIONS_LIST.len())].get_or_init(|| {
+        let bytes = names
+            .iter()
+            .map(|s| s.to_bytes())
+            .collect::<Vec<_>>()
+            .join(&b' ');
+        std::ffi::CString::new(bytes).expect("extension names are C strings")
+    })
+}
 
 extern "C" fn get_string(name: u32) -> *const u8 {
     current(|c| match name {
@@ -1026,16 +1057,16 @@ extern "C" fn get_string(name: u32) -> *const u8 {
         }
         .as_ptr()
         .cast()),
-        0x1f03 => Ok(EXTENSIONS_STR.as_ptr().cast()),
+        0x1f03 => Ok(extension_string(extensions(c)).as_ptr().cast()),
         _ => Err(INVALID_ENUM),
     })
 }
 extern "C" fn indexed_string(name: u32, index: u32) -> *const u8 {
-    current(|_| {
+    current(|c| {
         if name != 0x1f03 {
             return Err(INVALID_ENUM);
         }
-        EXTENSIONS_LIST
+        extensions(c)
             .get(index as usize)
             .map(|s| s.as_ptr().cast())
             .ok_or(INVALID_VALUE)
@@ -1051,7 +1082,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
             Client::Es => 1,
             Client::Desktop => 3,
         },
-        0x821d => EXTENSIONS_LIST.len() as i32,
+        0x821d => extensions(c).len() as i32,
         0x86a2 => super::texture::compressed_formats(c.client).count() as i32,
         0x8b8d => c.current() as i32,
         0x8cdf | 0x8824 => 8,
@@ -1257,6 +1288,26 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extension_string_and_indexed_names_match_for_each_texture_profile() {
+        for len in [EXTENSIONS_LIST.len(), EXTENSIONS_LIST.len() - 1] {
+            let names = &EXTENSIONS_LIST[..len];
+            let legacy = extension_string(names);
+            assert!(
+                legacy
+                    .to_bytes()
+                    .split(|&b| b == b' ')
+                    .eq(names.iter().map(|s| s.to_bytes()))
+            );
+            assert_eq!(
+                legacy
+                    .to_bytes()
+                    .ends_with(b"GL_KHR_texture_compression_astc_ldr"),
+                len == EXTENSIONS_LIST.len()
+            );
+        }
+    }
 
     fn attached(vertex: &str, fragment: &str) -> u32 {
         let p = create_program();
