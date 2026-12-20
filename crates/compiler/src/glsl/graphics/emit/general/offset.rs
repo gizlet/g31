@@ -101,3 +101,43 @@ pub(super) fn fold(nodes: &mut [Expr], specs: &[(UniformGuard, bool)]) -> bool {
     }
     changed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn guarded_nonnegative_sums_do_not_fold_overflow_or_another_uniform() {
+        let mut nodes = [
+            Expr::Input(Type::F32, 4),
+            Expr::FloatToInt {
+                input: 0,
+                signed: true,
+            },
+            Expr::Literal(Type::U32, 0),
+            Expr::Literal(Type::U32, LIMIT - 1),
+            Expr::IAdd(1, 3),
+            Expr::FCompare(FloatCmp::SGt, 2, 4),
+            Expr::Literal(Type::U32, LIMIT),
+            Expr::IAdd(1, 6),
+            Expr::FCompare(FloatCmp::SGt, 2, 7),
+            Expr::Input(Type::F32, 5),
+            Expr::FloatToInt {
+                input: 9,
+                signed: true,
+            },
+            Expr::IAdd(1, 10),
+            Expr::FCompare(FloatCmp::SGt, 2, 11),
+        ];
+        let guard = guard(4, 0);
+        assert_eq!(guard.try_eval(-1.), Some(false));
+        assert_eq!(guard.try_eval(LIMIT as f32), Some(true));
+        assert_eq!(guard.try_eval((LIMIT as f32).next_up()), Some(false));
+        assert_eq!(guard.try_eval(f32::NAN), None);
+        assert!(!fold(&mut nodes, &[(guard, false)]));
+        assert!(fold(&mut nodes, &[(guard, true)]));
+        assert!(matches!(nodes[5], Expr::Literal(Type::F32, 0)));
+        assert!(matches!(nodes[8], Expr::FCompare(..)));
+        assert!(matches!(nodes[12], Expr::FCompare(..)));
+    }
+}
