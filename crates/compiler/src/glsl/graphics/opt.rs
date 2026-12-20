@@ -1003,6 +1003,16 @@ impl Builder {
                 self.push(SAdd(a, b), line)
             }
             ISub(a, b) => {
+                // Subtracting a subset of the set bits never borrows. This
+                // also folds x - (x / d) * d after power-of-two lowering.
+                use g31_bifrost::isa::Bitwise as Bw;
+                if let Bitwise(Bw::And, x, m) = self.nodes[b]
+                    && x == a
+                    && let Literal(_, mask) = self.nodes[m]
+                {
+                    let keep = self.push(Literal(Type::U32, !mask), line)?;
+                    return self.push(Bitwise(Bw::And, a, keep), line);
+                }
                 if matches!(self.nodes[b], Literal(_, 0)) {
                     return Some(a);
                 }
@@ -1054,6 +1064,15 @@ impl Builder {
                     let sh = s & 31;
                     if sh == 0 {
                         return Some(a);
+                    }
+                    // Left shift removes every sign-extension bit from a
+                    // matching right shift, leaving just the high-bit mask.
+                    if s < 32
+                        && let Bitwise(Bw::AShr | Bw::Shr, x, y) = self.nodes[a]
+                        && matches!(self.nodes[y], Literal(_, right) if right == s)
+                    {
+                        let keep = self.push(Literal(Type::U32, u32::MAX << sh), line)?;
+                        return self.push(Bitwise(Bw::And, x, keep), line);
                     }
                     if let Bitwise(Bw::And, x, y) = self.nodes[a] {
                         let keep = u32::MAX.wrapping_shl(sh);

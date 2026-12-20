@@ -2270,7 +2270,7 @@ impl<'a> GenEmitter<'a> {
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
-            Expr::Floor(inner)
+            Expr::Floor(inner) | Expr::FloatToInt { input: inner, .. }
                 if self.shader.stage == Stage::Fragment
                     && self.node_reg[inner].is_none()
                     && matches!(
@@ -2293,13 +2293,17 @@ impl<'a> GenEmitter<'a> {
                     },
                 })?;
                 self.free_temp(mask);
-                self.emit(Op::Arithmetic {
-                    dst,
-                    op: Alu::IntegerToFloat {
-                        src: dst,
-                        signed: false,
-                    },
-                })?;
+                // Truncating the nonnegative half-pixel center is exactly the
+                // raw x index. Only floor() needs a floating-point result.
+                if matches!(expr, Expr::Floor(_)) {
+                    self.emit(Op::Arithmetic {
+                        dst,
+                        op: Alu::IntegerToFloat {
+                            src: dst,
+                            signed: false,
+                        },
+                    })?;
+                }
                 self.dec_use(inner);
                 self.bind_node(node, dst);
                 Ok((dst, false))

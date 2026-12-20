@@ -1232,8 +1232,8 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         }
     }
 
-    // 2b2b. Fuse `Bitwise(And, x, 0xFF)` -> consumer `IntegerToFloat { signed: false }(r)`
-    // into `U8ToF32(x)` (`0x3cb88 | s0` on the ADD pipe).
+    // 2b2b. Both signed and unsigned 32-bit conversions of (x & 255)
+    // equal U8ToF32(x), since the mask clears the sign bit.
     for i in 0..ops.len() {
         if ops[i].kind != AluKind::Bitwise(Bitwise::And) {
             continue;
@@ -1250,9 +1250,7 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         };
         let r = ops[i].dst;
         for next in ops.iter_mut().skip(i + 1) {
-            if next.kind == (AluKind::IntegerToFloat { signed: false })
-                && next.srcs[0] == Src::Reg(r)
-            {
+            if matches!(next.kind, AluKind::IntegerToFloat { .. }) && next.srcs[0] == Src::Reg(r) {
                 next.kind = AluKind::U8ToF32;
                 next.srcs[0] = x;
             }
@@ -4871,6 +4869,42 @@ mod tests {
             panic!("expected an ALU instruction");
         };
         inst
+    }
+
+    #[test]
+    fn signed_conversion_of_a_masked_byte_uses_the_unsigned_byte_lane() {
+        for mask in [255, 511] {
+            let mut ops = vec![
+                lower_alu(
+                    5,
+                    Alu::Bitwise {
+                        left: 4,
+                        right: 8,
+                        op: Bitwise::And,
+                    },
+                    Some((8, Src::Lit(mask))),
+                )
+                .unwrap(),
+                lower_alu(
+                    0,
+                    Alu::IntegerToFloat {
+                        src: 5,
+                        signed: true,
+                    },
+                    None,
+                )
+                .unwrap(),
+            ];
+            peephole_block(&mut ops, 1);
+            if mask == 255 {
+                assert_eq!(ops.len(), 1);
+                assert_eq!(ops[0].kind, AluKind::U8ToF32);
+                assert_eq!(ops[0].srcs(), &[Src::Reg(4)]);
+            } else {
+                assert_eq!(ops.len(), 2);
+                assert_eq!(ops[1].kind, AluKind::IntegerToFloat { signed: true });
+            }
+        }
     }
 
     #[test]

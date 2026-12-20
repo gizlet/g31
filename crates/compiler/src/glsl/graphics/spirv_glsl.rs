@@ -2378,6 +2378,30 @@ impl<'a> Emitter<'a> {
                     format!("({a} {sym} {b})")
                 }
             }
+            // SPIR-V logical operations on vectors are component-wise.
+            // GLSL && and || take scalars, including in division guards.
+            166 | 167 if self.m.vec_len(ty_id) > 1 => {
+                let [_, _, lhs, rhs] = w.as_slice() else {
+                    return Err(error(1, "invalid vector logical operands"));
+                };
+                let (a, at) = self.val_expr(*lhs, env)?;
+                let (b, bt) = self.val_expr(*rhs, env)?;
+                let n = self.m.vec_len(ty_id) as usize;
+                if at != ty_id
+                    || bt != ty_id
+                    || n > COMP_CHARS.len()
+                    || !matches!(self.m.types.get(&ty_id), Some(Ty::Vec(t, _))
+                        if matches!(self.m.types.get(t), Some(Ty::Scalar(ScalarTy::Bool))))
+                {
+                    return Err(error(1, "invalid vector logical type"));
+                }
+                let op = if ins.op == 166 { "||" } else { "&&" };
+                let lanes = COMP_CHARS[..n]
+                    .iter()
+                    .map(|ch| format!("(({a}).{ch} {op} ({b}).{ch})"))
+                    .collect::<Vec<_>>();
+                format!("bvec{n}({})", lanes.join(", "))
+            }
             166 => {
                 let (a, _) = self.val_expr(w[2], env)?;
                 let (b, _) = self.val_expr(w[3], env)?;
@@ -2848,4 +2872,44 @@ pub fn link_spirv_general(
             String::new()
         },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_vector_guards_lower_per_component() {
+        let module = SpvModule {
+            stage: Stage::Fragment,
+            glsl450: None,
+            entry_id: 0,
+            types: HashMap::from([(1, Ty::Scalar(ScalarTy::Bool)), (2, Ty::Vec(1, 2))]),
+            globals: Vec::new(),
+            global_by_id: HashMap::new(),
+            decs: HashMap::new(),
+            funcs: HashMap::new(),
+            consts: HashMap::new(),
+        };
+        let env = HashMap::from([
+            (3, Val::Expr("left".into(), 2)),
+            (4, Val::Expr("right".into(), 2)),
+        ]);
+        let mut emitter = Emitter::new(&module).unwrap();
+        for (op, sym) in [(166, "||"), (167, "&&")] {
+            let ins = Insn {
+                op,
+                words: vec![2, 5, 3, 4],
+            };
+            let (_, _, expr) = emitter.emit_value_insn(&ins, &env).unwrap();
+            assert_eq!(
+                expr,
+                format!("bvec2(((left).x {sym} (right).x), ((left).y {sym} (right).y))")
+            );
+            let src = format!(
+                "#version 300 es\nprecision highp float; out vec4 c; void main(){{bvec2 left = bvec2(true,false); bvec2 right = bvec2(false,true); bvec2 result = {expr}; c=vec4(result.x ? 1.0 : 0.0);}}"
+            );
+            super::super::compile_general_shader(Stage::Fragment, &src).unwrap();
+        }
+    }
 }

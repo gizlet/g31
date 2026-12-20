@@ -315,6 +315,62 @@ impl Reader<'_> {
             return Ok((q, r));
         }
         let (a_lo, a_hi) = int_bounds_with(&self.p.nodes, a, 16, &self.loop_tmp_bounds);
+        if let Expr::Literal(Type::U32 | Type::I32, bits) = self.p.nodes[b]
+            && (bits as i32).unsigned_abs().is_power_of_two()
+        {
+            use g31_bifrost::isa::FloatCmp;
+            // Arithmetic shift rounds down. Bias negative dividends by |b|-1
+            // to truncate toward zero, then remove the same bias from the
+            // low bits to recover the signed remainder, including at i32::MIN.
+            let divisor = bits as i32;
+            let d = divisor.unsigned_abs();
+            let zero = self.p.push(Expr::Literal(Type::U32, 0), line)?;
+            if d == 1 {
+                let q = if divisor < 0 {
+                    self.p.push(Expr::ISub(zero, a), line)?
+                } else {
+                    a
+                };
+                return Ok((q, zero));
+            }
+            let mask = self.p.push(Expr::Literal(Type::U32, d - 1), line)?;
+            let shift = self
+                .p
+                .push(Expr::Literal(Type::U32, d.trailing_zeros()), line)?;
+            let bias = if a_lo >= 0 {
+                zero
+            } else if a_hi < 0 {
+                mask
+            } else {
+                let negative = self.p.push(Expr::FCompare(FloatCmp::SGt, zero, a), line)?;
+                self.p.push(
+                    Expr::FSelect {
+                        cond: negative,
+                        yes: mask,
+                        no: zero,
+                    },
+                    line,
+                )?
+            };
+            let n = if bias == zero {
+                a
+            } else {
+                self.p.push(Expr::IAdd(a, bias), line)?
+            };
+            let q = self.p.push(Expr::Bitwise(Bitwise::AShr, n, shift), line)?;
+            let q = if divisor < 0 {
+                self.p.push(Expr::ISub(zero, q), line)?
+            } else {
+                q
+            };
+            let low = self.p.push(Expr::Bitwise(Bitwise::And, n, mask), line)?;
+            let r = if bias == zero {
+                low
+            } else {
+                self.p.push(Expr::ISub(low, bias), line)?
+            };
+            return Ok((q, r));
+        }
         let (b_lo, _) = int_bounds_with(&self.p.nodes, b, 16, &self.loop_tmp_bounds);
         if 0 <= a_lo
             && let Expr::Literal(_, bw) = self.p.nodes[b]
@@ -591,6 +647,11 @@ pub(super) fn float_bounds_with(
             let v = f64::from(f32::from_bits(bits));
             if v.is_nan() { ANY } else { (v, v) }
         }
+        // v7 r59 carries two unsigned 16-bit pixel indices. The window
+        // transform adds 0.5 or reflects Y as height - 0.5 - index. An
+        // odd-height target may have a helper lane one row past its edge.
+        Expr::Input(Type::F32, super::general::GENERAL_FRAG_COORD_X) => (0.5, 65535.5),
+        Expr::Input(Type::F32, super::general::GENERAL_FRAG_COORD_Y) => (-0.5, 65535.5),
         Expr::FCompare(..) => (0.0, 1.0),
         Expr::IntegerToFloat { input, signed } => {
             let (il, ih) = int_bounds_with(nodes, input, d, hints);
@@ -842,5 +903,88 @@ pub(super) fn int_bounds_with(
             (yl.min(nl), yh.max(nh))
         }
         _ => (MIN, MAX),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graphics::{Stage, compile_general_shader};
+    use g31_bifrost::isa::FloatCmp;
+
+    #[test]
+    fn signed_power_of_two_divmod_preserves_bits_after_optimization() {
+        // Read raw integer inputs immediately before conversion to float. This
+        // catches low-bit errors at magnitudes that f32 cannot distinguish.
+        for shift in 0..32 {
+            for d in [1i32.wrapping_shl(shift), (-1i32).wrapping_shl(shift)] {
+                let lit = if d == i32::MIN {
+                    "(-2147483647 - 1)".to_string()
+                } else {
+                    format!("({d})")
+                };
+                let src = format!(
+                    "#version 300 es\nprecision highp float; precision highp int; uniform int x; out vec4 c; void main(){{ int q = x / {lit}; c=vec4(float(q),float(x % {lit}),float(x - q * {lit}),1.0); }}"
+                );
+                let mut shader = compile_general_shader(Stage::Fragment, &src).unwrap();
+                shader.enable_fast_opt();
+                let shader = super::super::opt::optimize(&shader).unwrap();
+                let roots = shader.outputs.entries[0].value.unwrap().idx;
+                for a in [
+                    i32::MIN,
+                    i32::MIN + 1,
+                    -257,
+                    -256,
+                    -255,
+                    -1,
+                    0,
+                    1,
+                    255,
+                    256,
+                    257,
+                    d.wrapping_sub(1),
+                    d,
+                    d.wrapping_add(1),
+                    i32::MAX,
+                ] {
+                    let mut values = Vec::new();
+                    for &e in &shader.nodes {
+                        let raw = |i: usize| match values[i] {
+                            Expr::Literal(_, w) => w,
+                            _ => panic!("unfolded operation"),
+                        };
+                        let v = match e.fold(&values) {
+                            Expr::Input(t, _) => Expr::Literal(t, a as u32),
+                            Expr::FCompare(FloatCmp::SGt, x, y) => Expr::Literal(
+                                Type::F32,
+                                if (raw(x) as i32) > (raw(y) as i32) {
+                                    1f32.to_bits()
+                                } else {
+                                    0
+                                },
+                            ),
+                            Expr::FSelect { cond, yes, no } => {
+                                values[if raw(cond) != 0 { yes } else { no }]
+                            }
+                            Expr::IntegerToFloat {
+                                input,
+                                signed: true,
+                            } => values[input],
+                            Expr::ToSigned(i) | Expr::ToUnsigned(i) => values[i],
+                            lit @ Expr::Literal(..) => lit,
+                            other => panic!("unexpected {other:?} for divisor {d}"),
+                        };
+                        values.push(v);
+                    }
+                    let rem = a.wrapping_rem(d);
+                    for (i, want) in [a.wrapping_div(d), rem, rem].into_iter().enumerate() {
+                        let Expr::Literal(_, got) = values[roots[i]] else {
+                            unreachable!()
+                        };
+                        assert_eq!(got as i32, want, "{a} / {d} lane {i}");
+                    }
+                }
+            }
+        }
     }
 }
