@@ -112,6 +112,9 @@ impl DepthState {
         self.stencil_dirty
             .load(std::sync::atomic::Ordering::Acquire)
     }
+    fn stencil_known_zero(&self) -> bool {
+        !self.is_stencil_dirty() && self.uniform_clear().is_none_or(|(_, s)| s == 0)
+    }
     pub(super) fn set_stencil_dirty(&self, dirty: bool) {
         self.stencil_dirty
             .store(dirty, std::sync::atomic::Ordering::Release);
@@ -856,6 +859,14 @@ impl Frame {
         {
             return Err(INVALID_FRAMEBUFFER);
         }
+        // Stencil can be written by indirect and geometry draws too. Never
+        // infer its contents from a later depth-only view of this storage.
+        if extent.1 != 0
+            && self.stencil.is_some()
+            && let Some(z) = &depth
+        {
+            z.initialized.set_stencil_dirty(true);
+        }
         Ok(Output { colors, depth })
     }
 }
@@ -906,6 +917,24 @@ pub(super) struct Bindings {
 impl Bindings {
     pub(super) fn default_bound(&self) -> bool {
         self.draw == 0
+    }
+    /// A depth-only attachment may hide the stencil bytes of a shared
+    /// D24S8 renderbuffer. A full depth clear can also write zero there
+    /// only while this exact storage generation is known to contain zero.
+    pub(super) fn hidden_msaa_stencil_clean(&self) -> bool {
+        let Ok(frame) = self.frame(DRAW) else {
+            return false;
+        };
+        let (Some(Attachment::Buffer(rbo)), None) = (&frame.depth, &frame.stencil) else {
+            return false;
+        };
+        let rb = lock(rbo);
+        rb.format == D24S8
+            && rb.samples == 4
+            && rb
+                .plane
+                .as_ref()
+                .is_some_and(|z| !z.buffer.is_imported() && z.initialized.stencil_known_zero())
     }
     pub(super) fn stencil_clean(&self) -> bool {
         if self.draw == 0 {
@@ -1537,10 +1566,10 @@ unsafe fn invalidate_inner(
             }
         }
         if sub.is_none() && target != READ {
-            if discard_stencil {
+            let (has_d, has_s) = c.frames.aspects();
+            if has_s && discard_stencil {
                 c.frames.set_stencil_dirty(false);
             }
-            let (has_d, has_s) = c.frames.aspects();
             if (has_d || has_s) && (!has_d || discard_depth) && (!has_s || discard_stencil) {
                 c.inputs.discard_zs = true;
             }
@@ -1623,6 +1652,20 @@ mod tests {
                 (t.destroy)(self.0)
             }
         }
+    }
+    #[test]
+    fn hidden_stencil_reset_needs_a_known_zero_value() {
+        let z = DepthState::new(false);
+        assert!(z.stencil_known_zero());
+        z.set_uniform_clear(0.25, 3);
+        assert!(!z.stencil_known_zero());
+        z.set_uniform_clear(0.75, 0);
+        z.set_stencil_dirty(true);
+        z.set_materialized();
+        assert!(!z.stencil_known_zero());
+        z.set_stencil_dirty(false);
+        assert!(z.stencil_known_zero());
+        assert!(!DepthState::new(true).stencil_known_zero());
     }
     #[test]
     fn packed_storage_does_not_enable_the_missing_aspect() {

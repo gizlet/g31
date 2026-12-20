@@ -473,7 +473,12 @@ pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>)
         issued += copy.targets.len();
     }
     if let Some(depth) = &groups[1] {
-        depth.targets[0].initialized.set_materialized();
+        let state = &depth.targets[0].initialized;
+        if depth.channels & 8 != 0 {
+            // CopyImage can update a renderbuffer with no current draw FBO.
+            state.set_stencil_dirty(true);
+        }
+        state.set_materialized();
     }
     for write in writes {
         write.complete();

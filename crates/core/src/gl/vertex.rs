@@ -2183,13 +2183,14 @@ pub(super) fn clear_bound(
     // FBO), clearing COLOR | DEPTH is bit-identical to resetting D24S8 with
     // stencil = 0. And clearing COLOR alone at the start of a pass can always
     // use hardware FBD ColorLoad::Clear while preserving Z/S state.
-    let clean_stencil = zs
-        && depth
-        && stencil
-        && c.frames.stencil_clean()
+    let clean_stencil = depth
         && mask == (0x4000 | 0x100)
         && state.valid_zs_clear(mask)
-        && c.frames.full_zs_view();
+        && if stencil {
+            c.frames.stencil_clean() && c.frames.full_zs_view()
+        } else {
+            c.frames.hidden_msaa_stencil_clean()
+        };
     let color_only_fresh =
         zs && mask == 0x4000 && c.inputs.pending.is_empty() && c.inputs.clears.is_empty();
     if mask & 0x4000 != 0
@@ -2205,9 +2206,8 @@ pub(super) fn clear_bound(
         && state.full_clear(c.frames.all_slots())
         && !c.inputs.observed()
         && (!zs
-            || (mask == aspects || clean_stencil)
-                && state.valid_zs_clear(mask)
-                && c.frames.full_zs_view())
+            || clean_stencil
+            || mask == aspects && state.valid_zs_clear(mask) && c.frames.full_zs_view())
     {
         c.inputs.clear = Some(color);
         c.inputs.load_dirty = true;
