@@ -12,6 +12,7 @@
 //! 5. Reachability-based dead-code elimination and node compaction.
 use super::*;
 mod byte_select;
+pub(super) mod pixel;
 #[cfg(test)]
 mod selector_tests;
 mod shifted;

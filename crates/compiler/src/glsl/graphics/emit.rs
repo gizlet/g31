@@ -24,6 +24,8 @@ pub use polygon::PolygonProgram;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GuardInput {
     Raw,
+    /// Positive float word ordering tests |offset| against a finite bound.
+    Magnitude,
     /// An exact +1.0 permits substituting the entire scalar push lane.
     UnitScale,
     /// GLSL int/uint conversion, optionally after a constant FP32 add.
@@ -55,6 +57,7 @@ impl UniformGuard {
     pub fn try_eval(self, val: f32) -> Option<bool> {
         let bits = match self.input {
             GuardInput::Raw | GuardInput::UnitScale => val.to_bits(),
+            GuardInput::Magnitude => val.to_bits() & 0x7fff_ffff,
             GuardInput::Truncate { signed, bias_bits } => {
                 let bias = f32::from_bits(bias_bits);
                 let sum = val + bias;

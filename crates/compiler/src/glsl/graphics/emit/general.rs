@@ -5510,6 +5510,11 @@ fn detect_uniform_guards(
             rhs_on_left: false,
         });
     }
+    // Existing texture variants take priority, including the dedicated
+    // single-guard unit-scale path.
+    if guards.len() < 6 && !matches!(guards.as_slice(),[g] if g.input == GuardInput::UnitScale) {
+        crate::glsl::graphics::opt::pixel::detect(fragment, fs_live, word_of_slot, &mut guards);
+    }
     guards
 }
 
@@ -5764,6 +5769,7 @@ pub(super) fn link_general(
             }
         }
         sub_any |= offset::fold(&mut fs_mut.nodes, guard_specs);
+        sub_any |= crate::glsl::graphics::opt::pixel::fold(fs_mut, guard_specs);
         if sub_any {
             opt_fs2 = crate::glsl::graphics::opt::optimize(fs_mut);
             opt_fs2.as_ref().unwrap_or(fs_mut)
