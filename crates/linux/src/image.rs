@@ -14,6 +14,7 @@ use std::io;
 pub(super) mod indirect;
 #[cfg(test)]
 mod tests;
+mod vector;
 
 /// One linear four-byte-per-pixel view. The first byte and row pitch
 /// are byte counts. Each command chooses shared read or exclusive write
