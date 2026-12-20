@@ -2,6 +2,8 @@
 //! thread observes sync_file results even if nobody waits or submits again.
 use super::{Buffer, Device, Render, drm, invalid, memory, next_id, unsupported};
 use g31_execution::{CheckedChain, Mapping};
+#[cfg(not(target_os = "linux"))]
+use std::io::Write;
 use std::{
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
@@ -12,11 +14,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
-#[cfg(not(target_os = "linux"))]
-use std::{
-    io::{Read, Write},
-    os::unix::net::UnixStream,
-};
+#[cfg(any(test, not(target_os = "linux")))]
+use std::{io::Read, os::unix::net::UnixStream};
 
 const MAX_PENDING: usize = 128;
 const SYNC_FILE: u32 = 1;
