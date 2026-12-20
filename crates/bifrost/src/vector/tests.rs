@@ -1,0 +1,237 @@
+use super::{Op::*, Space::*, *};
+use crate::{JobHeader, JobType};
+
+fn launch<'a>() -> Launch<'a> {
+    Launch {
+        job: 0x3000000,
+        code: 0x4000000,
+        storage: Span {
+            va: 0x5000000,
+            bytes: 4096,
+        },
+        image: None,
+        wls: 0,
+        words: &[],
+    }
+}
+fn consumer() -> Kernel {
+    Kernel::new(
+        [4, 2],
+        8,
+        &[
+            X,
+            Y,
+            Literal(12),
+            Mul(1, 2),
+            Add(0, 3),
+            Load(Storage, 4, 0),
+            Load(Storage, 4, 1),
+            Load(Storage, 4, 2),
+            Load(Storage, 4, 3),
+            LocalX,
+            LocalY,
+            Literal(4),
+            Mul(10, 11),
+            Add(9, 12),
+            Store(Shared, 13, [5, 6, 7, 8]),
+            Barrier,
+            Literal(3),
+            Xor(13, 16),
+            Load(Shared, 17, 1),
+            FAdd(5, 18),
+            Image([19, 6, 7, 8]),
+        ],
+    )
+    .unwrap()
+}
+fn image() -> Target {
+    Target {
+        gpu: 0x6000000,
+        bytes: 6 * 64,
+        stride: 64,
+        size: [12, 6],
+    }
+}
+fn u32at(job: &[u8], i: usize) -> u32 {
+    u32::from_le_bytes(job[i..i + 4].try_into().unwrap())
+}
+fn headers(k: &Kernel) -> Vec<(u32, u128)> {
+    let bytes = k.code();
+    let mut ops = vec![];
+    let mut i = 0;
+    while i < bytes.len() - isa::PREFETCH_PADDING {
+        let bits = u128::from_le_bytes(bytes[i..i + 16].try_into().unwrap());
+        let add = (((bits >> 66) & 0x1ffff) | ((bits & 7) << 17)) as u32;
+        ops.push((add, bits >> 83));
+        i += if bits & 0x40 != 0 { 16 } else { 32 };
+    }
+    assert_eq!(bytes[i..], [0; isa::PREFETCH_PADDING]);
+    for pair in ops.windows(2) {
+        assert_eq!(pair[0].1 >> 40, (pair[1].1 >> 35) & 31);
+    }
+    assert_eq!(ops.last().unwrap().1 >> 35, 6);
+    assert_eq!(ops.last().unwrap().1 & (0x3f << 11), 0);
+    ops
+}
+
+#[test]
+fn two_dimensional_vector_store_preserves_uniform_and_proves_range() {
+    let k = Kernel::new(
+        [8, 8],
+        0,
+        &[
+            X,
+            Y,
+            Literal(24),
+            Mul(1, 2),
+            Add(3, 0),
+            ToFloat(0),
+            Input(2),
+            FMul(5, 6),
+            Store(Storage, 4, [7, 6, 5, 5]),
+        ],
+    )
+    .unwrap();
+    let grid = Grid::new([3, 2], [8, 8]).unwrap();
+    let plan = k.plan(grid, 3, 8).unwrap();
+    assert_eq!(plan.storage_bytes(), 24 * 16 * 16);
+    assert_eq!(plan.wls_bytes(), 0);
+    assert!(!k.reads_storage());
+    let mut a = launch();
+    assert!(plan.encode(a).is_err());
+    let words = [0, 0, 1f32.to_bits()];
+    a.words = &words;
+    assert_eq!(plan.encode(a), Err(Error::InvalidAddress));
+    a.storage.bytes = plan.storage_bytes();
+    let job = plan.encode(a).unwrap();
+    assert_eq!(JobHeader::decode(&job).unwrap().kind, JobType::Compute);
+    assert_eq!(u32at(&job, 32), 7 | 7 << 3 | 2 << 6 | 1 << 8);
+    assert_eq!(u32at(&job, 240), 5 << 15 | 0x3080);
+    assert_eq!(u32at(&job, 260), 31);
+    assert_eq!(u32at(&job, 320), a.storage.va as u32);
+    assert_eq!(u32at(&job, 328 + 4 * 6), 1f32.to_bits());
+    assert_eq!(headers(&k).last().unwrap().0, 0x61268);
+    a.storage.bytes -= 1;
+    assert_eq!(plan.encode(a), Err(Error::InvalidAddress));
+}
+
+#[test]
+fn shared_exchange_uses_physical_cores_and_waits_for_slot_seven() {
+    let k = consumer();
+    let plan = k
+        .plan(Grid::new([3, 3], [4, 2]).unwrap(), 0b101, 5)
+        .unwrap();
+    assert_eq!(plan.storage_bytes(), 12 * 6 * 16);
+    assert_eq!(plan.wls_bytes(), 3 * 8 * 128);
+    let a = Launch {
+        image: Some(image()),
+        wls: 0x7000000,
+        ..launch()
+    };
+    let job = plan.encode(a).unwrap();
+    assert_eq!(u32at(&job, 208), 1 << 11);
+    assert_eq!(u32at(&job, 260), 3 | 8 << 8);
+    assert_eq!(u32at(&job, 272), a.wls as u32);
+    assert_eq!(u32at(&job, 328), image().gpu as u32);
+    assert_eq!(u32at(&job, 336), 64);
+    let ops = headers(&k);
+    let mut messages = vec![];
+    for (i, &(add, h)) in ops.iter().enumerate() {
+        if (h >> 35) & 31 == 0 {
+            continue;
+        }
+        messages.push(add);
+        if add == 0xd7874 {
+            assert_eq!(ops[i - 1].1 >> 24 & 255, 0x3f);
+            assert_eq!(h >> 32 & 7, 7);
+            assert_eq!(h >> 24 & 255, 0x80);
+        }
+    }
+    assert_eq!(
+        messages,
+        [
+            0x612a0, 0xd7874, 0x61068, 0x612a0, 0xd7874, 0x610a0, 0x62c68
+        ]
+    );
+    for bad in [
+        Launch {
+            wls: a.storage.va,
+            ..a
+        },
+        Launch { wls: a.job, ..a },
+        Launch { wls: 1, ..a },
+        Launch { image: None, ..a },
+        Launch {
+            image: Some(Target {
+                gpu: a.wls,
+                ..image()
+            }),
+            ..a
+        },
+        Launch {
+            image: Some(Target {
+                size: [11, 6],
+                ..image()
+            }),
+            ..a
+        },
+        Launch {
+            image: Some(Target {
+                stride: 44,
+                ..image()
+            }),
+            ..a
+        },
+        Launch {
+            image: Some(Target {
+                bytes: 5 * 64 + 47,
+                ..image()
+            }),
+            ..a
+        },
+        Launch {
+            code: 0x4fffff0,
+            ..a
+        },
+        Launch {
+            storage: Span {
+                va: a.job,
+                bytes: 4096,
+            },
+            ..a
+        },
+    ] {
+        assert!(plan.encode(bad).is_err());
+    }
+}
+
+#[test]
+fn unbounded_addresses_and_invalid_dependencies_fail_closed() {
+    for ops in [
+        &[X, Add(0, 1), Store(Storage, 0, [1; 4])][..],
+        &[X, Rem(0, 0), Store(Storage, 1, [0; 4])],
+        &[X, Load(Storage, 0, 4), Image([1; 4])],
+        &[X, Barrier, Store(Storage, 0, [1; 4])],
+        &[X, Store(Storage, 0, [0; 4]), Y],
+        &[X, Store(Shared, 0, [0; 4]), Store(Storage, 0, [0; 4])],
+    ] {
+        assert!(Kernel::new([1; 2], 0, ops).is_err());
+    }
+    let g = Grid::new([2; 2], [2; 2]).unwrap();
+    let k = Kernel::new([2; 2], 0, &[Input(0), Store(Storage, 0, [0; 4])]).unwrap();
+    assert_eq!(k.storage_bytes(g), Err(Error::InvalidAddress));
+    let k = Kernel::new(
+        [2; 2],
+        0,
+        &[Input(0), Rem(0, 37), Store(Storage, 1, [0; 4])],
+    )
+    .unwrap();
+    assert_eq!(k.storage_bytes(g), Ok(37 * 16));
+    let k = Kernel::new(
+        [2; 2],
+        2,
+        &[X, Load(Shared, 0, 2), Store(Storage, 0, [1; 4])],
+    )
+    .unwrap();
+    assert_eq!(k.storage_bytes(g), Err(Error::InvalidScratch));
+}

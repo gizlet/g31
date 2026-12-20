@@ -84,7 +84,7 @@ impl Grid {
         }
         Ok(n)
     }
-    fn encode(self, b: &mut [u8; COMPUTE_BYTES]) {
+    pub(crate) fn encode(self, b: &mut [u8; COMPUTE_BYTES]) {
         // V7 Invocation packs local and group XYZ in that order. Both Z
         // counts equal one, so they take zero bits. JM task split follows
         // pan_jm.c and differs from the workgroup X bit position.
@@ -118,7 +118,7 @@ pub struct Target {
     pub stride: u32,
 }
 impl Target {
-    fn span(self, grid: Grid) -> Result<Span, Error> {
+    pub(crate) fn span(self, grid: Grid) -> Result<Span, Error> {
         size_ok(self.size)?;
         if !self.stride.is_multiple_of(4) || self.stride < self.size[0] * 4 {
             return Err(Error::InvalidStride);

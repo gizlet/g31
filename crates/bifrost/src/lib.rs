@@ -38,6 +38,7 @@ pub mod texture;
 mod tile;
 mod transfer;
 pub mod triangle;
+pub mod vector;
 pub mod visibility;
 pub mod word;
 pub mod workgroup;
