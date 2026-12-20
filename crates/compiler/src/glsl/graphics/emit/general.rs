@@ -5297,6 +5297,34 @@ fn zero_bias_guard(slot: u8, word: u16) -> UniformGuard {
     }
 }
 
+// A shared scale used for both division and multiple products is worth
+// one variant bit. Keep the general program for every other value.
+fn unit_scale(nodes: &[Expr], live: &[bool]) -> Option<u8> {
+    let mut divisors = 0u64;
+    let mut products = 0u64;
+    let mut repeated = 0u64;
+    let bit = |i: usize| match nodes[i] {
+        Expr::Input(Type::F32, slot @ 4..=59) => 1u64 << slot,
+        _ => 0,
+    };
+    for (&e, &used) in nodes.iter().zip(live) {
+        if !used {
+            continue;
+        }
+        match e {
+            Expr::Reciprocal(a) => divisors |= bit(a),
+            Expr::FMul(a, b) | Expr::Fma(a, b, _) | Expr::FNma(a, b, _) => {
+                let mask = bit(a) | bit(b);
+                repeated |= products & mask;
+                products |= mask;
+            }
+            _ => (),
+        }
+    }
+    let eligible = divisors & repeated;
+    (eligible != 0).then(|| eligible.trailing_zeros() as u8)
+}
+
 fn detect_uniform_guards(
     fragment: &Shader<'_>,
     fs_live: &[bool],
@@ -5467,6 +5495,20 @@ fn detect_uniform_guards(
         if !guards.contains(&guard) {
             guards.push(guard);
         }
+    }
+    if guards.is_empty()
+        && !fragment.lookups.is_empty()
+        && let Some(slot) = unit_scale(&fragment.nodes, fs_live)
+        && let Some(word) = word_of_slot(slot)
+    {
+        guards.push(UniformGuard {
+            word,
+            slot,
+            input: GuardInput::UnitScale,
+            cmp: g31_bifrost::isa::FloatCmp::Eq as u8,
+            rhs_bits: 1.0f32.to_bits(),
+            rhs_on_left: false,
+        });
     }
     guards
 }
@@ -5709,6 +5751,16 @@ pub(super) fn link_general(
             {
                 lk.kind = lookups::LookupKind::Sample2D;
                 sub_any = true;
+            }
+        }
+        if let [(g, true)] = guard_specs.as_slice()
+            && g.input == GuardInput::UnitScale
+        {
+            for e in &mut fs_mut.nodes {
+                if *e == Expr::Input(Type::F32, g.slot) {
+                    *e = Expr::Literal(Type::F32, 1.0f32.to_bits());
+                    sub_any = true;
+                }
             }
         }
         sub_any |= offset::fold(&mut fs_mut.nodes, guard_specs);

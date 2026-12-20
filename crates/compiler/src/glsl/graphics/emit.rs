@@ -24,6 +24,8 @@ pub use polygon::PolygonProgram;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum GuardInput {
     Raw,
+    /// An exact +1.0 permits substituting the entire scalar push lane.
+    UnitScale,
     /// GLSL int/uint conversion, optionally after a constant FP32 add.
     Truncate {
         signed: bool,
@@ -52,7 +54,7 @@ impl UniformGuard {
     /// out-of-range conversions and rounding-sensitive additions.
     pub fn try_eval(self, val: f32) -> Option<bool> {
         let bits = match self.input {
-            GuardInput::Raw => val.to_bits(),
+            GuardInput::Raw | GuardInput::UnitScale => val.to_bits(),
             GuardInput::Truncate { signed, bias_bits } => {
                 let bias = f32::from_bits(bias_bits);
                 let sum = val + bias;

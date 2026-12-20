@@ -113,3 +113,61 @@ fn only_exact_zero_bias_can_use_implicit_texture_preload() {
         assert!(link(&vs, &fs).unwrap().uniform_guards().is_empty());
     }
 }
+
+#[test]
+fn unit_scale_reuses_only_an_exact_positive_one_and_preserves_the_other_lanes() {
+    let v = "#version 310 es\nin vec4 p; in vec2 xy; out vec2 uv;
+        void main(){ gl_Position = p; uv = xy; }";
+    let f = "#version 310 es\nprecision highp float;
+        uniform sampler2D image; uniform vec4 controls;
+        in vec2 uv; out vec4 result;
+        void main(){ vec2 x = floor(uv * 8.0);
+          vec2 lo = floor(x / controls.z);
+          vec2 at = lo * controls.z + vec2(0.25, 0.375);
+          result = texture(image, (at + controls.xy) * 0.125) * controls.w;
+        }";
+    let vs = compile_general_shader(Stage::Vertex, v).unwrap();
+    let mut fs = compile_general_shader(Stage::Fragment, f).unwrap();
+    let original = link(&vs, &fs).unwrap();
+    let [g] = original.uniform_guards() else {
+        panic!("expected one scale guard")
+    };
+    assert_eq!(g.word, 2);
+    for scale in [
+        1.0f32,
+        1.0f32.next_up(),
+        1.0f32.next_down(),
+        -1.0,
+        0.0,
+        -0.0,
+        f32::INFINITY,
+        f32::NAN,
+    ] {
+        let exact = scale == 1.0;
+        assert_eq!(g.try_eval(scale), Some(exact));
+        fs.set_guard_outcomes(&[*g], u8::from(exact));
+        let linked = link(&vs, &fs).unwrap();
+        assert!(linked.uniform_guards().is_empty());
+        assert_eq!(linked.uniforms(), original.uniforms());
+        assert_eq!(linked.sampler_count(), 1);
+        let words = linked
+            .push(Stage::Fragment, [64; 2], &[0.125, 0.75, scale, 0.875])
+            .unwrap();
+        for other in [0.125f32, 0.75, 0.875] {
+            assert!(words.contains(&other.to_bits()));
+        }
+        if exact {
+            assert!(linked.fragment_tuples() < original.fragment_tuples());
+        } else {
+            assert_eq!(linked.code(), original.code());
+            assert_eq!(linked.fragment_config(), original.fragment_config());
+        }
+    }
+    for alt in [
+        f.replace("x / controls.z", "x * controls.z"),
+        f.replace("lo * controls.z", "lo * controls.w"),
+    ] {
+        let fs = compile_general_shader(Stage::Fragment, &alt).unwrap();
+        assert!(link(&vs, &fs).unwrap().uniform_guards().is_empty());
+    }
+}

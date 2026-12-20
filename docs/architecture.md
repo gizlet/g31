@@ -463,6 +463,13 @@ issue independent volume, array or comparison samples before their results
 are consumed. The dependency analysis includes the layer, Z and reference
 operands as well as XY.
 
+A textured fragment program without other guards can use a single
+specialization bit for a scalar FP32 uniform used as a divisor and in at
+least two products. Only an exact value of positive one replaces that lane
+with a literal before the ordinary optimizer runs. Adjacent floats, signed
+zeros, negative values, infinities and NaNs keep the general path. Other
+lanes, the external uniform layout and the sampler bindings remain live.
+
 ### Returning to a private depth attachment
 
 Paired mode can keep one [depth pass](../crates/core/src/gl/vertex/handoff/continuation.rs)
