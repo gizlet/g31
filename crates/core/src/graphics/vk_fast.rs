@@ -1346,66 +1346,25 @@ fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
     })
 }
 
-fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
-    let mut xs = [0.0f32; 2];
-    let mut xn = 0usize;
-    let mut ys = [0.0f32; 2];
-    let mut yn = 0usize;
-    let eps = 1e-4f32;
-    for tri in &tris {
-        for &[x, y] in tri {
-            if !x.is_finite() || !y.is_finite() {
+// Dropping LOAD requires coverage of the entire surface. Two triangles may
+// have the right total area and include all four corners while still sharing
+// a side instead of a diagonal. A near-corner epsilon can also expose pixels
+// on large framebuffers. Keep LOAD unless both triangles use exact corners.
+fn two_tris_cover_unit_square(tris: XyPair) -> bool {
+    let mut masks = [0u8; 2];
+    for (mask, tri) in masks.iter_mut().zip(tris) {
+        for [x, y] in tri {
+            if x.abs() != 1.0 || y.abs() != 1.0 {
                 return false;
             }
-            if !xs[..xn].iter().any(|&v| (v - x).abs() <= eps) {
-                if xn >= 2 {
-                    return false;
-                }
-                xs[xn] = x;
-                xn += 1;
-            }
-            if !ys[..yn].iter().any(|&v| (v - y).abs() <= eps) {
-                if yn >= 2 {
-                    return false;
-                }
-                ys[yn] = y;
-                yn += 1;
-            }
+            let corner = u8::from(x > 0.) | (u8::from(y > 0.) << 1);
+            *mask |= 1 << corner;
+        }
+        if mask.count_ones() != 3 {
+            return false;
         }
     }
-    if xn != 2 || yn != 2 {
-        return false;
-    }
-    let (x0, x1) = if xs[0] < xs[1] {
-        (xs[0], xs[1])
-    } else {
-        (xs[1], xs[0])
-    };
-    let (y0, y1) = if ys[0] < ys[1] {
-        (ys[0], ys[1])
-    } else {
-        (ys[1], ys[0])
-    };
-    if x0 > -1.0 + eps || x1 < 1.0 - eps || y0 > -1.0 + eps || y1 < 1.0 - eps {
-        return false;
-    }
-    let area = |t: [[f32; 2]; 3]| -> f32 {
-        0.5 * ((t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
-            - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]))
-            .abs()
-    };
-    let a0 = area(tris[0]);
-    let a1 = area(tris[1]);
-    let rect_area = (x1 - x0) * (y1 - y0);
-    if a0 <= eps || a1 <= eps || ((a0 + a1) - rect_area).abs() > eps * rect_area.max(1.0) {
-        return false;
-    }
-    let corners = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    corners.iter().all(|c| {
-        tris.iter()
-            .flatten()
-            .any(|p| (p[0] - c[0]).abs() <= eps && (p[1] - c[1]).abs() <= eps)
-    })
+    matches!(masks[0] & masks[1], 0b1001 | 0b0110)
 }
 
 fn build_uniforms(
@@ -2279,7 +2238,11 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     let Some(aff) = prog.affine_pos2d() else {
         return false;
     };
-    if !aff.z_in_clip(&first.uniforms) {
+    if !aff
+        .z
+        .eval(&first.uniforms)
+        .is_some_and(|z| (z * aff.inv_w).abs() <= 1.)
+    {
         return false;
     }
     let mut out = [[[0.0f32; 2]; 3]; 2];

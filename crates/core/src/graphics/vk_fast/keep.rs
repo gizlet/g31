@@ -238,6 +238,19 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_replacement_needs_an_exact_shared_diagonal() {
+        use super::super::two_tris_cover_unit_square as covers;
+        let [a, b, c, d] = [[-1., -1.], [1., -1.], [1., 1.], [-1., 1.]];
+        assert!(covers([[a, b, c], [c, d, a]]));
+        assert!(covers([[b, a, d], [b, d, c]]));
+        assert!(!covers([[a, b, c], [a, b, d]]));
+        assert!(!covers([[a, b, c], [a, a, d]]));
+        assert!(!covers([[a, b, c], [a, b, c]]));
+        assert!(!covers([[a, b, c], [a, c, [-0.99992, 1.]]]));
+        assert!(!covers([[a, b, c], [a, c, [f32::NAN, 1.]]]));
+    }
+
+    #[test]
     fn clearing_or_restoring_another_plane_never_uses_partial_color_writeback() {
         assert!(eligible(ColorLoad::Keep, false, false));
         assert!(!eligible(ColorLoad::Keep, true, false));
