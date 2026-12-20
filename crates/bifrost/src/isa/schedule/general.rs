@@ -121,10 +121,11 @@ impl AluKind {
             | ClampIndex
             | FAddLScale
             | LaneId => Pipe::FmaOnly,
-            FAdd | FSub | FAddV2F16 | FAbs | Move | Floor | RoundEven | FrexpeLog => Pipe::Either,
+            FAdd | FSub | FAddV2F16 | FAbs | Move | Floor | RoundEven | FrexpeLog | IAdd => {
+                Pipe::Either
+            }
             FMin
             | FMax
-            | IAdd
             | ISub
             | Reciprocal
             | ReciprocalSqrt
@@ -2193,6 +2194,9 @@ fn pack_tuple_bits(
                 AluKind::RoundEven => 0x70c028 | s0,
                 AluKind::FrexpeLog => 0x701e28 | s0,
                 AluKind::FAddLScale => 0x70f400 | s0 | (s1 << 3),
+                // Bifrost v7 IADDC.i32 with a zero carry-in (FMA selector 3)
+                // is the wrapping 32-bit sum on either signedness.
+                AluKind::IAdd => 0x27fc00 | s0 | (s1 << 3) | (3 << 6),
                 AluKind::IMul => 0x73c0c0 | s0 | (s1 << 3),
                 AluKind::Bitwise(bw) => match bw {
                     Bitwise::AShr => 0x335018 | s0 | (s1 << 6),

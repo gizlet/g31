@@ -1727,10 +1727,10 @@ impl<'a> GenEmitter<'a> {
                                      dep_lookup: &[bool],
                                      start_k: usize|
              -> Result<()> {
-                // When a phase has >= 4 independent `Sample2D` lookups spanning >= 2
-                // distinct sampler units, issue them in same-unit waves of at most 2
-                // (reducing the first pair before issuing the second) to avoid L1
-                // texture cache thrashing across units on Mali-G31.
+                // Keep independent lookups together by sampler to preserve texture
+                // cache locality. In narrow mode allow up to four same-unit
+                // results in flight. Keep the smaller wave for the wide-register
+                // fallback to limit pressure on hard-to-allocate shaders.
                 let mut total_indep = 0usize;
                 let mut unit_mask = 0u32;
                 for (k, &want) in need_lookup.iter().enumerate() {
@@ -1748,7 +1748,14 @@ impl<'a> GenEmitter<'a> {
                     }
                 }
                 let split_by_unit = total_indep >= 4 && unit_mask.count_ones() >= 2;
-                let wave_cap = if split_by_unit { 2 } else { 5 };
+                let paired = split_by_unit && !this.wide_regs;
+                let wave_cap = if paired {
+                    4
+                } else if split_by_unit {
+                    2
+                } else {
+                    5
+                };
                 let mut batch = [0usize; 5];
                 let mut batch_len = 0usize;
                 let mut first_unit: Option<u8> = None;
@@ -1775,46 +1782,52 @@ impl<'a> GenEmitter<'a> {
                 if batch_len < 2 {
                     return Ok(());
                 }
-                // Evaluate each lookup's UV subexpressions and issue it immediately
-                // so each UV calculation fuses into its own TEXS_2D clause.
+                // Materialize two independent coordinate pairs at a time so their
+                // arithmetic can dual-issue before the first TEXS_2D ends a clause.
                 let n = this.shader.nodes.len();
-                for &k in &batch[..batch_len] {
-                    if this.lookup_done[k] {
-                        continue;
-                    }
-                    let [u, v] = this.shader.lookups[k].uv;
-                    let mut one_need = vec![false; n];
-                    if this.node_reg[u].is_none() && this.rem_uses[u] > 0 {
-                        one_need[u] = true;
-                    }
-                    if this.node_reg[v].is_none() && this.rem_uses[v] > 0 {
-                        one_need[v] = true;
-                    }
-                    for i in (0..n).rev() {
-                        if one_need[i] && this.node_reg[i].is_none() {
-                            for s in this.shader.nodes[i].sources() {
-                                if this.node_reg[s].is_none() && this.rem_uses[s] > 0 {
-                                    one_need[s] = true;
+                for group in batch[..batch_len].chunks(if paired { 2 } else { 1 }) {
+                    for &k in group {
+                        if this.lookup_done[k] {
+                            continue;
+                        }
+                        let [u, v] = this.shader.lookups[k].uv;
+                        let mut one_need = vec![false; n];
+                        if this.node_reg[u].is_none() && this.rem_uses[u] > 0 {
+                            one_need[u] = true;
+                        }
+                        if this.node_reg[v].is_none() && this.rem_uses[v] > 0 {
+                            one_need[v] = true;
+                        }
+                        for i in (0..n).rev() {
+                            if one_need[i] && this.node_reg[i].is_none() {
+                                for s in this.shader.nodes[i].sources() {
+                                    if this.node_reg[s].is_none() && this.rem_uses[s] > 0 {
+                                        one_need[s] = true;
+                                    }
                                 }
                             }
                         }
+                        for i in 0..n {
+                            if !one_need[i] || this.node_reg[i].is_some() || this.rem_uses[i] == 0 {
+                                continue;
+                            }
+                            let e = this.shader.nodes[i];
+                            if this.is_remat(e)
+                                || matches!(e, Expr::Input(..) | Expr::UniformLoad { .. })
+                            {
+                                continue;
+                            }
+                            let (r, is_temp) = this.materialize(i, 0)?;
+                            if is_temp {
+                                this.free_temp(r);
+                            }
+                        }
                     }
-                    for i in 0..n {
-                        if !one_need[i] || this.node_reg[i].is_some() || this.rem_uses[i] == 0 {
-                            continue;
-                        }
-                        let e = this.shader.nodes[i];
-                        if this.is_remat(e)
-                            || matches!(e, Expr::Input(..) | Expr::UniformLoad { .. })
-                        {
-                            continue;
-                        }
-                        let (r, is_temp) = this.materialize(i, 0)?;
-                        if is_temp {
-                            this.free_temp(r);
+                    for &k in group {
+                        if !this.lookup_done[k] {
+                            this.emit_lookup(k, 0)?;
                         }
                     }
-                    this.emit_lookup(k, 0)?;
                 }
                 Ok(())
             };
