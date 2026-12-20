@@ -152,8 +152,8 @@ struct CachedMesh {
     key_hash: u64,
     key: MeshKey,
     mesh: Arc<GeneralMesh>,
-    /// Extracted first-draw xy pair for affine fullscreen-clear check (when `tris == 2`).
-    xy_pair: Option<[[[f32; 2]; 3]; 2]>,
+    /// Derived from the same validated vertex snapshot as the cached mesh.
+    coverage: Option<keep::Coverage>,
     snapshot: MeshSnapshot,
 }
 
@@ -1565,7 +1565,7 @@ struct PreparedDraw<'a> {
     blends: [BlendMode; 8],
     masks: [u8; 8],
     mesh: Option<Arc<GeneralMesh>>,
-    xy_pair: Option<[[[f32; 2]; 3]; 2]>,
+    coverage: Option<keep::Coverage>,
 }
 
 fn validate_snapshot(draw: &abi::DrawDesc, snap: &MeshSnapshot, scratch: &mut Vec<u8>) -> bool {
@@ -1596,14 +1596,14 @@ fn validate_snapshot(draw: &abi::DrawDesc, snap: &MeshSnapshot, scratch: &mut Ve
 mod keep;
 
 type XyPair = [[[f32; 2]; 3]; 2];
-type MeshResult = Option<(Arc<GeneralMesh>, Option<XyPair>)>;
+type MeshResult = Option<(Arc<GeneralMesh>, Option<keep::Coverage>)>;
 
 fn build_or_get_mesh(
     st: &mut SessionState,
     submit_id: u64,
     prog: &VkProgram,
     draw: &abi::DrawDesc,
-    want_xy_pair: bool,
+    first_load: bool,
 ) -> io::Result<MeshResult> {
     let n_attrs = prog.inner.inputs.len();
     if draw.instances == 0 || draw.count < 3 || n_attrs == 0 || n_attrs > 8 {
@@ -1676,7 +1676,7 @@ fn build_or_get_mesh(
                 st.mesh_cache[..=pos].rotate_right(1);
             }
             let e = &st.mesh_cache[0];
-            return Ok(Some((e.mesh.clone(), e.xy_pair)));
+            return Ok(Some((e.mesh.clone(), e.coverage)));
         } else {
             st.mesh_cache.remove(pos);
             st.mesh_seen.retain(|&h| h != key_hash);
@@ -1807,7 +1807,7 @@ fn build_or_get_mesh(
     // single-instance draws whose attributes map directly to native Bifrost v7
     // hardware attribute formats (`F32_1..4`, `RGBA8_UNORM`, `RGBA8_SNORM`).
     // Only a pair of triangles needs decoded vertices for the fullscreen proof.
-    let need_pair = want_xy_pair && indices_len == 6;
+    let need_pair = first_load && indices_len == 6;
     if instances == 1 && !need_pair && count_v >= 3 && n_attrs <= 8 {
         use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
         let mut raw_ok = true;
@@ -1898,6 +1898,11 @@ fn build_or_get_mesh(
                 input_bytes,
                 compact: None,
             };
+            let coverage = if first_load {
+                keep::Coverage::from_mesh(&prog.inner.program, &raw)
+            } else {
+                None
+            };
             if raw.enable_compact()
                 && let Ok(mesh) = GeneralMesh::new_raw_with_mode(raw, first_tri, !cacheable)
             {
@@ -1912,7 +1917,7 @@ fn build_or_get_mesh(
                             key_hash,
                             key,
                             mesh: mesh.clone(),
-                            xy_pair: None,
+                            coverage,
                             snapshot: MeshSnapshot {
                                 spans,
                                 last_submit_id: submit_id,
@@ -1920,7 +1925,7 @@ fn build_or_get_mesh(
                         },
                     );
                 }
-                return Ok(Some((mesh, None)));
+                return Ok(Some((mesh, coverage)));
             }
         }
     }
@@ -2012,7 +2017,7 @@ fn build_or_get_mesh(
         }
     }
 
-    let xy_pair = if need_pair && instances == 1 {
+    let coverage = if need_pair && instances == 1 {
         let aff_slot = prog
             .inner
             .program
@@ -2032,7 +2037,7 @@ fn build_or_get_mesh(
                     ];
                 }
             }
-            Some(pair)
+            Some(keep::Coverage::Pair(pair))
         } else {
             None
         }
@@ -2060,7 +2065,7 @@ fn build_or_get_mesh(
                 key_hash,
                 key,
                 mesh: mesh.clone(),
-                xy_pair,
+                coverage,
                 snapshot: MeshSnapshot {
                     spans,
                     last_submit_id: submit_id,
@@ -2068,7 +2073,7 @@ fn build_or_get_mesh(
             },
         );
     }
-    Ok(Some((mesh, xy_pair)))
+    Ok(Some((mesh, coverage)))
 }
 
 struct ExpandedTris {
@@ -2237,7 +2242,7 @@ fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usiz
     {
         return false;
     }
-    let Some(raw) = first.xy_pair else {
+    let Some(keep::Coverage::Pair(raw)) = first.coverage else {
         return false;
     };
     let Some(aff) = prog.affine_pos2d() else {
@@ -2519,7 +2524,7 @@ fn submit_pass_inner(
         } else {
             None
         };
-        let (mesh, xy_pair) = match mesh_res {
+        let (mesh, coverage) = match mesh_res {
             Some((m, xy)) => (Some(m), xy),
             None => (None, None),
         };
@@ -2532,7 +2537,7 @@ fn submit_pass_inner(
             blends,
             masks,
             mesh,
-            xy_pair,
+            coverage,
         });
     }
 
@@ -2769,7 +2774,12 @@ fn submit_pass_inner(
             // LOAD preserves all channels throughout the selected tiles, even
             // with masked writes or blending. Neither CLEAR nor depth/stencil
             // initialization can be restricted to the user scissors this way.
-            let options = keep::options(size, prepared.iter().map(|p| p.state.scissor));
+            let options = keep::options(
+                size,
+                prepared
+                    .iter()
+                    .map(|p| keep::draw_bounds(size, &p.state, &p.prog.inner.program, p.coverage)),
+            );
             submitted = Some(pooled.submit_lists_deferred_waits_opts(
                 batch,
                 target,
