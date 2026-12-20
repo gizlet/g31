@@ -2777,6 +2777,182 @@ fn hoist_private_loads(clauses: &mut [Clause]) {
     }
 }
 
+/// Standalone TL clause: `(reg, offset, store)`.
+fn standalone_private(c: &Clause) -> Option<(u8, u16, bool)> {
+    match c.msg {
+        Some(MsgKind::ThreadLocal { reg, offset, store })
+            if c.tuples.len() == 1 && c.labels.is_empty() =>
+        {
+            Some((reg, offset, store))
+        }
+        _ => None,
+    }
+}
+
+/// Registers the last two tuples of `c` commit to the register file. Their
+/// writes may still be in flight when a message at the clause end issues.
+fn tail_writes(c: &Clause) -> u64 {
+    c.tuples
+        .iter()
+        .rev()
+        .take(2)
+        .flat_map(|t| t.phys_wr)
+        .flatten()
+        .fold(0, |m, r| m | (1u64 << r))
+}
+
+/// Fold standalone TL clauses into neighbouring ALU clauses as the message
+/// tuple at their end (or in the free ADD slot of their last tuple). A host
+/// issues no message of its own and never commits the TL register in its last
+/// two tuples, so the message sees settled registers.
+///
+/// A fill moves to the end of an earlier host when every clause it passes
+/// leaves its register alone and issues at most TL messages to other words
+/// through other registers. A store attaches to the clause that precedes it,
+/// else to the clause that follows it when that clause does not write the
+/// stored register (the store then issues one clause later, before any other
+/// message).
+fn attach_private_messages(clauses: &mut Vec<Clause>) {
+    let mut out: Vec<Clause> = Vec::with_capacity(clauses.len());
+    for c in clauses.drain(..) {
+        if let Some((reg, offset, store)) = standalone_private(&c) {
+            let msg = c.msg.unwrap();
+            let bit = 1u64 << reg;
+            let mut lo = out.len();
+            if !store {
+                // Earliest host whose successors the fill may pass.
+                while lo > 0 && out.len() - lo < 4 {
+                    let x = &out[lo - 1];
+                    let passable = x.labels.is_empty()
+                        && (x.sync_reads | x.sync_writes) & bit == 0
+                        && match x.msg {
+                            None => true,
+                            Some(MsgKind::ThreadLocal {
+                                reg: r, offset: o, ..
+                            }) => r != reg && o != offset,
+                            Some(_) => false,
+                        };
+                    if !passable {
+                        break;
+                    }
+                    lo -= 1;
+                }
+                lo = lo.saturating_sub(1);
+            } else {
+                lo = lo.saturating_sub(1);
+            }
+            let attached = (lo..out.len()).any(|h| {
+                let host = &mut out[h];
+                host.msg.is_none()
+                    && !host.tuples.is_empty()
+                    && tail_writes(host) & bit == 0
+                    && attach_private_message(host, msg, reg, offset)
+            });
+            if attached {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    // A store left alone may still ride at the end of the following clause.
+    let mut i = 0;
+    while i + 1 < out.len() {
+        if let Some((reg, offset, true)) = standalone_private(&out[i])
+            && let next = &out[i + 1]
+            && next.labels.is_empty()
+            && next.msg.is_none()
+            && !next.tuples.is_empty()
+            && (next.sync_writes | tail_writes(next)) & (1u64 << reg) == 0
+        {
+            let msg = out[i].msg.unwrap();
+            if attach_private_message(&mut out[i + 1], msg, reg, offset) {
+                out.remove(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    *clauses = out;
+}
+
+fn attach_private_message(host: &mut Clause, msg: MsgKind, reg: u8, offset: u16) -> bool {
+    let fau_of = |f: FauUse| match f {
+        FauUse::None | FauUse::Zero => 0,
+        FauUse::Uniform(p) => 0x80 + p,
+        FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+        FauUse::Special(v) => v,
+    };
+    let n = host.tuples.len();
+    let last = host.tuples[n - 1];
+    // Merge into the last tuple's idle ADD slot, else append a message tuple.
+    let merge = last.add.is_none()
+        && last.phys_wr[0] != Some(reg)
+        && last.logical_wr[0] != Some(reg)
+        && matches!(last.fau, FauUse::None | FauUse::ConstSlot(_));
+    for merge in [merge, false] {
+        let len = if merge { n } else { n + 1 };
+        if len > 8 {
+            continue;
+        }
+        let mut consts = host.consts.clone();
+        let want = (u32::from(offset), Some(0));
+        let k = if let Some(k) = consts.slots.iter().position(|&s| s == want) {
+            k
+        } else if consts.slots.len() < max_const_slots(len) {
+            consts.slots.push(want);
+            consts.slots.len() - 1
+        } else {
+            continue;
+        };
+        if merge && last.fau != FauUse::None && last.fau != FauUse::ConstSlot(k) {
+            continue;
+        }
+        let Some(mut mt) = build_msg_tuple(msg, last.logical_wr) else {
+            return false;
+        };
+        mt.fau = FauUse::ConstSlot(k);
+        let fau_b = CONST_FAU_BASE[k];
+        let t0_fau = fau_of(host.tuples[0].fau);
+        let tuple = if merge {
+            ScheduledTuple {
+                fma: last.fma,
+                add: mt.add,
+                fau: mt.fau,
+                logical_wr: [last.logical_wr[0], None],
+                phys_wr: [last.phys_wr[0], None],
+                alu_ids: [last.alu_ids[0], None],
+            }
+        } else {
+            mt
+        };
+        let ok = if merge && n == 1 {
+            pack_tuple_bits(&tuple, tuple.phys_wr, true, fau_b).is_some()
+        } else {
+            let prev = if merge {
+                host.tuples[n - 2].phys_wr
+            } else {
+                last.phys_wr
+            };
+            let t0 = &host.tuples[0];
+            pack_tuple_bits(&tuple, prev, false, fau_b).is_some()
+                && pack_tuple_bits(t0, tuple.phys_wr, true, t0_fau).is_some()
+        };
+        if !ok {
+            continue;
+        }
+        if merge {
+            host.tuples[n - 1] = tuple;
+        } else {
+            host.tuples.push(tuple);
+        }
+        host.consts = consts;
+        host.msg = Some(msg);
+        host.sync_reads |= msg.read_mask();
+        return true;
+    }
+    false
+}
+
 fn clause_quadwords(n_tuples: usize, const_count: usize) -> usize {
     let instr_quads = n_tuples
         - if n_tuples >= 7 {
@@ -4317,7 +4493,6 @@ pub fn encode(
     if ops.is_empty() {
         return Ok(None);
     }
-
     // 1. Lower every GraphicsOp; bail out cleanly on rare ops.
     let mut blocks: Vec<Block> = Vec::new();
     let mut cur_labels: Vec<u16> = Vec::new();
@@ -4357,12 +4532,31 @@ pub fn encode(
                 if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
                     has_cfg = true;
                 }
+                // Literal moves right before a TL access feed the instruction
+                // after it. Defer them past the access so the next block can
+                // fold them into its constants instead of committing registers.
+                let mut deferred = Vec::new();
+                if let MsgKind::ThreadLocal { reg, .. } = msg {
+                    while let Some(&last) = cur_alu.last()
+                        && last.kind == AluKind::Move
+                        && last.nsrcs == 1
+                        && matches!(last.srcs[0], Src::Lit(_))
+                        && last.clamp == 0
+                        && last.abs == 0
+                        && last.dst != reg
+                    {
+                        deferred.push(last);
+                        cur_alu.pop();
+                    }
+                    deferred.reverse();
+                }
                 blocks.push(Block {
                     labels: std::mem::take(&mut cur_labels),
                     alu: std::mem::take(&mut cur_alu),
                     tail: Some(msg),
                     live_out: 0,
                 });
+                cur_alu = deferred;
             }
         }
     }
@@ -4587,6 +4781,7 @@ pub fn encode(
 
     if tls_per_thread != 0 {
         hoist_private_loads(&mut clauses);
+        attach_private_messages(&mut clauses);
     }
 
     let mut label_to_clause = std::collections::HashMap::<u16, usize>::new();

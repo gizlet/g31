@@ -35,6 +35,99 @@ fn pressure(width: usize) -> Program {
     link(&vs, &fs).unwrap()
 }
 
+/// Quadword formats (index into `FORMAT_INDICES` of the scheduler) per clause
+/// length, and where the last tuple's FAU byte lives: `(quad, bit)`.
+const LAST_FAU: [(usize, u32); 8] = [
+    (0, 8),
+    (1, 8),
+    (1, 83),
+    (2, 8),
+    (3, 8),
+    (3, 83),
+    (4, 8),
+    (5, 8),
+];
+/// Instruction quadwords per clause length.
+const FORMAT_QUADS: [usize; 8] = [1, 2, 3, 3, 4, 5, 5, 6];
+/// Lengths whose first constant is packed into instruction quadwords (EC0).
+const EC0_PACKED: [bool; 8] = [false, false, true, false, true, true, false, true];
+const CONST_FAU_BASE: [u8; 6] = [0x40, 0x50, 0x60, 0x70, 0x20, 0x30];
+
+fn is_header(q: u128) -> bool {
+    matches!(q & 0xf8, 0x08 | 0x28 | 0x48)
+}
+
+fn is_const_quad(q: u128) -> bool {
+    matches!(q >> 4 & 15, 0b0011 | 0b0111)
+}
+
+/// One TL message decoded from a clause: `(offset, staging reg, store, tuples)`.
+/// TL messages occupy the ADD slot of a clause's last tuple; the offset is the
+/// 64-bit constant that tuple's FAU index selects (low nibble in the index).
+fn decode_tl(quads: &[u128]) -> Option<(u128, u128, bool, usize)> {
+    let q = quads[0];
+    let store = match q >> 118 & 31 {
+        5 => false,
+        6 => true,
+        _ => return None,
+    };
+    let format = quads
+        .iter()
+        .skip(1)
+        .take_while(|&&w| !is_header(w) && !is_const_quad(w) && w != 0)
+        .count()
+        + 1;
+    let n = match format {
+        1 => 1,
+        2 => 2,
+        // Same quadword count: the third format's tag (4 vs 5) or the fifth (6 vs 7) decides.
+        3 => 3 + usize::from(quads[2] & 7 == 5),
+        4 => 5,
+        5 => 6 + usize::from(quads[4] & 7 == 7),
+        6 => 8,
+        _ => panic!("bad clause"),
+    };
+    assert_eq!(format, FORMAT_QUADS[n - 1]);
+    let (fq, bit) = LAST_FAU[n - 1];
+    let fau = (quads[fq] >> bit & 0xff) as u8;
+    let k = CONST_FAU_BASE
+        .iter()
+        .position(|&b| b == fau & 0xf0)
+        .expect("TL offset comes from a clause constant");
+    let packed = EC0_PACKED[n - 1];
+    let upper = if packed && k == 0 {
+        // EC0 is scattered over instruction quadwords; only the low 15 bits matter
+        // for a small offset, and the remaining bits must be zero.
+        match n {
+            3 => quads[2] >> 8 & ((1 << 60) - 1),
+            5 => {
+                (quads[2] >> 113 & 0x7fff)
+                    | (quads[3] >> 83 & 0x3fff_ffff) << 15
+                    | (quads[3] >> 113 & 0x7fff) << 45
+            }
+            6 => quads[4] >> 8 & ((1 << 60) - 1),
+            8 => {
+                (quads[4] >> 113 & 0x7fff)
+                    | (quads[5] >> 83 & 0x3fff_ffff) << 15
+                    | (quads[5] >> 113 & 0x7fff) << 45
+            }
+            _ => unreachable!(),
+        }
+    } else {
+        let k = k - usize::from(packed);
+        let c = quads[format + k / 2];
+        assert!(is_const_quad(c));
+        if k % 2 == 0 { c >> 8 } else { c >> 68 }
+    } & ((1 << 60) - 1);
+    let word = upper << 4 | u128::from(fau & 15);
+    assert_eq!(
+        word >> 32,
+        0,
+        "TL offset is a 64-bit constant with zero high word"
+    );
+    Some((word, q >> 101 & 63, store, n))
+}
+
 #[test]
 fn high_pressure_reuses_initialized_slots_and_preserves_the_small_shader_path() {
     assert_eq!(pressure(8).fragment_config().tls_per_thread, 0);
@@ -45,41 +138,45 @@ fn high_pressure_reuses_initialized_slots_and_preserves_the_small_shader_path() 
     let mut initialized = vec![false; bytes as usize / 4];
     let mut pending = [None; 6];
     let mut overlap = false;
-    let mut stores = 0;
-    let mut loads = 0;
+    let (mut stores, mut loads, mut folded_stores, mut folded_loads) = (0, 0, 0, 0);
     let fs = &p.code()[p.fragment_entry()..p.fragment_end()];
-    for words in fs.as_chunks::<16>().0.windows(2) {
-        let q = u128::from_le_bytes(words[0]);
+    let quads: Vec<u128> = fs
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .map(|w| u128::from_le_bytes(*w))
+        .collect();
+    for (i, &q) in quads.iter().enumerate() {
         // Only format 0 carries a clause header. A successor wait in this
         // header retires slots *after* this clause has issued its message.
-        if !matches!(q & 0xf8, 0x08 | 0x28 | 0x48) {
+        if !is_header(q) {
             continue;
         }
-        let add = ((q >> 66) & 0x1ffff) | ((q & 7) << 17);
-        if q & 0xf8 == 8 && matches!(add, 0x60dec | 0x62dec) {
-            // V7 one-tuple message, EC0 low nibble in FAU, upper 60 bits in format 12.
-            let ec = u128::from_le_bytes(words[1]);
-            assert_eq!(ec & 255, 0x70);
-            assert_eq!((q >> 12) & 15, 4);
-            let offset = ((ec >> 8 & ((1 << 60) - 1)) << 4) | (q >> 8 & 15);
+        if let Some((offset, reg, store, n)) = decode_tl(&quads[i..]) {
+            if n == 1 {
+                // V7 one-tuple message: check the LOAD.i32 / STORE.i32 TL opcode too.
+                let add = ((q >> 66) & 0x1ffff) | ((q & 7) << 17);
+                assert_eq!(add, if store { 0x62dec } else { 0x60dec });
+            } else if store {
+                folded_stores += 1;
+            } else {
+                folded_loads += 1;
+            }
             assert!(offset.is_multiple_of(4) && offset + 4 <= u128::from(bytes));
             let live = &mut initialized[offset as usize / 4];
             let slot = (q >> 115 & 7) as usize;
-            let reg = q >> 101 & 63;
             assert!(slot < pending.len() && pending[slot].is_none());
             for &(other, dst) in pending.iter().flatten() {
                 assert_ne!(other, offset, "outstanding access to the same TL word");
                 assert_ne!(dst, Some(reg), "pending fill register reused");
                 overlap = true;
             }
-            pending[slot] = Some((offset, (add == 0x60dec).then_some(reg)));
-            if add == 0x62dec {
-                assert_eq!(q >> 118 & 31, 6);
+            pending[slot] = Some((offset, (!store).then_some(reg)));
+            if store {
                 assert_ne!(q & (1 << 100), 0);
                 *live = true;
                 stores += 1;
             } else {
-                assert_eq!(q >> 118 & 31, 5);
                 assert!(*live);
                 loads += 1;
             }
@@ -95,4 +192,7 @@ fn high_pressure_reuses_initialized_slots_and_preserves_the_small_shader_path() 
     assert!(overlap && pending.iter().all(Option::is_none));
     assert!(initialized.into_iter().all(|x| x));
     assert!(loads > 0 && stores > bytes / 4);
+    // Most TL messages ride at the end of an ALU clause instead of a clause of their own.
+    assert!(folded_loads > 0 && folded_stores > 0);
+    assert!(folded_loads + folded_stores > (loads + stores) / 2);
 }
