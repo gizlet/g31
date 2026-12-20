@@ -67,7 +67,12 @@ fn configure(plan: &mut Plan<'_>, depth: bool) {
         let zs = i >= 4;
         let texture = view(i % 4, zs);
         let bytes = texture.descriptor().unwrap();
-        let table = if zs { 96 } else { 64 };
+        let table = if zs { 128 } else { 64 };
+        assert_eq!(ptr(&bytes, 16), texture.mapping.gpu_va + table as u64);
+        if zs {
+            assert_eq!(ptr(&bytes, 48), ptr(&bytes, 16));
+            assert_eq!(&bytes[64..96], &bytes[96..128]);
+        }
         let plane = texture.plane().unwrap();
         assert_eq!(
             ptr(&bytes, table),

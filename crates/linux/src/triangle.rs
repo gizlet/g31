@@ -43,6 +43,59 @@ fn ptr(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
+/// One image can have two view headers for reading D24S8. The single
+/// depth preload addresses the second header as texture zero. Two VAR_TEX
+/// preloads require a sampler at each texture index. Explicit instructions
+/// for the same pair use sampler zero for both accesses.
+struct TextureTable {
+    texture: u64,
+    sampler: u64,
+    surface: u64,
+    textures: u32,
+    samplers: u32,
+}
+
+impl TextureTable {
+    fn new(paired: bool, program: Option<&Program>) -> Self {
+        if !paired {
+            return Self {
+                texture: 0,
+                sampler: 32,
+                surface: 64,
+                textures: 1,
+                samplers: 1,
+            };
+        }
+        let cfg = program.map(Program::fragment_config).unwrap_or_default();
+        let dual = cfg.message_preload_2 != 0;
+        let depth_only = cfg.message_preload != 0 && !dual;
+        Self {
+            texture: if depth_only { 32 } else { 0 },
+            sampler: 64,
+            surface: g31_bifrost::texture::ZS_SURFACE as u64,
+            textures: if depth_only { 1 } else { 2 },
+            samplers: if dual { 2 } else { 1 },
+        }
+    }
+
+    fn counts(&self) -> u32 {
+        (self.textures << 16) | self.samplers
+    }
+
+    fn bind(&self, geom: &mut [u8], va: u64) -> io::Result<()> {
+        let texture = va
+            .checked_add(self.texture)
+            .ok_or_else(|| invalid("texture pointer overflow"))?;
+        let sampler = va
+            .checked_add(self.sampler)
+            .ok_or_else(|| invalid("sampler pointer overflow"))?;
+        geom[352..360].copy_from_slice(&texture.to_le_bytes());
+        geom[360..368].copy_from_slice(&sampler.to_le_bytes());
+        geom[520..524].copy_from_slice(&self.counts().to_le_bytes());
+        Ok(())
+    }
+}
+
 fn graph(
     mappings: [Mapping; 5],
     image: &triangle::Jobs<impl AsRef<[u8]>>,
@@ -836,37 +889,31 @@ fn batch_graph(
                 }
                 let bo = space.insert(m).map_err(io::Error::other)?;
                 let paired = info.plane().is_some_and(|p| p.depth_pair);
-                let depth_only_preload =
-                    paired && program.is_some_and(|p| p.fragment_config().message_preload != 0);
+                let table = TextureTable::new(paired, program);
                 if program.is_some_and(Program::restores_depth) != paired
                     || paired && depth.is_none()
                     || ptr(g, 520) as u32
                         != if views.is_some() {
                             0x20002
-                        } else if paired && !depth_only_preload {
-                            0x20001
                         } else {
-                            0x10001
+                            table.counts()
                         }
                 {
                     return Err(invalid("missing texture and sampler counts"));
                 }
-                let table_size = if paired { 64 } else { 32 };
                 let (texture, sampler) = if views.is_some() {
                     (
                         geo(pair::TEXTURES as u64, 64),
                         geo(pair::SAMPLERS as u64, 64),
                     )
-                } else if depth_only_preload {
-                    (Address::new(bo, 32, 32), Address::new(bo, 64, 32))
                 } else {
                     (
-                        Address::new(bo, 0, table_size),
-                        Address::new(bo, table_size, 32),
+                        Address::new(bo, table.texture, 32 * u64::from(table.textures)),
+                        Address::new(bo, table.sampler, 32 * u64::from(table.samplers)),
                     )
                 };
                 let surface_count = usize::from(info.levels) * usize::from(info.layers());
-                let level = Address::new(bo, table_size + 32, 16 * surface_count as u64);
+                let level = Address::new(bo, table.surface, 16 * surface_count as u64);
                 let one;
                 let bytes = if let Some(tables) = &views {
                     &tables[unit]
@@ -918,7 +965,7 @@ fn batch_graph(
                     if let Some(external) = info.external(surf) {
                         base = external.offset.into();
                     }
-                    let at = table_size as usize + 32 + 16 * surf;
+                    let at = table.surface as usize + 16 * surf;
                     let (va, size) = info.mip_span(surf, ptr(bytes, at), ptr(bytes, at + 8))?;
                     let pixels = Address::new(source, base, size);
                     first.reference(level, pixels, va);

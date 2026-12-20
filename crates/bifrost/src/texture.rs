@@ -429,7 +429,11 @@ impl Texture2D<'_> {
     }
 }
 
-/// Two 2D texture headers, one sampler and a single shared surface entry.
+/// Offset of the shared surface after two texture and two sampler descriptors.
+pub const ZS_SURFACE: usize = 128;
+
+/// Each VAR_TEX preload indexes texture and sampler together. The explicit
+/// sample path can still use sampler zero for both texture headers.
 /// The shader reads stencil as RGBA8.a and depth as Z24X8.r. These paired
 /// descriptors must point to a different allocation than the ZS target.
 pub fn depth_stencil_views(
@@ -444,8 +448,10 @@ pub fn depth_stencil_views(
         mips: &[snapshot],
     }
     .encode(gpu, Sampler::NEAREST)?;
-    out.copy_within(32..80, 64);
-    double(&mut out, 16, gpu + 96);
+    out.copy_within(64..80, ZS_SURFACE);
+    out.copy_within(32..64, 64);
+    out.copy_within(32..64, 96);
+    double(&mut out, 16, gpu + ZS_SURFACE as u64);
     out.copy_within(0..32, 32);
     // Z24X8_UNORM, default channel order, 2D. Only R is consumed.
     word(&mut out, 32, 0x22 | (77 << 22));

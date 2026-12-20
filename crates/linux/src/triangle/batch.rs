@@ -1522,28 +1522,8 @@ impl<'a> Plan<'a> {
                 if item.program.sampler().is_none() {
                     return Err(invalid("unexpected texture binding"));
                 }
-                let depth_only_preload =
-                    depth_pair && item.program.fragment_config().message_preload != 0;
-                let tex_va = if depth_only_preload {
-                    texture
-                        .gpu_va
-                        .checked_add(32)
-                        .ok_or_else(|| invalid("texture pointer overflow"))?
-                } else {
-                    texture.gpu_va
-                };
-                geom[352..360].copy_from_slice(&tex_va.to_le_bytes());
-                let sampler = texture
-                    .gpu_va
-                    .checked_add(if depth_pair { 64 } else { 32 })
-                    .ok_or_else(|| invalid("sampler pointer overflow"))?;
-                geom[360..368].copy_from_slice(&sampler.to_le_bytes());
-                let count = if depth_pair && !depth_only_preload {
-                    0x20001u32
-                } else {
-                    0x10001u32
-                };
-                geom[520..524].copy_from_slice(&count.to_le_bytes());
+                super::TextureTable::new(depth_pair, Some(item.program))
+                    .bind(geom, texture.gpu_va)?;
             }
             if let Some(report) = self.queries.at(i) {
                 report.counter.apply(geom).map_err(io::Error::other)?;
@@ -2684,28 +2664,8 @@ impl<'a> Plan<'a> {
                 if item.program.sampler().is_none() {
                     return Err(invalid("unexpected texture binding"));
                 }
-                let depth_only_preload =
-                    depth_pair && item.program.fragment_config().message_preload != 0;
-                let tex_va = if depth_only_preload {
-                    texture
-                        .gpu_va
-                        .checked_add(32)
-                        .ok_or_else(|| invalid("texture pointer overflow"))?
-                } else {
-                    texture.gpu_va
-                };
-                geom[352..360].copy_from_slice(&tex_va.to_le_bytes());
-                let sampler = texture
-                    .gpu_va
-                    .checked_add(if depth_pair { 64 } else { 32 })
-                    .ok_or_else(|| invalid("sampler pointer overflow"))?;
-                geom[360..368].copy_from_slice(&sampler.to_le_bytes());
-                let count = if depth_pair && !depth_only_preload {
-                    0x20001u32
-                } else {
-                    0x10001u32
-                };
-                geom[520..524].copy_from_slice(&count.to_le_bytes());
+                super::TextureTable::new(depth_pair, Some(item.program))
+                    .bind(geom, texture.gpu_va)?;
             }
             let idvs = if use_idvs(program, state.cull_front || state.cull_back) {
                 let (pw, vw) = program.idvs_wide();
@@ -4896,6 +4856,44 @@ mod tests {
     }
 
     #[test]
+    fn packed_depth_preloads_keep_both_views_and_match_explicit_stencil_conversion() {
+        use g31_bifrost::raster::FragmentConfig;
+        use g31_compiler::graphics::{depth_only_restore_uv, depth_restore, depth_restore_uv};
+        let explicit = depth_restore().unwrap();
+        let both = depth_restore_uv().unwrap();
+        let depth = depth_only_restore_uv().unwrap();
+        let cfg = both.fragment_config();
+        assert_eq!(
+            cfg.message_preload,
+            FragmentConfig::var_tex(0, 0, false, true, true)
+        );
+        assert_eq!(
+            cfg.message_preload_2,
+            FragmentConfig::var_tex(0, 1, false, true, true)
+        );
+        assert!(cfg.wait_6 && cfg.wait_7);
+        assert_eq!(both.fragment_tuples(), 5);
+        assert_eq!(explicit.fragment_tuples(), 8);
+        assert_eq!(
+            &both.code()[both.fragment_entry()..both.fragment_end()],
+            &explicit.code()[explicit.fragment_entry() + 3 * 16..explicit.fragment_end()]
+        );
+        for (p, offset, count) in [
+            (&both, 0, 0x20002),
+            (&explicit, 0, 0x20001),
+            (&depth, 32, 0x10001),
+        ] {
+            let table = crate::triangle::TextureTable::new(true, Some(p));
+            let mut geom = [0; 1024];
+            table.bind(&mut geom, 0x1000).unwrap();
+            assert_eq!(ptr(&geom, 352), 0x1000 + offset);
+            assert_eq!(ptr(&geom, 360), 0x1040);
+            assert_eq!(ptr(&geom, 520) as u32, count);
+            assert!(table.bind(&mut geom, u64::MAX - 32).is_err());
+        }
+    }
+
+    #[test]
     fn depth_restore_checks_second_texture_header_and_shared_surface() {
         use crate::triangle::raster::Plane;
         let program = g31_compiler::graphics::depth_restore().unwrap();
@@ -4929,9 +4927,10 @@ mod tests {
         let bytes = texture.descriptor().unwrap();
         assert_eq!(ptr(&bytes, 0) as u32, 0x2ec0_0022);
         assert_eq!(ptr(&bytes, 32) as u32, 0x1340_0022);
-        assert_eq!(ptr(&bytes, 16), mapping(6).gpu_va + 96);
+        assert_eq!(ptr(&bytes, 16), mapping(6).gpu_va + 128);
         assert_eq!(ptr(&bytes, 48), ptr(&bytes, 16));
-        assert_eq!(ptr(&bytes, 96), mapping(7).gpu_va);
+        assert_eq!(bytes[64..96], bytes[96..128]);
+        assert_eq!(ptr(&bytes, 128), mapping(7).gpu_va);
         plan.textures.fill(Some(texture));
         plan.states.fill(RasterState::depth_restore());
         assert!(plan.encode(BASE, 0x809).is_err());

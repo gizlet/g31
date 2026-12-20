@@ -1084,8 +1084,17 @@ barrier bit for implicit LOD. It enables helper lanes so the GPU can
 compute derivatives when a 2×2 pixel group straddles a primitive edge.
 The [encoder and verifier](../crates/bifrost/src/raster/forward.rs) check
 this independently of the forward pixel kill permissions. A plain clear
-or buffer fetch does not request these lanes. The packed depth/stencil
-restore shader needs them for its 2D stencil sample.
+or buffer fetch does not request these lanes. The explicit depth/stencil
+restore shader uses them for its 2D stencil sample.
+
+The packed restore with explicit UV coordinates preloads the two views of
+D24S8 at level zero. The RGBA8 view delivers stencil in r3 and the Z24X8
+view delivers depth in r4. Both messages complete before conversion of
+the stencil byte and the usual late depth/stencil export. The two texture
+headers have matching nearest samplers and point to the same 16-byte
+surface entry at offset 128. A depth-only preload binds the second header
+as texture zero. The explicit two-view shader still uses sampler zero for
+both lookups.
 
 With diagnostics enabled, `G31_GL_UTILED=1` selects
 [16 × 16 U-interleaved uploads](../crates/linux/src/triangle/raster/utiled.rs)

@@ -3062,6 +3062,20 @@ fn depth_restore_inner(with_uv: bool) -> Result<Program> {
         Op::AlphaTest,
         Op::EmitDepthStencil,
     ];
+    // In the packed UV layout both views use the same smooth coordinates.
+    // FP32 VAR_TEX 0 provides stencil in r3 and VAR_TEX 1 depth in r4,
+    // exactly the inputs of the explicit program's conversion and export.
+    let instructions = if with_uv {
+        use g31_bifrost::raster::FragmentConfig;
+        let cfg = &mut program.fragment_config;
+        cfg.message_preload = FragmentConfig::var_tex(0, 0, false, true, true);
+        cfg.message_preload_2 = FragmentConfig::var_tex(0, 1, false, true, true);
+        cfg.wait_6 = true;
+        cfg.wait_7 = true;
+        &instructions[3..]
+    } else {
+        &instructions[..]
+    };
     program
         .code
         .try_reserve_exact(instructions.len() * 16 + PREFETCH_PADDING)

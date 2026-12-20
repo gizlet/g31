@@ -412,11 +412,11 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
             format,
         });
         let bytes = info.descriptor().unwrap();
-        let table = if zs { 96 } else { 64 };
+        let table = if zs { 128 } else { 64 };
         assert_eq!(ptr(&bytes, 16), descriptor.gpu_va + table as u64);
         if zs {
             assert_eq!(word(&bytes, 32), 0x1340_0022);
-            assert_eq!(ptr(&bytes, 48), descriptor.gpu_va + 96);
+            assert_eq!(ptr(&bytes, 48), descriptor.gpu_va + 128);
         }
         assert_eq!(
             word(&bytes, 0),
