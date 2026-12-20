@@ -11,6 +11,7 @@ mod layout;
 mod scalar;
 pub mod scatter;
 pub(crate) mod structured;
+pub mod vector;
 use annotations::Offsets;
 use layout::Layout as BlockLayout;
 

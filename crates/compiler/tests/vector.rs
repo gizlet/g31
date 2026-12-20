@@ -90,3 +90,104 @@ fn rejects_wrong_access_types_and_unproven_coordinates() {
             .is_err()
     );
 }
+
+const ROWS: &[u8] = include_bytes!("shaders/vector/rows.spv");
+const EXCHANGE: &[u8] = include_bytes!("shaders/vector/exchange.spv");
+#[test]
+fn spirv_entry_calls_preserve_bindings_local_values_and_shared_clears() {
+    use g31_compiler::spirv::vector::compile;
+    let rows = compile(ROWS, "main", &[]).unwrap();
+    let exchange = compile(EXCHANGE, "main", &[]).unwrap();
+    assert_eq!(
+        (rows.storage, rows.uniform, rows.image),
+        ([0, 3], Some([1, 2]), None)
+    );
+    assert_eq!(
+        (exchange.storage, exchange.uniform, exchange.image),
+        ([0, 3], None, Some([0, 5]))
+    );
+    assert_eq!(rows.kernel.input_words(), 4);
+    assert_eq!(exchange.kernel.shared_vectors(), 8);
+    let grid = Grid::new([3, 3], [4, 2]).unwrap();
+    for kernel in [rows.kernel, exchange.kernel] {
+        assert_eq!(kernel.local(), [4, 2]);
+        assert_eq!(kernel.storage_bytes(grid).unwrap(), 12 * 6 * 16);
+    }
+}
+
+fn mutate(bytes: &[u8], op: u16, mut f: impl FnMut(&mut [u32]) -> bool) -> Vec<u8> {
+    let mut words: Vec<u32> = bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .collect();
+    let mut i = 5;
+    while i < words.len() {
+        let n = (words[i] >> 16) as usize;
+        if words[i] as u16 == op && f(&mut words[i + 1..i + n]) {
+            return words.into_iter().flat_map(u32::to_le_bytes).collect();
+        }
+        i += n;
+    }
+    panic!("missing instruction {op}")
+}
+#[test]
+fn spirv_rejects_stale_layouts_invalid_barriers_and_unsupported_control_flow() {
+    use g31_compiler::spirv::vector::compile;
+    for source in [ROWS, EXCHANGE] {
+        assert!(compile(source, "entry", &[]).is_err());
+        assert!(compile(source, "main", &[(1, 2)]).is_err());
+        for n in (0..source.len()).step_by(4) {
+            assert!(compile(&source[..n], "main", &[]).is_err());
+        }
+    }
+    for code in [
+        mutate(ROWS, 16, |a| {
+            a[2] = 65;
+            true
+        }),
+        mutate(ROWS, 72, |a| {
+            a[3] = 4;
+            true
+        }),
+        mutate(ROWS, 71, |a| {
+            if a[1] != 6 {
+                return false;
+            }
+            a[2] = 4;
+            true
+        }),
+        mutate(ROWS, 57, |a| {
+            a[2] = a[1];
+            true
+        }),
+        mutate(EXCHANGE, 25, |a| {
+            a[7] = 1;
+            true
+        }),
+        mutate(EXCHANGE, 224, |a| {
+            a[2] = a[1];
+            true
+        }),
+        mutate(EXCHANGE, 250, |a| {
+            a[1] = a[2];
+            true
+        }),
+        mutate(EXCHANGE, 79, |a| {
+            a[4] = u32::MAX;
+            true
+        }),
+        mutate(EXCHANGE, 99, |a| {
+            a[0] = a[2];
+            true
+        }),
+        mutate(EXCHANGE, 65, |a| {
+            a[2] = u32::MAX;
+            true
+        }),
+    ] {
+        assert!(compile(&code, "main", &[]).is_err());
+    }
+}
