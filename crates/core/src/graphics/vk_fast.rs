@@ -1593,6 +1593,8 @@ fn validate_snapshot(draw: &abi::DrawDesc, snap: &MeshSnapshot, scratch: &mut Ve
     true
 }
 
+mod keep;
+
 type XyPair = [[[f32; 2]; 3]; 2];
 type MeshResult = Option<(Arc<GeneralMesh>, Option<XyPair>)>;
 
@@ -1804,7 +1806,9 @@ fn build_or_get_mesh(
     // Fast compact hardware-format `RawMesh` path: skip CPU float unpacking for
     // single-instance draws whose attributes map directly to native Bifrost v7
     // hardware attribute formats (`F32_1..4`, `RGBA8_UNORM`, `RGBA8_SNORM`).
-    if instances == 1 && !want_xy_pair && count_v >= 3 && n_attrs <= 8 {
+    // Only a pair of triangles needs decoded vertices for the fullscreen proof.
+    let need_pair = want_xy_pair && indices_len == 6;
+    if instances == 1 && !need_pair && count_v >= 3 && n_attrs <= 8 {
         use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
         let mut raw_ok = true;
         let mut raw_attrs = [RawAttrSpec {
@@ -2008,7 +2012,7 @@ fn build_or_get_mesh(
         }
     }
 
-    let xy_pair = if want_xy_pair && indices_len == 6 && instances == 1 {
+    let xy_pair = if need_pair && instances == 1 {
         let aff_slot = prog
             .inner
             .program
@@ -2274,17 +2278,35 @@ fn valid_msaa4(
             .all(|s| s.mask <= 15 && s.alpha_to_coverage <= 1)
 }
 
-fn packed_clear<'a>(
+fn packed_draws<'a>(
     prepared: &'a [PreparedDraw<'_>],
     size: [u32; 2],
     stride: u32,
     clear: [u8; 4],
     depth: bool,
+    prior: Option<&'a SampledImage>,
 ) -> Option<PreparedLists<'a>> {
-    if prepared.is_empty() || prepared.len() > MAX_PACKED_DRAWS {
+    let count = prepared.len() + usize::from(prior.is_some());
+    if prepared.is_empty() || count > MAX_PACKED_DRAWS {
         return None;
     }
-    let mut list_draws = Vec::with_capacity(prepared.len());
+    let mut list_draws = Vec::with_capacity(count);
+    if let Some(view) = prior {
+        // One nearest read of every retained pixel before any user draws. The
+        // preload participates in the same job as the subsequent writeback.
+        list_draws.push(ListDraw::Arrays(TriangleArrays {
+            program: color_preload_program().ok()?,
+            uniforms: &[],
+            texture: Some(view),
+            state: RasterState::default(),
+            per_instance: 1,
+            points: &[[[-1., -1.], [3., -1.], [-1., 3.]]],
+            z: None,
+            uv: Some(&[[[0., 0.], [2., 0.], [0., 2.]]]),
+            colors: None,
+            extra: None,
+        }));
+    }
     for p in prepared {
         list_draws.push(ListDraw::GeneralMesh {
             mesh: p.mesh.as_ref()?,
@@ -2610,7 +2632,7 @@ fn submit_pass_inner(
                         StorageLayout::Linear | StorageLayout::AfbcColor
                     )
             })
-            .and_then(|rgba| packed_clear(&prepared, size, dst.stride, rgba, depth.is_some()))
+            .and_then(|rgba| packed_draws(&prepared, size, dst.stride, rgba, depth.is_some(), None))
             .map(|batch| (dst, bo, batch))
     } else {
         None
@@ -2695,7 +2717,7 @@ fn submit_pass_inner(
             load = ColorLoad::Clear([0; 4]);
         }
 
-        // Fast `PreparedLists` (`GeneralMesh`) path for single-RT clear passes.
+        // Keep mesh order and fence dependencies across all packed paths.
         let mut submitted = None;
         if let Some((dst, bo, batch)) = tile {
             let output = ColorAttachment {
@@ -2715,7 +2737,8 @@ fn submit_pass_inner(
             ));
         } else if let ColorLoad::Clear(clear_rgba) = load
             && !restore_depth
-            && let Some(batch) = packed_clear(&prepared, size, c.stride, clear_rgba, ds.is_some())
+            && let Some(batch) =
+                packed_draws(&prepared, size, c.stride, clear_rgba, ds.is_some(), None)
         {
             submitted = Some(if msaa {
                 // The first job must see all preceding writers, including
@@ -2734,6 +2757,31 @@ fn submit_pass_inner(
                     None,
                 )
             });
+        } else if keep::eligible(load, msaa, ds.is_some())
+            && !prepared.is_empty()
+            && prepared.len() < MAX_PACKED_DRAWS
+            && prepared.iter().all(|p| p.mesh.is_some())
+            && let Ok(offset) = u32::try_from(c.offset)
+            && let Ok(prior) = target.load_view(&session.device, offset)
+            && let Some(batch) =
+                packed_draws(&prepared, size, c.stride, [0; 4], false, Some(&prior))
+        {
+            // LOAD preserves all channels throughout the selected tiles, even
+            // with masked writes or blending. Neither CLEAR nor depth/stencil
+            // initialization can be restricted to the user scissors this way.
+            let options = keep::options(size, prepared.iter().map(|p| p.state.scissor));
+            submitted = Some(pooled.submit_lists_deferred_waits_opts(
+                batch,
+                target,
+                c.offset,
+                None,
+                &[],
+                &wait_refs,
+                None,
+                owned_writes,
+                None,
+                options,
+            ));
         }
         match submitted {
             Some(r) => r,
