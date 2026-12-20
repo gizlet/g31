@@ -11,6 +11,7 @@
 //! 4. Commutative canonicalization (non-literal first, literal second) and GVN/CSE.
 //! 5. Reachability-based dead-code elimination and node compaction.
 use super::*;
+mod byte_select;
 use crate::Type;
 use std::collections::HashMap;
 
@@ -1967,6 +1968,14 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         if nodes.len() >= prev_len {
             break;
         }
+    }
+
+    if shader.general
+        && shader.stage == Stage::Fragment
+        && shader.general_loops.is_empty()
+        && let Some(packed) = byte_select::pack(&nodes, &lines, &mut roots, max_nodes)
+    {
+        (nodes, lines) = packed;
     }
 
     let mut out = Shader {
