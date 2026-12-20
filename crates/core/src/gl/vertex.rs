@@ -22,6 +22,7 @@ mod storage;
 mod stream;
 mod vao;
 use super::{MAX_ATTRIBS, dispatch::current, objects::*};
+use crate::preload::two_tris_cover_unit_square;
 use g31_abi::Handle;
 use std::{
     collections::{HashMap, VecDeque},
@@ -1133,25 +1134,6 @@ pub(super) fn enqueue_blit_quad(
         general_mesh: None,
     };
     enqueue(c, packet)
-}
-
-// Sharing an outside edge can leave a hole even with four distinct corners
-// and the correct total area. Only an exact shared diagonal proves coverage.
-fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
-    let mut masks = [0u8; 2];
-    for (mask, tri) in masks.iter_mut().zip(tris) {
-        for [x, y] in tri {
-            if x.abs() != 1.0 || y.abs() != 1.0 {
-                return false;
-            }
-            let corner = u8::from(x > 0.) | (u8::from(y > 0.) << 1);
-            *mask |= 1 << corner;
-        }
-        if mask.count_ones() != 3 {
-            return false;
-        }
-    }
-    matches!(masks[0] & masks[1], 0b1001 | 0b0110)
 }
 
 /// Promote leading inline clears (`at == 0`) whose scissor covers the full

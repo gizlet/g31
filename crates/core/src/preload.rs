@@ -8,6 +8,26 @@ const MAX_PATCHES: usize = g31_linux::MAX_PACKED_TRIANGLES / 2;
 type Rect = [u32; 4];
 type Tri = [[f32; 2]; 3];
 
+/// Omitting a destination load needs exact coverage. Sharing a rectangle side
+/// can give the correct total triangle area while leaving a hole. Both faces
+/// must use three distinct corners and meet along the same diagonal.
+pub(crate) fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
+    let mut masks = [0u8; 2];
+    for (mask, tri) in masks.iter_mut().zip(tris) {
+        for [x, y] in tri {
+            if x.abs() != 1.0 || y.abs() != 1.0 {
+                return false;
+            }
+            let corner = u8::from(x > 0.) | (u8::from(y > 0.) << 1);
+            *mask |= 1 << corner;
+        }
+        if mask.count_ones() != 3 {
+            return false;
+        }
+    }
+    matches!(masks[0] & masks[1], 0b1001 | 0b0110)
+}
+
 /// Inclusive tile indices for the fragment job. Unaligned ends round out to
 /// tile pairs. None retains the default full-frame execution range.
 pub(super) fn tile_bounds([w, h]: [u32; 2], [l, t, r, b]: [i32; 4]) -> Option<Rect> {

@@ -1,5 +1,6 @@
 //! General Vulkan graphics fast path backed by `g31-compiler`'s SPIR-V -> GLSL
 //! ES 3.00 optimizing frontend and `g31-linux`'s pooled/chained render passes.
+use crate::preload::two_tris_cover_unit_square;
 use g31_abi::{Handle, allocate, release, vk as abi};
 use g31_compiler::graphics::{
     Program, SamplerKind, SpirvProgram, compile_sampled_fragment, compile_uv_vertex, link,
@@ -1344,27 +1345,6 @@ fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
         alpha,
         constant: const_bits,
     })
-}
-
-// Dropping LOAD requires coverage of the entire surface. Two triangles may
-// have the right total area and include all four corners while still sharing
-// a side instead of a diagonal. A near-corner epsilon can also expose pixels
-// on large framebuffers. Keep LOAD unless both triangles use exact corners.
-fn two_tris_cover_unit_square(tris: XyPair) -> bool {
-    let mut masks = [0u8; 2];
-    for (mask, tri) in masks.iter_mut().zip(tris) {
-        for [x, y] in tri {
-            if x.abs() != 1.0 || y.abs() != 1.0 {
-                return false;
-            }
-            let corner = u8::from(x > 0.) | (u8::from(y > 0.) << 1);
-            *mask |= 1 << corner;
-        }
-        if mask.count_ones() != 3 {
-            return false;
-        }
-    }
-    matches!(masks[0] & masks[1], 0b1001 | 0b0110)
 }
 
 fn build_uniforms(
