@@ -22,6 +22,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod preload;
+
 const MAX_INFLIGHT: usize = 4;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TEX_BUDGET_BYTES: usize = 96 << 20;
@@ -2959,9 +2961,15 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     // tile_bounds for partial Keep copies) to eliminate per-rect pass/AFBC overhead.
     let mut submitted = None;
     if b.dst_format != VK_FMT_R16G16_SFLOAT && b.dst_offset <= u64::from(u32::MAX) {
-        const FULL_TRI_PTS: [[[f32; 2]; 3]; 1] = [[[-1., -1.], [3., -1.], [-1., 3.]]];
-        const FULL_TRI_UV: [[[f32; 2]; 3]; 1] = [[[0., 0.], [2., 0.], [0., 2.]]];
-        let preload_view = if !any_full {
+        let tile_bounds = preload::tile_bounds(dst_size, [ux0, uy0, ux1, uy1]);
+        // Copy draws use complete color replacement, no depth and no discard.
+        // Avoid reading old texels in tiles they unconditionally overwrite.
+        let preload = if any_full {
+            preload::Geometry::default()
+        } else {
+            preload::Geometry::new(dst_size, tile_bounds, b.dst_rect, extra_rects)
+        };
+        let preload_view = if !preload.points.is_empty() {
             Some(target.load_view(&session.device, b.dst_offset as u32)?)
         } else {
             None
@@ -2974,10 +2982,10 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
                 uniforms: &[],
                 texture: Some(pv),
                 state: RasterState::default(),
-                per_instance: 1,
-                points: &FULL_TRI_PTS,
+                per_instance: preload.points.len(),
+                points: &preload.points,
                 z: None,
-                uv: Some(&FULL_TRI_UV),
+                uv: Some(&preload.uv),
                 colors: None,
                 extra: None,
             }));
@@ -2997,26 +3005,6 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         if let Ok(Some(batch)) =
             PreparedLists::prepare_draws(dst_size, b.dst_stride, [0; 4], &draws, false)
         {
-            let tile_bounds = if !any_full {
-                let last_x = b.dst_width.saturating_sub(1) / 16;
-                let last_y = b.dst_height.saturating_sub(1) / 16;
-                let cx0 = ux0.clamp(0, b.dst_width as i32) as u32;
-                let cy0 = uy0.clamp(0, b.dst_height as i32) as u32;
-                let cx1 = ux1.clamp(0, b.dst_width as i32) as u32;
-                let cy1 = uy1.clamp(0, b.dst_height as i32) as u32;
-                if cx0 < cx1 && cy0 < cy1 {
-                    let tx0 = (cx0 / 16) & !1;
-                    let ty0 = (cy0 / 16) & !1;
-                    let tx1 = (((cx1 - 1) / 16) | 1).min(last_x);
-                    let ty1 = (((cy1 - 1) / 16) | 1).min(last_y);
-                    (tx0 > 0 || ty0 > 0 || tx1 < last_x || ty1 < last_y)
-                        .then_some([tx0, ty0, tx1, ty1])
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
             submitted = Some(pooled.submit_lists_deferred_waits_opts(
                 batch,
                 target,
