@@ -192,11 +192,14 @@ impl Launch {
         }
         let bound = self.range(program, span, bytes.data.len())?;
         let mut layout = self.windows(bound, bytes.writes.iter().map(|w| &w.target));
-        if matches!(program, Operand::Image { .. })
-            && matches!(self, Self::Direct(_))
-            && layout.bound == layout.target
-        {
-            // Direct image results replace every word of this window.
+        let overwrite = match (self, program) {
+            (Self::Direct(_), Operand::Image { .. }) => true,
+            (Self::Vector(grid), Operand::Vector(kernel, _)) => kernel.overwrites_storage(grid),
+            _ => false,
+        };
+        if overwrite && layout.bound == layout.target {
+            // Only discard the previous contents when every byte of this
+            // exact snapshot is unconditionally replaced on the GPU.
             layout.seed = layout.bound.start..layout.bound.start;
         }
         Ok(layout)

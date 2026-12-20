@@ -189,6 +189,7 @@ pub(super) fn compile(
     shared: u32,
     ops: &[Op],
     last: &[usize],
+    short: bool,
 ) -> Result<Vec<u8>, Error> {
     use Op::*;
     let mut b = Binary::default();
@@ -198,8 +199,22 @@ pub(super) fn compile(
     let mut regs = vec![0; ops.len()];
     let mut free = (1u64 << 55) - 256;
     let mut bounds = Vec::with_capacity(ops.len());
+    let mut memory = false;
     for (i, &op) in ops.iter().enumerate() {
         bounds.push(op.bound(&bounds, local.map(|n| n * 65535), local));
+        if !op.effect() && last[i] == 0 {
+            continue;
+        }
+        // A compiler-generated barrier on entry cannot observe any user
+        // memory effects yet. The cooperative clear already has its own.
+        if op == Barrier && !memory {
+            continue;
+        }
+        memory |= matches!(op, Load(..) | Store(..));
+        if matches!(op, X | Y) {
+            regs[i] = if op == X { 60 } else { 61 };
+            continue;
+        }
         let dst = if op.effect() {
             0
         } else {
@@ -213,7 +228,7 @@ pub(super) fn compile(
         };
         let r = |x: usize| regs[x];
         match op {
-            X | Y => b.mov(dst, if op == X { 60 } else { 61 })?,
+            X | Y => unreachable!(),
             LocalX | LocalY => b.local(dst, op == LocalY)?,
             Literal(n) => b.literal(dst, n)?,
             Input(slot) => b.alu(dst, Alu::Uniform(RESERVED as u8 + slot))?,
@@ -235,7 +250,14 @@ pub(super) fn compile(
                     },
                 )?;
             }
-            Rem(x, d) => b.rem(dst, r(x), d, bounds[x])?,
+            Rem(x, d) => {
+                let upper = if short && !d.is_power_of_two() {
+                    bounds[x].min(d.saturating_add(d - 1))
+                } else {
+                    bounds[x]
+                };
+                b.rem(dst, r(x), d, upper)?;
+            }
             ToFloat(x) => b.alu(
                 dst,
                 Alu::IntegerToFloat {
@@ -257,9 +279,18 @@ pub(super) fn compile(
                 b.mov(dst, 4 + lane)?;
             }
             Store(space, index, v) => {
+                // A just-loaded vector may already occupy all four staging
+                // registers in the right order. Swizzles still copy lanes.
+                let pass = b.cached.is_some_and(|(src, idx)| {
+                    v.iter()
+                        .enumerate()
+                        .all(|(i, &id)| ops[id] == Load(src, idx, i as u8))
+                });
                 b.cached = None;
-                for (i, lane) in v.into_iter().enumerate() {
-                    b.mov(4 + i as u8, r(lane))?;
+                if !pass {
+                    for (i, lane) in v.into_iter().enumerate() {
+                        b.mov(4 + i as u8, r(lane))?;
+                    }
                 }
                 b.vector(space, r(index), true)?;
             }
@@ -267,12 +298,9 @@ pub(super) fn compile(
             Barrier => b.barrier()?,
         }
         for id in op.inputs() {
-            if last[id] == i {
+            if last[id] == i && regs[id] < 55 {
                 free |= 1u64 << regs[id];
             }
-        }
-        if !op.effect() && last[i] == 0 {
-            free |= 1u64 << dst;
         }
     }
     b.finish()

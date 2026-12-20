@@ -8,6 +8,7 @@ use crate::{
     image::{Grid, Span, Target},
     isa, word,
 };
+mod coverage;
 mod emit;
 #[cfg(test)]
 mod tests;
@@ -122,6 +123,8 @@ impl Op {
 pub struct Kernel {
     ops: Vec<Op>,
     code: Vec<u8>,
+    short: Option<Vec<u8>>,
+    overwrite: Option<coverage::Affine>,
     local: [u32; 2],
     shared: u32,
     inputs: usize,
@@ -145,6 +148,7 @@ pub struct Plan<'a> {
     kernel: &'a Kernel,
     grid: Grid,
     scratch: Scratch,
+    code: &'a [u8],
     bytes: u64,
 }
 
@@ -163,7 +167,6 @@ impl Kernel {
                 if id >= i || ops[id].effect() {
                     return Err(Error::InvalidJob);
                 }
-                last[id] = i;
             }
             if matches!(op, Op::Store(Space::Storage, ..) | Op::Image(..)) != (i + 1 == ops.len()) {
                 return Err(Error::InvalidJob);
@@ -184,9 +187,37 @@ impl Kernel {
         if inputs > MAX_INPUTS {
             return Err(Error::InvalidUniform);
         }
-        let code = emit::compile(local, shared, ops, &last)?;
+        // Keep effects in program order. Unused vector components and
+        // compiler-generated constants do not need registers or clauses.
+        for (i, &op) in ops.iter().enumerate().rev() {
+            if op.effect() || last[i] != 0 {
+                for id in op.inputs() {
+                    last[id] = last[id].max(i);
+                }
+            }
+        }
+        let clear = if coverage::clear_needed(ops, local, shared) {
+            shared
+        } else {
+            0
+        };
+        let code = emit::compile(local, clear, ops, &last, false)?;
+        // A single compare/subtract is exact for n<2d. Keep the complete
+        // unsigned division for larger grids and data-dependent operands.
+        let short = if ops
+            .iter()
+            .any(|op| matches!(op,Op::Rem(_,d) if !d.is_power_of_two()))
+        {
+            let candidate = emit::compile(local, clear, ops, &last, true)?;
+            (candidate.len() < code.len()).then_some(candidate)
+        } else {
+            None
+        };
+        let overwrite = if reads { None } else { coverage::output(ops) };
         Ok(Self {
             code,
+            short,
+            overwrite,
             ops: ops.to_vec(),
             local,
             shared,
@@ -213,16 +244,31 @@ impl Kernel {
         matches!(self.ops.last(), Some(Op::Image(..)))
     }
 
+    /// True only for one dense store per invocation with no SSBO reads.
+    pub fn overwrites_storage(&self, grid: Grid) -> bool {
+        self.local == grid.dimensions().1
+            && self.overwrite.is_some_and(|map| map.dense(grid.covered()))
+    }
+
     /// Prove every access over the actual launch domain, before allocating
     /// or submitting the job. Unknown data-dependent indices are accepted
     /// only when a mask or remainder proves a finite range.
     pub fn storage_bytes(&self, grid: Grid) -> Result<u64, Error> {
+        self.bounds(grid).map(|(bytes, _)| bytes)
+    }
+    fn bounds(&self, grid: Grid) -> Result<(u64, bool), Error> {
         if grid.dimensions().1 != self.local {
             return Err(Error::InvalidExtent);
         }
         let mut b = Vec::with_capacity(self.ops.len());
         let mut bytes = 0;
+        let mut short = true;
         for &op in &self.ops {
+            if let Op::Rem(i, d) = op
+                && !d.is_power_of_two()
+            {
+                short &= b[i] < d.saturating_mul(2) || d > u32::MAX / 2;
+            }
             b.push(op.bound(&b, grid.covered(), self.local));
             if let Op::Load(space, i, _) | Op::Store(space, i, _) = op {
                 match space {
@@ -235,7 +281,7 @@ impl Kernel {
         if bytes > u64::from(u32::MAX) {
             return Err(Error::InvalidAddress);
         }
-        Ok(bytes)
+        Ok((bytes, short))
     }
     pub fn plan(
         &self,
@@ -243,7 +289,12 @@ impl Kernel {
         shader_present: u64,
         resident_per_core: u32,
     ) -> Result<Plan<'_>, Error> {
-        let bytes = self.storage_bytes(grid)?;
+        let (bytes, short) = self.bounds(grid)?;
+        let code = if short {
+            self.short.as_deref().unwrap_or(&self.code)
+        } else {
+            &self.code
+        };
         let [gx, gy] = grid.dimensions().0;
         let lanes = self.local[0] * self.local[1];
         // The cooperative initialization uses one whole round of lanes for
@@ -256,6 +307,7 @@ impl Kernel {
         let scratch = Scratch::plan(shader_present, 1, 0, wls)?;
         Ok(Plan {
             kernel: self,
+            code,
             grid,
             scratch,
             bytes,
@@ -263,7 +315,11 @@ impl Kernel {
     }
 }
 
-impl Plan<'_> {
+impl<'a> Plan<'a> {
+    /// Executable selected by this exact grid's range proof.
+    pub fn code(self) -> &'a [u8] {
+        self.code
+    }
     pub fn storage_bytes(self) -> u64 {
         self.bytes
     }
@@ -290,7 +346,7 @@ impl Plan<'_> {
             words[2] = image.stride;
         }
         words[RESERVED..RESERVED + a.words.len()].copy_from_slice(a.words);
-        let code = self.kernel.code.len() as u64;
+        let code = self.code.len() as u64;
         let mut job = checked_record(
             a.job,
             a.code,

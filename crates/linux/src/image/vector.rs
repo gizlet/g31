@@ -13,7 +13,6 @@ use g31_bifrost::{
 
 #[derive(Clone, Copy)]
 struct Dispatch<'a> {
-    kernel: &'a VectorKernel,
     plan: Plan<'a>,
     words: &'a [u32],
     storage: Mapping,
@@ -41,7 +40,7 @@ impl Dispatch<'_> {
             return Err(invalid("invalid vector compute storage"));
         }
         m.code
-            .executable(0, self.kernel.code().len() as u64)
+            .executable(0, self.plan.code().len() as u64)
             .map_err(io::Error::other)?;
         self.plan
             .encode(Launch {
@@ -67,7 +66,7 @@ impl Dispatch<'_> {
         job: &[u8; COMPUTE_BYTES],
         code: &[u8],
     ) -> io::Result<(AddressSpace, Chain)> {
-        if job != &self.encode(m)? || code != self.kernel.code() {
+        if job != &self.encode(m)? || code != self.plan.code() {
             return Err(invalid("stale vector job or executable"));
         }
         let mut space = AddressSpace::new(m.job.file);
@@ -171,7 +170,6 @@ impl Device {
             return Err(invalid("invalid vec4 buffer span"));
         }
         let dispatch = Dispatch {
-            kernel,
             plan,
             words,
             storage: ssbo.mapping(),
@@ -184,7 +182,7 @@ impl Device {
                 stride: v.stride,
             }),
         };
-        let code = self.allocate(kernel.code().len() as u32, MemoryKind::Code)?;
+        let code = self.allocate(plan.code().len() as u32, MemoryKind::Code)?;
         let job = self.allocate(COMPUTE_BYTES as u32, MemoryKind::Data)?;
         let wls = (plan.wls_bytes() != 0)
             .then(|| self.allocate(plan.wls_bytes(), MemoryKind::Data))
@@ -195,9 +193,9 @@ impl Device {
             wls: wls.as_ref().map(Buffer::mapping),
         };
         let bytes = dispatch.encode(m)?;
-        let (space, chain) = dispatch.graph(m, &bytes, kernel.code())?;
+        let (space, chain) = dispatch.graph(m, &bytes, plan.code())?;
         let checked = space.check(&chain).map_err(io::Error::other)?;
-        code.write(0, kernel.code())?;
+        code.write(0, plan.code())?;
         job.write(0, &bytes)?;
         let mut bos = [&job, &code, ssbo, ssbo, ssbo];
         let mut count = 3;
@@ -262,7 +260,6 @@ mod tests {
             stride: 64,
         };
         let launch = Dispatch {
-            kernel: &k,
             plan,
             words: &[],
             storage: mapping(3),

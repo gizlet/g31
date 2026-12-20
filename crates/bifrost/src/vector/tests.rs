@@ -147,12 +147,7 @@ fn shared_exchange_uses_physical_cores_and_waits_for_slot_seven() {
             assert_eq!(h >> 24 & 255, 0x80);
         }
     }
-    assert_eq!(
-        messages,
-        [
-            0x612a0, 0xd7874, 0x61068, 0x612a0, 0xd7874, 0x610a0, 0x62c68
-        ]
-    );
+    assert_eq!(messages, [0x61068, 0x612a0, 0xd7874, 0x610a0, 0x62c68]);
     for bad in [
         Launch {
             wls: a.storage.va,
@@ -234,4 +229,114 @@ fn unbounded_addresses_and_invalid_dependencies_fail_closed() {
     )
     .unwrap();
     assert_eq!(k.storage_bytes(g), Err(Error::InvalidScratch));
+}
+
+#[test]
+fn short_remainder_requires_an_exact_unsigned_numerator_bound() {
+    let k = Kernel::new(
+        [1, 1],
+        0,
+        &[
+            X,
+            Literal(5),
+            Add(0, 1),
+            Rem(2, 13),
+            Store(Storage, 3, [0; 4]),
+        ],
+    )
+    .unwrap();
+    let grid = |x| Grid::new([x, 1], k.local()).unwrap();
+    // At x=20 the largest numerator is 25, one less than 2*13.
+    let fast = k.plan(grid(21), 1, 1).unwrap();
+    let general = k.plan(grid(22), 1, 1).unwrap();
+    assert!(fast.code().len() < general.code().len());
+    assert_eq!(general.code(), k.code());
+    assert_eq!(fast.storage_bytes(), 13 * 16);
+    let raw = Kernel::new(
+        [1, 1],
+        0,
+        &[Input(0), Rem(0, 13), Store(Storage, 1, [0; 4])],
+    )
+    .unwrap();
+    assert_eq!(raw.plan(grid(1), 1, 1).unwrap().code(), raw.code());
+}
+#[test]
+fn dense_write_proof_rejects_gaps_aliases_reads_and_early_peer_access() {
+    let grid = Grid::new([3, 2], [4, 2]).unwrap();
+    for stride in [11, 12, 13] {
+        let k = Kernel::new(
+            [4, 2],
+            0,
+            &[
+                Y,
+                Literal(stride),
+                Mul(0, 1),
+                X,
+                Add(2, 3),
+                Store(Storage, 4, [0; 4]),
+            ],
+        )
+        .unwrap();
+        assert_eq!(k.overwrites_storage(grid), stride == 12);
+    }
+    let rw = Kernel::new(
+        [4, 2],
+        0,
+        &[
+            Y,
+            Literal(12),
+            Mul(0, 1),
+            X,
+            Add(2, 3),
+            Load(Storage, 4, 0),
+            Store(Storage, 4, [5; 4]),
+        ],
+    )
+    .unwrap();
+    assert!(!rw.overwrites_storage(grid));
+    let partial = Kernel::new(
+        [4, 2],
+        8,
+        &[
+            LocalX,
+            Literal(0),
+            Store(Shared, 0, [1; 4]),
+            Barrier,
+            Load(Shared, 0, 1),
+            X,
+            Store(Storage, 5, [4; 4]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        headers(&partial)
+            .iter()
+            .filter(|(op, _)| *op == 0xd7874)
+            .count(),
+        2
+    );
+    let early = Kernel::new(
+        [4, 2],
+        8,
+        &[
+            LocalX,
+            LocalY,
+            Literal(4),
+            Mul(1, 2),
+            Add(0, 3),
+            Load(Shared, 4, 2),
+            Store(Shared, 4, [5; 4]),
+            Barrier,
+            X,
+            Store(Storage, 8, [5; 4]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(
+        headers(&early)
+            .iter()
+            .filter(|(op, _)| *op == 0xd7874)
+            .count(),
+        2
+    );
 }
