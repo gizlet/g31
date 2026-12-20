@@ -163,7 +163,7 @@ impl ComputeProgram {
                     m.local_size,
                     uniforms,
                     Output::Vector {
-                        kernel: m.kernel,
+                        kernel: m.kernel.into(),
                         storage,
                         image: m.image.map(|u| u.binding),
                     },

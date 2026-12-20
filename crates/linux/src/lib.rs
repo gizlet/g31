@@ -40,9 +40,9 @@ pub use g31_bifrost::texture::{
     BlockFormat, Filter, Format as TextureFormat, MAX_LOD_BIAS, Sampler, SamplerParams, Wrap,
 };
 pub use g31_bifrost::triangle::Triangle;
-pub use g31_bifrost::vector::Kernel as VectorKernel;
 pub use g31_bifrost::word::Program as ImageWord;
 pub use gather::VertexGather;
+pub use image::VectorKernel;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge};
 pub use records::robust::RobustProgram;

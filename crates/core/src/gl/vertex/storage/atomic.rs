@@ -404,6 +404,40 @@ pub(super) fn issue(
     let args = command
         .map(|(s, r)| draw::freeze_command(device, &s, r))
         .transpose()?;
+    // A full overwrite need not allocate a new SSBO when the last private
+    // generation is idle. Keep the store locked through submission so a
+    // peer cannot capture the old data after the exclusivity check.
+    if let (Launch::Vector(grid), Operand::Vector(kernel, words)) = (launch, program)
+        && kernel.overwrites_storage(grid)
+    {
+        let mut b = lock(&store);
+        let layout = launch.layout(program, &span, &b)?;
+        if layout.seed.is_empty()
+            && let Some(last) = b.writes.back_mut()
+            && let Some(w) = Arc::get_mut(last)
+            && w.target == layout.bound
+            && w.projection.is_none()
+            && Arc::ptr_eq(&w.failed, &buffers.failed)
+            && Arc::strong_count(&w._charge) == 1
+            && w.buffer
+                .reusable_vector_output(device, layout.bound.len() as u32, &w.fence)
+        {
+            let fence = device
+                .dispatch_vector(
+                    kernel,
+                    grid,
+                    words,
+                    (&w.buffer, 0, layout.bound.len() as u64),
+                    None,
+                    &[],
+                )
+                .map_err(|e| classify(device, e))?;
+            w.fence = fence.clone();
+            buffers.track(last.clone(), None);
+            buffers.issued = next;
+            return Ok((fence, None));
+        }
+    }
     let page = device.info().page_size as usize;
     let start = Instant::now();
     let mut drained = false;

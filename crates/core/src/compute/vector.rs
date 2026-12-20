@@ -45,7 +45,7 @@ pub(super) unsafe extern "C" fn compile(
             0
         } | if m.image.is_some() { VECTOR_IMAGE } else { 0 },
     };
-    let token = allocate(m.kernel);
+    let token = allocate(VectorKernel::from(m.kernel));
     if !token.is_null() {
         unsafe { out.write(info) };
     }

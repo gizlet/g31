@@ -5,7 +5,9 @@ use super::{
     Address, AddressSpace, Buffer, COMPUTE_BYTES, Chain, Device, Fence, ImageStoreGrid,
     ImageStoreSource, ImageUse, Mapping, MemoryKind, Plane, Stage, invalid, io,
 };
-use crate::{VectorKernel, submit, unsupported};
+use crate::{submit, unsupported};
+mod cache;
+pub use cache::VectorKernel;
 use g31_bifrost::{
     image::Span,
     vector::{Launch, Plan},
@@ -182,11 +184,8 @@ impl Device {
                 stride: v.stride,
             }),
         };
-        let code = self.allocate(plan.code().len() as u32, MemoryKind::Code)?;
-        let job = self.allocate(COMPUTE_BYTES as u32, MemoryKind::Data)?;
-        let wls = (plan.wls_bytes() != 0)
-            .then(|| self.allocate(plan.wls_bytes(), MemoryKind::Data))
-            .transpose()?;
+        let resources = kernel.acquire(self, plan, |bytes, kind| self.allocate(bytes, kind))?;
+        let cache::Resources { job, code, wls, .. } = &resources;
         let m = Maps {
             job: job.mapping(),
             code: code.mapping(),
@@ -195,9 +194,11 @@ impl Device {
         let bytes = dispatch.encode(m)?;
         let (space, chain) = dispatch.graph(m, &bytes, plan.code())?;
         let checked = space.check(&chain).map_err(io::Error::other)?;
-        code.write(0, plan.code())?;
+        if resources.upload {
+            code.write(0, plan.code())?;
+        }
         job.write(0, &bytes)?;
-        let mut bos = [&job, &code, ssbo, ssbo, ssbo];
+        let mut bos = [job, code, ssbo, ssbo, ssbo];
         let mut count = 3;
         let usage = if let Some(dst) = image {
             bos[count] = dst.buffer;
@@ -206,11 +207,13 @@ impl Device {
         } else {
             ImageUse::Transfer(ssbo, None)
         };
-        if let Some(w) = &wls {
+        if let Some(w) = wls {
             bos[count] = w;
             count += 1;
         }
-        self.submit_inner(&checked, &bos[..count], deps, Stage::VertexTiler, usage)
+        let fence = self.submit_inner(&checked, &bos[..count], deps, Stage::VertexTiler, usage)?;
+        kernel.publish(resources, &fence);
+        Ok(fence)
     }
 }
 
@@ -231,7 +234,7 @@ mod tests {
     }
     #[test]
     fn checked_graph_retains_storage_plane_and_workgroup_memory() {
-        let k = VectorKernel::new(
+        let k = g31_bifrost::vector::Kernel::new(
             [4, 2],
             8,
             &[
