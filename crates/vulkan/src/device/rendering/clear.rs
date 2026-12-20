@@ -45,7 +45,13 @@ pub(super) unsafe extern "system" fn record(
     unsafe {
         command::record_graphics(cmd, |stream, _, scope| {
             let scope = scope.ok_or(INVALID)?;
-            if scope.vk.as_ref().is_some_and(|v| v.slot.split()) {
+            // A separate clear job cannot be inserted into a pending native
+            // batch or target storage that requires the native path.
+            if scope
+                .vk
+                .as_ref()
+                .is_some_and(|v| v.slot.split() || scope.partial() && v.should_emit())
+            {
                 return Err(UNSUPPORTED);
             }
             let logical = cmd.get()?.device.get()?;

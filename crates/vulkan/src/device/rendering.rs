@@ -454,12 +454,18 @@ impl Scope {
     // In a partial pass the pending load must not be folded into a
     // full-target draw. Emit it independently, including on empty passes.
     pub(super) fn begin_load(&mut self, stream: &queue::Buffer, device: &super::Logical) -> Result {
-        if self.vk.as_ref().is_some_and(|v| v.required) {
+        if !self.partial() {
             return Ok(());
         }
-        if self.partial()
-            && let Some(word) = self.clear.take()
-        {
+        if let Some(batch) = &mut self.vk {
+            batch.partial_load()?;
+            if batch.required {
+                // An accepted native-only partial pass has no clear to emit.
+                self.clear = None;
+                return Ok(());
+            }
+        }
+        if let Some(word) = self.clear.take() {
             let Some(render) = device.queue.backend.render.as_ref() else {
                 return Err(UNSUPPORTED);
             };

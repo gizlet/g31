@@ -24,7 +24,7 @@ pub(super) unsafe extern "system" fn draw_indexed(
 
 // Intersect in framebuffer coordinates. Both sums were checked at
 // recording. Empty intersections leave the load clear pending.
-fn intersection(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
+pub(super) fn intersection(a: [u32; 4], b: [u32; 4]) -> [u32; 4] {
     let mut r = [0; 4];
     for i in 0..2 {
         r[i] = a[i].max(b[i]);
@@ -37,7 +37,7 @@ impl State {
         &self,
         scope: &rendering::Scope,
     ) -> Result<(Arc<Pipeline>, u32, [u32; 4])> {
-        if scope.vk.as_ref().is_some_and(|v| v.slot.split()) {
+        if scope.vk.as_ref().is_some_and(|v| v.required) {
             return Err(UNSUPPORTED);
         }
         let p = self.pipeline.upgrade().ok_or(INVALID)?;

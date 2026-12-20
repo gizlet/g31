@@ -124,7 +124,7 @@ pub(in crate::device) struct VkPipeline {
     blends: Vec<abi::BlendDesc>,
     blend_constants: [f32; 4],
     static_viewport: Option<([f32; 4], [f32; 2])>,
-    static_scissor: Option<[i32; 4]>,
+    static_scissor: Option<[u32; 4]>,
     color_count: usize,
     has_depth: bool,
 }
@@ -355,13 +355,7 @@ pub(super) unsafe fn try_compile(
         let static_scissor = if dyn_sc {
             None
         } else {
-            let r = &items(vs_state.p_scissors, 1)?[0];
-            Some([
-                r.offset.x,
-                r.offset.y,
-                r.extent.width as i32,
-                r.extent.height as i32,
-            ])
+            Some(scissor(&items(vs_state.p_scissors, 1)?[0])?)
         };
 
         let mut stages = [None; 2];
@@ -519,6 +513,32 @@ impl ScopeData {
         }
     }
 
+    /// A native load op covers the whole framebuffer. A partial pass must
+    /// keep untouched pixels, even when the application discards the area.
+    /// Only the legacy single-UNORM path can issue a separate rectangle clear.
+    pub(in crate::device) fn partial_load(&mut self) -> Result {
+        if self.required && self.colors.iter().any(|c| c.load_op == abi::LOAD_OP_CLEAR)
+            || self.depth.as_ref().is_some_and(|d| {
+                d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR
+            })
+        {
+            return Err(UNSUPPORTED);
+        }
+        for c in &mut self.colors {
+            c.load_op = abi::LOAD_OP_LOAD;
+        }
+        if let Some(d) = &mut self.depth {
+            d.load_op = abi::LOAD_OP_LOAD;
+            d.stencil_load_op = abi::LOAD_OP_LOAD;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::device) fn color_load(&self) -> u32 {
+        self.colors[0].load_op
+    }
+
     pub(super) fn push_draw(&mut self, draw: RecordedDraw) {
         self.used = true;
         self.draws.push(draw);
@@ -559,12 +579,16 @@ pub(super) fn record_draw(
         return Err(INVALID);
     }
     let viewport = p.static_viewport.or(state.vk_viewport).ok_or(INVALID)?;
-    let scissor = p
-        .static_scissor
-        .or(state
-            .scissor
-            .map(|r| [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32]))
-        .ok_or(INVALID)?;
+    // Keep the application viewport and therefore the interpolation domain.
+    // Only the effective scissor limits rasterization to the active region.
+    let rect = draw::intersection(
+        p.static_scissor.or(state.scissor).ok_or(INVALID)?,
+        scope.area,
+    );
+    if rect[2] == 0 || rect[3] == 0 {
+        return Ok(());
+    }
+    let scissor = rect.map(|v| v as i32);
     let index = if let Some(b) = base {
         let (inp, width) = state.index.as_ref().ok_or(INVALID)?;
         Some((inp.binding.clone(), inp.offset, inp.end, *width, b))
@@ -843,6 +867,14 @@ impl RecordedPass {
 }
 
 impl ResolvedPass {
+    #[cfg(test)]
+    pub(in crate::device) fn draw_rectangles(&self) -> Vec<([f32; 4], [i32; 4])> {
+        self.draws
+            .iter()
+            .map(|d| (d.viewport.0, d.scissor))
+            .collect()
+    }
+
     pub(crate) fn sampled_levels(
         &self,
     ) -> impl Iterator<Item = (&Arc<image::Binding>, std::ops::Range<u32>, vk::ImageLayout)> {

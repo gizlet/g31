@@ -174,10 +174,16 @@ board test `device::tests::board::packaged_clear_attachments` compare all
 ## Partial render areas and scissors
 
 A nonempty render area can start at an offset inside a full-size
-framebuffer or dynamic rendering target. A partial CLEAR or DONT_CARE
-load records one GPU rectangle before any draw. LOAD preserves the old
-samples. Explicit clear rectangles must fit the render area and ignore
-the pipeline scissor. At pass end, the optional four-sample resolve
+framebuffer or dynamic rendering target. Single-subpass general graphics
+intersects every static or dynamic scissor with that area while retaining
+the original viewport. Whole-surface load operations use LOAD so pixels
+outside the area survive writeback. On the single-color linear UNORM path,
+a partial CLEAR or DONT_CARE records a GPU rectangle before any draw.
+Targets requiring native batching, including AFBC and depth/stencil, keep
+existing contents for DONT_CARE and reject partial CLEAR. Explicit clears
+inside a partial area cannot interrupt a pending native batch. Clear
+rectangles must fit the render area and ignore the pipeline scissor.
+At pass end, the optional four-sample resolve
 copies only the matching destination rectangle. Both images retain
 color-attachment usage, even when their allocation lacks transfer usage.
 

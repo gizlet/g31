@@ -91,6 +91,7 @@ fn pipeline(
     subpass: u32,
     layout: vk::PipelineLayout,
     frag: &[u32],
+    dynamic_scissor: bool,
 ) -> Result<vk::Pipeline> {
     let vs = include_bytes!("../../../../../compiler/tests/shaders/vulkan.vert.spv")
         .as_chunks::<4>()
@@ -132,7 +133,7 @@ fn pipeline(
         let write = [vk::PipelineColorBlendAttachmentState::default()
             .color_write_mask(vk::ColorComponentFlags::RGBA)];
         let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&write);
-        let info = vk::GraphicsPipelineCreateInfo::default()
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
             .stages(&stages)
             .vertex_input_state(&input)
             .input_assembly_state(&assembly)
@@ -143,6 +144,11 @@ fn pipeline(
             .layout(layout)
             .render_pass(pass)
             .subpass(subpass);
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default()
+            .dynamic_states(&[vk::DynamicState::SCISSOR]);
+        if dynamic_scissor {
+            info = info.dynamic_state(&dynamic);
+        }
         let result = d.create_graphics_pipelines(vk::PipelineCache::null(), &[info], None);
         for stage in stages {
             d.destroy_shader_module(stage.module, None);
@@ -308,10 +314,10 @@ fn reads_previous_output_at_fragment_coordinates_and_loads_each_attachment_once(
             fragment(1, true, 0),
             fragment(1, false, 1),
         ] {
-            assert!(pipeline(d, pass, 1, layout, &bad).is_err());
+            assert!(pipeline(d, pass, 1, layout, &bad, false).is_err());
         }
-        assert!(pipeline(d, pass, 0, layout, &frag).is_err());
-        let pipes = [1, 2].map(|i| pipeline(d, pass, i, layout, &frag).unwrap());
+        assert!(pipeline(d, pass, 0, layout, &frag, false).is_err());
+        let pipes = [1, 2].map(|i| pipeline(d, pass, i, layout, &frag, false).unwrap());
         let vb = d
             .create_buffer(
                 &vk::BufferCreateInfo::default()
@@ -411,5 +417,122 @@ fn reads_previous_output_at_fragment_coordinates_and_loads_each_attachment_once(
         for im in images {
             d.destroy_image(im, None);
         }
+    }
+}
+
+#[test]
+fn general_graphics_preserves_viewport_and_intersects_render_area_for_every_draw() {
+    let app = recorder();
+    let d = &app.api;
+    let cmd = app.cmd;
+    let area = vk::Rect2D {
+        offset: vk::Offset2D { x: 3, y: 1 },
+        extent: vk::Extent2D {
+            width: 9,
+            height: 2,
+        },
+    };
+    let frag = include_bytes!("../../../../../compiler/tests/shaders/vulkan.frag.spv")
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&w| u32::from_le_bytes(w))
+        .collect::<Vec<_>>();
+    unsafe {
+        let pass = create_pass(
+            d,
+            attachment(RGBA)
+                .load_op(Load::LOAD)
+                .initial_layout(L::GENERAL)
+                .final_layout(L::GENERAL),
+            L::COLOR_ATTACHMENT_OPTIMAL,
+        )
+        .unwrap();
+        let layout = d
+            .create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default(), None)
+            .unwrap();
+        let pipes =
+            [false, true].map(|dynamic| pipeline(d, pass, 0, layout, &frag, dynamic).unwrap());
+        let vb = d
+            .create_buffer(
+                &vk::BufferCreateInfo::default()
+                    .size(24)
+                    .usage(vk::BufferUsageFlags::VERTEX_BUFFER),
+                None,
+            )
+            .unwrap();
+        d.bind_buffer_memory(vb, app.memory, 2048).unwrap();
+        let begin = app.begin().render_pass(pass).render_area(area);
+        let stream = &cmd.get().unwrap().stream;
+        app.record(|| {
+            let transition = vk::ImageMemoryBarrier::default()
+                .image(app.image)
+                .old_layout(L::UNDEFINED)
+                .new_layout(L::GENERAL)
+                .dst_access_mask(Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE)
+                .subresource_range(view(app.image, RGBA).subresource_range);
+            d.cmd_pipeline_barrier(
+                cmd,
+                Stage::TOP_OF_PIPE,
+                Stage::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[transition],
+            );
+            d.cmd_begin_render_pass(cmd, &begin, Contents::INLINE);
+            d.cmd_bind_vertex_buffers(cmd, 0, &[vb], &[0]);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes[0]);
+            d.cmd_draw(cmd, 3, 1, 0, 0);
+            d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipes[1]);
+            for (x, width) in [(6, 20), (0, 3)] {
+                d.cmd_set_scissor(
+                    cmd,
+                    0,
+                    &[vk::Rect2D {
+                        offset: vk::Offset2D { x, y: 0 },
+                        extent: vk::Extent2D { width, height: 2 },
+                    }],
+                );
+                d.cmd_draw(cmd, 3, 1, 0, 0);
+            }
+            d.cmd_end_render_pass(cmd);
+        })
+        .unwrap();
+        let jobs = queue::inspect_vk_passes(stream).unwrap();
+        assert_eq!(jobs.len(), 1);
+        let viewport = [0., 0., SIZE.width as f32, SIZE.height as f32];
+        assert_eq!(
+            jobs[0].draw_rectangles(),
+            [(viewport, [3, 1, 9, 2]), (viewport, [6, 1, 6, 1])]
+        );
+        drop(jobs);
+        // A partial CLEAR uses one independent rectangle. Subsequent general
+        // draws must not turn it into a second, full-target native clear.
+        let clears = [COLOR];
+        let clear = app.begin().render_area(area).clear_values(&clears);
+        let mut scope = pass::scope(d.handle(), &clear, Contents::INLINE).unwrap();
+        app.record(|| {
+            scope.begin_load(stream, d.handle().get().unwrap()).unwrap();
+        })
+        .unwrap();
+        assert!(scope.clear.is_none());
+        assert_eq!(
+            scope.vk.as_ref().unwrap().color_load(),
+            g31_abi::vk::LOAD_OP_LOAD
+        );
+        assert_eq!(queue::inspect_graphics(stream).unwrap().len(), 1);
+        let mut required = pass::scope(d.handle(), &clear, Contents::INLINE).unwrap();
+        required.vk.as_mut().unwrap().required = true;
+        assert_eq!(
+            required.begin_load(stream, d.handle().get().unwrap()),
+            Err(UNSUPPORTED)
+        );
+        d.destroy_buffer(vb, None);
+        for pipe in pipes {
+            d.destroy_pipeline(pipe, None);
+        }
+        d.destroy_pipeline_layout(layout, None);
+        d.destroy_render_pass(pass, None);
     }
 }
