@@ -815,7 +815,12 @@ impl Frame {
         }
         COMPLETE
     }
-    fn resolve(&self, d: &Device, writes: u8) -> Result<Output> {
+    fn resolve(
+        &self,
+        d: &Device,
+        writes: u8,
+        private: Option<&std::cell::RefCell<Option<Plane>>>,
+    ) -> Result<Output> {
         // Commands passed completeness checks when recorded. New selectors
         // can invalidate subsequent draws without invalidating this prefix.
         // A successful recording-time completeness check already covered
@@ -844,7 +849,28 @@ impl Frame {
         // A Z/S-only pass must never acquire or rewrite an unselected
         // attachment. The tiler still needs a valid color descriptor.
         if writes == 0 {
-            colors[0] = Some(Plane::storage(d, extent.0, extent.1)?)
+            let private = private.filter(|_| self.local_depth_extent().is_some());
+            colors[0] = Some(if let Some(cache) = private {
+                // This plane never has a client-visible name. The handoff
+                // tracks both reservations as normal outputs, including on
+                // reuse after a shader has sampled the associated depth.
+                let mut cached = cache.borrow_mut();
+                if let Some(p) = &*cached
+                    && p.size == extent.0
+                    && p.samples == extent.1
+                    && p.buffer.file_id() == d.id()
+                    && !p.buffer.is_imported()
+                    && !p.buffer.image_failed()
+                {
+                    p.clone()
+                } else {
+                    let plane = Plane::storage(d, extent.0, extent.1)?;
+                    *cached = Some(plane.clone());
+                    plane
+                }
+            } else {
+                Plane::storage(d, extent.0, extent.1)?
+            });
         }
 
         let depth = self
@@ -907,6 +933,8 @@ pub(super) struct Bindings {
     default_read: Option<u32>,
     pub device: Option<Device>,
     names: Names<Frame>,
+    // One resident private target per context, independent of FBO count.
+    depth_only_color: std::cell::RefCell<Option<Plane>>,
     draw: u32,
     read: u32,
     buffer: Option<(u32, Shared)>,
@@ -1081,7 +1109,7 @@ impl Bindings {
     }
     fn resolve(&self, writes: u8) -> Result<(Device, Output)> {
         let d = self.device.as_ref().ok_or(INVALID_OPERATION)?;
-        Ok((d.clone(), self.frame(DRAW)?.resolve(d, writes)?))
+        Ok((d.clone(), self.frame(DRAW)?.resolve(d, writes, None)?))
     }
 }
 pub(super) extern "C" fn bound(read: bool) -> bool {

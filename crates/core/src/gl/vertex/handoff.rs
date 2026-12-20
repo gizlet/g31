@@ -2054,10 +2054,39 @@ fn local_outputs_all(
     ))
 }
 
+/// The depth producer may detach only after a full clear of its sole
+/// attachment. No sampled inputs, stencil aspect, feedback or partial clears
+/// can depend on the initial contents of its private color plane.
+fn depth_only_draw(c: &Binding) -> bool {
+    let i = &c.inputs;
+    if !matches!(c.fbo_handoff, Mode::Pair | Mode::Batch) || i.discard_zs || i.clear.is_some() {
+        return false;
+    }
+    let [(0, state, 0x100, _)] = i.clears.as_slice() else {
+        return false;
+    };
+    let Some(size) = c.frames.local_depth_extent() else {
+        return false;
+    };
+    state.depth_write()
+        && state.covers_full_scissor(size)
+        && c.frames.full_zs_view()
+        && !i.pending.is_empty()
+        && i.pending.iter().all(|p| {
+            p.raster.writes_zs()
+                && !p.raster.uses_stencil()
+                && p.raster.written() == 0
+                && p.state.texture.is_none()
+                && !p.state.program.reads_tile()
+                && p.state.program.output_mask() == 1
+        })
+}
+
 pub(in crate::gl) fn eligible(c: &Binding) -> bool {
     let i = &c.inputs;
     let release = !cfg!(any(test, debug_assertions));
     let slots = written_slots(c);
+    let shadow = release && slots == 0 && depth_only_draw(c);
     !lost(c)
         && i.flight.is_none()
         && !i.feedback_running()
@@ -2065,9 +2094,9 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && i.gpu_draw.is_none()
         && (i.clear.is_some() || release)
         && !i.pending.is_empty()
-        && i.clears.is_empty()
+        && (i.clears.is_empty() || shadow)
         && i.barriers.is_empty()
-        && (slots == 1 || (release && slots != 0))
+        && (slots == 1 || (release && slots != 0) || shadow)
         && i.pending.iter().all(|p| {
             p.occlusion.is_none()
                 && p.generated.is_none()
@@ -2086,7 +2115,16 @@ pub(in crate::gl) fn submit(
     depth: Option<&Plane>,
 ) -> i32 {
     let release = !cfg!(any(test, debug_assertions));
+    let shadow = release && depth.is_some() && !c.inputs.clears.is_empty() && depth_only_draw(c);
     try_promote_leading_clear(c, colors, false, depth.is_some(), false);
+    if shadow {
+        if !c.inputs.reset_zs || !c.inputs.clears.is_empty() {
+            return g31_abi::FRAME_DECLINED;
+        }
+        // Frame::resolve supplies a private plane. There is no application
+        // color image to preload, and all draws have disabled color writes.
+        c.inputs.clear = Some(0);
+    }
     try_promote_fullscreen_clear(c, colors);
     let no_zs_use = release
         && depth.is_some_and(|p| !p.buffer.is_imported())
@@ -2112,7 +2150,10 @@ pub(in crate::gl) fn submit(
         } else {
             None
         };
-    if c.fbo_handoff == Mode::Batch
+    // A depth texture is immediately eligible for shader reads in the next
+    // pass. Publish its producer through the normal dependency queue now.
+    if !shadow
+        && c.fbo_handoff == Mode::Batch
         && !multi_rt
         && c.inputs.server_waits.is_empty()
         && c.inputs.clear.is_some()

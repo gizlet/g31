@@ -408,3 +408,92 @@ fn a_failed_successor_is_detected_while_the_first_return_is_pending() {
     assert_eq!(storage::finish(), 0x507);
     assert_eq!(stream::before_flush(true), Some(-1));
 }
+
+#[test]
+fn only_a_fully_cleared_local_depth_texture_qualifies_for_detached_rendering() {
+    for packed in [false, true] {
+        let (_ctx, error) = capture::open_program(
+            0x30a0,
+            [0, 0, 0],
+            include_str!("../../../../../compiler/tests/shaders/position3.vert"),
+            include_str!("../../../../../compiler/tests/shaders/position3.frag"),
+            false,
+        );
+        let fb = existing();
+        let api = &extension().base.base.base;
+        (api.bind)(FBO, fb);
+        // SAFETY: command names and their exact GL signatures use the resident
+        // dispatch table. No client data is read for the disabled vertex arrays.
+        unsafe {
+            let gl = &*super::super::super::dispatch::table();
+            macro_rules! entry {
+                ($name:literal,$ty:ty) => {{
+                    let addr = (gl.get_proc)($name.as_ptr());
+                    assert!(!addr.is_null());
+                    std::mem::transmute::<*const c_void, $ty>(addr)
+                }};
+            }
+            let mut tex = 0;
+            entry!(c"glGenTextures", unsafe extern "C" fn(i32, *mut u32))(1, &mut tex);
+            entry!(c"glBindTexture", extern "C" fn(u32, u32))(0xde1, tex);
+            entry!(c"glTexStorage2D", extern "C" fn(u32, i32, u32, i32, i32))(
+                0xde1,
+                1,
+                if packed { 0x88f0 } else { 0x81a5 },
+                128,
+                128,
+            );
+            entry!(
+                c"glFramebufferTexture2D",
+                extern "C" fn(u32, u32, u32, u32, i32)
+            )(FBO, 0x8d00, 0xde1, tex, 0);
+            entry!(c"glDrawBuffers", unsafe extern "C" fn(i32, *const u32))(1, &0);
+            entry!(c"glReadBuffer", extern "C" fn(u32))(0);
+            assert_eq!(
+                entry!(c"glCheckFramebufferStatus", extern "C" fn(u32) -> u32)(FBO),
+                0x8cd5
+            );
+            entry!(c"glEnable", extern "C" fn(u32))(0x0b71);
+            assert_eq!(clear_mask(0x100, 0), 0);
+            arrays(TRIANGLES, 0, 3);
+        }
+        assert_eq!(error(), 0);
+        current(|c| {
+            c.fbo_handoff = Mode::Pair;
+            assert_eq!(written_slots(c), 0);
+            assert_eq!(depth_only_draw(c), !packed);
+            assert_eq!(c.frames.full_zs_view(), !packed);
+            c.inputs.discard_zs = true;
+            assert!(!depth_only_draw(c));
+            c.inputs.discard_zs = false;
+            c.fbo_handoff = Mode::Single;
+            assert!(!depth_only_draw(c));
+            c.fbo_handoff = Mode::Batch;
+            c.inputs.clears[0].0 = 1;
+            assert!(!depth_only_draw(c));
+            c.inputs.clears[0].0 = 0;
+            assert_eq!(depth_only_draw(c), !packed);
+            Ok(())
+        });
+    }
+}
+
+#[test]
+fn detached_shadow_reads_track_both_private_output_and_depth_reservations() {
+    let mut q = Queue::default();
+    let (mut producer, complete) = in_flight(Some(A));
+    let worker = WorkerSlot::new();
+    producer.write_slot = Some(new_write_slot(None));
+    producer.worker = Some(worker.clone());
+    producer.deferred_write = true;
+    q.push(producer);
+    let ReadChain::Chained(set) = q.steal_read_chain_inner(&[A.depth.unwrap()], DeferRead::All)
+    else {
+        panic!("missing shadow producer");
+    };
+    assert!(matches!(&set.waits[..], [WaitSource::Pending(w)] if Arc::ptr_eq(w, &worker)));
+    assert_eq!(set.deferred[0].1, [A.color, A.depth.unwrap()]);
+    assert!(q.0[0].leases_transferred);
+    complete(false);
+    assert!(q.advance(0).is_err());
+}

@@ -1860,6 +1860,9 @@ impl Binding {
                 super::vertex::handoff::wait_mip_sync(self)?;
                 return self.textures.capture(unit);
             }
+            if kind == g31_compiler::graphics::SamplerKind::Tex2DShadow {
+                super::vertex::handoff::before_sample(self, unit)?;
+            }
             self.textures.capture_kind(unit, kind)
         };
         let (texture, texel_extent) = if discard || program.sampler().is_none() {

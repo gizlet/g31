@@ -3,9 +3,48 @@
 use super::*;
 use g31_abi::{FRAME_DECLINED as DECLINE, INVALID_LAYOUT, NO_MEMORY};
 
+impl Frame {
+    /// Texture-only Z target. A packed D24S8 image attached solely as depth
+    /// has a hidden stencil aspect which a load-op reset must preserve.
+    pub(super) fn local_depth_extent(&self) -> Option<[u32; 2]> {
+        let Attachment::Texture(slot, level) = self.depth.as_ref()? else {
+            return None;
+        };
+        if self.stencil.is_some() || self.attached() != 0 || !texture::local_target(slot, *level) {
+            return None;
+        }
+        let (size, format) = texture::info(slot, *level)?;
+        (!size.contains(&0)
+            && matches!(
+                texture::canonical_depth_format(format),
+                DEPTH16 | DEPTH24 | DEPTH32F
+            ))
+        .then_some(size)
+    }
+}
+
+impl Bindings {
+    pub(in crate::gl) fn local_depth_extent(&self) -> Option<[u32; 2]> {
+        self.frame(DRAW).ok()?.local_depth_extent()
+    }
+
+    fn resolve_async(&self, writes: u8) -> Result<(Device, Output)> {
+        if writes != 0 {
+            return self.resolve(writes);
+        }
+        let device = self.device.as_ref().ok_or(INVALID_OPERATION)?;
+        let output = self
+            .frame(DRAW)?
+            .resolve(device, writes, Some(&self.depth_only_color))?;
+        Ok((device.clone(), output))
+    }
+}
+
 fn all_local_targets(f: &Frame, slots: u8) -> bool {
+    if slots == 0 {
+        return f.local_depth_extent().is_some();
+    }
     f.samples() == 0
-        && slots != 0
         && (0..8).all(|i| {
             slots & (1 << i) == 0
                 || matches!(f.draw_attachment(i), Some(Attachment::Texture(slot, level)) if texture::local_target(slot, *level))
@@ -32,7 +71,7 @@ pub(super) fn flush_draw_async(c: &mut Binding) -> Result<i32> {
     // Storage and query publication must precede plane resolution.
     // Only then can we compare actual color and depth reservations.
     vertex::handoff::prior(c)?;
-    let (device, out) = match c.frames.resolve(slots) {
+    let (device, out) = match c.frames.resolve_async(slots) {
         Ok(view) => view,
         Err(error) => {
             // A concurrent completion can invalidate a shared plane
@@ -42,6 +81,14 @@ pub(super) fn flush_draw_async(c: &mut Binding) -> Result<i32> {
             return Err(error);
         }
     };
+    if slots == 0
+        && out
+            .depth
+            .as_ref()
+            .is_none_or(|p| p.buffer.is_imported() || p.buffer.file_id() != device.id())
+    {
+        return Ok(DECLINE);
+    }
     Ok(vertex::handoff::submit(
         c,
         &device,
