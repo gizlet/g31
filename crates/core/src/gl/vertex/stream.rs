@@ -524,6 +524,21 @@ impl Layout {
         Ok(state)
     }
 
+    fn list_raster(
+        &self,
+        packet: &Packet,
+        height: u32,
+        samples: u32,
+        precomputed: Option<&g31_linux::RasterState>,
+    ) -> Result<g31_linux::RasterState> {
+        // Captured coverage applies only to user draws. Internal clears and
+        // preloads have their own state. Worker rasters are already resolved.
+        match precomputed {
+            Some(state) => Ok(*state),
+            None => self.raster(packet, height, samples),
+        }
+    }
+
     // Bind each captured program, uniform bank, texture and raster state
     // once. The Linux list writer consumes the already assembled slices
     // directly and validates all columns, including the last instance.
@@ -539,6 +554,7 @@ impl Layout {
         self.lists_with_preload(
             size,
             stride,
+            0,
             clear,
             packets,
             &[],
@@ -585,6 +601,7 @@ impl Layout {
         &self,
         size: [u32; 2],
         stride: u32,
+        samples: u32,
         clear: [u8; 4],
         packets: &'a [Packet],
         clear_ops: &'a [PreparedClear],
@@ -710,11 +727,8 @@ impl Layout {
                 }));
                 clear_cursor += 1;
             }
-            let mut state = if let Some(rs) = precomputed {
-                rs[idx]
-            } else {
-                self.raster(packet, size[1], 0)?
-            };
+            let mut state =
+                self.list_raster(packet, size[1], samples, precomputed.map(|rs| &rs[idx]))?;
             if let Some(gm) = &packet.general_mesh {
                 state.uv = None;
                 state.colors = None;
@@ -1168,6 +1182,44 @@ mod tests {
             assert_ne!(id, 0);
             (id, begin, end)
         }
+    }
+
+    #[test]
+    fn packed_draws_use_their_own_four_sample_coverage() {
+        let (_ctx, error) = capture::open([0, 1, 3]);
+        for mask in [0x5, 0xa] {
+            current(|c| {
+                *c.raster.samples.flag(c.client, 0x8e51)? = true;
+                *c.raster.samples.flag(c.client, 0x809e)? = mask == 0xa;
+                c.raster.samples.mask = mask;
+                Ok(())
+            });
+            draw();
+        }
+        assert_eq!(error(), 0);
+        assert!(current(|c| {
+            let layout = Layout {
+                multi: false,
+                flip_y: false,
+                attached: true,
+                has_depth: true,
+                has_stencil: false,
+                operations: 2,
+            };
+            let [a, b] = c.inputs.pending.as_slice() else {
+                panic!()
+            };
+            let first = layout.list_raster(a, 96, 4, None)?;
+            let second = layout.list_raster(b, 96, 4, None)?;
+            assert_eq!((first.sample_mask, first.alpha_to_coverage), (5, false));
+            assert_eq!((second.sample_mask, second.alpha_to_coverage), (10, true));
+            assert_eq!(layout.list_raster(a, 96, 0, Some(&second))?, second);
+            assert_eq!(
+                layout.list_raster(b, 96, 0, None)?,
+                layout.raster(b, 96, 0)?
+            );
+            Ok(true)
+        }));
     }
 
     #[test]

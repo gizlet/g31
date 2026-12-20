@@ -3660,6 +3660,7 @@ fn submit_bound_with(
                 layout.lists_with_preload(
                     dst.size,
                     dst.stride,
+                    dst.samples,
                     color_rgba,
                     &i.pending,
                     &prepared_clears,

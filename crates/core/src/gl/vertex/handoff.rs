@@ -521,6 +521,7 @@ fn execute_fbo_work(
         .lists_with_preload(
             work.dst.size,
             work.dst.stride,
+            work.dst.samples,
             work.clear_rgba,
             &work.pending,
             &prepared_clears,

@@ -1409,9 +1409,13 @@ rectangle. Depth and stencil copies preserve the other channels of the
 packed storage. A depth or stencil reduction selects sample zero. EGL and
 GLX pin the default surfaces for the duration of each blit.
 
-The [PASS-03 application](../crates/egl/tests/msaa.c) resolves a sloped
-edge and a masked patch, continues drawing with retained depth and
-stencil, and resolves to a second texture with a protected border. It
+The [PASS-03 application](../crates/egl/tests/msaa.c) starts each of 22
+coverage cases with a full clear so the release driver can pack the draws.
+It checks all 16 complementary mask pairs, both coverage endpoints with
+and without inversion, and both alpha-to-coverage endpoints. State changes
+before the resolve must leave earlier draws intact. The next pass resolves
+a sloped edge and a masked patch, continues drawing with retained depth
+and stencil, and resolves to a second texture with a protected border. It
 checks that the first result is unchanged and samples the results in
 order with blending. The software reference and host descriptor checks
 cannot establish correct hardware sample positions, coverage, depth
