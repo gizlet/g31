@@ -371,3 +371,77 @@ fn scheduled_constant_runs_relocate_only_the_last_successor_header() {
         [0x61068, 0x61268]
     );
 }
+
+#[test]
+fn independent_vec4_reads_overlap_but_stores_and_barriers_retire_every_slot() {
+    let mut ops = vec![X];
+    let mut roots = Vec::new();
+    for offset in 0..8 {
+        let n = ops.len();
+        ops.extend([Literal(offset), Add(0, n)]);
+        roots.push(ops.len());
+        for lane in 0..4 {
+            ops.push(Load(Storage, n + 1, lane));
+        }
+    }
+    let mut sum = roots[0];
+    for &src in &roots[1..] {
+        ops.push(FAdd(sum, src));
+        sum = ops.len() - 1;
+    }
+    ops.push(Store(Storage, 0, [sum; 4]));
+    let k = Kernel::new([4, 1], 0, &ops).unwrap();
+    let code = headers(&k);
+    let mut inflight = [0u64; 6];
+    let mut max = 0;
+    let mut messages = 0;
+    for (op, h) in code {
+        let stage = (h >> 18) & 63;
+        if op == 0x61068 {
+            assert_eq!(stage % 4, 0);
+            assert!((8..=48).contains(&stage));
+            let slot = (h >> 32 & 7) as usize;
+            assert_eq!(inflight[slot], 0);
+            assert!(
+                inflight
+                    .iter()
+                    .all(|pending| pending & (15u64 << stage) == 0)
+            );
+            inflight[slot] = 15u64 << stage;
+            messages += 1;
+            max = max.max(inflight.iter().filter(|&&x| x != 0).count());
+        } else if op == 0x61268 {
+            assert_eq!(inflight, [0; 6]);
+        }
+        for (slot, w) in inflight.iter_mut().enumerate() {
+            if h & (1 << (24 + slot)) != 0 {
+                *w = 0;
+            }
+        }
+    }
+    assert_eq!((max, messages), (6, 8));
+}
+
+#[test]
+fn same_address_peer_values_preserve_distinct_generations() {
+    let mut ops = vec![LocalX, X];
+    for lane in 0..4 {
+        ops.push(Load(Shared, 0, lane));
+    }
+    ops.extend([Store(Shared, 0, [1; 4]), Barrier]);
+    for lane in 0..4 {
+        ops.push(Load(Shared, 0, lane));
+    }
+    ops.push(FAdd(8, 9));
+    // Keep both old and new data live until the final store.
+    ops.push(Store(Storage, 1, [2, 3, 4, 12]));
+    let k = Kernel::new([4, 1], 4, &ops).unwrap();
+    let h = headers(&k);
+    let loads = h
+        .iter()
+        .filter(|(op, _)| *op == 0x610a0)
+        .collect::<Vec<_>>();
+    assert_eq!(loads.len(), 2);
+    assert_ne!(loads[0].1 >> 18 & 63, loads[1].1 >> 18 & 63);
+    assert_eq!(h.last().unwrap().1 >> 18 & 63, 4);
+}

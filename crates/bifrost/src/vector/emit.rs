@@ -1,6 +1,7 @@
 //! Pure ALU runs use the common v7 tuple scheduler. Memory and barrier
-//! clauses stand alone. r0..3 are temporaries, r4..7 are the staging
-//! vector. Values live in r8..54. Never allocate into a preload register.
+//! clauses stand alone. r0..3 are temporaries, r4..7 are a fallback
+//! staging vector. Independent LOAD.i128s can write their four final
+//! registers directly. Values live in r8..54, away from preloaded IDs.
 use super::{Error, Op, RESERVED, Space};
 use crate::isa::{
     ADD_NOP, Alu, Bitwise, FMA_NOP, PREFETCH_PADDING, clause, extended, full_alu, full_ports,
@@ -20,6 +21,9 @@ struct Binary {
     bytes: Vec<u8>,
     last: Option<usize>,
     cached: Option<(Space, usize)>,
+    // Each scoreboard slot tracks all four async destination registers,
+    // including unused lanes which a later instruction may overwrite.
+    pending: [u64; 6],
     window: Window,
     start: usize,
 }
@@ -145,8 +149,28 @@ impl Binary {
         }
         Ok(())
     }
+    fn wait_for(&mut self, mask: u64) -> Result<(), Error> {
+        let mut wait = 0u8;
+        for (slot, writes) in self.pending.iter_mut().enumerate() {
+            if *writes & mask != 0 {
+                *writes = 0;
+                wait |= 1 << slot;
+            }
+        }
+        if wait != 0 {
+            // The preceding header carries the wait. Seal the ALU run so
+            // the scheduler cannot hoist a dependent use past this edge.
+            self.flush();
+            let at = self.last.ok_or(Error::InvalidJob)?;
+            let mut bits = u128::from_le_bytes(self.bytes[at..at + 16].try_into().unwrap());
+            bits |= u128::from(wait) << 107;
+            self.bytes[at..at + 16].copy_from_slice(&bits.to_le_bytes());
+        }
+        Ok(())
+    }
     fn barrier(&mut self) -> Result<(), Error> {
         self.cached = None;
+        self.pending = [0; 6];
         // Drain slots 0..5 in the preceding header. BARRIER is issued in
         // slot 7, and the next clause must wait on that slot.
         self.push(clause(
@@ -156,7 +180,15 @@ impl Binary {
             NEXT | 0x80 << 24 | 7 << 32 | BARRIER << 35,
         ))
     }
-    fn vector(&mut self, space: Space, index: u8, store: bool) -> Result<(), Error> {
+    fn vector(&mut self, space: Space, index: u8, store: bool, stage: u8) -> Result<(), Error> {
+        if store || stage == 4 || !self.pending.contains(&0) {
+            // Preserve memory ordering at every store, even if the value
+            // and address are independent of an earlier load. A fallback
+            // load uses slot zero and consumes its staging words at once.
+            self.wait_for(u64::MAX)?;
+        } else {
+            self.wait_for((15u64 << stage) | (1u64 << index))?;
+        }
         let (r, s) = full_ports(0, &[index], false)?;
         self.push(extended(r, 0x317118 | s, ADD_NOP, NEXT, 4))?;
         let (ports, segment) = match space {
@@ -167,15 +199,23 @@ impl Binary {
             Space::Shared => (0, 0xa0),
         };
         let (op, dep) = if store {
-            (0x61200, STAGING | STORE << 35)
+            (0x61200, STAGING | WAIT | STORE << 35)
+        } else if stage == 4 {
+            (0x61000, WAIT | LOAD << 35)
         } else {
-            (0x61000, LOAD << 35)
+            let slot = self
+                .pending
+                .iter()
+                .position(|&m| m == 0)
+                .ok_or(Error::InvalidJob)?;
+            self.pending[slot] = 15u64 << stage;
+            (0x61000, (slot as u128) << 32 | LOAD << 35)
         };
         self.push(clause(
             ports | 32 << 25,
             FMA_NOP,
             op | segment,
-            NEXT | 4 << 18 | WAIT | dep,
+            NEXT | u128::from(stage) << 18 | dep,
         ))
     }
     fn clear(&mut self, local: [u32; 2], shared: u32) -> Result<(), Error> {
@@ -193,7 +233,7 @@ impl Binary {
                 self.literal(1, lanes)?;
                 self.alu(2, Alu::Add(2, 1))?;
             }
-            self.vector(Space::Shared, 2, true)?;
+            self.vector(Space::Shared, 2, true, 4)?;
         }
         self.barrier()
     }
@@ -244,6 +284,41 @@ pub(super) fn compile(
     let mut memory = false;
     for (i, &op) in ops.iter().enumerate() {
         bounds.push(op.bound(&bounds, local.map(|n| n * 65535), local));
+        // Consecutive lanes of one vector load can go straight to a free
+        // aligned quad. Keep ordinary scalar allocation for fragmented
+        // register files and non-contiguous loads. Start at the high end
+        // so address arithmetic rarely needs a pending dead lane.
+        if let Load(space, index, 0) = op
+            && let Some(lanes) = ops.get(i..i + 4)
+            && lanes
+                .iter()
+                .enumerate()
+                .all(|(n, &o)| o == Load(space, index, n as u8))
+            && last[i..i + 4].iter().any(|&at| at != 0)
+            && let Some(stage) = (8u8..=48)
+                .rev()
+                .step_by(4)
+                .find(|&r| (free >> r) & 15 == 15)
+        {
+            b.vector(space, regs[index], false, stage)?;
+            b.cached = None;
+            memory = true;
+            for n in 0..4 {
+                regs[i + n] = stage + n as u8;
+                if last[i + n] != 0 {
+                    free &= !(1u64 << regs[i + n]);
+                }
+            }
+        }
+        if regs[i] != 0 {
+            if let Load(_, index, _) = op
+                && last[index] == i
+                && regs[index] < 55
+            {
+                free |= 1u64 << regs[index];
+            }
+            continue;
+        }
         if !op.effect() && last[i] == 0 {
             continue;
         }
@@ -269,6 +344,15 @@ pub(super) fn compile(
             reg
         };
         let r = |x: usize| regs[x];
+        // The explicit slot-seven barrier itself drains all normal slots.
+        if matches!(op, Store(..) | Image(..)) {
+            b.wait_for(u64::MAX)?;
+        } else if op != Barrier {
+            let touched = op
+                .inputs()
+                .fold(1u64 << dst, |mask, id| mask | 1u64 << regs[id]);
+            b.wait_for(touched)?;
+        }
         match op {
             X | Y => unreachable!(),
             LocalX | LocalY => b.local(dst, op == LocalY)?,
@@ -315,26 +399,24 @@ pub(super) fn compile(
             FMax(x, y) => b.alu(dst, Alu::FMax(r(x), r(y)))?,
             Load(space, index, lane) => {
                 if b.cached != Some((space, index)) {
-                    b.vector(space, r(index), false)?;
+                    b.vector(space, r(index), false, 4)?;
                     b.cached = Some((space, index));
                 }
                 b.mov(dst, 4 + lane)?;
             }
             Store(space, index, v) => {
-                // A just-loaded vector may already occupy all four staging
-                // registers in the right order. Swizzles still copy lanes.
-                let pass = b.cached.is_some_and(|(src, idx)| {
-                    v.iter()
-                        .enumerate()
-                        .all(|(i, &id)| ops[id] == Load(src, idx, i as u8))
-                });
+                // Forward a complete, live register quad. Matching a load
+                // expression alone would be ambiguous across shared writes.
+                let lanes = v.map(r);
+                let mut stage = lanes[0];
                 b.cached = None;
-                if !pass {
-                    for (i, lane) in v.into_iter().enumerate() {
-                        b.mov(4 + i as u8, r(lane))?;
+                if !stage.is_multiple_of(4) || lanes != [stage, stage + 1, stage + 2, stage + 3] {
+                    stage = 4;
+                    for (i, lane) in lanes.into_iter().enumerate() {
+                        b.mov(4 + i as u8, lane)?;
                     }
                 }
-                b.vector(space, r(index), true)?;
+                b.vector(space, r(index), true, stage)?;
             }
             Image(v) => b.image(v.map(r))?,
             Barrier => b.barrier()?,
