@@ -164,6 +164,10 @@ fn compare_native_and_four_fetch_resolve_on_board() -> io::Result<()> {
         eprintln!(
             "four-fetch fast={fast} max_delta={max_delta} tie_diffs={tie_diffs} off_tie_diffs={off_tie_diffs}"
         );
+        assert_eq!(
+            off_tie_diffs, 0,
+            "non-tie channel differed from native Resolve4 (fast={fast})"
+        );
     }
     drop(source_lease);
     Ok(())
