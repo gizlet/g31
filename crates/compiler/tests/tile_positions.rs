@@ -155,3 +155,40 @@ fn affine_coverage_requires_depth_inside_both_clip_planes() {
     }
     assert!(!affine.z_in_clip(&[]));
 }
+
+#[test]
+fn cpu_position_proofs_decline_when_the_vs_clamps_the_reciprocal() {
+    let vs = "#version 300 es\nin vec2 p; uniform float w;
+        void main() { gl_Position = vec4(p * w, 0.0, w); }";
+    let literal = vs.replace("uniform float w;", "const float w = 0.0000152587890625;");
+    let constant = program(&literal, true);
+    // With w = 2^-16 an unbounded divide gives the full square, but the VS
+    // caps the reciprocal at 2^15 and reaches only half the extent per axis.
+    assert!(constant.affine_pos2d().is_none());
+    let dynamic = program(vs, true);
+    let transform = dynamic.linear_pos3d().unwrap();
+    let corner = [1., -1., 0.];
+    assert_eq!(transform.eval_ndc(corner, &[1. / 32768.]), Some(corner));
+    for w in [1. / 65536., f32::MAX, f32::INFINITY] {
+        assert!(transform.eval_ndc(corner, &[w]).is_none(), "w={w}");
+    }
+}
+
+#[test]
+fn packed_uv_lane_is_not_a_position_z_component() {
+    use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex};
+    let vs = compile_uv_vertex(
+        "#version 300 es\nin vec2 p; in vec2 uv; out vec2 coord;
+        void main() { coord = uv; gl_Position = vec4(p, uv.x, 1.0); }",
+    )
+    .unwrap();
+    let fs = compile_sampled_fragment(
+        "#version 300 es\nprecision highp float; in vec2 coord;
+        uniform sampler2D tex; out vec4 c; void main() { c = texture(tex, coord); }",
+    )
+    .unwrap();
+    let p = link(&vs, &fs).unwrap();
+    assert_eq!(p.position_components(), 2);
+    assert!(p.uv_attribute().is_some());
+    assert!(p.affine_pos2d().is_none() && p.linear_pos3d().is_none());
+}

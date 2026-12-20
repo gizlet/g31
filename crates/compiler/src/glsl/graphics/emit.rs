@@ -230,6 +230,15 @@ pub struct LinearPos3D {
     pub rows: [[AffineTerm; 4]; 4],
 }
 
+// Both vertex emitters clamp FRCP to ±32768. A smaller W would make a
+// mathematical divide overestimate coverage. Also exclude reciprocals that
+// can flush to zero before the position multiplies.
+fn projection_inv_w(w: f32) -> Option<f32> {
+    (1.0 / 32768.0..=1.0 / f32::MIN_POSITIVE)
+        .contains(&w)
+        .then(|| 1.0 / w)
+}
+
 impl LinearPos3D {
     pub fn eval_ndc(self, xyz: [f32; 3], values: &[f32]) -> Option<[f32; 3]> {
         let mut out = [0.0f32; 4];
@@ -242,11 +251,7 @@ impl LinearPos3D {
             }
             out[r] = sum;
         }
-        let w = out[3];
-        if !w.is_finite() || w <= 1e-6 {
-            return None;
-        }
-        let inv_w = 1.0 / w;
+        let inv_w = projection_inv_w(out[3])?;
         let ndc = [out[0] * inv_w, out[1] * inv_w, out[2] * inv_w];
         (ndc[0].is_finite() && ndc[1].is_finite() && ndc[2].is_finite()).then_some(ndc)
     }
@@ -389,9 +394,7 @@ pub(super) fn detect_affine_pos2d_with(
         Expr::Literal(crate::Type::F32, bits) => f32::from_bits(*bits),
         _ => return None,
     };
-    if !w.is_finite() || w <= 0.0 {
-        return None;
-    }
+    let inv_w = projection_inv_w(w)?;
     let parse_scaled = |idx: usize| -> Option<(u8, u8, AffineTerm)> {
         if let Some((hw, lane)) = attr_of(idx) {
             return Some((hw, lane, AffineTerm::Const(1.0)));
@@ -461,7 +464,7 @@ pub(super) fn detect_affine_pos2d_with(
         sy,
         by,
         z,
-        inv_w: 1.0 / w,
+        inv_w,
     })
 }
 
@@ -2883,7 +2886,12 @@ fn link_bound(
     let linear_pos3d = (mask == 0 && position.width >= 2 && vertex.attributes.is_empty())
         .then(|| {
             let attr_of = |idx: usize| match *vertex.nodes.get(idx)? {
-                Expr::Input(crate::Type::F32, lane @ 0..=2) => Some((0, lane)),
+                // With packed vec2 positions, lanes 2 and 3 contain UV.
+                Expr::Input(crate::Type::F32, lane @ 0..=2)
+                    if usize::from(lane) < position.width =>
+                {
+                    Some((0, lane))
+                }
                 _ => None,
             };
             detect_linear_pos3d_with(vertex, &term_of, &attr_of)
