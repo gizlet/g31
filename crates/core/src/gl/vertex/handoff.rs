@@ -2146,7 +2146,10 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && i.barriers.is_empty()
         && (slots == 1 || (release && slots != 0) || shadow)
         && i.pending.iter().all(|p| {
-            p.occlusion.is_none()
+            // A renderbuffer can be rebound for a new MSAA draw without a
+            // texture dependency. Finish its layered read before that bind.
+            (p.copy_rect.is_none() || p.state.extra_textures.is_empty())
+                && p.occlusion.is_none()
                 && p.generated.is_none()
                 && !p.raster.expands()
                 && (p.state.program.output_mask() == 1

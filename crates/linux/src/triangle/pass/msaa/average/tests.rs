@@ -59,6 +59,16 @@ fn full_color_resolve_rejects_aliases_and_short_planes_before_submission() {
         bgra: false,
     };
     let dst = ColorAttachment { buffer: &b, ..src };
+    let (shader, layers) = device.color_resolve_inputs(src, 0).unwrap();
+    assert_eq!(layers, [0, 1024, 2048, 3072]);
+    assert_eq!(shader.sampler_count(), 4);
+    assert!(device.color_resolve_inputs(src, 64).is_err());
+    assert!(device.color_resolve_inputs(src, 1).is_err());
+    assert!(
+        device
+            .color_resolve_inputs(ColorAttachment { bgra: true, ..src }, 0)
+            .is_err()
+    );
     for (offset, target, to) in [
         (0, src, 0),
         (64, dst, 0),

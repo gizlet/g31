@@ -1056,6 +1056,61 @@ pub(super) fn can_defer_blit(c: &Binding) -> bool {
         && c.inputs.barriers.is_empty()
 }
 
+pub(super) fn can_record_resolve(c: &Binding) -> bool {
+    !has_work(c)
+        && !handoff::pending(c)
+        && c.inputs.server_waits.is_empty()
+        && !c.trace_lists
+        && !c.force_tile_rows
+        && c.packed_triangles
+        && !indexed::strict_audit()
+}
+
+/// A full resolve is a color draw on a single-sampled target. Leave the
+/// original MSAA samples intact, just as in the standalone four-fetch path.
+pub(super) fn enqueue_resolve(
+    c: &mut Binding,
+    program: Arc<g31_compiler::graphics::Program>,
+    [layer0, layer1, layer2, layer3]: [super::texture::Sample; 4],
+    [w, h]: [u32; 2],
+) -> Result<()> {
+    admit_blit(c, 1)?;
+    let area = [0, 0, w as i32, h as i32];
+    let raster = super::raster::State::for_blit(area, true).routed(1);
+    let packet = Packet {
+        copy_rect: Some(area),
+        occlusion: None,
+        generated: None,
+        per_instance: 1,
+        edges: polygon::Edges::Uniform(7),
+        blends: raster.blends(),
+        state: Recorded {
+            program,
+            locations: [0; 4],
+            all_locations: [0; 8],
+            values: Vec::new(),
+            texture: Some(layer0),
+            second_texture: Some(Box::new(layer1)),
+            extra_textures: vec![layer2, layer3],
+            texel_extent: None,
+        },
+        raster,
+        uv: None,
+        vertices: vec![[[-1., -1.], [3., -1.], [-1., 3.]]],
+        position_z: None,
+        position_w: None,
+        colors: None,
+        flat_integer: None,
+        extra: None,
+        indexed: None,
+        general_mesh: None,
+    };
+    enqueue(c, packet)?;
+    c.inputs.clear = Some(0);
+    c.inputs.load_dirty = true;
+    Ok(())
+}
+
 pub(super) fn enqueue_blit_quad(
     c: &mut Binding,
     program: Arc<g31_compiler::graphics::Program>,

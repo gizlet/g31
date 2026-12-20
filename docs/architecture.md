@@ -1404,6 +1404,15 @@ available for another blit or draw. The source read and destination
 write leases remain held through completion. The native four-sample
 writeback path is the fallback and the control for the
 [board comparison](../crates/linux/src/triangle/pass/msaa/average/tests.rs).
+A full GLES color resolve from a private renderbuffer into an idle private
+RGBA8 texture can start the destination draw list. Its first draw averages
+all four stored planes. A later color draw can share the same pass, and the
+source remains available for another resolve. The layer views retain the
+original storage, with their byte ranges checked before recording. The pass
+finishes synchronously on a target switch so a subsequent renderbuffer
+write cannot race its samplers. Shared contexts, pending waits, multiple
+destinations, and clipped or scaled rectangles use the ordinary paths.
+
 A scissored resolve uses a private single-sample image, then writes only the surviving
 rectangle. Depth and stencil copies preserve the other channels of the
 packed storage. A depth or stencil reduction selects sample zero. EGL and

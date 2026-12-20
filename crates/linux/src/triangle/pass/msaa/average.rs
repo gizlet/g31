@@ -45,10 +45,14 @@ pub(in crate::triangle) fn compile(fast: bool) -> io::Result<Program> {
     Ok(p)
 }
 
-fn program() -> Option<&'static Program> {
-    static PROGRAM: OnceLock<Option<Program>> = OnceLock::new();
+fn program() -> Option<&'static Arc<Program>> {
+    static PROGRAM: OnceLock<Option<Arc<Program>>> = OnceLock::new();
     PROGRAM
-        .get_or_init(|| compile(!crate::triangle::batch::strict_audit()).ok())
+        .get_or_init(|| {
+            compile(!crate::triangle::batch::strict_audit())
+                .ok()
+                .map(Arc::new)
+        })
         .as_ref()
 }
 
@@ -63,6 +67,24 @@ pub(in crate::triangle) fn triangle(size: [u32; 2], stride: u32) -> Triangle {
 }
 
 impl Device {
+    /// Retain the exact program and checked linear view offsets for an
+    /// ordinary destination pass. The caller pins the source storage.
+    pub fn color_resolve_inputs(
+        &self,
+        src: ColorAttachment<'_>,
+        offset: u32,
+    ) -> io::Result<(Arc<Program>, [u32; 4])> {
+        if src.bgra
+            || !src.buffer.private_image()
+            || src.buffer.storage_layout() != StorageLayout::Linear
+        {
+            return Err(invalid("expected a private four-plane RGBA image"));
+        }
+        let layers = checked(self, src, offset)?;
+        let shader = program().ok_or_else(|| invalid("no four-plane resolve program"))?;
+        Ok((shader.clone(), layers))
+    }
+
     /// A full color blit from four GPU sample planes to a separate image.
     /// The caller owns a stable source and exclusive destination until the
     /// returned fence completes. The source can be observed again afterwards.

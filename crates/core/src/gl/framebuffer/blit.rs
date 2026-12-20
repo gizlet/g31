@@ -357,6 +357,24 @@ fn deferred_blit_program() -> Result<Arc<g31_compiler::graphics::Program>> {
     Ok(PROG.get_or_init(|| Arc::new(linked)).clone())
 }
 
+fn full_resolve(request: Request, s: &Selection) -> bool {
+    let [w, h] = s.src.size;
+    let rect = [0, 0, w as i32, h as i32];
+    request.mask == COLOR
+        && request.filter == 0x2600
+        && request.src == rect
+        && request.dst == rect
+        && s.region.area == rect
+        && s.region.uv == [[0., 0.], [1., 0.], [0., 1.], [1., 1.]]
+        && s.slots == 1
+        && s.zs == 0
+        && s.src.samples == 4
+        && s.dst.samples == 0
+        && s.dst.size == s.src.size
+        && s.src.color == RGBA8
+        && s.dst.color == RGBA8
+}
+
 fn try_defer_color_blit(c: &mut Binding, r: Request) -> Result<Option<u32>> {
     if cfg!(any(test, debug_assertions))
         || c.fbo_handoff == vertex::handoff::Mode::Off
@@ -374,6 +392,46 @@ fn try_defer_color_blit(c: &mut Binding, r: Request) -> Result<Option<u32>> {
         let Some(sel) = select(c, r, &src, &dst)? else {
             return Ok(Some(0));
         };
+        // The read FBO was submitted at the draw binding change. Capture
+        // all four stored layers now, before any subsequent state change.
+        if full_resolve(r, &sel)
+            && c.client == Client::Es
+            && Arc::strong_count(&c.objects) == 2
+            && vertex::can_record_resolve(c)
+            && let (Side::Object(rf), Side::Object(df)) = (&src, &dst)
+            && matches!(rf.read_attachment(), Some(Attachment::Buffer(_)))
+            && df.attached() == 1
+            && matches!(df.draw_attachment(0), Some(Attachment::Texture(t, l)) if texture::local_target(t, *l))
+            && let Some(device) = &c.frames.device
+        {
+            let plane = src.plane(device, false, None, sel.src)?;
+            let dest = dst.plane(device, false, Some(0), sel.dst)?;
+            if !dest.buffer.private_image()
+                || dest.buffer.shares_image(&plane.buffer)
+                || dest.bgra()
+                || plane.bgra()
+                || dest.opaque()
+                || plane.opaque()
+            {
+                return Ok(None);
+            }
+            let attachment = g31_linux::ColorAttachment {
+                buffer: &plane.buffer,
+                size: plane.size,
+                stride: plane.stride,
+                bgra: false,
+            };
+            let Ok((program, offsets)) = device.color_resolve_inputs(attachment, plane.offset)
+            else {
+                return Ok(None);
+            };
+            if !vertex::handoff::storage_ready(c)? {
+                return Ok(None);
+            }
+            let layers = offsets.map(|off| texture::color_layer(plane.clone(), off));
+            vertex::enqueue_resolve(c, program, layers, plane.size)?;
+            return Ok(Some(COLOR));
+        }
         if sel.zs != 0
             || sel.slots != 1
             || sel.src.samples != 0
@@ -904,6 +962,55 @@ mod tests {
             top_down: false,
         }
     }
+    #[test]
+    fn only_a_complete_unscaled_single_color_resolve_can_start_a_draw_pass() {
+        let request = Request {
+            mask: COLOR,
+            ..operation()
+        };
+        let mut selection = Selection {
+            src: image(4),
+            dst: image(0),
+            slots: 1,
+            zs: 0,
+            formats: [RGBA8; 8],
+            linear: false,
+            region: Region::clip(request, [16; 2], [16; 2], false, false, None).unwrap(),
+        };
+        assert!(full_resolve(request, &selection));
+        for r in [
+            operation(),
+            Request {
+                src: [0, 16, 16, 0],
+                ..request
+            },
+            Request {
+                dst: [0, 0, 8, 8],
+                ..request
+            },
+            Request {
+                filter: 0x2601,
+                ..request
+            },
+        ] {
+            assert!(!full_resolve(r, &selection));
+        }
+        selection.slots = 3;
+        assert!(!full_resolve(request, &selection));
+        selection.slots = 1;
+        selection.dst.samples = 4;
+        assert!(!full_resolve(request, &selection));
+        selection.dst.samples = 0;
+        selection.src.samples = 0;
+        assert!(!full_resolve(request, &selection));
+        selection.src.samples = 4;
+        selection.region.area = [0, 0, 16, 15];
+        assert!(!full_resolve(request, &selection));
+        selection.region.area = FULL;
+        selection.region.uv[3][0] = 0.75;
+        assert!(!full_resolve(request, &selection));
+    }
+
     #[test]
     fn es_and_desktop_resolve_constraints_are_distinct() {
         let request = operation();

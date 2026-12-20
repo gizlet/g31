@@ -1215,6 +1215,22 @@ pub(super) fn cpu_copy_subrect(
     Ok(true)
 }
 
+/// A captured layer owns a reference to the materialized renderbuffer.
+/// Sampling uses the regular per-submission read lease, never a CPU copy.
+pub(super) fn color_layer(mut plane: Plane, offset: u32) -> Sample {
+    plane.samples = 0;
+    plane.offset = offset;
+    Sample {
+        utiled: false,
+        texels: None,
+        level: Arc::new(Level::new(plane.size, RGBA8, Source::Rendered(plane))),
+        chain: None,
+        array: None,
+        sampler: Sampler::NEAREST,
+        params: SamplerParams::default(),
+    }
+}
+
 pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sample> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?.clone();
