@@ -289,6 +289,15 @@ impl Active {
         match unsafe { (self.api.fence_status)(self.fence) } {
             0 => Ok(false),
             1 => {
+                if let Work::Compute(invocation) = &self.work
+                    && let Some(image) = &invocation.storage_image
+                {
+                    // Publish a new generation only after the writer's fence.
+                    // A following sampled use must drop its old texture view.
+                    image
+                        .generation
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 if let Work::Query(q) = &mut self.work {
                     cancel.check()?;
                     q.complete(cancel)?;

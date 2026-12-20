@@ -129,6 +129,25 @@ impl Object for vk::ImageView {
     type Data = Arc<View>;
 }
 impl View {
+    pub(super) fn storage(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
+        let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
+        if self.device != device
+            || self.is_depth
+            || self.first != 0
+            || self.count != 1
+            || self.base_layer != 0
+            || self.layer_count != 1
+            || self.view_type != vk::ImageViewType::TYPE_2D
+            || self.swizzle != [0, 1, 2, 3]
+            || !image.usage.contains(U::STORAGE)
+            || image.samples != Samples::TYPE_1
+            || image.format != F::R8G8B8A8_UNORM
+            || image.afbc
+        {
+            return Err(INVALID);
+        }
+        Ok(image)
+    }
     pub(super) fn sample(&self, device: vk::Device) -> Result<Arc<image::Binding>> {
         let image = self.image.upgrade().filter(|i| i.live()).ok_or(INVALID)?;
         if self.device != device
@@ -286,7 +305,7 @@ unsafe extern "system" fn create_view(
         let need_usage = if is_depth {
             U::DEPTH_STENCIL_ATTACHMENT | U::SAMPLED
         } else {
-            U::SAMPLED | U::COLOR_ATTACHMENT | U::INPUT_ATTACHMENT
+            U::SAMPLED | U::COLOR_ATTACHMENT | U::INPUT_ATTACHMENT | U::STORAGE
         };
         if info.format != target.format || !target.usage.intersects(need_usage) {
             return Err(INVALID);

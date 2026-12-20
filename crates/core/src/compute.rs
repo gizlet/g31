@@ -29,6 +29,7 @@ static TABLE: g31_abi::ComputeVector = g31_abi::ComputeVector {
     vector_storage_bytes: vector::storage_bytes,
     submit_vector: vector::submit,
     destroy_vector: vector::destroy,
+    vector_limit: vector::limit,
 };
 const SCATTER: g31_abi::ComputeScatter = g31_abi::ComputeScatter {
     base: ATOMIC,

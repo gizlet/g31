@@ -458,7 +458,7 @@ impl Bindings {
     fn record_dispatch(
         &self,
         stream: &queue::Buffer,
-        x: u32,
+        groups: [u32; 2],
         maintenance4: bool,
         indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
     ) -> Result {
@@ -467,17 +467,20 @@ impl Bindings {
         }
         if let Some(k) = &self.address {
             self.check_push(&k.layout, k.push_mask(), maintenance4)?;
-            let packet = k.record(x, indirect, &self.bytes, self.written, maintenance4)?;
+            if groups[1] != 1 {
+                return Err(UNSUPPORTED);
+            }
+            let packet = k.record(groups[0], indirect, &self.bytes, self.written, maintenance4)?;
             stream.address(packet).map_err(error)
         } else {
             stream
-                .dispatch(self.capture_compute(x, maintenance4, indirect)?)
+                .dispatch(self.capture_compute(groups, maintenance4, indirect)?)
                 .map_err(error)
         }
     }
     fn capture_compute(
         &self,
-        groups_x: u32,
+        [groups_x, groups_y]: [u32; 2],
         maintenance4: bool,
         indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
     ) -> Result<Recorded> {
@@ -486,6 +489,8 @@ impl Bindings {
         }
         let kernel = self.pipeline.as_ref().ok_or(INVALID)?.clone();
         if groups_x > 65535
+            || groups_y > 1 && !kernel.vector()
+            || !(1..=512).contains(&groups_y)
             || !kernel.indexed && groups_x > 1
             || indirect.is_some() && !kernel.supports_indirect()
         {
@@ -504,6 +509,7 @@ impl Bindings {
             binding,
             push,
             groups_x,
+            groups_y,
             indirect,
         };
         packet.preflight()?;
@@ -517,13 +523,17 @@ unsafe extern "system" fn dispatch(cmd: vk::CommandBuffer, x: u32, y: u32, z: u3
             if state.scope.is_some() {
                 return Err(INVALID);
             }
-            if x > 65535 || y > 1 || z > 1 {
+            if x > 65535
+                || y > 512
+                || y > 1 && !state.pipeline.as_ref().is_some_and(|k| k.vector())
+                || z > 1
+            {
                 return Err(UNSUPPORTED);
             }
             if [x, y, z].contains(&0) {
                 return Ok(());
             }
-            state.record_dispatch(stream, x, cmd.get()?.device.get()?.maintenance4, None)
+            state.record_dispatch(stream, [x, y], cmd.get()?.device.get()?.maintenance4, None)
         })
     }
 }
@@ -553,7 +563,7 @@ unsafe extern "system" fn dispatch_indirect(
             let indirect = (Arc::downgrade(binding), start);
             state.record_dispatch(
                 stream,
-                0,
+                [0, 1],
                 cmd.get()?.device.get()?.maintenance4,
                 Some(indirect),
             )

@@ -255,6 +255,16 @@ impl Dispatch {
 }
 
 impl Device {
+    /// Maximum full-register group supported by the queried hardware.
+    pub fn vector_limit(&self) -> u32 {
+        if self.is_lost() {
+            return 0;
+        }
+        self.0
+            .workgroup
+            .map_or(0, |limits| limits.local.min(limits.registers / 64))
+    }
+
     /// Maximum local X handled by this device's barrier-using WLS path.
     /// An unavailable capability query disables only this path.
     pub fn workgroup_limit(&self) -> u32 {

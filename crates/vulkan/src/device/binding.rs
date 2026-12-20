@@ -28,6 +28,7 @@ pub(super) enum Uniform {
 enum Value {
     Buffer(Descriptor),
     Texture(sampling::Descriptor),
+    StorageImage(std::sync::Weak<rendering::View>),
     SampledImage(std::sync::Weak<rendering::View>, vk::ImageLayout),
     Sampler(std::sync::Weak<sampling::Sampler>),
 }
@@ -214,7 +215,7 @@ impl Bound {
                 .is_some_and(|view| match view {
                     Value::Buffer(v) => v.shifted(self.delta(s)).is_ok(),
                     Value::Texture(v) => v.resolve().is_ok(),
-                    Value::SampledImage(v, _) => v.upgrade().is_some(),
+                    Value::SampledImage(v, _) | Value::StorageImage(v) => v.upgrade().is_some(),
                     Value::Sampler(v) => v.upgrade().is_some(),
                 })
         })
@@ -226,6 +227,24 @@ impl Bound {
             Some(Value::Buffer(v)) => v.shifted(self.delta(s)),
             _ => Err(INVALID),
         }
+    }
+    pub(super) fn storage_image(
+        &self,
+        pipeline: &PipelineLayout,
+        index: usize,
+        binding: u32,
+    ) -> Result<Arc<image::Binding>> {
+        let slot = pipeline
+            .sets
+            .get(index)
+            .and_then(|s| s.slot(binding))
+            .filter(|s| s.ty == Ty::STORAGE_IMAGE)
+            .ok_or(INVALID)?;
+        let data = self.contents(pipeline, index)?;
+        let Some(Value::StorageImage(view)) = &data.values[usize::from(slot.first)] else {
+            return Err(INVALID);
+        };
+        view.upgrade().ok_or(INVALID)?.storage(pipeline.device)
     }
     pub(super) fn sampled(
         &self,

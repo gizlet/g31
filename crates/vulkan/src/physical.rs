@@ -42,6 +42,18 @@ impl Physical {
         // SAFETY: the render file pins the core's complete negotiated table.
         unsafe { self.render.api.graphics_parameters().is_some() }
     }
+    fn vector(&self) -> bool {
+        // Require the complete negotiated compute tail, single-sample view
+        // support and enough registers for a full 64-lane barrier group.
+        self.vk_fast()
+            && self.transfers()
+            && unsafe {
+                self.render
+                    .api
+                    .compute_vector()
+                    .is_some_and(|ops| (ops.vector_limit)(self.render.device) >= 64)
+            }
+    }
     pub(super) fn workgroup(&self) -> bool {
         // SAFETY: the optional table and open device share the lifetime of Render.
         unsafe {
@@ -317,6 +329,16 @@ unsafe extern "system" fn properties(
     l.max_uniform_buffer_range = 16384;
     l.min_uniform_buffer_offset_alignment = 4;
     l.max_per_stage_resources = 17;
+    if device.vector() {
+        // V7 packs six dimensions into one word. Reserve up to seven
+        // local bits and sixteen X group bits, leaving nine for group Y.
+        l.max_compute_work_group_count = [65535, 512, 1];
+        l.max_compute_work_group_size = [64, 64, 1];
+        l.max_compute_shared_memory_size = 1024;
+        l.max_per_stage_descriptor_storage_images = 1;
+        l.max_descriptor_set_storage_images = 1;
+        l.storage_image_sample_counts = vk::SampleCountFlags::TYPE_1;
+    }
     l.max_per_stage_descriptor_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers_dynamic = 1;
@@ -407,6 +429,9 @@ unsafe extern "system" fn format_properties(
             } else {
                 super::device::image::formats(format)
             };
+            if format == vk::Format::R8G8B8A8_UNORM && dev.vector() {
+                v.optimal_tiling_features |= vk::FormatFeatureFlags::STORAGE_IMAGE;
+            }
             if !dev.graphics() {
                 v.linear_tiling_features &=
                     vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
@@ -477,7 +502,10 @@ unsafe extern "system" fn image_properties(
             usage,
             flags,
             device.buffer_limit(),
-            crate::device::graphics::volume_support(&device.render),
+            super::device::image::ImageCaps {
+                volume: crate::device::graphics::volume_support(&device.render),
+                vector: device.vector(),
+            },
         )
     } else {
         super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())

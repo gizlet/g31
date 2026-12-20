@@ -180,6 +180,12 @@ pub(crate) fn formats(format: F) -> vk::FormatProperties {
     result
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct ImageCaps {
+    pub volume: bool,
+    pub vector: bool,
+}
+
 pub(crate) fn properties_vk(
     format: F,
     ty: vk::ImageType,
@@ -187,9 +193,34 @@ pub(crate) fn properties_vk(
     usage: Usage,
     flags: vk::ImageCreateFlags,
     max_bytes: u64,
-    volume: bool,
+    ImageCaps { volume, vector }: ImageCaps,
 ) -> Result<vk::ImageFormatProperties> {
     let block = Block::of_vk(format)?;
+    if usage.contains(Usage::STORAGE) {
+        let allowed = Usage::STORAGE | Usage::SAMPLED | Usage::TRANSFER_SRC | Usage::TRANSFER_DST;
+        if !vector
+            || format != F::R8G8B8A8_UNORM
+            || ty != vk::ImageType::TYPE_2D
+            || tiling != vk::ImageTiling::OPTIMAL
+            || !flags.is_empty()
+            || !allowed.contains(usage)
+            || max_bytes < ALIGNMENT
+        {
+            return Err(BAD_FORMAT);
+        }
+        let max_size = max_bytes.min(u64::from(u32::MAX)) & !(ALIGNMENT - 1);
+        return Ok(vk::ImageFormatProperties {
+            max_extent: vk::Extent3D {
+                width: (max_size / 4).min(4096) as u32,
+                height: (max_size / ALIGNMENT).min(4096) as u32,
+                depth: 1,
+            },
+            max_mip_levels: 1,
+            max_array_layers: 1,
+            sample_counts: vk::SampleCountFlags::TYPE_1,
+            max_resource_size: max_size,
+        });
+    }
     let optimal = tiling == vk::ImageTiling::OPTIMAL;
     let features = match tiling {
         vk::ImageTiling::OPTIMAL => formats_vk(format, volume).optimal_tiling_features,
@@ -389,7 +420,10 @@ mod tests {
                 usage,
                 flags,
                 1 << 24,
-                volume,
+                ImageCaps {
+                    volume,
+                    ..Default::default()
+                },
             )
         };
         let usage = Usage::TRANSFER_DST | Usage::SAMPLED;
@@ -430,7 +464,10 @@ mod tests {
                     usage,
                     Flags::empty(),
                     1 << 24,
-                    volume,
+                    ImageCaps {
+                        volume,
+                        ..Default::default()
+                    },
                 )
             };
             assert!(query(Usage::SAMPLED, false).is_err());

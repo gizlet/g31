@@ -66,6 +66,19 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
                 &image,
                 dst.layout.immutable,
             )?));
+        } else if s.ty == Ty::STORAGE_IMAGE {
+            let info = w.p_image_info;
+            if info.is_null()
+                || !info.is_aligned()
+                || ptr::addr_of!((*info).image_layout).read() != vk::ImageLayout::GENERAL
+            {
+                return Err(INVALID);
+            }
+            // Ignore the unused sampler field, which need not be initialized.
+            let handle = ptr::addr_of!((*info).image_view).read();
+            let view = handle.get()?;
+            view.storage(d)?;
+            data.values[span.start] = Some(Value::StorageImage(Arc::downgrade(view)));
         } else if matches!(s.ty, Ty::SAMPLED_IMAGE | Ty::INPUT_ATTACHMENT) {
             let info = w.p_image_info;
             if info.is_null() || !info.is_aligned() {

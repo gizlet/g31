@@ -5,6 +5,15 @@ use g31_abi::{VECTOR_IMAGE, VECTOR_UNIFORM, VectorDispatch, VectorInfo};
 use g31_compiler::spirv::vector;
 use g31_linux::{ImageStoreGrid, ImageStoreSource, VectorKernel};
 
+pub(super) unsafe extern "C" fn limit(device: Handle) -> u32 {
+    let d = device.cast::<super::Device>();
+    if d.is_null() || !d.is_aligned() {
+        return 0;
+    }
+    // SAFETY: a live render device is retained through this query.
+    unsafe { (&*d).vector_limit() }
+}
+
 pub(super) unsafe extern "C" fn compile(
     code: *const u32,
     words: usize,

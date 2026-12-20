@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::HashSet;
 use vk::DescriptorPoolCreateFlags as Flags;
-const INLINE_BINDINGS: usize = 9;
+const INLINE_BINDINGS: usize = 10;
 
 fn bucket(ty: Ty) -> Result<usize> {
     Ok(match ty {
@@ -16,6 +16,7 @@ fn bucket(ty: Ty) -> Result<usize> {
         Ty::SAMPLED_IMAGE => 6,
         Ty::SAMPLER => 7,
         Ty::INPUT_ATTACHMENT => 8,
+        Ty::STORAGE_IMAGE => 9,
         _ => return Err(UNSUPPORTED),
     })
 }
@@ -176,6 +177,9 @@ pub(super) unsafe extern "system" fn create_pool(
                 if !size.descriptor_count.is_multiple_of(4) || sizes[INLINE_BINDINGS] == 0 {
                     return Err(INVALID);
                 }
+            }
+            if size.ty == Ty::STORAGE_IMAGE && d.vector_ops().is_none() {
+                return Err(UNSUPPORTED);
             }
             if size.ty == Ty::COMBINED_IMAGE_SAMPLER && !d.sampled {
                 return Err(UNSUPPORTED);

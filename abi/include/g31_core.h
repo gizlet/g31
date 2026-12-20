@@ -352,6 +352,7 @@ struct g31_compute_vector {
     uint64_t (*vector_storage_bytes)(void *program, uint32_t groups_x, uint32_t groups_y);
     void *(*submit_vector)(void *device, void *program, const struct g31_vector_dispatch *dispatch);
     void (*destroy_vector)(void *program);
+    uint32_t (*vector_limit)(void *device);
 };
 struct g31_pixel_request {
     int32_t rect[4];

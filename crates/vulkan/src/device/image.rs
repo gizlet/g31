@@ -28,7 +28,9 @@ const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
 mod format;
 pub(super) use format::Block;
-pub(crate) use format::{formats, formats_vk, properties, properties_vk, sampled, sampled_vk};
+pub(crate) use format::{
+    ImageCaps, formats, formats_vk, properties, properties_vk, sampled, sampled_vk,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Level {
@@ -400,7 +402,10 @@ impl Image {
                 info.usage,
                 info.flags,
                 d.max_buffer_size,
-                d.volume_support(),
+                ImageCaps {
+                    volume: d.volume_support(),
+                    vector: d.vector_ops().is_some(),
+                },
             )?
         } else {
             properties(

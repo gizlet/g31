@@ -1067,6 +1067,8 @@ pub struct ComputeVector {
     pub vector_storage_bytes: unsafe extern "C" fn(Handle, u32, u32) -> u64,
     pub submit_vector: unsafe extern "C" fn(Handle, Handle, *const VectorDispatch) -> Handle,
     pub destroy_vector: unsafe extern "C" fn(Handle),
+    /// Zero when full-register residency cannot be established.
+    pub vector_limit: unsafe extern "C" fn(Handle) -> u32,
 }
 
 impl Api {
@@ -1711,7 +1713,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(VectorDispatch, image), 24);
         assert_eq!(std::mem::offset_of!(VectorDispatch, groups), 52);
         assert_eq!(std::mem::offset_of!(VectorDispatch, words), 64);
-        assert_eq!(size_of::<ComputeVector>(), 488);
+        assert_eq!(size_of::<ComputeVector>(), 496);
+        assert_eq!(std::mem::offset_of!(ComputeVector, vector_limit), 488);
         assert_eq!(std::mem::offset_of!(ComputeVector, base), 0);
         assert_eq!(std::mem::offset_of!(ComputeVector, compile_vector), 456);
         assert_eq!(

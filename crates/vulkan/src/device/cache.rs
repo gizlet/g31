@@ -54,6 +54,7 @@ pub(super) enum Profile {
     Dot(g31_abi::DotInfo),
     Atomic(g31_abi::AtomicInfo),
     Scatter(g31_abi::ScatterInfo),
+    Vector(g31_abi::VectorInfo, &'static g31_abi::ComputeVector),
     Workgroup(g31_abi::WorkgroupInfo),
     Address(g31_abi::AddressInfo),
     Visibility(g31_abi::VisibilityInfo),
@@ -84,6 +85,7 @@ struct Compiler {
     dots: Option<&'static g31_abi::ComputeDot>,
     atomic: Option<&'static g31_abi::ComputeAtomic>,
     scatter: Option<&'static g31_abi::ComputeScatter>,
+    vector: Option<&'static g31_abi::ComputeVector>,
     workgroup: Option<&'static g31_abi::ComputeWorkgroup>,
     arithmetic: arithmetic::Enabled,
     graphics: Option<&'static g31_abi::Graphics>,
@@ -101,6 +103,27 @@ impl Compiler {
         match profile {
             Profile::DrawParameters if self.draw.is_none() => Err(UNSUPPORTED),
             Profile::CompactUniform if !self.arithmetic.standard_layout => Err(UNSUPPORTED),
+            Profile::Vector(info, table) => {
+                if !self.vector.is_some_and(|v| ptr::eq(v, table)) {
+                    return Err(UNSUPPORTED);
+                }
+                let [x, y] = info.local;
+                if !(1..=64).contains(&x)
+                    || !(1..=64).contains(&y)
+                    || x * y > 64
+                    || info.shared_bytes > 1024
+                    || !info.shared_bytes.is_multiple_of(16)
+                    || info.flags & !(g31_abi::VECTOR_UNIFORM | g31_abi::VECTOR_IMAGE) != 0
+                    || [info.storage, info.uniform, info.image]
+                        .iter()
+                        .any(|s| s[0] as usize >= pipeline::MAX_SETS)
+                    || info.flags & g31_abi::VECTOR_UNIFORM == 0 && info.uniform != [0; 2]
+                    || info.flags & g31_abi::VECTOR_IMAGE == 0 && info.image != [0; 2]
+                {
+                    return Err(INVALID);
+                }
+                Ok(())
+            }
             Profile::Scatter(info) => {
                 if self.scatter.is_none() || info.maintenance4 == 1 && !self.maintenance4 {
                     return Err(UNSUPPORTED);
@@ -152,6 +175,7 @@ impl Compiler {
     fn from_device(d: &Logical) -> Self {
         Self {
             compute: d.compute,
+            vector: d.vector_ops(),
             scatter: d
                 .queue
                 .backend
@@ -261,6 +285,7 @@ struct Requirements {
     atomic_add: bool,
     atomic: bool,
     scatter: bool,
+    vector: bool,
     subgroup: bool,
     ballot: Option<u32>,
 }
@@ -272,6 +297,9 @@ impl Requirements {
         let mut req = Requirements::default();
         let (mut logical, mut compute) = (false, false);
         let (mut stores, mut locals, mut selection) = (0, false, false);
+        // Track type declarations, not shader names or entry-point IDs.
+        // A runtime array of four FP32 components has a distinct backend.
+        let mut types = [0u8; 4096];
         let mut code = &words[5..];
         while let Some(&word) = code.first() {
             let n = (word >> 16) as usize;
@@ -279,6 +307,13 @@ impl Requirements {
                 break;
             }
             match (word & 0xffff, &code[1..n]) {
+                (22, [id @ 1..=4095, 32]) => types[*id as usize] = 1,
+                (23, [id @ 1..=4095, t @ 1..=4095, 4]) if types[*t as usize] == 1 => {
+                    types[*id as usize] = 2
+                }
+                (29, [_, t @ 1..=4095]) if logical && compute && types[*t as usize] == 2 => {
+                    req.vector = true
+                }
                 // OpVariable in Workgroup storage. Route even an unused
                 // declaration through the compiler that checks its initializer.
                 (59, [_, _, 4, ..]) => req.workgroup = true,
@@ -320,7 +355,8 @@ impl Requirements {
         // variables but have one terminal storage write and no branch.
         // Filter unambiguous multi-write producers on older cores before
         // an unsupported key could invalidate unrelated cache entries.
-        req.scatter = logical
+        req.scatter = !req.vector
+            && logical
             && compute
             && !req.vulkan
             && !req.workgroup
@@ -335,7 +371,8 @@ impl Requirements {
         (device.maintenance4 || !self.local_size_id)
             && (!self.atomic || device.atomic.is_some())
             && (!self.scatter || device.scatter.is_some())
-            && (!self.workgroup || device.workgroup.is_some())
+            && (!self.vector || device.vector.is_some())
+            && (!self.workgroup || self.vector || device.workgroup.is_some())
             && (!self.dot
                 || device.dots.is_some()
                     && device.arithmetic.dot
@@ -411,6 +448,23 @@ impl Key {
         // entry names. Every resulting token uses its originating table.
         let program = unsafe {
             match &*self.0 {
+                Input::Compute(s, specs) if s.requirements.vector => {
+                    let ops = device.vector.ok_or(UNSUPPORTED)?;
+                    let mut info = g31_abi::VectorInfo::default();
+                    let raw = (ops.compile_vector)(
+                        s.words.as_ptr(),
+                        s.words.len(),
+                        s.name.as_ptr(),
+                        specs.as_ptr().cast(),
+                        specs.len(),
+                        &mut info,
+                    );
+                    Executable {
+                        profile: Profile::Vector(info, ops),
+                        raw,
+                        destroy: ops.destroy_vector,
+                    }
+                }
                 Input::Compute(s, specs) if s.requirements.workgroup => {
                     let ops = device.workgroup.ok_or(UNSUPPORTED)?;
                     let mut info = g31_abi::WorkgroupInfo::default();

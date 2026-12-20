@@ -245,6 +245,13 @@ struct Logical {
     host_query_reset: bool,
     timestamp_bits: u32,
 }
+impl Logical {
+    fn vector_ops(&self) -> Option<&'static g31_abi::ComputeVector> {
+        let render = self.queue.backend.render.as_ref()?;
+        // SAFETY: the core table is immutable and process-lifetime.
+        unsafe { render.api.compute_vector() }
+    }
+}
 impl Object for vk::Device {
     type Data = Logical;
 }

@@ -399,7 +399,18 @@ impl Batch {
                 Op::Query(q) => self.work.push(Work::Query(q.resolve()?)),
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
-                Op::Compute(dispatch) => self.work.push(Work::Compute(dispatch.resolve()?)),
+                Op::Compute(dispatch) => {
+                    let resolved = dispatch.resolve()?;
+                    if let Some(image) = &resolved.storage_image {
+                        self.layouts.apply_ref(
+                            image,
+                            0,
+                            Some(ash::vk::ImageLayout::GENERAL),
+                            None,
+                        )?;
+                    }
+                    self.work.push(Work::Compute(resolved));
+                }
                 Op::Address(packet) => self
                     .work
                     .push(Work::Address(packet.resolve(&mut self.addresses)?)),

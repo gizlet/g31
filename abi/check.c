@@ -150,12 +150,13 @@ _Static_assert(sizeof(struct g31_vector_dispatch)==80,"vector dispatch");
 _Static_assert(offsetof(struct g31_vector_dispatch,image)==24,"vector image");
 _Static_assert(offsetof(struct g31_vector_dispatch,groups)==52,"vector groups");
 _Static_assert(offsetof(struct g31_vector_dispatch,words)==64,"vector uniform words");
-_Static_assert(sizeof(struct g31_compute_vector)==488,"vector table");
+_Static_assert(sizeof(struct g31_compute_vector)==496,"vector table");
 _Static_assert(offsetof(struct g31_compute_vector,base)==0,"scatter prefix");
 _Static_assert(offsetof(struct g31_compute_vector,compile_vector)==456,"vector compile");
 _Static_assert(offsetof(struct g31_compute_vector,vector_storage_bytes)==464,"vector proof");
 _Static_assert(offsetof(struct g31_compute_vector,submit_vector)==472,"vector submit");
 _Static_assert(offsetof(struct g31_compute_vector,destroy_vector)==480,"vector destroy");
+_Static_assert(offsetof(struct g31_compute_vector,vector_limit)==488,"vector residency");
 _Static_assert(G31_COMPUTE_SCATTER==(UINT64_C(1)<<45),"scatter feature");
 _Static_assert(sizeof(struct g31_scatter_info)==24,"scatter reflection");
 _Static_assert(offsetof(struct g31_scatter_info,set)==0,"scatter descriptor set");
@@ -1267,7 +1268,7 @@ int main(void) {
     const struct g31_compute_vector *vec=(const void *)api->compute();
     struct g31_vector_info vector_info={0};
     if (!vec || !vec->compile_vector || !vec->vector_storage_bytes || !vec->submit_vector ||
-        !vec->destroy_vector || vec->compile_vector(NULL,0,NULL,NULL,0,&vector_info) ||
+        !vec->destroy_vector || !vec->vector_limit || vec->vector_limit(NULL) || vec->compile_vector(NULL,0,NULL,NULL,0,&vector_info) ||
         vec->vector_storage_bytes(NULL,1,1) || vec->submit_vector(NULL,NULL,NULL)) return 30;
     vec->destroy_vector(NULL);
     struct g31_uniforms uniforms = { .count=99 };
