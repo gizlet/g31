@@ -166,6 +166,7 @@ struct GenEmitter<'a> {
     tex_skip_mask: u32,
     quad_hint: Option<u8>,
     wide_regs: bool,
+    compact_alu: bool,
     r03_lits: [Option<u32>; 4],
     mrt_reused_lit: bool,
 }
@@ -1526,8 +1527,74 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
-    /// Evaluate all not-yet-computed SSA nodes reachable from `targets` in
-    /// ascending SSA order to minimize register live-range overlap.
+    /// Build a second topological order for straight-line fragment arithmetic
+    /// when source order exhausted the narrow registers. Finish independent
+    /// expression chains before starting more of them. Inputs stay lazy and
+    /// repeated operands (e.g. x*x) contribute a single dependency.
+    fn compact_alu_order(&self, need: &[bool]) -> Vec<usize> {
+        let nodes = &self.shader.nodes;
+        let pending = |i: usize| {
+            need[i]
+                && self.node_reg[i].is_none()
+                && self.rem_uses[i] != 0
+                && !matches!(
+                    nodes[i],
+                    Expr::Input(..) | Expr::Literal(..) | Expr::UniformLoad { .. }
+                )
+        };
+        let mut users = vec![Vec::new(); nodes.len()];
+        let mut waiting = vec![0u8; nodes.len()];
+        let mut operands = vec![0u8; nodes.len()];
+        let mut ready = Vec::new();
+        for (i, &expr) in nodes.iter().enumerate() {
+            if !pending(i) {
+                continue;
+            }
+            let mut seen = [usize::MAX; 3];
+            for s in expr.sources() {
+                if seen.contains(&s) || self.is_remat(nodes[s]) {
+                    continue;
+                }
+                seen[usize::from(operands[i])] = s;
+                operands[i] += 1;
+                if pending(s) {
+                    users[s].push(i);
+                    waiting[i] += 1;
+                }
+            }
+            if waiting[i] == 0 {
+                ready.push(i);
+            }
+        }
+        let mut order = Vec::with_capacity(nodes.len());
+        // Prefer instructions that immediately unblock a consumer, breaking
+        // ties by the number of register inputs they can retire and then by
+        // later SSA position (closer to the outputs). Keep the search bounded.
+        const SEARCH_LIMIT: usize = 64;
+        while !ready.is_empty() {
+            let candidates = ready.iter().enumerate().rev().take(SEARCH_LIMIT);
+            let priority = |&(_, &id): &(usize, &usize)| {
+                let unblocks = users[id]
+                    .iter()
+                    .take(SEARCH_LIMIT)
+                    .filter(|&&u| waiting[u] == 1)
+                    .count();
+                (unblocks, operands[id], id)
+            };
+            let (pick, _) = candidates.max_by_key(priority).unwrap();
+            let i = ready.swap_remove(pick);
+            order.push(i);
+            for &u in &users[i] {
+                waiting[u] -= 1;
+                if waiting[u] == 0 {
+                    ready.push(u);
+                }
+            }
+        }
+        order
+    }
+
+    /// Evaluate all not-yet-computed SSA nodes reachable from `targets`.
     fn eval_phase(&mut self, targets: &[usize]) -> Result<()> {
         let n = self.shader.nodes.len();
         'restart: loop {
@@ -1929,8 +1996,17 @@ impl<'a> GenEmitter<'a> {
                 }
             }
             let passes: &[bool] = if any_tile { &[false, true] } else { &[false] };
+            let order = (self.compact_alu
+                && !any_tile
+                && self.next_label == 0
+                && need_lookup
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &want)| !want || self.lookup_done[k]))
+            .then(|| self.compact_alu_order(&need));
             for &tile_pass in passes {
-                for i in 0..n {
+                for pos in 0..order.as_ref().map_or(n, Vec::len) {
+                    let i = order.as_ref().map_or(pos, |ids| ids[pos]);
                     if !need[i]
                         || self.node_reg[i].is_some()
                         || self.rem_uses[i] == 0
@@ -3742,7 +3818,7 @@ impl<'a> GenEmitter<'a> {
         reuse_r03_lits: bool,
         line: usize,
     ) -> Result<()> {
-        // Evaluate all needed nodes in ascending SSA order before relocating outputs.
+        // Evaluate all needed nodes before relocating outputs.
         self.eval_phase(values)?;
         // Only vacate `vacate_regs` lanes that lie outside `0..out_len` or hold an
         // SSA value that remains live *after* this export; dead/in-place lanes are
@@ -4282,7 +4358,25 @@ fn build_general_stage(
     };
     let mut last_reg_err = None;
     let code_start = code.len();
-    for (wide_regs, joint_varyings) in [(false, false), (true, false), (true, true)] {
+    // Retry straight-line ALU with shorter live ranges only when the first
+    // narrow allocation failed. The normal wide fallback stays available.
+    for (wide_regs, joint_varyings, compact_alu) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, true, false),
+    ] {
+        if compact_alu
+            && (shader.stage != Stage::Fragment
+                || !shader.general_loops.is_empty()
+                || ubuf_slots.is_some()
+                || !shader.discards.is_empty()
+                || shader.frag_depth.is_some()
+                || colors.iter().count() != 1
+                || colors.secondary.is_some())
+        {
+            continue;
+        }
         if joint_varyings && (shader.stage != Stage::Vertex || packed_vs_varyings.len() <= 1) {
             continue;
         }
@@ -4319,6 +4413,7 @@ fn build_general_stage(
             tex_skip_mask,
             quad_hint: None,
             wide_regs,
+            compact_alu,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
         };
@@ -4590,6 +4685,9 @@ fn build_general_stage(
             Ok(())
         })();
         if let Err(err) = emit_res {
+            if compact_alu {
+                continue;
+            }
             if err.reason.contains("register") {
                 last_reg_err = Some(err);
                 continue;
@@ -4597,7 +4695,11 @@ fn build_general_stage(
             return Err(err);
         }
 
-        let enc = sched::encode(&emitter.ops, shader.stage == Stage::Fragment, code)
+        let encoded = sched::encode(&emitter.ops, shader.stage == Stage::Fragment, code);
+        if compact_alu && !matches!(encoded, Ok(Some(_))) {
+            continue;
+        }
+        let enc = encoded
             .map_err(|_| error(1, "general Bifrost encoding failed"))?
             .ok_or(error(
                 1,
@@ -4694,6 +4796,7 @@ fn build_general_idvs(
             tex_skip_mask: 0,
             quad_hint: None,
             wide_regs: try_wide,
+            compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
         };
@@ -4816,6 +4919,7 @@ fn build_general_idvs(
             tex_skip_mask: 0,
             quad_hint: None,
             wide_regs: try_wide,
+            compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
         };
@@ -5040,20 +5144,27 @@ fn detect_uniform_guards(
             }
         }
     };
-    let heavy_alu_branch = |yes: usize, no: usize| -> bool {
+    // Each lane of a vector conditional is a separate FSelect. Specializing
+    // their shared condition affects all lanes, so accumulate distinct ALU
+    // nodes per arm while visiting selects with the same condition.
+    let mut last_cond = None;
+    let mut seen = [[usize::MAX; 16]; 2];
+    let mut counts = [0usize; 2];
+    let mut heavy_alu_branch = |cond: usize, yes: usize, no: usize| -> bool {
         if yes == no {
             return false;
         }
-        // Count non-trivial ALU nodes reachable from one arm (up to a small cap)
-        // without crossing the other arm, so heavy ubershader blocks (e.g.
-        // multi-light specular / ACES tonemap) qualify for specialization.
-        let mut stack = [0usize; 32];
-        let count_excl = |root: usize, other: usize, st: &mut [usize; 32]| {
-            let mut visited = [usize::MAX; 32];
-            let mut vlen = 0usize;
+        if last_cond != Some(cond) {
+            last_cond = Some(cond);
+            counts = [0; 2];
+        }
+        let mut count_excl = |root: usize, other: usize, arm: usize| {
+            let mut st = [0usize; 32];
+            let visited = &mut seen[arm];
+            let mut vlen = counts[arm];
             let mut sp = 1usize;
             st[0] = root;
-            while sp > 0 && vlen < 16 {
+            while sp > 0 && vlen < visited.len() {
                 sp -= 1;
                 let id = st[sp];
                 if id >= n || id == other || visited[..vlen].contains(&id) {
@@ -5071,10 +5182,11 @@ fn detect_uniform_guards(
                     }
                 }
             }
+            counts[arm] = vlen;
             vlen
         };
-        let cy = count_excl(yes, no, &mut stack);
-        let cn = count_excl(no, yes, &mut stack);
+        let cy = count_excl(yes, no, 0);
+        let cn = count_excl(no, yes, 1);
         cy.max(cn) >= 12
     };
     for (i, &e) in fragment.nodes.iter().enumerate() {
@@ -5086,7 +5198,7 @@ fn detect_uniform_guards(
             && !has_dyn[cond]
             && ((lks[yes] ^ lks[no]) != 0
                 || (has_dyn[yes] ^ has_dyn[no])
-                || (n >= 64 && heavy_alu_branch(yes, no)))
+                || (n >= 64 && heavy_alu_branch(cond, yes, no)))
         {
             visit_cond(cond, &mut guards);
             if guards.len() >= 6 {

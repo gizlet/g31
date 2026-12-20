@@ -820,6 +820,33 @@ void main() {
 }
 
 #[test]
+fn balanced_reduction_fits_narrow_fragment_registers() {
+    // Source order keeps all 32 leaf results live until the first reduction.
+    let mut src = String::from(
+        "#version 300 es\nprecision highp float;\nin vec2 fragTexCoord;\nout vec4 color;\nvoid main() {\n",
+    );
+    let mut names = Vec::new();
+    for i in 0..32 {
+        src.push_str(&format!("float p{i} = min(fragTexCoord.x, {i}.25);\n"));
+        names.push(format!("p{i}"));
+    }
+    while names.len() > 1 {
+        names = names
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| format!("({} + {})", pair[0], pair[1]))
+            .collect();
+    }
+    src.push_str(&format!("color = vec4({});\n}}", names[0]));
+    let vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
+    let fs = compile_general_shader(Stage::Fragment, &src).unwrap();
+    let program = link(&vs, &fs).unwrap();
+    assert!(!program.fragment_config().fs_wide_regs);
+    assert!(program.fragment_tuples() >= 32);
+}
+
+#[test]
 fn direct_varying_sample_precedes_independent_lighting() {
     let vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
     let src = r#"#version 300 es
@@ -1210,4 +1237,64 @@ void main() {
     .unwrap();
     assert!(p3_bound.dual_source());
     assert_eq!(p3_bound.output_mask(), 1);
+}
+
+#[test]
+fn vector_alu_guard_specializes_both_arms() {
+    let src = r#"#version 300 es
+precision highp float;
+in vec4 fragColor;
+uniform float mode;
+out vec4 color;
+void main() {
+    if (mode > 0.5) {
+        vec4 a = fract(fragColor * vec4(1.25, 1.75, 2.25, 2.75));
+        color = abs(a * 2.0 - 1.0) * 0.7 + 0.1;
+    } else {
+        vec4 b = fract(fragColor * vec4(3.25, 3.75, 4.25, 4.75));
+        color = abs(b * 3.0 - 2.0) * 0.4 + 0.2;
+    }
+}
+"#;
+    let mut vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
+    let mut fs = compile_general_shader(Stage::Fragment, src).unwrap();
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let base = link(&vs, &fs).unwrap();
+    let [guard] = base.uniform_guards() else {
+        panic!("expected a single shared guard");
+    };
+    for val in [0.0, 1.0] {
+        fs.set_uniform_guard_specs(vec![(
+            guard.slot,
+            guard.cmp,
+            guard.rhs_bits,
+            guard.rhs_on_left,
+            guard.eval(val),
+        )]);
+        let specialized = link(&vs, &fs).unwrap();
+        assert!(specialized.uniform_guards().is_empty());
+        assert!(specialized.fragment_tuples() < base.fragment_tuples());
+    }
+}
+
+#[test]
+fn many_distinct_samples_do_not_alias_coordinates_or_color_inputs() {
+    let vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
+    let mut src = String::from(
+        "#version 300 es\nprecision highp float; in vec2 fragTexCoord; in vec4 fragColor; out vec4 color; uniform sampler2D tex; void main() { vec4 sum = fragColor;",
+    );
+    for i in 0..22 {
+        src.push_str(&format!(
+            "sum += texture(tex, fragTexCoord + vec2({i}.0, 0.0) * 0.01);\n"
+        ));
+    }
+    let complete = format!("{src} color = sum * (gl_FragCoord.x * 0.00001); }}");
+    let mut fs = compile_general_shader(Stage::Fragment, &complete).unwrap();
+    fs.enable_fast_opt();
+    let program = link(&vs, &fs).unwrap();
+    assert_eq!(program.sampler_count(), 1);
+    assert!(program.fragment_tuples() >= 22);
+    src.push_str("color = sum + texture(tex, fragTexCoord.yx); }");
+    assert!(compile_general_shader(Stage::Fragment, &src).is_err());
 }

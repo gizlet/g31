@@ -15,23 +15,30 @@ use g31_bifrost::isa::{Bitwise, DiscardComparison, FloatCmp};
 pub(super) const MAX_GENERAL_NODES: usize = 16384;
 
 /// Disjoint Fragment/Vertex `Expr::Input` slot ranges in `Profile::General`.
-pub(super) const GENERAL_VARYING_BASE: u8 = 72; // 72..92 (5 varyings * 4 lanes, packed into <=3 hw slots)
-pub(super) const GENERAL_LOOKUP_BASE: u8 = 92; // 92..156 (16 lookups * 4 lanes)
-pub(super) const MAX_GENERAL_LOOKUPS: usize = 16;
+// Fragment inputs begin immediately after push uniforms. Vertex attributes
+// live in a distinct stage and do not consume fragment lookup slots.
+pub(super) const GENERAL_VARYING_BASE: u8 = 4 + MAX_GENERAL_FS_PUSH_WORDS as u8;
+pub(super) const GENERAL_LOOKUP_BASE: u8 = GENERAL_VARYING_BASE + MAX_GENERAL_FS_VARYINGS as u8 * 4;
+pub(super) const MAX_GENERAL_LOOKUPS: usize = 22;
 pub(super) const GENERAL_LOOKUP_END: u8 = GENERAL_LOOKUP_BASE + (MAX_GENERAL_LOOKUPS as u8) * 4;
 pub(super) const GENERAL_FRAG_COORD_X: u8 = GENERAL_LOOKUP_END;
 pub(super) const GENERAL_FRAG_COORD_Y: u8 = GENERAL_LOOKUP_END + 1;
 pub(super) const GENERAL_VERTEX_ID: u8 = GENERAL_LOOKUP_END + 2;
 pub(super) const GENERAL_INSTANCE_ID: u8 = GENERAL_LOOKUP_END + 3;
-pub(super) const GENERAL_TILE_BASE: u8 = 160; // 160..164 (RT0 RGBA framebuffer fetch)
+pub(super) const GENERAL_TILE_BASE: u8 = GENERAL_LOOKUP_END + 4;
 pub(super) const MAX_GENERAL_LOOPS: usize = 3;
 pub(super) const MAX_LOOP_LANES: usize = 12;
-pub(super) const GENERAL_LOOP_VAR_BASE: u8 = 164; // 164..200 (3 loops * 12 lanes)
+pub(super) const GENERAL_LOOP_VAR_BASE: u8 = GENERAL_TILE_BASE + 4;
 pub(super) const GENERAL_LOOP_OUT_BASE: u8 =
-    GENERAL_LOOP_VAR_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8; // 200..236
+    GENERAL_LOOP_VAR_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8;
+// Speculative parsing is non-nested. The final loop's outputs do not
+// exist until all its temporary phis have been remapped to permanent
+// inputs or original SSA nodes. Reuse those slots during parsing only.
 const GENERAL_LOOP_TMP_BASE: u8 =
-    GENERAL_LOOP_OUT_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8; // 236..256
+    GENERAL_LOOP_OUT_BASE + ((MAX_GENERAL_LOOPS - 1) * MAX_LOOP_LANES) as u8;
 const MAX_LOOP_TMP_LANES: usize = 256usize - GENERAL_LOOP_TMP_BASE as usize;
+const _: () =
+    assert!(MAX_LOOP_TMP_LANES >= MAX_LOOP_LANES && MAX_GENERAL_LOOKUPS <= u32::BITS as usize);
 
 #[derive(Clone, Debug)]
 pub(super) struct GeneralLoop {
@@ -3781,7 +3788,7 @@ impl<'a> Reader<'a> {
         }
         let idx = self.lookups.len();
         if idx >= MAX_GENERAL_LOOKUPS {
-            return Err(error(line, "exceeded 16 unique texture lookups"));
+            return Err(error(line, "too many unique texture lookups"));
         }
         let base = GENERAL_LOOKUP_BASE + 4 * idx as u8;
         let first = self.p.nodes.len();
