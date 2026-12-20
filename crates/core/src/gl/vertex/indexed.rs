@@ -300,10 +300,7 @@ pub(super) fn try_cached_general(
     if !tris_ok {
         return Ok(None);
     }
-    let capture = GeneralCapture {
-        mesh,
-        fallback: OnceLock::new(),
-    };
+    let capture = GeneralCapture::new(mesh);
     Ok(c.inputs
         .general_mesh_fits(state, &capture)
         .then_some((capture, static_hit)))
@@ -345,16 +342,20 @@ pub(super) fn capture_general(
     if mesh.triangles() != triangles {
         return Ok(None);
     }
-    let capture = GeneralCapture {
-        mesh,
-        fallback: OnceLock::new(),
-    };
+    let capture = GeneralCapture::new(mesh);
     Ok(c.inputs
         .general_mesh_fits(state, &capture)
         .then_some(capture))
 }
 
 impl GeneralCapture {
+    pub(super) fn new(mesh: Arc<g31_linux::GeneralMesh>) -> Self {
+        Self {
+            mesh,
+            fallback: OnceLock::new(),
+        }
+    }
+
     pub(super) fn reserved_bytes(&self) -> usize {
         size_of::<Self>() + self.mesh.bytes()
     }

@@ -175,6 +175,8 @@ fn depth_read_bbox(
     }
 }
 
+mod tiles;
+
 /// Conservative 16×16 tile execution range for a `ColorLoad::Keep` pass with no
 /// FBD color/depth clear and no mid-pass clears. Returns `(aligned_scissor,
 /// [min_tx, min_ty, max_tx, max_ty])` when strictly smaller than the full FBO.
@@ -316,6 +318,8 @@ pub(super) fn pass_tile_bounds(
                 if bx[0] >= bx[2] || bx[1] >= bx[3] {
                     continue;
                 }
+            } else if let Some(bounds) = tiles::narrow(packet, vp, state.flip_y, bx) {
+                bx = bounds;
             }
         }
         ux0 = ux0.min(bx[0]);

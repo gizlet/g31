@@ -362,6 +362,7 @@ fn metadata(p: &Program) -> Result<Program> {
         direct_clip_xy: false,
         affine_pos2d: None,
         linear_pos3d: None,
+        tile_position: None,
         locations: [None; 3],
         color: None,
         targets: Vec::new(),

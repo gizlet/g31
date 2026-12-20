@@ -532,6 +532,7 @@ pub struct Program {
     direct_clip_xy: bool,
     affine_pos2d: Option<AffinePos2D>,
     linear_pos3d: Option<LinearPos3D>,
+    tile_position: Option<Box<general::TilePosition>>,
     locations: [Option<u8>; 3],
     color: Option<String>,
     targets: Vec<(u8, u8, String)>,
@@ -756,6 +757,10 @@ impl Program {
     }
     pub fn linear_pos3d(&self) -> Option<LinearPos3D> {
         self.linear_pos3d
+    }
+    /// Only bounds possible coverage. This cannot establish that any pixel is covered.
+    pub fn tile_position(&self) -> Option<&general::TilePosition> {
+        self.tile_position.as_deref()
     }
     pub fn color_attribute(&self) -> Option<&str> {
         self.color.as_deref()
@@ -2981,6 +2986,7 @@ fn link_bound(
         direct_clip_xy,
         affine_pos2d,
         linear_pos3d,
+        tile_position: None,
         locations: vertex.locations,
         color,
         uv: vertex

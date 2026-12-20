@@ -1271,6 +1271,64 @@ impl GeneralMesh {
         }
     }
 
+    /// All captured FP32 records for one attribute, including any unreferenced
+    /// vertices in a dense index range. Read the immutable snapshot directly
+    /// so a bounds query never expands a raw mesh or copies its index data.
+    pub fn float_vertices(
+        &self,
+        slot: usize,
+    ) -> Option<impl ExactSizeIterator<Item = [f32; 4]> + '_> {
+        if slot >= usize::from(self.attrs) || self.instances != 1 || self.inst_mask != 0 {
+            return None;
+        }
+        let (bytes, stride, offset, format, unique) = if let Some(raw) = &self.raw {
+            let attr = raw.attrs[slot];
+            if matches!(attr.fmt, RawAttrFmt::Const(_)) {
+                return None;
+            }
+            (
+                raw.bufs[usize::from(attr.buf_idx)].as_slice(),
+                attr.stride,
+                attr.offset,
+                raw_fmt_hw(attr.fmt).0,
+                raw.unique.as_slice(),
+            )
+        } else {
+            let (stride, offset, fmt) = match self.compact {
+                Some(c) => (
+                    usize::from(c.stride),
+                    usize::from(c.offsets[slot]),
+                    c.formats[slot],
+                ),
+                None => (usize::from(self.attrs) * 16, slot * 16, AttrFormat::Rgba32F),
+            };
+            (self.staged.as_slice(), stride, offset, fmt, &[][..])
+        };
+        let lanes = match format {
+            AttrFormat::R32F => 1,
+            AttrFormat::Rg32F => 2,
+            AttrFormat::Rgb32F => 3,
+            AttrFormat::Rgba32F => 4,
+            _ => return None,
+        };
+        // RawMesh::validate checked the largest remapped id against the
+        // attribute slice. Dense raw buffers already start at min_id.
+        Some((0..self.vertices).map(move |i| {
+            let id = if unique.is_empty() {
+                i
+            } else {
+                usize::from(unique[i])
+            };
+            let start = id * stride + offset;
+            let mut value = [0., 0., 0., 1.];
+            let (src, _) = bytes[start..start + 4 * lanes].as_chunks::<4>();
+            for (dst, &bits) in value[..lanes].iter_mut().zip(src) {
+                *dst = f32::from_le_bytes(bits);
+            }
+            value
+        }))
+    }
+
     pub fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
         let staged = self.staged();
         let layout = self.layout(0).expect("validated general mesh layout");
@@ -1688,6 +1746,17 @@ mod raw_tests {
         assert_eq!(raw.index_offset, (n_verts * 36).next_multiple_of(64));
         let mesh = GeneralMesh::new_raw(raw, [[[0.0; 4]; 3]; 8]).unwrap();
         let layout = mesh.layout(2).unwrap();
+        assert_eq!(
+            mesh.float_vertices(0).unwrap().last(),
+            Some([31., 62., -1., 1.])
+        );
+        assert_eq!(
+            mesh.float_vertices(2).unwrap().next(),
+            Some([0.25, 0.75, 0., 1.])
+        );
+        assert!(mesh.float_vertices(1).is_none());
+        assert!(mesh.float_vertices(8).is_none());
+        assert!(mesh.materialized.get().is_none());
         assert_eq!(layout.stride(), 36);
         assert_eq!(layout.compact, Some(compact));
         let mut out = vec![0xCCu8; mesh.bytes()];
@@ -1753,7 +1822,12 @@ mod raw_tests {
         let c2 = raw2.compact.unwrap();
         assert_eq!(c2.stride, 32); // 12 + 4 + 16 = 32 (vs 48 expanded!)
         assert_eq!(c2.offsets[..3], [0, 12, 16]);
+        let mut inline = GeneralMesh::new_raw(raw2, [[[0.0; 4]; 3]; 8]).unwrap();
+        let sparse: Vec<_> = inline.float_vertices(0).unwrap().collect();
+        assert!(inline.materialized.get().is_none());
+        let raw2 = *inline.raw.take().unwrap();
         let mesh2 = GeneralMesh::new_raw_with_mode(raw2, [[[0.0; 4]; 3]; 8], false).unwrap();
+        assert!(mesh2.float_vertices(0).unwrap().eq(sparse));
         assert!(!mesh2.is_inline());
         assert_eq!(mesh2.bytes(), 6 * 32);
         // Vertex 0 comes from unique[0] = 5 -> pos.x == 5.0, u8n4 == [10,20,30,40], const.x == 1.0
@@ -1762,6 +1836,11 @@ mod raw_tests {
         assert_eq!(&s2[12..16], &[10, 20, 30, 40]);
         assert_eq!(f32::from_le_bytes(s2[16..20].try_into().unwrap()), 1.0);
         assert_eq!(mesh2.read_vec4(0, 0, 0), [5.0, 1.0, 2.0, 1.0]);
+        assert_eq!(
+            mesh2.float_vertices(0).unwrap().next(),
+            Some([5., 1., 2., 1.])
+        );
+        assert!(mesh2.float_vertices(1).is_none());
         assert_eq!(
             mesh2.read_vec4(0, 0, 1),
             [10.0 / 255.0, 20.0 / 255.0, 30.0 / 255.0, 40.0 / 255.0]

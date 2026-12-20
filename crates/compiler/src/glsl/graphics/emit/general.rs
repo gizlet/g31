@@ -9,6 +9,7 @@ use super::*;
 use crate::Type;
 mod offset;
 mod spill;
+mod tiles;
 use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
@@ -20,6 +21,7 @@ use crate::glsl::graphics::{
     lookups,
 };
 use g31_bifrost::isa::schedule::general as sched;
+pub use tiles::TilePosition;
 
 /// 28 work registers (`r0..r15`, `r48..r59`); `r60` is reserved for `ATEST`.
 const POOL: [u8; 28] = [
@@ -5056,11 +5058,12 @@ fn build_general_idvs(
     Some((pos_entry, var_entry, pos_wide, var_wide))
 }
 
-fn detect_linear_pos3d(
+fn detect_position_bounds(
     vertex: &Shader<'_>,
     vs_plan: &StageUniformPlan,
     vs_attr_hw_slot: &[Option<u8>],
-) -> Option<super::LinearPos3D> {
+    has_affine: bool,
+) -> (Option<super::LinearPos3D>, Option<Box<TilePosition>>) {
     use super::AffineTerm;
     let term_of = |idx: usize| match *vertex.nodes.get(idx)? {
         Expr::Literal(crate::Type::F32, bits) => {
@@ -5107,7 +5110,13 @@ fn detect_linear_pos3d(
         }
         None
     };
-    super::detect_linear_pos3d_with(vertex, &term_of, &attr_of)
+    let linear = super::detect_linear_pos3d_with(vertex, &term_of, &attr_of);
+    let tiles = if has_affine || linear.is_some() || vertex.language == Language::Spirv {
+        None
+    } else {
+        tiles::detect(vertex, &term_of, &attr_of).map(Box::new)
+    };
+    (linear, tiles)
 }
 
 fn detect_affine_pos2d(
@@ -5869,7 +5878,8 @@ pub(super) fn link_general(
         None
     };
     let affine_pos2d = detect_affine_pos2d(vertex, &vs_plan, &vs_attr_hw_slot);
-    let linear_pos3d = detect_linear_pos3d(vertex, &vs_plan, &vs_attr_hw_slot);
+    let (linear_pos3d, tile_position) =
+        detect_position_bounds(vertex, &vs_plan, &vs_attr_hw_slot, affine_pos2d.is_some());
     // 6. Emit VS and FS machine code.
     let want_idvs_meta =
         vertex.fast_opt && !packed_vs_varyings.is_empty() && vertex.point_size.is_none();
@@ -5982,6 +5992,7 @@ pub(super) fn link_general(
         direct_clip_xy: false,
         affine_pos2d,
         linear_pos3d,
+        tile_position,
         locations: [None; 3],
         color: None,
         targets,

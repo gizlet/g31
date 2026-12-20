@@ -166,6 +166,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         direct_clip_xy: false,
         affine_pos2d: None,
         linear_pos3d: None,
+        tile_position: None,
         locations: v.locations,
         color: None,
         targets: Vec::new(),
