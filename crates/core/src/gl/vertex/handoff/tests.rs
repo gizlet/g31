@@ -654,3 +654,86 @@ fn interrupted_color_and_depth_keep_separate_ownership_until_dispatch() {
     complete_side(false);
     assert!(queue.advance(0).is_err());
 }
+
+#[test]
+fn a_full_image_store_waits_only_for_unknown_passes_never_for_readers() {
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    // A detached consumer holds (or produced) the level's current plane.
+    let (mut reader, done_reader) = in_flight(Some(B));
+    reader.extra_held.push(A.color);
+    let (producer, done_producer) = in_flight(Some(A));
+    current(|c| {
+        c.inputs.detached.push(producer);
+        c.inputs.detached.push(reader);
+        // A full overwrite targets another plane: no CPU wait on either,
+        // also when the current level has no GPU plane identity.
+        join_writers(c, Some(A.color), true)?;
+        join_unknown(c)?;
+        assert_eq!(c.inputs.detached.len(), 2);
+        Ok(())
+    });
+    // A partial store seeds from the current plane: it must wait (WAR/RAW).
+    let task = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        done_producer(true);
+        done_reader(true);
+    });
+    current(|c| {
+        join_writers(c, Some(A.color), false)?;
+        assert!(c.inputs.detached.is_empty());
+        Ok(())
+    });
+    task.join().unwrap();
+    // A pass without tracked outputs is always joined, even for a full store.
+    let (unknown, done_unknown) = in_flight(None);
+    current(|c| {
+        c.inputs.detached.push(unknown);
+        Ok(())
+    });
+    let task = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        done_unknown(true);
+    });
+    current(|c| {
+        join_writers(c, Some(A.color), true)?;
+        assert!(c.inputs.detached.is_empty());
+        Ok(())
+    });
+    task.join().unwrap();
+    assert_eq!(error(), 0);
+}
+
+#[test]
+fn queue_before_dispatch_paces_at_two_cycles_leaving_newest_in_flight() {
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    let (p0, d0) = in_flight(Some(A));
+    let (p1, d1) = in_flight(Some(B));
+    let (p2, d2) = in_flight(Some(A));
+    let (p3, d3) = in_flight(Some(B));
+    current(|c| {
+        c.inputs.detached.push(p0);
+        c.inputs.detached.push(p1);
+        c.inputs.detached.push(p2);
+        // Under 4 detached passes: no CPU wait at all.
+        queue_before_dispatch(c)?;
+        assert_eq!(c.inputs.detached.len(), 3);
+        c.inputs.detached.push(p3);
+        Ok(())
+    });
+    // At 4 detached passes: retires only the oldest 2, leaving 2 in flight.
+    let task = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        d0(true);
+        d1(true);
+    });
+    current(|c| {
+        queue_before_dispatch(c)?;
+        assert_eq!(c.inputs.detached.len(), 2);
+        Ok(())
+    });
+    task.join().unwrap();
+    d2(true);
+    d3(true);
+    current(|c| ready(c, false).map(|_| ()));
+    assert_eq!(error(), 0);
+}

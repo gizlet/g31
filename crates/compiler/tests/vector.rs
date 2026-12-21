@@ -91,6 +91,51 @@ fn rejects_wrong_access_types_and_unproven_coordinates() {
     );
 }
 
+// A full-grid image store publishes a fresh plane without seeding it from
+// the old one. That is only correct if every invocation stores exactly its
+// own global XY texel, unconditionally. Every way to skip or displace a
+// texel must fail to link, so no partial store can reach that path.
+#[test]
+fn conditional_or_displaced_image_stores_never_compile() {
+    let store = "imageStore(target,ivec2(int(x),int(y)),vec4(clamp(color.bgr,0.0,1.0),1.0));";
+    assert!(READ.contains(store));
+    let m = compile(READ);
+    assert!(m.kernel.writes_image());
+    for replacement in [
+        // Only even x: a branch around the store.
+        format!("if((x&1u)==0u){{{store}}}"),
+        format!("if(x>3u) return; {store}"),
+        format!("{store} return;"),
+        // Computed or swapped coordinates.
+        store.replace("int(x)", "int(x^1u)"),
+        store.replace("int(x)", "int(x*2u)"),
+        store.replace("int(x)", "int(x)+1"),
+        store.replace("int(x),int(y)", "int(y),int(x)"),
+        store.replace("ivec2(int(x),int(y))", "ivec2(int(lx),int(ly))"),
+        // A second or a non-terminal store.
+        format!("{store}{store}"),
+        format!("{store} values[index]=a;"),
+    ] {
+        let src = READ.replace(store, &replacement);
+        assert!(
+            compile_compute_stage(&src).is_err(),
+            "compiled a store that may skip or displace a texel: {replacement}"
+        );
+    }
+    // The same invariants hold for any frontend: the kernel itself accepts
+    // one image store only as its final effect, and it carries no coordinate.
+    use g31_bifrost::vector::{Kernel, Op::*, Space::*};
+    let image = [X, Y, Add(0, 1), Load(Storage, 2, 0)];
+    let ok = [&image[..], &[Image([3; 4])]].concat();
+    assert!(Kernel::new([1, 1], 0, &ok).unwrap().writes_image());
+    for bad in [
+        [&image[..], &[Image([3; 4]), Image([3; 4])]].concat(),
+        [&image[..], &[Image([3; 4]), Store(Storage, 2, [3; 4])]].concat(),
+    ] {
+        assert!(Kernel::new([1, 1], 0, &bad).is_err());
+    }
+}
+
 const ROWS: &[u8] = include_bytes!("shaders/vector/rows.spv");
 const EXCHANGE: &[u8] = include_bytes!("shaders/vector/exchange.spv");
 #[test]

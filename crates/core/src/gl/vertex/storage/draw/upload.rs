@@ -146,6 +146,69 @@ pub(in crate::gl::vertex::storage) fn freeze_command(
     })
 }
 
+/// Like `freeze_command`, but a live producer that fully covers the window
+/// and belongs to this render file is not waited for on the CPU. Its fence
+/// is returned instead and must become an in_sync of the caller's job,
+/// which then also chains its read lease behind that exact writer. Every
+/// other source (private overlays, foreign files, finished or failed
+/// writes) takes the original waiting path.
+pub(in crate::gl::vertex::storage) fn freeze_command_chained(
+    device: &Device,
+    store: &Store,
+    span: Range<usize>,
+) -> Result<(Frozen, Option<Fence>)> {
+    let pending = stage_command(store, span, |w| stage(device, w))?;
+    if let Source::Producer(write) = &pending.buffer
+        && let Some(fence) = chainable(device, write)
+    {
+        let buffer = write.buffer.clone();
+        if buffer.is_heap()
+            || pending
+                .offset
+                .checked_add(pending.bytes)
+                .is_none_or(|end| end > buffer.size())
+        {
+            return Err(INVALID_OPERATION);
+        }
+        return Ok((
+            Frozen {
+                buffer,
+                offset: pending.offset,
+                bytes: pending.bytes,
+                _charge: pending._charge,
+            },
+            // Negative control only: omit the in_sync. The Linux read lease
+            // must then refuse to chain, so the dispatch fails visibly.
+            (!fault_unchained()).then_some(fence),
+        ));
+    }
+    let offset = pending.offset;
+    let bytes = pending.bytes;
+    let charge = pending._charge.clone();
+    Ok((
+        Frozen {
+            buffer: complete(device, pending)?,
+            offset,
+            bytes,
+            _charge: charge,
+        },
+        None,
+    ))
+}
+
+fn fault_unchained() -> bool {
+    static FAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAULT.get_or_init(|| std::env::var_os("G31_FAULT_UNCHAINED_STORAGE").is_some())
+}
+
+fn chainable(device: &Device, write: &Write) -> Option<Fence> {
+    (write.buffer.file_id() == device.id()
+        && write.fence.file_id() == device.id()
+        && !write.failed.load(Ordering::Acquire)
+        && write.fence.status() == Status::Active)
+        .then(|| write.fence.clone())
+}
+
 // Plan::freeze calls stage once per distinct window. Preserve its subview
 // offsets and budget references while replacing each source with its slot.
 // Three slots cover all command, vertex and optional index inputs.

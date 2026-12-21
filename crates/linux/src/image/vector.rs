@@ -136,6 +136,46 @@ impl Device {
         image: Option<ImageStoreSource<'_>>,
         deps: &[&Fence],
     ) -> io::Result<Fence> {
+        self.vector(kernel, grid, words, storage, image, None, deps)
+    }
+
+    /// As `dispatch_vector` with an image destination, but the caller
+    /// already holds that plane's exclusive write lease and keeps it until
+    /// this job's fence (and any GPU consumer chained on it) completes.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "dispatch_vector's bindings plus the caller-owned write lease"
+    )]
+    pub fn dispatch_vector_owned(
+        &self,
+        kernel: &VectorKernel,
+        grid: ImageStoreGrid,
+        words: &[u32],
+        storage: (&Buffer, u64, u64),
+        image: ImageStoreSource<'_>,
+        owner: &crate::ImageWrite,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
+        if !owner.owns(image.buffer) {
+            return Err(invalid("image write lease does not own the destination"));
+        }
+        self.vector(kernel, grid, words, storage, Some(image), Some(owner), deps)
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "One shared body for the owned and the leased destination"
+    )]
+    fn vector(
+        &self,
+        kernel: &VectorKernel,
+        grid: ImageStoreGrid,
+        words: &[u32],
+        storage: (&Buffer, u64, u64),
+        image: Option<ImageStoreSource<'_>>,
+        owner: Option<&crate::ImageWrite>,
+        deps: &[&Fence],
+    ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
@@ -203,7 +243,11 @@ impl Device {
         let usage = if let Some(dst) = image {
             bos[count] = dst.buffer;
             count += 1;
-            ImageUse::Transfer(dst.buffer, Some(ssbo))
+            if owner.is_some() {
+                ImageUse::OwnedTransfer(ssbo)
+            } else {
+                ImageUse::Transfer(dst.buffer, Some(ssbo))
+            }
         } else {
             ImageUse::Transfer(ssbo, None)
         };

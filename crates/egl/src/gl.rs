@@ -277,11 +277,12 @@ draw_wrappers! {
         => b"glDrawElementsInstancedBaseVertex" | b"glDrawElementsInstancedBaseVertexEXT" | b"glDrawElementsInstancedBaseVertexOES";
 }
 
-// Drain a recorded graphics pass and imported wait dependencies before
-// submitting compute. Back-to-back dispatches retain the core's GPU fences.
+// Queue a recorded graphics pass and resolve imported wait dependencies
+// before submitting compute. Detached passes keep running on the GPU:
+// image dispatches join them in the core, buffers carry their own fences.
 fn compute(name: &CStr) -> Option<Proc> {
     let api = current(false, None, |c, _| c.gl())?;
-    if !submitted(state::flush_current()) {
+    if !submitted(state::compute_current()) {
         return None;
     }
     // SAFETY: both names below are static C strings.

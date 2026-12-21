@@ -164,6 +164,14 @@ struct BoundLevel {
 }
 impl BoundLevel {
     fn capture(c: &mut Binding, unit: u32, op: Operation) -> Result<Option<Self>> {
+        Self::capture_mode(c, unit, op, false)
+    }
+    fn capture_mode(
+        c: &mut Binding,
+        unit: u32,
+        op: Operation,
+        overwrite: bool,
+    ) -> Result<Option<Self>> {
         if c.client != Client::Es {
             return Err(INVALID_OPERATION);
         }
@@ -190,7 +198,11 @@ impl BoundLevel {
         }
         // Flush a preceding draw of this exact attachment before capturing
         // its identity. The flush may replace a CPU image with a Plane.
-        framebuffer::before_update(c, &slot, level)?;
+        if overwrite {
+            framebuffer::before_overwrite(c, &slot, level)?;
+        } else {
+            framebuffer::before_update(c, &slot, level)?;
+        }
         let previous = {
             let texture = lock(&slot);
             if !texture.immutable || texture.buffer.is_some() {
@@ -240,6 +252,12 @@ impl StorePlan {
         Ok(BoundLevel::capture(c, unit, Operation::Store)?
             .map(|level| Self::from_level(c, level, false)))
     }
+    /// As `new`, for a caller that orders itself against detached passes
+    /// using this level (`handoff::join_writers`) before preparing a plane.
+    pub(in crate::gl) fn new_overwrite(c: &mut Binding, unit: u32) -> Result<Option<Self>> {
+        Ok(BoundLevel::capture_mode(c, unit, Operation::Store, true)?
+            .map(|level| Self::from_level(c, level, false)))
+    }
     fn from_level(c: &Binding, level: BoundLevel, word: bool) -> Self {
         let BoundLevel {
             slot,
@@ -257,6 +275,15 @@ impl StorePlan {
             budget,
             prepared: OnceLock::new(),
             word,
+        }
+    }
+
+    /// Reservation of the level's current GPU plane. None for any other
+    /// source, which callers must treat as possibly written by a pass.
+    pub(in crate::gl) fn current_reservation(&self) -> Option<u64> {
+        match &self.previous.source {
+            Source::Rendered(plane) => Some(plane.buffer.mapping().reservation),
+            _ => None,
         }
     }
 

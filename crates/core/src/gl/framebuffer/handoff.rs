@@ -96,9 +96,10 @@ fn flush_to(c: &mut Binding, next: u32) -> Result<i32> {
     if !all_local_targets(f, slots) && !local_msaa_target(c, f, slots) {
         return Ok(DECLINE);
     }
-    // Storage and query publication must precede plane resolution.
+    // Image and query publication must precede plane resolution.
     // Only then can we compare actual color and depth reservations.
-    vertex::handoff::prior(c)?;
+    // Unrelated in-flight SSBO writes cannot change FBO attachments.
+    vertex::handoff::prior_fbo(c)?;
     let (device, out) = match c.frames.resolve_async(slots) {
         Ok(view) => view,
         Err(error) => {

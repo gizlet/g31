@@ -570,6 +570,10 @@ enum SubmitMode {
     AsyncFlush,
     Finish,
     AsyncSwap,
+    // Order a recorded user FBO pass before a dispatch. Its completion is
+    // not a precondition: every core dispatch that reads an image joins
+    // detached passes itself, and buffer producers carry their own fences.
+    Compute,
 }
 
 pub fn flush_current() -> Result<()> {
@@ -580,6 +584,9 @@ pub fn async_flush_current() -> Result<()> {
 }
 pub fn finish_current() -> Result<()> {
     submit(SubmitMode::Finish, false)
+}
+pub fn compute_current() -> Result<()> {
+    submit(SubmitMode::Compute, false)
 }
 fn swap_current() -> Result<()> {
     submit(SubmitMode::AsyncSwap, false)
@@ -630,13 +637,23 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
         // and the framebuffer below. An unavailable handoff or a decline
         // leaves the original synchronous path in charge of this pass.
         if !cfg!(any(test, debug_assertions))
-            && matches!(mode, SubmitMode::Flush | SubmitMode::Finish)
+            && matches!(
+                mode,
+                SubmitMode::Flush | SubmitMode::Finish | SubmitMode::Compute
+            )
             && fbo_bound
             && pending
             && !indirect
             && let Some(result) = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, 0)
         {
             result?;
+            // The switch admitted no markers, indirect state or imported
+            // dependencies, and left no recorded work on the bound FBO.
+            // A dispatch is submitted after the queued pass; it need not
+            // wait for that pass on the CPU.
+            if mode == SubmitMode::Compute {
+                return Ok(());
+            }
         }
         let has_blocking_markers = context.markers.has_blocking();
         let defer_swap = !cfg!(any(test, debug_assertions))

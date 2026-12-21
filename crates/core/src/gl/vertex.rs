@@ -73,6 +73,10 @@ struct Bytes {
     texels: super::texture::TexelCache,
     mapping: Option<buffer::Mapping>,
     writes: VecDeque<Arc<storage::Write>>,
+    // The newest fully superseded private compute output. Its bytes are
+    // never observable again; a later full overwrite may reuse it once
+    // its last reader retired, instead of allocating a fresh BO.
+    vector_spare: Option<Arc<storage::Write>>,
     gpu_budget: Arc<AtomicUsize>,
     name: u32,
     usage: u32,
@@ -442,6 +446,7 @@ impl Names {
                         texels: Default::default(),
                         mapping: None,
                         writes: VecDeque::new(),
+                        vector_spare: None,
                         gpu_budget: self.gpu_budget.clone(),
                         name: k,
                         usage: 0x88e4,
@@ -783,6 +788,8 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
         // BufferData replaces all bytes. The dispatching context still
         // retains any old output until glFinish or normal retirement.
         b.writes.clear();
+        // A superseded compute output of the old size is never reused.
+        b.vector_spare = None;
         b.usage = usage;
         if src.is_null() {
             // GL leaves `data(NULL)` contents undefined; `resize` already
@@ -4537,6 +4544,7 @@ mod tests {
                 texels: Default::default(),
                 mapping: None,
                 writes: VecDeque::new(),
+                vector_spare: None,
                 gpu_budget: Arc::default(),
                 name: 1,
                 usage: 0x88e8,

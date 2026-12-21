@@ -1293,6 +1293,25 @@ impl Queue {
         self.0.append(&mut other.0);
     }
 
+    // True once every pass is on a kernel queue: lane passes have reached
+    // SUBMIT, others were submitted by this thread. False when a pass needs
+    // full serialization, or its lane failed or parked without submitting.
+    fn wait_queued(&self) -> std::io::Result<bool> {
+        self.1.dispatch()?;
+        for pass in &self.0 {
+            if pass.outputs.is_none() {
+                return Ok(false);
+            }
+            if pass.fence.is_none()
+                && let Some(worker) = &pass.worker
+                && worker.wait_submitted().is_none()
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     // Consume the shortest prefix that leaves a free slot and no conflict.
     #[cfg_attr(not(test), allow(dead_code))]
     fn prefix(&self, next: Option<Outputs>) -> usize {
@@ -2014,6 +2033,122 @@ pub(in crate::gl) fn ready(c: &mut Binding, wait: bool) -> Result<bool> {
 }
 pub(in crate::gl) fn join(c: &mut Binding) -> Result<()> {
     ready(c, true).map(|_| ())
+}
+
+/// Join only if a detached pass may write `plane`, holds a chained write
+/// on it, or needs full serialization. A pass that merely samples the plane
+/// is unaffected: an image store never reuses a plane that still has a
+/// reader lease, a submitted job or another owner (`take_retired`).
+///
+/// A `full` store never reads the current plane (no seed copy) and targets
+/// a fresh plane or a retired one that is provably idle: `take_retired`
+/// needs a unique Level and `reusable_image_store` (no read or write lease,
+/// no submitted job). So only a pass that needs full serialization waits.
+pub(in crate::gl) fn join_writers(c: &mut Binding, plane: Option<u64>, full: bool) -> Result<()> {
+    if !pending(c) {
+        return Ok(());
+    }
+    dispatch_batches(c)?;
+    let Some(id) = plane.or(full.then_some(0)) else {
+        return join(c);
+    };
+    if c.inputs.detached.0.iter().any(|p| {
+        p.outputs.is_none() || !full && (p.outputs_contain(id) || p.extra_held.contains(&id))
+    }) {
+        return join(c);
+    }
+    ready(c, false).map(|_| ())
+}
+
+/// Queue every detached pass, but wait only for those whose reads and
+/// writes are not tracked (`outputs` unknown), which need full serialization.
+pub(in crate::gl) fn join_unknown(c: &mut Binding) -> Result<()> {
+    join_writers(c, None, true)
+}
+
+/// True if a compute image store can hand its write lease to the
+/// detached-pass queue instead of publishing after a CPU wait.
+pub(in crate::gl) fn can_publish_compute(c: &Binding, device: &Device, plane: &Plane) -> bool {
+    matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
+        && !lost(c)
+        && !c.trace_lists
+        && plane.buffer.file_id() == device.id()
+        && !plane.buffer.is_imported()
+        && plane.buffer.private_image()
+}
+
+/// Register an accepted compute image store as an in-flight producer. Its
+/// destination is already published; the exclusive write lease lives in
+/// the pass's `WriteSlot`. A GPU consumer steals it with an `fs_wait` on
+/// `fence` (`steal_read_chain`); every CPU access, texture update or
+/// non-chaining sampler joins the queue first. On failure the lease is
+/// dropped incomplete, so the plane becomes unreadable (`FAILED`), and the
+/// pass token fails the context like any detached graphics pass.
+pub(in crate::gl) fn push_compute_write(
+    c: &mut Binding,
+    device: &Device,
+    fence: g31_linux::Fence,
+    plane: &Plane,
+    writer: g31_linux::ImageWrite,
+    keep: Box<dyn Send>,
+) {
+    let slot = new_write_slot(Some(vec![writer]));
+    let (token, done) = gpu_draw::Running::pair();
+    let release = slot.clone();
+    fence.on_complete(move |ok| {
+        // Release the lease before waking any CPU waiter of the token.
+        release_write_slot(&release, ok);
+        drop(keep);
+        done(ok);
+    });
+    c.inputs.detached.push(Pass {
+        token,
+        outputs: Some(Outputs {
+            file: device.id(),
+            color: plane.buffer.mapping().reservation,
+            depth: None,
+        }),
+        extra_outputs: Vec::new(),
+        fence: Some(fence),
+        write_slot: Some(slot),
+        held_slot: None,
+        worker: None,
+        extra_held: Vec::new(),
+        reads: Vec::new(),
+        leases_transferred: false,
+        deferred_write: false,
+        held_deferred_steal: false,
+        superseded: false,
+    });
+}
+
+/// Before a dispatch: put every detached pass on the kernel queues ahead of
+/// the compute job, without waiting for it to complete. Dispatches that read
+/// or write images still `join` on their own. Otherwise fall back to `join`.
+pub(in crate::gl) fn queue_before_dispatch(c: &mut Binding) -> Result<()> {
+    if !pending(c) {
+        return Ok(());
+    }
+    dispatch_batches(c)?;
+    match c.inputs.detached.wait_queued() {
+        Ok(true) => {
+            ready(c, false)?;
+            // Keep at most 2 compute+blit cycles (4 detached passes) ahead of a
+            // new dispatch so ping-pong SSBO spares and retired image planes are
+            // reclaimed before allocating again, while leaving a full cycle
+            // queued on the GPU so it never idles.
+            if c.inputs.detached.len() >= 4 {
+                let drain = c.inputs.detached.len() - 2;
+                advance(c, drain)?;
+            }
+            Ok(())
+        }
+        Ok(false) => join(c),
+        Err(_) => {
+            lose(c);
+            Err(0x507)
+        }
+    }
 }
 
 /// Texture selection can materialize a mip chain during draw recording,
@@ -3762,6 +3897,15 @@ pub(in crate::gl) fn storage_ready(c: &mut Binding) -> Result<bool> {
 
 pub(in crate::gl) fn prior(c: &mut Binding) -> Result<()> {
     if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch) && storage::raster_ready(c)? {
+        return Ok(());
+    }
+    storage::progress(c, true)
+}
+
+/// Like `prior`, for an async FBO switch/flush (`flush_to`): active SSBO
+/// buffer writes cannot affect FBO attachments and need not stall the switch.
+pub(in crate::gl) fn prior_fbo(c: &mut Binding) -> Result<()> {
+    if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch) && storage::fbo_ready(c)? {
         return Ok(());
     }
     storage::progress(c, true)

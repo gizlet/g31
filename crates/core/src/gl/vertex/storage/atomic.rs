@@ -437,6 +437,43 @@ pub(super) fn issue(
             buffers.issued = next;
             return Ok((fence, None));
         }
+        // At most one spare per store. Drop it on a span change, a failed
+        // producer or a lost device rather than keeping its memory.
+        if b.vector_spare.as_ref().is_some_and(|w| {
+            w.target != layout.bound || w.failed.load(Ordering::Acquire) || device.is_lost()
+        }) {
+            b.vector_spare = None;
+        }
+        // The newest output can still be read by a GPU consumer (a
+        // dispatch chained on it). Ping-pong to the superseded one whose
+        // readers have all retired; the same exclusivity checks apply.
+        if layout.seed.is_empty()
+            && let Some(spare) = b.vector_spare.as_mut()
+            && let Some(w) = Arc::get_mut(spare)
+            && w.target == layout.bound
+            && w.projection.is_none()
+            && Arc::ptr_eq(&w.failed, &buffers.failed)
+            && Arc::strong_count(&w._charge) == 1
+            && w.buffer
+                .reusable_vector_output(device, layout.bound.len() as u32, &w.fence)
+        {
+            let fence = device
+                .dispatch_vector(
+                    kernel,
+                    grid,
+                    words,
+                    (&w.buffer, 0, layout.bound.len() as u64),
+                    None,
+                    &[],
+                )
+                .map_err(|e| classify(device, e))?;
+            w.fence = fence.clone();
+            let write = b.vector_spare.take().ok_or(INVALID_OPERATION)?;
+            supersede(&mut b, write.clone());
+            buffers.track(write, None);
+            buffers.issued = next;
+            return Ok((fence, None));
+        }
     }
     let page = device.info().page_size as usize;
     let start = Instant::now();
@@ -514,8 +551,7 @@ pub(super) fn issue(
             _charge: prepared.charge,
         });
         if !write.target.is_empty() {
-            b.writes.retain(|old| !covered(&old.target, &write.target));
-            b.writes.push_back(write.clone());
+            supersede(&mut b, write.clone());
         }
         let indirect = if matches!(program, Operand::Image { .. }) {
             buffers.track(write, None);
@@ -527,4 +563,38 @@ pub(super) fn issue(
         buffers.issued = next;
         return Ok((fence, indirect));
     }
+}
+
+// Append `write`, dropping every older write it fully covers. Keep the
+// newest dropped private write of the same span as the store's spare.
+fn supersede(b: &mut Bytes, write: Arc<Write>) {
+    if let Some(old) = supersede_in(
+        &mut b.writes,
+        write,
+        |w| &w.target,
+        |w| w.projection.is_none(),
+    ) {
+        b.vector_spare = Some(old);
+    }
+}
+
+fn supersede_in<T>(
+    writes: &mut VecDeque<Arc<T>>,
+    write: Arc<T>,
+    target: impl Fn(&T) -> &Range<usize>,
+    eligible: impl Fn(&T) -> bool,
+) -> Option<Arc<T>> {
+    let mut newest = None;
+    writes.retain(|old| {
+        if covered(target(old), target(&write)) {
+            newest = Some(old.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let spare = newest
+        .filter(|old| eligible(old) && target(old) == target(&write) && !Arc::ptr_eq(old, &write));
+    writes.push_back(write);
+    spare
 }

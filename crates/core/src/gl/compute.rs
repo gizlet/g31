@@ -448,11 +448,15 @@ impl ComputeProgram {
     }
 }
 
-fn check(c: &Binding) -> Result<()> {
+fn check(c: &mut Binding) -> Result<()> {
     if c.client != Client::Es || c.legacy.in_begin() || vertex::pending_indirect(c) {
         return Err(INVALID_OPERATION);
     }
-    Ok(())
+    // A dispatch no longer follows a full drain of detached passes. Still
+    // honor every imported server wait before any compute job is queued,
+    // and keep earlier passes ahead of it on the kernel queues.
+    vertex::drain_server_waits(c)?;
+    vertex::handoff::queue_before_dispatch(c)
 }
 extern "C" fn dispatch(x: u32, y: u32, z: u32) {
     current(|c| {

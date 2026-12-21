@@ -637,6 +637,9 @@ impl Drop for RenderWrite {
 pub(super) enum ImageUse<'a> {
     None,
     Transfer(&'a Buffer, Option<&'a Buffer>),
+    // The destination's write lease is owned by the caller; only the
+    // source is read (chained behind an in_sync writer where possible).
+    OwnedTransfer(&'a Buffer),
     Feedback(&'a [&'a Buffer]),
     ImageWords {
         readers: &'a [&'a Buffer],
@@ -723,6 +726,12 @@ struct Leases {
 
 impl ImageUse<'_> {
     fn reserve(self) -> io::Result<Leases> {
+        self.reserve_after(&[])
+    }
+
+    // `inputs` are this job's own in_syncs. A transfer source still being
+    // written by one of them is read after it on the GPU, not blocked.
+    fn reserve_after(self, inputs: &[&Fence]) -> io::Result<Leases> {
         let mut leases = Leases::default();
         match self {
             Self::None => (),
@@ -737,8 +746,11 @@ impl ImageUse<'_> {
                 leases._samples = samples;
             }
             Self::Transfer(dst, src) => {
-                leases._read = src.map(Buffer::image_read).transpose()?;
+                leases._read = src.map(|s| s.image_read_after(inputs)).transpose()?;
                 leases.write = Some(dst.begin_image_write(None)?);
+            }
+            Self::OwnedTransfer(src) => {
+                leases._read = Some(src.image_read_after(inputs)?);
             }
             Self::AddressTransfer(dst, src, args) => {
                 if !args.shares_image(dst) && src.is_none_or(|src| !args.shares_image(src)) {
@@ -838,6 +850,14 @@ impl ImageUse<'_> {
 }
 
 impl Leases {
+    // Before the ioctl: this fence identifies the direct writes, so only a
+    // later job that waits on it can chain a read behind them.
+    fn tag(&self, fence: &Fence) {
+        for w in self.write.iter().chain(&self.writes) {
+            w.tag(fence.id());
+        }
+    }
+
     // Only called after the kernel accepts the job, before the observer
     // can publish completion or quarantine an unobservable submission.
     fn accepted(&mut self) {
@@ -2134,7 +2154,8 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
-        pending.leases = usage.reserve()?;
+        pending.leases = usage.reserve_after(inputs)?;
+        pending.leases.tag(&fence);
         pending.leases.check = check;
         for bo in &pending.buffers {
             bo.mark_submitted();
@@ -2693,6 +2714,101 @@ pub(crate) mod faults {
             );
             drop(held);
             assert_eq!(service.count.load(Ordering::Acquire), 0);
+        }
+    }
+
+    #[test]
+    fn transfer_reader_chains_behind_its_in_sync_writer_through_retirement() {
+        for writer_result in [Status::Success, Status::Failed(libc::EIO)] {
+            let d = fixture();
+            // Producer job: an exclusive write of `ssbo`, tagged before SUBMIT.
+            let mut writer = pending(&d, vec![]);
+            let ssbo = writer.buffers[0].clone();
+            writer.leases = ImageUse::Transfer(&ssbo, None).reserve().unwrap();
+            writer.leases.tag(&writer.fence);
+            let other = pending(&d, vec![]).fence;
+            let dst = Buffer::retirement_fixture(&d);
+            // Without the producer among its in_syncs, a reader still blocks;
+            // a reader depending on an unrelated fence blocks as well.
+            for inputs in [&[][..], &[&other][..]] {
+                let e = ImageUse::Transfer(&dst, Some(&ssbo))
+                    .reserve_after(inputs)
+                    .err()
+                    .unwrap();
+                assert_eq!(e.kind(), io::ErrorKind::WouldBlock);
+                assert!(!dst.image_failed());
+            }
+            let mut reader = pending(&d, vec![writer.fence.clone()]);
+            reader.leases = ImageUse::Transfer(&dst, Some(&ssbo))
+                .reserve_after(&[&writer.fence])
+                .unwrap();
+            reader.buffers.push(ssbo.clone());
+            // The reader cannot retire ahead of its producer.
+            assert!(!reader.advance_with(export, |_| Ok(Status::Success), ready));
+            assert!(writer.advance_with(export, |_| Ok(writer_result), ready));
+            if writer_result == Status::Success {
+                // WAR: no writer may start while the chained read is live.
+                assert!(ssbo.begin_image_write(None).is_err());
+                assert!(ssbo.image_read().is_ok());
+            } else {
+                assert!(ssbo.image_failed());
+            }
+            assert!(reader.advance_with(export, |_| Ok(Status::Success), ready));
+            // A failed producer fails its dependent and poisons its output.
+            assert_eq!(
+                reader.fence.status() == Status::Success,
+                writer_result == Status::Success
+            );
+            assert_eq!(dst.image_failed(), writer_result != Status::Success);
+            if writer_result == Status::Success {
+                drop(reader);
+                ssbo.begin_image_write(None).unwrap().complete();
+            } else {
+                drop(reader);
+                assert!(ssbo.image_failed());
+            }
+        }
+    }
+
+    #[test]
+    fn owned_destination_stays_unreadable_until_its_owner_completes_or_fails() {
+        for (producer, consumer) in [
+            (Status::Success, Some(true)),
+            (Status::Success, Some(false)),
+            (Status::Failed(libc::EIO), None),
+        ] {
+            let d = fixture();
+            let mut writer_job = pending(&d, vec![]);
+            let ssbo = writer_job.buffers[0].clone();
+            writer_job.leases = ImageUse::Transfer(&ssbo, None).reserve().unwrap();
+            writer_job.leases.tag(&writer_job.fence);
+            let plane = Buffer::retirement_fixture(&d);
+            // The caller (a detached compute pass) owns the plane's lease.
+            let owner = plane.begin_image_write(None).unwrap();
+            let mut store = pending(&d, vec![writer_job.fence.clone()]);
+            store.leases = ImageUse::OwnedTransfer(&ssbo)
+                .reserve_after(&[&writer_job.fence])
+                .unwrap();
+            // The job itself takes no destination lease.
+            assert!(store.leases.write.is_none() && store.leases.writes.is_empty());
+            assert!(writer_job.advance_with(export, |_| Ok(Status::Success), ready));
+            assert!(store.advance_with(export, |_| Ok(producer), ready));
+            // Retirement of the job never publishes the owned plane.
+            assert!(plane.image_read().is_err());
+            assert!(plane.begin_image_write(None).is_err());
+            match consumer {
+                // A consumer pass stole the lease and finished: readable.
+                Some(true) => owner.complete(),
+                // The consumer (or the slot on a failed fence) drops it
+                // incomplete: the plane is failed, never readable again.
+                Some(false) | None => drop(owner),
+            }
+            let ok = producer == Status::Success && consumer == Some(true);
+            assert_eq!(plane.image_read().is_ok(), ok);
+            assert_eq!(plane.image_failed(), !ok);
+            drop(store);
+            // WAR on the source: free again once the reading job retired.
+            ssbo.begin_image_write(None).unwrap().complete();
         }
     }
 

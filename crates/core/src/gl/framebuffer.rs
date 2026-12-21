@@ -1183,12 +1183,19 @@ pub(super) fn synchronize() -> bool {
 /// earlier draws were recorded. Flush only that case, without recursively
 /// borrowing the current GL context or keeping any texture locks held.
 pub(super) fn before_update(c: &mut Binding, slot: &Slot, level: i32) -> Result<()> {
-    before_change(c, slot, Some(level))
+    before_change(c, slot, Some(level), false)
+}
+/// A compute image store that publishes a fresh (or provably idle) plane
+/// for `level`. A detached pass that only samples or renders the current
+/// planes keeps running: the store never touches them. Passes that need
+/// full serialization, and this FBO's own unflushed draws, still come first.
+pub(super) fn before_overwrite(c: &mut Binding, slot: &Slot, level: i32) -> Result<()> {
+    before_change(c, slot, Some(level), true)
 }
 pub(super) fn before_replace(c: &mut Binding, slot: &Slot) -> Result<()> {
-    before_change(c, slot, None)
+    before_change(c, slot, None, false)
 }
-fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()> {
+fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, overwrite: bool) -> Result<()> {
     if c.inputs
         .copy_target
         .as_ref()
@@ -1197,7 +1204,11 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()>
         vertex::flush_copy_target(c, false)?;
     }
     if texture::has_gpu_storage(slot) {
-        vertex::handoff::join(c)?;
+        if overwrite {
+            vertex::handoff::join_unknown(c)?;
+        } else {
+            vertex::handoff::join(c)?;
+        }
     }
     if !vertex::has_work(c) || c.frames.draw == 0 {
         return Ok(());
