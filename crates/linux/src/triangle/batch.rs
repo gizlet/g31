@@ -3361,7 +3361,20 @@ impl Device {
             .checked_add(aux_bytes)
             .ok_or_else(|| invalid("geometry allocation overflow"))?;
         let size = u32::try_from(bytes).map_err(|_| invalid("geometry allocation overflow"))?;
-        let size = plan.tls.map_or(size, tls::Layout::allocation);
+        let use_tls_ring = !strict_audit() && external.is_none() && plan.mrt.is_none();
+        let tls_slot = if use_tls_ring
+            && let Some(layout) = plan.tls
+            && let Some(pool) = self.1.pool.as_ref()
+        {
+            pool.acquire_tls_slot(self, layout.tls_bytes())
+        } else {
+            None
+        };
+        let size = if tls_slot.is_some() {
+            size
+        } else {
+            plan.tls.map_or(size, tls::Layout::allocation)
+        };
         let pool::Scratch {
             mut geometry,
             fragment,
@@ -3655,8 +3668,17 @@ impl Device {
         )?;
         let mappings = [&geometry, &fragment, &code, &heap, dst].map(Buffer::mapping);
         let mut patches = indirect::Jobs::prepare(self, plan, &mut image, mappings[0])?;
-        plan.bind_tls(&mut image, mappings[0])?;
         let fast_path = !strict_audit() && external.is_none() && patches.is_none();
+        if let Some((ref tls_bo, tls_off)) = tls_slot {
+            if !fast_path {
+                return Err(invalid(
+                    "external fragment TLS requires fast submission path",
+                ));
+            }
+            plan.bind_tls_external(&mut image, mappings[0], tls_bo.mapping(), tls_off)?;
+        } else {
+            plan.bind_tls(&mut image, mappings[0])?;
+        }
         if fast_path {
             // The existing CRC key describes a packed D24S8 clear. A Z16
             // plane at the same allocation cannot reuse that history.
@@ -3802,12 +3824,15 @@ impl Device {
                     &vt_vec
                 };
                 let mut fs_buffers: Vec<Buffer> =
-                    Vec::with_capacity(7 + textures.len() + mesh_slices.len().min(4));
+                    Vec::with_capacity(8 + textures.len() + mesh_slices.len().min(4));
                 fs_buffers.push(geometry.clone());
                 fs_buffers.push(fragment.clone());
                 fs_buffers.push(code.clone());
                 fs_buffers.push(heap.clone());
                 fs_buffers.push(dst.clone());
+                if let Some((tls_bo, _)) = &tls_slot {
+                    fs_buffers.push(tls_bo.clone());
+                }
                 if let Some(z) = depth {
                     fs_buffers.push(z.clone());
                 }
@@ -3880,6 +3905,7 @@ impl Device {
                     dst.mark_crc_submitted(Some(*depth_key), &finish);
                 }
                 let baked = if cache.has_fast()
+                    && plan.tls.is_none()
                     && plan.draws.len() == 1
                     && !plan.draws[0].program.is_general()
                     && plan.blends.is_empty()
@@ -4010,6 +4036,9 @@ impl Device {
             fs_bos.push(&code);
             fs_bos.push(&heap);
             fs_bos.push(dst);
+            if let Some((tls_bo, _)) = &tls_slot {
+                fs_bos.push(tls_bo);
+            }
             if let Some(z) = depth {
                 fs_bos.push(z);
             }

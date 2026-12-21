@@ -37,6 +37,7 @@ enum MeshMode {
 pub struct BatchPool {
     slots: Arc<Mutex<[Option<Entry>; 2]>>,
     fast: Option<Arc<Mutex<FastCache>>>,
+    tls_ring: Arc<Mutex<Option<tls::Ring>>>,
     mesh: MeshMode,
     ordered: bool,
     sparse_upload: bool,
@@ -526,11 +527,30 @@ impl BatchPool {
         Self {
             slots: Arc::default(),
             fast: self.fast.as_ref().map(|_| Arc::default()),
+            tls_ring: Arc::clone(&self.tls_ring),
             mesh: self.mesh,
             ordered: self.ordered,
             sparse_upload: self.sparse_upload,
             mixed: self.mixed,
         }
+    }
+
+    pub(super) fn acquire_tls_slot(
+        &self,
+        device: &Device,
+        tls_bytes: u32,
+    ) -> Option<(Buffer, u32)> {
+        tls::Ring::acquire(&self.tls_ring, device, tls_bytes)
+    }
+
+    #[cfg(test)]
+    pub(super) fn acquire_tls_slot_with(
+        &self,
+        device: &Device,
+        tls_bytes: u32,
+        allocate: impl FnOnce(u32) -> io::Result<Buffer>,
+    ) -> Option<(Buffer, u32)> {
+        tls::Ring::acquire_with(&self.tls_ring, device, tls_bytes, allocate)
     }
 
     /// Enable the multi-slot bucketed BO and heap cache (used by release GL contexts).
