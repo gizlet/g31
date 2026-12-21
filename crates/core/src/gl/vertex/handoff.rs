@@ -733,7 +733,7 @@ static PENDING_POOL: std::sync::Mutex<Vec<Vec<Packet>>> = std::sync::Mutex::new(
 static RASTERS_POOL: std::sync::Mutex<Vec<Vec<g31_linux::RasterState>>> =
     std::sync::Mutex::new(Vec::new());
 static GL_MAIN_CPU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-static GL_MAIN_WAITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static HAS_HEAVY_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 #[cfg(target_os = "linux")]
 #[inline]
@@ -789,18 +789,18 @@ fn initial_allowed_cpus() -> Vec<usize> {
 }
 
 /// Rate-limited worker affinity guard: keeps submit workers off the GL main
-/// thread's CPU without per-submit `sched_setaffinity` thrashing (at most once
-/// per 50 ms, separating colliding threads in multi-threaded apps like PPSSPP
-/// while adding zero overhead on `gpu-bench`).
+/// thread's CPU once the process has observed heavy multi-draw passes or
+/// server waits (e.g. multi-threaded games/emulators like PPSSPP), while
+/// keeping all cores unrestricted (`allow=0-3`) with zero syscalls on
+/// light ping-pong / atlas microbenchmarks.
 #[cfg(target_os = "linux")]
 fn maybe_avoid_gl_cpu(
     last_avoid: &mut i32,
     last_check: &mut std::time::Instant,
-    last_waits: &mut u32,
     jobs: &mut u32,
     allowed: &[usize],
 ) {
-    if allowed.len() < 2 {
+    if allowed.len() < 2 || !HAS_HEAVY_PASS.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
     let j = *jobs;
@@ -813,34 +813,11 @@ fn maybe_avoid_gl_cpu(
         return;
     }
     *last_check = now;
-    let waits = GL_MAIN_WAITS.load(std::sync::atomic::Ordering::Relaxed);
-    let gl_slept = waits != *last_waits;
-    *last_waits = waits;
-    if gl_slept {
-        // `gl_main` is waiting on GPU/workers (`gpu-bench`), not CPU-saturated:
-        // restore full affinity so all cores remain available for workers.
-        if *last_avoid >= 0 {
-            // SAFETY: stack cpu_set_t populated from valid initial CPUs.
-            unsafe {
-                let mut set: libc::cpu_set_t = std::mem::zeroed();
-                libc::CPU_ZERO(&mut set);
-                for &c in allowed {
-                    libc::CPU_SET(c, &mut set);
-                }
-                let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-            }
-            *last_avoid = -1;
-        }
-        return;
-    }
     let avoid = GL_MAIN_CPU.load(std::sync::atomic::Ordering::Relaxed);
     if avoid < 0 {
         return;
     }
     let me = current_cpu();
-    if me != avoid && *last_avoid < 0 {
-        return;
-    }
     if avoid == *last_avoid && me != avoid {
         return;
     }
@@ -866,7 +843,6 @@ fn maybe_avoid_gl_cpu(
 fn maybe_avoid_gl_cpu(
     _last_avoid: &mut i32,
     _last_check: &mut std::time::Instant,
-    _last_waits: &mut u32,
     _jobs: &mut u32,
     _allowed: &[usize],
 ) {
@@ -1572,7 +1548,6 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
             let allowed = initial_allowed_cpus();
             let mut last_avoid = -1i32;
             let mut last_check = std::time::Instant::now();
-            let mut last_waits = GL_MAIN_WAITS.load(std::sync::atomic::Ordering::Relaxed);
             let mut jobs = 0u32;
             loop {
                 let msg = match rx.try_recv() {
@@ -1589,13 +1564,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         continue;
                     }
                     WorkerMsg::SubmitMrt(work) => {
-                        maybe_avoid_gl_cpu(
-                            &mut last_avoid,
-                            &mut last_check,
-                            &mut last_waits,
-                            &mut jobs,
-                            &allowed,
-                        );
+                        maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &allowed);
                         let work = *work;
                         match execute_mrt_work(&work) {
                             Ok((fence, reads)) => {
@@ -1650,13 +1619,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         continue;
                     }
                     WorkerMsg::Submit(work) => {
-                        maybe_avoid_gl_cpu(
-                            &mut last_avoid,
-                            &mut last_check,
-                            &mut last_waits,
-                            &mut jobs,
-                            &allowed,
-                        );
+                        maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &allowed);
                         *work
                     }
                 };
@@ -2727,7 +2690,6 @@ impl Queue {
     }
 
     fn wait(&self, count: usize) -> std::io::Result<()> {
-        GL_MAIN_WAITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.1.dispatch()?;
         let start = std::time::Instant::now();
         for pass in self.0.iter().take(count) {
@@ -3514,6 +3476,11 @@ fn try_submit_offload(
         return None;
     }
     let is_small = c.inputs.pending.len() < 8;
+    if (!is_small || c.inputs.had_server_wait)
+        && !HAS_HEAVY_PASS.load(std::sync::atomic::Ordering::Relaxed)
+    {
+        HAS_HEAVY_PASS.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let workers = fbo_workers()?;
     sample_gl_main_cpu();
     let dst = colors[0].as_ref()?;
@@ -4034,6 +4001,9 @@ fn try_submit_mrt_offload(
         || indexed::strict_audit()
     {
         return None;
+    }
+    if c.inputs.had_server_wait && !HAS_HEAVY_PASS.load(std::sync::atomic::Ordering::Relaxed) {
+        HAS_HEAVY_PASS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let workers = fbo_workers()?;
     sample_gl_main_cpu();
