@@ -1342,6 +1342,7 @@ struct Emitter<'a> {
     draw_slots: [Option<u8>; 3],
     point_coord: bool,
     preload_override: Option<u16>,
+    preload_override_2: Option<u16>,
     fp16_blend: bool,
 }
 
@@ -1939,6 +1940,130 @@ impl Emitter<'_> {
                 return Ok(true);
             }
         }
+        // Fast dual hardware preload (`VAR_TEX` FP16 -> r0:r1, `LD_VAR(1)` FP16 -> r4:r5)
+        // + `FMUL.v2f16` for vertex-tinted sprites/glows/text:
+        // `texel * fragColor` and `texel * colDiffuse * fragColor` (e.g. raylib default FS).
+        if self.shader.fast_opt
+            && !self.shader.disable_fp16_blend
+            && !self.shader.sample_point
+            && self.shader.alpha_test.is_none()
+            && self.shader.frag_depth.is_none()
+            && self.instructions.is_empty()
+            && !self
+                .shader
+                .input
+                .is_some_and(|d| d.interpolation == Interpolation::Flat)
+            && let Some(cv) = self.shader.color_varying
+            && cv.interpolation != Interpolation::Flat
+            && cv.width == 4
+        {
+            let uniform_word = |expr_idx: usize| -> Option<u16> {
+                let Expr::Input(crate::Type::F32, slot @ 4..=59) = *nodes.get(expr_idx)? else {
+                    return None;
+                };
+                let push_idx = usize::from(self.uniform_map[usize::from(slot - 4)]);
+                match self.slots.get(push_idx) {
+                    Some(&Push::Uniform(u)) => Some(u),
+                    _ => None,
+                }
+            };
+            // Collect multiplicative leaves (up to 3) of `value.idx[lane]`.
+            let match_lane = |root: usize, lane: u8| -> Option<Option<u16>> {
+                let tex = Expr::Input(crate::Type::F32, lane);
+                let col = Expr::Input(crate::Type::F32, COLOR_INPUT + lane);
+                let mut leaves = [0usize; 3];
+                let mut nleaves = 0usize;
+                let mut stack = [root, 0, 0];
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let id = stack[sp];
+                    if let Expr::FMul(a, b) = *nodes.get(id)? {
+                        if sp + 2 > 3 || nleaves + sp + 2 > 3 {
+                            return None;
+                        }
+                        stack[sp] = a;
+                        stack[sp + 1] = b;
+                        sp += 2;
+                    } else {
+                        if nleaves >= 3 {
+                            return None;
+                        }
+                        leaves[nleaves] = id;
+                        nleaves += 1;
+                    }
+                }
+                let mut has_tex = false;
+                let mut has_col = false;
+                let mut uword = None;
+                for &id in &leaves[..nleaves] {
+                    let e = *nodes.get(id)?;
+                    if e == tex && !has_tex {
+                        has_tex = true;
+                    } else if e == col && !has_col {
+                        has_col = true;
+                    } else if uword.is_none()
+                        && let Some(uw) = uniform_word(id)
+                    {
+                        uword = Some(uw);
+                    } else {
+                        return None;
+                    }
+                }
+                (has_tex && has_col).then_some(uword)
+            };
+            let mut uwords = [None::<u16>; 4];
+            let mut matched = true;
+            for (i, dst) in uwords.iter_mut().enumerate() {
+                if let Some(uw) = match_lane(value.idx[i], i as u8) {
+                    *dst = uw;
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let all_none = uwords.iter().all(Option::is_none);
+                let all_some = uwords.iter().all(Option::is_some);
+                if all_none || all_some {
+                    let push_base = if all_some {
+                        let [Some(u0), Some(u1), Some(u2), Some(u3)] = uwords else {
+                            unreachable!()
+                        };
+                        self.slots.clear();
+                        self.slots.push(Push::UniformF16Pair(u0, u1));
+                        self.slots.push(Push::UniformF16Pair(u2, u3));
+                        Some(0u8)
+                    } else {
+                        self.slots.clear();
+                        None
+                    };
+                    self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                        0, 0, true, true, false,
+                    ));
+                    self.preload_override_2 =
+                        Some(g31_bifrost::raster::FragmentConfig::ld_var(1, true, 4));
+                    self.fp16_blend = true;
+                    if let Some(base) = push_base {
+                        self.emit(Op::FMulV2F16Push {
+                            dst: 0,
+                            src: 0,
+                            word: base,
+                        })?;
+                        self.emit(Op::FMulV2F16Push {
+                            dst: 1,
+                            src: 1,
+                            word: base + 1,
+                        })?;
+                    }
+                    self.emit(Op::FMulV2F16 { dst: 0, a: 0, b: 4 })?;
+                    self.emit(Op::FMulV2F16 { dst: 1, a: 1, b: 5 })?;
+                    self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                    self.emit(Op::BlendTargetF16(0))?;
+                    return Ok(true);
+                }
+            }
+        }
         let mut words = [0; 4];
         for (i, word) in words.iter_mut().enumerate() {
             let Expr::FMul(left, right) = nodes[value.idx[i]] else {
@@ -2451,6 +2576,7 @@ fn prepare<'a>(
         cuts: Default::default(),
         point_coord,
         preload_override: None,
+        preload_override_2: None,
         fp16_blend: false,
         slots,
         uniform_map,
@@ -2664,6 +2790,7 @@ fn build(
     let mut scheduled_tuples = None;
     let mut fragment_config = g31_bifrost::raster::FragmentConfig {
         message_preload: emitter.preload_override.unwrap_or(0),
+        message_preload_2: emitter.preload_override_2.unwrap_or(0),
         wait_6: false,
         wait_7: false,
         fp16_blend: emitter.fp16_blend,

@@ -1923,6 +1923,16 @@ impl Builder {
                 }
                 self.push(FNma(x, y, c), line)
             }
+            Reciprocal(a) => {
+                // `1 / length(v)` lowers as `Reciprocal(Reciprocal(ReciprocalSqrt(dot)))`;
+                // for `ReciprocalSqrt(u)` (`>= 0` or `NaN`), `1 / (1 / rsq) == rsq`.
+                if let Reciprocal(inner) = self.nodes[a]
+                    && matches!(self.nodes[inner], ReciprocalSqrt(..))
+                {
+                    return Some(inner);
+                }
+                self.push(Reciprocal(a), line)
+            }
             IntegerToFloat { input, signed } => {
                 // `float(int(u))` is the identity when `u` is already an exact integer float
                 // within the signed/unsigned representable range.

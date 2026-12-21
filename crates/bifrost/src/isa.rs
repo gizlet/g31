@@ -740,6 +740,12 @@ pub enum GraphicsOp {
         src: u8,
         word: u8,
     },
+    /// Packed `FMA.v2f16(a, b, -0.0)` register multiply.
+    FMulV2F16 {
+        dst: u8,
+        a: u8,
+        b: u8,
+    },
     /// Packed `FADD.v2f16(a, b)`.
     FAddV2F16 {
         dst: u8,
@@ -890,6 +896,7 @@ impl GraphicsOp {
             | LoadTile { .. }
             | Sample2DF16 { .. }
             | FMulV2F16Push { .. }
+            | FMulV2F16 { .. }
             | FAddV2F16 { .. }
             | FmaV2F16Literals { .. }
             | AlphaTestF16 { .. }

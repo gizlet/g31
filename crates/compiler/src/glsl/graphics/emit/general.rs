@@ -278,6 +278,7 @@ impl<'a> GenEmitter<'a> {
             | Op::NegativeProduct { dst, .. }
             | Op::FmaPair { dst, .. }
             | Op::FMulV2F16Push { dst, .. }
+            | Op::FMulV2F16 { dst, .. }
             | Op::FAddV2F16 { dst, .. }
             | Op::FmaV2F16Literals { dst, .. } => {
                 if dst < 4 {
@@ -1050,6 +1051,9 @@ impl<'a> GenEmitter<'a> {
                 // or if another unmaterialized `FSelect` sits inside the heavy arm
                 // before it has had a chance to split? No, forward order handles inner first.
                 let mut out_need = vec![false; n];
+                if cond < n && self.node_reg[cond].is_none() {
+                    out_need[cond] = true;
+                }
                 for &t in targets {
                     if t < n && !in_g[t] && self.node_reg[t].is_none() {
                         out_need[t] = true;

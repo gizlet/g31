@@ -818,6 +818,14 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
                 abs: 0,
             })
         }
+        FMulV2F16 { dst, a, b } if dst < 16 && a < 16 && b < 16 => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::FMulV2F16,
+            srcs: [Src::Reg(a), Src::Reg(b), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        }),
         FAddV2F16 { dst, a, b } if dst < 16 && a < 16 && b < 16 => Lowered::Alu(AluInst {
             dst,
             kind: AluKind::FAddV2F16,
