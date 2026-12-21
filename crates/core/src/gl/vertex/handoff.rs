@@ -229,6 +229,62 @@ impl WorkerSlot {
             self.wake.notify_all();
         }
     }
+
+    #[inline]
+    fn finish_if_building(&self, next: WorkerState) {
+        if self.tag.load(std::sync::atomic::Ordering::Acquire) != WORKER_BUILDING {
+            return;
+        }
+        self.finish(next);
+    }
+}
+
+fn fire_worker_submitted(fence: &g31_linux::Fence, arg: usize) {
+    // SAFETY: `arg` is `&*work.worker_slot` as `*const WorkerSlot as usize`,
+    // kept alive on the worker stack until `SubmittedHookGuard` clears the
+    // thread-local hook on return or unwind.
+    let slot = unsafe { &*(arg as *const WorkerSlot) };
+    slot.finish(WorkerState::Submitted {
+        fence: fence.clone(),
+    });
+}
+
+struct SubmittedHookGuard;
+
+impl SubmittedHookGuard {
+    #[inline]
+    fn arm(slot: &WorkerSlot) -> Self {
+        g31_linux::set_submitted_hook(Some((
+            fire_worker_submitted,
+            std::ptr::from_ref(slot) as usize,
+        )));
+        Self
+    }
+}
+
+impl Drop for SubmittedHookGuard {
+    #[inline]
+    fn drop(&mut self) {
+        g31_linux::set_submitted_hook(None);
+    }
+}
+
+#[allow(clippy::large_enum_variant)]
+enum PreparedReads {
+    Empty,
+    One(Option<super::super::texture::Prepared>),
+    Many(Vec<Option<super::super::texture::Prepared>>),
+}
+
+impl PreparedReads {
+    #[inline]
+    fn as_slice(&self) -> &[Option<super::super::texture::Prepared>] {
+        match self {
+            Self::Empty => &[],
+            Self::One(item) => std::slice::from_ref(item),
+            Self::Many(v) => v.as_slice(),
+        }
+    }
 }
 
 struct FboWork {
@@ -253,7 +309,7 @@ struct FboWork {
     write_slot: WriteSlot,
     held_slot: Option<WriteSlot>,
     deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])>,
-    deferred_reads: Mutex<Vec<DeferredRead>>,
+    deferred_reads: std::cell::RefCell<Vec<DeferredRead>>,
     deferred_skip_ids: Vec<u64>,
     deferred_read_owned: Mutex<Vec<g31_linux::ImageWrite>>,
     fs_waits: Vec<WaitSource>,
@@ -281,7 +337,7 @@ struct MrtWork {
     write_slot: WriteSlot,
     held_slot: Option<WriteSlot>,
     deferred_war: Option<(WriteSlot, Vec<g31_linux::Buffer>)>,
-    deferred_reads: Mutex<Vec<DeferredRead>>,
+    deferred_reads: std::cell::RefCell<Vec<DeferredRead>>,
     deferred_skip_ids: Vec<u64>,
     deferred_read_owned: Mutex<Vec<g31_linux::ImageWrite>>,
     fs_waits: Vec<WaitSource>,
@@ -372,15 +428,7 @@ fn copy_preload(
     ))
 }
 
-fn execute_fbo_work(
-    work: &FboWork,
-) -> std::result::Result<
-    (
-        g31_linux::Fence,
-        Vec<Option<super::super::texture::Prepared>>,
-    ),
-    (),
-> {
+fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, PreparedReads), ()> {
     let mut held_guard = work
         .held_slot
         .as_ref()
@@ -389,22 +437,10 @@ fn execute_fbo_work(
         .as_ref()
         .and_then(|g| g.leases.as_deref())
         .unwrap_or(&[]);
-    let mut images: Vec<Option<super::super::texture::Prepared>> = Vec::new();
-    if images.try_reserve_exact(work.pending.len()).is_err() {
-        return Err(());
-    }
-    let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
-    for packet in &work.pending {
-        if packet.state.second_texture.is_none()
-            && packet.state.extra_textures.is_empty()
-            && let Some(s) = packet.state.texture.as_ref()
-            && let Some((prev_s, prev_idx)) = last_single
-            && s.same_single_key(prev_s)
-            && let Some(prev_prep) = images[prev_idx].as_ref()
-        {
-            images.push(Some(prev_prep.clone_in_pass()));
-            continue;
-        }
+    let images = if work.pending.is_empty() {
+        PreparedReads::Empty
+    } else if work.pending.len() == 1 {
+        let packet = &work.pending[0];
         let prep = packet
             .state
             .texture
@@ -420,15 +456,50 @@ fn execute_fbo_work(
             })
             .transpose()
             .map_err(|_| ())?;
-        if packet.state.second_texture.is_none()
-            && packet.state.extra_textures.is_empty()
-            && let Some(s) = packet.state.texture.as_ref()
-            && prep.is_some()
-        {
-            last_single = Some((s, images.len()));
+        PreparedReads::One(prep)
+    } else {
+        let mut vec: Vec<Option<super::super::texture::Prepared>> = Vec::new();
+        if vec.try_reserve_exact(work.pending.len()).is_err() {
+            return Err(());
         }
-        images.push(prep);
-    }
+        let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
+        for packet in &work.pending {
+            if packet.state.second_texture.is_none()
+                && packet.state.extra_textures.is_empty()
+                && let Some(s) = packet.state.texture.as_ref()
+                && let Some((prev_s, prev_idx)) = last_single
+                && s.same_single_key(prev_s)
+                && let Some(prev_prep) = vec[prev_idx].as_ref()
+            {
+                vec.push(Some(prev_prep.clone_in_pass()));
+                continue;
+            }
+            let prep = packet
+                .state
+                .texture
+                .as_ref()
+                .map(|s| {
+                    s.prepare_draw_all_skip(
+                        &work.device,
+                        packet.state.second_texture.as_deref(),
+                        &packet.state.extra_textures,
+                        owned_writes,
+                        &work.deferred_skip_ids,
+                    )
+                })
+                .transpose()
+                .map_err(|_| ())?;
+            if packet.state.second_texture.is_none()
+                && packet.state.extra_textures.is_empty()
+                && let Some(s) = packet.state.texture.as_ref()
+                && prep.is_some()
+            {
+                last_single = Some((s, vec.len()));
+            }
+            vec.push(prep);
+        }
+        PreparedReads::Many(vec)
+    };
     let ds = if work.elide_zs {
         None
     } else {
@@ -499,7 +570,7 @@ fn execute_fbo_work(
             work.clear_rgba,
             &work.pending,
             &prepared_clears,
-            &images,
+            images.as_slice(),
             Some(&work.rasters),
             stream::Preload {
                 color_geometry: copy_geometry.as_ref(),
@@ -552,28 +623,47 @@ fn execute_fbo_work(
         &ready_heap
     };
     let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-        let mut out = Vec::new();
+        let mut out = if has_pending {
+            Vec::with_capacity(work.fs_waits.len())
+        } else {
+            Vec::new()
+        };
         for w in &work.fs_waits {
             if w.as_ready().is_none() {
                 out.push(w.resolve()?);
             }
         }
         if let Some((src_slot, targets)) = &work.deferred_war {
-            let mut acquired = Vec::with_capacity(2);
-            {
+            let mut acquired = {
                 let mut guard = src_slot.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(leases) = guard.leases.as_mut() {
-                    let mut keep = Vec::with_capacity(leases.len());
-                    for w in leases.drain(..) {
-                        if targets.iter().flatten().any(|b| w.owns(b)) {
-                            acquired.push(w);
-                        } else {
-                            keep.push(w);
+                    if !leases.is_empty()
+                        && leases
+                            .iter()
+                            .all(|w| targets.iter().flatten().any(|b| w.owns(b)))
+                    {
+                        guard.leases.take().unwrap_or_default()
+                    } else {
+                        let mut taken = Vec::with_capacity(2);
+                        let mut keep = Vec::with_capacity(leases.len());
+                        for w in leases.drain(..) {
+                            if targets.iter().flatten().any(|b| w.owns(b)) {
+                                taken.push(w);
+                            } else {
+                                keep.push(w);
+                            }
                         }
+                        if keep.is_empty() {
+                            guard.leases = None;
+                        } else {
+                            *leases = keep;
+                        }
+                        taken
                     }
-                    *leases = keep;
+                } else {
+                    Vec::new()
                 }
-            }
+            };
             for b in targets.iter().flatten() {
                 if !acquired.iter().any(|w| w.owns(b)) {
                     match b.begin_image_write(None) {
@@ -590,13 +680,7 @@ fn execute_fbo_work(
                 .unwrap_or_else(|e| e.into_inner())
                 .leases = Some(acquired);
         }
-        let pending_reads = {
-            let mut g = work
-                .deferred_reads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *g)
-        };
+        let pending_reads = work.deferred_reads.take();
         if !pending_reads.is_empty() {
             let mut owned = work
                 .deferred_read_owned
@@ -639,6 +723,7 @@ fn execute_fbo_work(
         server_heap.extend(work.server_waits.iter());
         &server_heap
     };
+    let _hook = SubmittedHookGuard::arm(&work.worker_slot);
     let submit_res = pooled.submit_lists_deferred_waits_opts(
         batch,
         target,
@@ -655,6 +740,7 @@ fn execute_fbo_work(
             tile_bounds: tile_clip.map(|(_, tb)| tb),
         },
     );
+    drop(_hook);
     if has_deferred_reads {
         let mut extra = work
             .deferred_read_owned
@@ -798,28 +884,45 @@ fn execute_mrt_work(
         &ready_heap
     };
     let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-        let mut out = Vec::new();
+        let mut out = if has_pending {
+            Vec::with_capacity(work.fs_waits.len())
+        } else {
+            Vec::new()
+        };
         for w in &work.fs_waits {
             if w.as_ready().is_none() {
                 out.push(w.resolve()?);
             }
         }
         if let Some((src_slot, targets)) = &work.deferred_war {
-            let mut stolen = Vec::with_capacity(targets.len());
-            {
+            let mut stolen = {
                 let mut guard = src_slot.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(leases) = guard.leases.as_mut() {
-                    let mut keep = Vec::with_capacity(leases.len());
-                    for w in leases.drain(..) {
-                        if targets.iter().any(|b| w.owns(b)) {
-                            stolen.push(w);
-                        } else {
-                            keep.push(w);
+                    if !leases.is_empty()
+                        && leases.iter().all(|w| targets.iter().any(|b| w.owns(b)))
+                    {
+                        guard.leases.take().unwrap_or_default()
+                    } else {
+                        let mut taken = Vec::with_capacity(targets.len());
+                        let mut keep = Vec::with_capacity(leases.len());
+                        for w in leases.drain(..) {
+                            if targets.iter().any(|b| w.owns(b)) {
+                                taken.push(w);
+                            } else {
+                                keep.push(w);
+                            }
                         }
+                        if keep.is_empty() {
+                            guard.leases = None;
+                        } else {
+                            *leases = keep;
+                        }
+                        taken
                     }
-                    *leases = keep;
+                } else {
+                    Vec::new()
                 }
-            }
+            };
             let mut fresh = Vec::new();
             for b in targets {
                 if !stolen.iter().any(|w| w.owns(b)) {
@@ -841,13 +944,7 @@ fn execute_mrt_work(
                 .unwrap_or_else(|e| e.into_inner())
                 .leases = Some(stolen);
         }
-        let pending_reads = {
-            let mut g = work
-                .deferred_reads
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *g)
-        };
+        let pending_reads = work.deferred_reads.take();
         if !pending_reads.is_empty() {
             let mut owned = work
                 .deferred_read_owned
@@ -873,6 +970,8 @@ fn execute_mrt_work(
         (has_pending || work.deferred_war.is_some() || has_deferred_reads)
             .then_some(&resolve_waits as _);
     let server_refs: Vec<&g31_linux::Fence> = work.server_waits.iter().collect();
+    let _hook = (!work.restore && work.clears.is_empty())
+        .then(|| SubmittedHookGuard::arm(&work.worker_slot));
     let submit_res = pooled.render_pass_streamed_mrt_ordered_chained_deferred(
         &targets[..work.count],
         &mrt,
@@ -886,6 +985,7 @@ fn execute_mrt_work(
         owned_writes,
         has_deferred_reads.then_some(&work.deferred_read_owned),
     );
+    drop(_hook);
     if has_deferred_reads {
         let mut extra = work
             .deferred_read_owned
@@ -948,6 +1048,9 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                 let held_cb = held_slot;
                                 let pass_fence = fence.clone();
                                 let initialized = depth.map(|p| p.initialized);
+                                worker_slot.finish_if_building(WorkerState::Submitted {
+                                    fence: pass_fence,
+                                });
                                 fence.on_complete(move |ok| {
                                     if ok && let Some(z) = initialized {
                                         z.publish(depth_publish);
@@ -959,7 +1062,6 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                     drop(reads);
                                     done.complete(ok);
                                 });
-                                worker_slot.finish(WorkerState::Submitted { fence: pass_fence });
                                 put_pending_buf(pending);
                             }
                             Err(()) => {
@@ -1001,6 +1103,8 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         let held_cb = held_slot;
                         let pass_fence = fence.clone();
                         let initialized = depth.map(|p| p.initialized);
+                        worker_slot
+                            .finish_if_building(WorkerState::Submitted { fence: pass_fence });
                         fence.on_complete(move |ok| {
                             if ok && let Some(z) = initialized {
                                 z.publish(depth_publish);
@@ -1012,7 +1116,6 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                             drop(reads);
                             done.complete(ok);
                         });
-                        worker_slot.finish(WorkerState::Submitted { fence: pass_fence });
                         put_pending_buf(pending);
                         put_rasters_buf(rasters);
                     }
@@ -3150,7 +3253,7 @@ fn try_submit_offload(
         write_slot: write_slot.clone(),
         held_slot: held_slot.clone(),
         deferred_war,
-        deferred_reads: Mutex::new(deferred_reads),
+        deferred_reads: std::cell::RefCell::new(deferred_reads),
         deferred_skip_ids,
         deferred_read_owned: Mutex::new(Vec::new()),
         fs_waits,
@@ -3523,7 +3626,7 @@ fn try_submit_mrt_offload(
         write_slot: write_slot.clone(),
         held_slot: held_slot.clone(),
         deferred_war,
-        deferred_reads: Mutex::new(deferred_reads),
+        deferred_reads: std::cell::RefCell::new(deferred_reads),
         deferred_skip_ids,
         deferred_read_owned: Mutex::new(Vec::new()),
         fs_waits,
