@@ -1210,7 +1210,7 @@ fn prepare_fbo_work(
                 depth_full: work.full_zs_restore,
             },
             |draws, attached| {
-                if draws.len() > 2 || attached != ds.is_some() {
+                if draws.len() > 3 || attached != ds.is_some() {
                     return Ok(Some(None));
                 }
                 match pooled.prepare_fast_draws(
@@ -1917,7 +1917,7 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
             },
             |draws, attached| {
                 let _hook = SubmittedHookGuard::arm(&work.worker_slot);
-                if draws.len() <= 2 && work.dst.samples == 0 && attached == ds.is_some() {
+                if draws.len() <= 3 && work.dst.samples == 0 && attached == ds.is_some() {
                     match pooled.try_submit_fast_draws(
                         work.dst.size,
                         work.dst.stride,
