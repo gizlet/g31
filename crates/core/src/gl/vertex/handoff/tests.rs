@@ -893,3 +893,20 @@ fn ordered_queue_handles_fast_fallback_fast_and_parallel_fallbacks() {
     assert!(!q3.has_pending());
     assert_eq!(q3.next_seq, 2);
 }
+
+#[test]
+fn fast_streak_activates_after_two_hits_and_resets_immediately() {
+    reset_fast_streak();
+    assert!(!fast_streak_active());
+    record_fast_streak_hit();
+    assert!(!fast_streak_active());
+    record_fast_streak_hit();
+    assert!(fast_streak_active());
+    for _ in 0..8 {
+        record_fast_streak_hit();
+    }
+    assert!(fast_streak_active());
+    assert_eq!(FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed), 4);
+    reset_fast_streak();
+    assert!(!fast_streak_active());
+}

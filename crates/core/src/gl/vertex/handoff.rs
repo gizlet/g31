@@ -847,6 +847,33 @@ static FASTJOB_POOL: std::sync::Mutex<Vec<Box<Option<FastIoctlJob>>>> =
     std::sync::Mutex::new(Vec::new());
 static GL_MAIN_CPU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static HAS_HEAVY_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Consecutive `fast_pass` hit streak (`0..=4`). Once `>= 2`, `fast_pass`-eligible
+/// passes route to single dedicated encoder lane `1` so `gl_main` + `w1` + `g31-ioctl`
+/// map 1:1:1 onto the 3 non-IRQ cores (`CPU1..3`) with zero 4-on-3 preemption;
+/// any `Fallback` / multi-draw / MRT pass resets the streak to `0` so heavy
+/// passes (`combined_scene`, `mem_skinning_bones`, `batch_2d`, GoW) keep full
+/// 2-worker parallel encoding.
+static FAST_STREAK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[inline]
+fn record_fast_streak_hit() {
+    let cur = FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed);
+    if cur < 4 {
+        FAST_STREAK.store(cur + 1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn reset_fast_streak() {
+    if FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed) != 0 {
+        FAST_STREAK.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+#[inline]
+fn fast_streak_active() -> bool {
+    FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed) >= 2
+}
 
 #[cfg(target_os = "linux")]
 #[inline]
@@ -2508,6 +2535,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         continue;
                     }
                     WorkerMsg::SubmitMrt(work) => {
+                        reset_fast_streak();
                         maybe_avoid_gl_cpu(
                             &mut last_avoid,
                             &mut last_check,
@@ -2575,6 +2603,9 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                             &worker_cpus,
                         );
                         let seq = work.ioctl_seq;
+                        if seq == u64::MAX {
+                            reset_fast_streak();
+                        }
                         if seq != u64::MAX
                             && let Some(ioctl_tx) = ioctl_worker()
                         {
@@ -2585,6 +2616,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                             };
                             match prepare_fbo_work(&work) {
                                 Ok(Some((images, prepared))) => {
+                                    record_fast_streak_hit();
                                     if ioctl_tx
                                         .send(IoctlMsg::Fast {
                                             seq,
@@ -2600,6 +2632,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                     }
                                 }
                                 Ok(None) => {
+                                    reset_fast_streak();
                                     // Execute non-fast-pass work directly in parallel on w0/w1
                                     // instead of bouncing to g31-ioctl; SeqSkipGuard emits Skip
                                     // after complete_fbo_work publishes this pass's fence so any
@@ -4839,7 +4872,21 @@ fn try_submit_offload(
     } else {
         super::super::framebuffer::DepthPublish::Materialized
     };
-    let lane = if is_small {
+    let fast_lane_eligible = c.inputs.pending.len() <= 3
+        && c.inputs.pending.len().saturating_add(c.inputs.clears.len()) <= 3
+        && dst.samples == 0
+        && c.inputs
+            .pending
+            .iter()
+            .all(|p| p.state.extra_textures.is_empty());
+    let lane = if fast_lane_eligible && fast_streak_active() {
+        // Pure `fast_pass` stream (`fbo_feedback_atlas`, `fbo_multipass_chain`,
+        // `fbo_keep_load`): route through single dedicated encoder lane `1` so
+        // `gl_main` + `w1` + `g31-ioctl` map 1:1:1 onto the 3 non-IRQ cores
+        // (`CPU1..3`) with zero 4-on-3 preemption inside `PANFROST_SUBMIT`,
+        // a unified L2-hot `FastCache`, and strictly in-order `OrderedQueue`.
+        1
+    } else if is_small {
         let l = if c.fbo_small_lane == 0 { 1 } else { 3 };
         c.fbo_small_lane ^= 1;
         l
