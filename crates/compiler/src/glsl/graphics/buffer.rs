@@ -801,6 +801,33 @@ pub(super) fn float_bounds_with(
             }
         }
         Expr::Fma(a, b, c) => {
+            // Exact modular remainder `u - d * (u >= d - 0.5)` for `u in [0, 2*d - 1]`
+            // lands in `[0, d - 1]`.
+            let check_mod = |q: usize, scale: usize, base: usize| -> Option<(f64, f64)> {
+                let Expr::Literal(Type::F32, sbits) = *nodes.get(scale)? else {
+                    return None;
+                };
+                let s = f64::from(f32::from_bits(sbits));
+                if !s.is_finite() || s >= 0.0 || s.fract() != 0.0 {
+                    return None;
+                }
+                let step = -s;
+                if let Some(&Expr::FCompare(g31_bifrost::isa::FloatCmp::Ge, u, thresh)) =
+                    nodes.get(q)
+                    && u == base
+                    && let Some(&Expr::Literal(Type::F32, tbits)) = nodes.get(thresh)
+                    && f32::from_bits(tbits) == (step - 0.5) as f32
+                {
+                    let (ul, uh) = float_bounds_with(nodes, u, d, hints);
+                    if ul >= 0.0 && uh <= 2.0 * step - 1.0 {
+                        return Some((0.0, step - 1.0));
+                    }
+                }
+                None
+            };
+            if let Some(r) = check_mod(a, b, c).or_else(|| check_mod(b, a, c)) {
+                return r;
+            }
             let (al, ah) = float_bounds_with(nodes, a, d, hints);
             let (bl, bh) = float_bounds_with(nodes, b, d, hints);
             let (cl, ch) = float_bounds_with(nodes, c, d, hints);

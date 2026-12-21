@@ -92,6 +92,94 @@ impl Builder {
         matches!(self.nodes[id], Expr::Literal(Type::F32, _))
     }
 
+    fn exact_int_float_range(&self, id: usize, depth: u8) -> Option<(f64, f64)> {
+        if depth == 0 {
+            return None;
+        }
+        let d = depth - 1;
+        use Expr::*;
+        match self.nodes[id] {
+            Literal(Type::F32, bits) => {
+                let v = f64::from(f32::from_bits(bits));
+                (v.is_finite() && v.fract() == 0.0).then_some((v, v))
+            }
+            FCompare(..) => Some((0.0, 1.0)),
+            Floor(_) | RoundEven(_) | IntegerToFloat { .. } => {
+                Some(super::buffer::float_bounds(&self.nodes, id, 12))
+            }
+            Fma(a, b, c) => {
+                // Exact modular remainder `u - d * (u >= d - 0.5)` for `u in [0, 2*d - 1]`
+                // lands in `[0, d - 1]` (so `d == 2` is an exact `{0, 1}` boolean!).
+                let check_mod = |q: usize, scale: usize, base: usize| -> Option<(f64, f64)> {
+                    let s = f64::from(self.f32_val(scale)?);
+                    if s >= 0.0 || s.fract() != 0.0 {
+                        return None;
+                    }
+                    let step = -s;
+                    if let FCompare(g31_bifrost::isa::FloatCmp::Ge, u, thresh) = self.nodes[q]
+                        && u == base
+                        && self.f32_val(thresh) == Some((step - 0.5) as f32)
+                        && let Some((lo, hi)) = self.exact_int_float_range(u, d)
+                        && lo >= 0.0
+                        && hi <= 2.0 * step - 1.0
+                    {
+                        return Some((0.0, step - 1.0));
+                    }
+                    None
+                };
+                if let Some(r) = check_mod(a, b, c).or_else(|| check_mod(b, a, c)) {
+                    return Some(r);
+                }
+                let (al, ah) = self.exact_int_float_range(a, d)?;
+                let (bl, bh) = self.exact_int_float_range(b, d)?;
+                let (cl, ch) = self.exact_int_float_range(c, d)?;
+                if al.is_finite()
+                    && ah.is_finite()
+                    && bl.is_finite()
+                    && bh.is_finite()
+                    && cl.is_finite()
+                    && ch.is_finite()
+                {
+                    let p = [al * bl, al * bh, ah * bl, ah * bh];
+                    Some((
+                        p.into_iter().fold(f64::INFINITY, f64::min) + cl,
+                        p.into_iter().fold(f64::NEG_INFINITY, f64::max) + ch,
+                    ))
+                } else {
+                    None
+                }
+            }
+            FMin(a, b) => {
+                let (al, ah) = self.exact_int_float_range(a, d)?;
+                let (bl, bh) = self.exact_int_float_range(b, d)?;
+                Some((al.min(bl), ah.min(bh)))
+            }
+            FMax(a, b) => {
+                let (al, ah) = self.exact_int_float_range(a, d)?;
+                let (bl, bh) = self.exact_int_float_range(b, d)?;
+                Some((al.max(bl), ah.max(bh)))
+            }
+            FSelect { yes, no, .. } => {
+                let (yl, yh) = self.exact_int_float_range(yes, d)?;
+                let (nl, nh) = self.exact_int_float_range(no, d)?;
+                Some((yl.min(nl), yh.max(nh)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Return exact inclusive integer bounds `[lo, hi]` when `nodes[id]` is guaranteed
+    /// to evaluate to an exact FP32 integer within `[-2^23, 2^23]`.
+    fn exact_int_float_bounds(&self, id: usize, depth: u8) -> Option<(i32, i32)> {
+        const LIM: f64 = 8_388_608.0;
+        let (lo, hi) = self.exact_int_float_range(id, depth)?;
+        if lo.is_finite() && hi.is_finite() && lo >= -LIM && hi <= LIM && lo <= hi {
+            Some((lo.ceil() as i32, hi.floor() as i32))
+        } else {
+            None
+        }
+    }
+
     fn is_bool(&self, id: usize, depth: u8) -> bool {
         if depth == 0 {
             return false;
@@ -100,6 +188,7 @@ impl Builder {
         match self.nodes[id] {
             Expr::Literal(Type::F32, bits) => bits == 0 || bits == 1.0f32.to_bits(),
             Expr::FCompare(..) => true,
+            Expr::Fma(..) if self.exact_int_float_bounds(id, 4) == Some((0, 1)) => true,
             Expr::FSub(a, b) => self.f32_val(a) == Some(1.0) && self.is_bool(b, d),
             Expr::FMin(a, b) | Expr::FMax(a, b) | Expr::FMul(a, b) => {
                 self.is_bool(a, d) && self.is_bool(b, d)
@@ -398,6 +487,108 @@ impl Builder {
                         let lhs = self.lit(k / s, line)?;
                         return self.simplify(FCompare(cmp, lhs, u), line, uses);
                     }
+                    // Canonicalize comparisons of exact-integer floats (optionally scaled by
+                    // a positive finite constant `s`):
+                    //   `u * s >= k` / `u * s > k` -> `u >= (t - 0.5)` (or constant `0.0`/`1.0`)
+                    //   `k > u * s` / `k >= u * s` -> `1.0 - (u >= (t - 0.5))`
+                    // so distinct thresholds like `cx * 0.25 < 0.4`, `cx < 1.6`, and `cx >= 1.5`
+                    // share a single canonical `FCompare(Ge, cx, 1.5)` node.
+                    if matches!(cmp, FloatCmp::Gt | FloatCmp::Ge) {
+                        let unwrap_scaled_int = |id: usize| -> Option<(usize, f32, i32, i32)> {
+                            if let Some((lo, hi)) = self.exact_int_float_bounds(id, 6) {
+                                return Some((id, 1.0, lo, hi));
+                            }
+                            if let FMul(u, v) = self.nodes[id]
+                                && let Some(s) = self.f32_val(v)
+                                && s.is_finite()
+                                && s > 0.0
+                                && let Some((lo, hi)) = self.exact_int_float_bounds(u, 6)
+                            {
+                                return Some((u, s, lo, hi));
+                            }
+                            None
+                        };
+                        let eval_scaled = |x: i32, s: f32| -> f32 {
+                            if s == 1.0 { x as f32 } else { (x as f32) * s }
+                        };
+                        if let Some(k) = self.f32_val(b)
+                            && k.is_finite()
+                            && let Some((u, s, lo, hi)) = unwrap_scaled_int(a)
+                        {
+                            let pred = |x: i32| -> bool {
+                                let v = eval_scaled(x, s);
+                                if cmp == FloatCmp::Ge { v >= k } else { v > k }
+                            };
+                            if pred(lo) {
+                                return self.lit(1.0, line);
+                            }
+                            if !pred(hi) {
+                                return self.lit(0.0, line);
+                            }
+                            let est = (f64::from(k) / f64::from(s)).floor() as i64;
+                            let mut t = None;
+                            for cand in
+                                (est - 2).max(i64::from(lo) + 1)..=(est + 2).min(i64::from(hi))
+                            {
+                                let ci = cand as i32;
+                                if pred(ci) && !pred(ci - 1) {
+                                    t = Some(ci);
+                                    break;
+                                }
+                            }
+                            if let Some(t) = t {
+                                let thresh = (t as f32) - 0.5;
+                                if a != u || cmp != FloatCmp::Ge || k != thresh {
+                                    let rhs = self.lit(thresh, line)?;
+                                    return self.simplify(
+                                        FCompare(FloatCmp::Ge, u, rhs),
+                                        line,
+                                        uses,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(k) = self.f32_val(a)
+                            && k.is_finite()
+                            && let Some((u, s, lo, hi)) = unwrap_scaled_int(b)
+                        {
+                            // `k > u * s` / `k >= u * s` is monotonically non-increasing in `u`.
+                            let pred = |x: i32| -> bool {
+                                let v = eval_scaled(x, s);
+                                if cmp == FloatCmp::Ge { k >= v } else { k > v }
+                            };
+                            if !pred(lo) {
+                                return self.lit(0.0, line);
+                            }
+                            if pred(hi) {
+                                return self.lit(1.0, line);
+                            }
+                            let est = (f64::from(k) / f64::from(s)).floor() as i64;
+                            let mut t = None;
+                            for cand in
+                                (est - 2).max(i64::from(lo) + 1)..=(est + 2).min(i64::from(hi))
+                            {
+                                let ci = cand as i32;
+                                if !pred(ci) && pred(ci - 1) {
+                                    t = Some(ci);
+                                    break;
+                                }
+                            }
+                            if let Some(t) = t {
+                                let thresh = (t as f32) - 0.5;
+                                // Only rewrite into `1.0 - (u >= thresh)` when eliminating a scale
+                                // or non-half-integer threshold; leave already-canonical `thresh > u`
+                                // intact so we don't synthesize an extra `FSub(1.0, ...)`.
+                                if b != u || cmp != FloatCmp::Gt || k != thresh {
+                                    let rhs = self.lit(thresh, line)?;
+                                    let ge =
+                                        self.simplify(FCompare(FloatCmp::Ge, u, rhs), line, uses)?;
+                                    let one = self.lit(1.0, line)?;
+                                    return self.simplify(FSub(one, ge), line, uses);
+                                }
+                            }
+                        }
+                    }
                     // Interval-based constant comparison elimination (guarding against
                     // FP32 rounding by using a tiny safety margin when comparing non-literals).
                     let (al, ah) = super::buffer::float_bounds(&self.nodes, a, 16);
@@ -419,6 +610,52 @@ impl Builder {
                         let eps = 1e-4 * (1.0 + ah.abs().max(bl.abs()));
                         if ah + eps < bl {
                             return self.lit(0.0, line);
+                        }
+                    }
+                }
+                // Fold `FCompare(Ge, IntegerToFloat { input: x, signed: true }, t - 0.5)`
+                // into `FCompare(SGe, x, t)` when `x` is within `[-2^23, 2^23]` so integer
+                // comparisons share CSE with `(x & p)` / `x >= t` and eliminate `IntegerToFloat`.
+                if cmp == FloatCmp::Ge
+                    && let IntegerToFloat {
+                        input: xi,
+                        signed: true,
+                    } = self.nodes[a]
+                    && let Some(k) = self.f32_val(b)
+                    && k.is_finite()
+                {
+                    let (il, ih) = super::buffer::int_bounds(&self.nodes, xi, 12);
+                    if il >= -8_388_608 && ih <= 8_388_608 {
+                        let t = f64::from(k).ceil() as i64;
+                        if t <= il {
+                            return self.lit(1.0, line);
+                        }
+                        if t > ih {
+                            return self.lit(0.0, line);
+                        }
+                        let lit_t = self.push(Literal(Type::I32, t as i32 as u32), line)?;
+                        return self.simplify(FCompare(FloatCmp::SGe, xi, lit_t), line, uses);
+                    }
+                }
+                // Fold `(x & p) == 0` -> `1.0 - (x >= p)` when integer `x` has `int_bounds`
+                // in `[0, 2*p - 1]` with `p` a power of two (e.g. `(cx & 2) != 0` for
+                // `cx in [0, 3]` shares `cx >= 2`).
+                if cmp == FloatCmp::IEq {
+                    for (lhs, rhs) in [(a, b), (b, a)] {
+                        if matches!(self.nodes[rhs], Literal(Type::I32 | Type::U32, 0))
+                            && let Bitwise(g31_bifrost::isa::Bitwise::And, x, m) = self.nodes[lhs]
+                            && let Literal(Type::I32 | Type::U32, mask) = self.nodes[m]
+                            && mask.is_power_of_two()
+                            && (2..=(1 << 22)).contains(&mask)
+                        {
+                            let (il, ih) = super::buffer::int_bounds(&self.nodes, x, 12);
+                            if il >= 0 && ih < i64::from(mask) * 2 {
+                                let lit_m = self.push(Literal(Type::I32, mask), line)?;
+                                let ge =
+                                    self.simplify(FCompare(FloatCmp::SGe, x, lit_m), line, uses)?;
+                                let one = self.lit(1.0, line)?;
+                                return self.simplify(FSub(one, ge), line, uses);
+                            }
                         }
                     }
                 }
@@ -704,7 +941,60 @@ impl Builder {
                 // Specialize nested `FSelect(cond, ...)` inside each arm (e.g. loop
                 // `continue` path writing `i + 1` before `acc += float(i) * k`).
                 let no_spec = self.assume_select_arm(no, cond, false, line, uses, 5)?;
-                let yes_spec = self.assume_select_arm(yes, cond, true, line, uses, 5)?;
+                let mut yes_spec = self.assume_select_arm(yes, cond, true, line, uses, 5)?;
+                // When `cond` is a boolean conjunction `c1 && c2` (`FMin(c1, c2)`) or
+                // `!c1 && c2` (`FSelect(c1, 0.0, c2)`), both conjuncts hold in `yes`.
+                let conj = match self.nodes[cond] {
+                    FMin(c1, c2) if self.is_bool(c1, 5) && self.is_bool(c2, 5) => {
+                        Some((c1, true, c2, true))
+                    }
+                    FSelect {
+                        cond: c1,
+                        yes: y1,
+                        no: c2,
+                    } if self.f32_val(y1) == Some(0.0)
+                        && self.is_bool(c1, 5)
+                        && self.is_bool(c2, 5) =>
+                    {
+                        Some((c1, false, c2, true))
+                    }
+                    _ => None,
+                };
+                if let Some((c1, v1, c2, v2)) = conj {
+                    yes_spec = self.assume_select_arm(yes_spec, c1, v1, line, uses, 5)?;
+                    yes_spec = self.assume_select_arm(yes_spec, c2, v2, line, uses, 5)?;
+                    // Factor a shared conjunct out of the `no` arm:
+                    // `(c1 && c2) ? yes : (c1 ? ny : nn)` -> `c1 ? (c2 ? yes : ny) : nn`
+                    if v1
+                        && v2
+                        && let FSelect {
+                            cond: nc,
+                            yes: ny,
+                            no: nn,
+                        } = self.nodes[no_spec]
+                        && (nc == c1 || nc == c2)
+                    {
+                        let other = if nc == c1 { c2 } else { c1 };
+                        let inner = self.simplify(
+                            FSelect {
+                                cond: other,
+                                yes: yes_spec,
+                                no: ny,
+                            },
+                            line,
+                            uses,
+                        )?;
+                        return self.simplify(
+                            FSelect {
+                                cond: nc,
+                                yes: inner,
+                                no: nn,
+                            },
+                            line,
+                            uses,
+                        );
+                    }
+                }
                 if no_spec != no || yes_spec != yes {
                     return self.simplify(
                         FSelect {
@@ -801,6 +1091,31 @@ impl Builder {
                     let fh = (ah + eps).floor();
                     if fl == fh {
                         return self.lit(fl as f32, line);
+                    }
+                }
+                // `floor(u * inv_d)` on a small non-negative exact integer `u in [0, hi]`
+                // whose quotient takes only `{0, 1}` is `u >= d - 0.5` (e.g. `floor(cx * 0.5)`
+                // for `cx in [0, 3]` shares `cx >= 1.5` and eliminates `FMul` + `Floor`).
+                if let FMul(u, v) = self.nodes[a]
+                    && let Some(s) = self.f32_val(v)
+                    && s.is_finite()
+                    && s > 0.0
+                    && s < 1.0
+                    && let Some((0, hi)) = self.exact_int_float_bounds(u, 6)
+                    && hi >= 1
+                    && ((hi as f32) * s).floor() == 1.0
+                {
+                    let est = (1.0 / f64::from(s)).round() as i32;
+                    for d in (est - 1).max(1)..=(est + 1).min(hi) {
+                        if (((d - 1) as f32) * s).floor() == 0.0 && ((d as f32) * s).floor() == 1.0
+                        {
+                            let rhs = self.lit((d as f32) - 0.5, line)?;
+                            return self.simplify(
+                                FCompare(g31_bifrost::isa::FloatCmp::Ge, u, rhs),
+                                line,
+                                uses,
+                            );
+                        }
                     }
                 }
                 self.push(Floor(a), line)
@@ -942,6 +1257,12 @@ impl Builder {
                 };
                 if not_of(x) == Some(y) || not_of(y) == Some(x) {
                     return self.lit(1.0, line);
+                }
+                // !a || !b -> !(a && b)
+                if let (Some(px), Some(py)) = (not_of(x), not_of(y)) {
+                    let and_xy = self.simplify(FMin(px, py), line, uses)?;
+                    let one = self.lit(1.0, line)?;
+                    return self.simplify(FSub(one, and_xy), line, uses);
                 }
                 // (u >= v1) || (u >= v2) -> u >= min(v1, v2) for finite v1, v2.
                 if let (FCompare(c1, u1, v1), FCompare(c2, u2, v2)) = (self.nodes[x], self.nodes[y])
@@ -1506,6 +1827,20 @@ impl Builder {
                     (_, Some((p, q, false))) => return self.simplify(Fma(p, q, x), line, uses),
                     (None, None) => {}
                 }
+                // Fold `other + (bool ? k1 : k2)` -> `Fma(bool, k1 - k2, other + k2)` when
+                // the select is single-use, eliminating the `FAdd` + `CSEL` pair.
+                for (sel_id, other) in [(x, y), (y, x)] {
+                    if uses.get(sel_id).copied().unwrap_or(1) <= 1
+                        && let FSelect { cond, yes, no } = self.nodes[sel_id]
+                        && self.is_bool(cond, 6)
+                        && let (Some(k1), Some(k2)) = (self.f32_val(yes), self.f32_val(no))
+                        && (k1 - k2).is_finite()
+                    {
+                        let diff = self.lit(k1 - k2, line)?;
+                        let base = self.simplify(FAdd(other, no), line, uses)?;
+                        return self.simplify(Fma(cond, diff, base), line, uses);
+                    }
+                }
                 // Push addend into a single-use FMA chain ending in FMul or constant bias:
                 // e.g. Fma(p, c1, Fma(q, c2, k1)) + Fma(u, k2, k3) -> Fma(p, c1, Fma(q, c2, Fma(u, k2, k1+k3)))
                 if let Some(absorbed) = self.try_absorb_add(x, y, line, uses, 4) {
@@ -1588,6 +1923,17 @@ impl Builder {
                 }
                 self.push(FNma(x, y, c), line)
             }
+            IntegerToFloat { input, signed } => {
+                // `float(int(u))` is the identity when `u` is already an exact integer float
+                // within the signed/unsigned representable range.
+                if let FloatToInt { input: u, .. } = self.nodes[input]
+                    && let Some((lo, _)) = self.exact_int_float_bounds(u, 6)
+                    && (signed || lo >= 0)
+                {
+                    return Some(u);
+                }
+                self.push(IntegerToFloat { input, signed }, line)
+            }
             other => self.push(other, line),
         }
     }
@@ -1602,6 +1948,9 @@ impl Builder {
         depth: u8,
     ) -> Option<usize> {
         use Expr::*;
+        if id == cond && self.is_bool(cond, 6) {
+            return self.lit(if take_yes { 1.0 } else { 0.0 }, line);
+        }
         if let FSelect { cond: c2, yes, no } = self.nodes[id]
             && c2 == cond
         {
@@ -1612,6 +1961,42 @@ impl Builder {
         }
         let d = depth - 1;
         match self.nodes[id] {
+            FMin(a, b) => {
+                let a2 = self.assume_select_arm(a, cond, take_yes, line, uses, d)?;
+                let b2 = self.assume_select_arm(b, cond, take_yes, line, uses, d)?;
+                if a2 != a || b2 != b {
+                    self.simplify(FMin(a2, b2), line, uses)
+                } else {
+                    Some(id)
+                }
+            }
+            FMax(a, b) => {
+                let a2 = self.assume_select_arm(a, cond, take_yes, line, uses, d)?;
+                let b2 = self.assume_select_arm(b, cond, take_yes, line, uses, d)?;
+                if a2 != a || b2 != b {
+                    self.simplify(FMax(a2, b2), line, uses)
+                } else {
+                    Some(id)
+                }
+            }
+            FSelect { cond: c2, yes, no } => {
+                let c3 = self.assume_select_arm(c2, cond, take_yes, line, uses, d)?;
+                let y2 = self.assume_select_arm(yes, cond, take_yes, line, uses, d)?;
+                let n2 = self.assume_select_arm(no, cond, take_yes, line, uses, d)?;
+                if c3 != c2 || y2 != yes || n2 != no {
+                    self.simplify(
+                        FSelect {
+                            cond: c3,
+                            yes: y2,
+                            no: n2,
+                        },
+                        line,
+                        uses,
+                    )
+                } else {
+                    Some(id)
+                }
+            }
             FAdd(a, b) => {
                 let a2 = self.assume_select_arm(a, cond, take_yes, line, uses, d)?;
                 let b2 = self.assume_select_arm(b, cond, take_yes, line, uses, d)?;
@@ -3316,55 +3701,63 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                 _ => None,
             }
         };
-        let match_guarded = |nodes: &[Expr],
-                             id: usize,
-                             phi: usize,
-                             signed: bool|
-         -> Option<(Option<usize>, usize, bool)> {
-            let try_atom = |n: usize| -> Option<(usize, bool)> {
-                if let Some(bd) = match_ge_atom(nodes, n, phi, signed) {
-                    return Some((bd, false));
+        type GuardedBound = (Option<(usize, bool)>, usize, bool);
+        let match_guarded =
+            |nodes: &[Expr], id: usize, phi: usize, signed: bool| -> Option<GuardedBound> {
+                let try_atom = |n: usize| -> Option<(usize, bool)> {
+                    if let Some(bd) = match_ge_atom(nodes, n, phi, signed) {
+                        return Some((bd, false));
+                    }
+                    if signed && let Some(bd) = match_ge_f32_of_iphi(nodes, n, phi) {
+                        return Some((bd, true));
+                    }
+                    None
+                };
+                if let Some((bd, is_f)) = try_atom(id) {
+                    return Some((None, bd, is_f));
                 }
-                if signed && let Some(bd) = match_ge_f32_of_iphi(nodes, n, phi) {
-                    return Some((bd, true));
+                match *nodes.get(id)? {
+                    Expr::FSelect { cond: g, yes, no }
+                        if is_lit_f32(nodes, no, 0.0) || is_lit_u32(nodes, no, 0) =>
+                    {
+                        if !in_loop[g]
+                            && let Some((bd, is_f)) = try_atom(yes)
+                        {
+                            return Some((Some((g, false)), bd, is_f));
+                        }
+                        if !in_loop[yes]
+                            && let Some((bd, is_f)) = try_atom(g)
+                        {
+                            return Some((Some((yes, false)), bd, is_f));
+                        }
+                        None
+                    }
+                    Expr::FSelect { cond: g, yes, no }
+                        if is_lit_f32(nodes, yes, 0.0) || is_lit_u32(nodes, yes, 0) =>
+                    {
+                        if !in_loop[g]
+                            && let Some((bd, is_f)) = try_atom(no)
+                        {
+                            return Some((Some((g, true)), bd, is_f));
+                        }
+                        None
+                    }
+                    Expr::FMul(x, y) | Expr::FMin(x, y) => {
+                        if !in_loop[x]
+                            && let Some((bd, is_f)) = try_atom(y)
+                        {
+                            return Some((Some((x, false)), bd, is_f));
+                        }
+                        if !in_loop[y]
+                            && let Some((bd, is_f)) = try_atom(x)
+                        {
+                            return Some((Some((y, false)), bd, is_f));
+                        }
+                        None
+                    }
+                    _ => None,
                 }
-                None
             };
-            if let Some((bd, is_f)) = try_atom(id) {
-                return Some((None, bd, is_f));
-            }
-            match *nodes.get(id)? {
-                Expr::FSelect { cond: g, yes, no }
-                    if is_lit_f32(nodes, no, 0.0) || is_lit_u32(nodes, no, 0) =>
-                {
-                    if !in_loop[g]
-                        && let Some((bd, is_f)) = try_atom(yes)
-                    {
-                        return Some((Some(g), bd, is_f));
-                    }
-                    if !in_loop[yes]
-                        && let Some((bd, is_f)) = try_atom(g)
-                    {
-                        return Some((Some(yes), bd, is_f));
-                    }
-                    None
-                }
-                Expr::FMul(x, y) | Expr::FMin(x, y) => {
-                    if !in_loop[x]
-                        && let Some((bd, is_f)) = try_atom(y)
-                    {
-                        return Some((Some(x), bd, is_f));
-                    }
-                    if !in_loop[y]
-                        && let Some((bd, is_f)) = try_atom(x)
-                    {
-                        return Some((Some(y), bd, is_f));
-                    }
-                    None
-                }
-                _ => None,
-            }
-        };
         let push_node = |shader: &mut Shader<'_>, e: Expr| -> usize {
             let id = shader.nodes.len();
             shader.nodes.push(e);
@@ -3413,13 +3806,13 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                             } else {
                                 push_node(shader, Expr::FMin(eff, bd))
                             };
-                            eff = if let Some(g) = g_opt {
+                            eff = if let Some((g, inv)) = g_opt {
                                 push_node(
                                     shader,
                                     Expr::FSelect {
                                         cond: g,
-                                        yes: mn,
-                                        no: eff,
+                                        yes: if inv { eff } else { mn },
+                                        no: if inv { mn } else { eff },
                                     },
                                 )
                             } else {
@@ -3444,13 +3837,13 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                         );
                         for (g_opt, bd, _) in matched {
                             let mn = push_node(shader, Expr::FMin(eff, bd));
-                            eff = if let Some(g) = g_opt {
+                            eff = if let Some((g, inv)) = g_opt {
                                 push_node(
                                     shader,
                                     Expr::FSelect {
                                         cond: g,
-                                        yes: mn,
-                                        no: eff,
+                                        yes: if inv { eff } else { mn },
+                                        no: if inv { mn } else { eff },
                                     },
                                 )
                             } else {

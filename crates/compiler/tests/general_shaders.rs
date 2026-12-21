@@ -1406,3 +1406,107 @@ void main() { fragOut = vWorldPos + vNormFog + vUvDiff + vSpecTint; }"#;
     let uber = link(&uvs, &ufs).unwrap();
     assert!(uber.vs_spec_uniform().is_some());
 }
+
+#[test]
+fn integer_float_compare_canonicalization_and_conjunction_factoring_shrink_ternary() {
+    let vs_src = "#version 300 es\n\
+        in vec2 aPos; in vec2 aUv; out vec2 vUv;\n\
+        void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }";
+    let gles3_fs = r#"#version 300 es
+precision highp float;
+in vec2 vUv; uniform vec4 uParams; out vec4 fragOut;
+void main() {
+    float cx = clamp(floor(vUv.x * 4.0), 0.0, 3.0);
+    float cy = clamp(floor(vUv.y * 3.0), 0.0, 2.0);
+    bool a = mod(cx, 2.0) > 0.5;
+    bool b = cx >= 1.5;
+    bool c = cy >= 0.5;
+    bool d = cy >= 1.5;
+    float side = 0.20 + 0.02 * fract(uParams.x);
+    bool sc_and = a && (((side += 0.30) > -1.0) && b);
+    bool sc_or = c || (((side += 0.25) > -1.0) && d);
+    vec3 va = vec3(cx * 0.25, cy * 0.35, 0.5);
+    vec3 vb = vec3(0.4, 0.4, 0.4);
+    bvec3 lt = lessThan(va, vb);
+    bool any_lt = any(lt);
+    bool all_lt = all(lt);
+    float r = sc_and ? (any_lt ? 0.86 : 0.64) : (sc_or ? 0.42 : 0.18);
+    float g = clamp(side, 0.0, 1.0);
+    float bv = all_lt ? 0.90 : (any_lt ? (d ? 0.72 : 0.52) : 0.24);
+    fragOut = vec4(r, g, bv, 1.0);
+}"#;
+    let vk_fs = r#"#version 300 es
+precision highp float;
+in vec2 vUv; uniform vec4 uParams; out vec4 fragOut;
+void main() {
+    int cx = int(clamp(floor(vUv.x * 4.0), 0.0, 3.0));
+    int cy = int(clamp(floor(vUv.y * 3.0), 0.0, 2.0));
+    bool a = (cx & 1) != 0;
+    bool b = (cx & 2) != 0;
+    bool c = cy >= 1;
+    bool d = cy >= 2;
+    float side = 0.20 + 0.02 * fract(uParams.x);
+    bool sc_and = false;
+    if (a) { side += 0.30; sc_and = (side > -1.0) && b; }
+    bool sc_or = true;
+    if (!c) { side += 0.25; sc_or = (side > -1.0) && d; }
+    vec3 va = vec3(float(cx) * 0.25, float(cy) * 0.35, 0.5);
+    vec3 vb = vec3(0.4, 0.4, 0.4);
+    bvec3 lt = lessThan(va, vb);
+    bool any_lt = any(lt);
+    bool all_lt = all(lt);
+    float r = sc_and ? (any_lt ? 0.86 : 0.64) : (sc_or ? 0.42 : 0.18);
+    float g = clamp(side, 0.0, 1.0);
+    float bv = all_lt ? 0.90 : (any_lt ? (d ? 0.72 : 0.52) : 0.24);
+    fragOut = vec4(r, g, bv, 1.0);
+}"#;
+    for (label, fs_src) in [("gles3", gles3_fs), ("vk", vk_fs)] {
+        let mut vs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+        let mut fs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+        let prog = link(&vs, &fs).unwrap();
+        assert!(!prog.fragment_config().fs_wide_regs);
+        assert!(
+            prog.fragment_tuples() <= 20,
+            "expected {label} cf_ternary_select <= 20 tuples, got {}",
+            prog.fragment_tuples()
+        );
+    }
+
+    // Half-integer upper-bound guards (`cell < 5.5`, `cell < 10.5`) inside a
+    // dynamic loop must keep loop-exit hoisting intact (no `cf_loop_dynamic` regression).
+    let es2_vs = "#version 100\nattribute vec2 aPos; attribute vec2 aUv; varying vec2 vUv;\n\
+        void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }";
+    let g2_loop_fs = r#"#version 100
+precision highp float;
+varying vec2 vUv; uniform vec4 uParams;
+void main() {
+    float cx = clamp(floor(vUv.x * 4.0), 0.0, 3.0);
+    float cy = clamp(floor(vUv.y * 4.0), 0.0, 3.0);
+    float cell = cy * 4.0 + cx;
+    float lim = clamp(floor(uParams.x + 0.5), 1.0, 32.0);
+    float acc = 0.0; float taken = 0.0; float skipped = 0.0;
+    for (int i = 0; i < 32; i++) {
+        float fi = float(i);
+        if (fi >= lim) { break; }
+        if (cell < 5.5 && fi >= 4.0 + cell * 2.0) { break; }
+        if (cell >= 5.5 && cell < 10.5 && abs(mod(fi, 3.0) - mod(cell - 6.0, 3.0)) < 0.25) {
+            skipped += 1.0; continue;
+        }
+        taken += 1.0; acc += (fi + 1.0) * 0.017;
+    }
+    gl_FragColor = vec4(clamp(taken / 24.0, 0.0, 1.0), clamp(skipped / 12.0 + 0.15, 0.0, 1.0), clamp(fract(acc * 0.5 + 0.12), 0.0, 1.0), 1.0);
+}"#;
+    let mut lvs = compile_general_shader(Stage::Vertex, es2_vs).unwrap();
+    let mut lfs = compile_general_shader(Stage::Fragment, g2_loop_fs).unwrap();
+    lvs.enable_fast_opt();
+    lfs.enable_fast_opt();
+    let lprog = link(&lvs, &lfs).unwrap();
+    assert!(!lprog.fragment_config().fs_wide_regs);
+    assert!(
+        lprog.fragment_tuples() <= 40,
+        "expected ES2 cf_loop_dynamic <= 40 tuples, got {}",
+        lprog.fragment_tuples()
+    );
+}
