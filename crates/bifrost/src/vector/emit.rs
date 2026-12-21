@@ -1,8 +1,10 @@
 //! Pure ALU runs use the common v7 tuple scheduler. Memory and barrier
 //! clauses stand alone. r0..3 are temporaries, r4..7 are a fallback
-//! staging vector. Independent LOAD.i128s can write their four final
-//! registers directly. Values live in r8..54, away from preloaded IDs.
-use super::{Error, Op, RESERVED, Space};
+//! staging vector (or a 5th narrow async quad when no later memory op can
+//! touch r4..7 during its live range). Allocator prefers the 32-register
+//! split file (r8..15, r48..54, r56..59, r62..63) before spilling into
+//! r16..47, keeping preloaded IDs (r55, r60..61) intact.
+use super::{Error, Op, Program, RESERVED, Space};
 use crate::isa::{
     ADD_NOP, Alu, Bitwise, FMA_NOP, PREFETCH_PADDING, clause, extended, full_alu, full_ports,
 };
@@ -16,6 +18,22 @@ const STORE: u128 = 6;
 const BARRIER: u128 = 8;
 const MAX_BYTES: usize = 256 * 1024;
 
+// Bifrost v7 32-register split file (r0..15 | r48..63), excluding r0..7
+// scratch/staging and preloaded IDs (r55 local XY, r60..61 global XY).
+const NARROW_SCALAR_MASK: u64 = (0x7u64 << 52) | (0x3u64 << 62);
+const NARROW_QUADS: [u8; 4] = [56, 48, 12, 8];
+const NARROW_WORK_MASK: u64 =
+    0x0000_0000_0000_ff00 | 0x007f_0000_0000_0000 | 0x0f00_0000_0000_0000 | 0xc000_0000_0000_0000;
+const WIDE_WORK_MASK: u64 = 0x0000_ffff_ffff_0000;
+const ALL_WORK_MASK: u64 = NARROW_WORK_MASK | WIDE_WORK_MASK;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VectorMode {
+    Store,
+    SyncLoad,
+    AsyncLoad,
+}
+
 #[derive(Default)]
 struct Binary {
     bytes: Vec<u8>,
@@ -26,25 +44,41 @@ struct Binary {
     pending: [u64; 6],
     window: Window,
     start: usize,
+    window_clauses: usize,
+    live: u64,
 }
 impl Binary {
     fn flush(&mut self) {
-        if self.window.len() >= 3 {
-            if let Some(last) = self.window.pack(&mut self.bytes, self.start) {
+        if self.window.len() >= 2 {
+            if let Some(last) =
+                self.window
+                    .pack(&mut self.bytes, self.start, self.live, self.window_clauses)
+            {
                 self.last = Some(last);
             }
         } else {
             self.window.clear();
         }
+        self.window_clauses = 0;
     }
-    fn append<const N: usize>(&mut self, op: GraphicsOp, bytes: [u8; N]) -> Result<(), Error> {
+    fn append_with<const N: usize>(
+        &mut self,
+        bytes: [u8; N],
+        f: impl FnOnce(&mut Window) -> bool,
+    ) -> Result<(), Error> {
         if self.window.len() == 0 {
             self.start = self.bytes.len();
+            self.window_clauses = 0;
         }
-        if !self.window.try_append(op) {
+        if f(&mut self.window) {
+            self.window_clauses += 1;
+        } else {
             self.flush();
         }
         self.write(bytes)
+    }
+    fn append<const N: usize>(&mut self, op: GraphicsOp, bytes: [u8; N]) -> Result<(), Error> {
+        self.append_with(bytes, |w| w.try_append(op))
     }
     fn push<const N: usize>(&mut self, bytes: [u8; N]) -> Result<(), Error> {
         self.flush();
@@ -111,14 +145,31 @@ impl Binary {
             clause(r, 0x701968 | s, ADD_NOP, NEXT),
         )
     }
+    fn bitwise_imm(&mut self, d: u8, src: u8, op: Bitwise, imm: u32) -> Result<(), Error> {
+        let (r, s) = full_ports(d, &[src], false)?;
+        let raw = match op {
+            Bitwise::Shl => 0x317118,
+            Bitwise::Shr => 0x307118,
+            Bitwise::And => 0x3190e0,
+            _ => return Err(Error::InvalidJob),
+        };
+        self.append_with(extended(r, raw | s, ADD_NOP, NEXT, imm.into()), |w| {
+            w.try_append_bitwise_imm(d, src, op, imm)
+        })
+    }
     fn local(&mut self, d: u8, y: bool) -> Result<(), Error> {
-        let (r, s) = full_ports(d, &[55], false)?;
-        let (op, n) = if y { (0x307118, 16) } else { (0x3190e0, 65535) };
-        self.push(extended(r, op | s, ADD_NOP, NEXT, n))
+        if y {
+            self.bitwise_imm(d, 55, Bitwise::Shr, 16)
+        } else {
+            self.bitwise_imm(d, 55, Bitwise::And, 65535)
+        }
     }
     fn add_base(&mut self, slot: u128) -> Result<(), Error> {
         let (r, s) = full_ports(0, &[0], true)?;
-        self.push(clause(r | slot, FMA_NOP, 0xbc620 | s, NEXT))
+        let word = ((slot - 0x80) * 2) as u8;
+        self.append_with(clause(r | slot, FMA_NOP, 0xbc620 | s, NEXT), |w| {
+            w.try_append_add_push(0, 0, word)
+        })
     }
     // Binary long division by a constant. Compare the original unsigned
     // numerator before selecting a potentially wrapped subtraction. No
@@ -128,23 +179,33 @@ impl Binary {
             return self.mov(d, x);
         }
         if divisor.is_power_of_two() {
-            let (r, s) = full_ports(d, &[x], false)?;
-            return self.push(extended(
-                r,
-                0x3190e0 | s,
-                ADD_NOP,
-                NEXT,
-                (divisor - 1).into(),
-            ));
+            return self.bitwise_imm(d, x, Bitwise::And, divisor - 1);
         }
         let mut src = x;
         for shift in (0..=(max / divisor).ilog2()).rev() {
-            let n = u64::from(divisor << shift);
-            let (r, s) = full_ports(1, &[src], true)?;
-            self.push(extended(r, FMA_NOP, 0xbd620 | s, NEXT, n))?;
-            let (r, s) = full_ports(d, &[src, 1, src], false)?;
-            let op = 0x2e7000 | (s & 7) | 4 << 3 | (s & !7) << 3;
-            self.push(extended(r, op, ADD_NOP, NEXT, n))?;
+            let n = divisor << shift;
+            let n64 = u64::from(n);
+            let (r_sub, s_sub) = full_ports(1, &[src], true)?;
+            let isub = extended(r_sub, FMA_NOP, 0xbd620 | s_sub, NEXT, n64);
+            let (r_sel, s_sel) = full_ports(d, &[src, 1, src], false)?;
+            let op = 0x2e7000 | (s_sel & 7) | 4 << 3 | (s_sel & !7) << 3;
+            let csel = extended(r_sel, op, ADD_NOP, NEXT, n64);
+            if self.window.len() == 0 {
+                self.start = self.bytes.len();
+                self.window_clauses = 0;
+            }
+            let mut added = self.window.try_append_rem_step(d, src, n);
+            if !added {
+                self.flush();
+                self.start = self.bytes.len();
+                self.window_clauses = 0;
+                added = self.window.try_append_rem_step(d, src, n);
+            }
+            if added {
+                self.window_clauses += 2;
+            }
+            self.write(isub)?;
+            self.write(csel)?;
             src = d;
         }
         Ok(())
@@ -180,8 +241,15 @@ impl Binary {
             NEXT | 0x80 << 24 | 7 << 32 | BARRIER << 35,
         ))
     }
-    fn vector(&mut self, space: Space, index: u8, store: bool, stage: u8) -> Result<(), Error> {
-        if store || stage == 4 || !self.pending.contains(&0) {
+    fn vector(
+        &mut self,
+        space: Space,
+        index: u8,
+        mode: VectorMode,
+        stage: u8,
+        index_dies: bool,
+    ) -> Result<(), Error> {
+        if mode != VectorMode::AsyncLoad || !self.pending.contains(&0) {
             // Preserve memory ordering at every store, even if the value
             // and address are independent of an earlier load. A fallback
             // load uses slot zero and consumes its staging words at once.
@@ -189,8 +257,14 @@ impl Binary {
         } else {
             self.wait_for((15u64 << stage) | (1u64 << index))?;
         }
-        let (r, s) = full_ports(0, &[index], false)?;
-        self.push(extended(r, 0x317118 | s, ADD_NOP, NEXT, 4))?;
+        let prev_live = self.live;
+        self.live |= (1u64 << 0)
+            | if mode == VectorMode::Store {
+                15u64 << stage
+            } else {
+                0
+            };
+        self.bitwise_imm(0, index, Bitwise::Shl, 4)?;
         let (ports, segment) = match space {
             Space::Storage => {
                 self.add_base(0x80)?;
@@ -198,27 +272,36 @@ impl Binary {
             }
             Space::Shared => (0, 0xa0),
         };
-        let (op, dep) = if store {
-            (0x61200, STAGING | WAIT | STORE << 35)
-        } else if stage == 4 {
-            (0x61000, WAIT | LOAD << 35)
-        } else {
-            let slot = self
-                .pending
-                .iter()
-                .position(|&m| m == 0)
-                .ok_or(Error::InvalidJob)?;
-            self.pending[slot] = 15u64 << stage;
-            (0x61000, (slot as u128) << 32 | LOAD << 35)
+        if index_dies {
+            self.live &= !(1u64 << index);
+            if mode == VectorMode::Store {
+                self.live |= 15u64 << stage;
+            }
+        }
+        let (op, dep) = match mode {
+            VectorMode::Store => (0x61200, STAGING | WAIT | STORE << 35),
+            VectorMode::SyncLoad => (0x61000, WAIT | LOAD << 35),
+            VectorMode::AsyncLoad => {
+                let slot = self
+                    .pending
+                    .iter()
+                    .position(|&m| m == 0)
+                    .ok_or(Error::InvalidJob)?;
+                self.pending[slot] = 15u64 << stage;
+                (0x61000, (slot as u128) << 32 | LOAD << 35)
+            }
         };
-        self.push(clause(
+        let res = self.push(clause(
             ports | 32 << 25,
             FMA_NOP,
             op | segment,
             NEXT | u128::from(stage) << 18 | dep,
-        ))
+        ));
+        self.live = prev_live;
+        res
     }
     fn clear(&mut self, local: [u32; 2], shared: u32) -> Result<(), Error> {
+        self.live = 0xff;
         self.local(2, true)?;
         self.literal(1, local[0])?;
         self.alu(2, Alu::Mul(2, 1))?;
@@ -233,13 +316,17 @@ impl Binary {
                 self.literal(1, lanes)?;
                 self.alu(2, Alu::Add(2, 1))?;
             }
-            self.vector(Space::Shared, 2, true, 4)?;
+            self.vector(Space::Shared, 2, VectorMode::Store, 4, false)?;
         }
-        self.barrier()
+        let res = self.barrier();
+        self.live = 0;
+        res
     }
     fn image(&mut self, lanes: [u8; 4], clamped: [bool; 4]) -> Result<(), Error> {
+        self.live = lanes.into_iter().fold(0u64, |m, r| m | (1u64 << r));
         self.flush();
         let start = self.bytes.len();
+        self.live = 0xff | lanes.into_iter().fold(0u64, |m, r| m | (1u64 << r));
         self.literal(4, 0)?;
         self.literal(1, 1f32.to_bits())?;
         self.literal(2, 255f32.to_bits())?;
@@ -255,13 +342,13 @@ impl Binary {
         }
         // Keep the complete scalar packing sequence if a register or
         // constant-port constraint prevents packing all four components.
-        if let Some(last) = Window::rgba8(lanes, clamped).pack(&mut self.bytes, start) {
+        if let Some(last) = Window::rgba8(lanes, clamped).pack(&mut self.bytes, start, 1 << 4, 24) {
             self.last = Some(last);
         }
+        self.live = (1 << 0) | (1 << 4);
         self.alu(0, Alu::Uniform(2))?;
         self.alu(0, Alu::Mul(0, 61))?;
-        let (r, s) = full_ports(1, &[60], false)?;
-        self.push(extended(r, 0x317118 | s, ADD_NOP, NEXT, 2))?;
+        self.bitwise_imm(1, 60, Bitwise::Shl, 2)?;
         self.alu(0, Alu::Add(0, 1))?;
         self.add_base(0x81)?;
         self.push(clause(
@@ -285,56 +372,125 @@ fn unit_interval(ops: &[Op], id: usize) -> bool {
     }
 }
 
+fn alloc_scalar(free: u64, pending: u64) -> Option<u8> {
+    // Avoid in-flight async load destinations (including unused lanes of
+    // pending quads) whenever any non-pending register is available, so scalar
+    // temps never force premature scoreboard waits.
+    let quiet = free & !pending;
+    let non_quad = quiet & NARROW_SCALAR_MASK;
+    if non_quad != 0 {
+        return Some(non_quad.trailing_zeros() as u8);
+    }
+    for base in NARROW_QUADS {
+        let all_lanes = (free >> base) & 15;
+        let quiet_lanes = (quiet >> base) & 15;
+        if quiet_lanes != 0 && all_lanes != 15 {
+            return Some(base + quiet_lanes.trailing_zeros() as u8);
+        }
+    }
+    let narrow_quiet = quiet & NARROW_WORK_MASK;
+    if narrow_quiet != 0 {
+        return Some(narrow_quiet.trailing_zeros() as u8);
+    }
+    let wide_quiet = quiet & WIDE_WORK_MASK;
+    if wide_quiet != 0 {
+        return Some(wide_quiet.trailing_zeros() as u8);
+    }
+    let narrow = free & NARROW_WORK_MASK;
+    if narrow != 0 {
+        return Some(narrow.trailing_zeros() as u8);
+    }
+    let wide = free & WIDE_WORK_MASK;
+    (wide != 0).then(|| wide.trailing_zeros() as u8)
+}
+
+fn alloc_quad(free: u64, stage4_busy: u8, ops: &[Op], i: usize, end: usize) -> Option<u8> {
+    if let Some(&base) = NARROW_QUADS.iter().find(|&&r| (free >> r) & 15 == 15) {
+        return Some(base);
+    }
+    if stage4_busy == 0
+        && end >= i + 4
+        && ops[i + 4..=end]
+            .iter()
+            .all(|o| !matches!(o, Op::Load(..) | Op::Store(..) | Op::Image(..)))
+    {
+        return Some(4);
+    }
+    (16u8..=44)
+        .rev()
+        .step_by(4)
+        .find(|&r| (free >> r) & 15 == 15)
+}
+
+fn live_user(free: u64, stage4_busy: u8) -> u64 {
+    (ALL_WORK_MASK & !free) | (u64::from(stage4_busy) << 4)
+}
+
+fn release_reg(reg: u8, free: &mut u64, stage4_busy: &mut u8) {
+    let bit = 1u64 << reg;
+    if (bit & ALL_WORK_MASK) != 0 {
+        *free |= bit;
+    } else if (4..8).contains(&reg) {
+        *stage4_busy &= !(1 << (reg - 4));
+    }
+}
+
 pub(super) fn compile(
     local: [u32; 2],
     shared: u32,
     ops: &[Op],
     last: &[usize],
     short: bool,
-) -> Result<Vec<u8>, Error> {
+) -> Result<Program, Error> {
     use Op::*;
     let mut b = Binary::default();
     if shared != 0 {
         b.clear(local, shared)?;
     }
     let mut regs = vec![0; ops.len()];
-    let mut free = (1u64 << 55) - 256;
+    let mut free = ALL_WORK_MASK;
+    let mut stage4_busy = 0u8;
+    let mut used_wide = false;
     let mut bounds = Vec::with_capacity(ops.len());
     let mut memory = false;
     for (i, &op) in ops.iter().enumerate() {
         bounds.push(op.bound(&bounds, local.map(|n| n * 65535), local));
+        b.live = live_user(free, stage4_busy);
         // Consecutive lanes of one vector load can go straight to a free
-        // aligned quad. Keep ordinary scalar allocation for fragmented
-        // register files and non-contiguous loads. Start at the high end
-        // so address arithmetic rarely needs a pending dead lane.
+        // aligned quad. Prefer narrow quads (r56..59, r48..51, r12..15, r8..11,
+        // and r4..7 when no later memory op touches it) before spilling into
+        // r16..47 so 32-register full-occupancy mode is preserved.
         if let Load(space, index, 0) = op
             && let Some(lanes) = ops.get(i..i + 4)
             && lanes
                 .iter()
                 .enumerate()
                 .all(|(n, &o)| o == Load(space, index, n as u8))
-            && last[i..i + 4].iter().any(|&at| at != 0)
-            && let Some(stage) = (8u8..=48)
-                .rev()
-                .step_by(4)
-                .find(|&r| (free >> r) & 15 == 15)
+            && let end = last[i..i + 4].iter().copied().max().unwrap_or(0)
+            && end != 0
+            && let Some(stage) = alloc_quad(free, stage4_busy, ops, i, end)
         {
-            b.vector(space, regs[index], false, stage)?;
+            let index_dies = last[index] <= i + 3 && ((1u64 << regs[index]) & ALL_WORK_MASK) != 0;
+            b.vector(space, regs[index], VectorMode::AsyncLoad, stage, index_dies)?;
             b.cached = None;
             memory = true;
+            used_wide |= ((15u64 << stage) & WIDE_WORK_MASK) != 0;
             for n in 0..4 {
                 regs[i + n] = stage + n as u8;
                 if last[i + n] != 0 {
-                    free &= !(1u64 << regs[i + n]);
+                    if stage == 4 {
+                        stage4_busy |= 1 << n;
+                    } else {
+                        free &= !(1u64 << regs[i + n]);
+                    }
                 }
             }
         }
         if regs[i] != 0 {
             if let Load(_, index, _) = op
                 && last[index] == i
-                && regs[index] < 55
             {
-                free |= 1u64 << regs[index];
+                release_reg(regs[index], &mut free, &mut stage4_busy);
             }
             continue;
         }
@@ -354,14 +510,14 @@ pub(super) fn compile(
         let dst = if op.effect() {
             0
         } else {
-            if free == 0 {
-                return Err(Error::InvalidRegister);
-            }
-            let reg = free.trailing_zeros() as u8;
+            let pending = b.pending.iter().fold(0u64, |m, &p| m | p);
+            let reg = alloc_scalar(free, pending).ok_or(Error::InvalidRegister)?;
             free &= !(1u64 << reg);
+            used_wide |= ((1u64 << reg) & WIDE_WORK_MASK) != 0;
             regs[i] = reg;
             reg
         };
+        b.live = live_user(free, stage4_busy);
         let r = |x: usize| regs[x];
         // The explicit slot-seven barrier itself drains all normal slots.
         if matches!(op, Store(..) | Image(..)) {
@@ -418,7 +574,9 @@ pub(super) fn compile(
             FMax(x, y) => b.alu(dst, Alu::FMax(r(x), r(y)))?,
             Load(space, index, lane) => {
                 if b.cached != Some((space, index)) {
-                    b.vector(space, r(index), false, 4)?;
+                    let index_dies =
+                        last[index] == i && ((1u64 << regs[index]) & ALL_WORK_MASK) != 0;
+                    b.vector(space, r(index), VectorMode::SyncLoad, 4, index_dies)?;
                     b.cached = Some((space, index));
                 }
                 b.mov(dst, 4 + lane)?;
@@ -431,22 +589,32 @@ pub(super) fn compile(
                 b.cached = None;
                 if !stage.is_multiple_of(4) || lanes != [stage, stage + 1, stage + 2, stage + 3] {
                     stage = 4;
-                    for (i, lane) in lanes.into_iter().enumerate() {
-                        b.mov(4 + i as u8, lane)?;
+                    b.live |= 0xf << 4;
+                    for (k, lane) in lanes.into_iter().enumerate() {
+                        b.mov(4 + k as u8, lane)?;
                     }
                 }
-                b.vector(space, r(index), true, stage)?;
+                // Terminal SSBO store ends the shader: only the store's address
+                // and staging quad need to survive past the flush.
+                if space == Space::Storage {
+                    b.live = (1u64 << r(index)) | (15u64 << stage);
+                }
+                let index_dies = last[index] == i && ((1u64 << regs[index]) & ALL_WORK_MASK) != 0;
+                b.vector(space, r(index), VectorMode::Store, stage, index_dies)?;
             }
             Image(v) => b.image(v.map(r), v.map(|id| unit_interval(ops, id)))?,
             Barrier => b.barrier()?,
         }
         for id in op.inputs() {
-            if last[id] == i && regs[id] < 55 {
-                free |= 1u64 << regs[id];
+            if last[id] == i {
+                release_reg(regs[id], &mut free, &mut stage4_busy);
             }
         }
     }
-    b.finish()
+    Ok(Program {
+        bytes: b.finish()?,
+        narrow: !used_wide,
+    })
 }
 
 #[cfg(test)]

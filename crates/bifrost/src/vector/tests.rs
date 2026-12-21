@@ -399,7 +399,7 @@ fn independent_vec4_reads_overlap_but_stores_and_barriers_retire_every_slot() {
         let stage = (h >> 18) & 63;
         if op == 0x61068 {
             assert_eq!(stage % 4, 0);
-            assert!((8..=48).contains(&stage));
+            assert!((4..=48).contains(&stage) || stage == 56);
             let slot = (h >> 32 & 7) as usize;
             assert_eq!(inflight[slot], 0);
             assert!(
@@ -444,4 +444,52 @@ fn same_address_peer_values_preserve_distinct_generations() {
     assert_eq!(loads.len(), 2);
     assert_ne!(loads[0].1 >> 18 & 63, loads[1].1 >> 18 & 63);
     assert_eq!(h.last().unwrap().1 >> 18 & 63, 4);
+}
+
+#[test]
+fn narrow_kernels_encode_32_regs_and_wide_kernels_fall_back_to_64_regs() {
+    let grid = Grid::new([1, 1], [4, 1]).unwrap();
+    // Narrow kernel: small live set fits in r0..15 | r48..63 -> 32-reg split file (2 << 12).
+    let narrow = Kernel::new(
+        [4, 1],
+        0,
+        &[
+            X,
+            Load(Storage, 0, 0),
+            Load(Storage, 0, 1),
+            Load(Storage, 0, 2),
+            Load(Storage, 0, 3),
+            FAdd(1, 2),
+            Store(Storage, 0, [5, 2, 3, 4]),
+        ],
+    )
+    .unwrap();
+    let job = narrow.plan(grid, 1, 1).unwrap().encode(launch()).unwrap();
+    assert_eq!(u32at(&job, 208), 2 << 12);
+    let _ = headers(&narrow);
+
+    // Wide kernel: 24 simultaneously live scalar values exceed the 21 narrow
+    // work registers and must fall back cleanly to 64-register mode (0 << 12).
+    let mut ops = vec![X];
+    let mut roots = Vec::new();
+    for offset in 0..8 {
+        let n = ops.len();
+        ops.extend([Literal(offset), Add(0, n)]);
+        let base = ops.len();
+        for lane in 0..4 {
+            ops.push(Load(Storage, n + 1, lane));
+        }
+        // Keep 3 lanes live per load -> 24 live scalars simultaneously.
+        roots.extend([base, base + 1, base + 2]);
+    }
+    let mut sum = roots[0];
+    for &src in &roots[1..] {
+        ops.push(FAdd(sum, src));
+        sum = ops.len() - 1;
+    }
+    ops.push(Store(Storage, 0, [sum; 4]));
+    let wide = Kernel::new([4, 1], 0, &ops).unwrap();
+    let job = wide.plan(grid, 1, 1).unwrap().encode(launch()).unwrap();
+    assert_eq!(u32at(&job, 208), 0);
+    let _ = headers(&wide);
 }

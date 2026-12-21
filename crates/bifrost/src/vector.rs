@@ -120,10 +120,16 @@ impl Op {
 }
 
 #[derive(Debug)]
+pub(super) struct Program {
+    bytes: Vec<u8>,
+    narrow: bool,
+}
+
+#[derive(Debug)]
 pub struct Kernel {
     ops: Vec<Op>,
-    code: Vec<u8>,
-    short: Option<Vec<u8>>,
+    code: Program,
+    short: Option<Program>,
     overwrite: Option<coverage::Affine>,
     local: [u32; 2],
     shared: u32,
@@ -149,6 +155,7 @@ pub struct Plan<'a> {
     grid: Grid,
     scratch: Scratch,
     code: &'a [u8],
+    narrow: bool,
     bytes: u64,
 }
 
@@ -209,7 +216,7 @@ impl Kernel {
             .any(|op| matches!(op,Op::Rem(_,d) if !d.is_power_of_two()))
         {
             let candidate = emit::compile(local, clear, ops, &last, true)?;
-            (candidate.len() < code.len()).then_some(candidate)
+            (candidate.bytes.len() < code.bytes.len()).then_some(candidate)
         } else {
             None
         };
@@ -226,7 +233,7 @@ impl Kernel {
         })
     }
     pub fn code(&self) -> &[u8] {
-        &self.code
+        &self.code.bytes
     }
     pub fn input_words(&self) -> usize {
         self.inputs
@@ -290,8 +297,8 @@ impl Kernel {
         resident_per_core: u32,
     ) -> Result<Plan<'_>, Error> {
         let (bytes, short) = self.bounds(grid)?;
-        let code = if short {
-            self.short.as_deref().unwrap_or(&self.code)
+        let prog = if short {
+            self.short.as_ref().unwrap_or(&self.code)
         } else {
             &self.code
         };
@@ -307,7 +314,8 @@ impl Kernel {
         let scratch = Scratch::plan(shader_present, 1, 0, wls)?;
         Ok(Plan {
             kernel: self,
-            code,
+            code: &prog.bytes,
+            narrow: prog.narrow,
             grid,
             scratch,
             bytes,
@@ -378,12 +386,14 @@ impl<'a> Plan<'a> {
             }
         }
         self.grid.encode(&mut job);
-        // Full register file, packed local XY in r55 and global XY in r60/61.
-        word(
-            &mut job,
-            208,
-            if self.wls_bytes() != 0 { 1 << 11 } else { 0 },
-        );
+        // Prefer 32-register split file (r0..15 | r48..63) for full thread
+        // occupancy on WLS-free kernels when no wide register (r16..47) was
+        // allocated. Keep 64-register mode for WLS/barrier kernels so doubling
+        // concurrent workgroups does not thrash Mali-G31's L2 cache on
+        // shared-memory / cross-workgroup gathers.
+        let wls = if self.wls_bytes() != 0 { 1 << 11 } else { 0 };
+        let regs = if self.narrow && wls == 0 { 2 << 12 } else { 0 };
+        word(&mut job, 208, regs | wls);
         job[240] |= 1 << 7;
         job[256..288].copy_from_slice(&scratch);
         Ok(job)

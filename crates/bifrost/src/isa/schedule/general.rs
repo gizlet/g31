@@ -76,6 +76,7 @@ enum AluKind {
     FSelect,
     FCondSelect(FloatCmp),
     ClampIndex,
+    USelectLt,
     FAdd,
     FSub,
     FAddV2F16,
@@ -119,6 +120,7 @@ impl AluKind {
             | FSelect
             | FCondSelect(_)
             | ClampIndex
+            | USelectLt
             | FAddLScale
             | LaneId => Pipe::FmaOnly,
             FAdd | FSub | FAddV2F16 | FAbs | Move | Floor | RoundEven | FrexpeLog | IAdd => {
@@ -185,6 +187,7 @@ impl AluKind {
                 | FSelect
                 | FCondSelect(_)
                 | ClampIndex
+                | USelectLt
         )
     }
 
@@ -213,6 +216,7 @@ impl AluKind {
                 | FSelect
                 | FCondSelect(_)
                 | ClampIndex
+                | USelectLt
                 | FAddLScale
         )
     }
@@ -2264,6 +2268,7 @@ fn pack_tuple_bits(
                     0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (s3 << 9)
                 }
                 AluKind::ClampIndex => 0x2e7000 | s0 | (s1 << 3) | (3 << 6) | (s0 << 9),
+                AluKind::USelectLt => 0x2e7000 | s0 | (s1 << 3) | (s2 << 6) | (s0 << 9),
                 AluKind::LaneId => 0x70196c,
                 _ => return None,
             }

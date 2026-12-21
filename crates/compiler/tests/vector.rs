@@ -236,3 +236,116 @@ fn spirv_rejects_stale_layouts_invalid_barriers_and_unsupported_control_flow() {
         assert!(compile(&code, "main", &[]).is_err());
     }
 }
+
+#[test]
+fn compute_ssbo_stage1_and_stage2_fit_in_32_regs_and_pack_clauses() {
+    use g31_bifrost::{
+        image::{Span, Target},
+        vector::Launch,
+    };
+    const CS1: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+precision highp image2D;
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+uniform vec4 uParams;
+layout(std430, binding = 1) buffer BufA { vec4 a[]; };
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    float t = (float(gx) + 0.5) / 640.0;
+    float s = (float(gy) + 0.5) / 480.0;
+    a[gy * 640u + gx] = vec4(t * t * (3.0 - 2.0 * t), 4.0 * s * (1.0 - s), 0.5 * (t + s) + uParams.x, 1.0);
+}"#;
+    const CS2: &str = r#"#version 310 es
+precision highp float;
+precision highp int;
+precision highp image2D;
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+layout(std430, binding = 1) readonly buffer BufA { vec4 a[]; };
+layout(rgba8, binding = 2) writeonly uniform image2D uOut;
+shared vec4 tile[64];
+void main() {
+    uint gx = gl_GlobalInvocationID.x;
+    uint gy = gl_GlobalInvocationID.y;
+    uint lx = gl_LocalInvocationID.x;
+    uint ly = gl_LocalInvocationID.y;
+    vec4 self_ = a[gy * 640u + gx];
+    tile[ly * 8u + lx] = self_;
+    memoryBarrierShared();
+    barrier();
+    vec4 nb = tile[(ly ^ 1u) * 8u + (lx ^ 1u)];
+    vec4 n1 = a[gy * 640u + (gx + 13u) % 640u];
+    vec4 n2 = a[((gy + 11u) % 480u) * 640u + gx];
+    vec4 n3 = a[((gy + 473u) % 480u) * 640u + (gx + 611u) % 640u];
+    vec4 o = self_ * 0.4 + n1 * 0.2 + n2 * 0.2 + n3 * 0.1 + nb * 0.1;
+    imageStore(uOut, ivec2(int(gx), int(gy)), vec4(clamp(o.rgb, 0.0, 1.0), 1.0));
+}"#;
+    fn count_clauses(bytes: &[u8]) -> usize {
+        let mut n = 0;
+        let mut i = 0;
+        let end = bytes.len() - g31_bifrost::isa::PREFETCH_PADDING;
+        while i < end {
+            n += 1;
+            loop {
+                let tag = bytes[i];
+                i += 16;
+                if tag & 0xc0 == 0x40 && tag & 0xf8 != 0x60 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(i, end);
+        n
+    }
+    let grid = Grid::new([80, 60], [8, 8]).unwrap();
+    let m1 = compile(CS1);
+    let p1 = m1.kernel.plan(grid, 1, 8).unwrap();
+    let words = [0u32; 4];
+    let j1 = p1
+        .encode(Launch {
+            job: 0x3000_0000,
+            code: 0x4000_0000,
+            storage: Span {
+                va: 0x5000_0000,
+                bytes: p1.storage_bytes(),
+            },
+            image: None,
+            wls: 0,
+            words: &words,
+        })
+        .unwrap();
+    let w208_1 = u32::from_le_bytes(j1[208..212].try_into().unwrap());
+    assert_eq!(w208_1, 2 << 12, "cs1 should use 32-reg full occupancy mode");
+    let c1 = count_clauses(p1.code());
+
+    let m2 = compile(CS2);
+    let p2 = m2.kernel.plan(grid, 1, 8).unwrap();
+    let j2 = p2
+        .encode(Launch {
+            job: 0x3000_0000,
+            code: 0x4000_0000,
+            storage: Span {
+                va: 0x5000_0000,
+                bytes: p2.storage_bytes(),
+            },
+            image: Some(Target {
+                gpu: 0x6000_0000,
+                bytes: 640 * 480 * 4,
+                stride: 640 * 4,
+                size: [640, 480],
+            }),
+            wls: 0x7000_0000,
+            words: &[],
+        })
+        .unwrap();
+    let w208_2 = u32::from_le_bytes(j2[208..212].try_into().unwrap());
+    assert_eq!(
+        w208_2,
+        1 << 11,
+        "cs2 uses WLS and keeps 64-reg mode to avoid L2 thrashing"
+    );
+    let c2 = count_clauses(p2.code());
+    assert!(c1 <= 4, "cs1 should pack tightly, got {c1} clauses");
+    assert!(c2 <= 22, "cs2 should pack tightly, got {c2} clauses");
+}

@@ -16,6 +16,65 @@ impl Window {
         self.0.push(inst);
         true
     }
+    pub(crate) fn try_append_bitwise_imm(
+        &mut self,
+        dst: u8,
+        src: u8,
+        op: Bitwise,
+        imm: u32,
+    ) -> bool {
+        if self.0.len() >= 64 || !is_work_reg(dst) || !is_work_reg(src) {
+            return false;
+        }
+        let z = Src::Reg(0);
+        self.0.push(AluInst {
+            dst,
+            kind: AluKind::Bitwise(op),
+            srcs: [Src::Reg(src), Src::Lit(imm), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        });
+        true
+    }
+    pub(crate) fn try_append_add_push(&mut self, dst: u8, src: u8, word: u8) -> bool {
+        if self.0.len() >= 64 || !is_work_reg(dst) || !is_work_reg(src) || word >= 64 {
+            return false;
+        }
+        let z = Src::Reg(0);
+        self.0.push(AluInst {
+            dst,
+            kind: AluKind::IAdd,
+            srcs: [Src::Reg(src), Src::Push(word), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        });
+        true
+    }
+    pub(crate) fn try_append_rem_step(&mut self, dst: u8, src: u8, n: u32) -> bool {
+        if self.0.len() + 2 > 64 || !is_work_reg(dst) || !is_work_reg(src) {
+            return false;
+        }
+        let z = Src::Reg(0);
+        self.0.push(AluInst {
+            dst: 1,
+            kind: AluKind::ISub,
+            srcs: [Src::Reg(src), Src::Lit(n), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        });
+        self.0.push(AluInst {
+            dst,
+            kind: AluKind::USelectLt,
+            srcs: [Src::Reg(src), Src::Lit(n), Src::Reg(1), z],
+            nsrcs: 3,
+            clamp: 0,
+            abs: 0,
+        });
+        true
+    }
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }
@@ -72,15 +131,27 @@ impl Window {
         }
         Self(ops)
     }
-    /// Replace the tail only when the complete packed version fits and
-    /// saves at least one quadword. The final header is always at the start
+    /// Replace the tail when the complete packed version saves bytes or reduces
+    /// clause count at equal byte size. The final header is always at the start
     /// of its first quadword, independent of tuple and constant counts.
-    pub(crate) fn pack(&mut self, code: &mut Vec<u8>, start: usize) -> Option<usize> {
+    pub(crate) fn pack(
+        &mut self,
+        code: &mut Vec<u8>,
+        start: usize,
+        live_out: u64,
+        original_clauses: usize,
+    ) -> Option<usize> {
+        let mut alu = std::mem::take(&mut self.0);
+        peephole_block(&mut alu, live_out);
+        if alu.is_empty() {
+            self.0 = alu;
+            return None;
+        }
         let block = Block {
             labels: Vec::new(),
-            alu: std::mem::take(&mut self.0),
+            alu,
             tail: None,
-            live_out: u64::MAX,
+            live_out,
         };
         let mut clauses = Vec::new();
         let scheduled = schedule_block(&block, &mut clauses);
@@ -88,6 +159,7 @@ impl Window {
         self.0.clear();
         scheduled.ok()?;
         let original = code.len().checked_sub(start)?;
+        let n_clauses = clauses.len();
         let mut candidate = Vec::with_capacity(original);
         let mut last = None;
         for c in clauses {
@@ -118,9 +190,12 @@ impl Window {
                 count,
                 &mut candidate,
             );
-            if candidate.len() >= original {
+            if candidate.len() > original {
                 return None;
             }
+        }
+        if candidate.len() == original && n_clauses >= original_clauses {
+            return None;
         }
         let last = last?;
         code.truncate(start);
@@ -158,7 +233,7 @@ mod tests {
             assert_eq!(op.srcs(), [Src::Reg(high), Src::Reg(low), Src::Lit(8)]);
         }
         let mut bytes = vec![0xa5; 400];
-        let last = w.pack(&mut bytes, 16).unwrap();
+        let last = w.pack(&mut bytes, 16, 1 << 4, 20).unwrap();
         assert_eq!(&bytes[..16], &[0xa5; 16]);
         assert!(last >= 16 && last < bytes.len() && bytes.len() < 400);
     }
