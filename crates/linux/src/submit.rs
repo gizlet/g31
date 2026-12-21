@@ -525,12 +525,22 @@ impl Fence {
 
     /// A timeout never consumes the fence or changes its state.
     pub fn wait(&self, timeout: Duration) -> io::Result<()> {
+        struct WaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::Release);
+            }
+        }
         let start = Instant::now();
         let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.status == Status::Active {
+        let _waiter = if guard.status == Status::Active {
+            self.0.render.waiters.fetch_add(1, Ordering::Acquire);
             self.0.audit_requested.store(true, Ordering::Release);
             self.0.render.wake_retire();
-        }
+            Some(WaiterGuard(&self.0.render.waiters))
+        } else {
+            None
+        };
         while guard.status == Status::Active {
             let remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
@@ -1510,7 +1520,42 @@ fn monotonic_ns() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
+const DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL: u32 = 1 << 0;
+
+/// Pin the low-frequency `g31-retire` thread to CPU 0 (the Panfrost IRQ core
+/// on RK3326) when the process starts with >= 4 allowed CPUs including CPU 0,
+/// strictly respecting any narrower `taskset` mask. Keeps `g31-retire` off the
+/// non-IRQ worker/GL cores while improving cache locality with GPU IRQ signals.
+#[cfg(target_os = "linux")]
+fn pin_retire_to_irq_cpu() {
+    // SAFETY: standard Linux sched_getaffinity/sched_setaffinity on stack cpu_set_t.
+    unsafe {
+        let mut mask: libc::cpu_set_t = std::mem::zeroed();
+        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut mask) != 0 {
+            return;
+        }
+        if !libc::CPU_ISSET(0, &mask) {
+            return;
+        }
+        let mut count = 0usize;
+        for cpu in 0..libc::CPU_SETSIZE as usize {
+            if libc::CPU_ISSET(cpu, &mask) {
+                count += 1;
+            }
+        }
+        if count < 4 {
+            return;
+        }
+        let mut irq_only: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut irq_only);
+        libc::CPU_SET(0, &mut irq_only);
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &irq_only);
+    }
+}
+
+#[cfg(target_os = "linux")]
 fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
+    pin_retire_to_irq_cpu();
     // SAFETY: epoll_create1(EPOLL_CLOEXEC) returns a valid fd or -1.
     let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     if ep_raw < 0 {
@@ -1539,6 +1584,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
 
     struct Slot {
         accepted: Accepted,
+        order: u64,
         registered: bool,
         in_dep_wait: bool,
     }
@@ -1550,6 +1596,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
     let mut live_count = 0usize;
     let mut streams_count = 0usize;
+    let mut next_order = 0u64;
     let mut fast_retire_count = 0u32;
 
     let ep_add = |epfd: &OwnedFd, fd: std::os::fd::RawFd, idx: usize| -> bool {
@@ -1576,6 +1623,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                   check: &mut Vec<usize>,
                   live_count: &mut usize,
                   streams_count: &mut usize,
+                  next_order: &mut u64,
                   epfd: &OwnedFd| {
         let idx = if let Some(i) = free.pop() {
             i
@@ -1584,11 +1632,14 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
             slots.push(None);
             i
         };
+        let order = *next_order;
+        *next_order = order.wrapping_add(1);
         *live_count += 1;
         if accepted.stream.is_some() {
             *streams_count += 1;
             slots[idx] = Some(Slot {
                 accepted,
+                order,
                 registered: false,
                 in_dep_wait: false,
             });
@@ -1616,6 +1667,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
         }
         slots[idx] = Some(Slot {
             accepted,
+            order,
             registered,
             in_dep_wait: false,
         });
@@ -1634,6 +1686,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 &mut check,
                 &mut live_count,
                 &mut streams_count,
+                &mut next_order,
                 &epfd,
             );
         }
@@ -1645,6 +1698,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 &mut check,
                 &mut live_count,
                 &mut streams_count,
+                &mut next_order,
                 &epfd,
             );
         }
@@ -1695,15 +1749,17 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
             continue;
         }
         // Fast path: when all active jobs are unexported local syncobjs on one
-        // render file and no streams are active, wait directly with one
-        // DRM_IOCTL_SYNCOBJ_WAIT (WAIT_ANY) and export sync_file + FILE_INFO
-        // only after signal (exact error propagation, zero epoll_ctl churn).
+        // render file and no streams are active, wait directly with
+        // DRM_IOCTL_SYNCOBJ_WAIT. When >= 3 jobs are queued and no caller is
+        // blocked in Fence::wait(), wait on the 3rd-oldest handle (up to 1 ms)
+        // and retire the batch with one WAIT_ALL(timeout=0) check, slashing
+        // per-pass wakeups and ioctl/lock churn.
         if streams_count == 0 {
-            let mut wait_handles = [0u32; 64];
-            let mut wait_idxs = [0usize; 64];
+            let mut wait_items = [(0u64, 0u32, 0usize); 64];
             let mut wait_count = 0usize;
             let mut render_fd: Option<&Arc<Render>> = None;
             let mut can_sync_wait = true;
+            let mut any_audit = false;
             for (idx, slot) in slots.iter().enumerate() {
                 let Some(s) = slot else { continue };
                 let Some(job) = s.accepted.job.as_ref() else {
@@ -1717,7 +1773,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                     || job.fence.0.deferred.load(Ordering::Acquire)
                     || job.fence.0.render.lost.load(Ordering::Acquire)
                     || (job.buffers.is_empty() && Arc::strong_count(&job.fence.0) == 1)
-                    || wait_count >= wait_handles.len()
+                    || wait_count >= wait_items.len()
                 {
                     can_sync_wait = false;
                     break;
@@ -1730,107 +1786,228 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 } else {
                     render_fd = Some(&job.fence.0.render);
                 }
-                wait_handles[wait_count] = job.fence.0.handle;
-                wait_idxs[wait_count] = idx;
+                if job.fence.0.audit_requested.load(Ordering::Acquire) {
+                    any_audit = true;
+                }
+                wait_items[wait_count] = (s.order, job.fence.0.handle, idx);
                 wait_count += 1;
             }
             if can_sync_wait && let Some(render) = render_fd {
-                let wait_start = monotonic_ns();
-                let deadline = wait_start.saturating_add(2_000_000) as i64;
-                let mut req = drm::SyncWait {
-                    handles: wait_handles.as_ptr() as u64,
-                    timeout_ns: deadline,
-                    count: wait_count as u32,
-                    flags: 0,
-                    ..Default::default()
-                };
-                match drm::SYNC_WAIT.call(&render.fd, &mut req) {
-                    Ok(()) => {
-                        let wait_elapsed_ns = monotonic_ns().saturating_sub(wait_start);
-                        let fast_window = !cfg!(any(test, debug_assertions))
-                            && wait_elapsed_ns < 20_000_000
-                            && !render.lost.load(Ordering::Acquire);
-                        let mut signaled = [0usize; 64];
-                        let mut signaled_rem = [0usize; 64];
-                        let mut signaled_len = 0usize;
-                        let pos = req.first_signaled as usize;
-                        if pos < wait_count {
-                            let first_idx = wait_idxs[pos];
-                            wait_count -= 1;
-                            wait_handles.swap(pos, wait_count);
-                            wait_idxs.swap(pos, wait_count);
-                            signaled[signaled_len] = first_idx;
-                            signaled_rem[signaled_len] = wait_count;
+                let caller_waiting = any_audit || render.waiters.load(Ordering::Acquire) > 0;
+                let batch_mode = wait_count >= 3
+                    && !caller_waiting
+                    && !cfg!(any(test, debug_assertions))
+                    && !render.lost.load(Ordering::Acquire);
+                let mut signaled = [0usize; 64];
+                let mut signaled_len = 0usize;
+                let mut wait_elapsed_ns = 0u64;
+                let mut fallback_all = false;
+                let mut check_lost = false;
+                if batch_mode {
+                    wait_items[..wait_count].sort_unstable_by_key(|&(ord, _, _)| ord);
+                    let target_handle = wait_items[2].1;
+                    let wait_start = monotonic_ns();
+                    let deadline = wait_start.saturating_add(1_000_000) as i64;
+                    let mut req = drm::SyncWait {
+                        handles: (&target_handle as *const u32) as u64,
+                        timeout_ns: deadline,
+                        count: 1,
+                        flags: 0,
+                        ..Default::default()
+                    };
+                    match drm::SYNC_WAIT.call(&render.fd, &mut req) {
+                        Ok(()) => {
+                            wait_elapsed_ns = monotonic_ns().saturating_sub(wait_start);
+                            signaled[signaled_len] = wait_items[2].2;
                             signaled_len += 1;
-                            // Drain any other already-signaled handles without blocking.
-                            while wait_count > 0 {
+                            let older = [wait_items[0].1, wait_items[1].1];
+                            let mut all_req = drm::SyncWait {
+                                handles: older.as_ptr() as u64,
+                                timeout_ns: 0,
+                                count: 2,
+                                flags: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
+                                ..Default::default()
+                            };
+                            if drm::SYNC_WAIT.call(&render.fd, &mut all_req).is_ok() {
+                                signaled[signaled_len] = wait_items[0].2;
+                                signaled[signaled_len + 1] = wait_items[1].2;
+                                signaled_len += 2;
+                            } else {
+                                // Out-of-order completion: non-blocking drain of any other ready handles.
+                                let mut rem_h = [0u32; 64];
+                                let mut rem_i = [0usize; 64];
+                                let mut rem_n = 0usize;
+                                for &(_, h, i) in &wait_items[..wait_count] {
+                                    if i != wait_items[2].2 {
+                                        rem_h[rem_n] = h;
+                                        rem_i[rem_n] = i;
+                                        rem_n += 1;
+                                    }
+                                }
+                                while rem_n > 0 {
+                                    let mut poll_req = drm::SyncWait {
+                                        handles: rem_h.as_ptr() as u64,
+                                        timeout_ns: 0,
+                                        count: rem_n as u32,
+                                        flags: 0,
+                                        ..Default::default()
+                                    };
+                                    if drm::SYNC_WAIT.call(&render.fd, &mut poll_req).is_ok() {
+                                        let p = poll_req.first_signaled as usize;
+                                        if p < rem_n {
+                                            signaled[signaled_len] = rem_i[p];
+                                            signaled_len += 1;
+                                            rem_n -= 1;
+                                            rem_h.swap(p, rem_n);
+                                            rem_i.swap(p, rem_n);
+                                            continue;
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e)
+                            if e.raw_os_error() == Some(libc::ETIME)
+                                || e.kind() == io::ErrorKind::Interrupted =>
+                        {
+                            wait_elapsed_ns = monotonic_ns().saturating_sub(wait_start);
+                            let mut rem_h = [0u32; 64];
+                            let mut rem_i = [0usize; 64];
+                            let mut rem_n = wait_count;
+                            for k in 0..wait_count {
+                                rem_h[k] = wait_items[k].1;
+                                rem_i[k] = wait_items[k].2;
+                            }
+                            while rem_n > 0 {
                                 let mut poll_req = drm::SyncWait {
-                                    handles: wait_handles.as_ptr() as u64,
+                                    handles: rem_h.as_ptr() as u64,
                                     timeout_ns: 0,
-                                    count: wait_count as u32,
+                                    count: rem_n as u32,
                                     flags: 0,
                                     ..Default::default()
                                 };
                                 if drm::SYNC_WAIT.call(&render.fd, &mut poll_req).is_ok() {
                                     let p = poll_req.first_signaled as usize;
-                                    if p < wait_count {
-                                        let next_idx = wait_idxs[p];
-                                        wait_count -= 1;
-                                        wait_handles.swap(p, wait_count);
-                                        wait_idxs.swap(p, wait_count);
-                                        signaled[signaled_len] = next_idx;
-                                        signaled_rem[signaled_len] = wait_count;
+                                    if p < rem_n {
+                                        signaled[signaled_len] = rem_i[p];
                                         signaled_len += 1;
+                                        rem_n -= 1;
+                                        rem_h.swap(p, rem_n);
+                                        rem_i.swap(p, rem_n);
                                         continue;
                                     }
                                 }
                                 break;
                             }
-                            for k in 0..signaled_len {
-                                let slot_idx = signaled[k];
-                                let remaining = signaled_rem[k];
-                                if fast_window
-                                    && remaining > 0
-                                    && (fast_retire_count & 15) != 15
-                                    && let Some(job) = slots[slot_idx]
-                                        .as_mut()
-                                        .and_then(|s| s.accepted.job.as_mut())
-                                    && job.fast_retire
-                                    && job.observed == Status::Active
-                                    && job.trace.is_none()
-                                    && job.leases.check.is_none()
-                                    && !job.fence.0.audit_requested.load(Ordering::Acquire)
-                                {
-                                    job.observed = Status::Success;
+                            if signaled_len == 0 {
+                                check_lost = true;
+                            }
+                        }
+                        Err(_) => {
+                            fallback_all = true;
+                        }
+                    }
+                } else {
+                    let mut wait_handles = [0u32; 64];
+                    let mut wait_idxs = [0usize; 64];
+                    for k in 0..wait_count {
+                        wait_handles[k] = wait_items[k].1;
+                        wait_idxs[k] = wait_items[k].2;
+                    }
+                    let wait_start = monotonic_ns();
+                    let deadline = wait_start.saturating_add(2_000_000) as i64;
+                    let mut req = drm::SyncWait {
+                        handles: wait_handles.as_ptr() as u64,
+                        timeout_ns: deadline,
+                        count: wait_count as u32,
+                        flags: 0,
+                        ..Default::default()
+                    };
+                    match drm::SYNC_WAIT.call(&render.fd, &mut req) {
+                        Ok(()) => {
+                            wait_elapsed_ns = monotonic_ns().saturating_sub(wait_start);
+                            let pos = req.first_signaled as usize;
+                            if pos < wait_count {
+                                let first_idx = wait_idxs[pos];
+                                let mut rem = wait_count - 1;
+                                wait_handles.swap(pos, rem);
+                                wait_idxs.swap(pos, rem);
+                                signaled[signaled_len] = first_idx;
+                                signaled_len += 1;
+                                // Drain any other already-signaled handles without blocking.
+                                while rem > 0 {
+                                    let mut poll_req = drm::SyncWait {
+                                        handles: wait_handles.as_ptr() as u64,
+                                        timeout_ns: 0,
+                                        count: rem as u32,
+                                        flags: 0,
+                                        ..Default::default()
+                                    };
+                                    if drm::SYNC_WAIT.call(&render.fd, &mut poll_req).is_ok() {
+                                        let p = poll_req.first_signaled as usize;
+                                        if p < rem {
+                                            signaled[signaled_len] = wait_idxs[p];
+                                            signaled_len += 1;
+                                            rem -= 1;
+                                            wait_handles.swap(p, rem);
+                                            wait_idxs.swap(p, rem);
+                                            continue;
+                                        }
+                                    }
+                                    break;
                                 }
-                                fast_retire_count = fast_retire_count.wrapping_add(1);
-                                check.push(slot_idx);
-                            }
-                        } else {
-                            check.extend_from_slice(&wait_idxs[..wait_count]);
-                        }
-                        continue;
-                    }
-                    Err(e)
-                        if e.raw_os_error() == Some(libc::ETIME)
-                            || e.kind() == io::ErrorKind::Interrupted =>
-                    {
-                        for &idx in &wait_idxs[..wait_count] {
-                            if let Some(j) =
-                                slots[idx].as_ref().and_then(|s| s.accepted.job.as_ref())
-                                && (j.fence.0.render.lost.load(Ordering::Acquire)
-                                    || (j.buffers.is_empty() && Arc::strong_count(&j.fence.0) == 1))
-                            {
-                                check.push(idx);
+                            } else {
+                                fallback_all = true;
                             }
                         }
-                        continue;
-                    }
-                    Err(_) => {
-                        check.extend_from_slice(&wait_idxs[..wait_count]);
-                        continue;
+                        Err(e)
+                            if e.raw_os_error() == Some(libc::ETIME)
+                                || e.kind() == io::ErrorKind::Interrupted =>
+                        {
+                            check_lost = true;
+                        }
+                        Err(_) => {
+                            fallback_all = true;
+                        }
                     }
                 }
+                let fast_window = !cfg!(any(test, debug_assertions))
+                    && wait_elapsed_ns < 20_000_000
+                    && !render.lost.load(Ordering::Acquire);
+                if signaled_len > 0 {
+                    for &slot_idx in &signaled[..signaled_len] {
+                        if fast_window
+                            && (fast_retire_count & 31) != 31
+                            && let Some(job) = slots[slot_idx]
+                                .as_mut()
+                                .and_then(|s| s.accepted.job.as_mut())
+                            && job.fast_retire
+                            && job.observed == Status::Active
+                            && job.trace.is_none()
+                            && job.leases.check.is_none()
+                            && !job.fence.0.audit_requested.load(Ordering::Acquire)
+                        {
+                            job.observed = Status::Success;
+                        }
+                        fast_retire_count = fast_retire_count.wrapping_add(1);
+                        check.push(slot_idx);
+                    }
+                } else if fallback_all {
+                    for &(_, _, idx) in &wait_items[..wait_count] {
+                        check.push(idx);
+                    }
+                } else if check_lost {
+                    for &(_, _, idx) in &wait_items[..wait_count] {
+                        if let Some(j) = slots[idx].as_ref().and_then(|s| s.accepted.job.as_ref())
+                            && (j.fence.0.render.lost.load(Ordering::Acquire)
+                                || (j.buffers.is_empty() && Arc::strong_count(&j.fence.0) == 1))
+                        {
+                            check.push(idx);
+                        }
+                    }
+                }
+                continue;
             }
         }
         // Mixed/fallback state (e.g. imported sync_file or stream alongside
@@ -1882,6 +2059,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 &mut check,
                 &mut live_count,
                 &mut streams_count,
+                &mut next_order,
                 &epfd,
             );
             arrived = true;
@@ -2941,6 +3119,7 @@ pub(crate) mod faults {
             linear_scratch: Default::default(),
             linear_pool: std::sync::OnceLock::new(),
             view_cache: Default::default(),
+            waiters: AtomicUsize::new(0),
             lost: Default::default(),
             workgroup: None,
             timestamp: None,

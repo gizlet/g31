@@ -797,3 +797,48 @@ fn seq_skip_guard_emits_skip_on_drop_when_unsent() {
     }
     assert!(rx.try_recv().is_err());
 }
+
+#[test]
+fn non_irq_cpus_excludes_cpu0_only_when_four_or_more_allowed() {
+    assert_eq!(non_irq_cpus(&[0, 1, 2, 3]), vec![1, 2, 3]);
+    assert_eq!(non_irq_cpus(&[0, 1, 2, 3, 4, 5]), vec![1, 2, 3, 4, 5]);
+    // Respect narrower taskset masks or masks already excluding CPU 0.
+    assert_eq!(non_irq_cpus(&[1, 2, 3]), vec![1, 2, 3]);
+    assert_eq!(non_irq_cpus(&[1, 2, 3, 4]), vec![1, 2, 3, 4]);
+    assert_eq!(non_irq_cpus(&[0, 1, 2]), vec![0, 1, 2]);
+    assert_eq!(non_irq_cpus(&[0]), vec![0]);
+    assert!(non_irq_cpus(&[]).is_empty());
+}
+
+#[test]
+fn recv_ioctl_msg_delivers_with_spin_and_handles_timeout_and_disconnect() {
+    let (tx, rx) = std::sync::mpsc::channel::<u32>();
+    // Immediate delivery when already queued.
+    tx.send(11).unwrap();
+    assert_eq!(recv_ioctl_msg(&rx, true, true, None), Ok(11));
+
+    // Delivery during adaptive spin window.
+    let tx_bg = tx.clone();
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_micros(50));
+        tx_bg.send(22).unwrap();
+    });
+    assert_eq!(
+        recv_ioctl_msg(&rx, true, true, Some(Duration::from_millis(50))),
+        Ok(22)
+    );
+    handle.join().unwrap();
+
+    // Clean timeout when idle and no message arrives.
+    assert_eq!(
+        recv_ioctl_msg(&rx, true, true, Some(Duration::from_micros(100))),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    );
+
+    // Clean disconnect when sender drops.
+    drop(tx);
+    assert_eq!(
+        recv_ioctl_msg(&rx, true, true, None),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+    );
+}

@@ -175,6 +175,10 @@ struct Render {
     linear_scratch: std::sync::Mutex<Option<Buffer>>,
     linear_pool: std::sync::OnceLock<BatchPool>,
     view_cache: std::sync::Mutex<Vec<(ViewKey, Buffer)>>,
+    /// Number of threads currently blocked inside `Fence::wait()` on this
+    /// render file; disables `g31-retire` batching so callers wake immediately.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    waiters: std::sync::atomic::AtomicUsize,
     lost: std::sync::atomic::AtomicBool,
 }
 
@@ -233,6 +237,7 @@ impl Device {
                         linear_scratch: Default::default(),
                         linear_pool: std::sync::OnceLock::new(),
                         view_cache: Default::default(),
+                        waiters: std::sync::atomic::AtomicUsize::new(0),
                         lost: Default::default(),
                     })
                 },

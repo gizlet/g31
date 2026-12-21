@@ -789,6 +789,97 @@ fn initial_allowed_cpus() -> Vec<usize> {
     Vec::new()
 }
 
+/// On systems with `>= 4` allowed CPUs including CPU 0, exclude CPU 0 (which
+/// handles Panfrost GPU & timer IRQs on RK3326) from submit/ioctl worker
+/// affinity while strictly respecting any narrower `taskset` mask.
+fn non_irq_cpus(allowed: &[usize]) -> Vec<usize> {
+    if allowed.len() >= 4 && allowed.contains(&0) {
+        allowed.iter().copied().filter(|&c| c != 0).collect()
+    } else {
+        allowed.to_vec()
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn set_thread_affinity(cpus: &[usize]) {
+    if cpus.is_empty() {
+        return;
+    }
+    // SAFETY: stack cpu_set_t populated from valid CPUs in initial affinity.
+    unsafe {
+        let mut set: libc::cpu_set_t = std::mem::zeroed();
+        libc::CPU_ZERO(&mut set);
+        for &c in cpus {
+            if c < libc::CPU_SETSIZE as usize {
+                libc::CPU_SET(c, &mut set);
+            }
+        }
+        let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_thread_affinity(_cpus: &[usize]) {}
+
+const IOCTL_SPIN_WINDOW: Duration = Duration::from_micros(200);
+const IOCTL_ACTIVE_WINDOW: Duration = Duration::from_millis(2);
+
+/// Receive the next message on `g31-ioctl`, briefly spinning when recently
+/// active on `>= 4`-CPU systems so consecutive passes avoid `futex_wait` /
+/// `cpuidle` L1 eviction, then falling back cleanly to blocking `recv` for 0%
+/// idle CPU usage.
+fn recv_ioctl_msg<T>(
+    rx: &std::sync::mpsc::Receiver<T>,
+    can_spin: bool,
+    recently_active: bool,
+    timeout: Option<Duration>,
+) -> std::result::Result<T, std::sync::mpsc::RecvTimeoutError> {
+    match rx.try_recv() {
+        Ok(msg) => return Ok(msg),
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty) => {}
+    }
+    let spin_start = if can_spin && recently_active {
+        let spin_limit = timeout.map_or(IOCTL_SPIN_WINDOW, |t| t.min(IOCTL_SPIN_WINDOW));
+        let start = std::time::Instant::now();
+        let mut polls = 0u32;
+        loop {
+            for _ in 0..16 {
+                std::hint::spin_loop();
+            }
+            match rx.try_recv() {
+                Ok(msg) => return Ok(msg),
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+            polls = polls.wrapping_add(1);
+            if (polls & 7) == 0 && start.elapsed() >= spin_limit {
+                break;
+            }
+        }
+        Some(start)
+    } else {
+        None
+    };
+    match timeout {
+        Some(t) => {
+            let rem = spin_start.map_or(t, |s| t.saturating_sub(s.elapsed()));
+            if rem.is_zero() {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            } else {
+                rx.recv_timeout(rem)
+            }
+        }
+        None => rx
+            .recv()
+            .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+    }
+}
+
 /// Rate-limited worker affinity guard: keeps submit workers off the GL main
 /// thread's CPU once the process has observed heavy multi-draw passes or
 /// server waits (e.g. multi-threaded games/emulators like PPSSPP), while
@@ -1469,12 +1560,19 @@ fn complete_fbo_work(
 fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
     let (tx, rx) = std::sync::mpsc::channel::<IoctlMsg>();
     let allowed = initial_allowed_cpus();
+    let worker_cpus = non_irq_cpus(&allowed);
+    let exclude_irq = worker_cpus.len() < allowed.len();
+    let can_spin = allowed.len() >= 4;
     std::thread::Builder::new()
         .name("g31-ioctl".into())
         .spawn(move || {
+            if exclude_irq {
+                set_thread_affinity(&worker_cpus);
+            }
             let mut last_avoid = -1i32;
             let mut last_check = std::time::Instant::now();
             let mut jobs = 0u32;
+            let mut last_work: Option<std::time::Instant> = None;
             let mut queue: OrderedQueue<IoctlMsg> = OrderedQueue::new();
             let mut disconnected = false;
             loop {
@@ -1487,7 +1585,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                     queue.push(seq, msg);
                 }
                 if let Some(item) = queue.pop_next(ioctl_msg_ready, false) {
-                    maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &allowed);
+                    maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &worker_cpus);
                     match item {
                         IoctlMsg::Fast { job, .. } => {
                             let FastIoctlJob {
@@ -1497,10 +1595,12 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                             } = *job;
                             let res = finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
                             complete_fbo_work(*work, res);
+                            last_work = Some(std::time::Instant::now());
                         }
                         IoctlMsg::Fallback { work, .. } => {
                             let res = execute_fbo_work(&work);
                             complete_fbo_work(*work, res);
+                            last_work = Some(std::time::Instant::now());
                         }
                         IoctlMsg::Skip { .. } => {}
                     }
@@ -1529,8 +1629,14 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                     }
                     return;
                 }
+                let recently_active = last_work.is_some_and(|t| t.elapsed() < IOCTL_ACTIVE_WINDOW);
                 if queue.has_head() {
-                    match rx.recv_timeout(Duration::from_micros(200)) {
+                    match recv_ioctl_msg(
+                        &rx,
+                        can_spin,
+                        recently_active,
+                        Some(Duration::from_micros(200)),
+                    ) {
                         Ok(msg) => {
                             let seq = match &msg {
                                 IoctlMsg::Fast { seq, .. }
@@ -1545,7 +1651,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                     &mut last_avoid,
                                     &mut last_check,
                                     &mut jobs,
-                                    &allowed,
+                                    &worker_cpus,
                                 );
                                 match item {
                                     IoctlMsg::Fast { job, .. } => {
@@ -1557,10 +1663,12 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                         let res = finish_fast_fbo_work(&work, prepared)
                                             .map(|f| (f, images));
                                         complete_fbo_work(*work, res);
+                                        last_work = Some(std::time::Instant::now());
                                     }
                                     IoctlMsg::Fallback { work, .. } => {
                                         let res = execute_fbo_work(&work);
                                         complete_fbo_work(*work, res);
+                                        last_work = Some(std::time::Instant::now());
                                     }
                                     IoctlMsg::Skip { .. } => {}
                                 }
@@ -1571,7 +1679,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                         }
                     }
                 } else {
-                    match rx.recv() {
+                    match recv_ioctl_msg(&rx, can_spin, recently_active, None) {
                         Ok(msg) => {
                             let seq = match &msg {
                                 IoctlMsg::Fast { seq, .. }
@@ -2247,6 +2355,10 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
         .name(name.into())
         .spawn(move || {
             let allowed = initial_allowed_cpus();
+            let worker_cpus = non_irq_cpus(&allowed);
+            if worker_cpus.len() < allowed.len() {
+                set_thread_affinity(&worker_cpus);
+            }
             let mut last_avoid = -1i32;
             let mut last_check = std::time::Instant::now();
             let mut jobs = 0u32;
@@ -2265,7 +2377,12 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         continue;
                     }
                     WorkerMsg::SubmitMrt(work) => {
-                        maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &allowed);
+                        maybe_avoid_gl_cpu(
+                            &mut last_avoid,
+                            &mut last_check,
+                            &mut jobs,
+                            &worker_cpus,
+                        );
                         let work = *work;
                         match execute_mrt_work(&work) {
                             Ok((fence, reads)) => {
@@ -2320,7 +2437,12 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         continue;
                     }
                     WorkerMsg::Submit(work) => {
-                        maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &allowed);
+                        maybe_avoid_gl_cpu(
+                            &mut last_avoid,
+                            &mut last_check,
+                            &mut jobs,
+                            &worker_cpus,
+                        );
                         let seq = work.ioctl_seq;
                         if let Some(ioctl_tx) = ioctl_worker() {
                             let mut guard = SeqSkipGuard {
