@@ -738,6 +738,7 @@ impl<'a> GenEmitter<'a> {
                     let snap_rem_uses = self.rem_uses.clone();
                     let snap_lookup_done = self.lookup_done;
                     let snap_var_done = self.var_done;
+                    let snap_attr_done = self.attr_done;
                     let snap_point_coord = self.point_coord_loaded;
                     let snap_tile_loaded = self.tile_loaded;
                     let snap_reserved = self.reserved_mask;
@@ -758,6 +759,7 @@ impl<'a> GenEmitter<'a> {
                     self.rem_uses = snap_rem_uses;
                     self.lookup_done = snap_lookup_done;
                     self.var_done = snap_var_done;
+                    self.attr_done = snap_attr_done;
                     self.point_coord_loaded = snap_point_coord;
                     self.tile_loaded = snap_tile_loaded;
                     self.reserved_mask = snap_reserved | live_after_mask;
@@ -956,6 +958,107 @@ impl<'a> GenEmitter<'a> {
                 }
             }
         }
+        // In vertex shaders (outside loops), lower heavy single-sided `FSelect`
+        // groups (one arm <= 3 exclusive ops, the other >= 18 exclusive ALU ops,
+        // e.g. optional grass sway or per-vertex lamp lighting) to `BRANCHZ` so
+        // untaken warps skip the heavy body completely in both IDVS stages.
+        if pivot.is_none()
+            && self.shader.stage == Stage::Vertex
+            && !self.in_loop
+            && !self.wide_regs
+            && self.shader.fast_opt
+        {
+            let mut seen_vs_conds: Vec<usize> = Vec::new();
+            for i in 0..n {
+                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    continue;
+                }
+                let Expr::FSelect { cond, .. } = self.shader.nodes[i] else {
+                    continue;
+                };
+                if seen_vs_conds.contains(&cond) {
+                    continue;
+                }
+                seen_vs_conds.push(cond);
+                let mut g = Vec::new();
+                let mut total_stage_selects = 0usize;
+                for j in 0..n {
+                    if self.live_nodes[j]
+                        && self.node_reg[j].is_none()
+                        && self.rem_uses[j] > 0
+                        && matches!(self.shader.nodes[j], Expr::FSelect { cond: c, .. } if c == cond)
+                    {
+                        total_stage_selects += 1;
+                        if need[j] {
+                            g.push(j);
+                        }
+                    }
+                }
+                // Only split when the current phase covers every live select on `cond`
+                // (avoiding duplicating a shared heavy arm across separate VS output phases).
+                if g.is_empty() || g.len() > 4 || g.len() != total_stage_selects {
+                    continue;
+                }
+                let mut in_g = vec![false; n];
+                for &id in &g {
+                    in_g[id] = true;
+                }
+                let mut ry = vec![false; n];
+                let mut rn = vec![false; n];
+                for &id in &g {
+                    if let Expr::FSelect { yes, no, .. } = self.shader.nodes[id] {
+                        ry[yes] = true;
+                        rn[no] = true;
+                    }
+                }
+                for r in [&mut ry, &mut rn] {
+                    for k in (0..n).rev() {
+                        if r[k] && self.node_reg[k].is_none() {
+                            for s in self.shader.nodes[k].sources() {
+                                if self.node_reg[s].is_none() {
+                                    r[s] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Do not split if `cond` itself depends on an arm (impossible in SSA)
+                // or if another unmaterialized `FSelect` sits inside the heavy arm
+                // before it has had a chance to split? No, forward order handles inner first.
+                let mut out_need = vec![false; n];
+                for &t in targets {
+                    if t < n && !in_g[t] && self.node_reg[t].is_none() {
+                        out_need[t] = true;
+                    }
+                }
+                for k in (0..n).rev() {
+                    if out_need[k] && self.node_reg[k].is_none() {
+                        for s in self.shader.nodes[k].sources() {
+                            if !in_g[s] && self.node_reg[s].is_none() {
+                                out_need[s] = true;
+                            }
+                        }
+                    }
+                }
+                let count_excl = |a: &[bool], b: &[bool]| -> usize {
+                    (0..n)
+                        .filter(|&k| {
+                            a[k] && !b[k]
+                                && !out_need[k]
+                                && self.node_reg[k].is_none()
+                                && !self.is_remat(self.shader.nodes[k])
+                                && !matches!(self.shader.nodes[k], Expr::Input(..))
+                        })
+                        .count()
+                };
+                let cy = count_excl(&ry, &rn);
+                let cn = count_excl(&rn, &ry);
+                if (cy >= 18 && cn <= 3) || (cn >= 18 && cy <= 3) {
+                    pivot = Some((g[0], cond, false));
+                    break;
+                }
+            }
+        }
         // Inside loops, also short-circuit `FSelect` with one cheap side (<= 2 ops)
         // and one heavy exclusive ALU side (>= 6 ops, e.g. `c_mid && (i % 3 == cell_mod3)`).
         if pivot.is_none() && self.in_loop {
@@ -1137,8 +1240,10 @@ impl<'a> GenEmitter<'a> {
         }
         let mut hoist = Vec::new();
         for i in 0..n {
-            if reach_y[i]
-                && reach_n[i]
+            let shared_arms = reach_y[i] && reach_n[i];
+            let shared_vs_out =
+                self.shader.stage == Stage::Vertex && (reach_y[i] || reach_n[i]) && outside_need[i];
+            if (shared_arms || shared_vs_out)
                 && lks[i] == 0
                 && self.node_reg[i].is_none()
                 && !self.is_remat(self.shader.nodes[i])
@@ -1172,6 +1277,7 @@ impl<'a> GenEmitter<'a> {
             if let Some(u) = self.owner[usize::from(r)]
                 && (u == TEMP_SENTINEL
                     || outside_need[u]
+                    || (self.shader.stage == Stage::Vertex && self.rem_uses[u] > 0)
                     || (self.reserved_mask & (1u64 << r)) != 0)
             {
                 live_after_mask |= 1u64 << r;
@@ -1193,6 +1299,7 @@ impl<'a> GenEmitter<'a> {
 
         let pre_owner = self.owner;
         let pre_node_reg = self.node_reg.clone();
+        let pre_rem_uses = (self.shader.stage == Stage::Vertex).then(|| self.rem_uses.clone());
         let pre_reserved = self.reserved_mask;
         let pre_var_done = self.var_done;
         let pre_attr_done = self.attr_done;
@@ -1206,6 +1313,9 @@ impl<'a> GenEmitter<'a> {
         self.emit(Op::Label(l_join))?;
 
         self.reserved_mask = pre_reserved;
+        if let Some(rem) = pre_rem_uses {
+            self.rem_uses = rem;
+        }
         self.var_done = pre_var_done;
         self.attr_done = pre_attr_done;
         self.point_coord_loaded = pre_point_coord;
@@ -1221,6 +1331,20 @@ impl<'a> GenEmitter<'a> {
                 self.owner[usize::from(r)] = Some(u);
                 if u != TEMP_SENTINEL {
                     self.node_reg[u] = pre_node_reg[u];
+                }
+            }
+        }
+        if self.shader.stage == Stage::Vertex {
+            for (idx, &node) in self.shader.nodes.iter().enumerate() {
+                if self.rem_uses[idx] > 0
+                    && self.node_reg[idx].is_none()
+                    && let Expr::Input(_, slot) = node
+                    && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+                {
+                    let a = usize::from(slot - ATTRIBUTE_BASE) / 4;
+                    if a < self.attr_done.len() {
+                        self.attr_done[a] = false;
+                    }
                 }
             }
         }
@@ -1471,52 +1595,56 @@ impl<'a> GenEmitter<'a> {
     // TEXS_2D. Otherwise preload the next smooth varying directly.
     fn preload_second(&mut self) -> Result<u16> {
         use g31_bifrost::raster::FragmentConfig;
-        let [lk] = self.shader.lookups.as_slice() else {
-            return Ok(0);
-        };
-        if self.wide_regs
-            || !self.shader.fast_opt
-            || self.tex_skip_mask != 1
-            || self.lookup_unit[0] != Some(0)
-            || !matches!(
-                lk.kind,
-                lookups::LookupKind::Sample2D | lookups::LookupKind::Bias { .. }
-            )
-        {
+        if self.wide_regs || !self.shader.fast_opt {
             return Ok(0);
         }
-        let [u, v] = lk.uv;
-        if lk.kind == lookups::LookupKind::Sample2D
-            && let Expr::Input(Type::F32, x) = self.shader.nodes[u]
-            && (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&x)
-            && (x - GENERAL_VARYING_BASE).is_multiple_of(4)
-            && self.shader.nodes[v] == Expr::Input(Type::F32, x + 1)
-            && self.rem_uses[u] == 1
-            && self.rem_uses[v] == 1
-            && let Some((slot, 0)) = self.var_loc[usize::from(x - GENERAL_VARYING_BASE) / 4]
-            && slot != 0
-            && !self.var_slot_flat[usize::from(slot)]
-        {
-            self.lookup_done[0] = true;
-            self.dec_use(u);
-            self.dec_use(v);
-            self.bind_lookup_lanes(0, 4);
-            self.pending_tex_dead[0] = 0;
-            // Start a remaining color interpolation before the first ALU
-            // operation that reads one of the preloaded results.
-            if slot > 1 && !self.var_slot_flat[1] {
-                self.emit_varying_slot(1, 0, 1)?;
+        if let [lk] = self.shader.lookups.as_slice() {
+            if self.tex_skip_mask != 1
+                || self.lookup_unit[0] != Some(0)
+                || !matches!(
+                    lk.kind,
+                    lookups::LookupKind::Sample2D | lookups::LookupKind::Bias { .. }
+                )
+            {
+                return Ok(0);
             }
-            return Ok(FragmentConfig::var_tex(slot, 0, false, true, false));
-        }
-        // When slot 0 already supplies both coordinates, TEX can issue in
-        // the first clause and the other LD_VAR can run while it is pending.
-        if self.node_reg[u].is_some() && self.node_reg[v].is_some() {
+            let [u, v] = lk.uv;
+            if lk.kind == lookups::LookupKind::Sample2D
+                && let Expr::Input(Type::F32, x) = self.shader.nodes[u]
+                && (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&x)
+                && (x - GENERAL_VARYING_BASE).is_multiple_of(4)
+                && self.shader.nodes[v] == Expr::Input(Type::F32, x + 1)
+                && self.rem_uses[u] == 1
+                && self.rem_uses[v] == 1
+                && let Some((slot, 0)) = self.var_loc[usize::from(x - GENERAL_VARYING_BASE) / 4]
+                && slot != 0
+                && !self.var_slot_flat[usize::from(slot)]
+            {
+                self.lookup_done[0] = true;
+                self.dec_use(u);
+                self.dec_use(v);
+                self.bind_lookup_lanes(0, 4);
+                self.pending_tex_dead[0] = 0;
+                // Start a remaining color interpolation before the first ALU
+                // operation that reads one of the preloaded results.
+                if slot > 1 && !self.var_slot_flat[1] {
+                    self.emit_varying_slot(1, 0, 1)?;
+                }
+                return Ok(FragmentConfig::var_tex(slot, 0, false, true, false));
+            }
+            // When slot 0 already supplies both coordinates, TEX can issue in
+            // the first clause and the other LD_VAR can run while it is pending.
+            if self.node_reg[u].is_some() && self.node_reg[v].is_some() {
+                return Ok(0);
+            }
+        } else if !self.shader.lookups.is_empty() {
             return Ok(0);
         }
         if !self.var_slot_flat[1] && self.var_loc.iter().flatten().any(|&(s, _)| s == 1) {
             let components = self.bind_varying_slot(1, 4);
-            return Ok(FragmentConfig::ld_var(1, false, components));
+            if components > 0 {
+                return Ok(FragmentConfig::ld_var(1, false, components));
+            }
         }
         Ok(0)
     }
@@ -1767,6 +1895,7 @@ impl<'a> GenEmitter<'a> {
                 });
             if ((self.shader.stage == Stage::Fragment
                 && (need_lookup.iter().any(|&b| b) || has_dyn_uload))
+                || (self.shader.stage == Stage::Vertex && self.shader.fast_opt)
                 || self.in_loop)
                 && self.try_emit_branching_selects(targets, &need)?
             {

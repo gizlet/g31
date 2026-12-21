@@ -1843,6 +1843,425 @@ fn run_pass(
     Some((b.nodes, b.lines))
 }
 
+fn is_safe_reassoc_factor(nodes: &[Expr], id: usize) -> bool {
+    match nodes[id] {
+        Expr::Literal(Type::F32, bits) => {
+            let v = f32::from_bits(bits);
+            v.is_finite()
+                && v != 0.0
+                && v != 1.0
+                && v != -1.0
+                && bits != SINCOS_BIAS.to_bits()
+                && (1e-10..=1e10).contains(&v.abs())
+        }
+        Expr::Literal(..) => false,
+        _ => true,
+    }
+}
+
+/// Reassociate one highest-savings pair `(a, b)` of factors across single-use
+/// `FMul` chains (`((x * a) * b)` and `Fma(x * a, b, c)` -> `x * (a * b)` /
+/// `Fma(x, a * b, c)`). Returns `None` once no pair yields positive savings.
+fn reassociate_shared_muls(
+    nodes: &[Expr],
+    lines: &[usize],
+    roots: &mut [usize],
+    max_nodes: usize,
+) -> Option<(Vec<Expr>, Vec<usize>)> {
+    use Expr::*;
+    let uses = count_uses(nodes, roots);
+    let mut existing_mul = std::collections::HashSet::<(usize, usize)>::new();
+    for &e in nodes {
+        if let FMul(a, b) = e {
+            existing_mul.insert((a.min(b), a.max(b)));
+        }
+    }
+    let mut counts = HashMap::<(usize, usize), usize>::new();
+    for &e in nodes {
+        let (lhs, rhs) = match e {
+            FMul(a, b) | Fma(a, b, _) | FNma(a, b, _) => (a, b),
+            _ => continue,
+        };
+        let mut seen = [(usize::MAX, usize::MAX); 4];
+        let mut nseen = 0usize;
+        for (inner, outer) in [(lhs, rhs), (rhs, lhs)] {
+            if uses[inner] != 1 {
+                continue;
+            }
+            let FMul(u, v) = nodes[inner] else {
+                continue;
+            };
+            if !is_safe_reassoc_factor(nodes, outer) {
+                continue;
+            }
+            for f in [u, v] {
+                if !is_safe_reassoc_factor(nodes, f) {
+                    continue;
+                }
+                if matches!(nodes[f], Literal(..)) && matches!(nodes[outer], Literal(..)) {
+                    continue;
+                }
+                let pair = (f.min(outer), f.max(outer));
+                if !seen[..nseen].contains(&pair) {
+                    seen[nseen] = pair;
+                    nseen += 1;
+                    *counts.entry(pair).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    let mut best: Option<((usize, usize), usize, bool, usize)> = None;
+    for (pair, count) in counts {
+        let exists = existing_mul.contains(&pair);
+        let gain = if exists {
+            count
+        } else {
+            count.saturating_sub(1)
+        };
+        if gain == 0 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((bp, bg, be, bc)) => {
+                (gain, exists, count, std::cmp::Reverse(pair)) > (bg, be, bc, std::cmp::Reverse(bp))
+            }
+        };
+        if better {
+            best = Some((pair, gain, exists, count));
+        }
+    }
+    let ((best_a, best_b), _, _, _) = best?;
+
+    let mut b = Builder::new(nodes.len().min(max_nodes), max_nodes)?;
+    let mut map = vec![0usize; nodes.len()];
+    let mut new_uses = Vec::new();
+    let mut changed = false;
+    for (i, &e) in nodes.iter().enumerate() {
+        let line = lines[i];
+        let mut rewritten = None;
+        let parts = match e {
+            FMul(a, c) => Some((a, c, None, false)),
+            Fma(a, c, acc) => Some((a, c, Some(acc), false)),
+            FNma(a, c, acc) => Some((a, c, Some(acc), true)),
+            _ => None,
+        };
+        if let Some((lhs, rhs, acc_opt, neg)) = parts {
+            for (inner, outer) in [(lhs, rhs), (rhs, lhs)] {
+                if uses[inner] != 1 {
+                    continue;
+                }
+                let FMul(u, v) = nodes[inner] else {
+                    continue;
+                };
+                let rem = if (u.min(outer), u.max(outer)) == (best_a, best_b) {
+                    Some(v)
+                } else if (v.min(outer), v.max(outer)) == (best_a, best_b) {
+                    Some(u)
+                } else {
+                    None
+                };
+                if let Some(rem_id) = rem {
+                    let prod = b.simplify(FMul(map[best_a], map[best_b]), line, &new_uses)?;
+                    let rebuilt = match (acc_opt, neg) {
+                        (None, _) => FMul(map[rem_id], prod),
+                        (Some(acc), false) => Fma(map[rem_id], prod, map[acc]),
+                        (Some(acc), true) => FNma(map[rem_id], prod, map[acc]),
+                    };
+                    rewritten = Some(b.simplify(rebuilt, line, &new_uses)?);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        let id = match rewritten {
+            Some(id) => id,
+            None => b.simplify(e.remap(&map), line, &new_uses)?,
+        };
+        map[i] = id;
+        if new_uses.len() <= b.nodes.len() {
+            new_uses.resize(b.nodes.len(), 0);
+        }
+        new_uses[id] = new_uses[id].saturating_add(uses[i]);
+    }
+    if !changed {
+        return None;
+    }
+    for r in roots.iter_mut() {
+        *r = map[*r];
+    }
+    Some((b.nodes, b.lines))
+}
+
+#[derive(Clone, Copy)]
+struct SumTerm {
+    neg: bool,
+    factors: [usize; 3],
+    len: usize,
+}
+
+fn push_mul_term(
+    nodes: &[Expr],
+    uses: &[u32],
+    neg: bool,
+    a: usize,
+    b: usize,
+    out: &mut Vec<SumTerm>,
+) {
+    if out.len() >= 32 {
+        return;
+    }
+    if uses[a] == 1
+        && let Expr::FMul(a1, a2) = nodes[a]
+    {
+        out.push(SumTerm {
+            neg,
+            factors: [a1, a2, b],
+            len: 3,
+        });
+    } else if uses[b] == 1
+        && let Expr::FMul(b1, b2) = nodes[b]
+    {
+        out.push(SumTerm {
+            neg,
+            factors: [a, b1, b2],
+            len: 3,
+        });
+    } else {
+        out.push(SumTerm {
+            neg,
+            factors: [a, b, 0],
+            len: 2,
+        });
+    }
+}
+
+fn flatten_sum(
+    nodes: &[Expr],
+    uses: &[u32],
+    id: usize,
+    neg: bool,
+    is_root: bool,
+    out: &mut Vec<SumTerm>,
+) -> bool {
+    if out.len() >= 32 {
+        return false;
+    }
+    if !is_root && uses[id] != 1 {
+        out.push(SumTerm {
+            neg,
+            factors: [id, 0, 0],
+            len: 1,
+        });
+        return true;
+    }
+    match nodes[id] {
+        Expr::FAdd(a, b) => {
+            flatten_sum(nodes, uses, a, neg, false, out)
+                && flatten_sum(nodes, uses, b, neg, false, out)
+        }
+        Expr::FSub(a, b) => {
+            flatten_sum(nodes, uses, a, neg, false, out)
+                && flatten_sum(nodes, uses, b, !neg, false, out)
+        }
+        Expr::Fma(a, b, c) => {
+            push_mul_term(nodes, uses, neg, a, b, out);
+            flatten_sum(nodes, uses, c, neg, false, out)
+        }
+        Expr::FNma(a, b, c) => {
+            push_mul_term(nodes, uses, !neg, a, b, out);
+            flatten_sum(nodes, uses, c, neg, false, out)
+        }
+        Expr::FMul(a, b) if uses[id] == 1 => {
+            push_mul_term(nodes, uses, neg, a, b, out);
+            true
+        }
+        _ => {
+            out.push(SumTerm {
+                neg,
+                factors: [id, 0, 0],
+                len: 1,
+            });
+            true
+        }
+    }
+}
+
+fn build_signed_sum(
+    b: &mut Builder,
+    terms: &[(bool, usize)],
+    line: usize,
+    new_uses: &[u32],
+) -> Option<usize> {
+    let mut pos: Vec<usize> = Vec::new();
+    let mut neg: Vec<usize> = Vec::new();
+    for &(is_neg, val) in terms {
+        if is_neg {
+            neg.push(val);
+        } else {
+            pos.push(val);
+        }
+    }
+    if pos.is_empty() {
+        let mut acc = *neg.first()?;
+        for &v in &neg[1..] {
+            acc = b.simplify(Expr::FAdd(acc, v), line, new_uses)?;
+        }
+        let zero = b.lit(0.0, line)?;
+        return b.simplify(Expr::FSub(zero, acc), line, new_uses);
+    }
+    let mut acc = pos[0];
+    for &v in &pos[1..] {
+        acc = b.simplify(Expr::FAdd(acc, v), line, new_uses)?;
+    }
+    for &v in &neg {
+        acc = b.simplify(Expr::FSub(acc, v), line, new_uses)?;
+    }
+    Some(acc)
+}
+
+/// Factor a common non-literal multiplier `f` out of 2+ single-use product terms
+/// inside maximal sum trees (`dot(n, v * inv)` -> `dot(n, v) * inv`,
+/// `base * light + base * lamp + base * em` -> `base * (light + lamp + em)`).
+fn factor_common_sum_mul(
+    nodes: &[Expr],
+    lines: &[usize],
+    roots: &mut [usize],
+    max_nodes: usize,
+) -> Option<(Vec<Expr>, Vec<usize>)> {
+    use Expr::*;
+    let uses = count_uses(nodes, roots);
+    let mut is_root_vec = vec![false; nodes.len()];
+    for &r in roots.iter() {
+        if r < is_root_vec.len() {
+            is_root_vec[r] = true;
+        }
+    }
+    let mut consumed_by_sum = vec![false; nodes.len()];
+    for &e in nodes {
+        match e {
+            FAdd(a, b) | FSub(a, b) => {
+                consumed_by_sum[a] = true;
+                consumed_by_sum[b] = true;
+            }
+            Fma(_, _, c) | FNma(_, _, c) => {
+                consumed_by_sum[c] = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut plans = HashMap::<usize, (usize, Vec<SumTerm>)>::new();
+    for (i, &e) in nodes.iter().enumerate() {
+        if !matches!(e, FAdd(..) | FSub(..) | Fma(..) | FNma(..)) {
+            continue;
+        }
+        let maximal = uses[i] > 1 || is_root_vec[i] || !consumed_by_sum[i];
+        if !maximal {
+            continue;
+        }
+        let mut terms = Vec::new();
+        if !flatten_sum(nodes, &uses, i, false, true, &mut terms) || terms.len() < 2 {
+            continue;
+        }
+        let mut fcounts = HashMap::<usize, usize>::new();
+        for t in &terms {
+            if t.len < 2 {
+                continue;
+            }
+            let mut seen = [usize::MAX; 3];
+            let mut nseen = 0usize;
+            for &f in &t.factors[..t.len] {
+                if matches!(nodes[f], Literal(..)) || seen[..nseen].contains(&f) {
+                    continue;
+                }
+                seen[nseen] = f;
+                nseen += 1;
+                *fcounts.entry(f).or_default() += 1;
+            }
+        }
+        let best_f = fcounts
+            .into_iter()
+            .filter(|&(_, c)| c >= 2)
+            .max_by_key(|&(f, c)| (c, std::cmp::Reverse(f)))
+            .map(|(f, _)| f);
+        if let Some(f) = best_f {
+            plans.insert(i, (f, terms));
+        }
+    }
+
+    if plans.is_empty() {
+        return None;
+    }
+
+    let mut b = Builder::new(nodes.len().min(max_nodes), max_nodes)?;
+    let mut map = vec![0usize; nodes.len()];
+    let mut new_uses = Vec::new();
+    for (i, &e) in nodes.iter().enumerate() {
+        let line = lines[i];
+        let id = if let Some((f, terms)) = plans.get(&i) {
+            let mut with_f: Vec<(bool, usize)> = Vec::new();
+            let mut without_f: Vec<(bool, usize)> = Vec::new();
+            for t in terms {
+                if t.len >= 2
+                    && let Some(pos) = t.factors[..t.len].iter().position(|&x| x == *f)
+                {
+                    let mut rem = [0usize; 2];
+                    let mut rlen = 0usize;
+                    for (k, &x) in t.factors[..t.len].iter().enumerate() {
+                        if k != pos {
+                            rem[rlen] = map[x];
+                            rlen += 1;
+                        }
+                    }
+                    let val = if rlen == 1 {
+                        rem[0]
+                    } else {
+                        b.simplify(FMul(rem[0], rem[1]), line, &new_uses)?
+                    };
+                    with_f.push((t.neg, val));
+                } else {
+                    let val = match t.len {
+                        1 => map[t.factors[0]],
+                        2 => {
+                            b.simplify(FMul(map[t.factors[0]], map[t.factors[1]]), line, &new_uses)?
+                        }
+                        _ => {
+                            let p = b.simplify(
+                                FMul(map[t.factors[0]], map[t.factors[1]]),
+                                line,
+                                &new_uses,
+                            )?;
+                            b.simplify(FMul(p, map[t.factors[2]]), line, &new_uses)?
+                        }
+                    };
+                    without_f.push((t.neg, val));
+                }
+            }
+            let inner_sum = build_signed_sum(&mut b, &with_f, line, &new_uses)?;
+            let factored = b.simplify(FMul(inner_sum, map[*f]), line, &new_uses)?;
+            if without_f.is_empty() {
+                factored
+            } else {
+                without_f.push((false, factored));
+                build_signed_sum(&mut b, &without_f, line, &new_uses)?
+            }
+        } else {
+            b.simplify(e.remap(&map), line, &new_uses)?
+        };
+        map[i] = id;
+        if new_uses.len() <= b.nodes.len() {
+            new_uses.resize(b.nodes.len(), 0);
+        }
+        new_uses[id] = new_uses[id].saturating_add(uses[i]);
+    }
+    for r in roots.iter_mut() {
+        *r = map[*r];
+    }
+    Some((b.nodes, b.lines))
+}
+
 fn compact_live(
     nodes: &[Expr],
     lines: &[usize],
@@ -2087,6 +2506,48 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         lines = comp_lines;
         if nodes.len() >= prev_len {
             break;
+        }
+    }
+
+    // Pass 2b: Reassociate left-chained scalar products shared across vector lanes
+    // (`((v.x * s1) * s2)` -> `v.x * (s1 * s2)`) and factor common non-constant
+    // multipliers out of sum / dot-product trees (`dot(n, v * inv)` -> `dot(n, v) * inv`,
+    // `base * light + base * lamp + base * em` -> `base * (light + lamp + em)`).
+    if shader.general {
+        let mut changed = false;
+        for _ in 0..16 {
+            let Some((next_nodes, next_lines)) =
+                reassociate_shared_muls(&nodes, &lines, &mut roots, max_nodes)
+            else {
+                break;
+            };
+            let (comp_nodes, comp_lines) = compact_live(&next_nodes, &next_lines, &mut roots)?;
+            nodes = comp_nodes;
+            lines = comp_lines;
+            changed = true;
+        }
+        for _ in 0..4 {
+            let Some((next_nodes, next_lines)) =
+                factor_common_sum_mul(&nodes, &lines, &mut roots, max_nodes)
+            else {
+                break;
+            };
+            let (comp_nodes, comp_lines) = compact_live(&next_nodes, &next_lines, &mut roots)?;
+            nodes = comp_nodes;
+            lines = comp_lines;
+            changed = true;
+        }
+        if changed {
+            for _ in 0..3 {
+                let prev_len = nodes.len();
+                let (next_nodes, next_lines) = run_pass(&nodes, &lines, &mut roots, max_nodes)?;
+                let (comp_nodes, comp_lines) = compact_live(&next_nodes, &next_lines, &mut roots)?;
+                nodes = comp_nodes;
+                lines = comp_lines;
+                if nodes.len() >= prev_len {
+                    break;
+                }
+            }
         }
     }
 

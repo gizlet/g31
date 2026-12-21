@@ -1300,3 +1300,109 @@ fn many_distinct_samples_do_not_alias_coordinates_or_color_inputs() {
     src.push_str("color = sum + texture(tex, fragTexCoord.yx); }");
     assert!(compile_general_shader(Stage::Fragment, &src).is_err());
 }
+
+#[test]
+fn shared_mul_reassoc_sum_factoring_preload2_and_vs_branch_shrink_lighting() {
+    let lit_vs = format!("#version 100\n{LIT_VS}");
+    let lit_fs = format!(
+        "#version 100\nprecision mediump float;\n#define FRAG gl_FragColor\n{LIGHTING_GLSL}{LIT_FS}"
+    );
+    let mut vs = compile_general_shader(Stage::Vertex, &lit_vs).unwrap();
+    let mut fs = compile_general_shader(Stage::Fragment, &lit_fs).unwrap();
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let base = link(&vs, &fs).unwrap();
+    // Untextured multi-varying FS preloads both slot 0 and slot 1 in hardware.
+    assert_eq!(
+        base.fragment_config().message_preload,
+        g31_bifrost::raster::FragmentConfig::ld_var(0, false, 3)
+    );
+    assert_eq!(
+        base.fragment_config().message_preload_2,
+        g31_bifrost::raster::FragmentConfig::ld_var(1, false, 3)
+    );
+    assert!(!base.fragment_config().fs_wide_regs);
+
+    let guards = base.uniform_guards().to_vec();
+    assert_eq!(guards.len(), 2);
+    // Lamp-off variant (mask 0): shrunk from 87 tuples to <= 76.
+    let mut fs0 = compile_general_shader(Stage::Fragment, &lit_fs).unwrap();
+    fs0.enable_fast_opt();
+    fs0.set_guard_outcomes(&guards, 0b00);
+    let p0 = link(&vs, &fs0).unwrap();
+    assert!(!p0.fragment_config().fs_wide_regs);
+    assert!(
+        p0.fragment_tuples() <= 76,
+        "expected lamp-off LIT_FS <= 76 tuples, got {}",
+        p0.fragment_tuples()
+    );
+    // Lamp-on variant (mask 1): shrunk from 112 tuples to <= 92.
+    let mut fs1 = compile_general_shader(Stage::Fragment, &lit_fs).unwrap();
+    fs1.enable_fast_opt();
+    fs1.set_guard_outcomes(&guards, 0b01);
+    let p1 = link(&vs, &fs1).unwrap();
+    assert!(!p1.fragment_config().fs_wide_regs);
+    assert!(
+        p1.fragment_tuples() <= 92,
+        "expected lamp-on LIT_FS <= 92 tuples, got {}",
+        p1.fragment_tuples()
+    );
+
+    // Vertex-lit scenery shader (`LITV_VS`): heavy optional `if (k > 0.0)` and
+    // `if (lampCol.r > 0.0)` lower to `BRANCHZ` in narrow IDVS stages.
+    let litv_vs = format!("#version 100\n{LIGHTING_GLSL}{LITV_VS}");
+    let litv_fs =
+        format!("#version 100\nprecision mediump float;\n#define FRAG gl_FragColor\n{LITV_FS}");
+    let mut lvs = compile_general_shader(Stage::Vertex, &litv_vs).unwrap();
+    let mut lfs = compile_general_shader(Stage::Fragment, &litv_fs).unwrap();
+    lvs.enable_fast_opt();
+    lfs.enable_fast_opt();
+    let litv = link(&lvs, &lfs).unwrap();
+    assert_eq!(litv.idvs_wide(), (false, false));
+    assert!(litv.idvs_entries().is_some());
+
+    // Multi-output conditional skinning VS (`g11_uber_vs` pattern: 6 selects
+    // on `(uFlags & 1) != 0` split across `gl_Position` and `vNormFog`) must
+    // link cleanly in narrow/wide without losing vertex attribute lanes.
+    let uber_vs = r#"#version 300 es
+precision highp float;
+in vec3 aPos; in vec3 aNrm; in vec2 aUv; in vec4 aBoneIdx; in vec4 aBoneW;
+uniform mat4 uBones[16]; uniform vec4 uTileRect; uniform vec4 uParams;
+uniform int uFlags; uniform vec4 uLightPos[3];
+out vec4 vWorldPos; out vec4 vNormFog; out vec4 vUvDiff; out vec4 vSpecTint;
+void main() {
+    vec4 sp = vec4(aPos, 1.0);
+    vec3 sn = normalize(aNrm);
+    if ((uFlags & 1) != 0) {
+        int b0 = int(aBoneIdx.x); int b1 = int(aBoneIdx.y);
+        int b2 = int(aBoneIdx.z); int b3 = int(aBoneIdx.w);
+        mat4 skin = uBones[b0] * aBoneW.x + uBones[b1] * aBoneW.y
+                  + uBones[b2] * aBoneW.z + uBones[b3] * aBoneW.w;
+        sp = skin * vec4(aPos, 1.0);
+        sn = normalize(mat3(skin) * aNrm);
+    }
+    vec3 wpos = vec3(sp.x + uTileRect.x * 0.5, sp.y + uTileRect.y * 0.5, sp.z);
+    vec3 toEye = vec3(0.0, 0.2, 2.5) - wpos;
+    float viewDist = length(toEye);
+    float fogF = clamp(exp(-viewDist * uParams.z), 0.0, 1.0);
+    vec3 viewDir = normalize(toEye);
+    vec3 l0 = normalize(uLightPos[0].xyz - wpos);
+    vec3 l1 = normalize(uLightPos[1].xyz - wpos);
+    vWorldPos = vec4(wpos, viewDist);
+    vNormFog = vec4(sn, fogF);
+    vUvDiff = vec4(aUv, max(dot(sn, l0), 0.0), max(dot(sn, l1), 0.0));
+    vSpecTint = vec4(normalize(l0 + viewDir), uParams.w);
+    gl_Position = vec4(uTileRect.xy + sp.xy * uTileRect.zw, clamp(-sp.z * 0.5, -0.9, 0.9), 1.0);
+}"#;
+    let uber_fs = r#"#version 300 es
+precision mediump float;
+in vec4 vWorldPos; in vec4 vNormFog; in vec4 vUvDiff; in vec4 vSpecTint;
+out vec4 fragOut;
+void main() { fragOut = vWorldPos + vNormFog + vUvDiff + vSpecTint; }"#;
+    let mut uvs = compile_general_shader(Stage::Vertex, uber_vs).unwrap();
+    let mut ufs = compile_general_shader(Stage::Fragment, uber_fs).unwrap();
+    uvs.enable_fast_opt();
+    ufs.enable_fast_opt();
+    let uber = link(&uvs, &ufs).unwrap();
+    assert!(uber.vs_spec_uniform().is_some());
+}
