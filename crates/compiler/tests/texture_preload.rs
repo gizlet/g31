@@ -1,6 +1,8 @@
 use g31_bifrost::raster::FragmentConfig;
 use g31_bifrost::triangle::{FS, GEOMETRY_BYTES};
-use g31_compiler::graphics::{Program, Stage, compile_general_shader, link};
+use g31_compiler::graphics::{
+    Program, Stage, compile_general_shader, compile_sampled_fragment, compile_uv_vertex, link,
+};
 
 fn tint(texture: &str, interpolation: &str) -> Program {
     let vertex = format!(
@@ -170,4 +172,56 @@ fn unit_scale_reuses_only_an_exact_positive_one_and_preserves_the_other_lanes() 
         let fs = compile_general_shader(Stage::Fragment, &alt).unwrap();
         assert!(link(&vs, &fs).unwrap().uniform_guards().is_empty());
     }
+}
+
+#[test]
+fn four_sample_two_unit_waves_hoist_next_coords_before_wait() {
+    let vs_src = "#version 300 es\n\
+        in vec2 aPos; in vec2 aUv; uniform vec4 uPos; uniform vec4 uUv; out vec2 vUv;\n\
+        void main() { vUv = aUv * uUv.zw + uUv.xy; gl_Position = vec4(aPos * uPos.xy + uPos.zw, 0.0, 1.0); }";
+    let fs_src = "#version 300 es\nprecision highp float;\n\
+        in vec2 vUv; uniform sampler2D uTexA; uniform sampler2D uTexB;\n\
+        uniform vec4 uScale; uniform vec4 uOffA; uniform vec4 uOffB; out vec4 fragOut;\n\
+        void main() {\n\
+            vec2 ua = vUv * uScale.xy; vec2 ub = vUv * uScale.zw;\n\
+            vec4 c = texture(uTexA, ua + uOffA.xy) + texture(uTexA, ua + uOffA.zw)\n\
+                   + texture(uTexB, ub + uOffB.xy) + texture(uTexB, ub + uOffB.zw);\n\
+            fragOut = vec4(c.rgb * 0.25, 1.0);\n\
+        }";
+
+    // General FP32 path (used by Vulkan SPIR-V): 6 clauses, narrow regs, LD_VAR preload.
+    let mut gvs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    let mut gfs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    gvs.enable_fast_opt();
+    gfs.enable_fast_opt();
+    let general_prog = link(&gvs, &gfs).unwrap();
+    assert!(!general_prog.fragment_config().fs_wide_regs);
+    assert_eq!(
+        general_prog.fragment_config().message_preload,
+        FragmentConfig::ld_var(0, false, 2)
+    );
+    // Clause-header count: 4 TEX + ATEST + BLEND = 6 clauses, with wave-1 UV2
+    // hoisted into clause 1 (before the wave-0 wait).
+    let count_clauses = |p: &Program| -> usize {
+        p.code()[p.fragment_entry()..p.fragment_end()]
+            .as_chunks::<16>()
+            .0
+            .iter()
+            .filter(|w| matches!(u128::from_le_bytes(**w) & 0xf8, 0x08 | 0x28 | 0x48))
+            .count()
+    };
+    assert_eq!(count_clauses(&general_prog), 6);
+    assert!(general_prog.fragment_tuples() <= 24);
+
+    // Sampled FP16 path (used by GLES2/GLES3): 6 clauses, fp16_blend, UV2
+    // hoisted into idle r6:r7 before TEX1 without adding any tuples.
+    let mut svs = compile_uv_vertex(vs_src).unwrap();
+    let mut sfs = compile_sampled_fragment(fs_src).unwrap();
+    svs.enable_fast_opt();
+    sfs.enable_fast_opt();
+    let fp16 = link(&svs, &sfs).unwrap();
+    assert!(fp16.fragment_config().fp16_blend);
+    assert!(!fp16.fragment_config().fs_wide_regs);
+    assert_eq!(count_clauses(&fp16), 6);
+    assert!(fp16.fragment_tuples() <= 20);
 }

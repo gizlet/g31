@@ -1851,8 +1851,7 @@ impl<'a> GenEmitter<'a> {
                         independent
                     });
                 let split_by_unit = total_indep >= 4 && unit_mask.count_ones() >= 2;
-                let paired = split_by_unit && !this.wide_regs;
-                let wave_cap = if paired || staged {
+                let wave_cap = if (split_by_unit && !this.wide_regs) || staged {
                     4
                 } else if split_by_unit {
                     2
@@ -1886,43 +1885,83 @@ impl<'a> GenEmitter<'a> {
                 if batch_len < 2 {
                     return Ok(());
                 }
-                // Materialize two independent coordinate pairs at a time so their
-                // arithmetic can dual-issue before the first TEXS_2D ends a clause.
                 let n = this.shader.nodes.len();
-                for group in batch[..batch_len].chunks(if paired { 2 } else { 1 }) {
+                let materialize_sources = |this: &mut Self, k: usize| -> Result<()> {
+                    let mut one_need = vec![false; n];
+                    this.shader.lookups[k].for_each_source(|src| {
+                        if this.node_reg[src].is_none() && this.rem_uses[src] > 0 {
+                            one_need[src] = true;
+                        }
+                    });
+                    for i in (0..n).rev() {
+                        if one_need[i] && this.node_reg[i].is_none() {
+                            for s in this.shader.nodes[i].sources() {
+                                if this.node_reg[s].is_none() && this.rem_uses[s] > 0 {
+                                    one_need[s] = true;
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..n {
+                        if !one_need[i] || this.node_reg[i].is_some() || this.rem_uses[i] == 0 {
+                            continue;
+                        }
+                        let e = this.shader.nodes[i];
+                        if this.is_remat(e)
+                            || matches!(e, Expr::Input(..) | Expr::UniformLoad { .. })
+                        {
+                            continue;
+                        }
+                        let (r, is_temp) = this.materialize(i, 0)?;
+                        if is_temp {
+                            this.free_temp(r);
+                        }
+                    }
+                    Ok(())
+                };
+                // For 4-tap-per-unit waves (e.g. 4+4 `tex_compressed`), keep
+                // paired coordinate materialization (`chunks(2)`) so integer/UV
+                // arithmetic dual-issues. For 2-tap-per-unit waves (e.g. 2+2
+                // `tex_bw`), fire the first lookup immediately and hide the next
+                // wave's first coordinate pair inside the second lookup's clause
+                // whenever ample free registers remain.
+                let paired = split_by_unit && !this.wide_regs && batch_len > 2;
+                let hoist_next = split_by_unit && !this.wide_regs && batch_len == 2 && start_k == 0;
+                for (gi, group) in batch[..batch_len]
+                    .chunks(if paired { 2 } else { 1 })
+                    .enumerate()
+                {
                     for &k in group {
                         if this.lookup_done[k] {
                             continue;
                         }
-                        let mut one_need = vec![false; n];
-                        this.shader.lookups[k].for_each_source(|src| {
-                            if this.node_reg[src].is_none() && this.rem_uses[src] > 0 {
-                                one_need[src] = true;
-                            }
-                        });
-                        for i in (0..n).rev() {
-                            if one_need[i] && this.node_reg[i].is_none() {
-                                for s in this.shader.nodes[i].sources() {
-                                    if this.node_reg[s].is_none() && this.rem_uses[s] > 0 {
-                                        one_need[s] = true;
-                                    }
-                                }
-                            }
-                        }
-                        for i in 0..n {
-                            if !one_need[i] || this.node_reg[i].is_some() || this.rem_uses[i] == 0 {
-                                continue;
-                            }
-                            let e = this.shader.nodes[i];
-                            if this.is_remat(e)
-                                || matches!(e, Expr::Input(..) | Expr::UniformLoad { .. })
-                            {
-                                continue;
-                            }
-                            let (r, is_temp) = this.materialize(i, 0)?;
-                            if is_temp {
-                                this.free_temp(r);
-                            }
+                        materialize_sources(this, k)?;
+                    }
+                    if hoist_next && gi + 1 == batch_len {
+                        let free_regs = this
+                            .pool()
+                            .iter()
+                            .filter(|&&r| {
+                                this.owner[usize::from(r)].is_none()
+                                    && (this.reserved_mask & (1u64 << r)) == 0
+                            })
+                            .count();
+                        if free_regs >= 12
+                            && let Some(next_k) =
+                                need_lookup.iter().enumerate().find_map(|(other, &want)| {
+                                    (want
+                                        && !this.lookup_done[other]
+                                        && !batch[..batch_len].contains(&other)
+                                        && matches!(
+                                            this.shader.lookups[other].kind,
+                                            lookups::LookupKind::Sample2D
+                                        )
+                                        && !dep_lookup[this.shader.lookups[other].uv[0]]
+                                        && !dep_lookup[this.shader.lookups[other].uv[1]])
+                                        .then_some(other)
+                                })
+                        {
+                            materialize_sources(this, next_k)?;
                         }
                     }
                     for &k in group {
