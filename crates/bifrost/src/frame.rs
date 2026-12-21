@@ -609,6 +609,176 @@ pub fn set_fragment_tile_bounds(
     Ok(())
 }
 
+/// Size of the 64-byte-aligned Bifrost v7 hardware `Pre Frame 0` color preload
+/// descriptor block: `frame_shader_dcds` (3×128B) + screen-space quad `position`
+/// (64B) + quad `uv` (64B) + fragment RSD (128B) + varying tables (64B) +
+/// viewport (64B) + TLS (64B). Every sub-descriptor is 64-byte aligned.
+pub const PRE_FRAME_BYTES: usize = 832;
+
+/// Compiled Bifrost v7 hardware `Pre Frame 0` color-preload fragment shader
+/// (hardware `VAR_TEX` FP16 preload into `r0:r1` -> `ATEST.f16` -> `BLEND.f16`).
+#[derive(Debug, Clone)]
+pub struct PreFrameColorShader {
+    pub bytes: Vec<u8>,
+    pub wait_6: bool,
+    pub wait_7: bool,
+}
+
+/// Compile the Bifrost v7 hardware `Pre Frame 0` color-preload fragment shader.
+/// Uses hardware `VAR_TEX` FP16 message preload (varying 0 -> texture 0 -> `r0:r1`)
+/// followed directly by `ATEST.f16` and `BLEND.f16` (2 tuples, zero ALU).
+pub fn pre_frame_color_shader() -> Result<PreFrameColorShader, Error> {
+    use crate::isa::GraphicsOp;
+    let ops = [
+        GraphicsOp::AlphaTestF16 { src: 1, hi: true },
+        GraphicsOp::BlendTargetF16(0),
+    ];
+    let mut bytes = Vec::new();
+    let encoded =
+        crate::isa::schedule::general::encode(&ops, true, &mut bytes)?.ok_or(Error::InvalidJob)?;
+    if encoded.wide_regs || encoded.tls_per_thread != 0 || !bytes.len().is_multiple_of(16) {
+        return Err(Error::InvalidJob);
+    }
+    Ok(PreFrameColorShader {
+        bytes,
+        wait_6: encoded.wait_6,
+        wait_7: encoded.wait_7,
+    })
+}
+
+/// Encode the 832-byte Bifrost v7 `Pre Frame 0` wallpaper color-preload block
+/// at `base_va` (64-byte aligned). `tex_va` points to a 32-byte Bifrost v7
+/// texture descriptor and `sampler_va` points to its 32-byte sampler descriptor.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_pre_frame_color(
+    out: &mut [u8; PRE_FRAME_BYTES],
+    base_va: u64,
+    extent: [u32; 2],
+    shader_va: u64,
+    wait_6: bool,
+    wait_7: bool,
+    tex_va: u64,
+    sampler_va: u64,
+) -> Result<(), Error> {
+    if !(1..=65536).contains(&extent[0]) || !(1..=65536).contains(&extent[1]) {
+        return Err(Error::InvalidExtent);
+    }
+    end(base_va, PRE_FRAME_BYTES as u64, 64)?;
+    end(shader_va, 16, 16)?;
+    end(tex_va, 32, 32)?;
+    end(sampler_va, 32, 32)?;
+    const POS_OFF: usize = 384;
+    const UV_OFF: usize = 448;
+    const RSD_OFF: usize = 512;
+    const VBUF_OFF: usize = 640;
+    const VAR_OFF: usize = 672;
+    const VP_OFF: usize = 704;
+    const TLS_OFF: usize = 768;
+    out.fill(0);
+    // DCD[0] (128 bytes at offset 0; DCD[1] and DCD[2] remain zeroed).
+    // Word 0 = 3: 4-component position + 64-bit draw + 32-byte texture descriptors.
+    word(out, 0, 3);
+    double(out, 16, base_va + POS_OFF as u64);
+    double(out, 32, tex_va);
+    double(out, 40, sampler_va);
+    double(out, 56, base_va + RSD_OFF as u64);
+    double(out, 80, base_va + VBUF_OFF as u64);
+    double(out, 88, base_va + VAR_OFF as u64);
+    double(out, 96, base_va + VP_OFF as u64);
+    double(out, 112, base_va + TLS_OFF as u64);
+    // Screen-space quad vertices: (0,0), (W,0), (0,H), (W,H).
+    let (w, h) = (extent[0] as f32, extent[1] as f32);
+    for (i, [x, y]) in [(0.0f32, 0.0f32), (w, 0.0), (0.0, h), (w, h)]
+        .into_iter()
+        .map(|(x, y)| [x, y])
+        .enumerate()
+    {
+        let at = POS_OFF + i * 16;
+        word(out, at, x.to_bits());
+        word(out, at + 4, y.to_bits());
+        word(out, at + 8, 0.0f32.to_bits());
+        word(out, at + 12, 1.0f32.to_bits());
+    }
+    // Normalized UV coordinates for hardware VAR_TEX preload: (0,0), (1,0), (0,1), (1,1).
+    for (i, [u, v]) in [(0.0f32, 0.0f32), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)]
+        .into_iter()
+        .map(|(u, v)| [u, v])
+        .enumerate()
+    {
+        let at = UV_OFF + i * 16;
+        word(out, at, u.to_bits());
+        word(out, at + 4, v.to_bits());
+        word(out, at + 8, 0.0f32.to_bits());
+        word(out, at + 12, 1.0f32.to_bits());
+    }
+    // Varying buffer descriptor (1D array of 4 vec4s, stride 16, size 64) + terminator.
+    double(out, VBUF_OFF, (base_va + UV_OFF as u64) | 1);
+    word(out, VBUF_OFF + 8, 16);
+    word(out, VBUF_OFF + 12, 64);
+    // Varying 0 attribute descriptor: RGBA32F, buffer index 0, offset 0.
+    word(out, VAR_OFF, 191 << 22);
+    // Fragment RSD (96 bytes at RSD_OFF).
+    double(out, RSD_OFF, shader_va);
+    word(out, RSD_OFF + 8, 0x0001_0001); // 1 texture, 1 sampler
+    word(out, RSD_OFF + 12, 0x0001_0000); // 1 input varying
+    let waits = (u32::from(wait_6) << 30) | (u32::from(wait_7) << 31);
+    // Allow later opaque full-mask draws to FPK-kill overwritten preload pixels
+    // (`BeKilled` bit 20 + `WEAK_EARLY` bits 22:21 / 24:23), matching normal
+    // `color_preload_program` while staying 100% safe for blended / masked draws.
+    word(
+        out,
+        RSD_OFF + 16,
+        crate::raster::FIXED_FRAGMENT | (1 << 20) | (2 << 21) | (2 << 23) | waits,
+    );
+    word(
+        out,
+        RSD_OFF + 32,
+        crate::raster::CLIP_DEPTH | (7 << 24) | (3 << 22) | 0xffff,
+    );
+    word(out, RSD_OFF + 48, 1 << 7); // coverage (r60)
+    // Message Preload 1: VAR_TEX varying 0, texture/sampler 0, FP16, skip=true.
+    let preload = crate::raster::FragmentConfig::var_tex(0, 0, true, true, false);
+    out[RSD_OFF + 60..RSD_OFF + 62].copy_from_slice(&preload.to_le_bytes());
+    // Fixed-function Replace FP16 -> RGBA8 blend descriptor for RT0.
+    word(out, RSD_OFF + 64, (1 << 9) | (1 << 11));
+    word(out, RSD_OFF + 68, 0xf012_2122);
+    word(out, RSD_OFF + 72, 1 | (3 << 3));
+    word(out, RSD_OFF + 76, 237 << 12);
+    // Viewport covering full attachment (0,0)..(W-1,H-1).
+    word(out, VP_OFF, f32::NEG_INFINITY.to_bits());
+    word(out, VP_OFF + 4, f32::NEG_INFINITY.to_bits());
+    word(out, VP_OFF + 8, f32::INFINITY.to_bits());
+    word(out, VP_OFF + 12, f32::INFINITY.to_bits());
+    word(out, VP_OFF + 20, 1.0f32.to_bits());
+    word(out, VP_OFF + 28, (extent[0] - 1) | ((extent[1] - 1) << 16));
+    // TLS with WLS disabled.
+    word(out, TLS_OFF + 4, 31);
+    Ok(())
+}
+
+/// Bind a hardware `Pre Frame 0` wallpaper DCD (`INTERSECT` mode) onto an
+/// encoded Bifrost v7 fragment job and clear `RT0.clean_pixel_write_enable`
+/// (bit 31) so untouched tiles skip both preload and DRAM writeback.
+pub fn apply_pre_frame_color(frame: &mut [u8], dcd_va: u64) -> Result<(), Error> {
+    if frame.len() < crate::CLEAR_BYTES {
+        return Err(Error::Truncated);
+    }
+    end(dcd_va, PRE_FRAME_BYTES as u64, 64)?;
+    let has_zs = ((frame[40] >> 1) & 1) != 0;
+    let rt0 = 192 + if has_zs { 64 } else { 0 };
+    if frame.len() < rt0 + 64 {
+        return Err(Error::Truncated);
+    }
+    // FBD + 0 = 2 (Pre Frame 0 = INTERSECT: run only on dirty tiles).
+    word(frame, 64, 2);
+    // FBD + 24 = frame_shader_dcds pointer.
+    double(frame, 88, dcd_va);
+    // RT0 w1 bit 31 = clean_pixel_write_enable -> 0 (preserve clean tiles in DRAM).
+    let w1 = u32::from_le_bytes(frame[rt0 + 4..rt0 + 8].try_into().unwrap());
+    word(frame, rt0 + 4, w1 & !(1 << 31));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,6 +801,68 @@ mod tests {
         assert_eq!(crc_layout([640, 480]).unwrap(), (320, 9600));
         assert_eq!(crc_layout([1, 1]).unwrap(), (16, 32));
         assert_eq!(crc_layout([33, 33]).unwrap(), (32, 128));
+    }
+
+    #[test]
+    fn pre_frame_color_shader_and_fbd_patch_match_v7_layout() {
+        let sh = pre_frame_color_shader().unwrap();
+        assert!(!sh.bytes.is_empty() && sh.bytes.len().is_multiple_of(16));
+        let mut pf = [0u8; PRE_FRAME_BYTES];
+        encode_pre_frame_color(
+            &mut pf,
+            0x0400_0000,
+            [864, 272],
+            0x0500_0000,
+            sh.wait_6,
+            sh.wait_7,
+            0x0600_0000,
+            0x0600_0020,
+        )
+        .unwrap();
+        let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
+        let u64at = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        assert_eq!(u32at(&pf, 0), 3);
+        assert_eq!(u64at(&pf, 16), 0x0400_0000 + 384);
+        assert_eq!(u64at(&pf, 32), 0x0600_0000);
+        assert_eq!(u64at(&pf, 40), 0x0600_0020);
+        assert_eq!(u64at(&pf, 56), 0x0400_0000 + 512);
+        assert_eq!(u64at(&pf, 80), 0x0400_0000 + 640);
+        assert_eq!(u64at(&pf, 88), 0x0400_0000 + 672);
+        assert_eq!(u64at(&pf, 96), 0x0400_0000 + 704);
+        assert_eq!(u64at(&pf, 112), 0x0400_0000 + 768);
+        assert_eq!(u32at(&pf, 512 + 8), 0x0001_0001);
+        assert_eq!(u32at(&pf, 512 + 12), 0x0001_0000);
+        assert_eq!(u32at(&pf, 512 + 48), 1 << 7);
+        assert_eq!(
+            u16::from_le_bytes(pf[512 + 60..512 + 62].try_into().unwrap()),
+            crate::raster::FragmentConfig::var_tex(0, 0, true, true, false)
+        );
+        assert_eq!(u32at(&pf, 704 + 28), 863 | (271 << 16));
+        assert_eq!(u32at(&pf, 768 + 4), 31);
+
+        let mut frame = [0u8; crate::CLEAR_BYTES];
+        let afbc = afbc_tiled_layout([864, 272], 4).unwrap();
+        ClearPass {
+            extent: [864, 272],
+            samples: Samples::One,
+            colors: &[Target {
+                surface: Surface {
+                    gpu: 0x0800_0000,
+                    bytes: u64::from(afbc.total_bytes),
+                    layout: Layout::AfbcTiled { ytr: false },
+                },
+                clear: Color::Rgba8([0; 4]),
+                resolve: false,
+            }],
+            depth: None,
+        }
+        .encode_for_tiler(0x0300_0000, 0x0310_0000, &mut frame)
+        .unwrap();
+        assert_ne!(u32at(&frame, 196) & (1 << 31), 0);
+        apply_pre_frame_color(&mut frame, 0x0400_0000).unwrap();
+        assert_eq!(u32at(&frame, 64), 2);
+        assert_eq!(u64at(&frame, 88), 0x0400_0000);
+        assert_eq!(u32at(&frame, 196) & (1 << 31), 0);
     }
 
     #[test]

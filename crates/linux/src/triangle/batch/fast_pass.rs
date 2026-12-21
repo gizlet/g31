@@ -48,10 +48,57 @@ struct FastDraw<'a> {
 }
 
 const MAX_FAST_DRAWS: usize = 3;
+const PRE_FRAME_CODE_ID: u64 = u64::MAX - 1;
+
+struct CachedPreFrameShader {
+    bytes: std::sync::Arc<[u8]>,
+    wait_6: bool,
+    wait_7: bool,
+}
+
+fn cached_pre_frame_shader() -> io::Result<&'static CachedPreFrameShader> {
+    static SHADER: std::sync::OnceLock<CachedPreFrameShader> = std::sync::OnceLock::new();
+    if let Some(s) = SHADER.get() {
+        return Ok(s);
+    }
+    let compiled = g31_bifrost::pre_frame_color_shader().map_err(io::Error::other)?;
+    Ok(SHADER.get_or_init(|| CachedPreFrameShader {
+        bytes: std::sync::Arc::from(compiled.bytes),
+        wait_6: compiled.wait_6,
+        wait_7: compiled.wait_7,
+    }))
+}
+
+fn is_fullscreen_identity_preload(points: &[[[f32; 2]; 3]], uv: Option<&[[[f32; 2]; 3]]>) -> bool {
+    const FULL_TRI_PTS: [[[f32; 2]; 3]; 1] = [[[-1., -1.], [3., -1.], [-1., 3.]]];
+    const FULL_TRI_UV: [[[f32; 2]; 3]; 1] = [[[0., 0.], [2., 0.], [0., 2.]]];
+    const FULL_QUAD_PTS: [[[f32; 2]; 3]; 2] = [
+        [[-1., -1.], [1., -1.], [-1., 1.]],
+        [[1., -1.], [1., 1.], [-1., 1.]],
+    ];
+    const FULL_QUAD_UV: [[[f32; 2]; 3]; 2] = [
+        [[0., 0.], [1., 0.], [0., 1.]],
+        [[1., 0.], [1., 1.], [0., 1.]],
+    ];
+    let Some(uv) = uv else {
+        return false;
+    };
+    (points == FULL_TRI_PTS && uv == FULL_TRI_UV) || (points == FULL_QUAD_PTS && uv == FULL_QUAD_UV)
+}
+
+#[derive(Clone, Copy)]
+struct PreFramePlan<'a> {
+    tex: &'a super::super::raster::SampledImage,
+    geom_off: usize,
+    code_off: u64,
+    wait_6: bool,
+    wait_7: bool,
+}
 
 struct FastPlan<'a> {
     draws: [Option<FastDraw<'a>>; MAX_FAST_DRAWS],
     count: usize,
+    pre_frame: Option<PreFramePlan<'a>>,
     code_progs: [Option<&'a Program>; MAX_FAST_DRAWS],
     code_prog_count: usize,
     blend_bins: [Option<std::sync::Arc<[u8]>>; MAX_FAST_DRAWS],
@@ -517,6 +564,77 @@ impl<'a> FastPlan<'a> {
             return Err(invalid("invalid triangle destination"));
         }
 
+        // Promote full-attachment `color_preload_program` draw 0 on single-RT
+        // color-only keep passes to Bifrost v7 hardware `Pre Frame 0` wallpaper
+        // preload (`INTERSECT` + `clean_pixel_write_enable = 0`), ONLY when no
+        // subsequent draw in the pass can FPK-kill the preload draw. On Mali-G31,
+        // `Pre Frame 0` runs before the polygon list and cannot be FPK-killed by
+        // opaque full-mask `Replace` draws (`fbo_mrt_blit`, `fbo_keep_load`),
+        // whereas blended / partial-color-mask draws (`fbo_feedback_atlas` Draw
+        // 0..5) cannot FPK-kill preload anyway and win by eliminating the extra
+        // Vertex+Tiler jobs and clean-tile DRAM writeback.
+        let can_fpk_kill_preload = draws.len() >= 2
+            && draws[1..].iter().any(|d| {
+                let (s, may_discard) = match d {
+                    packed::ListDraw::Arrays(a) => (&a.state, a.program.may_discard()),
+                    packed::ListDraw::GeneralMesh { state, program, .. } => {
+                        (state, program.may_discard())
+                    }
+                    packed::ListDraw::Indexed { state, program, .. } => {
+                        (state, program.may_discard())
+                    }
+                };
+                !may_discard
+                    && s.color_mask == 15
+                    && s.blend == g31_bifrost::raster::BlendMode::Replace
+                    && !s.alpha_to_coverage
+                    && !s.alpha_to_one
+                    && s.sample_mask == u16::MAX
+            });
+        let pre_frame_tex: Option<&'a super::super::raster::SampledImage> = if !allow_in_audit
+            && !strict_audit()
+            && !can_fpk_kill_preload
+            && depth.is_none()
+            && draws.len() >= 2
+            && let packed::ListDraw::Arrays(a) = &draws[0]
+            && let Ok(preload_prog) = packed::color_preload_program()
+            && std::ptr::eq(a.program, preload_prog)
+            && is_fullscreen_identity_preload(a.points, a.uv)
+            && a.uniforms.is_empty()
+            && a.colors.is_none()
+            && a.z.is_none()
+            && a.extra.is_none()
+            && a.state.primitive == Primitive::Triangles
+            && a.state.blend == g31_bifrost::raster::BlendMode::Replace
+            && a.state.color_mask == 15
+            && !a.state.alpha_to_coverage
+            && !a.state.alpha_to_one
+            && !a.state.flip_y
+            && a.state.depth.is_none()
+            && a.state.stencil.is_none()
+            && a.state.viewport.is_none()
+            && (a.state.scissor.is_none() || opts.tile_bounds.is_some())
+            && let Some(tex) = a.texture
+            && tex.view_count() == 1
+            && tex.info.texels().is_none()
+            && tex.info.size == size
+            && !tex.info.plane().is_some_and(|p| p.depth_pair)
+            && tex
+                .source
+                .as_ref()
+                .is_some_and(|s| s.shares_image(dst.buffer))
+        {
+            tex.validate(device)?;
+            Some(tex)
+        } else {
+            None
+        };
+        let draws = if pre_frame_tex.is_some() {
+            &draws[1..]
+        } else {
+            draws
+        };
+
         let mut parsed: [Option<FastDraw<'a>>; MAX_FAST_DRAWS] = [None, None, None];
         let mut draw_blends: [Option<(u64, std::sync::Arc<[u8]>)>; MAX_FAST_DRAWS] =
             [None, None, None];
@@ -677,7 +795,16 @@ impl<'a> FastPlan<'a> {
                 has_aux = true;
             }
         }
-        let total_geom = if has_aux { aux_cursor } else { cursor };
+        let mut total_geom = if has_aux { aux_cursor } else { cursor };
+        let pre_frame_geom_off = if pre_frame_tex.is_some() {
+            let off = total_geom.next_multiple_of(64);
+            total_geom = off
+                .checked_add(g31_bifrost::PRE_FRAME_BYTES)
+                .ok_or_else(|| invalid("pre-frame geometry size overflow"))?;
+            Some(off)
+        } else {
+            None
+        };
         let Ok(geom_bytes) = u32::try_from(total_geom) else {
             return Ok(None);
         };
@@ -743,6 +870,30 @@ impl<'a> FastPlan<'a> {
         {
             return Ok(None);
         }
+        let pre_frame = if let (Some(tex), Some(geom_off)) = (pre_frame_tex, pre_frame_geom_off) {
+            if !code_len.is_multiple_of(16)
+                || blend_bin_count >= MAX_FAST_DRAWS
+                || code_id_count >= MAX_FAST_DRAWS * 2
+            {
+                return Ok(None);
+            }
+            let sh = cached_pre_frame_shader()?;
+            let code_off = code_len as u64;
+            code_len += sh.bytes.len();
+            blend_bins[blend_bin_count] = Some(sh.bytes.clone());
+            blend_bin_count += 1;
+            code_ids[code_id_count] = PRE_FRAME_CODE_ID;
+            code_id_count += 1;
+            Some(PreFramePlan {
+                tex,
+                geom_off,
+                code_off,
+                wait_6: sh.wait_6,
+                wait_7: sh.wait_7,
+            })
+        } else {
+            None
+        };
         if code_len > blends::LIMIT {
             return Ok(None);
         }
@@ -765,6 +916,7 @@ impl<'a> FastPlan<'a> {
         Ok(Some(Self {
             draws: parsed,
             count: draws.len(),
+            pre_frame,
             code_progs,
             code_prog_count,
             blend_bins,
@@ -789,7 +941,7 @@ impl<'a> FastPlan<'a> {
             texture_features: device.info().texture_features,
             depth: depth.map(DepthInfo::from),
             store_zs: opts.store_zs,
-            allow_crc: opts.allow_crc && opts.tile_bounds.is_none(),
+            allow_crc: opts.allow_crc && opts.tile_bounds.is_none() && pre_frame.is_none(),
             tile_bounds: opts.tile_bounds,
             forward_pixels: device.1.forward_pixels,
         }))
@@ -900,6 +1052,30 @@ impl<'a> FastPlan<'a> {
                 if let Some([tx0, ty0, tx1, ty1]) = self.tile_bounds {
                     g31_bifrost::set_fragment_tile_bounds(part, self.size, [tx0, ty0], [tx1, ty1])
                         .map_err(io::Error::other)?;
+                }
+                if let Some(pf) = self.pre_frame {
+                    let pf_va = addresses
+                        .geometry
+                        .checked_add(pf.geom_off as u64)
+                        .ok_or_else(|| invalid("pre-frame VA overflow"))?;
+                    let shader_va = addresses
+                        .code
+                        .checked_add(pf.code_off)
+                        .ok_or_else(|| invalid("pre-frame shader VA overflow"))?;
+                    let tex_va = pf.tex.info.mapping.gpu_va;
+                    let sampler_va = tex_va
+                        .checked_add(32)
+                        .ok_or_else(|| invalid("pre-frame sampler VA overflow"))?;
+                    let pf_slice: &mut [u8; g31_bifrost::PRE_FRAME_BYTES] = (&mut dst_slice
+                        [pf.geom_off..pf.geom_off + g31_bifrost::PRE_FRAME_BYTES])
+                        .try_into()
+                        .unwrap();
+                    g31_bifrost::encode_pre_frame_color(
+                        pf_slice, pf_va, self.size, shader_va, pf.wait_6, pf.wait_7, tex_va,
+                        sampler_va,
+                    )
+                    .map_err(io::Error::other)?;
+                    g31_bifrost::apply_pre_frame_color(part, pf_va).map_err(io::Error::other)?;
                 }
             }
             if program.is_general() {
@@ -1468,22 +1644,25 @@ impl Device {
         let mut sampled_planes: [&Buffer; 6] = [dst.buffer; 6];
         let mut sampled_handles = [0u32; 6];
         let mut sampled_len = 0usize;
-        for draw in plan.draws.iter().take(plan.count) {
-            if let Some(tex) = draw.as_ref().and_then(|d| d.texture) {
-                for view in tex.views() {
-                    fs_buffers.push(view.buffer.clone());
-                    if let Some(src) = &view.source {
-                        fs_buffers.push(src.clone());
-                    }
-                    if let Some(plane) = view.sampled_plane()
-                        && !sampled_planes[..sampled_len]
-                            .iter()
-                            .any(|old| old.shares_image(plane))
-                    {
-                        sampled_planes[sampled_len] = plane;
-                        sampled_handles[sampled_len] = plane.handle();
-                        sampled_len += 1;
-                    }
+        for tex in plan.pre_frame.map(|pf| pf.tex).into_iter().chain(
+            plan.draws
+                .iter()
+                .take(plan.count)
+                .filter_map(|d| d.as_ref().and_then(|d| d.texture)),
+        ) {
+            for view in tex.views() {
+                fs_buffers.push(view.buffer.clone());
+                if let Some(src) = &view.source {
+                    fs_buffers.push(src.clone());
+                }
+                if let Some(plane) = view.sampled_plane()
+                    && !sampled_planes[..sampled_len]
+                        .iter()
+                        .any(|old| old.shares_image(plane))
+                {
+                    sampled_planes[sampled_len] = plane;
+                    sampled_handles[sampled_len] = plane.handle();
+                    sampled_len += 1;
                 }
             }
         }
@@ -1674,21 +1853,24 @@ impl Device {
         }
         let mut sampled_planes: [&Buffer; 6] = [dst.buffer; 6];
         let mut sampled_len = 0usize;
-        for draw in plan.draws.iter().take(plan.count) {
-            if let Some(tex) = draw.as_ref().and_then(|d| d.texture) {
-                for view in tex.views() {
-                    fs_buffers.push(view.buffer.clone());
-                    if let Some(src) = &view.source {
-                        fs_buffers.push(src.clone());
-                    }
-                    if let Some(plane) = view.sampled_plane()
-                        && !sampled_planes[..sampled_len]
-                            .iter()
-                            .any(|old| old.shares_image(plane))
-                    {
-                        sampled_planes[sampled_len] = plane;
-                        sampled_len += 1;
-                    }
+        for tex in plan.pre_frame.map(|pf| pf.tex).into_iter().chain(
+            plan.draws
+                .iter()
+                .take(plan.count)
+                .filter_map(|d| d.as_ref().and_then(|d| d.texture)),
+        ) {
+            for view in tex.views() {
+                fs_buffers.push(view.buffer.clone());
+                if let Some(src) = &view.source {
+                    fs_buffers.push(src.clone());
+                }
+                if let Some(plane) = view.sampled_plane()
+                    && !sampled_planes[..sampled_len]
+                        .iter()
+                        .any(|old| old.shares_image(plane))
+                {
+                    sampled_planes[sampled_len] = plane;
+                    sampled_len += 1;
                 }
             }
         }
