@@ -326,6 +326,37 @@ impl Drop for Active {
     }
 }
 
+pub(super) fn execute_vk_inline(
+    work: Vec<Work>,
+    cancel: &g31_execution::Cancellation,
+    submit_id: u64,
+    vk_session: &Arc<vk_fast::Session>,
+) -> Result<()> {
+    let mut vk_dirty = false;
+    for item in work {
+        cancel.check()?;
+        match item {
+            Work::VkPass(pass) => {
+                pass.execute(vk_session, submit_id, None)?;
+                vk_dirty = true;
+            }
+            Work::VkBlit(blit) => {
+                blit.execute(vk_session)?;
+                vk_dirty = true;
+            }
+            Work::VkCopy(copy) => {
+                copy.execute(vk_session)?;
+                vk_dirty = false;
+            }
+            _ => unreachable!(),
+        }
+    }
+    if vk_dirty {
+        vk_session.wait()?;
+    }
+    Ok(())
+}
+
 pub(super) fn execute(
     work: Vec<Work>,
     cancel: g31_execution::Cancellation,

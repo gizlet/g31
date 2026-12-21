@@ -107,6 +107,9 @@ impl Ticket {
 
     pub fn wait(&self, timeout: Duration) -> Result<(), Error> {
         let status = self.result.status.lock().unwrap();
+        if let Some(result) = *status {
+            return result;
+        }
         let (guard, _) = self
             .result
             .done
@@ -583,6 +586,76 @@ impl Device {
         Ok(ticket)
     }
 
+    /// Execute self-contained work directly on the calling thread when the
+    /// scheduler is completely idle and the submission has no wait/signal
+    /// dependencies. Reserves an active FIFO slot while `run` executes so any
+    /// concurrent submission serializes strictly behind it, and guarantees all
+    /// resources owned by `run` are dropped before the ticket completes.
+    ///
+    /// Returns `Ok(Some(ticket))` when executed inline (including if `run`
+    /// fails and stops the device), or `Ok(None)` if the queue is busy or the
+    /// submission carries sync dependencies so the caller can fall back to
+    /// `submit`.
+    pub fn try_run_inline(
+        &self,
+        submit: &Submit,
+        run: impl FnOnce() -> Result<(), Error>,
+    ) -> Result<Option<Ticket>, Error> {
+        if !submit.binary_waits.is_empty()
+            || !submit.binary_signals.is_empty()
+            || !submit.waits.is_empty()
+            || !submit.signals.is_empty()
+            || !submit.after.is_empty()
+        {
+            return Ok(None);
+        }
+        let ticket = {
+            let mut state = self.shared.state.lock().unwrap();
+            self.shared.cancel.check()?;
+            if !state.jobs.is_empty() || state.stats.active >= self.shared.max_active {
+                return Ok(None);
+            }
+            let ticket = Ticket {
+                owner: Arc::downgrade(&self.shared),
+                result: Arc::new(Outcome::default()),
+            };
+            state.jobs.push_back(Job {
+                submit: Submit {
+                    queue: submit.queue,
+                    ..Submit::default()
+                },
+                ticket: ticket.clone(),
+                start: None,
+                accepted: Instant::now(),
+            });
+            state.stats.active += 1;
+            state.stats.peak_active = state.stats.peak_active.max(state.stats.active);
+            ticket
+        };
+        struct ActiveGuard<'a> {
+            shared: &'a Shared,
+            finished: bool,
+        }
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                if !self.finished {
+                    self.shared.stop(Error::DeviceLost);
+                }
+            }
+        }
+        let mut guard = ActiveGuard {
+            shared: &self.shared,
+            finished: false,
+        };
+        let res = run();
+        guard.finished = true;
+        match res {
+            Ok(()) => self.shared.complete(&ticket),
+            Err(error) => self.shared.stop(error),
+        }
+        Ok(Some(ticket))
+    }
+
     pub fn stats(&self) -> QueueStats {
         self.shared.state.lock().unwrap().stats
     }
@@ -685,4 +758,107 @@ fn loss_publishes_all_ticket_errors_before_dropping_any_queued_resources() {
     device.lose();
     assert_eq!(first.status(), Some(Err(Error::DeviceLost)));
     assert!(held.lock().unwrap().is_none());
+}
+
+#[test]
+fn try_run_inline_preserves_fifo_drop_order_and_fallbacks() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let device = Device::new(4, 1).unwrap();
+    let gate = device.timeline(0);
+
+    // 1. Sync dependencies fall back without invoking the closure.
+    let called = Arc::new(AtomicBool::new(false));
+    let c = called.clone();
+    let res = device
+        .try_run_inline(
+            &Submit {
+                waits: vec![gate.at(1)],
+                ..Default::default()
+            },
+            move || {
+                c.store(true, Ordering::Release);
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert!(res.is_none());
+    assert!(!called.load(Ordering::Acquire));
+
+    // 2. Idle inline execution drops owned resources before completing the ticket.
+    let live = Arc::new(AtomicUsize::new(1));
+    struct LiveGuard(Arc<AtomicUsize>);
+    impl Drop for LiveGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let g = LiveGuard(live.clone());
+    let t = device
+        .try_run_inline(&Submit::default(), move || {
+            let _owned = g;
+            Ok(())
+        })
+        .unwrap()
+        .expect("idle queue should run inline");
+    assert_eq!(t.status(), Some(Ok(())));
+    assert_eq!(t.wait(Duration::ZERO), Ok(()));
+    assert_eq!(live.load(Ordering::Acquire), 0);
+    assert_eq!(device.stats().active, 0);
+
+    // 3. Concurrent submit while inline job runs serializes strictly in FIFO order.
+    let device = Arc::new(device);
+    let entered = Arc::new((Mutex::new(false), Condvar::new()));
+    let release = Arc::new((Mutex::new(false), Condvar::new()));
+    let order = Arc::new(Mutex::new(Vec::<u32>::new()));
+
+    let d1 = device.clone();
+    let e1 = entered.clone();
+    let r1 = release.clone();
+    let o1 = order.clone();
+    let handle = thread::spawn(move || {
+        d1.try_run_inline(&Submit::default(), move || {
+            *e1.0.lock().unwrap() = true;
+            e1.1.notify_all();
+            let mut g = r1.0.lock().unwrap();
+            while !*g {
+                g = r1.1.wait(g).unwrap();
+            }
+            o1.lock().unwrap().push(1);
+            Ok(())
+        })
+        .unwrap()
+        .expect("idle queue should run inline")
+    });
+
+    {
+        let mut g = entered.0.lock().unwrap();
+        while !*g {
+            g = entered.1.wait(g).unwrap();
+        }
+    }
+    // Busy queue falls back to None for another inline attempt.
+    assert!(
+        device
+            .try_run_inline(&Submit::default(), || unreachable!())
+            .unwrap()
+            .is_none()
+    );
+    // Background submit must wait until inline job completes.
+    let o2 = order.clone();
+    let second = device
+        .submit(Submit::default(), move || {
+            o2.lock().unwrap().push(2);
+            Ok(Box::new(|| Ok(true)))
+        })
+        .unwrap();
+    assert_eq!(second.status(), None);
+    {
+        *release.0.lock().unwrap() = true;
+        release.1.notify_all();
+    }
+    let first = handle.join().unwrap();
+    first.wait(Duration::from_secs(2)).unwrap();
+    second.wait(Duration::from_secs(2)).unwrap();
+    assert_eq!(*order.lock().unwrap(), vec![1, 2]);
 }

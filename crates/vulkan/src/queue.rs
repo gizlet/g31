@@ -263,10 +263,29 @@ impl Queue {
             self.service.sync(submit)?
         } else {
             let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
-            let vk_session = self.vk_session.clone();
-            self.service.submit(submit, move || {
-                render::execute(batch.work, cancel, commit, submit_id, vk_session)
-            })?
+            let inline_vk = commit.is_none()
+                && self.vk_session.is_some()
+                && batch.work.iter().all(Work::is_vk_fast)
+                && matches!(batch.work.last(), Some(Work::VkCopy(_)));
+            let mut work = Some(batch.work);
+            let mut inline_ticket = None;
+            if inline_vk {
+                let vk_session = self.vk_session.as_ref().unwrap();
+                inline_ticket = self.service.try_run_inline(&submit, || {
+                    let w = work.take().unwrap();
+                    render::execute_vk_inline(w, &cancel, submit_id, vk_session)
+                })?;
+            }
+            match inline_ticket {
+                Some(t) => t,
+                None => {
+                    let vk_session = self.vk_session.clone();
+                    let w = work.take().unwrap();
+                    self.service.submit(submit, move || {
+                        render::execute(w, cancel, commit, submit_id, vk_session)
+                    })?
+                }
+            }
         };
         // The sole queue's domain lock remains held. These are projected
         // layouts at queue tail, never a GPU completion or visibility signal.
