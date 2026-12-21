@@ -1509,4 +1509,50 @@ void main() {
         "expected ES2 cf_loop_dynamic <= 40 tuples, got {}",
         lprog.fragment_tuples()
     );
+
+    // Dynamic-index local-array writeback (`arr[idx] = fold(arr[idx] + 0.25)`)
+    // shares a 4-way `FSelect` mux across `arr[0..3]`; `assume_select_arm` must
+    // not clone the shared mux across every arm (prevents Vulkan `cf_func_inout`
+    // 49 -> 58 tuple blow-up).
+    let g3_func_fs = r#"#version 300 es
+precision highp float;
+in vec2 vUv; uniform vec4 uParams; out vec4 fragOut;
+float fold1(float x) { return fract(x * 1.37 + 0.19); }
+float fold2(vec2 xy) { return fract(xy.x * 0.73 + xy.y * 1.19 + 0.11); }
+void main() {
+    float cx = clamp(floor(vUv.x * 4.0), 0.0, 3.0);
+    float cy = clamp(floor(vUv.y * 3.0), 0.0, 2.0);
+    float a0 = 0.15 + 0.18 * cx;
+    float a1 = 0.20 + 0.22 * cy;
+    float a2 = 0.35 + 0.10 * fract(uParams.x);
+    float a3 = 0.50 + 0.08 * abs(cx - cy);
+    int idx = (int(cx) + int(cy)) & 3;
+    float picked = (idx == 0) ? a0 : ((idx == 1) ? a1 : ((idx == 2) ? a2 : a3));
+    float upd = fold1(picked + 0.25);
+    float b0 = (idx == 0) ? upd : a0;
+    float b1 = (idx == 1) ? upd : a1;
+    float b2 = (idx == 2) ? upd : a2;
+    float b3 = (idx == 3) ? upd : a3;
+    float ix = fold1(b0 + b3 * 0.5);
+    float iy = fold2(vec2(b1, ix));
+    float iz = fold2(vec2(b2, upd));
+    float ow = (ix + iy + iz) / 3.0;
+    fragOut = vec4(
+        clamp(0.15 + 0.75 * fold1(ix + ow * 0.4), 0.0, 1.0),
+        clamp(0.15 + 0.75 * fold1(iy + upd * 0.3), 0.0, 1.0),
+        clamp(0.15 + 0.75 * fold2(vec2(iz, ow)), 0.0, 1.0),
+        1.0
+    );
+}"#;
+    let mut fvs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    let mut ffs = compile_general_shader(Stage::Fragment, g3_func_fs).unwrap();
+    fvs.enable_fast_opt();
+    ffs.enable_fast_opt();
+    let fprog = link(&fvs, &ffs).unwrap();
+    assert!(!fprog.fragment_config().fs_wide_regs);
+    assert!(
+        fprog.fragment_tuples() <= 49,
+        "expected cf_func_inout array mux <= 49 tuples, got {}",
+        fprog.fragment_tuples()
+    );
 }

@@ -1980,19 +1980,15 @@ impl Builder {
                 }
             }
             FSelect { cond: c2, yes, no } => {
+                // Only specialize the condition of a single-use nested `FSelect`
+                // (e.g. `(a && b) ? ((b && d) ? x : y) : z` -> `d ? x : y`), never
+                // cloning a shared dynamic-index mux (`arr[idx]`) across every arm.
+                if uses.get(id).copied().unwrap_or(1) > 1 {
+                    return Some(id);
+                }
                 let c3 = self.assume_select_arm(c2, cond, take_yes, line, uses, d)?;
-                let y2 = self.assume_select_arm(yes, cond, take_yes, line, uses, d)?;
-                let n2 = self.assume_select_arm(no, cond, take_yes, line, uses, d)?;
-                if c3 != c2 || y2 != yes || n2 != no {
-                    self.simplify(
-                        FSelect {
-                            cond: c3,
-                            yes: y2,
-                            no: n2,
-                        },
-                        line,
-                        uses,
-                    )
+                if c3 != c2 {
+                    self.simplify(FSelect { cond: c3, yes, no }, line, uses)
                 } else {
                     Some(id)
                 }
