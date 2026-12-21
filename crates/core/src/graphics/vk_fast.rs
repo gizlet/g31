@@ -26,6 +26,7 @@ use std::{
 use crate::preload;
 
 const MAX_INFLIGHT: usize = 4;
+const MAX_INFLIGHT_SHORT: usize = 8;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TEX_BUDGET_BYTES: usize = 96 << 20;
 const TEX_CACHE_CAP: usize = 64;
@@ -293,6 +294,8 @@ struct SessionState {
 struct VkSession {
     device: Device,
     pool: BatchPool,
+    pooled: Device,
+    pooled_fpk: Device,
     budget: Arc<AtomicUsize>,
     state: Mutex<SessionState>,
 }
@@ -358,6 +361,11 @@ impl SessionState {
     }
 
     fn drain_all(&mut self) -> io::Result<()> {
+        // Wait on the newest in-flight fence first so a chained GPU batch wakes
+        // the CPU once at completion instead of once per intermediate pass.
+        if let Some(last) = self.inflight.back() {
+            let _ = last.wait(WAIT_TIMEOUT);
+        }
         let mut first_err: Option<io::Error> = None;
         while let Some(f) = self.inflight.pop_front() {
             if let Err(e) = f.wait(WAIT_TIMEOUT)
@@ -379,9 +387,9 @@ impl SessionState {
         }
     }
 
-    fn throttle(&mut self) -> io::Result<()> {
+    fn throttle(&mut self, cap: usize) -> io::Result<()> {
         self.poll_completed()?;
-        while self.inflight.len() >= MAX_INFLIGHT {
+        while self.inflight.len() >= cap {
             if let Some(f) = self.inflight.pop_front()
                 && let Err(e) = f.wait(WAIT_TIMEOUT)
             {
@@ -2872,12 +2880,37 @@ fn try_fast_packed_draws(
     if prepared.is_empty() || total > 2 || prepared.iter().any(|p| p.mesh.is_none()) {
         return Ok(None);
     }
-    let mut draws: Vec<ListDraw<'_>> = Vec::with_capacity(total);
+    fn make_mesh<'a>(p: &'a PreparedDraw<'a>) -> Option<ListDraw<'a>> {
+        Some(ListDraw::GeneralMesh {
+            mesh: p.mesh.as_ref()?,
+            program: p.shader,
+            uniforms: &p.uniforms,
+            texture: p.texture.as_ref(),
+            state: p.state,
+        })
+    }
+    let submit = |draws: &[ListDraw<'_>]| {
+        pooled.try_submit_fast_draws(
+            size,
+            stride,
+            clear,
+            draws,
+            target,
+            offset,
+            ds,
+            &[],
+            wait_refs,
+            None,
+            owned_writes,
+            None,
+            opts,
+        )
+    };
     if let Some(view) = prior {
         let Ok(pprog) = color_preload_program() else {
             return Ok(None);
         };
-        draws.push(ListDraw::Arrays(TriangleArrays {
+        let preload = ListDraw::Arrays(TriangleArrays {
             program: pprog,
             uniforms: &[],
             texture: Some(view),
@@ -2888,35 +2921,22 @@ fn try_fast_packed_draws(
             uv: Some(&[[[0., 0.], [2., 0.], [0., 2.]]]),
             colors: None,
             extra: None,
-        }));
-    }
-    for p in prepared {
-        let Some(mesh) = p.mesh.as_ref() else {
+        });
+        let Some(d0) = make_mesh(&prepared[0]) else {
             return Ok(None);
         };
-        draws.push(ListDraw::GeneralMesh {
-            mesh,
-            program: p.shader,
-            uniforms: &p.uniforms,
-            texture: p.texture.as_ref(),
-            state: p.state,
-        });
+        submit(&[preload, d0])
+    } else if prepared.len() == 1 {
+        let Some(d0) = make_mesh(&prepared[0]) else {
+            return Ok(None);
+        };
+        submit(&[d0])
+    } else {
+        let (Some(d0), Some(d1)) = (make_mesh(&prepared[0]), make_mesh(&prepared[1])) else {
+            return Ok(None);
+        };
+        submit(&[d0, d1])
     }
-    pooled.try_submit_fast_draws(
-        size,
-        stride,
-        clear,
-        &draws,
-        target,
-        offset,
-        ds,
-        &[],
-        wait_refs,
-        None,
-        owned_writes,
-        None,
-        opts,
-    )
 }
 
 fn packed_draws<'a>(
@@ -3044,8 +3064,30 @@ fn submit_pass_inner(
         return Err(inv());
     }
 
+    // Keep live tiler heaps capped at `MAX_INFLIGHT` (4) for bandwidth-heavy
+    // static mipmapped texture passes or large/multi-stream geometry draws,
+    // while allowing deeper pipelining (`MAX_INFLIGHT_SHORT` = 8) on short
+    // quad/FBO/MRT passes that benefit from keeping JS0 saturated.
+    let heavy_pass = draws.iter().any(|d| {
+        if d.vb_count > 1 || d.count > 512 {
+            return true;
+        }
+        if d.texture_count == 0 || d.textures.is_null() {
+            return false;
+        }
+        // SAFETY: `d.textures` points to `d.texture_count` valid descriptors for this call.
+        let ts = unsafe { std::slice::from_raw_parts(d.textures, d.texture_count as usize) };
+        ts.iter().any(|t| {
+            t.is_render_target == 0 && t.mip_count > 1 && t.width >= 512 && t.height >= 512
+        })
+    });
+    let inflight_cap = if heavy_pass {
+        MAX_INFLIGHT
+    } else {
+        MAX_INFLIGHT_SHORT
+    };
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.throttle()?;
+    st.throttle(inflight_cap)?;
 
     // The Linux single-target path requires a color plane even when every
     // color write is disabled. Bind private storage and submit the actual
@@ -3361,15 +3403,42 @@ fn submit_pass_inner(
             st.try_hold_rt(unsafe { &*bo_h.cast::<Buffer>() });
         }
     }
-    let mut waits: Vec<Fence> = Vec::new();
+    let mut wait_stack: [Option<&Fence>; 16] = [None; 16];
+    let mut wait_len = 0usize;
+    let mut wait_overflow: Vec<&Fence> = Vec::new();
     for &res in &touched_res {
-        if let Some(f) = st.last_fence.get(&res)
-            && !waits.iter().any(|w| w.id() == f.id())
-        {
-            waits.push(f.clone());
+        if let Some(f) = st.last_fence.get(&res) {
+            let fid = f.id();
+            let dup = if wait_overflow.is_empty() {
+                wait_stack[..wait_len]
+                    .iter()
+                    .any(|w| w.is_some_and(|w| w.id() == fid))
+            } else {
+                wait_overflow.iter().any(|w| w.id() == fid)
+            };
+            if !dup {
+                if wait_overflow.is_empty() && wait_len < wait_stack.len() {
+                    wait_stack[wait_len] = Some(f);
+                    wait_len += 1;
+                } else {
+                    if wait_overflow.is_empty() {
+                        wait_overflow.extend(wait_stack[..wait_len].iter().flatten().copied());
+                    }
+                    wait_overflow.push(f);
+                }
+            }
         }
     }
-    let wait_refs: Vec<&Fence> = waits.iter().collect();
+    let wait_inline: [&Fence; 16];
+    let wait_refs: &[&Fence] = if !wait_overflow.is_empty() {
+        &wait_overflow
+    } else if wait_len == 0 {
+        &[]
+    } else {
+        let first = wait_stack[0].unwrap();
+        wait_inline = std::array::from_fn(|i| wait_stack[i].unwrap_or(first));
+        &wait_inline[..wait_len]
+    };
 
     let ds = if elide_depth {
         None
@@ -3392,12 +3461,11 @@ fn submit_pass_inner(
             || (0..color_count)
                 .any(|i| p.blends[i] != BlendMode::Replace || (p.masks[i] & 0xf) != 0xf)
     });
-    let base_dev = if !any_blend_or_mask {
-        session.device.with_forward_pixel_kill()
+    let pooled = if !any_blend_or_mask {
+        &session.pooled_fpk
     } else {
-        session.device.clone()
+        &session.pooled
     };
-    let pooled = base_dev.with_batch_pool(&session.pool);
     let owned_writes = &st.active_writes;
 
     let fence_res = if color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT {
@@ -3437,7 +3505,7 @@ fn submit_pass_inner(
                 output,
                 dst.offset,
                 ds,
-                &wait_refs,
+                wait_refs,
                 owned_writes,
             ));
         } else if let ColorLoad::Clear(clear_rgba) = load
@@ -3446,7 +3514,7 @@ fn submit_pass_inner(
         {
             if !msaa {
                 match try_fast_packed_draws(
-                    &pooled,
+                    pooled,
                     &prepared,
                     size,
                     c.stride,
@@ -3455,7 +3523,7 @@ fn submit_pass_inner(
                     target,
                     c.offset,
                     ds,
-                    &wait_refs,
+                    wait_refs,
                     owned_writes,
                     ListSubmitOpts::default(),
                 ) {
@@ -3471,7 +3539,7 @@ fn submit_pass_inner(
                 submitted = Some(if msaa {
                     // The first job must see all preceding writers, including
                     // the sampled render targets still owned by this session.
-                    pooled.submit_lists_msaa4(batch, target, c.offset, ds, &wait_refs, owned_writes)
+                    pooled.submit_lists_msaa4(batch, target, c.offset, ds, wait_refs, owned_writes)
                 } else {
                     pooled.submit_lists_deferred_waits(
                         batch,
@@ -3479,7 +3547,7 @@ fn submit_pass_inner(
                         c.offset,
                         ds,
                         &[],
-                        &wait_refs,
+                        wait_refs,
                         None,
                         owned_writes,
                         None,
@@ -3503,7 +3571,7 @@ fn submit_pass_inner(
                     .map(|p| keep::draw_bounds(size, &p.state, p.shader, p.coverage)),
             );
             match try_fast_packed_draws(
-                &pooled,
+                pooled,
                 &prepared,
                 size,
                 c.stride,
@@ -3512,7 +3580,7 @@ fn submit_pass_inner(
                 target,
                 c.offset,
                 None,
-                &wait_refs,
+                wait_refs,
                 owned_writes,
                 options,
             ) {
@@ -3530,7 +3598,7 @@ fn submit_pass_inner(
                     c.offset,
                     None,
                     &[],
-                    &wait_refs,
+                    wait_refs,
                     None,
                     owned_writes,
                     None,
@@ -3599,7 +3667,7 @@ fn submit_pass_inner(
                         &ops,
                         ds,
                         restore_depth,
-                        &wait_refs,
+                        wait_refs,
                         owned_writes,
                     )
                 } else {
@@ -3611,7 +3679,7 @@ fn submit_pass_inner(
                         ds,
                         restore_depth,
                         &[],
-                        &wait_refs,
+                        wait_refs,
                         owned_writes,
                     )
                 }
@@ -3691,7 +3759,7 @@ fn submit_pass_inner(
             0,
             &[],
             &[],
-            &wait_refs,
+            wait_refs,
             owned_writes,
         )
     };
@@ -3819,7 +3887,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     };
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-    st.throttle()?;
+    st.throttle(MAX_INFLIGHT_SHORT)?;
     let old_writes = st.active_writes.len();
     if let Err(e) = st.ensure_write(dst_bo, true) {
         st.rollback_new_writes(old_writes);
@@ -3828,16 +3896,24 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     st.try_hold_rt(src_bo);
     let src_res = src_bo.mapping().reservation;
     let dst_res = dst_bo.mapping().reservation;
-    let mut waits = Vec::new();
-    for &res in &[src_res, dst_res] {
-        if let Some(f) = st.last_fence.get(&res)
-            && !waits.iter().any(|w: &Fence| w.id() == f.id())
-        {
-            waits.push(f.clone());
+    let f0 = st.last_fence.get(&src_res);
+    let f1 = st
+        .last_fence
+        .get(&dst_res)
+        .filter(|f| f0.is_none_or(|a| a.id() != f.id()));
+    let wait_pair: [&Fence; 2];
+    let wait_refs: &[&Fence] = match (f0, f1) {
+        (Some(a), Some(b)) => {
+            wait_pair = [a, b];
+            &wait_pair
         }
-    }
-    let wait_refs: Vec<&Fence> = waits.iter().collect();
-    let pooled = session.device.with_batch_pool(&session.pool);
+        (Some(a), None) | (None, Some(a)) => {
+            wait_pair = [a, a];
+            &wait_pair[..1]
+        }
+        (None, None) => &[],
+    };
+    let pooled = &session.pooled;
     // Pack all sub-rect quads into ONE single render pass (with 32x32-aligned
     // tile_bounds for partial Keep copies) to eliminate per-rect pass/AFBC overhead.
     let mut submitted = None;
@@ -3897,7 +3973,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             b.dst_offset,
             None,
             &[],
-            &wait_refs,
+            wait_refs,
             None,
             &st.active_writes,
             None,
@@ -3914,7 +3990,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
                         b.dst_offset,
                         None,
                         &[],
-                        &wait_refs,
+                        wait_refs,
                         None,
                         &st.active_writes,
                         None,
@@ -3967,7 +4043,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
                 None,
                 false,
                 &[],
-                &wait_refs,
+                wait_refs,
                 &st.active_writes,
             )
         }
@@ -4203,14 +4279,19 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
         return null_mut();
     }
     let dev = unsafe { &*device.cast::<Device>() }.clone();
+    let pool = BatchPool::with_retained_heaps()
+        .with_sparse_upload()
+        .with_fast_cache();
+    let pooled = dev.with_batch_pool(&pool);
+    let pooled_fpk = dev.with_forward_pixel_kill().with_batch_pool(&pool);
     allocate(VkSession {
         device: dev,
-        pool: BatchPool::with_retained_heaps()
-            .with_sparse_upload()
-            .with_fast_cache(),
+        pool,
+        pooled,
+        pooled_fpk,
         budget: Arc::new(AtomicUsize::new(0)),
         state: Mutex::new(SessionState {
-            inflight: VecDeque::with_capacity(MAX_INFLIGHT),
+            inflight: VecDeque::with_capacity(MAX_INFLIGHT_SHORT),
             active_writes: Vec::new(),
             active_write_dirty: Vec::new(),
             last_fence: HashMap::new(),
