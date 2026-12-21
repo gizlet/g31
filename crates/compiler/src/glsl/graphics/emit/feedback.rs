@@ -100,6 +100,9 @@ impl FeedbackProgram {
                 Push::UniformF16Pair(lo, hi) => {
                     pack_v2f16(values[lo as usize], values[hi as usize])
                 }
+                Push::UniformF16ConstHi(lo, hi) => {
+                    u32::from(super::f32_to_f16(values[lo as usize])) | (u32::from(hi) << 16)
+                }
                 Push::UniformBufferLo
                 | Push::UniformBufferHi
                 | Push::FragCoordYScale

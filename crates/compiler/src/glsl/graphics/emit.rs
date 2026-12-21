@@ -136,6 +136,8 @@ enum Push {
     Uniform(u16),
     /// Two FP32 uniform components packed into one `v2f16` push word (lo, hi).
     UniformF16Pair(u16, u16),
+    /// One FP32 uniform component in lo f16 and a constant raw f16 word in hi.
+    UniformF16ConstHi(u16, u16),
     /// Low 32 bits of the draw's uniform buffer GPU virtual address.
     UniformBufferLo,
     /// High 32 bits of the draw's uniform buffer GPU virtual address.
@@ -706,6 +708,7 @@ impl Program {
             .any(|slot| match *slot {
                 Push::Uniform(i) => words.contains(&i),
                 Push::UniformF16Pair(a, b) => words.contains(&a) || words.contains(&b),
+                Push::UniformF16ConstHi(a, _) => words.contains(&a),
                 _ => false,
             })
     }
@@ -1133,6 +1136,9 @@ impl Program {
                 Push::UniformF16Pair(lo, hi) => {
                     pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
                 }
+                Push::UniformF16ConstHi(lo, hi) => {
+                    u32::from(f32_to_f16(values[usize::from(lo)])) | (u32::from(hi) << 16)
+                }
                 Push::UniformBufferLo | Push::UniformBufferHi => {
                     return Err(error(1, "uniform buffer address required"));
                 }
@@ -1178,6 +1184,7 @@ impl Program {
                 s,
                 Push::Uniform(_)
                     | Push::UniformF16Pair(_, _)
+                    | Push::UniformF16ConstHi(_, _)
                     | Push::UniformBufferLo
                     | Push::UniformBufferHi
                     | Push::FragCoordYScale
@@ -1231,6 +1238,9 @@ impl Program {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
                 Push::UniformF16Pair(lo, hi) => {
                     pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
+                }
+                Push::UniformF16ConstHi(lo, hi) => {
+                    u32::from(f32_to_f16(values[usize::from(lo)])) | (u32::from(hi) << 16)
                 }
                 Push::UniformBufferLo => ubuf_va as u32,
                 Push::UniformBufferHi => (ubuf_va >> 32) as u32,
@@ -1796,6 +1806,138 @@ impl Emitter<'_> {
             self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
             self.emit(Op::BlendTargetF16(0))?;
             return Ok(true);
+        }
+        // Fast hardware VAR_TEX + v2f16 path for alpha-folding RGB tint shaders:
+        // `vec4(t.rgb * k_rgb + vec3(t.a * k_a), t.a)` (e.g. fbo_feedback_atlas).
+        if can_var_tex_fp16
+            && self.shader.frag_depth.is_none()
+            && nodes[value.idx[3]] == Expr::Input(crate::Type::F32, 3)
+        {
+            let uniform_word = |expr_idx: usize| -> Option<u16> {
+                let Expr::Input(crate::Type::F32, slot @ 4..=59) = *nodes.get(expr_idx)? else {
+                    return None;
+                };
+                let push_idx = usize::from(self.uniform_map[usize::from(slot - 4)]);
+                match self.slots.get(push_idx) {
+                    Some(&Push::Uniform(u)) => Some(u),
+                    _ => None,
+                }
+            };
+            let match_mul = |expr_idx: usize, lane: u8| -> Option<u16> {
+                let Expr::FMul(a, b) = *nodes.get(expr_idx)? else {
+                    return None;
+                };
+                let tex = Expr::Input(crate::Type::F32, lane);
+                if *nodes.get(a)? == tex {
+                    uniform_word(b)
+                } else if *nodes.get(b)? == tex {
+                    uniform_word(a)
+                } else {
+                    None
+                }
+            };
+            let match_pair = |a: usize, b: usize, lane: u8| -> Option<u16> {
+                let tex = Expr::Input(crate::Type::F32, lane);
+                if *nodes.get(a)? == tex {
+                    uniform_word(b)
+                } else if *nodes.get(b)? == tex {
+                    uniform_word(a)
+                } else {
+                    None
+                }
+            };
+            let match_rgb_fold = |expr_idx: usize, lane: u8| -> Option<(u16, u16)> {
+                match *nodes.get(expr_idx)? {
+                    Expr::FAdd(a, b) => {
+                        if let (Some(ks), Some(ka)) = (match_mul(a, lane), match_mul(b, 3)) {
+                            Some((ks, ka))
+                        } else if let (Some(ka), Some(ks)) = (match_mul(a, 3), match_mul(b, lane)) {
+                            Some((ks, ka))
+                        } else {
+                            None
+                        }
+                    }
+                    Expr::Fma(a, b, c) => {
+                        if let (Some(ks), Some(ka)) = (match_pair(a, b, lane), match_mul(c, 3)) {
+                            Some((ks, ka))
+                        } else if let (Some(ka), Some(ks)) =
+                            (match_pair(a, b, 3), match_mul(c, lane))
+                        {
+                            Some((ks, ka))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let (Some((kr, ka0)), Some((kg, ka1)), Some((kb, ka2))) = (
+                match_rgb_fold(value.idx[0], 0),
+                match_rgb_fold(value.idx[1], 1),
+                match_rgb_fold(value.idx[2], 2),
+            ) && ka0 == ka1
+                && ka1 == ka2
+            {
+                self.slots.clear();
+                self.slots.push(Push::UniformF16Pair(kr, kg));
+                self.slots.push(Push::UniformF16ConstHi(kb, 0x3c00));
+                self.slots.push(Push::UniformF16ConstHi(ka0, 0x0000));
+                self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                    0, 0, true, true, false,
+                ));
+                self.fp16_blend = true;
+                // r0 = (t.r, t.g), r1 = (t.b, t.a) from hardware VAR_TEX preload.
+                // r4 = 16; r2 = (t.a, 0.0)
+                self.emit(Op::Literal { dst: 4, bits: 16 })?;
+                self.emit(Op::Arithmetic {
+                    dst: 2,
+                    op: Alu::Bitwise {
+                        left: 1,
+                        right: 4,
+                        op: g31_bifrost::isa::Bitwise::Shr,
+                    },
+                })?;
+                // r0 = (t.r * kr, t.g * kg), r1 = (t.b * kb, t.a * 1.0), r2 = (t.a * ka, 0.0)
+                self.emit(Op::FMulV2F16Push {
+                    dst: 0,
+                    src: 0,
+                    word: 0,
+                })?;
+                self.emit(Op::FMulV2F16Push {
+                    dst: 1,
+                    src: 1,
+                    word: 1,
+                })?;
+                self.emit(Op::FMulV2F16Push {
+                    dst: 2,
+                    src: 2,
+                    word: 2,
+                })?;
+                // r1 = (t.b * kb + t.a * ka, t.a)
+                self.emit(Op::FAddV2F16 { dst: 1, a: 1, b: 2 })?;
+                // r3 = (t.a * ka, t.a * ka) via Shl(r2, 16) | r2 (fused to ShiftBitwise)
+                self.emit(Op::Arithmetic {
+                    dst: 3,
+                    op: Alu::Bitwise {
+                        left: 2,
+                        right: 4,
+                        op: g31_bifrost::isa::Bitwise::Shl,
+                    },
+                })?;
+                self.emit(Op::Arithmetic {
+                    dst: 3,
+                    op: Alu::Bitwise {
+                        left: 3,
+                        right: 2,
+                        op: g31_bifrost::isa::Bitwise::Or,
+                    },
+                })?;
+                // r0 = (t.r * kr + t.a * ka, t.g * kg + t.a * ka)
+                self.emit(Op::FAddV2F16 { dst: 0, a: 0, b: 3 })?;
+                self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                self.emit(Op::BlendTargetF16(0))?;
+                return Ok(true);
+            }
         }
         let mut words = [0; 4];
         for (i, word) in words.iter_mut().enumerate() {
@@ -3235,5 +3377,53 @@ mod embedded_tests {
         near_limit[2047] = x;
         assert!(encode_ops(&near_limit, &mut full).is_err());
         assert_eq!(full.len(), 4096 * 16 + PREFETCH_PADDING);
+    }
+
+    #[test]
+    fn alpha_fold_sampled_shader_uses_var_tex_fp16_fast_path() {
+        let mut vs = super::super::compile_uv_vertex(
+            "#version 300 es
+            in vec2 aPos;
+            in vec2 aUv;
+            uniform vec4 uShift;
+            out vec2 vUv;
+            void main() {
+                vUv = aUv + uShift.xy;
+                gl_Position = vec4(aPos, 0.0, 1.0);
+            }",
+        )
+        .unwrap();
+        let mut fs = super::super::compile_sampled_fragment(
+            "#version 300 es
+            precision highp float;
+            in vec2 vUv;
+            uniform sampler2D uTex;
+            uniform vec4 uK;
+            out vec4 o;
+            void main() {
+                vec4 t = texture(uTex, vUv);
+                o = vec4(t.rgb * uK.x + vec3(t.a * uK.y), t.a);
+            }",
+        )
+        .unwrap();
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+        let prog = super::link(&vs, &fs).unwrap();
+        let cfg = prog.fragment_config();
+        assert!(cfg.fp16_blend, "expected fp16_blend for alpha-fold shader");
+        assert_eq!(
+            cfg.message_preload,
+            g31_bifrost::raster::FragmentConfig::var_tex(0, 0, true, true, false)
+        );
+        assert!(prog.has_fast_push());
+        let mut out = [0u32; 64];
+        let vals = [0.0f32, 0.0, 0.0, 0.0, 0.5, 0.25, 0.0, 0.0];
+        let n = prog
+            .push_into(Stage::Fragment, [640, 480], &vals, &mut out)
+            .unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(out[0], pack_v2f16(0.5, 0.5));
+        assert_eq!(out[1], pack_v2f16(0.5, 1.0));
+        assert_eq!(out[2], pack_v2f16(0.25, 0.0));
     }
 }
