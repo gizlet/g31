@@ -531,4 +531,42 @@ mod tests {
         });
         assert!(err.is_err());
     }
+
+    #[test]
+    fn decodes_non_16_multiple_edge_superblocks() {
+        for size in [[240, 136], [120, 68]] {
+            let layout = afbc_tiled_layout(size, 4).unwrap();
+            let mut bo = vec![0u8; layout.total_bytes as usize];
+            let tiles_x = layout.row_stride / 8;
+            let sx = (size[0] - 1) / 16;
+            let sy = (size[1] - 1) / 16;
+            let want_edge = [31u8, 127, 211, 255];
+            let want_prev = [91u8, 43, 180, 255];
+            for y in sy.saturating_sub(1)..=sy {
+                let color = if y == sy { want_edge } else { want_prev };
+                let hdr_off = tiled_header_offset(sx, y, tiles_x) as usize;
+                bo[hdr_off + 8..hdr_off + 12].copy_from_slice(&color);
+            }
+            // Read an 8x8 rect ending at the exact non-16-aligned bottom-right corner.
+            let rect = [size[0] - 8, size[1] - 8, 8, 8];
+            let (bytes, stride) = try_read_rect_with(size, bo.len() as u64, rect, |at, dst| {
+                dst.copy_from_slice(&bo[at as usize..at as usize + dst.len()]);
+                Ok(())
+            })
+            .unwrap()
+            .unwrap();
+            assert_eq!(stride, 32);
+            for dy in 0..8u32 {
+                let want = if (rect[1] + dy) / 16 == sy {
+                    want_edge
+                } else {
+                    want_prev
+                };
+                for dx in 0..8u32 {
+                    let off = (dy * stride + dx * 4) as usize;
+                    assert_eq!(&bytes[off..off + 4], &want);
+                }
+            }
+        }
+    }
 }

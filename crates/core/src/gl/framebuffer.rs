@@ -155,11 +155,7 @@ pub(super) struct Plane {
     pub initialized: Arc<DepthState>,
 }
 fn afbc_eligible(size: [u32; 2], samples: u32) -> bool {
-    samples == 0
-        && size[0] >= 64
-        && size[1] >= 64
-        && size[0].is_multiple_of(16)
-        && size[1].is_multiple_of(16)
+    samples == 0 && size[0] >= 64 && size[1] >= 64
 }
 
 pub(super) fn pooled_device(c: &Binding) -> Option<Device> {
