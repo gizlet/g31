@@ -221,6 +221,10 @@ pub(super) struct Storage {
     // Tracks whether this private BO may have been submitted to the GPU since
     // allocation or proven fence completion, avoiding redundant WAIT_BO ioctls.
     submitted: AtomicBool,
+    // Set for client memory whose host and device access the client API
+    // orders explicitly (Vulkan fences and barriers). GPU reads of it in
+    // place never make internal CPU accesses wait for or refuse it.
+    client_ordered: AtomicBool,
     // True once a `PANFROST_BO_HEAP` BO has completed at least one GPU pass
     // (its initial 2 MiB granule is faulted into the GPU MMU).
     heap_warm: AtomicBool,
@@ -386,6 +390,7 @@ impl Device {
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
             submitted: AtomicBool::new(imported),
+            client_ordered: AtomicBool::new(false),
             heap_warm: AtomicBool::new(flags & HEAP == 0),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         });
@@ -507,12 +512,25 @@ impl Buffer {
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
             submitted: AtomicBool::new(false),
+            client_ordered: AtomicBool::new(false),
             heap_warm: AtomicBool::new(true),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         }))
     }
     pub(crate) fn mark_submitted(&self) {
-        self.0.submitted.store(true, Ordering::Release);
+        if !self.0.client_ordered.load(Ordering::Acquire) {
+            self.0.submitted.store(true, Ordering::Release);
+        }
+    }
+    /// Native, non-imported client memory only. The caller's API orders
+    /// all host and device accesses, so in-place GPU reads need no implicit
+    /// WAIT_BO before later internal CPU accesses.
+    pub(crate) fn set_client_ordered(&self) -> bool {
+        if self.0.dma_buf.is_some() || self.is_imported() || self.is_heap() {
+            return false;
+        }
+        self.0.client_ordered.store(true, Ordering::Release);
+        true
     }
     pub(crate) fn mark_retired(&self) {
         if self.0.dma_buf.is_none() {
@@ -954,7 +972,10 @@ impl Buffer {
             return Ok(());
         }
         let mut guard = self.lock()?;
-        if self.0.dma_buf.is_some() || self.0.submitted.load(Ordering::Acquire) {
+        if self.0.dma_buf.is_some()
+            || (self.0.submitted.load(Ordering::Acquire)
+                && !self.0.client_ordered.load(Ordering::Acquire))
+        {
             let mut wait = drm::WaitBo {
                 handle: self.handle(),
                 ..Default::default()

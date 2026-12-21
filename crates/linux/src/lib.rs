@@ -49,7 +49,7 @@ pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
-    BatchDraw, BatchPool, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,
+    BatchDraw, BatchPool, DirectBuf, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,
     ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
     MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedLists, RawAttrFmt,
     RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,

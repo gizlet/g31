@@ -1446,6 +1446,19 @@ fn read_indices_as_tris(
     }
     let is_indexed = ib_bytes.is_some();
     let restart = is_indexed && draw.primitive_restart != 0;
+    if draw.topology == 3 && !restart {
+        // Ordinary triangle lists are already in draw order. Discard the
+        // incomplete tail before validating base-vertex arithmetic, just as
+        // the restart-aware assembler does for its last incomplete run.
+        raw.truncate(raw.len() / 3 * 3);
+        if is_indexed && draw.vertex_offset != 0 {
+            for v in &mut raw {
+                *v = v.checked_add_signed(draw.vertex_offset).ok_or_else(inv)?;
+            }
+        }
+        let max = raw.iter().copied().max().unwrap_or(0);
+        return Ok((raw, max));
+    }
     let mut tris: Vec<u32> = Vec::new();
     let mut max_v: u32 = 0;
     let push_v = |v: u32, tris: &mut Vec<u32>, max_v: &mut u32| -> io::Result<()> {
@@ -1564,8 +1577,307 @@ mod keep;
 type XyPair = [[[f32; 2]; 3]; 2];
 type MeshResult = Option<(Arc<GeneralMesh>, Option<keep::Coverage>)>;
 
+// An ordinary u16 triangle list in the captured index buffer needs no
+// expansion. The checked base-vertex shift changes the VB read range, but
+// cancels when converting each index back to a relative vertex ID.
+enum MeshIndices<'a> {
+    Words(&'a [[u8; 2]], u16),
+    Assembled(Vec<u32>, u32),
+}
+
+impl<'a> MeshIndices<'a> {
+    fn capture(draw: &abi::DrawDesc, ib: Option<&'a [u8]>) -> io::Result<Option<(Self, u32, u32)>> {
+        if draw.topology == 3
+            && draw.primitive_restart == 0
+            && draw.index_width == 2
+            && let Some(bytes) = ib
+        {
+            let inv = || io::Error::from(io::ErrorKind::InvalidInput);
+            let words = bytes
+                .as_chunks::<2>()
+                .0
+                .get(..draw.count as usize)
+                .ok_or_else(inv)?;
+            let words = &words[..words.len() / 3 * 3];
+            if words.is_empty() {
+                return Ok(None);
+            }
+            let (mut lo, mut hi) = (u16::MAX, 0u16);
+            for &word in words {
+                let v = u16::from_le_bytes(word);
+                lo = lo.min(v);
+                hi = hi.max(v);
+            }
+            let shift = |v: u16| {
+                u32::from(v)
+                    .checked_add_signed(draw.vertex_offset)
+                    .ok_or_else(inv)
+            };
+            return Ok(Some((Self::Words(words, lo), shift(lo)?, shift(hi)?)));
+        }
+        let (tris, max_v) = read_indices_as_tris(draw, ib)?;
+        Ok(tris
+            .iter()
+            .copied()
+            .min()
+            .map(|min_v| (Self::Assembled(tris, min_v), min_v, max_v)))
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Words(v, _) => v.len(),
+            Self::Assembled(v, _) => v.len(),
+        }
+    }
+    fn relative(&self, i: usize) -> usize {
+        match self {
+            Self::Words(v, lo) => usize::from(u16::from_le_bytes(v[i]) - lo),
+            Self::Assembled(v, lo) => (v[i] - lo) as usize,
+        }
+    }
+    fn append_bytes(&self, dst: &mut Vec<u8>) {
+        if let Self::Words(words, 0) = self {
+            dst.extend_from_slice(words.as_flattened());
+        } else {
+            for i in 0..self.len() {
+                dst.extend_from_slice(&(self.relative(i) as u16).to_le_bytes());
+            }
+        }
+    }
+}
+
+#[test]
+fn compact_vk_indices_match_assembly_with_unaligned_inputs_and_trailing_words() {
+    // SAFETY: DrawDesc contains scalar fields and raw pointers. The fixture
+    // does not pass any of these pointers to the device.
+    let mut draw: abi::DrawDesc = unsafe { std::mem::zeroed() };
+    draw.topology = 3;
+    draw.index_width = 2;
+    for start in [0u16, 9, 3000, 65525] {
+        let mut bytes = vec![0xaa];
+        for i in [1, 3, 2, 0, 4, 7, 2, 3, 9, 1, 0] {
+            bytes.extend_from_slice(&(start + i).to_le_bytes());
+        }
+        for count in 0..=11 {
+            draw.count = count;
+            for base in [-12, 0, 1, 4000, i32::MAX] {
+                draw.vertex_offset = base;
+                let src = Some(&bytes[1..]);
+                let a = read_indices_as_tris(&draw, src);
+                let b = MeshIndices::capture(&draw, src);
+                assert_eq!(a.is_err(), b.is_err());
+                if let Ok((v, max)) = a {
+                    let Some((ids, lo, hi)) = b.unwrap() else {
+                        assert!(v.is_empty());
+                        continue;
+                    };
+                    assert!(matches!(ids, MeshIndices::Words(..)));
+                    assert_eq!(
+                        (lo, hi, ids.len()),
+                        (*v.iter().min().unwrap(), max, v.len())
+                    );
+                    let mut out = vec![42];
+                    ids.append_bytes(&mut out);
+                    for (i, value) in v.iter().enumerate() {
+                        let rel = value - lo;
+                        assert_eq!(ids.relative(i), rel as usize);
+                        assert_eq!(&out[1 + 2 * i..3 + 2 * i], &(rel as u16).to_le_bytes());
+                    }
+                    assert_eq!(out.len(), v.len() * 2 + 1);
+                    assert_eq!(out[0], 42);
+                }
+            }
+            if count > 0 {
+                assert!(MeshIndices::capture(&draw, Some(&bytes[1..count as usize * 2])).is_err());
+            }
+        }
+    }
+    draw.count = 4;
+    draw.vertex_offset = 0;
+    for (topology, restart, width) in [(4, 0, 2), (3, 1, 2), (3, 0, 4)] {
+        draw.topology = topology;
+        draw.primitive_restart = restart;
+        draw.index_width = width;
+        let (ids, _, _) = MeshIndices::capture(&draw, Some(&[0; 16]))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(ids, MeshIndices::Assembled(..)));
+    }
+}
+
+/// Let the vertex and tiler jobs read an ordinary `u16` triangle list and its
+/// vertex buffers in place, as recorded by the client. The CPU reads only the
+/// index range (for the shaded vertex count) and the first triangle. Formats,
+/// layouts and ranges the hardware cannot fetch directly keep the copying path.
+fn direct_mesh(
+    device: &Device,
+    prog: &VkProgram,
+    draw: &abi::DrawDesc,
+) -> io::Result<Option<Arc<GeneralMesh>>> {
+    use g31_linux::{DirectBuf, RawAttrFmt, RawAttrSpec};
+    let n_attrs = prog.inner.inputs.len();
+    if draw.instances != 1
+        || draw.topology != 3
+        || draw.primitive_restart != 0
+        || draw.index_width != 2
+        || draw.ib_bo.is_null()
+        || !draw.ib_bo.cast::<Buffer>().is_aligned()
+        || draw.vertex_offset < 0
+        || !prog.inner.program.is_general()
+        || !(1..=8).contains(&n_attrs)
+    {
+        return Ok(None);
+    }
+    // SAFETY: the caller keeps every bound BO live during submission.
+    let bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
+    let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
+    let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
+    let mut specs = [RawAttrSpec {
+        fmt: RawAttrFmt::Const([0; 4]),
+        buf_idx: 0,
+        offset: 0,
+        stride: 0,
+    }; 8];
+    let mut formats = [0u32; 8];
+    let mut ends = [0usize; 8];
+    let mut bindings = [0usize; 3];
+    let mut n_bufs = 0usize;
+    for (slot, &(loc, _, _, is_int)) in prog.inner.inputs.iter().enumerate() {
+        let Some(attr) = draw.attrs[..attr_count].iter().find(|a| a.location == loc) else {
+            return Ok(None);
+        };
+        let Some(vb_idx) = (0..vb_count).find(|&i| draw.vbs[i].binding == attr.binding) else {
+            return Ok(None);
+        };
+        let vb = &draw.vbs[vb_idx];
+        let fmt = match attr.format {
+            VK_FMT_R32_SFLOAT => RawAttrFmt::F32_1,
+            VK_FMT_R32G32_SFLOAT => RawAttrFmt::F32_2,
+            VK_FMT_R32G32B32_SFLOAT => RawAttrFmt::F32_3,
+            VK_FMT_R32G32B32A32_SFLOAT => RawAttrFmt::F32_4,
+            VK_FMT_R8G8B8A8_UNORM => RawAttrFmt::U8N4,
+            VK_FMT_R8G8B8A8_SNORM => RawAttrFmt::I8N4,
+            _ => return Ok(None),
+        };
+        // One BO for all streams and the indices keeps a single GPU mapping
+        // per draw. Every fetched field is 4-byte aligned.
+        let end = attr.offset as usize + attr_size(attr.format)?;
+        if is_int
+            || vb.rate != 0
+            || !std::ptr::eq(vb.bo, draw.ib_bo)
+            || vb.stride == 0
+            || !vb.stride.is_multiple_of(4)
+            || !attr.offset.is_multiple_of(4)
+            || end > vb.stride as usize
+        {
+            return Ok(None);
+        }
+        let b = match bindings[..n_bufs].iter().position(|&i| i == vb_idx) {
+            Some(b) => b,
+            None if n_bufs < bindings.len() => {
+                bindings[n_bufs] = vb_idx;
+                n_bufs += 1;
+                n_bufs - 1
+            }
+            None => return Ok(None),
+        };
+        specs[slot] = RawAttrSpec {
+            fmt,
+            buf_idx: b as u8,
+            offset: attr.offset as usize,
+            stride: vb.stride as usize,
+        };
+        formats[slot] = attr.format;
+        ends[slot] = end;
+    }
+    let count = draw.count as usize / 3 * 3;
+    let start = draw.ib_offset + u64::from(draw.first) * 2;
+    let ib_end = start + count as u64 * 2;
+    if count == 0 || !start.is_multiple_of(2) || ib_end > draw.ib_end || ib_end > bo.size() {
+        return Ok(None);
+    }
+    let ib = InlineBuf::read_from(bo, start, count * 2)?;
+    let words = ib.as_slice().as_chunks::<2>().0;
+    let (mut lo, mut hi) = (u16::MAX, 0u16);
+    for &w in words {
+        let v = u16::from_le_bytes(w);
+        lo = lo.min(v);
+        hi = hi.max(v);
+    }
+    // Shade `0..=hi` from each buffer's base vertex. A large unused prefix
+    // is cheaper to compact on the CPU path.
+    let vertices = (usize::from(hi) + 1).max(3);
+    if vertices > usize::from(u16::MAX) || usize::from(lo) * 2 > vertices {
+        return Ok(None);
+    }
+    let tri = [0, 1, 2].map(|i| usize::from(u16::from_le_bytes(words[i])));
+    let t0 = tri.iter().copied().min().unwrap_or(0);
+    let t1 = tri.iter().copied().max().unwrap_or(0);
+    let mut bufs = [DirectBuf {
+        offset: 0,
+        stride: 0,
+        bytes: 0,
+    }; 3];
+    let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+    for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
+        let vb = &draw.vbs[vb_idx];
+        let stride = u64::from(vb.stride);
+        let max_end = (0..n_attrs)
+            .filter(|&s| usize::from(specs[s].buf_idx) == b)
+            .map(|s| ends[s])
+            .max()
+            .unwrap_or(0) as u64;
+        let Some(offset) = (draw.vertex_offset as u64)
+            .checked_mul(stride)
+            .and_then(|o| o.checked_add(vb.offset))
+        else {
+            return Ok(None);
+        };
+        let need = (vertices as u64 - 1) * stride + max_end;
+        if offset
+            .checked_add(need)
+            .is_none_or(|e| e > vb.end || e > bo.size())
+            || need > u64::from(u32::MAX - 64)
+        {
+            return Ok(None);
+        }
+        bufs[b] = DirectBuf {
+            offset,
+            stride: vb.stride,
+            bytes: need as u32,
+        };
+        // The packed head keeps the first triangle's decoded attributes.
+        let span = (t1 - t0) * vb.stride as usize + max_end as usize;
+        let rows = InlineBuf::read_from(bo, offset + t0 as u64 * stride, span)?;
+        for (v, &vi) in tri.iter().enumerate() {
+            for s in (0..n_attrs).filter(|&s| usize::from(specs[s].buf_idx) == b) {
+                let rel = (vi - t0) * vb.stride as usize + specs[s].offset;
+                let raw = decode_attr_bytes(formats[s], &rows.as_slice()[rel..], false);
+                for lane in 0..4 {
+                    first_tri[s][v][lane] =
+                        f32::from_le_bytes(raw[lane * 4..lane * 4 + 4].try_into().unwrap());
+                }
+            }
+        }
+    }
+    match GeneralMesh::new_direct(
+        device,
+        bo,
+        &bufs[..n_bufs],
+        &specs[..n_attrs],
+        vertices,
+        start,
+        count,
+        first_tri,
+    ) {
+        Ok(mesh) => Ok(Some(Arc::new(mesh))),
+        Err(_) => Ok(None),
+    }
+}
+
 fn build_or_get_mesh(
     st: &mut SessionState,
+    device: &Device,
     submit_id: u64,
     prog: &VkProgram,
     draw: &abi::DrawDesc,
@@ -1574,6 +1886,9 @@ fn build_or_get_mesh(
     let n_attrs = prog.inner.inputs.len();
     if draw.instances == 0 || draw.count < 3 || n_attrs == 0 || n_attrs > 8 {
         return Ok(None);
+    }
+    if !first_load && let Some(mesh) = direct_mesh(device, prog, draw)? {
+        return Ok(Some((mesh, None)));
     }
     let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
     let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
@@ -1688,11 +2003,11 @@ fn build_or_get_mesh(
         None
     };
 
-    let (tris, max_v) = read_indices_as_tris(draw, ib_data.as_ref().map(InlineBuf::as_slice))?;
-    if tris.is_empty() {
+    let Some((tris, min_v, max_v)) =
+        MeshIndices::capture(draw, ib_data.as_ref().map(InlineBuf::as_slice))?
+    else {
         return Ok(None);
-    }
-    let min_v = tris.iter().copied().min().unwrap_or(0);
+    };
     let span_v = (max_v - min_v) as usize;
     if usize::from(u16::MAX) <= span_v {
         // Fallback to non-indexed expansion when vertex index span exceeds u16::MAX.
@@ -1771,7 +2086,6 @@ fn build_or_get_mesh(
         }
         vb_data[vb_idx] = Some((byte_start, buf));
     }
-
     let indices_len = tris.len();
     // Fast compact hardware-format `RawMesh` path: skip CPU float unpacking for
     // single-instance draws whose attributes map directly to native Bifrost v7
@@ -1838,12 +2152,9 @@ fn build_or_get_mesh(
                 bufs.push(RawBuf::Owned(v));
             }
             let mut idx_bytes = GeneralMesh::take_staged_buf(indices_len * 2)?;
-            for &vi in &tris {
-                idx_bytes.extend_from_slice(&((vi - min_v) as u16).to_le_bytes());
-            }
+            tris.append_bytes(&mut idx_bytes);
             let mut first_tri = [[[0.0f32; 4]; 3]; 8];
-            for v in 0..3 {
-                let vi = (tris[v] - min_v) as usize;
+            for (v, vi) in (0..3).map(|i| tris.relative(i)).enumerate() {
                 for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
                     let vb = &draw.vbs[vb_idx];
                     let (_, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
@@ -1899,7 +2210,6 @@ fn build_or_get_mesh(
             }
         }
     }
-
     let Ok((v_stride, i_stride, i_off, idx_off, total_bytes)) =
         GeneralMesh::staged_layout_instanced(
             n_verts,
@@ -1955,14 +2265,13 @@ fn build_or_get_mesh(
     }
 
     // Write rebased u16 indices (`vi - min_v`).
-    for (i, &vi) in tris.iter().enumerate() {
+    for i in 0..tris.len() {
         let off = idx_off + i * 2;
-        staged[off..off + 2].copy_from_slice(&((vi - min_v) as u16).to_le_bytes());
+        staged[off..off + 2].copy_from_slice(&(tris.relative(i) as u16).to_le_bytes());
     }
 
     let mut first_tri = [[[0.0f32; 4]; 3]; 8];
-    for v in 0..3 {
-        let vi = (tris[v] - min_v) as usize;
+    for (v, vi) in (0..3).map(|i| tris.relative(i)).enumerate() {
         let mut vs = 0usize;
         let mut is_ = 0usize;
         for (slot, &(_, _, is_int)) in slot_bind.iter().enumerate() {
@@ -1997,11 +2306,11 @@ fn build_or_get_mesh(
         if aff_slot < n_attrs && (inst_mask & (1 << aff_slot)) == 0 {
             let vslot = (0..aff_slot).filter(|s| inst_mask & (1 << s) == 0).count();
             let mut pair = [[[0.0f32; 2]; 3]; 2];
-            for ti in 0..2 {
-                for vi in 0..3 {
-                    let idx = (tris[ti * 3 + vi] - min_v) as usize;
+            for (ti, triangle) in pair.iter_mut().enumerate() {
+                for (vi, point) in triangle.iter_mut().enumerate() {
+                    let idx = tris.relative(ti * 3 + vi);
                     let at = idx * v_stride + vslot * 16;
-                    pair[ti][vi] = [
+                    *point = [
                         f32::from_le_bytes(staged[at..at + 4].try_into().unwrap()),
                         f32::from_le_bytes(staged[at + 4..at + 8].try_into().unwrap()),
                     ];
@@ -2572,7 +2881,7 @@ fn submit_pass_inner(
             && d.instances > 0
             && d.count >= 3
         {
-            build_or_get_mesh(&mut st, pass.submit_id, prog, d, want_xy)?
+            build_or_get_mesh(&mut st, &session.device, pass.submit_id, prog, d, want_xy)?
         } else {
             None
         };
@@ -3678,6 +3987,61 @@ pub(super) unsafe extern "C" fn mark_image_afbc(
         StorageLayout::AfbcColor
     });
     0
+}
+
+#[test]
+fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
+    // SAFETY: DrawDesc consists exclusively of integer, float and raw pointer
+    // fields. The index assembler only reads scalar fields of this fixture.
+    let mut draw: abi::DrawDesc = unsafe { std::mem::zeroed() };
+    draw.topology = 3;
+    for width in [2, 4] {
+        draw.index_width = width;
+        let vals = [6u32, 4, 5, 4, 6, 7, 0, 1];
+        let bytes: Vec<_> = vals
+            .iter()
+            .flat_map(|v| v.to_le_bytes().into_iter().take(width as usize))
+            .collect();
+        for count in 0..=8 {
+            draw.count = count;
+            draw.vertex_offset = -4;
+            let result = read_indices_as_tris(&draw, Some(&bytes)).unwrap();
+            let n = count as usize / 3 * 3;
+            assert_eq!(result.0, &[2, 0, 1, 0, 2, 3][..n]);
+            assert_eq!(result.1, result.0.iter().copied().max().unwrap_or(0));
+            draw.primitive_restart = 1;
+            assert_eq!(read_indices_as_tris(&draw, Some(&bytes)).unwrap(), result);
+            draw.primitive_restart = 0;
+        }
+        assert!(read_indices_as_tris(&draw, Some(&bytes[..bytes.len() - 1])).is_err());
+        draw.vertex_offset = -5;
+        assert!(read_indices_as_tris(&draw, Some(&bytes)).is_err());
+        draw.first = 2;
+        assert_eq!(
+            read_indices_as_tris(&draw, None).unwrap(),
+            (vec![2, 3, 4, 5, 6, 7], 7)
+        );
+    }
+    draw.count = 3;
+    draw.vertex_offset = 1;
+    assert!(read_indices_as_tris(&draw, Some(&[255; 12])).is_err());
+    draw.vertex_offset = 0;
+    draw.index_width = 2;
+    assert_eq!(
+        read_indices_as_tris(&draw, Some(&[255; 6])).unwrap(),
+        (vec![65535; 3], 65535)
+    );
+    draw.primitive_restart = 1;
+    assert_eq!(
+        read_indices_as_tris(&draw, Some(&[255; 6])).unwrap(),
+        (vec![], 0)
+    );
+    draw.topology = 4;
+    draw.count = 4;
+    assert_eq!(
+        read_indices_as_tris(&draw, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
+        (vec![0, 1, 2, 1, 3, 2], 3)
+    );
 }
 
 #[cfg(test)]

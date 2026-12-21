@@ -951,6 +951,169 @@ fn packed_d16_depth_tests_write_one_plane_in_both_encoders() {
     assert!(check(&plan, &packet, maps).is_err());
 }
 
+// Draws after the first clone a template and copy only selected record
+// ranges. Direct client meshes need their attribute buffer table at
+// VARYING_DATA in every encoded record, not only in the cold one.
+#[test]
+fn direct_client_meshes_keep_buffer_tables_in_cloned_records() {
+    let words = |b: &[u8]| {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.vert.spv"
+    ));
+    let fs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.frag.spv"
+    ));
+    let shader = g31_compiler::graphics::link_spirv_general(&vs, "main", &fs, "main")
+        .unwrap()
+        .program;
+    let inputs = Inputs::for_program(&shader).unwrap();
+    let n = shader.general_attributes().len();
+    assert!((1..=8).contains(&n));
+    let device = faults::fixture();
+    let bo = Buffer::batch_fixture(&device, 9, crate::MemoryKind::Data, 1 << 16);
+    let mut first = [[[0.0f32; 4]; 3]; 8];
+    first[0] = INPUT.points.map(|[x, y]| [x, y, 0., 1.]);
+    // Two client streams: odd attributes come from a second buffer at an
+    // offset that is not 64-byte aligned.
+    let buffers = [
+        DirectBuf {
+            offset: 0x104,
+            stride: 32,
+            bytes: 99 * 32 + 16,
+        },
+        DirectBuf {
+            offset: 0x2008,
+            stride: 16,
+            bytes: 99 * 16 + 16,
+        },
+    ];
+    let attrs: Vec<_> = (0..n)
+        .map(|s| RawAttrSpec {
+            fmt: RawAttrFmt::F32_4,
+            buf_idx: (s % 2) as u8,
+            offset: 0,
+            stride: 0,
+        })
+        .collect();
+    let used = if n > 1 { 2 } else { 1 };
+    let mesh = |indices| {
+        std::sync::Arc::new(
+            GeneralMesh::new_direct(
+                &device,
+                &bo,
+                &buffers[..used],
+                &attrs,
+                100,
+                0x8002,
+                indices,
+                first,
+            )
+            .unwrap(),
+        )
+    };
+    let meshes = [mesh(6), mesh(9), mesh(12)];
+    assert!(meshes.iter().all(|m| m.is_direct() && !m.is_inline()));
+    let uniforms = vec![0.; shader.uniform_words()];
+    let state = RasterState::default();
+    let mut end = GEOMETRY_BYTES * meshes.len();
+    let mut blocks = Vec::new();
+    let mut draws = Vec::new();
+    for m in &meshes {
+        let block = Block {
+            start: end,
+            source: 0,
+            inputs,
+            vertices: m.triangles() * 3,
+            verts_per_prim: 3,
+            native: None,
+            general_mesh: Some(m.draw_layout(inputs).unwrap()),
+            general_inline: false,
+        };
+        end += block.bytes().unwrap();
+        blocks.push(block);
+        draws.push(
+            general::GeneralDraw {
+                mesh: m,
+                program: &shader,
+                uniforms: &uniforms,
+                texture: None,
+                state: &state,
+            }
+            .head(INPUT.size, INPUT.stride),
+        );
+    }
+    let lists = Lists {
+        trace: false,
+        scissored: false,
+        blocks,
+        data: vec![],
+        shared: None,
+        external_meshes: meshes.iter().cloned().map(Some).collect(),
+        inline_meshes: vec![],
+    };
+    let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.states = draws.iter().map(|d| d.state).collect();
+    plan.packed = Some(&lists);
+    plan.link_blends().unwrap();
+    plan.materialize_code().unwrap();
+    let aux = plan.aux_bytes(end);
+    let mut buf = vec![0; end + aux];
+    let mut frame = [0; g31_bifrost::MAX_CLEAR_BYTES];
+    let slices: Vec<_> = meshes
+        .iter()
+        .map(|m| Some(m.gpu_slice(&device).unwrap()))
+        .collect();
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut frame,
+        VA,
+        0x809,
+        &slices,
+        &lists,
+        end,
+        aux > 0,
+    )
+    .unwrap();
+    let word = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+    let base = bo.gpu_va();
+    for (i, m) in meshes.iter().enumerate() {
+        let at = i * GEOMETRY_BYTES;
+        // IDVS moves the vertex draw descriptor from 64 to 256.
+        let table = [at + 128, at + 320]
+            .into_iter()
+            .map(|p| ptr(&buf, p))
+            .find(|&p| p == VA.geometry + (at + g31_bifrost::triangle::VARYING_DATA) as u64)
+            .unwrap_or_else(|| panic!("draw {i} attribute buffer pointer"));
+        let table = (table - VA.geometry) as usize;
+        assert_eq!(ptr(&buf, table), (base + 0x100) | 1, "draw {i} buffer 0");
+        assert_eq!((word(table + 8), word(table + 12)), (32, 99 * 32 + 16 + 4));
+        if used == 2 {
+            assert_eq!(
+                ptr(&buf, table + 16),
+                (base + 0x2000) | 1,
+                "draw {i} buffer 1"
+            );
+            assert_eq!((word(table + 24), word(table + 28)), (16, 99 * 16 + 16 + 8));
+        }
+        assert_eq!(buf[table + 16 * used..table + 16 * used + 16], [0; 16]);
+        let indices = m.indices_len();
+        assert!(
+            [at + 248, at + 56]
+                .into_iter()
+                .any(|p| ptr(&buf, p) == base + 0x8002 && word(p - 4) == indices as u32 - 1),
+            "draw {i} client index pointer"
+        );
+    }
+}
+
 #[test]
 fn d16_vulkan_general_mesh_reuses_the_shader_with_independent_depth_state() {
     let words = |b: &[u8]| {

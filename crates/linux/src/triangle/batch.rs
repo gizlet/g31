@@ -11,10 +11,10 @@ mod indirect;
 pub(super) mod packed;
 pub use packed::compatible as is_packable_program;
 pub use packed::{
-    GeneralMesh, IndexedMesh, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
-    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt, RawAttrSpec,
-    RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program, color_preload_program,
-    depth_only_restore_program, depth_restore_program, is_packable_draw,
+    DirectBuf, GeneralMesh, IndexedMesh, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES,
+    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt,
+    RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
+    color_preload_program, depth_only_restore_program, depth_restore_program, is_packable_draw,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -2069,7 +2069,7 @@ impl<'a> Plan<'a> {
                     }
                 }
                 if let Some(m) = cur_mesh {
-                    if m.instances > 1 {
+                    if m.instances > 1 || m.direct.is_some() {
                         dst_slice[base_off + triangle::VARYING_DATA
                             ..base_off + triangle::VARYING_DATA + 192]
                             .copy_from_slice(
@@ -2287,7 +2287,7 @@ impl<'a> Plan<'a> {
                     }
                 }
                 if let Some(m) = cur_mesh {
-                    if m.instances > 1 {
+                    if m.instances > 1 || m.direct.is_some() {
                         dst_slice[base_off + triangle::VARYING_DATA
                             ..base_off + triangle::VARYING_DATA + 192]
                             .copy_from_slice(
