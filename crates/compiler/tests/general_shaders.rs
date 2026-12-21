@@ -1556,3 +1556,77 @@ void main() {
         fprog.fragment_tuples()
     );
 }
+
+#[test]
+fn mat4_skinning_caches_base_address_and_precomputes_strided_row_addrs() {
+    let es3_vs = r#"#version 300 es
+precision highp float;
+in vec3 aPos; in vec3 aNrm; in vec4 aBoneIdx; in vec4 aBoneW; in vec3 aColor;
+layout(std140) uniform BoneUbo { mat4 uBones[64]; };
+out vec3 vColor;
+void main() {
+    int b0 = int(aBoneIdx.x); int b1 = int(aBoneIdx.y);
+    int b2 = int(aBoneIdx.z); int b3 = int(aBoneIdx.w);
+    mat4 m = uBones[b0] * aBoneW.x + uBones[b1] * aBoneW.y
+           + uBones[b2] * aBoneW.z + uBones[b3] * aBoneW.w;
+    vec4 sp = m * vec4(aPos, 1.0);
+    vec3 sn = normalize(mat3(m) * aNrm);
+    float diff = max(dot(sn, normalize(vec3(0.3, 0.4, 0.85))), 0.0);
+    vColor = aColor * (0.35 + 0.65 * diff);
+    gl_Position = vec4(sp.x, sp.y, sp.z, 1.0);
+}"#;
+    let es3_fs = "#version 300 es\nprecision mediump float;\nin vec3 vColor; out vec4 fragOut;\n\
+        void main() { fragOut = vec4(vColor, 1.0); }";
+    let mut vs3 = compile_general_shader(Stage::Vertex, es3_vs).unwrap();
+    let mut fs3 = compile_general_shader(Stage::Fragment, es3_fs).unwrap();
+    vs3.enable_fast_opt();
+    fs3.enable_fast_opt();
+    let p3 = link(&vs3, &fs3).unwrap();
+    assert!(!p3.fragment_config().vs_wide_regs);
+    assert_eq!(p3.idvs_wide(), (false, false));
+    let (pos3, var3) = p3.idvs_entries().expect("ES3 skinning IDVS");
+    let pos3_bytes = var3 - pos3;
+    let var3_bytes = p3.code().len() - var3;
+    // Before 1-reg mat_base_cache: IDVS_POS = 1968 B (132t), IDVS_VAR = 1664 B (112t).
+    assert!(
+        pos3_bytes <= 1600,
+        "expected ES3 skinning IDVS_POS <= 1600 B, got {pos3_bytes}"
+    );
+    assert!(
+        var3_bytes <= 1440,
+        "expected ES3 skinning IDVS_VAR <= 1440 B, got {var3_bytes}"
+    );
+
+    let es2_vs = r#"#version 100
+attribute vec3 aPos; attribute vec3 aNrm; attribute vec4 aBoneIdx;
+attribute vec4 aBoneW; attribute vec3 aColor;
+uniform vec4 uBones[96]; varying vec3 vColor;
+vec3 xform(int b, vec3 p) {
+    vec4 r0 = uBones[b * 3]; vec4 r1 = uBones[b * 3 + 1]; vec4 r2 = uBones[b * 3 + 2];
+    return vec3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+void main() {
+    int b0 = int(aBoneIdx.x); int b1 = int(aBoneIdx.y);
+    int b2 = int(aBoneIdx.z); int b3 = int(aBoneIdx.w);
+    vec3 sp = xform(b0, aPos) * aBoneW.x + xform(b1, aPos) * aBoneW.y
+            + xform(b2, aPos) * aBoneW.z + xform(b3, aPos) * aBoneW.w;
+    float diff = max(dot(normalize(aNrm), normalize(vec3(0.3, 0.4, 0.85))), 0.0);
+    vColor = aColor * (0.35 + 0.65 * diff);
+    gl_Position = vec4(sp.x, sp.y, sp.z, 1.0);
+}"#;
+    let es2_fs = "#version 100\nprecision mediump float;\nvarying vec3 vColor;\n\
+        void main() { gl_FragColor = vec4(vColor, 1.0); }";
+    let mut vs2 = compile_general_shader(Stage::Vertex, es2_vs).unwrap();
+    let mut fs2 = compile_general_shader(Stage::Fragment, es2_fs).unwrap();
+    vs2.enable_fast_opt();
+    fs2.enable_fast_opt();
+    let p2 = link(&vs2, &fs2).unwrap();
+    assert!(!p2.fragment_config().vs_wide_regs);
+    assert_eq!(p2.idvs_wide(), (false, false));
+    let (pos2, var2) = p2.idvs_entries().expect("ES2 skinning IDVS");
+    let pos2_bytes = var2 - pos2;
+    assert!(
+        pos2_bytes <= 1344,
+        "expected ES2 skinning IDVS_POS <= 1344 B, got {pos2_bytes}"
+    );
+}

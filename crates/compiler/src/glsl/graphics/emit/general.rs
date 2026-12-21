@@ -182,6 +182,21 @@ struct GenEmitter<'a> {
     compact_alu: bool,
     r03_lits: [Option<u32>; 4],
     mrt_reused_lit: bool,
+    /// Single-register cached `mat4` (`stride_words == 16`) base addresses
+    /// `((u_idx, idx_node, array_len), base_reg, remaining_cols, remaining_lanes)`
+    /// so narrow skinning shaders share `ClampIndex + Shl + ubuf_lo` across columns
+    /// without needing to hold all 12–16 matrix lanes simultaneously.
+    mat_base_cache: Vec<MatBaseEntry>,
+}
+
+#[derive(Clone, Copy)]
+struct MatBaseEntry {
+    u_idx: u16,
+    idx_node: usize,
+    array_len: u16,
+    reg: u8,
+    rem_cols: u8,
+    rem_lanes: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -391,7 +406,16 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
+    fn flush_mat_base_cache(&mut self) {
+        while let Some(ent) = self.mat_base_cache.pop() {
+            self.free_temp(ent.reg);
+            self.rem_uses[ent.idx_node] =
+                self.rem_uses[ent.idx_node].saturating_add(u32::from(ent.rem_lanes));
+        }
+    }
+
     fn emit_loop(&mut self, lid: usize) -> Result<()> {
+        self.flush_mat_base_cache();
         self.loop_done[lid] = true;
         let lp = &self.shader.general_loops[lid];
         let line = lp.line;
@@ -1126,6 +1150,7 @@ impl<'a> GenEmitter<'a> {
         let Some((_, cond, is_tex_pivot)) = pivot else {
             return Ok(false);
         };
+        self.flush_mat_base_cache();
 
         let mut group = Vec::new();
         for i in 0..n {
@@ -3143,9 +3168,11 @@ impl<'a> GenEmitter<'a> {
 
         if let Some(idx_node) = dynamic_index {
             // For mat4 arrays (`stride_words == 16`), share the base address
-            // `(clamped << 6) + ubuf_lo + base0` across all live columns when
-            // enough free registers exist to hold the loaded lanes without spilling.
-            if stride_words == 16 {
+            // `(clamped << 6) + ubuf_lo + base0` across all live columns — either
+            // loading all columns in a concurrent wave when ample free regs remain,
+            // or caching the single `mat_base` register across per-column loads
+            // when register pressure is tight (e.g. 32-reg IDVS skinning VS).
+            if stride_words == 16 && lane < 16 {
                 let mut cols = [[None::<usize>; 4]; 4];
                 let mut col_counts = [0usize; 4];
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
@@ -3169,8 +3196,100 @@ impl<'a> GenEmitter<'a> {
                         col_counts[usize::from(l / 4)] += 1;
                     }
                 }
+                let cur_col = usize::from(lane / 4);
                 let live_cols = col_counts.iter().filter(|&&c| c > 0).count();
                 let total_lanes: usize = col_counts.iter().sum();
+                // Fast hit: reuse already-computed `mat_base` register for this column.
+                if let Some(pos) = self.mat_base_cache.iter().position(|e| {
+                    e.u_idx == u_idx && e.idx_node == idx_node && e.array_len == array_len
+                }) {
+                    let mat_base = self.mat_base_cache[pos].reg;
+                    let pin_base = pinned | (1u64 << mat_base);
+                    let col_lanes = cols[cur_col];
+                    let cnt = col_counts[cur_col];
+                    let (addr_c, addr_is_temp) = if cur_col == 0 {
+                        (mat_base, false)
+                    } else {
+                        let off = self.alloc_temp(pin_base, line)?;
+                        self.emit(Op::Literal {
+                            dst: off,
+                            bits: (cur_col as u32) * 16,
+                        })?;
+                        let ac = self.alloc_temp(pin_base | (1u64 << off), line)?;
+                        self.emit(Op::Arithmetic {
+                            dst: ac,
+                            op: Alu::Add(mat_base, off),
+                        })?;
+                        self.free_temp(off);
+                        (ac, true)
+                    };
+                    if cnt > 1 {
+                        let dst_base = self.alloc_quad(pin_base | (1u64 << addr_c), line)?;
+                        self.emit(Op::LoadUniform {
+                            quad: true,
+                            dst_base,
+                            addr_lo: addr_c,
+                            hi_word: ubuf_hi_slot,
+                        })?;
+                        for (l, n_opt) in col_lanes.into_iter().enumerate() {
+                            if let Some(n) = n_opt {
+                                self.bind_node(n, dst_base + l as u8);
+                            }
+                        }
+                        if addr_is_temp {
+                            self.free_temp(addr_c);
+                        }
+                    } else {
+                        let (l, n) = col_lanes
+                            .into_iter()
+                            .enumerate()
+                            .find_map(|(l, o)| o.map(|n| (l, n)))
+                            .unwrap();
+                        let addr_lane = if l == 0 {
+                            addr_c
+                        } else {
+                            let loff = self.alloc_temp(pin_base | (1u64 << addr_c), line)?;
+                            self.emit(Op::Literal {
+                                dst: loff,
+                                bits: (l as u32) * 4,
+                            })?;
+                            let al = self
+                                .alloc_temp(pin_base | (1u64 << addr_c) | (1u64 << loff), line)?;
+                            self.emit(Op::Arithmetic {
+                                dst: al,
+                                op: Alu::Add(addr_c, loff),
+                            })?;
+                            self.free_temp(loff);
+                            if addr_is_temp {
+                                self.free_temp(addr_c);
+                            }
+                            al
+                        };
+                        let dst = self.alloc_reg(pin_base | (1u64 << addr_lane), line)?;
+                        self.emit(Op::LoadUniform {
+                            quad: false,
+                            dst_base: dst,
+                            addr_lo: addr_lane,
+                            hi_word: ubuf_hi_slot,
+                        })?;
+                        if l != 0 {
+                            self.free_temp(addr_lane);
+                        } else if addr_is_temp {
+                            self.free_temp(addr_c);
+                        }
+                        self.bind_node(n, dst);
+                    }
+                    self.mat_base_cache[pos].rem_cols =
+                        self.mat_base_cache[pos].rem_cols.saturating_sub(1);
+                    self.mat_base_cache[pos].rem_lanes =
+                        self.mat_base_cache[pos].rem_lanes.saturating_sub(cnt as u8);
+                    if self.mat_base_cache[pos].rem_cols == 0 {
+                        let ent = self.mat_base_cache.swap_remove(pos);
+                        self.free_temp(ent.reg);
+                    }
+                    return Ok(());
+                }
+
                 let free_regs = self
                     .pool()
                     .iter()
@@ -3179,7 +3298,13 @@ impl<'a> GenEmitter<'a> {
                             && self.owner[usize::from(r)].is_none()
                     })
                     .count();
-                if live_cols > 1 && free_regs >= total_lanes + 6 {
+                let load_all = live_cols > 1 && free_regs >= total_lanes + 6;
+                let cache_one = !load_all
+                    && live_cols > 1
+                    && !self.in_loop
+                    && self.mat_base_cache.len() < 4
+                    && free_regs >= col_counts[cur_col] + 2;
+                if load_all || cache_one {
                     let (idx_reg, idx_temp) = self.materialize(idx_node, pinned)?;
                     let pin_idx = pinned | (1u64 << idx_reg);
                     let provably_in_bounds = matches!(
@@ -3242,12 +3367,138 @@ impl<'a> GenEmitter<'a> {
                     })?;
                     self.free_temp(lo_reg);
 
+                    if cache_one {
+                        let pin_base = pinned | (1u64 << mat_base);
+                        let col_lanes = cols[cur_col];
+                        let cnt = col_counts[cur_col];
+                        let (addr_c, addr_is_temp) = if cur_col == 0 {
+                            (mat_base, false)
+                        } else {
+                            let off = self.alloc_temp(pin_base, line)?;
+                            self.emit(Op::Literal {
+                                dst: off,
+                                bits: (cur_col as u32) * 16,
+                            })?;
+                            let ac = self.alloc_temp(pin_base | (1u64 << off), line)?;
+                            self.emit(Op::Arithmetic {
+                                dst: ac,
+                                op: Alu::Add(mat_base, off),
+                            })?;
+                            self.free_temp(off);
+                            (ac, true)
+                        };
+                        if cnt > 1 {
+                            let dst_base = self.alloc_quad(pin_base | (1u64 << addr_c), line)?;
+                            self.emit(Op::LoadUniform {
+                                quad: true,
+                                dst_base,
+                                addr_lo: addr_c,
+                                hi_word: ubuf_hi_slot,
+                            })?;
+                            for (l, n_opt) in col_lanes.into_iter().enumerate() {
+                                if let Some(n) = n_opt {
+                                    self.bind_node(n, dst_base + l as u8);
+                                }
+                            }
+                            if addr_is_temp {
+                                self.free_temp(addr_c);
+                            }
+                        } else {
+                            let (l, n) = col_lanes
+                                .into_iter()
+                                .enumerate()
+                                .find_map(|(l, o)| o.map(|n| (l, n)))
+                                .unwrap();
+                            let addr_lane = if l == 0 {
+                                addr_c
+                            } else {
+                                let loff = self.alloc_temp(pin_base | (1u64 << addr_c), line)?;
+                                self.emit(Op::Literal {
+                                    dst: loff,
+                                    bits: (l as u32) * 4,
+                                })?;
+                                let al = self.alloc_temp(
+                                    pin_base | (1u64 << addr_c) | (1u64 << loff),
+                                    line,
+                                )?;
+                                self.emit(Op::Arithmetic {
+                                    dst: al,
+                                    op: Alu::Add(addr_c, loff),
+                                })?;
+                                self.free_temp(loff);
+                                if addr_is_temp {
+                                    self.free_temp(addr_c);
+                                }
+                                al
+                            };
+                            let dst = self.alloc_reg(pin_base | (1u64 << addr_lane), line)?;
+                            self.emit(Op::LoadUniform {
+                                quad: false,
+                                dst_base: dst,
+                                addr_lo: addr_lane,
+                                hi_word: ubuf_hi_slot,
+                            })?;
+                            if l != 0 {
+                                self.free_temp(addr_lane);
+                            } else if addr_is_temp {
+                                self.free_temp(addr_c);
+                            }
+                            self.bind_node(n, dst);
+                        }
+                        self.mat_base_cache.push(MatBaseEntry {
+                            u_idx,
+                            idx_node,
+                            array_len,
+                            reg: mat_base,
+                            rem_cols: (live_cols - 1) as u8,
+                            rem_lanes: (total_lanes - cnt) as u8,
+                        });
+                        if idx_temp {
+                            self.free_temp(idx_reg);
+                        } else {
+                            for _ in 0..total_lanes {
+                                self.dec_use(idx_node);
+                            }
+                        }
+                        return Ok(());
+                    }
+
+                    // Pre-compute column addresses before the LoadUniform wave so `IADD`
+                    // runs in idle ADD slots and packs constants into one clause.
+                    let mut col_addrs = [None::<(u8, bool)>; 4];
                     let mut pin_loaded = pinned | (1u64 << mat_base);
+                    let precompute_addrs = free_regs >= total_lanes + live_cols + 4;
+                    if precompute_addrs {
+                        for col in 0..4 {
+                            if col_counts[col] == 0 {
+                                continue;
+                            }
+                            if col == 0 {
+                                col_addrs[col] = Some((mat_base, false));
+                            } else {
+                                let off = self.alloc_temp(pin_loaded, line)?;
+                                self.emit(Op::Literal {
+                                    dst: off,
+                                    bits: (col as u32) * 16,
+                                })?;
+                                let ac = self.alloc_temp(pin_loaded | (1u64 << off), line)?;
+                                self.emit(Op::Arithmetic {
+                                    dst: ac,
+                                    op: Alu::Add(mat_base, off),
+                                })?;
+                                self.free_temp(off);
+                                pin_loaded |= 1u64 << ac;
+                                col_addrs[col] = Some((ac, true));
+                            }
+                        }
+                    }
                     for (col, lanes) in cols.into_iter().enumerate() {
                         if col_counts[col] == 0 {
                             continue;
                         }
-                        let (addr_c, addr_is_temp) = if col == 0 {
+                        let (addr_c, addr_is_temp) = if let Some(pair) = col_addrs[col] {
+                            pair
+                        } else if col == 0 {
                             (mat_base, false)
                         } else {
                             let off = self.alloc_temp(pin_loaded, line)?;
@@ -3324,6 +3575,7 @@ impl<'a> GenEmitter<'a> {
                             continue;
                         }
                         if addr_is_temp {
+                            pin_loaded &= !(1u64 << addr_c);
                             self.free_temp(addr_c);
                         }
                     }
@@ -3517,25 +3769,55 @@ impl<'a> GenEmitter<'a> {
                     self.free_temp(lo_reg);
 
                     let mut pin_loaded = pinned | (1u64 << mat_base);
+                    let mut row_addrs = [None::<(u8, bool)>; 4];
+                    let precompute_rows = free_regs >= total_lanes + 2;
+                    if precompute_rows {
+                        for row in 0..4 {
+                            if row_counts[row] == 0 {
+                                continue;
+                            }
+                            if row == 0 {
+                                row_addrs[row] = Some((mat_base, false));
+                            } else {
+                                let off = self.alloc_temp(pin_loaded, line)?;
+                                self.emit(Op::Literal {
+                                    dst: off,
+                                    bits: (row as u32) * 16,
+                                })?;
+                                let ar = self.alloc_temp(pin_loaded | (1u64 << off), line)?;
+                                self.emit(Op::Arithmetic {
+                                    dst: ar,
+                                    op: Alu::Add(mat_base, off),
+                                })?;
+                                self.free_temp(off);
+                                pin_loaded |= 1u64 << ar;
+                                row_addrs[row] = Some((ar, true));
+                            }
+                        }
+                    }
                     let mut cur_row: usize = 0;
                     for (row, lanes) in rows.into_iter().enumerate() {
                         if row_counts[row] == 0 {
                             continue;
                         }
-                        if row != cur_row {
-                            let off = self.alloc_temp(pin_loaded, line)?;
-                            self.emit(Op::Literal {
-                                dst: off,
-                                bits: ((row - cur_row) as u32) * 16,
-                            })?;
-                            self.emit(Op::Arithmetic {
-                                dst: mat_base,
-                                op: Alu::Add(mat_base, off),
-                            })?;
-                            self.free_temp(off);
-                            cur_row = row;
-                        }
-                        let (addr_r, addr_is_temp) = (mat_base, false);
+                        let (addr_r, addr_is_temp) = if let Some(pair) = row_addrs[row] {
+                            pair
+                        } else {
+                            if row != cur_row {
+                                let off = self.alloc_temp(pin_loaded, line)?;
+                                self.emit(Op::Literal {
+                                    dst: off,
+                                    bits: ((row - cur_row) as u32) * 16,
+                                })?;
+                                self.emit(Op::Arithmetic {
+                                    dst: mat_base,
+                                    op: Alu::Add(mat_base, off),
+                                })?;
+                                self.free_temp(off);
+                                cur_row = row;
+                            }
+                            (mat_base, false)
+                        };
                         if row_counts[row] > 1 {
                             let dst_base = self.alloc_quad(pin_loaded | (1u64 << addr_r), line)?;
                             self.emit(Op::LoadUniform {
@@ -3596,6 +3878,7 @@ impl<'a> GenEmitter<'a> {
                             continue;
                         }
                         if addr_is_temp {
+                            pin_loaded &= !(1u64 << addr_r);
                             self.free_temp(addr_r);
                         }
                     }
@@ -4876,6 +5159,7 @@ fn build_general_stage(
             compact_alu,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
+            mat_base_cache: Vec::new(),
         };
 
         let mut message_preload_2 = 0;
@@ -5300,6 +5584,7 @@ fn build_general_idvs(
             compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
+            mat_base_cache: Vec::new(),
         };
         let pos = vertex.main;
         if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
@@ -5424,6 +5709,7 @@ fn build_general_idvs(
             compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
+            mat_base_cache: Vec::new(),
         };
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {
