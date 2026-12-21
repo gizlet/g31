@@ -754,9 +754,31 @@ pub(super) fn record_draw(
         // The attachment load and resolve still run for an empty pass.
         return Ok(());
     }
+    let pinfo = &p.program.info;
+    let mut set_mask = 0u32;
+    for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
+        if (u.set as usize) < state.sets.len() {
+            set_mask |= 1u32 << u.set;
+        }
+    }
+    for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
+        if (s.img_set as usize) < state.sets.len() {
+            set_mask |= 1u32 << s.img_set;
+        }
+        if s.has_sampler != 0 && (s.smp_set as usize) < state.sets.len() {
+            set_mask |= 1u32 << s.smp_set;
+        }
+    }
+    let sets = std::array::from_fn(|si| {
+        if set_mask & (1u32 << si) != 0 {
+            state.sets[si].clone()
+        } else {
+            None
+        }
+    });
     vk_scope.push_draw(RecordedDraw {
         pipeline: Arc::downgrade(p),
-        sets: state.sets.clone(),
+        sets,
         vbs,
         index: idx_pair,
         viewport,
@@ -1177,10 +1199,52 @@ impl ResolvedPass {
         submit_id: u64,
         submit: impl FnOnce(&abi::PassDesc, Option<&[abi::Coverage4]>) -> std::result::Result<T, Error>,
     ) -> std::result::Result<T, Error> {
-        let color_descs: Vec<abi::ColorAttachment> = self
-            .colors
-            .iter()
-            .map(|(img, load_op, clear_rgba)| abi::ColorAttachment {
+        use std::mem::MaybeUninit;
+        enum InlineVec<E: Copy, const N: usize> {
+            Stack([MaybeUninit<E>; N], usize),
+            Heap(Vec<E>),
+        }
+        impl<E: Copy, const N: usize> InlineVec<E, N> {
+            fn with_cap(cap: usize) -> Self {
+                if cap <= N {
+                    Self::Stack([MaybeUninit::uninit(); N], 0)
+                } else {
+                    Self::Heap(Vec::with_capacity(cap))
+                }
+            }
+            #[inline]
+            fn len(&self) -> usize {
+                match self {
+                    Self::Stack(_, n) => *n,
+                    Self::Heap(v) => v.len(),
+                }
+            }
+            #[inline]
+            fn push(&mut self, val: E) {
+                match self {
+                    Self::Stack(buf, n) => {
+                        buf[*n].write(val);
+                        *n += 1;
+                    }
+                    Self::Heap(v) => v.push(val),
+                }
+            }
+            #[inline]
+            fn as_slice(&self) -> &[E] {
+                match self {
+                    Self::Stack(buf, n) => {
+                        // SAFETY: `0..*n` elements were initialized via `push`.
+                        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<E>(), *n) }
+                    }
+                    Self::Heap(v) => v.as_slice(),
+                }
+            }
+        }
+
+        let mut color_descs: InlineVec<abi::ColorAttachment, 2> =
+            InlineVec::with_cap(self.colors.len());
+        for (img, load_op, clear_rgba) in &self.colors {
+            color_descs.push(abi::ColorAttachment {
                 bo: img.backing.memory.bo,
                 offset: img.backing.offset,
                 width: img.size[0],
@@ -1190,8 +1254,8 @@ impl ResolvedPass {
                 load_op: *load_op,
                 clear_rgba: *clear_rgba,
                 image_uid: img.uid,
-            })
-            .collect();
+            });
+        }
         let depth_desc = if let Some((img, load, stencil_load, clear, stencil)) = &self.depth {
             // Partial passes request LOAD on every bound aspect. D16 has
             // no stencil aspect, including when a later subpass resumes it.
@@ -1218,9 +1282,12 @@ impl ResolvedPass {
         } else {
             None
         };
-        let mut all_ubos: Vec<abi::BoundUbo> = Vec::new();
-        let mut all_texs: Vec<abi::BoundTexture> = Vec::new();
-        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(self.draws.len());
+        let total_ubos: usize = self.draws.iter().map(|d| d.ubos.len()).sum();
+        let total_texs: usize = self.draws.iter().map(|d| d.textures.len()).sum();
+        let mut all_ubos: InlineVec<abi::BoundUbo, 8> = InlineVec::with_cap(total_ubos);
+        let mut all_texs: InlineVec<abi::BoundTexture, 8> = InlineVec::with_cap(total_texs);
+        let mut ranges: InlineVec<(usize, usize, usize, usize), 4> =
+            InlineVec::with_cap(self.draws.len());
         for d in &self.draws {
             let u0 = all_ubos.len();
             for u in &d.ubos {
@@ -1238,7 +1305,16 @@ impl ResolvedPass {
                 let mut mip_offsets = [0u64; abi::MAX_MIPS];
                 let mut mip_pitches = [0u32; abi::MAX_MIPS];
                 let cnt = (t.view.count as usize).min(abi::MAX_MIPS);
-                for i in 0..cnt {
+                let base_lvl = t
+                    .image
+                    .level(t.view.first)
+                    .map_err(|_| Error::InvalidRange)?;
+                let base_size = base_lvl.size;
+                if cnt > 0 {
+                    mip_offsets[0] = t.image.backing.offset + base_lvl.offset;
+                    mip_pitches[0] = base_lvl.stride as u32;
+                }
+                for i in 1..cnt {
                     let lvl = t
                         .image
                         .level(t.view.first + i as u32)
@@ -1246,11 +1322,6 @@ impl ResolvedPass {
                     mip_offsets[i] = t.image.backing.offset + lvl.offset;
                     mip_pitches[i] = lvl.stride as u32;
                 }
-                let base_size = t
-                    .image
-                    .level(t.view.first)
-                    .map_err(|_| Error::InvalidRange)?
-                    .size;
                 let (has_sampler, sampler) = match t.sampler {
                     Some(s) => (
                         1u32,
@@ -1299,8 +1370,10 @@ impl ResolvedPass {
             let t1 = all_texs.len();
             ranges.push((u0, u1 - u0, t0, t1 - t0));
         }
-        let mut draw_descs: Vec<abi::DrawDesc> = Vec::with_capacity(self.draws.len());
-        for (d, &(u0, un, t0, tn)) in self.draws.iter().zip(&ranges) {
+        let ubos_slice = all_ubos.as_slice();
+        let texs_slice = all_texs.as_slice();
+        let mut draw_descs: InlineVec<abi::DrawDesc, 4> = InlineVec::with_cap(self.draws.len());
+        for (d, &(u0, un, t0, tn)) in self.draws.iter().zip(ranges.as_slice()) {
             let p = &d.pipeline;
             let mut vbs = [abi::BoundVb::default(); abi::MAX_VERTEX_BINDINGS];
             for (i, (bi, mem, off, end)) in d.vbs.iter().enumerate() {
@@ -1331,14 +1404,14 @@ impl ResolvedPass {
                 ubos: if un == 0 {
                     ptr::null()
                 } else {
-                    unsafe { all_ubos.as_ptr().add(u0) }
+                    unsafe { ubos_slice.as_ptr().add(u0) }
                 },
                 ubo_count: un as u32,
                 texture_count: tn as u32,
                 textures: if tn == 0 {
                     ptr::null()
                 } else {
-                    unsafe { all_texs.as_ptr().add(t0) }
+                    unsafe { texs_slice.as_ptr().add(t0) }
                 },
                 vb_count: d.vbs.len() as u32,
                 attr_count: p.attrs.len() as u32,
@@ -1371,22 +1444,24 @@ impl ResolvedPass {
                 blend_constants: p.blend_constants,
             });
         }
+        let colors_slice = color_descs.as_slice();
+        let draws_slice = draw_descs.as_slice();
         let pass_desc = abi::PassDesc {
             submit_id,
             width: self.size[0],
             height: self.size[1],
-            color_count: color_descs.len() as u32,
-            draw_count: draw_descs.len() as u32,
-            colors: if color_descs.is_empty() {
+            color_count: colors_slice.len() as u32,
+            draw_count: draws_slice.len() as u32,
+            colors: if colors_slice.is_empty() {
                 ptr::null()
             } else {
-                color_descs.as_ptr()
+                colors_slice.as_ptr()
             },
             depth: depth_desc.as_ref().map_or(ptr::null(), ptr::from_ref),
-            draws: if draw_descs.is_empty() {
+            draws: if draws_slice.is_empty() {
                 ptr::null()
             } else {
-                draw_descs.as_ptr()
+                draws_slice.as_ptr()
             },
         };
         let coverage = (self.samples == vk::SampleCountFlags::TYPE_4).then(|| {

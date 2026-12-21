@@ -30,7 +30,11 @@ const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TEX_BUDGET_BYTES: usize = 96 << 20;
 const TEX_CACHE_CAP: usize = 64;
 const MULTI_TEX_CACHE_CAP: usize = 32;
+const RT_VIEW_CACHE_CAP: usize = 16;
 const MESH_CACHE_CAP: usize = 64;
+const DIRECT_MESH_CACHE_CAP: usize = 8;
+const MAX_DIRECT_CACHE_INDICES: usize = 12;
+const MAX_DIRECT_SNAPSHOT_BYTES: usize = 512;
 const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
 
 const VK_FMT_R8_UNORM: u32 = 9;
@@ -118,6 +122,66 @@ struct CachedTex {
 struct CachedMultiTex {
     keys: Vec<TexKey>,
     view: SampledImage,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RtViewKey {
+    bo_gen: u64,
+    offset: u32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: u32,
+    layout: StorageLayout,
+    sampler: SamplerKey,
+}
+
+struct CachedRtView {
+    key: RtViewKey,
+    view: SampledImage,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DirectMeshKey {
+    prog_id: u64,
+    bo_gen: u64,
+    vb_offsets: [u64; 3],
+    vb_strides: [u32; 3],
+    vb_ends: [u64; 3],
+    vb_bindings: [u32; 3],
+    vb_count: u8,
+    attrs: [abi::VertexAttr; abi::MAX_VERTEX_ATTRS],
+    attr_count: u8,
+    ib_offset: u64,
+    ib_end: u64,
+    count: u32,
+    first: u32,
+    vertex_offset: i32,
+}
+
+struct CachedDirectMesh {
+    key_hash: u64,
+    key: DirectMeshKey,
+    mesh: Arc<GeneralMesh>,
+    last_submit_id: u64,
+    ib_start: u64,
+    ib_bytes: Vec<u8>,
+    vb_spans: Vec<(u64, Vec<u8>)>,
+}
+
+fn direct_mesh_key_hash(k: &DirectMeshKey) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, k.prog_id);
+    mix(&mut h, k.bo_gen);
+    mix(&mut h, k.vb_offsets[0]);
+    mix(&mut h, k.ib_offset);
+    mix(&mut h, (u64::from(k.count) << 32) | u64::from(k.first));
+    mix(&mut h, k.vertex_offset as u64);
+    h
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -219,7 +283,9 @@ struct SessionState {
     depth_only_color: Option<([u32; 2], Buffer, u32)>,
     tex_cache: Vec<CachedTex>,
     multi_tex_cache: Vec<CachedMultiTex>,
+    rt_view_cache: Vec<CachedRtView>,
     mesh_cache: Vec<CachedMesh>,
+    direct_mesh_cache: Vec<CachedDirectMesh>,
     mesh_seen: VecDeque<u64>,
     scratch: Vec<u8>,
 }
@@ -743,6 +809,27 @@ fn resolve_single_texture(
                 | VK_FMT_D24_UNORM_S8_UINT
         );
     if rt_direct {
+        let offset = u32::try_from(tex.mip_offsets[0]).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let rt_key = RtViewKey {
+            bo_gen: bo.generation(),
+            offset,
+            width: tex.width,
+            height: tex.height,
+            stride: tex.mip_pitches[0],
+            format: tex.format,
+            layout: bo.storage_layout(),
+            sampler: skey,
+        };
+        if let Some(pos) = st.rt_view_cache.iter().position(|e| e.key == rt_key) {
+            if pos != 0 {
+                st.rt_view_cache[..=pos].rotate_right(1);
+            }
+            return Ok((
+                st.rt_view_cache[0].view.clone(),
+                key,
+                Some(bo.mapping().reservation),
+            ));
+        }
         let fourcc = match tex.format {
             VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
             VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
@@ -752,7 +839,7 @@ fn resolve_single_texture(
         };
         let mut view = device.sample_linear_with_sampler(
             bo,
-            u32::try_from(tex.mip_offsets[0]).map_err(|_| io::ErrorKind::InvalidInput)?,
+            offset,
             [tex.width, tex.height],
             tex.mip_pitches[0],
             fourcc,
@@ -761,6 +848,16 @@ fn resolve_single_texture(
         if params != SamplerParams::default() {
             view = device.resample(&view, sampler, params)?;
         }
+        if st.rt_view_cache.len() >= RT_VIEW_CACHE_CAP {
+            st.rt_view_cache.pop();
+        }
+        st.rt_view_cache.insert(
+            0,
+            CachedRtView {
+                key: rt_key,
+                view: view.clone(),
+            },
+        );
         return Ok((view, key, Some(bo.mapping().reservation)));
     }
     // Check exact cache hit.
@@ -1357,6 +1454,42 @@ fn build_uniforms(
     if prog.ubos.is_empty() {
         return Ok(words);
     }
+    if prog.ubos.len() == 1 {
+        let (set, binding) = prog.ubos[0];
+        let max_b = prog.ubo_max_bytes[0];
+        let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        // SAFETY: caller keeps BO live during submission.
+        let bo = unsafe { &*bound.bo.cast::<Buffer>() };
+        let to_read = max_b
+            .min(bound.range as usize)
+            .min(bo.size().saturating_sub(bound.offset) as usize);
+        scratch.clear();
+        scratch.resize(max_b, 0);
+        if to_read > 0 {
+            bo.read(bound.offset, &mut scratch[..to_read])?;
+        }
+        for copy in &prog.inner.uniform_copies {
+            for w in 0..copy.words as usize {
+                let s_off = (copy.src_word as usize + w) * 4;
+                let d_idx = copy.dst_word as usize + w;
+                if s_off + 4 <= max_b && d_idx < n_words {
+                    let bits = u32::from_le_bytes([
+                        scratch[s_off],
+                        scratch[s_off + 1],
+                        scratch[s_off + 2],
+                        scratch[s_off + 3],
+                    ]);
+                    words[d_idx] = f32::from_bits(bits);
+                }
+            }
+        }
+        return Ok(words);
+    }
     // Read each distinct referenced UBO once (contiguous span up to `max_bytes`).
     let mut slices: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(prog.ubos.len());
     scratch.clear();
@@ -1710,7 +1843,9 @@ fn compact_vk_indices_match_assembly_with_unaligned_inputs_and_trailing_words() 
 /// index range (for the shaded vertex count) and the first triangle. Formats,
 /// layouts and ranges the hardware cannot fetch directly keep the copying path.
 fn direct_mesh(
+    st: &mut SessionState,
     device: &Device,
+    submit_id: u64,
     prog: &VkProgram,
     draw: &abi::DrawDesc,
 ) -> io::Result<Option<Arc<GeneralMesh>>> {
@@ -1796,6 +1931,94 @@ fn direct_mesh(
     if count == 0 || !start.is_multiple_of(2) || ib_end > draw.ib_end || ib_end > bo.size() {
         return Ok(None);
     }
+    // Only cache small single-stream direct meshes (quads/sprites) so
+    // multi-stream split-indexed streaming draws take zero cache overhead.
+    let cacheable = n_bufs == 1 && count <= MAX_DIRECT_CACHE_INDICES;
+    let mut dkey_opt: Option<(u64, DirectMeshKey)> = None;
+    let mut evicted_dynamic = false;
+    if cacheable {
+        let mut vb_offsets = [0u64; 3];
+        let mut vb_strides = [0u32; 3];
+        let mut vb_ends = [0u64; 3];
+        let mut vb_bindings = [0u32; 3];
+        for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
+            let vb = &draw.vbs[vb_idx];
+            vb_offsets[b] = vb.offset;
+            vb_strides[b] = vb.stride;
+            vb_ends[b] = vb.end;
+            vb_bindings[b] = vb.binding;
+        }
+        let mut attrs_norm = [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS];
+        attrs_norm[..attr_count].copy_from_slice(&draw.attrs[..attr_count]);
+        let dkey = DirectMeshKey {
+            prog_id: prog.inner.program.id(),
+            bo_gen: bo.generation(),
+            vb_offsets,
+            vb_strides,
+            vb_ends,
+            vb_bindings,
+            vb_count: n_bufs as u8,
+            attrs: attrs_norm,
+            attr_count: attr_count as u8,
+            ib_offset: draw.ib_offset,
+            ib_end: draw.ib_end,
+            count: draw.count,
+            first: draw.first,
+            vertex_offset: draw.vertex_offset,
+        };
+        let dhash = direct_mesh_key_hash(&dkey);
+        if let Some(pos) = st
+            .direct_mesh_cache
+            .iter()
+            .position(|e| e.key_hash == dhash && e.key == dkey)
+        {
+            let same_submit = st.direct_mesh_cache[pos].last_submit_id == submit_id;
+            let valid = if same_submit {
+                true
+            } else {
+                let entry = &st.direct_mesh_cache[pos];
+                let mut ok = true;
+                if !entry.ib_bytes.is_empty() {
+                    if st.scratch.len() < entry.ib_bytes.len() {
+                        st.scratch.resize(entry.ib_bytes.len(), 0);
+                    }
+                    if bo
+                        .read(entry.ib_start, &mut st.scratch[..entry.ib_bytes.len()])
+                        .is_err()
+                        || st.scratch[..entry.ib_bytes.len()] != entry.ib_bytes[..]
+                    {
+                        ok = false;
+                    }
+                }
+                if ok {
+                    for (off, expected) in &entry.vb_spans {
+                        if st.scratch.len() < expected.len() {
+                            st.scratch.resize(expected.len(), 0);
+                        }
+                        if bo.read(*off, &mut st.scratch[..expected.len()]).is_err()
+                            || st.scratch[..expected.len()] != expected[..]
+                        {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                ok
+            };
+            if valid {
+                st.direct_mesh_cache[pos].last_submit_id = submit_id;
+                if pos != 0 {
+                    st.direct_mesh_cache[..=pos].rotate_right(1);
+                }
+                return Ok(Some(st.direct_mesh_cache[0].mesh.clone()));
+            }
+            st.direct_mesh_cache.remove(pos);
+            evicted_dynamic = true;
+        }
+        if !evicted_dynamic {
+            dkey_opt = Some((dhash, dkey));
+        }
+    }
     let ib = InlineBuf::read_from(bo, start, count * 2)?;
     let words = ib.as_slice().as_chunks::<2>().0;
     let (mut lo, mut hi) = (u16::MAX, 0u16);
@@ -1819,6 +2042,8 @@ fn direct_mesh(
         bytes: 0,
     }; 3];
     let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+    let mut vb_spans: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut snap_ok = dkey_opt.is_some();
     for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
         let vb = &draw.vbs[vb_idx];
         let stride = u64::from(vb.stride);
@@ -1848,7 +2073,15 @@ fn direct_mesh(
         };
         // The packed head keeps the first triangle's decoded attributes.
         let span = (t1 - t0) * vb.stride as usize + max_end as usize;
-        let rows = InlineBuf::read_from(bo, offset + t0 as u64 * stride, span)?;
+        let rows_off = offset + t0 as u64 * stride;
+        let rows = InlineBuf::read_from(bo, rows_off, span)?;
+        if snap_ok {
+            if span <= MAX_DIRECT_SNAPSHOT_BYTES {
+                vb_spans.push((rows_off, rows.as_slice().to_vec()));
+            } else {
+                snap_ok = false;
+            }
+        }
         for (v, &vi) in tri.iter().enumerate() {
             for s in (0..n_attrs).filter(|&s| usize::from(specs[s].buf_idx) == b) {
                 let rel = (vi - t0) * vb.stride as usize + specs[s].offset;
@@ -1870,7 +2103,27 @@ fn direct_mesh(
         count,
         first_tri,
     ) {
-        Ok(mesh) => Ok(Some(Arc::new(mesh))),
+        Ok(mesh) => {
+            let arc = Arc::new(mesh);
+            if snap_ok && let Some((key_hash, key)) = dkey_opt {
+                if st.direct_mesh_cache.len() >= DIRECT_MESH_CACHE_CAP {
+                    st.direct_mesh_cache.pop();
+                }
+                st.direct_mesh_cache.insert(
+                    0,
+                    CachedDirectMesh {
+                        key_hash,
+                        key,
+                        mesh: arc.clone(),
+                        last_submit_id: submit_id,
+                        ib_start: start,
+                        ib_bytes: ib.as_slice().to_vec(),
+                        vb_spans,
+                    },
+                );
+            }
+            Ok(Some(arc))
+        }
         Err(_) => Ok(None),
     }
 }
@@ -1887,7 +2140,7 @@ fn build_or_get_mesh(
     if draw.instances == 0 || draw.count < 3 || n_attrs == 0 || n_attrs > 8 {
         return Ok(None);
     }
-    if !first_load && let Some(mesh) = direct_mesh(device, prog, draw)? {
+    if !first_load && let Some(mesh) = direct_mesh(st, device, submit_id, prog, draw)? {
         return Ok(Some((mesh, None)));
     }
     let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
@@ -3646,11 +3899,25 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
         let (lin, lin_stride) =
             pooled.linearize_rect(src, c.image_offset as u32, [c.x, c.y, c.width, c.height])?;
         let ls = lin_stride as usize;
-        for y in 0..h {
-            buf_bo.write(
-                c.buffer_offset + (y * bp) as u64,
-                &lin[y * ls..y * ls + row_bytes],
-            )?;
+        if bp == row_bytes && ls == row_bytes {
+            buf_bo.write(c.buffer_offset, &lin[..row_bytes * h])?;
+        } else if bp == row_bytes {
+            let total = row_bytes * h;
+            if st.scratch.len() < total {
+                st.scratch.resize(total, 0);
+            }
+            for y in 0..h {
+                st.scratch[y * row_bytes..(y + 1) * row_bytes]
+                    .copy_from_slice(&lin[y * ls..y * ls + row_bytes]);
+            }
+            buf_bo.write(c.buffer_offset, &st.scratch[..total])?;
+        } else {
+            for y in 0..h {
+                buf_bo.write(
+                    c.buffer_offset + (y * bp) as u64,
+                    &lin[y * ls..y * ls + row_bytes],
+                )?;
+            }
         }
     } else if bp == row_bytes && ip == row_bytes {
         let total = row_bytes * h;
@@ -3806,7 +4073,9 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             depth_only_color: None,
             tex_cache: Vec::new(),
             multi_tex_cache: Vec::new(),
+            rt_view_cache: Vec::new(),
             mesh_cache: Vec::new(),
+            direct_mesh_cache: Vec::new(),
             mesh_seen: VecDeque::with_capacity(MESH_CACHE_CAP),
             scratch: Vec::new(),
         }),
@@ -4394,5 +4663,53 @@ mod texture_tests {
             assert_eq!(p.compare, Some(Compare::GreaterEqual));
             assert!(le != ge);
         }
+    }
+
+    #[test]
+    fn rt_view_and_direct_mesh_keys_distinguish_layout_and_offsets() {
+        let (_, _, skey) = map_sampler(&abi::BoundTexture {
+            format: VK_FMT_R8G8B8A8_UNORM,
+            view_type: abi::VIEW_TYPE_2D,
+            ..Default::default()
+        })
+        .unwrap();
+        let k_lin = RtViewKey {
+            bo_gen: 7,
+            offset: 0,
+            width: 640,
+            height: 480,
+            stride: 2560,
+            format: VK_FMT_R8G8B8A8_UNORM,
+            layout: StorageLayout::Linear,
+            sampler: skey,
+        };
+        let k_afbc = RtViewKey {
+            layout: StorageLayout::AfbcColor,
+            ..k_lin
+        };
+        assert!(k_lin != k_afbc);
+
+        let d0 = DirectMeshKey {
+            prog_id: 1,
+            bo_gen: 42,
+            vb_offsets: [0, 0, 0],
+            vb_strides: [16, 0, 0],
+            vb_ends: [64, 0, 0],
+            vb_bindings: [0, 0, 0],
+            vb_count: 1,
+            attrs: [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS],
+            attr_count: 2,
+            ib_offset: 64,
+            ib_end: 76,
+            count: 6,
+            first: 0,
+            vertex_offset: 0,
+        };
+        let d1 = DirectMeshKey {
+            ib_offset: 128,
+            ..d0.clone()
+        };
+        assert!(d0 != d1);
+        assert_ne!(direct_mesh_key_hash(&d0), direct_mesh_key_hash(&d1));
     }
 }

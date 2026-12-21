@@ -368,10 +368,14 @@ pub(super) fn execute(
                     }
                     vk_dirty = false;
                 }
-                return match &mut layouts {
-                    Some(commit) => commit.try_finish(),
-                    None => Ok(true),
+                let done = match &mut layouts {
+                    Some(commit) => commit.try_finish()?,
+                    None => true,
                 };
+                if done {
+                    layouts = None;
+                }
+                return Ok(done);
             };
             let is_vk = next.is_vk_fast();
             cancel.check()?;

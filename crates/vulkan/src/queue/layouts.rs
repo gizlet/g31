@@ -55,6 +55,27 @@ impl Pending {
         before: Option<ImageLayout>,
         after: Option<ImageLayout>,
     ) -> Result<()> {
+        // Fast hit path: avoid cloning/dropping `Arc<Binding>` and calling
+        // `try_reserve` when `(image, mip)` is already tracked in this batch.
+        let id = (Arc::as_ptr(image) as usize, mip);
+        if let Some((_, layout)) = self.images.get_mut(&id) {
+            match &image.acquired {
+                Some(flag) if !flag.load(Ordering::Acquire) => return Err(Error::InvalidSync),
+                None if before == Some(ImageLayout::PRESENT_SRC_KHR)
+                    || after == Some(ImageLayout::PRESENT_SRC_KHR) =>
+                {
+                    return Err(Error::InvalidSync);
+                }
+                _ => (),
+            }
+            if before.is_some_and(|old| old != *layout) {
+                return Err(Error::InvalidSync);
+            }
+            if let Some(next) = after {
+                *layout = next;
+            }
+            return Ok(());
+        }
         self.apply_image(Arc::clone(image), mip, before, after)
     }
     fn apply_image(
