@@ -75,6 +75,416 @@ struct FastPlan<'a> {
     forward_pixels: bool,
 }
 
+type BlendEntry = (u64, std::sync::Arc<[u8]>);
+
+type ParsedDraw<'a> = (
+    &'a Program,
+    &'a [f32],
+    Option<&'a super::super::raster::SampledImage>,
+    RasterState,
+    DrawKind<'a>,
+    usize,
+    usize,
+);
+
+#[cold]
+#[inline(never)]
+fn validate_depth_attachment(
+    device: &Device,
+    dst: ColorAttachment<'_>,
+    size: [u32; 2],
+    d: DepthStencil<'_>,
+) -> io::Result<bool> {
+    if d.format != crate::DepthFormat::D24S8 {
+        return Ok(false);
+    }
+    if d.buffer.file_id() != device.id()
+        || d.buffer.is_heap()
+        || d.buffer.handle() == dst.buffer.handle()
+        || d.buffer.shares_image(dst.buffer)
+        || !(0.0..=1.0).contains(&d.clear_depth)
+        || !d.fits(size)?
+    {
+        return Err(invalid("invalid packed depth attachment"));
+    }
+    Ok(true)
+}
+
+#[inline(never)]
+fn parse_general_arrays<'a>(
+    a: &packed::TriangleArrays<'a>,
+    attrs: u8,
+    streams: u8,
+) -> io::Result<Option<ParsedDraw<'a>>> {
+    let expects_extra = attrs > 1;
+    if a.uv.is_some()
+        || a.extra.is_some() != expects_extra
+        || a.z
+            .is_some_and(|rows| rows.iter().flatten().any(|v| !v.is_finite()))
+        || a.extra.is_some_and(|rows| {
+            rows.iter()
+                .flatten()
+                .flatten()
+                .flatten()
+                .any(|v| !v.is_finite())
+        })
+    {
+        return Ok(None);
+    }
+    let layout = Layout::with_primitive(
+        a.points.len() * 3,
+        list::Inputs::General { attrs, streams },
+        3,
+    )
+    .map_err(io::Error::other)?;
+    let bytes = layout.bytes();
+    Ok(Some((
+        a.program,
+        a.uniforms,
+        a.texture,
+        a.state,
+        DrawKind::GeneralArrays {
+            points: a.points,
+            z: a.z,
+            extra: a.extra,
+            attrs,
+            layout,
+        },
+        a.points.len(),
+        bytes,
+    )))
+}
+
+#[inline(never)]
+fn parse_mesh_draw<'a>(
+    mesh: &'a std::sync::Arc<packed::GeneralMesh>,
+    program: &'a Program,
+    uniforms: &'a [f32],
+    texture: Option<&'a super::super::raster::SampledImage>,
+    state: &RasterState,
+) -> io::Result<Option<ParsedDraw<'a>>> {
+    let ok_prog = if program.is_general() {
+        program.general_attributes().len() == usize::from(mesh.attrs())
+    } else if packed::GeneralMesh::supports_xyuv(program) {
+        mesh.xyuv_bounds().is_some()
+    } else {
+        packed::Inputs::for_program(program) == Some(packed::Inputs::Color) && mesh.attrs() == 3
+    };
+    if !ok_prog
+        || !packed::is_fixed(state)
+        || state.primitive != Primitive::Triangles
+        || mesh.triangles() == 0
+        || mesh.triangles() > packed::MAX_MESH_PASS_TRIANGLES
+    {
+        return Ok(None);
+    }
+    let Some(inputs) = packed::Inputs::for_program(program) else {
+        return Ok(None);
+    };
+    let layout = mesh.draw_layout(inputs)?;
+    let inline = mesh.is_inline();
+    let bytes = if inline {
+        if layout.input_bytes() > mesh.bytes() {
+            return Ok(None);
+        }
+        layout.input_bytes().next_multiple_of(64) + layout.output_bytes()
+    } else {
+        layout.output_bytes()
+    };
+    Ok(Some((
+        program,
+        uniforms,
+        texture,
+        *state,
+        DrawKind::Mesh {
+            mesh,
+            layout,
+            inline,
+        },
+        mesh.triangles(),
+        bytes,
+    )))
+}
+
+#[cold]
+#[inline(never)]
+fn compile_blend_slot0(
+    program: &Program,
+    state: &RasterState,
+    color0: ColorState,
+) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
+    let colors = blends::single(state);
+    let active = u8::from(state.color_mask != 0);
+    blends::validate(program, &colors, active)?;
+    blends::compile_single_slot0(color0)
+}
+
+#[cold]
+#[inline(never)]
+fn attach_blend_bins(
+    parsed: &mut [Option<FastDraw<'_>>; 2],
+    draw_blends: &mut [Option<BlendEntry>; 2],
+    code_ids: &mut [u64; 4],
+    code_id_count: &mut usize,
+    code_len: &mut usize,
+    blend_bins: &mut [Option<std::sync::Arc<[u8]>>; 2],
+    blend_bin_count: &mut usize,
+) -> bool {
+    if !(*code_len).is_multiple_of(16) {
+        return false;
+    }
+    match (draw_blends[0].take(), draw_blends[1].take()) {
+        (None, None) => {}
+        (Some((id, bytes)), None) => {
+            parsed[0].as_mut().unwrap().blend_off = Some(*code_len as u64);
+            *code_len += bytes.len();
+            code_ids[*code_id_count] = id;
+            *code_id_count += 1;
+            blend_bins[0] = Some(bytes);
+            *blend_bin_count = 1;
+        }
+        (None, Some((id, bytes))) => {
+            parsed[1].as_mut().unwrap().blend_off = Some(*code_len as u64);
+            *code_len += bytes.len();
+            code_ids[*code_id_count] = id;
+            *code_id_count += 1;
+            blend_bins[0] = Some(bytes);
+            *blend_bin_count = 1;
+        }
+        (Some((id0, b0)), Some((id1, b1))) => {
+            if id0 == id1 {
+                let off = *code_len as u64;
+                parsed[0].as_mut().unwrap().blend_off = Some(off);
+                parsed[1].as_mut().unwrap().blend_off = Some(off);
+                *code_len += b0.len();
+                code_ids[*code_id_count] = id0;
+                *code_id_count += 1;
+                blend_bins[0] = Some(b0);
+                *blend_bin_count = 1;
+            } else if id0 < id1 {
+                parsed[0].as_mut().unwrap().blend_off = Some(*code_len as u64);
+                *code_len += b0.len();
+                parsed[1].as_mut().unwrap().blend_off = Some(*code_len as u64);
+                *code_len += b1.len();
+                code_ids[*code_id_count] = id0;
+                code_ids[*code_id_count + 1] = id1;
+                *code_id_count += 2;
+                blend_bins[0] = Some(b0);
+                blend_bins[1] = Some(b1);
+                *blend_bin_count = 2;
+            } else {
+                parsed[1].as_mut().unwrap().blend_off = Some(*code_len as u64);
+                *code_len += b1.len();
+                parsed[0].as_mut().unwrap().blend_off = Some(*code_len as u64);
+                *code_len += b0.len();
+                code_ids[*code_id_count] = id1;
+                code_ids[*code_id_count + 1] = id0;
+                *code_id_count += 2;
+                blend_bins[0] = Some(b1);
+                blend_bins[1] = Some(b0);
+                *blend_bin_count = 2;
+            }
+        }
+    }
+    true
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn encode_multi_tex(
+    program: &Program,
+    tex: &super::super::raster::SampledImage,
+    tex_table_off: Option<usize>,
+    texture_features: [u64; 4],
+    addresses: Addresses,
+    geometry: u64,
+    dst_slice: &mut [u8],
+    rec: &mut [u8; GEOMETRY_BYTES],
+) -> io::Result<()> {
+    if program.is_general() {
+        let off = tex_table_off.ok_or_else(|| invalid("missing general sampler table slot"))?;
+        let mut infos = [tex.info; 2];
+        for (slot, v) in infos.iter_mut().zip(tex.views()) {
+            *slot = v.info;
+        }
+        let descs = super::super::raster::pair::multi_descriptors(&infos, texture_features)?;
+        let table =
+            g31_bifrost::texture::pair::encode_multi_table(&descs).map_err(io::Error::other)?;
+        dst_slice[off..off + g31_bifrost::texture::pair::MULTI_TABLE_BYTES].copy_from_slice(&table);
+        let table_va = addresses
+            .geometry
+            .checked_add(off as u64)
+            .ok_or_else(|| invalid("sampler table address overflow"))?;
+        g31_bifrost::texture::pair::bind_multi_table(rec, table_va, descs.len())
+            .map_err(io::Error::other)
+    } else if let Some(second) = tex.second.as_deref() {
+        let views =
+            super::super::raster::pair::descriptors(tex.info, second.info, texture_features)?;
+        g31_bifrost::texture::pair::bind(rec, geometry, &views).map_err(io::Error::other)
+    } else {
+        Ok(())
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn encode_general_arrays(
+    points: &[[[f32; 2]; 3]],
+    z: Option<&[[f32; 3]]>,
+    extra: Option<&[[[[f32; 4]; 3]; 3]]>,
+    attrs: u8,
+    layout: Layout,
+    arena_off: usize,
+    geometry: u64,
+    arena_va: u64,
+    dst_slice: &mut [u8],
+    rec: &mut [u8; GEOMETRY_BYTES],
+) -> io::Result<()> {
+    layout.bind_fast(rec, geometry, arena_va);
+    let staged = points.len() * 3 * layout.stride();
+    let payload = &mut dst_slice[arena_off..arena_off + staged];
+    let attr_count = usize::from(attrs);
+    for (t_idx, pts) in points.iter().enumerate() {
+        let mut rows = [[[0.0f32; 4]; 3]; 4];
+        let z_tri = z.map(|rows| rows[t_idx]);
+        for j in 0..3 {
+            rows[0][j] = [pts[j][0], pts[j][1], z_tri.map_or(0.0, |v| v[j]), 1.0];
+        }
+        if let Some(ex) = extra {
+            rows[1..attr_count].copy_from_slice(&ex[t_idx][..(attr_count - 1)]);
+        }
+        layout
+            .write_general_prim_fast(payload, t_idx, 3, &rows[..attr_count])
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn encode_mesh_draw(
+    mesh: &packed::GeneralMesh,
+    layout: GeneralMeshLayout,
+    inline: bool,
+    program: &Program,
+    cull: bool,
+    arena_off: usize,
+    geometry: u64,
+    arena_va: u64,
+    code: u64,
+    mesh_va: Option<u64>,
+    dst_slice: &mut [u8],
+    rec: &mut [u8; GEOMETRY_BYTES],
+) -> io::Result<()> {
+    let (inputs_va, outputs_va) = if inline {
+        let in_bytes = layout.input_bytes();
+        mesh.write_payload_into(&mut dst_slice[arena_off..arena_off + in_bytes])?;
+        let out_va = arena_va + in_bytes.next_multiple_of(64) as u64;
+        (arena_va, out_va)
+    } else {
+        let in_va = mesh_va.ok_or_else(|| invalid("missing general mesh GPU buffer"))?;
+        (in_va, arena_va)
+    };
+    let idvs = if use_idvs(program, cull) && layout.indices > 0 && layout.idvs_aligned() {
+        let (pw, vw) = program.idvs_wide();
+        program
+            .idvs_entries()
+            .map(|(p, v)| (code + p as u64, code + v as u64, pw, vw))
+    } else {
+        None
+    };
+    if let Some((pos_va, var_va, pos_wide, var_wide)) = idvs {
+        layout.bind_idvs_fast(
+            rec, geometry, inputs_va, outputs_va, pos_va, var_va, pos_wide, var_wide,
+        );
+    } else {
+        layout.bind_split_fast(rec, geometry, inputs_va, outputs_va);
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn upload_code_cold(
+    code: &Buffer,
+    code_progs: &[Option<&Program>],
+    blend_bins: &[Option<std::sync::Arc<[u8]>>],
+) -> io::Result<()> {
+    let mut off = 0u64;
+    for prog in code_progs.iter().flatten() {
+        let bytes = prog.code();
+        code.write(off, bytes)?;
+        off += bytes.len() as u64;
+    }
+    for blend in blend_bins.iter().flatten() {
+        code.write(off, blend)?;
+        off += blend.len() as u64;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn apply_crc_cold(
+    device: &Device,
+    dst: ColorAttachment<'_>,
+    fragment: &Buffer,
+    frag_buf: &mut [u8],
+    size: [u32; 2],
+    stride: u32,
+    clear: [u8; 4],
+    depth_key: (u64, u32, u8),
+    fs_stack: &mut [u32; 16],
+    fs_len: &mut usize,
+    fs_buffers: &mut Vec<Buffer>,
+) -> io::Result<(Buffer, (u64, u32, u8))> {
+    let (bo, row_stride, read) = dst
+        .buffer
+        .acquire_crc(device, size, stride, Some(depth_key))?;
+    g31_bifrost::apply_crc(
+        frag_buf,
+        size,
+        g31_bifrost::Color::Rgba8(clear),
+        g31_bifrost::Crc {
+            gpu: bo.gpu_va(),
+            row_stride,
+            bytes: bo.size(),
+            read,
+        },
+    )
+    .map_err(io::Error::other)?;
+    fragment.write(0, frag_buf)?;
+    let ch = bo.handle();
+    if !fs_stack[..*fs_len].contains(&ch) {
+        let pos = fs_stack[..*fs_len].partition_point(|&h| h < ch);
+        fs_stack.copy_within(pos..*fs_len, pos + 1);
+        fs_stack[pos] = ch;
+        *fs_len += 1;
+    }
+    let pos = fs_buffers.partition_point(|b| b.handle() < ch);
+    if fs_buffers.get(pos).is_none_or(|b| b.handle() != ch) {
+        fs_buffers.insert(pos, bo.clone());
+    }
+    Ok((bo, depth_key))
+}
+
+/// Tiny insertion sort + in-place dedup by GEM handle for 5..12 FS BOs.
+/// Avoids instantiating `slice::sort_unstable_by_key` (~3 KiB pdqsort in L1I).
+#[inline]
+fn sort_dedup_buffers(bufs: &mut Vec<Buffer>) {
+    let len = bufs.len();
+    for i in 1..len {
+        let mut j = i;
+        while j > 0 && bufs[j - 1].handle() > bufs[j].handle() {
+            bufs.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    bufs.dedup_by_key(|b| b.handle());
+}
+
 impl<'a> FastPlan<'a> {
     #[allow(clippy::too_many_arguments)]
     fn try_build(
@@ -100,19 +510,10 @@ impl<'a> FastPlan<'a> {
         }
         let offset = u32::try_from(offset).map_err(|_| invalid("packed color offset overflow"))?;
         dst.validate(device, offset)?;
-        if let Some(d) = depth {
-            if d.format != crate::DepthFormat::D24S8 {
-                return Ok(None);
-            }
-            if d.buffer.file_id() != device.id()
-                || d.buffer.is_heap()
-                || d.buffer.handle() == dst.buffer.handle()
-                || d.buffer.shares_image(dst.buffer)
-                || !(0.0..=1.0).contains(&d.clear_depth)
-                || !d.fits(size)?
-            {
-                return Err(invalid("invalid packed depth attachment"));
-            }
+        if let Some(d) = depth
+            && !validate_depth_attachment(device, dst, size, d)?
+        {
+            return Ok(None);
         }
         let color_layout = dst.buffer.storage_layout();
         let output_bytes = if color_layout.is_afbc() {
@@ -173,44 +574,10 @@ impl<'a> FastPlan<'a> {
                             )
                         }
                         Some(packed::Inputs::General { attrs, streams }) if attrs <= 4 => {
-                            let expects_extra = attrs > 1;
-                            if a.uv.is_some()
-                                || a.extra.is_some() != expects_extra
-                                || a.z.is_some_and(|rows| {
-                                    rows.iter().flatten().any(|v| !v.is_finite())
-                                })
-                                || a.extra.is_some_and(|rows| {
-                                    rows.iter()
-                                        .flatten()
-                                        .flatten()
-                                        .flatten()
-                                        .any(|v| !v.is_finite())
-                                })
-                            {
+                            let Some(parsed_draw) = parse_general_arrays(a, attrs, streams)? else {
                                 return Ok(None);
-                            }
-                            let layout = Layout::with_primitive(
-                                a.points.len() * 3,
-                                list::Inputs::General { attrs, streams },
-                                3,
-                            )
-                            .map_err(io::Error::other)?;
-                            let bytes = layout.bytes();
-                            (
-                                a.program,
-                                a.uniforms,
-                                a.texture,
-                                a.state,
-                                DrawKind::GeneralArrays {
-                                    points: a.points,
-                                    z: a.z,
-                                    extra: a.extra,
-                                    attrs,
-                                    layout,
-                                },
-                                a.points.len(),
-                                bytes,
-                            )
+                            };
+                            parsed_draw
                         }
                         _ => return Ok(None),
                     }
@@ -222,48 +589,12 @@ impl<'a> FastPlan<'a> {
                     texture,
                     state,
                 } => {
-                    let ok_prog = if program.is_general() {
-                        program.general_attributes().len() == usize::from(mesh.attrs())
-                    } else if packed::GeneralMesh::supports_xyuv(program) {
-                        mesh.xyuv_bounds().is_some()
-                    } else {
-                        packed::Inputs::for_program(program) == Some(packed::Inputs::Color)
-                            && mesh.attrs() == 3
-                    };
-                    if !ok_prog
-                        || !packed::is_fixed(state)
-                        || state.primitive != Primitive::Triangles
-                        || mesh.triangles() == 0
-                        || mesh.triangles() > packed::MAX_MESH_PASS_TRIANGLES
-                    {
-                        return Ok(None);
-                    }
-                    let Some(inputs) = packed::Inputs::for_program(program) else {
+                    let Some(parsed_draw) =
+                        parse_mesh_draw(mesh, program, uniforms, *texture, state)?
+                    else {
                         return Ok(None);
                     };
-                    let layout = mesh.draw_layout(inputs)?;
-                    let inline = mesh.is_inline();
-                    let bytes = if inline {
-                        if layout.input_bytes() > mesh.bytes() {
-                            return Ok(None);
-                        }
-                        layout.input_bytes().next_multiple_of(64) + layout.output_bytes()
-                    } else {
-                        layout.output_bytes()
-                    };
-                    (
-                        *program,
-                        *uniforms,
-                        *texture,
-                        *state,
-                        DrawKind::Mesh {
-                            mesh,
-                            layout,
-                            inline,
-                        },
-                        mesh.triangles(),
-                        bytes,
-                    )
+                    parsed_draw
                 }
                 packed::ListDraw::Indexed { .. } => return Ok(None),
             };
@@ -293,10 +624,7 @@ impl<'a> FastPlan<'a> {
                 return Ok(None);
             }
             if color0.needs_shader() {
-                let colors = blends::single(&state);
-                let active = u8::from(state.color_mask != 0);
-                blends::validate(program, &colors, active)?;
-                draw_blends[i] = Some(blends::compile_single_slot0(color0)?);
+                draw_blends[i] = Some(compile_blend_slot0(program, &state, color0)?);
             }
             state
                 .validate_raster(size, depth.is_some())
@@ -396,67 +724,18 @@ impl<'a> FastPlan<'a> {
         let mut code_id_count = code_prog_count;
         let mut blend_bins: [Option<std::sync::Arc<[u8]>>; 2] = [None, None];
         let mut blend_bin_count = 0usize;
-        match (draw_blends[0].take(), draw_blends[1].take()) {
-            (None, None) => {}
-            (Some((id, bytes)), None) => {
-                if !code_len.is_multiple_of(16) {
-                    return Ok(None);
-                }
-                parsed[0].as_mut().unwrap().blend_off = Some(code_len as u64);
-                code_len += bytes.len();
-                code_ids[code_id_count] = id;
-                code_id_count += 1;
-                blend_bins[0] = Some(bytes);
-                blend_bin_count = 1;
-            }
-            (None, Some((id, bytes))) => {
-                if !code_len.is_multiple_of(16) {
-                    return Ok(None);
-                }
-                parsed[1].as_mut().unwrap().blend_off = Some(code_len as u64);
-                code_len += bytes.len();
-                code_ids[code_id_count] = id;
-                code_id_count += 1;
-                blend_bins[0] = Some(bytes);
-                blend_bin_count = 1;
-            }
-            (Some((id0, b0)), Some((id1, b1))) => {
-                if !code_len.is_multiple_of(16) {
-                    return Ok(None);
-                }
-                if id0 == id1 {
-                    let off = code_len as u64;
-                    parsed[0].as_mut().unwrap().blend_off = Some(off);
-                    parsed[1].as_mut().unwrap().blend_off = Some(off);
-                    code_len += b0.len();
-                    code_ids[code_id_count] = id0;
-                    code_id_count += 1;
-                    blend_bins[0] = Some(b0);
-                    blend_bin_count = 1;
-                } else if id0 < id1 {
-                    parsed[0].as_mut().unwrap().blend_off = Some(code_len as u64);
-                    code_len += b0.len();
-                    parsed[1].as_mut().unwrap().blend_off = Some(code_len as u64);
-                    code_len += b1.len();
-                    code_ids[code_id_count] = id0;
-                    code_ids[code_id_count + 1] = id1;
-                    code_id_count += 2;
-                    blend_bins[0] = Some(b0);
-                    blend_bins[1] = Some(b1);
-                    blend_bin_count = 2;
-                } else {
-                    parsed[1].as_mut().unwrap().blend_off = Some(code_len as u64);
-                    code_len += b1.len();
-                    parsed[0].as_mut().unwrap().blend_off = Some(code_len as u64);
-                    code_len += b0.len();
-                    code_ids[code_id_count] = id1;
-                    code_ids[code_id_count + 1] = id0;
-                    code_id_count += 2;
-                    blend_bins[0] = Some(b1);
-                    blend_bins[1] = Some(b0);
-                    blend_bin_count = 2;
-                }
-            }
+        if (draw_blends[0].is_some() || draw_blends[1].is_some())
+            && !attach_blend_bins(
+                &mut parsed,
+                &mut draw_blends,
+                &mut code_ids,
+                &mut code_id_count,
+                &mut code_len,
+                &mut blend_bins,
+                &mut blend_bin_count,
+            )
+        {
+            return Ok(None);
         }
         if code_len > blends::LIMIT {
             return Ok(None);
@@ -693,50 +972,25 @@ impl<'a> FastPlan<'a> {
                 .map_err(io::Error::other)?;
             }
             if let Some(tex) = d.texture {
-                if program.is_general() {
-                    if tex.view_count() == 1 {
-                        let va = tex.info.mapping.gpu_va;
-                        rec[352..360].copy_from_slice(&va.to_le_bytes());
-                        let sampler = va
-                            .checked_add(32)
-                            .ok_or_else(|| invalid("sampler pointer overflow"))?;
-                        rec[360..368].copy_from_slice(&sampler.to_le_bytes());
-                        rec[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
-                    } else {
-                        let off = d
-                            .tex_table_off
-                            .ok_or_else(|| invalid("missing general sampler table slot"))?;
-                        let mut infos = [tex.info; 2];
-                        for (slot, v) in infos.iter_mut().zip(tex.views()) {
-                            *slot = v.info;
-                        }
-                        let descs = super::super::raster::pair::multi_descriptors(
-                            &infos,
-                            self.texture_features,
-                        )?;
-                        let table = g31_bifrost::texture::pair::encode_multi_table(&descs)
-                            .map_err(io::Error::other)?;
-                        dst_slice[off..off + g31_bifrost::texture::pair::MULTI_TABLE_BYTES]
-                            .copy_from_slice(&table);
-                        let table_va = addresses
-                            .geometry
-                            .checked_add(off as u64)
-                            .ok_or_else(|| invalid("sampler table address overflow"))?;
-                        g31_bifrost::texture::pair::bind_multi_table(
-                            &mut rec,
-                            table_va,
-                            descs.len(),
-                        )
-                        .map_err(io::Error::other)?;
-                    }
-                } else if let Some(second) = tex.second.as_deref() {
-                    let views = super::super::raster::pair::descriptors(
-                        tex.info,
-                        second.info,
+                if tex.view_count() > 1 {
+                    encode_multi_tex(
+                        program,
+                        tex,
+                        d.tex_table_off,
                         self.texture_features,
+                        addresses,
+                        geometry,
+                        dst_slice,
+                        &mut rec,
                     )?;
-                    g31_bifrost::texture::pair::bind(&mut rec, geometry, &views)
-                        .map_err(io::Error::other)?;
+                } else if program.is_general() {
+                    let va = tex.info.mapping.gpu_va;
+                    rec[352..360].copy_from_slice(&va.to_le_bytes());
+                    let sampler = va
+                        .checked_add(32)
+                        .ok_or_else(|| invalid("sampler pointer overflow"))?;
+                    rec[360..368].copy_from_slice(&sampler.to_le_bytes());
+                    rec[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
                 } else {
                     if d.depth_pair {
                         RasterState::apply_depth_restore(&mut rec);
@@ -821,62 +1075,36 @@ impl<'a> FastPlan<'a> {
                     extra,
                     attrs,
                     layout,
-                } => {
-                    layout.bind_fast(&mut rec, geometry, arena_va);
-                    let staged = points.len() * 3 * layout.stride();
-                    let payload = &mut dst_slice[d.arena_off..d.arena_off + staged];
-                    let attr_count = usize::from(*attrs);
-                    for (t_idx, pts) in points.iter().enumerate() {
-                        let mut rows = [[[0.0f32; 4]; 3]; 4];
-                        let z_tri = z.map(|rows| rows[t_idx]);
-                        for j in 0..3 {
-                            rows[0][j] = [pts[j][0], pts[j][1], z_tri.map_or(0.0, |v| v[j]), 1.0];
-                        }
-                        if let Some(ex) = extra {
-                            rows[1..attr_count].copy_from_slice(&ex[t_idx][..(attr_count - 1)]);
-                        }
-                        layout
-                            .write_general_prim_fast(payload, t_idx, 3, &rows[..attr_count])
-                            .map_err(io::Error::other)?;
-                    }
-                }
+                } => encode_general_arrays(
+                    points,
+                    *z,
+                    *extra,
+                    *attrs,
+                    *layout,
+                    d.arena_off,
+                    geometry,
+                    arena_va,
+                    dst_slice,
+                    &mut rec,
+                )?,
                 DrawKind::Mesh {
                     mesh,
                     layout,
                     inline,
-                } => {
-                    let (inputs_va, outputs_va) = if *inline {
-                        let in_bytes = layout.input_bytes();
-                        mesh.write_payload_into(
-                            &mut dst_slice[d.arena_off..d.arena_off + in_bytes],
-                        )?;
-                        let out_va = arena_va + in_bytes.next_multiple_of(64) as u64;
-                        (arena_va, out_va)
-                    } else {
-                        let in_va = mesh_vas[i]
-                            .ok_or_else(|| invalid("missing general mesh GPU buffer"))?;
-                        (in_va, arena_va)
-                    };
-                    let idvs = if use_idvs(program, head_state.cull_front || head_state.cull_back)
-                        && layout.indices > 0
-                        && layout.idvs_aligned()
-                    {
-                        let (pw, vw) = program.idvs_wide();
-                        program
-                            .idvs_entries()
-                            .map(|(p, v)| (code + p as u64, code + v as u64, pw, vw))
-                    } else {
-                        None
-                    };
-                    if let Some((pos_va, var_va, pos_wide, var_wide)) = idvs {
-                        layout.bind_idvs_fast(
-                            &mut rec, geometry, inputs_va, outputs_va, pos_va, var_va, pos_wide,
-                            var_wide,
-                        );
-                    } else {
-                        layout.bind_split_fast(&mut rec, geometry, inputs_va, outputs_va);
-                    }
-                }
+                } => encode_mesh_draw(
+                    mesh,
+                    *layout,
+                    *inline,
+                    program,
+                    head_state.cull_front || head_state.cull_back,
+                    d.arena_off,
+                    geometry,
+                    arena_va,
+                    code,
+                    mesh_vas[i],
+                    dst_slice,
+                    &mut rec,
+                )?,
             }
 
             // Chain job headers.
@@ -1017,16 +1245,11 @@ impl Device {
         }
 
         if !cache.code_hit() {
-            let mut off = 0u64;
-            for prog in plan.code_progs[..plan.code_prog_count].iter().flatten() {
-                let bytes = prog.code();
-                code.write(off, bytes)?;
-                off += bytes.len() as u64;
-            }
-            for blend in plan.blend_bins[..plan.blend_bin_count].iter().flatten() {
-                code.write(off, blend)?;
-                off += blend.len() as u64;
-            }
+            upload_code_cold(
+                &code,
+                &plan.code_progs[..plan.code_prog_count],
+                &plan.blend_bins[..plan.blend_bin_count],
+            )?;
         }
 
         let crc_key = depth.and_then(|z| {
@@ -1093,23 +1316,18 @@ impl Device {
                 }
             }
         }
-        fs_buffers.sort_unstable_by_key(Buffer::handle);
-        fs_buffers.dedup_by_key(|b| b.handle());
+        sort_dedup_buffers(&mut fs_buffers);
         let mut fs_stack = [0u32; 16];
         for (slot, bo) in fs_stack.iter_mut().zip(&fs_buffers) {
             *slot = bo.handle();
         }
         let mut fs_len = fs_buffers.len();
-        let mut added_mesh = false;
         for bo in mesh_bos.into_iter().flatten() {
             let h = bo.handle();
-            if !fs_buffers.iter().any(|b| b.handle() == h) {
-                fs_buffers.push(bo);
-                added_mesh = true;
+            let pos = fs_buffers.partition_point(|b| b.handle() < h);
+            if fs_buffers.get(pos).is_none_or(|b| b.handle() != h) {
+                fs_buffers.insert(pos, bo);
             }
-        }
-        if added_mesh {
-            fs_buffers.sort_unstable_by_key(Buffer::handle);
         }
 
         if crc_key.is_none() {
@@ -1120,39 +1338,23 @@ impl Device {
             None => Vec::new(),
         };
         let crc_binding = if let Some(depth_key) = crc_key {
-            let (bo, row_stride, read) =
-                dst.buffer
-                    .acquire_crc(self, plan.size, plan.stride, Some(depth_key))?;
-            g31_bifrost::apply_crc(
+            Some(apply_crc_cold(
+                self,
+                dst,
+                &fragment,
                 &mut frag_buf[..plan.frag_bytes],
                 plan.size,
-                g31_bifrost::Color::Rgba8(plan.clear),
-                g31_bifrost::Crc {
-                    gpu: bo.gpu_va(),
-                    row_stride,
-                    bytes: bo.size(),
-                    read,
-                },
-            )
-            .map_err(io::Error::other)?;
-            fragment.write(0, &frag_buf[..plan.frag_bytes])?;
-            Some((bo, depth_key))
+                plan.stride,
+                plan.clear,
+                depth_key,
+                &mut fs_stack,
+                &mut fs_len,
+                &mut fs_buffers,
+            )?)
         } else {
             dst.buffer.invalidate_crc();
             None
         };
-        if let Some((crc_bo, _)) = &crc_binding {
-            let ch = crc_bo.handle();
-            if !fs_stack[..fs_len].contains(&ch) {
-                fs_stack[fs_len] = ch;
-                fs_len += 1;
-                fs_stack[..fs_len].sort_unstable();
-            }
-            if !fs_buffers.iter().any(|b| b.handle() == ch) {
-                fs_buffers.push(crc_bo.clone());
-                fs_buffers.sort_unstable_by_key(Buffer::handle);
-            }
-        }
         let deferred_guard = deferred_owned.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
         let samples = SampleReads::acquire_except_extra(
