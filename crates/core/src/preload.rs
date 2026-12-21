@@ -28,6 +28,139 @@ pub(crate) fn two_tris_cover_unit_square(tris: [[[f32; 2]; 3]; 2]) -> bool {
     matches!(masks[0] & masks[1], 0b1001 | 0b0110)
 }
 
+/// Verify that two triangles exactly form the axis-aligned rectangle
+/// `[x0, y0, x1, y1]` by using three distinct corners each and sharing one
+/// diagonal. Any non-corner vertex or degenerate rectangle returns `None`.
+fn two_tris_rect(tris: [Tri; 2]) -> Option<[f32; 4]> {
+    let mut x0 = f32::INFINITY;
+    let mut x1 = f32::NEG_INFINITY;
+    let mut y0 = f32::INFINITY;
+    let mut y1 = f32::NEG_INFINITY;
+    for tri in tris {
+        for [x, y] in tri {
+            if !x.is_finite() || !y.is_finite() {
+                return None;
+            }
+            x0 = x0.min(x);
+            x1 = x1.max(x);
+            y0 = y0.min(y);
+            y1 = y1.max(y);
+        }
+    }
+    if !(x0 < x1 && y0 < y1) {
+        return None;
+    }
+    let mut masks = [0u8; 2];
+    for (mask, tri) in masks.iter_mut().zip(tris) {
+        for [x, y] in tri {
+            if (x != x0 && x != x1) || (y != y0 && y != y1) {
+                return None;
+            }
+            let corner = u8::from(x == x1) | (u8::from(y == y1) << 1);
+            *mask |= 1 << corner;
+        }
+        if mask.count_ones() != 3 {
+            return None;
+        }
+    }
+    matches!(masks[0] & masks[1], 0b1001 | 0b0110).then_some([x0, y0, x1, y1])
+}
+
+/// Prove hole-free coverage of `[-1, 1]^2` by a list of consecutive
+/// axis-aligned quad pairs (`2 * M` triangles, e.g. a tessellated fullscreen
+/// grid). Every pair must form an exact rectangle with a shared diagonal and
+/// their union must cover every cell overlapping `(-1, 1)^2`.
+pub(crate) fn quad_grid_covers_unit_square(tris: &[Tri]) -> bool {
+    const MAX_GRID_TRIS: usize = 1024;
+    const MAX_AXIS: usize = 65;
+    if !(2..=MAX_GRID_TRIS).contains(&tris.len()) || !tris.len().is_multiple_of(2) {
+        return false;
+    }
+    if tris.len() == 2 {
+        return two_tris_cover_unit_square([tris[0], tris[1]]);
+    }
+    let mut rects = [[0.0f32; 4]; MAX_GRID_TRIS / 2];
+    let mut rect_count = 0usize;
+    let mut xs = [0.0f32; MAX_AXIS];
+    let mut nx = 0usize;
+    let mut ys = [0.0f32; MAX_AXIS];
+    let mut ny = 0usize;
+    let push_unique = |arr: &mut [f32; MAX_AXIS], len: &mut usize, v: f32| -> bool {
+        if arr[..*len].contains(&v) {
+            return true;
+        }
+        if *len >= MAX_AXIS {
+            return false;
+        }
+        arr[*len] = v;
+        *len += 1;
+        true
+    };
+    for pair in tris.as_chunks::<2>().0 {
+        let Some(r) = two_tris_rect(*pair) else {
+            return false;
+        };
+        if r[2] <= -1.0 || r[0] >= 1.0 || r[3] <= -1.0 || r[1] >= 1.0 {
+            continue;
+        }
+        if !push_unique(&mut xs, &mut nx, r[0])
+            || !push_unique(&mut xs, &mut nx, r[2])
+            || !push_unique(&mut ys, &mut ny, r[1])
+            || !push_unique(&mut ys, &mut ny, r[3])
+        {
+            return false;
+        }
+        rects[rect_count] = r;
+        rect_count += 1;
+    }
+    if nx < 2 || ny < 2 {
+        return false;
+    }
+    xs[..nx].sort_by(f32::total_cmp);
+    ys[..ny].sort_by(f32::total_cmp);
+    if xs[0] > -1.0 || xs[nx - 1] < 1.0 || ys[0] > -1.0 || ys[ny - 1] < 1.0 {
+        return false;
+    }
+    let cols = nx - 1;
+    let rows = ny - 1;
+    let mut covered = [0u64; 64]; // up to 64 * 64 = 4096 cells
+    for &[rx0, ry0, rx1, ry1] in &rects[..rect_count] {
+        let Ok(ix0) = xs[..nx].binary_search_by(|v| v.total_cmp(&rx0)) else {
+            return false;
+        };
+        let Ok(ix1) = xs[..nx].binary_search_by(|v| v.total_cmp(&rx1)) else {
+            return false;
+        };
+        let Ok(iy0) = ys[..ny].binary_search_by(|v| v.total_cmp(&ry0)) else {
+            return false;
+        };
+        let Ok(iy1) = ys[..ny].binary_search_by(|v| v.total_cmp(&ry1)) else {
+            return false;
+        };
+        for iy in iy0..iy1 {
+            for ix in ix0..ix1 {
+                let bit = iy * cols + ix;
+                covered[bit >> 6] |= 1u64 << (bit & 63);
+            }
+        }
+    }
+    for iy in 0..rows {
+        if ys[iy + 1] <= -1.0 || ys[iy] >= 1.0 {
+            continue;
+        }
+        for ix in 0..cols {
+            if xs[ix + 1] <= -1.0 || xs[ix] >= 1.0 {
+                continue;
+            }
+            let bit = iy * cols + ix;
+            if (covered[bit >> 6] & (1u64 << (bit & 63))) == 0 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Inclusive tile indices for the fragment job. Unaligned ends round out to
 /// tile pairs. None retains the default full-frame execution range.
 pub(super) fn tile_bounds([w, h]: [u32; 2], [l, t, r, b]: [i32; 4]) -> Option<Rect> {
@@ -241,5 +374,38 @@ mod tests {
             assert_eq!(g.points, [[[-1., -1.], [3., -1.], [-1., 3.]]]);
             assert_eq!(g.uv, [[[0., 0.], [2., 0.], [0., 2.]]]);
         }
+    }
+
+    #[test]
+    fn quad_grid_coverage_accepts_full_grids_and_rejects_holes() {
+        let build_grid = |nx: usize, ny: usize| -> Vec<Tri> {
+            let mut out = Vec::with_capacity(nx * ny * 2);
+            for iy in 0..ny {
+                let y0 = -1.0 + 2.0 * (iy as f32 / ny as f32);
+                let y1 = -1.0 + 2.0 * ((iy + 1) as f32 / ny as f32);
+                for ix in 0..nx {
+                    let x0 = -1.0 + 2.0 * (ix as f32 / nx as f32);
+                    let x1 = -1.0 + 2.0 * ((ix + 1) as f32 / nx as f32);
+                    out.push([[x0, y0], [x1, y0], [x1, y1]]);
+                    out.push([[x0, y0], [x1, y1], [x0, y1]]);
+                }
+            }
+            out
+        };
+        // Producer (16x9 = 288 tris) and Ring (24x12 = 576 tris) from fbo_feedback_atlas.
+        assert!(quad_grid_covers_unit_square(&build_grid(16, 9)));
+        let mut ring = build_grid(24, 12);
+        assert!(quad_grid_covers_unit_square(&ring));
+        // Dropping any single quad leaves a hole and must be rejected.
+        ring.truncate(ring.len() - 2);
+        assert!(!quad_grid_covers_unit_square(&ring));
+        // A grid that stops short of +1.0 must be rejected.
+        let mut short = build_grid(4, 4);
+        for tri in &mut short {
+            for p in tri {
+                p[0] *= 0.99;
+            }
+        }
+        assert!(!quad_grid_covers_unit_square(&short));
     }
 }

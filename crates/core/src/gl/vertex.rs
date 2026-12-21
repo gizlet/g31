@@ -501,6 +501,16 @@ pub(super) struct Inputs {
     barriers: Vec<usize>,
     /// Optional off-FBO `glCopyImageSubData` destination coalescing into `pending`.
     pub(super) copy_target: Option<(super::texture::Slot, i32)>,
+    /// Small cache of verified fullscreen coverage results for static `GeneralMesh`
+    /// grids (e.g. tessellated Producer/Ring quads) under `direct_clip_xy`.
+    fullscreen_grid_cache: Vec<FullscreenGridEntry>,
+}
+struct FullscreenGridEntry {
+    mesh: std::sync::Weak<g31_linux::GeneralMesh>,
+    slot: u8,
+    keeps_ccw: bool,
+    keeps_cw: bool,
+    covers: bool,
 }
 type FlatWords = Vec<[[u32; 1]; 3]>;
 type ExtraStreams = Vec<[[[f32; 4]; 3]; 3]>;
@@ -1145,8 +1155,7 @@ pub(super) fn enqueue_blit_quad(
         extra_textures: Vec::new(),
         texel_extent: None,
     };
-    let single_tri = full
-        && !cfg!(any(test, debug_assertions))
+    let single_tri = !cfg!(any(test, debug_assertions))
         && (uv[0][0] + uv[3][0] - uv[1][0] - uv[2][0]).abs() <= 1e-6
         && (uv[0][1] + uv[3][1] - uv[1][1] - uv[2][1]).abs() <= 1e-6;
     let (per_instance, uv_tris, vertices) = if single_tri {
@@ -1342,9 +1351,11 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
     }
     let first = &c.inputs.pending[0];
     let prog = &first.state.program;
+    let prims = first.primitives();
     if first.raster.primitive_vertices() != 3
-        || first.primitives() != 2
-        || first.per_instance != 2
+        || !(2..=1024).contains(&prims)
+        || !prims.is_multiple_of(2)
+        || first.per_instance != prims
         || prog.may_discard()
         || prog.restores_depth()
         || prog.writes_depth()
@@ -1352,6 +1363,70 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         || (prog.output_mask() & slots) != slots
         || !first.raster.covers_full_target_geometry(dst.size, slots)
     {
+        return;
+    }
+    if prims > 2 {
+        let keeps_ccw = first.raster.keeps_ndc_tri(1.0);
+        let keeps_cw = first.raster.keeps_ndc_tri(-1.0);
+        if !keeps_ccw && !keeps_cw {
+            return;
+        }
+        let keeps = |area: f32| first.raster.keeps_ndc_tri(area);
+        let covered = if prog.direct_clip_xy() {
+            if let Some(gm) = &first.general_mesh {
+                let weak = Arc::downgrade(&gm.mesh);
+                if let Some(hit) = c.inputs.fullscreen_grid_cache.iter().find(|e| {
+                    std::sync::Weak::ptr_eq(&e.mesh, &weak)
+                        && e.slot == 0
+                        && e.keeps_ccw == keeps_ccw
+                        && e.keeps_cw == keeps_cw
+                }) {
+                    hit.covers
+                } else {
+                    let covers = gm.covers_unit_square_grid(0, Some, keeps);
+                    c.inputs
+                        .fullscreen_grid_cache
+                        .retain(|e| e.mesh.strong_count() > 0);
+                    if c.inputs.fullscreen_grid_cache.len() >= 8 {
+                        c.inputs.fullscreen_grid_cache.remove(0);
+                    }
+                    c.inputs.fullscreen_grid_cache.push(FullscreenGridEntry {
+                        mesh: weak,
+                        slot: 0,
+                        keeps_ccw,
+                        keeps_cw,
+                        covers,
+                    });
+                    covers
+                }
+            } else if first.vertices.len() == prims {
+                first.vertices.iter().all(|&t| {
+                    let area = (t[1][0] - t[0][0]) * (t[2][1] - t[0][1])
+                        - (t[2][0] - t[0][0]) * (t[1][1] - t[0][1]);
+                    keeps(area)
+                }) && crate::preload::quad_grid_covers_unit_square(&first.vertices)
+            } else {
+                false
+            }
+        } else if let Some(aff) = prog.affine_pos2d()
+            && aff.z_in_clip(&first.state.values)
+        {
+            if let Some(gm) = &first.general_mesh {
+                gm.covers_unit_square_grid(
+                    usize::from(aff.attr),
+                    |xy| aff.eval(xy, &first.state.values),
+                    keeps,
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if covered {
+            c.inputs.clear = Some(0);
+            c.inputs.load_dirty = true;
+        }
         return;
     }
     let clip_tris = if prog.direct_clip_xy() && first.vertices.len() == 2 {

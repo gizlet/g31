@@ -385,6 +385,44 @@ impl GeneralCapture {
         Some(tris)
     }
 
+    /// Check whether a single-instance tessellated quad-grid mesh (`2..=1024`
+    /// even triangles) covers `[-1, 1]^2` without holes after `eval` and with
+    /// every triangle passing face culling `keeps(signed_area)`.
+    pub(super) fn covers_unit_square_grid(
+        &self,
+        slot: usize,
+        eval: impl Fn([f32; 2]) -> Option<[f32; 2]>,
+        keeps: impl Fn(f32) -> bool,
+    ) -> bool {
+        let count = self.mesh.triangles();
+        if !(2..=1024).contains(&count)
+            || !count.is_multiple_of(2)
+            || self.mesh.instances() > 1
+            || slot >= usize::from(self.mesh.attrs())
+        {
+            return false;
+        }
+        let mut tris = Vec::with_capacity(count);
+        for ti in 0..count {
+            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            let mut tri = [[0.0f32; 2]; 3];
+            for (k, &v) in verts.iter().enumerate() {
+                let p = self.read_vec4(v, inst, slot);
+                let Some(ndc) = eval([p[0], p[1]]) else {
+                    return false;
+                };
+                tri[k] = ndc;
+            }
+            let area = (tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
+                - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1]);
+            if !keeps(area) {
+                return false;
+            }
+            tris.push(tri);
+        }
+        crate::preload::quad_grid_covers_unit_square(&tris)
+    }
+
     pub(super) fn attr_xyz_pair(&self, slot: usize) -> Option<[[[f32; 3]; 3]; 2]> {
         if self.mesh.triangles() != 2
             || self.mesh.instances() > 1
