@@ -284,6 +284,21 @@ impl<'a> Plan<'a> {
         index: usize,
         src: &'a super::raster::SampledImage,
     ) -> io::Result<()> {
+        if src.view_count() == 1 {
+            if let Some(plane) = src.sampled_plane()
+                && !self
+                    .sampled_planes
+                    .iter()
+                    .any(|old| old.shares_image(plane))
+            {
+                self.sampled_planes
+                    .try_reserve(1)
+                    .map_err(io::Error::other)?;
+                self.sampled_planes.push(plane);
+            }
+            self.textures[index] = Some(src.info);
+            return Ok(());
+        }
         if self.draws[index].program.is_general() {
             if src.view_count() > 1 {
                 if self.multi_textures.is_empty() {
@@ -340,6 +355,17 @@ impl<'a> Plan<'a> {
         self.mrt?.polygons.fetches.get(index).copied().flatten()
     }
     fn new(draws: &'a [BatchDraw<'a>]) -> io::Result<Self> {
+        Self::new_with_states(draws, None)
+    }
+
+    fn new_for_rasters(draws: &'a [BatchDraw<'a>], rasters: &[RasterDraw<'a>]) -> io::Result<Self> {
+        Self::new_with_states(draws, Some(rasters))
+    }
+
+    fn new_with_states(
+        draws: &'a [BatchDraw<'a>],
+        rasters: Option<&[RasterDraw<'a>]>,
+    ) -> io::Result<Self> {
         if draws.is_empty() || draws.len() > input::MAX_BATCH_DRAWS {
             return Err(invalid("invalid triangle batch count"));
         }
@@ -465,7 +491,11 @@ impl<'a> Plan<'a> {
             .try_reserve_exact(draws.len())
             .map_err(io::Error::other)?;
         textures.resize(draws.len(), None);
-        states.resize(draws.len(), RasterState::default());
+        if let Some(r) = rasters {
+            states.extend(r.iter().map(|d| d.state));
+        } else {
+            states.resize(draws.len(), RasterState::default());
+        }
         Ok(Self {
             tls: None,
             forward: Default::default(),
@@ -2520,22 +2550,29 @@ impl<'a> Plan<'a> {
                 .map_err(io::Error::other)?;
             if i == 0 {
                 let part = &mut fragment_out[..self.fragment_bytes()];
+                let color_bytes = if self.color_layout.is_afbc() {
+                    self.output_bytes
+                } else {
+                    self.output_bytes * u64::from(self.mode.color_planes())
+                };
                 if let Some(depth) = self.depth {
-                    depth.frame_with_store(
+                    depth.frame_with_store_bytes(
                         item.triangle,
                         self.order,
                         self.mode,
                         self.color_layout,
+                        color_bytes,
                         addresses,
                         part,
                         self.store_zs,
                     )?;
                 } else {
-                    super::raster::encode_color_frame(
+                    super::raster::encode_color_frame_bytes(
                         item.triangle,
                         self.order,
                         self.mode,
                         self.color_layout,
+                        color_bytes,
                         addresses,
                         part,
                     )?;
@@ -2588,9 +2625,15 @@ impl<'a> Plan<'a> {
             if program.output_mask() & !1 != 0 {
                 return Err(invalid("multiple shader outputs require MRT routing"));
             }
-            state
-                .apply_linked(geom, item.triangle.size, self.depth.is_some(), &links)
-                .map_err(io::Error::other)?;
+            if strict_audit() {
+                state
+                    .apply_linked(geom, item.triangle.size, self.depth.is_some(), &links)
+                    .map_err(io::Error::other)?;
+            } else {
+                state
+                    .apply_linked_trusted(geom, item.triangle.size, self.depth.is_some(), &links)
+                    .map_err(io::Error::other)?;
+            }
             if program.is_general() {
                 let attr_count = program.general_attributes().len();
                 if lists.blocks[i].general_mesh.is_some() {
@@ -3216,7 +3259,7 @@ impl Device {
             .try_reserve_exact(draws.len())
             .map_err(io::Error::other)?;
         commands.extend(draws.iter().map(|item| item.draw));
-        let mut plan = Plan::new(&commands)?;
+        let mut plan = Plan::new_for_rasters(&commands, draws)?;
         plan.forward = forward;
         plan.fs_waits = fs_waits;
         plan.fs_wait_fn = fs_wait_fn;
@@ -3265,6 +3308,7 @@ impl Device {
                     .total_bytes,
             );
         }
+        let strict = strict_audit();
         let mut textures: Vec<&Buffer> = Vec::new();
         let tex_cap: usize = draws
             .iter()
@@ -3273,9 +3317,19 @@ impl Device {
         textures
             .try_reserve_exact(tex_cap)
             .map_err(io::Error::other)?;
+        if tex_cap > 0 {
+            plan.sampled_planes
+                .try_reserve(draws.len())
+                .map_err(io::Error::other)?;
+        }
         for (i, record) in draws.iter().enumerate() {
-            plan.states[i] = record.state;
-            record.validate_extra()?;
+            if strict
+                || record.extra.is_some()
+                || record.draw.program.is_general()
+                || record.draw.program.four_attributes().is_some()
+            {
+                record.validate_extra()?;
+            }
             if let Some(extra) = record.extra {
                 if plan.extra.is_empty() {
                     plan.extra
@@ -3288,12 +3342,25 @@ impl Device {
             if let Some(src) = record.texture {
                 src.validate(self)?;
                 plan.bind_texture(i, src)?;
-                for bo in src
-                    .views()
-                    .flat_map(|view| std::iter::once(&view.buffer).chain(view.source.iter()))
-                {
-                    if !textures.iter().any(|old| old.handle() == bo.handle()) {
-                        textures.push(bo);
+                if src.view_count() == 1 {
+                    let h = src.buffer.handle();
+                    if !textures.iter().any(|old| old.handle() == h) {
+                        textures.push(&src.buffer);
+                    }
+                    if let Some(s) = &src.source {
+                        let sh = s.handle();
+                        if !textures.iter().any(|old| old.handle() == sh) {
+                            textures.push(s);
+                        }
+                    }
+                } else {
+                    for bo in src
+                        .views()
+                        .flat_map(|view| std::iter::once(&view.buffer).chain(view.source.iter()))
+                    {
+                        if !textures.iter().any(|old| old.handle() == bo.handle()) {
+                            textures.push(bo);
+                        }
                     }
                 }
             }
@@ -3499,18 +3566,18 @@ impl Device {
             if !cache.code_hit() {
                 plan.write_code(&code)?;
             }
-            let mut vt_handles_stack = [geometry.handle(), code.handle(), heap.handle()];
-            vt_handles_stack.sort_unstable();
-            let mut vt_len = 1usize;
-            for idx in 1..3 {
-                if vt_handles_stack[idx] != vt_handles_stack[vt_len - 1] {
-                    vt_handles_stack[vt_len] = vt_handles_stack[idx];
-                    vt_len += 1;
-                }
-            }
             let mut vt_handles_ext = [0u32; 8];
-            vt_handles_ext[..vt_len].copy_from_slice(&vt_handles_stack[..vt_len]);
-            let mut vt_ext_len = vt_len;
+            let (gh, ch, hh) = (geometry.handle(), code.handle(), heap.handle());
+            vt_handles_ext[0] = gh;
+            let mut vt_ext_len = 1usize;
+            if ch != gh {
+                vt_handles_ext[vt_ext_len] = ch;
+                vt_ext_len += 1;
+            }
+            if hh != gh && hh != ch {
+                vt_handles_ext[vt_ext_len] = hh;
+                vt_ext_len += 1;
+            }
             let mut vt_vec: Vec<u32> = Vec::new();
             let mut last_mesh_h = 0u32;
             for (bo, _) in mesh_slices.iter().flatten() {
@@ -3534,10 +3601,8 @@ impl Device {
                 }
             }
             let vt_slice: &[u32] = if vt_vec.is_empty() {
-                vt_handles_ext[..vt_ext_len].sort_unstable();
                 &vt_handles_ext[..vt_ext_len]
             } else {
-                vt_vec.sort_unstable();
                 &vt_vec
             };
             let mut fs_buffers: Vec<Buffer> =
@@ -3657,10 +3722,16 @@ impl Device {
                 plan.owned_writes,
                 extra_owned,
             )?;
-            let mut fs_waits: Vec<&Fence> =
-                Vec::with_capacity(plan.fs_waits.len() + deferred_waits.len());
-            fs_waits.extend_from_slice(plan.fs_waits);
-            fs_waits.extend(deferred_waits.iter());
+            let fs_waits_vec: Vec<&Fence>;
+            let fs_waits_slice: &[&Fence] = if deferred_waits.is_empty() {
+                plan.fs_waits
+            } else {
+                let mut v = Vec::with_capacity(plan.fs_waits.len() + deferred_waits.len());
+                v.extend_from_slice(plan.fs_waits);
+                v.extend(deferred_waits.iter());
+                fs_waits_vec = v;
+                &fs_waits_vec
+            };
             let finish = self.submit_graphics_pair_waits_opt(
                 geometry.gpu_va(),
                 vt_slice,
@@ -3669,7 +3740,7 @@ impl Device {
                 fs_buffers,
                 samples,
                 inputs,
-                &fs_waits,
+                fs_waits_slice,
                 crc_binding.is_some(),
             )?;
             drop(deferred_guard);

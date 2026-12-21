@@ -463,7 +463,7 @@ impl Device {
             commands_vec.extend(draws.iter().map(|d| d.draw));
             &commands_vec
         };
-        let mut plan = Plan::new(commands)?;
+        let mut plan = Plan::new_for_rasters(commands, &draws)?;
         plan.mode = mode;
         if dst.bgra {
             plan.order = StoreOrder::Bgra;
@@ -1365,6 +1365,28 @@ fn pack<'a>(
                 }
                 let layout = block.layout()?;
                 let vpp = usize::from(block.verts_per_prim);
+                if !super::strict_audit()
+                    && block.inputs == Inputs::Quad
+                    && vpp == 3
+                    && let Group::Arrays(a) = group
+                    && let Some(uvs) = a.uv
+                {
+                    let count = block.vertices / 3;
+                    for i in 0..count {
+                        let pts = a.points[index];
+                        let uv = uvs[index];
+                        let base = i * 48;
+                        for j in 0..3 {
+                            let off = base + j * 16;
+                            dst[off..off + 4].copy_from_slice(&pts[j][0].to_le_bytes());
+                            dst[off + 4..off + 8].copy_from_slice(&pts[j][1].to_le_bytes());
+                            dst[off + 8..off + 12].copy_from_slice(&uv[j][0].to_le_bytes());
+                            dst[off + 12..off + 16].copy_from_slice(&uv[j][1].to_le_bytes());
+                        }
+                        index += 1;
+                    }
+                    continue;
+                }
                 for i in 0..block.vertices / vpp {
                     group.write(index, layout, block.inputs, vpp, dst, i)?;
                     index += 1;

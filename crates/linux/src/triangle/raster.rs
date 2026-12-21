@@ -210,10 +210,23 @@ pub(super) fn encode_color_frame(
     a: g31_bifrost::triangle::Addresses,
     out: &mut [u8],
 ) -> io::Result<()> {
+    let bytes = surface_bytes(draw.size, draw.stride, mode, color_layout)?;
+    encode_color_frame_bytes(draw, order, mode, color_layout, bytes, a, out)
+}
+
+pub(super) fn encode_color_frame_bytes(
+    draw: Triangle,
+    order: StoreOrder,
+    mode: SampleMode,
+    color_layout: crate::StorageLayout,
+    color_bytes: u64,
+    a: g31_bifrost::triangle::Addresses,
+    out: &mut [u8],
+) -> io::Result<()> {
     let color = Target {
         surface: Surface {
             gpu: a.target,
-            bytes: surface_bytes(draw.size, draw.stride, mode, color_layout)?,
+            bytes: color_bytes,
             layout: color_layout.to_bifrost(draw.stride),
         },
         clear: match order {
@@ -299,13 +312,29 @@ impl DepthInfo {
         out: &mut [u8],
         store_zs: bool,
     ) -> io::Result<()> {
+        let bytes = surface_bytes(draw.size, draw.stride, mode, color_layout)?;
+        self.frame_with_store_bytes(draw, order, mode, color_layout, bytes, a, out, store_zs)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_with_store_bytes(
+        self,
+        draw: Triangle,
+        order: StoreOrder,
+        mode: SampleMode,
+        color_layout: crate::StorageLayout,
+        color_bytes: u64,
+        a: g31_bifrost::triangle::Addresses,
+        out: &mut [u8],
+        store_zs: bool,
+    ) -> io::Result<()> {
         if !store_zs && self.format == DepthFormat::D16 {
             return Err(invalid("transient D16 storage is unsupported"));
         }
         let color = Target {
             surface: Surface {
                 gpu: a.target,
-                bytes: surface_bytes(draw.size, draw.stride, mode, color_layout)?,
+                bytes: color_bytes,
                 layout: color_layout.to_bifrost(draw.stride),
             },
             clear: match order {

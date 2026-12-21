@@ -1216,7 +1216,24 @@ impl RasterState {
         links: &Links,
     ) -> Result<(), Error> {
         let descriptor = self.single(b, sample_pattern(b) == 2, links)?;
-        self.apply_common(b, size, has_zs, links[0].is_some())?;
+        self.apply_common_opt(b, size, has_zs, links[0].is_some(), false)?;
+        for (i, v) in descriptor.into_iter().enumerate() {
+            word(b, BLENDS + 4 * i, v)
+        }
+        Ok(())
+    }
+
+    /// Variant of `apply_linked` for pre-validated packed draws that skips
+    /// repeating `validate_raster` and `validate_vertex_inputs`.
+    pub fn apply_linked_trusted(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        links: &Links,
+    ) -> Result<(), Error> {
+        let descriptor = self.single(b, sample_pattern(b) == 2, links)?;
+        self.apply_common_opt(b, size, has_zs, links[0].is_some(), true)?;
         for (i, v) in descriptor.into_iter().enumerate() {
             word(b, BLENDS + 4 * i, v)
         }
@@ -1321,8 +1338,21 @@ impl RasterState {
         has_zs: bool,
         shader: bool,
     ) -> Result<(), Error> {
-        self.validate_raster(size, has_zs)?;
-        self.validate_vertex_inputs()?;
+        self.apply_common_opt(b, size, has_zs, shader, false)
+    }
+
+    fn apply_common_opt(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        shader: bool,
+        trusted: bool,
+    ) -> Result<(), Error> {
+        if !trusted {
+            self.validate_raster(size, has_zs)?;
+            self.validate_vertex_inputs()?;
+        }
         let four = match sample_pattern(b) {
             0 => false,
             2 => true,
@@ -1373,5 +1403,68 @@ impl RasterState {
             late_fragment(b, false);
         }
         self.patch_primitive(b, size, four && self.multisample)
+    }
+}
+
+#[cfg(test)]
+mod trusted_tests {
+    use super::*;
+    use crate::triangle::{Addresses, HEAP_BYTES, SampleMode, Stages, Triangle};
+
+    #[test]
+    fn apply_linked_trusted_matches_apply_linked_bit_for_bit() {
+        let tri = Triangle {
+            size: [128, 96],
+            stride: 512,
+            points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+            color: [10, 20, 30, 255],
+            clear: [0; 4],
+        };
+        let addrs = Addresses {
+            geometry: 0x0200_0000,
+            fragment: 0x0300_0000,
+            code: 0x0400_0000,
+            heap: 0x0500_0000,
+            target: 0x0600_0000,
+        };
+        let code = [0u8; 256];
+        let vpush = [1u32, 2, 3, 4, 5, 6];
+        let fpush = [7u32, 8];
+        let mut a = [0u8; GEOMETRY_BYTES];
+        let mut b = [0u8; GEOMETRY_BYTES];
+        for dst in [&mut a, &mut b] {
+            tri.encode_linked_geometry_into(
+                dst,
+                addrs,
+                0x209,
+                Stages {
+                    code: &code,
+                    fragment_entry: 128,
+                    vertex_push: &vpush,
+                    fragment_push: &fpush,
+                    varying: true,
+                },
+                SampleMode::Single,
+                HEAP_BYTES,
+                true,
+            )
+            .unwrap();
+        }
+        let state = RasterState {
+            scissor: Some([8, 8, 64, 48]),
+            blend: BlendMode::SrcAlpha,
+            depth: Some(DepthTest {
+                compare: Compare::LessEqual,
+                write: true,
+            }),
+            ..Default::default()
+        };
+        state
+            .apply_linked(&mut a, [128, 96], true, &[None; 8])
+            .unwrap();
+        state
+            .apply_linked_trusted(&mut b, [128, 96], true, &[None; 8])
+            .unwrap();
+        assert_eq!(a, b);
     }
 }
