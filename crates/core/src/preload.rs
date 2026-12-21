@@ -190,59 +190,186 @@ fn interior([x, y, u, v]: [i32; 4]) -> Rect {
     ]
 }
 
-#[derive(Default)]
+const INLINE_TRIS: usize = 8;
+
+/// Stack-backed triangle list avoiding heap allocations for up to 4 perimeter
+/// preload rectangles (8 triangles), covering every single-rect copy pass.
+#[derive(Debug)]
+pub(super) struct SmallTris {
+    inline: [Tri; INLINE_TRIS],
+    len: usize,
+    spill: Vec<Tri>,
+}
+
+impl Default for SmallTris {
+    fn default() -> Self {
+        Self {
+            inline: [[[0.0; 2]; 3]; INLINE_TRIS],
+            len: 0,
+            spill: Vec::new(),
+        }
+    }
+}
+
+impl SmallTris {
+    fn from_single(tri: Tri) -> Self {
+        let mut out = Self::default();
+        out.inline[0] = tri;
+        out.len = 1;
+        out
+    }
+
+    fn with_expected(count: usize) -> Self {
+        Self {
+            inline: [[[0.0; 2]; 3]; INLINE_TRIS],
+            len: 0,
+            spill: if count > INLINE_TRIS {
+                Vec::with_capacity(count)
+            } else {
+                Vec::new()
+            },
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, tri: Tri) {
+        if !self.spill.is_empty() {
+            self.spill.push(tri);
+        } else if self.len < INLINE_TRIS {
+            self.inline[self.len] = tri;
+            self.len += 1;
+        } else {
+            self.spill.reserve(INLINE_TRIS + 4);
+            self.spill.extend_from_slice(&self.inline);
+            self.spill.push(tri);
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Tri] {
+        if !self.spill.is_empty() {
+            &self.spill
+        } else {
+            &self.inline[..self.len]
+        }
+    }
+}
+
+impl std::ops::Deref for SmallTris {
+    type Target = [Tri];
+    #[inline]
+    fn deref(&self) -> &[Tri] {
+        self.as_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallTris {
+    type Item = &'a Tri;
+    type IntoIter = std::slice::Iter<'a, Tri>;
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl<const N: usize> PartialEq<[Tri; N]> for SmallTris {
+    fn eq(&self, other: &[Tri; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 struct Patches {
-    rects: [Rect; MAX_PATCHES],
-    count: usize,
+    inline: [Rect; 4],
+    inline_len: usize,
+    spill: Vec<Rect>,
 }
 
 impl Patches {
-    fn push(&mut self, [l, t, r, b]: Rect) -> Option<()> {
-        if l < r && t < b {
-            *self.rects.get_mut(self.count)? = [l, t, r, b];
-            self.count += 1;
+    fn as_slice(&self) -> &[Rect] {
+        if !self.spill.is_empty() {
+            &self.spill
+        } else {
+            &self.inline[..self.inline_len]
         }
-        Some(())
     }
 
     /// Subtract each opaque write from the *remaining* disjoint regions.
-    /// This also handles overlapping writes from consecutive commands. Bound
-    /// fragmentation to one packed triangle list, reverting to the original
-    /// fullscreen preload on overflow or if no tile is fully replaced.
-    fn gaps(area: Rect, writes: impl Iterator<Item = [i32; 4]>) -> Option<Self> {
-        let mut kept = Self::default();
-        kept.push(area)?;
-        let mut scratch = Self::default();
-        for write in writes {
+    /// Fast-paths a single write without heap allocation or large stack copies.
+    fn gaps(area: Rect, mut writes: impl Iterator<Item = [i32; 4]>) -> Option<Self> {
+        let first = writes.next()?;
+        let second = writes.next();
+        if second.is_none() {
+            let [x, y, u, v] = interior(first);
+            if x >= u || y >= v {
+                return None;
+            }
+            let [l, t, r, b] = area;
+            let (x, y, u, v) = (l.max(x), t.max(y), r.min(u), b.min(v));
+            if x >= u || y >= v {
+                return None;
+            }
+            let mut inline = [[0u32; 4]; 4];
+            let mut n = 0usize;
+            for rect in [[l, t, r, y], [l, v, r, b], [l, y, x, v], [u, y, r, v]] {
+                if rect[0] < rect[2] && rect[1] < rect[3] {
+                    inline[n] = rect;
+                    n += 1;
+                }
+            }
+            return (inline[..n] != [area]).then_some(Self {
+                inline,
+                inline_len: n,
+                spill: Vec::new(),
+            });
+        }
+        let mut kept = Vec::with_capacity(8);
+        if area[0] < area[2] && area[1] < area[3] {
+            kept.push(area);
+        }
+        let mut scratch = Vec::with_capacity(8);
+        let push = |out: &mut Vec<Rect>, [l, t, r, b]: Rect| -> Option<()> {
+            if l < r && t < b {
+                if out.len() >= MAX_PATCHES {
+                    return None;
+                }
+                out.push([l, t, r, b]);
+            }
+            Some(())
+        };
+        for write in std::iter::once(first).chain(second).chain(writes) {
             let [x, y, u, v] = interior(write);
             if x >= u || y >= v {
                 continue;
             }
-            scratch.count = 0;
-            for &[l, t, r, b] in &kept.rects[..kept.count] {
+            scratch.clear();
+            for &[l, t, r, b] in &kept {
                 let (x, y, u, v) = (l.max(x), t.max(y), r.min(u), b.min(v));
                 if x >= u || y >= v {
-                    scratch.push([l, t, r, b])?;
+                    push(&mut scratch, [l, t, r, b])?;
                     continue;
                 }
-                scratch.push([l, t, r, y])?;
-                scratch.push([l, v, r, b])?;
-                scratch.push([l, y, x, v])?;
-                scratch.push([u, y, r, v])?;
+                push(&mut scratch, [l, t, r, y])?;
+                push(&mut scratch, [l, v, r, b])?;
+                push(&mut scratch, [l, y, x, v])?;
+                push(&mut scratch, [u, y, r, v])?;
             }
             std::mem::swap(&mut kept, &mut scratch);
-            if kept.count == 0 {
+            if kept.is_empty() {
                 break;
             }
         }
-        (kept.rects[..kept.count] != [area]).then_some(kept)
+        (kept.as_slice() != [area]).then_some(Self {
+            inline: [[0; 4]; 4],
+            inline_len: 0,
+            spill: kept,
+        })
     }
 }
 
 #[derive(Default)]
 pub(super) struct Geometry {
-    pub(super) points: Vec<Tri>,
-    pub(super) uv: Vec<Tri>,
+    pub(super) points: SmallTris,
+    pub(super) uv: SmallTris,
 }
 
 impl Geometry {
@@ -273,15 +400,18 @@ impl Geometry {
         });
         let Some(gaps) = Patches::gaps(area, writes) else {
             return Self {
-                points: vec![[[-1., -1.], [3., -1.], [-1., 3.]]],
-                uv: vec![[[0., 0.], [2., 0.], [0., 2.]]],
+                points: SmallTris::from_single([[-1., -1.], [3., -1.], [-1., 3.]]),
+                uv: SmallTris::from_single([[0., 0.], [2., 0.], [0., 2.]]),
             };
         };
-        let mut points = Vec::with_capacity(gaps.count * 2);
-        let mut uv = Vec::with_capacity(gaps.count * 2);
-        for &[l, t, r, b] in &gaps.rects[..gaps.count] {
-            let [x0, x1] = [l, r].map(|x| x as f32 / w as f32);
-            let [y0, y1] = [t, b].map(|y| y as f32 / h as f32);
+        let rects = gaps.as_slice();
+        let mut points = SmallTris::with_expected(rects.len() * 2);
+        let mut uv = SmallTris::with_expected(rects.len() * 2);
+        let inv_w = 1.0 / w as f32;
+        let inv_h = 1.0 / h as f32;
+        for &[l, t, r, b] in rects {
+            let [x0, x1] = [l as f32 * inv_w, r as f32 * inv_w];
+            let [y0, y1] = [t as f32 * inv_h, b as f32 * inv_h];
             // Keep the original 1:1 nearest mapping in framebuffer space.
             for tri in [
                 [[x0, y0], [x1, y0], [x0, y1]],
@@ -312,6 +442,7 @@ mod tests {
         assert_eq!(bounds, Some([6, 2, 8, 6]));
         let g = Geometry::new(size, bounds, edge, &[]);
         assert_eq!(g.points.len(), 8); // four strips around the fully covered tile column
+        assert!(g.points.spill.is_empty() && g.uv.spill.is_empty());
         for (points, uv) in g.points.iter().zip(&g.uv) {
             for (&xy, &st) in points.iter().zip(uv) {
                 for i in 0..2 {
@@ -343,7 +474,8 @@ mod tests {
                                         && b.min(d) <= ty as i32
                                         && b.max(d) >= ty as i32 + 16
                                 });
-                                let loads = gaps.rects[..gaps.count]
+                                let loads = gaps
+                                    .as_slice()
                                     .iter()
                                     .filter(|&&[a, b, c, d]| {
                                         a <= tx
