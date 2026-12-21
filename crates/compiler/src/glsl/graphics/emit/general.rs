@@ -4876,6 +4876,342 @@ struct StageBuilt {
     mrt_reused_lit: bool,
 }
 
+/// Fast hardware `VAR_TEX` + `v2f16` path for general fragment shaders (including
+/// specialized post-process variants) whose output is a non-negative constant-weighted
+/// linear combination of 1 or 2 raw `vUv` (`slot 0`) `texture(uT, vUv)` samples
+/// with optional `[0, 1]` clamping. Uses `Message Preload 1` (`r0:r1`) and optional
+/// `Message Preload 2` (`r4:r5`) to eliminate explicit `LD_VAR`/`TEXS_2D.f32` clauses.
+#[allow(clippy::too_many_arguments)]
+fn try_build_general_var_tex_fp16(
+    shader: &Shader<'_>,
+    fs_var_loc: &[Option<(u8, u8)>],
+    fs_var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
+    lookup_unit: &[Option<u8>],
+    colors: Slots,
+    code: &mut Vec<u8>,
+) -> Option<StageBuilt> {
+    use g31_bifrost::raster::FragmentConfig;
+
+    if shader.stage != Stage::Fragment
+        || !shader.fast_opt
+        || shader.disable_fp16_blend
+        || shader.language == Language::Spirv
+        || !shader.discards.is_empty()
+        || shader.frag_depth.is_some()
+        || !shader.general_loops.is_empty()
+        || colors.mask() != 1
+        || colors.secondary.is_some()
+        || fs_var_slot_flat[0]
+    {
+        return None;
+    }
+    let root = colors.primary[0]
+        .and_then(|id| shader.outputs.entries[id].value)
+        .filter(|v| v.len == 4)?;
+
+    let nodes = &shader.nodes;
+
+    // Collect every lookup referenced by the 4 output lanes.
+    let mut live_lks: Vec<usize> = Vec::new();
+    let mut stack = root.idx[..4].to_vec();
+    let mut visited = vec![false; nodes.len()];
+    while let Some(id) = stack.pop() {
+        if id >= nodes.len() || visited[id] {
+            continue;
+        }
+        visited[id] = true;
+        if let Expr::Input(_, slot) = nodes[id] {
+            if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                if !live_lks.contains(&k) {
+                    live_lks.push(k);
+                }
+            } else {
+                // Any non-lookup input (uniform, varying, fragcoord, tile) declines.
+                return None;
+            }
+        }
+        for s in nodes[id].sources() {
+            stack.push(s);
+        }
+    }
+    if !(1..=2).contains(&live_lks.len()) {
+        return None;
+    }
+    live_lks.sort_unstable();
+
+    let mut units = [0u8; 2];
+    for (idx, &k) in live_lks.iter().enumerate() {
+        let lk = shader.lookups.get(k)?;
+        let unit = lookup_unit.get(k).copied().flatten()?;
+        if lk.kind != lookups::LookupKind::Sample2D || unit > 3 {
+            return None;
+        }
+        let [u, v] = lk.uv;
+        let Expr::Input(Type::F32, ux) = *nodes.get(u)? else {
+            return None;
+        };
+        let Expr::Input(Type::F32, vy) = *nodes.get(v)? else {
+            return None;
+        };
+        if !(GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&ux)
+            || !(GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&vy)
+            || !(ux - GENERAL_VARYING_BASE).is_multiple_of(4)
+            || vy != ux + 1
+        {
+            return None;
+        }
+        let decl = usize::from(ux - GENERAL_VARYING_BASE) / 4;
+        if fs_var_loc.get(decl).copied().flatten() != Some((0, 0)) {
+            return None;
+        }
+        units[idx] = unit;
+    }
+    if live_lks.len() == 2 && units[0] == units[1] {
+        return None;
+    }
+    // Canonicalize order so unit 0 always occupies preload 1 (r0:r1) when present.
+    if live_lks.len() == 2 && units[1] < units[0] {
+        live_lks.swap(0, 1);
+        units.swap(0, 1);
+    }
+
+    let is_lit = |id: usize, val: f32| -> bool {
+        matches!(nodes.get(id), Some(&Expr::Literal(Type::F32, b)) if f32::from_bits(b) == val)
+    };
+    let strip_unit_clamp = |mut id: usize| -> (usize, bool) {
+        if let Some(&Expr::FMin(a, b)) = nodes.get(id) {
+            let inner = if is_lit(b, 1.0) {
+                Some(a)
+            } else if is_lit(a, 1.0) {
+                Some(b)
+            } else {
+                None
+            };
+            if let Some(m) = inner
+                && let Some(&Expr::FMax(x, y)) = nodes.get(m)
+            {
+                if is_lit(y, 0.0) {
+                    id = x;
+                    return (id, true);
+                } else if is_lit(x, 0.0) {
+                    id = y;
+                    return (id, true);
+                }
+            }
+        }
+        (id, false)
+    };
+
+    fn parse_linear(
+        nodes: &[Expr],
+        live_lks: &[usize],
+        lane: usize,
+        id: usize,
+        depth: u8,
+    ) -> Option<(f32, f32, f32)> {
+        if depth > 16 {
+            return None;
+        }
+        match *nodes.get(id)? {
+            Expr::Literal(Type::F32, bits) => {
+                let v = f32::from_bits(bits);
+                v.is_finite().then_some((0.0, 0.0, v))
+            }
+            Expr::Input(Type::F32, slot)
+                if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) =>
+            {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                let ch = usize::from(slot - GENERAL_LOOKUP_BASE) % 4;
+                if ch != lane {
+                    return None;
+                }
+                if k == live_lks[0] {
+                    Some((1.0, 0.0, 0.0))
+                } else if live_lks.len() == 2 && k == live_lks[1] {
+                    Some((0.0, 1.0, 0.0))
+                } else {
+                    None
+                }
+            }
+            Expr::FAdd(a, b) => {
+                let (a0, a1, ab) = parse_linear(nodes, live_lks, lane, a, depth + 1)?;
+                let (b0, b1, bb) = parse_linear(nodes, live_lks, lane, b, depth + 1)?;
+                Some((a0 + b0, a1 + b1, ab + bb))
+            }
+            Expr::FMul(a, b) => {
+                if let Some(&Expr::Literal(Type::F32, bits)) = nodes.get(b) {
+                    let s = f32::from_bits(bits);
+                    let (x0, x1, xb) = parse_linear(nodes, live_lks, lane, a, depth + 1)?;
+                    Some((x0 * s, x1 * s, xb * s))
+                } else if let Some(&Expr::Literal(Type::F32, bits)) = nodes.get(a) {
+                    let s = f32::from_bits(bits);
+                    let (x0, x1, xb) = parse_linear(nodes, live_lks, lane, b, depth + 1)?;
+                    Some((x0 * s, x1 * s, xb * s))
+                } else {
+                    None
+                }
+            }
+            Expr::Fma(a, b, c) => {
+                let (m0, m1, mb) = if let Some(&Expr::Literal(Type::F32, bits)) = nodes.get(b) {
+                    let s = f32::from_bits(bits);
+                    let (x0, x1, xb) = parse_linear(nodes, live_lks, lane, a, depth + 1)?;
+                    (x0 * s, x1 * s, xb * s)
+                } else if let Some(&Expr::Literal(Type::F32, bits)) = nodes.get(a) {
+                    let s = f32::from_bits(bits);
+                    let (x0, x1, xb) = parse_linear(nodes, live_lks, lane, b, depth + 1)?;
+                    (x0 * s, x1 * s, xb * s)
+                } else {
+                    return None;
+                };
+                let (c0, c1, cb) = parse_linear(nodes, live_lks, lane, c, depth + 1)?;
+                Some((m0 + c0, m1 + c1, mb + cb))
+            }
+            _ => None,
+        }
+    }
+
+    let fp16_ok = |v: f32| -> bool {
+        if !v.is_finite() || v < 0.0 || v > 64.0 {
+            return false;
+        }
+        let h = super::f32_to_f16(v);
+        // Decode IEEE-754 binary16 back to f32 to verify accuracy <= 0.001 (~0.25/255).
+        let sign = u32::from(h >> 15) << 31;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let mant = u32::from(h & 0x3ff);
+        let bits = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = 127 - 14;
+                while m & 0x400 == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x3ff) << 13)
+            }
+        } else if exp == 31 {
+            return false;
+        } else {
+            sign | ((exp + 112) << 23) | (mant << 13)
+        };
+        (f32::from_bits(bits) - v).abs() <= 0.001
+    };
+
+    let mut coeffs = [(0.0f32, 0.0f32, 0.0f32); 4];
+    for lane in 0..4 {
+        let (inner, clamped) = strip_unit_clamp(root.idx[lane]);
+        let (w0, w1, b) = parse_linear(nodes, &live_lks, lane, inner, 0)?;
+        if !fp16_ok(w0) || !fp16_ok(w1) || !fp16_ok(b) {
+            return None;
+        }
+        if clamped && (w0 < 0.0 || w1 < 0.0 || b < 0.0) {
+            return None;
+        }
+        coeffs[lane] = (w0, w1, b);
+    }
+
+    let mut ops: Vec<Op> = Vec::with_capacity(10);
+    if live_lks.len() == 1 {
+        for pair in 0..2u8 {
+            let (w_lo, _, b_lo) = coeffs[usize::from(2 * pair)];
+            let (w_hi, _, b_hi) = coeffs[usize::from(2 * pair + 1)];
+            if (w_lo, b_lo, w_hi, b_hi) == (1.0, 0.0, 1.0, 0.0) {
+                continue;
+            }
+            let mul = super::pack_v2f16(w_lo, w_hi);
+            let add = if b_lo == 0.0 && b_hi == 0.0 {
+                0x8000_8000
+            } else {
+                super::pack_v2f16(b_lo, b_hi)
+            };
+            ops.push(Op::FmaV2F16Literals {
+                dst: pair,
+                src: pair,
+                mul,
+                add,
+            });
+        }
+    } else {
+        for pair in 0..2u8 {
+            let (w0_lo, w1_lo, b_lo) = coeffs[usize::from(2 * pair)];
+            let (w0_hi, w1_hi, b_hi) = coeffs[usize::from(2 * pair + 1)];
+            if (w0_lo, b_lo, w0_hi, b_hi) != (1.0, 0.0, 1.0, 0.0) {
+                let mul = super::pack_v2f16(w0_lo, w0_hi);
+                let add = if b_lo == 0.0 && b_hi == 0.0 {
+                    0x8000_8000
+                } else {
+                    super::pack_v2f16(b_lo, b_hi)
+                };
+                ops.push(Op::FmaV2F16Literals {
+                    dst: pair,
+                    src: pair,
+                    mul,
+                    add,
+                });
+            }
+            if w1_lo != 0.0 || w1_hi != 0.0 {
+                let rhs = if w1_lo == 1.0 && w1_hi == 1.0 {
+                    4 + pair
+                } else {
+                    ops.push(Op::FmaV2F16Literals {
+                        dst: 2 + pair,
+                        src: 4 + pair,
+                        mul: super::pack_v2f16(w1_lo, w1_hi),
+                        add: 0x8000_8000,
+                    });
+                    2 + pair
+                };
+                ops.push(Op::FAddV2F16 {
+                    dst: pair,
+                    a: pair,
+                    b: rhs,
+                });
+            }
+        }
+    }
+    ops.push(Op::AlphaTestF16 { src: 1, hi: true });
+    ops.push(Op::BlendTargetF16(0));
+
+    let code_start = code.len();
+    let Ok(Some(enc)) = sched::encode(&ops, true, code) else {
+        code.truncate(code_start);
+        return None;
+    };
+    let message_preload = FragmentConfig::var_tex(0, units[0], true, true, false);
+    let message_preload_2 = if live_lks.len() == 2 {
+        FragmentConfig::var_tex(0, units[1], true, true, false)
+    } else {
+        0
+    };
+    Some(StageBuilt {
+        push: Vec::new(),
+        push_map: [0; 56],
+        promoted_push: Vec::new(),
+        tuples: enc.tuples,
+        fragment_config: FragmentConfig {
+            message_preload,
+            message_preload_2,
+            wait_6: enc.wait_6,
+            wait_7: enc.wait_7,
+            fp16_blend: true,
+            preload_frag_pos: false,
+            frag_coord_y_slot: None,
+            vs_wide_regs: false,
+            fs_wide_regs: enc.wide_regs,
+            tls_per_thread: 0,
+            writes_depth: false,
+            reads_tile: false,
+        },
+        returns: enc.returns,
+        quad_helpers: true,
+        wide_regs: enc.wide_regs,
+        mrt_reused_lit: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_general_stage(
     shader: &Shader<'_>,
@@ -4891,6 +5227,21 @@ fn build_general_stage(
     colors: Slots,
     code: &mut Vec<u8>,
 ) -> Result<StageBuilt> {
+    if shader.stage == Stage::Fragment
+        && !plan.needs_ubuf
+        && !plan.needs_frag_pos
+        && !plan.live_push_slots.iter().any(|&b| b)
+        && let Some(built) = try_build_general_var_tex_fp16(
+            shader,
+            fs_var_loc,
+            fs_var_slot_flat,
+            lookup_unit,
+            colors,
+            code,
+        )
+    {
+        return Ok(built);
+    }
     let mut slots = Vec::with_capacity(64);
     if shader.stage == Stage::Vertex {
         for axis in 0..2 {

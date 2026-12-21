@@ -1856,6 +1856,7 @@ impl Binding {
                 && bin.geometry.is_none()
                 && alpha.is_none()
                 && !fp32_blend
+                && !self.raster.needs_fp32_blend()
                 && self.clip_mask == 0
                 && !bin.program.broadcast_color()
                 && bin.gather.is_empty()

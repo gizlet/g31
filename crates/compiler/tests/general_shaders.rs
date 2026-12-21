@@ -1630,3 +1630,123 @@ void main() {
         "expected ES2 skinning IDVS_POS <= 1344 B, got {pos2_bytes}"
     );
 }
+
+#[test]
+fn g11_fg_post_fs_specializes_modes_3_4_5_to_var_tex_fp16() {
+    use g31_bifrost::raster::FragmentConfig;
+    let vs_src = r#"#version 300 es
+precision highp float;
+in vec2 aPos;
+in vec2 aUv;
+uniform vec4 uPosScaleBias;
+uniform vec4 uUvLayer;
+uniform float uZ;
+out vec2 vUv;
+void main() {
+    vUv = aUv * uUvLayer.zw + uUvLayer.xy;
+    vec2 p = aPos * uPosScaleBias.xy + uPosScaleBias.zw;
+    gl_Position = vec4(p, uZ, 1.0);
+}"#;
+    let fs_src = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uT0;
+uniform sampler2D uT1;
+uniform vec4 uParams;
+uniform vec4 uStep;
+out vec4 fragOut;
+void main() {
+    float m = uParams.x;
+    vec2 d = uStep.xy;
+    vec3 outc = vec3(0.0);
+    if (m < 0.5) {
+        vec3 s0 = texture(uT0, vUv + vec2(-d.x, -d.y)).rgb;
+        vec3 s1 = texture(uT0, vUv + vec2( d.x, -d.y)).rgb;
+        vec3 s2 = texture(uT0, vUv + vec2(-d.x,  d.y)).rgb;
+        vec3 s3 = texture(uT0, vUv + vec2( d.x,  d.y)).rgb;
+        outc = 0.25 * (s0 + s1 + s2 + s3);
+    } else if (m < 1.5) {
+        vec3 s0 = texture(uT0, vUv + vec2(-d.x, -d.y)).rgb;
+        vec3 s1 = texture(uT0, vUv + vec2( d.x, -d.y)).rgb;
+        vec3 s2 = texture(uT0, vUv + vec2(-d.x,  d.y)).rgb;
+        vec3 s3 = texture(uT0, vUv + vec2( d.x,  d.y)).rgb;
+        vec3 avg = 0.25 * (s0 + s1 + s2 + s3);
+        outc = clamp(max(avg - vec3(0.55), vec3(0.0)) * 1.8, 0.0, 1.0);
+    } else if (m < 2.5) {
+        vec3 c0 = texture(uT0, vUv).rgb;
+        vec3 p1 = texture(uT0, vUv + d).rgb;
+        vec3 m1 = texture(uT0, vUv - d).rgb;
+        vec3 p2 = texture(uT0, vUv + 2.0 * d).rgb;
+        vec3 m2 = texture(uT0, vUv - 2.0 * d).rgb;
+        outc = clamp(c0 * 0.25 + (p1 + m1) * 0.21 + (p2 + m2) * 0.165, 0.0, 1.0);
+    } else if (m < 3.5) {
+        outc = texture(uT0, vUv).rgb * 0.45;
+    } else if (m < 4.5) {
+        vec3 c0 = texture(uT0, vUv).rgb;
+        vec3 c1 = texture(uT1, vUv).rgb;
+        outc = clamp(c0 * 0.72 + c1 * 0.38, 0.0, 1.0);
+    } else {
+        outc = texture(uT0, vUv).rgb;
+    }
+    fragOut = vec4(outc, 1.0);
+}"#;
+    let mut vs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    let mut fs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let base = link(&vs, &fs).unwrap();
+    let guards = base.uniform_guards().to_vec();
+    assert_eq!(guards.len(), 5);
+
+    let eval_mask = |m_val: f32| -> u8 {
+        let mut mask = 0u8;
+        for (i, g) in guards.iter().enumerate() {
+            if g.try_eval(m_val).unwrap() {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    };
+
+    // Mode 3: scaled single sample (t.rgb * 0.45, 1.0) -> VAR_TEX FP16
+    let mut fs3 = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    fs3.enable_fast_opt();
+    fs3.set_guard_outcomes(&guards, eval_mask(3.0));
+    let p3 = link(&vs, &fs3).unwrap();
+    assert_eq!(
+        p3.fragment_config().message_preload,
+        FragmentConfig::var_tex(0, 0, true, true, false)
+    );
+    assert_eq!(p3.fragment_config().message_preload_2, 0);
+    assert!(p3.fragment_config().fp16_blend);
+    assert!(p3.uses_quad_helpers());
+
+    // Mode 4: dual-sampler composite (c0 * 0.72 + c1 * 0.38) -> dual VAR_TEX FP16
+    let mut fs4 = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    fs4.enable_fast_opt();
+    fs4.set_guard_outcomes(&guards, eval_mask(4.0));
+    let p4 = link(&vs, &fs4).unwrap();
+    assert_eq!(
+        p4.fragment_config().message_preload,
+        FragmentConfig::var_tex(0, 0, true, true, false)
+    );
+    assert_eq!(
+        p4.fragment_config().message_preload_2,
+        FragmentConfig::var_tex(0, 1, true, true, false)
+    );
+    assert!(p4.fragment_config().fp16_blend);
+    assert!(p4.uses_quad_helpers());
+
+    // Mode 5: fullscreen copy (t.rgb, 1.0) -> VAR_TEX FP16
+    let mut fs5 = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    fs5.enable_fast_opt();
+    fs5.set_guard_outcomes(&guards, eval_mask(5.0));
+    let p5 = link(&vs, &fs5).unwrap();
+    assert_eq!(
+        p5.fragment_config().message_preload,
+        FragmentConfig::var_tex(0, 0, true, true, false)
+    );
+    assert_eq!(p5.fragment_config().message_preload_2, 0);
+    assert!(p5.fragment_config().fp16_blend);
+    assert!(p5.uses_quad_helpers());
+}
