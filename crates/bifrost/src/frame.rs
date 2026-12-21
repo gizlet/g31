@@ -420,7 +420,10 @@ impl MrtPass<'_> {
                 base += 64;
             } else {
                 // Keep in-tile Z/S buffer and clear values without a ZS/CRC extension.
-                zs_flags = (1 << 18) | (internal << 16) | u32::from(stencil);
+                // Z Write Enable must stay clear: without the extension there is
+                // no ZS writeback target, and the tile unit would unload Z/S to
+                // whatever address it last held (garbage after a GPU power cycle).
+                zs_flags = (internal << 16) | u32::from(stencil);
             }
         }
         for i in 0..count as usize {
@@ -628,6 +631,42 @@ mod tests {
         assert_eq!(a & 0xffff, 0);
         assert_eq!(b & 0xffff, 0);
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn transient_depth_never_enables_zs_writeback_without_an_extension() {
+        let color = Target {
+            surface: Surface {
+                gpu: 64 << 20,
+                bytes: 640 * 4 * 480,
+                layout: Layout::Linear { pitch: 640 * 4 },
+            },
+            clear: Color::Rgba8([0, 0, 0, 255]),
+            resolve: false,
+        };
+        let depth = (
+            Surface {
+                gpu: 68 << 20,
+                bytes: 640 * 4 * 480,
+                layout: Layout::Linear { pitch: 640 * 4 },
+            },
+            Depth::D24S8(1.0, 7),
+        );
+        let mut buf = [0u8; 576];
+        ClearPass {
+            extent: [640, 480],
+            samples: Samples::One,
+            colors: &[color],
+            depth: Some(depth),
+        }
+        .encode_for_tiler_transient_depth(40 << 20, 44 << 20, &mut buf)
+        .unwrap();
+        // FBD pointer: no ZS/CRC extension.
+        assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()) & 2, 0);
+        let flags = u32::from_le_bytes(buf[112..116].try_into().unwrap());
+        // D24 kept in tile with its stencil clear value; no Z/S write-back,
+        // no ZS/CRC extension, no preload/unload.
+        assert_eq!(flags, (1 << 16) | 7);
     }
 
     #[test]

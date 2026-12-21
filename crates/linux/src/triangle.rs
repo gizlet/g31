@@ -440,7 +440,7 @@ fn batch_graph(
             if mode != SampleMode::Resolve4
                 || z.layout != crate::StorageLayout::Linear
                 || offset + bytes > z.mapping.size
-                || word(112) != ((1 << 18) | (1 << 16) | u32::from(z.stencil))
+                || word(112) != ((1 << 16) | u32::from(z.stencil))
                 || word(116) != z.depth.to_bits()
             {
                 return Err(invalid("invalid transient four-sample D24S8"));

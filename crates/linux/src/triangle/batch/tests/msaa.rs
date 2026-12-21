@@ -406,7 +406,8 @@ fn general_spirv_layered_draws_keep_depth_and_source_over_coverage() {
     assert_eq!(plan.fragment_bytes(), CLEAR_BYTES);
     assert_eq!(ptr(&resolved.fragment, 40) & 63, 1);
     assert_eq!((word(&resolved.fragment, 196) >> 12) & 3, 1);
-    assert_eq!(word(&resolved.fragment, 112), (1 << 18) | (1 << 16));
+    // In-tile Z/S only: D24 internal format, no Z write-back without a ZS extension.
+    assert_eq!(word(&resolved.fragment, 112), 1 << 16);
     assert_eq!(word(&resolved.fragment, 116), 1.0f32.to_bits());
     for (a, b) in resolved.draws.iter().zip(&image.draws) {
         assert_eq!(&a[544..592], &b[544..592]);
