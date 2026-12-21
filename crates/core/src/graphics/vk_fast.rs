@@ -3889,15 +3889,25 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
             }
         }
     } else if img_bo.is_afbc() {
-        let pooled = session.device.with_batch_pool(&session.pool);
-        let src = ColorAttachment {
-            buffer: img_bo,
-            size: [c.image_width, c.image_height],
-            stride: c.image_row_pitch,
-            bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
+        let (lin, lin_stride) = if c.format == VK_FMT_R8G8B8A8_UNORM
+            && let Ok(off) = u32::try_from(c.image_offset)
+            && let Some(decoded) = crate::afbc::try_read_rect(
+                img_bo,
+                off,
+                [c.image_width, c.image_height],
+                [c.x, c.y, c.width, c.height],
+            )? {
+            decoded
+        } else {
+            let pooled = session.device.with_batch_pool(&session.pool);
+            let src = ColorAttachment {
+                buffer: img_bo,
+                size: [c.image_width, c.image_height],
+                stride: c.image_row_pitch,
+                bgra: c.format == VK_FMT_B8G8R8A8_UNORM,
+            };
+            pooled.linearize_rect(src, c.image_offset as u32, [c.x, c.y, c.width, c.height])?
         };
-        let (lin, lin_stride) =
-            pooled.linearize_rect(src, c.image_offset as u32, [c.x, c.y, c.width, c.height])?;
         let ls = lin_stride as usize;
         if bp == row_bytes && ls == row_bytes {
             buf_bo.write(c.buffer_offset, &lin[..row_bytes * h])?;

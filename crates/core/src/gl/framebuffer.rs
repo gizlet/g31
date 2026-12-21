@@ -1,7 +1,6 @@
 //! A framebuffer is a context-local set of strong references. Deleting the
 //! name of a texture or renderbuffer never redirects an old attachment to
 //! a new object, even if an application later recycles that name.
-mod afbc;
 mod blit;
 mod clear;
 #[cfg(test)]
@@ -401,7 +400,8 @@ impl Plane {
             && !self.bgra()
             && !self.rg16f()
             && let Some((bytes, stride)) =
-                afbc::try_read_rect(&self.buffer, self.offset, self.size, [rx, ry, rw, rh])?
+                crate::afbc::try_read_rect(&self.buffer, self.offset, self.size, [rx, ry, rw, rh])
+                    .map_err(|_| INVALID_OPERATION)?
         {
             return Ok((
                 ReadView::Bytes {

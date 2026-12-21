@@ -564,15 +564,6 @@ unsafe fn image_copy<const RESOLVE: bool>(
             if from != to {
                 return Err(INVALID);
             }
-            let mut source_mask = 0;
-            let mut target_mask = 0;
-            let mut list = Vec::new();
-            let mut rects = Vec::new();
-            let mut copy_mips = Vec::new();
-            rects.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
-            copy_mips
-                .try_reserve_exact(regions.len())
-                .map_err(|_| OOM)?;
             let use_afbc_blit = !RESOLVE
                 && (a.afbc || b.afbc)
                 && a.samples == Samples::TYPE_1
@@ -585,6 +576,52 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     b.format,
                     vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
                 );
+            if !RESOLVE && use_afbc_blit && regions.len() == 1 {
+                let r = regions.into_iter().next().unwrap()?;
+                let _src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
+                let src_mip = r.src_subresource.mip_level;
+                let dst_mip = r.dst_subresource.mip_level;
+                let extent = r.extent;
+                let _dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
+                let src_mask = 1u32 << src_mip;
+                let dst_mask = 1u32 << dst_mip;
+                expect_layout(stream, a, src_mask, old)?;
+                expect_layout(stream, b, dst_mask, new)?;
+                let srect = [
+                    r.src_offset.x,
+                    r.src_offset.y,
+                    r.src_offset.x + extent.width as i32,
+                    r.src_offset.y + extent.height as i32,
+                ];
+                let drect = [
+                    r.dst_offset.x,
+                    r.dst_offset.y,
+                    r.dst_offset.x + extent.width as i32,
+                    r.dst_offset.y + extent.height as i32,
+                ];
+                return stream
+                    .vk_blit(graphics::vk_fast::RecordedBlit {
+                        src: Arc::downgrade(a),
+                        src_mip,
+                        src_layout: old,
+                        dst: Arc::downgrade(b),
+                        dst_mip,
+                        src_rect: srect,
+                        dst_rect: drect,
+                        extra_rects: Vec::new(),
+                        filter: 0,
+                    })
+                    .map_err(error);
+            }
+            let mut source_mask = 0;
+            let mut target_mask = 0;
+            let mut list = Vec::new();
+            let mut rects = Vec::new();
+            let mut copy_mips = Vec::new();
+            rects.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
+            copy_mips
+                .try_reserve_exact(regions.len())
+                .map_err(|_| OOM)?;
             for region in regions {
                 let r = region?;
                 let src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;

@@ -443,6 +443,7 @@ impl Pool {
             domain: self.domain.clone(),
             reset_buffer: self.reset_buffer,
             level,
+            recording: AtomicBool::new(false),
             data: Mutex::new(Data::new()),
         });
         self.members.retain(|m| m.strong_count() > 0);
@@ -458,6 +459,7 @@ impl Pool {
         }
         for buffer in live() {
             buffer.data.lock().unwrap().reset();
+            buffer.recording.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -475,6 +477,7 @@ impl Pool {
         }
         data.invalidate();
         data.recording = Recording::Freed;
+        buffer.recording.store(false, Ordering::Release);
         self.members.swap_remove(index);
         Ok(())
     }
@@ -487,6 +490,7 @@ impl Drop for Pool {
             let mut data = buffer.data.lock().unwrap();
             data.invalidate();
             data.recording = Recording::Freed;
+            buffer.recording.store(false, Ordering::Release);
         }
     }
 }
@@ -495,6 +499,7 @@ pub struct Buffer {
     domain: Arc<Mutex<()>>,
     reset_buffer: bool,
     level: Level,
+    recording: AtomicBool,
     data: Mutex<Data>,
 }
 
@@ -503,7 +508,7 @@ impl Buffer {
         self.level == Level::PRIMARY
     }
     pub(crate) fn is_recording(&self) -> bool {
-        matches!(self.data.lock().unwrap().recording, Recording::Open(_))
+        self.recording.load(Ordering::Acquire)
     }
     pub(crate) fn quick_state(&self) -> State {
         self.data.lock().unwrap().state()
@@ -562,6 +567,7 @@ impl Buffer {
         }
         data.usage = usage;
         data.recording = Recording::Open(Recorder::new(0));
+        self.recording.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -576,6 +582,7 @@ impl Buffer {
             State::Freed => Err(Error::StaleObject),
             _ => {
                 data.reset();
+                self.recording.store(false, Ordering::Release);
                 Ok(())
             }
         }
@@ -697,6 +704,7 @@ impl Buffer {
         let mut data = self.data.lock().unwrap();
         if matches!(data.recording, Recording::Open(_)) {
             data.invalidate();
+            self.recording.store(false, Ordering::Release);
         }
     }
 
@@ -774,6 +782,7 @@ impl Buffer {
         else {
             return Err(Error::InvalidSync);
         };
+        self.recording.store(false, Ordering::Release);
         data.recording = Recording::Sealed(recorder.seal());
         Ok(())
     }

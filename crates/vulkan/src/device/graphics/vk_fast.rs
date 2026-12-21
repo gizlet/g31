@@ -818,11 +818,99 @@ struct ResolvedTex {
     sampler: Option<sampling::Settings>,
 }
 
+/// Inline-first small list storing up to `N` non-`Copy` values without heap
+/// allocation, spilling transparently to `Vec<T>` when capacity exceeds `N`.
+pub(crate) enum SmallList<T, const N: usize> {
+    Inline([Option<T>; N], usize),
+    Heap(Vec<T>),
+}
+
+impl<T, const N: usize> SmallList<T, N> {
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= N {
+            Self::Inline(std::array::from_fn(|_| None), 0)
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(_, n) => *n,
+            Self::Heap(v) => v.len(),
+        }
+    }
+    #[inline]
+    fn push(&mut self, val: T) {
+        match self {
+            Self::Inline(arr, n) if *n < N => {
+                arr[*n] = Some(val);
+                *n += 1;
+            }
+            Self::Inline(arr, n) => {
+                let mut v = Vec::with_capacity(*n + 1);
+                for slot in arr.iter_mut().take(*n) {
+                    if let Some(x) = slot.take() {
+                        v.push(x);
+                    }
+                }
+                v.push(val);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(val),
+        }
+    }
+    #[inline]
+    fn first(&self) -> Option<&T> {
+        match self {
+            Self::Inline(arr, n) => (*n > 0).then(|| arr[0].as_ref()).flatten(),
+            Self::Heap(v) => v.first(),
+        }
+    }
+    #[inline]
+    fn iter(&self) -> SmallListIter<'_, T, N> {
+        SmallListIter { list: self, idx: 0 }
+    }
+}
+
+pub(crate) struct SmallListIter<'a, T, const N: usize> {
+    list: &'a SmallList<T, N>,
+    idx: usize,
+}
+
+impl<'a, T, const N: usize> Iterator for SmallListIter<'a, T, N> {
+    type Item = &'a T;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = self.idx;
+        match self.list {
+            SmallList::Inline(arr, n) if i < *n => {
+                self.idx = i + 1;
+                arr[i].as_ref()
+            }
+            SmallList::Heap(v) if i < v.len() => {
+                self.idx = i + 1;
+                Some(&v[i])
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a SmallList<T, N> {
+    type Item = &'a T;
+    type IntoIter = SmallListIter<'a, T, N>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 struct ResolvedDraw {
     pipeline: Arc<VkPipeline>,
-    ubos: Vec<ResolvedUbo>,
-    textures: Vec<ResolvedTex>,
-    vbs: Vec<(BindingInfo, Arc<memory::Allocation>, u64, u64)>,
+    ubos: SmallList<ResolvedUbo, 2>,
+    textures: SmallList<ResolvedTex, 2>,
+    vbs: SmallList<(BindingInfo, Arc<memory::Allocation>, u64, u64), 2>,
     index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
@@ -838,7 +926,7 @@ pub(crate) struct ResolvedPass {
     tile_resolve: Option<u64>,
     size: [u32; 2],
     samples: vk::SampleCountFlags,
-    colors: Vec<(Arc<image::Binding>, u32, [u8; 4])>,
+    colors: SmallList<(Arc<image::Binding>, u32, [u8; 4]), 1>,
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
     depth_clears: Vec<abi::DepthClear>,
     draws: Vec<ResolvedDraw>,
@@ -882,7 +970,7 @@ impl RecordedPass {
     }
 
     pub(crate) fn resolve(&self) -> std::result::Result<ResolvedPass, Error> {
-        let mut colors = Vec::with_capacity(self.colors.len());
+        let mut colors = SmallList::with_capacity(self.colors.len());
         for c in &self.colors {
             colors.push((c.target.resolve()?, c.load_op, c.clear_rgba));
         }
@@ -906,16 +994,22 @@ impl RecordedPass {
         {
             return Err(Error::InvalidRange);
         }
-        let inputs = self
-            .inputs
-            .iter()
-            .map(|entry| {
-                entry
-                    .as_ref()
-                    .map(|(target, layout)| target.resolve_input().map(|image| (image, *layout)))
-                    .transpose()
-            })
-            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let inputs: Vec<Option<(Arc<image::Binding>, vk::ImageLayout)>> = if self.inputs.is_empty()
+        {
+            Vec::new()
+        } else {
+            self.inputs
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_ref()
+                        .map(|(target, layout)| {
+                            target.resolve_input().map(|image| (image, *layout))
+                        })
+                        .transpose()
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
         let mut read_mask = 0;
         let mut draws = Vec::with_capacity(self.draws.len());
         for d in &self.draws {
@@ -955,7 +1049,7 @@ impl RecordedPass {
                     );
                 }
             }
-            let mut ubos = Vec::with_capacity(pinfo.ubo_count as usize);
+            let mut ubos = SmallList::with_capacity(pinfo.ubo_count as usize);
             for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
                 let view = locked[u.set as usize]
                     .as_ref()
@@ -970,7 +1064,7 @@ impl RecordedPass {
                     range: view.range,
                 });
             }
-            let mut textures = Vec::with_capacity(pinfo.sampler_count as usize);
+            let mut textures = SmallList::with_capacity(pinfo.sampler_count as usize);
             let mut last_smp: Option<(u32, u32, super::super::sampling::Settings)> = None;
             for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
                 let (view, layout) = locked[s.img_set as usize]
@@ -1035,7 +1129,7 @@ impl RecordedPass {
                 });
             }
             drop(locked);
-            let mut vbs = Vec::with_capacity(p.bindings.len());
+            let mut vbs = SmallList::with_capacity(p.bindings.len());
             for &bi in &p.bindings {
                 let rv = d
                     .vbs
@@ -1135,9 +1229,10 @@ impl ResolvedPass {
         next: &'a Invocation,
     ) -> Option<&'a image::Binding> {
         let uid = self.tile_resolve?;
-        let [(src, ..)] = self.colors.as_slice() else {
+        if self.colors.len() != 1 {
             return None;
-        };
+        }
+        let (src, ..) = self.colors.first()?;
         let dst = &next.target;
         let aliases = |memory: &Arc<memory::Allocation>| Arc::ptr_eq(memory, &dst.backing.memory);
         if self.draws.is_empty()
@@ -1243,7 +1338,7 @@ impl ResolvedPass {
 
         let mut color_descs: InlineVec<abi::ColorAttachment, 2> =
             InlineVec::with_cap(self.colors.len());
-        for (img, load_op, clear_rgba) in &self.colors {
+        for (img, load_op, clear_rgba) in self.colors.iter() {
             color_descs.push(abi::ColorAttachment {
                 bo: img.backing.memory.bo,
                 offset: img.backing.offset,
@@ -1288,9 +1383,9 @@ impl ResolvedPass {
         let mut all_texs: InlineVec<abi::BoundTexture, 8> = InlineVec::with_cap(total_texs);
         let mut ranges: InlineVec<(usize, usize, usize, usize), 4> =
             InlineVec::with_cap(self.draws.len());
-        for d in &self.draws {
+        for d in self.draws.iter() {
             let u0 = all_ubos.len();
-            for u in &d.ubos {
+            for u in d.ubos.iter() {
                 all_ubos.push(abi::BoundUbo {
                     set: u.set,
                     binding: u.binding,
@@ -1301,7 +1396,7 @@ impl ResolvedPass {
             }
             let u1 = all_ubos.len();
             let t0 = all_texs.len();
-            for t in &d.textures {
+            for t in d.textures.iter() {
                 let mut mip_offsets = [0u64; abi::MAX_MIPS];
                 let mut mip_pitches = [0u32; abi::MAX_MIPS];
                 let cnt = (t.view.count as usize).min(abi::MAX_MIPS);

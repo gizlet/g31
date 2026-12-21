@@ -6,8 +6,8 @@
 //! full `Buffer::read` (`ImageRead` + `WAIT_BO` + cache invalidation) semantics.
 //! Any unsupported encoding or geometry falls back cleanly to `linearize_rect`.
 
-use super::super::objects::{INVALID_OPERATION, Result};
 use g31_linux::{Buffer, StorageLayout, afbc_tiled_layout};
+use std::io;
 
 /// Maximum number of 16x16 superblocks decoded on CPU before deferring to GPU
 /// `linearize_rect` (4 covers any rect up to 17x17 regardless of alignment).
@@ -50,28 +50,26 @@ const YTR_WIDTHS: [u8; 4] = [8, 9, 9, 8];
 /// - Returns `Ok(Some((bytes, stride)))` on exact decode (`stride = rw * 4`).
 /// - Returns `Ok(None)` when the plane/rect/block should fall back to GPU
 ///   `linearize_rect`.
-/// - Returns `Err(INVALID_OPERATION)` on BO read / `WAIT_BO` failure so device
+/// - Returns `Err(io::Error)` on BO read / `WAIT_BO` failure so device
 ///   loss or faults are never silently masked.
-pub(super) fn try_read_rect(
+pub(crate) fn try_read_rect(
     buffer: &Buffer,
     offset: u32,
     size: [u32; 2],
     rect: [u32; 4],
-) -> Result<Option<(Vec<u8>, u32)>> {
+) -> io::Result<Option<(Vec<u8>, u32)>> {
     if offset != 0 || buffer.storage_layout() != StorageLayout::AfbcColor {
         return Ok(None);
     }
-    try_read_rect_with(size, buffer.size(), rect, |at, dst| {
-        buffer.read(at, dst).map_err(|_| INVALID_OPERATION)
-    })
+    try_read_rect_with(size, buffer.size(), rect, |at, dst| buffer.read(at, dst))
 }
 
 fn try_read_rect_with(
     size: [u32; 2],
     bo_bytes: u64,
     rect: [u32; 4],
-    mut read_bytes: impl FnMut(u64, &mut [u8]) -> Result<()>,
-) -> Result<Option<(Vec<u8>, u32)>> {
+    mut read_bytes: impl FnMut(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Option<(Vec<u8>, u32)>> {
     let [rx, ry, rw, rh] = rect;
     if rw == 0
         || rh == 0
@@ -170,9 +168,9 @@ fn decode_superblock(
     body_offset: u32,
     bo_bytes: u64,
     max_sub: usize,
-    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> Result<()>,
+    read_bytes: &mut impl FnMut(u64, &mut [u8]) -> io::Result<()>,
     out: &mut [[u8; 4]; 256],
-) -> Result<bool> {
+) -> io::Result<bool> {
     let w0 = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
     let w1 = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
     let w2 = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
@@ -527,10 +525,10 @@ mod tests {
         .unwrap();
         assert!(large.is_none());
 
-        // BO read error -> Err(INVALID_OPERATION), never silently swallowed
+        // BO read error -> Err(io::Error), never silently swallowed
         let err = try_read_rect_with([640, 480], bo.len() as u64, [0, 0, 8, 8], |_, _| {
-            Err(INVALID_OPERATION)
+            Err(io::Error::other("read failed"))
         });
-        assert!(matches!(err, Err(INVALID_OPERATION)));
+        assert!(err.is_err());
     }
 }
