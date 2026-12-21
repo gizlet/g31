@@ -835,6 +835,40 @@ impl Frame {
         }
         COMPLETE
     }
+    /// Single-lock fast resolve for a single-color local texture FBO (`writes == 1`).
+    fn resolve_local_single(&self, d: &Device) -> Result<Option<Output>> {
+        if self.routes.map[0] != 0 {
+            return Ok(None);
+        }
+        let Some(Attachment::Texture(tex, level)) = &self.colors[0] else {
+            return Ok(None);
+        };
+        let current = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if (self.complete_epoch.get() != current && self.storage_status() != COMPLETE)
+            || self.aliases(1)
+        {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        let Some(plane) = texture::local_render_target(tex, *level, d)? else {
+            return Ok(None);
+        };
+        let extent = (plane.size, plane.samples);
+        let mut colors: Colors = Default::default();
+        colors[0] = Some(plane);
+        let depth = self
+            .depth
+            .as_ref()
+            .or(self.stencil.as_ref())
+            .map(|a| a.resolve_depth(d))
+            .transpose()?;
+        if depth
+            .as_ref()
+            .is_some_and(|p| (p.size, p.samples) != extent)
+        {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        Ok(Some(Output { colors, depth }))
+    }
     fn resolve(
         &self,
         d: &Device,

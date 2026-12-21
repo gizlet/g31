@@ -686,9 +686,9 @@ pub(super) fn try_enqueue_tex_copy_pre(
     {
         return Ok(false);
     }
-    let Some(device) = c.frames.device.clone() else {
+    if c.frames.device.is_none() {
         return Ok(false);
-    };
+    }
     let same_copy_target = c
         .inputs
         .copy_target
@@ -744,7 +744,8 @@ pub(super) fn try_enqueue_tex_copy_pre(
             None => texture::blit_sample(src_slot, sl, false),
         };
         if src_sample.is_none() && texture::local_target(src_slot, sl) {
-            let _ = texture::render_target(src_slot, sl, &device)?;
+            let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+            let _ = texture::render_target(src_slot, sl, device)?;
             src_sample = texture::blit_sample(src_slot, sl, false);
         }
         if let Some(sample) = src_sample
@@ -755,7 +756,8 @@ pub(super) fn try_enqueue_tex_copy_pre(
             // per-copy BO allocation/destruction.
             let dst_has_gpu = pre_dst_has_gpu.unwrap_or_else(|| texture::has_gpu_storage(dst_slot));
             if !dst_has_gpu {
-                let _ = texture::render_target(dst_slot, dl, &device)?;
+                let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+                let _ = texture::render_target(dst_slot, dl, device)?;
             }
             let program = deferred_blit_program()?;
             if set_copy_target {
@@ -848,10 +850,10 @@ fn copy_image_inner(
         return Ok(());
     };
 
-    // Fast coalescing GPU quad path for 2D RGBA8 texture-to-texture copies.
+    // Fast coalescing GPU quad path for 2D RGBA/RGBA8 texture-to-texture copies.
     if !src_depth
-        && src_fmt == RGBA8
-        && dst_fmt == RGBA8
+        && matches!(src_fmt, 0x1908 | RGBA8)
+        && matches!(dst_fmt, 0x1908 | RGBA8)
         && let (CopyImageObj::Tex(src_slot, sl), CopyImageObj::Tex(dst_slot, dl)) =
             (&src_obj, &dst_obj)
         && try_enqueue_tex_copy(c, src_slot, *sl, dst_slot, *dl, dst_size, region)?

@@ -92,6 +92,28 @@ fn flush_to(c: &mut Binding, next: u32) -> Result<i32> {
         return Ok(DECLINE);
     }
     let slots = vertex::written_slots(c);
+    if slots == 1 {
+        let f = c.frames.frame(DRAW)?;
+        if f.routes.map[0] == 0 && matches!(f.colors[0], Some(Attachment::Texture(_, _))) {
+            vertex::handoff::prior_fbo(c)?;
+            let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?.clone();
+            let out = match c.frames.frame(DRAW)?.resolve_local_single(&device) {
+                Ok(Some(view)) => view,
+                Ok(None) => return Ok(DECLINE),
+                Err(error) => {
+                    vertex::handoff::join(c)?;
+                    return Err(error);
+                }
+            };
+            return Ok(vertex::handoff::submit_switch(
+                c,
+                &device,
+                &out.colors,
+                out.depth.as_ref(),
+                next,
+            ));
+        }
+    }
     let f = c.frames.frame(DRAW)?;
     if !all_local_targets(f, slots) && !local_msaa_target(c, f, slots) {
         return Ok(DECLINE);

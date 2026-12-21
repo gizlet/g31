@@ -512,6 +512,46 @@ impl State {
     }
 }
 fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
+    if !c.compatibility && !c.legacy.in_begin() {
+        match cap {
+            SCISSOR => {
+                if let Some(v) = update {
+                    c.raster.scissor = v;
+                }
+                return Ok(c.raster.scissor);
+            }
+            DEPTH => {
+                if let Some(v) = update {
+                    c.raster.depth = v;
+                }
+                return Ok(c.raster.depth);
+            }
+            STENCIL => {
+                if let Some(v) = update {
+                    c.raster.stencil = v;
+                }
+                return Ok(c.raster.stencil);
+            }
+            CULL => {
+                if let Some(v) = update {
+                    c.raster.cull = v;
+                }
+                return Ok(c.raster.cull);
+            }
+            BLEND => {
+                if let Some(v) = update
+                    && (!c.raster.uniform_color_slots || c.raster.colors[0].blend != v)
+                {
+                    for slot in &mut c.raster.colors {
+                        slot.blend = v;
+                    }
+                    c.raster.refresh_blend_cache();
+                }
+                return Ok(c.raster.colors[0].blend);
+            }
+            _ => {}
+        }
+    }
     if cap == super::legacy::alpha::TEST && c.compatibility {
         if update.is_none() && c.legacy.in_begin() {
             return Err(INVALID_OPERATION);

@@ -1777,7 +1777,12 @@ impl Binding {
             lock(&bin.values).numeric[start] = f32::from_bits(value as u32);
             return Ok(());
         }
-        self.sampler(location, value)
+        let ordinal = (location as usize)
+            .checked_sub(bin.program.uniforms().len())
+            .filter(|&i| i < bin.program.sampler_count())
+            .ok_or(INVALID_OPERATION)?;
+        lock(&bin.values).samplers[ordinal] = value;
+        Ok(())
     }
     pub(super) fn uint_uniform(&self, location: i32, value: u32) -> Result<()> {
         if let Some((_, Installed::Compute(program))) = &self.bound {
@@ -1802,6 +1807,7 @@ impl Binding {
         lock(&bin.values).numeric[start] = f32::from_bits(value);
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn sampler(&self, location: i32, value: i32) -> Result<()> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         if location == -1 {

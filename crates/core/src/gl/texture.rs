@@ -1406,6 +1406,47 @@ pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<P
     super::framebuffer::invalidate_completeness();
     Ok(plane)
 }
+/// Single-lock check + resolve for a local, single-sample color texture FBO
+/// attachment: replaces three sequential mutex locks (`samples`, `local_target`,
+/// `render_target`) on every FBO handoff switch.
+pub(super) fn local_render_target(
+    slot: &Slot,
+    level: i32,
+    device: &Device,
+) -> Result<Option<Plane>> {
+    let mut tex = lock(slot);
+    let Some(old_ref) = tex.at(level as usize) else {
+        return Ok(None);
+    };
+    if !matches!(old_ref.source, Source::Owned(_) | Source::Rendered(_)) {
+        return Ok(None);
+    }
+    if let Source::Rendered(plane) = &old_ref.source
+        && plane.samples != 0
+    {
+        return Ok(None);
+    }
+    if matches!(old_ref.source, Source::Owned(_)) {
+        let old = old_ref.clone();
+        let plane = image_plane(&old, device)?;
+        tex.chain = None;
+        if let Source::Owned(store) = &old.source {
+            tex.plane_budget = Some(store.budget.clone());
+            *tex.at_mut(level)? = Some(Arc::new(Level::new(
+                old.size,
+                old.internal,
+                Source::Rendered(plane.clone()),
+            )));
+            super::framebuffer::invalidate_completeness();
+        }
+        return Ok(Some(plane));
+    }
+    let plane = image_plane(old_ref, device)?;
+    if tex.chain.is_some() {
+        tex.chain = None;
+    }
+    Ok(Some(plane))
+}
 pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
     let mut tex = lock(slot);
     // Invalidate the sampled chain but only replace this attachment.
