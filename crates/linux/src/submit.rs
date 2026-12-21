@@ -4,13 +4,14 @@ use super::{Buffer, Device, Render, drm, invalid, memory, next_id, unsupported};
 use g31_execution::{CheckedChain, Mapping};
 #[cfg(not(target_os = "linux"))]
 use std::io::Write;
+#[cfg(test)]
+use std::sync::mpsc;
 use std::{
     io,
     os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd},
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
-        mpsc,
     },
     time::{Duration, Instant},
 };
@@ -1163,11 +1164,163 @@ impl WakeReader {
     }
 }
 
+struct RetireQueueState {
+    items: std::collections::VecDeque<Accepted>,
+    rx_open: bool,
+    waiting: bool,
+}
+
+struct RetireQueue {
+    state: Mutex<RetireQueueState>,
+    wake: Condvar,
+    pending: AtomicUsize,
+    tx_open: AtomicBool,
+}
+
+struct RetireTx(Arc<RetireQueue>);
+struct RetireRx(Arc<RetireQueue>);
+
+impl std::fmt::Debug for RetireTx {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("RetireTx")
+    }
+}
+
+fn retire_channel() -> (RetireTx, RetireRx) {
+    let q = Arc::new(RetireQueue {
+        state: Mutex::new(RetireQueueState {
+            items: std::collections::VecDeque::with_capacity(MAX_PENDING),
+            rx_open: true,
+            waiting: false,
+        }),
+        wake: Condvar::new(),
+        pending: AtomicUsize::new(0),
+        tx_open: AtomicBool::new(true),
+    });
+    (RetireTx(q.clone()), RetireRx(q))
+}
+
+impl RetireTx {
+    fn send(&self, item: Accepted) -> Result<(), ()> {
+        let notify = {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !s.rx_open {
+                drop(s);
+                drop(item);
+                return Err(());
+            }
+            s.items.push_back(item);
+            self.0.pending.fetch_add(1, Ordering::Release);
+            s.waiting
+        };
+        if notify {
+            self.0.wake.notify_one();
+        }
+        Ok(())
+    }
+}
+
+impl Drop for RetireTx {
+    fn drop(&mut self) {
+        self.0.tx_open.store(false, Ordering::Release);
+        let notify = {
+            let s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.waiting
+        };
+        if notify {
+            self.0.wake.notify_one();
+        }
+    }
+}
+
+impl RetireRx {
+    fn recv(&self) -> Result<Accepted, ()> {
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(item) = s.items.pop_front() {
+                self.0.pending.fetch_sub(1, Ordering::Relaxed);
+                return Ok(item);
+            }
+            if !self.0.tx_open.load(Ordering::Acquire) {
+                return Err(());
+            }
+            s.waiting = true;
+            s = self.0.wake.wait(s).unwrap_or_else(|e| e.into_inner());
+            s.waiting = false;
+        }
+    }
+
+    fn try_recv(&self) -> Result<Accepted, std::sync::mpsc::TryRecvError> {
+        if self.0.pending.load(Ordering::Acquire) == 0 {
+            return Err(if self.0.tx_open.load(Ordering::Acquire) {
+                std::sync::mpsc::TryRecvError::Empty
+            } else {
+                std::sync::mpsc::TryRecvError::Disconnected
+            });
+        }
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(item) = s.items.pop_front() {
+            self.0.pending.fetch_sub(1, Ordering::Relaxed);
+            Ok(item)
+        } else if self.0.tx_open.load(Ordering::Acquire) {
+            Err(std::sync::mpsc::TryRecvError::Empty)
+        } else {
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        }
+    }
+
+    #[cfg(test)]
+    fn recv_timeout(
+        &self,
+        timeout: Duration,
+    ) -> Result<Accepted, std::sync::mpsc::RecvTimeoutError> {
+        let start = Instant::now();
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(item) = s.items.pop_front() {
+                self.0.pending.fetch_sub(1, Ordering::Relaxed);
+                return Ok(item);
+            }
+            if !self.0.tx_open.load(Ordering::Acquire) {
+                return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+            }
+            let remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+            }
+            s.waiting = true;
+            let (guard, _) = self
+                .0
+                .wake
+                .wait_timeout(s, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            s = guard;
+            s.waiting = false;
+        }
+    }
+
+    fn try_iter(&self) -> impl Iterator<Item = Accepted> + '_ {
+        std::iter::from_fn(|| self.try_recv().ok())
+    }
+}
+
+impl Drop for RetireRx {
+    fn drop(&mut self) {
+        let leftover = {
+            let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.rx_open = false;
+            self.0.pending.store(0, Ordering::Release);
+            std::mem::take(&mut s.items)
+        };
+        drop(leftover);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Progress {
     wake: Waker,
     in_poll: Arc<AtomicBool>,
-    sender: mpsc::Sender<Accepted>,
+    sender: RetireTx,
     logical: Arc<AtomicUsize>,
     credits: credits::Credits,
     count: Arc<AtomicUsize>,
@@ -1179,7 +1332,7 @@ impl Progress {
         let (wake, reader) = wake_pair()?;
         let in_poll = Arc::new(AtomicBool::new(false));
         let poll_flag = in_poll.clone();
-        let (sender, receiver) = mpsc::channel();
+        let (sender, receiver) = retire_channel();
         let worker = std::thread::Builder::new()
             .name("g31-retire".into())
             .spawn(move || retire(reader, receiver, poll_flag))?
@@ -1261,7 +1414,7 @@ fn monotonic_ns() -> u64 {
 }
 
 #[cfg(target_os = "linux")]
-fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
+fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
     // SAFETY: epoll_create1(EPOLL_CLOEXEC) returns a valid fd or -1.
     let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
     if ep_raw < 0 {
@@ -1663,11 +1816,11 @@ fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc
 }
 
 #[cfg(not(target_os = "linux"))]
-fn retire(wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
+fn retire(wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
     retire_poll(wake, receiver, in_poll);
 }
 
-fn retire_poll(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
+fn retire_poll(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
     let mut jobs: Vec<(Accepted, bool)> = Vec::with_capacity(2 * MAX_PENDING);
     let mut fds = Vec::with_capacity(MAX_PENDING + 1);
     let mut fd_jobs: Vec<usize> = Vec::with_capacity(MAX_PENDING);
@@ -2669,8 +2822,8 @@ pub(crate) mod faults {
         Err(io::Error::from_raw_os_error(libc::EMFILE))
     }
 
-    fn manual_service(device: &Device) -> (Arc<Progress>, mpsc::Receiver<Accepted>) {
-        let (sender, receiver) = mpsc::channel();
+    fn manual_service(device: &Device) -> (Arc<Progress>, RetireRx) {
+        let (sender, receiver) = retire_channel();
         let service = Arc::new(Progress {
             wake: wake_pair().unwrap().0,
             in_poll: Arc::new(AtomicBool::new(false)),

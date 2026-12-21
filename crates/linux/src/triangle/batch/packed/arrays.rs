@@ -27,7 +27,7 @@ impl<'a> TriangleArrays<'a> {
             && self.per_instance != 0
             && n.is_multiple_of(self.per_instance)
             && (self.extra.is_some() || self.per_instance == n)
-            && self.state == fixed(self.state)
+            && is_fixed(&self.state)
             && self.z.is_none_or(|z| z.len() == n)
             && self.uv.is_none_or(|uv| uv.len() == n)
             && self.colors.is_none_or(|c| c.len() == n)

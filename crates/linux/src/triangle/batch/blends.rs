@@ -197,13 +197,8 @@ impl Default for CodeBudget {
     }
 }
 impl CodeBudget {
-    pub fn admit(
-        &mut self,
-        draw: &RasterDraw<'_>,
-        colors: [Option<ColorState>; 8],
-        mode: SampleMode,
-    ) -> io::Result<bool> {
-        let ptr = std::ptr::from_ref(draw.draw.program);
+    pub fn admit_program(&mut self, program: &Program) -> io::Result<bool> {
+        let ptr = std::ptr::from_ref(program);
         let seen = self.shaders_inline[..self.shaders_len].contains(&ptr)
             || self.shaders_extra.contains(&ptr);
         if !seen {
@@ -216,7 +211,19 @@ impl CodeBudget {
                     .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                 self.shaders_extra.push(ptr);
             }
-            self.bytes += draw.draw.program.code().len();
+            self.bytes += program.code().len();
+        }
+        Ok(self.bytes <= LIMIT - AUXILIARY)
+    }
+
+    pub fn admit(
+        &mut self,
+        draw: &RasterDraw<'_>,
+        colors: [Option<ColorState>; 8],
+        mode: SampleMode,
+    ) -> io::Result<bool> {
+        if !self.admit_program(draw.draw.program)? {
+            return Ok(false);
         }
         for (slot, entry) in colors.into_iter().enumerate() {
             let Some(color) = entry.filter(|c| c.needs_shader()) else {
@@ -249,6 +256,47 @@ impl Plan<'_> {
 
     pub(super) fn link_blends(&mut self) -> io::Result<()> {
         let strict = super::strict_audit();
+        if !strict && self.mrt.is_none() {
+            for (i, item) in self.draws.iter().enumerate() {
+                let st = self.states[i];
+                let color = ColorState {
+                    blend: st.blend,
+                    mask: st.color_mask,
+                };
+                if !color.needs_shader() {
+                    continue;
+                }
+                let colors = single(&st);
+                let active = u8::from(color.mask != 0);
+                validate(item.program, &colors, active)?;
+                let key = Key::new(0, color, &st, self.mode);
+                if self.blends.kernels.contains_key(&key) {
+                    continue;
+                }
+                self.materialize_code()?;
+                let bytes = key.compile()?;
+                let start = self.code.len();
+                if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
+                    return Err(invalid("blend programs exceed the executable BO limit"));
+                }
+                self.code
+                    .try_reserve(bytes.len())
+                    .map_err(io::Error::other)?;
+                self.blends
+                    .kernels
+                    .try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                self.code.extend_from_slice(&bytes);
+                self.blends.kernels.insert(
+                    key,
+                    Binary {
+                        offset: start as u32,
+                        bytes: bytes.len() as u32,
+                    },
+                );
+            }
+            return Ok(());
+        }
         for (i, item) in self.draws.iter().enumerate() {
             let colors = self.colors(i)?;
             if strict || self.mrt.is_some() {

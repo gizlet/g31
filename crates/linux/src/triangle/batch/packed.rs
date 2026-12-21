@@ -1050,6 +1050,15 @@ pub(super) fn fixed(state: RasterState) -> RasterState {
         ..state
     }
 }
+
+#[inline]
+pub(super) fn is_fixed(state: &RasterState) -> bool {
+    state.uv.is_none()
+        && state.colors.is_none()
+        && state.position_z.is_none()
+        && state.primitive_id == 0
+        && state.instance_id == 0
+}
 fn matches(
     first: &RasterDraw<'_>,
     item: &RasterDraw<'_>,
@@ -1191,7 +1200,11 @@ fn pack<'a>(
         };
         let p = first.draw.program;
         let state = first.state;
-        let colors = blends::single(&state);
+        let color0 = g31_bifrost::raster::ColorState {
+            blend: state.blend,
+            mask: state.color_mask,
+        };
+        let needs_blend_shader = color0.needs_shader();
         let prim_ok = state.primitive == crate::Primitive::Triangles
             || (!super::strict_audit()
                 && matches!(
@@ -1210,9 +1223,17 @@ fn pack<'a>(
             || state.flat_integer.is_some()
             || state.texel_extent.is_some()
             || state.programmable_point_size
-            || (super::strict_audit() && colors[0].is_some_and(|c| c.needs_shader()))
-            || !budget.admit(&first, colors, SampleMode::Single)?
+            || (super::strict_audit() && needs_blend_shader)
         {
+            return Ok(None);
+        }
+        let admitted = if needs_blend_shader {
+            let colors = blends::single(&state);
+            budget.admit(&first, colors, SampleMode::Single)?
+        } else {
+            budget.admit_program(p)?
+        };
+        if !admitted {
             return Ok(None);
         }
         let Some(left) = remaining.checked_sub(tiles(size, state.scissor) * n as u64) else {
@@ -1229,8 +1250,14 @@ fn pack<'a>(
             state
                 .validate_raster(size, depth)
                 .map_err(io::Error::other)?;
-            blends::validate(p, &colors, 1)?;
-        } else if colors[0].is_some_and(|c| c.needs_shader()) {
+            if needs_blend_shader {
+                let colors = blends::single(&state);
+                blends::validate(p, &colors, 1)?;
+            } else if state.color_mask > 15 {
+                return Err(invalid("invalid blend write mask"));
+            }
+        } else if needs_blend_shader {
+            let colors = blends::single(&state);
             blends::validate(p, &colors, 1)?;
         }
         if matches!(inputs, Inputs::General { attrs, .. } if attrs > 4)

@@ -1625,7 +1625,7 @@ impl<'a> Plan<'a> {
     fn encode_packed_into_slice(
         &self,
         dst_slice: &mut [u8],
-        fragment_out: &mut [u8; g31_bifrost::MAX_CLEAR_BYTES],
+        fragment_out: &mut [u8],
         addresses: Addresses,
         features: u64,
         mesh_slices: &[Option<(Buffer, u64)>],
@@ -1698,6 +1698,8 @@ impl<'a> Plan<'a> {
         }; 16];
         let mut tpl_len = 0usize;
         let mut rec = [0u8; GEOMETRY_BYTES];
+        let mut vs_stack = [0u32; 64];
+        let mut fs_stack = [0u32; 64];
         let chain_one =
             |b: &mut [u8; GEOMETRY_BYTES], i: usize, job_index: &mut u32, prev_tiler: &mut u32| {
                 let next = if i + 1 == count {
@@ -1741,7 +1743,11 @@ impl<'a> Plan<'a> {
             } else {
                 (None, None)
             };
-            let save_template = i + 1 < count && templates.len() < tpl_keys.len();
+            let save_template = i + 1 < count
+                && templates.len() < tpl_keys.len()
+                && self.draws[i + 1..]
+                    .iter()
+                    .any(|d| std::ptr::eq(d.program, item.program));
             let state = self.states[i];
             let base_off = i * GEOMETRY_BYTES;
             let geometry = addresses
@@ -2324,7 +2330,11 @@ impl<'a> Plan<'a> {
             }
 
             // Cold draw path: encode into L1-resident `rec`, save template, chain, and stream to BO.
-            let (links, _) = self.links(i, addresses.code)?;
+            let links = if self.blends.is_empty() {
+                [None; 8]
+            } else {
+                self.links(i, addresses.code)?.0
+            };
             let program = item.program;
             let secondary = self.secondary.get(i).copied().flatten();
             let multi_views = self.general_views(i);
@@ -2356,7 +2366,9 @@ impl<'a> Plan<'a> {
             if program.polygon_input() {
                 return Err(invalid("missing or unexpected polygon stream"));
             }
-            vertex_bindings(program, &state)?;
+            if strict_audit() {
+                vertex_bindings(program, &state)?;
+            }
             let texels = self.textures[i]
                 .and_then(TextureInfo::texels)
                 .map(|b| b.prepare())
@@ -2366,8 +2378,6 @@ impl<'a> Plan<'a> {
             {
                 return Err(invalid("buffer sampler and texel source disagree"));
             }
-            let mut vs_stack = [0u32; 64];
-            let mut fs_stack = [0u32; 64];
             let vs_vec;
             let fs_vec;
             let simple_push = state.texel_extent.is_none()
@@ -2497,8 +2507,15 @@ impl<'a> Plan<'a> {
                 ..addresses
             };
             item.triangle
-                .encode_linked_geometry_into(
-                    &mut rec, draw_addrs, features, stages, self.mode, heap_bytes, true,
+                .encode_linked_geometry_into_opt(
+                    &mut rec,
+                    draw_addrs,
+                    features,
+                    stages,
+                    self.mode,
+                    heap_bytes,
+                    true,
+                    i == 0,
                 )
                 .map_err(io::Error::other)?;
             if i == 0 {
@@ -3432,7 +3449,8 @@ impl Device {
             && (plan.draws.len() > 1 || plan.draws[0].program.is_general());
         if direct_fast {
             let lists = plan.packed.unwrap();
-            let mut frag_buf = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
+            let mut frag_buf = [0u8; 576];
+            debug_assert!(plan.fragment_bytes() <= frag_buf.len());
             let mut encode_err: Option<io::Error> = None;
             let addrs = Addresses {
                 geometry: geometry.gpu_va(),

@@ -384,12 +384,10 @@ impl MrtPass<'_> {
         }
         let tile = TileLayout::select(&widths, self.samples)?;
         let count = self.colors.len().max(1) as u32;
-        let mut image = [0; MAX_CLEAR_BYTES];
-        let b = &mut image[..len];
         let layered = if self.samples == Samples::One { 0 } else { 3 };
         let mut zs_flags = 1 << 16;
         let mut z = 0.0;
-        let mut base = 192;
+        let mut depth_store: Option<(Plane, u32)> = None;
         if let Some((surface, depth)) = self.depth {
             let (internal, format, cpp, depth_value, stencil) = match depth {
                 Depth::D16(v) => (0, 1, 2, v, 0),
@@ -405,19 +403,7 @@ impl MrtPass<'_> {
                 let plane = surface.plane(self.extent, cpp, self.samples)?;
                 retain(plane)?;
                 zs_flags = (1 << 21) | (1 << 18) | (internal << 16) | u32::from(stencil);
-                word(
-                    b,
-                    base + 12,
-                    format | (plane.block << 4) | (layered << 8) | (1 << 10),
-                );
-                if let Some((body_offset, _)) = plane.afbc {
-                    double(b, base + 16, plane.gpu);
-                    word(b, base + 24, plane.row);
-                    double(b, base + 32, plane.gpu + u64::from(body_offset));
-                } else {
-                    plane.encode(&mut b[base + 16..base + 32]);
-                }
-                base += 64;
+                depth_store = Some((plane, format));
             } else {
                 // Keep in-tile Z/S buffer and clear values without a ZS/CRC extension.
                 // Z Write Enable must stay clear: without the extension there is
@@ -426,14 +412,9 @@ impl MrtPass<'_> {
                 zs_flags = (internal << 16) | u32::from(stencil);
             }
         }
-        for i in 0..count as usize {
-            let pos = base + i * 64;
+        let mut color_planes: [Option<(Target, Plane, u32)>; MAX_COLORS] = [None; MAX_COLORS];
+        for (i, slot) in color_planes.iter_mut().enumerate().take(count as usize) {
             let Some(rt) = self.colors.get(i).copied().flatten() else {
-                // Use the end of tile memory for an unbound slot, with
-                // all write enables and addresses zero. v7 requires a
-                // nonzero block format even on the depth-only dummy RT.
-                word(b, pos, (1 << 26) | tile.color_bytes);
-                word(b, pos + 4, 1 << 8);
                 continue;
             };
             let (mode, samples) = if rt.resolve {
@@ -448,12 +429,44 @@ impl MrtPass<'_> {
             };
             let plane = rt.surface.plane(self.extent, rt.clear.cpp(), samples)?;
             retain(plane)?;
+            *slot = Some((rt, plane, mode));
+        }
+        // All validation passed; write directly into `out` without a 1 KiB
+        // intermediate stack buffer or extra copy.
+        let samples_at = len - 256;
+        out[..samples_at].fill(0);
+        let mut base = 192;
+        if let Some((plane, format)) = depth_store {
+            word(
+                out,
+                base + 12,
+                format | (plane.block << 4) | (layered << 8) | (1 << 10),
+            );
+            if let Some((body_offset, _)) = plane.afbc {
+                double(out, base + 16, plane.gpu);
+                word(out, base + 24, plane.row);
+                double(out, base + 32, plane.gpu + u64::from(body_offset));
+            } else {
+                plane.encode(&mut out[base + 16..base + 32]);
+            }
+            base += 64;
+        }
+        for (i, entry) in color_planes.iter().enumerate().take(count as usize) {
+            let pos = base + i * 64;
+            let Some((rt, plane, mode)) = *entry else {
+                // Use the end of tile memory for an unbound slot, with
+                // all write enables and addresses zero. v7 requires a
+                // nonzero block format even on the depth-only dummy RT.
+                word(out, pos, (1 << 26) | tile.color_bytes);
+                word(out, pos + 4, 1 << 8);
+                continue;
+            };
             let (internal, format, swizzle, lanes) = rt.clear.fields();
-            word(b, pos, (internal << 26) | tile.offset[i]);
+            word(out, pos, (internal << 26) | tile.offset[i]);
             // Write even clean tiles. Dithering is enabled in the output
             // conversion. The clear values are already in tile precision.
             word(
-                b,
+                out,
                 pos + 4,
                 (1 << 31)
                     | (swizzle << 16)
@@ -464,34 +477,32 @@ impl MrtPass<'_> {
                     | 1,
             );
             if let Some((body_offset, ytr)) = plane.afbc {
-                double(b, pos + 16, plane.gpu);
-                word(b, pos + 24, plane.row);
-                word(b, pos + 28, u32::from(ytr) << 17);
-                double(b, pos + 32, plane.gpu + u64::from(body_offset));
-                word(b, pos + 40, 0);
+                double(out, pos + 16, plane.gpu);
+                word(out, pos + 24, plane.row);
+                word(out, pos + 28, u32::from(ytr) << 17);
+                double(out, pos + 32, plane.gpu + u64::from(body_offset));
+                word(out, pos + 40, 0);
             } else {
-                plane.encode(&mut b[pos + 32..pos + 48]);
+                plane.encode(&mut out[pos + 32..pos + 48]);
             }
             for (lane, packed) in lanes.into_iter().enumerate() {
-                word(b, pos + 48 + lane * 4, packed);
+                word(out, pos + 48 + lane * 4, packed);
             }
         }
         let x = self.extent[0] - 1;
         let y = self.extent[1] - 1;
-        single(JobType::Fragment, b);
-        word(b, 36, (x >> 4) | ((y >> 4) << 16));
+        single(JobType::Fragment, out);
+        word(out, 36, (x >> 4) | ((y >> 4) << 16));
         let tag = 1 | (u64::from(emit_zs) << 1) | (u64::from(count - 1) << 2);
-        double(b, 40, (job_gpu + 64) | tag);
-        let samples_at = len - 256;
-        double(b, 80, job_gpu + samples_at as u64);
-        word(b, 96, x | y << 16);
-        word(b, 104, x | y << 16);
-        word(b, 108, tile.fb_word(count, self.samples));
-        word(b, 112, zs_flags);
-        word(b, 116, z.to_bits());
-        double(b, 120, tiler.unwrap_or(0));
-        b[samples_at..].copy_from_slice(&self.samples.locations());
-        out.copy_from_slice(b);
+        double(out, 40, (job_gpu + 64) | tag);
+        double(out, 80, job_gpu + samples_at as u64);
+        word(out, 96, x | y << 16);
+        word(out, 104, x | y << 16);
+        word(out, 108, tile.fb_word(count, self.samples));
+        word(out, 112, zs_flags);
+        word(out, 116, z.to_bits());
+        double(out, 120, tiler.unwrap_or(0));
+        out[samples_at..].copy_from_slice(self.samples.locations_ref());
         Ok(len)
     }
 }

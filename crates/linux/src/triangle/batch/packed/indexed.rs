@@ -181,16 +181,17 @@ impl<'a> PreparedLists<'a> {
         if draws.is_empty() || draws.len() > max_packed_draws() {
             return Ok(None);
         }
-        let mut counts = [0; MAX_PACKED_DRAWS];
+        let mut counts_stack: [std::mem::MaybeUninit<usize>; MAX_PACKED_DRAWS] =
+            [const { std::mem::MaybeUninit::uninit() }; MAX_PACKED_DRAWS];
         let mut groups_stack: [std::mem::MaybeUninit<Group<'_, 'a>>; MAX_PACKED_DRAWS] =
             [const { std::mem::MaybeUninit::uninit() }; MAX_PACKED_DRAWS];
-        for ((slot, draw), n) in groups_stack.iter_mut().zip(draws).zip(&mut counts) {
+        for ((slot, draw), n) in groups_stack.iter_mut().zip(draws).zip(&mut counts_stack) {
             slot.write(match draw {
                 ListDraw::Arrays(a) => {
                     if !a.valid_shape() {
                         return Err(invalid("inconsistent packed attribute arrays"));
                     }
-                    *n = a.points.len();
+                    n.write(a.points.len());
                     Group::Arrays(a)
                 }
                 ListDraw::Indexed {
@@ -201,12 +202,12 @@ impl<'a> PreparedLists<'a> {
                 } => {
                     if !compatible(program)
                         || Inputs::for_program(program) != Some(Inputs::Four)
-                        || *state != fixed(*state)
+                        || !is_fixed(state)
                         || state.position_w.is_some()
                     {
                         return Ok(None);
                     }
-                    *n = mesh.triangles();
+                    n.write(mesh.triangles());
                     Group::Indexed(Indexed {
                         mesh,
                         program,
@@ -231,11 +232,11 @@ impl<'a> PreparedLists<'a> {
                     if super::super::strict_audit()
                         || !compatible(program)
                         || !ok_prog
-                        || *state != fixed(*state)
+                        || !is_fixed(state)
                     {
                         return Ok(None);
                     }
-                    *n = mesh.triangles();
+                    n.write(mesh.triangles());
                     Group::GeneralMesh(general::GeneralDraw {
                         mesh,
                         program,
@@ -246,20 +247,24 @@ impl<'a> PreparedLists<'a> {
                 }
             });
         }
-        // SAFETY: Group is Copy and the first `draws.len()` entries were initialized above.
-        let groups = unsafe {
-            std::slice::from_raw_parts(groups_stack.as_ptr().cast::<Group<'_, 'a>>(), draws.len())
+        // SAFETY: `Group` and `usize` are Copy and the first `draws.len()` entries were initialized above.
+        let (groups, counts) = unsafe {
+            (
+                std::slice::from_raw_parts(
+                    groups_stack.as_ptr().cast::<Group<'_, 'a>>(),
+                    draws.len(),
+                ),
+                std::slice::from_raw_parts(counts_stack.as_ptr().cast::<usize>(), draws.len()),
+            )
         };
         Ok(
-            pack(size, stride, clear, groups, &counts[..draws.len()], depth)?.map(
-                |(draws, lists)| Self {
-                    draws,
-                    lists,
-                    size,
-                    stride,
-                    depth,
-                },
-            ),
+            pack(size, stride, clear, groups, counts, depth)?.map(|(draws, lists)| Self {
+                draws,
+                lists,
+                size,
+                stride,
+                depth,
+            }),
         )
     }
 }

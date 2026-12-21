@@ -658,6 +658,30 @@ impl Triangle {
         heap_bytes: u32,
         trusted: bool,
     ) -> Result<(), Error> {
+        self.encode_linked_geometry_into_opt(
+            out,
+            a,
+            tiler_features,
+            stages,
+            mode,
+            heap_bytes,
+            trusted,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_linked_geometry_into_opt(
+        &self,
+        out: &mut [u8; GEOMETRY_BYTES],
+        a: Addresses,
+        tiler_features: u64,
+        stages: Stages<'_, '_>,
+        mode: SampleMode,
+        heap_bytes: u32,
+        trusted: bool,
+        encode_tiler: bool,
+    ) -> Result<(), Error> {
         let Stages {
             code,
             fragment_entry,
@@ -689,7 +713,12 @@ impl Triangle {
             validate(a, mode.color_bytes(self)?, code.len() as u64, heap_bytes)?;
         }
         let [w, h] = self.size;
-        out.fill(0);
+        if encode_tiler {
+            out.fill(0);
+        } else {
+            out[..CONTEXT].fill(0);
+            out[VS_PUSH..].fill(0);
+        }
         let b = &mut out[..];
         let addr = |offset: usize| a.geometry + offset as u64;
         single(JobType::Vertex, b);
@@ -770,14 +799,16 @@ impl Triangle {
         for (i, [px, py]) in self.points.into_iter().enumerate() {
             vec4(b, VERTICES + i * 16, [px, py, 0.5, 1.0]);
         }
-        let tiler = Tiler {
-            extent: self.size,
-            samples: mode.samples(),
-            features: tiler_features,
-            heap_gpu: a.heap,
-            heap_bytes,
-        };
-        b[CONTEXT..VS_PUSH].copy_from_slice(&tiler.encode(addr(CONTEXT))?);
+        if encode_tiler {
+            let tiler = Tiler {
+                extent: self.size,
+                samples: mode.samples(),
+                features: tiler_features,
+                heap_gpu: a.heap,
+                heap_bytes,
+            };
+            b[CONTEXT..VS_PUSH].copy_from_slice(&tiler.encode(addr(CONTEXT))?);
+        }
         for (data, storage, pointer, rsd, preload) in [
             (vertex_push, VS_PUSH, 112, VS, 3 << 13),
             (fragment_push, FS_PUSH, 368, FS, 1 << 7),
@@ -1097,4 +1128,63 @@ pub fn bind_general_input_table(
     double(b, 136, gpu + table as u64);
     b[VS + 12..VS + 14].copy_from_slice(&(count as u16).to_le_bytes());
     Ok(())
+}
+
+#[cfg(test)]
+mod opt_tests {
+    use super::*;
+
+    #[test]
+    fn encode_linked_geometry_without_tiler_matches_outside_context() {
+        let tri = Triangle {
+            size: [128, 96],
+            stride: 512,
+            points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+            color: [10, 20, 30, 255],
+            clear: [0; 4],
+        };
+        let addrs = Addresses {
+            geometry: 0x0200_0000,
+            fragment: 0x0300_0000,
+            code: 0x0400_0000,
+            heap: 0x0500_0000,
+            target: 0x0600_0000,
+        };
+        let code = [0u8; 256];
+        let vpush = [1u32, 2, 3, 4, 5, 6];
+        let fpush = [7u32, 8];
+        let mk = || Stages {
+            code: &code,
+            fragment_entry: 128,
+            vertex_push: &vpush,
+            fragment_push: &fpush,
+            varying: true,
+        };
+        let mut full = [0xAAu8; GEOMETRY_BYTES];
+        let mut no_tiler = [0xAAu8; GEOMETRY_BYTES];
+        tri.encode_linked_geometry_into(
+            &mut full,
+            addrs,
+            0x209,
+            mk(),
+            SampleMode::Single,
+            HEAP_BYTES,
+            true,
+        )
+        .unwrap();
+        tri.encode_linked_geometry_into_opt(
+            &mut no_tiler,
+            addrs,
+            0x209,
+            mk(),
+            SampleMode::Single,
+            HEAP_BYTES,
+            true,
+            false,
+        )
+        .unwrap();
+        assert_eq!(&no_tiler[..CONTEXT], &full[..CONTEXT]);
+        assert_eq!(&no_tiler[VS_PUSH..], &full[VS_PUSH..]);
+        assert!(no_tiler[CONTEXT..VS_PUSH].iter().all(|&b| b == 0xAA));
+    }
 }
