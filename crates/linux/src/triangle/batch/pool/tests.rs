@@ -589,18 +589,47 @@ fn fast_pool_keeps_alternating_programs_cached_without_thrashing() {
         fast.data.iter().map(|e| e.bo.size()).sum::<u64>()
     );
     assert_eq!(
-        fast.heap_bytes,
-        fast.heaps.iter().map(|e| e.bo.size()).sum::<u64>()
-    );
-    assert_eq!(
         fast.code_bytes,
         fast.code.iter().map(|e| e.bo.size()).sum::<u64>()
     );
     drop(fast);
+    let sh = pool.shared_heaps.as_ref().unwrap().lock().unwrap();
+    assert_eq!(sh.bytes, sh.heaps.iter().map(|e| e.bo.size()).sum::<u64>());
+    drop(sh);
     assert!(pool.purge());
     let fast = pool.fast.as_ref().unwrap().lock().unwrap();
     assert_eq!(
         (fast.data_bytes, fast.heap_bytes, fast.code_bytes),
         (0, 0, 0)
     );
+    drop(fast);
+    let sh = pool.shared_heaps.as_ref().unwrap().lock().unwrap();
+    assert_eq!((sh.bytes, sh.heaps.len()), (0, 0));
+}
+
+#[test]
+fn sibling_pools_share_warm_heaps() {
+    let root = BatchPool::new().with_fast_cache();
+    let lane_a = root.fork_sibling();
+    let lane_b = root.fork_sibling();
+    let d_base = fixture();
+    let d_a = d_base.with_batch_pool(&lane_a);
+    let d_b = d_base.with_batch_pool(&lane_b);
+    let program = crate::triangle::sampled::program().unwrap();
+    let draws = crate::triangle::sampled::quad(&program);
+    let plan = Plan::new(&draws).unwrap();
+    let mut id = 200;
+    let mut alloc = |bytes, kind| {
+        id += 1;
+        Ok(Buffer::batch_fixture(&d_a, id, kind, bytes))
+    };
+    let s1 = acquire(&d_a, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let heap_a = s1.heap.handle();
+    let (f1, done1) = batch_retirement(&d_a, &pins(&s1), vec![]);
+    store(s1, &f1);
+    done1(Status::Success);
+
+    // Sibling lane B must immediately reuse lane A's retired heap BO.
+    let s2 = acquire(&d_b, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert_eq!(s2.heap.handle(), heap_a);
 }

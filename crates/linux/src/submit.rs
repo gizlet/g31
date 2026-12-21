@@ -27,6 +27,29 @@ pub(super) use staged::{Continuation, resume_graphics};
 pub(crate) use streams::SINGLE;
 pub use streams::StreamPermit;
 
+pub type SubmittedHook = fn(&Fence, usize);
+
+std::thread_local! {
+    static SUBMITTED_HOOK: std::cell::Cell<Option<(SubmittedHook, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Register a one-shot thread-local callback invoked as soon as the paired
+/// `PANFROST_SUBMIT(FS)` returns (and after `mark_crc_submitted` when CRC is
+/// bound), before retire enqueue, pool publish, and plan drops.
+pub fn set_submitted_hook(hook: Option<(SubmittedHook, usize)>) {
+    let _ = SUBMITTED_HOOK.try_with(|c| c.set(hook));
+}
+
+#[inline]
+pub(super) fn run_submitted_hook(fence: &Fence) {
+    let _ = SUBMITTED_HOOK.try_with(|c| {
+        if let Some((f, arg)) = c.take() {
+            f(fence, arg);
+        }
+    });
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stage {
     VertexTiler,
@@ -2089,6 +2112,24 @@ impl Device {
         vt_waits: &[&Fence],
         fs_waits: &[&Fence],
     ) -> io::Result<Fence> {
+        self.submit_graphics_pair_waits_opt(
+            vt_jc, vt_handles, fs_jc, fs_handles, buffers, samples, vt_waits, fs_waits, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_graphics_pair_waits_opt(
+        &self,
+        vt_jc: u64,
+        vt_handles: &[u32],
+        fs_jc: u64,
+        fs_handles: &[u32],
+        buffers: Vec<Buffer>,
+        samples: SampleReads,
+        vt_waits: &[&Fence],
+        fs_waits: &[&Fence],
+        defer_submitted_hook: bool,
+    ) -> io::Result<Fence> {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
@@ -2190,6 +2231,9 @@ impl Device {
         let mut heap_locks = Vec::new();
         if buffers.len() <= stack_locks.len() {
             for (slot, bo) in stack_locks.iter_mut().zip(&buffers) {
+                if bo.is_heap() {
+                    continue;
+                }
                 match bo.lock() {
                     Ok(g) => *slot = Some(g),
                     Err(e) => {
@@ -2204,6 +2248,9 @@ impl Device {
                 .try_reserve_exact(buffers.len())
                 .map_err(io::Error::other)?;
             for bo in &buffers {
+                if bo.is_heap() {
+                    continue;
+                }
                 match bo.lock() {
                     Ok(g) => heap_locks.push(g),
                     Err(e) => {
@@ -2281,6 +2328,9 @@ impl Device {
         self.0.slot_gate.finish(fence.clone());
         drop(gate_dep);
         drop((stack_locks, heap_locks));
+        if !defer_submitted_hook {
+            run_submitted_hook(&fence);
+        }
         // Offload sync_file export (DRM_IOCTL_SYNCOBJ_HANDLE_TO_FD) to the
         // g31-retire background thread; Pending::advance() exports it before polling.
         let file = None;

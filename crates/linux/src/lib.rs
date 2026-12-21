@@ -46,7 +46,7 @@ pub use image::VectorKernel;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
 pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge};
 pub use records::robust::RobustProgram;
-pub use submit::{Fence, Stage, Status, StreamPermit};
+pub use submit::{Fence, Stage, Status, StreamPermit, SubmittedHook, set_submitted_hook};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
     BatchDraw, BatchPool, DirectBuf, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,

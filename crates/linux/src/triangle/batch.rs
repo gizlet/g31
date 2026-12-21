@@ -3579,6 +3579,14 @@ impl Device {
                     added_mesh = true;
                 }
             }
+            if added_mesh {
+                fs_buffers.sort_unstable_by_key(Buffer::handle);
+            }
+            // Upload fragment FBD before blocking on deferred waits when CRC
+            // cannot patch it, overlapping the WC write with the previous lane.
+            if crc_key.is_none() {
+                fragment.write(0, &frag_buf[..plan.fragment_bytes()])?;
+            }
             let deferred_waits = match plan.fs_wait_fn {
                 Some(resolve) => resolve()?,
                 None => Vec::new(),
@@ -3602,12 +3610,13 @@ impl Device {
                     },
                 )
                 .map_err(io::Error::other)?;
+                fragment.write(0, &frag_buf[..plan.fragment_bytes()])?;
                 Some((bo, depth_key))
             } else {
                 dst.invalidate_crc();
                 None
             };
-            fragment.write(0, &frag_buf[..plan.fragment_bytes()])?;
+            let mut added_crc = false;
             if let Some((crc_bo, _)) = &crc_binding {
                 let ch = crc_bo.handle();
                 if fs_vec.is_empty() {
@@ -3628,10 +3637,10 @@ impl Device {
                 }
                 if !fs_buffers.iter().any(|b| b.handle() == ch) {
                     fs_buffers.push(crc_bo.clone());
-                    added_mesh = true;
+                    added_crc = true;
                 }
             }
-            if added_mesh {
+            if added_crc {
                 fs_buffers.sort_unstable_by_key(Buffer::handle);
             }
             let fs_handles: &[u32] = if fs_vec.is_empty() {
@@ -3652,7 +3661,7 @@ impl Device {
                 Vec::with_capacity(plan.fs_waits.len() + deferred_waits.len());
             fs_waits.extend_from_slice(plan.fs_waits);
             fs_waits.extend(deferred_waits.iter());
-            let finish = self.submit_graphics_pair_waits(
+            let finish = self.submit_graphics_pair_waits_opt(
                 geometry.gpu_va(),
                 vt_slice,
                 fragment.gpu_va(),
@@ -3661,10 +3670,12 @@ impl Device {
                 samples,
                 inputs,
                 &fs_waits,
+                crc_binding.is_some(),
             )?;
             drop(deferred_guard);
             if let Some((_, depth_key)) = &crc_binding {
                 dst.mark_crc_submitted(Some(*depth_key), &finish);
+                crate::submit::run_submitted_hook(&finish);
             }
             cache.publish(&geometry, &fragment, code, heap, &finish);
             return Ok(super::Submitted {
@@ -3737,69 +3748,15 @@ impl Device {
                     geometry.write(image.aux_base as u64, &image.aux)?;
                 }
             }
-            let mut prefetched_waits = if let Some(resolve) = plan.fs_wait_fn {
-                Some(resolve()?)
-            } else {
-                None
-            };
-            let crc_binding = if let Some(depth_key) = crc_key {
-                let head = plan.draws[0].triangle;
-                let (bo, row_stride, read) =
-                    dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
-                g31_bifrost::apply_crc(
-                    &mut image.fragment[..plan.fragment_bytes()],
-                    head.size,
-                    g31_bifrost::Color::Rgba8(head.clear),
-                    g31_bifrost::Crc {
-                        gpu: bo.gpu_va(),
-                        row_stride,
-                        bytes: bo.size(),
-                        read,
-                    },
-                )
-                .map_err(io::Error::other)?;
-                Some((bo, depth_key))
-            } else {
-                dst.invalidate_crc();
-                None
-            };
-            fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
-            let samples = {
-                let dg = plan
-                    .deferred_owned
-                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                SampleReads::acquire_except_extra(
-                    &plan.sampled_planes,
-                    plan.owned_writes,
-                    dg.as_deref().map_or(&[][..], Vec::as_slice),
-                )?
-            };
-            let claims = plan.queries.begin()?;
-            let mut waits = Vec::new();
-            let inputs = if plan.queries.buffers().len() != 0 {
-                claims.dependencies(inputs, &mut waits)?;
-                &waits
-            } else {
-                inputs
-            };
-            let markers = plan
-                .packed
-                .filter(|lists| lists.trace)
-                .map(|lists| packed::trace::Markers::begin(self, lists, inputs))
-                .transpose()?;
-            let dependency = markers.as_ref().map(|t| [t.start.fence()]);
-            let inputs = dependency.as_ref().map_or(inputs, |f| &f[..]);
-
-            // Fast paired JS1 + JS0 path: when there are no external input
-            // fences, timestamp markers, occlusion queries, MRT, or trace
-            // scopes, submit JS1 -> JS0 under one BO lock pass and retire
-            // both on a single JS0 sync_file completion.
-            if markers.is_none()
-                && inputs.len() <= 4
+            if crc_key.is_none() {
+                fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
+            }
+            let can_pair_early = inputs.len() <= 4
                 && plan.queries.buffers().len() == 0
+                && plan.packed.is_none_or(|lists| !lists.trace)
                 && plan.mrt.is_none_or(|m| m.polygons.sources.is_empty())
-                && self.1.trace.is_none()
-            {
+                && self.1.trace.is_none();
+            if can_pair_early {
                 let mut vt_handles_stack = [geometry.handle(), code.handle(), heap.handle()];
                 vt_handles_stack.sort_unstable();
                 let mut vt_len = 1usize;
@@ -3854,9 +3811,6 @@ impl Device {
                 if let Some(z) = depth {
                     fs_buffers.push(z.clone());
                 }
-                if let Some((crc_bo, _)) = &crc_binding {
-                    fs_buffers.push(crc_bo.clone());
-                }
                 if let Some(mrt) = plan.mrt {
                     for &extra in &mrt.extra {
                         fs_buffers.push(extra.clone());
@@ -3868,20 +3822,16 @@ impl Device {
                 fs_buffers.sort_unstable_by_key(Buffer::handle);
                 fs_buffers.dedup_by_key(|b| b.handle());
                 let mut fs_stack = [0u32; 16];
-                let fs_vec;
-                let fs_handles: &[u32] = if fs_buffers.len() <= fs_stack.len() {
+                let mut fs_vec: Vec<u32> = Vec::new();
+                let mut fs_len = 0usize;
+                if fs_buffers.len() <= fs_stack.len() {
                     for (slot, bo) in fs_stack.iter_mut().zip(&fs_buffers) {
                         *slot = bo.handle();
                     }
-                    &fs_stack[..fs_buffers.len()]
+                    fs_len = fs_buffers.len();
                 } else {
                     fs_vec = fs_buffers.iter().map(Buffer::handle).collect::<Vec<_>>();
-                    &fs_vec
-                };
-                // Keep static mesh BOs alive until the pair retires without
-                // passing them in JS0's ioctl bo_handles (JS1 already binds
-                // them; omitting them from JS0 avoids redundant kernel
-                // dma_resv fences on static mesh arenas).
+                }
                 let mut last_fs_mesh_h = 0u32;
                 let mut added_mesh = false;
                 for (bo, _) in mesh_slices.iter().flatten() {
@@ -3898,18 +3848,76 @@ impl Device {
                 if added_mesh {
                     fs_buffers.sort_unstable_by_key(Buffer::handle);
                 }
-                let deferred_waits = match prefetched_waits.take() {
-                    Some(w) => w,
-                    None => match plan.fs_wait_fn {
-                        Some(resolve) => resolve()?,
-                        None => Vec::new(),
-                    },
+                // Resolve deferred waits only after all BO/handle/FBD prep is done.
+                let deferred_waits = match plan.fs_wait_fn {
+                    Some(resolve) => resolve()?,
+                    None => Vec::new(),
+                };
+                let crc_binding = if let Some(depth_key) = crc_key {
+                    let head = plan.draws[0].triangle;
+                    let (bo, row_stride, read) =
+                        dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
+                    g31_bifrost::apply_crc(
+                        &mut image.fragment[..plan.fragment_bytes()],
+                        head.size,
+                        g31_bifrost::Color::Rgba8(head.clear),
+                        g31_bifrost::Crc {
+                            gpu: bo.gpu_va(),
+                            row_stride,
+                            bytes: bo.size(),
+                            read,
+                        },
+                    )
+                    .map_err(io::Error::other)?;
+                    fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
+                    Some((bo, depth_key))
+                } else {
+                    dst.invalidate_crc();
+                    None
+                };
+                if let Some((crc_bo, _)) = &crc_binding {
+                    let ch = crc_bo.handle();
+                    if fs_vec.is_empty() {
+                        if !fs_stack[..fs_len].contains(&ch) {
+                            if fs_len < fs_stack.len() {
+                                fs_stack[fs_len] = ch;
+                                fs_len += 1;
+                                fs_stack[..fs_len].sort_unstable();
+                            } else {
+                                fs_vec.extend_from_slice(&fs_stack[..fs_len]);
+                                fs_vec.push(ch);
+                                fs_vec.sort_unstable();
+                            }
+                        }
+                    } else if !fs_vec.contains(&ch) {
+                        fs_vec.push(ch);
+                        fs_vec.sort_unstable();
+                    }
+                    if !fs_buffers.iter().any(|b| b.handle() == ch) {
+                        fs_buffers.push(crc_bo.clone());
+                        fs_buffers.sort_unstable_by_key(Buffer::handle);
+                    }
+                }
+                let fs_handles: &[u32] = if fs_vec.is_empty() {
+                    &fs_stack[..fs_len]
+                } else {
+                    &fs_vec
+                };
+                let samples = {
+                    let dg = plan
+                        .deferred_owned
+                        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                    SampleReads::acquire_except_extra(
+                        &plan.sampled_planes,
+                        plan.owned_writes,
+                        dg.as_deref().map_or(&[][..], Vec::as_slice),
+                    )?
                 };
                 let mut fs_waits: Vec<&Fence> =
                     Vec::with_capacity(plan.fs_waits.len() + deferred_waits.len());
                 fs_waits.extend_from_slice(plan.fs_waits);
                 fs_waits.extend(deferred_waits.iter());
-                let finish = self.submit_graphics_pair_waits(
+                let finish = self.submit_graphics_pair_waits_opt(
                     geometry.gpu_va(),
                     vt_slice,
                     fragment.gpu_va(),
@@ -3918,9 +3926,11 @@ impl Device {
                     samples,
                     inputs,
                     &fs_waits,
+                    crc_binding.is_some(),
                 )?;
                 if let Some((_, depth_key)) = &crc_binding {
                     dst.mark_crc_submitted(Some(*depth_key), &finish);
+                    crate::submit::run_submitted_hook(&finish);
                 }
                 let baked = if cache.has_fast()
                     && plan.tls.is_none()
@@ -3937,66 +3947,75 @@ impl Device {
                     let draw = &plan.draws[0];
                     let mut vs_buf = [0u32; 64];
                     let mut fs_buf = [0u32; 64];
-                    if let (Ok(vs_len), Ok(fs_len)) = (
-                        draw.program.push_into(
+                    let push_ok = draw
+                        .program
+                        .push_into(
                             ShaderStage::Vertex,
                             draw.triangle.size,
                             draw.uniforms,
                             &mut vs_buf,
-                        ),
-                        draw.program.push_into(
-                            ShaderStage::Fragment,
-                            draw.triangle.size,
-                            draw.uniforms,
-                            &mut fs_buf,
-                        ),
-                    ) {
-                        let idvs = use_idvs(
-                            draw.program,
-                            plan.states[0].cull_front || plan.states[0].cull_back,
-                        ) && layout.idvs_aligned();
-                        let rec = &image.draws[0];
-                        Some(pool::BakedSnapshot {
+                        )
+                        .ok()
+                        .zip(
+                            draw.program
+                                .push_into(
+                                    ShaderStage::Fragment,
+                                    draw.triangle.size,
+                                    draw.uniforms,
+                                    &mut fs_buf,
+                                )
+                                .ok(),
+                        );
+                    push_ok.map(|(vs_w, fs_w)| {
+                        let d0 = &image.draws[0];
+                        let is_idvs =
+                            ((d0[16] >> 1) & 0x7f) == g31_bifrost::JobType::IndexedVertex as u8;
+                        let mut clean_hdr0 = [0u8; 32];
+                        let mut clean_hdr1 = [0u8; 32];
+                        let mut clean_ctx = [0u8; 256];
+                        clean_hdr0.copy_from_slice(&d0[..32]);
+                        clean_hdr1
+                            .copy_from_slice(&d0[triangle::TILER_JOB..triangle::TILER_JOB + 32]);
+                        clean_ctx.copy_from_slice(&d0[triangle::CONTEXT..triangle::VS_PUSH]);
+                        let mut vth = [0u32; 3];
+                        let vtl = vt_slice.len().min(3);
+                        vth[..vtl].copy_from_slice(&vt_slice[..vtl]);
+                        pool::BakedSnapshot {
                             key: pool::BakedKey {
                                 program_id: draw.program.id(),
-                                mesh_ptr: std::sync::Arc::as_ptr(shared) as *const u8 as usize,
+                                mesh_ptr: shared.as_ptr() as usize,
                                 mesh_len: shared.len(),
                                 size: draw.triangle.size,
                                 stride: draw.triangle.stride,
-                                has_depth: plan.depth.is_some(),
-                                fpk: self.1.forward_pixels,
-                                idvs,
-                                state: packed::fixed(plan.states[0]),
+                                has_depth: depth.is_some(),
+                                fpk: plan.forward_pixels(0)
+                                    != g31_bifrost::raster::ForwardPixels::Disabled,
+                                idvs: is_idvs,
+                                state: plan.states[0],
                             },
                             mesh_keep: std::sync::Arc::downgrade(shared),
-                            clean_hdr0: rec[0..32].try_into().unwrap(),
-                            clean_hdr1: rec[triangle::TILER_JOB..triangle::TILER_JOB + 32]
-                                .try_into()
-                                .unwrap(),
-                            clean_ctx: rec[triangle::CONTEXT..triangle::CONTEXT + 256]
-                                .try_into()
-                                .unwrap(),
-                            vs_push_words: vs_len,
-                            fs_push_words: fs_len,
+                            clean_hdr0,
+                            clean_hdr1,
+                            clean_ctx,
+                            vs_push_words: vs_w,
+                            fs_push_words: fs_w,
                             fragment_bytes: plan.fragment_bytes(),
-                            geometry_min: size,
-                            vt_handles: vt_handles_stack,
-                            vt_len,
-                        })
-                    } else {
-                        None
-                    }
+                            geometry_min: (GEOMETRY_BYTES + layout.bytes()) as u32,
+                            vt_handles: vth,
+                            vt_len: vtl,
+                        }
+                    })
                 } else {
                     None
                 };
-                if let Some(snap) = baked {
+                if let Some(snapshot) = baked {
                     cache.publish_baked(
                         geometry.clone(),
                         fragment.clone(),
                         code,
                         heap,
                         &finish,
-                        snap,
+                        snapshot,
                     );
                 } else {
                     cache.publish(&geometry, &fragment, code, heap, &finish);
@@ -4007,6 +4026,58 @@ impl Device {
                     finish,
                 });
             }
+            let mut prefetched_waits = if let Some(resolve) = plan.fs_wait_fn {
+                Some(resolve()?)
+            } else {
+                None
+            };
+            let crc_binding = if let Some(depth_key) = crc_key {
+                let head = plan.draws[0].triangle;
+                let (bo, row_stride, read) =
+                    dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
+                g31_bifrost::apply_crc(
+                    &mut image.fragment[..plan.fragment_bytes()],
+                    head.size,
+                    g31_bifrost::Color::Rgba8(head.clear),
+                    g31_bifrost::Crc {
+                        gpu: bo.gpu_va(),
+                        row_stride,
+                        bytes: bo.size(),
+                        read,
+                    },
+                )
+                .map_err(io::Error::other)?;
+                fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
+                Some((bo, depth_key))
+            } else {
+                dst.invalidate_crc();
+                None
+            };
+            let samples = {
+                let dg = plan
+                    .deferred_owned
+                    .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+                SampleReads::acquire_except_extra(
+                    &plan.sampled_planes,
+                    plan.owned_writes,
+                    dg.as_deref().map_or(&[][..], Vec::as_slice),
+                )?
+            };
+            let claims = plan.queries.begin()?;
+            let mut waits = Vec::new();
+            let inputs = if plan.queries.buffers().len() != 0 {
+                claims.dependencies(inputs, &mut waits)?;
+                &waits
+            } else {
+                inputs
+            };
+            let markers = plan
+                .packed
+                .filter(|lists| lists.trace)
+                .map(|lists| packed::trace::Markers::begin(self, lists, inputs))
+                .transpose()?;
+            let dependency = markers.as_ref().map(|t| [t.start.fence()]);
+            let inputs = dependency.as_ref().map_or(inputs, |f| &f[..]);
 
             // JS1 (Vertex/Tiler): never include fragment-only textures so
             // Panfrost kernel implicit DMA_RESV_USAGE_WRITE fences on shared

@@ -38,6 +38,10 @@ pub struct BatchPool {
     slots: Arc<Mutex<[Option<Entry>; 2]>>,
     fast: Option<Arc<Mutex<FastCache>>>,
     tls_ring: Arc<Mutex<Option<tls::Ring>>>,
+    /// Shared across `fork_sibling()` worker lanes so warm `PANFROST_BO_HEAP`
+    /// BOs are reused by any lane instead of triggering per-lane cold-heap
+    /// `SlotGate::drain()` + GPU MMU fault storms.
+    shared_heaps: Option<Arc<Mutex<SharedHeaps>>>,
     mesh: MeshMode,
     ordered: bool,
     sparse_upload: bool,
@@ -52,6 +56,16 @@ const FAST_DATA_SLOTS: usize = 64;
 const FAST_CODE_SLOTS: usize = 32;
 const FAST_HEAP_SLOTS: usize = 32;
 const FAST_BAKED_SLOTS: usize = 6;
+/// Once this many warm heaps of a matching size are already active in flight
+/// across sibling lanes, wait briefly on the oldest warm heap instead of
+/// allocating a cold heap (which forces a full `SlotGate::drain()` + MMU fault).
+const MAX_SHARED_WARM_HEAPS: usize = 8;
+
+#[derive(Default)]
+struct SharedHeaps {
+    heaps: Vec<RetiredBo>,
+    bytes: u64,
+}
 
 struct RetiredBo {
     bo: Buffer,
@@ -153,6 +167,94 @@ fn hash_ids(ids: &[u64]) -> u64 {
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
     h
+}
+
+impl SharedHeaps {
+    fn pop_or_wait(
+        shared: &Mutex<Self>,
+        d: &Device,
+        needed: u32,
+        max_bytes: u32,
+        target: u32,
+    ) -> Option<RetiredBo> {
+        let wait_fence = {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let g = &mut *guard;
+            if let Some(hit) =
+                FastCache::pop_bo(&mut g.heaps, &mut g.bytes, d, needed, max_bytes, target)
+            {
+                return Some(hit);
+            }
+            let mut active_warm = 0usize;
+            let mut oldest: Option<Fence> = None;
+            for item in &g.heaps {
+                let sz = item.bo.size();
+                if item.bo.file_id() == d.id()
+                    && sz >= u64::from(needed)
+                    && sz <= u64::from(max_bytes)
+                    && item.bo.is_heap_warm()
+                    && item.finish.status() == Status::Active
+                {
+                    active_warm += 1;
+                    if oldest.is_none() {
+                        oldest = Some(item.finish.clone());
+                    }
+                }
+            }
+            if active_warm >= MAX_SHARED_WARM_HEAPS {
+                oldest
+            } else {
+                None
+            }
+        };
+        if let Some(fence) = wait_fence
+            && fence.wait(std::time::Duration::from_millis(50)).is_ok()
+        {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let g = &mut *guard;
+            return FastCache::pop_bo(&mut g.heaps, &mut g.bytes, d, needed, max_bytes, target);
+        }
+        None
+    }
+
+    fn insert(shared: &Mutex<Self>, heap: Buffer, finish: Fence) {
+        let mut dropped = Vec::new();
+        {
+            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+            let g = &mut *guard;
+            FastCache::push_data(
+                &mut g.heaps,
+                &mut g.bytes,
+                heap,
+                finish,
+                FAST_HEAP_SLOTS,
+                FAST_HEAP_BUDGET,
+                &mut dropped,
+            );
+        }
+        if let Some(first) = dropped.first() {
+            let dev = first.owner_device();
+            let _fault_guard = dev
+                .0
+                .heap_fault_gate
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            drop(dropped);
+        }
+    }
+
+    fn purge(shared: &Mutex<Self>) -> bool {
+        let h = {
+            let Ok(mut guard) = shared.try_lock() else {
+                return false;
+            };
+            guard.bytes = 0;
+            std::mem::take(&mut guard.heaps)
+        };
+        let had = !h.is_empty();
+        drop(h);
+        had
+    }
 }
 
 impl FastCache {
@@ -261,6 +363,7 @@ impl FastCache {
     #[allow(clippy::too_many_arguments)]
     fn take_scratch(
         cache: &Mutex<Self>,
+        shared_heaps: Option<&Mutex<SharedHeaps>>,
         d: &Device,
         geom_needed: u32,
         geom_exact: u32,
@@ -301,16 +404,23 @@ impl FastCache {
             );
             let code =
                 Self::take_code_locked(g, d, code_len, source, program_id, program_ids, code_hash);
-            let heap = Self::pop_bo(
-                &mut g.heaps,
-                &mut g.heap_bytes,
-                d,
-                heap_needed,
-                heap_max,
-                heap_target,
-            );
+            let heap = if shared_heaps.is_none() {
+                Self::pop_bo(
+                    &mut g.heaps,
+                    &mut g.heap_bytes,
+                    d,
+                    heap_needed,
+                    heap_max,
+                    heap_target,
+                )
+            } else {
+                None
+            };
             (geom, frag, code, heap)
         };
+        if let Some(sh) = shared_heaps {
+            heap_cand = SharedHeaps::pop_or_wait(sh, d, heap_needed, heap_max, heap_target);
+        }
 
         let mut geometry = None;
         let mut fragment = None;
@@ -414,8 +524,14 @@ impl FastCache {
                 guard.data.push(item);
             }
             if let Some(item) = return_heap {
-                guard.heap_bytes += item.bo.size();
-                guard.heaps.push(item);
+                if let Some(sh) = shared_heaps {
+                    let mut shg = sh.lock().unwrap_or_else(|e| e.into_inner());
+                    shg.bytes += item.bo.size();
+                    shg.heaps.push(item);
+                } else {
+                    guard.heap_bytes += item.bo.size();
+                    guard.heaps.push(item);
+                }
             }
             if let Some(item) = return_code {
                 guard.code_bytes += item.bo.size();
@@ -456,11 +572,18 @@ impl FastCache {
         None
     }
 
-    fn take_heap(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
+    fn take_heap(
+        cache: &Mutex<Self>,
+        shared_heaps: Option<&Mutex<SharedHeaps>>,
+        d: &Device,
+        needed: u32,
+    ) -> Option<Buffer> {
         let max_bytes = needed.saturating_mul(2);
         let page = d.info().page_size;
         let exact = needed.max(page).next_multiple_of(page);
-        let mut item = {
+        let mut item = if let Some(sh) = shared_heaps {
+            SharedHeaps::pop_or_wait(sh, d, needed, max_bytes, exact)?
+        } else {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             let g = &mut *guard;
             Self::pop_bo(&mut g.heaps, &mut g.heap_bytes, d, needed, max_bytes, exact)?
@@ -475,9 +598,15 @@ impl FastCache {
             return Some(item.bo);
         }
         if !d.is_lost() && item.finish.belongs_to(d) && !item.bo.is_imported() {
-            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            guard.heap_bytes += item.bo.size();
-            guard.heaps.push(item);
+            if let Some(sh) = shared_heaps {
+                let mut guard = sh.lock().unwrap_or_else(|e| e.into_inner());
+                guard.bytes += item.bo.size();
+                guard.heaps.push(item);
+            } else {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.heap_bytes += item.bo.size();
+                guard.heaps.push(item);
+            }
         }
         None
     }
@@ -632,6 +761,7 @@ impl FastCache {
     #[allow(clippy::too_many_arguments)]
     fn insert(
         cache: &Mutex<Self>,
+        shared_heaps: Option<&Mutex<SharedHeaps>>,
         geometry: Buffer,
         fragment: Buffer,
         code: Buffer,
@@ -643,6 +773,7 @@ impl FastCache {
         finish: &Fence,
     ) {
         let mut dropped = Vec::new();
+        let mut shared_heap_to_push = None;
         {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             let g = &mut *guard;
@@ -664,15 +795,19 @@ impl FastCache {
                 FAST_DATA_BUDGET,
                 &mut dropped,
             );
-            Self::push_data(
-                &mut g.heaps,
-                &mut g.heap_bytes,
-                heap,
-                finish.clone(),
-                FAST_HEAP_SLOTS,
-                FAST_HEAP_BUDGET,
-                &mut dropped,
-            );
+            if shared_heaps.is_some() {
+                shared_heap_to_push = Some(heap);
+            } else {
+                Self::push_data(
+                    &mut g.heaps,
+                    &mut g.heap_bytes,
+                    heap,
+                    finish.clone(),
+                    FAST_HEAP_SLOTS,
+                    FAST_HEAP_BUDGET,
+                    &mut dropped,
+                );
+            }
             if let Some(existing) = g.code.iter_mut().find(|e| e.bo.handle() == code.handle()) {
                 existing.finish = finish.clone();
             } else if code.size() <= FAST_CODE_BUDGET
@@ -703,6 +838,11 @@ impl FastCache {
                     }
                 }
             }
+        }
+        if let Some(sh) = shared_heaps
+            && let Some(heap) = shared_heap_to_push
+        {
+            SharedHeaps::insert(sh, heap, finish.clone());
         }
         if let Some(first) = dropped.first() {
             let dev = first.owner_device();
@@ -748,6 +888,7 @@ impl BatchPool {
             slots: Arc::default(),
             fast: self.fast.as_ref().map(|_| Arc::default()),
             tls_ring: Arc::clone(&self.tls_ring),
+            shared_heaps: self.shared_heaps.clone(),
             mesh: self.mesh,
             ordered: self.ordered,
             sparse_upload: self.sparse_upload,
@@ -776,6 +917,7 @@ impl BatchPool {
     /// Enable the multi-slot bucketed BO and heap cache (used by release GL contexts).
     pub fn with_fast_cache(mut self) -> Self {
         self.fast = Some(Arc::new(Mutex::new(FastCache::default())));
+        self.shared_heaps = Some(Arc::new(Mutex::new(SharedHeaps::default())));
         self
     }
 
@@ -938,7 +1080,9 @@ impl Device {
             Some((bo, exact)) => (bo, exact),
             None => (self.allocate(code_len as u32, MemoryKind::Code)?, false),
         };
-        let heap = match fast.and_then(|f| FastCache::take_heap(f, self, heap_bytes)) {
+        let shared_heaps = self.1.pool.as_ref().and_then(|p| p.shared_heaps.as_deref());
+        let heap = match fast.and_then(|f| FastCache::take_heap(f, shared_heaps, self, heap_bytes))
+        {
             Some(bo) => bo,
             None => self.allocate(heap_bytes, MemoryKind::TilerHeap)?,
         };
@@ -1271,6 +1415,7 @@ impl Device {
         if let Some(fast) = fast {
             FastCache::insert(
                 fast,
+                self.1.pool.as_ref().and_then(|p| p.shared_heaps.as_deref()),
                 geometry,
                 fragment,
                 code,
@@ -1497,7 +1642,9 @@ impl Device {
             Some((bo, exact)) => (bo, exact),
             None => (self.allocate(code_end as u32, MemoryKind::Code)?, false),
         };
-        let heap = match fast.and_then(|f| FastCache::take_heap(f, self, heap_bytes)) {
+        let shared_heaps = self.1.pool.as_ref().and_then(|p| p.shared_heaps.as_deref());
+        let heap = match fast.and_then(|f| FastCache::take_heap(f, shared_heaps, self, heap_bytes))
+        {
             Some(bo) => bo,
             None => self.allocate(heap_bytes, MemoryKind::TilerHeap)?,
         };
@@ -1990,6 +2137,7 @@ impl Device {
         if let Some(fast) = fast {
             FastCache::insert(
                 fast,
+                self.1.pool.as_ref().and_then(|p| p.shared_heaps.as_deref()),
                 geometry,
                 fragment,
                 code,
@@ -2426,13 +2574,14 @@ impl BatchPool {
 
     fn purge(&self) -> bool {
         let fast_purged = self.fast.as_deref().is_some_and(FastCache::purge);
+        let heaps_purged = self.shared_heaps.as_deref().is_some_and(SharedHeaps::purge);
         let old = {
             let Ok(mut slots) = self.slots.try_lock() else {
-                return fast_purged;
+                return fast_purged || heaps_purged;
             };
             std::mem::take(&mut *slots)
         };
-        fast_purged || old.iter().any(Option::is_some)
+        fast_purged || heaps_purged || old.iter().any(Option::is_some)
     }
 }
 
@@ -2544,6 +2693,7 @@ impl Cache<'_> {
             if let Some(fast) = &pool.fast {
                 FastCache::insert(
                     fast,
+                    pool.shared_heaps.as_deref(),
                     geometry.clone(),
                     fragment.clone(),
                     code,
@@ -2757,6 +2907,7 @@ fn checkout_with<'a>(
         };
         let pick = FastCache::take_scratch(
             fast,
+            pool.shared_heaps.as_deref(),
             device,
             sizes.geometry,
             geom_alloc,
