@@ -299,9 +299,19 @@ impl Prepared {
             _charge: self._charge.clone(),
         })
     }
+
+    /// Share the prepared GPU descriptor with a second draw in the same pass.
+    /// The original `Prepared` entry retains all `ImageRead` pins for the pass.
+    pub(super) fn clone_in_pass(&self) -> Self {
+        Self {
+            image: self.image.clone(),
+            _read: std::array::from_fn(|_| None),
+            _charge: self._charge.clone(),
+        }
+    }
 }
 impl Sample {
-    pub(super) fn same_host_key(&self, other: &Self) -> bool {
+    pub(super) fn same_single_key(&self, other: &Self) -> bool {
         self.utiled == other.utiled
             && self.texels == other.texels
             && self.sampler == other.sampler
@@ -311,7 +321,9 @@ impl Sample {
             && self.array.is_none()
             && other.array.is_none()
             && Arc::ptr_eq(&self.level, &other.level)
-            && self.level.source.buffer().is_none()
+    }
+    pub(super) fn same_host_key(&self, other: &Self) -> bool {
+        self.same_single_key(other) && self.level.source.buffer().is_none()
     }
     // A materialized external image can also look like an owned level.
     // Compare each Arc with the original texture while still holding its

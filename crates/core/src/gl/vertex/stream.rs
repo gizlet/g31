@@ -635,10 +635,28 @@ impl Layout {
             } else {
                 (&FULL_TRI_PTS, &FULL_TRI_UV, 1)
             };
-        let mut arrays = Vec::new();
-        arrays
-            .try_reserve_exact(packets.len() + extra)
-            .map_err(|_| OUT_OF_MEMORY)?;
+        const INLINE_DRAWS: usize = 16;
+        let cap = packets.len() + extra;
+        let mut stack_arrays: [std::mem::MaybeUninit<g31_linux::ListDraw<'a>>; INLINE_DRAWS] =
+            [const { std::mem::MaybeUninit::uninit() }; INLINE_DRAWS];
+        let mut stack_len = 0usize;
+        let mut heap_arrays = Vec::new();
+        let use_stack = cap <= INLINE_DRAWS;
+        if !use_stack {
+            heap_arrays
+                .try_reserve_exact(cap)
+                .map_err(|_| OUT_OF_MEMORY)?;
+        }
+        macro_rules! push_draw {
+            ($draw:expr) => {
+                if use_stack {
+                    stack_arrays[stack_len].write($draw);
+                    stack_len += 1;
+                } else {
+                    heap_arrays.push($draw);
+                }
+            };
+        }
         if let Some(color_view) = preload.color {
             let (points, uv) = preload
                 .color_geometry
@@ -646,7 +664,7 @@ impl Layout {
                     (&g.points[..], &g.uv[..])
                 });
             let program = g31_linux::color_preload_program().map_err(|_| INVALID_OPERATION)?;
-            arrays.push(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+            push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
                 program,
                 uniforms: &[],
                 texture: Some(color_view),
@@ -688,7 +706,7 @@ impl Layout {
                         },
                     )
                 };
-                arrays.push(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+                push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
                     program,
                     uniforms: &[],
                     texture: Some(depth_view),
@@ -713,7 +731,7 @@ impl Layout {
                 if c.index != idx {
                     break;
                 }
-                arrays.push(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+                push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
                     program: clear_program.unwrap(),
                     uniforms: &c.rgba,
                     texture: None,
@@ -733,7 +751,7 @@ impl Layout {
                 state.uv = None;
                 state.colors = None;
                 state.position_z = None;
-                arrays.push(g31_linux::ListDraw::GeneralMesh {
+                push_draw!(g31_linux::ListDraw::GeneralMesh {
                     mesh: &gm.mesh,
                     program: &packet.state.program,
                     uniforms: &packet.state.values,
@@ -754,7 +772,7 @@ impl Layout {
                 if image.is_some() {
                     return Err(INVALID_OPERATION);
                 }
-                arrays.push(g31_linux::ListDraw::Indexed {
+                push_draw!(g31_linux::ListDraw::Indexed {
                     mesh: &indexed.mesh,
                     program: &packet.state.program,
                     uniforms: &packet.state.values,
@@ -762,7 +780,7 @@ impl Layout {
                 });
                 continue;
             }
-            arrays.push(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+            push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
                 program: &packet.state.program,
                 uniforms: &packet.state.values,
                 texture: image.as_ref().map(|t| &t.image),
@@ -776,7 +794,7 @@ impl Layout {
             }));
         }
         for c in &clear_ops[clear_cursor..] {
-            arrays.push(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+            push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
                 program: clear_program.unwrap(),
                 uniforms: &c.rgba,
                 texture: None,
@@ -789,14 +807,26 @@ impl Layout {
                 extra: None,
             }));
         }
-        g31_linux::PreparedLists::prepare_draws(size, stride, clear, &arrays, self.attached)
-            .map_err(|e| {
+        let draws: &[g31_linux::ListDraw<'a>] = if use_stack {
+            // SAFETY: `ListDraw` is Copy (no Drop) and the first `stack_len` slots are initialized.
+            unsafe {
+                std::slice::from_raw_parts(
+                    stack_arrays.as_ptr().cast::<g31_linux::ListDraw<'a>>(),
+                    stack_len,
+                )
+            }
+        } else {
+            &heap_arrays
+        };
+        g31_linux::PreparedLists::prepare_draws(size, stride, clear, draws, self.attached).map_err(
+            |e| {
                 if e.kind() == io::ErrorKind::OutOfMemory {
                     OUT_OF_MEMORY
                 } else {
                     INVALID_OPERATION
                 }
-            })
+            },
+        )
     }
 
     pub(super) fn commands<'a>(

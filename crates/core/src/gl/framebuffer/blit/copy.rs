@@ -108,33 +108,34 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
     if vertex::lost(c) {
         return Err(LOST);
     }
-    let select = |c: &Binding| {
-        // SAFETY: the vendor pins the current read image across this call.
-        let side = unsafe { Side::select(&c.frames, READ, target) }?;
-        Plan::new(c, req, select_source(c, side)?)
-    };
-    let mut plan = select(c)?;
-    if plan.empty() {
-        return Ok(());
-    }
     // Fast zero-wait coalescing GPU blit quad path for offscreen RGBA8
     // `glCopyTexSubImage2D` (e.g. PPSSPP bloom / framebuffer-to-texture copies).
+    // Check before building `Plan` so steady-state copies avoid constructing
+    // and immediately dropping an unused plan and relocking both textures.
     if !cfg!(any(test, debug_assertions))
         && req.sub
         && req.target == TEXTURE_2D
         && c.frames.read != 0
+        && c.frames.read_color()
+        && req.rect[0] >= 0
+        && req.rect[1] >= 0
+        && req.rect[2] > 0
+        && req.rect[3] > 0
+        && req.dst[0] >= 0
+        && req.dst[1] >= 0
         && let Ok(f) = c.frames.frame(READ)
+        && f.status() == COMPLETE
         && f.samples() == 0
         && let Some(Attachment::Texture(src_slot, sl)) = f.read_attachment()
         && let Some((src_size, src_fmt)) = texture::info(src_slot, *sl)
         && matches!(src_fmt, RGBA8 | 0x1908)
+        && i64::from(req.rect[0]) + i64::from(req.rect[2]) <= i64::from(src_size[0])
+        && i64::from(req.rect[1]) + i64::from(req.rect[3]) <= i64::from(src_size[1])
         && let Ok(dst_slot) = c.textures.active(TEXTURE_2D)
         && let Some((dst_size, dst_fmt)) = texture::info(dst_slot, req.level)
         && matches!(dst_fmt, RGBA8 | 0x1908)
-        && req.rect[0] >= 0
-        && req.rect[1] >= 0
-        && i64::from(req.rect[0]) + i64::from(req.rect[2]) <= i64::from(src_size[0])
-        && i64::from(req.rect[1]) + i64::from(req.rect[3]) <= i64::from(src_size[1])
+        && i64::from(req.dst[0]) + i64::from(req.rect[2]) <= i64::from(dst_size[0])
+        && i64::from(req.dst[1]) + i64::from(req.rect[3]) <= i64::from(dst_size[1])
     {
         let src_slot = src_slot.clone();
         let sl = *sl;
@@ -155,13 +156,20 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
             mask: COLOR,
             filter: 0x2600,
         };
-        if let Some(area) = Region::clip(copy_req, src_size, dst_size, false, false, None) {
-            drop(plan);
-            if try_enqueue_tex_copy(c, &src_slot, sl, &dst_slot, req.level, dst_size, area)? {
-                return Ok(());
-            }
-            plan = select(c)?;
+        if let Some(area) = Region::clip(copy_req, src_size, dst_size, false, false, None)
+            && try_enqueue_tex_copy(c, &src_slot, sl, &dst_slot, req.level, dst_size, area)?
+        {
+            return Ok(());
         }
+    }
+    let select = |c: &Binding| {
+        // SAFETY: the vendor pins the current read image across this call.
+        let side = unsafe { Side::select(&c.frames, READ, target) }?;
+        Plan::new(c, req, select_source(c, side)?)
+    };
+    let mut plan = select(c)?;
+    if plan.empty() {
+        return Ok(());
     }
     // Direct core callers can still have a prior render-to-texture
     // writer even when the current draw framebuffer is clean.

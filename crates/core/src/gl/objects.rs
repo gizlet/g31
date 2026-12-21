@@ -706,6 +706,8 @@ impl Drop for FeedbackHold {
         }
     }
 }
+static PROGRAM_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Objects {
     fn name(&mut self) -> Result<u32> {
         if self.sweep_pending.swap(false, Ordering::AcqRel) {
@@ -876,6 +878,7 @@ impl Objects {
         if p != 0 {
             self.program(p)?;
             self.programs.get_mut(&p).unwrap().deleted = true;
+            PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.collect(p)
         }
         Ok(())
@@ -1098,6 +1101,7 @@ pub struct Binding {
     pub client: Client,
     pub(super) patch_vertices: u32,
     bound: Option<(u32, Installed)>,
+    bound_epoch: u64,
 }
 static VALUES_POOL: std::sync::LazyLock<Mutex<Vec<Vec<f32>>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
@@ -1189,6 +1193,7 @@ impl Binding {
             client,
             objects,
             bound: None,
+            bound_epoch: 0,
         }
     }
     pub fn current(&self) -> u32 {
@@ -1256,6 +1261,7 @@ impl Binding {
             };
             let link = table.programs.get_mut(&name).unwrap();
             link.validated = false;
+            let epoch = PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             match result {
                 Ok(bin) => {
                     link.feedback_separate = link.feedback.separate;
@@ -1263,7 +1269,8 @@ impl Binding {
                     link.log.clear();
                     link.executable = Some(binary.clone());
                     if self.current() == name {
-                        self.bound = Some((name, binary))
+                        self.bound = Some((name, binary));
+                        self.bound_epoch = epoch;
                     }
                 }
                 Err(message) => {
@@ -1357,13 +1364,16 @@ impl Binding {
                 }));
                 link.log.clear();
                 link.executable = Some(binary.clone());
+                let epoch = PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                 if self.current() == name {
-                    self.bound = Some((name, binary))
+                    self.bound = Some((name, binary));
+                    self.bound_epoch = epoch;
                 }
             }
             Err(message) => {
                 link.log = message;
-                link.executable = None
+                link.executable = None;
+                PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
         }
         Ok(())
@@ -1371,6 +1381,13 @@ impl Binding {
     pub fn use_program(&mut self, p: u32) -> Result<()> {
         if self.inputs.feedback_running() {
             return Err(INVALID_OPERATION);
+        }
+        let epoch = PROGRAM_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if p != 0
+            && self.bound_epoch == epoch
+            && self.bound.as_ref().is_some_and(|(old, _)| *old == p)
+        {
+            return Ok(());
         }
         let mut table = lock(&self.objects);
         let new = if p == 0 {
@@ -1394,6 +1411,7 @@ impl Binding {
             table.programs.get_mut(&old).unwrap().installed -= 1;
             table.collect(old);
         }
+        self.bound_epoch = PROGRAM_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         Ok(())
     }
     pub fn uniform(&self, location: i32, values: &[f32]) -> Result<()> {

@@ -114,7 +114,25 @@ enum WorkerState {
     Failed,
 }
 
+const WORKER_BUILDING: u8 = 0;
+const WORKER_SUBMITTED: u8 = 1;
+const WORKER_PARKED: u8 = 2;
+const WORKER_FAILED: u8 = 3;
+
+impl WorkerState {
+    fn tag(&self) -> u8 {
+        match self {
+            Self::Building => WORKER_BUILDING,
+            Self::Submitted { .. } => WORKER_SUBMITTED,
+            Self::Parked => WORKER_PARKED,
+            Self::Failed => WORKER_FAILED,
+        }
+    }
+}
+
 pub(crate) struct WorkerSlot {
+    tag: std::sync::atomic::AtomicU8,
+    waiters: std::sync::atomic::AtomicU8,
     state: Mutex<WorkerState>,
     wake: std::sync::Condvar,
 }
@@ -122,21 +140,31 @@ pub(crate) struct WorkerSlot {
 impl WorkerSlot {
     fn new() -> Arc<Self> {
         Arc::new(Self {
+            tag: std::sync::atomic::AtomicU8::new(WORKER_BUILDING),
+            waiters: std::sync::atomic::AtomicU8::new(0),
             state: Mutex::new(WorkerState::Building),
             wake: std::sync::Condvar::new(),
         })
     }
 
+    #[inline]
     fn parked(&self) -> bool {
-        matches!(
-            *self.state.lock().unwrap_or_else(|e| e.into_inner()),
-            WorkerState::Parked
-        )
+        self.tag.load(std::sync::atomic::Ordering::Acquire) == WORKER_PARKED
     }
     pub(super) fn wait_submitted(&self) -> Option<g31_linux::Fence> {
+        let tag = self.tag.load(std::sync::atomic::Ordering::Acquire);
+        if tag == WORKER_PARKED || tag == WORKER_FAILED {
+            return None;
+        }
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(*state, WorkerState::Building) {
-            state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+        if matches!(*state, WorkerState::Building) {
+            self.waiters
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            while matches!(*state, WorkerState::Building) {
+                state = self.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            self.waiters
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         match &*state {
             WorkerState::Submitted { fence } => Some(fence.clone()),
@@ -145,11 +173,17 @@ impl WorkerSlot {
     }
 
     pub(super) fn poll_submitted(&self) -> Option<Option<g31_linux::Fence>> {
-        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        match &*state {
-            WorkerState::Building | WorkerState::Parked => None,
-            WorkerState::Submitted { fence } => Some(Some(fence.clone())),
-            WorkerState::Failed => Some(None),
+        match self.tag.load(std::sync::atomic::Ordering::Acquire) {
+            WORKER_BUILDING | WORKER_PARKED => None,
+            WORKER_FAILED => Some(None),
+            _ => {
+                let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                match &*state {
+                    WorkerState::Building | WorkerState::Parked => None,
+                    WorkerState::Submitted { fence } => Some(Some(fence.clone())),
+                    WorkerState::Failed => Some(None),
+                }
+            }
         }
     }
 
@@ -159,16 +193,24 @@ impl WorkerSlot {
     ) -> Option<Option<g31_linux::Fence>> {
         let start = std::time::Instant::now();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        while matches!(*state, WorkerState::Building) {
-            let rem = timeout.saturating_sub(start.elapsed());
-            if rem.is_zero() {
-                return None;
+        if matches!(*state, WorkerState::Building) {
+            self.waiters
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            while matches!(*state, WorkerState::Building) {
+                let rem = timeout.saturating_sub(start.elapsed());
+                if rem.is_zero() {
+                    self.waiters
+                        .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+                state = self
+                    .wake
+                    .wait_timeout(state, rem)
+                    .unwrap_or_else(|e| e.into_inner())
+                    .0;
             }
-            state = self
-                .wake
-                .wait_timeout(state, rem)
-                .unwrap_or_else(|e| e.into_inner())
-                .0;
+            self.waiters
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
         }
         match &*state {
             WorkerState::Submitted { fence } => Some(Some(fence.clone())),
@@ -177,10 +219,15 @@ impl WorkerSlot {
     }
 
     fn finish(&self, next: WorkerState) {
+        let tag = next.tag();
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         *state = next;
+        self.tag.store(tag, std::sync::atomic::Ordering::Release);
+        let notify = self.waiters.load(std::sync::atomic::Ordering::Relaxed) != 0;
         drop(state);
-        self.wake.notify_all();
+        if notify {
+            self.wake.notify_all();
+        }
     }
 }
 
@@ -212,8 +259,7 @@ struct FboWork {
     fs_waits: Vec<WaitSource>,
     server_waits: Vec<g31_linux::Fence>,
     worker_slot: Arc<WorkerSlot>,
-    done: Box<dyn FnOnce(bool) + Send>,
-    caller_cpu: i32,
+    done: gpu_draw::Completion,
     lane: usize,
 }
 
@@ -241,9 +287,7 @@ struct MrtWork {
     fs_waits: Vec<WaitSource>,
     server_waits: Vec<g31_linux::Fence>,
     worker_slot: Arc<WorkerSlot>,
-    done: Box<dyn FnOnce(bool) + Send>,
-    caller_cpu: i32,
-    lane: usize,
+    done: gpu_draw::Completion,
 }
 
 type DeferredRead = (WriteSlot, Vec<g31_linux::Buffer>, Vec<u64>);
@@ -252,17 +296,6 @@ enum WorkerMsg {
     Submit(Box<FboWork>),
     SubmitMrt(Box<MrtWork>),
     DropPackets(Vec<Packet>),
-}
-
-#[cfg(target_os = "linux")]
-fn current_cpu() -> i32 {
-    // SAFETY: standard glibc/Linux sched_getcpu syscall wrapper.
-    unsafe { libc::sched_getcpu() }
-}
-
-#[cfg(not(target_os = "linux"))]
-fn current_cpu() -> i32 {
-    -1
 }
 
 static PENDING_POOL: std::sync::Mutex<Vec<Vec<Packet>>> = std::sync::Mutex::new(Vec::new());
@@ -308,62 +341,6 @@ fn put_rasters_buf(mut v: Vec<g31_linux::RasterState>) {
             pool.push(v);
         }
     }
-}
-
-#[cfg(target_os = "linux")]
-fn ensure_worker_off_cpu(avoid_cpu: i32, last_avoid: &mut i32, _lane: usize, allowed: &[usize]) {
-    if avoid_cpu < 0 || allowed.len() < 2 {
-        return;
-    }
-    let me = current_cpu();
-    if avoid_cpu == *last_avoid && me != avoid_cpu {
-        return;
-    }
-    // Allow all CPUs in `allowed` except the GL main thread's current CPU so
-    // the scheduler keeps workers off the GL thread without starving a worker
-    // behind another busy thread (e.g. an emulator thread) on a 1-CPU pin.
-    // SAFETY: stack cpu_set_t populated from valid CPUs in initial affinity.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        let mut any = false;
-        for &c in allowed {
-            if c as i32 != avoid_cpu {
-                libc::CPU_SET(c, &mut set);
-                any = true;
-            }
-        }
-        if any {
-            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-            *last_avoid = avoid_cpu;
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn initial_allowed_cpus() -> Vec<usize> {
-    let mut cpus = Vec::new();
-    // SAFETY: standard Linux sched_getaffinity on stack cpu_set_t.
-    unsafe {
-        let mut mask: libc::cpu_set_t = std::mem::zeroed();
-        if libc::sched_getaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &mut mask) == 0 {
-            for cpu in 0..libc::CPU_SETSIZE as usize {
-                if libc::CPU_ISSET(cpu, &mask) {
-                    cpus.push(cpu);
-                }
-            }
-        }
-    }
-    cpus
-}
-
-#[cfg(not(target_os = "linux"))]
-fn initial_allowed_cpus() -> Vec<usize> {
-    Vec::new()
-}
-
-#[cfg(not(target_os = "linux"))]
-fn ensure_worker_off_cpu(_avoid_cpu: i32, _last_avoid: &mut i32, _lane: usize, _allowed: &[usize]) {
 }
 
 pub(super) fn offload_drop(pending: Vec<Packet>) {
@@ -416,18 +393,16 @@ fn execute_fbo_work(
     if images.try_reserve_exact(work.pending.len()).is_err() {
         return Err(());
     }
-    let mut last_host: Option<(&super::super::texture::Sample, usize)> = None;
+    let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
     for packet in &work.pending {
         if packet.state.second_texture.is_none()
             && packet.state.extra_textures.is_empty()
             && let Some(s) = packet.state.texture.as_ref()
-            && let Some((prev_s, prev_idx)) = last_host
-            && s.same_host_key(prev_s)
-            && let Some(cloned) = images[prev_idx]
-                .as_ref()
-                .and_then(super::super::texture::Prepared::clone_host)
+            && let Some((prev_s, prev_idx)) = last_single
+            && s.same_single_key(prev_s)
+            && let Some(prev_prep) = images[prev_idx].as_ref()
         {
-            images.push(Some(cloned));
+            images.push(Some(prev_prep.clone_in_pass()));
             continue;
         }
         let prep = packet
@@ -449,9 +424,8 @@ fn execute_fbo_work(
             && packet.state.extra_textures.is_empty()
             && let Some(s) = packet.state.texture.as_ref()
             && prep.is_some()
-            && s.host_snapshot()
         {
-            last_host = Some((s, images.len()));
+            last_single = Some((s, images.len()));
         }
         images.push(prep);
     }
@@ -542,15 +516,41 @@ fn execute_fbo_work(
         .then(|| work.device.with_forward_pixel_kill());
     let dev = forward.as_ref().unwrap_or(&work.device);
     let pooled = dev.with_batch_pool(&work.pool);
-    let mut ready_waits: Vec<&g31_linux::Fence> = Vec::with_capacity(work.fs_waits.len());
+    let mut ready_stack: [std::mem::MaybeUninit<&g31_linux::Fence>; 8] =
+        [const { std::mem::MaybeUninit::uninit() }; 8];
+    let mut ready_stack_len = 0usize;
+    let mut ready_heap: Vec<&g31_linux::Fence> = Vec::new();
     let mut has_pending = false;
     for w in &work.fs_waits {
         if let Some(f) = w.as_ready() {
-            ready_waits.push(f);
+            if ready_heap.is_empty() && ready_stack_len < ready_stack.len() {
+                ready_stack[ready_stack_len].write(f);
+                ready_stack_len += 1;
+            } else {
+                if ready_heap.is_empty() {
+                    ready_heap.reserve(work.fs_waits.len());
+                    for slot in &ready_stack[..ready_stack_len] {
+                        // SAFETY: slots `..ready_stack_len` were initialized above.
+                        ready_heap.push(unsafe { slot.assume_init() });
+                    }
+                }
+                ready_heap.push(f);
+            }
         } else {
             has_pending = true;
         }
     }
+    let ready_waits: &[&g31_linux::Fence] = if ready_heap.is_empty() {
+        // SAFETY: `&Fence` is Copy and slots `..ready_stack_len` are initialized.
+        unsafe {
+            std::slice::from_raw_parts(
+                ready_stack.as_ptr().cast::<&g31_linux::Fence>(),
+                ready_stack_len,
+            )
+        }
+    } else {
+        &ready_heap
+    };
     let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
         let mut out = Vec::new();
         for w in &work.fs_waits {
@@ -621,14 +621,31 @@ fn execute_fbo_work(
     let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
         (has_pending || work.deferred_war.is_some() || has_deferred_reads)
             .then_some(&resolve_waits as _);
-    let server_refs: Vec<&g31_linux::Fence> = work.server_waits.iter().collect();
+    let mut server_stack: [std::mem::MaybeUninit<&g31_linux::Fence>; 4] =
+        [const { std::mem::MaybeUninit::uninit() }; 4];
+    let mut server_heap: Vec<&g31_linux::Fence> = Vec::new();
+    let server_refs: &[&g31_linux::Fence] = if work.server_waits.len() <= server_stack.len() {
+        for (slot, f) in server_stack.iter_mut().zip(&work.server_waits) {
+            slot.write(f);
+        }
+        // SAFETY: `&Fence` is Copy and the first `work.server_waits.len()` slots are initialized.
+        unsafe {
+            std::slice::from_raw_parts(
+                server_stack.as_ptr().cast::<&g31_linux::Fence>(),
+                work.server_waits.len(),
+            )
+        }
+    } else {
+        server_heap.extend(work.server_waits.iter());
+        &server_heap
+    };
     let submit_res = pooled.submit_lists_deferred_waits_opts(
         batch,
         target,
         u64::from(work.dst.offset),
         ds,
-        &server_refs,
-        &ready_waits,
+        server_refs,
+        ready_waits,
         wait_fn,
         owned_writes,
         has_deferred_reads.then_some(&work.deferred_read_owned),
@@ -678,18 +695,16 @@ fn execute_mrt_work(
     if images.try_reserve_exact(work.pending.len()).is_err() {
         return Err(());
     }
-    let mut last_host: Option<(&super::super::texture::Sample, usize)> = None;
+    let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
     for packet in &work.pending {
         if packet.state.second_texture.is_none()
             && packet.state.extra_textures.is_empty()
             && let Some(s) = packet.state.texture.as_ref()
-            && let Some((prev_s, prev_idx)) = last_host
-            && s.same_host_key(prev_s)
-            && let Some(cloned) = images[prev_idx]
-                .as_ref()
-                .and_then(super::super::texture::Prepared::clone_host)
+            && let Some((prev_s, prev_idx)) = last_single
+            && s.same_single_key(prev_s)
+            && let Some(prev_prep) = images[prev_idx].as_ref()
         {
-            images.push(Some(cloned));
+            images.push(Some(prev_prep.clone_in_pass()));
             continue;
         }
         let prep = packet
@@ -711,9 +726,8 @@ fn execute_mrt_work(
             && packet.state.extra_textures.is_empty()
             && let Some(s) = packet.state.texture.as_ref()
             && prep.is_some()
-            && s.host_snapshot()
         {
-            last_host = Some((s, images.len()));
+            last_single = Some((s, images.len()));
         }
         images.push(prep);
     }
@@ -748,15 +762,41 @@ fn execute_mrt_work(
         })
     });
     let pooled = work.device.with_batch_pool(&work.pool);
-    let mut ready_waits: Vec<&g31_linux::Fence> = Vec::with_capacity(work.fs_waits.len());
+    let mut ready_stack: [std::mem::MaybeUninit<&g31_linux::Fence>; 8] =
+        [const { std::mem::MaybeUninit::uninit() }; 8];
+    let mut ready_stack_len = 0usize;
+    let mut ready_heap: Vec<&g31_linux::Fence> = Vec::new();
     let mut has_pending = false;
     for w in &work.fs_waits {
         if let Some(f) = w.as_ready() {
-            ready_waits.push(f);
+            if ready_heap.is_empty() && ready_stack_len < ready_stack.len() {
+                ready_stack[ready_stack_len].write(f);
+                ready_stack_len += 1;
+            } else {
+                if ready_heap.is_empty() {
+                    ready_heap.reserve(work.fs_waits.len());
+                    for slot in &ready_stack[..ready_stack_len] {
+                        // SAFETY: slots `..ready_stack_len` were initialized above.
+                        ready_heap.push(unsafe { slot.assume_init() });
+                    }
+                }
+                ready_heap.push(f);
+            }
         } else {
             has_pending = true;
         }
     }
+    let ready_waits: &[&g31_linux::Fence] = if ready_heap.is_empty() {
+        // SAFETY: `&Fence` is Copy and slots `..ready_stack_len` are initialized.
+        unsafe {
+            std::slice::from_raw_parts(
+                ready_stack.as_ptr().cast::<&g31_linux::Fence>(),
+                ready_stack_len,
+            )
+        }
+    } else {
+        &ready_heap
+    };
     let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
         let mut out = Vec::new();
         for w in &work.fs_waits {
@@ -841,7 +881,7 @@ fn execute_mrt_work(
         dst.samples,
         &server_refs,
         &[],
-        &ready_waits,
+        ready_waits,
         wait_fn,
         owned_writes,
         has_deferred_reads.then_some(&work.deferred_read_owned),
@@ -867,8 +907,6 @@ fn execute_mrt_work(
 
 fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
     let (tx, rx) = std::sync::mpsc::channel::<WorkerMsg>();
-    let allowed = initial_allowed_cpus();
-    let _init_avoid = current_cpu();
     let name = match lane {
         0 => "g31-submit",
         1 => "g31-submit-s1",
@@ -878,47 +916,14 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            #[cfg(target_os = "linux")]
-            if allowed.len() >= 2 {
-                // SAFETY: valid CPUs from initial process affinity mask.
-                unsafe {
-                    let mut set: libc::cpu_set_t = std::mem::zeroed();
-                    libc::CPU_ZERO(&mut set);
-                    let mut any = false;
-                    for &c in &allowed {
-                        if c as i32 != _init_avoid {
-                            libc::CPU_SET(c, &mut set);
-                            any = true;
-                        }
-                    }
-                    if any {
-                        let _ = libc::sched_setaffinity(
-                            0,
-                            std::mem::size_of::<libc::cpu_set_t>(),
-                            &set,
-                        );
-                    }
-                }
-            }
-            let mut last_avoid = _init_avoid;
             loop {
-                let mut got = None;
-                for _ in 0..128 {
-                    match rx.try_recv() {
-                        Ok(m) => {
-                            got = Some(m);
-                            break;
-                        }
-                        Err(std::sync::mpsc::TryRecvError::Empty) => std::hint::spin_loop(),
-                        Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
-                    }
-                }
-                let msg = match got {
-                    Some(m) => m,
-                    None => match rx.recv() {
+                let msg = match rx.try_recv() {
+                    Ok(m) => m,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => match rx.recv() {
                         Ok(m) => m,
                         Err(_) => return,
                     },
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => return,
                 };
                 let work = match msg {
                     WorkerMsg::DropPackets(packets) => {
@@ -927,12 +932,6 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     }
                     WorkerMsg::SubmitMrt(work) => {
                         let work = *work;
-                        ensure_worker_off_cpu(
-                            work.caller_cpu,
-                            &mut last_avoid,
-                            work.lane,
-                            &allowed,
-                        );
                         match execute_mrt_work(&work) {
                             Ok((fence, reads)) => {
                                 let MrtWork {
@@ -958,7 +957,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                         release_write_slot(s, ok);
                                     }
                                     drop(reads);
-                                    done(ok);
+                                    done.complete(ok);
                                 });
                                 worker_slot.finish(WorkerState::Submitted { fence: pass_fence });
                                 put_pending_buf(pending);
@@ -977,7 +976,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                     release_write_slot(s, false);
                                 }
                                 worker_slot.finish(WorkerState::Failed);
-                                done(false);
+                                done.complete(false);
                                 put_pending_buf(pending);
                             }
                         }
@@ -985,7 +984,6 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     }
                     WorkerMsg::Submit(work) => *work,
                 };
-                ensure_worker_off_cpu(work.caller_cpu, &mut last_avoid, work.lane, &allowed);
                 match execute_fbo_work(&work) {
                     Ok((fence, reads)) => {
                         let FboWork {
@@ -1012,7 +1010,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                 release_write_slot(s, ok);
                             }
                             drop(reads);
-                            done(ok);
+                            done.complete(ok);
                         });
                         worker_slot.finish(WorkerState::Submitted { fence: pass_fence });
                         put_pending_buf(pending);
@@ -1033,7 +1031,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                             release_write_slot(s, false);
                         }
                         worker_slot.finish(WorkerState::Failed);
-                        done(false);
+                        done.complete(false);
                         put_pending_buf(pending);
                         put_rasters_buf(rasters);
                     }
@@ -1788,23 +1786,21 @@ impl Queue {
         Some(ch)
     }
 
-    /// True if a single downstream reader pass currently holds all of `next`'s
-    /// color and depth leases in `extra_held`, with any earlier producer already
-    /// chained into it, so the next write pass can chain JS0 (WAR) via `fs_wait`.
-    fn can_chain_war(&self, next: Outputs, next_extra: &[u64]) -> bool {
+    /// Returns the index of the single downstream reader pass currently holding
+    /// `next`'s color/depth leases in `extra_held` (with any earlier producer
+    /// already chained into it) so the next write pass can WAR-chain via `fs_wait`.
+    fn find_war_holder(&self, next: Outputs, next_extra: &[u64]) -> Option<usize> {
         let mut holder_idx = None;
         for (idx, p) in self.0.iter().enumerate() {
-            let Some(o) = p.outputs else {
-                return false;
-            };
+            let o = p.outputs?;
             if o.file != next.file {
-                return false;
+                return None;
             }
             if p.reads.contains(&next.color)
                 || next.depth.is_some_and(|d| p.reads.contains(&d))
                 || next_extra.iter().any(|id| p.reads.contains(id))
             {
-                return false;
+                return None;
             }
             let holds_any = p.extra_held.contains(&next.color)
                 || next.depth.is_some_and(|d| p.extra_held.contains(&d))
@@ -1815,23 +1811,25 @@ impl Queue {
                     || p.held_slot.is_none()
                     || !p.outputs_independent(next, next_extra)
                 {
-                    return false;
+                    return None;
                 }
                 holder_idx = Some(idx);
             }
         }
-        let Some(h) = holder_idx else {
-            return false;
-        };
+        let h = holder_idx?;
         for (idx, p) in self.0.iter().enumerate() {
             if idx == h || (idx < h && p.leases_transferred) {
                 continue;
             }
             if !p.outputs_independent(next, next_extra) {
-                return false;
+                return None;
             }
         }
-        true
+        Some(h)
+    }
+
+    fn can_chain_war(&self, next: Outputs, next_extra: &[u64]) -> bool {
+        self.find_war_holder(next, next_extra).is_some()
     }
 
     fn defer_war_chain(
@@ -1839,14 +1837,17 @@ impl Queue {
         next: Outputs,
         next_extra: &[u64],
     ) -> Option<(WriteSlot, WaitSource)> {
-        if !self.can_chain_war(next, next_extra) {
-            return None;
-        }
-        let holder = self.0.iter_mut().find(|p| {
-            p.extra_held.contains(&next.color)
-                || next.depth.is_some_and(|d| p.extra_held.contains(&d))
-                || next_extra.iter().any(|id| p.extra_held.contains(id))
-        })?;
+        let idx = self.find_war_holder(next, next_extra)?;
+        self.defer_war_chain_at(idx, next, next_extra)
+    }
+
+    fn defer_war_chain_at(
+        &mut self,
+        idx: usize,
+        next: Outputs,
+        next_extra: &[u64],
+    ) -> Option<(WriteSlot, WaitSource)> {
+        let holder = self.0.get_mut(idx)?;
         if holder.fence.is_some() {
             return None;
         }
@@ -1866,14 +1867,18 @@ impl Queue {
         next_extra: &[u64],
         targets: &[&g31_linux::Buffer],
     ) -> Option<ChainedWrite> {
-        if !self.can_chain_war(next, next_extra) {
-            return None;
-        }
-        let holder = self.0.iter_mut().find(|p| {
-            p.extra_held.contains(&next.color)
-                || next.depth.is_some_and(|d| p.extra_held.contains(&d))
-                || next_extra.iter().any(|id| p.extra_held.contains(id))
-        })?;
+        let idx = self.find_war_holder(next, next_extra)?;
+        self.steal_war_chain_at(idx, next, next_extra, targets)
+    }
+
+    fn steal_war_chain_at(
+        &mut self,
+        idx: usize,
+        next: Outputs,
+        next_extra: &[u64],
+        targets: &[&g31_linux::Buffer],
+    ) -> Option<ChainedWrite> {
+        let holder = self.0.get_mut(idx)?;
         // Ensure a worker-offloaded reader has finished acquiring textures and
         // submitting its GPU ioctl before we take ownership of its held leases.
         let fence = match &holder.fence {
@@ -2473,34 +2478,50 @@ pub(in crate::gl) fn submit_switch(
                 return -1;
             }
             chained = c.inputs.detached.steal_chain(out, &extra_outputs);
-        } else if c.inputs.detached.can_chain_war(out, &extra_outputs) {
-            if c.inputs.detached.needs_drain(cap, MAX_CHAINED_INFLIGHT) && advance(c, 1).is_err() {
-                return -1;
-            }
-            if let Some((src_slot, ws)) = c.inputs.detached.defer_war_chain(out, &extra_outputs) {
-                let target_owned: Vec<g31_linux::Buffer> = colors
-                    .iter()
-                    .flatten()
-                    .map(|p| p.buffer.clone())
-                    .chain(
-                        (!elide_zs)
-                            .then_some(depth)
-                            .flatten()
-                            .map(|z| z.buffer.clone()),
-                    )
-                    .collect();
-                chained = Some(ChainedWrite::new_war_deferred(src_slot, target_owned, ws));
-            } else {
-                let target_bufs: Vec<&g31_linux::Buffer> = colors
-                    .iter()
-                    .flatten()
-                    .map(|p| &p.buffer)
-                    .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
-                    .collect();
-                chained = c
+        } else if let Some(mut holder_idx) = c.inputs.detached.find_war_holder(out, &extra_outputs)
+        {
+            if c.inputs.detached.needs_drain(cap, MAX_CHAINED_INFLIGHT) {
+                if advance(c, 1).is_err() {
+                    return -1;
+                }
+                holder_idx = c
                     .inputs
                     .detached
-                    .steal_war_chain(out, &extra_outputs, &target_bufs);
+                    .find_war_holder(out, &extra_outputs)
+                    .unwrap_or(usize::MAX);
+            }
+            if holder_idx != usize::MAX {
+                if let Some((src_slot, ws)) =
+                    c.inputs
+                        .detached
+                        .defer_war_chain_at(holder_idx, out, &extra_outputs)
+                {
+                    let target_owned: Vec<g31_linux::Buffer> = colors
+                        .iter()
+                        .flatten()
+                        .map(|p| p.buffer.clone())
+                        .chain(
+                            (!elide_zs)
+                                .then_some(depth)
+                                .flatten()
+                                .map(|z| z.buffer.clone()),
+                        )
+                        .collect();
+                    chained = Some(ChainedWrite::new_war_deferred(src_slot, target_owned, ws));
+                } else {
+                    let target_bufs: Vec<&g31_linux::Buffer> = colors
+                        .iter()
+                        .flatten()
+                        .map(|p| &p.buffer)
+                        .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
+                        .collect();
+                    chained = c.inputs.detached.steal_war_chain_at(
+                        holder_idx,
+                        out,
+                        &extra_outputs,
+                        &target_bufs,
+                    );
+                }
             }
         }
     }
@@ -2904,7 +2925,9 @@ fn try_submit_offload(
         c.inputs
             .detached
             .can_chain_same_fbo_opts(eff_outputs, &[], eff_depth_buf.is_some());
-    let war_ok = !same_ok && c.inputs.detached.can_chain_war(eff_outputs, &[]);
+    let war_holder = (!same_ok)
+        .then(|| c.inputs.detached.find_war_holder(eff_outputs, &[]))
+        .flatten();
     if same_ok {
         if c.inputs.detached.needs_drain(active_cap, chained_cap) && advance(c, 1).is_err() {
             return Some(-1);
@@ -2918,25 +2941,40 @@ fn try_submit_offload(
                 .detached
                 .steal_chain_with_depth(eff_outputs, &[], eff_depth_buf);
         }
-    } else if war_ok {
-        if c.inputs.detached.needs_drain(active_cap, chained_cap) && advance(c, 1).is_err() {
-            return Some(-1);
+    } else if let Some(mut holder_idx) = war_holder {
+        if c.inputs.detached.needs_drain(active_cap, chained_cap) {
+            if advance(c, 1).is_err() {
+                return Some(-1);
+            }
+            holder_idx = c
+                .inputs
+                .detached
+                .find_war_holder(eff_outputs, &[])
+                .unwrap_or(usize::MAX);
         }
-        if let Some((src_slot, ws)) = c.inputs.detached.defer_war_chain(eff_outputs, &[]) {
-            deferred_war = Some((src_slot, [Some(dst.buffer.clone()), eff_depth_buf.cloned()]));
-            deferred_war_wait = Some(ws);
-        } else {
-            let mut target_arr = [&dst.buffer, &dst.buffer];
-            let target_len = if let Some(z) = eff_depth_buf {
-                target_arr[1] = z;
-                2
-            } else {
-                1
-            };
-            chained =
+        if holder_idx != usize::MAX {
+            if let Some((src_slot, ws)) =
                 c.inputs
                     .detached
-                    .steal_war_chain(eff_outputs, &[], &target_arr[..target_len]);
+                    .defer_war_chain_at(holder_idx, eff_outputs, &[])
+            {
+                deferred_war = Some((src_slot, [Some(dst.buffer.clone()), eff_depth_buf.cloned()]));
+                deferred_war_wait = Some(ws);
+            } else {
+                let mut target_arr = [&dst.buffer, &dst.buffer];
+                let target_len = if let Some(z) = eff_depth_buf {
+                    target_arr[1] = z;
+                    2
+                } else {
+                    1
+                };
+                chained = c.inputs.detached.steal_war_chain_at(
+                    holder_idx,
+                    eff_outputs,
+                    &[],
+                    &target_arr[..target_len],
+                );
+            }
         }
     }
     if chained.is_none() && deferred_war.is_none() {
@@ -3078,7 +3116,7 @@ fn try_submit_offload(
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
-    let (token, done) = gpu_draw::Running::pair();
+    let (token, done) = gpu_draw::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
     let has_deferred_war = deferred_war.is_some();
     let write_slot: WriteSlot = new_write_slot(write);
@@ -3118,8 +3156,7 @@ fn try_submit_offload(
         fs_waits,
         server_waits,
         worker_slot: worker_slot.clone(),
-        done: Box::new(done),
-        caller_cpu: current_cpu(),
+        done,
         lane,
     };
     let ok = if next != 0 && continuation::may_save(&work, bytes, c) {
@@ -3457,7 +3494,7 @@ fn try_submit_mrt_offload(
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
-    let (token, done) = gpu_draw::Running::pair();
+    let (token, done) = gpu_draw::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
     let has_deferred_war = deferred_war.is_some();
     let write_slot: WriteSlot = new_write_slot(write);
@@ -3492,9 +3529,7 @@ fn try_submit_mrt_offload(
         fs_waits,
         server_waits,
         worker_slot: worker_slot.clone(),
-        done: Box::new(done),
-        caller_cpu: current_cpu(),
-        lane,
+        done,
     };
     if tx.send(WorkerMsg::SubmitMrt(Box::new(work))).is_err() {
         lose(c);

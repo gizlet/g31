@@ -56,7 +56,7 @@ fn fail(w: FboWork) {
         release_write_slot(slot, false);
     }
     w.worker_slot.finish(WorkerState::Failed);
-    (w.done)(false);
+    w.done.complete(false);
 }
 fn launch(work: Box<FboWork>) -> std::io::Result<()> {
     work.worker_slot.finish(WorkerState::Building);
