@@ -1287,7 +1287,7 @@ impl Device {
         }
 
         // Build sorted/deduped FS buffers (sort required for AB-BA bo.lock() order).
-        let mut fs_buffers: Vec<Buffer> = Vec::with_capacity(14);
+        let mut fs_buffers: Vec<Buffer> = crate::submit::take_buffer_vec(14);
         fs_buffers.push(geometry.clone());
         fs_buffers.push(fragment.clone());
         fs_buffers.push(code.clone());
@@ -1362,15 +1362,32 @@ impl Device {
             owned_writes,
             extra_owned,
         )?;
-        let fs_waits_vec: Vec<&Fence>;
+        let mut fs_waits_stack: [std::mem::MaybeUninit<&Fence>; 12] =
+            [const { std::mem::MaybeUninit::uninit() }; 12];
+        let fs_waits_heap: Vec<&Fence>;
         let fs_waits_slice: &[&Fence] = if deferred_waits.is_empty() {
             fs_waits
         } else {
-            let mut v = Vec::with_capacity(fs_waits.len() + deferred_waits.len());
-            v.extend_from_slice(fs_waits);
-            v.extend(deferred_waits.iter());
-            fs_waits_vec = v;
-            &fs_waits_vec
+            let total = fs_waits.len() + deferred_waits.len();
+            if total <= fs_waits_stack.len() {
+                let mut n = 0usize;
+                for &f in fs_waits {
+                    fs_waits_stack[n].write(f);
+                    n += 1;
+                }
+                for f in &deferred_waits {
+                    fs_waits_stack[n].write(f);
+                    n += 1;
+                }
+                // SAFETY: `&Fence` is Copy and the first `n` entries are initialized.
+                unsafe { std::slice::from_raw_parts(fs_waits_stack.as_ptr().cast::<&Fence>(), n) }
+            } else {
+                let mut v = Vec::with_capacity(total);
+                v.extend_from_slice(fs_waits);
+                v.extend(deferred_waits.iter());
+                fs_waits_heap = v;
+                &fs_waits_heap
+            }
         };
         let finish = self.submit_graphics_pair_waits_opt(
             geometry.gpu_va(),

@@ -161,6 +161,57 @@ fn read_sync_file(fd: &OwnedFd) -> io::Result<Status> {
 const SYNCOBJ_POOL_LIMIT: usize = 64;
 const MAX_SLOT_CHAINS: usize = 3;
 
+const VEC_POOL_LIMIT: usize = 16;
+
+static BUFFER_VEC_POOL: Mutex<Vec<Vec<Buffer>>> = Mutex::new(Vec::new());
+static FENCE_VEC_POOL: Mutex<Vec<Vec<Fence>>> = Mutex::new(Vec::new());
+
+pub(crate) fn take_buffer_vec(min_cap: usize) -> Vec<Buffer> {
+    let mut v = BUFFER_VEC_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default();
+    v.clear();
+    if v.capacity() < min_cap {
+        v.reserve(min_cap - v.capacity());
+    }
+    v
+}
+
+fn put_buffer_vec(mut v: Vec<Buffer>) {
+    v.clear();
+    if v.capacity() > 0 && v.capacity() <= 32 {
+        let mut pool = BUFFER_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < VEC_POOL_LIMIT {
+            pool.push(v);
+        }
+    }
+}
+
+fn take_fence_vec(min_cap: usize) -> Vec<Fence> {
+    let mut v = FENCE_VEC_POOL
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop()
+        .unwrap_or_default();
+    v.clear();
+    if v.capacity() < min_cap {
+        v.reserve(min_cap - v.capacity());
+    }
+    v
+}
+
+fn put_fence_vec(mut v: Vec<Fence>) {
+    v.clear();
+    if v.capacity() > 0 && v.capacity() <= 16 {
+        let mut pool = FENCE_VEC_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < VEC_POOL_LIMIT {
+            pool.push(v);
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 struct SlotGateState {
     active: std::collections::VecDeque<Fence>,
@@ -1044,7 +1095,8 @@ impl Pending {
         // Drop this job's BO pins before publishing completion as well. A
         // following draw may immediately need the same texture budget.
         // Other active jobs retain their own Arc for any shared storage.
-        self.buffers.clear();
+        put_buffer_vec(std::mem::take(&mut self.buffers));
+        put_fence_vec(std::mem::take(&mut self.deps));
         if let Some(vt) = self.vt_sync.take() {
             vt.release(result == Status::Success);
         }
@@ -2137,7 +2189,12 @@ impl Device {
         let mut vt_in_count = 0usize;
         let mut fs_in_syncs = [0u32; 12];
         let mut fs_in_count = 1usize;
-        let mut deps = Vec::new();
+        let max_deps = vt_waits.len() + fs_waits.len();
+        let mut deps = if max_deps == 0 {
+            Vec::new()
+        } else {
+            take_fence_vec(max_deps)
+        };
         for &prev in vt_waits {
             if prev.0.render.id != self.id() {
                 return Err(invalid("foreign syncobj"));
