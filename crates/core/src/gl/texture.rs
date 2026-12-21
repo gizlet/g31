@@ -834,6 +834,7 @@ fn levels_for(size: [u32; 2]) -> usize {
 }
 impl Texture {
     fn at_mut(&mut self, index: i32) -> Result<&mut Option<Arc<Level>>> {
+        bump_mutation_epoch();
         if index == 0 {
             return Ok(&mut self.level);
         }
@@ -1174,6 +1175,58 @@ pub(super) fn has_gpu_storage(slot: &Slot) -> bool {
         .chain(t.higher.iter().flatten())
         .any(|v| v.source.buffer().is_some())
 }
+/// Single-lock inspection for the RGBA8 `glCopyTexSubImage2D` fast path:
+/// validates format and returns `(size, ready_nearest_sample)`.
+pub(super) fn copy_src_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], Option<Sample>)> {
+    let tex = lock(slot);
+    let image = tex.at(level as usize)?;
+    if !matches!(image.internal, RGBA | RGBA8) {
+        return None;
+    }
+    let size = image.size;
+    let sample = if !image.srgb()
+        && let Source::Rendered(plane) = &image.source
+        && plane.samples == 0
+        && !plane.opaque()
+        && !plane.bgra()
+        && !plane.rg16f()
+    {
+        Some(Sample {
+            utiled: false,
+            texels: None,
+            level: image.clone(),
+            chain: None,
+            array: None,
+            sampler: Sampler {
+                min: g31_linux::Filter::Nearest,
+                mag: g31_linux::Filter::Nearest,
+                wrap: [Wrap::Clamp, Wrap::Clamp],
+                ..Sampler::NEAREST
+            },
+            params: SamplerParams::default(),
+        })
+    } else {
+        None
+    };
+    Some((size, sample))
+}
+/// Single-lock inspection for the RGBA8 `glCopyTexSubImage2D` destination:
+/// validates format and returns `(size, is_local_target, has_gpu_storage)`.
+pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool, bool)> {
+    let tex = lock(slot);
+    let image = tex.at(level as usize)?;
+    if !matches!(image.internal, RGBA | RGBA8) {
+        return None;
+    }
+    let local = matches!(image.source, Source::Owned(_) | Source::Rendered(_));
+    let has_gpu = image.source.buffer().is_some()
+        || tex
+            .level
+            .iter()
+            .chain(tex.higher.iter().flatten())
+            .any(|v| v.source.buffer().is_some());
+    Some((image.size, local, has_gpu))
+}
 pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?;
@@ -1357,17 +1410,25 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
     let mut tex = lock(slot);
     // Invalidate the sampled chain but only replace this attachment.
     // Earlier draws retain their snapshots of the previous generation.
-    let old = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
-    let plane = image_plane(&old, device)?;
-    tex.chain = None;
-    if let Source::Owned(store) = &old.source {
-        tex.plane_budget = Some(store.budget.clone());
-        *tex.at_mut(level)? = Some(Arc::new(Level::new(
-            old.size,
-            old.internal,
-            Source::Rendered(plane.clone()),
-        )));
-        super::framebuffer::invalidate_completeness();
+    let old_ref = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
+    if matches!(old_ref.source, Source::Owned(_)) {
+        let old = old_ref.clone();
+        let plane = image_plane(&old, device)?;
+        tex.chain = None;
+        if let Source::Owned(store) = &old.source {
+            tex.plane_budget = Some(store.budget.clone());
+            *tex.at_mut(level)? = Some(Arc::new(Level::new(
+                old.size,
+                old.internal,
+                Source::Rendered(plane.clone()),
+            )));
+            super::framebuffer::invalidate_completeness();
+        }
+        return Ok(plane);
+    }
+    let plane = image_plane(old_ref, device)?;
+    if tex.chain.is_some() {
+        tex.chain = None;
     }
     Ok(plane)
 }
@@ -1722,6 +1783,29 @@ impl Rows {
     }
 }
 
+static TEX_DELETE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static TEX_MUTATION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[inline]
+pub(super) fn bump_mutation_epoch() {
+    TEX_MUTATION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+struct SampleMruEntry {
+    slot_ptr: usize,
+    sampler_ptr: usize,
+    utiled: bool,
+    no_mip_sync: bool,
+    sample: Sample,
+}
+
+#[derive(Default)]
+struct SampleMruCache {
+    epoch: u64,
+    next: u8,
+    entries: [Option<SampleMruEntry>; 8],
+}
+
 #[derive(Default)]
 pub(super) struct Units {
     pub(super) utiled: bool,
@@ -1743,6 +1827,10 @@ pub(super) struct Units {
     buffers: [Option<Slot>; UNITS],
     default_buffer: std::sync::OnceLock<Slot>,
     unpack: Unpack,
+    tex2d_cache: [(u32, Option<Slot>); 8],
+    tex2d_cache_next: u8,
+    tex2d_cache_epoch: u64,
+    sample_mru: std::cell::RefCell<SampleMruCache>,
 }
 impl Units {
     fn unit(&self, i: usize) -> &Slot {
@@ -1831,34 +1919,63 @@ impl Units {
         if !(0..UNITS as i32).contains(&index) {
             return Err(INVALID_OPERATION);
         }
-        let state = self.samplers[index as usize]
+        let idx = index as usize;
+        let slot = self.unit(idx);
+        let slot_ptr = Arc::as_ptr(slot) as usize;
+        let sampler_ptr = self.samplers[idx]
             .as_ref()
-            .map(|s| *lock(&s.state));
-        let mut texture = lock(self.unit(index as usize));
-        if check_mip_sync {
-            let sampling = state.unwrap_or(texture.params.sampling);
-            if sampling.min >= 0x2700 {
-                let (first, last) = texture.window();
-                if let Some(base) = texture.at(first)
-                    && !base.size.contains(&0)
-                    && first <= last
-                {
-                    let n = levels_for(base.size).min(last - first + 1);
-                    if n > 1 {
-                        let needs_chain = texture.chain.as_ref().is_none_or(|chain| {
-                            chain.levels.len() != n
-                                || chain.first != first
-                                || matches!(base.source, Source::External(_))
-                        });
-                        if needs_chain
-                            && (0..n).any(|i| {
-                                texture
-                                    .at(first + i)
-                                    .is_some_and(|v| v.source.buffer().is_some())
-                            })
+            .map_or(0usize, |s| Arc::as_ptr(s) as usize);
+        let mut_epoch = TEX_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        {
+            let mru = self.sample_mru.borrow();
+            if mru.epoch == mut_epoch {
+                for entry in mru.entries.iter().flatten() {
+                    if entry.slot_ptr == slot_ptr
+                        && entry.sampler_ptr == sampler_ptr
+                        && entry.utiled == self.utiled
+                        && (!check_mip_sync || entry.no_mip_sync)
+                    {
+                        if entry
+                            .sample
+                            .level
+                            .source
+                            .buffer()
+                            .is_some_and(|b| b.image_failed())
                         {
-                            return Ok(None);
+                            return Err(INVALID_OPERATION);
                         }
+                        return Ok(Some(entry.sample.clone()));
+                    }
+                }
+            }
+        }
+        let state = self.samplers[idx].as_ref().map(|s| *lock(&s.state));
+        let mut texture = lock(slot);
+        let sampling = state.unwrap_or(texture.params.sampling);
+        let mut no_mip_sync = sampling.min < 0x2700;
+        if !no_mip_sync {
+            let (first, last) = texture.window();
+            if let Some(base) = texture.at(first)
+                && !base.size.contains(&0)
+                && first <= last
+            {
+                let n = levels_for(base.size).min(last - first + 1);
+                if n <= 1 {
+                    no_mip_sync = true;
+                } else if check_mip_sync {
+                    let needs_chain = texture.chain.as_ref().is_none_or(|chain| {
+                        chain.levels.len() != n
+                            || chain.first != first
+                            || matches!(base.source, Source::External(_))
+                    });
+                    if needs_chain
+                        && (0..n).any(|i| {
+                            texture
+                                .at(first + i)
+                                .is_some_and(|v| v.source.buffer().is_some())
+                        })
+                    {
+                        return Ok(None);
                     }
                 }
             }
@@ -1866,6 +1983,36 @@ impl Units {
         let snapshot = texture.snapshot(state, self.utiled)?;
         drop(texture);
         if let Some(sample) = snapshot {
+            if sample.chain.is_none()
+                && sample.array.is_none()
+                && !matches!(sample.level.source, Source::External(_))
+            {
+                let mut mru = self.sample_mru.borrow_mut();
+                if mru.epoch != mut_epoch {
+                    mru.entries = Default::default();
+                    mru.next = 0;
+                    mru.epoch = mut_epoch;
+                }
+                let pos = mru
+                    .entries
+                    .iter()
+                    .position(|e| {
+                        e.as_ref()
+                            .is_some_and(|x| x.slot_ptr == slot_ptr && x.sampler_ptr == sampler_ptr)
+                    })
+                    .unwrap_or_else(|| {
+                        let p = usize::from(mru.next) & 7;
+                        mru.next = mru.next.wrapping_add(1);
+                        p
+                    });
+                mru.entries[pos] = Some(SampleMruEntry {
+                    slot_ptr,
+                    sampler_ptr,
+                    utiled: self.utiled,
+                    no_mip_sync,
+                    sample: sample.clone(),
+                });
+            }
             return Ok(Some(sample));
         }
         if self.black.get().is_none() {
@@ -2016,10 +2163,12 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
             return Err(INVALID_VALUE);
         }
         let mut objects = lock(&c.objects);
+        let mut deleted_any = false;
         for i in 0..n as usize {
             // SAFETY: caller supplies n readable names.
             let key = unsafe { ptr.add(i).read() };
             if let Some(Some(tex)) = objects.textures.names.remove(&key) {
+                deleted_any = true;
                 c.frames.forget_texture(&tex);
                 c.textures.forget_image(&tex);
                 for slot in &mut c.textures.buffers {
@@ -2055,6 +2204,14 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                 }
             }
         }
+        if deleted_any {
+            TEX_DELETE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+            bump_mutation_epoch();
+            c.textures.tex2d_cache = Default::default();
+            c.textures.tex2d_cache_epoch = 0;
+            c.textures.sample_mru.get_mut().entries = Default::default();
+            c.textures.sample_mru.get_mut().epoch = 0;
+        }
         Ok(())
     })
 }
@@ -2085,6 +2242,74 @@ extern "C" fn bind(target: u32, id: u32) {
     })
 }
 pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
+    if target == TARGET {
+        let active = c.textures.active;
+        if id == 0 {
+            if c.textures.ids[active] == 0 && c.textures.textures[active].is_none() {
+                if c.compatibility {
+                    c.legacy.bound_texture(active, 0);
+                }
+                return Ok(());
+            }
+            c.textures.textures[active] = None;
+            c.textures.ids[active] = 0;
+            if c.compatibility {
+                c.legacy.bound_texture(active, 0);
+            }
+            return Ok(());
+        }
+        let epoch = TEX_DELETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if c.textures.tex2d_cache_epoch == epoch {
+            if c.textures.ids[active] == id && c.textures.textures[active].is_some() {
+                if c.compatibility {
+                    c.legacy.bound_texture(active, id);
+                }
+                return Ok(());
+            }
+            for (cid, slot) in &c.textures.tex2d_cache {
+                if *cid == id
+                    && let Some(tex) = slot
+                {
+                    c.textures.textures[active] = Some(tex.clone());
+                    c.textures.ids[active] = id;
+                    if c.compatibility {
+                        c.legacy.bound_texture(active, id);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        let tex = lock(&c.objects).textures.acquire(
+            id,
+            c.compatibility || c.client == Client::Es,
+            false,
+        )?;
+        {
+            let mut locked = lock(&tex);
+            if locked.buffer.is_some() {
+                return Err(INVALID_OPERATION);
+            }
+            if locked.target == 0 {
+                locked.target = TARGET;
+            } else if locked.target != TARGET {
+                return Err(INVALID_OPERATION);
+            }
+        }
+        if c.textures.tex2d_cache_epoch != epoch {
+            c.textures.tex2d_cache = Default::default();
+            c.textures.tex2d_cache_next = 0;
+            c.textures.tex2d_cache_epoch = epoch;
+        }
+        let idx = usize::from(c.textures.tex2d_cache_next) & 7;
+        c.textures.tex2d_cache[idx] = (id, Some(tex.clone()));
+        c.textures.tex2d_cache_next = c.textures.tex2d_cache_next.wrapping_add(1);
+        c.textures.textures[active] = Some(tex);
+        c.textures.ids[active] = id;
+        if c.compatibility {
+            c.legacy.bound_texture(active, id);
+        }
+        return Ok(());
+    }
     let tex = if id == 0 {
         None
     } else {
@@ -2327,6 +2552,7 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
             },
             Source::External(img),
         )));
+        bump_mutation_epoch();
         super::framebuffer::invalidate_completeness();
         Ok(())
     })

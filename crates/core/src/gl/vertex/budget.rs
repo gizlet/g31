@@ -117,7 +117,7 @@ impl Inputs {
             + 4 * usize::from(state.program.color_attribute().is_some())
             + usize::from(state.program.flat_integer_attribute().is_some())
             + extra_lanes;
-        let streams = allocation(&state.values)
+        let streams = state.values.heap_bytes()
             + n * 3 * lanes * size_of::<f32>()
             + state
                 .second_texture
@@ -142,7 +142,7 @@ impl Inputs {
     pub(super) fn indexed_fits(&self, state: &Recorded, capture: &indexed::Capture) -> bool {
         self.projected(
             capture.mesh.triangles(),
-            allocation(&state.values) + capture.reserved_bytes(),
+            state.values.heap_bytes() + capture.reserved_bytes(),
             Entry::Draw,
             0,
             self.budget.expansion,
@@ -156,7 +156,7 @@ impl Inputs {
     ) -> bool {
         self.projected(
             capture.mesh.triangles(),
-            allocation(&state.values) + capture.reserved_bytes(),
+            state.values.heap_bytes() + capture.reserved_bytes(),
             Entry::Draw,
             0,
             self.budget.expansion,
@@ -167,7 +167,7 @@ impl Inputs {
         let streams = packet.generated.as_ref().map_or(0, |g| {
             size_of::<geometry::Generated>() + allocation(&g.outputs)
         }) + packet.edges.bytes()
-            + allocation(&packet.state.values)
+            + packet.state.values.heap_bytes()
             + packet
                 .state
                 .second_texture

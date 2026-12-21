@@ -206,7 +206,8 @@ impl Packet {
 
 pub(super) struct GeneralCapture {
     pub mesh: Arc<g31_linux::GeneralMesh>,
-    fallback: OnceLock<ExtraStreams>,
+    xy_pair0: Option<[[[f32; 2]; 3]; 2]>,
+    fallback: OnceLock<Box<ExtraStreams>>,
 }
 
 pub(super) fn strict_audit() -> bool {
@@ -279,7 +280,7 @@ pub(super) fn try_cached_general(
     let Some(attr_count) = mesh_attr_count(&state.program) else {
         return Ok(None);
     };
-    let Some((mesh, static_hit)) = c.inputs.vaos.cached_general_mesh(
+    let Some((mesh, static_hit, xy_pair0)) = c.inputs.vaos.cached_general_mesh(
         attr_count,
         state.all_locations,
         index,
@@ -301,7 +302,8 @@ pub(super) fn try_cached_general(
     if !tris_ok {
         return Ok(None);
     }
-    Ok(GeneralCapture::checked(c, state, mesh).map(|capture| (capture, static_hit)))
+    Ok(GeneralCapture::checked_with_xy(c, state, mesh, xy_pair0)
+        .map(|capture| (capture, static_hit)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -345,20 +347,35 @@ pub(super) fn capture_general(
 
 impl GeneralCapture {
     fn checked(c: &Binding, state: &Recorded, mesh: Arc<g31_linux::GeneralMesh>) -> Option<Self> {
+        Self::checked_with_xy(c, state, mesh, None)
+    }
+
+    fn checked_with_xy(
+        c: &Binding,
+        state: &Recorded,
+        mesh: Arc<g31_linux::GeneralMesh>,
+        xy_pair0: Option<[[[f32; 2]; 3]; 2]>,
+    ) -> Option<Self> {
         // Both fresh and cached XY and UV slots must form one checked
         // hardware attribute. Otherwise retain the original array gather.
         if mesh.attrs() == 2 && !state.program.is_general() {
             mesh.xyuv_bounds()?;
         }
-        let capture = Self::new(mesh);
+        let capture = Self {
+            mesh,
+            xy_pair0,
+            fallback: OnceLock::new(),
+        };
         c.inputs
             .general_mesh_fits(state, &capture)
             .then_some(capture)
     }
 
+    #[cfg(test)]
     pub(super) fn new(mesh: Arc<g31_linux::GeneralMesh>) -> Self {
         Self {
             mesh,
+            xy_pair0: None,
             fallback: OnceLock::new(),
         }
     }
@@ -368,6 +385,11 @@ impl GeneralCapture {
     }
 
     pub(super) fn attr_xy_pair(&self, slot: usize) -> Option<[[[f32; 2]; 3]; 2]> {
+        if slot == 0
+            && let Some(tris) = self.xy_pair0
+        {
+            return Some(tris);
+        }
         if self.mesh.triangles() != 2
             || self.mesh.instances() > 1
             || slot >= usize::from(self.mesh.attrs())
@@ -572,9 +594,9 @@ impl GeneralCapture {
                 }
                 out.push(rows);
             }
-            let _ = self.fallback.set(out);
+            let _ = self.fallback.set(Box::new(out));
         }
-        Ok(Some(self.fallback.get().ok_or(INVALID_OPERATION)?))
+        Ok(Some(self.fallback.get().ok_or(INVALID_OPERATION)?.as_ref()))
     }
 }
 

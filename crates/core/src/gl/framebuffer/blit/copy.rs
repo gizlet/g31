@@ -127,13 +127,13 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
         && f.status() == COMPLETE
         && f.samples() == 0
         && let Some(Attachment::Texture(src_slot, sl)) = f.read_attachment()
-        && let Some((src_size, src_fmt)) = texture::info(src_slot, *sl)
-        && matches!(src_fmt, RGBA8 | 0x1908)
+        && let Some((src_size, pre_sample)) = texture::copy_src_rgba8(src_slot, *sl)
         && i64::from(req.rect[0]) + i64::from(req.rect[2]) <= i64::from(src_size[0])
         && i64::from(req.rect[1]) + i64::from(req.rect[3]) <= i64::from(src_size[1])
         && let Ok(dst_slot) = c.textures.active(TEXTURE_2D)
-        && let Some((dst_size, dst_fmt)) = texture::info(dst_slot, req.level)
-        && matches!(dst_fmt, RGBA8 | 0x1908)
+        && let Some((dst_size, dst_local, dst_has_gpu)) =
+            texture::copy_dst_rgba8(dst_slot, req.level)
+        && dst_local
         && i64::from(req.dst[0]) + i64::from(req.rect[2]) <= i64::from(dst_size[0])
         && i64::from(req.dst[1]) + i64::from(req.rect[3]) <= i64::from(dst_size[1])
     {
@@ -157,7 +157,17 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
             filter: 0x2600,
         };
         if let Some(area) = Region::clip(copy_req, src_size, dst_size, false, false, None)
-            && try_enqueue_tex_copy(c, &src_slot, sl, &dst_slot, req.level, dst_size, area)?
+            && try_enqueue_tex_copy_pre(
+                c,
+                &src_slot,
+                sl,
+                &dst_slot,
+                req.level,
+                dst_size,
+                area,
+                pre_sample,
+                Some(dst_has_gpu),
+            )?
         {
             return Ok(());
         }

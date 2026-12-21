@@ -526,7 +526,7 @@ impl Inputs {
                     self.feedback.trace.as_mut().unwrap().push((
                         plan.targets.iter().map(|t| t.range.clone()).collect(),
                         vertices.to_vec(),
-                        record.values.clone(),
+                        record.values.to_vec(),
                     ));
                 }
                 None => return Err(INVALID_OPERATION),

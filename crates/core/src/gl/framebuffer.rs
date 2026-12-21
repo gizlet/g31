@@ -856,20 +856,31 @@ impl Frame {
         {
             return Err(INVALID_FRAMEBUFFER);
         }
-        let extent = self.extent().ok_or(INVALID_FRAMEBUFFER)?;
         let mut colors: Colors = Default::default();
-        for (i, slot) in colors.iter_mut().enumerate() {
-            if writes & (1 << i) != 0 {
-                let p = self
-                    .draw_attachment(i)
-                    .ok_or(INVALID_FRAMEBUFFER)?
-                    .resolve(d)?;
-                if (p.size, p.samples) != extent {
-                    return Err(INVALID_FRAMEBUFFER);
+        let extent = if writes == 1
+            && self.routes.map[0] == 0
+            && let Some(Attachment::Texture(tex, level)) = &self.colors[0]
+            && let Ok(p) = texture::render_target(tex, *level, d)
+        {
+            let extent = (p.size, p.samples);
+            colors[0] = Some(p);
+            extent
+        } else {
+            let extent = self.extent().ok_or(INVALID_FRAMEBUFFER)?;
+            for (i, slot) in colors.iter_mut().enumerate() {
+                if writes & (1 << i) != 0 {
+                    let p = self
+                        .draw_attachment(i)
+                        .ok_or(INVALID_FRAMEBUFFER)?
+                        .resolve(d)?;
+                    if (p.size, p.samples) != extent {
+                        return Err(INVALID_FRAMEBUFFER);
+                    }
+                    *slot = Some(p);
                 }
-                *slot = Some(p);
             }
-        }
+            extent
+        };
         // A Z/S-only pass must never acquire or rewrite an unselected
         // attachment. The tiler still needs a valid color descriptor.
         if writes == 0 {

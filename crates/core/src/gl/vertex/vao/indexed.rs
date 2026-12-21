@@ -369,7 +369,7 @@ impl Arrays {
         mode: u32,
         restart: Option<u32>,
         base_vertex: i32,
-    ) -> Result<Option<(Arc<g31_linux::GeneralMesh>, bool)>> {
+    ) -> Result<Option<CachedGeneralHit>> {
         let n_attrs = usize::from(attr_count);
         if !(1..=8).contains(&n_attrs) || instances == 0 {
             return Ok(None);
@@ -482,111 +482,253 @@ impl Arrays {
                         }
                     }
                     if versions_ok {
-                        return Ok(Some((entry.mesh.clone(), true)));
+                        return Ok(Some((entry.mesh.clone(), true, entry.xy_pair0)));
                     }
                 }
             }
         }
-        // Dynamic indexed fast path:
-        // (1) Check quad EBO fast path for sequential u16 quad index buffers
-        //     (offset 0, width 2, base_vertex 0, count = 6*q) so varying-count
-        //     2D/particle/HUD batches pack directly with zero remap overhead.
-        // (2) Otherwise check the multi-entry EBO remap cache so dynamic
-        //     skinned meshes repack unique vertices without rebuilding VertexOrder.
-        if instances != 1 || mode != 4 || restart.is_some() {
-            return Ok(None);
-        }
-        if let Some((offset, width)) = index
-            && let Some(el) = array.element.as_ref()
-        {
-            if el.dirty.load(Ordering::Acquire) {
+        let dyn_hit: Result<Option<(Arc<g31_linux::GeneralMesh>, bool)>> = (|| {
+            // Dynamic indexed fast path:
+            // (1) Check quad EBO fast path for sequential u16 quad index buffers
+            //     (offset 0, width 2, base_vertex 0, count = 6*q) so varying-count
+            //     2D/particle/HUD batches pack directly with zero remap overhead.
+            // (2) Otherwise check the multi-entry EBO remap cache so dynamic
+            //     skinned meshes repack unique vertices without rebuilding VertexOrder.
+            if instances != 1 || mode != 4 || restart.is_some() {
                 return Ok(None);
             }
-            let el_ver = el.version.load(Ordering::Acquire);
-            let el_static = el.is_static.load(Ordering::Acquire);
-            if !el_static
-                && width == 2
-                && base_vertex == 0
-                && count >= 6
-                && count.is_multiple_of(6)
-                && count <= 384
+            if let Some((offset, width)) = index
+                && let Some(el) = array.element.as_ref()
             {
-                let n_quads = count / 6;
-                let nbytes = count * 2;
-                let matched = {
-                    let mut b = lock_raw(el);
-                    if offset
-                        .checked_add(nbytes)
-                        .is_some_and(|e| e <= b.data.len())
-                    {
-                        let ov = b.find_overlay(offset, offset + nbytes);
-                        let slice: &[u8] = match &ov {
-                            Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
-                            None => {
-                                b.flush_overlays();
-                                &b.data[offset..offset + nbytes]
+                if el.dirty.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let el_ver = el.version.load(Ordering::Acquire);
+                let el_static = el.is_static.load(Ordering::Acquire);
+                if !el_static
+                    && width == 2
+                    && base_vertex == 0
+                    && count >= 6
+                    && count.is_multiple_of(6)
+                    && count <= 384
+                {
+                    let n_quads = count / 6;
+                    let nbytes = count * 2;
+                    let matched = {
+                        let mut b = lock_raw(el);
+                        if offset
+                            .checked_add(nbytes)
+                            .is_some_and(|e| e <= b.data.len())
+                        {
+                            let ov = b.find_overlay(offset, offset + nbytes);
+                            let slice: &[u8] = match &ov {
+                                Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
+                                None => {
+                                    b.flush_overlays();
+                                    &b.data[offset..offset + nbytes]
+                                }
+                            };
+                            let mut first6 = [0u16; 6];
+                            let mut base = u16::MAX;
+                            for (k, slot) in first6.iter_mut().enumerate() {
+                                let v = u16::from_le_bytes([slice[k * 2], slice[k * 2 + 1]]);
+                                *slot = v;
+                                base = base.min(v);
                             }
-                        };
-                        let mut first6 = [0u16; 6];
-                        let mut base = u16::MAX;
-                        for (k, slot) in first6.iter_mut().enumerate() {
-                            let v = u16::from_le_bytes([slice[k * 2], slice[k * 2 + 1]]);
-                            *slot = v;
-                            base = base.min(v);
-                        }
-                        let mut pat = [0u16; 6];
-                        let mut mask = 0u8;
-                        let mut ok = true;
-                        for k in 0..6 {
-                            let d = first6[k] - base;
-                            if d >= 4 {
-                                ok = false;
-                                break;
-                            }
-                            pat[k] = d;
-                            mask |= 1u8 << d;
-                        }
-                        ok &= mask == 0b1111;
-                        if ok {
-                            for q in 1..n_quads {
-                                let Some(qb) = base.checked_add((q * 4) as u16) else {
+                            let mut pat = [0u16; 6];
+                            let mut mask = 0u8;
+                            let mut ok = true;
+                            for k in 0..6 {
+                                let d = first6[k] - base;
+                                if d >= 4 {
                                     ok = false;
                                     break;
-                                };
-                                let qo = q * 12;
-                                for (k, &p) in pat.iter().enumerate() {
-                                    let v = u16::from_le_bytes([
-                                        slice[qo + k * 2],
-                                        slice[qo + k * 2 + 1],
-                                    ]);
-                                    if qb.checked_add(p) != Some(v) {
+                                }
+                                pat[k] = d;
+                                mask |= 1u8 << d;
+                            }
+                            ok &= mask == 0b1111;
+                            if ok {
+                                for q in 1..n_quads {
+                                    let Some(qb) = base.checked_add((q * 4) as u16) else {
                                         ok = false;
+                                        break;
+                                    };
+                                    let qo = q * 12;
+                                    for (k, &p) in pat.iter().enumerate() {
+                                        let v = u16::from_le_bytes([
+                                            slice[qo + k * 2],
+                                            slice[qo + k * 2 + 1],
+                                        ]);
+                                        if qb.checked_add(p) != Some(v) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !ok {
                                         break;
                                     }
                                 }
-                                if !ok {
-                                    break;
-                                }
+                            }
+                            ok.then_some((usize::from(base), pat))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((base, pat)) = matched {
+                        let mut idx_arr = [0u16; 384];
+                        let mut byte_arr = [0u8; 768];
+                        for q in 0..n_quads {
+                            let qb = (q * 4) as u16;
+                            for (k, &p) in pat.iter().enumerate() {
+                                let v = qb + p;
+                                idx_arr[q * 6 + k] = v;
+                                let le = v.to_le_bytes();
+                                byte_arr[(q * 6 + k) * 2] = le[0];
+                                byte_arr[(q * 6 + k) * 2 + 1] = le[1];
                             }
                         }
-                        ok.then_some((usize::from(base), pat))
-                    } else {
-                        None
+                        return Ok(self
+                            .pack_general_mesh_fast(
+                                array,
+                                attr_count,
+                                loc,
+                                index,
+                                first,
+                                count,
+                                1,
+                                4,
+                                None,
+                                base_vertex,
+                                Some((el, el_ver, el_static)),
+                                SourceVerts::Contiguous {
+                                    base,
+                                    count: n_quads * 4,
+                                },
+                                IndexSource::PreEncoded {
+                                    bytes: &byte_arr[..count * 2],
+                                    indices: &idx_arr[..count],
+                                },
+                            )?
+                            .map(|m| (m, false)));
                     }
-                };
-                if let Some((base, pat)) = matched {
-                    let mut idx_arr = [0u16; 384];
-                    let mut byte_arr = [0u8; 768];
-                    for q in 0..n_quads {
-                        let qb = (q * 4) as u16;
-                        for (k, &p) in pat.iter().enumerate() {
-                            let v = qb + p;
-                            idx_arr[q * 6 + k] = v;
-                            let le = v.to_le_bytes();
-                            byte_arr[(q * 6 + k) * 2] = le[0];
-                            byte_arr[(q * 6 + k) * 2 + 1] = le[1];
+                }
+                if (el_static || el_ver <= 4)
+                    && offset.is_multiple_of(12)
+                    && width == 2
+                    && base_vertex == 0
+                    && count >= 6
+                    && count.is_multiple_of(6)
+                    && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
+                {
+                    let start_quad = offset / 12;
+                    let n_quads = count / 6;
+                    let n_verts = n_quads * 4;
+                    if n_verts <= usize::from(u16::MAX) {
+                        let cached_limit = {
+                            let guard = array.quad_ebo_cache.borrow();
+                            guard
+                                .as_ref()
+                                .filter(|q| {
+                                    q.element.as_ptr() == Arc::as_ptr(el)
+                                        && q.element_version == el_ver
+                                })
+                                .map(|q| q.quad_limit)
+                        };
+                        let quad_limit = match cached_limit {
+                            Some(lim) => lim,
+                            None => {
+                                let (lim, prefix_bytes, prefix_indices) = {
+                                    let b = lock(el);
+                                    let lim = scan_quad_ebo_limit(&b.data);
+                                    let cap_quads = lim.min(512);
+                                    let cap_bytes = cap_quads * 12;
+                                    let bytes = b.data[..cap_bytes].to_vec();
+                                    let indices: Vec<u16> = bytes
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|c| u16::from_le_bytes(*c))
+                                        .collect();
+                                    (lim, bytes, indices)
+                                };
+                                *array.quad_ebo_cache.borrow_mut() = Some(CachedQuadEbo {
+                                    element: Arc::downgrade(el),
+                                    element_version: el_ver,
+                                    quad_limit: lim,
+                                    prefix_bytes,
+                                    prefix_indices,
+                                });
+                                lim
+                            }
+                        };
+                        if start_quad + n_quads <= quad_limit {
+                            let qguard = array.quad_ebo_cache.borrow();
+                            let idx_src = if let Some(q) = qguard.as_ref()
+                                && count * 2 <= q.prefix_bytes.len()
+                            {
+                                IndexSource::PreEncoded {
+                                    bytes: &q.prefix_bytes[..count * 2],
+                                    indices: &q.prefix_indices[..count],
+                                }
+                            } else {
+                                IndexSource::EboPrefix { store: el, count }
+                            };
+                            return Ok(self
+                                .pack_general_mesh_fast(
+                                    array,
+                                    attr_count,
+                                    loc,
+                                    index,
+                                    first,
+                                    count,
+                                    1,
+                                    4,
+                                    None,
+                                    base_vertex,
+                                    Some((el, el_ver, el_static)),
+                                    SourceVerts::Contiguous {
+                                        base: start_quad * 4,
+                                        count: n_verts,
+                                    },
+                                    idx_src,
+                                )?
+                                .map(|m| (m, false)));
                         }
                     }
+                }
+                let remap_idx = {
+                    let guard = array.index_remap_cache.borrow();
+                    // Streamed VBOs commonly repeat the same sequence of EBO
+                    // ranges. A hint avoids a reverse scan on each draw, but
+                    // never substitutes for checking the full cache key.
+                    let matches = |r: &CachedIndexRemap| {
+                        r.index == (offset, width)
+                            && r.count == count
+                            && r.base_vertex == base_vertex
+                            && r.element.as_ptr() == Arc::as_ptr(el)
+                            && r.element_version == el_ver
+                    };
+                    let hint = array.next_remap.get();
+                    if guard.get(hint).is_some_and(matches) {
+                        Some(hint)
+                    } else {
+                        guard.iter().rposition(matches)
+                    }
+                };
+                if let Some(ri) = remap_idx {
+                    let guard = array.index_remap_cache.borrow();
+                    let r = &guard[ri];
+                    array
+                        .next_remap
+                        .set(if ri + 1 == guard.len() { 0 } else { ri + 1 });
+                    let verts = match r.contiguous_base {
+                        Some(base) => SourceVerts::Contiguous {
+                            base,
+                            count: r.unique.len(),
+                        },
+                        None => SourceVerts::Indexed(&r.unique, r.max_id),
+                    };
                     return Ok(self
                         .pack_general_mesh_fast(
                             array,
@@ -600,326 +742,156 @@ impl Arrays {
                             None,
                             base_vertex,
                             Some((el, el_ver, el_static)),
-                            SourceVerts::Contiguous {
-                                base,
-                                count: n_quads * 4,
-                            },
+                            verts,
                             IndexSource::PreEncoded {
-                                bytes: &byte_arr[..count * 2],
-                                indices: &idx_arr[..count],
+                                bytes: &r.index_bytes,
+                                indices: &r.indices,
                             },
                         )?
                         .map(|m| (m, false)));
                 }
-            }
-            if (el_static || el_ver <= 4)
-                && offset.is_multiple_of(12)
-                && width == 2
-                && base_vertex == 0
-                && count >= 6
-                && count.is_multiple_of(6)
-                && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
-            {
-                let start_quad = offset / 12;
-                let n_quads = count / 6;
-                let n_verts = n_quads * 4;
-                if n_verts <= usize::from(u16::MAX) {
-                    let cached_limit = {
-                        let guard = array.quad_ebo_cache.borrow();
-                        guard
-                            .as_ref()
-                            .filter(|q| {
-                                q.element.as_ptr() == Arc::as_ptr(el) && q.element_version == el_ver
-                            })
-                            .map(|q| q.quad_limit)
-                    };
-                    let quad_limit = match cached_limit {
-                        Some(lim) => lim,
-                        None => {
-                            let (lim, prefix_bytes, prefix_indices) = {
-                                let b = lock(el);
-                                let lim = scan_quad_ebo_limit(&b.data);
-                                let cap_quads = lim.min(512);
-                                let cap_bytes = cap_quads * 12;
-                                let bytes = b.data[..cap_bytes].to_vec();
-                                let indices: Vec<u16> = bytes
-                                    .as_chunks::<2>()
-                                    .0
-                                    .iter()
-                                    .map(|c| u16::from_le_bytes(*c))
-                                    .collect();
-                                (lim, bytes, indices)
-                            };
-                            *array.quad_ebo_cache.borrow_mut() = Some(CachedQuadEbo {
-                                element: Arc::downgrade(el),
-                                element_version: el_ver,
-                                quad_limit: lim,
-                                prefix_bytes,
-                                prefix_indices,
-                            });
-                            lim
-                        }
-                    };
-                    if start_quad + n_quads <= quad_limit {
-                        let qguard = array.quad_ebo_cache.borrow();
-                        let idx_src = if let Some(q) = qguard.as_ref()
-                            && count * 2 <= q.prefix_bytes.len()
-                        {
-                            IndexSource::PreEncoded {
-                                bytes: &q.prefix_bytes[..count * 2],
-                                indices: &q.prefix_indices[..count],
-                            }
-                        } else {
-                            IndexSource::EboPrefix { store: el, count }
-                        };
-                        return Ok(self
-                            .pack_general_mesh_fast(
-                                array,
-                                attr_count,
-                                loc,
-                                index,
-                                first,
-                                count,
-                                1,
-                                4,
-                                None,
-                                base_vertex,
-                                Some((el, el_ver, el_static)),
-                                SourceVerts::Contiguous {
-                                    base: start_quad * 4,
-                                    count: n_verts,
-                                },
-                                idx_src,
-                            )?
-                            .map(|m| (m, false)));
+                if !el_static
+                    && el_ver > 4
+                    && width == 2
+                    && base_vertex == 0
+                    && count >= 3
+                    && count.is_multiple_of(3)
+                    && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
+                {
+                    thread_local! {
+                        static DYN_SEEN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                        static DYN_RAW_IDX: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                        static DYN_REMAP: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+                        static DYN_UNIQUE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+                        static DYN_INDICES: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
                     }
-                }
-            }
-            let remap_idx = {
-                let guard = array.index_remap_cache.borrow();
-                // Streamed VBOs commonly repeat the same sequence of EBO
-                // ranges. A hint avoids a reverse scan on each draw, but
-                // never substitutes for checking the full cache key.
-                let matches = |r: &CachedIndexRemap| {
-                    r.index == (offset, width)
-                        && r.count == count
-                        && r.base_vertex == base_vertex
-                        && r.element.as_ptr() == Arc::as_ptr(el)
-                        && r.element_version == el_ver
-                };
-                let hint = array.next_remap.get();
-                if guard.get(hint).is_some_and(matches) {
-                    Some(hint)
-                } else {
-                    guard.iter().rposition(matches)
-                }
-            };
-            if let Some(ri) = remap_idx {
-                let guard = array.index_remap_cache.borrow();
-                let r = &guard[ri];
-                array
-                    .next_remap
-                    .set(if ri + 1 == guard.len() { 0 } else { ri + 1 });
-                let verts = match r.contiguous_base {
-                    Some(base) => SourceVerts::Contiguous {
-                        base,
-                        count: r.unique.len(),
-                    },
-                    None => SourceVerts::Indexed(&r.unique, r.max_id),
-                };
-                return Ok(self
-                    .pack_general_mesh_fast(
-                        array,
-                        attr_count,
-                        loc,
-                        index,
-                        first,
-                        count,
-                        1,
-                        4,
-                        None,
-                        base_vertex,
-                        Some((el, el_ver, el_static)),
-                        verts,
-                        IndexSource::PreEncoded {
-                            bytes: &r.index_bytes,
-                            indices: &r.indices,
+                    enum DynRemapOut {
+                        Dense {
+                            min_id: u16,
+                            count_verts: usize,
                         },
-                    )?
-                    .map(|m| (m, false)));
-            }
-            if !el_static
-                && el_ver > 4
-                && width == 2
-                && base_vertex == 0
-                && count >= 3
-                && count.is_multiple_of(3)
-                && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
-            {
-                thread_local! {
-                    static DYN_SEEN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-                    static DYN_RAW_IDX: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-                    static DYN_REMAP: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
-                    static DYN_UNIQUE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-                    static DYN_INDICES: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
-                }
-                enum DynRemapOut {
-                    Dense {
-                        min_id: u16,
-                        count_verts: usize,
-                    },
-                    DenseShared {
-                        min_id: u16,
-                        count_verts: usize,
-                        data: g31_linux::SharedBuf,
-                        start: usize,
-                    },
-                    Sparse {
-                        max_id: usize,
-                        contig: Option<usize>,
-                    },
-                }
-                let nbytes = count * 2;
-                let remapped: Option<DynRemapOut> = {
-                    let mut b = lock_raw(el);
-                    if b.mapping.is_none()
-                        && b.writes.is_empty()
-                        && offset
-                            .checked_add(nbytes)
-                            .is_some_and(|e| e <= b.data.len())
-                    {
-                        let shared_ov = b.find_overlay(offset, offset + nbytes);
-                        let slice: &[u8] = match &shared_ov {
-                            Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
-                            None => {
-                                b.flush_overlays();
-                                &b.data[offset..offset + nbytes]
+                        DenseShared {
+                            min_id: u16,
+                            count_verts: usize,
+                            data: g31_linux::SharedBuf,
+                            start: usize,
+                        },
+                        Sparse {
+                            max_id: usize,
+                            contig: Option<usize>,
+                        },
+                    }
+                    let nbytes = count * 2;
+                    let remapped: Option<DynRemapOut> = {
+                        let mut b = lock_raw(el);
+                        if b.mapping.is_none()
+                            && b.writes.is_empty()
+                            && offset
+                                .checked_add(nbytes)
+                                .is_some_and(|e| e <= b.data.len())
+                        {
+                            let shared_ov = b.find_overlay(offset, offset + nbytes);
+                            let slice: &[u8] = match &shared_ov {
+                                Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
+                                None => {
+                                    b.flush_overlays();
+                                    &b.data[offset..offset + nbytes]
+                                }
+                            };
+                            let mut min_id = u16::MAX;
+                            let mut max_id = 0u16;
+                            for ch in slice.as_chunks::<2>().0 {
+                                let v = u16::from_le_bytes(*ch);
+                                min_id = min_id.min(v);
+                                max_id = max_id.max(v);
                             }
-                        };
-                        let mut min_id = u16::MAX;
-                        let mut max_id = 0u16;
-                        for ch in slice.as_chunks::<2>().0 {
-                            let v = u16::from_le_bytes(*ch);
-                            min_id = min_id.min(v);
-                            max_id = max_id.max(v);
-                        }
-                        let span = usize::from(max_id - min_id);
-                        let min_u = usize::from(min_id);
-                        if span + 1 < 3 || span >= usize::from(u16::MAX) {
-                            None
-                        } else {
-                            let unique_cnt = DYN_SEEN.with_borrow_mut(|seen| -> Option<usize> {
-                                if seen.len() <= span {
-                                    if seen.try_reserve(span + 1 - seen.len()).is_err() {
-                                        return None;
-                                    }
-                                    seen.resize(span + 1, 0);
-                                }
-                                let mut cnt = 0usize;
-                                for ch in slice.as_chunks::<2>().0 {
-                                    let k = usize::from(u16::from_le_bytes(*ch)) - min_u;
-                                    // SAFETY: `min_id <= v <= max_id`, so `k <= span < seen.len()`.
-                                    let s = unsafe { seen.get_unchecked_mut(k) };
-                                    cnt += usize::from(*s == 0);
-                                    *s = 1;
-                                }
-                                seen[..=span].fill(0);
-                                Some(cnt)
-                            });
-                            match unique_cnt {
-                                Some(uc) if uc < 3 || uc >= usize::from(u16::MAX) => None,
-                                Some(uc) if uc == span + 1 => {
-                                    if let Some((data, start)) = shared_ov {
-                                        Some(DynRemapOut::DenseShared {
-                                            min_id,
-                                            count_verts: uc,
-                                            data,
-                                            start,
-                                        })
-                                    } else {
-                                        DYN_RAW_IDX.with_borrow_mut(|raw| {
-                                            prepare_indices(raw, nbytes)?;
-                                            raw.extend_from_slice(slice);
-                                            Some(DynRemapOut::Dense {
+                            let span = usize::from(max_id - min_id);
+                            let min_u = usize::from(min_id);
+                            if span + 1 < 3 || span >= usize::from(u16::MAX) {
+                                None
+                            } else {
+                                let unique_cnt =
+                                    DYN_SEEN.with_borrow_mut(|seen| -> Option<usize> {
+                                        if seen.len() <= span {
+                                            if seen.try_reserve(span + 1 - seen.len()).is_err() {
+                                                return None;
+                                            }
+                                            seen.resize(span + 1, 0);
+                                        }
+                                        let mut cnt = 0usize;
+                                        for ch in slice.as_chunks::<2>().0 {
+                                            let k = usize::from(u16::from_le_bytes(*ch)) - min_u;
+                                            // SAFETY: `min_id <= v <= max_id`, so `k <= span < seen.len()`.
+                                            let s = unsafe { seen.get_unchecked_mut(k) };
+                                            cnt += usize::from(*s == 0);
+                                            *s = 1;
+                                        }
+                                        seen[..=span].fill(0);
+                                        Some(cnt)
+                                    });
+                                match unique_cnt {
+                                    Some(uc) if uc < 3 || uc >= usize::from(u16::MAX) => None,
+                                    Some(uc) if uc == span + 1 => {
+                                        if let Some((data, start)) = shared_ov {
+                                            Some(DynRemapOut::DenseShared {
                                                 min_id,
                                                 count_verts: uc,
+                                                data,
+                                                start,
                                             })
-                                        })
+                                        } else {
+                                            DYN_RAW_IDX.with_borrow_mut(|raw| {
+                                                prepare_indices(raw, nbytes)?;
+                                                raw.extend_from_slice(slice);
+                                                Some(DynRemapOut::Dense {
+                                                    min_id,
+                                                    count_verts: uc,
+                                                })
+                                            })
+                                        }
                                     }
-                                }
-                                Some(uc) => DYN_REMAP.with_borrow_mut(|remap| {
-                                    DYN_UNIQUE.with_borrow_mut(|unique| {
-                                        DYN_INDICES.with_borrow_mut(|indices| {
-                                            if remap.len() <= span {
-                                                if remap
-                                                    .try_reserve(span + 1 - remap.len())
-                                                    .is_err()
-                                                {
-                                                    return None;
+                                    Some(uc) => DYN_REMAP.with_borrow_mut(|remap| {
+                                        DYN_UNIQUE.with_borrow_mut(|unique| {
+                                            DYN_INDICES.with_borrow_mut(|indices| {
+                                                if remap.len() <= span {
+                                                    if remap
+                                                        .try_reserve(span + 1 - remap.len())
+                                                        .is_err()
+                                                    {
+                                                        return None;
+                                                    }
+                                                    remap.resize(span + 1, u16::MAX);
                                                 }
-                                                remap.resize(span + 1, u16::MAX);
-                                            }
-                                            remap_sparse(
-                                                slice.as_chunks::<2>().0,
-                                                min_u,
-                                                uc,
-                                                remap,
-                                                unique,
-                                                indices,
-                                            )?;
-                                            Some(DynRemapOut::Sparse {
-                                                max_id: usize::from(max_id),
-                                                contig: None,
+                                                remap_sparse(
+                                                    slice.as_chunks::<2>().0,
+                                                    min_u,
+                                                    uc,
+                                                    remap,
+                                                    unique,
+                                                    indices,
+                                                )?;
+                                                Some(DynRemapOut::Sparse {
+                                                    max_id: usize::from(max_id),
+                                                    contig: None,
+                                                })
                                             })
                                         })
-                                    })
-                                }),
-                                None => None,
+                                    }),
+                                    None => None,
+                                }
                             }
+                        } else {
+                            None
                         }
-                    } else {
-                        None
-                    }
-                };
-                match remapped {
-                    Some(DynRemapOut::DenseShared {
-                        min_id,
-                        count_verts,
-                        data,
-                        start,
-                    }) => {
-                        return Ok(self
-                            .pack_general_mesh_fast(
-                                array,
-                                attr_count,
-                                loc,
-                                index,
-                                first,
-                                count,
-                                1,
-                                4,
-                                None,
-                                base_vertex,
-                                Some((el, el_ver, el_static)),
-                                SourceVerts::Contiguous {
-                                    base: usize::from(min_id),
-                                    count: count_verts,
-                                },
-                                IndexSource::RawU16ShiftShared {
-                                    data,
-                                    start,
-                                    min_id,
-                                    count,
-                                },
-                            )?
-                            .map(|m| (m, false)));
-                    }
-                    Some(DynRemapOut::Dense {
-                        min_id,
-                        count_verts,
-                    }) => {
-                        return DYN_RAW_IDX.with_borrow(|raw| {
-                            Ok(self
+                    };
+                    match remapped {
+                        Some(DynRemapOut::DenseShared {
+                            min_id,
+                            count_verts,
+                            data,
+                            start,
+                        }) => {
+                            return Ok(self
                                 .pack_general_mesh_fast(
                                     array,
                                     attr_count,
@@ -936,25 +908,20 @@ impl Arrays {
                                         base: usize::from(min_id),
                                         count: count_verts,
                                     },
-                                    IndexSource::RawU16Shift {
-                                        bytes: raw.as_slice(),
+                                    IndexSource::RawU16ShiftShared {
+                                        data,
+                                        start,
                                         min_id,
                                         count,
                                     },
                                 )?
-                                .map(|m| (m, false)))
-                        });
-                    }
-                    Some(DynRemapOut::Sparse { max_id, contig }) => {
-                        return DYN_UNIQUE.with_borrow(|unique| {
-                            DYN_INDICES.with_borrow(|indices| {
-                                let verts = match contig {
-                                    Some(base) => SourceVerts::Contiguous {
-                                        base,
-                                        count: unique.len(),
-                                    },
-                                    None => SourceVerts::Indexed(unique.as_slice(), max_id),
-                                };
+                                .map(|m| (m, false)));
+                        }
+                        Some(DynRemapOut::Dense {
+                            min_id,
+                            count_verts,
+                        }) => {
+                            return DYN_RAW_IDX.with_borrow(|raw| {
                                 Ok(self
                                     .pack_general_mesh_fast(
                                         array,
@@ -968,43 +935,81 @@ impl Arrays {
                                         None,
                                         base_vertex,
                                         Some((el, el_ver, el_static)),
-                                        verts,
-                                        IndexSource::Indices(indices.as_slice()),
+                                        SourceVerts::Contiguous {
+                                            base: usize::from(min_id),
+                                            count: count_verts,
+                                        },
+                                        IndexSource::RawU16Shift {
+                                            bytes: raw.as_slice(),
+                                            min_id,
+                                            count,
+                                        },
                                     )?
                                     .map(|m| (m, false)))
-                            })
-                        });
+                            });
+                        }
+                        Some(DynRemapOut::Sparse { max_id, contig }) => {
+                            return DYN_UNIQUE.with_borrow(|unique| {
+                                DYN_INDICES.with_borrow(|indices| {
+                                    let verts = match contig {
+                                        Some(base) => SourceVerts::Contiguous {
+                                            base,
+                                            count: unique.len(),
+                                        },
+                                        None => SourceVerts::Indexed(unique.as_slice(), max_id),
+                                    };
+                                    Ok(self
+                                        .pack_general_mesh_fast(
+                                            array,
+                                            attr_count,
+                                            loc,
+                                            index,
+                                            first,
+                                            count,
+                                            1,
+                                            4,
+                                            None,
+                                            base_vertex,
+                                            Some((el, el_ver, el_static)),
+                                            verts,
+                                            IndexSource::Indices(indices.as_slice()),
+                                        )?
+                                        .map(|m| (m, false)))
+                                })
+                            });
+                        }
+                        None => {}
                     }
-                    None => {}
                 }
+            } else if index.is_none()
+                && count >= 3
+                && count.is_multiple_of(3)
+                && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
+            {
+                // Direct non-indexed general draw (both static and dynamic VBOs):
+                // pack contiguous `first..first+count` directly into a GeneralMesh
+                // without allocating VertexOrder or intermediate triangle arrays.
+                return Ok(self
+                    .pack_general_mesh_fast(
+                        array,
+                        attr_count,
+                        loc,
+                        None,
+                        first,
+                        count,
+                        1,
+                        4,
+                        None,
+                        base_vertex,
+                        None,
+                        SourceVerts::Contiguous { base: first, count },
+                        IndexSource::None,
+                    )?
+                    .map(|m| (m, false)));
             }
-        } else if index.is_none()
-            && count >= 3
-            && count.is_multiple_of(3)
-            && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
-        {
-            // Direct non-indexed general draw (both static and dynamic VBOs):
-            // pack contiguous `first..first+count` directly into a GeneralMesh
-            // without allocating VertexOrder or intermediate triangle arrays.
-            return Ok(self
-                .pack_general_mesh_fast(
-                    array,
-                    attr_count,
-                    loc,
-                    None,
-                    first,
-                    count,
-                    1,
-                    4,
-                    None,
-                    base_vertex,
-                    None,
-                    SourceVerts::Contiguous { base: first, count },
-                    IndexSource::None,
-                )?
-                .map(|m| (m, false)));
-        }
-        Ok(None)
+            Ok(None)
+        })();
+        Ok(dyn_hit?.map(|(m, s)| (m, s, None)))
     }
 
     /// Pack and cache a static or dynamic (single- or multi-instance) mesh for
@@ -1381,6 +1386,7 @@ impl Arrays {
                     attrs: attr_meta,
                     buffers,
                     versions,
+                    xy_pair0: compute_xy_pair0(&raw_mesh),
                     mesh: raw_mesh.clone(),
                 };
                 if let Some(existing) = cache.iter_mut().find(|e| {
@@ -1849,6 +1855,7 @@ impl Arrays {
                         attrs: attr_meta,
                         buffers,
                         versions,
+                        xy_pair0: compute_xy_pair0(&mesh),
                         mesh: mesh.clone(),
                     };
                     if let Some(existing) = cache.iter_mut().find(|e| {
@@ -3660,6 +3667,40 @@ pub(super) struct CachedIndexRemap {
     contiguous_base: Option<usize>,
 }
 
+pub(in crate::gl::vertex) type CachedGeneralHit = (
+    Arc<g31_linux::GeneralMesh>,
+    bool,
+    Option<[[[f32; 2]; 3]; 2]>,
+);
+
+fn compute_xy_pair0(mesh: &g31_linux::GeneralMesh) -> Option<[[[f32; 2]; 3]; 2]> {
+    if mesh.triangles() != 2 || mesh.instances() > 1 || mesh.attrs() == 0 {
+        return None;
+    }
+    let staged = mesh.staged();
+    let idx_base = (mesh.indices_len() > 0).then(|| {
+        mesh.layout(0)
+            .expect("validated general mesh layout")
+            .index_offset()
+    });
+    let mut tris = [[[0.0f32; 2]; 3]; 2];
+    for (ti, tri) in tris.iter_mut().enumerate() {
+        let verts = if let Some(base) = idx_base {
+            std::array::from_fn(|k| {
+                let off = base + (ti * 3 + k) * 2;
+                usize::from(u16::from_le_bytes([staged[off], staged[off + 1]]))
+            })
+        } else {
+            [ti * 3, ti * 3 + 1, ti * 3 + 2]
+        };
+        for (k, &v) in verts.iter().enumerate() {
+            let p = mesh.read_vec4(v, 0, 0);
+            tri[k] = [p[0], p[1]];
+        }
+    }
+    Some(tris)
+}
+
 pub(super) struct CachedGeneralMesh {
     attr_count: u8,
     loc: [u8; 8],
@@ -3677,5 +3718,6 @@ pub(super) struct CachedGeneralMesh {
     attrs: [AttrMeta; 8],
     buffers: [Option<Weak<StoreCell>>; 8],
     versions: [u64; 8],
+    xy_pair0: Option<[[[f32; 2]; 3]; 2]>,
     mesh: Arc<g31_linux::GeneralMesh>,
 }

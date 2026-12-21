@@ -661,11 +661,28 @@ pub(super) fn try_enqueue_tex_copy(
     dst_size: [u32; 2],
     region: Region,
 ) -> Result<bool> {
+    if !texture::local_target(dst_slot, dl) {
+        return Ok(false);
+    }
+    try_enqueue_tex_copy_pre(c, src_slot, sl, dst_slot, dl, dst_size, region, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_enqueue_tex_copy_pre(
+    c: &mut Binding,
+    src_slot: &Slot,
+    sl: i32,
+    dst_slot: &Slot,
+    dl: i32,
+    dst_size: [u32; 2],
+    region: Region,
+    pre_sample: Option<texture::Sample>,
+    pre_dst_has_gpu: Option<bool>,
+) -> Result<bool> {
     if cfg!(any(test, debug_assertions))
         || c.fbo_handoff == vertex::handoff::Mode::Off
         || !vertex::can_defer_blit(c)
         || (Arc::ptr_eq(src_slot, dst_slot) && sl == dl)
-        || !texture::local_target(dst_slot, dl)
     {
         return Ok(false);
     }
@@ -722,7 +739,10 @@ pub(super) fn try_enqueue_tex_copy(
         }
     }
     if can_enqueue {
-        let mut src_sample = texture::blit_sample(src_slot, sl, false);
+        let mut src_sample = match pre_sample {
+            Some(s) => Some(s),
+            None => texture::blit_sample(src_slot, sl, false),
+        };
         if src_sample.is_none() && texture::local_target(src_slot, sl) {
             let _ = texture::render_target(src_slot, sl, &device)?;
             src_sample = texture::blit_sample(src_slot, sl, false);
@@ -733,7 +753,8 @@ pub(super) fn try_enqueue_tex_copy(
             // Promote CPU-owned destination texture to a persistent GPU render
             // target BO once so repeated copies reuse the same BO with zero
             // per-copy BO allocation/destruction.
-            if !texture::has_gpu_storage(dst_slot) {
+            let dst_has_gpu = pre_dst_has_gpu.unwrap_or_else(|| texture::has_gpu_storage(dst_slot));
+            if !dst_has_gpu {
                 let _ = texture::render_target(dst_slot, dl, &device)?;
             }
             let program = deferred_blit_program()?;

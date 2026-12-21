@@ -133,13 +133,13 @@ impl MeshLane {
         Ok(Pass {
             token,
             outputs: Some(self.target.outputs),
-            extra_outputs: Vec::new(),
+            extra_outputs: SmallIds::new(),
             fence: Some(pass_fence),
             write_slot: Some(write_slot),
             held_slot: None,
             worker: None,
-            extra_held: Vec::new(),
-            reads: Vec::new(),
+            extra_held: SmallIds::new(),
+            reads: SmallIds::new(),
             leases_transferred: false,
             deferred_write: false,
             held_deferred_steal: false,
@@ -876,7 +876,7 @@ fn try_append_mesh(
         let values = std::mem::take(&mut c.inputs.pending[0].state.values);
         let full = {
             let lanes = c.inputs.open_batches.meshes.get_mut();
-            lanes[idx].frames.push((clear, values));
+            lanes[idx].frames.push((clear, values.to_vec()));
             lanes[idx].frames.len() >= lanes[idx].max_frames
         };
         c.inputs.submitted(true);
@@ -936,7 +936,7 @@ fn try_append_mesh(
     };
     let values = std::mem::take(&mut c.inputs.pending[0].state.values);
     let mut frames = Vec::with_capacity(max_frames);
-    frames.push((clear, values));
+    frames.push((clear, values.to_vec()));
     c.inputs.open_batches.meshes.get_mut().push(MeshLane {
         target,
         device: dev,

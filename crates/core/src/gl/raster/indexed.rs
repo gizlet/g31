@@ -53,6 +53,42 @@ const EQUATIONS: [(u32, Equation); 5] = {
         (0x8008, Max),
     ]
 };
+fn factor_from_gl(key: u32) -> Result<Factor> {
+    use Factor::*;
+    Ok(match key {
+        0 => Zero,
+        1 => One,
+        0x300 => SrcColor,
+        0x301 => OneMinusSrcColor,
+        0x302 => SrcAlpha,
+        0x303 => OneMinusSrcAlpha,
+        0x304 => DstAlpha,
+        0x305 => OneMinusDstAlpha,
+        0x306 => DstColor,
+        0x307 => OneMinusDstColor,
+        0x308 => SrcAlphaSaturate,
+        0x8001 => ConstantColor,
+        0x8002 => OneMinusConstantColor,
+        0x8003 => ConstantAlpha,
+        0x8004 => OneMinusConstantAlpha,
+        0x88f9 => Src1Color,
+        0x88fa => OneMinusSrc1Color,
+        0x8589 => Src1Alpha,
+        0x88fb => OneMinusSrc1Alpha,
+        _ => return Err(INVALID_ENUM),
+    })
+}
+fn equation_from_gl(key: u32) -> Result<Equation> {
+    use Equation::*;
+    Ok(match key {
+        0x8006 => Add,
+        0x800a => Subtract,
+        0x800b => ReverseSubtract,
+        0x8007 => Min,
+        0x8008 => Max,
+        _ => return Err(INVALID_ENUM),
+    })
+}
 fn value<T: Copy>(table: &[(u32, T)], key: u32) -> Result<T> {
     table
         .iter()
@@ -139,7 +175,12 @@ impl ColorUpdate {
                 selected.iter_mut().for_each(|slot| slot.blend = value);
                 c.raster.refresh_blend_cache();
             }
-            Self::Mask(value) => selected.iter_mut().for_each(|slot| slot.mask = value),
+            Self::Mask(value) => {
+                if uniform_all && selected[0].mask == value {
+                    return Ok(());
+                }
+                selected.iter_mut().for_each(|slot| slot.mask = value);
+            }
             Self::Enable(DITHER, on) if index.is_none() => c.raster.dither = on,
             Self::Enable(LOGIC, on) if index.is_none() && c.client == Client::Desktop => {
                 if c.raster.logic_enabled == on {
@@ -168,7 +209,7 @@ impl ColorUpdate {
             }
             Self::Factors([s, d, a, b]) => {
                 let factor = |f| {
-                    let v = value(&FACTORS, f)?;
+                    let v = factor_from_gl(f)?;
                     if v.uses_src1() && c.compatibility {
                         return Err(INVALID_ENUM);
                     }
@@ -193,7 +234,7 @@ impl ColorUpdate {
                 c.raster.refresh_blend_cache();
             }
             Self::Equation(rgb, alpha) => {
-                let pair = [value(&EQUATIONS, rgb)?, value(&EQUATIONS, alpha)?];
+                let pair = [equation_from_gl(rgb)?, equation_from_gl(alpha)?];
                 if uniform_all {
                     let cur = selected[0];
                     if cur.advanced.is_none() && [cur.rgb.equation, cur.alpha.equation] == pair {

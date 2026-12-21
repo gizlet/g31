@@ -223,17 +223,22 @@ unsafe extern "C" fn delete(n: i32, names: *const u32) {
             return Err(INVALID_VALUE);
         }
         let mut objects = lock(&c.objects);
+        let mut deleted_any = false;
         for i in 0..n as usize {
             // SAFETY: names points to n caller-owned GLuints.
             let id = unsafe { names.add(i).read_unaligned() };
             let Some(object) = objects.textures.samplers.objects.remove(&id) else {
                 continue;
             };
+            deleted_any = true;
             for slot in &mut c.textures.samplers {
                 if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &object)) {
                     *slot = None;
                 }
             }
+        }
+        if deleted_any {
+            super::bump_mutation_epoch();
         }
         Ok(())
     })

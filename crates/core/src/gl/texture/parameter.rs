@@ -125,7 +125,7 @@ impl Default for Params {
 }
 impl Params {
     pub fn set(&mut self, client: Client, p: u32, value: Value) -> Result<()> {
-        if matches!(p, BASE_LEVEL | MAX_LEVEL) {
+        let res = if matches!(p, BASE_LEVEL | MAX_LEVEL) {
             let v = value.integer()?;
             if v < 0 {
                 return Err(INVALID_VALUE);
@@ -152,7 +152,11 @@ impl Params {
             Ok(())
         } else {
             self.sampling.set(client, p, value)
+        };
+        if res.is_ok() {
+            super::bump_mutation_epoch();
         }
+        res
     }
 }
 fn sampler_object(c: &Binding, name: u32) -> Result<Arc<sampler::Object>> {
@@ -171,7 +175,11 @@ fn sampler_object(c: &Binding, name: u32) -> Result<Arc<sampler::Object>> {
 fn apply<const OBJECT: bool>(c: &mut Binding, name: u32, p: u32, value: Value) -> Result<()> {
     if OBJECT {
         let object = sampler_object(c, name)?;
-        return lock(&object.state).set(c.client, p, value);
+        let res = lock(&object.state).set(c.client, p, value);
+        if res.is_ok() {
+            super::bump_mutation_epoch();
+        }
+        return res;
     }
     if !matches!(
         name,

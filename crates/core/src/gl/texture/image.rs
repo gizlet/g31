@@ -408,6 +408,7 @@ impl StorePlan {
         {
             texture.cached_sample = None;
         }
+        super::bump_mutation_epoch();
         if self.prepared.get().is_some_and(|p| p.full)
             && !self.word
             && self.previous.internal == RGBA8

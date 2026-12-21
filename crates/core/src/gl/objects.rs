@@ -1106,26 +1106,199 @@ pub struct Binding {
 static VALUES_POOL: std::sync::LazyLock<Mutex<Vec<Vec<f32>>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn take_values_buf(needed: usize) -> Result<Vec<f32>> {
-    if needed > 0
-        && needed <= 4096
+#[derive(Clone, Debug)]
+pub enum SmallValues {
+    Inline { buf: [f32; 8], len: u8 },
+    Heap(Vec<f32>),
+}
+
+impl Default for SmallValues {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SmallValues {
+    #[inline]
+    pub const fn new() -> Self {
+        Self::Inline {
+            buf: [0.0; 8],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        match self {
+            Self::Inline { buf, len } => &mut buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(v) => v.capacity().saturating_mul(std::mem::size_of::<f32>()),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: f32) {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if n < buf.len() {
+                    buf[n] = value;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(32);
+                    v.extend_from_slice(buf);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+        }
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, values: &[f32]) {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if n + values.len() <= buf.len() {
+                    buf[n..n + values.len()].copy_from_slice(values);
+                    *len = (n + values.len()) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(n + values.len());
+                    v.extend_from_slice(&buf[..n]);
+                    v.extend_from_slice(values);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.extend_from_slice(values),
+        }
+    }
+
+    pub fn resize(&mut self, new_len: usize, value: f32) {
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if new_len <= buf.len() {
+                    if new_len > n {
+                        buf[n..new_len].fill(value);
+                    }
+                    *len = new_len as u8;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    v.extend_from_slice(&buf[..n]);
+                    v.resize(new_len, value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.resize(new_len, value),
+        }
+    }
+}
+
+impl std::ops::Deref for SmallValues {
+    type Target = [f32];
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for SmallValues {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [f32] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallValues {
+    type Item = &'a f32;
+    type IntoIter = std::slice::Iter<'a, f32>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl PartialEq for SmallValues {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[f32; N]> for SmallValues {
+    fn eq(&self, other: &[f32; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<&[f32]> for SmallValues {
+    fn eq(&self, other: &&[f32]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<f32>> for SmallValues {
+    fn eq(&self, other: &Vec<f32>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<SmallValues> for [f32] {
+    fn eq(&self, other: &SmallValues) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl From<Vec<f32>> for SmallValues {
+    fn from(v: Vec<f32>) -> Self {
+        if v.len() <= 8 {
+            let mut s = Self::new();
+            s.extend_from_slice(&v);
+            s
+        } else {
+            Self::Heap(v)
+        }
+    }
+}
+
+fn take_values_buf(needed: usize) -> Result<SmallValues> {
+    if needed <= 8 {
+        return Ok(SmallValues::new());
+    }
+    if needed <= 4096
         && let Ok(mut pool) = VALUES_POOL.try_lock()
         && let Some(pos) = pool.iter().rposition(|v| v.capacity() >= needed)
     {
         let mut v = pool.swap_remove(pos);
         v.clear();
-        return Ok(v);
+        return Ok(SmallValues::Heap(v));
     }
     let mut v = Vec::new();
     v.try_reserve_exact(needed).map_err(|_| OUT_OF_MEMORY)?;
-    Ok(v)
+    Ok(SmallValues::Heap(v))
 }
 
 pub struct Recorded {
     pub program: Arc<Program>,
     pub(super) locations: [u8; 4],
     pub(super) all_locations: [u8; 8],
-    pub values: Vec<f32>,
+    pub values: SmallValues,
     pub(super) texture: Option<super::texture::Sample>,
     pub(super) second_texture: Option<Box<super::texture::Sample>>,
     pub(super) extra_textures: Vec<super::texture::Sample>,
@@ -1135,14 +1308,15 @@ pub struct Recorded {
 
 impl Drop for Recorded {
     fn drop(&mut self) {
-        if self.values.capacity() > 0
-            && self.values.capacity() <= 4096
+        if let SmallValues::Heap(v) = &mut self.values
+            && v.capacity() > 0
+            && v.capacity() <= 4096
             && let Ok(mut pool) = VALUES_POOL.try_lock()
             && pool.len() < 64
         {
-            let mut v = std::mem::take(&mut self.values);
-            v.clear();
-            pool.push(v);
+            let mut recycled = std::mem::take(v);
+            recycled.clear();
+            pool.push(recycled);
         }
     }
 }
@@ -1714,9 +1888,9 @@ impl Binding {
             (take_values_buf(0)?, Default::default(), None)
         } else {
             enum SpecCapture {
-                Ready(Vec<f32>, [i32; 8], Option<[u32; 24]>, SpecVariant),
+                Ready(SmallValues, [i32; 8], Option<[u32; 24]>, SpecVariant),
                 Raw(
-                    Vec<f32>,
+                    SmallValues,
                     [i32; 8],
                     Option<[u32; 24]>,
                     Option<(u8, u32, u32)>,
