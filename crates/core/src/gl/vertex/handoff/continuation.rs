@@ -14,7 +14,7 @@ struct Segment {
 }
 
 struct Retained {
-    work: Box<FboWork>,
+    work: FboWorkBox,
     bytes: usize,
 }
 
@@ -58,10 +58,10 @@ fn fail(w: FboWork) {
     w.worker_slot.finish(WorkerState::Failed);
     w.done.complete(false);
 }
-fn launch(work: Box<FboWork>) -> std::io::Result<()> {
+fn launch(work: FboWorkBox) -> std::io::Result<()> {
     work.worker_slot.finish(WorkerState::Building);
     if let Err(w) = send_fbo_work(work) {
-        fail(*w);
+        fail(w.into_inner());
         return Err(std::io::Error::other("closed pass queue"));
     }
     Ok(())
@@ -127,7 +127,7 @@ impl Segment {
         let result = launch(self.main.work);
         if let Some(color) = self.color {
             if result.is_err() {
-                fail(*color.work);
+                fail(color.work.into_inner());
             } else {
                 launch(color.work)?;
             }
@@ -139,9 +139,9 @@ impl Segment {
 impl Deferred {
     pub(super) fn cancel(&self) {
         if let Some(s) = self.0.take() {
-            fail(*s.main.work);
+            fail(s.main.work.into_inner());
             if let Some(color) = s.color {
-                fail(*color.work);
+                fail(color.work.into_inner());
             }
         }
     }
@@ -155,7 +155,7 @@ impl Deferred {
     // Only the first crossing gets here. Its original queue entry retains
     // all waits and leases, including a possible earlier writer. A drain
     // during lease acquisition may already have dispatched the depth pass.
-    pub(super) fn submit_color(&self, work: Box<FboWork>, bytes: usize) -> std::io::Result<()> {
+    pub(super) fn submit_color(&self, work: FboWorkBox, bytes: usize) -> std::io::Result<()> {
         let mut saved = self.0.borrow_mut();
         if let Some(s) = saved.as_mut()
             && s.path.returning
@@ -184,7 +184,7 @@ impl Deferred {
     }
     pub(super) fn save(
         &self,
-        work: Box<FboWork>,
+        work: FboWorkBox,
         fbo: u32,
         other: u32,
         bytes: usize,

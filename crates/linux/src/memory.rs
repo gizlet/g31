@@ -228,6 +228,10 @@ pub(super) struct Storage {
     // True once a `PANFROST_BO_HEAP` BO has completed at least one GPU pass
     // (its initial 2 MiB granule is faulted into the GPU MMU).
     heap_warm: AtomicBool,
+    // True once an immutable read-only BO (e.g. cached shader code or texture
+    // descriptor view) is fully populated; refuses further CPU writes and lets
+    // submit skip `map.lock()`.
+    sealed: AtomicBool,
     // Storage layout of this private render target / depth plane (Linear, UTiled, or AFBC).
     storage_layout: AtomicU8,
 }
@@ -400,6 +404,7 @@ impl Device {
             submitted: AtomicBool::new(imported),
             client_ordered: AtomicBool::new(false),
             heap_warm: AtomicBool::new(flags & HEAP == 0),
+            sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         });
         table.insert(a.handle, Arc::downgrade(&storage));
@@ -522,6 +527,7 @@ impl Buffer {
             submitted: AtomicBool::new(false),
             client_ordered: AtomicBool::new(false),
             heap_warm: AtomicBool::new(true),
+            sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         }))
     }
@@ -529,6 +535,15 @@ impl Buffer {
         if !self.0.client_ordered.load(Ordering::Acquire) {
             self.0.submitted.store(true, Ordering::Release);
         }
+    }
+    /// Permanently mark this BO as read-only after populating immutable shader
+    /// code or texture view descriptors. Refuses later CPU writes and allows
+    /// `submit_graphics_pair` to skip per-BO `map` mutex locking.
+    pub(crate) fn seal(&self) {
+        self.0.sealed.store(true, Ordering::Release);
+    }
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.0.sealed.load(Ordering::Acquire)
     }
     /// Native, non-imported client memory only. The caller's API orders
     /// all host and device accesses, so in-place GPU reads need no implicit
@@ -883,6 +898,7 @@ impl Buffer {
         if !self.transfer_data()
             || self.is_imported()
             || self.is_write_back()
+            || self.is_sealed()
             || !offset.is_multiple_of(64)
             || offset
                 .checked_add(src.len() as u64)
@@ -981,7 +997,8 @@ impl Buffer {
         } else {
             (Some(self.image_read()?), None)
         };
-        if self.is_heap()
+        if (write && self.is_sealed())
+            || self.is_heap()
             || offset
                 .checked_add(len as u64)
                 .is_none_or(|end| end > self.size())

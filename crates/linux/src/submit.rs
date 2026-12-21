@@ -355,7 +355,89 @@ fn release_syncobj(render: &Render, handle: u32, recycle: bool) {
     let _ = drm::SYNC_DESTROY.call(&render.fd, &mut drm::Handle { handle, flags: 0 });
 }
 
-type CompleteCb = Box<dyn FnOnce(bool) + Send>;
+const INLINE_CB_WORDS: usize = 12;
+
+/// Small-buffer-optimized `FnOnce(bool) + Send` completion callback stored
+/// inline inside `SignalState` to avoid per-pass cross-core `Box` allocation
+/// and deallocation between `g31-ioctl` and `g31-retire`.
+enum CompleteCb {
+    Inline {
+        buf: [std::mem::MaybeUninit<usize>; INLINE_CB_WORDS],
+        call_fn: unsafe fn(*mut u8, bool),
+        drop_fn: unsafe fn(*mut u8),
+        live: bool,
+    },
+    Boxed(Option<Box<dyn FnOnce(bool) + Send>>),
+}
+
+// SAFETY: Every closure stored in `CompleteCb::Inline` is constrained to
+// `F: FnOnce(bool) + Send + 'static` by `CompleteCb::new`.
+unsafe impl Send for CompleteCb {}
+
+impl CompleteCb {
+    fn new<F: FnOnce(bool) + Send + 'static>(f: F) -> Self {
+        let max_bytes = INLINE_CB_WORDS * std::mem::size_of::<usize>();
+        if std::mem::size_of::<F>() <= max_bytes
+            && std::mem::align_of::<F>() <= std::mem::align_of::<usize>()
+        {
+            unsafe fn invoke<F: FnOnce(bool)>(ptr: *mut u8, ok: bool) {
+                // SAFETY: `ptr` points to a live, properly aligned `F` written in `new`.
+                let f = unsafe { ptr.cast::<F>().read() };
+                f(ok);
+            }
+            unsafe fn drop_val<F>(ptr: *mut u8) {
+                // SAFETY: `ptr` points to a live, properly aligned `F` written in `new`.
+                unsafe { std::ptr::drop_in_place(ptr.cast::<F>()) };
+            }
+            let mut buf = [std::mem::MaybeUninit::<usize>::uninit(); INLINE_CB_WORDS];
+            // SAFETY: size and alignment of `F` fit inside `buf`.
+            unsafe {
+                buf.as_mut_ptr().cast::<F>().write(f);
+            }
+            Self::Inline {
+                buf,
+                call_fn: invoke::<F>,
+                drop_fn: drop_val::<F>,
+                live: true,
+            }
+        } else {
+            Self::Boxed(Some(Box::new(f)))
+        }
+    }
+
+    fn call(mut self, ok: bool) {
+        match &mut self {
+            Self::Inline {
+                buf, call_fn, live, ..
+            } => {
+                *live = false;
+                let f = *call_fn;
+                // SAFETY: `live` was true, so `buf` holds an initialized `F` that
+                // will not be dropped again because `live` is now false.
+                unsafe { f(buf.as_mut_ptr().cast::<u8>(), ok) };
+            }
+            Self::Boxed(b) => {
+                if let Some(f) = b.take() {
+                    f(ok);
+                }
+            }
+        }
+    }
+}
+
+impl Drop for CompleteCb {
+    fn drop(&mut self) {
+        if let Self::Inline {
+            buf, drop_fn, live, ..
+        } = self
+            && *live
+        {
+            *live = false;
+            // SAFETY: `live` was true, so `buf` holds an initialized `F`.
+            unsafe { drop_fn(buf.as_mut_ptr().cast::<u8>()) };
+        }
+    }
+}
 
 struct SignalState {
     status: Status,
@@ -394,7 +476,7 @@ impl Drop for Signal {
         let cb = state.on_complete.take();
         let ok = state.status == Status::Success;
         if let Some(cb) = cb {
-            cb(ok);
+            cb.call(ok);
         }
         release_syncobj(
             &self.render,
@@ -407,7 +489,26 @@ impl Drop for Signal {
 #[derive(Debug, Clone)]
 pub struct Fence(Arc<Signal>);
 
+/// RAII guard registering an active host waiter (e.g. GL `PassDone::wait`) on
+/// a render file so `g31-retire` immediately disables batching and wakes on the
+/// oldest signaled pass.
+pub struct RetireWaitGuard(Arc<Render>);
+
+impl Drop for RetireWaitGuard {
+    fn drop(&mut self) {
+        self.0.waiters.fetch_sub(1, Ordering::Release);
+    }
+}
+
 impl Fence {
+    /// Register an active host waiter on this fence's render file and wake
+    /// `g31-retire` immediately while the returned guard is held.
+    pub fn retire_wait_guard(&self) -> RetireWaitGuard {
+        self.0.render.waiters.fetch_add(1, Ordering::Acquire);
+        self.0.render.wake_retire();
+        RetireWaitGuard(self.0.render.clone())
+    }
+
     fn create(device: &Device, signaled: bool) -> io::Result<Self> {
         Self::create_covered(device, signaled, [0; 8])
     }
@@ -485,11 +586,11 @@ impl Fence {
                 Some((cb, guard.status == Status::Success))
             } else {
                 let next: CompleteCb = match guard.on_complete.take() {
-                    Some(prev) => Box::new(move |ok| {
-                        prev(ok);
+                    Some(prev) => CompleteCb::new(move |ok| {
+                        prev.call(ok);
                         cb(ok);
                     }),
-                    None => Box::new(cb),
+                    None => CompleteCb::new(cb),
                 };
                 guard.on_complete = Some(next);
                 None
@@ -519,7 +620,7 @@ impl Fence {
             }
         };
         if let Some(cb) = cb {
-            cb(status == Status::Success);
+            cb.call(status == Status::Success);
         }
     }
 
@@ -1805,7 +1906,12 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 let mut check_lost = false;
                 if batch_mode {
                     wait_items[..wait_count].sort_unstable_by_key(|&(ord, _, _)| ord);
-                    let target_handle = wait_items[2].1;
+                    // Never wait on the newest job when `wait_count <= 5` (protects
+                    // `MAX_INFLIGHT = 4` loops like `fbo_mrt_blit`/`fbo_keep_load`);
+                    // batch 5 only on deep `MAX_CHAINED_INFLIGHT` queues (`>= 6`).
+                    let target_pos = if wait_count >= 6 { 4 } else { 2 };
+                    let target_handle = wait_items[target_pos].1;
+                    let target_idx = wait_items[target_pos].2;
                     let wait_start = monotonic_ns();
                     let deadline = wait_start.saturating_add(1_000_000) as i64;
                     let mut req = drm::SyncWait {
@@ -1818,27 +1924,34 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                     match drm::SYNC_WAIT.call(&render.fd, &mut req) {
                         Ok(()) => {
                             wait_elapsed_ns = monotonic_ns().saturating_sub(wait_start);
-                            signaled[signaled_len] = wait_items[2].2;
+                            signaled[signaled_len] = target_idx;
                             signaled_len += 1;
-                            let older = [wait_items[0].1, wait_items[1].1];
+                            let mut older = [0u32; 5];
+                            for (dst, item) in older[..target_pos]
+                                .iter_mut()
+                                .zip(&wait_items[..target_pos])
+                            {
+                                *dst = item.1;
+                            }
                             let mut all_req = drm::SyncWait {
                                 handles: older.as_ptr() as u64,
                                 timeout_ns: 0,
-                                count: 2,
+                                count: target_pos as u32,
                                 flags: DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
                                 ..Default::default()
                             };
                             if drm::SYNC_WAIT.call(&render.fd, &mut all_req).is_ok() {
-                                signaled[signaled_len] = wait_items[0].2;
-                                signaled[signaled_len + 1] = wait_items[1].2;
-                                signaled_len += 2;
+                                for item in &wait_items[..target_pos] {
+                                    signaled[signaled_len] = item.2;
+                                    signaled_len += 1;
+                                }
                             } else {
                                 // Out-of-order completion: non-blocking drain of any other ready handles.
                                 let mut rem_h = [0u32; 64];
                                 let mut rem_i = [0usize; 64];
                                 let mut rem_n = 0usize;
                                 for &(_, h, i) in &wait_items[..wait_count] {
-                                    if i != wait_items[2].2 {
+                                    if i != target_idx {
                                         rem_h[rem_n] = h;
                                         rem_i[rem_n] = i;
                                         rem_n += 1;
@@ -2563,7 +2676,7 @@ impl Device {
         let mut heap_locks = Vec::new();
         if buffers.len() <= stack_locks.len() {
             for (slot, bo) in stack_locks.iter_mut().zip(&buffers) {
-                if bo.is_heap() {
+                if bo.is_heap() || bo.is_sealed() {
                     continue;
                 }
                 match bo.lock() {
@@ -2580,7 +2693,7 @@ impl Device {
                 .try_reserve_exact(buffers.len())
                 .map_err(io::Error::other)?;
             for bo in &buffers {
-                if bo.is_heap() {
+                if bo.is_heap() || bo.is_sealed() {
                     continue;
                 }
                 match bo.lock() {
@@ -4122,5 +4235,50 @@ pub(crate) mod faults {
             other.fence.into_poll()(),
             Err(g31_execution::Error::DeviceLost)
         );
+    }
+
+    #[test]
+    fn small_complete_cb_handles_inline_boxed_and_drop_without_call() {
+        let hit = Arc::new(AtomicUsize::new(0));
+        let h1 = hit.clone();
+        let cb_inline = CompleteCb::new(move |ok| {
+            assert!(ok);
+            h1.fetch_add(1, Ordering::SeqCst);
+        });
+        assert!(matches!(cb_inline, CompleteCb::Inline { .. }));
+        cb_inline.call(true);
+        assert_eq!(hit.load(Ordering::SeqCst), 1);
+
+        // Oversized capture (> 96 bytes) falls back cleanly to Boxed.
+        let big = [42u64; 16];
+        let h2 = hit.clone();
+        let cb_boxed = CompleteCb::new(move |ok| {
+            assert!(!ok);
+            assert_eq!(big[15], 42);
+            h2.fetch_add(10, Ordering::SeqCst);
+        });
+        assert!(matches!(cb_boxed, CompleteCb::Boxed(_)));
+        cb_boxed.call(false);
+        assert_eq!(hit.load(Ordering::SeqCst), 11);
+
+        // Dropping an uncalled inline callback drops its captured Arc cleanly.
+        let witness = Arc::new(());
+        let weak = Arc::downgrade(&witness);
+        let cb_drop = CompleteCb::new(move |_| {
+            let _keep = witness;
+        });
+        assert!(matches!(cb_drop, CompleteCb::Inline { .. }));
+        drop(cb_drop);
+        assert_eq!(weak.strong_count(), 0);
+    }
+
+    #[test]
+    fn sealed_buffer_rejects_writes() {
+        let d = fixture();
+        let bo = Buffer::retirement_fixture_at(&d, 7);
+        assert!(!bo.is_sealed());
+        bo.seal();
+        assert!(bo.is_sealed());
+        assert!(bo.write(0, &[1, 2, 3, 4]).is_err());
     }
 }

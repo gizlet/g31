@@ -724,14 +724,126 @@ struct MrtWork {
 
 type DeferredRead = (WriteSlot, SmallBufs, SmallIds);
 
+/// Recycled `Box<Option<FboWork>>` so steady-state passes reuse the heap
+/// allocation across `gl_main -> w0/w1 -> g31-ioctl` with zero `malloc`/`free`.
+struct FboWorkBox(Option<Box<Option<FboWork>>>);
+
+impl FboWorkBox {
+    fn new(work: FboWork) -> Self {
+        let mut b = FBOWORK_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| Box::new(None));
+        *b = Some(work);
+        Self(Some(b))
+    }
+
+    fn into_inner(mut self) -> FboWork {
+        let mut b = self.0.take().expect("FboWorkBox empty");
+        let work = b.take().expect("FboWorkBox missing value");
+        let mut pool = FBOWORK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 16 {
+            pool.push(b);
+        }
+        work
+    }
+}
+
+impl std::ops::Deref for FboWorkBox {
+    type Target = FboWork;
+    #[inline]
+    fn deref(&self) -> &FboWork {
+        self.0
+            .as_deref()
+            .and_then(Option::as_ref)
+            .expect("FboWorkBox empty")
+    }
+}
+
+impl std::ops::DerefMut for FboWorkBox {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut FboWork {
+        self.0
+            .as_deref_mut()
+            .and_then(Option::as_mut)
+            .expect("FboWorkBox empty")
+    }
+}
+
+impl Drop for FboWorkBox {
+    fn drop(&mut self) {
+        if let Some(mut b) = self.0.take() {
+            let _ = b.take();
+            let mut pool = FBOWORK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 16 {
+                pool.push(b);
+            }
+        }
+    }
+}
+
+struct FastJobBox(Option<Box<Option<FastIoctlJob>>>);
+
+impl FastJobBox {
+    fn new(job: FastIoctlJob) -> Self {
+        let mut b = FASTJOB_POOL
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .pop()
+            .unwrap_or_else(|| Box::new(None));
+        *b = Some(job);
+        Self(Some(b))
+    }
+
+    fn into_inner(mut self) -> FastIoctlJob {
+        let mut b = self.0.take().expect("FastJobBox empty");
+        let job = b.take().expect("FastJobBox missing value");
+        let mut pool = FASTJOB_POOL.lock().unwrap_or_else(|e| e.into_inner());
+        if pool.len() < 16 {
+            pool.push(b);
+        }
+        job
+    }
+}
+
+impl std::ops::Deref for FastJobBox {
+    type Target = FastIoctlJob;
+    #[inline]
+    fn deref(&self) -> &FastIoctlJob {
+        self.0
+            .as_deref()
+            .and_then(Option::as_ref)
+            .expect("FastJobBox empty")
+    }
+}
+
+impl Drop for FastJobBox {
+    fn drop(&mut self) {
+        if let Some(mut b) = self.0.take() {
+            let _ = b.take();
+            let mut pool = FASTJOB_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 16 {
+                pool.push(b);
+            }
+        }
+    }
+}
+
 enum WorkerMsg {
-    Submit(Box<FboWork>),
+    Submit(FboWorkBox),
     SubmitMrt(Box<MrtWork>),
     DropPackets(Vec<Packet>),
 }
 
 static PENDING_POOL: std::sync::Mutex<Vec<Vec<Packet>>> = std::sync::Mutex::new(Vec::new());
 static RASTERS_POOL: std::sync::Mutex<Vec<Vec<g31_linux::RasterState>>> =
+    std::sync::Mutex::new(Vec::new());
+#[allow(clippy::vec_box)]
+static FBOWORK_POOL: std::sync::Mutex<Vec<Box<Option<FboWork>>>> =
+    std::sync::Mutex::new(Vec::new());
+#[allow(clippy::vec_box)]
+static FASTJOB_POOL: std::sync::Mutex<Vec<Box<Option<FastIoctlJob>>>> =
     std::sync::Mutex::new(Vec::new());
 static GL_MAIN_CPU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 static HAS_HEAVY_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1011,13 +1123,13 @@ fn copy_preload(
 }
 
 struct FastIoctlJob {
-    work: Box<FboWork>,
+    work: FboWorkBox,
     images: PreparedReads,
     prepared: g31_linux::PreparedFastSubmit,
 }
 
 enum IoctlMsg {
-    Fast { seq: u64, job: Box<FastIoctlJob> },
+    Fast { seq: u64, job: FastJobBox },
     Skip { seq: u64 },
 }
 
@@ -1149,17 +1261,26 @@ fn ioctl_msg_ready(msg: &IoctlMsg) -> bool {
     }
 }
 
+/// Fast host-side filter on `gl_main` before assigning an `ioctl_seq`.
+/// Passes that cannot qualify for `fast_pass` (multi-draw `> 3`, MSAA, `> 4`
+/// server waits, or `>= 3` sampled textures such as 4-attachment MRT blits)
+/// skip `prepare_fbo_work` and `IoctlMsg::Skip` completely and execute
+/// directly in parallel on `w0`/`w1`/`w2`/`w3` without waking `g31-ioctl`.
+fn may_use_fast_pass(work: &FboWork) -> bool {
+    work.pending.len() <= 3
+        && work.pending.len().saturating_add(work.clears.len()) <= 3
+        && work.dst.samples == 0
+        && work.server_waits.len() <= 4
+        && work
+            .pending
+            .iter()
+            .all(|p| p.state.extra_textures.is_empty())
+}
+
 fn prepare_fbo_work(
     work: &FboWork,
 ) -> std::result::Result<Option<(PreparedReads, g31_linux::PreparedFastSubmit)>, ()> {
-    // Reject non-fast-pass work before texture/clear preparation so multi-draw
-    // passes (e.g. batch_2d, mem_skinning_bones, GoW) go straight to parallel
-    // execute_fbo_work on w0/w1 with zero redundant prep work.
-    if work.pending.len() > 3
-        || work.pending.len().saturating_add(work.clears.len()) > 3
-        || work.dst.samples != 0
-        || work.server_waits.len() > 4
-    {
+    if !may_use_fast_pass(work) {
         return Ok(None);
     }
     let images = {
@@ -1612,9 +1733,9 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                 work,
                                 images,
                                 prepared,
-                            } = *job;
+                            } = job.into_inner();
                             let res = finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
-                            complete_fbo_work(*work, res);
+                            complete_fbo_work(work.into_inner(), res);
                             last_work = Some(std::time::Instant::now());
                         }
                         IoctlMsg::Skip { .. } => {}
@@ -1629,10 +1750,10 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                     work,
                                     images,
                                     prepared,
-                                } = *job;
+                                } = job.into_inner();
                                 let res =
                                     finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
-                                complete_fbo_work(*work, res);
+                                complete_fbo_work(work.into_inner(), res);
                             }
                             IoctlMsg::Skip { .. } => {}
                         }
@@ -1668,10 +1789,10 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                             work,
                                             images,
                                             prepared,
-                                        } = *job;
+                                        } = job.into_inner();
                                         let res = finish_fast_fbo_work(&work, prepared)
                                             .map(|f| (f, images));
-                                        complete_fbo_work(*work, res);
+                                        complete_fbo_work(work.into_inner(), res);
                                         last_work = Some(std::time::Instant::now());
                                     }
                                     IoctlMsg::Skip { .. } => {}
@@ -1707,20 +1828,28 @@ fn ioctl_worker() -> Option<&'static std::sync::mpsc::Sender<IoctlMsg>> {
     WORKER.get_or_init(spawn_ioctl_worker).as_ref()
 }
 
-fn send_fbo_work(mut work: Box<FboWork>) -> std::result::Result<(), Box<FboWork>> {
+fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
     let Some(workers) = fbo_workers() else {
         return Err(work);
     };
-    let Some(ioctl_tx) = ioctl_worker() else {
-        return Err(work);
+    let fast_eligible = may_use_fast_pass(&work);
+    let (ioctl_tx, seq) = if fast_eligible {
+        let Some(tx) = ioctl_worker() else {
+            return Err(work);
+        };
+        let s = NEXT_FBO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        (Some(tx), s)
+    } else {
+        (None, u64::MAX)
     };
-    let seq = NEXT_FBO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     work.ioctl_seq = seq;
     let lane = work.lane;
     match workers[lane].send(WorkerMsg::Submit(work)) {
         Ok(()) => Ok(()),
         Err(e) => {
-            let _ = ioctl_tx.send(IoctlMsg::Skip { seq });
+            if let Some(tx) = ioctl_tx {
+                let _ = tx.send(IoctlMsg::Skip { seq });
+            }
             match e.0 {
                 WorkerMsg::Submit(w) => Err(w),
                 _ => unreachable!(),
@@ -2446,7 +2575,9 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                             &worker_cpus,
                         );
                         let seq = work.ioctl_seq;
-                        if let Some(ioctl_tx) = ioctl_worker() {
+                        if seq != u64::MAX
+                            && let Some(ioctl_tx) = ioctl_worker()
+                        {
                             let mut guard = SeqSkipGuard {
                                 tx: ioctl_tx,
                                 seq,
@@ -2457,7 +2588,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                     if ioctl_tx
                                         .send(IoctlMsg::Fast {
                                             seq,
-                                            job: Box::new(FastIoctlJob {
+                                            job: FastJobBox::new(FastIoctlJob {
                                                 work,
                                                 images,
                                                 prepared,
@@ -2474,15 +2605,15 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                     // after complete_fbo_work publishes this pass's fence so any
                                     // dependent later Fast pass sees it ready immediately.
                                     let res = execute_fbo_work(&work);
-                                    complete_fbo_work(*work, res);
+                                    complete_fbo_work(work.into_inner(), res);
                                 }
                                 Err(()) => {
-                                    complete_fbo_work(*work, Err(()));
+                                    complete_fbo_work(work.into_inner(), Err(()));
                                 }
                             }
                             continue;
                         }
-                        *work
+                        work.into_inner()
                     }
                 };
                 let res = execute_fbo_work(&work);
@@ -3504,6 +3635,32 @@ impl Queue {
         self.1.dispatch()?;
         let start = std::time::Instant::now();
         for pass in self.0.iter().take(count) {
+            if pass.token.poll()? {
+                continue;
+            }
+            let _wait_guard = pass
+                .fence
+                .as_ref()
+                .map(g31_linux::Fence::retire_wait_guard)
+                .or_else(|| {
+                    pass.worker
+                        .as_ref()
+                        .and_then(|w| w.poll_submitted().flatten())
+                        .map(|f| f.retire_wait_guard())
+                })
+                .or_else(|| {
+                    self.0.iter().find_map(|p| {
+                        p.fence
+                            .as_ref()
+                            .map(g31_linux::Fence::retire_wait_guard)
+                            .or_else(|| {
+                                p.worker
+                                    .as_ref()
+                                    .and_then(|w| w.poll_submitted().flatten())
+                                    .map(|f| f.retire_wait_guard())
+                            })
+                    })
+                });
             pass.token.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
         }
         Ok(())
@@ -4748,16 +4905,16 @@ fn try_submit_offload(
         c.inputs
             .detached
             .1
-            .save(Box::new(work), c.frames.draw_name(), next, bytes)
+            .save(FboWorkBox::new(work), c.frames.draw_name(), next, bytes)
             .is_ok()
     } else if next != 0 && !layout.attached {
         c.inputs
             .detached
             .1
-            .submit_color(Box::new(work), bytes)
+            .submit_color(FboWorkBox::new(work), bytes)
             .is_ok()
     } else {
-        send_fbo_work(Box::new(work)).is_ok()
+        send_fbo_work(FboWorkBox::new(work)).is_ok()
     };
     if !ok {
         lose(c);

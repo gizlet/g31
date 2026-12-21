@@ -1233,6 +1233,7 @@ impl Device {
             source: TextureSource::Plane(plane),
         };
         buffer.write(0, &info.descriptor()?)?;
+        buffer.seal();
         let mut cache = self.0.view_cache.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(idx) = cache.iter().position(|(k, _)| *k == key) {
             cache.remove(idx);

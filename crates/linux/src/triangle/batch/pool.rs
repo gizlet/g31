@@ -268,7 +268,7 @@ impl FastCache {
     ) -> Option<RetiredBo> {
         let target = u64::from(exact_bytes.max(needed));
         let mut best: Option<(usize, u64)> = None;
-        for (idx, item) in list.iter().enumerate() {
+        for (idx, item) in list.iter().enumerate().rev() {
             let sz = item.bo.size();
             if item.bo.file_id() == d.id()
                 && sz >= u64::from(needed)
@@ -352,6 +352,7 @@ impl FastCache {
                 && item.bo.size() == u64::from(aligned)
                 && item.finish.status() == Status::Success
                 && item.bo.is_unshared()
+                && !item.bo.is_sealed()
         }) else {
             return CodePick::Miss;
         };

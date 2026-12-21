@@ -455,6 +455,7 @@ fn upload_code_cold(
         code.write(off, blend)?;
         off += blend.len() as u64;
     }
+    code.seal();
     Ok(())
 }
 
@@ -1344,6 +1345,7 @@ impl<'a> FastPlan<'a> {
 /// `PANFROST_SUBMIT` ioctls (allowing parallel encoder workers to hand off to
 /// a single ordered submitter thread).
 struct PreparedCrc {
+    dst_buf: Buffer,
     depth_key: (u64, u32, u8),
     size: [u32; 2],
     stride: u32,
@@ -1358,12 +1360,12 @@ pub struct PreparedFastSubmit {
     code: Buffer,
     heap: Buffer,
     cache: pool::OwnedCache,
-    dst_buf: Buffer,
     fs_buffers: Vec<Buffer>,
     crc: Option<Box<PreparedCrc>>,
     vt_handles: [u32; 8],
     fs_stack: [u32; 20],
     sampled_handles: [u32; 6],
+    dst_idx: u8,
     vt_len: u8,
     fs_len: u8,
     sampled_len: u8,
@@ -1388,10 +1390,10 @@ impl PreparedFastSubmit {
             None => Vec::new(),
         };
         let mut fs_len = usize::from(self.fs_len);
-        let crc_binding = if let Some(mut crc) = self.crc.take() {
-            Some(apply_crc_cold(
+        let (crc_binding, crc_dst) = if let Some(mut crc) = self.crc.take() {
+            let binding = apply_crc_cold(
                 device,
-                &self.dst_buf,
+                &crc.dst_buf,
                 &self.fragment,
                 &mut crc.frag_buf[..usize::from(crc.frag_bytes)],
                 crc.size,
@@ -1401,13 +1403,15 @@ impl PreparedFastSubmit {
                 &mut self.fs_stack,
                 &mut fs_len,
                 &mut self.fs_buffers,
-            )?)
+            )?;
+            (Some(binding), Some(crc.dst_buf))
         } else {
-            self.dst_buf.invalidate_crc();
-            None
+            self.fs_buffers[usize::from(self.dst_idx)].invalidate_crc();
+            (None, None)
         };
         let sampled_len = usize::from(self.sampled_len);
-        let mut sampled_refs: [&Buffer; 6] = [&self.dst_buf; 6];
+        let placeholder = &self.fs_buffers[0];
+        let mut sampled_refs: [&Buffer; 6] = [placeholder; 6];
         for (slot, &h) in sampled_refs
             .iter_mut()
             .zip(&self.sampled_handles[..sampled_len])
@@ -1465,8 +1469,10 @@ impl PreparedFastSubmit {
             crc_binding.is_some(),
         )?;
         drop(deferred_guard);
-        if let Some((_, depth_key)) = &crc_binding {
-            self.dst_buf.mark_crc_submitted(Some(*depth_key), &finish);
+        if let Some((_, depth_key)) = &crc_binding
+            && let Some(dst_buf) = crc_dst.as_ref()
+        {
+            dst_buf.mark_crc_submitted(Some(*depth_key), &finish);
             crate::submit::run_submitted_hook(&finish);
         }
         self.cache.publish(
@@ -1680,8 +1686,13 @@ impl Device {
             }
         }
 
+        let dst_handle = dst.buffer.handle();
+        let dst_idx = fs_buffers
+            .partition_point(|b| b.handle() < dst_handle)
+            .min(u8::MAX as usize) as u8;
         let crc = if let Some(depth_key) = crc_key {
             Some(Box::new(PreparedCrc {
+                dst_buf: dst.buffer.clone(),
                 depth_key,
                 size: plan.size,
                 stride: plan.stride,
@@ -1700,12 +1711,12 @@ impl Device {
             code,
             heap,
             cache,
-            dst_buf: dst.buffer.clone(),
             fs_buffers,
             crc,
             vt_handles,
             fs_stack,
             sampled_handles,
+            dst_idx,
             vt_len: vt_len as u8,
             fs_len: fs_len as u8,
             sampled_len: sampled_len as u8,
