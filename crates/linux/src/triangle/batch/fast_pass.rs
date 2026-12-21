@@ -1514,8 +1514,9 @@ impl Device {
         }))
     }
 
-    /// Direct single-pass submit for 1-3 draw `Inputs::Quad` / `Inputs::General` /
-    /// `GeneralMesh` passes without constructing `PreparedLists` or `Plan`.
+    /// Direct zero-move single-pass submit for 1-2 draw `Inputs::Quad` /
+    /// `Inputs::General` / `GeneralMesh` passes without constructing
+    /// `PreparedLists`, `Plan`, or owned `PreparedFastSubmit` handoff structs.
     /// Returns `Ok(None)` if the pass requires the general `PreparedLists` path.
     #[allow(clippy::too_many_arguments)]
     pub fn try_submit_fast_draws(
@@ -1537,21 +1538,232 @@ impl Device {
         if inputs.len() > 4 {
             return Ok(None);
         }
-        let Some(prepared) =
-            self.prepare_fast_draws(size, stride, clear, draws, dst, offset, depth, opts)?
+        let Some(plan) = FastPlan::try_build(
+            self, size, stride, clear, draws, dst, offset, depth, opts, false,
+        )?
         else {
             return Ok(None);
         };
-        prepared
-            .submit(
+        let (program_id, program_ids): (Option<u64>, Option<&[u64]>) = if plan.code_id_count == 1 {
+            (Some(plan.code_ids[0]), None)
+        } else {
+            (None, Some(&plan.code_ids[..plan.code_id_count]))
+        };
+        let pool::Scratch {
+            mut geometry,
+            fragment,
+            code,
+            heap,
+            cache,
+        } = pool::acquire_fast(
+            self,
+            plan.geom_bytes,
+            plan.frag_bytes as u32,
+            plan.heap_bytes,
+            plan.code_len,
+            program_id,
+            program_ids,
+            |bytes, kind| self.allocate(bytes, kind),
+        )?;
+
+        let mut mesh_bos: [Option<Buffer>; 2] = [None, None];
+        let mut mesh_vas: [Option<u64>; 2] = [None, None];
+        for i in 0..plan.count {
+            if let Some(d) = &plan.draws[i]
+                && let DrawKind::Mesh {
+                    mesh,
+                    inline: false,
+                    ..
+                } = &d.kind
+            {
+                let (bo, off) = mesh.gpu_slice(self)?;
+                mesh_vas[i] = Some(bo.gpu_va() + off);
+                mesh_bos[i] = Some(bo);
+            }
+        }
+
+        let mut frag_buf = [0u8; 576];
+        let mut encode_err: Option<io::Error> = None;
+        let addrs = Addresses {
+            geometry: geometry.gpu_va(),
+            fragment: fragment.gpu_va(),
+            code: code.gpu_va(),
+            heap: heap.gpu_va(),
+            target: dst.buffer.gpu_va(),
+        };
+        let tiler_features = self.info().tiler_features;
+        geometry.initialize_data(plan.geom_bytes, |dst_slice| {
+            if let Err(e) =
+                plan.encode_into_slice(dst_slice, &mut frag_buf, addrs, tiler_features, mesh_vas)
+            {
+                encode_err = Some(e);
+            }
+        })?;
+        if let Some(e) = encode_err {
+            return Err(e);
+        }
+
+        if !cache.code_hit() {
+            upload_code_cold(
+                &code,
+                &plan.code_progs[..plan.code_prog_count],
+                &plan.blend_bins[..plan.blend_bin_count],
+            )?;
+        }
+
+        let crc_key = depth.and_then(|z| {
+            let d = plan.depth?;
+            (d.format == crate::DepthFormat::D24S8
+                && d.offset == 0
+                && crc_enabled()
+                && plan.allow_crc
+                && plan.store_zs
+                && plan.order == StoreOrder::Rgba
+                && plan.output_offset == 0
+                && dst.buffer.crc_eligible())
+            .then_some((z.buffer.reservation_id(), d.depth.to_bits(), d.stencil))
+        });
+
+        let mut vt_handles = [0u32; 6];
+        let (gh, ch, hh) = (geometry.handle(), code.handle(), heap.handle());
+        vt_handles[0] = gh;
+        let mut vt_len = 1usize;
+        if ch != gh {
+            vt_handles[vt_len] = ch;
+            vt_len += 1;
+        }
+        if hh != gh && hh != ch {
+            vt_handles[vt_len] = hh;
+            vt_len += 1;
+        }
+        for bo in mesh_bos.iter().flatten() {
+            let h = bo.handle();
+            if !vt_handles[..vt_len].contains(&h) {
+                vt_handles[vt_len] = h;
+                vt_len += 1;
+            }
+        }
+
+        let mut fs_buffers: Vec<Buffer> = crate::submit::take_buffer_vec(14);
+        fs_buffers.push(geometry.clone());
+        fs_buffers.push(fragment.clone());
+        fs_buffers.push(code.clone());
+        fs_buffers.push(heap.clone());
+        fs_buffers.push(dst.buffer.clone());
+        if let Some(z) = depth {
+            fs_buffers.push(z.buffer.clone());
+        }
+        let mut sampled_planes: [&Buffer; 4] = [dst.buffer; 4];
+        let mut sampled_len = 0usize;
+        for draw in plan.draws.iter().take(plan.count) {
+            if let Some(tex) = draw.as_ref().and_then(|d| d.texture) {
+                for view in tex.views() {
+                    fs_buffers.push(view.buffer.clone());
+                    if let Some(src) = &view.source {
+                        fs_buffers.push(src.clone());
+                    }
+                    if let Some(plane) = view.sampled_plane()
+                        && !sampled_planes[..sampled_len]
+                            .iter()
+                            .any(|old| old.shares_image(plane))
+                    {
+                        sampled_planes[sampled_len] = plane;
+                        sampled_len += 1;
+                    }
+                }
+            }
+        }
+        sort_dedup_buffers(&mut fs_buffers);
+        let mut fs_stack = [0u32; 16];
+        for (slot, bo) in fs_stack.iter_mut().zip(&fs_buffers) {
+            *slot = bo.handle();
+        }
+        let mut fs_len = fs_buffers.len();
+        for bo in mesh_bos.into_iter().flatten() {
+            let h = bo.handle();
+            let pos = fs_buffers.partition_point(|b| b.handle() < h);
+            if fs_buffers.get(pos).is_none_or(|b| b.handle() != h) {
+                fs_buffers.insert(pos, bo);
+            }
+        }
+
+        if crc_key.is_none() {
+            fragment.write(0, &frag_buf[..plan.frag_bytes])?;
+        }
+        let deferred_waits = match fs_wait_fn {
+            Some(resolve) => resolve()?,
+            None => Vec::new(),
+        };
+        let crc_binding = if let Some(depth_key) = crc_key {
+            Some(apply_crc_cold(
                 self,
-                inputs,
-                fs_waits,
-                fs_wait_fn,
-                owned_writes,
-                deferred_owned,
-            )
-            .map(Some)
+                dst.buffer,
+                &fragment,
+                &mut frag_buf[..plan.frag_bytes],
+                plan.size,
+                plan.stride,
+                plan.clear,
+                depth_key,
+                &mut fs_stack,
+                &mut fs_len,
+                &mut fs_buffers,
+            )?)
+        } else {
+            dst.buffer.invalidate_crc();
+            None
+        };
+        let deferred_guard = deferred_owned.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
+        let samples = SampleReads::acquire_except_extra(
+            &sampled_planes[..sampled_len],
+            owned_writes,
+            extra_owned,
+        )?;
+        let mut fs_waits_stack: [std::mem::MaybeUninit<&Fence>; 12] =
+            [const { std::mem::MaybeUninit::uninit() }; 12];
+        let fs_waits_heap: Vec<&Fence>;
+        let fs_waits_slice: &[&Fence] = if deferred_waits.is_empty() {
+            fs_waits
+        } else {
+            let total = fs_waits.len() + deferred_waits.len();
+            if total <= fs_waits_stack.len() {
+                let mut n = 0usize;
+                for &f in fs_waits {
+                    fs_waits_stack[n].write(f);
+                    n += 1;
+                }
+                for f in &deferred_waits {
+                    fs_waits_stack[n].write(f);
+                    n += 1;
+                }
+                // SAFETY: `&Fence` is Copy and the first `n` entries are initialized.
+                unsafe { std::slice::from_raw_parts(fs_waits_stack.as_ptr().cast::<&Fence>(), n) }
+            } else {
+                let mut v = Vec::with_capacity(total);
+                v.extend_from_slice(fs_waits);
+                v.extend(deferred_waits.iter());
+                fs_waits_heap = v;
+                &fs_waits_heap
+            }
+        };
+        let finish = self.submit_graphics_pair_waits_opt(
+            geometry.gpu_va(),
+            &vt_handles[..vt_len],
+            fragment.gpu_va(),
+            &fs_stack[..fs_len],
+            fs_buffers,
+            samples,
+            inputs,
+            fs_waits_slice,
+            crc_binding.is_some(),
+        )?;
+        drop(deferred_guard);
+        if let Some((_, depth_key)) = &crc_binding {
+            dst.buffer.mark_crc_submitted(Some(*depth_key), &finish);
+            crate::submit::run_submitted_hook(&finish);
+        }
+        cache.publish(&geometry, &fragment, code, heap, &finish);
+        Ok(Some(finish))
     }
 }
 

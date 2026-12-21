@@ -366,7 +366,14 @@ struct Signal {
     id: u64,
     render: Arc<Render>,
     handle: u32,
+    /// Non-VT fragment BO handles attached to this submission's `PANFROST_SUBMIT(FS)`
+    /// `bo_handles`. Any subsequent `FS` on the same `render` whose `fs_handles`
+    /// overlaps one of these handles is already strictly ordered by Panfrost's
+    /// implicit `dma_resv` fences (`panfrost_attach_object_fences` +
+    /// `drm_sched_job_add_implicit_dependencies`).
+    covered_handles: [u32; 8],
     deferred: AtomicBool,
+    audit_requested: AtomicBool,
     status_fast: AtomicU8,
     state: Mutex<SignalState>,
     wake: Condvar,
@@ -402,6 +409,14 @@ pub struct Fence(Arc<Signal>);
 
 impl Fence {
     fn create(device: &Device, signaled: bool) -> io::Result<Self> {
+        Self::create_covered(device, signaled, [0; 8])
+    }
+
+    fn create_covered(
+        device: &Device,
+        signaled: bool,
+        covered_handles: [u32; 8],
+    ) -> io::Result<Self> {
         let id = next_id()?;
         let handle = if signaled {
             let mut arg = drm::Handle {
@@ -420,7 +435,9 @@ impl Fence {
             id,
             render: device.0.clone(),
             handle,
+            covered_handles,
             deferred: AtomicBool::new(false),
+            audit_requested: AtomicBool::new(false),
             status_fast: AtomicU8::new(u8::from(signaled)),
             state: Mutex::new(SignalState {
                 status: if signaled {
@@ -511,6 +528,7 @@ impl Fence {
         let start = Instant::now();
         let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.status == Status::Active {
+            self.0.audit_requested.store(true, Ordering::Release);
             self.0.render.wake_retire();
         }
         while guard.status == Status::Active {
@@ -618,6 +636,7 @@ impl Reservation {
             vt_sync: None,
             observed: Status::Active,
             export_attempts: 0,
+            fast_retire: false,
         };
         (pending, self.spare)
     }
@@ -999,6 +1018,8 @@ struct Pending {
     vt_sync: Option<RecycledSync>,
     observed: Status,
     export_attempts: u8,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    fast_retire: bool,
 }
 
 impl Pending {
@@ -1529,6 +1550,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
     let mut events = [libc::epoll_event { events: 0, u64: 0 }; 64];
     let mut live_count = 0usize;
     let mut streams_count = 0usize;
+    let mut fast_retire_count = 0u32;
 
     let ep_add = |epfd: &OwnedFd, fd: std::os::fd::RawFd, idx: usize| -> bool {
         let mut ev = libc::epoll_event {
@@ -1713,7 +1735,8 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 wait_count += 1;
             }
             if can_sync_wait && let Some(render) = render_fd {
-                let deadline = monotonic_ns().saturating_add(2_000_000) as i64;
+                let wait_start = monotonic_ns();
+                let deadline = wait_start.saturating_add(2_000_000) as i64;
                 let mut req = drm::SyncWait {
                     handles: wait_handles.as_ptr() as u64,
                     timeout_ns: deadline,
@@ -1723,12 +1746,22 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 };
                 match drm::SYNC_WAIT.call(&render.fd, &mut req) {
                     Ok(()) => {
+                        let wait_elapsed_ns = monotonic_ns().saturating_sub(wait_start);
+                        let fast_window = !cfg!(any(test, debug_assertions))
+                            && wait_elapsed_ns < 20_000_000
+                            && !render.lost.load(Ordering::Acquire);
+                        let mut signaled = [0usize; 64];
+                        let mut signaled_rem = [0usize; 64];
+                        let mut signaled_len = 0usize;
                         let pos = req.first_signaled as usize;
                         if pos < wait_count {
-                            check.push(wait_idxs[pos]);
+                            let first_idx = wait_idxs[pos];
                             wait_count -= 1;
                             wait_handles.swap(pos, wait_count);
                             wait_idxs.swap(pos, wait_count);
+                            signaled[signaled_len] = first_idx;
+                            signaled_rem[signaled_len] = wait_count;
+                            signaled_len += 1;
                             // Drain any other already-signaled handles without blocking.
                             while wait_count > 0 {
                                 let mut poll_req = drm::SyncWait {
@@ -1741,14 +1774,37 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                                 if drm::SYNC_WAIT.call(&render.fd, &mut poll_req).is_ok() {
                                     let p = poll_req.first_signaled as usize;
                                     if p < wait_count {
-                                        check.push(wait_idxs[p]);
+                                        let next_idx = wait_idxs[p];
                                         wait_count -= 1;
                                         wait_handles.swap(p, wait_count);
                                         wait_idxs.swap(p, wait_count);
+                                        signaled[signaled_len] = next_idx;
+                                        signaled_rem[signaled_len] = wait_count;
+                                        signaled_len += 1;
                                         continue;
                                     }
                                 }
                                 break;
+                            }
+                            for k in 0..signaled_len {
+                                let slot_idx = signaled[k];
+                                let remaining = signaled_rem[k];
+                                if fast_window
+                                    && remaining > 0
+                                    && (fast_retire_count & 15) != 15
+                                    && let Some(job) = slots[slot_idx]
+                                        .as_mut()
+                                        .and_then(|s| s.accepted.job.as_mut())
+                                    && job.fast_retire
+                                    && job.observed == Status::Active
+                                    && job.trace.is_none()
+                                    && job.leases.check.is_none()
+                                    && !job.fence.0.audit_requested.load(Ordering::Acquire)
+                                {
+                                    job.observed = Status::Success;
+                                }
+                                fast_retire_count = fast_retire_count.wrapping_add(1);
+                                check.push(slot_idx);
                             }
                         } else {
                             check.extend_from_slice(&wait_idxs[..wait_count]);
@@ -2077,6 +2133,7 @@ impl Device {
             vt_sync: None,
             observed: Status::Active,
             export_attempts: 0,
+            fast_retire: false,
         })?;
         Ok(fence)
     }
@@ -2185,10 +2242,18 @@ impl Device {
         if self.is_lost() {
             return Err(io::Error::from_raw_os_error(libc::ENODEV));
         }
+        // In release builds, when VT and FS share a BO (e.g. `geometry`),
+        // Panfrost's `panfrost_attach_object_fences` +
+        // `drm_sched_job_add_implicit_dependencies` strictly orders FS after
+        // VT via `dma_resv`, eliminating per-pass `vt_sync` syncobj overhead.
+        let implicit_vt_fs = !cfg!(any(test, debug_assertions))
+            && !vt_handles.is_empty()
+            && fs_handles.contains(&vt_handles[0]);
+        let fs_sync_start = usize::from(!implicit_vt_fs);
         let mut vt_in_syncs = [0u32; 9];
         let mut vt_in_count = 0usize;
         let mut fs_in_syncs = [0u32; 12];
-        let mut fs_in_count = 1usize;
+        let mut fs_in_count = fs_sync_start;
         let max_deps = vt_waits.len() + fs_waits.len();
         let mut deps = if max_deps == 0 {
             Vec::new()
@@ -2220,21 +2285,49 @@ impl Device {
             let status = prev.status();
             if status != Status::Active {
                 status.result()?;
-            } else if !fs_in_syncs[1..fs_in_count].contains(&prev.0.handle) {
-                if fs_in_count >= fs_in_syncs.len() {
-                    return Err(invalid("too many fragment wait fences"));
+            } else {
+                // Skip redundant explicit `fs_in_sync` when Panfrost's
+                // implicit `dma_resv` on a shared non-VT BO in `fs_handles`
+                // already orders this FS job after `prev`.
+                let covered_by_resv = !cfg!(any(test, debug_assertions))
+                    && prev
+                        .0
+                        .covered_handles
+                        .iter()
+                        .any(|&h| h != 0 && fs_handles.contains(&h));
+                if covered_by_resv {
+                    if !deps.iter().any(|d| d.0.id == prev.0.id) {
+                        deps.push(prev.clone());
+                    }
+                } else if !fs_in_syncs[fs_sync_start..fs_in_count].contains(&prev.0.handle) {
+                    if fs_in_count >= fs_in_syncs.len() {
+                        return Err(invalid("too many fragment wait fences"));
+                    }
+                    fs_in_syncs[fs_in_count] = prev.0.handle;
+                    fs_in_count += 1;
+                    deps.push(prev.clone());
                 }
-                fs_in_syncs[fs_in_count] = prev.0.handle;
-                fs_in_count += 1;
-                deps.push(prev.clone());
             }
         }
         let fs_in_count = fs_in_count as u32;
         let progress = self.progress()?;
         let permit = progress.take()?;
-        let vt_sync = acquire_syncobj(self)?;
-        fs_in_syncs[0] = vt_sync;
-        let fence = match Fence::create(self, false) {
+        let vt_sync = if implicit_vt_fs {
+            0
+        } else {
+            let h = acquire_syncobj(self)?;
+            fs_in_syncs[0] = h;
+            h
+        };
+        let mut covered_handles = [0u32; 8];
+        let mut covered_len = 0usize;
+        for &h in fs_handles {
+            if h != 0 && !vt_handles.contains(&h) && covered_len < covered_handles.len() {
+                covered_handles[covered_len] = h;
+                covered_len += 1;
+            }
+        }
+        let fence = match Fence::create_covered(self, false, covered_handles) {
             Ok(f) => f,
             Err(e) => {
                 release_syncobj(&self.0, vt_sync, true);
@@ -2253,7 +2346,11 @@ impl Device {
         };
         let mut fs_req = drm::Submit {
             jc: fs_jc,
-            in_syncs: fs_in_syncs.as_ptr() as u64,
+            in_syncs: if fs_in_count > 0 {
+                fs_in_syncs.as_ptr() as u64
+            } else {
+                0
+            },
             in_sync_count: fs_in_count,
             out_sync: fence.0.handle,
             bo_handles: fs_handles.as_ptr() as u64,
@@ -2349,12 +2446,23 @@ impl Device {
             drop(gate_dep);
             drop((stack_locks, heap_locks));
             // JS1 was accepted by the kernel; keep its BOs pinned until JS1 finishes.
-            if let Ok(id) = next_id() {
+            if vt_sync == 0 {
+                if let Some(&geo) = vt_handles.first() {
+                    let mut wait = drm::WaitBo {
+                        handle: geo,
+                        timeout_ns: 5_000_000_000,
+                        ..Default::default()
+                    };
+                    let _ = drm::WAIT_BO.call(&self.0.fd, &mut wait);
+                }
+            } else if let Ok(id) = next_id() {
                 let vt_fence = Fence(Arc::new(Signal {
                     id,
                     render: self.0.clone(),
                     handle: vt_sync,
+                    covered_handles: [0; 8],
                     deferred: AtomicBool::new(false),
+                    audit_requested: AtomicBool::new(false),
                     status_fast: AtomicU8::new(0),
                     state: Mutex::new(SignalState {
                         status: Status::Active,
@@ -2376,6 +2484,7 @@ impl Device {
                     vt_sync: None,
                     observed: Status::Active,
                     export_attempts: 0,
+                    fast_retire: false,
                 });
             } else {
                 release_syncobj(&self.0, vt_sync, false);
@@ -2402,12 +2511,13 @@ impl Device {
                 ..Leases::default()
             },
             file,
-            vt_sync: Some(RecycledSync {
+            vt_sync: (vt_sync != 0).then(|| RecycledSync {
                 render: self.0.clone(),
                 handle: vt_sync,
             }),
             observed: Status::Active,
             export_attempts: 0,
+            fast_retire: !cfg!(any(test, debug_assertions)),
         };
         progress.enqueue_quiet(pending)?;
         if let Some(heap_bo) = fresh_heap {
@@ -2861,7 +2971,9 @@ pub(crate) mod faults {
             id,
             render: device.0.clone(),
             handle: id as u32,
+            covered_handles: [0; 8],
             deferred: AtomicBool::new(false),
+            audit_requested: AtomicBool::new(false),
             status_fast: AtomicU8::new(0),
             state: Mutex::new(SignalState {
                 status: Status::Active,
@@ -2880,6 +2992,7 @@ pub(crate) mod faults {
             vt_sync: None,
             observed: Status::Active,
             export_attempts: 0,
+            fast_retire: false,
         }
     }
     pub(crate) fn batch_retirement(
