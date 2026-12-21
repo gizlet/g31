@@ -69,26 +69,36 @@ impl Plan<'_> {
         {
             return ForwardPixels::Disabled;
         }
-        // Raster programs have a closed FS instruction set. The only
-        // special writes in that set are discard, depth/stencil restore
-        // and programmable blends, each excluded here or in for_state.
-        let p = self.draws[i].program;
-        if p.may_discard()
-            || p.restores_depth()
-            || p.writes_depth()
-            || p.reads_tile()
-            || p.output_mask() != 1
-            || p.dual_source()
-            || p.broadcast_color()
-            || p.writes_point_size()
-            || p.reads_point_coord()
-            || p.polygon_input()
-            || p.buffer_sampler()
-            || p.feedback().is_some()
-        {
-            return ForwardPixels::Disabled;
-        }
-        let clear = self.forward.clear(i);
-        ForwardPixels::for_state(&self.states[i], clear)
+        forward_pixels_single(
+            true,
+            self.draws[i].program,
+            &self.states[i],
+            self.forward.clear(i),
+        )
     }
+}
+
+pub(super) fn forward_pixels_single(
+    enabled: bool,
+    p: &Program,
+    state: &RasterState,
+    clear: bool,
+) -> ForwardPixels {
+    if !enabled
+        || p.may_discard()
+        || p.restores_depth()
+        || p.writes_depth()
+        || p.reads_tile()
+        || p.output_mask() != 1
+        || p.dual_source()
+        || p.broadcast_color()
+        || p.writes_point_size()
+        || p.reads_point_coord()
+        || p.polygon_input()
+        || p.buffer_sampler()
+        || p.feedback().is_some()
+    {
+        return ForwardPixels::Disabled;
+    }
+    ForwardPixels::for_state(state, clear)
 }

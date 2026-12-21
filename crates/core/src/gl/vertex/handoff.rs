@@ -561,27 +561,6 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
         } else {
             None
         };
-    let batch = work
-        .layout
-        .lists_with_preload(
-            work.dst.size,
-            work.dst.stride,
-            work.dst.samples,
-            work.clear_rgba,
-            &work.pending,
-            &prepared_clears,
-            images.as_slice(),
-            Some(&work.rasters),
-            stream::Preload {
-                color_geometry: copy_geometry.as_ref(),
-                color: preload_color.as_ref(),
-                color_scissor: None,
-                depth_only: preload_depth.as_ref(),
-                depth_full: work.full_zs_restore,
-            },
-        )
-        .map_err(|_| ())?
-        .ok_or(())?;
     let forward = work
         .forward_pixels
         .then(|| work.device.with_forward_pixel_kill());
@@ -723,24 +702,84 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
         server_heap.extend(work.server_waits.iter());
         &server_heap
     };
-    let _hook = SubmittedHookGuard::arm(&work.worker_slot);
-    let submit_res = pooled.submit_lists_deferred_waits_opts(
-        batch,
-        target,
-        u64::from(work.dst.offset),
-        ds,
-        server_refs,
-        ready_waits,
-        wait_fn,
-        owned_writes,
-        has_deferred_reads.then_some(&work.deferred_read_owned),
-        g31_linux::ListSubmitOpts {
-            store_zs: !work.depth_only_restore && !work.discard_zs,
-            allow_crc: !work.keep_color && !work.full_zs_restore && work.clears.is_empty(),
-            tile_bounds: tile_clip.map(|(_, tb)| tb),
-        },
-    );
-    drop(_hook);
+    let opts = g31_linux::ListSubmitOpts {
+        store_zs: !work.depth_only_restore && !work.discard_zs,
+        allow_crc: !work.keep_color && !work.full_zs_restore && work.clears.is_empty(),
+        tile_bounds: tile_clip.map(|(_, tb)| tb),
+    };
+    let deferred_owned = has_deferred_reads.then_some(&work.deferred_read_owned);
+    let submit_res = work
+        .layout
+        .with_list_draws(
+            work.dst.size,
+            work.dst.samples,
+            &work.pending,
+            &prepared_clears,
+            images.as_slice(),
+            Some(&work.rasters),
+            stream::Preload {
+                color_geometry: copy_geometry.as_ref(),
+                color: preload_color.as_ref(),
+                color_scissor: None,
+                depth_only: preload_depth.as_ref(),
+                depth_full: work.full_zs_restore,
+            },
+            |draws, attached| {
+                let _hook = SubmittedHookGuard::arm(&work.worker_slot);
+                if draws.len() <= 2 && work.dst.samples == 0 && attached == ds.is_some() {
+                    match pooled.try_submit_fast_draws(
+                        work.dst.size,
+                        work.dst.stride,
+                        work.clear_rgba,
+                        draws,
+                        target,
+                        u64::from(work.dst.offset),
+                        ds,
+                        server_refs,
+                        ready_waits,
+                        wait_fn,
+                        owned_writes,
+                        deferred_owned,
+                        opts,
+                    ) {
+                        Ok(Some(fence)) => return Ok(Some(Ok(fence))),
+                        Ok(None) => {}
+                        Err(e) => return Ok(Some(Err(e))),
+                    }
+                }
+                let Some(batch) = g31_linux::PreparedLists::prepare_draws(
+                    work.dst.size,
+                    work.dst.stride,
+                    work.clear_rgba,
+                    draws,
+                    attached,
+                )
+                .map_err(|e| {
+                    if e.kind() == std::io::ErrorKind::OutOfMemory {
+                        OUT_OF_MEMORY
+                    } else {
+                        INVALID_OPERATION
+                    }
+                })?
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(pooled.submit_lists_deferred_waits_opts(
+                    batch,
+                    target,
+                    u64::from(work.dst.offset),
+                    ds,
+                    server_refs,
+                    ready_waits,
+                    wait_fn,
+                    owned_writes,
+                    deferred_owned,
+                    opts,
+                )))
+            },
+        )
+        .map_err(|_| ())?
+        .ok_or(())?;
     if has_deferred_reads {
         let mut extra = work
             .deferred_read_owned

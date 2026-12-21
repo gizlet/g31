@@ -4,6 +4,7 @@
 pub(super) mod blends;
 mod draw;
 pub use draw::IndirectBatch;
+mod fast_pass;
 pub(super) mod forward;
 mod host;
 pub use host::HostBatch;
@@ -195,7 +196,7 @@ impl Drop for Packet {
 // interface::validate verifies the sampler mask against the final
 // instructions. A buffer fetch has no implicit derivatives. D24S8
 // restore does contain an implicit 2D sample for its stencil byte.
-fn quad_helpers(p: &Program) -> bool {
+pub(super) fn quad_helpers(p: &Program) -> bool {
     (p.needs_sampled_image() && !p.buffer_sampler()) || p.uses_quad_helpers()
 }
 

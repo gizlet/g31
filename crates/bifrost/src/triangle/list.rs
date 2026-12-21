@@ -554,6 +554,7 @@ impl Layout {
         }
         let original = self.input_offset();
         double(b, INPUT_BUFFER, arena.unwrap_or(gpu + original as u64) | 1);
+        word(b, INPUT_BUFFER + 8, self.stride() as u32);
         word(b, INPUT_BUFFER + 12, n * self.stride() as u32);
         let vtable = self.varying_table();
         for slot in 0..=self.streams() {

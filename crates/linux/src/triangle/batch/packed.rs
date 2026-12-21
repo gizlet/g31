@@ -527,7 +527,7 @@ const LIMIT: usize =
     MAX_MESH_PASS_TRIANGLES * 3 * 192 + MAX_PACKED_DRAWS * (GEOMETRY_BYTES + 4 * 48);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Inputs {
+pub(in crate::triangle::batch) enum Inputs {
     Quad,
     Color,
     Four,
@@ -536,7 +536,7 @@ enum Inputs {
 }
 
 impl Inputs {
-    fn for_program(p: &Program) -> Option<Self> {
+    pub(in crate::triangle::batch) fn for_program(p: &Program) -> Option<Self> {
         if p.is_general() {
             let attrs = p.general_attributes().len();
             let streams = p.general_streams();
@@ -1052,7 +1052,7 @@ pub(super) fn fixed(state: RasterState) -> RasterState {
 }
 
 #[inline]
-pub(super) fn is_fixed(state: &RasterState) -> bool {
+pub(in crate::triangle::batch) fn is_fixed(state: &RasterState) -> bool {
     state.uv.is_none()
         && state.colors.is_none()
         && state.position_z.is_none()

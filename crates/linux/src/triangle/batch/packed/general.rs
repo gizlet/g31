@@ -1615,7 +1615,10 @@ impl GeneralMesh {
         })
     }
 
-    pub(super) fn draw_layout(&self, inputs: Inputs) -> io::Result<GeneralMeshLayout> {
+    pub(in crate::triangle::batch) fn draw_layout(
+        &self,
+        inputs: Inputs,
+    ) -> io::Result<GeneralMeshLayout> {
         if inputs != Inputs::Quad {
             return self.layout(inputs.streams() as u8);
         }

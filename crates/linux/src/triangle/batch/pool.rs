@@ -2757,6 +2757,36 @@ fn eligible_fast(plan: &Plan<'_>, external: bool, inputs: &[&Fence]) -> bool {
         && plan.queries.buffers().len() == 0
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn acquire_fast<'a>(
+    device: &'a Device,
+    geometry: u32,
+    fragment: u32,
+    heap: u32,
+    code_len: usize,
+    program_id: Option<u64>,
+    program_ids: Option<&[u64]>,
+    allocate: impl FnMut(u32, MemoryKind) -> io::Result<Buffer>,
+) -> io::Result<Scratch<'a>> {
+    let sizes = Lengths {
+        geometry,
+        fragment,
+        heap,
+        ordered: false,
+        separate_heap: false,
+    };
+    checkout_with(
+        device,
+        sizes,
+        code_len,
+        &[],
+        program_id,
+        program_ids,
+        true,
+        allocate,
+    )
+}
+
 pub(super) fn acquire<'a>(
     device: &'a Device,
     plan: &Plan<'_>,

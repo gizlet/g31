@@ -597,18 +597,17 @@ impl Layout {
     /// inline scissored/masked clear quads interleaved at their packet index)
     /// so `ColorLoad::Keep`, depth-restore, and mid-pass clear passes stay packed.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn lists_with_preload<'a>(
+    pub(super) fn with_list_draws<'a, T>(
         &self,
         size: [u32; 2],
-        stride: u32,
         samples: u32,
-        clear: [u8; 4],
         packets: &'a [Packet],
         clear_ops: &'a [PreparedClear],
         images: &'a [Option<Prepared>],
         precomputed: Option<&[g31_linux::RasterState]>,
         preload: Preload<'a>,
-    ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
+        f: impl FnOnce(&[g31_linux::ListDraw<'a>], bool) -> Result<Option<T>>,
+    ) -> Result<Option<T>> {
         let extra = usize::from(preload.color.is_some())
             + usize::from(preload.depth_only.is_some())
             + clear_ops.len();
@@ -818,13 +817,39 @@ impl Layout {
         } else {
             &heap_arrays
         };
-        g31_linux::PreparedLists::prepare_draws(size, stride, clear, draws, self.attached).map_err(
-            |e| {
-                if e.kind() == io::ErrorKind::OutOfMemory {
-                    OUT_OF_MEMORY
-                } else {
-                    INVALID_OPERATION
-                }
+        f(draws, self.attached)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn lists_with_preload<'a>(
+        &self,
+        size: [u32; 2],
+        stride: u32,
+        samples: u32,
+        clear: [u8; 4],
+        packets: &'a [Packet],
+        clear_ops: &'a [PreparedClear],
+        images: &'a [Option<Prepared>],
+        precomputed: Option<&[g31_linux::RasterState]>,
+        preload: Preload<'a>,
+    ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
+        self.with_list_draws(
+            size,
+            samples,
+            packets,
+            clear_ops,
+            images,
+            precomputed,
+            preload,
+            |draws, attached| {
+                g31_linux::PreparedLists::prepare_draws(size, stride, clear, draws, attached)
+                    .map_err(|e| {
+                        if e.kind() == io::ErrorKind::OutOfMemory {
+                            OUT_OF_MEMORY
+                        } else {
+                            INVALID_OPERATION
+                        }
+                    })
             },
         )
     }

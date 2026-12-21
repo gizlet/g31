@@ -20,7 +20,7 @@ pub struct TriangleArrays<'a> {
 }
 
 impl<'a> TriangleArrays<'a> {
-    pub(super) fn valid_shape(&self) -> bool {
+    pub(in crate::triangle::batch) fn valid_shape(&self) -> bool {
         let n = self.points.len();
         let min_tris = if super::super::strict_audit() { 2 } else { 1 };
         (min_tris..=MAX_MESH_PASS_TRIANGLES).contains(&n)
@@ -267,6 +267,11 @@ pub struct PreparedLists<'a> {
 }
 
 impl<'a> PreparedLists<'a> {
+    #[cfg(test)]
+    pub(in crate::triangle::batch) fn into_parts(self) -> (Vec<RasterDraw<'a>>, Lists) {
+        (self.draws, self.lists)
+    }
+
     /// Prepare a cleared, single-sample RGBA8 pass. Only an admission
     /// decline returns None. A malformed array never submits a prefix.
     pub fn prepare(
