@@ -1246,6 +1246,21 @@ impl Progress {
 }
 
 #[cfg(target_os = "linux")]
+fn monotonic_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid writable timespec pointer.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64)
+}
+
+#[cfg(target_os = "linux")]
 fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc<AtomicBool>) {
     // SAFETY: epoll_create1(EPOLL_CLOEXEC) returns a valid fd or -1.
     let ep_raw = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
@@ -1337,14 +1352,15 @@ fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc
             && !job.fence.0.render.lost.load(Ordering::Acquire)
             && !(job.buffers.is_empty() && Arc::strong_count(&job.fence.0) == 1)
         {
-            if job.file.is_none() && job.export_attempts < 3 {
-                job.file = Fence::export(&job.fence).ok();
-                job.export_attempts += 1;
-            }
-            if let Some(fd) = job.file.as_ref()
-                && ep_add(epfd, fd.as_raw_fd(), idx)
-            {
-                registered = true;
+            if let Some(fd) = job.file.as_ref() {
+                if ep_add(epfd, fd.as_raw_fd(), idx) {
+                    registered = true;
+                    needs_check = false;
+                }
+            } else if !job.fence.0.deferred.load(Ordering::Acquire) {
+                // Defer sync_file export until DRM_IOCTL_SYNCOBJ_WAIT reports
+                // completion, skipping per-job epoll_ctl ADD/teardown while
+                // still reading SYNC_IOC_FILE_INFO before releasing storage.
                 needs_check = false;
             }
         }
@@ -1426,6 +1442,134 @@ fn retire(mut wake: WakeReader, receiver: mpsc::Receiver<Accepted>, in_poll: Arc
             }
         }
         if live_count == 0 {
+            continue;
+        }
+        // Fast path: when all active jobs are unexported local syncobjs on one
+        // render file and no streams are active, wait directly with one
+        // DRM_IOCTL_SYNCOBJ_WAIT (WAIT_ANY) and export sync_file + FILE_INFO
+        // only after signal (exact error propagation, zero epoll_ctl churn).
+        if streams_count == 0 {
+            let mut wait_handles = [0u32; 64];
+            let mut wait_idxs = [0usize; 64];
+            let mut wait_count = 0usize;
+            let mut render_fd: Option<&Arc<Render>> = None;
+            let mut can_sync_wait = true;
+            for (idx, slot) in slots.iter().enumerate() {
+                let Some(s) = slot else { continue };
+                let Some(job) = s.accepted.job.as_ref() else {
+                    can_sync_wait = false;
+                    break;
+                };
+                if job.observed != Status::Active {
+                    continue;
+                }
+                if job.file.is_some()
+                    || job.fence.0.deferred.load(Ordering::Acquire)
+                    || job.fence.0.render.lost.load(Ordering::Acquire)
+                    || (job.buffers.is_empty() && Arc::strong_count(&job.fence.0) == 1)
+                    || wait_count >= wait_handles.len()
+                {
+                    can_sync_wait = false;
+                    break;
+                }
+                if let Some(r) = render_fd {
+                    if !Arc::ptr_eq(r, &job.fence.0.render) {
+                        can_sync_wait = false;
+                        break;
+                    }
+                } else {
+                    render_fd = Some(&job.fence.0.render);
+                }
+                wait_handles[wait_count] = job.fence.0.handle;
+                wait_idxs[wait_count] = idx;
+                wait_count += 1;
+            }
+            if can_sync_wait && let Some(render) = render_fd {
+                let deadline = monotonic_ns().saturating_add(2_000_000) as i64;
+                let mut req = drm::SyncWait {
+                    handles: wait_handles.as_ptr() as u64,
+                    timeout_ns: deadline,
+                    count: wait_count as u32,
+                    flags: 0,
+                    ..Default::default()
+                };
+                match drm::SYNC_WAIT.call(&render.fd, &mut req) {
+                    Ok(()) => {
+                        let pos = req.first_signaled as usize;
+                        if pos < wait_count {
+                            check.push(wait_idxs[pos]);
+                            wait_count -= 1;
+                            wait_handles.swap(pos, wait_count);
+                            wait_idxs.swap(pos, wait_count);
+                            // Drain any other already-signaled handles without blocking.
+                            while wait_count > 0 {
+                                let mut poll_req = drm::SyncWait {
+                                    handles: wait_handles.as_ptr() as u64,
+                                    timeout_ns: 0,
+                                    count: wait_count as u32,
+                                    flags: 0,
+                                    ..Default::default()
+                                };
+                                if drm::SYNC_WAIT.call(&render.fd, &mut poll_req).is_ok() {
+                                    let p = poll_req.first_signaled as usize;
+                                    if p < wait_count {
+                                        check.push(wait_idxs[p]);
+                                        wait_count -= 1;
+                                        wait_handles.swap(p, wait_count);
+                                        wait_idxs.swap(p, wait_count);
+                                        continue;
+                                    }
+                                }
+                                break;
+                            }
+                        } else {
+                            check.extend_from_slice(&wait_idxs[..wait_count]);
+                        }
+                        continue;
+                    }
+                    Err(e)
+                        if e.raw_os_error() == Some(libc::ETIME)
+                            || e.kind() == io::ErrorKind::Interrupted =>
+                    {
+                        for &idx in &wait_idxs[..wait_count] {
+                            if let Some(j) =
+                                slots[idx].as_ref().and_then(|s| s.accepted.job.as_ref())
+                                && (j.fence.0.render.lost.load(Ordering::Acquire)
+                                    || (j.buffers.is_empty() && Arc::strong_count(&j.fence.0) == 1))
+                            {
+                                check.push(idx);
+                            }
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        check.extend_from_slice(&wait_idxs[..wait_count]);
+                        continue;
+                    }
+                }
+            }
+        }
+        // Mixed/fallback state (e.g. imported sync_file or stream alongside
+        // local jobs): export any deferred unexported jobs for epoll_wait.
+        for (idx, slot) in slots.iter_mut().enumerate() {
+            if let Some(s) = slot
+                && !s.registered
+                && let Some(job) = s.accepted.job.as_mut()
+                && job.observed == Status::Active
+                && job.file.is_none()
+                && job.export_attempts < 3
+            {
+                job.file = Fence::export(&job.fence).ok();
+                job.export_attempts += 1;
+                if let Some(fd) = job.file.as_ref() {
+                    s.registered = ep_add(&epfd, fd.as_raw_fd(), idx);
+                }
+                if !s.registered {
+                    check.push(idx);
+                }
+            }
+        }
+        if !check.is_empty() {
             continue;
         }
         let mut ms = 50i32;
