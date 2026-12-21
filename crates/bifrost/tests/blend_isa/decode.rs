@@ -135,6 +135,16 @@ impl Inputs {
                         .to_bits()
                     }
                     _ if fma & !63 == 0x400c0 => (f32::from_bits(x) * f32::from_bits(y)).to_bits(),
+                    _ if fma & 0x7c0000 == 0 => {
+                        let z = arg(fma >> 6);
+                        let res = f32::from_bits(x).mul_add(f32::from_bits(y), f32::from_bits(z));
+                        match (fma >> 15) & 3 {
+                            0 => res,
+                            3 => res.clamp(0., 1.),
+                            _ => panic!("unsupported FMA clamp"),
+                        }
+                        .to_bits()
+                    }
                     _ if fma & 0x7fd800 == 0x325000 => {
                         let r = (x << arg(fma >> 6)) ^ y;
                         if fma & (1 << 13) != 0 { !r } else { r }

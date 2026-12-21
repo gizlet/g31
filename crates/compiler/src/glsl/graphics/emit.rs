@@ -1787,8 +1787,7 @@ impl Emitter<'_> {
             return Ok(false);
         }
         let nodes = &self.shader.nodes;
-        let can_var_tex_fp16 = self.shader.fast_opt
-            && !self.shader.disable_fp16_blend
+        let can_var_tex = self.shader.fast_opt
             && !self.shader.sample_point
             && self.shader.color_varying.is_none()
             && self.shader.alpha_test.is_none()
@@ -1797,20 +1796,28 @@ impl Emitter<'_> {
                 .shader
                 .input
                 .is_some_and(|d| d.interpolation == Interpolation::Flat);
-        if can_var_tex_fp16
+        let use_fp16 = !self.shader.disable_fp16_blend;
+        if can_var_tex
             && (0..4).all(|i| nodes[value.idx[i]] == Expr::Input(crate::Type::F32, i as u8))
         {
             self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
-                0, 0, true, true, false,
+                0, 0, use_fp16, true, false,
             ));
-            self.fp16_blend = true;
-            self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
-            self.emit(Op::BlendTargetF16(0))?;
+            if use_fp16 {
+                self.fp16_blend = true;
+                self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                self.emit(Op::BlendTargetF16(0))?;
+            } else {
+                self.emit(Op::AlphaTest)?;
+                self.emit(Op::BlendTarget(0))?;
+            }
             return Ok(true);
         }
-        // Fast hardware VAR_TEX + v2f16 path for alpha-folding RGB tint shaders:
+        // Fast hardware VAR_TEX path for alpha-folding RGB tint shaders:
         // `vec4(t.rgb * k_rgb + vec3(t.a * k_a), t.a)` (e.g. fbo_feedback_atlas).
-        if can_var_tex_fp16
+        // Uses 3-FMA native v2f16 swizzles when FP16 blend is enabled, or 4-FMA
+        // FP32 VAR_TEX preload when a software blend shader requires FP32 ABI.
+        if can_var_tex
             && self.shader.frag_depth.is_none()
             && nodes[value.idx[3]] == Expr::Input(crate::Type::F32, 3)
         {
@@ -1880,40 +1887,75 @@ impl Emitter<'_> {
                 && ka1 == ka2
             {
                 self.slots.clear();
-                self.slots.push(Push::UniformF16Pair(kr, kg));
-                self.slots.push(Push::UniformF16ConstHi(kb, 0x3c00));
-                self.slots.push(Push::UniformF16ConstHi(ka0, 0x0000));
-                self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
-                    0, 0, true, true, false,
-                ));
-                self.fp16_blend = true;
-                // r0 = (t.r, t.g), r1 = (t.b, t.a) from hardware VAR_TEX preload.
-                // 3-FMA native v2f16 swizzle schedule (0 literals, 0 bitwise ops):
-                // r2 = (t.a * ka, 0.0) via FMul.v2f16(r1.h11, u2.h01)
-                self.emit(Op::FMulV2F16PushSwz {
-                    dst: 2,
-                    src: 1,
-                    swz0: 3,
-                    word: 2,
-                })?;
-                // r0 = (t.r * kr + t.a * ka, t.g * kg + t.a * ka) via r2.h00
-                self.emit(Op::FmaV2F16Push {
-                    dst: 0,
-                    src0: 0,
-                    word: 0,
-                    src2: 2,
-                    swz2: 0,
-                })?;
-                // r1 = (t.b * kb + t.a * ka, t.a * 1.0 + 0.0) via r2.h01
-                self.emit(Op::FmaV2F16Push {
-                    dst: 1,
-                    src0: 1,
-                    word: 1,
-                    src2: 2,
-                    swz2: 2,
-                })?;
-                self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
-                self.emit(Op::BlendTargetF16(0))?;
+                if use_fp16 {
+                    self.slots.push(Push::UniformF16Pair(kr, kg));
+                    self.slots.push(Push::UniformF16ConstHi(kb, 0x3c00));
+                    self.slots.push(Push::UniformF16ConstHi(ka0, 0x0000));
+                    self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                        0, 0, true, true, false,
+                    ));
+                    self.fp16_blend = true;
+                    // r0 = (t.r, t.g), r1 = (t.b, t.a) from hardware VAR_TEX preload.
+                    // 3-FMA native v2f16 swizzle schedule (0 literals, 0 bitwise ops):
+                    // r2 = (t.a * ka, 0.0) via FMul.v2f16(r1.h11, u2.h01)
+                    self.emit(Op::FMulV2F16PushSwz {
+                        dst: 2,
+                        src: 1,
+                        swz0: 3,
+                        word: 2,
+                    })?;
+                    // r0 = (t.r * kr + t.a * ka, t.g * kg + t.a * ka) via r2.h00
+                    self.emit(Op::FmaV2F16Push {
+                        dst: 0,
+                        src0: 0,
+                        word: 0,
+                        src2: 2,
+                        swz2: 0,
+                    })?;
+                    // r1 = (t.b * kb + t.a * ka, t.a * 1.0 + 0.0) via r2.h01
+                    self.emit(Op::FmaV2F16Push {
+                        dst: 1,
+                        src0: 1,
+                        word: 1,
+                        src2: 2,
+                        swz2: 2,
+                    })?;
+                    self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                    self.emit(Op::BlendTargetF16(0))?;
+                } else {
+                    let mut intern = |u: u16| -> u8 {
+                        let p = Push::Uniform(u);
+                        if let Some(pos) = self.slots.iter().position(|&s| s == p) {
+                            pos as u8
+                        } else {
+                            let pos = self.slots.len() as u8;
+                            self.slots.push(p);
+                            pos
+                        }
+                    };
+                    let u_ka = intern(ka0);
+                    let u_kr = intern(kr);
+                    let u_kg = intern(kg);
+                    let u_kb = intern(kb);
+                    self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                        0, 0, false, true, false,
+                    ));
+                    // r0..r3 = (t.r, t.g, t.b, t.a) from hardware FP32 VAR_TEX preload.
+                    self.emit(Op::Push { dst: 5, word: u_ka })?;
+                    self.emit(Op::Arithmetic {
+                        dst: 4,
+                        op: Alu::FMul(3, 5),
+                    })?;
+                    for (dst, word) in [(0, u_kr), (1, u_kg), (2, u_kb)] {
+                        self.emit(Op::Push { dst: 5, word })?;
+                        self.emit(Op::Arithmetic {
+                            dst,
+                            op: Alu::Fma(dst, 5, 4),
+                        })?;
+                    }
+                    self.emit(Op::AlphaTest)?;
+                    self.emit(Op::BlendTarget(0))?;
+                }
                 return Ok(true);
             }
         }
@@ -3524,6 +3566,26 @@ mod embedded_tests {
         assert_eq!(
             cfg.message_preload,
             g31_bifrost::raster::FragmentConfig::var_tex(0, 0, true, true, false)
+        );
+        // FP32 fallback (for software blend shaders like AddConst) must also
+        // use hardware FP32 VAR_TEX preload and pack into <= 6 tuples.
+        let mut fs32 = crate::graphics::compile_sampled_fragment(
+            "#version 300 es\nprecision mediump float;\nin vec2 vUv;\nuniform sampler2D uTex;\nuniform vec4 uK;\nout vec4 fragColor;\nvoid main() {\n    vec4 t = texture(uTex, vUv);\n    fragColor = vec4(t.rgb * uK.x + vec3(t.a * uK.y), t.a);\n}\n",
+        )
+        .unwrap();
+        fs32.enable_fast_opt();
+        fs32.disable_fp16_blend = true;
+        let prog32 = super::link(&vs, &fs32).unwrap();
+        let cfg32 = prog32.fragment_config();
+        assert!(!cfg32.fp16_blend);
+        assert_eq!(
+            cfg32.message_preload,
+            g31_bifrost::raster::FragmentConfig::var_tex(0, 0, false, true, false)
+        );
+        assert!(
+            prog32.fragment_tuples() <= 6,
+            "expected <= 6 tuples for FP32 VAR_TEX alpha-fold shader, got {}",
+            prog32.fragment_tuples()
         );
         assert!(prog.has_fast_push());
         let mut out = [0u32; 64];
