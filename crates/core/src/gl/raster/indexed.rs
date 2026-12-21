@@ -103,6 +103,9 @@ fn key<T: Copy + Eq>(table: &[(u32, T)], value: T) -> Result<u32> {
 }
 impl State {
     fn slot(&self, i: u32) -> Result<Color> {
+        if self.uniform_color_slots {
+            return (i < 8).then_some(self.colors[0]).ok_or(INVALID_VALUE);
+        }
         self.colors.get(i as usize).copied().ok_or(INVALID_VALUE)
     }
     pub(in crate::gl) fn components(&self, i: u32) -> Result<[u8; 4]> {
@@ -158,12 +161,14 @@ impl ColorUpdate {
     }
     pub(in crate::gl) fn apply(self, c: &mut Binding, index: Option<u32>) -> Result<()> {
         if index.is_some() {
-            c.raster.uniform_color_slots = false;
+            c.raster.split_color_slots();
         }
         let uniform_all = index.is_none() && c.raster.uniform_color_slots;
         let slots = &mut c.raster.colors;
         let selected = if let Some(i) = index {
             std::slice::from_mut(slots.get_mut(i as usize).ok_or(INVALID_VALUE)?)
+        } else if uniform_all {
+            std::slice::from_mut(&mut slots[0])
         } else {
             slots.as_mut_slice()
         };
@@ -173,7 +178,7 @@ impl ColorUpdate {
                     return Ok(());
                 }
                 selected.iter_mut().for_each(|slot| slot.blend = value);
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Mask(value) => {
                 if uniform_all && selected[0].mask == value {
@@ -187,7 +192,7 @@ impl ColorUpdate {
                     return Ok(());
                 }
                 c.raster.logic_enabled = on;
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Logic(code) if c.client == Client::Desktop => {
                 let op = *LogicOp::ALL
@@ -197,7 +202,7 @@ impl ColorUpdate {
                     return Ok(());
                 }
                 c.raster.logic = op;
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Constant(rgba) => {
                 let clamped = rgba.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) });
@@ -205,7 +210,7 @@ impl ColorUpdate {
                     return Ok(());
                 }
                 c.raster.blend_color = clamped;
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Factors([s, d, a, b]) => {
                 let factor = |f| {
@@ -225,13 +230,13 @@ impl ColorUpdate {
                 for slot in selected {
                     [slot.rgb.src, slot.rgb.dst, slot.alpha.src, slot.alpha.dst] = args;
                 }
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Advanced(mode) if c.client == Client::Es => {
                 for slot in selected {
                     slot.advanced = Some(mode)
                 }
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Equation(rgb, alpha) => {
                 let pair = [equation_from_gl(rgb)?, equation_from_gl(alpha)?];
@@ -245,7 +250,7 @@ impl ColorUpdate {
                     slot.advanced = None;
                     [slot.rgb.equation, slot.alpha.equation] = pair
                 }
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             _ => return Err(INVALID_ENUM),
         }
@@ -266,11 +271,12 @@ extern "C" fn enabled(cap: u32, i: u32) -> u8 {
         Ok(c.raster.slot(i)?.blend.into())
     })
 }
+#[inline]
 fn components(index: Option<u32>, v: [u8; 4]) {
-    let mask = v
-        .iter()
-        .enumerate()
-        .fold(0, |m, (i, &v)| m | (u8::from(v != 0) << i));
+    let mask = u8::from(v[0] != 0)
+        | (u8::from(v[1] != 0) << 1)
+        | (u8::from(v[2] != 0) << 2)
+        | (u8::from(v[3] != 0) << 3);
     current(|c| ColorUpdate::Mask(mask).issue(c, index))
 }
 extern "C" fn mask(r: u8, g: u8, b: u8, a: u8) {

@@ -140,35 +140,24 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
         let src_slot = src_slot.clone();
         let sl = *sl;
         let dst_slot = dst_slot.clone();
-        let copy_req = Request {
-            src: [
-                req.rect[0],
-                req.rect[1],
-                req.rect[0].saturating_add(req.rect[2]),
-                req.rect[1].saturating_add(req.rect[3]),
-            ],
-            dst: [
-                req.dst[0],
-                req.dst[1],
-                req.dst[0].saturating_add(req.rect[2]),
-                req.dst[1].saturating_add(req.rect[3]),
-            ],
-            mask: COLOR,
-            filter: 0x2600,
-        };
-        if let Some(area) = Region::clip(copy_req, src_size, dst_size, false, false, None)
-            && try_enqueue_tex_copy_pre(
-                c,
-                &src_slot,
-                sl,
-                &dst_slot,
-                req.level,
-                dst_size,
-                area,
-                pre_sample,
-                Some(dst_has_gpu),
-            )?
-        {
+        let area = Region::unit_copy(
+            [req.rect[0], req.rect[1]],
+            [req.dst[0], req.dst[1]],
+            [req.rect[2], req.rect[3]],
+            src_size,
+        );
+        if try_enqueue_tex_copy_pre(
+            c,
+            &src_slot,
+            sl,
+            dst_slot,
+            req.level,
+            dst_size,
+            area,
+            pre_sample,
+            Some(dst_has_gpu),
+            true,
+        )? {
             return Ok(());
         }
     }

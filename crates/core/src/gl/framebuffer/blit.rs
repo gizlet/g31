@@ -664,7 +664,18 @@ pub(super) fn try_enqueue_tex_copy(
     if !texture::local_target(dst_slot, dl) {
         return Ok(false);
     }
-    try_enqueue_tex_copy_pre(c, src_slot, sl, dst_slot, dl, dst_size, region, None, None)
+    try_enqueue_tex_copy_pre(
+        c,
+        src_slot,
+        sl,
+        dst_slot.clone(),
+        dl,
+        dst_size,
+        region,
+        None,
+        None,
+        false,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -672,17 +683,18 @@ pub(super) fn try_enqueue_tex_copy_pre(
     c: &mut Binding,
     src_slot: &Slot,
     sl: i32,
-    dst_slot: &Slot,
+    dst_slot: Slot,
     dl: i32,
     dst_size: [u32; 2],
     region: Region,
     pre_sample: Option<texture::Sample>,
     pre_dst_has_gpu: Option<bool>,
+    src_is_read_fbo: bool,
 ) -> Result<bool> {
     if cfg!(any(test, debug_assertions))
         || c.fbo_handoff == vertex::handoff::Mode::Off
         || !vertex::can_defer_blit(c)
-        || (Arc::ptr_eq(src_slot, dst_slot) && sl == dl)
+        || (Arc::ptr_eq(src_slot, &dst_slot) && sl == dl)
     {
         return Ok(false);
     }
@@ -693,15 +705,20 @@ pub(super) fn try_enqueue_tex_copy_pre(
         .inputs
         .copy_target
         .as_ref()
-        .is_some_and(|(s, l)| Arc::ptr_eq(s, dst_slot) && *l == dl);
-    let bound_as_draw0 = c.inputs.copy_target.is_none()
+        .is_some_and(|(s, l)| Arc::ptr_eq(s, &dst_slot) && *l == dl);
+    // When `src_is_read_fbo` and `read == draw`, `src_slot` is attached to the
+    // draw FBO, so `bound_as_draw0` (which requires `!f.colors.contains(src)`)
+    // is guaranteed false without a HashMap lookup or `f.samples()` scan.
+    let bound_as_draw0 = !same_copy_target
+        && c.inputs.copy_target.is_none()
         && c.frames.draw != 0
+        && !(src_is_read_fbo && c.frames.draw == c.frames.read)
         && c.frames.frame(DRAW).ok().is_some_and(|f| {
             f.samples() == 0
                 && matches!(
                     f.draw_attachment(0),
                     Some(Attachment::Texture(dt, dlev))
-                        if Arc::ptr_eq(dt, dst_slot) && *dlev == dl
+                        if Arc::ptr_eq(dt, &dst_slot) && *dlev == dl
                 )
                 && !f.colors.iter().any(|a| {
                     matches!(
@@ -754,14 +771,15 @@ pub(super) fn try_enqueue_tex_copy_pre(
             // Promote CPU-owned destination texture to a persistent GPU render
             // target BO once so repeated copies reuse the same BO with zero
             // per-copy BO allocation/destruction.
-            let dst_has_gpu = pre_dst_has_gpu.unwrap_or_else(|| texture::has_gpu_storage(dst_slot));
+            let dst_has_gpu =
+                pre_dst_has_gpu.unwrap_or_else(|| texture::has_gpu_storage(&dst_slot));
             if !dst_has_gpu {
                 let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
-                let _ = texture::render_target(dst_slot, dl, device)?;
+                let _ = texture::render_target(&dst_slot, dl, device)?;
             }
             let program = deferred_blit_program()?;
             if set_copy_target {
-                c.inputs.copy_target = Some((dst_slot.clone(), dl));
+                c.inputs.copy_target = Some((dst_slot, dl));
             }
             let full = region.area == [0, 0, dst_size[0] as i32, dst_size[1] as i32];
             vertex::enqueue_blit_quad(c, program, sample, region.area, region.uv, full)?;

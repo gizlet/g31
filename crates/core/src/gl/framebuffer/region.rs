@@ -29,6 +29,24 @@ fn first(mut low: i128, mut high: i128, test: impl Fn(i128) -> bool) -> i128 {
 }
 
 impl Region {
+    /// Fast path for a pre-validated, unscaled, bottom-up 1:1 sub-rect copy
+    /// (`glCopyTexSubImage2D`) where `[src_x..src_x+w]` lies within `src` and
+    /// `[dst_x..dst_x+w]` lies within `dst`. Avoids `i128` binary searches and
+    /// software `__floattidf` conversions on the hot path.
+    #[inline]
+    pub fn unit_copy(src_xy: [i32; 2], dst_xy: [i32; 2], size: [i32; 2], src: [u32; 2]) -> Self {
+        let inv_w = 1.0f64 / f64::from(src[0]);
+        let inv_h = 1.0f64 / f64::from(src[1]);
+        let l = (f64::from(src_xy[0]) * inv_w) as f32;
+        let r = (f64::from(src_xy[0] + size[0]) * inv_w) as f32;
+        let b = (f64::from(src_xy[1]) * inv_h) as f32;
+        let t = (f64::from(src_xy[1] + size[1]) * inv_h) as f32;
+        Self {
+            area: [dst_xy[0], dst_xy[1], size[0], size[1]],
+            uv: [[l, b], [r, b], [l, t], [r, t]],
+        }
+    }
+
     pub fn clip(
         req: Request,
         src: [u32; 2],
@@ -121,6 +139,51 @@ mod tests {
             dst,
             mask: 0x4000,
             filter: 0x2600,
+        }
+    }
+
+    #[test]
+    fn unit_copy_matches_clip_across_sizes() {
+        for src in [
+            [16u32, 16],
+            [257, 137],
+            [640, 480],
+            [1024, 1024],
+            [1023, 769],
+        ] {
+            for (sx, sy, w, h) in [
+                (0, 0, src[0] as i32, src[1] as i32),
+                (0, 0, 1, 1),
+                (
+                    1,
+                    3,
+                    (src[0] - 1).min(60) as i32,
+                    (src[1] - 3).min(35) as i32,
+                ),
+                (
+                    (src[0] / 3) as i32,
+                    (src[1] / 2) as i32,
+                    (src[0] / 3).max(1) as i32,
+                    (src[1] / 3).max(1) as i32,
+                ),
+            ] {
+                let dx = 7;
+                let dy = 13;
+                let dst = [dx as u32 + w as u32 + 5, dy as u32 + h as u32 + 9];
+                let req = request([sx, sy, sx + w, sy + h], [dx, dy, dx + w, dy + h]);
+                let clipped = Region::clip(req, src, dst, false, false, None).unwrap();
+                let fast = Region::unit_copy([sx, sy], [dx, dy], [w, h], src);
+                assert_eq!(fast.area, clipped.area);
+                for k in 0..4 {
+                    for axis in 0..2 {
+                        let diff = (fast.uv[k][axis] - clipped.uv[k][axis]).abs();
+                        assert!(
+                            diff <= 1e-6,
+                            "src={src:?} k={k} axis={axis} fast={fast:?} clipped={clipped:?}"
+                        );
+                    }
+                }
+            }
         }
     }
 

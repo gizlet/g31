@@ -389,8 +389,8 @@ impl Arrays {
                 };
                 let want_loc = u64::from_le_bytes(loc) & loc_mask;
                 for entry in guard.iter().rev() {
-                    if entry.count != count
-                        || entry.index != index
+                    if entry.index != index
+                        || entry.count != count
                         || entry.first != first
                         || entry.attr_count != attr_count
                         || (u64::from_le_bytes(entry.loc) & loc_mask) != want_loc
@@ -482,7 +482,12 @@ impl Arrays {
                         }
                     }
                     if versions_ok {
-                        return Ok(Some((entry.mesh.clone(), true, entry.xy_pair0)));
+                        return Ok(Some((
+                            entry.mesh.clone(),
+                            true,
+                            entry.xy_pair0,
+                            entry.xyuv_ok,
+                        )));
                     }
                 }
             }
@@ -1009,7 +1014,7 @@ impl Arrays {
             }
             Ok(None)
         })();
-        Ok(dyn_hit?.map(|(m, s)| (m, s, None)))
+        Ok(dyn_hit?.map(|(m, s)| (m, s, None, None)))
     }
 
     /// Pack and cache a static or dynamic (single- or multi-instance) mesh for
@@ -1387,6 +1392,7 @@ impl Arrays {
                     buffers,
                     versions,
                     xy_pair0: compute_xy_pair0(&raw_mesh),
+                    xyuv_ok: (attr_count == 2).then(|| raw_mesh.xyuv_bounds().is_some()),
                     mesh: raw_mesh.clone(),
                 };
                 if let Some(existing) = cache.iter_mut().find(|e| {
@@ -1856,6 +1862,7 @@ impl Arrays {
                         buffers,
                         versions,
                         xy_pair0: compute_xy_pair0(&mesh),
+                        xyuv_ok: (attr_count == 2).then(|| mesh.xyuv_bounds().is_some()),
                         mesh: mesh.clone(),
                     };
                     if let Some(existing) = cache.iter_mut().find(|e| {
@@ -3671,6 +3678,7 @@ pub(in crate::gl::vertex) type CachedGeneralHit = (
     Arc<g31_linux::GeneralMesh>,
     bool,
     Option<[[[f32; 2]; 3]; 2]>,
+    Option<bool>,
 );
 
 fn compute_xy_pair0(mesh: &g31_linux::GeneralMesh) -> Option<[[[f32; 2]; 3]; 2]> {
@@ -3719,5 +3727,6 @@ pub(super) struct CachedGeneralMesh {
     buffers: [Option<Weak<StoreCell>>; 8],
     versions: [u64; 8],
     xy_pair0: Option<[[[f32; 2]; 3]; 2]>,
+    xyuv_ok: Option<bool>,
     mesh: Arc<g31_linux::GeneralMesh>,
 }

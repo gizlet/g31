@@ -280,7 +280,7 @@ pub(super) fn try_cached_general(
     let Some(attr_count) = mesh_attr_count(&state.program) else {
         return Ok(None);
     };
-    let Some((mesh, static_hit, xy_pair0)) = c.inputs.vaos.cached_general_mesh(
+    let Some((mesh, static_hit, xy_pair0, xyuv_ok)) = c.inputs.vaos.cached_general_mesh(
         attr_count,
         state.all_locations,
         index,
@@ -302,8 +302,10 @@ pub(super) fn try_cached_general(
     if !tris_ok {
         return Ok(None);
     }
-    Ok(GeneralCapture::checked_with_xy(c, state, mesh, xy_pair0)
-        .map(|capture| (capture, static_hit)))
+    Ok(
+        GeneralCapture::checked_with_xy(c, state, mesh, xy_pair0, xyuv_ok)
+            .map(|capture| (capture, static_hit)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -347,7 +349,7 @@ pub(super) fn capture_general(
 
 impl GeneralCapture {
     fn checked(c: &Binding, state: &Recorded, mesh: Arc<g31_linux::GeneralMesh>) -> Option<Self> {
-        Self::checked_with_xy(c, state, mesh, None)
+        Self::checked_with_xy(c, state, mesh, None, None)
     }
 
     fn checked_with_xy(
@@ -355,11 +357,15 @@ impl GeneralCapture {
         state: &Recorded,
         mesh: Arc<g31_linux::GeneralMesh>,
         xy_pair0: Option<[[[f32; 2]; 3]; 2]>,
+        cached_xyuv_ok: Option<bool>,
     ) -> Option<Self> {
         // Both fresh and cached XY and UV slots must form one checked
         // hardware attribute. Otherwise retain the original array gather.
         if mesh.attrs() == 2 && !state.program.is_general() {
-            mesh.xyuv_bounds()?;
+            let ok = cached_xyuv_ok.unwrap_or_else(|| mesh.xyuv_bounds().is_some());
+            if !ok {
+                return None;
+            }
         }
         let capture = Self {
             mesh,

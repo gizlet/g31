@@ -209,6 +209,12 @@ impl ReadView {
             Self::Bytes { opaque, .. } => *opaque,
         }
     }
+    pub fn contiguous_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes { bytes, .. } => Some(bytes.as_slice()),
+            Self::Plane(_) => None,
+        }
+    }
     pub fn read_linear(&self, at: u64, row: &mut [u8]) -> Result<()> {
         match self {
             Self::Plane(p) => p.read_linear(at, row),
@@ -1375,6 +1381,11 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
             bgra: view.bgra(),
             opaque: view.opaque(),
         };
+        if let Some(bytes) = view.contiguous_bytes()
+            && unsafe { super::pack::read_contiguous_rgba8(c, request, source, bytes)? }
+        {
+            return Ok(());
+        }
         unsafe { super::pack::read(c, request, source, |at, row| view.read_linear(at, row)) }
     })
 }

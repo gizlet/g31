@@ -111,6 +111,7 @@ fn record(c: &mut Binding, mode: u32, ty: Option<u32>, offset: usize) -> Result<
     {
         return Err(INVALID_OPERATION);
     }
+    c.raster.ensure_blend_cache();
     c.validate_blend()?;
     let draw = c.record()?;
     if draw.locations[0] != 0

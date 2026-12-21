@@ -76,6 +76,7 @@ pub(super) struct State {
     blend_mask: u8,
     uniform_color_slots: bool,
     uniform_blend: bool,
+    blend_dirty: bool,
     fp32_blend: bool,
     dual_src_blend: bool,
     advanced_blend_any: bool,
@@ -107,6 +108,7 @@ impl Default for State {
             blend_mask: 0,
             uniform_color_slots: true,
             uniform_blend: true,
+            blend_dirty: false,
             fp32_blend: false,
             dual_src_blend: false,
             advanced_blend_any: false,
@@ -181,13 +183,35 @@ impl State {
         self.logic_enabled = saved.logic_enabled;
         self.depth = saved.depth;
         self.stencil = saved.stencil;
-        for (slot, old) in self.colors.iter_mut().zip(saved.colors) {
-            slot.blend = old.blend;
+        self.split_color_slots();
+        if saved.uniform_color_slots {
+            let b = saved.colors[0].blend;
+            for slot in &mut self.colors {
+                slot.blend = b;
+            }
+        } else {
+            for (slot, old) in self.colors.iter_mut().zip(saved.colors) {
+                slot.blend = old.blend;
+            }
         }
-        self.uniform_color_slots = false;
-        self.refresh_blend_cache();
+        self.blend_dirty = true;
+    }
+    #[inline]
+    pub(super) fn split_color_slots(&mut self) {
+        if self.uniform_color_slots {
+            let c0 = self.colors[0];
+            self.colors[1..].fill(c0);
+            self.uniform_color_slots = false;
+        }
+    }
+    #[inline]
+    pub(super) fn ensure_blend_cache(&mut self) {
+        if self.blend_dirty {
+            self.refresh_blend_cache();
+        }
     }
     fn refresh_blend_cache(&mut self) {
+        self.blend_dirty = false;
         let logic = self.logic_enabled.then_some(self.logic);
         let constant = self.blend_color.map(f32::to_bits);
         let first_mode = self.colors[0].resolve(logic, constant);
@@ -253,6 +277,17 @@ impl State {
         self
     }
     pub(super) fn routed(mut self, slots: u8) -> Self {
+        self.ensure_blend_cache();
+        if self.uniform_color_slots {
+            if slots == 1 {
+                self.uniform_color_slots = false;
+                for slot in &mut self.colors[1..] {
+                    slot.mask = 0;
+                }
+                return self;
+            }
+            self.split_color_slots();
+        }
         for (i, slot) in self.colors.iter_mut().enumerate() {
             if slots & (1 << i) == 0 {
                 slot.mask = 0
@@ -261,6 +296,9 @@ impl State {
         self
     }
     pub(super) fn masks(self) -> [u8; 8] {
+        if self.uniform_color_slots {
+            return [self.colors[0].mask; 8];
+        }
         self.colors.map(|v| v.mask)
     }
     pub(super) fn written(self) -> u8 {
@@ -277,26 +315,74 @@ impl State {
     }
     #[inline]
     pub(super) fn blends(&self) -> [BlendMode; 8] {
-        if self.uniform_blend {
+        if !self.blend_dirty && self.uniform_blend {
             return [self.slot0_mode; 8];
+        }
+        if self.uniform_color_slots {
+            return [self.blend_mode(self.colors[0]); 8];
         }
         self.colors.map(|slot| self.blend_mode(slot))
     }
     #[inline]
     pub(super) fn any_advanced_blend(&self) -> bool {
-        self.advanced_blend_any
+        if !self.blend_dirty {
+            return self.advanced_blend_any;
+        }
+        if self.uniform_color_slots {
+            return self.colors[0].blend && self.colors[0].advanced.is_some();
+        }
+        self.colors.iter().any(|c| c.blend && c.advanced.is_some())
     }
     #[inline]
     pub(super) fn needs_fp32_blend(&self) -> bool {
-        self.fp32_blend
+        if !self.blend_dirty {
+            return self.fp32_blend;
+        }
+        if self.logic_enabled {
+            return true;
+        }
+        let check = |c: Color| {
+            matches!(
+                self.blend_mode(c),
+                BlendMode::Logic(_) | BlendMode::Arithmetic(_) | BlendMode::Advanced(_)
+            )
+        };
+        if self.uniform_color_slots {
+            check(self.colors[0])
+        } else {
+            self.colors.iter().copied().any(check)
+        }
     }
     /// Validate routing against draw selectors before masking out missing
     /// images or unwritten channels. GLES 3.2 15.1.5.3 permits only slot 0.
     pub(super) fn advanced_blend(&self, selected: u8) -> Result<Option<Advanced>> {
-        if !self.advanced_blend_any {
+        if !self.any_advanced_blend() {
             return Ok(None);
         }
-        let mut m = self.blend_mask & selected;
+        if self.uniform_color_slots {
+            let c = self.colors[0];
+            if c.blend
+                && selected != 0
+                && let Some(mode) = c.advanced
+            {
+                if selected != 1 {
+                    return Err(INVALID_OPERATION);
+                }
+                return Ok(Some(mode));
+            }
+            return Ok(None);
+        }
+        let mut m = if self.blend_dirty {
+            let mut bits = 0u8;
+            for (i, c) in self.colors.iter().enumerate() {
+                if c.blend {
+                    bits |= 1u8 << i;
+                }
+            }
+            bits
+        } else {
+            self.blend_mask
+        } & selected;
         while m != 0 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;
@@ -311,12 +397,25 @@ impl State {
     }
     #[inline]
     pub(super) fn dual_blend(&self) -> bool {
-        self.dual_src_blend
+        if !self.blend_dirty {
+            return self.dual_src_blend;
+        }
+        if self.logic_enabled {
+            return false;
+        }
+        let uses = |c: Color| c.blend && (c.rgb.uses_src1() || c.alpha.uses_src1());
+        if self.uniform_color_slots {
+            uses(self.colors[0])
+        } else {
+            self.colors.iter().copied().any(uses)
+        }
     }
     /// A shader without a secondary export leaves its value undefined.
     /// Choose zero so such draws never read uninitialised GPU registers.
     pub(super) fn with_secondary(mut self, has_secondary: bool) -> Self {
+        self.ensure_blend_cache();
         if !has_secondary && self.dual_src_blend {
+            self.split_color_slots();
             for slot in &mut self.colors {
                 for channel in [&mut slot.rgb, &mut slot.alpha] {
                     for factor in [&mut channel.src, &mut channel.dst] {
@@ -376,7 +475,11 @@ impl State {
             } else {
                 None
             },
-            blend: self.slot0_mode,
+            blend: if self.blend_dirty {
+                self.blend_mode(self.colors[0])
+            } else {
+                self.slot0_mode
+            },
             color_mask: self.colors[0].mask,
             depth_range: self.range,
             depth: (ds && self.depth).then_some(self.depth_test),
@@ -414,14 +517,23 @@ impl State {
             && self.passes() == 1
             && self.samples.is_full()
             && slots != 0
-            && (0..8).all(|i| {
-                if slots & (1 << i) == 0 {
-                    true
-                } else {
-                    self.colors[i].mask == 15
-                        && self.blend_mode(self.colors[i]) == BlendMode::Replace
-                }
-            })
+            && if self.uniform_color_slots {
+                self.colors[0].mask == 15
+                    && (if self.blend_dirty {
+                        self.blend_mode(self.colors[0])
+                    } else {
+                        self.slot0_mode
+                    }) == BlendMode::Replace
+            } else {
+                (0..8).all(|i| {
+                    if slots & (1 << i) == 0 {
+                        true
+                    } else {
+                        self.colors[i].mask == 15
+                            && self.blend_mode(self.colors[i]) == BlendMode::Replace
+                    }
+                })
+            }
     }
     pub(super) fn keeps_ndc_tri(&self, signed_area: f32) -> bool {
         if !self.cull {
@@ -443,12 +555,16 @@ impl State {
             })
     }
     pub(super) fn full_color_mask(&self, slots: u8) -> bool {
-        slots != 0
-            && self
-                .colors
-                .iter()
-                .enumerate()
-                .all(|(i, v)| slots & (1 << i) == 0 || v.mask == 15)
+        if slots == 0 {
+            return false;
+        }
+        if self.uniform_color_slots {
+            return self.colors[0].mask == 15;
+        }
+        self.colors
+            .iter()
+            .enumerate()
+            .all(|(i, v)| slots & (1 << i) == 0 || v.mask == 15)
     }
     pub(super) fn depth_write(self) -> bool {
         self.depth_test.write
@@ -457,12 +573,16 @@ impl State {
         self.stencil_test.write_mask
     }
     pub(super) fn full_clear(&self, slots: u8) -> bool {
-        self.scissor_box().is_none()
-            && self
-                .colors
-                .iter()
-                .enumerate()
-                .all(|(i, v)| slots & (1 << i) == 0 || v.mask == 15)
+        if self.scissor_box().is_some() {
+            return false;
+        }
+        if self.uniform_color_slots {
+            return slots == 0 || self.colors[0].mask == 15;
+        }
+        self.colors
+            .iter()
+            .enumerate()
+            .all(|(i, v)| slots & (1 << i) == 0 || v.mask == 15)
     }
     pub(super) fn initialize(&mut self, w: u32, h: u32) {
         if w > 0 && h > 0 {
@@ -542,10 +662,14 @@ fn capability(c: &mut Binding, cap: u32, update: Option<bool>) -> Result<bool> {
                 if let Some(v) = update
                     && (!c.raster.uniform_color_slots || c.raster.colors[0].blend != v)
                 {
-                    for slot in &mut c.raster.colors {
-                        slot.blend = v;
+                    if c.raster.uniform_color_slots {
+                        c.raster.colors[0].blend = v;
+                    } else {
+                        for slot in &mut c.raster.colors {
+                            slot.blend = v;
+                        }
                     }
-                    c.raster.refresh_blend_cache();
+                    c.raster.blend_dirty = true;
                 }
                 return Ok(c.raster.colors[0].blend);
             }

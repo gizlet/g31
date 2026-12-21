@@ -250,6 +250,8 @@ impl Drop for Bytes {
     }
 }
 struct StoreCell {
+    name: u32,
+    deleted: std::sync::atomic::AtomicBool,
     version: std::sync::atomic::AtomicU64,
     dirty: std::sync::atomic::AtomicBool,
     is_static: std::sync::atomic::AtomicBool,
@@ -439,6 +441,8 @@ impl Names {
         Ok(Some(
             slot.get_or_insert_with(|| {
                 Arc::new(StoreCell {
+                    name: k,
+                    deleted: std::sync::atomic::AtomicBool::new(false),
                     version: std::sync::atomic::AtomicU64::new(0),
                     dirty: std::sync::atomic::AtomicBool::new(false),
                     is_static: std::sync::atomic::AtomicBool::new(true),
@@ -688,6 +692,11 @@ fn pixel_range<T>(
     f(&mut storage.data[offset..end])
 }
 
+#[inline]
+pub(super) fn has_pack_buffer(c: &Binding) -> bool {
+    c.inputs.pixel_pack.is_some()
+}
+
 pub(super) fn with_pack<T>(
     c: &Binding,
     f: impl FnOnce(Option<&mut [u8]>) -> Result<T>,
@@ -747,6 +756,16 @@ extern "C" fn bind_buffer(target: u32, name: u32) {
         }
         let implicit = c.client == Client::Es || c.compatibility;
         let slot = c.inputs.target(target, c.client)?;
+        if name == 0 {
+            *slot = None;
+            return Ok(());
+        }
+        if slot
+            .as_ref()
+            .is_some_and(|s| s.name == name && !s.deleted.load(Ordering::Acquire))
+        {
+            return Ok(());
+        }
         *slot = lock(&c.objects).buffers.bind(name, implicit)?;
         Ok(())
     })
@@ -770,6 +789,7 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
             if let Some(store) = group.buffers.buffers.remove(&key) {
                 group.buffers.last = group.buffers.last.min(key - 1);
                 if let Some(store) = store {
+                    store.deleted.store(true, Ordering::Release);
                     removed.push(store);
                 }
             }
@@ -915,7 +935,7 @@ pub(super) fn flush_copy_target(c: &mut Binding, async_ok: bool) -> Result<()> {
         && c.fbo_handoff != handoff::Mode::Off
         && handoff::eligible(c)
     {
-        handoff::prior(c)?;
+        handoff::prior_fbo(c)?;
         match handoff::submit(c, &device, &colors, None) {
             0 => return Ok(()),
             -1 => return Err(0x507),
@@ -936,6 +956,7 @@ fn admit(c: &mut Binding, n: usize) -> Result<()> {
         flush_copy_target(c, true)?;
     }
     c.inputs.discard_zs = false;
+    c.raster.ensure_blend_cache();
     if c.inputs.submission_failed || pending_indirect(c) {
         return Err(INVALID_OPERATION);
     }
@@ -1788,6 +1809,7 @@ impl Draw {
         };
         let discard = c.inputs.discard();
         vao::require(c)?;
+        c.raster.ensure_blend_cache();
         c.validate_blend()?;
         let geometry = if c.has_geometry() { c.geometry() } else { None };
         if geometry.as_ref().is_some_and(|g| g.patches.is_some()) != (mode == PATCHES)
@@ -4612,6 +4634,8 @@ mod tests {
     #[test]
     fn subdata_overlays_preserve_coherence_across_overlaps_eviction_and_flush() {
         let cell = Arc::new(StoreCell {
+            name: 1,
+            deleted: std::sync::atomic::AtomicBool::new(false),
             version: std::sync::atomic::AtomicU64::new(0),
             dirty: std::sync::atomic::AtomicBool::new(false),
             is_static: std::sync::atomic::AtomicBool::new(false),
@@ -4698,5 +4722,42 @@ mod tests {
         assert!(flushed.overlays.is_empty());
         assert_eq!(flushed.overlay_bytes, 0);
         assert_eq!(flushed.data, expected);
+    }
+
+    #[test]
+    fn bind_buffer_fast_path_respects_shared_delete_and_rebind() {
+        unsafe {
+            let api = &*table();
+            let a = (api.create)(0x30a0, null_mut());
+            let b = (api.create)(0x30a0, a);
+            assert!((api.bind)(a));
+            let mut id = 0u32;
+            generate(1, &mut id);
+            bind_buffer(ARRAY, id);
+            let data1 = [1u8, 2, 3, 4];
+            data(ARRAY, 4, data1.as_ptr().cast(), 0x88e4);
+            // Redundant rebind of the same live name hits the fast path.
+            bind_buffer(ARRAY, id);
+            assert!(current(|c| Ok(c
+                .inputs
+                .array
+                .as_ref()
+                .is_some_and(|s| s.name == id))));
+            // Deleting `id` from a shared context marks the old StoreCell deleted,
+            // so rebinding `id` in context `a` allocates a fresh buffer object.
+            assert!((api.bind)(b));
+            delete(1, &id);
+            assert!((api.bind)(a));
+            bind_buffer(ARRAY, id);
+            assert!(current(|c| {
+                let s = c.inputs.array.as_ref().unwrap();
+                Ok(!s.deleted.load(Ordering::Acquire) && lock(s).data.is_empty())
+            }));
+            bind_buffer(ARRAY, 0);
+            assert!(current(|c| Ok(c.inputs.array.is_none())));
+            assert!((api.unbind)(a));
+            (api.destroy)(b);
+            (api.destroy)(a);
+        }
     }
 }
