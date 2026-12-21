@@ -274,6 +274,12 @@ impl Plane {
         .map_err(|_| OUT_OF_MEMORY)?;
         Ok(Self::owned(size, samples, buffer, stride))
     }
+    /// Single-sample render storage that is never AFBC, for planes whose
+    /// initial contents are uploaded by the CPU.
+    pub(super) fn storage_linear(device: &Device, size: [u32; 2]) -> Result<Self> {
+        let (buffer, stride) = device.allocate_color(size).map_err(|_| OUT_OF_MEMORY)?;
+        Ok(Self::owned(size, 0, buffer, stride))
+    }
     fn owned(size: [u32; 2], samples: u32, buffer: Buffer, stride: u32) -> Self {
         Self {
             samples,

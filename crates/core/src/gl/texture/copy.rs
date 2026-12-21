@@ -171,6 +171,7 @@ impl Plan {
     // that domain until a draw needs them, including encoded sRGB values.
     fn host(&self, src: &Pixels, area: Rect) -> Result<Pixels> {
         let mut out = blank(&self.budget, self.size, self.internal)?;
+        out.written = true;
         if let Some(old) = self.preserved(area) {
             let Source::Owned(store) = &old.source else {
                 return Err(INVALID_OPERATION);

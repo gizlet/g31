@@ -90,6 +90,10 @@ const BASE_LEVEL: u32 = 0x813c;
 struct Pixels {
     budget: Arc<AtomicUsize>,
     bytes: Vec<u8>,
+    /// False only for storage `blank` defined without contents (TexImage
+    /// with a null pointer, TexStorage) that nothing has written since.
+    /// Any other storage counts as application data, whatever its values.
+    written: bool,
 }
 impl Pixels {
     fn new(budget: &Arc<AtomicUsize>, size: [u32; 2]) -> Result<Self> {
@@ -114,6 +118,7 @@ impl Pixels {
         Ok(Self {
             budget: budget.clone(),
             bytes,
+            written: true,
         })
     }
 }
@@ -237,9 +242,12 @@ fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pix
             .checked_mul(size[1] as usize)
             .and_then(|v| v.checked_mul(bpp))
             .ok_or(OUT_OF_MEMORY)?;
-        return Pixels::allocate(budget, len);
+        let mut pixels = Pixels::allocate(budget, len)?;
+        pixels.written = false;
+        return Ok(pixels);
     }
     let mut pixels = Pixels::new(budget, size)?;
+    pixels.written = false;
     if word_type(internal).is_none()
         && !is_depth_format(internal)
         && components(internal) < 4
@@ -1304,9 +1312,18 @@ pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<P
     let plane = match &old.source {
         Source::Rendered(plane) => return plane.local(device),
         Source::Owned(store) => {
-            let mut plane = Plane::storage_for_format(device, old.size, 0, false)?;
+            // CPU-initialised depth contents must survive becoming an
+            // attachment. They can only be uploaded into a linear plane, so
+            // only such textures give up AFBC; empty ones keep it.
+            let seeded = store.written;
+            let mut plane = if seeded {
+                Plane::storage_linear(device, old.size)?
+            } else {
+                Plane::storage_for_format(device, old.size, 0, false)?
+            };
             plane.format = super::framebuffer::Z24X8_FOURCC;
-            if store.bytes.iter().any(|&b| b != 0) && !plane.buffer.is_afbc() {
+            if seeded {
+                debug_assert!(!plane.buffer.is_afbc());
                 plane.write_linear_rect([0, 0], old.size, &store.bytes)?;
                 plane.initialized.set_materialized();
             }
@@ -1435,31 +1452,81 @@ struct Rows {
     integer: Option<u32>,
     half_float: bool,
 }
-impl Unpack {
-    fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
-        let half_float = ty == HALF_FLOAT;
-        if (format == RED_INTEGER && !matches!(ty, INT | UINT))
-            || (format != RED_INTEGER && ty != U8 && !half_float)
-        {
-            return Err(INVALID_ENUM);
+/// Client depth/depth-stencil formats accepted for a sized or unsized depth
+/// image, as for TexImage. Both TexImage and TexSubImage use this table.
+pub(super) fn depth_type_matches(internal: u32, format: u32, ty: u32) -> bool {
+    matches!(
+        (internal, format, ty),
+        (DEPTH_COMPONENT | DEPTH16, DEPTH_COMPONENT, U16 | UINT)
+            | (DEPTH24, DEPTH_COMPONENT, UINT)
+            | (DEPTH32F, DEPTH_COMPONENT, FLOAT)
+            | (DEPTH_STENCIL | D24S8, DEPTH_STENCIL, UNSIGNED_INT_24_8)
+            | (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV)
+    )
+}
+
+/// Bytes per client texel of a depth/depth-stencil upload type.
+pub(super) fn depth_src_bpp(ty: u32) -> Option<usize> {
+    match ty {
+        U16 => Some(2),
+        UINT | FLOAT | UNSIGNED_INT_24_8 => Some(4),
+        FLOAT_32_UNSIGNED_INT_24_8_REV => Some(8),
+        _ => None,
+    }
+}
+
+/// One client texel to the host Z24X8 word: Z24 in the low 24 bits and
+/// stencil (0 without one) in the top byte. `s` holds `depth_src_bpp(ty)`
+/// bytes.
+pub(super) fn pack_depth(ty: u32, s: &[u8]) -> u32 {
+    match ty {
+        U16 => {
+            let v = u32::from(u16::from_le_bytes([s[0], s[1]]));
+            (v << 8) | (v >> 8)
         }
-        let bpp = if half_float {
-            match format {
-                RED => 2,
-                RG => 4,
-                RGB => 6,
-                RGBA => 8,
-                _ => return Err(INVALID_ENUM),
-            }
-        } else {
-            match format {
-                RED_INTEGER | RGBA | BGRA => 4,
-                RGB => 3,
-                ALPHA | LUMINANCE | RED => 1,
-                LUMINANCE_ALPHA | RG => 2,
-                _ => return Err(INVALID_ENUM),
-            }
-        };
+        UINT => u32::from_le_bytes([s[0], s[1], s[2], s[3]]) >> 8,
+        UNSIGNED_INT_24_8 => {
+            let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            (v >> 8) | ((v & 0xff) << 24)
+        }
+        FLOAT | FLOAT_32_UNSIGNED_INT_24_8_REV => {
+            let f = f32::from_le_bytes([s[0], s[1], s[2], s[3]]).clamp(0.0, 1.0);
+            let z24 = (f * 16_777_215.0).round() as u32;
+            let st = if ty == FLOAT_32_UNSIGNED_INT_24_8_REV {
+                u32::from(s[4])
+            } else {
+                0
+            };
+            (z24 & 0x00ff_ffff) | (st << 24)
+        }
+        _ => 0,
+    }
+}
+
+/// The Z24X8 word a uniform depth/stencil clear leaves in every texel.
+pub(super) fn packed_depth_clear(depth: f32, stencil: u8) -> u32 {
+    ((depth.clamp(0.0, 1.0) * 16_777_215.0).round() as u32 & 0x00ff_ffff)
+        | (u32::from(stencil) << 24)
+}
+
+impl Unpack {
+    /// Rows of a depth/depth-stencil client image with the full unpack
+    /// state (alignment, row length, skips). Texels are not converted.
+    fn depth_rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
+        let bpp = depth_src_bpp(ty).ok_or(INVALID_ENUM)?;
+        let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
+        Ok(Rows {
+            span,
+            start,
+            pitch,
+            row_bytes,
+            format,
+            integer: None,
+            half_float: false,
+        })
+    }
+
+    fn layout(self, size: [u32; 2], bpp: usize) -> Result<(usize, usize, usize, usize)> {
         let [w, h] = size.map(|n| n as usize);
         let width = if self.row_length == 0 {
             w
@@ -1485,8 +1552,41 @@ impl Unpack {
             .and_then(|v| v.checked_add(row_bytes))
             .filter(|v| *v <= isize::MAX as usize)
             .ok_or(INVALID_VALUE)?;
+        Ok((
+            if size.contains(&0) { 0 } else { end },
+            start,
+            pitch,
+            row_bytes,
+        ))
+    }
+
+    fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
+        let half_float = ty == HALF_FLOAT;
+        if (format == RED_INTEGER && !matches!(ty, INT | UINT))
+            || (format != RED_INTEGER && ty != U8 && !half_float)
+        {
+            return Err(INVALID_ENUM);
+        }
+        let bpp = if half_float {
+            match format {
+                RED => 2,
+                RG => 4,
+                RGB => 6,
+                RGBA => 8,
+                _ => return Err(INVALID_ENUM),
+            }
+        } else {
+            match format {
+                RED_INTEGER | RGBA | BGRA => 4,
+                RGB => 3,
+                ALPHA | LUMINANCE | RED => 1,
+                LUMINANCE_ALPHA | RG => 2,
+                _ => return Err(INVALID_ENUM),
+            }
+        };
+        let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
         Ok(Rows {
-            span: if size.contains(&0) { 0 } else { end },
+            span,
             start,
             pitch,
             row_bytes,
@@ -1497,6 +1597,38 @@ impl Unpack {
     }
 }
 impl Rows {
+    /// Convert depth rows from `depth_rows` into Z24X8 words at `at` in a
+    /// destination `dst_width` texels wide.
+    /// SAFETY: as `copy`.
+    unsafe fn copy_depth(
+        &self,
+        base: *const c_void,
+        size: [u32; 2],
+        ty: u32,
+        dst: &mut [u8],
+        at: [u32; 2],
+        dst_width: u32,
+    ) {
+        if size.contains(&0) {
+            return;
+        }
+        let w = size[0] as usize;
+        let bpp = self.row_bytes / w;
+        for y in 0..size[1] as usize {
+            let from = self.start + y * self.pitch;
+            // SAFETY: checked end arithmetic, caller guarantees active rows.
+            let row =
+                unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
+            let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
+            for (s, out) in row
+                .chunks_exact(bpp)
+                .zip(dst[offset..offset + 4 * w].as_chunks_mut::<4>().0)
+            {
+                *out = pack_depth(ty, s).to_le_bytes();
+            }
+        }
+    }
+
     /// SAFETY: the caller provides the required source bytes in the unpack
     /// layout, excluding padding beyond the last active row.
     unsafe fn copy(
@@ -2316,6 +2448,368 @@ mod tests {
     use super::super::dispatch::table;
     use super::*;
     use std::ptr::null_mut;
+    /// Host words and the `written` flag of level 0 of the bound texture.
+    fn depth_level() -> (Vec<u32>, bool) {
+        let mut out = None;
+        current(|c| {
+            let slot = c.textures.active(TARGET)?.clone();
+            let tex = lock(&slot);
+            let Some(Source::Owned(p)) = tex.at(0).map(|l| &l.source) else {
+                panic!("expected host storage");
+            };
+            let words = p
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            out = Some((words, p.written));
+            Ok(())
+        });
+        out.unwrap()
+    }
+    fn gl_error() -> u32 {
+        // SAFETY: glGetError takes no arguments.
+        unsafe {
+            let p = ((*table()).get_proc)(c"glGetError".as_ptr());
+            assert!(!p.is_null());
+            std::mem::transmute::<*const c_void, extern "C" fn() -> u32>(p)()
+        }
+    }
+    #[test]
+    fn depth_sub_image_packs_like_tex_image_for_every_depth_format() {
+        let _ctx = Session::open();
+        // (internal, format, type, bytes per client texel)
+        let cases = [
+            (DEPTH16, DEPTH_COMPONENT, U16, 2usize),
+            (DEPTH16, DEPTH_COMPONENT, UINT, 4),
+            (DEPTH_COMPONENT, DEPTH_COMPONENT, U16, 2),
+            (DEPTH24, DEPTH_COMPONENT, UINT, 4),
+            (DEPTH32F, DEPTH_COMPONENT, FLOAT, 4),
+            (D24S8, DEPTH_STENCIL, UNSIGNED_INT_24_8, 4),
+            (DEPTH_STENCIL, DEPTH_STENCIL, UNSIGNED_INT_24_8, 4),
+            (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV, 8),
+        ];
+        let (w, h) = (5usize, 3usize);
+        for (internal, format, ty, bpp) in cases {
+            // Distinct, non-trivial client texels, including 0.0 and 1.0.
+            let texel = |i: usize| -> Vec<u8> {
+                let t = i as f32 / (w * h - 1) as f32;
+                match ty {
+                    U16 => ((t * 65535.0) as u16 ^ 0x0101).to_le_bytes().to_vec(),
+                    UINT => ((t * 4_294_967_295.0) as u32 ^ 0x0102_0304)
+                        .to_le_bytes()
+                        .to_vec(),
+                    UNSIGNED_INT_24_8 => (((t * 16_777_215.0) as u32) << 8
+                        | ((i as u32 * 17) & 0xff))
+                        .to_le_bytes()
+                        .to_vec(),
+                    FLOAT => t.to_le_bytes().to_vec(),
+                    _ => {
+                        let mut v = t.to_le_bytes().to_vec();
+                        v.extend_from_slice(&[(i * 13) as u8, 0xee, 0xdd, 0xcc]);
+                        v
+                    }
+                }
+            };
+            let full: Vec<u8> = (0..w * h).flat_map(texel).collect();
+            assert_eq!(full.len(), w * h * bpp);
+            // Reference: TexImage of the whole image.
+            named_texture();
+            // Rows padded to the default 4-byte unpack alignment.
+            let padded = |src: &[u8], cols: usize| -> Vec<u8> {
+                let row = cols * bpp;
+                let pitch = row.next_multiple_of(4);
+                let mut out = vec![0u8; pitch * (src.len() / row)];
+                for (y, r) in src.chunks_exact(row).enumerate() {
+                    out[y * pitch..y * pitch + row].copy_from_slice(r);
+                }
+                out
+            };
+            let full_padded = padded(&full, w);
+            unsafe {
+                image(
+                    TARGET,
+                    0,
+                    internal as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    format,
+                    ty,
+                    full_padded.as_ptr().cast(),
+                )
+            };
+            assert_eq!(gl_error(), 0, "teximage {internal:#x}/{ty:#x}");
+            let (reference, _) = depth_level();
+            // Same data through NULL TexImage + two TexSubImage halves.
+            named_texture();
+            unsafe {
+                image(
+                    TARGET,
+                    0,
+                    internal as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    format,
+                    ty,
+                    null(),
+                )
+            };
+            assert!(!depth_level().1);
+            let left = 2usize;
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for y in 0..h {
+                let row = &full[y * w * bpp..(y + 1) * w * bpp];
+                a.extend_from_slice(&row[..left * bpp]);
+                b.extend_from_slice(&row[left * bpp..]);
+            }
+            let (a, b) = (padded(&a, left), padded(&b, w - left));
+            unsafe {
+                sub(
+                    TARGET,
+                    0,
+                    0,
+                    0,
+                    left as i32,
+                    h as i32,
+                    format,
+                    ty,
+                    a.as_ptr().cast(),
+                );
+            }
+            assert_eq!(gl_error(), 0, "sub {internal:#x}/{ty:#x}");
+            let (after_left, written) = depth_level();
+            assert!(written);
+            for y in 0..h {
+                for x in 0..w {
+                    let want = if x < left { reference[y * w + x] } else { 0 };
+                    assert_eq!(after_left[y * w + x], want, "{internal:#x} ({x},{y})");
+                }
+            }
+            unsafe {
+                sub(
+                    TARGET,
+                    0,
+                    left as i32,
+                    0,
+                    (w - left) as i32,
+                    h as i32,
+                    format,
+                    ty,
+                    b.as_ptr().cast(),
+                );
+            }
+            assert_eq!(gl_error(), 0);
+            assert_eq!(depth_level().0, reference, "{internal:#x}/{ty:#x}");
+        }
+    }
+    #[test]
+    fn depth_sub_image_validates_type_range_and_leaves_storage_untouched() {
+        let _ctx = Session::open();
+        named_texture();
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH16 as i32,
+                4,
+                4,
+                0,
+                DEPTH_COMPONENT,
+                U16,
+                null(),
+            );
+        }
+        let one = [0xffu8; 8];
+        // A depth type not accepted for this internal format.
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                1,
+                1,
+                DEPTH_COMPONENT,
+                FLOAT,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_OPERATION);
+        // Depth-stencil data on a depth-only level, then an invalid type.
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                1,
+                1,
+                DEPTH_STENCIL,
+                UNSIGNED_INT_24_8,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_OPERATION);
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                1,
+                1,
+                DEPTH_COMPONENT,
+                U8,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_ENUM);
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                3,
+                3,
+                2,
+                1,
+                DEPTH_COMPONENT,
+                U16,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_VALUE);
+        let (words, written) = depth_level();
+        assert!(!written && words.iter().all(|&w| w == 0));
+        // A colour level rejects depth data.
+        named_texture();
+        unsafe { image(TARGET, 0, RGBA8 as i32, 2, 2, 0, RGBA, U8, null()) };
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                1,
+                1,
+                DEPTH_COMPONENT,
+                U16,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_OPERATION);
+        // Unpack row length and skips select the same texels as for colour.
+        named_texture();
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH24 as i32,
+                2,
+                2,
+                0,
+                DEPTH_COMPONENT,
+                UINT,
+                null(),
+            )
+        };
+        let src: Vec<u8> = (0u32..12).flat_map(|i| (i << 24).to_le_bytes()).collect();
+        current(|c| {
+            c.textures.unpack.row_length = 4;
+            c.textures.unpack.skip_rows = 1;
+            c.textures.unpack.skip_pixels = 1;
+            Ok(())
+        });
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                2,
+                2,
+                DEPTH_COMPONENT,
+                UINT,
+                src.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), 0);
+        current(|c| {
+            c.textures.unpack = Unpack::default();
+            Ok(())
+        });
+        // Texels 5, 6, 9, 10 of the 4-wide source, each `i << 24 >> 8`.
+        assert_eq!(depth_level().0, [5 << 16, 6 << 16, 9 << 16, 10 << 16]);
+    }
+    #[test]
+    fn depth_levels_record_cpu_writes_independent_of_values() {
+        fn written() -> bool {
+            let mut out = None;
+            current(|c| {
+                let slot = c.textures.active(TARGET)?.clone();
+                let tex = lock(&slot);
+                let Some(Source::Owned(p)) = tex.at(0).map(|l| &l.source) else {
+                    panic!("expected host storage");
+                };
+                out = Some(p.written);
+                Ok(())
+            });
+            out.unwrap()
+        }
+        let _ctx = Session::open();
+        named_texture();
+        // SAFETY: a null pointer defines the level without contents.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH16 as i32,
+                2,
+                2,
+                0,
+                DEPTH_COMPONENT,
+                U16,
+                null(),
+            )
+        };
+        assert!(!written());
+        // All-zero depth (0.0) is still application data.
+        let zeros = [0u16; 4];
+        // SAFETY: two 4-byte rows of two depth components.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH16 as i32,
+                2,
+                2,
+                0,
+                DEPTH_COMPONENT,
+                U16,
+                zeros.as_ptr().cast(),
+            );
+        }
+        assert!(written());
+        // SAFETY: as above.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH16 as i32,
+                2,
+                2,
+                0,
+                DEPTH_COMPONENT,
+                U16,
+                null(),
+            )
+        };
+        assert!(!written());
+    }
     #[test]
     fn odd_pyramid_and_mutation_keep_exact_per_draw_levels() {
         let _ctx = Session::open();
