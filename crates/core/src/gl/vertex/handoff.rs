@@ -1018,7 +1018,6 @@ struct FastIoctlJob {
 
 enum IoctlMsg {
     Fast { seq: u64, job: Box<FastIoctlJob> },
-    Fallback { seq: u64, work: Box<FboWork> },
     Skip { seq: u64 },
 }
 
@@ -1059,8 +1058,12 @@ impl<T> OrderedQueue<T> {
     /// Pop the next strictly-ordered item (`seq == next_seq`) if ready, or if
     /// `next_seq` is blocked on a cross-context dependency, pop any buffered
     /// ready item (`seq > next_seq`) so it can unblock `next_seq`.
-    /// When `allow_blocked_head` is true and no buffered item is ready, pops
-    /// `next_seq` so the caller can wait on an external lane (e.g. `MrtWork`).
+    /// When `allow_blocked_head` is true (after timeout or disconnect):
+    /// - if `next_seq` is present and no buffered item is ready, pops `next_seq`
+    ///   so the caller can wait on an external lane (e.g. `MrtWork`);
+    /// - if `next_seq` has not arrived yet (e.g. a parallel `Fallback` pass on
+    ///   `w0`/`w1` waiting on a cross-context `Fast` pass with `seq > next_seq`),
+    ///   pops the lowest-`seq` ready buffered item to prevent any deadlock.
     fn pop_next(
         &mut self,
         mut is_ready: impl FnMut(&T) -> bool,
@@ -1093,12 +1096,25 @@ impl<T> OrderedQueue<T> {
             }
             return None;
         }
+        if allow_blocked_head
+            && let Some(rpos) = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|&(_, (_, it))| is_ready(it))
+                .min_by_key(|&(_, (s, _))| *s)
+                .map(|(i, _)| i)
+        {
+            let (seq, item) = self.pending.swap_remove(rpos);
+            self.completed_ahead.push(seq);
+            return Some(item);
+        }
         None
     }
 
-    fn has_head(&mut self) -> bool {
+    fn has_pending(&mut self) -> bool {
         self.advance_completed();
-        self.pending.iter().any(|(s, _)| *s == self.next_seq)
+        !self.pending.is_empty()
     }
 }
 
@@ -1130,13 +1146,22 @@ fn ioctl_msg_ready(msg: &IoctlMsg) -> bool {
     match msg {
         IoctlMsg::Skip { .. } => true,
         IoctlMsg::Fast { job, .. } => job.work.fs_waits.iter().all(wait_source_ready),
-        IoctlMsg::Fallback { work, .. } => work.fs_waits.iter().all(wait_source_ready),
     }
 }
 
 fn prepare_fbo_work(
     work: &FboWork,
 ) -> std::result::Result<Option<(PreparedReads, g31_linux::PreparedFastSubmit)>, ()> {
+    // Reject non-fast-pass work before texture/clear preparation so multi-draw
+    // passes (e.g. batch_2d, mem_skinning_bones, GoW) go straight to parallel
+    // execute_fbo_work on w0/w1 with zero redundant prep work.
+    if work.pending.len() > 3
+        || work.pending.len().saturating_add(work.clears.len()) > 3
+        || work.dst.samples != 0
+        || work.server_waits.len() > 4
+    {
+        return Ok(None);
+    }
     let images = {
         let held_guard = work
             .held_slot
@@ -1210,9 +1235,6 @@ fn prepare_fbo_work(
             PreparedReads::Many(vec)
         }
     };
-    if work.dst.samples != 0 || work.server_waits.len() > 4 {
-        return Ok(None);
-    }
     let ds = if work.elide_zs {
         None
     } else {
@@ -1578,9 +1600,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
             loop {
                 while let Ok(msg) = rx.try_recv() {
                     let seq = match &msg {
-                        IoctlMsg::Fast { seq, .. }
-                        | IoctlMsg::Fallback { seq, .. }
-                        | IoctlMsg::Skip { seq } => *seq,
+                        IoctlMsg::Fast { seq, .. } | IoctlMsg::Skip { seq } => *seq,
                     };
                     queue.push(seq, msg);
                 }
@@ -1594,11 +1614,6 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                 prepared,
                             } = *job;
                             let res = finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
-                            complete_fbo_work(*work, res);
-                            last_work = Some(std::time::Instant::now());
-                        }
-                        IoctlMsg::Fallback { work, .. } => {
-                            let res = execute_fbo_work(&work);
                             complete_fbo_work(*work, res);
                             last_work = Some(std::time::Instant::now());
                         }
@@ -1619,10 +1634,6 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                     finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
                                 complete_fbo_work(*work, res);
                             }
-                            IoctlMsg::Fallback { work, .. } => {
-                                let res = execute_fbo_work(&work);
-                                complete_fbo_work(*work, res);
-                            }
                             IoctlMsg::Skip { .. } => {}
                         }
                         continue;
@@ -1630,7 +1641,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                     return;
                 }
                 let recently_active = last_work.is_some_and(|t| t.elapsed() < IOCTL_ACTIVE_WINDOW);
-                if queue.has_head() {
+                if queue.has_pending() {
                     match recv_ioctl_msg(
                         &rx,
                         can_spin,
@@ -1639,9 +1650,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                     ) {
                         Ok(msg) => {
                             let seq = match &msg {
-                                IoctlMsg::Fast { seq, .. }
-                                | IoctlMsg::Fallback { seq, .. }
-                                | IoctlMsg::Skip { seq } => *seq,
+                                IoctlMsg::Fast { seq, .. } | IoctlMsg::Skip { seq } => *seq,
                             };
                             queue.push(seq, msg);
                         }
@@ -1665,11 +1674,6 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                         complete_fbo_work(*work, res);
                                         last_work = Some(std::time::Instant::now());
                                     }
-                                    IoctlMsg::Fallback { work, .. } => {
-                                        let res = execute_fbo_work(&work);
-                                        complete_fbo_work(*work, res);
-                                        last_work = Some(std::time::Instant::now());
-                                    }
                                     IoctlMsg::Skip { .. } => {}
                                 }
                             }
@@ -1682,9 +1686,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                     match recv_ioctl_msg(&rx, can_spin, recently_active, None) {
                         Ok(msg) => {
                             let seq = match &msg {
-                                IoctlMsg::Fast { seq, .. }
-                                | IoctlMsg::Fallback { seq, .. }
-                                | IoctlMsg::Skip { seq } => *seq,
+                                IoctlMsg::Fast { seq, .. } | IoctlMsg::Skip { seq } => *seq,
                             };
                             queue.push(seq, msg);
                         }
@@ -2467,9 +2469,12 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                     }
                                 }
                                 Ok(None) => {
-                                    if ioctl_tx.send(IoctlMsg::Fallback { seq, work }).is_ok() {
-                                        guard.sent = true;
-                                    }
+                                    // Execute non-fast-pass work directly in parallel on w0/w1
+                                    // instead of bouncing to g31-ioctl; SeqSkipGuard emits Skip
+                                    // after complete_fbo_work publishes this pass's fence so any
+                                    // dependent later Fast pass sees it ready immediately.
+                                    let res = execute_fbo_work(&work);
+                                    complete_fbo_work(*work, res);
                                 }
                                 Err(()) => {
                                     complete_fbo_work(*work, Err(()));

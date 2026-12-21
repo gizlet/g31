@@ -842,3 +842,54 @@ fn recv_ioctl_msg_delivers_with_spin_and_handles_timeout_and_disconnect() {
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
     );
 }
+
+#[test]
+fn ordered_queue_handles_fast_fallback_fast_and_parallel_fallbacks() {
+    // Pattern 1: Fast(0) -> Fallback(1) on w1 -> Fast(2) depending on Fallback(1).
+    let mut q: OrderedQueue<(u64, &'static str)> = OrderedQueue::new();
+    let mut fallback1_done = false;
+    q.push(0, (0, "fast0"));
+    q.push(2, (2, "fast2"));
+    // Fast(0) runs immediately.
+    assert_eq!(
+        q.pop_next(|&(id, _)| id != 2 || fallback1_done, false),
+        Some((0, "fast0"))
+    );
+    // While Fallback(1) is executing on w1, Fast(2) is NOT ready and must wait
+    // even on timeout (allow_blocked_head = true).
+    assert!(q.has_pending());
+    assert_eq!(q.pop_next(|&(id, _)| id != 2 || fallback1_done, true), None);
+    // Fallback(1) finishes complete_fbo_work() then SeqSkipGuard emits Skip(1).
+    fallback1_done = true;
+    q.push(1, (1, "skip1"));
+    assert_eq!(
+        q.pop_next(|&(id, _)| id != 2 || fallback1_done, false),
+        Some((1, "skip1"))
+    );
+    assert_eq!(
+        q.pop_next(|&(id, _)| id != 2 || fallback1_done, false),
+        Some((2, "fast2"))
+    );
+    assert!(!q.has_pending());
+    assert_eq!(q.next_seq, 3);
+
+    // Pattern 2: Fallback(0) -> Fallback(1) arriving out-of-order as Skip(1), Skip(0).
+    let mut q2: OrderedQueue<&'static str> = OrderedQueue::new();
+    q2.push(1, "skip1");
+    assert_eq!(q2.pop_next(|_| true, false), None);
+    q2.push(0, "skip0");
+    assert_eq!(q2.pop_next(|_| true, false), Some("skip0"));
+    assert_eq!(q2.pop_next(|_| true, false), Some("skip1"));
+    assert!(!q2.has_pending());
+    assert_eq!(q2.next_seq, 2);
+
+    // Pattern 3: Cross-context Fallback(0) waiting on ready Fast(1) unblocks on timeout.
+    let mut q3: OrderedQueue<&'static str> = OrderedQueue::new();
+    q3.push(1, "fast1");
+    assert_eq!(q3.pop_next(|_| true, false), None);
+    assert_eq!(q3.pop_next(|_| true, true), Some("fast1"));
+    q3.push(0, "skip0");
+    assert_eq!(q3.pop_next(|_| true, false), Some("skip0"));
+    assert!(!q3.has_pending());
+    assert_eq!(q3.next_seq, 2);
+}
