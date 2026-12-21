@@ -278,6 +278,8 @@ impl<'a> GenEmitter<'a> {
             | Op::NegativeProduct { dst, .. }
             | Op::FmaPair { dst, .. }
             | Op::FMulV2F16Push { dst, .. }
+            | Op::FMulV2F16PushSwz { dst, .. }
+            | Op::FmaV2F16Push { dst, .. }
             | Op::FMulV2F16 { dst, .. }
             | Op::FAddV2F16 { dst, .. }
             | Op::FmaV2F16Literals { dst, .. } => {

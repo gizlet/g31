@@ -1888,53 +1888,30 @@ impl Emitter<'_> {
                 ));
                 self.fp16_blend = true;
                 // r0 = (t.r, t.g), r1 = (t.b, t.a) from hardware VAR_TEX preload.
-                // r4 = 16; r2 = (t.a, 0.0)
-                self.emit(Op::Literal { dst: 4, bits: 16 })?;
-                self.emit(Op::Arithmetic {
+                // 3-FMA native v2f16 swizzle schedule (0 literals, 0 bitwise ops):
+                // r2 = (t.a * ka, 0.0) via FMul.v2f16(r1.h11, u2.h01)
+                self.emit(Op::FMulV2F16PushSwz {
                     dst: 2,
-                    op: Alu::Bitwise {
-                        left: 1,
-                        right: 4,
-                        op: g31_bifrost::isa::Bitwise::Shr,
-                    },
-                })?;
-                // r0 = (t.r * kr, t.g * kg), r1 = (t.b * kb, t.a * 1.0), r2 = (t.a * ka, 0.0)
-                self.emit(Op::FMulV2F16Push {
-                    dst: 0,
-                    src: 0,
-                    word: 0,
-                })?;
-                self.emit(Op::FMulV2F16Push {
-                    dst: 1,
                     src: 1,
-                    word: 1,
-                })?;
-                self.emit(Op::FMulV2F16Push {
-                    dst: 2,
-                    src: 2,
+                    swz0: 3,
                     word: 2,
                 })?;
-                // r1 = (t.b * kb + t.a * ka, t.a)
-                self.emit(Op::FAddV2F16 { dst: 1, a: 1, b: 2 })?;
-                // r3 = (t.a * ka, t.a * ka) via Shl(r2, 16) | r2 (fused to ShiftBitwise)
-                self.emit(Op::Arithmetic {
-                    dst: 3,
-                    op: Alu::Bitwise {
-                        left: 2,
-                        right: 4,
-                        op: g31_bifrost::isa::Bitwise::Shl,
-                    },
+                // r0 = (t.r * kr + t.a * ka, t.g * kg + t.a * ka) via r2.h00
+                self.emit(Op::FmaV2F16Push {
+                    dst: 0,
+                    src0: 0,
+                    word: 0,
+                    src2: 2,
+                    swz2: 0,
                 })?;
-                self.emit(Op::Arithmetic {
-                    dst: 3,
-                    op: Alu::Bitwise {
-                        left: 3,
-                        right: 2,
-                        op: g31_bifrost::isa::Bitwise::Or,
-                    },
+                // r1 = (t.b * kb + t.a * ka, t.a * 1.0 + 0.0) via r2.h01
+                self.emit(Op::FmaV2F16Push {
+                    dst: 1,
+                    src0: 1,
+                    word: 1,
+                    src2: 2,
+                    swz2: 2,
                 })?;
-                // r0 = (t.r * kr + t.a * ka, t.g * kg + t.a * ka)
-                self.emit(Op::FAddV2F16 { dst: 0, a: 0, b: 3 })?;
                 self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
                 self.emit(Op::BlendTargetF16(0))?;
                 return Ok(true);
@@ -3538,6 +3515,12 @@ mod embedded_tests {
         let prog = super::link(&vs, &fs).unwrap();
         let cfg = prog.fragment_config();
         assert!(cfg.fp16_blend, "expected fp16_blend for alpha-fold shader");
+        assert!(cfg.wait_6 && !cfg.wait_7);
+        assert!(
+            prog.fragment_tuples() <= 5,
+            "expected <= 5 tuples for 3-FMA alpha-fold shader, got {}",
+            prog.fragment_tuples()
+        );
         assert_eq!(
             cfg.message_preload,
             g31_bifrost::raster::FragmentConfig::var_tex(0, 0, true, true, false)

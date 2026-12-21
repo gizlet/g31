@@ -740,6 +740,23 @@ pub enum GraphicsOp {
         src: u8,
         word: u8,
     },
+    /// Packed `FMA.v2f16(src.<swz0>, FAU[word].h01, -0.0)` where `swz0` in `0..=3`
+    /// selects `(h00, h10, h01, h11)`.
+    FMulV2F16PushSwz {
+        dst: u8,
+        src: u8,
+        swz0: u8,
+        word: u8,
+    },
+    /// Packed `FMA.v2f16(src0.h01, FAU[word].h01, src2.<swz2>)` where `swz2` in `0..=3`
+    /// selects `(h00, h10, h01, h11)`.
+    FmaV2F16Push {
+        dst: u8,
+        src0: u8,
+        word: u8,
+        src2: u8,
+        swz2: u8,
+    },
     /// Packed `FMA.v2f16(a, b, -0.0)` register multiply.
     FMulV2F16 {
         dst: u8,
@@ -1222,7 +1239,9 @@ impl GraphicsOp {
                     header | (60 << 18),
                 )
             }
-            EmitDepth(_) | StoreIdvsPosition => return Err(Error::InvalidJob),
+            EmitDepth(_) | StoreIdvsPosition | FMulV2F16PushSwz { .. } | FmaV2F16Push { .. } => {
+                return Err(Error::InvalidJob);
+            }
         })
     }
 }

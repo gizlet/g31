@@ -65,8 +65,8 @@ enum AluKind {
     Fma,
     FNma,
     FMul,
-    FmaV2F16,
-    FMulV2F16,
+    FmaV2F16 { swz2: u8 },
+    FMulV2F16 { swz0: u8 },
     IMul,
     Bitwise(Bitwise),
     BitwiseEquiv,
@@ -110,8 +110,8 @@ impl AluKind {
             Fma
             | FNma
             | FMul
-            | FmaV2F16
-            | FMulV2F16
+            | FmaV2F16 { .. }
+            | FMulV2F16 { .. }
             | IMul
             | Bitwise(_)
             | BitwiseEquiv
@@ -197,8 +197,8 @@ impl AluKind {
             self,
             Fma | FNma
                 | FMul
-                | FmaV2F16
-                | FMulV2F16
+                | FmaV2F16 { .. }
+                | FMulV2F16 { .. }
                 | FAdd
                 | FSub
                 | FAddV2F16
@@ -815,16 +815,43 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         FMulV2F16Push { dst, src, word } if dst < 16 && src < 16 && word < 64 => {
             Lowered::Alu(AluInst {
                 dst,
-                kind: AluKind::FMulV2F16,
+                kind: AluKind::FMulV2F16 { swz0: 2 },
                 srcs: [Src::Reg(src), Src::Push(word), z, z],
                 nsrcs: 2,
                 clamp: 0,
                 abs: 0,
             })
         }
+        FMulV2F16PushSwz {
+            dst,
+            src,
+            swz0,
+            word,
+        } if dst < 16 && src < 16 && swz0 < 4 && word < 64 => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::FMulV2F16 { swz0 },
+            srcs: [Src::Reg(src), Src::Push(word), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        }),
+        FmaV2F16Push {
+            dst,
+            src0,
+            word,
+            src2,
+            swz2,
+        } if dst < 16 && src0 < 16 && src2 < 16 && swz2 < 4 && word < 64 => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::FmaV2F16 { swz2 },
+            srcs: [Src::Reg(src0), Src::Push(word), Src::Reg(src2), z],
+            nsrcs: 3,
+            clamp: 0,
+            abs: 0,
+        }),
         FMulV2F16 { dst, a, b } if dst < 16 && a < 16 && b < 16 => Lowered::Alu(AluInst {
             dst,
-            kind: AluKind::FMulV2F16,
+            kind: AluKind::FMulV2F16 { swz0: 2 },
             srcs: [Src::Reg(a), Src::Reg(b), z, z],
             nsrcs: 2,
             clamp: 0,
@@ -842,7 +869,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             if add == 0x8000_8000 {
                 Lowered::Alu(AluInst {
                     dst,
-                    kind: AluKind::FMulV2F16,
+                    kind: AluKind::FMulV2F16 { swz0: 2 },
                     srcs: [Src::Reg(src), Src::Lit(mul), z, z],
                     nsrcs: 2,
                     clamp: 0,
@@ -851,7 +878,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             } else {
                 Lowered::Alu(AluInst {
                     dst,
-                    kind: AluKind::FmaV2F16,
+                    kind: AluKind::FmaV2F16 { swz2: 2 },
                     srcs: [Src::Reg(src), Src::Lit(mul), Src::Lit(add), z],
                     nsrcs: 3,
                     clamp: 0,
@@ -2214,12 +2241,18 @@ fn pack_tuple_bits(
                 AluKind::FMul => {
                     cbits | (abs0 << 12) | (abs1 << 19) | 0x040000 | (3 << 6) | s0 | (s1 << 3)
                 }
-                AluKind::FmaV2F16 => {
-                    0x400000 | (2 << 9) | (2 << 11) | (2 << 19) | s0 | (s1 << 3) | (s2 << 6)
-                }
-                AluKind::FMulV2F16 => {
+                AluKind::FmaV2F16 { swz2 } => {
                     0x400000
                         | (2 << 9)
+                        | (2 << 11)
+                        | (u32::from(swz2 & 3) << 19)
+                        | s0
+                        | (s1 << 3)
+                        | (s2 << 6)
+                }
+                AluKind::FMulV2F16 { swz0 } => {
+                    0x400000
+                        | (u32::from(swz0 & 3) << 9)
                         | (2 << 11)
                         | (2 << 19)
                         | (1 << 18)
@@ -4041,7 +4074,7 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         let is_f16 = |k: AluKind| {
             matches!(
                 k,
-                AluKind::FmaV2F16 | AluKind::FMulV2F16 | AluKind::FAddV2F16
+                AluKind::FmaV2F16 { .. } | AluKind::FMulV2F16 { .. } | AluKind::FAddV2F16
             )
         };
         let needs_low = is_f16(b.alu[i].kind)
