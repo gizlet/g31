@@ -45,14 +45,17 @@ impl Key {
             alpha_one: multisample && state.alpha_to_one,
         }
     }
-    fn compile(self) -> io::Result<std::sync::Arc<[u8]>> {
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<Key, std::sync::Arc<[u8]>>>> =
-            std::sync::OnceLock::new();
+    fn compile_with_id(self) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        type CacheEntry = (u64, std::sync::Arc<[u8]>);
+        type BlendCache = std::sync::Mutex<HashMap<Key, CacheEntry>>;
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1u64 << 62);
+        static CACHE: std::sync::OnceLock<BlendCache> = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock()
             && let Some(hit) = guard.get(&self)
         {
-            return Ok(hit.clone());
+            return Ok((hit.0, hit.1.clone()));
         }
         let bytes = blend::compile(self.slot, self.color, self.alpha_one, self.multisample)
             .map_err(io::Error::other)?;
@@ -66,14 +69,29 @@ impl Key {
             return Err(invalid("invalid blend shader size or prefetch tail"));
         }
         let arc: std::sync::Arc<[u8]> = bytes.into();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = cache.lock() {
             if guard.len() >= 512 {
                 guard.clear();
             }
-            guard.insert(self, arc.clone());
+            let entry = guard.entry(self).or_insert_with(|| (id, arc.clone()));
+            return Ok((entry.0, entry.1.clone()));
         }
-        Ok(arc)
+        Ok((id, arc))
     }
+    fn compile(self) -> io::Result<std::sync::Arc<[u8]>> {
+        self.compile_with_id().map(|(_, bytes)| bytes)
+    }
+}
+
+pub(super) fn compile_single_slot0(color: ColorState) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
+    Key {
+        slot: 0,
+        color,
+        multisample: false,
+        alpha_one: false,
+    }
+    .compile_with_id()
 }
 
 #[derive(Clone, Copy, Debug)]

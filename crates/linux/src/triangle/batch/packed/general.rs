@@ -6,6 +6,9 @@ use super::*;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use triangle::list::{AttrFormat, CompactAttrs, DirectInputs, GeneralMeshLayout};
 
+pub(in crate::triangle::batch) type MeshHead<'a> =
+    ([[f32; 2]; 3], [f32; 3], &'a [[[f32; 4]; 3]; 3]);
+
 /// One client vertex buffer read in place: the BO byte offset of vertex 0,
 /// its stride and the readable bytes from that offset.
 #[derive(Clone, Copy, Debug)]
@@ -1411,6 +1414,10 @@ impl GeneralMesh {
 
     pub fn is_inline(&self) -> bool {
         self.inline_staged
+    }
+
+    pub(in crate::triangle::batch) fn first_head(&self) -> MeshHead<'_> {
+        (self.first_points, self.first_z, &self.first_extra)
     }
 
     pub fn vertices(&self) -> usize {

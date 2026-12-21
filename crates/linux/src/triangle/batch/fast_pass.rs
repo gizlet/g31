@@ -43,6 +43,7 @@ struct FastDraw<'a> {
     arena_off: usize,
     tex_table_off: Option<usize>,
     code_off: u64,
+    blend_off: Option<u64>,
     depth_pair: bool,
 }
 
@@ -50,8 +51,11 @@ struct FastPlan<'a> {
     draws: [Option<FastDraw<'a>>; 2],
     count: usize,
     code_progs: [Option<&'a Program>; 2],
-    code_ids: [u64; 2],
-    code_count: usize,
+    code_prog_count: usize,
+    blend_bins: [Option<std::sync::Arc<[u8]>>; 2],
+    blend_bin_count: usize,
+    code_ids: [u64; 4],
+    code_id_count: usize,
     code_len: usize,
     geom_bytes: u32,
     frag_bytes: usize,
@@ -128,6 +132,7 @@ impl<'a> FastPlan<'a> {
         }
 
         let mut parsed: [Option<FastDraw<'a>>; 2] = [None, None];
+        let mut draw_blends: [Option<(u64, std::sync::Arc<[u8]>)>; 2] = [None, None];
         let mut cursor = GEOMETRY_BYTES * draws.len();
         let mut total_tris = 0usize;
         for (i, draw) in draws.iter().enumerate() {
@@ -217,8 +222,15 @@ impl<'a> FastPlan<'a> {
                     texture,
                     state,
                 } => {
-                    if !program.is_general()
-                        || program.general_attributes().len() != usize::from(mesh.attrs())
+                    let ok_prog = if program.is_general() {
+                        program.general_attributes().len() == usize::from(mesh.attrs())
+                    } else if packed::GeneralMesh::supports_xyuv(program) {
+                        mesh.xyuv_bounds().is_some()
+                    } else {
+                        packed::Inputs::for_program(program) == Some(packed::Inputs::Color)
+                            && mesh.attrs() == 3
+                    };
+                    if !ok_prog
                         || !packed::is_fixed(state)
                         || state.primitive != Primitive::Triangles
                         || mesh.triangles() == 0
@@ -256,8 +268,9 @@ impl<'a> FastPlan<'a> {
                 packed::ListDraw::Indexed { .. } => return Ok(None),
             };
 
-            // Conservative per-draw gate: single-sample, no blend shader, no
-            // TLS, no uniform buffer, <=2 ordinary textures, fast push constants.
+            // Conservative per-draw gate: single-sample, no TLS, no uniform
+            // buffer, <=2 ordinary textures, fast push constants. Slot-0 blend
+            // shaders (e.g. Arithmetic / Logic) are cached in `blends`.
             let color0 = ColorState {
                 blend: state.blend,
                 mask: state.color_mask,
@@ -270,7 +283,6 @@ impl<'a> FastPlan<'a> {
                 || program.texel_count_slot().is_some()
                 || (program.size_only() && texture.is_some())
                 || uniforms.len() != program.uniform_words()
-                || color0.needs_shader()
                 || state.color_mask > 15
                 || state.position_w.is_some()
                 || state.flat_integer.is_some()
@@ -279,6 +291,12 @@ impl<'a> FastPlan<'a> {
                 || texture.is_some() != program.needs_sampled_image()
             {
                 return Ok(None);
+            }
+            if color0.needs_shader() {
+                let colors = blends::single(&state);
+                let active = u8::from(state.color_mask != 0);
+                blends::validate(program, &colors, active)?;
+                draw_blends[i] = Some(blends::compile_single_slot0(color0)?);
             }
             state
                 .validate_raster(size, depth.is_some())
@@ -325,6 +343,7 @@ impl<'a> FastPlan<'a> {
                 arena_off,
                 tex_table_off: None,
                 code_off: 0,
+                blend_off: None,
                 depth_pair,
             });
         }
@@ -349,33 +368,96 @@ impl<'a> FastPlan<'a> {
             return Ok(None);
         };
 
-        // Canonicalize 1-2 programs by program ID so FastCache's code BO hits
-        // regardless of draw ordering.
+        // Canonicalize 1-2 programs by program ID, then append 0-2 unique
+        // cached blend shaders canonicalized by blend ID so FastCache's code
+        // BO hits regardless of draw ordering (even with blend shaders).
         let p0 = parsed[0].as_ref().unwrap().program;
-        let (code_progs, code_ids, code_count, code_len) = if draws.len() == 1 {
-            ([Some(p0), None], [p0.id(), 0], 1, p0.code().len())
+        let mut code_ids = [0u64; 4];
+        let (code_progs, code_prog_count, mut code_len) = if draws.len() == 1 {
+            code_ids[0] = p0.id();
+            ([Some(p0), None], 1, p0.code().len())
         } else {
             let p1 = parsed[1].as_ref().unwrap().program;
             if std::ptr::eq(p0, p1) {
-                ([Some(p0), None], [p0.id(), 0], 1, p0.code().len())
+                code_ids[0] = p0.id();
+                ([Some(p0), None], 1, p0.code().len())
             } else if p0.id() <= p1.id() {
                 parsed[1].as_mut().unwrap().code_off = p0.code().len() as u64;
-                (
-                    [Some(p0), Some(p1)],
-                    [p0.id(), p1.id()],
-                    2,
-                    p0.code().len() + p1.code().len(),
-                )
+                code_ids[0] = p0.id();
+                code_ids[1] = p1.id();
+                ([Some(p0), Some(p1)], 2, p0.code().len() + p1.code().len())
             } else {
                 parsed[0].as_mut().unwrap().code_off = p1.code().len() as u64;
-                (
-                    [Some(p1), Some(p0)],
-                    [p1.id(), p0.id()],
-                    2,
-                    p0.code().len() + p1.code().len(),
-                )
+                code_ids[0] = p1.id();
+                code_ids[1] = p0.id();
+                ([Some(p1), Some(p0)], 2, p0.code().len() + p1.code().len())
             }
         };
+        let mut code_id_count = code_prog_count;
+        let mut blend_bins: [Option<std::sync::Arc<[u8]>>; 2] = [None, None];
+        let mut blend_bin_count = 0usize;
+        match (draw_blends[0].take(), draw_blends[1].take()) {
+            (None, None) => {}
+            (Some((id, bytes)), None) => {
+                if !code_len.is_multiple_of(16) {
+                    return Ok(None);
+                }
+                parsed[0].as_mut().unwrap().blend_off = Some(code_len as u64);
+                code_len += bytes.len();
+                code_ids[code_id_count] = id;
+                code_id_count += 1;
+                blend_bins[0] = Some(bytes);
+                blend_bin_count = 1;
+            }
+            (None, Some((id, bytes))) => {
+                if !code_len.is_multiple_of(16) {
+                    return Ok(None);
+                }
+                parsed[1].as_mut().unwrap().blend_off = Some(code_len as u64);
+                code_len += bytes.len();
+                code_ids[code_id_count] = id;
+                code_id_count += 1;
+                blend_bins[0] = Some(bytes);
+                blend_bin_count = 1;
+            }
+            (Some((id0, b0)), Some((id1, b1))) => {
+                if !code_len.is_multiple_of(16) {
+                    return Ok(None);
+                }
+                if id0 == id1 {
+                    let off = code_len as u64;
+                    parsed[0].as_mut().unwrap().blend_off = Some(off);
+                    parsed[1].as_mut().unwrap().blend_off = Some(off);
+                    code_len += b0.len();
+                    code_ids[code_id_count] = id0;
+                    code_id_count += 1;
+                    blend_bins[0] = Some(b0);
+                    blend_bin_count = 1;
+                } else if id0 < id1 {
+                    parsed[0].as_mut().unwrap().blend_off = Some(code_len as u64);
+                    code_len += b0.len();
+                    parsed[1].as_mut().unwrap().blend_off = Some(code_len as u64);
+                    code_len += b1.len();
+                    code_ids[code_id_count] = id0;
+                    code_ids[code_id_count + 1] = id1;
+                    code_id_count += 2;
+                    blend_bins[0] = Some(b0);
+                    blend_bins[1] = Some(b1);
+                    blend_bin_count = 2;
+                } else {
+                    parsed[1].as_mut().unwrap().blend_off = Some(code_len as u64);
+                    code_len += b1.len();
+                    parsed[0].as_mut().unwrap().blend_off = Some(code_len as u64);
+                    code_len += b0.len();
+                    code_ids[code_id_count] = id1;
+                    code_ids[code_id_count + 1] = id0;
+                    code_id_count += 2;
+                    blend_bins[0] = Some(b1);
+                    blend_bins[1] = Some(b0);
+                    blend_bin_count = 2;
+                }
+            }
+        }
         if code_len > blends::LIMIT {
             return Ok(None);
         }
@@ -399,8 +481,11 @@ impl<'a> FastPlan<'a> {
             draws: parsed,
             count: draws.len(),
             code_progs,
+            code_prog_count,
+            blend_bins,
+            blend_bin_count,
             code_ids,
-            code_count,
+            code_id_count,
             code_len,
             geom_bytes,
             frag_bytes,
@@ -478,7 +563,7 @@ impl<'a> FastPlan<'a> {
             };
             let head_points = match &d.kind {
                 DrawKind::Quad { points, .. } | DrawKind::GeneralArrays { points, .. } => points[0],
-                DrawKind::Mesh { .. } => [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]],
+                DrawKind::Mesh { mesh, .. } => mesh.first_head().0,
             };
             let tri = Triangle {
                 size: self.size,
@@ -555,7 +640,7 @@ impl<'a> FastPlan<'a> {
                 }
             }
             // Match `PreparedLists` head state (which places `uv[0]`/`z[0]` in
-            // `state` for `TriangleArrays` draws).
+            // `state` for `TriangleArrays` and `GeneralMesh` draws).
             let head_state = match &d.kind {
                 DrawKind::Quad { uv, .. } => RasterState {
                     uv: Some(uv[0]),
@@ -565,10 +650,39 @@ impl<'a> FastPlan<'a> {
                     position_z: z.map(|rows| rows[0]),
                     ..state
                 },
-                DrawKind::Mesh { .. } => state,
+                DrawKind::Mesh { mesh, .. } => {
+                    let (_, first_z, first_extra) = mesh.first_head();
+                    let is_general = program.is_general();
+                    RasterState {
+                        position_z: (program.position_components() >= 3).then_some(first_z),
+                        uv: (!is_general && program.uv_attribute().is_some())
+                            .then(|| first_extra[0].map(|v| [v[0], v[1]])),
+                        colors: (!is_general && program.color_attribute().is_some())
+                            .then_some(first_extra[1]),
+                        ..state
+                    }
+                }
+            };
+            let links = if let Some(boff) = d.blend_off {
+                let pc = addresses
+                    .code
+                    .checked_add(boff)
+                    .ok_or_else(|| invalid("blend PC overflow"))?;
+                let next = program.blend_return(0);
+                let return_pc = if next == 0 {
+                    0
+                } else {
+                    code.checked_add(next as u64)
+                        .ok_or_else(|| invalid("blend return overflow"))?
+                };
+                let mut l = EMPTY_LINKS;
+                l[0] = Some(g31_bifrost::blend::BlendLink { pc, return_pc });
+                l
+            } else {
+                EMPTY_LINKS
             };
             head_state
-                .apply_linked_trusted(&mut rec, self.size, self.depth.is_some(), &EMPTY_LINKS)
+                .apply_linked_trusted(&mut rec, self.size, self.depth.is_some(), &links)
                 .map_err(io::Error::other)?;
             if program.is_general() {
                 triangle::bind_general_input_table(
@@ -843,10 +957,10 @@ impl Device {
         else {
             return Ok(None);
         };
-        let (program_id, program_ids): (Option<u64>, Option<&[u64]>) = if plan.code_count == 1 {
+        let (program_id, program_ids): (Option<u64>, Option<&[u64]>) = if plan.code_id_count == 1 {
             (Some(plan.code_ids[0]), None)
         } else {
-            (None, Some(&plan.code_ids[..plan.code_count]))
+            (None, Some(&plan.code_ids[..plan.code_id_count]))
         };
         let pool::Scratch {
             mut geometry,
@@ -904,10 +1018,14 @@ impl Device {
 
         if !cache.code_hit() {
             let mut off = 0u64;
-            for prog in plan.code_progs[..plan.code_count].iter().flatten() {
+            for prog in plan.code_progs[..plan.code_prog_count].iter().flatten() {
                 let bytes = prog.code();
                 code.write(off, bytes)?;
                 off += bytes.len() as u64;
+            }
+            for blend in plan.blend_bins[..plan.blend_bin_count].iter().flatten() {
+                code.write(off, blend)?;
+                off += blend.len() as u64;
             }
         }
 
@@ -1195,6 +1313,8 @@ mod tests {
                     ref_plan.bind_texture(idx, t).unwrap();
                 }
             }
+            ref_plan.link_blends().unwrap();
+            assert_eq!(fast.code_len, ref_plan.code.len(), "{label} code_len");
             let base_bytes = ref_lists.validate(ref_plan.draws.len()).unwrap();
             let aux_bytes = ref_plan.aux_bytes(base_bytes);
             let ref_geom_bytes = base_bytes + aux_bytes;
@@ -1506,5 +1626,306 @@ mod tests {
             &expected_payload[..],
             "inline_general_mesh payload mismatch"
         );
+
+        // 7. 2-draw [color_preload, tinted_copy] with Arithmetic blend shader
+        //    (ONE, CONSTANT_COLOR, ZERO, ONE) + RGB-only mask + scissor + tile_bounds
+        //    — exact `fbo_feedback_atlas` Blend::AddConst shape!
+        let arith = g31_bifrost::blend::Arithmetic {
+            rgb: g31_bifrost::blend::Channel {
+                src: g31_bifrost::blend::Factor::One,
+                dst: g31_bifrost::blend::Factor::ConstantColor,
+                equation: g31_bifrost::blend::Equation::Add,
+            },
+            alpha: g31_bifrost::blend::Channel {
+                src: g31_bifrost::blend::Factor::Zero,
+                dst: g31_bifrost::blend::Factor::One,
+                equation: g31_bifrost::blend::Equation::Add,
+            },
+            constant: [
+                (120.0f32 / 255.0).to_bits(),
+                (160.0f32 / 255.0).to_bits(),
+                (200.0f32 / 255.0).to_bits(),
+                1.0f32.to_bits(),
+            ],
+        };
+        let d_blend = [
+            packed::ListDraw::Arrays(packed::TriangleArrays {
+                program: p_preload,
+                uniforms: &[],
+                texture: Some(&tex_a),
+                state: RasterState::default(),
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: Some(&uv),
+                colors: None,
+                extra: None,
+            }),
+            packed::ListDraw::Arrays(packed::TriangleArrays {
+                program: &p_tinted,
+                uniforms: &uniforms,
+                texture: Some(&tex_b),
+                state: RasterState {
+                    blend: g31_bifrost::raster::BlendMode::Arithmetic(arith),
+                    color_mask: 0x7,
+                    scissor: Some([8, 8, 32, 32]),
+                    ..Default::default()
+                },
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: Some(&uv),
+                colors: None,
+                extra: None,
+            }),
+        ];
+        let blend_opts = packed::ListSubmitOpts {
+            store_zs: false,
+            allow_crc: false,
+            tile_bounds: Some([0, 0, 1, 1]),
+        };
+        let fast_blend = FastPlan::try_build(
+            &device,
+            [64, 64],
+            256,
+            [10, 20, 30, 255],
+            &d_blend,
+            dst,
+            0,
+            None,
+            blend_opts,
+            true,
+        )
+        .unwrap()
+        .expect("two_draw_blend_shader_arithmetic");
+        // `PreparedLists::prepare_draws` gates blend shaders off under
+        // `strict_audit()` (cfg(test)), so prepare the identical geometry lists
+        // with `Replace` then apply the Arithmetic blend and `link_blends()`
+        // on `ref_plan` to verify geometry, fragment, and code BOs bit-for-bit.
+        let mut d_blend_ref = d_blend;
+        if let packed::ListDraw::Arrays(ref mut a) = d_blend_ref[1] {
+            a.state.blend = g31_bifrost::raster::BlendMode::Replace;
+        }
+        let (ref_draws, ref_lists) = packed::PreparedLists::prepare_draws(
+            [64, 64],
+            256,
+            [10, 20, 30, 255],
+            &d_blend_ref,
+            false,
+        )
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        let cmds: Vec<BatchDraw<'_>> = ref_draws.iter().map(|r| r.draw).collect();
+        let mut ref_plan = Plan::new_for_rasters(&cmds, &ref_draws).unwrap();
+        ref_plan.states[1].blend = g31_bifrost::raster::BlendMode::Arithmetic(arith);
+        ref_plan.packed = Some(&ref_lists);
+        ref_plan.forward = forward::Policy::new(true);
+        ref_plan.store_zs = blend_opts.store_zs;
+        ref_plan.tile_bounds = blend_opts.tile_bounds;
+        ref_plan.texture_features = device.info().texture_features;
+        for (idx, r) in ref_draws.iter().enumerate() {
+            if let Some(t) = r.texture {
+                ref_plan.bind_texture(idx, t).unwrap();
+            }
+        }
+        ref_plan.link_blends().unwrap();
+        let mut fast_code = Vec::with_capacity(fast_blend.code_len);
+        for prog in fast_blend.code_progs[..fast_blend.code_prog_count]
+            .iter()
+            .flatten()
+        {
+            fast_code.extend_from_slice(prog.code());
+        }
+        for bin in fast_blend.blend_bins[..fast_blend.blend_bin_count]
+            .iter()
+            .flatten()
+        {
+            fast_code.extend_from_slice(bin);
+        }
+        assert_eq!(
+            fast_code, ref_plan.code,
+            "two_draw_blend_shader_arithmetic: code BO mismatch"
+        );
+        let base_bytes = ref_lists.validate(ref_plan.draws.len()).unwrap();
+        assert_eq!(fast_blend.geom_bytes as usize, base_bytes);
+        let mut fast_geom = vec![0u8; base_bytes];
+        let mut fast_frag = [0u8; 576];
+        fast_blend
+            .encode_into_slice(&mut fast_geom, &mut fast_frag, addrs, 0x209, [None, None])
+            .unwrap();
+        let mut ref_geom = vec![0u8; base_bytes];
+        let mut ref_frag = [0u8; 576];
+        ref_plan
+            .encode_packed_into_slice(
+                &mut ref_geom,
+                &mut ref_frag,
+                addrs,
+                0x209,
+                &[],
+                &ref_lists,
+                base_bytes,
+                false,
+            )
+            .unwrap();
+        ref_lists
+            .copy_payload_direct(&mut ref_geom[..base_bytes])
+            .unwrap();
+        assert_eq!(
+            fast_geom, ref_geom,
+            "two_draw_blend_shader_arithmetic: geometry BO mismatch"
+        );
+        assert_eq!(
+            &fast_frag[..fast_blend.frag_bytes],
+            &ref_frag[..fast_blend.frag_bytes],
+            "two_draw_blend_shader_arithmetic: fragment BO mismatch"
+        );
+
+        // 8. XYUV non-general GeneralMesh + Arithmetic blend shader (exact
+        //    `fbo_feedback_atlas` feedback render pass shape!).
+        assert!(packed::GeneralMesh::supports_xyuv(&p_tinted));
+        let mut raw_vb = Vec::with_capacity(4 * 16);
+        let raw_verts: [([f32; 2], [f32; 2]); 4] = [
+            ([-1.0, -1.0], [0.0, 0.0]),
+            ([1.0, -1.0], [1.0, 0.0]),
+            ([1.0, 1.0], [1.0, 1.0]),
+            ([-1.0, 1.0], [0.0, 1.0]),
+        ];
+        for (p, t) in raw_verts {
+            raw_vb.extend_from_slice(&p[0].to_le_bytes());
+            raw_vb.extend_from_slice(&p[1].to_le_bytes());
+            raw_vb.extend_from_slice(&t[0].to_le_bytes());
+            raw_vb.extend_from_slice(&t[1].to_le_bytes());
+        }
+        let mut raw_eb = Vec::with_capacity(6 * 2);
+        for idx in [0u16, 1, 2, 0, 2, 3] {
+            raw_eb.extend_from_slice(&idx.to_le_bytes());
+        }
+        let mut raw = packed::RawMesh {
+            bufs: vec![packed::RawBuf::Owned(raw_vb)],
+            raw_indices: packed::RawBuf::Owned(raw_eb),
+            min_id: 0,
+            unique: vec![0, 1, 2, 3],
+            attrs: [
+                packed::RawAttrSpec {
+                    fmt: packed::RawAttrFmt::F32_2,
+                    buf_idx: 0,
+                    offset: 0,
+                    stride: 16,
+                },
+                packed::RawAttrSpec {
+                    fmt: packed::RawAttrFmt::F32_2,
+                    buf_idx: 0,
+                    offset: 8,
+                    stride: 16,
+                },
+                packed::RawAttrSpec {
+                    fmt: packed::RawAttrFmt::Const([0; 4]),
+                    buf_idx: 0,
+                    offset: 0,
+                    stride: 0,
+                },
+                packed::RawAttrSpec {
+                    fmt: packed::RawAttrFmt::Const([0; 4]),
+                    buf_idx: 0,
+                    offset: 0,
+                    stride: 0,
+                },
+                packed::RawAttrSpec {
+                    fmt: packed::RawAttrFmt::Const([0; 4]),
+                    buf_idx: 0,
+                    offset: 0,
+                    stride: 0,
+                },
+                packed::RawAttrSpec {
+                    fmt: packed::RawAttrFmt::Const([0; 4]),
+                    buf_idx: 0,
+                    offset: 0,
+                    stride: 0,
+                },
+                packed::RawAttrSpec {
+                    fmt: packed::RawAttrFmt::Const([0; 4]),
+                    buf_idx: 0,
+                    offset: 0,
+                    stride: 0,
+                },
+                packed::RawAttrSpec {
+                    fmt: packed::RawAttrFmt::Const([0; 4]),
+                    buf_idx: 0,
+                    offset: 0,
+                    stride: 0,
+                },
+            ],
+            n_attrs: 2,
+            n_verts: 4,
+            indices_len: 6,
+            index_offset: 64,
+            input_bytes: 128,
+            compact: None,
+        };
+        raw.enable_compact();
+        let xyuv_mesh = std::sync::Arc::new(
+            packed::GeneralMesh::new_raw_with_mode(raw, first_tri, false).unwrap(),
+        );
+        assert!(xyuv_mesh.xyuv_bounds().is_some());
+        let d_xyuv = [
+            packed::ListDraw::Arrays(packed::TriangleArrays {
+                program: p_preload,
+                uniforms: &[],
+                texture: Some(&tex_a),
+                state: RasterState::default(),
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: Some(&uv),
+                colors: None,
+                extra: None,
+            }),
+            packed::ListDraw::GeneralMesh {
+                mesh: &xyuv_mesh,
+                program: &p_tinted,
+                uniforms: &uniforms,
+                texture: Some(&tex_b),
+                state: RasterState {
+                    blend: g31_bifrost::raster::BlendMode::Arithmetic(arith),
+                    color_mask: 0x7,
+                    scissor: Some([8, 8, 32, 32]),
+                    ..Default::default()
+                },
+            },
+        ];
+        let fast_xyuv = FastPlan::try_build(
+            &device,
+            [64, 64],
+            256,
+            [10, 20, 30, 255],
+            &d_xyuv,
+            dst,
+            0,
+            None,
+            packed::ListSubmitOpts {
+                store_zs: false,
+                allow_crc: false,
+                tile_bounds: Some([0, 0, 1, 1]),
+            },
+            true,
+        )
+        .unwrap()
+        .expect("xyuv_general_mesh_with_blend_shader");
+        assert_eq!(fast_xyuv.code_prog_count, 2);
+        assert_eq!(fast_xyuv.blend_bin_count, 1);
+        assert_eq!(fast_xyuv.code_id_count, 3);
+        assert!(fast_xyuv.code_ids[2] >= (1u64 << 62));
+        let mut xyuv_geom = vec![0u8; fast_xyuv.geom_bytes as usize];
+        let mut xyuv_frag = [0u8; 576];
+        fast_xyuv
+            .encode_into_slice(
+                &mut xyuv_geom,
+                &mut xyuv_frag,
+                addrs,
+                0x209,
+                [None, Some(0x0700_0000)],
+            )
+            .unwrap();
     }
 }
