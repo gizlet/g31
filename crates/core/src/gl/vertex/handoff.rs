@@ -1156,8 +1156,20 @@ struct FastIoctlJob {
 }
 
 enum IoctlMsg {
-    Fast { seq: u64, job: FastJobBox },
-    Skip { seq: u64 },
+    Fast {
+        seq: u64,
+        job: FastJobBox,
+    },
+    /// 1-draw multi-texture blit (e.g. 4-attachment MRT blit) routed 1-hop
+    /// directly from `gl_main` to hot `g31-ioctl`, bypassing `w1`/`w3` and
+    /// waking immediately on `slot.wait_submitted()` once upstream `MrtWork` submits.
+    DirectFallback {
+        seq: u64,
+        work: FboWorkBox,
+    },
+    Skip {
+        seq: u64,
+    },
 }
 
 /// Strictly ordered per-sequence queue with a cross-context ready-item safety
@@ -1285,7 +1297,19 @@ fn ioctl_msg_ready(msg: &IoctlMsg) -> bool {
     match msg {
         IoctlMsg::Skip { .. } => true,
         IoctlMsg::Fast { job, .. } => job.work.fs_waits.iter().all(wait_source_ready),
+        IoctlMsg::DirectFallback { work, .. } => work.fs_waits.iter().all(wait_source_ready),
     }
+}
+
+/// 1-draw pass sampling `>= 3` textures (such as 4-attachment MRT blit) that
+/// cannot use `fast_pass` (`view_count > 2`), routed 1-hop directly to hot
+/// `g31-ioctl` in parallel with `MrtWork` on `w0`/`w2`.
+fn is_direct_multi_tex_blit(work: &FboWork) -> bool {
+    work.pending.len() == 1
+        && work.clears.is_empty()
+        && work.dst.samples == 0
+        && work.server_waits.len() <= 4
+        && !work.pending[0].state.extra_textures.is_empty()
 }
 
 /// Fast host-side filter on `gl_main` before assigning an `ioctl_seq`.
@@ -1748,7 +1772,9 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
             loop {
                 while let Ok(msg) = rx.try_recv() {
                     let seq = match &msg {
-                        IoctlMsg::Fast { seq, .. } | IoctlMsg::Skip { seq } => *seq,
+                        IoctlMsg::Fast { seq, .. }
+                        | IoctlMsg::DirectFallback { seq, .. }
+                        | IoctlMsg::Skip { seq } => *seq,
                     };
                     queue.push(seq, msg);
                 }
@@ -1762,6 +1788,12 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                 prepared,
                             } = job.into_inner();
                             let res = finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
+                            complete_fbo_work(work.into_inner(), res);
+                            last_work = Some(std::time::Instant::now());
+                        }
+                        IoctlMsg::DirectFallback { work, .. } => {
+                            reset_fast_streak();
+                            let res = execute_fbo_work(&work);
                             complete_fbo_work(work.into_inner(), res);
                             last_work = Some(std::time::Instant::now());
                         }
@@ -1782,6 +1814,10 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                     finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
                                 complete_fbo_work(work.into_inner(), res);
                             }
+                            IoctlMsg::DirectFallback { work, .. } => {
+                                let res = execute_fbo_work(&work);
+                                complete_fbo_work(work.into_inner(), res);
+                            }
                             IoctlMsg::Skip { .. } => {}
                         }
                         continue;
@@ -1790,15 +1826,14 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                 }
                 let recently_active = last_work.is_some_and(|t| t.elapsed() < IOCTL_ACTIVE_WINDOW);
                 if queue.has_pending() {
-                    match recv_ioctl_msg(
-                        &rx,
-                        can_spin,
-                        recently_active,
-                        Some(Duration::from_micros(200)),
-                    ) {
+                    // Never busy-spin while a buffered pass is waiting on an
+                    // upstream `Fallback`/`MrtWork` worker on another core.
+                    match recv_ioctl_msg(&rx, false, false, Some(Duration::from_micros(200))) {
                         Ok(msg) => {
                             let seq = match &msg {
-                                IoctlMsg::Fast { seq, .. } | IoctlMsg::Skip { seq } => *seq,
+                                IoctlMsg::Fast { seq, .. }
+                                | IoctlMsg::DirectFallback { seq, .. }
+                                | IoctlMsg::Skip { seq } => *seq,
                             };
                             queue.push(seq, msg);
                         }
@@ -1822,6 +1857,12 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                         complete_fbo_work(work.into_inner(), res);
                                         last_work = Some(std::time::Instant::now());
                                     }
+                                    IoctlMsg::DirectFallback { work, .. } => {
+                                        reset_fast_streak();
+                                        let res = execute_fbo_work(&work);
+                                        complete_fbo_work(work.into_inner(), res);
+                                        last_work = Some(std::time::Instant::now());
+                                    }
                                     IoctlMsg::Skip { .. } => {}
                                 }
                             }
@@ -1834,7 +1875,9 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                     match recv_ioctl_msg(&rx, can_spin, recently_active, None) {
                         Ok(msg) => {
                             let seq = match &msg {
-                                IoctlMsg::Fast { seq, .. } | IoctlMsg::Skip { seq } => *seq,
+                                IoctlMsg::Fast { seq, .. }
+                                | IoctlMsg::DirectFallback { seq, .. }
+                                | IoctlMsg::Skip { seq } => *seq,
                             };
                             queue.push(seq, msg);
                         }
@@ -1856,6 +1899,20 @@ fn ioctl_worker() -> Option<&'static std::sync::mpsc::Sender<IoctlMsg>> {
 }
 
 fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
+    if is_direct_multi_tex_blit(&work) {
+        let Some(ioctl_tx) = ioctl_worker() else {
+            return Err(work);
+        };
+        let seq = NEXT_FBO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        work.ioctl_seq = seq;
+        return match ioctl_tx.send(IoctlMsg::DirectFallback { seq, work }) {
+            Ok(()) => Ok(()),
+            Err(e) => match e.0 {
+                IoctlMsg::DirectFallback { work, .. } => Err(work),
+                _ => unreachable!(),
+            },
+        };
+    }
     let Some(workers) = fbo_workers() else {
         return Err(work);
     };
@@ -3666,34 +3723,38 @@ impl Queue {
 
     fn wait(&self, count: usize) -> std::io::Result<()> {
         self.1.dispatch()?;
+        let full_drain = count >= self.0.len();
         let start = std::time::Instant::now();
         for pass in self.0.iter().take(count) {
             if pass.token.poll()? {
                 continue;
             }
-            let _wait_guard = pass
-                .fence
-                .as_ref()
-                .map(g31_linux::Fence::retire_wait_guard)
-                .or_else(|| {
-                    pass.worker
-                        .as_ref()
-                        .and_then(|w| w.poll_submitted().flatten())
-                        .map(|f| f.retire_wait_guard())
-                })
-                .or_else(|| {
-                    self.0.iter().find_map(|p| {
-                        p.fence
+            let _wait_guard = if full_drain {
+                pass.fence
+                    .as_ref()
+                    .map(g31_linux::Fence::retire_wait_guard)
+                    .or_else(|| {
+                        pass.worker
                             .as_ref()
-                            .map(g31_linux::Fence::retire_wait_guard)
-                            .or_else(|| {
-                                p.worker
-                                    .as_ref()
-                                    .and_then(|w| w.poll_submitted().flatten())
-                                    .map(|f| f.retire_wait_guard())
-                            })
+                            .and_then(|w| w.poll_submitted().flatten())
+                            .map(|f| f.retire_wait_guard())
                     })
-                });
+                    .or_else(|| {
+                        self.0.iter().find_map(|p| {
+                            p.fence
+                                .as_ref()
+                                .map(g31_linux::Fence::retire_wait_guard)
+                                .or_else(|| {
+                                    p.worker
+                                        .as_ref()
+                                        .and_then(|w| w.poll_submitted().flatten())
+                                        .map(|f| f.retire_wait_guard())
+                                })
+                        })
+                    })
+            } else {
+                None
+            };
             pass.token.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
         }
         Ok(())
