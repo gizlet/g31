@@ -262,6 +262,14 @@ struct Allocation {
 }
 
 impl Device {
+    pub(crate) fn with_buffer_table<R>(
+        &self,
+        f: impl FnOnce(&mut HashMap<u32, Weak<Storage>>) -> R,
+    ) -> Option<R> {
+        let mut table = self.0.buffers.lock().ok()?;
+        Some(f(&mut table))
+    }
+
     pub fn allocate(&self, bytes: u32, kind: MemoryKind) -> io::Result<Buffer> {
         if kind == MemoryKind::Cached && self.info().drm_version[1] < 6 {
             return Err(unsupported("WB cache management needs Panfrost 1.6"));
@@ -617,6 +625,21 @@ impl Buffer {
         max_bytes: u32,
         kind: MemoryKind,
     ) -> bool {
+        device
+            .with_buffer_table(|table| {
+                self.check_private_batch_in_table(device, table, min_bytes, max_bytes, kind)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn check_private_batch_in_table(
+        &mut self,
+        device: &Device,
+        table: &mut HashMap<u32, Weak<Storage>>,
+        min_bytes: u32,
+        max_bytes: u32,
+        kind: MemoryKind,
+    ) -> bool {
         let Ok((min_size, flags)) = kind.layout(min_bytes, device.info().page_size) else {
             return false;
         };
@@ -631,9 +654,6 @@ impl Buffer {
         {
             return false;
         }
-        let Ok(mut table) = device.0.buffers.lock() else {
-            return false;
-        };
         let Some(entry) = table.get_mut(&self.handle()) else {
             return false;
         };

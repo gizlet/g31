@@ -526,3 +526,81 @@ fn multisample_fast_pool_only_reuses_private_storage_after_success() {
     assert_eq!(ids(&c)[3], first[3]);
     assert!(c.cache.hit());
 }
+
+#[test]
+fn fast_pool_keeps_alternating_programs_cached_without_thrashing() {
+    use crate::triangle::{INPUT, gradient};
+    let pool = BatchPool::new().with_fast_cache();
+    let d = fixture().with_batch_pool(&pool);
+    let p_a = crate::triangle::sampled::program().unwrap();
+    let p_b = gradient().unwrap();
+    assert_ne!(p_a.id(), p_b.id());
+    let draws_a = crate::triangle::sampled::quad(&p_a);
+    let draws_b = [BatchDraw {
+        program: &p_b,
+        uniforms: &[1.; 6],
+        triangle: INPUT,
+    }; 4];
+    let plan_a = Plan::new(&draws_a).unwrap();
+    let plan_b = Plan::new(&draws_b).unwrap();
+    let mut id = 100;
+    let mut alloc = |bytes, kind| {
+        id += 1;
+        Ok(Buffer::batch_fixture(&d, id, kind, bytes))
+    };
+    // Warm both programs and retire each before acquiring the next.
+    let s1 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(!s1.cache.code_hit());
+    let code_a = s1.code.handle();
+    let (f1, done1) = batch_retirement(&d, &pins(&s1), vec![]);
+    store(s1, &f1);
+    done1(Status::Success);
+
+    let s2 = acquire(&d, &plan_b, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(!s2.cache.code_hit());
+    let code_b = s2.code.handle();
+    assert_ne!(
+        code_a, code_b,
+        "second program must not steal first code BO"
+    );
+    let (f2, done2) = batch_retirement(&d, &pins(&s2), vec![]);
+    store(s2, &f2);
+    done2(Status::Success);
+
+    // Alternating passes must hit both cached code BOs every time.
+    for _ in 0..4 {
+        let sa = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+        assert!(sa.cache.code_hit());
+        assert_eq!(sa.code.handle(), code_a);
+        let (fa, da) = batch_retirement(&d, &pins(&sa), vec![]);
+        store(sa, &fa);
+        da(Status::Success);
+
+        let sb = acquire(&d, &plan_b, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+        assert!(sb.cache.code_hit());
+        assert_eq!(sb.code.handle(), code_b);
+        let (fb, db) = batch_retirement(&d, &pins(&sb), vec![]);
+        store(sb, &fb);
+        db(Status::Success);
+    }
+    let fast = pool.fast.as_ref().unwrap().lock().unwrap();
+    assert_eq!(
+        fast.data_bytes,
+        fast.data.iter().map(|e| e.bo.size()).sum::<u64>()
+    );
+    assert_eq!(
+        fast.heap_bytes,
+        fast.heaps.iter().map(|e| e.bo.size()).sum::<u64>()
+    );
+    assert_eq!(
+        fast.code_bytes,
+        fast.code.iter().map(|e| e.bo.size()).sum::<u64>()
+    );
+    drop(fast);
+    assert!(pool.purge());
+    let fast = pool.fast.as_ref().unwrap().lock().unwrap();
+    assert_eq!(
+        (fast.data_bytes, fast.heap_bytes, fast.code_bytes),
+        (0, 0, 0)
+    );
+}

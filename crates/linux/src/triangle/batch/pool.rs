@@ -116,9 +116,25 @@ struct BakedIndexed {
 #[derive(Default)]
 struct FastCache {
     data: Vec<RetiredBo>,
+    data_bytes: u64,
     code: Vec<RetiredCode>,
+    code_bytes: u64,
     heaps: Vec<RetiredBo>,
+    heap_bytes: u64,
     baked: Vec<BakedIndexed>,
+}
+
+enum CodePick {
+    Hit(Buffer),
+    Recycle(RetiredCode, u32),
+    Miss,
+}
+
+struct ScratchPick {
+    geometry: Option<Buffer>,
+    fragment: Option<Buffer>,
+    code: Option<(Buffer, bool)>,
+    heap: Option<Buffer>,
 }
 
 fn hash_bytes(bytes: &[u8]) -> u64 {
@@ -140,94 +156,54 @@ fn hash_ids(ids: &[u64]) -> u64 {
 }
 
 impl FastCache {
-    fn take_data(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
-        let max_bytes = needed.saturating_mul(4).max(65536);
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    fn pop_bo(
+        list: &mut Vec<RetiredBo>,
+        total_bytes: &mut u64,
+        d: &Device,
+        needed: u32,
+        max_bytes: u32,
+        exact_bytes: u32,
+    ) -> Option<RetiredBo> {
+        let target = u64::from(exact_bytes.max(needed));
         let mut best: Option<(usize, u64)> = None;
-        for (idx, item) in guard.data.iter().enumerate() {
+        for (idx, item) in list.iter().enumerate() {
             let sz = item.bo.size();
             if item.bo.file_id() == d.id()
                 && sz >= u64::from(needed)
                 && sz <= u64::from(max_bytes)
                 && item.finish.status() == Status::Success
                 && item.bo.is_unshared()
-                && best.is_none_or(|(_, bsz)| sz < bsz)
             {
-                best = Some((idx, sz));
+                if sz == target {
+                    best = Some((idx, sz));
+                    break;
+                }
+                if best.is_none_or(|(_, bsz)| sz < bsz) {
+                    best = Some((idx, sz));
+                }
             }
         }
         let (idx, _) = best?;
-        let mut item = guard.data.swap_remove(idx);
-        drop(guard);
-        if item.finish.belongs_to(d)
-            && !d.is_lost()
-            && item
-                .bo
-                .private_batch_storage_at_least(d, needed, max_bytes, MemoryKind::Data)
-        {
-            item.bo.mark_retired();
-            return Some(item.bo);
-        }
-        if !d.is_lost() && item.finish.belongs_to(d) && !item.bo.is_imported() {
-            cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .data
-                .push(item);
-        }
-        None
+        let item = list.swap_remove(idx);
+        *total_bytes = total_bytes.saturating_sub(item.bo.size());
+        Some(item)
     }
 
-    fn take_heap(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
-        let max_bytes = needed.saturating_mul(2);
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        let mut best: Option<(usize, u64)> = None;
-        for (idx, item) in guard.heaps.iter().enumerate() {
-            let sz = item.bo.size();
-            if item.bo.file_id() == d.id()
-                && sz >= u64::from(needed)
-                && sz <= u64::from(max_bytes)
-                && item.finish.status() == Status::Success
-                && item.bo.is_unshared()
-                && best.is_none_or(|(_, bsz)| sz < bsz)
-            {
-                best = Some((idx, sz));
-            }
-        }
-        let (idx, _) = best?;
-        let mut item = guard.heaps.swap_remove(idx);
-        drop(guard);
-        if item.finish.belongs_to(d)
-            && !d.is_lost()
-            && item
-                .bo
-                .private_batch_storage_at_least(d, needed, max_bytes, MemoryKind::TilerHeap)
-        {
-            item.bo.mark_retired();
-            return Some(item.bo);
-        }
-        if !d.is_lost() && item.finish.belongs_to(d) && !item.bo.is_imported() {
-            cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .heaps
-                .push(item);
-        }
-        None
-    }
-
-    fn take_code(
-        cache: &Mutex<Self>,
+    fn take_code_locked(
+        guard: &mut Self,
         d: &Device,
         code_len: usize,
         source: &[u8],
         program_id: Option<u64>,
         program_ids: Option<&[u64]>,
         hash: u64,
-    ) -> Option<(Buffer, bool, Option<Vec<u8>>)> {
-        let needed = u32::try_from(code_len).ok()?;
-        let aligned = needed.max(d.info().page_size).checked_next_power_of_two()?;
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    ) -> CodePick {
+        let Some(needed) = u32::try_from(code_len).ok() else {
+            return CodePick::Miss;
+        };
+        let Some(aligned) = needed.max(d.info().page_size).checked_next_power_of_two() else {
+            return CodePick::Miss;
+        };
         // Prefer exact code match to skip code.write() and avoid cloning source.
         // Executable code BOs are strictly read-only once populated, so an exact
         // hit can be safely shared across overlapping in-flight frames.
@@ -258,30 +234,250 @@ impl FastCache {
         if let Some(idx) = exact {
             let item = &guard.code[idx];
             if item.finish.belongs_to(d) && !d.is_lost() {
-                return Some((item.bo.clone(), true, None));
+                return CodePick::Hit(item.bo.clone());
             }
         }
-        let idx = guard.code.iter().position(|item| {
+        // Only steal and overwrite a retired code BO when the cache has reached
+        // its slot or byte cap; otherwise let the caller allocate a distinct BO
+        // so alternating programs stay hot instead of thrashing one 4 KiB BO.
+        if guard.code.len() < FAST_CODE_SLOTS
+            && guard.code_bytes.saturating_add(u64::from(aligned)) <= FAST_CODE_BUDGET
+        {
+            return CodePick::Miss;
+        }
+        let Some(idx) = guard.code.iter().position(|item| {
             item.bo.file_id() == d.id()
                 && item.bo.size() == u64::from(aligned)
                 && item.finish.status() == Status::Success
                 && item.bo.is_unshared()
-        })?;
-        let mut item = guard.code.swap_remove(idx);
-        drop(guard);
+        }) else {
+            return CodePick::Miss;
+        };
+        let item = guard.code.swap_remove(idx);
+        guard.code_bytes = guard.code_bytes.saturating_sub(item.bo.size());
+        CodePick::Recycle(item, needed)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_scratch(
+        cache: &Mutex<Self>,
+        d: &Device,
+        geom_needed: u32,
+        geom_exact: u32,
+        frag_needed: u32,
+        heap_needed: u32,
+        code_len: usize,
+        source: &[u8],
+        program_id: Option<u64>,
+        program_ids: Option<&[u64]>,
+        code_hash: u64,
+    ) -> ScratchPick {
+        let page = d.info().page_size;
+        let geom_max = geom_needed.saturating_mul(4).max(65536);
+        let frag_max = frag_needed.saturating_mul(4).max(65536);
+        let heap_max = heap_needed.saturating_mul(2);
+        let geom_target = geom_exact.max(page).next_multiple_of(page);
+        let frag_target = frag_needed.max(page).next_multiple_of(page);
+        let heap_target = heap_needed.max(page).next_multiple_of(page);
+
+        let (mut geom_cand, mut frag_cand, mut code_pick, mut heap_cand) = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let g = &mut *guard;
+            let geom = Self::pop_bo(
+                &mut g.data,
+                &mut g.data_bytes,
+                d,
+                geom_needed,
+                geom_max,
+                geom_target,
+            );
+            let frag = Self::pop_bo(
+                &mut g.data,
+                &mut g.data_bytes,
+                d,
+                frag_needed,
+                frag_max,
+                frag_target,
+            );
+            let code =
+                Self::take_code_locked(g, d, code_len, source, program_id, program_ids, code_hash);
+            let heap = Self::pop_bo(
+                &mut g.heaps,
+                &mut g.heap_bytes,
+                d,
+                heap_needed,
+                heap_max,
+                heap_target,
+            );
+            (geom, frag, code, heap)
+        };
+
+        let mut geometry = None;
+        let mut fragment = None;
+        let mut heap = None;
+        let mut code = match code_pick {
+            CodePick::Hit(bo) => {
+                code_pick = CodePick::Miss;
+                Some((bo, true))
+            }
+            _ => None,
+        };
+        let mut return_data: [Option<RetiredBo>; 2] = [None, None];
+        let mut return_heap: Option<RetiredBo> = None;
+        let mut return_code: Option<RetiredCode> = None;
+
+        let needs_table = geom_cand.is_some()
+            || frag_cand.is_some()
+            || heap_cand.is_some()
+            || matches!(code_pick, CodePick::Recycle(..));
+        if needs_table && !d.is_lost() {
+            d.with_buffer_table(|table| {
+                if let Some(mut item) = geom_cand.take() {
+                    if item.finish.belongs_to(d)
+                        && item.bo.check_private_batch_in_table(
+                            d,
+                            table,
+                            geom_needed,
+                            geom_max,
+                            MemoryKind::Data,
+                        )
+                    {
+                        item.bo.mark_retired();
+                        geometry = Some(item.bo);
+                    } else if item.finish.belongs_to(d) && !item.bo.is_imported() {
+                        return_data[0] = Some(item);
+                    }
+                }
+                if let Some(mut item) = frag_cand.take() {
+                    if item.finish.belongs_to(d)
+                        && item.bo.check_private_batch_in_table(
+                            d,
+                            table,
+                            frag_needed,
+                            frag_max,
+                            MemoryKind::Data,
+                        )
+                    {
+                        item.bo.mark_retired();
+                        fragment = Some(item.bo);
+                    } else if item.finish.belongs_to(d) && !item.bo.is_imported() {
+                        return_data[1] = Some(item);
+                    }
+                }
+                if let Some(mut item) = heap_cand.take() {
+                    if item.finish.belongs_to(d)
+                        && item.bo.check_private_batch_in_table(
+                            d,
+                            table,
+                            heap_needed,
+                            heap_max,
+                            MemoryKind::TilerHeap,
+                        )
+                    {
+                        item.bo.mark_retired();
+                        heap = Some(item.bo);
+                    } else if item.finish.belongs_to(d) && !item.bo.is_imported() {
+                        return_heap = Some(item);
+                    }
+                }
+                if let CodePick::Recycle(mut item, needed) = code_pick {
+                    let exact = needed
+                        .max(page)
+                        .checked_next_power_of_two()
+                        .unwrap_or(needed);
+                    if item.finish.belongs_to(d)
+                        && item.bo.check_private_batch_in_table(
+                            d,
+                            table,
+                            needed,
+                            exact,
+                            MemoryKind::Code,
+                        )
+                        && item.bo.size() == u64::from(exact)
+                    {
+                        item.bo.mark_retired();
+                        code = Some((item.bo, false));
+                    } else if item.finish.belongs_to(d) && !item.bo.is_imported() {
+                        return_code = Some(item);
+                    }
+                }
+            });
+        }
+        if return_data[0].is_some()
+            || return_data[1].is_some()
+            || return_heap.is_some()
+            || return_code.is_some()
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            for item in return_data.into_iter().flatten() {
+                guard.data_bytes += item.bo.size();
+                guard.data.push(item);
+            }
+            if let Some(item) = return_heap {
+                guard.heap_bytes += item.bo.size();
+                guard.heaps.push(item);
+            }
+            if let Some(item) = return_code {
+                guard.code_bytes += item.bo.size();
+                guard.code.push(item);
+            }
+        }
+        ScratchPick {
+            geometry,
+            fragment,
+            code,
+            heap,
+        }
+    }
+
+    fn take_data(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
+        let max_bytes = needed.saturating_mul(4).max(65536);
+        let page = d.info().page_size;
+        let exact = needed.max(page).next_multiple_of(page);
+        let mut item = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let g = &mut *guard;
+            Self::pop_bo(&mut g.data, &mut g.data_bytes, d, needed, max_bytes, exact)?
+        };
         if item.finish.belongs_to(d)
             && !d.is_lost()
-            && item.bo.private_batch_storage(d, needed, MemoryKind::Code)
+            && item
+                .bo
+                .private_batch_storage_at_least(d, needed, max_bytes, MemoryKind::Data)
         {
             item.bo.mark_retired();
-            return Some((item.bo, false, None));
+            return Some(item.bo);
         }
         if !d.is_lost() && item.finish.belongs_to(d) && !item.bo.is_imported() {
-            cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .code
-                .push(item);
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.data_bytes += item.bo.size();
+            guard.data.push(item);
+        }
+        None
+    }
+
+    fn take_heap(cache: &Mutex<Self>, d: &Device, needed: u32) -> Option<Buffer> {
+        let max_bytes = needed.saturating_mul(2);
+        let page = d.info().page_size;
+        let exact = needed.max(page).next_multiple_of(page);
+        let mut item = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let g = &mut *guard;
+            Self::pop_bo(&mut g.heaps, &mut g.heap_bytes, d, needed, max_bytes, exact)?
+        };
+        if item.finish.belongs_to(d)
+            && !d.is_lost()
+            && item
+                .bo
+                .private_batch_storage_at_least(d, needed, max_bytes, MemoryKind::TilerHeap)
+        {
+            item.bo.mark_retired();
+            return Some(item.bo);
+        }
+        if !d.is_lost() && item.finish.belongs_to(d) && !item.bo.is_imported() {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.heap_bytes += item.bo.size();
+            guard.heaps.push(item);
         }
         None
     }
@@ -300,16 +496,25 @@ impl FastCache {
                 && item.finish.status() == Status::Success
                 && item.bo.is_unshared()
         });
-        let idx = exact.or_else(|| {
-            guard.code.iter().position(|item| {
-                item.bo.file_id() == d.id()
-                    && item.bo.size() == u64::from(aligned)
-                    && item.finish.status() == Status::Success
-                    && item.bo.is_unshared()
-            })
-        })?;
+        let idx = match exact {
+            Some(i) => i,
+            None => {
+                if guard.code.len() < FAST_CODE_SLOTS
+                    && guard.code_bytes.saturating_add(u64::from(aligned)) <= FAST_CODE_BUDGET
+                {
+                    return None;
+                }
+                guard.code.iter().position(|item| {
+                    item.bo.file_id() == d.id()
+                        && item.bo.size() == u64::from(aligned)
+                        && item.finish.status() == Status::Success
+                        && item.bo.is_unshared()
+                })?
+            }
+        };
         let is_exact = exact == Some(idx);
         let mut item = guard.code.swap_remove(idx);
+        guard.code_bytes = guard.code_bytes.saturating_sub(item.bo.size());
         drop(guard);
         if item.finish.belongs_to(d)
             && !d.is_lost()
@@ -394,21 +599,33 @@ impl FastCache {
 
     fn push_data(
         list: &mut Vec<RetiredBo>,
+        total_bytes: &mut u64,
         bo: Buffer,
         finish: Fence,
         max_slots: usize,
         budget: u64,
         dropped: &mut Vec<Buffer>,
     ) {
-        if bo.size() > budget {
+        let sz = bo.size();
+        if sz > budget {
             return;
         }
         list.push(RetiredBo { bo, finish });
-        let mut total: u64 = list.iter().map(|e| e.bo.size()).sum();
-        while list.len() > max_slots || total > budget {
-            let old = list.remove(0);
-            total = total.saturating_sub(old.bo.size());
-            dropped.push(old.bo);
+        *total_bytes += sz;
+        if list.len() > max_slots || *total_bytes > budget {
+            // Prune failed/unknown entries lazily before evicting healthy slots.
+            list.retain(|e| {
+                let keep = matches!(e.finish.status(), Status::Active | Status::Success);
+                if !keep {
+                    *total_bytes = total_bytes.saturating_sub(e.bo.size());
+                }
+                keep
+            });
+            while list.len() > max_slots || *total_bytes > budget {
+                let old = list.remove(0);
+                *total_bytes = total_bytes.saturating_sub(old.bo.size());
+                dropped.push(old.bo);
+            }
         }
     }
 
@@ -428,18 +645,10 @@ impl FastCache {
         let mut dropped = Vec::new();
         {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-            // Drop failed/unknown entries opportunistically.
-            guard
-                .data
-                .retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
-            guard
-                .heaps
-                .retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
-            guard
-                .code
-                .retain(|e| matches!(e.finish.status(), Status::Active | Status::Success));
+            let g = &mut *guard;
             Self::push_data(
-                &mut guard.data,
+                &mut g.data,
+                &mut g.data_bytes,
                 geometry,
                 finish.clone(),
                 FAST_DATA_SLOTS,
@@ -447,7 +656,8 @@ impl FastCache {
                 &mut dropped,
             );
             Self::push_data(
-                &mut guard.data,
+                &mut g.data,
+                &mut g.data_bytes,
                 fragment,
                 finish.clone(),
                 FAST_DATA_SLOTS,
@@ -455,23 +665,21 @@ impl FastCache {
                 &mut dropped,
             );
             Self::push_data(
-                &mut guard.heaps,
+                &mut g.heaps,
+                &mut g.heap_bytes,
                 heap,
                 finish.clone(),
                 FAST_HEAP_SLOTS,
                 FAST_HEAP_BUDGET,
                 &mut dropped,
             );
-            if let Some(existing) = guard
-                .code
-                .iter_mut()
-                .find(|e| e.bo.handle() == code.handle())
-            {
+            if let Some(existing) = g.code.iter_mut().find(|e| e.bo.handle() == code.handle()) {
                 existing.finish = finish.clone();
             } else if code.size() <= FAST_CODE_BUDGET
                 && (program_id.is_some() || !program_ids.is_empty() || !source.is_empty())
             {
-                guard.code.push(RetiredCode {
+                let sz = code.size();
+                g.code.push(RetiredCode {
                     bo: code,
                     finish: finish.clone(),
                     program_id,
@@ -479,11 +687,20 @@ impl FastCache {
                     hash,
                     source,
                 });
-                let mut total: u64 = guard.code.iter().map(|e| e.bo.size()).sum();
-                while guard.code.len() > FAST_CODE_SLOTS || total > FAST_CODE_BUDGET {
-                    let old = guard.code.remove(0);
-                    total = total.saturating_sub(old.bo.size());
-                    dropped.push(old.bo);
+                g.code_bytes += sz;
+                if g.code.len() > FAST_CODE_SLOTS || g.code_bytes > FAST_CODE_BUDGET {
+                    g.code.retain(|e| {
+                        let keep = matches!(e.finish.status(), Status::Active | Status::Success);
+                        if !keep {
+                            g.code_bytes = g.code_bytes.saturating_sub(e.bo.size());
+                        }
+                        keep
+                    });
+                    while g.code.len() > FAST_CODE_SLOTS || g.code_bytes > FAST_CODE_BUDGET {
+                        let old = g.code.remove(0);
+                        g.code_bytes = g.code_bytes.saturating_sub(old.bo.size());
+                        dropped.push(old.bo);
+                    }
                 }
             }
         }
@@ -503,6 +720,9 @@ impl FastCache {
             let Ok(mut guard) = cache.try_lock() else {
                 return false;
             };
+            guard.data_bytes = 0;
+            guard.code_bytes = 0;
+            guard.heap_bytes = 0;
             (
                 std::mem::take(&mut guard.data),
                 std::mem::take(&mut guard.code),
@@ -2535,27 +2755,32 @@ fn checkout_with<'a>(
         } else {
             sizes.geometry
         };
-        let (geometry, geom_hit) = match FastCache::take_data(fast, device, sizes.geometry) {
-            Some(bo) => (bo, true),
-            None => (allocate(geom_alloc, MemoryKind::Data)?, false),
-        };
-        let fragment = match FastCache::take_data(fast, device, sizes.fragment) {
-            Some(bo) => bo,
-            None => allocate(sizes.fragment, MemoryKind::Data)?,
-        };
-        let (code, code_hit, saved_source) = match FastCache::take_code(
+        let pick = FastCache::take_scratch(
             fast,
             device,
+            sizes.geometry,
+            geom_alloc,
+            sizes.fragment,
+            sizes.heap,
             code_len,
             source,
             program_id,
             program_ids,
             code_hash,
-        ) {
-            Some(hit) => hit,
-            None => (allocate(code_len as u32, MemoryKind::Code)?, false, None),
+        );
+        let (geometry, geom_hit) = match pick.geometry {
+            Some(bo) => (bo, true),
+            None => (allocate(geom_alloc, MemoryKind::Data)?, false),
         };
-        let heap = match FastCache::take_heap(fast, device, sizes.heap) {
+        let fragment = match pick.fragment {
+            Some(bo) => bo,
+            None => allocate(sizes.fragment, MemoryKind::Data)?,
+        };
+        let (code, code_hit) = match pick.code {
+            Some(hit) => hit,
+            None => (allocate(code_len as u32, MemoryKind::Code)?, false),
+        };
+        let heap = match pick.heap {
             Some(bo) => bo,
             None => allocate(sizes.heap, MemoryKind::TilerHeap)?,
         };
@@ -2567,16 +2792,11 @@ fn checkout_with<'a>(
         let owned_source = if program_id.is_some() || code_hit || program_ids.is_some() {
             Vec::new()
         } else {
-            match saved_source {
-                Some(v) => v,
-                None => {
-                    let mut v = Vec::new();
-                    if v.try_reserve_exact(source.len()).is_ok() {
-                        v.extend_from_slice(source);
-                    }
-                    v
-                }
+            let mut v = Vec::new();
+            if v.try_reserve_exact(source.len()).is_ok() {
+                v.extend_from_slice(source);
             }
+            v
         };
         let cache = Cache {
             pool: Some(pool),
