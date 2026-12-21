@@ -2849,6 +2849,76 @@ fn valid_msaa4(
             .all(|s| s.mask <= 15 && s.alpha_to_coverage <= 1)
 }
 
+/// Try the direct `Device::try_submit_fast_draws` path for 1-2 draw
+/// single-sample Vulkan passes (bypassing `PreparedLists`, `Lists`, `Plan`,
+/// and `CodeBudget`). Returns `Ok(None)` without mutating leases so callers
+/// fall back cleanly to `packed_draws` + `submit_lists_deferred_waits_opts`.
+#[allow(clippy::too_many_arguments)]
+fn try_fast_packed_draws(
+    pooled: &Device,
+    prepared: &[PreparedDraw<'_>],
+    size: [u32; 2],
+    stride: u32,
+    clear: [u8; 4],
+    prior: Option<&SampledImage>,
+    target: ColorAttachment<'_>,
+    offset: u64,
+    ds: Option<DepthStencil<'_>>,
+    wait_refs: &[&Fence],
+    owned_writes: &[ImageWrite],
+    opts: ListSubmitOpts,
+) -> io::Result<Option<Fence>> {
+    let total = prepared.len() + usize::from(prior.is_some());
+    if prepared.is_empty() || total > 2 || prepared.iter().any(|p| p.mesh.is_none()) {
+        return Ok(None);
+    }
+    let mut draws: Vec<ListDraw<'_>> = Vec::with_capacity(total);
+    if let Some(view) = prior {
+        let Ok(pprog) = color_preload_program() else {
+            return Ok(None);
+        };
+        draws.push(ListDraw::Arrays(TriangleArrays {
+            program: pprog,
+            uniforms: &[],
+            texture: Some(view),
+            state: RasterState::default(),
+            per_instance: 1,
+            points: &[[[-1., -1.], [3., -1.], [-1., 3.]]],
+            z: None,
+            uv: Some(&[[[0., 0.], [2., 0.], [0., 2.]]]),
+            colors: None,
+            extra: None,
+        }));
+    }
+    for p in prepared {
+        let Some(mesh) = p.mesh.as_ref() else {
+            return Ok(None);
+        };
+        draws.push(ListDraw::GeneralMesh {
+            mesh,
+            program: p.shader,
+            uniforms: &p.uniforms,
+            texture: p.texture.as_ref(),
+            state: p.state,
+        });
+    }
+    pooled.try_submit_fast_draws(
+        size,
+        stride,
+        clear,
+        &draws,
+        target,
+        offset,
+        ds,
+        &[],
+        wait_refs,
+        None,
+        owned_writes,
+        None,
+        opts,
+    )
+}
+
 fn packed_draws<'a>(
     prepared: &'a [PreparedDraw<'_>],
     size: [u32; 2],
@@ -3373,34 +3443,55 @@ fn submit_pass_inner(
         } else if let ColorLoad::Clear(clear_rgba) = load
             && clears.is_empty()
             && !restore_depth
-            && let Some(batch) =
-                packed_draws(&prepared, size, c.stride, clear_rgba, ds.is_some(), None)
         {
-            submitted = Some(if msaa {
-                // The first job must see all preceding writers, including
-                // the sampled render targets still owned by this session.
-                pooled.submit_lists_msaa4(batch, target, c.offset, ds, &wait_refs, owned_writes)
-            } else {
-                pooled.submit_lists_deferred_waits(
-                    batch,
+            if !msaa {
+                match try_fast_packed_draws(
+                    &pooled,
+                    &prepared,
+                    size,
+                    c.stride,
+                    clear_rgba,
+                    None,
                     target,
                     c.offset,
                     ds,
-                    &[],
                     &wait_refs,
-                    None,
                     owned_writes,
-                    None,
-                )
-            });
+                    ListSubmitOpts::default(),
+                ) {
+                    Ok(Some(fence)) => submitted = Some(Ok(fence)),
+                    Ok(None) => {}
+                    Err(e) => submitted = Some(Err(e)),
+                }
+            }
+            if submitted.is_none()
+                && let Some(batch) =
+                    packed_draws(&prepared, size, c.stride, clear_rgba, ds.is_some(), None)
+            {
+                submitted = Some(if msaa {
+                    // The first job must see all preceding writers, including
+                    // the sampled render targets still owned by this session.
+                    pooled.submit_lists_msaa4(batch, target, c.offset, ds, &wait_refs, owned_writes)
+                } else {
+                    pooled.submit_lists_deferred_waits(
+                        batch,
+                        target,
+                        c.offset,
+                        ds,
+                        &[],
+                        &wait_refs,
+                        None,
+                        owned_writes,
+                        None,
+                    )
+                });
+            }
         } else if keep::eligible(load, msaa, ds.is_some())
             && !prepared.is_empty()
             && prepared.len() < MAX_PACKED_DRAWS
             && prepared.iter().all(|p| p.mesh.is_some())
             && let Ok(offset) = u32::try_from(c.offset)
             && let Ok(prior) = target.load_view(&session.device, offset)
-            && let Some(batch) =
-                packed_draws(&prepared, size, c.stride, [0; 4], false, Some(&prior))
         {
             // LOAD preserves all channels throughout the selected tiles, even
             // with masked writes or blending. Neither CLEAR nor depth/stencil
@@ -3411,18 +3502,41 @@ fn submit_pass_inner(
                     .iter()
                     .map(|p| keep::draw_bounds(size, &p.state, p.shader, p.coverage)),
             );
-            submitted = Some(pooled.submit_lists_deferred_waits_opts(
-                batch,
+            match try_fast_packed_draws(
+                &pooled,
+                &prepared,
+                size,
+                c.stride,
+                [0; 4],
+                Some(&prior),
                 target,
                 c.offset,
                 None,
-                &[],
                 &wait_refs,
-                None,
                 owned_writes,
-                None,
                 options,
-            ));
+            ) {
+                Ok(Some(fence)) => submitted = Some(Ok(fence)),
+                Ok(None) => {}
+                Err(e) => submitted = Some(Err(e)),
+            }
+            if submitted.is_none()
+                && let Some(batch) =
+                    packed_draws(&prepared, size, c.stride, [0; 4], false, Some(&prior))
+            {
+                submitted = Some(pooled.submit_lists_deferred_waits_opts(
+                    batch,
+                    target,
+                    c.offset,
+                    None,
+                    &[],
+                    &wait_refs,
+                    None,
+                    owned_writes,
+                    None,
+                    options,
+                ));
+            }
         }
         match submitted {
             Some(r) => r,
@@ -3769,25 +3883,46 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             colors: None,
             extra: None,
         }));
-        if let Ok(Some(batch)) =
-            PreparedLists::prepare_draws(dst_size, b.dst_stride, [0; 4], &draws, false)
-        {
-            submitted = Some(pooled.submit_lists_deferred_waits_opts(
-                batch,
-                target,
-                b.dst_offset,
-                None,
-                &[],
-                &wait_refs,
-                None,
-                &st.active_writes,
-                None,
-                ListSubmitOpts {
-                    store_zs: false,
-                    allow_crc: any_full,
-                    tile_bounds,
-                },
-            ));
+        let opts = ListSubmitOpts {
+            store_zs: false,
+            allow_crc: any_full,
+            tile_bounds,
+        };
+        match pooled.try_submit_fast_draws(
+            dst_size,
+            b.dst_stride,
+            [0; 4],
+            &draws,
+            target,
+            b.dst_offset,
+            None,
+            &[],
+            &wait_refs,
+            None,
+            &st.active_writes,
+            None,
+            opts,
+        ) {
+            Ok(Some(fence)) => submitted = Some(Ok(fence)),
+            Ok(None) => {
+                if let Ok(Some(batch)) =
+                    PreparedLists::prepare_draws(dst_size, b.dst_stride, [0; 4], &draws, false)
+                {
+                    submitted = Some(pooled.submit_lists_deferred_waits_opts(
+                        batch,
+                        target,
+                        b.dst_offset,
+                        None,
+                        &[],
+                        &wait_refs,
+                        None,
+                        &st.active_writes,
+                        None,
+                        opts,
+                    ));
+                }
+            }
+            Err(e) => submitted = Some(Err(e)),
         }
     }
     let fence_res = match submitted {
