@@ -60,14 +60,8 @@ fn fail(w: FboWork) {
 }
 fn launch(work: Box<FboWork>) -> std::io::Result<()> {
     work.worker_slot.finish(WorkerState::Building);
-    let Some(workers) = fbo_workers() else {
-        fail(*work);
-        return Err(std::io::Error::other("missing pass queue"));
-    };
-    if let Err(e) = workers[work.lane].send(WorkerMsg::Submit(work)) {
-        if let WorkerMsg::Submit(w) = e.0 {
-            fail(*w);
-        }
+    if let Err(w) = send_fbo_work(work) {
+        fail(*w);
         return Err(std::io::Error::other("closed pass queue"));
     }
     Ok(())

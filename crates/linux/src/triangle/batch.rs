@@ -10,6 +10,7 @@ mod host;
 pub use host::HostBatch;
 mod indirect;
 pub(super) mod packed;
+pub use fast_pass::PreparedFastSubmit;
 pub use packed::compatible as is_packable_program;
 pub use packed::{
     DirectBuf, GeneralMesh, IndexedMesh, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES,

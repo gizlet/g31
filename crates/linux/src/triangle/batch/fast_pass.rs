@@ -429,7 +429,7 @@ fn upload_code_cold(
 #[allow(clippy::too_many_arguments)]
 fn apply_crc_cold(
     device: &Device,
-    dst: ColorAttachment<'_>,
+    dst_buf: &Buffer,
     fragment: &Buffer,
     frag_buf: &mut [u8],
     size: [u32; 2],
@@ -440,9 +440,7 @@ fn apply_crc_cold(
     fs_len: &mut usize,
     fs_buffers: &mut Vec<Buffer>,
 ) -> io::Result<(Buffer, (u64, u32, u8))> {
-    let (bo, row_stride, read) = dst
-        .buffer
-        .acquire_crc(device, size, stride, Some(depth_key))?;
+    let (bo, row_stride, read) = dst_buf.acquire_crc(device, size, stride, Some(depth_key))?;
     g31_bifrost::apply_crc(
         frag_buf,
         size,
@@ -1155,12 +1153,151 @@ impl<'a> FastPlan<'a> {
     }
 }
 
-impl Device {
-    /// Direct single-pass submit for 1-2 draw `Inputs::Quad` / external
-    /// `GeneralMesh` passes without constructing `PreparedLists` or `Plan`.
-    /// Returns `Ok(None)` if the pass requires the general `PreparedLists` path.
+/// Owned, `Send + 'static` encoded fast-pass payload produced by
+/// [`Device::prepare_fast_draws`]. All CPU descriptor encoding, vertex
+/// staging, shader upload, and BO list construction are complete; calling
+/// [`Self::submit`] runs only dependency waits, lease acquisition, and the
+/// `PANFROST_SUBMIT` ioctls (allowing parallel encoder workers to hand off to
+/// a single ordered submitter thread).
+pub struct PreparedFastSubmit {
+    geometry: Buffer,
+    fragment: Buffer,
+    code: Buffer,
+    heap: Buffer,
+    cache: pool::OwnedCache,
+    dst_buf: Buffer,
+    size: [u32; 2],
+    stride: u32,
+    clear: [u8; 4],
+    frag_buf: [u8; 576],
+    frag_bytes: usize,
+    crc_key: Option<(u64, u32, u8)>,
+    vt_handles: [u32; 6],
+    vt_len: usize,
+    fs_stack: [u32; 16],
+    fs_len: usize,
+    fs_buffers: Vec<Buffer>,
+    sampled_handles: [u32; 4],
+    sampled_len: usize,
+}
+
+impl PreparedFastSubmit {
+    /// Resolve deferred waits, acquire read leases, issue `PANFROST_SUBMIT`
+    /// for VT + FS (strictly preserving `f49`), and publish scratch BOs back
+    /// to the originating [`BatchPool`].
     #[allow(clippy::too_many_arguments)]
-    pub fn try_submit_fast_draws(
+    pub fn submit(
+        mut self,
+        device: &Device,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
+        owned_writes: &[crate::ImageWrite],
+        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
+    ) -> io::Result<Fence> {
+        let deferred_waits = match fs_wait_fn {
+            Some(resolve) => resolve()?,
+            None => Vec::new(),
+        };
+        let crc_binding = if let Some(depth_key) = self.crc_key {
+            Some(apply_crc_cold(
+                device,
+                &self.dst_buf,
+                &self.fragment,
+                &mut self.frag_buf[..self.frag_bytes],
+                self.size,
+                self.stride,
+                self.clear,
+                depth_key,
+                &mut self.fs_stack,
+                &mut self.fs_len,
+                &mut self.fs_buffers,
+            )?)
+        } else {
+            self.dst_buf.invalidate_crc();
+            None
+        };
+        let mut sampled_refs: [&Buffer; 4] = [&self.dst_buf; 4];
+        for (slot, &h) in sampled_refs
+            .iter_mut()
+            .zip(&self.sampled_handles[..self.sampled_len])
+        {
+            let pos = self.fs_buffers.partition_point(|b| b.handle() < h);
+            *slot = self
+                .fs_buffers
+                .get(pos)
+                .filter(|b| b.handle() == h)
+                .ok_or_else(|| invalid("missing sampled plane buffer"))?;
+        }
+        let deferred_guard = deferred_owned.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
+        let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
+        let samples = SampleReads::acquire_except_extra(
+            &sampled_refs[..self.sampled_len],
+            owned_writes,
+            extra_owned,
+        )?;
+        let mut fs_waits_stack: [std::mem::MaybeUninit<&Fence>; 12] =
+            [const { std::mem::MaybeUninit::uninit() }; 12];
+        let fs_waits_heap: Vec<&Fence>;
+        let fs_waits_slice: &[&Fence] = if deferred_waits.is_empty() {
+            fs_waits
+        } else {
+            let total = fs_waits.len() + deferred_waits.len();
+            if total <= fs_waits_stack.len() {
+                let mut n = 0usize;
+                for &f in fs_waits {
+                    fs_waits_stack[n].write(f);
+                    n += 1;
+                }
+                for f in &deferred_waits {
+                    fs_waits_stack[n].write(f);
+                    n += 1;
+                }
+                // SAFETY: `&Fence` is Copy and the first `n` entries are initialized.
+                unsafe { std::slice::from_raw_parts(fs_waits_stack.as_ptr().cast::<&Fence>(), n) }
+            } else {
+                let mut v = Vec::with_capacity(total);
+                v.extend_from_slice(fs_waits);
+                v.extend(deferred_waits.iter());
+                fs_waits_heap = v;
+                &fs_waits_heap
+            }
+        };
+        let finish = device.submit_graphics_pair_waits_opt(
+            self.geometry.gpu_va(),
+            &self.vt_handles[..self.vt_len],
+            self.fragment.gpu_va(),
+            &self.fs_stack[..self.fs_len],
+            self.fs_buffers,
+            samples,
+            inputs,
+            fs_waits_slice,
+            crc_binding.is_some(),
+        )?;
+        drop(deferred_guard);
+        if let Some((_, depth_key)) = &crc_binding {
+            self.dst_buf.mark_crc_submitted(Some(*depth_key), &finish);
+            crate::submit::run_submitted_hook(&finish);
+        }
+        self.cache.publish(
+            &self.geometry,
+            &self.fragment,
+            self.code,
+            self.heap,
+            &finish,
+        );
+        Ok(finish)
+    }
+}
+
+impl Device {
+    /// Phase 1 of the fast submit path: validate 1-3 single-sample draws,
+    /// acquire pooled scratch BOs, encode geometry/fragment descriptors,
+    /// upload code on cache miss, and assemble BO lists without issuing any
+    /// wait or `PANFROST_SUBMIT` ioctl. Returns `Ok(None)` if the pass
+    /// requires the general `PreparedLists` path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_fast_draws(
         &self,
         size: [u32; 2],
         stride: u32,
@@ -1169,18 +1306,35 @@ impl Device {
         dst: ColorAttachment<'_>,
         offset: u64,
         depth: Option<DepthStencil<'_>>,
-        inputs: &[&Fence],
-        fs_waits: &[&Fence],
-        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
-        owned_writes: &[crate::ImageWrite],
-        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
         opts: packed::ListSubmitOpts,
-    ) -> io::Result<Option<Fence>> {
-        if inputs.len() > 4 {
-            return Ok(None);
-        }
+    ) -> io::Result<Option<PreparedFastSubmit>> {
+        self.prepare_fast_draws_inner(size, stride, clear, draws, dst, offset, depth, opts, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_fast_draws_inner(
+        &self,
+        size: [u32; 2],
+        stride: u32,
+        clear: [u8; 4],
+        draws: &[packed::ListDraw<'_>],
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        opts: packed::ListSubmitOpts,
+        allow_in_audit: bool,
+    ) -> io::Result<Option<PreparedFastSubmit>> {
         let Some(plan) = FastPlan::try_build(
-            self, size, stride, clear, draws, dst, offset, depth, opts, false,
+            self,
+            size,
+            stride,
+            clear,
+            draws,
+            dst,
+            offset,
+            depth,
+            opts,
+            allow_in_audit,
         )?
         else {
             return Ok(None);
@@ -1206,6 +1360,7 @@ impl Device {
             program_ids,
             |bytes, kind| self.allocate(bytes, kind),
         )?;
+        let cache = cache.into_owned();
 
         let mut mesh_bos: [Option<Buffer>; 2] = [None, None];
         let mut mesh_vas: [Option<u64>; 2] = [None, None];
@@ -1297,6 +1452,7 @@ impl Device {
             fs_buffers.push(z.buffer.clone());
         }
         let mut sampled_planes: [&Buffer; 4] = [dst.buffer; 4];
+        let mut sampled_handles = [0u32; 4];
         let mut sampled_len = 0usize;
         for draw in plan.draws.iter().take(plan.count) {
             if let Some(tex) = draw.as_ref().and_then(|d| d.texture) {
@@ -1311,6 +1467,7 @@ impl Device {
                             .any(|old| old.shares_image(plane))
                     {
                         sampled_planes[sampled_len] = plane;
+                        sampled_handles[sampled_len] = plane.handle();
                         sampled_len += 1;
                     }
                 }
@@ -1321,7 +1478,7 @@ impl Device {
         for (slot, bo) in fs_stack.iter_mut().zip(&fs_buffers) {
             *slot = bo.handle();
         }
-        let mut fs_len = fs_buffers.len();
+        let fs_len = fs_buffers.len();
         for bo in mesh_bos.into_iter().flatten() {
             let h = bo.handle();
             let pos = fs_buffers.partition_point(|b| b.handle() < h);
@@ -1333,80 +1490,68 @@ impl Device {
         if crc_key.is_none() {
             fragment.write(0, &frag_buf[..plan.frag_bytes])?;
         }
-        let deferred_waits = match fs_wait_fn {
-            Some(resolve) => resolve()?,
-            None => Vec::new(),
-        };
-        let crc_binding = if let Some(depth_key) = crc_key {
-            Some(apply_crc_cold(
-                self,
-                dst,
-                &fragment,
-                &mut frag_buf[..plan.frag_bytes],
-                plan.size,
-                plan.stride,
-                plan.clear,
-                depth_key,
-                &mut fs_stack,
-                &mut fs_len,
-                &mut fs_buffers,
-            )?)
-        } else {
-            dst.buffer.invalidate_crc();
-            None
-        };
-        let deferred_guard = deferred_owned.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-        let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
-        let samples = SampleReads::acquire_except_extra(
-            &sampled_planes[..sampled_len],
-            owned_writes,
-            extra_owned,
-        )?;
-        let mut fs_waits_stack: [std::mem::MaybeUninit<&Fence>; 12] =
-            [const { std::mem::MaybeUninit::uninit() }; 12];
-        let fs_waits_heap: Vec<&Fence>;
-        let fs_waits_slice: &[&Fence] = if deferred_waits.is_empty() {
-            fs_waits
-        } else {
-            let total = fs_waits.len() + deferred_waits.len();
-            if total <= fs_waits_stack.len() {
-                let mut n = 0usize;
-                for &f in fs_waits {
-                    fs_waits_stack[n].write(f);
-                    n += 1;
-                }
-                for f in &deferred_waits {
-                    fs_waits_stack[n].write(f);
-                    n += 1;
-                }
-                // SAFETY: `&Fence` is Copy and the first `n` entries are initialized.
-                unsafe { std::slice::from_raw_parts(fs_waits_stack.as_ptr().cast::<&Fence>(), n) }
-            } else {
-                let mut v = Vec::with_capacity(total);
-                v.extend_from_slice(fs_waits);
-                v.extend(deferred_waits.iter());
-                fs_waits_heap = v;
-                &fs_waits_heap
-            }
-        };
-        let finish = self.submit_graphics_pair_waits_opt(
-            geometry.gpu_va(),
-            &vt_handles[..vt_len],
-            fragment.gpu_va(),
-            &fs_stack[..fs_len],
+
+        Ok(Some(PreparedFastSubmit {
+            geometry,
+            fragment,
+            code,
+            heap,
+            cache,
+            dst_buf: dst.buffer.clone(),
+            size: plan.size,
+            stride: plan.stride,
+            clear: plan.clear,
+            frag_buf,
+            frag_bytes: plan.frag_bytes,
+            crc_key,
+            vt_handles,
+            vt_len,
+            fs_stack,
+            fs_len,
             fs_buffers,
-            samples,
-            inputs,
-            fs_waits_slice,
-            crc_binding.is_some(),
-        )?;
-        drop(deferred_guard);
-        if let Some((_, depth_key)) = &crc_binding {
-            dst.buffer.mark_crc_submitted(Some(*depth_key), &finish);
-            crate::submit::run_submitted_hook(&finish);
+            sampled_handles,
+            sampled_len,
+        }))
+    }
+
+    /// Direct single-pass submit for 1-3 draw `Inputs::Quad` / `Inputs::General` /
+    /// `GeneralMesh` passes without constructing `PreparedLists` or `Plan`.
+    /// Returns `Ok(None)` if the pass requires the general `PreparedLists` path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn try_submit_fast_draws(
+        &self,
+        size: [u32; 2],
+        stride: u32,
+        clear: [u8; 4],
+        draws: &[packed::ListDraw<'_>],
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
+        owned_writes: &[crate::ImageWrite],
+        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
+        opts: packed::ListSubmitOpts,
+    ) -> io::Result<Option<Fence>> {
+        if inputs.len() > 4 {
+            return Ok(None);
         }
-        cache.publish(&geometry, &fragment, code, heap, &finish);
-        Ok(Some(finish))
+        let Some(prepared) =
+            self.prepare_fast_draws(size, stride, clear, draws, dst, offset, depth, opts)?
+        else {
+            return Ok(None);
+        };
+        prepared
+            .submit(
+                self,
+                inputs,
+                fs_waits,
+                fs_wait_fn,
+                owned_writes,
+                deferred_owned,
+            )
+            .map(Some)
     }
 }
 
@@ -2146,5 +2291,11 @@ mod tests {
                 [None, Some(0x0700_0000)],
             )
             .unwrap();
+    }
+
+    #[test]
+    fn prepared_fast_submit_is_send_static_and_outlives_pool() {
+        fn assert_send_static<T: Send + 'static>() {}
+        assert_send_static::<PreparedFastSubmit>();
     }
 }

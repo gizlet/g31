@@ -737,3 +737,63 @@ fn queue_before_dispatch_paces_at_two_cycles_leaving_newest_in_flight() {
     current(|c| ready(c, false).map(|_| ()));
     assert_eq!(error(), 0);
 }
+
+#[test]
+fn ordered_queue_reorders_out_of_order_seq_and_handles_skip() {
+    let mut q: OrderedQueue<u32> = OrderedQueue::new();
+    // Out-of-order arrivals from parallel encoders: seq 2, then seq 0, then seq 1.
+    q.push(2, 20);
+    assert_eq!(q.pop_next(|_| true, false), None);
+    q.push(0, 0);
+    assert_eq!(q.pop_next(|_| true, false), Some(0));
+    assert_eq!(q.pop_next(|_| true, false), None);
+    q.push(1, 10);
+    assert_eq!(q.pop_next(|_| true, false), Some(10));
+    assert_eq!(q.pop_next(|_| true, false), Some(20));
+    assert_eq!(q.pop_next(|_| true, false), None);
+    assert_eq!(q.next_seq, 3);
+}
+
+#[test]
+fn ordered_queue_unblocks_cross_context_blocked_head() {
+    let mut q: OrderedQueue<(u32, bool)> = OrderedQueue::new();
+    // Simulate a cross-context race: seq 0 depends on seq 1 (not ready yet),
+    // while seq 1 is already ready.
+    q.push(0, (0, false));
+    q.push(1, (1, true));
+    let mut seq1_done = false;
+    let first = q.pop_next(|&(id, ready)| ready || (id == 0 && seq1_done), false);
+    assert_eq!(first, Some((1, true)));
+    seq1_done = true;
+    // Now seq 0 becomes ready and drains cleanly; next_seq then advances past
+    // completed seq 1 to 2.
+    let second = q.pop_next(|&(id, ready)| ready || (id == 0 && seq1_done), false);
+    assert_eq!(second, Some((0, false)));
+    assert_eq!(q.pop_next(|_| true, false), None);
+    assert_eq!(q.next_seq, 2);
+}
+
+#[test]
+fn seq_skip_guard_emits_skip_on_drop_when_unsent() {
+    let (tx, rx) = std::sync::mpsc::channel::<IoctlMsg>();
+    {
+        let _guard = SeqSkipGuard {
+            tx: &tx,
+            seq: 7,
+            sent: false,
+        };
+    }
+    match rx.try_recv() {
+        Ok(IoctlMsg::Skip { seq: 7 }) => {}
+        _ => panic!("expected IoctlMsg::Skip for seq 7"),
+    }
+    {
+        let mut guard = SeqSkipGuard {
+            tx: &tx,
+            seq: 8,
+            sent: false,
+        };
+        guard.sent = true;
+    }
+    assert!(rx.try_recv().is_err());
+}

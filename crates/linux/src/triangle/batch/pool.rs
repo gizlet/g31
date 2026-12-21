@@ -2677,6 +2677,18 @@ impl Cache<'_> {
         }
         ranges.copy_lists(dst, headers, lists);
     }
+    pub(super) fn into_owned(self) -> OwnedCache {
+        OwnedCache {
+            pool: self.pool.cloned(),
+            sizes: self.sizes,
+            source: self.source,
+            program_id: self.program_id,
+            program_ids: self.program_ids,
+            code_hash: self.code_hash,
+            hit: self.hit,
+            code_hit: self.code_hit,
+        }
+    }
     // Called only after JS0 acceptance. Until then dropping a checkout
     // cannot republish a partially initialized or partially submitted set.
     pub(super) fn publish(
@@ -2722,6 +2734,50 @@ impl Cache<'_> {
                 source: self.source,
             });
         }
+    }
+}
+
+/// Owned, `Send + 'static` counterpart of [`Cache`] used by [`PreparedFastSubmit`]
+/// when descriptor encoding runs on a parallel worker and submission runs on a
+/// dedicated ordered submitter thread.
+pub(super) struct OwnedCache {
+    pool: Option<BatchPool>,
+    sizes: Lengths,
+    source: Vec<u8>,
+    program_id: Option<u64>,
+    program_ids: Vec<u64>,
+    code_hash: u64,
+    hit: bool,
+    code_hit: bool,
+}
+
+impl OwnedCache {
+    pub(super) fn code_hit(&self) -> bool {
+        self.code_hit
+    }
+
+    pub(super) fn publish(
+        self,
+        geometry: &Buffer,
+        fragment: &Buffer,
+        code: Buffer,
+        heap: Buffer,
+        finish: &Fence,
+    ) {
+        let Some(pool) = self.pool else {
+            return;
+        };
+        let borrowed = Cache {
+            pool: Some(&pool),
+            sizes: self.sizes,
+            source: self.source,
+            program_id: self.program_id,
+            program_ids: self.program_ids,
+            code_hash: self.code_hash,
+            hit: self.hit,
+            code_hit: self.code_hit,
+        };
+        borrowed.publish(geometry, fragment, code, heap, finish);
     }
 }
 

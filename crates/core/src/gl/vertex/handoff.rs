@@ -692,6 +692,7 @@ struct FboWork {
     worker_slot: Arc<WorkerSlot>,
     done: gpu_draw::Completion,
     lane: usize,
+    ioctl_seq: u64,
 }
 
 struct MrtWork {
@@ -916,6 +917,706 @@ fn copy_preload(
         bounds,
         packets.iter().filter_map(|p| p.copy_rect),
     ))
+}
+
+struct FastIoctlJob {
+    work: Box<FboWork>,
+    images: PreparedReads,
+    prepared: g31_linux::PreparedFastSubmit,
+}
+
+enum IoctlMsg {
+    Fast { seq: u64, job: Box<FastIoctlJob> },
+    Fallback { seq: u64, work: Box<FboWork> },
+    Skip { seq: u64 },
+}
+
+/// Strictly ordered per-sequence queue with a cross-context ready-item safety
+/// valve. Fast path (`seq == next_seq` and ready) executes immediately with
+/// zero buffering; out-of-order arrivals from parallel encoders are held in a
+/// tiny `Vec` and drained in exact `seq` order.
+struct OrderedQueue<T> {
+    next_seq: u64,
+    pending: Vec<(u64, T)>,
+    completed_ahead: Vec<u64>,
+}
+
+impl<T> OrderedQueue<T> {
+    const fn new() -> Self {
+        Self {
+            next_seq: 0,
+            pending: Vec::new(),
+            completed_ahead: Vec::new(),
+        }
+    }
+
+    fn advance_completed(&mut self) {
+        while let Some(pos) = self
+            .completed_ahead
+            .iter()
+            .position(|&s| s == self.next_seq)
+        {
+            self.completed_ahead.swap_remove(pos);
+            self.next_seq += 1;
+        }
+    }
+
+    fn push(&mut self, seq: u64, item: T) {
+        self.pending.push((seq, item));
+    }
+
+    /// Pop the next strictly-ordered item (`seq == next_seq`) if ready, or if
+    /// `next_seq` is blocked on a cross-context dependency, pop any buffered
+    /// ready item (`seq > next_seq`) so it can unblock `next_seq`.
+    /// When `allow_blocked_head` is true and no buffered item is ready, pops
+    /// `next_seq` so the caller can wait on an external lane (e.g. `MrtWork`).
+    fn pop_next(
+        &mut self,
+        mut is_ready: impl FnMut(&T) -> bool,
+        allow_blocked_head: bool,
+    ) -> Option<T> {
+        self.advance_completed();
+        if let Some(pos) = self.pending.iter().position(|(s, _)| *s == self.next_seq) {
+            if is_ready(&self.pending[pos].1) {
+                let (_, item) = self.pending.swap_remove(pos);
+                self.next_seq += 1;
+                return Some(item);
+            }
+            if let Some(rpos) = self
+                .pending
+                .iter()
+                .enumerate()
+                .filter(|&(i, _)| i != pos)
+                .min_by_key(|&(_, (s, _))| *s)
+                .filter(|&(_, (_, it))| is_ready(it))
+                .map(|(i, _)| i)
+            {
+                let (seq, item) = self.pending.swap_remove(rpos);
+                self.completed_ahead.push(seq);
+                return Some(item);
+            }
+            if allow_blocked_head {
+                let (_, item) = self.pending.swap_remove(pos);
+                self.next_seq += 1;
+                return Some(item);
+            }
+            return None;
+        }
+        None
+    }
+
+    fn has_head(&mut self) -> bool {
+        self.advance_completed();
+        self.pending.iter().any(|(s, _)| *s == self.next_seq)
+    }
+}
+
+struct SeqSkipGuard<'a> {
+    tx: &'a std::sync::mpsc::Sender<IoctlMsg>,
+    seq: u64,
+    sent: bool,
+}
+
+impl Drop for SeqSkipGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.sent {
+            let _ = self.tx.send(IoctlMsg::Skip { seq: self.seq });
+        }
+    }
+}
+
+static NEXT_FBO_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn wait_source_ready(w: &WaitSource) -> bool {
+    match w {
+        WaitSource::Ready(_) => true,
+        WaitSource::Pending(slot) => slot.poll_submitted().is_some(),
+    }
+}
+
+fn ioctl_msg_ready(msg: &IoctlMsg) -> bool {
+    match msg {
+        IoctlMsg::Skip { .. } => true,
+        IoctlMsg::Fast { job, .. } => job.work.fs_waits.iter().all(wait_source_ready),
+        IoctlMsg::Fallback { work, .. } => work.fs_waits.iter().all(wait_source_ready),
+    }
+}
+
+fn prepare_fbo_work(
+    work: &FboWork,
+) -> std::result::Result<Option<(PreparedReads, g31_linux::PreparedFastSubmit)>, ()> {
+    let images = {
+        let held_guard = work
+            .held_slot
+            .as_ref()
+            .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+        let owned_writes: &[g31_linux::ImageWrite] = held_guard
+            .as_ref()
+            .and_then(|g| g.leases.as_deref())
+            .unwrap_or(&[]);
+        if work.pending.is_empty() {
+            PreparedReads::Empty
+        } else if work.pending.len() == 1 {
+            let packet = &work.pending[0];
+            let prep = packet
+                .state
+                .texture
+                .as_ref()
+                .map(|s| {
+                    s.prepare_draw_all_skip(
+                        &work.device,
+                        packet.state.second_texture.as_deref(),
+                        &packet.state.extra_textures,
+                        owned_writes,
+                        &work.deferred_skip_ids,
+                    )
+                })
+                .transpose()
+                .map_err(|_| ())?;
+            PreparedReads::One(prep)
+        } else {
+            let mut vec: Vec<Option<super::super::texture::Prepared>> = Vec::new();
+            if vec.try_reserve_exact(work.pending.len()).is_err() {
+                return Err(());
+            }
+            let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
+            for packet in &work.pending {
+                if packet.state.second_texture.is_none()
+                    && packet.state.extra_textures.is_empty()
+                    && let Some(s) = packet.state.texture.as_ref()
+                    && let Some((prev_s, prev_idx)) = last_single
+                    && s.same_single_key(prev_s)
+                    && let Some(prev_prep) = vec[prev_idx].as_ref()
+                {
+                    vec.push(Some(prev_prep.clone_in_pass()));
+                    continue;
+                }
+                let prep = packet
+                    .state
+                    .texture
+                    .as_ref()
+                    .map(|s| {
+                        s.prepare_draw_all_skip(
+                            &work.device,
+                            packet.state.second_texture.as_deref(),
+                            &packet.state.extra_textures,
+                            owned_writes,
+                            &work.deferred_skip_ids,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|_| ())?;
+                if packet.state.second_texture.is_none()
+                    && packet.state.extra_textures.is_empty()
+                    && let Some(s) = packet.state.texture.as_ref()
+                    && prep.is_some()
+                {
+                    last_single = Some((s, vec.len()));
+                }
+                vec.push(prep);
+            }
+            PreparedReads::Many(vec)
+        }
+    };
+    if work.dst.samples != 0 || work.server_waits.len() > 4 {
+        return Ok(None);
+    }
+    let ds = if work.elide_zs {
+        None
+    } else {
+        work.depth.as_ref().map(|p| g31_linux::DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
+            offset: 0,
+            buffer: &p.buffer,
+            stride: p.stride,
+            clear_depth: work.clear_depth,
+            clear_stencil: work.clear_stencil,
+        })
+    };
+    let target = stream::color(&work.dst);
+    let preload_depth = if work.depth_only_restore || work.full_zs_restore {
+        let d = ds.as_ref().ok_or(())?;
+        Some(
+            work.device
+                .depth_restore_view(d, work.dst.size)
+                .map_err(|_| ())?,
+        )
+    } else {
+        None
+    };
+    let prepared_clears = work
+        .layout
+        .prepare_clears(work.dst.size[1], &work.clears)
+        .map_err(|_| ())?;
+    let tile_clip = if work.keep_color
+        && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
+        && work.clears.is_empty()
+    {
+        stream::pass_tile_bounds(
+            work.dst.size,
+            &work.layout,
+            &work.pending,
+            Some(&work.rasters),
+        )
+    } else {
+        None
+    };
+    let copy_geometry =
+        if work.keep_color && ds.is_none() && !work.layout.flip_y && work.clears.is_empty() {
+            copy_preload(
+                work.dst.size,
+                tile_clip.map(|(_, b)| b),
+                work.layout.operations,
+                &work.pending,
+            )
+        } else {
+            None
+        };
+    let preload_color =
+        if work.keep_color && copy_geometry.as_ref().is_none_or(|g| !g.points.is_empty()) {
+            Some(
+                target
+                    .load_view(&work.device, work.dst.offset)
+                    .map_err(|_| ())?,
+            )
+        } else {
+            None
+        };
+    let forward = work
+        .forward_pixels
+        .then(|| work.device.with_forward_pixel_kill());
+    let dev = forward.as_ref().unwrap_or(&work.device);
+    let pooled = dev.with_batch_pool(&work.pool);
+    let opts = g31_linux::ListSubmitOpts {
+        store_zs: !work.depth_only_restore && !work.discard_zs,
+        allow_crc: !work.keep_color && !work.full_zs_restore && work.clears.is_empty(),
+        tile_bounds: tile_clip.map(|(_, tb)| tb),
+    };
+    let prepared = work
+        .layout
+        .with_list_draws(
+            work.dst.size,
+            work.dst.samples,
+            &work.pending,
+            &prepared_clears,
+            images.as_slice(),
+            Some(&work.rasters),
+            stream::Preload {
+                color_geometry: copy_geometry.as_ref(),
+                color: preload_color.as_ref(),
+                color_scissor: None,
+                depth_only: preload_depth.as_ref(),
+                depth_full: work.full_zs_restore,
+            },
+            |draws, attached| {
+                if draws.len() > 2 || attached != ds.is_some() {
+                    return Ok(Some(None));
+                }
+                match pooled.prepare_fast_draws(
+                    work.dst.size,
+                    work.dst.stride,
+                    work.clear_rgba,
+                    draws,
+                    target,
+                    u64::from(work.dst.offset),
+                    ds,
+                    opts,
+                ) {
+                    Ok(Some(prep)) => Ok(Some(Some(prep))),
+                    Ok(None) => Ok(Some(None)),
+                    Err(_) => Err(INVALID_OPERATION),
+                }
+            },
+        )
+        .map_err(|_| ())?
+        .flatten();
+    Ok(prepared.map(|p| (images, p)))
+}
+
+fn finish_fast_fbo_work(
+    work: &FboWork,
+    prepared: g31_linux::PreparedFastSubmit,
+) -> std::result::Result<g31_linux::Fence, ()> {
+    let mut held_guard = work
+        .held_slot
+        .as_ref()
+        .map(|s| s.lock().unwrap_or_else(|e| e.into_inner()));
+    let owned_writes: &[g31_linux::ImageWrite] = held_guard
+        .as_ref()
+        .and_then(|g| g.leases.as_deref())
+        .unwrap_or(&[]);
+    let forward = work
+        .forward_pixels
+        .then(|| work.device.with_forward_pixel_kill());
+    let dev = forward.as_ref().unwrap_or(&work.device);
+    let mut ready_stack: [std::mem::MaybeUninit<&g31_linux::Fence>; 8] =
+        [const { std::mem::MaybeUninit::uninit() }; 8];
+    let mut ready_stack_len = 0usize;
+    let mut ready_heap: Vec<&g31_linux::Fence> = Vec::new();
+    let mut has_pending = false;
+    for w in &work.fs_waits {
+        if let Some(f) = w.as_ready() {
+            if ready_heap.is_empty() && ready_stack_len < ready_stack.len() {
+                ready_stack[ready_stack_len].write(f);
+                ready_stack_len += 1;
+            } else {
+                if ready_heap.is_empty() {
+                    ready_heap.reserve(work.fs_waits.len());
+                    for slot in &ready_stack[..ready_stack_len] {
+                        // SAFETY: slots `..ready_stack_len` were initialized above.
+                        ready_heap.push(unsafe { slot.assume_init() });
+                    }
+                }
+                ready_heap.push(f);
+            }
+        } else {
+            has_pending = true;
+        }
+    }
+    let ready_waits: &[&g31_linux::Fence] = if ready_heap.is_empty() {
+        // SAFETY: `&Fence` is Copy and slots `..ready_stack_len` are initialized.
+        unsafe {
+            std::slice::from_raw_parts(
+                ready_stack.as_ptr().cast::<&g31_linux::Fence>(),
+                ready_stack_len,
+            )
+        }
+    } else {
+        &ready_heap
+    };
+    let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
+        let mut out = if has_pending {
+            Vec::with_capacity(work.fs_waits.len())
+        } else {
+            Vec::new()
+        };
+        for w in &work.fs_waits {
+            if w.as_ready().is_none() {
+                out.push(w.resolve()?);
+            }
+        }
+        if let Some((src_slot, targets)) = &work.deferred_war {
+            let mut acquired = {
+                let mut guard = src_slot.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(leases) = guard.leases.as_mut() {
+                    if !leases.is_empty()
+                        && leases
+                            .iter()
+                            .all(|w| targets.iter().flatten().any(|b| w.owns(b)))
+                    {
+                        guard.leases.take().unwrap_or_default()
+                    } else {
+                        let mut taken = Vec::with_capacity(2);
+                        let mut keep = Vec::with_capacity(leases.len());
+                        for w in leases.drain(..) {
+                            if targets.iter().flatten().any(|b| w.owns(b)) {
+                                taken.push(w);
+                            } else {
+                                keep.push(w);
+                            }
+                        }
+                        if keep.is_empty() {
+                            guard.leases = None;
+                        } else {
+                            *leases = keep;
+                        }
+                        taken
+                    }
+                } else {
+                    Vec::new()
+                }
+            };
+            for b in targets.iter().flatten() {
+                if !acquired.iter().any(|w| w.owns(b)) {
+                    match b.begin_image_write(None) {
+                        Ok(lease) => acquired.push(lease),
+                        Err(e) => {
+                            restore_write_slot(src_slot, acquired);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+            work.write_slot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .leases = Some(acquired);
+        }
+        let pending_reads = work.deferred_reads.take();
+        if !pending_reads.is_empty() {
+            let mut owned = work
+                .deferred_read_owned
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for (src_slot, bufs, ids) in pending_reads {
+                let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
+                if let Some(leases) = taken {
+                    owned.extend(leases);
+                } else if retired_ok == Some(true) {
+                    for buf in bufs {
+                        owned.push(buf.begin_image_write(None)?);
+                    }
+                } else {
+                    return Err(std::io::Error::other("deferred fbo read lease unavailable"));
+                }
+            }
+        }
+        Ok(out)
+    };
+    let has_deferred_reads = !work.deferred_skip_ids.is_empty();
+    let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
+        (has_pending || work.deferred_war.is_some() || has_deferred_reads)
+            .then_some(&resolve_waits as _);
+    let mut server_stack: [std::mem::MaybeUninit<&g31_linux::Fence>; 4] =
+        [const { std::mem::MaybeUninit::uninit() }; 4];
+    for (slot, f) in server_stack.iter_mut().zip(&work.server_waits) {
+        slot.write(f);
+    }
+    // SAFETY: `prepare_fbo_work` verified `server_waits.len() <= 4` and `&Fence` is Copy.
+    let server_refs: &[&g31_linux::Fence] = unsafe {
+        std::slice::from_raw_parts(
+            server_stack.as_ptr().cast::<&g31_linux::Fence>(),
+            work.server_waits.len(),
+        )
+    };
+    let deferred_owned = has_deferred_reads.then_some(&work.deferred_read_owned);
+    let submit_res = prepared.submit(
+        dev,
+        server_refs,
+        ready_waits,
+        wait_fn,
+        owned_writes,
+        deferred_owned,
+    );
+    if has_deferred_reads {
+        let mut extra = work
+            .deferred_read_owned
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !extra.is_empty()
+            && let Some(guard) = held_guard.as_mut()
+        {
+            match guard.leases.as_mut() {
+                Some(existing) => existing.extend(extra.drain(..)),
+                None => guard.leases = Some(std::mem::take(&mut *extra)),
+            }
+        }
+    }
+    let fence = submit_res.map_err(|_| ())?;
+    drop(held_guard);
+    Ok(fence)
+}
+
+fn complete_fbo_work(
+    work: FboWork,
+    res: std::result::Result<(g31_linux::Fence, PreparedReads), ()>,
+) {
+    match res {
+        Ok((fence, reads)) => {
+            let FboWork {
+                depth,
+                depth_publish,
+                pending,
+                rasters,
+                write_slot,
+                held_slot,
+                worker_slot,
+                done,
+                ..
+            } = work;
+            let slot_cb = write_slot;
+            let held_cb = held_slot;
+            let pass_fence = fence.clone();
+            let initialized = depth.map(|p| p.initialized);
+            worker_slot.finish_if_building(WorkerState::Submitted { fence: pass_fence });
+            fence.on_complete(move |ok| {
+                if ok && let Some(z) = initialized {
+                    z.publish(depth_publish);
+                }
+                release_write_slot(&slot_cb, ok);
+                if let Some(s) = &held_cb {
+                    release_write_slot(s, ok);
+                }
+                drop(reads);
+                done.complete(ok);
+            });
+            put_pending_buf(pending);
+            put_rasters_buf(rasters);
+        }
+        Err(()) => {
+            let FboWork {
+                pending,
+                rasters,
+                write_slot,
+                held_slot,
+                worker_slot,
+                done,
+                ..
+            } = work;
+            release_write_slot(&write_slot, false);
+            if let Some(s) = &held_slot {
+                release_write_slot(s, false);
+            }
+            worker_slot.finish(WorkerState::Failed);
+            done.complete(false);
+            put_pending_buf(pending);
+            put_rasters_buf(rasters);
+        }
+    }
+}
+
+fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
+    let (tx, rx) = std::sync::mpsc::channel::<IoctlMsg>();
+    let allowed = initial_allowed_cpus();
+    std::thread::Builder::new()
+        .name("g31-ioctl".into())
+        .spawn(move || {
+            let mut last_avoid = -1i32;
+            let mut last_check = std::time::Instant::now();
+            let mut jobs = 0u32;
+            let mut queue: OrderedQueue<IoctlMsg> = OrderedQueue::new();
+            let mut disconnected = false;
+            loop {
+                while let Ok(msg) = rx.try_recv() {
+                    let seq = match &msg {
+                        IoctlMsg::Fast { seq, .. }
+                        | IoctlMsg::Fallback { seq, .. }
+                        | IoctlMsg::Skip { seq } => *seq,
+                    };
+                    queue.push(seq, msg);
+                }
+                if let Some(item) = queue.pop_next(ioctl_msg_ready, false) {
+                    maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &allowed);
+                    match item {
+                        IoctlMsg::Fast { job, .. } => {
+                            let FastIoctlJob {
+                                work,
+                                images,
+                                prepared,
+                            } = *job;
+                            let res = finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
+                            complete_fbo_work(*work, res);
+                        }
+                        IoctlMsg::Fallback { work, .. } => {
+                            let res = execute_fbo_work(&work);
+                            complete_fbo_work(*work, res);
+                        }
+                        IoctlMsg::Skip { .. } => {}
+                    }
+                    continue;
+                }
+                if disconnected {
+                    if let Some(item) = queue.pop_next(ioctl_msg_ready, true) {
+                        match item {
+                            IoctlMsg::Fast { job, .. } => {
+                                let FastIoctlJob {
+                                    work,
+                                    images,
+                                    prepared,
+                                } = *job;
+                                let res =
+                                    finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
+                                complete_fbo_work(*work, res);
+                            }
+                            IoctlMsg::Fallback { work, .. } => {
+                                let res = execute_fbo_work(&work);
+                                complete_fbo_work(*work, res);
+                            }
+                            IoctlMsg::Skip { .. } => {}
+                        }
+                        continue;
+                    }
+                    return;
+                }
+                if queue.has_head() {
+                    match rx.recv_timeout(Duration::from_micros(200)) {
+                        Ok(msg) => {
+                            let seq = match &msg {
+                                IoctlMsg::Fast { seq, .. }
+                                | IoctlMsg::Fallback { seq, .. }
+                                | IoctlMsg::Skip { seq } => *seq,
+                            };
+                            queue.push(seq, msg);
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(item) = queue.pop_next(ioctl_msg_ready, true) {
+                                maybe_avoid_gl_cpu(
+                                    &mut last_avoid,
+                                    &mut last_check,
+                                    &mut jobs,
+                                    &allowed,
+                                );
+                                match item {
+                                    IoctlMsg::Fast { job, .. } => {
+                                        let FastIoctlJob {
+                                            work,
+                                            images,
+                                            prepared,
+                                        } = *job;
+                                        let res = finish_fast_fbo_work(&work, prepared)
+                                            .map(|f| (f, images));
+                                        complete_fbo_work(*work, res);
+                                    }
+                                    IoctlMsg::Fallback { work, .. } => {
+                                        let res = execute_fbo_work(&work);
+                                        complete_fbo_work(*work, res);
+                                    }
+                                    IoctlMsg::Skip { .. } => {}
+                                }
+                            }
+                        }
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                            disconnected = true;
+                        }
+                    }
+                } else {
+                    match rx.recv() {
+                        Ok(msg) => {
+                            let seq = match &msg {
+                                IoctlMsg::Fast { seq, .. }
+                                | IoctlMsg::Fallback { seq, .. }
+                                | IoctlMsg::Skip { seq } => *seq,
+                            };
+                            queue.push(seq, msg);
+                        }
+                        Err(_) => {
+                            disconnected = true;
+                        }
+                    }
+                }
+            }
+        })
+        .ok()?;
+    Some(tx)
+}
+
+fn ioctl_worker() -> Option<&'static std::sync::mpsc::Sender<IoctlMsg>> {
+    static WORKER: std::sync::OnceLock<Option<std::sync::mpsc::Sender<IoctlMsg>>> =
+        std::sync::OnceLock::new();
+    WORKER.get_or_init(spawn_ioctl_worker).as_ref()
+}
+
+fn send_fbo_work(mut work: Box<FboWork>) -> std::result::Result<(), Box<FboWork>> {
+    let Some(workers) = fbo_workers() else {
+        return Err(work);
+    };
+    let Some(ioctl_tx) = ioctl_worker() else {
+        return Err(work);
+    };
+    let seq = NEXT_FBO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    work.ioctl_seq = seq;
+    let lane = work.lane;
+    match workers[lane].send(WorkerMsg::Submit(work)) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = ioctl_tx.send(IoctlMsg::Skip { seq });
+            match e.0 {
+                WorkerMsg::Submit(w) => Err(w),
+                _ => unreachable!(),
+            }
+        }
+    }
 }
 
 fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, PreparedReads), ()> {
@@ -1620,62 +2321,45 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     }
                     WorkerMsg::Submit(work) => {
                         maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &allowed);
+                        let seq = work.ioctl_seq;
+                        if let Some(ioctl_tx) = ioctl_worker() {
+                            let mut guard = SeqSkipGuard {
+                                tx: ioctl_tx,
+                                seq,
+                                sent: false,
+                            };
+                            match prepare_fbo_work(&work) {
+                                Ok(Some((images, prepared))) => {
+                                    if ioctl_tx
+                                        .send(IoctlMsg::Fast {
+                                            seq,
+                                            job: Box::new(FastIoctlJob {
+                                                work,
+                                                images,
+                                                prepared,
+                                            }),
+                                        })
+                                        .is_ok()
+                                    {
+                                        guard.sent = true;
+                                    }
+                                }
+                                Ok(None) => {
+                                    if ioctl_tx.send(IoctlMsg::Fallback { seq, work }).is_ok() {
+                                        guard.sent = true;
+                                    }
+                                }
+                                Err(()) => {
+                                    complete_fbo_work(*work, Err(()));
+                                }
+                            }
+                            continue;
+                        }
                         *work
                     }
                 };
-                match execute_fbo_work(&work) {
-                    Ok((fence, reads)) => {
-                        let FboWork {
-                            depth,
-                            depth_publish,
-                            pending,
-                            rasters,
-                            write_slot,
-                            held_slot,
-                            worker_slot,
-                            done,
-                            ..
-                        } = work;
-                        let slot_cb = write_slot;
-                        let held_cb = held_slot;
-                        let pass_fence = fence.clone();
-                        let initialized = depth.map(|p| p.initialized);
-                        worker_slot
-                            .finish_if_building(WorkerState::Submitted { fence: pass_fence });
-                        fence.on_complete(move |ok| {
-                            if ok && let Some(z) = initialized {
-                                z.publish(depth_publish);
-                            }
-                            release_write_slot(&slot_cb, ok);
-                            if let Some(s) = &held_cb {
-                                release_write_slot(s, ok);
-                            }
-                            drop(reads);
-                            done.complete(ok);
-                        });
-                        put_pending_buf(pending);
-                        put_rasters_buf(rasters);
-                    }
-                    Err(()) => {
-                        let FboWork {
-                            pending,
-                            rasters,
-                            write_slot,
-                            held_slot,
-                            worker_slot,
-                            done,
-                            ..
-                        } = work;
-                        release_write_slot(&write_slot, false);
-                        if let Some(s) = &held_slot {
-                            release_write_slot(s, false);
-                        }
-                        worker_slot.finish(WorkerState::Failed);
-                        done.complete(false);
-                        put_pending_buf(pending);
-                        put_rasters_buf(rasters);
-                    }
-                }
+                let res = execute_fbo_work(&work);
+                complete_fbo_work(work, res);
             }
         })
         .ok()?;
@@ -3481,7 +4165,8 @@ fn try_submit_offload(
     {
         HAS_HEAVY_PASS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
-    let workers = fbo_workers()?;
+    fbo_workers()?;
+    ioctl_worker()?;
     sample_gl_main_cpu();
     let dst = colors[0].as_ref()?;
     if dst.samples != 0
@@ -3879,7 +4564,6 @@ fn try_submit_offload(
         c.fbo_large_lane ^= 1;
         l
     };
-    let tx = &workers[lane];
     let worker_pool = c.fbo_worker_pools[lane]
         .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
         .clone();
@@ -3931,6 +4615,7 @@ fn try_submit_offload(
         worker_slot: worker_slot.clone(),
         done,
         lane,
+        ioctl_seq: 0,
     };
     let ok = if next != 0 && continuation::may_save(&work, bytes, c) {
         c.inputs
@@ -3945,7 +4630,7 @@ fn try_submit_offload(
             .submit_color(Box::new(work), bytes)
             .is_ok()
     } else {
-        tx.send(WorkerMsg::Submit(Box::new(work))).is_ok()
+        send_fbo_work(Box::new(work)).is_ok()
     };
     if !ok {
         lose(c);
