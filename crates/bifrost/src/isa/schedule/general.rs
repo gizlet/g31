@@ -232,7 +232,7 @@ struct AluInst {
 
 #[inline]
 const fn is_work_reg(r: u8) -> bool {
-    r <= 60
+    r <= 63
 }
 
 impl AluInst {
@@ -774,7 +774,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
                 skip,
             })
         }
-        ThreadLocal { reg, offset, store } if reg < 60 && offset.is_multiple_of(4) => {
+        ThreadLocal { reg, offset, store } if reg < 64 && reg != 60 && offset.is_multiple_of(4) => {
             Lowered::Msg(MsgKind::ThreadLocal { reg, offset, store })
         }
         LoadUniform {
@@ -853,7 +853,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         }
         AlphaTest => Lowered::Msg(MsgKind::AlphaTest),
         AlphaTestF16 { src, hi } if src < 16 => Lowered::Msg(MsgKind::AlphaTestF16 { src, hi }),
-        EmitDepth(z) if z < 60 => Lowered::Msg(MsgKind::EmitDepth(z)),
+        EmitDepth(z) if z < 64 && z != 60 => Lowered::Msg(MsgKind::EmitDepth(z)),
         Blend => Lowered::Msg(MsgKind::Blend(0)),
         BlendTarget(s) if s < 8 => Lowered::Msg(MsgKind::Blend(s)),
         BlendTargetDual(s) if s < 8 => Lowered::Msg(MsgKind::BlendDual(s)),
@@ -4516,7 +4516,13 @@ pub fn encode(
                 }
                 cur_labels.push(id);
             }
-            Lowered::Alu(inst) => cur_alu.push(inst),
+            Lowered::Alu(inst) => {
+                // Vertex shaders reserve r61..r63 for hardware inputs (vertex/instance ID).
+                if !is_fragment && inst.dst > 60 {
+                    return Ok(None);
+                }
+                cur_alu.push(inst);
+            }
             Lowered::Msg(msg) => {
                 if let MsgKind::ThreadLocal { offset, store, .. } = msg {
                     let slot = usize::from(offset / 4);
@@ -5321,6 +5327,52 @@ mod tests {
                 offset: 0,
                 store: true
             })
+            .is_none()
+        );
+        // Fragment shaders may use r61..r63 for both ALU and TL spills;
+        // vertex shaders reserve r61..r63 for hardware inputs and reject writes.
+        let mut frag_code = Vec::new();
+        let frag_ops = [
+            Literal {
+                dst: 61,
+                bits: 1.0f32.to_bits(),
+            },
+            ArithmeticLiteral {
+                dst: 62,
+                op: Alu::FMul(61, 60),
+                src: 60,
+                bits: 2.0f32.to_bits(),
+            },
+            ThreadLocal {
+                reg: 62,
+                offset: 0,
+                store: true,
+            },
+            ThreadLocal {
+                reg: 63,
+                offset: 0,
+                store: false,
+            },
+            Arithmetic {
+                dst: 0,
+                op: Alu::FAdd(63, 61),
+            },
+            AlphaTest,
+            Blend,
+        ];
+        let enc = encode(&frag_ops, true, &mut frag_code).unwrap().unwrap();
+        assert_eq!(enc.tls_per_thread, 4);
+        let mut vert_code = Vec::new();
+        assert!(
+            encode(
+                &[Literal {
+                    dst: 61,
+                    bits: 1.0f32.to_bits()
+                }],
+                false,
+                &mut vert_code
+            )
+            .unwrap()
             .is_none()
         );
         assert!(

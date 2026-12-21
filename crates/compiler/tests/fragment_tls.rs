@@ -195,4 +195,36 @@ fn high_pressure_reuses_initialized_slots_and_preserves_the_small_shader_path() 
     // Most TL messages ride at the end of an ALU clause instead of a clause of their own.
     assert!(folded_loads > 0 && folded_stores > 0);
     assert!(folded_loads + folded_stores > (loads + stores) / 2);
+    // Regression guard: embedded literals, r61..r63 fragment regs, and deeper
+    // sinking keep pressure(96) well below the baseline 238 TL ops / 156 B TLS.
+    assert!(
+        loads + stores <= 204 && bytes <= 148,
+        "unexpectedly high spill traffic: loads={loads} stores={stores} bytes={bytes}"
+    );
+}
+
+#[test]
+fn narrow_fragment_shaders_stay_narrow_and_keep_push_literal_peephole() {
+    let mut vs = compile_general_shader(
+        Stage::Vertex,
+        "#version 300 es\nin vec2 pos; out vec2 uv; void main(){uv=pos;gl_Position=vec4(pos,0.,1.);}",
+    )
+    .unwrap();
+    let mut fs = compile_general_shader(
+        Stage::Fragment,
+        "#version 300 es\nprecision highp float; in vec2 uv; uniform vec4 u; out vec4 c;\n\
+         void main(){\n\
+           vec2 a = uv * u.xy + vec2(0.125, 0.25);\n\
+           vec2 b = uv * u.zw + vec2(0.375, 0.5);\n\
+           c = vec4(a + b, a.x * 0.75 + b.y, 1.0);\n\
+         }",
+    )
+    .unwrap();
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let p = link(&vs, &fs).unwrap();
+    let cfg = p.fragment_config();
+    assert!(!cfg.fs_wide_regs);
+    assert_eq!(cfg.tls_per_thread, 0);
+    assert!(p.fragment_tuples() <= 14);
 }

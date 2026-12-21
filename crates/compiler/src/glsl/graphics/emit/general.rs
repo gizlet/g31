@@ -36,6 +36,14 @@ const POOL_60: [u8; 60] = [
     50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
 ];
 
+/// 63 work registers (`r0..r59`, `r61..r63`) for Bifrost v7 64-register fragment shaders
+/// (`r60` stays reserved for `ATEST`/`BLEND` coverage).
+const POOL_63: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63,
+];
+
 /// Valid `dst_base` starting registers for 4-register async loads (`AttributeInto`,
 /// `InterpolateInto`, `Sample2DInto`, `LoadUniform { quad: true }`).
 const QUAD_BASES: [u8; 22] = [
@@ -185,7 +193,15 @@ struct PackedVarying {
 impl<'a> GenEmitter<'a> {
     #[inline]
     fn pool(&self) -> &'static [u8] {
-        if self.wide_regs { &POOL_60 } else { &POOL }
+        if self.wide_regs {
+            if self.shader.stage == Stage::Fragment {
+                &POOL_63
+            } else {
+                &POOL_60
+            }
+        } else {
+            &POOL
+        }
     }
 
     #[inline]
@@ -3860,16 +3876,106 @@ impl<'a> GenEmitter<'a> {
     fn eval_alu_node(&mut self, node: usize, pinned: u64) -> Result<()> {
         let expr = self.shader.nodes[node];
         let line = self.shader.lines[node];
+
+        // Fast path under wide-register pressure: `Fma(reg, lit, lit)` / `Fma(lit, reg, lit)`
+        // uses `Op::FmaLiterals` directly without allocating temporary registers for either
+        // literal. Narrow shaders stay on `Op::Literal` so `peephole_block` can trade
+        // literal vs push-uniform FAU folding freely.
+        if self.wide_regs
+            && let Expr::Fma(a, b, c) = expr
+            && let Expr::Literal(_, add) = self.shader.nodes[c]
+            && let Some((src_node, mul)) = match (self.shader.nodes[a], self.shader.nodes[b]) {
+                (Expr::Literal(..), Expr::Literal(..)) => None,
+                (Expr::Literal(_, mul), _) => Some((b, mul)),
+                (_, Expr::Literal(_, mul)) => Some((a, mul)),
+                _ => None,
+            }
+        {
+            let (r, mut is_t) = self.materialize(src_node, pinned)?;
+            let cur_pin = pinned | (1u64 << r);
+            let dst = match self.free_reg(cur_pin) {
+                Some(d) => d,
+                None if is_t && ((pinned | self.reserved_mask) & (1u64 << r)) == 0 => {
+                    self.owner[usize::from(r)] = None;
+                    is_t = false;
+                    r
+                }
+                None if !is_t
+                    && !self.is_remat(self.shader.nodes[src_node])
+                    && self.rem_uses[src_node] == 1
+                    && ((pinned | self.reserved_mask) & (1u64 << r)) == 0 =>
+                {
+                    self.owner[usize::from(r)] = None;
+                    self.node_reg[src_node] = None;
+                    r
+                }
+                None => self.spill_reg(cur_pin, line)?,
+            };
+            self.emit(Op::FmaLiterals {
+                dst,
+                src: r,
+                mul,
+                add,
+            })?;
+            if is_t {
+                self.free_temp(r);
+            }
+            if !self.is_remat(self.shader.nodes[src_node]) {
+                self.dec_use(src_node);
+            }
+            self.bind_node(node, dst);
+            return Ok(());
+        }
+
         let mut srcs = [0usize; 3];
         let mut nsrcs = 0usize;
         for s in expr.sources() {
             srcs[nsrcs] = s;
             nsrcs += 1;
         }
+        // Ops whose Bifrost lowering accepts one FAU literal operand directly
+        // without allocating a temporary register (`src = 60` sentinel, never
+        // allocated by `POOL` or `POOL_60`).
+        const LIT_SENTINEL: u8 = 60;
+        let accepts_lit = matches!(
+            expr,
+            Expr::Fma(..)
+                | Expr::FMul(..)
+                | Expr::FAdd(..)
+                | Expr::FSub(..)
+                | Expr::FMin(..)
+                | Expr::FMax(..)
+                | Expr::IAdd(..)
+                | Expr::SAdd(..)
+                | Expr::ISub(..)
+                | Expr::SSub(..)
+                | Expr::IMul(..)
+                | Expr::SMul(..)
+                | Expr::Bitwise(..)
+                | Expr::FSelect { .. }
+        );
+        let embed_lit = if self.wide_regs && accepts_lit {
+            srcs[..nsrcs]
+                .iter()
+                .find_map(|&s| match self.shader.nodes[s] {
+                    Expr::Literal(_, bits) => Some(bits),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+
         let mut regs = [0u8; 3];
         let mut temps = [false; 3];
         let mut cur_pin = pinned;
         for k in 0..nsrcs {
+            if let Some(bits) = embed_lit
+                && matches!(self.shader.nodes[srcs[k]], Expr::Literal(_, b) if b == bits)
+            {
+                regs[k] = LIT_SENTINEL;
+                temps[k] = false;
+                continue;
+            }
             // Reuse already-materialized reg if same source appears twice in this op.
             if let Some(prev) = (0..k).find(|&p| srcs[p] == srcs[k]) {
                 regs[k] = regs[prev];
@@ -3882,31 +3988,46 @@ impl<'a> GenEmitter<'a> {
             }
         }
 
-        // Release temp regs after emit; pick `dst` outside `cur_pin` (or reuse a dying non-temp src).
+        // Release temp regs after emit; pick `dst` outside `cur_pin` (or reuse a temp or dying src).
         let dst = match self.free_reg(cur_pin) {
             Some(r) => r,
             None => {
-                // Prefer a dying source over evicting a live register.
-                let mut reuse = None;
+                // First try reusing a temporary operand register (freed right after this op).
+                let mut reuse_temp = None;
                 for k in 0..nsrcs {
-                    let s = srcs[k];
-                    let occ = srcs[..nsrcs].iter().filter(|&&x| x == s).count() as u32;
-                    if !temps[k]
-                        && !self.is_remat(self.shader.nodes[s])
-                        && self.rem_uses[s] == occ
-                        && ((pinned | self.reserved_mask) & (1u64 << regs[k])) == 0
-                    {
-                        reuse = Some((regs[k], s));
+                    if temps[k] && ((pinned | self.reserved_mask) & (1u64 << regs[k])) == 0 {
+                        reuse_temp = Some((k, regs[k]));
                         break;
                     }
                 }
-                if let Some((r, dying)) = reuse {
-                    // Pre-free dying source so `bind_node` owns `r` cleanly.
+                if let Some((k, r)) = reuse_temp {
                     self.owner[usize::from(r)] = None;
-                    self.node_reg[dying] = None;
+                    temps[k] = false;
                     r
                 } else {
-                    self.spill_reg(cur_pin, line)?
+                    // Prefer a dying source over evicting a live register.
+                    let mut reuse = None;
+                    for k in 0..nsrcs {
+                        let s = srcs[k];
+                        let occ = srcs[..nsrcs].iter().filter(|&&x| x == s).count() as u32;
+                        if !temps[k]
+                            && regs[k] != LIT_SENTINEL
+                            && !self.is_remat(self.shader.nodes[s])
+                            && self.rem_uses[s] == occ
+                            && ((pinned | self.reserved_mask) & (1u64 << regs[k])) == 0
+                        {
+                            reuse = Some((regs[k], s));
+                            break;
+                        }
+                    }
+                    if let Some((r, dying)) = reuse {
+                        // Pre-free dying source so `bind_node` owns `r` cleanly.
+                        self.owner[usize::from(r)] = None;
+                        self.node_reg[dying] = None;
+                        r
+                    } else {
+                        self.spill_reg(cur_pin, line)?
+                    }
                 }
             }
         };
@@ -3935,7 +4056,16 @@ impl<'a> GenEmitter<'a> {
             }
             _ => {
                 let op = joint::arithmetic(expr, lookup_reg, line)?;
-                self.emit(Op::Arithmetic { dst, op })?;
+                if let Some(bits) = embed_lit {
+                    self.emit(Op::ArithmeticLiteral {
+                        dst,
+                        op,
+                        src: LIT_SENTINEL,
+                        bits,
+                    })?;
+                } else {
+                    self.emit(Op::Arithmetic { dst, op })?;
+                }
             }
         }
 

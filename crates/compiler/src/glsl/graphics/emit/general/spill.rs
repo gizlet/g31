@@ -93,10 +93,12 @@ impl GenEmitter<'_> {
                     .then_some((r, node))
             })
             .max_by_key(|&(_, node)| {
-                (
-                    spills.next_use(node, self.rem_uses[node]),
-                    spills.offset(node).is_some(),
-                )
+                let next = spills.next_use(node, self.rem_uses[node]);
+                let clean = spills.offset(node).is_some();
+                // Evicting an already-spilled value saves a TL store (1 fill vs
+                // 1 store + 1 fill), so prefer clean victims unless needed much sooner.
+                let score = if clean { next.saturating_add(64) } else { next };
+                (score, clean)
             })
             .ok_or(error(line, "all fragment registers pinned"))?;
         if spills.offset(node).is_none() {
@@ -130,19 +132,24 @@ impl Tree {
     // throughout the gap, offsetting that operand. Bound both movement and
     // per-input fanout so work stays linear in the size of the SSA graph.
     fn sink(trees: &[Self], schedule: &mut [usize]) {
-        const DISTANCE: usize = 64;
+        const DISTANCE: usize = 256;
         let mut pos = vec![0; trees.len()];
         for (i, &id) in schedule.iter().enumerate() {
             pos[id] = i;
         }
-        for _ in 0..2 {
+        for _ in 0..4 {
+            let mut moved = false;
             for i in (0..schedule.len()).rev() {
                 let tree = &trees[schedule[i]];
                 let Some(first_use) = tree.users.iter().map(|&u| pos[u]).min() else {
                     continue;
                 };
                 debug_assert!(first_use > i);
-                let mut to = (first_use - 1).min(i + DISTANCE);
+                let mut to = if tree.inputs.is_empty() {
+                    first_use - 1
+                } else {
+                    (first_use - 1).min(i + DISTANCE)
+                };
                 // The second earliest last use marks the first point where
                 // two inputs would outlive their previous consumers.
                 let mut earliest = to;
@@ -164,7 +171,11 @@ impl Tree {
                     for j in i..=to {
                         pos[schedule[j]] = j;
                     }
+                    moved = true;
                 }
+            }
+            if !moved {
+                break;
             }
         }
     }
