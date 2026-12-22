@@ -189,7 +189,9 @@ fn four_sample_two_unit_waves_hoist_next_coords_before_wait() {
             fragOut = vec4(c.rgb * 0.25, 1.0);\n\
         }";
 
-    // General FP32 path (used by Vulkan SPIR-V): 6 clauses, narrow regs, LD_VAR preload.
+    // General FP32 path (used by Vulkan SPIR-V): 6 clauses, narrow regs, LD_VAR
+    // preload, serialized 1-per-wave across 2-tap-per-unit textures so only one
+    // tile footprint occupies Mali-G31's 16 KB L1 texture cache at a time.
     let mut gvs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
     let mut gfs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
     gvs.enable_fast_opt();
@@ -200,8 +202,7 @@ fn four_sample_two_unit_waves_hoist_next_coords_before_wait() {
         general_prog.fragment_config().message_preload,
         FragmentConfig::ld_var(0, false, 2)
     );
-    // Clause-header count: 4 TEX + ATEST + BLEND = 6 clauses, with wave-1 UV2
-    // hoisted into clause 1 (before the wave-0 wait).
+    // Clause-header count: 4 TEX + ATEST + BLEND = 6 clauses.
     let count_clauses = |p: &Program| -> usize {
         p.code()[p.fragment_entry()..p.fragment_end()]
             .as_chunks::<16>()

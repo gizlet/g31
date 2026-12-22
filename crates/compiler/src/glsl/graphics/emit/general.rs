@@ -2042,7 +2042,11 @@ impl<'a> GenEmitter<'a> {
                         batch_len += 1;
                     }
                 }
-                if batch_len < 2 {
+                // On 2-tap-per-unit multi-unit waves (e.g. 2+2 trilinear sampling
+                // across two large textures), serialize one lookup per wave so only
+                // one texture's 16x16 tile footprint occupies Mali-G31's 16 KB L1
+                // texture cache at a time across concurrent warps.
+                if batch_len < 2 || (split_by_unit && batch_len == 2) {
                     return Ok(());
                 }
                 let n = this.shader.nodes.len();
@@ -2081,48 +2085,14 @@ impl<'a> GenEmitter<'a> {
                 };
                 // For 4-tap-per-unit waves (e.g. 4+4 `tex_compressed`), keep
                 // paired coordinate materialization (`chunks(2)`) so integer/UV
-                // arithmetic dual-issues. For 2-tap-per-unit waves (e.g. 2+2
-                // `tex_bw`), fire the first lookup immediately and hide the next
-                // wave's first coordinate pair inside the second lookup's clause
-                // whenever ample free registers remain.
+                // arithmetic dual-issues.
                 let paired = split_by_unit && !this.wide_regs && batch_len > 2;
-                let hoist_next = split_by_unit && !this.wide_regs && batch_len == 2 && start_k == 0;
-                for (gi, group) in batch[..batch_len]
-                    .chunks(if paired { 2 } else { 1 })
-                    .enumerate()
-                {
+                for group in batch[..batch_len].chunks(if paired { 2 } else { 1 }) {
                     for &k in group {
                         if this.lookup_done[k] {
                             continue;
                         }
                         materialize_sources(this, k)?;
-                    }
-                    if hoist_next && gi + 1 == batch_len {
-                        let free_regs = this
-                            .pool()
-                            .iter()
-                            .filter(|&&r| {
-                                this.owner[usize::from(r)].is_none()
-                                    && (this.reserved_mask & (1u64 << r)) == 0
-                            })
-                            .count();
-                        if free_regs >= 12
-                            && let Some(next_k) =
-                                need_lookup.iter().enumerate().find_map(|(other, &want)| {
-                                    (want
-                                        && !this.lookup_done[other]
-                                        && !batch[..batch_len].contains(&other)
-                                        && matches!(
-                                            this.shader.lookups[other].kind,
-                                            lookups::LookupKind::Sample2D
-                                        )
-                                        && !dep_lookup[this.shader.lookups[other].uv[0]]
-                                        && !dep_lookup[this.shader.lookups[other].uv[1]])
-                                        .then_some(other)
-                                })
-                        {
-                            materialize_sources(this, next_k)?;
-                        }
                     }
                     for &k in group {
                         if !this.lookup_done[k] {
