@@ -475,7 +475,98 @@ pub(super) fn detect_affine_pos2d_with(
     })
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
+enum FastPushOp {
+    CopyRun { dst: u8, src: u16, len: u8 },
+    F16Pair { dst: u8, lo: u16, hi: u16 },
+    F16ConstHi { dst: u8, lo: u16, hi: u16 },
+    UbufLo { dst: u8 },
+    UbufHi { dst: u8 },
+    Literal { dst: u8, bits: u32 },
+    Viewport { dst: u8, axis: u8 },
+}
+
+fn compile_fast_push(slots: &[Push], words: usize) -> Option<(Vec<FastPushOp>, u8)> {
+    let padded = slots.len().next_multiple_of(2);
+    if padded > 64 {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(slots.len().min(16));
+    for (i, s) in slots.iter().enumerate() {
+        let dst = i as u8;
+        match *s {
+            Push::Uniform(u) => {
+                if usize::from(u) >= words {
+                    return None;
+                }
+                if let Some(FastPushOp::CopyRun {
+                    dst: prev_dst,
+                    src,
+                    len,
+                }) = ops.last_mut()
+                    && usize::from(*prev_dst) + usize::from(*len) == i
+                    && src.checked_add(u16::from(*len)) == Some(u)
+                    && *len < 64
+                {
+                    *len += 1;
+                } else {
+                    ops.push(FastPushOp::CopyRun {
+                        dst,
+                        src: u,
+                        len: 1,
+                    });
+                }
+            }
+            Push::UniformF16Pair(lo, hi) => {
+                if usize::from(lo) >= words || usize::from(hi) >= words {
+                    return None;
+                }
+                ops.push(FastPushOp::F16Pair { dst, lo, hi });
+            }
+            Push::UniformF16ConstHi(lo, hi) => {
+                if usize::from(lo) >= words {
+                    return None;
+                }
+                ops.push(FastPushOp::F16ConstHi { dst, lo, hi });
+            }
+            Push::UniformBufferLo => ops.push(FastPushOp::UbufLo { dst }),
+            Push::UniformBufferHi => ops.push(FastPushOp::UbufHi { dst }),
+            Push::FragCoordYScale => ops.push(FastPushOp::Literal {
+                dst,
+                bits: 1.0f32.to_bits(),
+            }),
+            Push::FragCoordYBias | Push::Depth => ops.push(FastPushOp::Literal {
+                dst,
+                bits: 0.5f32.to_bits(),
+            }),
+            Push::Literal(bits) => ops.push(FastPushOp::Literal { dst, bits }),
+            Push::Viewport(axis) => {
+                if usize::from(axis) >= 2 {
+                    return None;
+                }
+                ops.push(FastPushOp::Viewport { dst, axis });
+            }
+            Push::AlphaReference
+            | Push::Block(_)
+            | Push::PrimitiveId
+            | Push::InstanceId
+            | Push::TexelCount
+            | Push::TexelExtent
+            | Push::FlatInteger
+            | Push::FlatInstance(_)
+            | Push::Draw(_) => return None,
+        }
+    }
+    if padded > slots.len() {
+        ops.push(FastPushOp::Literal {
+            dst: slots.len() as u8,
+            bits: 0,
+        });
+    }
+    Some((ops, padded as u8))
+}
+
+#[derive(Clone, Debug, Default)]
 struct PushFlags {
     uses_uniform_buffer: bool,
     reads_primitive_id: bool,
@@ -483,10 +574,12 @@ struct PushFlags {
     buffer_sampler: bool,
     extent_slot: Option<u8>,
     draw_slots: [Option<u8>; 3],
+    vertex_fast: Option<(Vec<FastPushOp>, u8)>,
+    fragment_fast: Option<(Vec<FastPushOp>, u8)>,
 }
 
 impl PushFlags {
-    fn from_pushes(vertex_push: &[Push], fragment_push: &[Push]) -> Self {
+    fn from_pushes(vertex_push: &[Push], fragment_push: &[Push], words: usize) -> Self {
         Self {
             uses_uniform_buffer: vertex_push.contains(&Push::UniformBufferLo)
                 || fragment_push.contains(&Push::UniformBufferLo),
@@ -508,6 +601,8 @@ impl PushFlags {
                     .position(|slot| *slot == Push::Draw(i as u8))
                     .map(|j| j as u8)
             }),
+            vertex_fast: compile_fast_push(vertex_push, words),
+            fragment_fast: compile_fast_push(fragment_push, words),
         }
     }
 }
@@ -748,7 +843,8 @@ impl Program {
     /// Whether either stage loads uniforms from the draw's uniform buffer (`LOAD.i32`/`LOAD.i128`).
     #[inline]
     fn refresh_push_flags(&mut self) {
-        self.push_flags = PushFlags::from_pushes(&self.vertex_push, &self.fragment_push);
+        self.push_flags =
+            PushFlags::from_pushes(&self.vertex_push, &self.fragment_push, self.words);
     }
 
     pub fn uses_uniform_buffer(&self) -> bool {
@@ -1179,22 +1275,9 @@ impl Program {
     }
 
     pub fn has_fast_push(&self) -> bool {
-        let ok = |s: &Push| {
-            matches!(
-                s,
-                Push::Uniform(_)
-                    | Push::UniformF16Pair(_, _)
-                    | Push::UniformF16ConstHi(_, _)
-                    | Push::UniformBufferLo
-                    | Push::UniformBufferHi
-                    | Push::FragCoordYScale
-                    | Push::FragCoordYBias
-                    | Push::Literal(_)
-                    | Push::Viewport(_)
-                    | Push::Depth
-            )
-        };
-        !self.vertex_only() && self.vertex_push.iter().all(ok) && self.fragment_push.iter().all(ok)
+        !self.vertex_only()
+            && self.push_flags.vertex_fast.is_some()
+            && self.push_flags.fragment_fast.is_some()
     }
 
     /// Zero-allocation uniform push resolution into a caller-supplied 64-word
@@ -1222,8 +1305,48 @@ impl Program {
         if self.vertex_only() || values.len() != self.words {
             return Err(error(1, "uniform data size mismatch"));
         }
-        if viewport.iter().any(|n| !(1..=65536).contains(n)) {
+        if viewport[0] == 0 || viewport[0] > 65536 || viewport[1] == 0 || viewport[1] > 65536 {
             return Err(error(1, "invalid viewport"));
+        }
+        let fast = match stage {
+            Stage::Vertex => self.push_flags.vertex_fast.as_ref(),
+            Stage::Fragment => self.push_flags.fragment_fast.as_ref(),
+        };
+        if let Some((ops, padded)) = fast {
+            for &op in ops {
+                match op {
+                    FastPushOp::CopyRun { dst, src, len } => {
+                        let d = usize::from(dst);
+                        let s = usize::from(src);
+                        let n = usize::from(len);
+                        for (o, &v) in out[d..d + n].iter_mut().zip(&values[s..s + n]) {
+                            *o = v.to_bits();
+                        }
+                    }
+                    FastPushOp::F16Pair { dst, lo, hi } => {
+                        out[usize::from(dst)] =
+                            pack_v2f16(values[usize::from(lo)], values[usize::from(hi)]);
+                    }
+                    FastPushOp::F16ConstHi { dst, lo, hi } => {
+                        out[usize::from(dst)] =
+                            u32::from(f32_to_f16(values[usize::from(lo)])) | (u32::from(hi) << 16);
+                    }
+                    FastPushOp::UbufLo { dst } => {
+                        out[usize::from(dst)] = ubuf_va as u32;
+                    }
+                    FastPushOp::UbufHi { dst } => {
+                        out[usize::from(dst)] = (ubuf_va >> 32) as u32;
+                    }
+                    FastPushOp::Literal { dst, bits } => {
+                        out[usize::from(dst)] = bits;
+                    }
+                    FastPushOp::Viewport { dst, axis } => {
+                        out[usize::from(dst)] =
+                            (viewport[usize::from(axis)] as f32 * 0.5).to_bits();
+                    }
+                }
+            }
+            return Ok(usize::from(*padded));
         }
         let slots = match stage {
             Stage::Vertex => &self.vertex_push,
@@ -3221,7 +3344,7 @@ fn link_bound(
     } else {
         None
     };
-    let push_flags = PushFlags::from_pushes(&vs.push, &fs.push);
+    let push_flags = PushFlags::from_pushes(&vs.push, &fs.push, words);
     Ok(Program {
         code,
         depth_restore: false,
@@ -3597,5 +3720,47 @@ mod embedded_tests {
         assert_eq!(out[0], pack_v2f16(0.5, 0.5));
         assert_eq!(out[1], pack_v2f16(0.5, 1.0));
         assert_eq!(out[2], pack_v2f16(0.25, 0.0));
+    }
+
+    #[test]
+    fn fast_push_coalesces_runs_and_rejects_unsupported_slots() {
+        let slots = [
+            Push::Uniform(2),
+            Push::Uniform(3),
+            Push::Uniform(4),
+            Push::Uniform(1),
+            Push::UniformF16Pair(0, 5),
+            Push::UniformF16ConstHi(2, 0x3c00),
+            Push::UniformBufferLo,
+            Push::UniformBufferHi,
+            Push::Viewport(0),
+            Push::Literal(0x1234_5678),
+            Push::FragCoordYScale,
+        ];
+        let (ops, padded) = compile_fast_push(&slots, 6).expect("expected fast push plan");
+        assert_eq!(padded, 12);
+        assert!(matches!(
+            ops[0],
+            FastPushOp::CopyRun {
+                dst: 0,
+                src: 2,
+                len: 3
+            }
+        ));
+        assert!(matches!(
+            ops[1],
+            FastPushOp::CopyRun {
+                dst: 3,
+                src: 1,
+                len: 1
+            }
+        ));
+        assert!(matches!(
+            ops.last(),
+            Some(FastPushOp::Literal { dst: 11, bits: 0 })
+        ));
+        assert!(compile_fast_push(&[Push::Uniform(6)], 6).is_none());
+        assert!(compile_fast_push(&[Push::PrimitiveId], 6).is_none());
+        assert!(compile_fast_push(&[Push::Viewport(2)], 6).is_none());
     }
 }

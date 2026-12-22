@@ -185,6 +185,58 @@ pub(super) fn pass_tile_bounds(
     let w = size[0] as i32;
     let h = size[1] as i32;
     let full = [0, 0, w, h];
+    if packets.len() >= 2
+        && let Some(rs) = precomputed
+    {
+        for (idx, packet) in packets.iter().enumerate() {
+            let state = &rs[idx];
+            let sc = state.scissor.unwrap_or(full);
+            let (cx0, cy0, cx1, cy1) = if state.primitive == g31_linux::Primitive::Triangles {
+                let vp = state.viewport.unwrap_or(full);
+                (
+                    vp[0].max(sc[0]).max(0),
+                    vp[1].max(sc[1]).max(0),
+                    vp[0]
+                        .saturating_add(vp[2])
+                        .min(sc[0].saturating_add(sc[2]))
+                        .min(w),
+                    vp[1]
+                        .saturating_add(vp[3])
+                        .min(sc[1].saturating_add(sc[3]))
+                        .min(h),
+                )
+            } else {
+                (
+                    sc[0].max(0),
+                    sc[1].max(0),
+                    sc[0].saturating_add(sc[2]).min(w),
+                    sc[1].saturating_add(sc[3]).min(h),
+                )
+            };
+            if cx0 <= 0 && cy0 <= 0 && cx1 >= w && cy1 >= h {
+                let prog = &packet.state.program;
+                let can_bound = state.primitive == g31_linux::Primitive::Triangles
+                    && packet.indexed.is_none()
+                    && packet.generated.is_none()
+                    && if let Some(gm) = &packet.general_mesh {
+                        (prog.direct_clip_xy() && gm.mesh.xyuv_bounds().is_some())
+                            || (gm.mesh.triangles() <= 128
+                                && (prog.affine_pos2d().is_some()
+                                    || prog.linear_pos3d().is_some()
+                                    || prog.tile_position().is_some()))
+                    } else {
+                        packet.vertices.len() <= 128
+                            && (prog.direct_clip_xy()
+                                || prog.affine_pos2d().is_some()
+                                || prog.linear_pos3d().is_some()
+                                || prog.tile_position().is_some())
+                    };
+                if !can_bound {
+                    return None;
+                }
+            }
+        }
+    }
     let mut ux0 = i32::MAX;
     let mut uy0 = i32::MAX;
     let mut ux1 = i32::MIN;
@@ -506,6 +558,7 @@ pub(super) struct Commands<'a> {
     pub mrt: Vec<MrtOp<'a>>,
 }
 impl Layout {
+    #[inline]
     pub(super) fn raster(
         &self,
         packet: &Packet,
@@ -592,7 +645,33 @@ impl Layout {
         }
         Ok(out)
     }
+}
 
+#[derive(Clone, Copy)]
+pub(super) enum ImageList<'a> {
+    Slice(&'a [Option<Prepared>]),
+    Unique(&'a [Prepared], &'a [Option<usize>]),
+}
+
+impl<'a> ImageList<'a> {
+    #[inline]
+    fn len(self) -> usize {
+        match self {
+            Self::Slice(s) => s.len(),
+            Self::Unique(_, m) => m.len(),
+        }
+    }
+
+    #[inline]
+    fn get(self, idx: usize) -> Option<&'a g31_linux::SampledImage> {
+        match self {
+            Self::Slice(s) => s[idx].as_ref().map(|t| &t.image),
+            Self::Unique(items, m) => m[idx].map(|i| &items[i].image),
+        }
+    }
+}
+
+impl Layout {
     /// Optional fullscreen preload quads prepended before user draws (and
     /// inline scissored/masked clear quads interleaved at their packet index)
     /// so `ColorLoad::Keep`, depth-restore, and mid-pass clear passes stay packed.
@@ -603,7 +682,7 @@ impl Layout {
         samples: u32,
         packets: &'a [Packet],
         clear_ops: &'a [PreparedClear],
-        images: &'a [Option<Prepared>],
+        images: ImageList<'a>,
         precomputed: Option<&[g31_linux::RasterState]>,
         preload: Preload<'a>,
         f: impl FnOnce(&[g31_linux::ListDraw<'a>], bool) -> Result<Option<T>>,
@@ -725,7 +804,8 @@ impl Layout {
             Some(g31_linux::clear_quad_program().map_err(|_| INVALID_OPERATION)?)
         };
         let mut clear_cursor = 0usize;
-        for (idx, (packet, image)) in packets.iter().zip(images).enumerate() {
+        for (idx, packet) in packets.iter().enumerate() {
+            let image = images.get(idx);
             while let Some(c) = clear_ops.get(clear_cursor) {
                 if c.index != idx {
                     break;
@@ -754,7 +834,7 @@ impl Layout {
                     mesh: &gm.mesh,
                     program: &packet.state.program,
                     uniforms: &packet.state.values,
-                    texture: image.as_ref().map(|t| &t.image),
+                    texture: image,
                     state,
                 });
                 continue;
@@ -782,7 +862,7 @@ impl Layout {
             push_draw!(g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
                 program: &packet.state.program,
                 uniforms: &packet.state.values,
-                texture: image.as_ref().map(|t| &t.image),
+                texture: image,
                 state,
                 per_instance: packet.per_instance,
                 points: &packet.vertices,
@@ -838,7 +918,7 @@ impl Layout {
             samples,
             packets,
             clear_ops,
-            images,
+            ImageList::Slice(images),
             precomputed,
             preload,
             |draws, attached| {
@@ -949,13 +1029,13 @@ impl Layout {
                             draw,
                             source,
                             triangle,
-                            blend: &packet.blends,
+                            blend: packet.blends(),
                             masks: packet.raster.masks(),
                         });
                     } else if multi {
                         mrt.push(MrtOp::Draw {
                             draw,
-                            blend: &packet.blends,
+                            blend: packet.blends(),
                             masks: packet.raster.masks(),
                         })
                     } else {

@@ -44,7 +44,9 @@ pub use g31_bifrost::word::Program as ImageWord;
 pub use gather::VertexGather;
 pub use image::VectorKernel;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
-pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge};
+pub use memory::{
+    Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge, UploadRing,
+};
 pub use records::robust::RobustProgram;
 pub use submit::{
     Fence, RetireWaitGuard, Stage, Status, StreamPermit, SubmittedHook, set_submitted_hook,
@@ -56,7 +58,7 @@ pub use triangle::batch::{
     MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedFastSubmit,
     PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
     clear_quad_program, color_preload_program, depth_only_restore_program, depth_restore_program,
-    is_packable_draw, is_packable_program,
+    is_packable_draw, is_packable_draw_state, is_packable_program,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{

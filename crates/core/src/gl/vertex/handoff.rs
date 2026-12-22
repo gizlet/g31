@@ -649,15 +649,22 @@ enum PreparedReads {
     Empty,
     One(Option<super::super::texture::Prepared>),
     Many(Vec<Option<super::super::texture::Prepared>>),
+    Unique {
+        items: Vec<super::super::texture::Prepared>,
+        map: Vec<Option<usize>>,
+    },
 }
 
 impl PreparedReads {
     #[inline]
-    fn as_slice(&self) -> &[Option<super::super::texture::Prepared>] {
+    fn as_list(&self) -> stream::ImageList<'_> {
         match self {
-            Self::Empty => &[],
-            Self::One(item) => std::slice::from_ref(item),
-            Self::Many(v) => v.as_slice(),
+            Self::Empty => stream::ImageList::Slice(&[]),
+            Self::One(item) => stream::ImageList::Slice(std::slice::from_ref(item)),
+            Self::Many(v) => stream::ImageList::Slice(v.as_slice()),
+            Self::Unique { items, map } => {
+                stream::ImageList::Unique(items.as_slice(), map.as_slice())
+            }
         }
     }
 }
@@ -692,6 +699,7 @@ struct FboWork {
     worker_slot: Arc<WorkerSlot>,
     done: gpu_draw::Completion,
     lane: usize,
+    pending_cost: usize,
     ioctl_seq: u64,
 }
 
@@ -850,7 +858,7 @@ static FAST_STREAK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 #[inline]
 fn record_fast_streak_hit() {
     let cur = FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed);
-    if cur < 4 {
+    if cur < 36 {
         FAST_STREAK.store(cur + 1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -864,21 +872,28 @@ fn reset_fast_streak() {
 
 #[inline]
 fn fast_streak_active() -> bool {
-    FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed) >= 2
+    FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed) >= 32
 }
 
 #[inline]
-fn pin_gl_main_off_irq_cpu() {
+fn sync_gl_main_affinity(fast_streak: bool) {
     std::thread_local! {
-        static PINNED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static PINNED_NON_IRQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
-    if PINNED.with(|p| !p.replace(true)) {
-        let allowed = initial_allowed_cpus();
-        let non_irq = non_irq_cpus(&allowed);
-        if non_irq.len() < allowed.len() {
+    let was_pinned = PINNED_NON_IRQ.with(|p| p.get());
+    if fast_streak == was_pinned {
+        return;
+    }
+    let allowed = initial_allowed_cpus();
+    let non_irq = non_irq_cpus(&allowed);
+    if non_irq.len() < allowed.len() {
+        if fast_streak {
             set_thread_affinity(&non_irq);
+        } else {
+            set_thread_affinity(&allowed);
         }
     }
+    PINNED_NON_IRQ.with(|p| p.set(fast_streak));
 }
 
 #[cfg(target_os = "linux")]
@@ -1011,7 +1026,7 @@ fn take_pending_buf() -> Vec<Packet> {
 
 fn put_pending_buf(mut v: Vec<Packet>) {
     v.clear();
-    if v.capacity() > 0 && v.capacity() <= 128 {
+    if v.capacity() > 0 && v.capacity() <= 256 {
         let mut pool = PENDING_POOL.lock().unwrap_or_else(|e| e.into_inner());
         if pool.len() < 8 {
             pool.push(v);
@@ -1019,12 +1034,23 @@ fn put_pending_buf(mut v: Vec<Packet>) {
     }
 }
 
+std::thread_local! {
+    static TLS_RASTERS_POOL: std::cell::RefCell<Vec<Vec<g31_linux::RasterState>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 fn take_rasters_buf(needed: usize) -> Option<Vec<g31_linux::RasterState>> {
-    let mut v = RASTERS_POOL
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .pop()
-        .unwrap_or_default();
+    let mut v = TLS_RASTERS_POOL
+        .try_with(|cell| cell.borrow_mut().pop())
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| {
+            RASTERS_POOL
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .pop()
+                .unwrap_or_default()
+        });
     v.clear();
     if v.capacity() < needed && v.try_reserve_exact(needed).is_err() {
         return None;
@@ -1035,17 +1061,38 @@ fn take_rasters_buf(needed: usize) -> Option<Vec<g31_linux::RasterState>> {
 fn put_rasters_buf(mut v: Vec<g31_linux::RasterState>) {
     v.clear();
     if v.capacity() > 0 && v.capacity() <= 256 {
-        let mut pool = RASTERS_POOL.lock().unwrap_or_else(|e| e.into_inner());
-        if pool.len() < 8 {
-            pool.push(v);
+        let kept = TLS_RASTERS_POOL
+            .try_with(|cell| {
+                let mut tls = cell.borrow_mut();
+                if tls.len() < 4 {
+                    tls.push(std::mem::take(&mut v));
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+        if !kept && v.capacity() > 0 {
+            let mut pool = RASTERS_POOL.lock().unwrap_or_else(|e| e.into_inner());
+            if pool.len() < 8 {
+                pool.push(v);
+            }
         }
     }
 }
 
 pub(super) fn offload_drop(pending: Vec<Packet>) {
     if let Some(workers) = fbo_workers() {
-        let tx = &workers[3];
-        let _ = tx.send(WorkerMsg::DropPackets(pending));
+        let mut best_lane = 0usize;
+        let mut best_load = LANE_PENDING_DRAWS[0].load(std::sync::atomic::Ordering::Relaxed);
+        for cand in [2usize, 3] {
+            let load = LANE_PENDING_DRAWS[cand].load(std::sync::atomic::Ordering::Relaxed);
+            if load < best_load {
+                best_load = load;
+                best_lane = cand;
+            }
+        }
+        let _ = workers[best_lane].send(WorkerMsg::DropPackets(pending));
     }
 }
 
@@ -1407,7 +1454,7 @@ fn prepare_fbo_work(
             work.dst.samples,
             &work.pending,
             &prepared_clears,
-            images.as_slice(),
+            images.as_list(),
             Some(&work.rasters),
             stream::Preload {
                 color_geometry: copy_geometry.as_ref(),
@@ -1558,14 +1605,16 @@ fn finish_fast_fbo_work(
                 .unwrap_or_else(|e| e.into_inner());
             for (src_slot, bufs, ids) in pending_reads {
                 let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
+                if retired_ok == Some(false) {
+                    return Err(std::io::Error::other("deferred fbo read producer failed"));
+                }
                 if let Some(leases) = taken {
                     owned.extend(leases);
-                } else if retired_ok == Some(true) {
-                    for buf in bufs {
+                }
+                for buf in bufs {
+                    if !owned.iter().any(|w| w.owns(&buf)) {
                         owned.push(buf.begin_image_write(None)?);
                     }
-                } else {
-                    return Err(std::io::Error::other("deferred fbo read lease unavailable"));
                 }
             }
         }
@@ -1630,6 +1679,8 @@ fn complete_fbo_work(
                 held_slot,
                 worker_slot,
                 done,
+                lane,
+                pending_cost,
                 ..
             } = work;
             let slot_cb = write_slot;
@@ -1650,6 +1701,7 @@ fn complete_fbo_work(
             });
             put_pending_buf(pending);
             put_rasters_buf(rasters);
+            release_lane_load(lane, pending_cost);
         }
         Err(()) => {
             let FboWork {
@@ -1659,6 +1711,8 @@ fn complete_fbo_work(
                 held_slot,
                 worker_slot,
                 done,
+                lane,
+                pending_cost,
                 ..
             } = work;
             release_write_slot(&write_slot, false);
@@ -1669,6 +1723,7 @@ fn complete_fbo_work(
             done.complete(false);
             put_pending_buf(pending);
             put_rasters_buf(rasters);
+            release_lane_load(lane, pending_cost);
         }
     }
 }
@@ -1784,7 +1839,12 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                         }
                     }
                 } else {
-                    match recv_ioctl_msg(&rx, can_spin, recently_active, None) {
+                    match recv_ioctl_msg(
+                        &rx,
+                        can_spin && fast_streak_active(),
+                        recently_active,
+                        None,
+                    ) {
                         Ok(msg) => {
                             let seq = match &msg {
                                 IoctlMsg::Fast { seq, .. }
@@ -1810,6 +1870,37 @@ fn ioctl_worker() -> Option<&'static std::sync::mpsc::Sender<IoctlMsg>> {
     WORKER.get_or_init(spawn_ioctl_worker).as_ref()
 }
 
+static LANE_PENDING_DRAWS: [std::sync::atomic::AtomicUsize; 4] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; 4];
+
+#[inline]
+fn pick_least_loaded_lane() -> usize {
+    const CANDIDATES: [usize; 3] = [0, 2, 3];
+    let mut best_lane = CANDIDATES[0];
+    let mut best_load = LANE_PENDING_DRAWS[best_lane].load(std::sync::atomic::Ordering::Relaxed);
+    if best_load == 0 {
+        return best_lane;
+    }
+    for &cand in &CANDIDATES[1..] {
+        let load = LANE_PENDING_DRAWS[cand].load(std::sync::atomic::Ordering::Relaxed);
+        if load < best_load {
+            best_load = load;
+            best_lane = cand;
+            if load == 0 {
+                break;
+            }
+        }
+    }
+    best_lane
+}
+
+#[inline]
+fn release_lane_load(lane: usize, cost: usize) {
+    if cost != 0 && lane < LANE_PENDING_DRAWS.len() {
+        LANE_PENDING_DRAWS[lane].fetch_sub(cost, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
     if is_direct_multi_tex_blit(&work) {
         let Some(ioctl_tx) = ioctl_worker() else {
@@ -1828,26 +1919,40 @@ fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
     let Some(workers) = fbo_workers() else {
         return Err(work);
     };
-    let fast_eligible = may_use_fast_pass(&work);
-    let (ioctl_tx, seq) = if fast_eligible {
+    // Only engage the 2-hop `w1 -> g31-ioctl` pipeline on sustained pure
+    // `fast_pass` streams (`fast_streak_active()`). Mixed 3D/post-fx workloads
+    // dynamically balance every direct and continuation-launched pass across
+    // unpinned lanes `[0, 2, 3]` by live pending draw cost, preventing heavy
+    // passes from stacking onto one worker thread while keeping lane 1 asleep.
+    let fast_eligible = may_use_fast_pass(&work) && fast_streak_active();
+    let (ioctl_tx, seq, pending_cost) = if fast_eligible {
         let Some(tx) = ioctl_worker() else {
             return Err(work);
         };
         let s = NEXT_FBO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        (Some(tx), s)
+        (Some(tx), s, 0usize)
     } else {
-        (None, u64::MAX)
+        let lane = pick_least_loaded_lane();
+        let cost = work.pending.len().saturating_add(8);
+        work.lane = lane;
+        LANE_PENDING_DRAWS[lane].fetch_add(cost, std::sync::atomic::Ordering::Relaxed);
+        (None, u64::MAX, cost)
     };
+    work.pending_cost = pending_cost;
     work.ioctl_seq = seq;
     let lane = work.lane;
     match workers[lane].send(WorkerMsg::Submit(work)) {
         Ok(()) => Ok(()),
         Err(e) => {
+            release_lane_load(lane, pending_cost);
             if let Some(tx) = ioctl_tx {
                 let _ = tx.send(IoctlMsg::Skip { seq });
             }
             match e.0 {
-                WorkerMsg::Submit(w) => Err(w),
+                WorkerMsg::Submit(mut w) => {
+                    w.pending_cost = 0;
+                    Err(w)
+                }
                 _ => unreachable!(),
             }
         }
@@ -1884,20 +1989,23 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
             .map_err(|_| ())?;
         PreparedReads::One(prep)
     } else {
-        let mut vec: Vec<Option<super::super::texture::Prepared>> = Vec::new();
-        if vec.try_reserve_exact(work.pending.len()).is_err() {
+        let mut items: Vec<super::super::texture::Prepared> = Vec::new();
+        let mut map: Vec<Option<usize>> = Vec::new();
+        if map.try_reserve_exact(work.pending.len()).is_err() {
             return Err(());
         }
-        let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
+        let mut recent: [Option<(&super::super::texture::Sample, usize)>; 16] = [None; 16];
+        let mut recent_next = 0usize;
         for packet in &work.pending {
             if packet.state.second_texture.is_none()
                 && packet.state.extra_textures.is_empty()
                 && let Some(s) = packet.state.texture.as_ref()
-                && let Some((prev_s, prev_idx)) = last_single
-                && s.same_single_key(prev_s)
-                && let Some(prev_prep) = vec[prev_idx].as_ref()
+                && let Some(idx) = recent
+                    .iter()
+                    .flatten()
+                    .find_map(|&(prev_s, idx)| s.same_single_key(prev_s).then_some(idx))
             {
-                vec.push(Some(prev_prep.clone_in_pass()));
+                map.push(Some(idx));
                 continue;
             }
             let prep = packet
@@ -1915,16 +2023,22 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                 })
                 .transpose()
                 .map_err(|_| ())?;
-            if packet.state.second_texture.is_none()
-                && packet.state.extra_textures.is_empty()
-                && let Some(s) = packet.state.texture.as_ref()
-                && prep.is_some()
-            {
-                last_single = Some((s, vec.len()));
+            if let Some(p) = prep {
+                let idx = items.len();
+                items.push(p);
+                if packet.state.second_texture.is_none()
+                    && packet.state.extra_textures.is_empty()
+                    && let Some(s) = packet.state.texture.as_ref()
+                {
+                    recent[recent_next] = Some((s, idx));
+                    recent_next = (recent_next + 1) & 15;
+                }
+                map.push(Some(idx));
+            } else {
+                map.push(None);
             }
-            vec.push(prep);
         }
-        PreparedReads::Many(vec)
+        PreparedReads::Unique { items, map }
     };
     let ds = if work.elide_zs {
         None
@@ -2093,14 +2207,16 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                 .unwrap_or_else(|e| e.into_inner());
             for (src_slot, bufs, ids) in pending_reads {
                 let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
+                if retired_ok == Some(false) {
+                    return Err(std::io::Error::other("deferred fbo read producer failed"));
+                }
                 if let Some(leases) = taken {
                     owned.extend(leases);
-                } else if retired_ok == Some(true) {
-                    for buf in bufs {
+                }
+                for buf in bufs {
+                    if !owned.iter().any(|w| w.owns(&buf)) {
                         owned.push(buf.begin_image_write(None)?);
                     }
-                } else {
-                    return Err(std::io::Error::other("deferred fbo read lease unavailable"));
                 }
             }
         }
@@ -2141,7 +2257,7 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
             work.dst.samples,
             &work.pending,
             &prepared_clears,
-            images.as_slice(),
+            images.as_list(),
             Some(&work.rasters),
             stream::Preload {
                 color_geometry: copy_geometry.as_ref(),
@@ -2168,10 +2284,19 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                         deferred_owned,
                         opts,
                     ) {
-                        Ok(Some(fence)) => return Ok(Some(Ok(fence))),
-                        Ok(None) => {}
+                        Ok(Some(fence)) => {
+                            if may_use_fast_pass(work) {
+                                record_fast_streak_hit();
+                            } else {
+                                reset_fast_streak();
+                            }
+                            return Ok(Some(Ok(fence)));
+                        }
+                        Ok(None) => reset_fast_streak(),
                         Err(e) => return Ok(Some(Err(e))),
                     }
+                } else {
+                    reset_fast_streak();
                 }
                 let Some(batch) = g31_linux::PreparedLists::prepare_draws(
                     work.dst.size,
@@ -2417,14 +2542,16 @@ fn execute_mrt_work(
                 .unwrap_or_else(|e| e.into_inner());
             for (src_slot, bufs, ids) in pending_reads {
                 let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
+                if retired_ok == Some(false) {
+                    return Err(std::io::Error::other("deferred mrt read producer failed"));
+                }
                 if let Some(leases) = taken {
                     owned.extend(leases);
-                } else if retired_ok == Some(true) {
-                    for buf in bufs {
+                }
+                for buf in bufs {
+                    if !owned.iter().any(|w| w.owns(&buf)) {
                         owned.push(buf.begin_image_write(None)?);
                     }
-                } else {
-                    return Err(std::io::Error::other("deferred mrt read lease unavailable"));
                 }
             }
         }
@@ -2481,10 +2608,12 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            let allowed = initial_allowed_cpus();
-            let worker_cpus = non_irq_cpus(&allowed);
-            if worker_cpus.len() < allowed.len() {
-                set_thread_affinity(&worker_cpus);
+            if lane == 1 {
+                let allowed = initial_allowed_cpus();
+                let worker_cpus = non_irq_cpus(&allowed);
+                if worker_cpus.len() < allowed.len() {
+                    set_thread_affinity(&worker_cpus);
+                }
             }
             loop {
                 let msg = match rx.try_recv() {
@@ -2557,9 +2686,6 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     }
                     WorkerMsg::Submit(work) => {
                         let seq = work.ioctl_seq;
-                        if seq == u64::MAX {
-                            reset_fast_streak();
-                        }
                         if seq != u64::MAX
                             && let Some(ioctl_tx) = ioctl_worker()
                         {
@@ -3104,18 +3230,8 @@ impl Queue {
                 DeferRead::DeferredWriteOnly => {
                     if from_held {
                         !self.0[idx].extra_held.is_empty()
-                            && self.0[idx].extra_held.iter().all(|id| sampled.contains(id))
                     } else {
                         self.0[idx].deferred_write
-                            && self.0[idx].outputs.is_some_and(|o| {
-                                o.depth.is_none_or(|d| !sampled.contains(&d))
-                                    && (self.0[idx].extra_outputs.is_empty()
-                                        || (sampled.contains(&o.color)
-                                            && self.0[idx]
-                                                .extra_outputs
-                                                .iter()
-                                                .all(|id| sampled.contains(id))))
-                            })
                     }
                 }
             };
@@ -4161,11 +4277,6 @@ pub(in crate::gl) fn submit_switch(
     if msaa && !msaa_detachable(c, colors, depth) {
         return g31_abi::FRAME_DECLINED;
     }
-    // A four-sample pass always stores its depth planes.
-    let no_zs_use = release
-        && !msaa
-        && depth.is_some_and(|p| !p.buffer.is_imported())
-        && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
     let active_colors: usize = colors.iter().flatten().count();
     let multi_rt = colors[1..].iter().any(Option::is_some);
     let bad_color = active_colors == 0
@@ -4173,7 +4284,7 @@ pub(in crate::gl) fn submit_switch(
         || colors.iter().flatten().any(|p| {
             (p.samples != 0 && !msaa) || p.opaque() || p.bgra() || !valid_target(device, p)
         });
-    if bad_color || (!release && depth.is_some() && !c.inputs.reset_zs && !no_zs_use) {
+    if bad_color || (!release && depth.is_some() && !c.inputs.reset_zs) {
         return g31_abi::FRAME_DECLINED;
     }
     // Only the batch builder and the diagnostic fallback need the
@@ -4236,6 +4347,11 @@ pub(in crate::gl) fn submit_switch(
     } else {
         2
     };
+    // A four-sample pass always stores its depth planes.
+    let no_zs_use = release
+        && !msaa
+        && depth.is_some_and(|p| !p.buffer.is_imported())
+        && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
     let elide_zs = release && depth.is_some() && no_zs_use;
     let eff_pair = if release {
         local_outputs_all(c, device, colors, depth, elide_zs)
@@ -4520,18 +4636,13 @@ fn try_submit_offload(
         || c.inputs.pending.is_empty()
         || c.inputs.pending.len() + c.inputs.clears.len() > g31_linux::MAX_PACKED_DRAWS
         || !c.inputs.barriers.is_empty()
-        // Layered resolves and four-sample targets are built on this thread.
-        || c.inputs
-            .pending
-            .iter()
-            .any(|p| p.copy_rect.is_some() && !p.state.extra_textures.is_empty())
     {
         return None;
     }
     let is_small = c.inputs.pending.len() < 8;
     fbo_workers()?;
     ioctl_worker()?;
-    pin_gl_main_off_irq_cpu();
+    sync_gl_main_affinity(fast_streak_active());
     let dst = colors[0].as_ref()?;
     if dst.samples != 0
         || depth.is_some_and(|z| z.samples != 0)
@@ -4550,24 +4661,135 @@ fn try_submit_offload(
     // arguments and no recorded state changes in between.
     let keep_color = c.inputs.clear.is_none();
     let clears_touch_zs = c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0);
+    let device_id = device.id();
+    let (has_depth, has_stencil) = c.frames.aspects();
+    let attached = depth.is_some();
+    let pre_layout = stream::Layout {
+        multi: false,
+        flip_y: false,
+        attached,
+        has_depth,
+        has_stencil,
+        operations: 0,
+    };
+    let mut rasters = take_rasters_buf(c.inputs.pending.len())?;
     let mut any_uses_zs = false;
     let mut any_writes_zs_or_stencil = false;
+    let mut any_depth_bias = false;
+    let mut any_large_shader = false;
+    let mut all_frozen = next != 0;
+    let mut shader_bytes = 0usize;
     let mut ops = 0usize;
     let mut total_jobs = 0usize;
+    let mut arrays_ok = c.inputs.gpu_draw.is_none() && c.inputs.clears.is_empty();
     let mut sampled_inline = [0u64; 8];
     let mut sampled_inline_len = 0usize;
     let mut sampled_spill: Option<Vec<u64>> = None;
+    let mut last_prog_ptr = 0usize;
+    let mut last_prog_needs_tex = false;
+    let mut last_packable_key: Option<(
+        g31_linux::BlendMode,
+        u8,
+        g31_linux::Primitive,
+        bool,
+        bool,
+        bool,
+        bool,
+    )> = None;
+    let mut scan_ok = true;
     for p in &c.inputs.pending {
+        // Layered resolves, four-sample targets, queries, and expanded/multi-pass
+        // draws are built on this thread.
+        if (p.copy_rect.is_some() && !p.state.extra_textures.is_empty())
+            || p.occlusion.is_some()
+            || p.generated.is_some()
+            || p.raster.expands()
+            || p.raster.passes() != 1
+        {
+            scan_ok = false;
+            break;
+        }
+        let prog_ptr = Arc::as_ptr(&p.state.program) as usize;
+        let same_prog = prog_ptr == last_prog_ptr;
+        let needs_tex = if same_prog {
+            last_prog_needs_tex
+        } else {
+            if p.state.program.output_mask() != 1
+                || !g31_linux::is_packable_program(&p.state.program)
+            {
+                scan_ok = false;
+                break;
+            }
+            let nt = p.state.program.needs_sampled_image();
+            if !any_large_shader {
+                let prog = &p.state.program;
+                if prog.fragment_end().saturating_sub(prog.fragment_entry()) >= 4096
+                    || prog.fragment_tuples() >= 1024
+                    || prog.reused_literals() + prog.saved_sample_words() >= 512
+                    || prog.fragment_schedule().saved_words() >= 512
+                {
+                    any_large_shader = true;
+                }
+            }
+            last_prog_ptr = prog_ptr;
+            last_prog_needs_tex = nt;
+            last_packable_key = None;
+            nt
+        };
+        if p.state.texture.is_some() != needs_tex
+            || p.state
+                .texture
+                .as_ref()
+                .is_some_and(|s| s.is_texel_buffer())
+            || (p.indexed.is_some() && p.state.texture.is_some())
+        {
+            scan_ok = false;
+            break;
+        }
+        let Ok(st) = pre_layout.raster(p, dst.size[1], 0) else {
+            scan_ok = false;
+            break;
+        };
+        let packable_key = (
+            st.blend,
+            st.color_mask,
+            st.primitive,
+            st.position_w.is_some(),
+            st.flat_integer.is_some(),
+            st.texel_extent.is_some(),
+            st.programmable_point_size,
+        );
+        if !(same_prog && last_packable_key == Some(packable_key)) {
+            if !g31_linux::is_packable_draw_state(&p.state.program, &st) {
+                scan_ok = false;
+                break;
+            }
+            last_packable_key = Some(packable_key);
+        }
+        any_depth_bias |= st.depth_bias.is_some();
+        rasters.push(st);
         any_uses_zs |= p.raster.uses_zs();
         any_writes_zs_or_stencil |= p.raster.writes_zs() || p.raster.uses_stencil();
         let prims = p.primitives();
-        ops = ops.saturating_add(prims.saturating_mul(p.raster.passes()));
+        ops = ops.saturating_add(prims);
         total_jobs += if p.mesh() { 1 } else { prims.div_ceil(1024) };
-        for s in [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
-            .into_iter()
-            .flatten()
-            .chain(p.state.extra_textures.iter())
+        if arrays_ok
+            && (!(1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&prims)
+                || p.per_instance == 0
+                || !prims.is_multiple_of(p.per_instance)
+                || (!p.mesh() && p.per_instance != prims)
+                || p.flat_integer.is_some()
+                || p.position_w.is_some())
         {
+            arrays_ok = false;
+        }
+        if next != 0 {
+            shader_bytes = shader_bytes.saturating_add(p.state.program.code().len());
+            if all_frozen && !continuation::packet_frozen(p, device_id) {
+                all_frozen = false;
+            }
+        }
+        let mut push_sampled = |s: &super::super::texture::Sample| {
             if let Some(id) = s.gpu_reservation() {
                 if let Some(vec) = sampled_spill.as_mut() {
                     if !vec.contains(&id) {
@@ -4585,7 +4807,22 @@ fn try_submit_offload(
                     }
                 }
             }
+        };
+        if let Some(s) = p.state.texture.as_ref() {
+            push_sampled(s);
         }
+        if let Some(s) = p.state.second_texture.as_deref() {
+            push_sampled(s);
+        }
+        if !p.state.extra_textures.is_empty() {
+            for s in &p.state.extra_textures {
+                push_sampled(s);
+            }
+        }
+    }
+    if !scan_ok {
+        put_rasters_buf(rasters);
+        return None;
     }
     let sampled_ids: &[u64] = match sampled_spill.as_deref() {
         Some(v) => v,
@@ -4606,28 +4843,32 @@ fn try_submit_offload(
     let depth_only_restore = restore_zs && !clears_touch_zs && !any_writes_zs_or_stencil;
     let full_zs_restore = restore_zs && !depth_only_restore;
     if keep_color && indexed::strict_audit() {
+        put_rasters_buf(rasters);
         return None;
     }
-    if depth.is_some() && !effective_reset_zs && !no_zs_use && !restore_zs {
+    if depth.is_some() && !effective_reset_zs && !no_zs_use && prior_materialized && !restore_zs {
+        put_rasters_buf(rasters);
         return None;
     }
     let preload_extra = usize::from(keep_color) + usize::from(restore_zs) + c.inputs.clears.len();
     if c.inputs.pending.len() + preload_extra > g31_linux::MAX_PACKED_DRAWS {
+        put_rasters_buf(rasters);
         return None;
     }
     if dst.bgra() && indexed::strict_audit() {
+        put_rasters_buf(rasters);
         return None;
     }
     if ops + preload_extra * 2 > g31_linux::MAX_MESH_PASS_TRIANGLES
         || total_jobs + preload_extra > g31_linux::MAX_PACKED_DRAWS
-        || !c
-            .inputs
-            .prepare_arrays(ops, c.mesh_lists, c.trace_lists, c.packed_arrays)
+        || (!arrays_ok
+            && !c
+                .inputs
+                .prepare_arrays(ops, c.mesh_lists, c.trace_lists, c.packed_arrays))
     {
+        put_rasters_buf(rasters);
         return None;
     }
-    let (has_depth, has_stencil) = c.frames.aspects();
-    let attached = depth.is_some();
     let elide_zs = depth.is_some() && no_zs_use;
     let eff_outputs = Outputs {
         file: out.file,
@@ -4637,7 +4878,13 @@ fn try_submit_offload(
     if sampled_ids.contains(&eff_outputs.color)
         || eff_outputs.depth.is_some_and(|d| sampled_ids.contains(&d))
     {
+        put_rasters_buf(rasters);
         return None;
+    }
+    if elide_zs && any_depth_bias {
+        for st in &mut rasters {
+            st.depth_bias = None;
+        }
     }
     let layout = stream::Layout {
         multi: false,
@@ -4647,45 +4894,6 @@ fn try_submit_offload(
         has_stencil: has_stencil && !elide_zs,
         operations: ops,
     };
-    let mut rasters = take_rasters_buf(c.inputs.pending.len())?;
-    let mut any_large_shader = false;
-    let all_listable = c.inputs.pending.iter().all(|p| {
-        if p.occlusion.is_some()
-            || p.generated.is_some()
-            || p.raster.expands()
-            || p.raster.passes() != 1
-            || p.state.program.output_mask() != 1
-            || p.state.texture.is_some() != p.state.program.needs_sampled_image()
-            || p.state
-                .texture
-                .as_ref()
-                .is_some_and(|s| s.is_texel_buffer())
-            || (p.indexed.is_some() && p.state.texture.is_some())
-        {
-            return false;
-        }
-        let Ok(st) = layout.raster(p, dst.size[1], 0) else {
-            return false;
-        };
-        if !g31_linux::is_packable_draw(&p.state.program, &st) {
-            return false;
-        }
-        if !any_large_shader {
-            let prog = &p.state.program;
-            if prog.fragment_end().saturating_sub(prog.fragment_entry()) >= 4096
-                || prog.fragment_tuples() >= 1024
-                || prog.reused_literals() + prog.saved_sample_words() >= 512
-                || prog.fragment_schedule().saved_words() >= 512
-            {
-                any_large_shader = true;
-            }
-        }
-        rasters.push(st);
-        true
-    });
-    if !all_listable {
-        return None;
-    }
     if any_large_shader
         && g31_linux::Device::needs_scissored_fragment_bands(
             dst.size,
@@ -4699,6 +4907,7 @@ fn try_submit_offload(
             }),
         )
     {
+        put_rasters_buf(rasters);
         return None;
     }
     if next != 0 {
@@ -4710,6 +4919,13 @@ fn try_submit_offload(
                 out: eff_outputs,
                 layout: &layout,
                 target: next,
+                elide_zs,
+                jobs: total_jobs,
+                shader_bytes,
+                any_large_shader,
+                all_frozen,
+                any_writes_zs_or_stencil,
+                sampled_ids,
             },
             &mut rasters,
         ) {
@@ -4731,15 +4947,15 @@ fn try_submit_offload(
     let mut chained = None;
     let mut deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])> = None;
     let mut deferred_war_wait: Option<WaitSource> = None;
-    let active_cap = if c.inputs.had_server_wait {
-        8
-    } else {
+    let active_cap = if indexed::strict_audit() {
         MAX_INFLIGHT
-    };
-    let chained_cap = if c.inputs.had_server_wait {
-        56
     } else {
+        32
+    };
+    let chained_cap = if indexed::strict_audit() {
         MAX_CHAINED_INFLIGHT
+    } else {
+        56
     };
     match c
         .inputs
@@ -4919,32 +5135,6 @@ fn try_submit_offload(
     } else {
         super::super::framebuffer::DepthPublish::Materialized
     };
-    let fast_lane_eligible = c.inputs.pending.len() <= 3
-        && c.inputs.pending.len().saturating_add(c.inputs.clears.len()) <= 3
-        && dst.samples == 0
-        && c.inputs
-            .pending
-            .iter()
-            .all(|p| p.state.extra_textures.is_empty());
-    let lane = if fast_lane_eligible && fast_streak_active() {
-        // Pure `fast_pass` stream (`fbo_feedback_atlas`, `fbo_multipass_chain`,
-        // `fbo_keep_load`): route through single dedicated encoder lane `1` so
-        // `gl_main` + `w1` + `g31-ioctl` map 1:1:1 onto the 3 non-IRQ cores
-        // (`CPU1..3`) with zero 4-on-3 preemption inside `PANFROST_SUBMIT`,
-        // a unified L2-hot `FastCache`, and strictly in-order `OrderedQueue`.
-        1
-    } else if is_small {
-        let l = if c.fbo_small_lane == 0 { 1 } else { 3 };
-        c.fbo_small_lane ^= 1;
-        l
-    } else {
-        let l = if c.fbo_large_lane == 0 { 0 } else { 2 };
-        c.fbo_large_lane ^= 1;
-        l
-    };
-    let worker_pool = c.fbo_worker_pools[lane]
-        .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
-        .clone();
     let clear_rgba = c.inputs.clear.map_or([0; 4], u32::to_le_bytes);
     let discard_zs = c.inputs.discard_zs;
     let bytes = c.inputs.packet_bytes();
@@ -4963,9 +5153,14 @@ fn try_submit_offload(
         }
         return Some(-1);
     };
-    let work = FboWork {
+    let expects_color = next != 0
+        && c.inputs
+            .detached
+            .1
+            .expects_color(c.frames.draw_name(), next);
+    let mut work = FboWork {
         device: device.clone(),
-        pool: worker_pool,
+        pool: c.batch_pool.as_ref().unwrap().clone(),
         forward_pixels: c.forward_pixels && !keep_color && !restore_zs && no_clears,
         dst: dst.clone(),
         depth: depth.cloned(),
@@ -4992,20 +5187,52 @@ fn try_submit_offload(
         server_waits,
         worker_slot: worker_slot.clone(),
         done,
-        lane,
+        lane: 0,
+        pending_cost: 0,
         ioctl_seq: 0,
     };
-    let ok = if next != 0 && continuation::may_save(&work, bytes, c) {
+    let will_save = !expects_color
+        && next != 0
+        && continuation::may_save(&work, bytes, total_jobs, shader_bytes, all_frozen, c);
+    // Dedicated fast lane `1` is only used during sustained pure fast-pass
+    // streaks; all other passes are dynamically load-balanced across `[0, 2, 3]`
+    // in `send_fbo_work` (including continuation-launched passes), and all
+    // sibling pools share `FastCache`, `tls_ring`, and `shared_heaps`.
+    let lane = if is_small && !will_save && fast_streak_active() {
+        1
+    } else {
+        0
+    };
+    work.lane = lane;
+    work.pool = c.fbo_worker_pools[lane]
+        .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
+        .clone();
+    let ok = if expects_color {
         c.inputs
             .detached
             .1
-            .save(FboWorkBox::new(work), c.frames.draw_name(), next, bytes)
+            .submit_color(
+                FboWorkBox::new(work),
+                bytes,
+                total_jobs,
+                shader_bytes,
+                any_large_shader,
+                all_frozen,
+            )
             .is_ok()
-    } else if next != 0 && !layout.attached {
+    } else if will_save {
         c.inputs
             .detached
             .1
-            .submit_color(FboWorkBox::new(work), bytes)
+            .save(
+                FboWorkBox::new(work),
+                c.frames.draw_name(),
+                next,
+                bytes,
+                total_jobs,
+                shader_bytes,
+                any_large_shader,
+            )
             .is_ok()
     } else {
         send_fbo_work(FboWorkBox::new(work)).is_ok()
@@ -5066,7 +5293,7 @@ fn try_submit_mrt_offload(
         return None;
     }
     let workers = fbo_workers()?;
-    pin_gl_main_off_irq_cpu();
+    sync_gl_main_affinity(false);
     let count = colors
         .iter()
         .rposition(Option::is_some)
@@ -5088,11 +5315,7 @@ fn try_submit_mrt_offload(
         any_uses_zs |= p.raster.uses_zs();
         let prims = p.primitives();
         ops = ops.saturating_add(prims.saturating_mul(p.raster.passes()));
-        for s in [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
-            .into_iter()
-            .flatten()
-            .chain(p.state.extra_textures.iter())
-        {
+        let mut push_sampled = |s: &super::super::texture::Sample| {
             if let Some(id) = s.gpu_reservation() {
                 if let Some(vec) = sampled_spill.as_mut() {
                     if !vec.contains(&id) {
@@ -5109,6 +5332,17 @@ fn try_submit_mrt_offload(
                         sampled_spill = Some(v);
                     }
                 }
+            }
+        };
+        if let Some(s) = p.state.texture.as_ref() {
+            push_sampled(s);
+        }
+        if let Some(s) = p.state.second_texture.as_deref() {
+            push_sampled(s);
+        }
+        if !p.state.extra_textures.is_empty() {
+            for s in &p.state.extra_textures {
+                push_sampled(s);
             }
         }
     }
@@ -5476,15 +5710,15 @@ pub(super) fn submit_default_async(
             depth.map(|z| z.buffer.mapping().reservation)
         },
     };
-    let active_cap = if c.inputs.had_server_wait {
-        8
-    } else {
+    let active_cap = if indexed::strict_audit() {
         MAX_INFLIGHT
-    };
-    let chained_cap = if c.inputs.had_server_wait {
-        60
     } else {
+        32
+    };
+    let chained_cap = if indexed::strict_audit() {
         MAX_CHAINED_INFLIGHT + 4
+    } else {
+        60
     };
     let mut target_chain: Option<ChainedWrite> = None;
     if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
@@ -5728,6 +5962,7 @@ pub(super) fn submit_default_async(
         held_deferred_steal: false,
         superseded: false,
     });
+    c.inputs.upload_ring.end_frame();
     Some(0)
 }
 

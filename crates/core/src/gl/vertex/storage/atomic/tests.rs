@@ -156,6 +156,7 @@ fn empty_command_reserves_one_private_page_and_rolls_back_on_failure() {
         data: Vec::new(),
         overlays: Vec::new(),
         overlay_bytes: 0,
+        gpu_cache: None,
         cached_staging: Vec::new(),
         budget: Arc::default(),
     };
@@ -214,6 +215,7 @@ fn word_stream_index_zero_is_a_result_not_a_counter() {
         data: Vec::new(),
         overlays: Vec::new(),
         overlay_bytes: 0,
+        gpu_cache: None,
         cached_staging: Vec::new(),
         budget: Arc::default(),
     };

@@ -17,6 +17,7 @@ pub use packed::{
     MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt,
     RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
     color_preload_program, depth_only_restore_program, depth_restore_program, is_packable_draw,
+    is_packable_draw_state,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -115,6 +116,7 @@ struct Plan<'a> {
     draws: &'a [BatchDraw<'a>],
     code: Vec<u8>,
     code_programs: Vec<&'a Program>,
+    code_blends: Vec<std::sync::Arc<[u8]>>,
     code_bytes: usize,
     code_ids: Vec<u64>,
     blends: blends::Library,
@@ -512,6 +514,7 @@ impl<'a> Plan<'a> {
             output_offset: 0,
             code,
             code_programs,
+            code_blends: Vec::new(),
             code_bytes,
             code_ids,
             blends: blends::Library::default(),
@@ -554,6 +557,9 @@ impl<'a> Plan<'a> {
         for prog in &self.code_programs {
             self.code.extend_from_slice(prog.code());
         }
+        for blend in &self.code_blends {
+            self.code.extend_from_slice(blend);
+        }
         Ok(())
     }
 
@@ -566,6 +572,10 @@ impl<'a> Plan<'a> {
             let bytes = prog.code();
             bo.write(off, bytes)?;
             off += bytes.len() as u64;
+        }
+        for blend in &self.code_blends {
+            bo.write(off, blend)?;
+            off += blend.len() as u64;
         }
         Ok(())
     }
@@ -647,7 +657,7 @@ impl<'a> Plan<'a> {
     }
 
     fn code_program_ids(&self) -> Option<&[u64]> {
-        if self.blends.is_empty() && !self.code_ids.is_empty() {
+        if self.code.is_empty() && !self.code_ids.is_empty() {
             Some(&self.code_ids)
         } else {
             None
@@ -774,8 +784,6 @@ impl<'a> Plan<'a> {
                     && a.alpha_to_coverage == b.alpha_to_coverage
                     && a.alpha_to_one == b.alpha_to_one
                     && a.multisample == b.multisample
-                    && a.stencil == b.stencil
-                    && a.stencil_back == b.stencil_back
                     && a.depth_bias == b.depth_bias
                     && a.flat_integer == b.flat_integer
                     && a.texel_extent == b.texel_extent
@@ -784,17 +792,19 @@ impl<'a> Plan<'a> {
             };
             let same_fixed_state = |a: &RasterState, b: &RasterState| -> bool {
                 same_base_state(a, b)
+                    && a.stencil == b.stencil
+                    && a.stencil_back == b.stencil_back
                     && a.blend == b.blend
                     && a.color_mask == b.color_mask
                     && a.depth == b.depth
             };
             let can_relax_fs = self.mode == SampleMode::Single
-                && state.stencil.is_none()
+                && state.stencil_back.is_none_or(|b| state.stencil == Some(b))
                 && state.depth_bias.is_none()
                 && !state.alpha_to_coverage
                 && !state.alpha_to_one
                 && state.color_mask <= 15
-                && (self.depth.is_some() || state.depth.is_none())
+                && (self.depth.is_some() || (state.depth.is_none() && state.stencil.is_none()))
                 && !g31_bifrost::raster::ColorState {
                     blend: state.blend,
                     mask: state.color_mask,
@@ -1654,6 +1664,7 @@ impl<'a> Plan<'a> {
     /// the mapped geometry BO slice without allocating/copying `SCRATCH_DRAWS`,
     /// `SCRATCH_AUX`, or running a second `chain_draws` pass.
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn encode_packed_into_slice(
         &self,
         dst_slice: &mut [u8],
@@ -1664,6 +1675,32 @@ impl<'a> Plan<'a> {
         lists: &packed::Lists,
         base_bytes: usize,
         has_aux: bool,
+    ) -> io::Result<()> {
+        self.encode_packed_into_slice_tls(
+            dst_slice,
+            fragment_out,
+            addresses,
+            features,
+            mesh_slices,
+            lists,
+            base_bytes,
+            has_aux,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn encode_packed_into_slice_tls(
+        &self,
+        dst_slice: &mut [u8],
+        fragment_out: &mut [u8],
+        addresses: Addresses,
+        features: u64,
+        mesh_slices: &[Option<(Buffer, u64)>],
+        lists: &packed::Lists,
+        base_bytes: usize,
+        has_aux: bool,
+        tls_desc: Option<(usize, [u8; 32])>,
     ) -> io::Result<()> {
         let heap_bytes = self.heap_bytes()?;
         let addresses = Addresses {
@@ -1718,7 +1755,7 @@ impl<'a> Plan<'a> {
             has_tex: bool,
             is_compact: bool,
         }
-        let mut tpl_keys: [TplKey; 16] = [TplKey {
+        let mut tpl_keys: [TplKey; 10] = [TplKey {
             idx: 0,
             program: 0,
             size: [0, 0],
@@ -1727,7 +1764,7 @@ impl<'a> Plan<'a> {
             idvs_ok: false,
             has_tex: false,
             is_compact: false,
-        }; 16];
+        }; 10];
         let mut tpl_len = 0usize;
         let mut rec = [0u8; GEOMETRY_BYTES];
         let mut vs_stack = [0u32; 64];
@@ -1775,7 +1812,9 @@ impl<'a> Plan<'a> {
             } else {
                 (None, None)
             };
-            let save_template = i + 1 < count
+            let draw_uses_tls = item.program.fragment_config().tls_per_thread != 0;
+            let save_template = !draw_uses_tls
+                && i + 1 < count
                 && templates.len() < tpl_keys.len()
                 && self.draws[i + 1..]
                     .iter()
@@ -1798,8 +1837,6 @@ impl<'a> Plan<'a> {
                     && a.alpha_to_coverage == b.alpha_to_coverage
                     && a.alpha_to_one == b.alpha_to_one
                     && a.multisample == b.multisample
-                    && a.stencil == b.stencil
-                    && a.stencil_back == b.stencil_back
                     && a.depth_bias == b.depth_bias
                     && a.flat_integer == b.flat_integer
                     && a.texel_extent == b.texel_extent
@@ -1808,17 +1845,19 @@ impl<'a> Plan<'a> {
             };
             let same_fixed_state = |a: &RasterState, b: &RasterState| -> bool {
                 same_base_state(a, b)
+                    && a.stencil == b.stencil
+                    && a.stencil_back == b.stencil_back
                     && a.blend == b.blend
                     && a.color_mask == b.color_mask
                     && a.depth == b.depth
             };
             let can_relax_fs = self.mode == SampleMode::Single
-                && state.stencil.is_none()
+                && state.stencil_back.is_none_or(|b| state.stencil == Some(b))
                 && state.depth_bias.is_none()
                 && !state.alpha_to_coverage
                 && !state.alpha_to_one
                 && state.color_mask <= 15
-                && (self.depth.is_some() || state.depth.is_none())
+                && (self.depth.is_some() || (state.depth.is_none() && state.stencil.is_none()))
                 && !g31_bifrost::raster::ColorState {
                     blend: state.blend,
                     mask: state.color_mask,
@@ -1835,6 +1874,7 @@ impl<'a> Plan<'a> {
             let wants_idvs =
                 use_idvs(item.program, state.cull_front || state.cull_back) && cur_idvs_ok;
             if i > 0
+                && !draw_uses_tls
                 && item.program.is_general()
                 && !item.program.reads_instance_id()
                 && !item.program.writes_point_size()
@@ -1883,22 +1923,20 @@ impl<'a> Plan<'a> {
                     return Err(invalid("shader disagrees with paired texture table"));
                 }
                 let tpl = &templates[tpl_pos];
-                if exact_fs {
-                    rec[..448].copy_from_slice(&tpl[..448]);
-                    rec[704..832].copy_from_slice(&tpl[704..832]);
-                    match program.interpolator_count() {
-                        0 => (),
-                        1 | 2 => rec[triangle::VARYING_BUFFERS..triangle::VARYING_BUFFERS + 64]
-                            .copy_from_slice(
-                                &tpl[triangle::VARYING_BUFFERS..triangle::VARYING_BUFFERS + 64],
-                            ),
-                        _ => rec[triangle::CLIP_BUFFERS..triangle::CLIP_BUFFERS + 128]
-                            .copy_from_slice(
-                                &tpl[triangle::CLIP_BUFFERS..triangle::CLIP_BUFFERS + 128],
-                            ),
-                    }
-                } else {
-                    rec.copy_from_slice(tpl);
+                rec[..448].copy_from_slice(&tpl[..448]);
+                if !exact_fs {
+                    rec[512..640].copy_from_slice(&tpl[512..640]);
+                }
+                rec[704..832].copy_from_slice(&tpl[704..832]);
+                match program.interpolator_count() {
+                    0 => (),
+                    1 | 2 => rec[triangle::VARYING_BUFFERS..triangle::VARYING_BUFFERS + 64]
+                        .copy_from_slice(
+                            &tpl[triangle::VARYING_BUFFERS..triangle::VARYING_BUFFERS + 64],
+                        ),
+                    _ => rec[triangle::CLIP_BUFFERS..triangle::CLIP_BUFFERS + 128].copy_from_slice(
+                        &tpl[triangle::CLIP_BUFFERS..triangle::CLIP_BUFFERS + 128],
+                    ),
                 }
                 triangle::relocate_packed_general(
                     &mut rec,
@@ -1937,15 +1975,13 @@ impl<'a> Plan<'a> {
                         .geometry
                         .checked_add(off as u64)
                         .ok_or_else(|| invalid("uniform buffer address overflow"))?;
-                    let mut vs_buf = [0u32; 64];
-                    let mut fs_buf = [0u32; 64];
                     vs_push_len = program
                         .push_into_with_ubuf(
                             ShaderStage::Vertex,
                             item.triangle.size,
                             item.uniforms,
                             ubuf_va,
-                            &mut vs_buf,
+                            &mut vs_stack,
                         )
                         .map_err(io::Error::other)?;
                     fs_push_len = program
@@ -1954,29 +1990,29 @@ impl<'a> Plan<'a> {
                             item.triangle.size,
                             item.uniforms,
                             ubuf_va,
-                            &mut fs_buf,
+                            &mut fs_stack,
                         )
                         .map_err(io::Error::other)?;
                     program.fragment_config().patch_fs_push(
-                        &mut fs_buf[..fs_push_len],
+                        &mut fs_stack[..fs_push_len],
                         item.triangle.size[1],
                         self.states[i].flip_y,
                     );
-                    triangle::patch_packed_pushes(
-                        &mut rec,
-                        geometry,
-                        &vs_buf[..vs_push_len],
-                        &fs_buf[..fs_push_len],
-                    );
+                    if vs_push_len > 0 {
+                        rec[112..120]
+                            .copy_from_slice(&(geometry + triangle::VS_PUSH as u64).to_le_bytes());
+                    }
+                    if fs_push_len > 0 {
+                        rec[368..376]
+                            .copy_from_slice(&(geometry + triangle::FS_PUSH as u64).to_le_bytes());
+                    }
                 } else if item.uniforms != self.draws[prev_idx].uniforms {
-                    let mut vs_buf = [0u32; 64];
-                    let mut fs_buf = [0u32; 64];
                     vs_push_len = program
                         .push_into(
                             ShaderStage::Vertex,
                             item.triangle.size,
                             item.uniforms,
-                            &mut vs_buf,
+                            &mut vs_stack,
                         )
                         .map_err(io::Error::other)?;
                     fs_push_len = program
@@ -1984,20 +2020,22 @@ impl<'a> Plan<'a> {
                             ShaderStage::Fragment,
                             item.triangle.size,
                             item.uniforms,
-                            &mut fs_buf,
+                            &mut fs_stack,
                         )
                         .map_err(io::Error::other)?;
                     program.fragment_config().patch_fs_push(
-                        &mut fs_buf[..fs_push_len],
+                        &mut fs_stack[..fs_push_len],
                         item.triangle.size[1],
                         self.states[i].flip_y,
                     );
-                    triangle::patch_packed_pushes(
-                        &mut rec,
-                        geometry,
-                        &vs_buf[..vs_push_len],
-                        &fs_buf[..fs_push_len],
-                    );
+                    if vs_push_len > 0 {
+                        rec[112..120]
+                            .copy_from_slice(&(geometry + triangle::VS_PUSH as u64).to_le_bytes());
+                    }
+                    if fs_push_len > 0 {
+                        rec[368..376]
+                            .copy_from_slice(&(geometry + triangle::FS_PUSH as u64).to_le_bytes());
+                    }
                 }
                 if let Some(views) = multi_views {
                     let same_views = prev_views.is_some_and(|pv| {
@@ -2108,10 +2146,11 @@ impl<'a> Plan<'a> {
                 }
                 if let Some(m) = cur_mesh {
                     if m.instances > 1 || m.direct.is_some() {
+                        let vd_len = if m.instances > 1 { 192 } else { 64 };
                         dst_slice[base_off + triangle::VARYING_DATA
-                            ..base_off + triangle::VARYING_DATA + 192]
+                            ..base_off + triangle::VARYING_DATA + vd_len]
                             .copy_from_slice(
-                                &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + 192],
+                                &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + vd_len],
                             );
                         let (table, len) = if m.attrs > 4 {
                             (triangle::EXTENDED_VERTICES, 64)
@@ -2131,20 +2170,33 @@ impl<'a> Plan<'a> {
                     }
                 }
                 if vs_push_len > 0 {
-                    let nb = vs_push_len * 4;
-                    dst_slice[base_off + triangle::VS_PUSH..base_off + triangle::VS_PUSH + nb]
-                        .copy_from_slice(&rec[triangle::VS_PUSH..triangle::VS_PUSH + nb]);
+                    let n = vs_push_len.min(64);
+                    // SAFETY: little-endian AArch64/x86_64; `VS_PUSH + 256 <= GEOMETRY_BYTES`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            vs_stack.as_ptr().cast::<u8>(),
+                            dst_slice.as_mut_ptr().add(base_off + triangle::VS_PUSH),
+                            n * 4,
+                        );
+                    }
                 }
                 if fs_push_len > 0 {
-                    let nb = fs_push_len * 4;
-                    dst_slice[base_off + triangle::FS_PUSH..base_off + triangle::FS_PUSH + nb]
-                        .copy_from_slice(&rec[triangle::FS_PUSH..triangle::FS_PUSH + nb]);
+                    let n = fs_push_len.min(64);
+                    // SAFETY: little-endian AArch64/x86_64; `FS_PUSH + 256 <= GEOMETRY_BYTES`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            fs_stack.as_ptr().cast::<u8>(),
+                            dst_slice.as_mut_ptr().add(base_off + triangle::FS_PUSH),
+                            n * 4,
+                        );
+                    }
                 }
                 continue;
             }
 
             // Non-general fast clone path from L1-resident cold/FS templates.
             if i > 0
+                && !draw_uses_tls
                 && !item.program.is_general()
                 && self.secondary.get(i).copied().flatten().is_none()
                 && self.extra.get(i).copied().flatten().is_none()
@@ -2193,6 +2245,11 @@ impl<'a> Plan<'a> {
                                                 || t.plane().is_some_and(|pl| pl.depth_pair)
                                         })
                                         && same_base_state(&self.states[k.idx], &state)
+                                        && !g31_bifrost::raster::ColorState {
+                                            blend: self.states[k.idx].blend,
+                                            mask: self.states[k.idx].color_mask,
+                                        }
+                                        .needs_shader()
                                 })
                                 .map(|(ti, k)| (ti, k.idx, false))
                         })?
@@ -2233,15 +2290,13 @@ impl<'a> Plan<'a> {
                 let mut vs_push_len = 0usize;
                 let mut fs_push_len = 0usize;
                 if item.uniforms != self.draws[prev_idx].uniforms {
-                    let mut vs_buf = [0u32; 64];
-                    let mut fs_buf = [0u32; 64];
                     vs_push_len = item
                         .program
                         .push_into(
                             ShaderStage::Vertex,
                             item.triangle.size,
                             item.uniforms,
-                            &mut vs_buf,
+                            &mut vs_stack,
                         )
                         .map_err(io::Error::other)?;
                     fs_push_len = item
@@ -2250,20 +2305,22 @@ impl<'a> Plan<'a> {
                             ShaderStage::Fragment,
                             item.triangle.size,
                             item.uniforms,
-                            &mut fs_buf,
+                            &mut fs_stack,
                         )
                         .map_err(io::Error::other)?;
                     item.program.fragment_config().patch_fs_push(
-                        &mut fs_buf[..fs_push_len],
+                        &mut fs_stack[..fs_push_len],
                         item.triangle.size[1],
                         self.states[i].flip_y,
                     );
-                    triangle::patch_packed_pushes(
-                        &mut rec,
-                        geometry,
-                        &vs_buf[..vs_push_len],
-                        &fs_buf[..fs_push_len],
-                    );
+                    if vs_push_len > 0 {
+                        rec[112..120]
+                            .copy_from_slice(&(geometry + triangle::VS_PUSH as u64).to_le_bytes());
+                    }
+                    if fs_push_len > 0 {
+                        rec[368..376]
+                            .copy_from_slice(&(geometry + triangle::FS_PUSH as u64).to_le_bytes());
+                    }
                 }
                 if let (Some(cur), Some(prev)) = (self.textures[i], self.textures[prev_idx])
                     && cur.mapping.gpu_va != prev.mapping.gpu_va
@@ -2326,10 +2383,11 @@ impl<'a> Plan<'a> {
                 }
                 if let Some(m) = cur_mesh {
                     if m.instances > 1 || m.direct.is_some() {
+                        let vd_len = if m.instances > 1 { 192 } else { 64 };
                         dst_slice[base_off + triangle::VARYING_DATA
-                            ..base_off + triangle::VARYING_DATA + 192]
+                            ..base_off + triangle::VARYING_DATA + vd_len]
                             .copy_from_slice(
-                                &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + 192],
+                                &rec[triangle::VARYING_DATA..triangle::VARYING_DATA + vd_len],
                             );
                         let (table, len) = if m.attrs > 4 {
                             (triangle::EXTENDED_VERTICES, 64)
@@ -2349,14 +2407,26 @@ impl<'a> Plan<'a> {
                     }
                 }
                 if vs_push_len > 0 {
-                    let nb = vs_push_len * 4;
-                    dst_slice[base_off + triangle::VS_PUSH..base_off + triangle::VS_PUSH + nb]
-                        .copy_from_slice(&rec[triangle::VS_PUSH..triangle::VS_PUSH + nb]);
+                    let n = vs_push_len.min(64);
+                    // SAFETY: little-endian AArch64/x86_64; `VS_PUSH + 256 <= GEOMETRY_BYTES`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            vs_stack.as_ptr().cast::<u8>(),
+                            dst_slice.as_mut_ptr().add(base_off + triangle::VS_PUSH),
+                            n * 4,
+                        );
+                    }
                 }
                 if fs_push_len > 0 {
-                    let nb = fs_push_len * 4;
-                    dst_slice[base_off + triangle::FS_PUSH..base_off + triangle::FS_PUSH + nb]
-                        .copy_from_slice(&rec[triangle::FS_PUSH..triangle::FS_PUSH + nb]);
+                    let n = fs_push_len.min(64);
+                    // SAFETY: little-endian AArch64/x86_64; `FS_PUSH + 256 <= GEOMETRY_BYTES`.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            fs_stack.as_ptr().cast::<u8>(),
+                            dst_slice.as_mut_ptr().add(base_off + triangle::FS_PUSH),
+                            n * 4,
+                        );
+                    }
                 }
                 continue;
             }
@@ -2786,6 +2856,9 @@ impl<'a> Plan<'a> {
             program
                 .fragment_config()
                 .apply_window(geom, item.triangle.size[1], state.flip_y);
+            if draw_uses_tls && let Some((at, encoded)) = tls_desc {
+                geom[at..at + 32].copy_from_slice(&encoded);
+            }
             // Save template before `bind` so both IDVS and non-IDVS general draws
             // can clone from the canonical pre-IDVS record layout.
             let pre_bind_tpl = if save_template && idvs.is_some() {
@@ -3324,6 +3397,8 @@ impl Device {
                 .try_reserve(draws.len())
                 .map_err(io::Error::other)?;
         }
+        let mut seen_tex_ptrs = [0usize; 8];
+        let mut seen_tex_next = 0usize;
         for (i, record) in draws.iter().enumerate() {
             if strict
                 || record.extra.is_some()
@@ -3342,9 +3417,16 @@ impl Device {
                 plan.extra[i] = Some(extra);
             }
             if let Some(src) = record.texture {
+                let ptr = std::ptr::from_ref(src) as usize;
+                if src.view_count() == 1 && seen_tex_ptrs.contains(&ptr) {
+                    plan.textures[i] = Some(src.info);
+                    continue;
+                }
                 src.validate(self)?;
                 plan.bind_texture(i, src)?;
                 if src.view_count() == 1 {
+                    seen_tex_ptrs[seen_tex_next] = ptr;
+                    seen_tex_next = (seen_tex_next + 1) & 7;
                     let h = src.buffer.handle();
                     if !textures.iter().any(|old| old.handle() == h) {
                         textures.push(&src.buffer);
@@ -3476,6 +3558,7 @@ impl Device {
             |bytes, kind| self.allocate(bytes, kind),
         )?;
         let mut mesh_slices: Vec<Option<(Buffer, u64)>> = Vec::new();
+        let mut extra_mesh_bos: Vec<Buffer> = Vec::new();
         if let Some(lists) = plan.packed
             && !lists.external_meshes.is_empty()
         {
@@ -3494,6 +3577,14 @@ impl Device {
                             mesh_slices[seen_idxs[pos]].clone()
                         } else {
                             let s = m.gpu_slice(self)?;
+                            for extra in m.extra_gpu_bos().iter().flatten() {
+                                if !extra_mesh_bos
+                                    .iter()
+                                    .any(|prev| prev.handle() == extra.handle())
+                                {
+                                    extra_mesh_bos.push(extra.clone());
+                                }
+                            }
                             if seen_len < seen_ptrs.len() {
                                 seen_ptrs[seen_len] = ptr;
                                 seen_idxs[seen_len] = mesh_slices.len();
@@ -3507,7 +3598,6 @@ impl Device {
             }
         }
         let direct_fast = !strict_audit()
-            && plan.tls.is_none()
             && external.is_none()
             && plan.mrt.is_none()
             && plan.stream.is_none()
@@ -3518,6 +3608,13 @@ impl Device {
             && (plan.draws.len() > 1 || plan.draws[0].program.is_general());
         if direct_fast {
             let lists = plan.packed.unwrap();
+            let tls_desc = match plan.tls {
+                Some(layout) => Some(layout.encode_direct(
+                    geometry.mapping(),
+                    tls_slot.as_ref().map(|(bo, off)| (bo.mapping(), *off)),
+                )?),
+                None => None,
+            };
             let mut frag_buf = [0u8; 576];
             debug_assert!(plan.fragment_bytes() <= frag_buf.len());
             let mut encode_err: Option<io::Error> = None;
@@ -3530,7 +3627,7 @@ impl Device {
             };
             let tiler_features = self.info().tiler_features;
             geometry.initialize_data(size, |dst_slice| {
-                if let Err(e) = plan.encode_packed_into_slice(
+                if let Err(e) = plan.encode_packed_into_slice_tls(
                     dst_slice,
                     &mut frag_buf,
                     addrs,
@@ -3539,6 +3636,7 @@ impl Device {
                     lists,
                     base_bytes,
                     aux_bytes > 0,
+                    tls_desc,
                 ) {
                     encode_err = Some(e);
                     return;
@@ -3582,7 +3680,12 @@ impl Device {
             }
             let mut vt_vec: Vec<u32> = Vec::new();
             let mut last_mesh_h = 0u32;
-            for (bo, _) in mesh_slices.iter().flatten() {
+            for bo in mesh_slices
+                .iter()
+                .flatten()
+                .map(|(bo, _)| bo)
+                .chain(extra_mesh_bos.iter())
+            {
                 let h = bo.handle();
                 if h == last_mesh_h {
                     continue;
@@ -3614,6 +3717,9 @@ impl Device {
             fs_buffers.push(code.clone());
             fs_buffers.push(heap.clone());
             fs_buffers.push(dst.clone());
+            if let Some((tls_bo, _)) = &tls_slot {
+                fs_buffers.push(tls_bo.clone());
+            }
             if let Some(z) = depth {
                 fs_buffers.push(z.clone());
             }
@@ -3635,7 +3741,12 @@ impl Device {
             }
             let mut last_fs_mesh_h = 0u32;
             let mut added_mesh = false;
-            for (bo, _) in mesh_slices.iter().flatten() {
+            for bo in mesh_slices
+                .iter()
+                .flatten()
+                .map(|(bo, _)| bo)
+                .chain(extra_mesh_bos.iter())
+            {
                 let h = bo.handle();
                 if h == last_fs_mesh_h {
                     continue;
@@ -3844,7 +3955,12 @@ impl Device {
                 let mut vt_ext_len = vt_len;
                 let mut vt_vec: Vec<u32> = Vec::new();
                 let mut last_mesh_h = 0u32;
-                for (bo, _) in mesh_slices.iter().flatten() {
+                for bo in mesh_slices
+                    .iter()
+                    .flatten()
+                    .map(|(bo, _)| bo)
+                    .chain(extra_mesh_bos.iter())
+                {
                     let h = bo.handle();
                     if h == last_mesh_h {
                         continue;
@@ -3907,7 +4023,12 @@ impl Device {
                 }
                 let mut last_fs_mesh_h = 0u32;
                 let mut added_mesh = false;
-                for (bo, _) in mesh_slices.iter().flatten() {
+                for bo in mesh_slices
+                    .iter()
+                    .flatten()
+                    .map(|(bo, _)| bo)
+                    .chain(extra_mesh_bos.iter())
+                {
                     let h = bo.handle();
                     if h == last_fs_mesh_h {
                         continue;
@@ -4163,7 +4284,12 @@ impl Device {
             vt_bos.push(&geometry);
             vt_bos.push(&code);
             vt_bos.push(&heap);
-            for (bo, _) in mesh_slices.iter().flatten() {
+            for bo in mesh_slices
+                .iter()
+                .flatten()
+                .map(|(bo, _)| bo)
+                .chain(extra_mesh_bos.iter())
+            {
                 vt_bos.push(bo);
             }
             vt_bos.extend(plan.queries.buffers());
@@ -4208,7 +4334,12 @@ impl Device {
                 fs_bos.push(crc_bo);
             }
             fs_bos.extend_from_slice(textures);
-            for (bo, _) in mesh_slices.iter().flatten() {
+            for bo in mesh_slices
+                .iter()
+                .flatten()
+                .map(|(bo, _)| bo)
+                .chain(extra_mesh_bos.iter())
+            {
                 fs_bos.push(bo);
             }
             fs_bos.extend(plan.queries.buffers());
@@ -4375,7 +4506,12 @@ impl Device {
             Ok(())
         })?;
         all.extend(std::iter::once(&geometry).chain(bindings));
-        for (bo, _) in mesh_slices.iter().flatten() {
+        for bo in mesh_slices
+            .iter()
+            .flatten()
+            .map(|(bo, _)| bo)
+            .chain(extra_mesh_bos.iter())
+        {
             if !all.iter().any(|old| old.handle() == bo.handle()) {
                 all.push(bo);
             }

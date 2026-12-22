@@ -1022,18 +1022,35 @@ impl RawMesh {
     }
 }
 
-/// Immutable interleaved general vertex buffer + optional `u16` index list,
-/// lazily backed by a persistent GPU buffer per render device.
+const DIRECT_DUMMY_POINTS: [[f32; 2]; 3] = [[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]];
+const DIRECT_DUMMY_Z: [f32; 3] = [0.0; 3];
+const DIRECT_DUMMY_W: [f32; 3] = [1.0; 3];
+static DIRECT_DUMMY_EXTRA: [[[f32; 4]; 3]; 3] = [[[0.0; 4]; 3]; 3];
+
 #[derive(Debug)]
-pub struct GeneralMesh {
-    vertices: usize,
-    instances: usize,
-    attrs: u8,
-    inst_mask: u8,
-    indices_len: usize,
+struct FirstHead {
+    points: [[f32; 2]; 3],
+    z: [f32; 3],
+    w: [f32; 3],
+    extra: [[[f32; 4]; 3]; 3],
+}
+
+#[derive(Debug)]
+struct DirectMesh {
+    /// Deduplicated GPU BOs: `bos[0]` is primary (index BO if indexed, else
+    /// first attribute BO); `bos[1..4]` hold up to 3 additional distinct BOs.
+    bos: [Option<Buffer>; 4],
+    buf_bo_idx: [u8; 3],
+    buf_offs: [u64; 3],
+    index_off: u64,
+    layout: GeneralMeshLayout,
+    first_head: Option<Box<FirstHead>>,
+}
+
+#[derive(Debug)]
+struct StagedMesh {
     inline_staged: bool,
     compact: Option<CompactAttrs>,
-    input_bytes: usize,
     staged: Vec<u8>,
     raw: Option<Box<RawMesh>>,
     materialized: OnceLock<Vec<u8>>,
@@ -1043,8 +1060,28 @@ pub struct GeneralMesh {
     first_w: [f32; 3],
     first_extra: [[[f32; 4]; 3]; 3],
     gpu: Mutex<Option<(u64, Buffer, u64)>>,
-    /// Client memory fetched in place. There is no CPU copy of its data.
-    direct: Option<(Buffer, DirectInputs)>,
+}
+
+#[derive(Debug)]
+#[allow(clippy::large_enum_variant)]
+enum MeshStorage {
+    /// Client memory fetched in place across `1..=4` GPU BOs. No CPU copy.
+    Direct(DirectMesh),
+    Staged(Box<StagedMesh>),
+}
+
+/// Immutable interleaved general vertex buffer + optional `u16` index list,
+/// lazily backed by a persistent GPU buffer per render device.
+#[derive(Debug)]
+pub struct GeneralMesh {
+    vertices: usize,
+    instances: usize,
+    attrs: u8,
+    inst_mask: u8,
+    indices_len: usize,
+    triangles: usize,
+    input_bytes: usize,
+    storage: MeshStorage,
 }
 
 fn return_staged_buf(mut buf: Vec<u8>) {
@@ -1068,11 +1105,13 @@ fn return_staged_buf(mut buf: Vec<u8>) {
 
 impl Drop for GeneralMesh {
     fn drop(&mut self) {
-        if self.inline_staged {
-            if !self.staged.is_empty() {
-                return_staged_buf(std::mem::take(&mut self.staged));
+        if let MeshStorage::Staged(st) = &mut self.storage
+            && st.inline_staged
+        {
+            if !st.staged.is_empty() {
+                return_staged_buf(std::mem::take(&mut st.staged));
             }
-            if let Some(raw) = self.raw.take() {
+            if let Some(raw) = st.raw.take() {
                 for buf in raw.bufs {
                     if let RawBuf::Owned(v) = buf {
                         return_staged_buf(v);
@@ -1209,33 +1248,38 @@ impl GeneralMesh {
         let first_w = std::array::from_fn(|v| first[0][v][3]);
         let first_extra = [first[1], first[2], first[3]];
         let input_bytes = staged.len();
+        let triangles = if indices_len > 0 {
+            indices_len / 3
+        } else {
+            vertices / 3
+        } * instances;
         Ok(Self {
             vertices,
             instances,
             attrs,
             inst_mask,
             indices_len,
-            inline_staged,
-            compact: None,
+            triangles,
             input_bytes,
-            staged,
-            raw: None,
-            materialized: OnceLock::new(),
-            xyuv_bounds: OnceLock::new(),
-            first_points,
-            first_z,
-            first_w,
-            first_extra,
-            gpu: Mutex::new(None),
-            direct: None,
+            storage: MeshStorage::Staged(Box::new(StagedMesh {
+                inline_staged,
+                compact: None,
+                staged,
+                raw: None,
+                materialized: OnceLock::new(),
+                xyuv_bounds: OnceLock::new(),
+                first_points,
+                first_z,
+                first_w,
+                first_extra,
+                gpu: Mutex::new(None),
+            })),
         })
     }
 
-    /// Reference client vertex buffers and `u16` indices in `bo` without a
-    /// CPU copy. Indices select vertices `0..vertices` from each buffer's
-    /// vertex 0. The client orders its writes with the GPU reads, so the
-    /// BO becomes client-ordered. `first` holds the first triangle's
-    /// attributes, decoded by the caller.
+    /// Reference client vertex buffers and optional `u16` indices in `bo`
+    /// without a CPU copy. Indices select vertices `0..vertices` from each
+    /// buffer's vertex 0.
     #[allow(clippy::too_many_arguments)]
     pub fn new_direct(
         device: &Device,
@@ -1247,24 +1291,120 @@ impl GeneralMesh {
         indices_len: usize,
         first: [[[f32; 4]; 3]; 8],
     ) -> io::Result<Self> {
+        let mut pairs: [(&Buffer, DirectBuf); 3] = [(
+            bo,
+            DirectBuf {
+                offset: 0,
+                stride: 0,
+                bytes: 0,
+            },
+        ); 3];
+        if !(1..=3).contains(&buffers.len()) {
+            return Err(invalid("invalid direct general mesh"));
+        }
+        for (dst, &b) in pairs.iter_mut().zip(buffers) {
+            *dst = (bo, b);
+        }
+        let index = (indices_len > 0).then_some((bo, index_offset, indices_len));
+        Self::new_direct_multi(
+            device,
+            index,
+            &pairs[..buffers.len()],
+            attrs,
+            vertices,
+            first,
+        )
+    }
+
+    /// Reference client vertex buffers (across `1..=3` distinct GPU BOs) and
+    /// optional `u16` indices (in its own or shared GPU BO) without a CPU copy.
+    /// Each referenced BO becomes client-ordered.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_direct_multi(
+        device: &Device,
+        index: Option<(&Buffer, u64, usize)>,
+        buffers: &[(&Buffer, DirectBuf)],
+        attrs: &[RawAttrSpec],
+        vertices: usize,
+        first: [[[f32; 4]; 3]; 8],
+    ) -> io::Result<Self> {
+        let owned_idx = index.map(|(bo, off, len)| (bo.clone(), off, len));
+        let mut owned_bufs: [Option<(Buffer, DirectBuf)>; 3] = [None, None, None];
+        if !(1..=3).contains(&buffers.len()) {
+            return Err(invalid("invalid direct general mesh"));
+        }
+        for (dst, &(bo, b)) in owned_bufs.iter_mut().zip(buffers) {
+            *dst = Some((bo.clone(), b));
+        }
+        Self::new_direct_owned(
+            device,
+            owned_idx,
+            owned_bufs,
+            buffers.len(),
+            attrs,
+            vertices,
+            first,
+        )
+    }
+
+    /// Zero-clone deduplicated variant taking pre-deduplicated `Buffer` handles
+    /// so shared upload slabs never incur redundant `Arc` clone/drop traffic.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_direct_dedup(
+        device: &Device,
+        bos: [Option<Buffer>; 4],
+        n_bos: usize,
+        index: Option<(u8, u64, usize)>,
+        buf_slots: [(u8, DirectBuf); 3],
+        buf_count: usize,
+        attrs: &[RawAttrSpec],
+        vertices: usize,
+        first: Option<&[[[f32; 4]; 3]; 8]>,
+    ) -> io::Result<Self> {
         let n_attrs = attrs.len();
-        if bo.file_id() != device.id()
-            || !(1..=3).contains(&buffers.len())
-            || !(1..=8).contains(&n_attrs)
-            || index_offset
-                .checked_add(indices_len as u64 * 2)
-                .is_none_or(|end| end > bo.size())
+        if !(1..=3).contains(&buf_count) || !(1..=8).contains(&n_attrs) || !(1..=4).contains(&n_bos)
         {
             return Err(invalid("invalid direct general mesh"));
         }
+        let dev_id = device.id();
+        for slot in &bos[..n_bos] {
+            let Some(bo) = slot.as_ref() else {
+                return Err(invalid("missing direct buffer"));
+            };
+            if bo.file_id() != dev_id || !bo.set_client_ordered() {
+                return Err(invalid("invalid direct buffer"));
+            }
+        }
+        let (index_va, indices_len, index_off) = match index {
+            Some((bo_idx, off, len)) => {
+                let Some(ibo) = bos.get(usize::from(bo_idx)).and_then(Option::as_ref) else {
+                    return Err(invalid("invalid direct index buffer"));
+                };
+                if len == 0
+                    || off
+                        .checked_add(len as u64 * 2)
+                        .is_none_or(|end| end > ibo.size())
+                {
+                    return Err(invalid("invalid direct index buffer"));
+                }
+                (ibo.gpu_va() + off, len, off)
+            }
+            None => (0, 0, 0),
+        };
         let mut table = DirectInputs {
             buffers: [(0, 0, 0); 3],
-            count: buffers.len() as u8,
+            count: buf_count as u8,
             buffer_of: [0; 8],
-            index_offset,
+            index_offset: index_va,
+            absolute_va: true,
         };
+        let mut buf_bo_idx = [0u8; 3];
+        let mut buf_offs = [0u64; 3];
         let mut max_stride = 0u32;
-        for (slot, b) in table.buffers.iter_mut().zip(buffers) {
+        for (i, &(bo_idx, b)) in buf_slots.iter().enumerate().take(buf_count) {
+            let Some(bo) = bos.get(usize::from(bo_idx)).and_then(Option::as_ref) else {
+                return Err(invalid("missing direct vertex buffer"));
+            };
             if b.offset
                 .checked_add(u64::from(b.bytes))
                 .is_none_or(|end| end > bo.size())
@@ -1272,7 +1412,9 @@ impl GeneralMesh {
                 return Err(invalid("direct vertex buffer out of bounds"));
             }
             max_stride = max_stride.max(b.stride);
-            *slot = (b.offset, b.stride, b.bytes);
+            table.buffers[i] = (bo.gpu_va() + b.offset, b.stride, b.bytes);
+            buf_offs[i] = b.offset;
+            buf_bo_idx[i] = bo_idx;
         }
         let mut compact = CompactAttrs {
             stride: u16::try_from(max_stride).map_err(|_| invalid("direct stride"))?,
@@ -1280,9 +1422,146 @@ impl GeneralMesh {
             offsets: [0; 8],
         };
         for (s, spec) in attrs.iter().enumerate() {
-            if matches!(spec.fmt, RawAttrFmt::Const(_))
-                || usize::from(spec.buf_idx) >= buffers.len()
+            if matches!(spec.fmt, RawAttrFmt::Const(_)) || usize::from(spec.buf_idx) >= buf_count {
+                return Err(invalid("invalid direct attribute"));
+            }
+            compact.formats[s] = raw_fmt_hw(spec.fmt).0;
+            compact.offsets[s] =
+                u16::try_from(spec.offset).map_err(|_| invalid("direct attribute offset"))?;
+            table.buffer_of[s] = spec.buf_idx;
+        }
+        let layout =
+            GeneralMeshLayout::new_instanced(vertices, indices_len, 1, n_attrs as u8, 0, 0)
+                .and_then(|l| l.with_compact(compact))
+                .and_then(|l| l.with_direct(table))
+                .map_err(io::Error::other)?;
+        let first_head = match first {
+            Some(f) => {
+                if f.iter()
+                    .take(n_attrs)
+                    .flatten()
+                    .flatten()
+                    .any(|v| !v.is_finite())
+                {
+                    return Err(invalid("unsupported direct general mesh"));
+                }
+                Some(Box::new(FirstHead {
+                    points: std::array::from_fn(|v| [f[0][v][0], f[0][v][1]]),
+                    z: std::array::from_fn(|v| f[0][v][2]),
+                    w: std::array::from_fn(|v| f[0][v][3]),
+                    extra: [f[1], f[2], f[3]],
+                }))
+            }
+            None => None,
+        };
+        let triangles = if indices_len > 0 {
+            indices_len / 3
+        } else {
+            vertices / 3
+        };
+        Ok(Self {
+            vertices,
+            instances: 1,
+            attrs: n_attrs as u8,
+            inst_mask: 0,
+            indices_len,
+            triangles,
+            input_bytes: 0,
+            storage: MeshStorage::Direct(DirectMesh {
+                bos,
+                buf_bo_idx,
+                buf_offs,
+                index_off,
+                layout,
+                first_head,
+            }),
+        })
+    }
+
+    /// Zero-clone variant of [`Self::new_direct_multi`] taking owned `Buffer`
+    /// handles directly to avoid redundant `Arc` refcount traffic on the draw
+    /// hot path.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_direct_owned(
+        device: &Device,
+        index: Option<(Buffer, u64, usize)>,
+        mut buffers: [Option<(Buffer, DirectBuf)>; 3],
+        buf_count: usize,
+        attrs: &[RawAttrSpec],
+        vertices: usize,
+        first: [[[f32; 4]; 3]; 8],
+    ) -> io::Result<Self> {
+        let n_attrs = attrs.len();
+        if !(1..=3).contains(&buf_count) || !(1..=8).contains(&n_attrs) {
+            return Err(invalid("invalid direct general mesh"));
+        }
+        let dev_id = device.id();
+        let mut bos: [Option<Buffer>; 4] = [None, None, None, None];
+        let mut n_bos = 0usize;
+        let (index_va, indices_len, index_off) = match index {
+            Some((ibo, off, len)) => {
+                if len == 0
+                    || ibo.file_id() != dev_id
+                    || off
+                        .checked_add(len as u64 * 2)
+                        .is_none_or(|end| end > ibo.size())
+                    || !ibo.set_client_ordered()
+                {
+                    return Err(invalid("invalid direct index buffer"));
+                }
+                let va = ibo.gpu_va() + off;
+                bos[0] = Some(ibo);
+                n_bos = 1;
+                (va, len, off)
+            }
+            None => (0, 0, 0),
+        };
+        let mut table = DirectInputs {
+            buffers: [(0, 0, 0); 3],
+            count: buf_count as u8,
+            buffer_of: [0; 8],
+            index_offset: index_va,
+            absolute_va: true,
+        };
+        let mut buf_bo_idx = [0u8; 3];
+        let mut buf_offs = [0u64; 3];
+        let mut max_stride = 0u32;
+        for i in 0..buf_count {
+            let Some((bo, b)) = buffers[i].take() else {
+                return Err(invalid("missing direct vertex buffer"));
+            };
+            if bo.file_id() != dev_id
+                || b.offset
+                    .checked_add(u64::from(b.bytes))
+                    .is_none_or(|end| end > bo.size())
+                || !bo.set_client_ordered()
             {
+                return Err(invalid("direct vertex buffer out of bounds"));
+            }
+            max_stride = max_stride.max(b.stride);
+            table.buffers[i] = (bo.gpu_va() + b.offset, b.stride, b.bytes);
+            buf_offs[i] = b.offset;
+            let h = bo.handle();
+            let slot = if let Some(pos) = bos[..n_bos]
+                .iter()
+                .position(|e| e.as_ref().is_some_and(|prev| prev.handle() == h))
+            {
+                pos
+            } else {
+                let pos = n_bos;
+                bos[pos] = Some(bo);
+                n_bos += 1;
+                pos
+            };
+            buf_bo_idx[i] = slot as u8;
+        }
+        let mut compact = CompactAttrs {
+            stride: u16::try_from(max_stride).map_err(|_| invalid("direct stride"))?,
+            formats: [AttrFormat::Rgba32F; 8],
+            offsets: [0; 8],
+        };
+        for (s, spec) in attrs.iter().enumerate() {
+            if matches!(spec.fmt, RawAttrFmt::Const(_)) || usize::from(spec.buf_idx) >= buf_count {
                 return Err(invalid("invalid direct attribute"));
             }
             compact.formats[s] = raw_fmt_hw(spec.fmt).0;
@@ -1301,34 +1580,47 @@ impl GeneralMesh {
             .flatten()
             .flatten()
             .any(|v| !v.is_finite())
-            || !bo.set_client_ordered()
         {
             return Err(invalid("unsupported direct general mesh"));
         }
+        let triangles = if indices_len > 0 {
+            indices_len / 3
+        } else {
+            vertices / 3
+        };
         Ok(Self {
             vertices,
             instances: 1,
             attrs: n_attrs as u8,
             inst_mask: 0,
             indices_len,
-            inline_staged: false,
-            compact: layout.compact,
+            triangles,
             input_bytes: 0,
-            staged: Vec::new(),
-            raw: None,
-            materialized: OnceLock::new(),
-            xyuv_bounds: OnceLock::new(),
-            first_points: std::array::from_fn(|v| [first[0][v][0], first[0][v][1]]),
-            first_z: std::array::from_fn(|v| first[0][v][2]),
-            first_w: std::array::from_fn(|v| first[0][v][3]),
-            first_extra: [first[1], first[2], first[3]],
-            gpu: Mutex::new(None),
-            direct: Some((bo.clone(), table)),
+            storage: MeshStorage::Direct(DirectMesh {
+                bos,
+                buf_bo_idx,
+                buf_offs,
+                index_off,
+                layout,
+                first_head: Some(Box::new(FirstHead {
+                    points: std::array::from_fn(|v| [first[0][v][0], first[0][v][1]]),
+                    z: std::array::from_fn(|v| first[0][v][2]),
+                    w: std::array::from_fn(|v| first[0][v][3]),
+                    extra: [first[1], first[2], first[3]],
+                })),
+            }),
         })
     }
 
     pub fn is_direct(&self) -> bool {
-        self.direct.is_some()
+        matches!(self.storage, MeshStorage::Direct(_))
+    }
+
+    pub(in crate::triangle::batch) fn extra_gpu_bos(&self) -> &[Option<Buffer>] {
+        match &self.storage {
+            MeshStorage::Direct(dm) => &dm.bos[1..],
+            MeshStorage::Staged(_) => &[],
+        }
     }
 
     pub fn new_raw(raw: RawMesh, first: [[[f32; 4]; 3]; 8]) -> io::Result<Self> {
@@ -1382,25 +1674,32 @@ impl GeneralMesh {
             }
             (v, None)
         };
+        let triangles = if layout.indices > 0 {
+            layout.indices / 3
+        } else {
+            layout.vertices / 3
+        };
         Ok(Self {
             vertices: layout.vertices,
             instances: 1,
             attrs: layout.attrs,
             inst_mask: 0,
             indices_len: layout.indices,
-            inline_staged,
-            compact: layout.compact,
+            triangles,
             input_bytes: layout.input_bytes(),
-            staged,
-            raw: stored_raw,
-            materialized: OnceLock::new(),
-            xyuv_bounds: OnceLock::new(),
-            first_points,
-            first_z,
-            first_w,
-            first_extra,
-            gpu: Mutex::new(None),
-            direct: None,
+            storage: MeshStorage::Staged(Box::new(StagedMesh {
+                inline_staged,
+                compact: layout.compact,
+                staged,
+                raw: stored_raw,
+                materialized: OnceLock::new(),
+                xyuv_bounds: OnceLock::new(),
+                first_points,
+                first_z,
+                first_w,
+                first_extra,
+                gpu: Mutex::new(None),
+            })),
         })
     }
 
@@ -1413,11 +1712,26 @@ impl GeneralMesh {
     }
 
     pub fn is_inline(&self) -> bool {
-        self.inline_staged
+        matches!(&self.storage, MeshStorage::Staged(st) if st.inline_staged)
     }
 
+    #[inline]
     pub(in crate::triangle::batch) fn first_head(&self) -> MeshHead<'_> {
-        (self.first_points, self.first_z, &self.first_extra)
+        match &self.storage {
+            MeshStorage::Direct(dm) => match &dm.first_head {
+                Some(h) => (h.points, h.z, &h.extra),
+                None => (DIRECT_DUMMY_POINTS, DIRECT_DUMMY_Z, &DIRECT_DUMMY_EXTRA),
+            },
+            MeshStorage::Staged(st) => (st.first_points, st.first_z, &st.first_extra),
+        }
+    }
+
+    #[inline]
+    fn first_w(&self) -> [f32; 3] {
+        match &self.storage {
+            MeshStorage::Direct(dm) => dm.first_head.as_ref().map_or(DIRECT_DUMMY_W, |h| h.w),
+            MeshStorage::Staged(st) => st.first_w,
+        }
     }
 
     pub fn vertices(&self) -> usize {
@@ -1432,13 +1746,9 @@ impl GeneralMesh {
         self.indices_len
     }
 
+    #[inline]
     pub fn triangles(&self) -> usize {
-        let per = if self.indices_len > 0 {
-            self.indices_len / 3
-        } else {
-            self.vertices / 3
-        };
-        per * self.instances
+        self.triangles
     }
 
     pub fn bytes(&self) -> usize {
@@ -1446,44 +1756,59 @@ impl GeneralMesh {
     }
 
     pub fn write_payload_into(&self, dst: &mut [u8]) -> io::Result<()> {
-        if let Some(raw) = &self.raw {
+        let MeshStorage::Staged(st) = &self.storage else {
+            return Ok(());
+        };
+        if let Some(raw) = &st.raw {
             return raw.write_into(dst);
         }
-        if dst.len() < self.staged.len() {
+        if dst.len() < st.staged.len() {
             return Err(invalid("general mesh destination too small"));
         }
-        dst[..self.staged.len()].copy_from_slice(&self.staged);
+        dst[..st.staged.len()].copy_from_slice(&st.staged);
         Ok(())
     }
 
     pub fn staged(&self) -> &[u8] {
-        if let Some(raw) = &self.raw {
-            return self.materialized.get_or_init(|| {
+        let MeshStorage::Staged(st) = &self.storage else {
+            return &[];
+        };
+        if let Some(raw) = &st.raw {
+            return st.materialized.get_or_init(|| {
                 let mut v = vec![0u8; raw.input_bytes];
                 let _ = raw.write_into(&mut v);
                 v
             });
         }
-        &self.staged
+        &st.staged
     }
 
+    #[inline]
     pub fn layout(&self, streams: u8) -> io::Result<GeneralMeshLayout> {
-        let layout = GeneralMeshLayout::new_instanced(
-            self.vertices,
-            self.indices_len,
-            self.instances,
-            self.attrs,
-            self.inst_mask,
-            streams,
-        )
-        .map_err(io::Error::other)?;
-        let layout = match self.compact {
-            Some(c) => layout.with_compact(c).map_err(io::Error::other)?,
-            None => layout,
-        };
-        match &self.direct {
-            Some((_, d)) => layout.with_direct(*d).map_err(io::Error::other),
-            None => Ok(layout),
+        match &self.storage {
+            MeshStorage::Direct(dm) => {
+                if streams > 6 {
+                    return Err(invalid("invalid direct mesh stream count"));
+                }
+                let mut layout = dm.layout;
+                layout.streams = streams;
+                Ok(layout)
+            }
+            MeshStorage::Staged(st) => {
+                let layout = GeneralMeshLayout::new_instanced(
+                    self.vertices,
+                    self.indices_len,
+                    self.instances,
+                    self.attrs,
+                    self.inst_mask,
+                    streams,
+                )
+                .map_err(io::Error::other)?;
+                match st.compact {
+                    Some(c) => layout.with_compact(c).map_err(io::Error::other),
+                    None => Ok(layout),
+                }
+            }
         }
     }
 
@@ -1494,14 +1819,13 @@ impl GeneralMesh {
         &self,
         slot: usize,
     ) -> Option<impl ExactSizeIterator<Item = [f32; 4]> + '_> {
-        if slot >= usize::from(self.attrs)
-            || self.instances != 1
-            || self.inst_mask != 0
-            || self.direct.is_some()
-        {
+        let MeshStorage::Staged(st) = &self.storage else {
+            return None;
+        };
+        if slot >= usize::from(self.attrs) || self.instances != 1 || self.inst_mask != 0 {
             return None;
         }
-        let (bytes, stride, offset, format, unique) = if let Some(raw) = &self.raw {
+        let (bytes, stride, offset, format, unique) = if let Some(raw) = &st.raw {
             let attr = raw.attrs[slot];
             if matches!(attr.fmt, RawAttrFmt::Const(_)) {
                 return None;
@@ -1514,7 +1838,7 @@ impl GeneralMesh {
                 raw.unique.as_slice(),
             )
         } else {
-            let (stride, offset, fmt) = match self.compact {
+            let (stride, offset, fmt) = match st.compact {
                 Some(c) => (
                     usize::from(c.stride),
                     usize::from(c.offsets[slot]),
@@ -1522,7 +1846,7 @@ impl GeneralMesh {
                 ),
                 None => (usize::from(self.attrs) * 16, slot * 16, AttrFormat::Rgba32F),
             };
-            (self.staged.as_slice(), stride, offset, fmt, &[][..])
+            (st.staged.as_slice(), stride, offset, fmt, &[][..])
         };
         let lanes = match format {
             AttrFormat::R32F => 1,
@@ -1568,18 +1892,20 @@ impl GeneralMesh {
     /// Verify the immutable logical slots and all staged vertices and indices
     /// once. A mesh reused by a general program retains its two RG descriptors.
     pub fn xyuv_bounds(&self) -> Option<[[f32; 2]; 2]> {
-        *self.xyuv_bounds.get_or_init(|| {
-            if self.inline_staged
-                || self.direct.is_some()
+        let MeshStorage::Staged(st) = &self.storage else {
+            return None;
+        };
+        *st.xyuv_bounds.get_or_init(|| {
+            if st.inline_staged
                 || self.attrs != 2
                 || self.instances != 1
                 || self.indices_len == 0
-                || self.first_z != [0.; 3]
-                || self.first_w != [1.; 3]
+                || st.first_z != [0.; 3]
+                || st.first_w != [1.; 3]
             {
                 return None;
             }
-            let c = self.compact?;
+            let c = st.compact?;
             if c.formats[..2] != [AttrFormat::Rg32F; 2]
                 || c.offsets[0].checked_add(8)? != c.offsets[1]
                 || !c.offsets[0].is_multiple_of(4)
@@ -1599,7 +1925,7 @@ impl GeneralMesh {
                     hi[axis] = hi[axis].max(pos[axis]);
                 }
             }
-            for (i, &word) in self.staged[layout.index_offset()..]
+            for (i, &word) in st.staged[layout.index_offset()..]
                 .as_chunks::<2>()
                 .0
                 .iter()
@@ -1611,8 +1937,8 @@ impl GeneralMesh {
                 }
                 if i < 3 {
                     let [x, y, _, _] = self.read_vec4(v, 0, 0);
-                    if self.first_points[i] != [x, y]
-                        || self.first_extra[0][i] != self.read_vec4(v, 0, 1)
+                    if st.first_points[i] != [x, y]
+                        || st.first_extra[0][i] != self.read_vec4(v, 0, 1)
                     {
                         return None;
                     }
@@ -1631,7 +1957,10 @@ impl GeneralMesh {
         }
         self.xyuv_bounds()
             .ok_or_else(|| invalid("invalid packed XYUV mesh"))?;
-        let mut compact = self.compact.ok_or_else(|| invalid("missing XYUV layout"))?;
+        let MeshStorage::Staged(st) = &self.storage else {
+            return Err(invalid("missing XYUV layout"));
+        };
+        let mut compact = st.compact.ok_or_else(|| invalid("missing XYUV layout"))?;
         compact.formats[0] = AttrFormat::Rgba32F;
         // The same payload, stride and EBO offset serve both physical layouts.
         GeneralMeshLayout::new(self.vertices, self.indices_len, 1, 1)
@@ -1639,7 +1968,52 @@ impl GeneralMesh {
             .map_err(io::Error::other)
     }
 
+    pub fn read_index_u16(&self, pos: usize) -> u16 {
+        if let MeshStorage::Direct(dm) = &self.storage
+            && self.indices_len > 0
+            && let Some(bo) = &dm.bos[0]
+        {
+            let mut raw = [0u8; 2];
+            let _ = bo.read(dm.index_off + (pos as u64) * 2, &mut raw);
+            return u16::from_le_bytes(raw);
+        }
+        let staged = self.staged();
+        let layout = self.layout(0).expect("validated general mesh layout");
+        let off = layout.index_offset() + pos * 2;
+        u16::from_le_bytes([staged[off], staged[off + 1]])
+    }
+
     pub fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
+        if let MeshStorage::Direct(dm) = &self.storage
+            && let Some(compact) = dm.layout.compact
+            && let Some(inputs) = dm.layout.direct
+        {
+            let b = usize::from(inputs.buffer_of[slot]);
+            if let Some(bo) = &dm.bos[usize::from(dm.buf_bo_idx[b])] {
+                let (_, stride, _) = inputs.buffers[b];
+                let at = dm.buf_offs[b]
+                    + (vertex as u64) * u64::from(stride)
+                    + u64::from(compact.offsets[slot]);
+                let fmt = compact.formats[slot];
+                let mut raw = [0u8; 16];
+                let _ = bo.read(at, &mut raw[..fmt.bytes()]);
+                let f = |off: usize| -> f32 {
+                    f32::from_le_bytes(raw[off..off + 4].try_into().unwrap())
+                };
+                let u8n = |off: usize| -> f32 { f32::from_bits(U8_NORM_BITS[raw[off] as usize]) };
+                let i8n = |off: usize| -> f32 { f32::from_bits(I8_NORM_BITS[raw[off] as usize]) };
+                return match fmt {
+                    AttrFormat::R32F => [f(0), 0.0, 0.0, 1.0],
+                    AttrFormat::Rg32F => [f(0), f(4), 0.0, 1.0],
+                    AttrFormat::Rgb32F => [f(0), f(4), f(8), 1.0],
+                    AttrFormat::Rgba32F => [f(0), f(4), f(8), f(12)],
+                    AttrFormat::Rgb8Unorm => [u8n(0), u8n(1), u8n(2), 1.0],
+                    AttrFormat::Rgba8Unorm => [u8n(0), u8n(1), u8n(2), u8n(3)],
+                    AttrFormat::Rgb8Snorm => [i8n(0), i8n(1), i8n(2), 1.0],
+                    AttrFormat::Rgba8Snorm => [i8n(0), i8n(1), i8n(2), i8n(3)],
+                };
+            }
+        }
         let staged = self.staged();
         let layout = self.layout(0).expect("validated general mesh layout");
         if self.instances > 1 && (self.inst_mask & (1 << slot)) != 0 {
@@ -1685,25 +2059,32 @@ impl GeneralMesh {
         device: &Device,
     ) -> io::Result<(Buffer, u64)> {
         let dev_id = device.id();
-        if let Some((bo, _)) = &self.direct {
-            if bo.file_id() != dev_id || device.is_lost() {
-                return Err(invalid("direct mesh on another device"));
+        match &self.storage {
+            MeshStorage::Direct(dm) => {
+                let Some(primary) = &dm.bos[0] else {
+                    return Err(invalid("missing direct primary buffer"));
+                };
+                if device.is_lost() || dm.bos.iter().flatten().any(|bo| bo.file_id() != dev_id) {
+                    return Err(invalid("direct mesh on another device"));
+                }
+                Ok((primary.clone(), 0))
             }
-            return Ok((bo.clone(), 0));
-        }
-        {
-            let guard = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((id, bo, off)) = guard.as_ref()
-                && *id == dev_id
-                && !device.is_lost()
-            {
-                return Ok((bo.clone(), *off));
+            MeshStorage::Staged(st) => {
+                {
+                    let guard = st.gpu.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some((id, bo, off)) = guard.as_ref()
+                        && *id == dev_id
+                        && !device.is_lost()
+                    {
+                        return Ok((bo.clone(), *off));
+                    }
+                }
+                let (bo, off) = device.allocate_mesh_slice(self.staged())?;
+                let mut guard = st.gpu.lock().unwrap_or_else(|e| e.into_inner());
+                *guard = Some((dev_id, bo.clone(), off));
+                Ok((bo, off))
             }
         }
-        let (bo, off) = device.allocate_mesh_slice(self.staged())?;
-        let mut guard = self.gpu.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = Some((dev_id, bo.clone(), off));
-        Ok((bo, off))
     }
 }
 
@@ -1717,25 +2098,27 @@ pub(super) struct GeneralDraw<'s, 'a> {
 }
 
 impl<'a> GeneralDraw<'_, 'a> {
+    #[inline]
     pub(super) fn head(self, size: [u32; 2], stride: u32) -> RasterDraw<'a> {
-        let pos_w = (self.program.position_components() == 4).then_some(self.mesh.first_w);
-        let pos_z = (self.program.position_components() >= 3).then_some(self.mesh.first_z);
+        let (first_points, first_z, first_extra) = self.mesh.first_head();
+        let pos_w = (self.program.position_components() == 4).then(|| self.mesh.first_w());
+        let pos_z = (self.program.position_components() >= 3).then_some(first_z);
         let is_general = self.program.is_general();
         let uv = (!is_general && self.program.uv_attribute().is_some())
-            .then(|| self.mesh.first_extra[0].map(|v| [v[0], v[1]]));
-        let colors = (!is_general && self.program.color_attribute().is_some())
-            .then_some(self.mesh.first_extra[1]);
+            .then(|| first_extra[0].map(|v| [v[0], v[1]]));
+        let colors =
+            (!is_general && self.program.color_attribute().is_some()).then_some(first_extra[1]);
         RasterDraw {
             texture: self.texture,
             occlusion: None,
-            extra: (is_general && self.mesh.attrs > 1).then_some(&self.mesh.first_extra),
+            extra: (is_general && self.mesh.attrs > 1).then_some(first_extra),
             draw: BatchDraw {
                 program: self.program,
                 uniforms: self.uniforms,
                 triangle: Triangle {
                     size,
                     stride,
-                    points: self.mesh.first_points,
+                    points: first_points,
                     color: [0; 4],
                     clear: [0; 4],
                 },
@@ -2229,7 +2612,10 @@ mod raw_tests {
         );
         assert!(mesh.float_vertices(1).is_none());
         assert!(mesh.float_vertices(8).is_none());
-        assert!(mesh.materialized.get().is_none());
+        assert!(matches!(
+            &mesh.storage,
+            MeshStorage::Staged(st) if st.materialized.get().is_none()
+        ));
         assert_eq!(layout.stride(), 36);
         assert_eq!(layout.compact, Some(compact));
         let mut out = vec![0xCCu8; mesh.bytes()];
@@ -2297,8 +2683,13 @@ mod raw_tests {
         assert_eq!(c2.offsets[..3], [0, 12, 16]);
         let mut inline = GeneralMesh::new_raw(raw2, [[[0.0; 4]; 3]; 8]).unwrap();
         let sparse: Vec<_> = inline.float_vertices(0).unwrap().collect();
-        assert!(inline.materialized.get().is_none());
-        let raw2 = *inline.raw.take().unwrap();
+        let raw2 = match &mut inline.storage {
+            MeshStorage::Staged(st) => {
+                assert!(st.materialized.get().is_none());
+                *st.raw.take().unwrap()
+            }
+            MeshStorage::Direct(_) => unreachable!(),
+        };
         let mesh2 = GeneralMesh::new_raw_with_mode(raw2, [[[0.0; 4]; 3]; 8], false).unwrap();
         assert!(mesh2.float_vertices(0).unwrap().eq(sparse));
         assert!(!mesh2.is_inline());
@@ -2326,5 +2717,78 @@ mod raw_tests {
             mesh.read_vec4(2, 0, 3),
             [1.0, 128.0 / 255.0, 64.0 / 255.0, 32.0 / 255.0]
         );
+    }
+
+    #[test]
+    fn direct_mesh_split_supports_omitted_first_head_and_dedup() {
+        assert!(
+            std::mem::size_of::<GeneralMesh>() <= 272,
+            "GeneralMesh regressed in size: {}",
+            std::mem::size_of::<GeneralMesh>()
+        );
+        let d = crate::submit::faults::fixture();
+        let bo0 = Buffer::batch_fixture(&d, 10, MemoryKind::Data, 4096);
+        let bo1 = Buffer::batch_fixture(&d, 11, MemoryKind::Data, 4096);
+        let attrs = [
+            RawAttrSpec {
+                fmt: RawAttrFmt::F32_3,
+                buf_idx: 0,
+                offset: 0,
+                stride: 20,
+            },
+            RawAttrSpec {
+                fmt: RawAttrFmt::F32_2,
+                buf_idx: 0,
+                offset: 12,
+                stride: 20,
+            },
+        ];
+        let db = DirectBuf {
+            offset: 64,
+            stride: 20,
+            bytes: 120,
+        };
+        let mesh_none = GeneralMesh::new_direct_dedup(
+            &d,
+            [Some(bo0.clone()), Some(bo1.clone()), None, None],
+            2,
+            Some((1, 0, 6)),
+            [(0, db), (0, db), (0, db)],
+            1,
+            &attrs,
+            4,
+            None,
+        )
+        .unwrap();
+        assert!(mesh_none.is_direct());
+        assert_eq!(mesh_none.triangles(), 2);
+        assert_eq!(mesh_none.first_head().0, DIRECT_DUMMY_POINTS);
+        assert_eq!(mesh_none.first_w(), DIRECT_DUMMY_W);
+        assert!(mesh_none.extra_gpu_bos()[0].is_some());
+        assert!(mesh_none.extra_gpu_bos()[1].is_none());
+
+        let mut custom = [[[0.0f32; 4]; 3]; 8];
+        custom[0] = [
+            [0.1, 0.2, 0.3, 1.5],
+            [0.4, 0.5, 0.6, 2.0],
+            [0.7, 0.8, 0.9, 2.5],
+        ];
+        let mesh_some = GeneralMesh::new_direct_dedup(
+            &d,
+            [Some(bo0), None, None, None],
+            1,
+            None,
+            [(0, db), (0, db), (0, db)],
+            1,
+            &attrs,
+            3,
+            Some(&custom),
+        )
+        .unwrap();
+        assert_eq!(
+            mesh_some.first_head().0,
+            [[0.1, 0.2], [0.4, 0.5], [0.7, 0.8]]
+        );
+        assert_eq!(mesh_some.first_w(), [1.5, 2.0, 2.5]);
     }
 }

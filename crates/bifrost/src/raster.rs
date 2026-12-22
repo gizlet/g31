@@ -1241,8 +1241,8 @@ impl RasterState {
     }
 
     /// Repoint a cloned single-target draw record to its own FS RSD at
-    /// `dst_gpu + FS` and update only the fragment depth/blend/FPK words when
-    /// cloning across depth, blend, color_mask, or FPK state changes.
+    /// `dst_gpu + FS` and update only the fragment depth/stencil/blend/FPK words
+    /// when cloning across depth, stencil, blend, color_mask, or FPK state changes.
     #[allow(clippy::too_many_arguments)]
     pub fn reapply_cloned_fs(
         self,
@@ -1267,6 +1267,17 @@ impl RasterState {
             FS + 32,
             CLIP_DEPTH | 0xffff | ((test.compare as u32) << 24) | (u32::from(test.write) << 27),
         );
+        let mut stencil = 0u32;
+        if let Some(s) = self.stencil {
+            let back = self.stencil_back.unwrap_or(s);
+            stencil |= u32::from(s.write_mask) | (u32::from(back.write_mask) << 8) | (1 << 16);
+            word(b, FS + 40, s.descriptor());
+            word(b, FS + 44, back.descriptor());
+        } else {
+            word(b, FS + 40, 0);
+            word(b, FS + 44, 0);
+        }
+        word(b, FS + 36, stencil);
         let base_props = if discard {
             FIXED_FRAGMENT | COVERAGE | FORCE_LATE
         } else {
@@ -1466,5 +1477,134 @@ mod trusted_tests {
             .apply_linked_trusted(&mut b, [128, 96], true, &[None; 8])
             .unwrap();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn reapply_cloned_fs_with_stencil_matches_apply_linked_bit_for_bit() {
+        let tri = Triangle {
+            size: [128, 96],
+            stride: 512,
+            points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+            color: [10, 20, 30, 255],
+            clear: [0; 4],
+        };
+        let addrs = Addresses {
+            geometry: 0x0200_0000,
+            fragment: 0x0300_0000,
+            code: 0x0400_0000,
+            heap: 0x0500_0000,
+            target: 0x0600_0000,
+        };
+        let code = [0u8; 256];
+        let vpush = [1u32, 2, 3, 4, 5, 6];
+        let fpush = [7u32, 8];
+        let st_a = StencilTest {
+            compare: Compare::Equal,
+            reference: 1,
+            compare_mask: 0xff,
+            write_mask: 0x0f,
+            fail: StencilOp::Keep,
+            depth_fail: StencilOp::Keep,
+            pass: StencilOp::Replace,
+        };
+        let st_b = StencilTest {
+            compare: Compare::Always,
+            reference: 2,
+            compare_mask: 0x7f,
+            write_mask: 0xff,
+            fail: StencilOp::Zero,
+            depth_fail: StencilOp::IncrementWrap,
+            pass: StencilOp::Invert,
+        };
+        let states = [
+            RasterState {
+                blend: BlendMode::Replace,
+                depth: Some(DepthTest {
+                    compare: Compare::LessEqual,
+                    write: true,
+                }),
+                stencil: None,
+                ..Default::default()
+            },
+            RasterState {
+                blend: BlendMode::SrcAlpha,
+                depth: Some(DepthTest {
+                    compare: Compare::Less,
+                    write: false,
+                }),
+                stencil: Some(st_a),
+                ..Default::default()
+            },
+            RasterState {
+                blend: BlendMode::Replace,
+                color_mask: 0b0111,
+                depth: None,
+                stencil: Some(st_b),
+                ..Default::default()
+            },
+        ];
+        for src in states {
+            for dst in states {
+                let mut ref_buf = [0u8; GEOMETRY_BYTES];
+                let mut cloned = [0u8; GEOMETRY_BYTES];
+                for buf in [&mut ref_buf, &mut cloned] {
+                    tri.encode_linked_geometry_into(
+                        buf,
+                        addrs,
+                        0x209,
+                        Stages {
+                            code: &code,
+                            fragment_entry: 128,
+                            vertex_push: &vpush,
+                            fragment_push: &fpush,
+                            varying: true,
+                        },
+                        SampleMode::Single,
+                        HEAP_BYTES,
+                        true,
+                    )
+                    .unwrap();
+                }
+                let src_fpk = ForwardPixels::for_state(&src, false);
+                src.apply_linked_trusted(&mut cloned, [128, 96], true, &[None; 8])
+                    .unwrap();
+                src_fpk.apply_shader(&src, &mut cloned, false).unwrap();
+
+                let dst_fpk = ForwardPixels::for_state(&dst, false);
+                dst.apply_linked_trusted(&mut ref_buf, [128, 96], true, &[None; 8])
+                    .unwrap();
+                dst_fpk.apply_shader(&dst, &mut ref_buf, false).unwrap();
+                if dst_fpk != ForwardPixels::Disabled {
+                    let p = u32::from_le_bytes(ref_buf[FS + 16..FS + 20].try_into().unwrap());
+                    let patched = match dst_fpk {
+                        ForwardPixels::Replace | ForwardPixels::BeKilled
+                            if dst.depth.is_none() && dst.stencil.is_none() =>
+                        {
+                            (p & !(0xf << 21)) | (2 << 21) | (2 << 23)
+                        }
+                        _ => p,
+                    };
+                    if patched != p {
+                        word(&mut ref_buf, FS + 16, patched);
+                    }
+                    if matches!(dst.blend, BlendMode::Replace | BlendMode::SrcAlpha) {
+                        let ms = u32::from_le_bytes(ref_buf[FS + 32..FS + 36].try_into().unwrap());
+                        word(&mut ref_buf, FS + 32, ms | (3 << 22));
+                    }
+                }
+
+                dst.reapply_cloned_fs(
+                    &mut cloned,
+                    addrs.geometry,
+                    false,
+                    dst_fpk,
+                    false,
+                    FragmentConfig::default(),
+                )
+                .unwrap();
+                assert_eq!(cloned, ref_buf);
+                dst.validate_samples(&cloned, SampleMode::Single).unwrap();
+            }
+        }
     }
 }

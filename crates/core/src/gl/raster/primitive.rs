@@ -57,6 +57,11 @@ impl Default for Shape {
     }
 }
 impl Shape {
+    #[inline]
+    pub(super) fn set_triangles(&mut self) {
+        self.class = Primitive::Triangles;
+        self.use_array = false;
+    }
     pub(super) fn restore_enable(&mut self, saved: Self) {
         self.program = saved.program;
         self.fill_offset = saved.fill_offset;

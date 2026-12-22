@@ -834,7 +834,7 @@ fn levels_for(size: [u32; 2]) -> usize {
 }
 impl Texture {
     fn at_mut(&mut self, index: i32) -> Result<&mut Option<Arc<Level>>> {
-        bump_mutation_epoch();
+        bump_storage_epoch();
         if index == 0 {
             return Ok(&mut self.level);
         }
@@ -977,6 +977,7 @@ impl Texture {
                 levels,
                 gpu: Mutex::default(),
             }));
+            bump_mutation_epoch();
         }
         let chain = if mip { self.chain.clone() } else { None };
         // Uploaded normalized formats share an RGBA8 backing. Apply the
@@ -1852,10 +1853,22 @@ impl Rows {
 
 static TEX_DELETE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static TEX_MUTATION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static TEX_STORAGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[inline]
 pub(super) fn bump_mutation_epoch() {
     TEX_MUTATION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(super) fn bump_storage_epoch() {
+    TEX_STORAGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    TEX_MUTATION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(super) fn storage_epoch() -> u64 {
+    TEX_STORAGE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
 struct SampleMruEntry {
@@ -1866,12 +1879,18 @@ struct SampleMruEntry {
     sample: Sample,
 }
 
+const SAMPLE_MRU_SLOTS: usize = 128;
+const TEX2D_CACHE_SLOTS: usize = 128;
+
+#[inline]
+fn sample_mru_slot(slot_ptr: usize, sampler_ptr: usize) -> usize {
+    (((slot_ptr >> 6).wrapping_mul(0x9e37_79b9)) ^ (sampler_ptr >> 4)) & (SAMPLE_MRU_SLOTS - 1)
+}
+
 #[derive(Default)]
 struct SampleMruCache {
     epoch: u64,
-    next: u8,
-    last_hit: std::cell::Cell<u8>,
-    entries: [Option<SampleMruEntry>; 8],
+    entries: Vec<Option<SampleMruEntry>>,
 }
 
 #[derive(Default)]
@@ -1895,8 +1914,7 @@ pub(super) struct Units {
     buffers: [Option<Slot>; UNITS],
     default_buffer: std::sync::OnceLock<Slot>,
     unpack: Unpack,
-    tex2d_cache: [(u32, Option<Slot>); 8],
-    tex2d_cache_next: u8,
+    tex2d_cache: Vec<(u32, Option<Slot>)>,
     tex2d_cache_epoch: u64,
     sample_mru: std::cell::RefCell<SampleMruCache>,
 }
@@ -1994,50 +2012,26 @@ impl Units {
             .as_ref()
             .map_or(0usize, |s| Arc::as_ptr(s) as usize);
         let mut_epoch = TEX_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let mru_pos = sample_mru_slot(slot_ptr, sampler_ptr);
         {
             let mru = self.sample_mru.borrow();
-            if mru.epoch == mut_epoch {
-                let first = usize::from(mru.last_hit.get()) & 7;
-                if let Some(entry) = &mru.entries[first]
-                    && entry.slot_ptr == slot_ptr
-                    && entry.sampler_ptr == sampler_ptr
-                    && entry.utiled == self.utiled
-                    && (!check_mip_sync || entry.no_mip_sync)
+            if mru.epoch == mut_epoch
+                && let Some(Some(entry)) = mru.entries.get(mru_pos)
+                && entry.slot_ptr == slot_ptr
+                && entry.sampler_ptr == sampler_ptr
+                && entry.utiled == self.utiled
+                && (!check_mip_sync || entry.no_mip_sync)
+            {
+                if entry
+                    .sample
+                    .level
+                    .source
+                    .buffer()
+                    .is_some_and(|b| b.image_failed())
                 {
-                    if entry
-                        .sample
-                        .level
-                        .source
-                        .buffer()
-                        .is_some_and(|b| b.image_failed())
-                    {
-                        return Err(INVALID_OPERATION);
-                    }
-                    return Ok(Some(entry.sample.clone()));
+                    return Err(INVALID_OPERATION);
                 }
-                for (i, slot_entry) in mru.entries.iter().enumerate() {
-                    if i == first {
-                        continue;
-                    }
-                    if let Some(entry) = slot_entry
-                        && entry.slot_ptr == slot_ptr
-                        && entry.sampler_ptr == sampler_ptr
-                        && entry.utiled == self.utiled
-                        && (!check_mip_sync || entry.no_mip_sync)
-                    {
-                        if entry
-                            .sample
-                            .level
-                            .source
-                            .buffer()
-                            .is_some_and(|b| b.image_failed())
-                        {
-                            return Err(INVALID_OPERATION);
-                        }
-                        mru.last_hit.set(i as u8);
-                        return Ok(Some(entry.sample.clone()));
-                    }
-                }
+                return Ok(Some(entry.sample.clone()));
             }
         }
         let state = self.samplers[idx].as_ref().map(|s| *lock(&s.state));
@@ -2079,31 +2073,18 @@ impl Units {
                 && !matches!(sample.level.source, Source::External(_))
             {
                 let mut mru = self.sample_mru.borrow_mut();
-                if mru.epoch != mut_epoch {
-                    mru.entries = Default::default();
-                    mru.next = 0;
+                if mru.epoch != mut_epoch || mru.entries.len() != SAMPLE_MRU_SLOTS {
+                    mru.entries.clear();
+                    mru.entries.resize_with(SAMPLE_MRU_SLOTS, || None);
                     mru.epoch = mut_epoch;
                 }
-                let pos = mru
-                    .entries
-                    .iter()
-                    .position(|e| {
-                        e.as_ref()
-                            .is_some_and(|x| x.slot_ptr == slot_ptr && x.sampler_ptr == sampler_ptr)
-                    })
-                    .unwrap_or_else(|| {
-                        let p = usize::from(mru.next) & 7;
-                        mru.next = mru.next.wrapping_add(1);
-                        p
-                    });
-                mru.entries[pos] = Some(SampleMruEntry {
+                mru.entries[mru_pos] = Some(SampleMruEntry {
                     slot_ptr,
                     sampler_ptr,
                     utiled: self.utiled,
                     no_mip_sync,
                     sample: sample.clone(),
                 });
-                mru.last_hit.set(pos as u8);
             }
             return Ok(Some(sample));
         }
@@ -2298,7 +2279,7 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
         }
         if deleted_any {
             TEX_DELETE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
-            bump_mutation_epoch();
+            bump_storage_epoch();
             c.textures.tex2d_cache = Default::default();
             c.textures.tex2d_cache_epoch = 0;
             c.textures.sample_mru.get_mut().entries = Default::default();
@@ -2351,6 +2332,7 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
             return Ok(());
         }
         let epoch = TEX_DELETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let cache_idx = (id as usize) & (TEX2D_CACHE_SLOTS - 1);
         if c.textures.tex2d_cache_epoch == epoch {
             if c.textures.ids[active] == id && c.textures.textures[active].is_some() {
                 if c.compatibility {
@@ -2358,17 +2340,15 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
                 }
                 return Ok(());
             }
-            for (cid, slot) in &c.textures.tex2d_cache {
-                if *cid == id
-                    && let Some(tex) = slot
-                {
-                    c.textures.textures[active] = Some(tex.clone());
-                    c.textures.ids[active] = id;
-                    if c.compatibility {
-                        c.legacy.bound_texture(active, id);
-                    }
-                    return Ok(());
+            if let Some((cid, Some(tex))) = c.textures.tex2d_cache.get(cache_idx)
+                && *cid == id
+            {
+                c.textures.textures[active] = Some(tex.clone());
+                c.textures.ids[active] = id;
+                if c.compatibility {
+                    c.legacy.bound_texture(active, id);
                 }
+                return Ok(());
             }
         }
         let tex = lock(&c.objects).textures.acquire(
@@ -2387,14 +2367,16 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
                 return Err(INVALID_OPERATION);
             }
         }
-        if c.textures.tex2d_cache_epoch != epoch {
-            c.textures.tex2d_cache = Default::default();
-            c.textures.tex2d_cache_next = 0;
+        if c.textures.tex2d_cache_epoch != epoch
+            || c.textures.tex2d_cache.len() != TEX2D_CACHE_SLOTS
+        {
+            c.textures.tex2d_cache.clear();
+            c.textures
+                .tex2d_cache
+                .resize_with(TEX2D_CACHE_SLOTS, || (0, None));
             c.textures.tex2d_cache_epoch = epoch;
         }
-        let idx = usize::from(c.textures.tex2d_cache_next) & 7;
-        c.textures.tex2d_cache[idx] = (id, Some(tex.clone()));
-        c.textures.tex2d_cache_next = c.textures.tex2d_cache_next.wrapping_add(1);
+        c.textures.tex2d_cache[cache_idx] = (id, Some(tex.clone()));
         c.textures.textures[active] = Some(tex);
         c.textures.ids[active] = id;
         if c.compatibility {
@@ -2644,7 +2626,7 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
             },
             Source::External(img),
         )));
-        bump_mutation_epoch();
+        bump_storage_epoch();
         super::framebuffer::invalidate_completeness();
         Ok(())
     })

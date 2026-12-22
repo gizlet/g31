@@ -1362,7 +1362,7 @@ pub struct PreparedFastSubmit {
     cache: pool::OwnedCache,
     fs_buffers: Vec<Buffer>,
     crc: Option<Box<PreparedCrc>>,
-    vt_handles: [u32; 8],
+    vt_handles: [u32; 16],
     fs_stack: [u32; 20],
     sampled_handles: [u32; 6],
     dst_idx: u8,
@@ -1559,6 +1559,7 @@ impl Device {
         let cache = cache.into_owned();
 
         let mut mesh_bos: [Option<Buffer>; MAX_FAST_DRAWS] = [None, None, None];
+        let mut extra_mesh_bos: Vec<Buffer> = Vec::new();
         let mut mesh_vas: [Option<u64>; MAX_FAST_DRAWS] = [None, None, None];
         for i in 0..plan.count {
             if let Some(d) = &plan.draws[i]
@@ -1571,6 +1572,9 @@ impl Device {
                 let (bo, off) = mesh.gpu_slice(self)?;
                 mesh_vas[i] = Some(bo.gpu_va() + off);
                 mesh_bos[i] = Some(bo);
+                for extra in mesh.extra_gpu_bos().iter().flatten() {
+                    extra_mesh_bos.push(extra.clone());
+                }
             }
         }
 
@@ -1617,7 +1621,7 @@ impl Device {
         });
 
         // Build minimal VT handles on stack (no sort needed for panfrost submit).
-        let mut vt_handles = [0u32; 8];
+        let mut vt_handles = [0u32; 16];
         let (gh, ch, hh) = (geometry.handle(), code.handle(), heap.handle());
         vt_handles[0] = gh;
         let mut vt_len = 1usize;
@@ -1629,9 +1633,9 @@ impl Device {
             vt_handles[vt_len] = hh;
             vt_len += 1;
         }
-        for bo in mesh_bos.iter().flatten() {
+        for bo in mesh_bos.iter().flatten().chain(extra_mesh_bos.iter()) {
             let h = bo.handle();
-            if !vt_handles[..vt_len].contains(&h) {
+            if !vt_handles[..vt_len].contains(&h) && vt_len < vt_handles.len() {
                 vt_handles[vt_len] = h;
                 vt_len += 1;
             }
@@ -1678,7 +1682,7 @@ impl Device {
             *slot = bo.handle();
         }
         let fs_len = fs_buffers.len();
-        for bo in mesh_bos.into_iter().flatten() {
+        for bo in mesh_bos.into_iter().flatten().chain(extra_mesh_bos) {
             let h = bo.handle();
             let pos = fs_buffers.partition_point(|b| b.handle() < h);
             if fs_buffers.get(pos).is_none_or(|b| b.handle() != h) {
@@ -1776,6 +1780,7 @@ impl Device {
         )?;
 
         let mut mesh_bos: [Option<Buffer>; MAX_FAST_DRAWS] = [None, None, None];
+        let mut extra_mesh_bos: Vec<Buffer> = Vec::new();
         let mut mesh_vas: [Option<u64>; MAX_FAST_DRAWS] = [None, None, None];
         for i in 0..plan.count {
             if let Some(d) = &plan.draws[i]
@@ -1788,6 +1793,9 @@ impl Device {
                 let (bo, off) = mesh.gpu_slice(self)?;
                 mesh_vas[i] = Some(bo.gpu_va() + off);
                 mesh_bos[i] = Some(bo);
+                for extra in mesh.extra_gpu_bos().iter().flatten() {
+                    extra_mesh_bos.push(extra.clone());
+                }
             }
         }
 
@@ -1833,7 +1841,7 @@ impl Device {
             .then_some((z.buffer.reservation_id(), d.depth.to_bits(), d.stencil))
         });
 
-        let mut vt_handles = [0u32; 8];
+        let mut vt_handles = [0u32; 16];
         let (gh, ch, hh) = (geometry.handle(), code.handle(), heap.handle());
         vt_handles[0] = gh;
         let mut vt_len = 1usize;
@@ -1845,9 +1853,9 @@ impl Device {
             vt_handles[vt_len] = hh;
             vt_len += 1;
         }
-        for bo in mesh_bos.iter().flatten() {
+        for bo in mesh_bos.iter().flatten().chain(extra_mesh_bos.iter()) {
             let h = bo.handle();
-            if !vt_handles[..vt_len].contains(&h) {
+            if !vt_handles[..vt_len].contains(&h) && vt_len < vt_handles.len() {
                 vt_handles[vt_len] = h;
                 vt_len += 1;
             }
@@ -1891,7 +1899,7 @@ impl Device {
             *slot = bo.handle();
         }
         let mut fs_len = fs_buffers.len();
-        for bo in mesh_bos.into_iter().flatten() {
+        for bo in mesh_bos.into_iter().flatten().chain(extra_mesh_bos) {
             let h = bo.handle();
             let pos = fs_buffers.partition_point(|b| b.handle() < h);
             if fs_buffers.get(pos).is_none_or(|b| b.handle() != h) {

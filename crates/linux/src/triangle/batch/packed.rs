@@ -999,6 +999,13 @@ fn tiles([w, h]: [u32; 2], scissor: Option<[i32; 4]>) -> u64 {
 
 /// Returns true if `(p, state)` can enter the packed-lists fast path.
 pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
+    compatible(p) && is_packable_draw_state(p, state)
+}
+
+/// State-only packed-lists check when `compatible(p)` has already been verified
+/// for `p` (e.g., consecutive draws sharing the same `Arc<Program>`).
+#[inline]
+pub fn is_packable_draw_state(p: &Program, state: &RasterState) -> bool {
     let colors = blends::single(state);
     let blend_ok = !colors[0].is_some_and(|c| c.needs_shader())
         || (!super::strict_audit() && blends::validate(p, &colors, 1).is_ok());
@@ -1008,8 +1015,7 @@ pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
                 state.primitive,
                 crate::Primitive::Lines | crate::Primitive::Points
             ));
-    compatible(p)
-        && prim_ok
+    prim_ok
         && !(state.position_w.is_some() && !p.is_general())
         && state.flat_integer.is_none()
         && state.texel_extent.is_none()
@@ -1194,11 +1200,13 @@ fn pack<'a>(
     let job_bytes = GEOMETRY_BYTES * jobs;
     let mut end = job_bytes;
     let mut staged = 0;
+    let mut last_prog: Option<(*const Program, Inputs)> = None;
     for (&group, &n) in groups.iter().zip(sizes) {
         let Some(first) = group.head(0, size, stride) else {
             return Ok(None);
         };
         let p = first.draw.program;
+        let p_ptr = std::ptr::from_ref(p);
         let state = first.state;
         let color0 = g31_bifrost::raster::ColorState {
             blend: state.blend,
@@ -1213,7 +1221,8 @@ fn pack<'a>(
                 )
                 && group.indexed().is_none()
                 && group.general_mesh().is_none());
-        if !compatible(p)
+        let cached_inputs = last_prog.and_then(|(lp, inp)| (lp == p_ptr).then_some(inp));
+        if (cached_inputs.is_none() && !compatible(p))
             || first.texture.is_some() != p.needs_sampled_image()
             || first.texture.is_some_and(|s| {
                 (s.attachment_load && super::strict_audit()) || s.info.texels().is_some()
@@ -1230,6 +1239,8 @@ fn pack<'a>(
         let admitted = if needs_blend_shader {
             let colors = blends::single(&state);
             budget.admit(&first, colors, SampleMode::Single)?
+        } else if cached_inputs.is_some() {
+            true
         } else {
             budget.admit_program(p)?
         };
@@ -1240,8 +1251,15 @@ fn pack<'a>(
             return Ok(None);
         };
         remaining = left;
-        let Some(inputs) = Inputs::for_program(p) else {
-            return Ok(None);
+        let inputs = match cached_inputs {
+            Some(inp) => inp,
+            None => {
+                let Some(inp) = Inputs::for_program(p) else {
+                    return Ok(None);
+                };
+                last_prog = Some((p_ptr, inp));
+                inp
+            }
         };
         // Keep all raster, blend and binding checks for legacy packed XYUV.
         let fast_gm =

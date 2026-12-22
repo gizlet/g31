@@ -573,12 +573,14 @@ fn continuation_rejects_color_depth_and_reader_aliases() {
 #[test]
 fn continuation_bounds_combined_packets_and_preserves_both_preload_slots() {
     use continuation::fits;
-    let n = g31_linux::MAX_MESH_PASS_TRIANGLES / 2;
-    assert!(fits(64, n, 4 << 20, 2 << 20));
-    assert!(!fits(65, n, 0, 0));
-    assert!(!fits(2, n + 1, 0, 0));
-    assert!(!fits(2, n, (4 << 20) + 1, 0));
-    assert!(!fits(2, n, 0, (2 << 20) + 1));
+    let d = g31_linux::MAX_PACKED_DRAWS - 4;
+    let n = g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
+    assert!(fits(d, d, n, 8 << 20, 4 << 20));
+    assert!(!fits(d + 1, d, n, 0, 0));
+    assert!(!fits(2, d + 1, n, 0, 0));
+    assert!(!fits(2, 2, n + 1, 0, 0));
+    assert!(!fits(2, 2, n, (8 << 20) + 1, 0));
+    assert!(!fits(2, 2, n, 0, (4 << 20) + 1));
 }
 
 #[test]
@@ -895,18 +897,20 @@ fn ordered_queue_handles_fast_fallback_fast_and_parallel_fallbacks() {
 }
 
 #[test]
-fn fast_streak_activates_after_two_hits_and_resets_immediately() {
+fn fast_streak_activates_after_sustained_hits_and_resets_immediately() {
     reset_fast_streak();
     assert!(!fast_streak_active());
-    record_fast_streak_hit();
-    assert!(!fast_streak_active());
+    for _ in 0..31 {
+        record_fast_streak_hit();
+        assert!(!fast_streak_active());
+    }
     record_fast_streak_hit();
     assert!(fast_streak_active());
     for _ in 0..8 {
         record_fast_streak_hit();
     }
     assert!(fast_streak_active());
-    assert_eq!(FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed), 4);
+    assert_eq!(FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed), 36);
     reset_fast_streak();
     assert!(!fast_streak_active());
 }

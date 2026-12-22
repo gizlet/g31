@@ -87,6 +87,7 @@ impl<'a> Group<'_, 'a> {
             n.div_ceil(LIST_LIMIT)
         }
     }
+    #[inline]
     pub(super) fn head(self, index: usize, size: [u32; 2], stride: u32) -> Option<RasterDraw<'a>> {
         match self {
             Self::Rows(rows) => match rows.get(index)? {

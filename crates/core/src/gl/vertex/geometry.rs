@@ -210,7 +210,7 @@ pub(super) fn prepare<'a>(
         })),
         per_instance: per_instance as usize,
         edges: polygon::Edges::Uniform(7),
-        blends: raster.blends(),
+        mrt_blends: std::sync::OnceLock::new(),
         raster,
         state,
         vertices: Vec::new(),

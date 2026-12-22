@@ -206,7 +206,7 @@ mod tests {
             packet.position_w = None;
             packet.position_z = None;
             for (count, w, want) in [(80, 0.75, expected), (80, 0., scissor), (129, 2., scissor)] {
-                packet.general_mesh = Some(Box::new(mesh(count, w)));
+                packet.general_mesh = Some(mesh(count, w));
                 packet.per_instance = count;
                 assert_eq!(bounds(packet, rs), want);
             }

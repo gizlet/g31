@@ -172,7 +172,10 @@ impl Inputs {
     }
     #[inline]
     pub(super) fn push_general_packet(&mut self, packet: Packet, next: Usage) -> Result<()> {
+        let wide = packet.state.program.is_general()
+            && packet.state.program.general_attributes().len() > 4;
         push(&mut self.pending, packet)?;
+        self.has_wide_general |= wide;
         self.budget = next;
         Ok(())
     }
@@ -209,7 +212,10 @@ impl Inputs {
             0,
             self.budget.expansion.with_packet(&packet, page)?,
         )?;
+        let wide = packet.state.program.is_general()
+            && packet.state.program.general_attributes().len() > 4;
         push(&mut self.pending, packet)?;
+        self.has_wide_general |= wide;
         self.budget = next;
         Ok(())
     }
@@ -253,6 +259,7 @@ impl Inputs {
         discard(&mut self.pending);
         discard(&mut self.clears);
         discard(&mut self.barriers);
+        self.has_wide_general = false;
         self.budget = Usage::default();
     }
 }

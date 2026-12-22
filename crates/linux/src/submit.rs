@@ -1699,6 +1699,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
     let mut streams_count = 0usize;
     let mut next_order = 0u64;
     let mut fast_retire_count = 0u32;
+    let mut slow_gpu = false;
 
     let ep_add = |epfd: &OwnedFd, fd: std::os::fd::RawFd, idx: usize| -> bool {
         let mut ev = libc::epoll_event {
@@ -1902,6 +1903,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 // `cf_branch_div`) behind the 1 ms `ETIME` timeout while waiting on `wait_items[2]`
                 // even after `wait_items[0]` has already finished.
                 let batch_mode = wait_count >= 6
+                    && !slow_gpu
                     && !caller_waiting
                     && !cfg!(any(test, debug_assertions))
                     && !render.lost.load(Ordering::Acquire);
@@ -2017,6 +2019,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                                 break;
                             }
                             if signaled_len == 0 {
+                                slow_gpu = true;
                                 check_lost = true;
                             }
                         }
@@ -2032,7 +2035,12 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                         wait_idxs[k] = wait_items[k].2;
                     }
                     let wait_start = monotonic_ns();
-                    let deadline = wait_start.saturating_add(2_000_000) as i64;
+                    let timeout_ns = if slow_gpu && !caller_waiting {
+                        10_000_000
+                    } else {
+                        2_000_000
+                    };
+                    let deadline = wait_start.saturating_add(timeout_ns) as i64;
                     let mut req = drm::SyncWait {
                         handles: wait_handles.as_ptr() as u64,
                         timeout_ns: deadline,
@@ -2088,8 +2096,11 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                         }
                     }
                 }
+                if signaled_len > 0 && wait_elapsed_ns < 500_000 {
+                    slow_gpu = false;
+                }
                 let fast_window = !cfg!(any(test, debug_assertions))
-                    && wait_elapsed_ns < 20_000_000
+                    && wait_elapsed_ns < 200_000_000
                     && !render.lost.load(Ordering::Acquire);
                 if signaled_len > 0 {
                     for &slot_idx in &signaled[..signaled_len] {
@@ -2679,7 +2690,7 @@ impl Device {
         let mut heap_locks = Vec::new();
         if buffers.len() <= stack_locks.len() {
             for (slot, bo) in stack_locks.iter_mut().zip(&buffers) {
-                if bo.is_heap() || bo.is_sealed() {
+                if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
                     continue;
                 }
                 match bo.lock() {
@@ -2696,7 +2707,7 @@ impl Device {
                 .try_reserve_exact(buffers.len())
                 .map_err(io::Error::other)?;
             for bo in &buffers {
-                if bo.is_heap() || bo.is_sealed() {
+                if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
                     continue;
                 }
                 match bo.lock() {
@@ -2957,6 +2968,7 @@ impl Device {
         let locks = pending
             .buffers
             .iter()
+            .filter(|bo| !(bo.is_heap() || bo.is_sealed() || bo.is_client_ordered()))
             .map(Buffer::lock)
             .collect::<io::Result<Vec<_>>>()?;
         if self.is_lost() {

@@ -65,9 +65,59 @@ fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
     })
 }
 const OVERLAY_MIN_BYTES: usize = 2048;
+const GPU_OVERLAY_MIN_BYTES: usize = 256;
 const OVERLAY_MAX_BYTES: usize = 4 << 20;
-const MAX_OVERLAYS: usize = 16;
+const MAX_OVERLAYS: usize = 64;
 const MAX_OVERLAY_BYTES: usize = 8 << 20;
+
+type GpuOverlayHit = (
+    g31_linux::Buffer,
+    u64,
+    Option<(g31_linux::SharedBuf, usize)>,
+);
+
+enum OverlayData {
+    Cpu(g31_linux::SharedBuf),
+    Gpu {
+        bo: g31_linux::Buffer,
+        offset: u64,
+        len: usize,
+        cpu: Option<g31_linux::SharedBuf>,
+    },
+}
+
+impl OverlayData {
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Cpu(sb) => sb.len(),
+            Self::Gpu { len, .. } => *len,
+        }
+    }
+
+    #[inline]
+    fn cpu_buf(&self) -> Option<&g31_linux::SharedBuf> {
+        match self {
+            Self::Cpu(sb) => Some(sb),
+            Self::Gpu { cpu, .. } => cpu.as_ref(),
+        }
+    }
+
+    fn copy_subrange_into(&self, rel: usize, dst: &mut [u8]) {
+        match self {
+            Self::Cpu(sb) => dst.copy_from_slice(&sb.as_slice()[rel..rel + dst.len()]),
+            Self::Gpu {
+                bo, offset, cpu, ..
+            } => {
+                if let Some(sb) = cpu {
+                    dst.copy_from_slice(&sb.as_slice()[rel..rel + dst.len()]);
+                } else {
+                    let _ = bo.read(*offset + rel as u64, dst);
+                }
+            }
+        }
+    }
+}
 
 struct Bytes {
     texels: super::texture::TexelCache,
@@ -82,8 +132,9 @@ struct Bytes {
     usage: u32,
     version: u64,
     data: Vec<u8>,
-    overlays: Vec<(usize, g31_linux::SharedBuf)>,
+    overlays: Vec<(usize, OverlayData)>,
     overlay_bytes: usize,
+    gpu_cache: Option<(u64, u64, g31_linux::Buffer)>,
     cached_staging: Vec<u8>,
     budget: Arc<AtomicUsize>,
 }
@@ -91,6 +142,7 @@ impl Bytes {
     #[inline]
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
+        self.gpu_cache = None;
     }
     #[inline]
     fn clear_overlays(&mut self) {
@@ -107,39 +159,140 @@ impl Bytes {
     }
     #[cold]
     fn flush_overlays_slow(&mut self) {
-        for (start, buf) in self.overlays.drain(..) {
-            let slice = buf.as_slice();
-            let end = start + slice.len();
+        for (start, ov) in self.overlays.drain(..) {
+            let end = start + ov.len();
             if end <= self.data.len() {
-                self.data[start..end].copy_from_slice(slice);
+                ov.copy_subrange_into(0, &mut self.data[start..end]);
             }
         }
         self.overlay_bytes = 0;
     }
+    /// Lazily upload a static/read-only GL buffer into a persistent
+    /// client-ordered GPU BO for zero-copy multi-BO `GeneralMesh::new_direct_multi`.
+    fn static_gpu_buffer(&mut self, device: &g31_linux::Device) -> Option<g31_linux::Buffer> {
+        const MAX_STATIC_GPU_BYTES: usize = 8 << 20;
+        if device.is_lost() || self.data.is_empty() || self.data.len() > MAX_STATIC_GPU_BYTES {
+            return None;
+        }
+        let dev_id = device.id();
+        if let Some((cached_dev, cached_ver, bo)) = &self.gpu_cache
+            && *cached_dev == dev_id
+            && *cached_ver == self.version
+        {
+            return Some(bo.clone());
+        }
+        let bo = device
+            .allocate(self.data.len() as u32, g31_linux::MemoryKind::Data)
+            .ok()?;
+        let uploaded = if self.overlays.len() == 1
+            && self.overlays[0].0 == 0
+            && self.overlays[0].1.len() == self.data.len()
+            && let Some(sb) = self.overlays[0].1.cpu_buf()
+        {
+            bo.write(0, sb.as_slice()).is_ok()
+        } else {
+            self.flush_overlays();
+            bo.write(0, &self.data).is_ok()
+        };
+        if !uploaded {
+            return None;
+        }
+        bo.seal();
+        self.gpu_cache = Some((dev_id, self.version, bo.clone()));
+        Some(bo)
+    }
     #[inline]
     fn find_overlay(&self, lo: usize, hi: usize) -> Option<(g31_linux::SharedBuf, usize)> {
-        for (start, buf) in self.overlays.iter().rev() {
-            let end = *start + buf.len();
+        for (start, ov) in self.overlays.iter().rev() {
+            let end = *start + ov.len();
             if lo >= *start && hi <= end {
-                return Some((buf.clone(), lo - *start));
+                return ov.cpu_buf().map(|sb| (sb.clone(), lo - *start));
             }
         }
         None
     }
+    #[inline]
+    fn find_gpu_overlay(&self, lo: usize, hi: usize) -> Option<GpuOverlayHit> {
+        for (start, ov) in self.overlays.iter().rev() {
+            let end = *start + ov.len();
+            if lo >= *start && hi <= end {
+                if let OverlayData::Gpu {
+                    bo, offset, cpu, ..
+                } = ov
+                {
+                    let rel = lo - *start;
+                    return Some((
+                        bo.clone(),
+                        *offset + rel as u64,
+                        cpu.as_ref().map(|sb| (sb.clone(), rel)),
+                    ));
+                }
+                return None;
+            }
+        }
+        None
+    }
+    #[inline]
+    fn find_gpu_overlay_ref(
+        &self,
+        lo: usize,
+        hi: usize,
+    ) -> Option<(&g31_linux::Buffer, u64, Option<&[u8]>)> {
+        for (start, ov) in self.overlays.iter().rev() {
+            let end = *start + ov.len();
+            if lo >= *start && hi <= end {
+                if let OverlayData::Gpu {
+                    bo, offset, cpu, ..
+                } = ov
+                {
+                    let rel = lo - *start;
+                    let len = hi - lo;
+                    return Some((
+                        bo,
+                        *offset + rel as u64,
+                        cpu.as_ref().map(|sb| &sb.as_slice()[rel..rel + len]),
+                    ));
+                }
+                return None;
+            }
+        }
+        None
+    }
+    /// Copy `[lo..hi]` out of a GPU-only overlay without flushing the whole
+    /// overlay into `self.data`, preserving zero-copy GPU overlays for sibling
+    /// draws in the same streaming VBO.
+    fn read_gpu_range(&self, lo: usize, hi: usize, dst: &mut Vec<u8>) -> bool {
+        let Some((bo, gpu_off, cpu)) = self.find_gpu_overlay(lo, hi) else {
+            return false;
+        };
+        let len = hi - lo;
+        dst.clear();
+        if dst.try_reserve(len).is_err() {
+            return false;
+        }
+        dst.resize(len, 0);
+        if let Some((sb, rel)) = cpu {
+            dst.copy_from_slice(&sb.as_slice()[rel..rel + len]);
+            true
+        } else {
+            bo.read(gpu_off, dst).is_ok()
+        }
+    }
     /// Return `Some((ov_idx, base_offset))` covering `[lo..hi]` without
     /// flushing overlays when `[lo..hi]` lies completely inside a single
-    /// overlay or is completely disjoint from all overlays. Returns `None`
-    /// only when `[lo..hi]` straddles an overlay boundary.
+    /// CPU-backed overlay or is completely disjoint from all overlays. Returns
+    /// `None` when `[lo..hi]` straddles an overlay boundary or lies in a
+    /// GPU-only overlay.
     #[inline]
     fn resolve_range(&self, lo: usize, hi: usize) -> Option<(Option<usize>, usize)> {
         if self.overlays.is_empty() {
             return Some((None, 0));
         }
         let mut overlaps = false;
-        for (idx, (start, buf)) in self.overlays.iter().enumerate().rev() {
-            let end = *start + buf.len();
+        for (idx, (start, ov)) in self.overlays.iter().enumerate().rev() {
+            let end = *start + ov.len();
             if lo >= *start && hi <= end {
-                return Some((Some(idx), *start));
+                return ov.cpu_buf().map(|_| (Some(idx), *start));
             }
             if *start < hi && end > lo {
                 overlaps = true;
@@ -150,20 +303,52 @@ impl Bytes {
     #[inline]
     fn slice_for(&self, ov_idx: Option<usize>) -> &[u8] {
         match ov_idx {
-            Some(idx) => self.overlays[idx].1.as_slice(),
+            Some(idx) => self.overlays[idx]
+                .1
+                .cpu_buf()
+                .map_or(&[], g31_linux::SharedBuf::as_slice),
             None => self.data.as_slice(),
         }
     }
     fn push_fresh_overlay(&mut self, from: usize, v: Vec<u8>) {
         let n = v.len();
         self.overlays
-            .push((from, g31_linux::SharedBuf::from_vec(v)));
+            .push((from, OverlayData::Cpu(g31_linux::SharedBuf::from_vec(v))));
         self.overlay_bytes += n;
+    }
+    fn push_fresh_gpu_overlay(
+        &mut self,
+        from: usize,
+        bo: g31_linux::Buffer,
+        offset: u64,
+        len: usize,
+        cpu: Option<g31_linux::SharedBuf>,
+    ) {
+        self.overlays.push((
+            from,
+            OverlayData::Gpu {
+                bo,
+                offset,
+                len,
+                cpu,
+            },
+        ));
+        self.overlay_bytes += len;
     }
     /// Write `n` bytes from `src` at `[from..from + n]` (caller verified bounds
     /// and non-null `src`), maintaining disjoint overlays so large dynamic
-    /// uploads can be shared zero-copy into deferred `RawMesh` draws.
+    /// uploads can be shared zero-copy into deferred `RawMesh` / `Direct` draws.
     unsafe fn write_subdata(&mut self, from: usize, src: *const c_void, n: usize) {
+        // SAFETY: caller upholds `src` readability and `[from..from + n]` bounds.
+        unsafe { self.write_subdata_gpu(from, src, n, None) }
+    }
+    unsafe fn write_subdata_gpu(
+        &mut self,
+        from: usize,
+        src: *const c_void,
+        n: usize,
+        gpu: Option<(&g31_linux::Device, &mut g31_linux::UploadRing, bool)>,
+    ) {
         let end = from + n;
         if !self.overlays.is_empty() {
             let mut i = 0;
@@ -180,18 +365,42 @@ impl Bytes {
                 } else {
                     // Partial overlap: materialize only the non-overwritten
                     // prefix/suffix of the old overlay into `data`.
-                    let (st, buf) = self.overlays.remove(i);
-                    let slice = buf.as_slice();
+                    let (st, ov) = self.overlays.remove(i);
                     if from > st {
-                        let keep = from - st;
-                        self.data[st..from].copy_from_slice(&slice[..keep]);
+                        ov.copy_subrange_into(0, &mut self.data[st..from]);
                     }
                     if end < ov_end {
                         let off = end - st;
-                        self.data[end..ov_end].copy_from_slice(&slice[off..]);
+                        ov.copy_subrange_into(off, &mut self.data[end..ov_end]);
                     }
                     self.overlay_bytes -= ov_len;
                 }
+            }
+        }
+        if (GPU_OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
+            && let Some((device, ring, keep_cpu)) = gpu
+        {
+            // SAFETY: caller verified `src` has `n` readable bytes.
+            let src_slice = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), n) };
+            if let Some((bo, gpu_off)) = ring.alloc_write(device, src_slice) {
+                let cpu = if keep_cpu && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
+                {
+                    v.extend_from_slice(src_slice);
+                    Some(g31_linux::SharedBuf::from_vec(v))
+                } else {
+                    None
+                };
+                while !self.overlays.is_empty()
+                    && (self.overlays.len() >= MAX_OVERLAYS
+                        || self.overlay_bytes.saturating_add(n) > MAX_OVERLAY_BYTES)
+                {
+                    let (st, ov) = self.overlays.remove(0);
+                    let len = ov.len();
+                    ov.copy_subrange_into(0, &mut self.data[st..st + len]);
+                    self.overlay_bytes -= len;
+                }
+                self.push_fresh_gpu_overlay(from, bo, gpu_off, n, cpu);
+                return;
             }
         }
         if (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
@@ -201,9 +410,9 @@ impl Bytes {
                 && (self.overlays.len() >= MAX_OVERLAYS
                     || self.overlay_bytes.saturating_add(n) > MAX_OVERLAY_BYTES)
             {
-                let (st, buf) = self.overlays.remove(0);
-                let len = buf.len();
-                self.data[st..st + len].copy_from_slice(buf.as_slice());
+                let (st, ov) = self.overlays.remove(0);
+                let len = ov.len();
+                ov.copy_subrange_into(0, &mut self.data[st..st + len]);
                 self.overlay_bytes -= len;
             }
             // SAFETY: caller verified `src` has `n` readable bytes and `v` has cap >= `n`.
@@ -212,11 +421,11 @@ impl Bytes {
                 v.set_len(n);
             }
             self.push_fresh_overlay(from, v);
-        } else {
-            let dst = &mut self.data[from..end];
-            // SAFETY: both ranges have `n` bytes and no mapped pointers are exposed.
-            unsafe { std::ptr::copy_nonoverlapping(src.cast(), dst.as_mut_ptr(), n) }
+            return;
         }
+        let dst = &mut self.data[from..end];
+        // SAFETY: both ranges have `n` bytes and no mapped pointers are exposed.
+        unsafe { std::ptr::copy_nonoverlapping(src.cast(), dst.as_mut_ptr(), n) }
     }
     fn resize(&mut self, n: usize) -> Result<()> {
         let old = self.data.len();
@@ -233,6 +442,7 @@ impl Bytes {
             }
         }
         self.clear_overlays();
+        self.gpu_cache = None;
         self.data.resize(n, 0);
         if old > n {
             self.data.shrink_to_fit();
@@ -458,6 +668,7 @@ impl Names {
                         data: Vec::new(),
                         overlays: Vec::new(),
                         overlay_bytes: 0,
+                        gpu_cache: None,
                         cached_staging: Vec::new(),
                         budget: self.budget.clone(),
                     }),
@@ -498,6 +709,7 @@ pub(super) struct Inputs {
     depth: f32,
     stencil: u8,
     pending: Vec<Packet>,
+    has_wide_general: bool,
     // A GPU argument stream can only own a complete, isolated color pass.
     gpu_draw: Option<Box<gpu_draw::Packet>>,
     #[cfg(test)]
@@ -508,6 +720,9 @@ pub(super) struct Inputs {
     /// Small cache of verified fullscreen coverage results for static `GeneralMesh`
     /// grids (e.g. tessellated Producer/Ring quads) under `direct_clip_xy`.
     fullscreen_grid_cache: Vec<FullscreenGridEntry>,
+    /// Context-local pool of write-combined GPU slabs for zero-copy streaming
+    /// VBO/EBO uploads (`GeneralMesh::new_direct`).
+    upload_ring: g31_linux::UploadRing,
 }
 struct FullscreenGridEntry {
     mesh: std::sync::Weak<g31_linux::GeneralMesh>,
@@ -529,9 +744,10 @@ struct Packet {
     // Primitive restart does not reset the ID. Each new instance does.
     per_instance: usize,
     edges: polygon::Edges,
-    // A materialized blend equation can carry four full float constants.
-    // Keep the eight routes once per API draw, shared by all its triangles.
-    blends: [g31_linux::BlendMode; 8],
+    // Materialize the full 8-slot blend table only on demand (MRT / expanded
+    // draws); single-RT draws read `blend0()` directly from `raster` without
+    // bloating every `Packet` by 352 bytes.
+    mrt_blends: std::sync::OnceLock<Box<[g31_linux::BlendMode; 8]>>,
     state: Recorded,
     raster: super::raster::State,
     uv: Option<Vec<[[f32; 2]; 3]>>,
@@ -542,9 +758,17 @@ struct Packet {
     flat_integer: Option<FlatWords>,
     extra: Option<ExtraStreams>,
     indexed: Option<Box<indexed::Capture>>,
-    general_mesh: Option<Box<indexed::GeneralCapture>>,
+    general_mesh: Option<indexed::GeneralCapture>,
 }
 impl Packet {
+    #[inline]
+    pub(super) fn blend0(&self) -> g31_linux::BlendMode {
+        self.raster.slot0_blend()
+    }
+    pub(super) fn blends(&self) -> &[g31_linux::BlendMode; 8] {
+        self.mrt_blends
+            .get_or_init(|| Box::new(self.raster.blends()))
+    }
     fn mesh(&self) -> bool {
         self.extra.is_some() || self.indexed.is_some() || self.general_mesh.is_some()
     }
@@ -796,7 +1020,13 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
         }
         for store in removed {
             // Inactive VAOs retain the automatic unmap's resulting bytes.
-            let _ = lock(&store).unmap();
+            {
+                let mut b = lock_raw(&store);
+                if b.mapping.is_some() {
+                    let _ = b.unmap();
+                }
+                b.gpu_cache = None;
+            }
             c.inputs.forget(&store);
         }
         Ok(())
@@ -808,12 +1038,12 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
             return Err(INVALID_ENUM);
         }
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
-        let mut b = lock_raw(
-            c.inputs
-                .target(target, c.client)?
-                .as_ref()
-                .ok_or(INVALID_OPERATION)?,
-        );
+        let store = c
+            .inputs
+            .target(target, c.client)?
+            .clone()
+            .ok_or(INVALID_OPERATION)?;
+        let mut b = lock_raw(&store);
         b.resize(n)?;
         // BufferData replaces all bytes. The dispatching context still
         // retains any old output until glFinish or normal retirement.
@@ -830,21 +1060,47 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
                 b.data.fill(0);
             }
         } else if n > 0 {
-            if usage != 0x88e4
-                && (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
-                && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
+            let mut written_gpu = false;
+            if !cfg!(any(test, debug_assertions))
+                && !indexed::strict_audit()
+                && usage != 0x88e4
+                && matches!(target, ARRAY | ELEMENT)
+                && (GPU_OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
+                && let Some(device) = c.frames.device.as_ref()
             {
-                // SAFETY: the source is a caller-owned byte span. Retain the
-                // previous mapping through this copy in case src aliases it.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src.cast::<u8>(), v.as_mut_ptr(), n);
-                    v.set_len(n);
+                // SAFETY: caller supplied a readable byte span of length `n`.
+                let src_slice = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), n) };
+                if let Some((bo, gpu_off)) = c.inputs.upload_ring.alloc_write(device, src_slice) {
+                    let cpu = if target == ARRAY
+                        && n <= 4096
+                        && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
+                    {
+                        v.extend_from_slice(src_slice);
+                        Some(g31_linux::SharedBuf::from_vec(v))
+                    } else {
+                        None
+                    };
+                    b.push_fresh_gpu_overlay(0, bo, gpu_off, n, cpu);
+                    written_gpu = true;
                 }
-                b.push_fresh_overlay(0, v);
-            } else {
-                // SAFETY: the source is a caller-owned byte span. Retain the
-                // previous mapping through this copy in case src aliases it.
-                unsafe { std::ptr::copy_nonoverlapping(src.cast(), b.data.as_mut_ptr(), n) }
+            }
+            if !written_gpu {
+                if usage != 0x88e4
+                    && (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
+                    && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
+                {
+                    // SAFETY: the source is a caller-owned byte span. Retain the
+                    // previous mapping through this copy in case src aliases it.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(src.cast::<u8>(), v.as_mut_ptr(), n);
+                        v.set_len(n);
+                    }
+                    b.push_fresh_overlay(0, v);
+                } else {
+                    // SAFETY: the source is a caller-owned byte span. Retain the
+                    // previous mapping through this copy in case src aliases it.
+                    unsafe { std::ptr::copy_nonoverlapping(src.cast(), b.data.as_mut_ptr(), n) }
+                }
             }
         }
         b.mapping = None;
@@ -856,12 +1112,12 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
     command(|c| {
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let from = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
-        let mut b = lock_raw(
-            c.inputs
-                .target(target, c.client)?
-                .as_ref()
-                .ok_or(INVALID_OPERATION)?,
-        );
+        let store = c
+            .inputs
+            .target(target, c.client)?
+            .clone()
+            .ok_or(INVALID_OPERATION)?;
+        let mut b = lock_raw(&store);
         if b.mapping.is_some() {
             return Err(INVALID_OPERATION);
         }
@@ -874,8 +1130,20 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
                 return Err(INVALID_VALUE);
             }
             b.sync_range(from..end)?;
+            let gpu = if !cfg!(any(test, debug_assertions))
+                && !indexed::strict_audit()
+                && b.usage != 0x88e4
+                && matches!(target, ARRAY | ELEMENT)
+            {
+                c.frames
+                    .device
+                    .as_ref()
+                    .map(|dev| (dev, &mut c.inputs.upload_ring, target == ARRAY && n <= 4096))
+            } else {
+                None
+            };
             // SAFETY: both ranges have n bytes and no mapped pointers are exposed.
-            unsafe { b.write_subdata(from, src, n) };
+            unsafe { b.write_subdata_gpu(from, src, n, gpu) };
             b.bump();
         }
         Ok(())
@@ -1055,7 +1323,7 @@ fn append(
         generated: None,
         per_instance: vertices.len(),
         edges,
-        blends: raster.blends(),
+        mrt_blends: std::sync::OnceLock::new(),
         state,
         vertices,
         uv,
@@ -1129,7 +1397,7 @@ pub(super) fn enqueue_resolve(
         generated: None,
         per_instance: 1,
         edges: polygon::Edges::Uniform(7),
-        blends: raster.blends(),
+        mrt_blends: std::sync::OnceLock::new(),
         state: Recorded {
             program,
             locations: [0; 4],
@@ -1220,7 +1488,7 @@ pub(super) fn enqueue_blit_quad(
         generated: None,
         per_instance,
         edges: polygon::Edges::Uniform(7),
-        blends: [g31_linux::BlendMode::Replace; 8],
+        mrt_blends: std::sync::OnceLock::new(),
         state,
         raster,
         uv: Some(uv_tris),
@@ -1636,6 +1904,7 @@ struct Draw {
     index: Option<(usize, usize)>,
     instances: i32,
     base: i32,
+    range_hint: Option<(u32, u32)>,
 }
 
 /// # Safety
@@ -1656,7 +1925,7 @@ unsafe fn draw(
         if instances.is_some() && c.legacy.compiling() {
             return Err(INVALID_OPERATION);
         }
-        if let Some(bounds) = range {
+        if let Some(ref bounds) = range {
             // The 3.1 compatibility profile has DrawRangeElements but
             // does not advertise ARB_draw_elements_base_vertex.
             if bounds.with_base && c.compatibility {
@@ -1672,6 +1941,7 @@ unsafe fn draw(
             index,
             instances: instances.unwrap_or(1),
             base,
+            range_hint: range.filter(|r| !r.with_base).map(|r| (r.start, r.end)),
         };
         // SAFETY: the call retains all client storage during capture.
         unsafe { draw.record(c, mode) }
@@ -1696,12 +1966,13 @@ fn split_mesh_prefix(
     let i = &c.inputs;
     let queued = i.operation_count();
     let near_limit = queued.saturating_add(next) > g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
-    // A single ordinary-only program would expand all earlier meshes. Bound
-    // the extra attachment store to prefixes already larger than a normal
-    // unscissored pass. All other compatibility checks still run as usual.
-    let incompatible =
-        queued > g31_linux::MAX_PACKED_PASS_TRIANGLES && !g31_linux::is_packable_program(program);
-    if !(near_limit || incompatible)
+    let near_draws = i.pending.len() >= g31_linux::MAX_PACKED_DRAWS - 4;
+    // A single ordinary-only program would expand all earlier meshes, and a
+    // >4-attribute GeneralMesh cannot fall back to unpacked inline storage.
+    let has_wide_general = i.has_wide_general;
+    let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || has_wide_general)
+        && !g31_linux::is_packable_program(program);
+    if !(near_limit || near_draws || incompatible)
         || c.frames.draw_name() == 0
         || c.frames.draw_slots() != 1
         || !matches!(c.fbo_handoff, handoff::Mode::Pair | handoff::Mode::Batch)
@@ -1721,6 +1992,7 @@ fn split_mesh_prefix(
     }
     let (depth, stencil) = c.frames.aspects();
     if incompatible
+        || near_draws
         || crosses_mesh_limit(
             queued,
             next,
@@ -1763,6 +2035,7 @@ impl Draw {
             index,
             instances,
             base,
+            range_hint,
         } = self;
         if pending_indirect(c) {
             return Err(INVALID_OPERATION);
@@ -1955,6 +2228,7 @@ impl Draw {
                 restart_key,
                 base,
                 maximum,
+                range_hint,
             )?
         {
             if restart {
@@ -1968,6 +2242,49 @@ impl Draw {
         }
         if !discard && !restart && mode != PATCHES {
             c.inputs.check_draw(&state, maximum, scratch)?
+        }
+        if mode == 5
+            && count == 4
+            && index.is_none()
+            && instances == 1
+            && !discard
+            && !restart
+            && geometry.is_none()
+            && !c.inputs.feedback_running()
+            && c.inputs.queries.can_detach()
+            && !c.raster.first_provoking()
+            && !c.raster.polygon_mode()
+            && !general
+            && !dense
+            && !flat
+            && state.program.position_components() == 2
+            && state.program.active_attribute().is_some()
+            && state.program.active_attribute() != Some(g31_compiler::graphics::COMPAT_VERTEX)
+            && state.program.uv_attribute().is_some()
+            && state.program.color_attribute().is_none()
+        {
+            let [position, texture, _, _] = state.locations.map(usize::from);
+            // SAFETY: GL draw retains client arrays through capture.
+            if let Some((vertices, uv)) = unsafe {
+                c.inputs
+                    .vaos
+                    .gather_strip4_xyuv(position, texture, first as usize)?
+            } {
+                append(
+                    c,
+                    TRIANGLES,
+                    polygon::Edges::Uniform(7),
+                    state,
+                    vertices,
+                    Some(uv),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?;
+                return Ok(());
+            }
         }
         if dense
             && mode == TRIANGLES
@@ -3519,9 +3836,10 @@ fn submit_bound_with(
     let opaque_needs_mrt = dst.opaque()
         && (cfg!(any(test, debug_assertions))
             || c.inputs.pending.iter().any(|p| {
-                p.blends[0].reads_dst_alpha()
+                let b0 = p.blend0();
+                b0.reads_dst_alpha()
                     || matches!(
-                        p.blends[0],
+                        b0,
                         g31_linux::BlendMode::Logic(_)
                             | g31_linux::BlendMode::Arithmetic(_)
                             | g31_linux::BlendMode::Advanced(_)
@@ -3894,7 +4212,7 @@ fn submit_bound_with(
             && !c.force_tile_rows
             && !i.pending.is_empty()
             && i.pending.len() + preload_extra <= g31_linux::MAX_PACKED_DRAWS
-            && (ds.is_none() || effective_reset_zs || restore_zs)
+            && (ds.is_none() || effective_reset_zs || !prior_materialized || restore_zs)
             && (!keep_color || can_preload)
             && i.prepare_arrays(
                 layout.operations,
@@ -4675,6 +4993,7 @@ mod tests {
                 data: Vec::new(),
                 overlays: Vec::new(),
                 overlay_bytes: 0,
+                gpu_cache: None,
                 cached_staging: Vec::new(),
                 budget: Arc::default(),
             }),
@@ -4783,5 +5102,14 @@ mod tests {
             (api.destroy)(b);
             (api.destroy)(a);
         }
+    }
+
+    #[test]
+    fn packet_blends_lazy_and_compact() {
+        assert!(
+            std::mem::size_of::<Packet>() <= 1024,
+            "Packet regressed in size: {}",
+            std::mem::size_of::<Packet>()
+        );
     }
 }

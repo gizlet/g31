@@ -537,13 +537,16 @@ impl Buffer {
         }
     }
     /// Permanently mark this BO as read-only after populating immutable shader
-    /// code or texture view descriptors. Refuses later CPU writes and allows
-    /// `submit_graphics_pair` to skip per-BO `map` mutex locking.
-    pub(crate) fn seal(&self) {
+    /// code, static vertex/index buffers, or texture view descriptors. Refuses
+    /// later CPU writes and allows submit to skip per-BO `map` mutex locking.
+    pub fn seal(&self) {
         self.0.sealed.store(true, Ordering::Release);
     }
     pub(crate) fn is_sealed(&self) -> bool {
         self.0.sealed.load(Ordering::Acquire)
+    }
+    pub(crate) fn is_client_ordered(&self) -> bool {
+        self.0.client_ordered.load(Ordering::Acquire)
     }
     /// Native, non-imported client memory only. The caller's API orders
     /// all host and device accesses, so in-place GPU reads need no implicit
@@ -552,7 +555,9 @@ impl Buffer {
         if self.0.dma_buf.is_some() || self.is_imported() || self.is_heap() {
             return false;
         }
-        self.0.client_ordered.store(true, Ordering::Release);
+        if !self.0.client_ordered.load(Ordering::Relaxed) {
+            self.0.client_ordered.store(true, Ordering::Release);
+        }
         true
     }
     pub(crate) fn mark_retired(&self) {
@@ -1133,6 +1138,109 @@ pub(super) fn memory_barrier() {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Bump-allocated pool of client-ordered write-combined GPU slabs for zero-copy
+/// streaming vertex/index uploads (`GeneralMesh::new_direct`). Every allocated
+/// slice is 64-byte aligned and immutable once written; slabs recycle strictly
+/// once `Buffer::is_unshared()` (no live overlays, meshes, or in-flight GPU jobs).
+#[derive(Default)]
+pub struct UploadRing {
+    device_id: u64,
+    active: Option<(Buffer, u64)>,
+    retired: Vec<Buffer>,
+    strip4_bo: Option<Buffer>,
+}
+
+const UPLOAD_SLAB_BYTES: u32 = 8 << 20;
+const UPLOAD_ROLLOVER_MIN: u64 = 3 << 20;
+const MAX_UPLOAD_SLABS: usize = 4;
+
+impl UploadRing {
+    pub fn alloc_write(&mut self, device: &Device, src: &[u8]) -> Option<(Buffer, u64)> {
+        if device.is_lost() || src.is_empty() || src.len() > UPLOAD_SLAB_BYTES as usize {
+            return None;
+        }
+        let dev_id = device.id();
+        if self.device_id != dev_id {
+            self.active = None;
+            self.retired.clear();
+            self.strip4_bo = None;
+            self.device_id = dev_id;
+        }
+        let need = (src.len() as u64).next_multiple_of(64);
+        if let Some((bo, cursor)) = &mut self.active
+            && cursor.checked_add(need).is_some_and(|end| end <= bo.size())
+        {
+            let start = *cursor;
+            bo.write_arena_slice(start, src).ok()?;
+            *cursor = start + need;
+            return Some((bo.clone(), start));
+        }
+        if let Some((old, _)) = self.active.take() {
+            self.retired.push(old);
+        }
+        let bo = if let Some(idx) = self.retired.iter().position(Buffer::is_unshared) {
+            self.retired.swap_remove(idx)
+        } else if self.retired.len() < MAX_UPLOAD_SLABS {
+            let fresh = device.allocate(UPLOAD_SLAB_BYTES, MemoryKind::Data).ok()?;
+            if !fresh.set_client_ordered() {
+                return None;
+            }
+            fresh
+        } else {
+            return None;
+        };
+        bo.write_arena_slice(0, src).ok()?;
+        self.active = Some((bo.clone(), need));
+        Some((bo, 0))
+    }
+
+    /// Shared 64-byte client-ordered GPU BO containing the 6 `u16` indices
+    /// `[0, 1, 2, 2, 1, 3]` for a 4-vertex `GL_TRIANGLE_STRIP` quad.
+    pub fn strip4_ebo(&mut self, device: &Device) -> Option<Buffer> {
+        const STRIP4: [u8; 12] = [0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 3, 0];
+        if device.is_lost() {
+            return None;
+        }
+        let dev_id = device.id();
+        if self.device_id != dev_id {
+            self.active = None;
+            self.retired.clear();
+            self.strip4_bo = None;
+            self.device_id = dev_id;
+        }
+        if let Some(bo) = &self.strip4_bo {
+            return Some(bo.clone());
+        }
+        let bo = device.allocate(64, MemoryKind::Data).ok()?;
+        if !bo.set_client_ordered() || bo.write_arena_slice(0, &STRIP4).is_err() {
+            return None;
+        }
+        bo.seal();
+        self.strip4_bo = Some(bo.clone());
+        Some(bo)
+    }
+
+    /// Proactively rotate a nearly-full slab at frame swap boundaries so the
+    /// next frame's VBOs and EBOs land in a single GPU BO for `new_direct`.
+    pub fn end_frame(&mut self) {
+        let should_rotate = self
+            .active
+            .as_ref()
+            .is_some_and(|(bo, cursor)| bo.size().saturating_sub(*cursor) < UPLOAD_ROLLOVER_MIN);
+        if should_rotate && let Some((old, _)) = self.active.take() {
+            self.retired.push(old);
+        }
+        // Drop excess unshared slabs beyond 2 so memory stays compact when idle.
+        while self.retired.len() > 2 {
+            if let Some(idx) = self.retired.iter().position(Buffer::is_unshared) {
+                self.retired.swap_remove(idx);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1191,5 +1299,17 @@ mod tests {
         assert_eq!(cache_range(4095, 2, 4096).unwrap(), (0, 8192));
         assert_eq!(cache_range(4096, 4096, 4096).unwrap(), (4096, 4096));
         assert!(cache_range(u32::MAX, 1, 4096).is_err());
+    }
+    #[test]
+    fn seal_and_client_ordered_flags_behave_as_expected() {
+        let d = crate::submit::faults::fixture();
+        let bo = Buffer::retirement_fixture(&d);
+        assert!(!bo.is_sealed());
+        assert!(!bo.is_client_ordered());
+        assert!(bo.set_client_ordered());
+        assert!(bo.is_client_ordered());
+        bo.seal();
+        assert!(bo.is_sealed());
+        assert!(bo.write_arena_slice(0, &[1, 2, 3, 4]).is_err());
     }
 }

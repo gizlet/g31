@@ -693,18 +693,22 @@ pub struct CompactAttrs {
     pub offsets: [u16; 8],
 }
 
-/// Client attribute buffers and `u16` indices read in place by the vertex and
-/// tiler jobs. Offsets are relative to `inputs_gpu`. Each buffer is rebased
+/// Client attribute buffers and optional `u16` indices read in place by the
+/// vertex and tiler jobs. When `absolute_va` is false, offsets are relative to
+/// `inputs_gpu`; when true, they are absolute 64-bit GPU virtual addresses so
+/// distinct vertex and index BOs can be bound together. Each buffer is rebased
 /// down to a 64-byte boundary and its attributes absorb the misalignment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DirectInputs {
-    /// `(offset of vertex 0, stride, readable bytes)` per attribute buffer.
+    /// `(offset or GPU VA of vertex 0, stride, readable bytes)` per attribute buffer.
     pub buffers: [(u64, u32, u32); 3],
     pub count: u8,
     /// Attribute buffer of each attribute slot.
     pub buffer_of: [u8; 8],
-    /// Byte offset of the first index.
+    /// Byte offset or GPU VA of the first index.
     pub index_offset: u64,
+    /// True when `buffers[i].0` and `index_offset` are already absolute GPU VAs.
+    pub absolute_va: bool,
 }
 
 /// outputs (positions + varyings) live in the per-frame geometry BO (`outputs_gpu`).
@@ -781,13 +785,14 @@ impl GeneralMeshLayout {
     }
 
     /// Fetch compact attributes from up to three client buffers instead of
-    /// one interleaved stream. Requires indices and a compact layout.
+    /// one interleaved stream. Requires a compact layout; supports both
+    /// `u16`-indexed and non-indexed draws.
     pub fn with_direct(mut self, direct: DirectInputs) -> Result<Self, Error> {
         let Some(c) = self.compact else {
             return Err(Error::InvalidTarget);
         };
         let count = usize::from(direct.count);
-        if self.indices == 0 || !(1..=3).contains(&count) || !direct.index_offset.is_multiple_of(2)
+        if !(1..=3).contains(&count) || (self.indices > 0 && !direct.index_offset.is_multiple_of(2))
         {
             return Err(Error::InvalidTarget);
         }
@@ -939,13 +944,18 @@ impl GeneralMeshLayout {
                     5 << 26
                 },
             );
+            let base_va = if self.direct.is_some_and(|d| d.absolute_va) {
+                0
+            } else {
+                inputs_gpu
+            };
             let index_offset = self
                 .direct
                 .map_or(self.index_offset() as u64, |d| d.index_offset);
             if self.indices > 0 {
                 b[233] = (b[233] & !3) | 2; // PRIMITIVE.index_type = UINT16, no restart.
                 word(b, 244, (self.indices - 1) as u32);
-                double(b, 248, inputs_gpu + index_offset);
+                double(b, 248, base_va + index_offset);
             } else {
                 b[233] &= !3;
                 word(b, 244, verts - 1);
@@ -960,7 +970,7 @@ impl GeneralMeshLayout {
                 for (i, &(offset, stride, bytes)) in
                     d.buffers[..usize::from(d.count)].iter().enumerate()
                 {
-                    let va = inputs_gpu + offset;
+                    let va = base_va + offset;
                     misalign[i] = (va & 63) as u32;
                     double(b, table + 16 * i, (va & !63) | 1);
                     word(b, table + 16 * i + 8, stride);
@@ -1153,6 +1163,7 @@ mod compact_tests {
             count: 2,
             buffer_of: [0, 0, 0, 1, 1, 0, 0, 0],
             index_offset: 0xa002,
+            absolute_va: false,
         };
         let base = GeneralMeshLayout::new(100, 180, 5, 0)
             .unwrap()

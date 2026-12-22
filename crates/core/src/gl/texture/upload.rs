@@ -577,6 +577,9 @@ fn patch(
             Source::Rendered(replacement),
         )));
         tex.chain = None;
+        drop(tex);
+        super::bump_storage_epoch();
+        framebuffer::invalidate_completeness();
         return Ok(());
     }
     input.access(c, rows.span, |source| {

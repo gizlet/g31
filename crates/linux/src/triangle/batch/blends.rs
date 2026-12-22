@@ -28,6 +28,26 @@ fn auxiliary_allowance_covers_all_eight_copies_clears_and_depth_restore() {
     assert!(total <= AUXILIARY);
 }
 
+#[cfg(test)]
+#[test]
+fn compile_single_slot0_caches_id_and_bytes() {
+    let a = ColorState {
+        blend: crate::BlendMode::Logic(g31_bifrost::blend::LogicOp::Xor),
+        mask: 0xf,
+    };
+    let b = ColorState {
+        blend: crate::BlendMode::Logic(g31_bifrost::blend::LogicOp::And),
+        mask: 0xf,
+    };
+    let (id1, bytes1) = compile_single_slot0(a).unwrap();
+    let (id2, bytes2) = compile_single_slot0(a).unwrap();
+    let (id3, bytes3) = compile_single_slot0(b).unwrap();
+    assert_eq!(id1, id2);
+    assert!(std::sync::Arc::ptr_eq(&bytes1, &bytes2));
+    assert_ne!(id1, id3);
+    assert_ne!(bytes1.as_ref(), bytes3.as_ref());
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
     slot: u8,
@@ -291,25 +311,30 @@ impl Plan<'_> {
                 if self.blends.kernels.contains_key(&key) {
                     continue;
                 }
-                self.materialize_code()?;
-                let bytes = key.compile()?;
-                let start = self.code.len();
+                let (blend_id, bytes) = key.compile_with_id()?;
+                let start = self.code_bytes;
                 if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
                     return Err(invalid("blend programs exceed the executable BO limit"));
                 }
-                self.code
-                    .try_reserve(bytes.len())
-                    .map_err(io::Error::other)?;
+                self.code_blends
+                    .try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                self.code_ids
+                    .try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                 self.blends
                     .kernels
                     .try_reserve(1)
                     .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-                self.code.extend_from_slice(&bytes);
+                let blen = bytes.len();
+                self.code_blends.push(bytes);
+                self.code_ids.push(blend_id);
+                self.code_bytes = start + blen;
                 self.blends.kernels.insert(
                     key,
                     Binary {
                         offset: start as u32,
-                        bytes: bytes.len() as u32,
+                        bytes: blen as u32,
                     },
                 );
             }
@@ -335,28 +360,57 @@ impl Plan<'_> {
                 if self.blends.kernels.contains_key(&key) {
                     continue;
                 }
-                self.materialize_code()?;
-                let bytes = key.compile()?;
-                let start = self.code.len();
-                if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
-                    return Err(invalid("blend programs exceed the executable BO limit"));
+                if !strict && self.code.is_empty() {
+                    let (blend_id, bytes) = key.compile_with_id()?;
+                    let start = self.code_bytes;
+                    if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
+                        return Err(invalid("blend programs exceed the executable BO limit"));
+                    }
+                    self.code_blends
+                        .try_reserve(1)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    self.code_ids
+                        .try_reserve(1)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    self.blends
+                        .kernels
+                        .try_reserve(1)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    let blen = bytes.len();
+                    self.code_blends.push(bytes);
+                    self.code_ids.push(blend_id);
+                    self.code_bytes = start + blen;
+                    self.blends.kernels.insert(
+                        key,
+                        Binary {
+                            offset: start as u32,
+                            bytes: blen as u32,
+                        },
+                    );
+                } else {
+                    self.materialize_code()?;
+                    let bytes = key.compile()?;
+                    let start = self.code.len();
+                    if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
+                        return Err(invalid("blend programs exceed the executable BO limit"));
+                    }
+                    self.code
+                        .try_reserve(bytes.len())
+                        .map_err(io::Error::other)?;
+                    self.blends
+                        .kernels
+                        .try_reserve(1)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    self.code.extend_from_slice(&bytes);
+                    self.code_bytes = self.code.len();
+                    self.blends.kernels.insert(
+                        key,
+                        Binary {
+                            offset: start as u32,
+                            bytes: bytes.len() as u32,
+                        },
+                    );
                 }
-                self.code
-                    .try_reserve(bytes.len())
-                    .map_err(io::Error::other)?;
-                self.blends
-                    .kernels
-                    .try_reserve(1)
-                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-                self.code.extend_from_slice(&bytes);
-                self.code_bytes = self.code.len();
-                self.blends.kernels.insert(
-                    key,
-                    Binary {
-                        offset: start as u32,
-                        bytes: bytes.len() as u32,
-                    },
-                );
             }
         }
         Ok(())

@@ -172,6 +172,33 @@ impl Layout {
             .encode(self.base(geometry)?, 0)
             .map_err(io::Error::other)
     }
+
+    pub(super) fn encode_direct(
+        self,
+        geometry: Mapping,
+        external: Option<(Mapping, u32)>,
+    ) -> io::Result<(usize, [u8; 32])> {
+        let encoded = match external {
+            Some((backing, offset)) => {
+                if backing.bda
+                    || u64::from(offset)
+                        .checked_add(u64::from(self.tls_bytes()))
+                        .is_none_or(|end| end > backing.size)
+                {
+                    return Err(invalid(
+                        "short or non-private external fragment TLS mapping",
+                    ));
+                }
+                let base = backing
+                    .gpu_va
+                    .checked_add(u64::from(offset))
+                    .ok_or_else(|| invalid("external fragment TLS address overflow"))?;
+                self.scratch.encode(base, 0).map_err(io::Error::other)?
+            }
+            None => self.descriptor(geometry)?,
+        };
+        Ok((self.descriptor, encoded))
+    }
 }
 
 impl Plan<'_> {

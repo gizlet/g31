@@ -176,7 +176,7 @@ fn staged_application_freezes_sample_coverage_and_inputs_across_each_overlap() {
                 (BlendMode::Advanced(Advanced::Multiply), &top[..], 15)
             };
             assert_eq!(p.state.values, values);
-            assert_eq!(p.blends[0], expect);
+            assert_eq!(p.blend0(), expect);
             assert_eq!(p.vertices.len(), 2);
             let mut native = p.raster.resolve(16, false, true)?;
             p.raster.samples.apply(&mut native, 4);
@@ -213,7 +213,7 @@ fn each_equation_is_captured_and_indexed_queries_change_both_channels() {
         barrier();
         current(|c| {
             let packet = &c.inputs.pending[i];
-            assert_eq!(packet.blends[0], BlendMode::Advanced(Advanced::ALL[i]));
+            assert_eq!(packet.blend0(), BlendMode::Advanced(Advanced::ALL[i]));
             assert_eq!(packet.raster.written(), 1);
             assert_eq!(c.inputs.barriers.last(), Some(&(i + 1)));
             Ok(())
@@ -260,13 +260,13 @@ fn validate_selectors_and_qualifiers_before_capturing_the_draw() {
     current(|c| {
         assert_eq!(c.inputs.pending.len(), 4);
         assert_eq!(
-            c.inputs.pending[0].blends[0],
+            c.inputs.pending[0].blend0(),
             BlendMode::Advanced(Advanced::Multiply)
         );
-        assert_eq!(c.inputs.pending[1].blends[0], BlendMode::Replace);
-        assert_eq!(c.inputs.pending[2].blends[0], BlendMode::Replace);
+        assert_eq!(c.inputs.pending[1].blend0(), BlendMode::Replace);
+        assert_eq!(c.inputs.pending[2].blend0(), BlendMode::Replace);
         assert_eq!(
-            c.inputs.pending[3].blends[0],
+            c.inputs.pending[3].blend0(),
             BlendMode::Advanced(Advanced::Multiply)
         );
         assert_eq!(c.inputs.barriers, [1]);

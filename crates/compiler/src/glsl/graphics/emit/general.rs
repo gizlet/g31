@@ -7095,7 +7095,7 @@ pub(super) fn link_general(
     let sampler1 = samplers.get(1).cloned();
     let general_streams = packed_vs_varyings.len() as u8;
 
-    let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push);
+    let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push, words);
     let fs_code_len = code.len().saturating_sub(fragment_entry);
     Ok(Program {
         code,

@@ -1199,13 +1199,15 @@ impl Device {
         sampler: Sampler,
         plane: Plane,
     ) -> io::Result<(Buffer, TextureInfo)> {
-        const MAX_VIEW_CACHE: usize = 32;
+        const MAX_VIEW_CACHE: usize = 128;
         if let Some(buffer) = {
             let mut cache = self.0.view_cache.lock().unwrap_or_else(|e| e.into_inner());
             cache.iter().position(|(k, _)| *k == key).map(|idx| {
-                let entry = cache.remove(idx);
-                let bo = entry.1.clone();
-                cache.push(entry);
+                let bo = cache[idx].1.clone();
+                if idx + 4 < cache.len() {
+                    let entry = cache.remove(idx);
+                    cache.push(entry);
+                }
                 bo
             })
         } {

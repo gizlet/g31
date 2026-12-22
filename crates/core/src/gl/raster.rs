@@ -276,6 +276,46 @@ impl State {
         }
         self
     }
+    /// Fused single-copy capture for triangle draws without point-size output
+    /// (`for_primitive(TRIANGLES, false) + with_secondary + routed(slots)`).
+    #[inline]
+    pub(super) fn capture_triangles(&self, has_secondary: bool, slots: u8) -> Self {
+        let mut s = *self;
+        s.shape.set_triangles();
+        s.ensure_blend_cache();
+        if !has_secondary && s.dual_src_blend {
+            s.split_color_slots();
+            for slot in &mut s.colors {
+                for channel in [&mut slot.rgb, &mut slot.alpha] {
+                    for factor in [&mut channel.src, &mut channel.dst] {
+                        use Factor::*;
+                        *factor = match *factor {
+                            Src1Alpha | Src1Color => Zero,
+                            OneMinusSrc1Alpha | OneMinusSrc1Color => One,
+                            other => other,
+                        }
+                    }
+                }
+            }
+            s.refresh_blend_cache();
+        }
+        if s.uniform_color_slots {
+            if slots == 1 {
+                s.uniform_color_slots = false;
+                for slot in &mut s.colors[1..] {
+                    slot.mask = 0;
+                }
+                return s;
+            }
+            s.split_color_slots();
+        }
+        for (i, slot) in s.colors.iter_mut().enumerate() {
+            if slots & (1 << i) == 0 {
+                slot.mask = 0;
+            }
+        }
+        s
+    }
     pub(super) fn routed(mut self, slots: u8) -> Self {
         self.ensure_blend_cache();
         if self.uniform_color_slots {
@@ -312,6 +352,14 @@ impl State {
             self.logic_enabled.then_some(self.logic),
             self.blend_color.map(f32::to_bits),
         )
+    }
+    #[inline]
+    pub(super) fn slot0_blend(&self) -> BlendMode {
+        if !self.blend_dirty {
+            self.slot0_mode
+        } else {
+            self.blend_mode(self.colors[0])
+        }
     }
     #[inline]
     pub(super) fn blends(&self) -> [BlendMode; 8] {
@@ -455,6 +503,7 @@ impl State {
             _ => Err(INVALID_ENUM),
         }
     }
+    #[inline]
     pub(super) fn resolve(&self, height: u32, flip_y: bool, ds: bool) -> Result<RasterState> {
         let convert = |mut r: [i32; 4]| {
             if flip_y {
@@ -986,5 +1035,40 @@ mod tests {
         assert_eq!(fbo.scissor, state.clip);
         assert_eq!(fbo.depth.unwrap().compare, Compare::Less);
         assert_eq!(fbo.stencil.unwrap().fail, StencilOp::Keep);
+    }
+
+    #[test]
+    fn capture_triangles_matches_chained_primitive_secondary_and_routed() {
+        let mut base = State::default();
+        base.colors[0].blend = true;
+        base.colors[0].rgb = Channel {
+            src: Factor::Src1Color,
+            dst: Factor::OneMinusSrc1Alpha,
+            ..Default::default()
+        };
+        base.colors[0].alpha = Channel {
+            src: Factor::SrcAlpha,
+            dst: Factor::OneMinusSrcAlpha,
+            ..Default::default()
+        };
+        base.colors[1].mask = 0x7;
+        base.refresh_blend_cache();
+        for has_secondary in [false, true] {
+            for slots in [1u8, 0b11, 0b101] {
+                let chained = base
+                    .for_primitive(Client::Es, 0x0004, false)
+                    .unwrap()
+                    .with_secondary(has_secondary)
+                    .routed(slots);
+                let fused = base.capture_triangles(has_secondary, slots);
+                assert_eq!(fused.slot0_blend(), chained.slot0_blend());
+                assert_eq!(fused.blends(), chained.blends());
+                assert_eq!(fused.masks(), chained.masks());
+                assert_eq!(
+                    fused.resolve(64, false, false).unwrap(),
+                    chained.resolve(64, false, false).unwrap()
+                );
+            }
+        }
     }
 }

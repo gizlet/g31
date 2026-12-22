@@ -302,7 +302,7 @@ fn eligible_raster(size: [u32; 2], p: &Packet) -> Option<g31_linux::RasterState>
         || p.raster.expands()
         || p.position_z.is_some()
         || p.position_w.is_some()
-        || p.blends[0] != g31_linux::BlendMode::Replace
+        || p.blend0() != g31_linux::BlendMode::Replace
     {
         return None;
     }
@@ -334,7 +334,7 @@ fn packed_quad_packet(p: &Packet) -> bool {
         && !p.raster.expands()
         && p.raster.scissor_box().is_none()
         && !matches!(
-            p.blends[0],
+            p.blend0(),
             g31_linux::BlendMode::Logic(_)
                 | g31_linux::BlendMode::Arithmetic(_)
                 | g31_linux::BlendMode::Advanced(_)
@@ -747,7 +747,7 @@ fn try_append_mesh(
         || p.extra.is_some()
         || p.state.texture.is_some()
         || p.state.second_texture.is_some()
-        || p.blends[0] != g31_linux::BlendMode::Replace
+        || p.blend0() != g31_linux::BlendMode::Replace
         || p.flat_integer.is_some()
         || p.position_w.is_some()
         || p.raster.passes() != 1
@@ -980,10 +980,10 @@ pub(super) fn append(
                 // outside the primary shader's instruction budget. In release
                 // mode, multi-layer blended passes also lose CPU/GPU pipelining
                 // when coalesced because non-opaque layers cannot kill each other.
-                || matches!(p.blends[0], g31_linux::BlendMode::Logic(_)
+                || matches!(p.blend0(), g31_linux::BlendMode::Logic(_)
                     | g31_linux::BlendMode::Arithmetic(_) | g31_linux::BlendMode::Advanced(_))
                 || (!cfg!(any(test, debug_assertions))
-                    && p.blends[0] != g31_linux::BlendMode::Replace)
+                    && p.blend0() != g31_linux::BlendMode::Replace)
                 || p.state.program.dual_source()
                 || p.flat_integer.is_some()
                 || p.position_w.is_some()

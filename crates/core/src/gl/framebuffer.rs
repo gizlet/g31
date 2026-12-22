@@ -684,6 +684,14 @@ pub(super) fn invalidate_completeness() {
     COMPLETE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+struct ResolvedSingle {
+    device_id: u64,
+    complete_epoch: u64,
+    tex_epoch: u64,
+    color: Plane,
+    depth: Option<Plane>,
+}
+
 #[derive(Default)]
 struct Frame {
     desktop: bool,
@@ -693,6 +701,8 @@ struct Frame {
     depth: Option<Attachment>,
     stencil: Option<Attachment>,
     complete_epoch: std::cell::Cell<u64>,
+    storage_complete_epoch: std::cell::Cell<u64>,
+    resolved_single: std::cell::RefCell<Option<ResolvedSingle>>,
 }
 impl Frame {
     fn extent(&self) -> Option<([u32; 2], u32)> {
@@ -842,6 +852,21 @@ impl Frame {
         COMPLETE
     }
     /// Single-lock fast resolve for a single-color local texture FBO (`writes == 1`).
+    fn storage_complete(&self) -> bool {
+        let current = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if self.complete_epoch.get() == current || self.storage_complete_epoch.get() == current {
+            return true;
+        }
+        if self.storage_status() == COMPLETE {
+            if COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current {
+                self.storage_complete_epoch.set(current);
+            }
+            true
+        } else {
+            self.storage_complete_epoch.set(0);
+            false
+        }
+    }
     fn resolve_local_single(&self, d: &Device) -> Result<Option<Output>> {
         if self.routes.map[0] != 0 {
             return Ok(None);
@@ -849,18 +874,30 @@ impl Frame {
         let Some(Attachment::Texture(tex, level)) = &self.colors[0] else {
             return Ok(None);
         };
-        let current = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-        if (self.complete_epoch.get() != current && self.storage_status() != COMPLETE)
-            || self.aliases(1)
+        let dev_id = d.id();
+        let comp_ep = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let tex_ep = texture::storage_epoch();
+        if let Some(hit) = self.resolved_single.borrow().as_ref()
+            && hit.device_id == dev_id
+            && hit.complete_epoch == comp_ep
+            && hit.tex_epoch == tex_ep
+            && !hit.color.buffer.image_failed()
+            && hit.depth.as_ref().is_none_or(|z| !z.buffer.image_failed())
         {
+            let mut colors: Colors = Default::default();
+            colors[0] = Some(hit.color.clone());
+            return Ok(Some(Output {
+                colors,
+                depth: hit.depth.clone(),
+            }));
+        }
+        if !self.storage_complete() || self.aliases(1) {
             return Err(INVALID_FRAMEBUFFER);
         }
         let Some(plane) = texture::local_render_target(tex, *level, d)? else {
             return Ok(None);
         };
         let extent = (plane.size, plane.samples);
-        let mut colors: Colors = Default::default();
-        colors[0] = Some(plane);
         let depth = self
             .depth
             .as_ref()
@@ -873,6 +910,19 @@ impl Frame {
         {
             return Err(INVALID_FRAMEBUFFER);
         }
+        if COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == comp_ep
+            && texture::storage_epoch() == tex_ep
+        {
+            *self.resolved_single.borrow_mut() = Some(ResolvedSingle {
+                device_id: dev_id,
+                complete_epoch: comp_ep,
+                tex_epoch: tex_ep,
+                color: plane.clone(),
+                depth: depth.clone(),
+            });
+        }
+        let mut colors: Colors = Default::default();
+        colors[0] = Some(plane);
         Ok(Some(Output { colors, depth }))
     }
     fn resolve(
@@ -886,10 +936,7 @@ impl Frame {
         // A successful recording-time completeness check already covered
         // every attachment. Revalidate storage if any definition changed,
         // and still compare the resolved extents and actual write routes.
-        let current = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-        if (self.complete_epoch.get() != current && self.storage_status() != COMPLETE)
-            || self.aliases(writes)
-        {
+        if !self.storage_complete() || self.aliases(writes) {
             return Err(INVALID_FRAMEBUFFER);
         }
         let mut colors: Colors = Default::default();
@@ -1100,6 +1147,8 @@ impl Bindings {
             .and_then(Option::as_mut)
             .ok_or(INVALID_OPERATION)?;
         f.complete_epoch.set(0);
+        f.storage_complete_epoch.set(0);
+        f.resolved_single.borrow_mut().take();
         Ok(f)
     }
     pub fn aspects(&self) -> (bool, bool) {
@@ -1155,6 +1204,8 @@ impl Bindings {
                     if matches!(slot, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, tex)) {
                         *slot = None;
                         f.complete_epoch.set(0);
+                        f.storage_complete_epoch.set(0);
+                        f.resolved_single.borrow_mut().take();
                     }
                 }
                 f.refresh_attached();
@@ -1173,6 +1224,8 @@ impl Bindings {
                 if matches!(slot,Some(Attachment::Buffer(b)) if Arc::ptr_eq(b,buf)) {
                     *slot = None;
                     f.complete_epoch.set(0);
+                    f.storage_complete_epoch.set(0);
+                    f.resolved_single.borrow_mut().take();
                 }
             }
             f.refresh_attached();

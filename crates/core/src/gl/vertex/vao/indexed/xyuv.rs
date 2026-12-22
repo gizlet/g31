@@ -103,7 +103,7 @@ fn static_xyuv_keeps_remapped_slots_fallback_vertices_and_clipped_tiles() {
     assert!(current(|c| {
         let (old, new) = c.inputs.pending.split_at_mut(1);
         let (old, new) = (&old[0], &mut new[0]);
-        new.general_mesh = Some(Box::new(GeneralCapture::new(mesh)));
+        new.general_mesh = Some(GeneralCapture::new(mesh));
         new.vertices.clear();
         new.uv = None;
         assert_eq!(new.primitives(), old.primitives());

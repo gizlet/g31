@@ -52,17 +52,17 @@ mod ordered;
 const FAST_DATA_BUDGET: u64 = 64 << 20;
 const FAST_CODE_BUDGET: u64 = 16 << 20;
 const FAST_HEAP_BUDGET: u64 = 1024 << 20;
-const FAST_DATA_SLOTS: usize = 64;
-const FAST_CODE_SLOTS: usize = 32;
-const FAST_HEAP_SLOTS: usize = 32;
+const FAST_DATA_SLOTS: usize = 96;
+const FAST_CODE_SLOTS: usize = 48;
+const FAST_HEAP_SLOTS: usize = 48;
 const FAST_BAKED_SLOTS: usize = 6;
 /// Once this many warm heaps of a matching size are already active in flight
 /// across sibling lanes, wait briefly on the oldest warm heap instead of
 /// allocating a cold heap (which forces a full `SlotGate::drain()` + MMU fault).
-/// Sized above `MAX_CHAINED_INFLIGHT` (16) so deep FBO chains (`fbo_feedback_atlas`,
-/// `fbo_multipass_chain`, `fbo_mrt_blit`) keep warm heaps cycling without stalling
-/// `g31-submit` workers or triggering mid-batch cold-heap drains.
-const MAX_SHARED_WARM_HEAPS: usize = 18;
+/// Sized above `MAX_CHAINED_INFLIGHT` (16) and multi-pass frames (30+ FBOs) so
+/// deep FBO chains keep warm heaps cycling without stalling `g31-submit` workers
+/// or triggering mid-batch cold-heap drains.
+const MAX_SHARED_WARM_HEAPS: usize = 36;
 
 #[derive(Default)]
 struct SharedHeaps {
@@ -71,11 +71,16 @@ struct SharedHeaps {
 }
 
 struct RetiredBo {
+    size: u64,
+    file_id: u64,
     bo: Buffer,
     finish: Fence,
 }
 
 struct RetiredCode {
+    size: u64,
+    file_id: u64,
+    handle: u32,
     bo: Buffer,
     finish: Fence,
     program_id: Option<u64>,
@@ -191,11 +196,13 @@ impl SharedHeaps {
             }
             let mut active_warm = 0usize;
             let mut oldest: Option<Fence> = None;
+            let dev_id = d.id();
+            let needed_u64 = u64::from(needed);
+            let max_u64 = u64::from(max_bytes);
             for item in &g.heaps {
-                let sz = item.bo.size();
-                if item.bo.file_id() == d.id()
-                    && sz >= u64::from(needed)
-                    && sz <= u64::from(max_bytes)
+                if item.size >= needed_u64
+                    && item.size <= max_u64
+                    && item.file_id == dev_id
                     && item.bo.is_heap_warm()
                     && item.finish.status() == Status::Active
                 {
@@ -274,28 +281,31 @@ impl FastCache {
         max_bytes: u32,
         exact_bytes: u32,
     ) -> Option<RetiredBo> {
+        let dev_id = d.id();
+        let needed_u64 = u64::from(needed);
+        let max_u64 = u64::from(max_bytes);
         let target = u64::from(exact_bytes.max(needed));
+        let good_enough = target.saturating_add(4096);
         let mut best: Option<(usize, u64)> = None;
-        for (idx, item) in list.iter().enumerate().rev() {
-            let sz = item.bo.size();
-            if item.bo.file_id() == d.id()
-                && sz >= u64::from(needed)
-                && sz <= u64::from(max_bytes)
-                && item.finish.status() == Status::Success
-                && item.bo.is_unshared()
-            {
-                if sz == target {
+        for (idx, item) in list.iter().enumerate() {
+            let sz = item.size;
+            if sz < needed_u64 || sz > max_u64 || item.file_id != dev_id {
+                continue;
+            }
+            if best.is_some_and(|(_, bsz)| sz >= bsz) {
+                continue;
+            }
+            if item.finish.status() == Status::Success && item.bo.is_unshared() {
+                if sz <= good_enough {
                     best = Some((idx, sz));
                     break;
                 }
-                if best.is_none_or(|(_, bsz)| sz < bsz) {
-                    best = Some((idx, sz));
-                }
+                best = Some((idx, sz));
             }
         }
         let (idx, _) = best?;
         let item = list.swap_remove(idx);
-        *total_bytes = total_bytes.saturating_sub(item.bo.size());
+        *total_bytes = total_bytes.saturating_sub(item.size);
         Some(item)
     }
 
@@ -321,8 +331,9 @@ impl FastCache {
         // for consecutive same-shader passes breaks that stall while alternating
         // shaders (`Copy` <-> `Draw`) keep a single L1I/L2-hot code BO each.
         const MAX_PINGPONG_CODE_COPIES: usize = 2;
+        let dev_id = d.id();
         let is_match = |item: &RetiredCode| -> bool {
-            if item.bo.file_id() != d.id() {
+            if item.file_id != dev_id {
                 return false;
             }
             if program_id.is_some() {
@@ -350,7 +361,7 @@ impl FastCache {
                 continue;
             }
             match_count += 1;
-            if item.bo.handle() != prev {
+            if item.handle != prev {
                 if status == Status::Success && item.bo.is_unshared() {
                     if distinct_idle.is_none() {
                         distinct_idle = Some(idx);
@@ -393,8 +404,8 @@ impl FastCache {
             return CodePick::Miss;
         }
         let Some(idx) = guard.code.iter().position(|item| {
-            item.bo.file_id() == d.id()
-                && item.bo.size() == u64::from(aligned)
+            item.size == u64::from(aligned)
+                && item.file_id == dev_id
                 && item.finish.status() == Status::Success
                 && item.bo.is_unshared()
                 && !item.bo.is_sealed()
@@ -402,7 +413,7 @@ impl FastCache {
             return CodePick::Miss;
         };
         let item = guard.code.swap_remove(idx);
-        guard.code_bytes = guard.code_bytes.saturating_sub(item.bo.size());
+        guard.code_bytes = guard.code_bytes.saturating_sub(item.size);
         CodePick::Recycle(item, needed)
     }
 
@@ -665,9 +676,10 @@ impl FastCache {
     ) -> Option<(Buffer, bool)> {
         let aligned = needed.max(d.info().page_size).checked_next_power_of_two()?;
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let dev_id = d.id();
         let exact = guard.code.iter().position(|item| {
-            item.bo.file_id() == d.id()
-                && item.program_id == Some(program_id)
+            item.program_id == Some(program_id)
+                && item.file_id == dev_id
                 && item.finish.status() == Status::Success
                 && item.bo.is_unshared()
         });
@@ -680,8 +692,8 @@ impl FastCache {
                     return None;
                 }
                 guard.code.iter().position(|item| {
-                    item.bo.file_id() == d.id()
-                        && item.bo.size() == u64::from(aligned)
+                    item.size == u64::from(aligned)
+                        && item.file_id == dev_id
                         && item.finish.status() == Status::Success
                         && item.bo.is_unshared()
                 })?
@@ -689,7 +701,7 @@ impl FastCache {
         };
         let is_exact = exact == Some(idx);
         let mut item = guard.code.swap_remove(idx);
-        guard.code_bytes = guard.code_bytes.saturating_sub(item.bo.size());
+        guard.code_bytes = guard.code_bytes.saturating_sub(item.size);
         drop(guard);
         if item.finish.belongs_to(d)
             && !d.is_lost()
@@ -785,20 +797,26 @@ impl FastCache {
         if sz > budget {
             return;
         }
-        list.push(RetiredBo { bo, finish });
+        let file_id = bo.file_id();
+        list.push(RetiredBo {
+            size: sz,
+            file_id,
+            bo,
+            finish,
+        });
         *total_bytes += sz;
         if list.len() > max_slots || *total_bytes > budget {
             // Prune failed/unknown entries lazily before evicting healthy slots.
             list.retain(|e| {
                 let keep = matches!(e.finish.status(), Status::Active | Status::Success);
                 if !keep {
-                    *total_bytes = total_bytes.saturating_sub(e.bo.size());
+                    *total_bytes = total_bytes.saturating_sub(e.size);
                 }
                 keep
             });
             while list.len() > max_slots || *total_bytes > budget {
                 let old = list.remove(0);
-                *total_bytes = total_bytes.saturating_sub(old.bo.size());
+                *total_bytes = total_bytes.saturating_sub(old.size);
                 dropped.push(old.bo);
             }
         }
@@ -854,14 +872,19 @@ impl FastCache {
                     &mut dropped,
                 );
             }
-            g.last_code_handle = code.handle();
-            if let Some(existing) = g.code.iter_mut().find(|e| e.bo.handle() == code.handle()) {
+            let code_handle = code.handle();
+            g.last_code_handle = code_handle;
+            if let Some(existing) = g.code.iter_mut().find(|e| e.handle == code_handle) {
                 existing.finish = finish.clone();
             } else if code.size() <= FAST_CODE_BUDGET
                 && (program_id.is_some() || !program_ids.is_empty() || !source.is_empty())
             {
                 let sz = code.size();
+                let file_id = code.file_id();
                 g.code.push(RetiredCode {
+                    size: sz,
+                    file_id,
+                    handle: code_handle,
                     bo: code,
                     finish: finish.clone(),
                     program_id,
@@ -874,13 +897,13 @@ impl FastCache {
                     g.code.retain(|e| {
                         let keep = matches!(e.finish.status(), Status::Active | Status::Success);
                         if !keep {
-                            g.code_bytes = g.code_bytes.saturating_sub(e.bo.size());
+                            g.code_bytes = g.code_bytes.saturating_sub(e.size);
                         }
                         keep
                     });
                     while g.code.len() > FAST_CODE_SLOTS || g.code_bytes > FAST_CODE_BUDGET {
                         let old = g.code.remove(0);
-                        g.code_bytes = g.code_bytes.saturating_sub(old.bo.size());
+                        g.code_bytes = g.code_bytes.saturating_sub(old.size);
                         dropped.push(old.bo);
                     }
                 }
@@ -929,12 +952,13 @@ impl BatchPool {
         Self::default()
     }
 
-    /// Create a fresh independent pool with the same mode flags (used by the
-    /// offscreen submit worker thread so it never contends with the main thread).
+    /// Create a sibling pool sharing the bucketed fast cache, TLS ring and
+    /// warm heap cache across offscreen submit worker lanes so large geometry
+    /// BOs and compiled shader code BOs stay warm when passes rotate lanes.
     pub fn fork_sibling(&self) -> Self {
         Self {
             slots: Arc::default(),
-            fast: self.fast.as_ref().map(|_| Arc::default()),
+            fast: self.fast.clone(),
             tls_ring: Arc::clone(&self.tls_ring),
             shared_heaps: self.shared_heaps.clone(),
             mesh: self.mesh,
