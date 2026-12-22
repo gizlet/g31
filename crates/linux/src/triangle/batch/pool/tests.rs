@@ -636,56 +636,69 @@ fn sibling_pools_share_warm_heaps() {
 
 #[test]
 fn fast_pool_uses_distinct_code_bos_across_overlapping_passes() {
+    use crate::triangle::{INPUT, gradient};
     let pool = BatchPool::new().with_fast_cache();
     let d = fixture().with_batch_pool(&pool);
-    let program = crate::triangle::sampled::program().unwrap();
-    let draws = crate::triangle::sampled::quad(&program);
-    let plan = Plan::new(&draws).unwrap();
+    let prog_a = crate::triangle::sampled::program().unwrap();
+    let prog_b = gradient().unwrap();
+    let draws_a = crate::triangle::sampled::quad(&prog_a);
+    let draws_b = [BatchDraw {
+        program: &prog_b,
+        uniforms: &[1.; 6],
+        triangle: INPUT,
+    }; 4];
+    let plan_a = Plan::new(&draws_a).unwrap();
+    let plan_b = Plan::new(&draws_b).unwrap();
     let mut id = 300;
     let mut alloc = |bytes, kind| {
         id += 1;
         Ok(Buffer::batch_fixture(&d, id, kind, bytes))
     };
 
-    // Three overlapping in-flight passes of the same program must each get a
-    // distinct code BO handle so Panfrost's DMA_RESV_USAGE_WRITE never
+    // Consecutive overlapping passes of the same program ping-pong across 2
+    // distinct code BOs (c1 <-> c2) so Panfrost's DMA_RESV_USAGE_WRITE never
     // serializes VT(i+1) on JS1 behind FS(i) on JS0.
-    let s1 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let s1 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
     let c1 = s1.code.handle();
     let (f1, done1) = batch_retirement(&d, &pins(&s1), vec![]);
     store(s1, &f1);
 
-    let s2 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let s2 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
     let c2 = s2.code.handle();
     assert_ne!(c2, c1);
     let (f2, done2) = batch_retirement(&d, &pins(&s2), vec![]);
     store(s2, &f2);
 
-    let s3 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
-    let c3 = s3.code.handle();
-    assert_ne!(c3, c1);
-    assert_ne!(c3, c2);
+    // A 3rd consecutive overlapping pass reuses c1 (distinct from previous c2)
+    // without allocating a 3rd copy.
+    let s3 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(s3.cache.code_hit());
+    assert_eq!(s3.code.handle(), c1);
     let (f3, done3) = batch_retirement(&d, &pins(&s3), vec![]);
     store(s3, &f3);
 
-    // A 4th overlapping pass hits the oldest copy (c1) via LRU rotation without
-    // allocating a 4th copy, and avoids colliding with the immediately prior c3.
-    let s4 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
-    assert!(s4.cache.code_hit());
-    assert_eq!(s4.code.handle(), c1);
-    let (f4, done4) = batch_retirement(&d, &pins(&s4), vec![]);
-    store(s4, &f4);
+    // Alternating overlapping shaders (B then A then B) reuse 1 L1I-hot BO for B
+    // without duplicating it, because the preceding pass used a different handle.
+    let sb1 = acquire(&d, &plan_b, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let cb1 = sb1.code.handle();
+    let (fb1, doneb1) = batch_retirement(&d, &pins(&sb1), vec![]);
+    store(sb1, &fb1);
 
-    // Once pass 2 retires, the next pass picks idle c2 without allocating.
-    done2(Status::Success);
-    let s5 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
-    assert!(s5.cache.code_hit());
-    assert_eq!(s5.code.handle(), c2);
-    let (f5, done5) = batch_retirement(&d, &pins(&s5), vec![]);
-    store(s5, &f5);
+    let sa4 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(sa4.cache.code_hit());
+    let (fa4, donea4) = batch_retirement(&d, &pins(&sa4), vec![]);
+    store(sa4, &fa4);
+
+    let sb2 = acquire(&d, &plan_b, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(sb2.cache.code_hit());
+    assert_eq!(sb2.code.handle(), cb1);
+    let (fb2, doneb2) = batch_retirement(&d, &pins(&sb2), vec![]);
+    store(sb2, &fb2);
 
     done1(Status::Success);
+    done2(Status::Success);
     done3(Status::Success);
-    done4(Status::Success);
-    done5(Status::Success);
+    doneb1(Status::Success);
+    donea4(Status::Success);
+    doneb2(Status::Success);
 }

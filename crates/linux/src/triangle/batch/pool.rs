@@ -133,6 +133,7 @@ struct FastCache {
     data_bytes: u64,
     code: Vec<RetiredCode>,
     code_bytes: u64,
+    last_code_handle: u32,
     heaps: Vec<RetiredBo>,
     heap_bytes: u64,
     baked: Vec<BakedIndexed>,
@@ -306,13 +307,13 @@ impl FastCache {
         let Some(aligned) = needed.max(d.info().page_size).checked_next_power_of_two() else {
             return CodePick::Miss;
         };
-        // Prefer an idle (`Success` + unshared) exact code BO so consecutive
-        // passes never share a GEM handle in Panfrost's `bo_handles`: Linux
-        // `panfrost_job.c` attaches `DMA_RESV_USAGE_WRITE` to every handle in
-        // `bo_handles`, so sharing an in-flight code BO serializes `VT(i+1)`
-        // on JS1 behind `FS(i)` on JS0. Allow up to 3 distinct copies per hot
-        // shader (matching `SlotGate`'s 3-slot depth) and LRU-rotate hits.
-        const MAX_ACTIVE_CODE_COPIES: usize = 3;
+        // Avoid reusing the immediately preceding pass's in-flight code BO:
+        // Linux `panfrost_job.c` attaches `DMA_RESV_USAGE_WRITE` to every handle
+        // in `bo_handles`, so consecutive passes sharing one GEM handle serialize
+        // `VT(i+1)` on JS1 behind `FS(i)` on JS0. Keeping 2 ping-pong copies
+        // for consecutive same-shader passes breaks that stall while alternating
+        // shaders (`Copy` <-> `Draw`) keep a single L1I/L2-hot code BO each.
+        const MAX_PINGPONG_CODE_COPIES: usize = 2;
         let is_match = |item: &RetiredCode| -> bool {
             if item.bo.file_id() != d.id() {
                 return false;
@@ -328,53 +329,60 @@ impl FastCache {
                     && item.source == source
             }
         };
-        let mut idle_idx = None;
-        let mut active_idx = None;
+        let prev = guard.last_code_handle;
+        let mut distinct_idle = None;
+        let mut distinct_active = None;
+        let mut same_idx = None;
         let mut match_count = 0usize;
         for (idx, item) in guard.code.iter().enumerate() {
             if !is_match(item) {
                 continue;
             }
-            match item.finish.status() {
-                Status::Success => {
-                    match_count += 1;
-                    if item.bo.is_unshared() && idle_idx.is_none() {
-                        idle_idx = Some(idx);
-                    } else if active_idx.is_none() {
-                        active_idx = Some(idx);
+            let status = item.finish.status();
+            if !matches!(status, Status::Active | Status::Success) {
+                continue;
+            }
+            match_count += 1;
+            if item.bo.handle() != prev {
+                if status == Status::Success && item.bo.is_unshared() {
+                    if distinct_idle.is_none() {
+                        distinct_idle = Some(idx);
                     }
+                } else if distinct_active.is_none() {
+                    distinct_active = Some(idx);
                 }
-                Status::Active => {
-                    match_count += 1;
-                    if active_idx.is_none() {
-                        active_idx = Some(idx);
-                    }
-                }
-                _ => {}
+            } else if same_idx.is_none() {
+                same_idx = Some(idx);
             }
         }
         let can_grow = guard.code.len() < FAST_CODE_SLOTS
             && guard.code_bytes.saturating_add(u64::from(aligned)) <= FAST_CODE_BUDGET;
-        let chosen = if let Some(idx) = idle_idx {
+        let chosen = if let Some(idx) = distinct_idle.or(distinct_active) {
             Some(idx)
-        } else if match_count < MAX_ACTIVE_CODE_COPIES && can_grow {
-            None
+        } else if let Some(idx) = same_idx {
+            let item = &guard.code[idx];
+            let idle = item.finish.status() == Status::Success && item.bo.is_unshared();
+            if idle || match_count >= MAX_PINGPONG_CODE_COPIES || !can_grow {
+                Some(idx)
+            } else {
+                None
+            }
         } else {
-            active_idx
+            None
         };
         if let Some(idx) = chosen
             && guard.code[idx].finish.belongs_to(d)
             && !d.is_lost()
         {
-            let item = guard.code.remove(idx);
-            let bo = item.bo.clone();
-            guard.code.push(item);
+            let bo = guard.code[idx].bo.clone();
+            guard.last_code_handle = bo.handle();
             return CodePick::Hit(bo);
         }
         // Only steal and overwrite a retired code BO when the cache has reached
         // its slot or byte cap; otherwise let the caller allocate a distinct BO
         // so alternating programs stay hot instead of thrashing one 4 KiB BO.
         if can_grow {
+            guard.last_code_handle = 0;
             return CodePick::Miss;
         }
         let Some(idx) = guard.code.iter().position(|item| {
@@ -839,6 +847,7 @@ impl FastCache {
                     &mut dropped,
                 );
             }
+            g.last_code_handle = code.handle();
             if let Some(existing) = g.code.iter_mut().find(|e| e.bo.handle() == code.handle()) {
                 existing.finish = finish.clone();
             } else if code.size() <= FAST_CODE_BUDGET
@@ -893,6 +902,7 @@ impl FastCache {
             };
             guard.data_bytes = 0;
             guard.code_bytes = 0;
+            guard.last_code_handle = 0;
             guard.heap_bytes = 0;
             (
                 std::mem::take(&mut guard.data),
