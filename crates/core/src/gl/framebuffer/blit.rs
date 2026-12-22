@@ -335,12 +335,11 @@ fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_
         | (if zs & 8 != 0 { S } else { 0 }))
 }
 
-fn deferred_blit_program() -> Result<Arc<g31_compiler::graphics::Program>> {
-    static PROG: std::sync::OnceLock<Arc<g31_compiler::graphics::Program>> =
-        std::sync::OnceLock::new();
-    if let Some(p) = PROG.get() {
-        return Ok(p.clone());
-    }
+#[cold]
+#[inline(never)]
+fn init_deferred_blit_program(
+    slot: &std::sync::OnceLock<Arc<g31_compiler::graphics::Program>>,
+) -> Result<Arc<g31_compiler::graphics::Program>> {
     let mut vertex = g31_compiler::graphics::compile_uv_vertex(
         "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
     )
@@ -354,7 +353,17 @@ fn deferred_blit_program() -> Result<Arc<g31_compiler::graphics::Program>> {
         fragment.enable_fast_opt();
     }
     let linked = g31_compiler::graphics::link(&vertex, &fragment).map_err(|_| INVALID_OPERATION)?;
-    Ok(PROG.get_or_init(|| Arc::new(linked)).clone())
+    Ok(slot.get_or_init(|| Arc::new(linked)).clone())
+}
+
+#[inline]
+fn deferred_blit_program() -> Result<Arc<g31_compiler::graphics::Program>> {
+    static PROG: std::sync::OnceLock<Arc<g31_compiler::graphics::Program>> =
+        std::sync::OnceLock::new();
+    if let Some(p) = PROG.get() {
+        return Ok(p.clone());
+    }
+    init_deferred_blit_program(&PROG)
 }
 
 fn full_resolve(request: Request, s: &Selection) -> bool {

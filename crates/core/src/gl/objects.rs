@@ -1121,6 +1121,22 @@ impl Default for SmallValues {
 
 impl SmallValues {
     #[inline]
+    pub fn from_slice_cap(src: &[f32], needed: usize) -> Result<Self> {
+        let cap = needed.max(src.len());
+        if cap <= 8 {
+            let mut buf = [0.0f32; 8];
+            buf[..src.len()].copy_from_slice(src);
+            return Ok(Self::Inline {
+                buf,
+                len: src.len() as u8,
+            });
+        }
+        let mut v = take_values_buf(cap)?;
+        v.extend_from_slice(src);
+        Ok(v)
+    }
+
+    #[inline]
     pub const fn new() -> Self {
         Self::Inline {
             buf: [0.0; 8],
@@ -1598,6 +1614,7 @@ impl Binding {
     ///
     /// # Safety
     /// When `value` is non-null, it must point to at least `count * width` readable `f32`s.
+    #[inline]
     pub unsafe fn uniform_array_ptr(
         &self,
         location: i32,
@@ -1753,6 +1770,7 @@ impl Binding {
         lock(&bin.values).numeric[start..start + n].copy_from_slice(&values[..n]);
         Ok(())
     }
+    #[inline]
     pub(super) fn integer_uniform(&self, location: i32, value: i32) -> Result<()> {
         if let Some((_, Installed::Compute(program))) = &self.bound {
             // Never take a signed uniform through the f32 graphics bank.
@@ -1870,7 +1888,12 @@ impl Binding {
                 && bin.builtin_mvp.is_none();
         let mut program = if can_spec {
             None
-        } else if discard {
+        } else if discard
+            || (self.clip_mask == 0
+                && alpha.is_none()
+                && !fp32_blend
+                && !bin.program.broadcast_color())
+        {
             Some(bin.program.clone())
         } else {
             let slots = if bin.program.broadcast_color() {
@@ -1978,8 +2001,8 @@ impl Binding {
                             sv,
                         )
                     } else {
-                        let mut v = take_values_buf(base_prog.uniform_words())?;
-                        v.extend_from_slice(&src.numeric);
+                        let v =
+                            SmallValues::from_slice_cap(&src.numeric, base_prog.uniform_words())?;
                         SpecCapture::Raw(
                             v,
                             src.samplers,
@@ -1988,8 +2011,8 @@ impl Binding {
                         )
                     }
                 } else {
-                    let mut v = take_values_buf(base_prog.uniform_words())?;
-                    v.extend_from_slice(&src.numeric);
+                    let mut v =
+                        SmallValues::from_slice_cap(&src.numeric, base_prog.uniform_words())?;
                     if alpha.is_some() {
                         v.push(self.legacy.alpha.reference);
                     }

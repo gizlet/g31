@@ -381,14 +381,15 @@ impl Arrays {
         let elem_ptr = array.element.as_ref().map(Arc::as_ptr);
         {
             let guard = array.general_mesh_cache.borrow();
-            if !guard.is_empty() {
+            let len = guard.len();
+            if len != 0 {
                 let loc_mask = if n_attrs == 8 {
                     u64::MAX
                 } else {
                     (1u64 << (n_attrs * 8)) - 1
                 };
                 let want_loc = u64::from_le_bytes(loc) & loc_mask;
-                for entry in guard.iter().rev() {
+                let check_entry = |entry: &CachedGeneralMesh| -> Result<Option<CachedGeneralHit>> {
                     if entry.index != index
                         || entry.count != count
                         || entry.first != first
@@ -400,28 +401,24 @@ impl Arrays {
                         || entry.base_vertex != base_vertex
                         || entry.element.as_ref().map(Weak::as_ptr) != elem_ptr
                     {
-                        continue;
+                        return Ok(None);
                     }
-                    let mut matched = true;
                     let mut bufs: [Option<&Store>; 8] = [None; 8];
                     for slot in 0..n_attrs {
                         let idx = usize::from(loc[slot]);
                         let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
                         if attr.enabled != entry.enabled[slot] {
-                            matched = false;
-                            break;
+                            return Ok(None);
                         }
                         if !attr.enabled {
                             let cur = self.values[idx].floats();
                             if cur.map(f32::to_bits) != entry.constants[slot].map(f32::to_bits) {
-                                matched = false;
-                                break;
+                                return Ok(None);
                             }
                             continue;
                         }
                         let Some(buffer) = attr.buffer.as_ref() else {
-                            matched = false;
-                            break;
+                            return Ok(None);
                         };
                         if attr.client
                             || (instances == 1 && attr.divisor != 0)
@@ -429,13 +426,9 @@ impl Arrays {
                             || entry.buffers[slot].as_ref().map(Weak::as_ptr)
                                 != Some(Arc::as_ptr(buffer))
                         {
-                            matched = false;
-                            break;
+                            return Ok(None);
                         }
                         bufs[slot] = Some(buffer);
-                    }
-                    if !matched {
-                        continue;
                     }
                     let check = |store: &Store, expected: u64| -> Result<bool> {
                         if !store.dirty.load(Ordering::Acquire) {
@@ -450,9 +443,8 @@ impl Arrays {
                     if let Some(element) = array.element.as_ref()
                         && !check(element, entry.element_version)?
                     {
-                        continue;
+                        return Ok(None);
                     }
-                    let mut versions_ok = true;
                     for slot in 0..n_attrs {
                         let Some(store) = bufs[slot] else {
                             continue;
@@ -461,8 +453,7 @@ impl Arrays {
                             && Arc::ptr_eq(store, element)
                         {
                             if entry.versions[slot] != entry.element_version {
-                                versions_ok = false;
-                                break;
+                                return Ok(None);
                             }
                             continue;
                         }
@@ -471,23 +462,45 @@ impl Arrays {
                             .position(|prev| prev.is_some_and(|p| Arc::ptr_eq(p, store)))
                         {
                             if entry.versions[slot] != entry.versions[prev_slot] {
-                                versions_ok = false;
-                                break;
+                                return Ok(None);
                             }
                             continue;
                         }
                         if !check(store, entry.versions[slot])? {
-                            versions_ok = false;
-                            break;
+                            return Ok(None);
                         }
                     }
-                    if versions_ok {
-                        return Ok(Some((
-                            entry.mesh.clone(),
-                            true,
-                            entry.xy_pair0,
-                            entry.xyuv_ok,
-                        )));
+                    Ok(Some((
+                        entry.mesh.clone(),
+                        true,
+                        entry.xy_pair0,
+                        entry.xyuv_ok,
+                    )))
+                };
+                // Probe cyclic next entry first (hits on probe 1 for fixed-order
+                // multi-draw loops like `fbo_feedback_atlas`), then last hit
+                // (hits on probe 2 for repeated single-draw loops like `batch_2d`),
+                // then scan remaining entries in reverse insertion order.
+                let last = array.last_general_hit.get();
+                let p0 = if last + 1 < len { last + 1 } else { 0 };
+                if let Some(hit) = check_entry(&guard[p0])? {
+                    array.last_general_hit.set(p0);
+                    return Ok(Some(hit));
+                }
+                let p1 = if last < len { last } else { p0 };
+                if p1 != p0
+                    && let Some(hit) = check_entry(&guard[p1])?
+                {
+                    array.last_general_hit.set(p1);
+                    return Ok(Some(hit));
+                }
+                for i in (0..len).rev() {
+                    if i == p0 || i == p1 {
+                        continue;
+                    }
+                    if let Some(hit) = check_entry(&guard[i])? {
+                        array.last_general_hit.set(i);
+                        return Ok(Some(hit));
                     }
                 }
             }

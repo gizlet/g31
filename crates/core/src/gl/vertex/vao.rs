@@ -74,6 +74,7 @@ pub(super) struct Array {
     pub conventional: HashMap<u32, Attribute>,
     mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
     general_mesh_cache: std::cell::RefCell<Vec<indexed::CachedGeneralMesh>>,
+    last_general_hit: std::cell::Cell<usize>,
     index_remap_cache: std::cell::RefCell<Vec<indexed::CachedIndexRemap>>,
     next_remap: std::cell::Cell<usize>,
     last_dyn_remap: std::cell::Cell<(usize, u64, usize, usize, usize, i32)>,
@@ -1034,7 +1035,13 @@ fn location(index: u32) -> Result<usize> {
 pub(super) fn enable(index: u32, value: bool) {
     command(|c| {
         let i = location(index)?;
-        require(c)?;
+        if c.inputs.vaos.bound == 0 {
+            if c.client != Client::Es && !c.compatibility {
+                return Err(INVALID_OPERATION);
+            }
+            c.inputs.vaos.zero.attrs[i].enabled = value;
+            return Ok(());
+        }
         c.inputs.vaos.active_mut()?.attrs[i].enabled = value;
         Ok(())
     })

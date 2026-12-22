@@ -951,7 +951,8 @@ pub(super) fn flush_copy_target(c: &mut Binding, async_ok: bool) -> Result<()> {
         _ => Err(INVALID_OPERATION),
     }
 }
-fn admit(c: &mut Binding, n: usize) -> Result<()> {
+#[inline]
+fn admit_draw_slots(c: &mut Binding, n: usize) -> Result<u8> {
     if c.inputs.copy_target.is_some() {
         flush_copy_target(c, true)?;
     }
@@ -960,11 +961,15 @@ fn admit(c: &mut Binding, n: usize) -> Result<()> {
     if c.inputs.submission_failed || pending_indirect(c) {
         return Err(INVALID_OPERATION);
     }
-    c.frames.require_draw()?;
-    if c.raster.dual_blend() && c.frames.selected_slots() & !1 != 0 {
+    let (selected, draw_slots) = c.frames.require_draw_slots()?;
+    if c.raster.dual_blend() && selected & !1 != 0 {
         return Err(INVALID_OPERATION);
     }
-    c.inputs.budget.check_count(n)
+    c.inputs.budget.check_count(n)?;
+    Ok(draw_slots)
+}
+fn admit(c: &mut Binding, n: usize) -> Result<()> {
+    admit_draw_slots(c, n).map(|_| ())
 }
 
 /// Append one immutable capture. Programmable and compatibility draws
@@ -1165,7 +1170,7 @@ pub(super) fn enqueue_blit_quad(
         c.inputs.clear = Some(0);
         c.inputs.load_dirty = true;
     }
-    let raster = super::raster::State::for_blit(area, full).routed(1);
+    let raster = super::raster::State::for_blit_single(area, full);
     let state = Recorded {
         program,
         locations: [0, 1, 0, 0],
@@ -1215,7 +1220,7 @@ pub(super) fn enqueue_blit_quad(
         generated: None,
         per_instance,
         edges: polygon::Edges::Uniform(7),
-        blends: raster.blends(),
+        blends: [g31_linux::BlendMode::Replace; 8],
         state,
         raster,
         uv: Some(uv_tris),
@@ -1838,11 +1843,13 @@ impl Draw {
         {
             return Err(OUT_OF_MEMORY);
         }
-        if !discard {
-            admit(c, if restart { 0 } else { maximum })?;
+        let draw_slots = if !discard {
+            admit_draw_slots(c, if restart { 0 } else { maximum })?
         } else if lost(c) {
             return Err(0x507);
-        }
+        } else {
+            0
+        };
         let state = if discard {
             c.record_discard()?
         } else {
@@ -1853,20 +1860,29 @@ impl Draw {
         }
         let dense = state.program.four_attributes().is_some();
         let general = state.program.is_general();
-        let mesh_program = general
-            || indexed::is_color3(&state.program)
-            || (c.mesh_lists
-                && !cfg!(any(test, debug_assertions))
-                && !indexed::strict_audit()
-                && mode == TRIANGLES
-                && index.is_some()
-                && instances == 1
-                && !restart
-                && !c.raster.polygon_mode()
-                && !c.inputs.feedback_running()
-                && state.texture.is_some()
-                && state.program.direct_clip_xy()
-                && c.inputs.vaos.static_xyuv(state.all_locations, count));
+        let mesh_attrs: Option<u8> = if general {
+            let n = state.program.general_attributes().len();
+            (1..=8).contains(&n).then_some(n as u8)
+        } else if indexed::is_color3(&state.program) {
+            Some(3)
+        } else if c.mesh_lists
+            && !cfg!(any(test, debug_assertions))
+            && !indexed::strict_audit()
+            && mode == TRIANGLES
+            && index.is_some()
+            && instances == 1
+            && !restart
+            && !c.raster.polygon_mode()
+            && !c.inputs.feedback_running()
+            && state.texture.is_some()
+            && state.program.direct_clip_xy()
+            && c.inputs.vaos.static_xyuv(state.all_locations, count)
+            && g31_linux::GeneralMesh::supports_xyuv(&state.program)
+        {
+            Some(2)
+        } else {
+            None
+        };
         if dense
             && (mode != TRIANGLES
                 || geometry.is_some()
@@ -1900,6 +1916,7 @@ impl Draw {
         // Capture the program before testing eligibility, and finish the
         // prefix before creating rollback state for this draw.
         if !cfg!(any(test, debug_assertions))
+            && !c.inputs.pending.is_empty()
             && c.client == Client::Es
             && !discard
             && !restart
@@ -1919,19 +1936,17 @@ impl Draw {
             } else {
                 0
             };
-        if !discard && !restart && mode != PATCHES {
-            c.inputs.check_draw(&state, maximum, scratch)?
-        }
         let restart_key = index.and_then(|(_, width)| c.inputs.feedback.restart(c.client, width));
-        if mesh_program
+        if let Some(attr_count) = mesh_attrs
             && matches!(mode, TRIANGLES | 5 | 6)
             && !discard
             && geometry.is_none()
             && !c.inputs.feedback_running()
             && c.mesh_lists
-            && let Some((capture, _static_hit)) = indexed::try_cached_general(
+            && let Some((capture, _static_hit, next_usage)) = indexed::try_cached_general(
                 c,
                 &state,
+                attr_count,
                 index,
                 first as usize,
                 count,
@@ -1945,9 +1960,14 @@ impl Draw {
             if restart {
                 c.inputs
                     .check_draw(&state, capture.mesh.triangles(), scratch)?;
+                capture.enqueue(c, state, false)?;
+            } else {
+                capture.enqueue_prechecked(c, state, draw_slots, next_usage)?;
             }
-            capture.enqueue(c, state, !restart)?;
             return Ok(());
+        }
+        if !discard && !restart && mode != PATCHES {
+            c.inputs.check_draw(&state, maximum, scratch)?
         }
         if dense
             && mode == TRIANGLES
@@ -1995,12 +2015,13 @@ impl Draw {
             + rotations
             + plan.vertices * size_of::<g31_linux::Vertex>() / size_of::<usize>();
         c.inputs.check_draw(&state, n, scratch.max(work))?;
-        if mesh_program
+        if let Some(attr_count) = mesh_attrs
             && matches!(mode, TRIANGLES | 5 | 6)
             && c.mesh_lists
-            && let Some(capture) = indexed::capture_general(
+            && let Some((capture, _next)) = indexed::capture_general(
                 c,
                 &state,
+                attr_count,
                 &order,
                 index,
                 first as usize,

@@ -153,15 +153,28 @@ impl Inputs {
         &self,
         state: &Recorded,
         capture: &indexed::GeneralCapture,
-    ) -> bool {
+    ) -> Option<Usage> {
+        let streams = state.values.heap_bytes()
+            + state
+                .second_texture
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
+            + allocation(&state.extra_textures)
+            + capture.reserved_bytes();
         self.projected(
             capture.mesh.triangles(),
-            state.values.heap_bytes() + capture.reserved_bytes(),
+            streams,
             Entry::Draw,
             0,
             self.budget.expansion,
         )
-        .is_ok()
+        .ok()
+    }
+    #[inline]
+    pub(super) fn push_general_packet(&mut self, packet: Packet, next: Usage) -> Result<()> {
+        push(&mut self.pending, packet)?;
+        self.budget = next;
+        Ok(())
     }
     pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
         let streams = packet.generated.as_ref().map_or(0, |g| {

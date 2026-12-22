@@ -1421,10 +1421,22 @@ pub(super) fn local_render_target(
     if !matches!(old_ref.source, Source::Owned(_) | Source::Rendered(_)) {
         return Ok(None);
     }
-    if let Source::Rendered(plane) = &old_ref.source
-        && plane.samples != 0
-    {
-        return Ok(None);
+    if let Source::Rendered(plane) = &old_ref.source {
+        if plane.samples != 0 {
+            return Ok(None);
+        }
+        if !old_ref.renderable() || old_ref.size.contains(&0) {
+            return Err(INVALID_OPERATION);
+        }
+        let plane = if plane.buffer.file_id() == device.id() {
+            plane.clone()
+        } else {
+            plane.local(device)?
+        };
+        if tex.chain.is_some() {
+            tex.chain = None;
+        }
+        return Ok(Some(plane));
     }
     if matches!(old_ref.source, Source::Owned(_)) {
         let old = old_ref.clone();
@@ -1452,6 +1464,20 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
     // Invalidate the sampled chain but only replace this attachment.
     // Earlier draws retain their snapshots of the previous generation.
     let old_ref = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
+    if let Source::Rendered(plane) = &old_ref.source {
+        if !old_ref.renderable() || old_ref.size.contains(&0) {
+            return Err(INVALID_OPERATION);
+        }
+        let plane = if plane.buffer.file_id() == device.id() {
+            plane.clone()
+        } else {
+            plane.local(device)?
+        };
+        if tex.chain.is_some() {
+            tex.chain = None;
+        }
+        return Ok(plane);
+    }
     if matches!(old_ref.source, Source::Owned(_)) {
         let old = old_ref.clone();
         let plane = image_plane(&old, device)?;
@@ -1844,6 +1870,7 @@ struct SampleMruEntry {
 struct SampleMruCache {
     epoch: u64,
     next: u8,
+    last_hit: std::cell::Cell<u8>,
     entries: [Option<SampleMruEntry>; 8],
 }
 
@@ -1970,8 +1997,30 @@ impl Units {
         {
             let mru = self.sample_mru.borrow();
             if mru.epoch == mut_epoch {
-                for entry in mru.entries.iter().flatten() {
-                    if entry.slot_ptr == slot_ptr
+                let first = usize::from(mru.last_hit.get()) & 7;
+                if let Some(entry) = &mru.entries[first]
+                    && entry.slot_ptr == slot_ptr
+                    && entry.sampler_ptr == sampler_ptr
+                    && entry.utiled == self.utiled
+                    && (!check_mip_sync || entry.no_mip_sync)
+                {
+                    if entry
+                        .sample
+                        .level
+                        .source
+                        .buffer()
+                        .is_some_and(|b| b.image_failed())
+                    {
+                        return Err(INVALID_OPERATION);
+                    }
+                    return Ok(Some(entry.sample.clone()));
+                }
+                for (i, slot_entry) in mru.entries.iter().enumerate() {
+                    if i == first {
+                        continue;
+                    }
+                    if let Some(entry) = slot_entry
+                        && entry.slot_ptr == slot_ptr
                         && entry.sampler_ptr == sampler_ptr
                         && entry.utiled == self.utiled
                         && (!check_mip_sync || entry.no_mip_sync)
@@ -1985,6 +2034,7 @@ impl Units {
                         {
                             return Err(INVALID_OPERATION);
                         }
+                        mru.last_hit.set(i as u8);
                         return Ok(Some(entry.sample.clone()));
                     }
                 }
@@ -2053,6 +2103,7 @@ impl Units {
                     no_mip_sync,
                     sample: sample.clone(),
                 });
+                mru.last_hit.set(pos as u8);
             }
             return Ok(Some(sample));
         }

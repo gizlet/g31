@@ -502,6 +502,17 @@ impl State {
             ..Self::default()
         }
     }
+    /// Pre-routed single-RT (`slots == 1`) blit state, avoiding a separate
+    /// `routed(1)` pass and `blends()` reconstruction in `enqueue_blit_quad`.
+    #[inline]
+    pub(super) fn for_blit_single(area: [i32; 4], full: bool) -> Self {
+        let mut s = Self::for_blit(area, full);
+        s.uniform_color_slots = false;
+        for slot in &mut s.colors[1..] {
+            slot.mask = 0;
+        }
+        s
+    }
     pub(super) fn covers_full_target_geometry(&self, size: [u32; 2], slots: u8) -> bool {
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp_ok = self.viewport.is_none_or(|v| v == full);

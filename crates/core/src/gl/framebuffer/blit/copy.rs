@@ -125,7 +125,6 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
         && req.dst[1] >= 0
         && let Ok(f) = c.frames.frame(READ)
         && f.status() == COMPLETE
-        && f.samples() == 0
         && let Some(Attachment::Texture(src_slot, sl)) = f.read_attachment()
         && let Some((src_size, pre_sample)) = texture::copy_src_rgba8(src_slot, *sl)
         && i64::from(req.rect[0]) + i64::from(req.rect[2]) <= i64::from(src_size[0])

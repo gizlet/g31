@@ -113,7 +113,11 @@ impl Queries {
     pub(in crate::gl::vertex) fn poll_timers(&mut self) -> Result<bool> {
         self.retire(false)
     }
+    #[inline]
     pub(in crate::gl::vertex) fn finish_timers(&mut self) -> Result<()> {
+        if self.timers.pending.is_none() {
+            return Ok(());
+        }
         if self.retire(true)? {
             Ok(())
         } else {
