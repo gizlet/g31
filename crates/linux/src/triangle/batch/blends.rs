@@ -46,6 +46,23 @@ fn compile_single_slot0_caches_id_and_bytes() {
     assert!(std::sync::Arc::ptr_eq(&bytes1, &bytes2));
     assert_ne!(id1, id3);
     assert_ne!(bytes1.as_ref(), bytes3.as_ref());
+    // Evict past the 4-entry TLS ring and confirm global cache still returns the same entry.
+    for op in [
+        g31_bifrost::blend::LogicOp::Or,
+        g31_bifrost::blend::LogicOp::Nor,
+        g31_bifrost::blend::LogicOp::Nand,
+        g31_bifrost::blend::LogicOp::Equiv,
+        g31_bifrost::blend::LogicOp::CopyInverted,
+    ] {
+        let _ = compile_single_slot0(ColorState {
+            blend: crate::BlendMode::Logic(op),
+            mask: 0xf,
+        })
+        .unwrap();
+    }
+    let (id4, bytes4) = compile_single_slot0(a).unwrap();
+    assert_eq!(id1, id4);
+    assert!(std::sync::Arc::ptr_eq(&bytes1, &bytes4));
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -105,13 +122,35 @@ impl Key {
 }
 
 pub(super) fn compile_single_slot0(color: ColorState) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
-    Key {
+    type TlsSlot = Option<(ColorState, u64, std::sync::Arc<[u8]>)>;
+    std::thread_local! {
+        static TLS_CACHE: std::cell::RefCell<([TlsSlot; 4], usize)> =
+            const { std::cell::RefCell::new(([None, None, None, None], 0)) };
+    }
+    if let Ok(Some(hit)) = TLS_CACHE.try_with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .0
+            .iter()
+            .flatten()
+            .find_map(|(c, id, bytes)| (*c == color).then(|| (*id, bytes.clone())))
+    }) {
+        return Ok(hit);
+    }
+    let res = Key {
         slot: 0,
         color,
         multisample: false,
         alpha_one: false,
     }
-    .compile_with_id()
+    .compile_with_id()?;
+    let _ = TLS_CACHE.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let next = cache.1;
+        cache.0[next] = Some((color, res.0, res.1.clone()));
+        cache.1 = (next + 1) & 3;
+    });
+    Ok(res)
 }
 
 #[derive(Clone, Copy, Debug)]

@@ -234,7 +234,10 @@ struct FastUniform {
     builtin: bool,
 }
 
+static NEXT_EXEC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct Executable {
+    id: u64,
     geometry: Option<Arc<Geometry>>,
     program: Arc<Program>,
     uniform_fast: Box<[FastUniform]>,
@@ -259,6 +262,17 @@ struct Executable {
     values: Mutex<Values>,
 }
 type SpecEntry = ((u8, u32, u32), Option<SpecVariant>);
+type SpecMruEntry = (u64, (u8, u32, u32), Option<SpecVariant>);
+const SPEC_MRU_SLOTS: usize = 16;
+
+#[inline]
+fn spec_mru_slot(exec_id: u64, key: (u8, u32, u32)) -> usize {
+    ((exec_id as usize).wrapping_mul(0x9e37_79b9)
+        ^ (key.0 as usize)
+        ^ (key.1 as usize).wrapping_mul(0x517c_c1b7)
+        ^ (key.2 as usize).wrapping_mul(0x27d4_eb2d))
+        & (SPEC_MRU_SLOTS - 1)
+}
 #[derive(Clone)]
 struct SpecVariant {
     program: Arc<Program>,
@@ -1126,7 +1140,8 @@ pub struct Binding {
     pub(super) patch_vertices: u32,
     bound: Option<(u32, Installed)>,
     bound_epoch: u64,
-    spec_mru: std::cell::RefCell<Option<SpecEntry>>,
+    pub(super) gl_pinned_non_irq: Option<bool>,
+    spec_mru: std::cell::RefCell<Option<Box<[Option<SpecMruEntry>; SPEC_MRU_SLOTS]>>>,
 }
 static VALUES_POOL: std::sync::LazyLock<Mutex<Vec<Vec<f32>>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
@@ -1483,6 +1498,7 @@ impl Binding {
             objects,
             bound: None,
             bound_epoch: 0,
+            gl_pinned_non_irq: None,
             spec_mru: std::cell::RefCell::new(None),
         }
     }
@@ -1561,7 +1577,6 @@ impl Binding {
                     if self.current() == name {
                         self.bound = Some((name, binary));
                         self.bound_epoch = epoch;
-                        *self.spec_mru.borrow_mut() = None;
                     }
                 }
                 Err(message) => {
@@ -1642,6 +1657,7 @@ impl Binding {
                     .collect();
                 let sampler_count = program.sampler_count();
                 let binary = Installed::Graphics(Arc::new(Executable {
+                    id: NEXT_EXEC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     geometry,
                     builtin_mvp,
                     needs_compatibility,
@@ -1673,7 +1689,6 @@ impl Binding {
                 if self.current() == name {
                     self.bound = Some((name, binary));
                     self.bound_epoch = epoch;
-                    *self.spec_mru.borrow_mut() = None;
                 }
             }
             Err(message) => {
@@ -1717,7 +1732,6 @@ impl Binding {
             table.programs.get_mut(&old).unwrap().installed -= 1;
             table.collect(old);
         }
-        *self.spec_mru.borrow_mut() = None;
         self.bound_epoch = PROGRAM_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         Ok(())
     }
@@ -2108,8 +2122,11 @@ impl Binding {
                 };
                 let mut mru_hit: Option<SpecCapture> = None;
                 if let Some(key) = spec_key {
+                    let slot = spec_mru_slot(bin.id, key);
                     let mru = self.spec_mru.borrow();
-                    if let Some((cached_key, cached_sv)) = mru.as_ref()
+                    if let Some(table) = mru.as_deref()
+                        && let Some((cached_id, cached_key, cached_sv)) = table[slot].as_ref()
+                        && *cached_id == bin.id
                         && *cached_key == key
                     {
                         mru_hit = Some(match cached_sv {
@@ -2186,7 +2203,10 @@ impl Binding {
                             )
                         }
                     };
-                    *self.spec_mru.borrow_mut() = Some((key, cached));
+                    let slot = spec_mru_slot(bin.id, key);
+                    let mut mru = self.spec_mru.borrow_mut();
+                    let table = mru.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                    table[slot] = Some((bin.id, key, cached));
                     res
                 } else {
                     let mut v =
@@ -2229,7 +2249,11 @@ impl Binding {
                         locations = sv.locations;
                         all_locations = sv.all_locations;
                         program = Some(sv.program.clone());
-                        *self.spec_mru.borrow_mut() = Some((m, Some(sv)));
+                        let slot = spec_mru_slot(bin.id, m);
+                        let mut mru = self.spec_mru.borrow_mut();
+                        let table =
+                            mru.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                        table[slot] = Some((bin.id, m, Some(sv)));
                         (sv_vals, mapped_samplers, raw_bindings)
                     } else {
                         (raw_values, raw_samplers, raw_bindings)
@@ -2764,5 +2788,20 @@ mod tests {
         );
         assert_eq!(c.uniform(-1, &[0.5, 0.25]), Ok(()));
         assert_eq!(&c.record().unwrap().values.as_slice()[..2], &[0.5, 0.25]);
+    }
+
+    #[test]
+    fn spec_mru_slot_in_bounds_and_exec_ids_are_monotonic() {
+        for exec_id in [1u64, 2, 7, 1024] {
+            for k0 in [0u8, 1, 3, 255] {
+                let slot = spec_mru_slot(exec_id, (k0, 0x3f80_0000, 0x4000_0000));
+                assert!(slot < SPEC_MRU_SLOTS);
+            }
+        }
+        let (c1, _, _, _) = installed();
+        let (c2, _, _, _) = installed();
+        let id1 = c1.bound.as_ref().unwrap().1.graphics().unwrap().id;
+        let id2 = c2.bound.as_ref().unwrap().1.graphics().unwrap().id;
+        assert_ne!(id1, id2);
     }
 }

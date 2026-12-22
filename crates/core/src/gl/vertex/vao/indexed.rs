@@ -484,7 +484,7 @@ impl Arrays {
                     Ok(Some((
                         entry.mesh.clone(),
                         true,
-                        entry.xy_pair0,
+                        entry.xy_pair0.clone(),
                         entry.xyuv_ok,
                     )))
                 };
@@ -516,7 +516,7 @@ impl Arrays {
                 }
             }
         }
-        type DynHit = (Arc<g31_linux::GeneralMesh>, bool, Option<XyPair>);
+        type DynHit = (Arc<g31_linux::GeneralMesh>, bool, Option<Arc<XyPair>>);
         let dyn_hit: Result<Option<DynHit>> = (|| {
             // Dynamic indexed fast path:
             // (1) Check quad EBO fast path for sequential u16 quad index buffers
@@ -544,7 +544,7 @@ impl Arrays {
                             !allow_direct_quad,
                         )?
                     {
-                        return Ok(Some((mesh, false, xy_pair0)));
+                        return Ok(Some((mesh, false, xy_pair0.map(Arc::new))));
                     }
                     const STRIP4_INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3];
                     const STRIP4_BYTES: [u8; 12] = [0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 3, 0];
@@ -4306,11 +4306,11 @@ type XyPair = [[[f32; 2]; 3]; 2];
 pub(in crate::gl::vertex) type CachedGeneralHit = (
     Arc<g31_linux::GeneralMesh>,
     bool,
-    Option<XyPair>,
+    Option<Arc<XyPair>>,
     Option<bool>,
 );
 
-fn compute_xy_pair0(mesh: &g31_linux::GeneralMesh) -> Option<[[[f32; 2]; 3]; 2]> {
+fn compute_xy_pair0(mesh: &g31_linux::GeneralMesh) -> Option<Arc<[[[f32; 2]; 3]; 2]>> {
     if mesh.triangles() != 2 || mesh.instances() > 1 || mesh.attrs() == 0 {
         return None;
     }
@@ -4335,7 +4335,7 @@ fn compute_xy_pair0(mesh: &g31_linux::GeneralMesh) -> Option<[[[f32; 2]; 3]; 2]>
             tri[k] = [p[0], p[1]];
         }
     }
-    Some(tris)
+    Some(Arc::new(tris))
 }
 
 pub(super) struct CachedGeneralMesh {
@@ -4355,7 +4355,7 @@ pub(super) struct CachedGeneralMesh {
     attrs: [AttrMeta; 8],
     buffers: [Option<Weak<StoreCell>>; 8],
     versions: [u64; 8],
-    xy_pair0: Option<[[[f32; 2]; 3]; 2]>,
+    xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
     xyuv_ok: Option<bool>,
     mesh: Arc<g31_linux::GeneralMesh>,
 }

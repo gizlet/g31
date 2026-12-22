@@ -58,17 +58,30 @@ use crate::RasterState;
 use crate::submit::{ImageUse, SampleReads};
 use g31_execution::{AddressSpace, BatchDispatch, Chain, CheckedChain};
 use std::io;
-use std::sync::OnceLock;
 use triangle::{SampleMode, StoreOrder};
 
+#[cold]
+#[inline(never)]
+fn init_strict_audit(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let strict = std::env::var_os("G31_STRICT_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    cell.store(
+        if strict { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    strict
+}
+
+#[inline(always)]
 pub(crate) fn strict_audit() -> bool {
     if cfg!(any(test, debug_assertions)) {
         return true;
     }
-    static STRICT: OnceLock<bool> = OnceLock::new();
-    *STRICT.get_or_init(|| {
-        std::env::var_os("G31_STRICT_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"))
-    })
+    static STRICT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STRICT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_strict_audit(&STRICT),
+    }
 }
 
 pub(super) fn use_idvs(program: &Program, cull: bool) -> bool {

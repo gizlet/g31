@@ -922,3 +922,19 @@ fn parse_proc_stat_ticks_handles_spaces_and_parens_in_comm() {
     assert_eq!(parse_proc_stat_ticks("malformed no paren"), None);
     assert_eq!(parse_proc_stat_ticks("12 (short) R 1 2 3"), None);
 }
+
+#[test]
+fn small_ids_contains_covers_all_inline_lengths_and_heap_spill() {
+    let mut ids = SmallIds::new();
+    assert!(!ids.contains(&10));
+    for (idx, val) in [10u64, 20, 30, 40, 50, 60].into_iter().enumerate() {
+        ids.push(val);
+        for check in [10u64, 20, 30, 40, 50, 60, 99] {
+            let expected = check != 99 && check <= val;
+            assert_eq!(ids.contains(&check), expected, "len={}", idx + 1);
+        }
+    }
+    assert!(matches!(ids, SmallIds::Heap(_)));
+    let deferred = continuation::Deferred::default();
+    assert!(!deferred.is_active());
+}

@@ -54,9 +54,19 @@ impl SmallIds {
         self.as_slice().is_empty()
     }
 
-    #[inline]
+    #[inline(always)]
     pub(super) fn contains(&self, id: &u64) -> bool {
-        self.as_slice().contains(id)
+        let target = *id;
+        match self {
+            Self::Inline { buf, len } => match *len {
+                0 => false,
+                1 => buf[0] == target,
+                2 => buf[0] == target || buf[1] == target,
+                3 => buf[0] == target || buf[1] == target || buf[2] == target,
+                _ => buf[0] == target || buf[1] == target || buf[2] == target || buf[3] == target,
+            },
+            Self::Heap(v) => v.contains(id),
+        }
     }
 
     #[inline]
@@ -389,7 +399,7 @@ impl IntoIterator for SmallDeferredReads {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TargetChain {
     None,
-    SameFbo,
+    SameFbo(usize),
     WarHolder(usize),
 }
 
@@ -911,37 +921,40 @@ pub(super) fn mt_app_heavy() -> bool {
     MT_APP_HEAVY.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Sample non-driver sibling-thread CPU load at most once every 250 ms on the
-/// GL main thread via `/proc/self/task`. Single-threaded GL processes (only the
-/// GL thread plus `g31-*` driver threads) see zero external threads and never
-/// trigger. When external application threads burn >= 35% of a core (e.g. a
-/// multi-threaded emulator CPU thread or game engine worker), unpin GL +
-/// workers across all cores and disable `g31-ioctl` busy-spinning so 4+ busy
-/// threads do not starve on 3 non-IRQ cores.
+static MT_POLL_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Sample non-driver sibling-thread CPU load at most once every 500 ms (or
+/// 1500 ms when no external threads are present) via `/proc/self/task`.
+/// Single-threaded GL processes (only the GL thread plus `g31-*` driver
+/// threads) see zero external threads and never trigger. When external
+/// application threads burn >= 35% of a core (e.g. a multi-threaded emulator
+/// CPU thread or game engine worker), unpin GL + workers across all cores and
+/// disable `g31-ioctl` busy-spinning so 4+ busy threads do not starve on 3
+/// non-IRQ cores.
 #[cfg(target_os = "linux")]
-fn poll_mt_app_heavy() -> bool {
-    const SAMPLE_INTERVAL_NS: u64 = 500_000_000;
+#[cold]
+#[inline(never)]
+fn poll_mt_app_heavy_slow() -> bool {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    const ACTIVE_INTERVAL_NS: u64 = 500_000_000;
+    const IDLE_INTERVAL_NS: u64 = 1_500_000_000;
     static CLK_TCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    std::thread_local! {
-        static SAMPLE: std::cell::Cell<(u64, u64, u64, u16)> =
-            const { std::cell::Cell::new((0, 0, 0, 0)) };
-    }
-    let (prev_wall, prev_ticks, mut self_tid, calls) = SAMPLE.with(|s| s.get());
-    let next_calls = calls.wrapping_add(1);
-    if prev_wall != 0 && (next_calls & 63) != 0 {
-        SAMPLE.with(|s| s.set((prev_wall, prev_ticks, self_tid, next_calls)));
-        return mt_app_heavy();
-    }
+    static PREV_WALL: AtomicU64 = AtomicU64::new(0);
+    static PREV_TICKS: AtomicU64 = AtomicU64::new(0);
+    static SAW_EXT: AtomicBool = AtomicBool::new(false);
+    let prev_wall = PREV_WALL.load(Ordering::Relaxed);
     let wall = clock_ns(libc::CLOCK_MONOTONIC);
-    if prev_wall != 0 && wall.saturating_sub(prev_wall) < SAMPLE_INTERVAL_NS {
-        SAMPLE.with(|s| s.set((prev_wall, prev_ticks, self_tid, next_calls)));
+    let interval = if SAW_EXT.load(Ordering::Relaxed) {
+        ACTIVE_INTERVAL_NS
+    } else {
+        IDLE_INTERVAL_NS
+    };
+    if prev_wall != 0 && wall.saturating_sub(prev_wall) < interval {
         return mt_app_heavy();
     }
-    if self_tid == 0 {
-        // SAFETY: `SYS_gettid` takes no arguments and always returns the caller TID.
-        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
-        self_tid = if tid > 0 { tid as u64 } else { 0 };
-    }
+    // SAFETY: `SYS_gettid` takes no arguments and always returns the caller TID.
+    let tid_raw = unsafe { libc::syscall(libc::SYS_gettid) };
+    let self_tid = if tid_raw > 0 { tid_raw as u64 } else { 0 };
     let mut ext_threads = 0u32;
     let mut ext_ticks = 0u64;
     if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
@@ -970,10 +983,12 @@ fn poll_mt_app_heavy() -> bool {
             }
         }
     }
-    SAMPLE.with(|s| s.set((wall, ext_ticks, self_tid, 0)));
+    let prev_ticks = PREV_TICKS.swap(ext_ticks, Ordering::Relaxed);
+    PREV_WALL.store(wall, Ordering::Relaxed);
+    SAW_EXT.store(ext_threads != 0, Ordering::Relaxed);
     if ext_threads == 0 {
         if mt_app_heavy() {
-            MT_APP_HEAVY.store(false, std::sync::atomic::Ordering::Relaxed);
+            MT_APP_HEAVY.store(false, Ordering::Relaxed);
         }
         return false;
     }
@@ -999,26 +1014,20 @@ fn poll_mt_app_heavy() -> bool {
         pct_num >= pct_den.saturating_mul(35)
     };
     if now != was {
-        MT_APP_HEAVY.store(now, std::sync::atomic::Ordering::Relaxed);
+        MT_APP_HEAVY.store(now, Ordering::Relaxed);
     }
     now
 }
 
 #[cfg(not(target_os = "linux"))]
 #[inline]
-fn poll_mt_app_heavy() -> bool {
+fn poll_mt_app_heavy_slow() -> bool {
     false
 }
 
-#[inline]
-fn sync_gl_main_affinity() {
-    let want_non_irq = !poll_mt_app_heavy();
-    std::thread_local! {
-        static PINNED_NON_IRQ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-    }
-    if PINNED_NON_IRQ.with(|p| p.get()) == Some(want_non_irq) {
-        return;
-    }
+#[cold]
+#[inline(never)]
+fn apply_gl_main_affinity(c: &mut Binding, want_non_irq: bool) {
     let allowed = initial_allowed_cpus();
     let non_irq = non_irq_cpus(&allowed);
     if non_irq.len() < allowed.len() {
@@ -1028,7 +1037,21 @@ fn sync_gl_main_affinity() {
             set_thread_affinity(&allowed);
         }
     }
-    PINNED_NON_IRQ.with(|p| p.set(Some(want_non_irq)));
+    c.gl_pinned_non_irq = Some(want_non_irq);
+}
+
+#[inline(always)]
+fn sync_gl_main_affinity(c: &mut Binding) {
+    let n = MT_POLL_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+    MT_POLL_CALLS.store(n.wrapping_add(1), std::sync::atomic::Ordering::Relaxed);
+    let want_non_irq = if n == 0 || (n & 255) == 0 {
+        !poll_mt_app_heavy_slow()
+    } else {
+        !mt_app_heavy()
+    };
+    if c.gl_pinned_non_irq != Some(want_non_irq) {
+        apply_gl_main_affinity(c, want_non_irq);
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -2959,15 +2982,21 @@ impl Pass {
             .is_some_and(|o| o.color == id || o.depth == Some(id))
             || self.extra_outputs.contains(&id)
     }
+    #[inline(always)]
     fn outputs_independent(&self, next: Outputs, next_extra: &[u64]) -> bool {
         let Some(o) = self.outputs else {
             return false;
         };
-        o.independent(next)
-            && !self
-                .extra_outputs
-                .iter()
-                .any(|&id| id == next.color || next.depth == Some(id) || next_extra.contains(&id))
+        if !o.independent(next) {
+            return false;
+        }
+        if self.extra_outputs.is_empty() && next_extra.is_empty() {
+            return true;
+        }
+        !self
+            .extra_outputs
+            .iter()
+            .any(|&id| id == next.color || next.depth == Some(id) || next_extra.contains(&id))
             && !next_extra
                 .iter()
                 .any(|&id| o.color == id || o.depth == Some(id))
@@ -3596,6 +3625,27 @@ impl Queue {
         Some((slot, wait_src))
     }
 
+    fn defer_same_fbo_chain_at(
+        &mut self,
+        idx: usize,
+        next: Outputs,
+        next_extra: &[u64],
+    ) -> Option<(WriteSlot, WaitSource)> {
+        let prev = self.0.get_mut(idx)?;
+        if prev.leases_transferred
+            || !prev.outputs_equal(next, next_extra)
+            || !prev.deferred_write
+            || prev.fence.is_some()
+        {
+            return None;
+        }
+        let wait_src = prev.wait_source()?;
+        let slot = prev.write_slot.clone()?;
+        prev.leases_transferred = true;
+        prev.superseded = true;
+        Some((slot, wait_src))
+    }
+
     fn steal_chain_with_depth(
         &mut self,
         next: Outputs,
@@ -3613,6 +3663,21 @@ impl Queue {
                             o.file == next.file && o.color == next.color && o.depth.is_none()
                         })))
         })?;
+        self.steal_chain_with_depth_at(prev_idx, next, next_extra, fresh_depth)
+    }
+
+    fn steal_chain_with_depth_at(
+        &mut self,
+        prev_idx: usize,
+        next: Outputs,
+        next_extra: &[u64],
+        fresh_depth: Option<&g31_linux::Buffer>,
+    ) -> Option<ChainedWrite> {
+        let allow_add_depth =
+            fresh_depth.is_some() && next.depth.is_some() && next_extra.is_empty();
+        if prev_idx >= self.0.len() || self.0[prev_idx].leases_transferred {
+            return None;
+        }
         let needs_depth =
             allow_add_depth && self.0[prev_idx].outputs.is_some_and(|o| o.depth.is_none());
         if needs_depth && fresh_depth.is_none() {
@@ -3714,6 +3779,7 @@ impl Queue {
         let mut depth_holder_idx: Option<usize> = None;
         let mut war_ok = true;
         let mut war_holder_idx: Option<usize> = None;
+        let has_extra = !next_extra.is_empty();
 
         for (idx, p) in self.0.iter().enumerate() {
             let Some(o) = p.outputs else {
@@ -3725,13 +3791,13 @@ impl Queue {
             let reads_conflict = !p.reads.is_empty()
                 && (p.reads.contains(&next.color)
                     || next.depth.is_some_and(|d| p.reads.contains(&d))
-                    || next_extra.iter().any(|id| p.reads.contains(id)));
+                    || (has_extra && next_extra.iter().any(|id| p.reads.contains(id))));
             if reads_conflict {
                 return TargetChain::None;
             }
             let held_color_or_extra = !p.extra_held.is_empty()
                 && (p.extra_held.contains(&next.color)
-                    || next_extra.iter().any(|id| p.extra_held.contains(id)));
+                    || (has_extra && next_extra.iter().any(|id| p.extra_held.contains(id))));
             let held_depth =
                 !p.extra_held.is_empty() && next.depth.is_some_and(|d| p.extra_held.contains(&d));
             let independent = p.outputs_independent(next, next_extra);
@@ -3805,7 +3871,7 @@ impl Queue {
             && let Some(oi) = owner_idx
             && (depth_holder_idx.is_none() || self.0[oi].outputs.is_some_and(|o| o.depth.is_none()))
         {
-            return TargetChain::SameFbo;
+            return TargetChain::SameFbo(oi);
         }
         if war_ok && let Some(h) = war_holder_idx {
             return TargetChain::WarHolder(h);
@@ -4774,7 +4840,8 @@ fn try_submit_offload(
     let is_small = c.inputs.pending.len() < 8;
     fbo_workers()?;
     ioctl_worker()?;
-    sync_gl_main_affinity();
+    sync_gl_main_affinity(c);
+    let mt_heavy = mt_app_heavy();
     let dst = colors[0].as_ref()?;
     if dst.samples != 0
         || depth.is_some_and(|z| z.samples != 0)
@@ -4804,12 +4871,15 @@ fn try_submit_offload(
         has_stencil,
         operations: 0,
     };
+    let cont_active = c.inputs.detached.1.is_active();
+    let may_cont = next != 0 && (cont_active || depth.is_some() || mt_heavy);
     let mut rasters = take_rasters_buf(c.inputs.pending.len())?;
     let mut any_uses_zs = false;
     let mut any_writes_zs_or_stencil = false;
     let mut any_depth_bias = false;
     let mut any_large_shader = false;
-    let mut all_frozen = next != 0;
+    let mut any_extra_textures = false;
+    let mut all_frozen = may_cont;
     let mut shader_bytes = 0usize;
     let mut ops = 0usize;
     let mut total_jobs = 0usize;
@@ -4915,7 +4985,7 @@ fn try_submit_offload(
         {
             arrays_ok = false;
         }
-        if next != 0 {
+        if may_cont {
             shader_bytes = shader_bytes.saturating_add(p.state.program.code().len());
             if all_frozen && !continuation::packet_frozen(p, device_id) {
                 all_frozen = false;
@@ -4947,6 +5017,7 @@ fn try_submit_offload(
             push_sampled(s);
         }
         if !p.state.extra_textures.is_empty() {
+            any_extra_textures = true;
             for s in &p.state.extra_textures {
                 push_sampled(s);
             }
@@ -5042,7 +5113,7 @@ fn try_submit_offload(
         put_rasters_buf(rasters);
         return None;
     }
-    if next != 0 {
+    if next != 0 && cont_active {
         match continuation::resume(
             c,
             continuation::Incoming {
@@ -5079,7 +5150,6 @@ fn try_submit_offload(
     let mut chained = None;
     let mut deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])> = None;
     let mut deferred_war_wait: Option<WaitSource> = None;
-    let mt_heavy = mt_app_heavy();
     let active_cap = if mt_heavy && !indexed::strict_audit() {
         32
     } else if c.inputs.had_server_wait {
@@ -5097,18 +5167,38 @@ fn try_submit_offload(
         .detached
         .classify_target(eff_outputs, &[], eff_depth_buf.is_some())
     {
-        TargetChain::SameFbo => {
-            if c.inputs.detached.needs_drain(active_cap, chained_cap) && advance(c, 1).is_err() {
+        TargetChain::SameFbo(owner_idx) => {
+            let drained = c.inputs.detached.needs_drain(active_cap, chained_cap);
+            if drained && advance(c, 1).is_err() {
                 return Some(-1);
             }
-            if let Some((src_slot, ws)) = c.inputs.detached.defer_same_fbo_chain(eff_outputs, &[]) {
+            if drained {
+                if let Some((src_slot, ws)) =
+                    c.inputs.detached.defer_same_fbo_chain(eff_outputs, &[])
+                {
+                    deferred_war =
+                        Some((src_slot, [Some(dst.buffer.clone()), eff_depth_buf.cloned()]));
+                    deferred_war_wait = Some(ws);
+                } else {
+                    chained =
+                        c.inputs
+                            .detached
+                            .steal_chain_with_depth(eff_outputs, &[], eff_depth_buf);
+                }
+            } else if let Some((src_slot, ws)) =
+                c.inputs
+                    .detached
+                    .defer_same_fbo_chain_at(owner_idx, eff_outputs, &[])
+            {
                 deferred_war = Some((src_slot, [Some(dst.buffer.clone()), eff_depth_buf.cloned()]));
                 deferred_war_wait = Some(ws);
             } else {
-                chained = c
-                    .inputs
-                    .detached
-                    .steal_chain_with_depth(eff_outputs, &[], eff_depth_buf);
+                chained = c.inputs.detached.steal_chain_with_depth_at(
+                    owner_idx,
+                    eff_outputs,
+                    &[],
+                    eff_depth_buf,
+                );
             }
         }
         TargetChain::WarHolder(mut holder_idx) => {
@@ -5288,14 +5378,46 @@ fn try_submit_offload(
         }
         return Some(-1);
     };
-    let expects_color = next != 0
+    let expects_color = cont_active
+        && next != 0
         && c.inputs
             .detached
             .1
             .expects_color(c.frames.draw_name(), next);
-    let mut work = FboWork {
+    let fast_lane_eligible = pending.len() <= 3
+        && pending.len().saturating_add(clears.len()) <= 3
+        && dst.samples == 0
+        && !any_extra_textures;
+    let lane = if mt_heavy {
+        pick_least_loaded_lane()
+    } else if fast_lane_eligible && fast_streak_active() {
+        1
+    } else if is_small {
+        std::thread_local! {
+            static SMALL_LANE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        SMALL_LANE.with(|cell| {
+            let cur = cell.get();
+            cell.set(cur ^ 1);
+            if cur == 0 { 1 } else { 3 }
+        })
+    } else {
+        let l = if c.fbo_large_lane == 0 { 0 } else { 2 };
+        c.fbo_large_lane ^= 1;
+        l
+    };
+    let work_pool = if mt_heavy {
+        c.inputs.fbo_mt_pools[lane]
+            .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling_shared())
+            .clone()
+    } else {
+        c.fbo_worker_pools[lane]
+            .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
+            .clone()
+    };
+    let work = FboWork {
         device: device.clone(),
-        pool: c.batch_pool.as_ref().unwrap().clone(),
+        pool: work_pool,
         forward_pixels: c.forward_pixels && !keep_color && !restore_zs && no_clears,
         dst: dst.clone(),
         depth: depth.cloned(),
@@ -5322,48 +5444,13 @@ fn try_submit_offload(
         server_waits,
         worker_slot: worker_slot.clone(),
         done,
-        lane: 0,
+        lane,
         pending_cost: 0,
         ioctl_seq: 0,
     };
-    let will_save = !expects_color
-        && next != 0
+    let will_save = may_cont
+        && !expects_color
         && continuation::may_save(&work, bytes, total_jobs, shader_bytes, all_frozen, c);
-    let fast_lane_eligible = work.pending.len() <= 3
-        && work.pending.len().saturating_add(work.clears.len()) <= 3
-        && work.dst.samples == 0
-        && work
-            .pending
-            .iter()
-            .all(|p| p.state.extra_textures.is_empty());
-    let lane = if mt_heavy {
-        pick_least_loaded_lane()
-    } else if fast_lane_eligible && !will_save && fast_streak_active() {
-        1
-    } else if is_small {
-        std::thread_local! {
-            static SMALL_LANE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
-        }
-        SMALL_LANE.with(|cell| {
-            let cur = cell.get();
-            cell.set(cur ^ 1);
-            if cur == 0 { 1 } else { 3 }
-        })
-    } else {
-        let l = if c.fbo_large_lane == 0 { 0 } else { 2 };
-        c.fbo_large_lane ^= 1;
-        l
-    };
-    work.lane = lane;
-    work.pool = if mt_heavy {
-        c.inputs.fbo_mt_pools[lane]
-            .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling_shared())
-            .clone()
-    } else {
-        c.fbo_worker_pools[lane]
-            .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
-            .clone()
-    };
     let ok = if expects_color {
         c.inputs
             .detached
@@ -5450,7 +5537,7 @@ fn try_submit_mrt_offload(
         return None;
     }
     let workers = fbo_workers()?;
-    sync_gl_main_affinity();
+    sync_gl_main_affinity(c);
     let count = colors
         .iter()
         .rposition(Option::is_some)

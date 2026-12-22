@@ -204,15 +204,29 @@ impl Packet {
 
 pub(super) struct GeneralCapture {
     pub mesh: Arc<g31_linux::GeneralMesh>,
-    xy_pair0: Option<Box<[[[f32; 2]; 3]; 2]>>,
+    xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
     fallback: OnceLock<Box<ExtraStreams>>,
 }
 
+#[cold]
+#[inline(never)]
+fn init_strict_audit(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let strict = std::env::var_os("G31_STRICT_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    cell.store(
+        if strict { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    strict
+}
+
+#[inline(always)]
 pub(super) fn strict_audit() -> bool {
-    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STRICT.get_or_init(|| {
-        std::env::var_os("G31_STRICT_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"))
-    })
+    static STRICT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STRICT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_strict_audit(&STRICT),
+    }
 }
 
 pub(super) fn is_color3(p: &g31_compiler::graphics::Program) -> bool {
@@ -366,7 +380,7 @@ impl GeneralCapture {
         c: &Binding,
         state: &Recorded,
         mesh: Arc<g31_linux::GeneralMesh>,
-        xy_pair0: Option<[[[f32; 2]; 3]; 2]>,
+        xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
         cached_xyuv_ok: Option<bool>,
     ) -> Option<(Self, budget::Usage)> {
         // Both fresh and cached XY and UV slots must form one checked
@@ -379,7 +393,7 @@ impl GeneralCapture {
         }
         let capture = Self {
             mesh,
-            xy_pair0: xy_pair0.map(Box::new),
+            xy_pair0,
             fallback: OnceLock::new(),
         };
         let next = c.inputs.general_mesh_fits(state, &capture)?;

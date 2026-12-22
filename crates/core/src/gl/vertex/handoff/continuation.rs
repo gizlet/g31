@@ -2,12 +2,12 @@
 //! framebuffer. Keep each pass's original queue entry, image leases, wait list
 //! and completion token; only the immutable command packets wait to launch.
 use super::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
 const MAX_SEGMENTS: u8 = 32;
 
 #[derive(Default)]
-pub(super) struct Deferred(RefCell<Option<Segment>>);
+pub(super) struct Deferred(RefCell<Option<Segment>>, Cell<bool>);
 
 struct Segment {
     main: Retained,
@@ -208,8 +208,25 @@ impl Segment {
 }
 
 impl Deferred {
+    #[inline(always)]
+    pub(super) fn is_active(&self) -> bool {
+        self.1.get()
+    }
+    #[inline]
+    fn take_segment(&self) -> Option<Segment> {
+        if !self.1.get() {
+            return None;
+        }
+        self.1.set(false);
+        self.0.take()
+    }
+    #[inline]
+    fn set_segment(&self, s: Segment) {
+        self.0.replace(Some(s));
+        self.1.set(true);
+    }
     pub(super) fn cancel(&self) {
-        if let Some(s) = self.0.take() {
+        if let Some(s) = self.take_segment() {
             fail(s.main.work.into_inner());
             if let Some(color) = s.color {
                 fail(color.work.into_inner());
@@ -217,16 +234,19 @@ impl Deferred {
         }
     }
     pub(super) fn dispatch(&self) -> std::io::Result<()> {
-        if let Some(s) = self.0.take() {
+        if let Some(s) = self.take_segment() {
             s.launch()?;
         }
         Ok(())
     }
+    #[inline]
     pub(super) fn expects_color(&self, current: u32, next: u32) -> bool {
-        self.0
-            .borrow()
-            .as_ref()
-            .is_some_and(|s| s.color.is_none() && s.path.expects_color(current, next))
+        self.1.get()
+            && self
+                .0
+                .borrow()
+                .as_ref()
+                .is_some_and(|s| s.color.is_none() && s.path.expects_color(current, next))
     }
 
     // Only the first crossing gets here. Its original queue entry retains
@@ -305,7 +325,7 @@ impl Deferred {
             let _ = work.rasters.try_reserve(128 - rlen);
         }
         work.worker_slot.finish(WorkerState::Parked);
-        self.0.replace(Some(Segment {
+        self.set_segment(Segment {
             main: Retained {
                 work,
                 bytes,
@@ -316,7 +336,7 @@ impl Deferred {
             },
             color: None,
             path: Switches::start(fbo, other),
-        }));
+        });
         Ok(())
     }
 }
@@ -624,7 +644,7 @@ pub(super) fn resume(
     incoming: Incoming<'_>,
     rasters: &mut Vec<g31_linux::RasterState>,
 ) -> std::io::Result<bool> {
-    let Some(mut s) = c.inputs.detached.1.0.take() else {
+    let Some(mut s) = c.inputs.detached.1.take_segment() else {
         return Ok(false);
     };
     let Incoming {
@@ -725,7 +745,7 @@ pub(super) fn resume(
             false
         };
         s.path.returning = true;
-        c.inputs.detached.1.0.replace(Some(s));
+        c.inputs.detached.1.set_segment(s);
         return Ok(appended);
     }
     let same_depth = match (&s.main.work.depth, depth) {
@@ -768,7 +788,7 @@ pub(super) fn resume(
             s.main
                 .commit_append(c, layout, jobs, shader_bytes, any_large_shader, rasters);
             if s.path.continue_to(target) {
-                c.inputs.detached.1.0.replace(Some(s));
+                c.inputs.detached.1.set_segment(s);
             } else {
                 s.launch()?;
             }
