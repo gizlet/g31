@@ -897,7 +897,14 @@ fn sample_gl_main_cpu() {
         c.set(cur.wrapping_add(1));
         cur
     });
-    if (n & 31) == 0 {
+    if n == 0 {
+        let allowed = initial_allowed_cpus();
+        let non_irq = non_irq_cpus(&allowed);
+        if non_irq.len() < allowed.len() {
+            set_thread_affinity(&non_irq);
+        }
+    }
+    if (n & 7) == 0 {
         let cpu = current_cpu();
         if cpu >= 0 {
             GL_MAIN_CPU.store(cpu, std::sync::atomic::Ordering::Relaxed);
@@ -1063,25 +1070,21 @@ fn maybe_avoid_gl_cpu(
     if allowed.len() < 2 {
         return;
     }
-    let slot_changed = dedicated_slot != *last_slot;
-    let j = *jobs;
-    *jobs = j.wrapping_add(1);
-    if !slot_changed && j != 0 && (j & 15) != 0 {
-        return;
-    }
-    let now = std::time::Instant::now();
-    if !slot_changed && j != 0 && now.duration_since(*last_check) < Duration::from_millis(15) {
-        return;
-    }
-    *last_check = now;
     let avoid = GL_MAIN_CPU.load(std::sync::atomic::Ordering::Relaxed);
     if avoid < 0 {
         return;
     }
-    let me = current_cpu();
-    if !slot_changed && avoid == *last_avoid && me != avoid {
+    let changed = dedicated_slot != *last_slot || avoid != *last_avoid;
+    let j = *jobs;
+    *jobs = j.wrapping_add(1);
+    if !changed {
         return;
     }
+    let now = std::time::Instant::now();
+    if j != 0 && *last_avoid >= 0 && now.duration_since(*last_check) < Duration::from_millis(2) {
+        return;
+    }
+    *last_check = now;
     let target = select_worker_cpus(allowed, avoid, dedicated_slot);
     if !target.is_empty() {
         set_thread_affinity(&target);
@@ -2872,10 +2875,89 @@ enum DeferRead {
 
 // Transfer these directly into the work packet. Only the default surface
 // needs the late resolution machinery of a full ChainedWrite.
+#[derive(Default)]
+enum SmallDeferredSlots {
+    #[default]
+    Empty,
+    One((WriteSlot, SmallIds)),
+    Two([(WriteSlot, SmallIds); 2]),
+    Heap(Vec<(WriteSlot, SmallIds)>),
+}
+
+impl SmallDeferredSlots {
+    #[inline]
+    fn as_slice(&self) -> &[(WriteSlot, SmallIds)] {
+        match self {
+            Self::Empty => &[],
+            Self::One(a) => std::slice::from_ref(a),
+            Self::Two(ab) => ab.as_slice(),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn push(&mut self, item: (WriteSlot, SmallIds)) {
+        let taken = std::mem::take(self);
+        *self = match taken {
+            Self::Empty => Self::One(item),
+            Self::One(a) => Self::Two([a, item]),
+            Self::Two([a, b]) => Self::Heap(vec![a, b, item]),
+            Self::Heap(mut v) => {
+                v.push(item);
+                Self::Heap(v)
+            }
+        };
+    }
+}
+
+impl std::ops::Deref for SmallDeferredSlots {
+    type Target = [(WriteSlot, SmallIds)];
+    #[inline]
+    fn deref(&self) -> &[(WriteSlot, SmallIds)] {
+        self.as_slice()
+    }
+}
+
+enum SmallDeferredSlotsIntoIter {
+    Inline([Option<(WriteSlot, SmallIds)>; 2], usize),
+    Heap(std::vec::IntoIter<(WriteSlot, SmallIds)>),
+}
+
+impl Iterator for SmallDeferredSlotsIntoIter {
+    type Item = (WriteSlot, SmallIds);
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Inline(arr, idx) => {
+                while *idx < 2 {
+                    let cur = *idx;
+                    *idx += 1;
+                    if let Some(item) = arr[cur].take() {
+                        return Some(item);
+                    }
+                }
+                None
+            }
+            Self::Heap(it) => it.next(),
+        }
+    }
+}
+
+impl IntoIterator for SmallDeferredSlots {
+    type Item = (WriteSlot, SmallIds);
+    type IntoIter = SmallDeferredSlotsIntoIter;
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => SmallDeferredSlotsIntoIter::Inline([None, None], 2),
+            Self::One(a) => SmallDeferredSlotsIntoIter::Inline([Some(a), None], 0),
+            Self::Two([a, b]) => SmallDeferredSlotsIntoIter::Inline([Some(a), Some(b)], 0),
+            Self::Heap(v) => SmallDeferredSlotsIntoIter::Heap(v.into_iter()),
+        }
+    }
+}
+
 struct ReadSet {
     leases: Vec<g31_linux::ImageWrite>,
     waits: SmallWaits,
-    deferred: Vec<(WriteSlot, SmallIds)>,
+    deferred: SmallDeferredSlots,
     held: SmallIds,
 }
 
@@ -3133,13 +3215,19 @@ impl Queue {
         if match_len == 0 {
             return ReadChain::AllRetired;
         }
-        let mut stolen: Vec<(usize, bool, Vec<g31_linux::ImageWrite>, WaitSource)> = Vec::new();
-        let mut deferred: Vec<(usize, bool, WriteSlot, WaitSource)> = Vec::new();
-        let mut retired: Vec<(usize, bool)> = Vec::new();
-        for &(idx, from_held) in &match_idxs[..match_len] {
-            let rollback = |passes: &std::collections::VecDeque<Pass>,
-                            taken: Vec<(usize, bool, Vec<g31_linux::ImageWrite>, WaitSource)>| {
-                for (si, was_held, leases, _) in taken {
+        type StolenItem = (usize, bool, Vec<g31_linux::ImageWrite>, WaitSource);
+        type DeferredItem = (usize, bool, WriteSlot, WaitSource);
+        let mut stolen: [Option<StolenItem>; 8] = std::array::from_fn(|_| None);
+        let mut stolen_len = 0usize;
+        let mut deferred: [Option<DeferredItem>; 8] = std::array::from_fn(|_| None);
+        let mut deferred_len = 0usize;
+        let mut retired = [(0usize, false); 8];
+        let mut retired_len = 0usize;
+        let rollback = |passes: &std::collections::VecDeque<Pass>,
+                        taken: &mut [Option<StolenItem>],
+                        len: usize| {
+            for slot_item in taken.iter_mut().take(len) {
+                if let Some((si, was_held, leases, _)) = slot_item.take() {
                     let slot = if was_held {
                         passes[si].held_slot.as_ref().unwrap()
                     } else {
@@ -3147,13 +3235,15 @@ impl Queue {
                     };
                     restore_write_slot(slot, leases);
                 }
-            };
+            }
+        };
+        for &(idx, from_held) in &match_idxs[..match_len] {
             let Some(slot_ref) = (if from_held {
                 self.0[idx].held_slot.as_ref()
             } else {
                 self.0[idx].write_slot.as_ref()
             }) else {
-                rollback(&self.0, stolen);
+                rollback(&self.0, &mut stolen, stolen_len);
                 return ReadChain::Cannot;
             };
             let can_defer = match defer_mode {
@@ -3181,12 +3271,13 @@ impl Queue {
                 && self.0[idx].fence.is_none()
                 && let Some(worker) = self.0[idx].worker.as_ref()
             {
-                deferred.push((
+                deferred[deferred_len] = Some((
                     idx,
                     from_held,
                     slot_ref.clone(),
                     WaitSource::Pending(worker.clone()),
                 ));
+                deferred_len += 1;
                 continue;
             }
             let wait_src = if from_held || self.0[idx].deferred_write {
@@ -3197,7 +3288,7 @@ impl Queue {
                     None => {
                         let Some(f) = self.0[idx].worker.as_ref().and_then(|w| w.wait_submitted())
                         else {
-                            rollback(&self.0, stolen);
+                            rollback(&self.0, &mut stolen, stolen_len);
                             return ReadChain::Cannot;
                         };
                         self.0[idx].fence = Some(f.clone());
@@ -3207,7 +3298,7 @@ impl Queue {
                 WaitSource::Ready(fence)
             } else {
                 let Some(ws) = self.0[idx].wait_source() else {
-                    rollback(&self.0, stolen);
+                    rollback(&self.0, &mut stolen, stolen_len);
                     return ReadChain::Cannot;
                 };
                 ws
@@ -3225,15 +3316,17 @@ impl Queue {
             let Some(leases) = taken else {
                 if retired_ok == Some(true) {
                     // Producer already completed and released its lease; skip without stalling.
-                    retired.push((idx, from_held));
+                    retired[retired_len] = (idx, from_held);
+                    retired_len += 1;
                     continue;
                 }
-                rollback(&self.0, stolen);
+                rollback(&self.0, &mut stolen, stolen_len);
                 return ReadChain::Cannot;
             };
-            stolen.push((idx, from_held, leases, wait_src));
+            stolen[stolen_len] = Some((idx, from_held, leases, wait_src));
+            stolen_len += 1;
         }
-        for (idx, from_held) in retired {
+        for &(idx, from_held) in &retired[..retired_len] {
             let prod = &mut self.0[idx];
             if from_held {
                 prod.extra_held.clear();
@@ -3241,24 +3334,27 @@ impl Queue {
                 prod.leases_transferred = true;
             }
         }
-        if stolen.is_empty() && deferred.is_empty() {
+        if stolen_len == 0 && deferred_len == 0 {
             return ReadChain::AllRetired;
         }
         let mut all_leases = Vec::new();
         let mut all_waits = SmallWaits::Empty;
         let mut held = SmallIds::new();
-        for (idx, from_held, leases, wait_src) in stolen {
+        for item in stolen.iter_mut().take(stolen_len) {
+            let (idx, from_held, leases, wait_src) = item.take().unwrap();
             let prod = &mut self.0[idx];
             prod.superseded = true;
-            if from_held {
+            if all_leases.is_empty() {
+                all_leases = leases;
+            } else {
                 all_leases.extend(leases);
-                all_waits.push(wait_src);
+            }
+            all_waits.push(wait_src);
+            if from_held {
                 held.append(&mut prod.extra_held);
             } else {
                 let out = prod.outputs.unwrap();
                 prod.leases_transferred = true;
-                all_leases.extend(leases);
-                all_waits.push(wait_src);
                 held.push(out.color);
                 held.extend_from_slice(&prod.extra_outputs);
                 if let Some(d) = out.depth {
@@ -3266,8 +3362,9 @@ impl Queue {
                 }
             }
         }
-        let mut def_list = Vec::with_capacity(deferred.len());
-        for (idx, from_held, slot, wait_src) in deferred {
+        let mut def_list = SmallDeferredSlots::default();
+        for item in deferred.iter_mut().take(deferred_len) {
+            let (idx, from_held, slot, wait_src) = item.take().unwrap();
             let prod = &mut self.0[idx];
             prod.superseded = true;
             all_waits.push(wait_src);
