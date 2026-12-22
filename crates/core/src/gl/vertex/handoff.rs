@@ -846,7 +846,6 @@ static FBOWORK_POOL: std::sync::Mutex<Vec<Box<Option<FboWork>>>> =
 static FASTJOB_POOL: std::sync::Mutex<Vec<Box<Option<FastIoctlJob>>>> =
     std::sync::Mutex::new(Vec::new());
 static GL_MAIN_CPU: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
-static HAS_HEAVY_PASS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Consecutive `fast_pass` hit streak (`0..=4`). Once `>= 2`, `fast_pass`-eligible
 /// passes route to single dedicated encoder lane `1` so `gl_main` + `w1` + `g31-ioctl`
 /// map 1:1:1 onto the 3 non-IRQ cores (`CPU1..3`) with zero 4-on-3 preemption;
@@ -898,7 +897,7 @@ fn sample_gl_main_cpu() {
         c.set(cur.wrapping_add(1));
         cur
     });
-    if (n & 63) == 0 {
+    if (n & 31) == 0 {
         let cpu = current_cpu();
         if cpu >= 0 {
             GL_MAIN_CPU.store(cpu, std::sync::atomic::Ordering::Relaxed);
@@ -1019,28 +1018,59 @@ fn recv_ioctl_msg<T>(
     }
 }
 
-/// Rate-limited worker affinity guard: keeps submit workers off the GL main
-/// thread's CPU once the process has observed heavy multi-draw passes or
-/// server waits (e.g. multi-threaded games/emulators like PPSSPP), while
-/// keeping all cores unrestricted (`allow=0-3`) with zero syscalls on
-/// light ping-pong / atlas microbenchmarks.
+/// Choose the worker CPU subset from `worker_cpus` avoiding `avoid` (`GL_MAIN_CPU`).
+/// When `dedicated_slot` is `Some(slot)` and at least two non-`gl_main` CPUs
+/// exist in `worker_cpus`, pins the caller to that single dedicated CPU so
+/// `gl_main`, `g31-ioctl` (`Some(0)`), and the fast-streak encoder lane 1
+/// (`Some(1)`) run 1:1:1 on distinct cores with zero 2-on-1 contention while
+/// leaving CPU 0 to Panfrost IRQs and `g31-retire`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn select_worker_cpus(
+    worker_cpus: &[usize],
+    avoid: i32,
+    dedicated_slot: Option<usize>,
+) -> Vec<usize> {
+    let free: Vec<usize> = worker_cpus
+        .iter()
+        .copied()
+        .filter(|&c| c as i32 != avoid)
+        .collect();
+    if free.is_empty() {
+        return worker_cpus.to_vec();
+    }
+    if let Some(slot) = dedicated_slot
+        && free.len() >= 2
+        && let Some(&cpu) = free.get(slot)
+    {
+        return vec![cpu];
+    }
+    free
+}
+
+/// Rate-limited worker affinity guard: keeps `g31-ioctl` and submit workers
+/// off the GL main thread's CPU and assigns disjoint dedicated cores to
+/// `g31-ioctl` (`Some(0)`) and fast-streak encoder lane 1 (`Some(1)`) on
+/// `>= 4`-CPU systems while strictly respecting `initial_allowed_cpus()`.
 #[cfg(target_os = "linux")]
 fn maybe_avoid_gl_cpu(
     last_avoid: &mut i32,
+    last_slot: &mut Option<usize>,
     last_check: &mut std::time::Instant,
     jobs: &mut u32,
     allowed: &[usize],
+    dedicated_slot: Option<usize>,
 ) {
-    if allowed.len() < 2 || !HAS_HEAVY_PASS.load(std::sync::atomic::Ordering::Relaxed) {
+    if allowed.len() < 2 {
         return;
     }
+    let slot_changed = dedicated_slot != *last_slot;
     let j = *jobs;
     *jobs = j.wrapping_add(1);
-    if j != 0 && (j & 31) != 0 {
+    if !slot_changed && j != 0 && (j & 15) != 0 {
         return;
     }
     let now = std::time::Instant::now();
-    if j != 0 && now.duration_since(*last_check) < Duration::from_millis(50) {
+    if !slot_changed && j != 0 && now.duration_since(*last_check) < Duration::from_millis(15) {
         return;
     }
     *last_check = now;
@@ -1049,33 +1079,25 @@ fn maybe_avoid_gl_cpu(
         return;
     }
     let me = current_cpu();
-    if avoid == *last_avoid && me != avoid {
+    if !slot_changed && avoid == *last_avoid && me != avoid {
         return;
     }
-    // SAFETY: stack cpu_set_t populated from valid CPUs in initial affinity.
-    unsafe {
-        let mut set: libc::cpu_set_t = std::mem::zeroed();
-        libc::CPU_ZERO(&mut set);
-        let mut any = false;
-        for &c in allowed {
-            if c as i32 != avoid {
-                libc::CPU_SET(c, &mut set);
-                any = true;
-            }
-        }
-        if any {
-            let _ = libc::sched_setaffinity(0, std::mem::size_of::<libc::cpu_set_t>(), &set);
-            *last_avoid = avoid;
-        }
+    let target = select_worker_cpus(allowed, avoid, dedicated_slot);
+    if !target.is_empty() {
+        set_thread_affinity(&target);
+        *last_avoid = avoid;
+        *last_slot = dedicated_slot;
     }
 }
 
 #[cfg(not(target_os = "linux"))]
 fn maybe_avoid_gl_cpu(
     _last_avoid: &mut i32,
+    _last_slot: &mut Option<usize>,
     _last_check: &mut std::time::Instant,
     _jobs: &mut u32,
     _allowed: &[usize],
+    _dedicated_slot: Option<usize>,
 ) {
 }
 
@@ -1764,6 +1786,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                 set_thread_affinity(&worker_cpus);
             }
             let mut last_avoid = -1i32;
+            let mut last_slot: Option<usize> = None;
             let mut last_check = std::time::Instant::now();
             let mut jobs = 0u32;
             let mut last_work: Option<std::time::Instant> = None;
@@ -1779,7 +1802,14 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                     queue.push(seq, msg);
                 }
                 if let Some(item) = queue.pop_next(ioctl_msg_ready, false) {
-                    maybe_avoid_gl_cpu(&mut last_avoid, &mut last_check, &mut jobs, &worker_cpus);
+                    maybe_avoid_gl_cpu(
+                        &mut last_avoid,
+                        &mut last_slot,
+                        &mut last_check,
+                        &mut jobs,
+                        &worker_cpus,
+                        Some(0),
+                    );
                     match item {
                         IoctlMsg::Fast { job, .. } => {
                             let FastIoctlJob {
@@ -1841,9 +1871,11 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                             if let Some(item) = queue.pop_next(ioctl_msg_ready, true) {
                                 maybe_avoid_gl_cpu(
                                     &mut last_avoid,
+                                    &mut last_slot,
                                     &mut last_check,
                                     &mut jobs,
                                     &worker_cpus,
+                                    Some(0),
                                 );
                                 match item {
                                     IoctlMsg::Fast { job, .. } => {
@@ -2575,6 +2607,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                 set_thread_affinity(&worker_cpus);
             }
             let mut last_avoid = -1i32;
+            let mut last_slot: Option<usize> = None;
             let mut last_check = std::time::Instant::now();
             let mut jobs = 0u32;
             loop {
@@ -2595,9 +2628,11 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         reset_fast_streak();
                         maybe_avoid_gl_cpu(
                             &mut last_avoid,
+                            &mut last_slot,
                             &mut last_check,
                             &mut jobs,
                             &worker_cpus,
+                            None,
                         );
                         let work = *work;
                         match execute_mrt_work(&work) {
@@ -2653,11 +2688,18 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         continue;
                     }
                     WorkerMsg::Submit(work) => {
+                        let slot = if lane == 1 && fast_streak_active() {
+                            Some(1)
+                        } else {
+                            None
+                        };
                         maybe_avoid_gl_cpu(
                             &mut last_avoid,
+                            &mut last_slot,
                             &mut last_check,
                             &mut jobs,
                             &worker_cpus,
+                            slot,
                         );
                         let seq = work.ioctl_seq;
                         if seq == u64::MAX {
@@ -4538,11 +4580,6 @@ fn try_submit_offload(
         return None;
     }
     let is_small = c.inputs.pending.len() < 8;
-    if (!is_small || c.inputs.had_server_wait)
-        && !HAS_HEAVY_PASS.load(std::sync::atomic::Ordering::Relaxed)
-    {
-        HAS_HEAVY_PASS.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
     fbo_workers()?;
     ioctl_worker()?;
     sample_gl_main_cpu();
@@ -5078,9 +5115,6 @@ fn try_submit_mrt_offload(
         || indexed::strict_audit()
     {
         return None;
-    }
-    if c.inputs.had_server_wait && !HAS_HEAVY_PASS.load(std::sync::atomic::Ordering::Relaxed) {
-        HAS_HEAVY_PASS.store(true, std::sync::atomic::Ordering::Relaxed);
     }
     let workers = fbo_workers()?;
     sample_gl_main_cpu();
