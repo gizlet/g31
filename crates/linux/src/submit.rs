@@ -1895,7 +1895,13 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
             }
             if can_sync_wait && let Some(render) = render_fd {
                 let caller_waiting = any_audit || render.waiters.load(Ordering::Acquire) > 0;
-                let batch_mode = wait_count >= 3
+                // Only batch retire waits on deep `MAX_CHAINED_INFLIGHT` queues
+                // (`>= 6` live passes like `fbo_feedback_atlas` / `fbo_multipass_chain`).
+                // Entering `batch_mode` at `wait_count == 3..5` stalls `MAX_INFLIGHT = 4`
+                // single-pass loops (`geom_3d`, `tex_bw`, `cf_ternary_select`, `alu_bitwise_pack`,
+                // `cf_branch_div`) behind the 1 ms `ETIME` timeout while waiting on `wait_items[2]`
+                // even after `wait_items[0]` has already finished.
+                let batch_mode = wait_count >= 6
                     && !caller_waiting
                     && !cfg!(any(test, debug_assertions))
                     && !render.lost.load(Ordering::Acquire);
@@ -1906,10 +1912,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                 let mut check_lost = false;
                 if batch_mode {
                     wait_items[..wait_count].sort_unstable_by_key(|&(ord, _, _)| ord);
-                    // Never wait on the newest job when `wait_count <= 5` (protects
-                    // `MAX_INFLIGHT = 4` loops like `fbo_mrt_blit`/`fbo_keep_load`);
-                    // batch 5 only on deep `MAX_CHAINED_INFLIGHT` queues (`>= 6`).
-                    let target_pos = if wait_count >= 6 { 4 } else { 2 };
+                    let target_pos = 4;
                     let target_handle = wait_items[target_pos].1;
                     let target_idx = wait_items[target_pos].2;
                     let wait_start = monotonic_ns();
