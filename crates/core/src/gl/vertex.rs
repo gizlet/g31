@@ -2649,6 +2649,9 @@ pub(super) fn pending_indirect(c: &Binding) -> bool {
 pub(super) fn has_work(c: &Binding) -> bool {
     c.inputs.has_work()
 }
+pub(super) fn has_flight_or_server_waits(c: &Binding) -> bool {
+    c.inputs.flight.is_some() || !c.inputs.server_waits.is_empty()
+}
 pub(super) fn lose(c: &mut Binding) {
     c.inputs.submission_failed = true;
 }

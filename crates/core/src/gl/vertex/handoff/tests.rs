@@ -910,23 +910,3 @@ fn fast_streak_activates_after_two_hits_and_resets_immediately() {
     reset_fast_streak();
     assert!(!fast_streak_active());
 }
-
-#[test]
-fn select_worker_cpus_assigns_disjoint_cores_and_respects_narrow_masks() {
-    let non_irq = [1, 2, 3];
-    // gl_main on CPU 1 -> g31-ioctl gets CPU 2, fast-streak lane 1 gets CPU 3.
-    assert_eq!(select_worker_cpus(&non_irq, 1, Some(0)), vec![2]);
-    assert_eq!(select_worker_cpus(&non_irq, 1, Some(1)), vec![3]);
-    assert_eq!(select_worker_cpus(&non_irq, 1, None), vec![2, 3]);
-    // gl_main on CPU 3 -> g31-ioctl gets CPU 1, fast-streak lane 1 gets CPU 2.
-    assert_eq!(select_worker_cpus(&non_irq, 3, Some(0)), vec![1]);
-    assert_eq!(select_worker_cpus(&non_irq, 3, Some(1)), vec![2]);
-    // gl_main on CPU 0 (IRQ core) -> g31-ioctl gets CPU 1, lane 1 gets CPU 2, leaving CPU 3 idle.
-    assert_eq!(select_worker_cpus(&non_irq, 0, Some(0)), vec![1]);
-    assert_eq!(select_worker_cpus(&non_irq, 0, Some(1)), vec![2]);
-    // Narrow 2-CPU taskset mask -> avoids gl_main cleanly without dropping all CPUs.
-    assert_eq!(select_worker_cpus(&[0, 1], 0, Some(0)), vec![1]);
-    assert_eq!(select_worker_cpus(&[0, 1], 0, Some(1)), vec![1]);
-    // Single-CPU mask -> stays on that CPU.
-    assert_eq!(select_worker_cpus(&[2], 2, Some(0)), vec![2]);
-}

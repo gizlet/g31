@@ -1193,6 +1193,36 @@ pub(super) fn flush_with(wait: bool) -> i32 {
     if !bound(false) {
         return 0;
     }
+    if wait && !cfg!(any(test, debug_assertions)) {
+        let chained = current(|c| {
+            if c.fbo_handoff == vertex::handoff::Mode::Off
+                || c.legacy.in_begin()
+                || vertex::lost(c)
+                || vertex::has_flight_or_server_waits(c)
+                || (!vertex::has_work(c) && c.inputs.copy_target.is_none())
+                || !vertex::handoff::pending(c)
+            {
+                return Ok(None);
+            }
+            match handoff::flush_draw_async(c) {
+                Ok(0 | g31_abi::FRAME_DECLINED) => Ok(None),
+                Ok(code) => Ok(Some(Ok(code))),
+                Err(error) => Ok(Some(Err(error))),
+            }
+        });
+        match chained {
+            Some(Ok(code)) => return code,
+            Some(Err(error)) => {
+                super::dispatch::record_error(error);
+                return match error {
+                    0x507 => -1,
+                    OUT_OF_MEMORY => g31_abi::NO_MEMORY,
+                    _ => g31_abi::INVALID_LAYOUT,
+                };
+            }
+            None => (),
+        }
+    }
     if let Some(code) = vertex::before_flush(wait) {
         return code;
     }
