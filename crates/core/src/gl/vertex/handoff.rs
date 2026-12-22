@@ -858,7 +858,7 @@ static FAST_STREAK: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::n
 #[inline]
 fn record_fast_streak_hit() {
     let cur = FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed);
-    if cur < 36 {
+    if cur < 4 {
         FAST_STREAK.store(cur + 1, std::sync::atomic::Ordering::Relaxed);
     }
 }
@@ -872,28 +872,163 @@ fn reset_fast_streak() {
 
 #[inline]
 fn fast_streak_active() -> bool {
-    FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed) >= 32
+    FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed) >= 2
+}
+
+static MT_APP_HEAVY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(target_os = "linux")]
+#[inline]
+fn clock_ns(id: libc::clockid_t) -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: valid timespec out pointer.
+    if unsafe { libc::clock_gettime(id, &mut ts) } == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
+/// Extract `utime + stime` ticks (fields 14 and 15) from a Linux
+/// `/proc/self/task/<tid>/stat` line, safely skipping spaces/parentheses inside
+/// `(comm)`.
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_stat_ticks(stat: &str) -> Option<u64> {
+    let (_, rest) = stat.rsplit_once(')')?;
+    let mut fields = rest.split_ascii_whitespace();
+    let utime: u64 = fields.nth(11)?.parse().ok()?;
+    let stime: u64 = fields.next()?.parse().ok()?;
+    Some(utime.saturating_add(stime))
 }
 
 #[inline]
-fn sync_gl_main_affinity(fast_streak: bool) {
+pub(super) fn mt_app_heavy() -> bool {
+    MT_APP_HEAVY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Sample non-driver sibling-thread CPU load at most once every 250 ms on the
+/// GL main thread via `/proc/self/task`. Single-threaded GL processes (only the
+/// GL thread plus `g31-*` driver threads) see zero external threads and never
+/// trigger. When external application threads burn >= 35% of a core (e.g. a
+/// multi-threaded emulator CPU thread or game engine worker), unpin GL +
+/// workers across all cores and disable `g31-ioctl` busy-spinning so 4+ busy
+/// threads do not starve on 3 non-IRQ cores.
+#[cfg(target_os = "linux")]
+fn poll_mt_app_heavy() -> bool {
+    const SAMPLE_INTERVAL_NS: u64 = 500_000_000;
+    static CLK_TCK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     std::thread_local! {
-        static PINNED_NON_IRQ: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static SAMPLE: std::cell::Cell<(u64, u64, u64, u16)> =
+            const { std::cell::Cell::new((0, 0, 0, 0)) };
     }
-    let was_pinned = PINNED_NON_IRQ.with(|p| p.get());
-    if fast_streak == was_pinned {
+    let (prev_wall, prev_ticks, mut self_tid, calls) = SAMPLE.with(|s| s.get());
+    let next_calls = calls.wrapping_add(1);
+    if prev_wall != 0 && (next_calls & 63) != 0 {
+        SAMPLE.with(|s| s.set((prev_wall, prev_ticks, self_tid, next_calls)));
+        return mt_app_heavy();
+    }
+    let wall = clock_ns(libc::CLOCK_MONOTONIC);
+    if prev_wall != 0 && wall.saturating_sub(prev_wall) < SAMPLE_INTERVAL_NS {
+        SAMPLE.with(|s| s.set((prev_wall, prev_ticks, self_tid, next_calls)));
+        return mt_app_heavy();
+    }
+    if self_tid == 0 {
+        // SAFETY: `SYS_gettid` takes no arguments and always returns the caller TID.
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) };
+        self_tid = if tid > 0 { tid as u64 } else { 0 };
+    }
+    let mut ext_threads = 0u32;
+    let mut ext_ticks = 0u64;
+    if let Ok(entries) = std::fs::read_dir("/proc/self/task") {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(tid_str) = name.to_str() else {
+                continue;
+            };
+            let Ok(tid) = tid_str.parse::<u64>() else {
+                continue;
+            };
+            if tid == self_tid {
+                continue;
+            }
+            let dir = entry.path();
+            if let Ok(comm) = std::fs::read_to_string(dir.join("comm"))
+                && comm.starts_with("g31-")
+            {
+                continue;
+            }
+            ext_threads += 1;
+            if let Ok(stat) = std::fs::read_to_string(dir.join("stat"))
+                && let Some(t) = parse_proc_stat_ticks(&stat)
+            {
+                ext_ticks = ext_ticks.saturating_add(t);
+            }
+        }
+    }
+    SAMPLE.with(|s| s.set((wall, ext_ticks, self_tid, 0)));
+    if ext_threads == 0 {
+        if mt_app_heavy() {
+            MT_APP_HEAVY.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        return false;
+    }
+    if prev_wall == 0 {
+        return mt_app_heavy();
+    }
+    let dt_wall = wall.saturating_sub(prev_wall);
+    if dt_wall == 0 || ext_ticks < prev_ticks {
+        return mt_app_heavy();
+    }
+    let clk_tck = *CLK_TCK.get_or_init(|| {
+        // SAFETY: standard POSIX sysconf query.
+        let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
+        if hz > 0 { hz as u64 } else { 100 }
+    });
+    let dt_ticks = ext_ticks - prev_ticks;
+    let pct_num = u128::from(dt_ticks).saturating_mul(100_000_000_000);
+    let pct_den = u128::from(clk_tck).saturating_mul(u128::from(dt_wall));
+    let was = mt_app_heavy();
+    let now = if was {
+        pct_num >= pct_den.saturating_mul(18)
+    } else {
+        pct_num >= pct_den.saturating_mul(35)
+    };
+    if now != was {
+        MT_APP_HEAVY.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+    now
+}
+
+#[cfg(not(target_os = "linux"))]
+#[inline]
+fn poll_mt_app_heavy() -> bool {
+    false
+}
+
+#[inline]
+fn sync_gl_main_affinity() {
+    let want_non_irq = !poll_mt_app_heavy();
+    std::thread_local! {
+        static PINNED_NON_IRQ: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    }
+    if PINNED_NON_IRQ.with(|p| p.get()) == Some(want_non_irq) {
         return;
     }
     let allowed = initial_allowed_cpus();
     let non_irq = non_irq_cpus(&allowed);
     if non_irq.len() < allowed.len() {
-        if fast_streak {
+        if want_non_irq {
             set_thread_affinity(&non_irq);
         } else {
             set_thread_affinity(&allowed);
         }
     }
-    PINNED_NON_IRQ.with(|p| p.set(fast_streak));
+    PINNED_NON_IRQ.with(|p| p.set(Some(want_non_irq)));
 }
 
 #[cfg(target_os = "linux")]
@@ -1839,12 +1974,7 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                         }
                     }
                 } else {
-                    match recv_ioctl_msg(
-                        &rx,
-                        can_spin && fast_streak_active(),
-                        recently_active,
-                        None,
-                    ) {
+                    match recv_ioctl_msg(&rx, can_spin && !mt_app_heavy(), recently_active, None) {
                         Ok(msg) => {
                             let seq = match &msg {
                                 IoctlMsg::Fast { seq, .. }
@@ -1919,12 +2049,8 @@ fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
     let Some(workers) = fbo_workers() else {
         return Err(work);
     };
-    // Only engage the 2-hop `w1 -> g31-ioctl` pipeline on sustained pure
-    // `fast_pass` streams (`fast_streak_active()`). Mixed 3D/post-fx workloads
-    // dynamically balance every direct and continuation-launched pass across
-    // unpinned lanes `[0, 2, 3]` by live pending draw cost, preventing heavy
-    // passes from stacking onto one worker thread while keeping lane 1 asleep.
-    let fast_eligible = may_use_fast_pass(&work) && fast_streak_active();
+    let mt_heavy = mt_app_heavy();
+    let fast_eligible = !mt_heavy && may_use_fast_pass(&work);
     let (ioctl_tx, seq, pending_cost) = if fast_eligible {
         let Some(tx) = ioctl_worker() else {
             return Err(work);
@@ -1932,10 +2058,11 @@ fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
         let s = NEXT_FBO_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         (Some(tx), s, 0usize)
     } else {
-        let lane = pick_least_loaded_lane();
+        if mt_heavy {
+            work.lane = pick_least_loaded_lane();
+        }
         let cost = work.pending.len().saturating_add(8);
-        work.lane = lane;
-        LANE_PENDING_DRAWS[lane].fetch_add(cost, std::sync::atomic::Ordering::Relaxed);
+        LANE_PENDING_DRAWS[work.lane].fetch_add(cost, std::sync::atomic::Ordering::Relaxed);
         (None, u64::MAX, cost)
     };
     work.pending_cost = pending_cost;
@@ -2284,19 +2411,10 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                         deferred_owned,
                         opts,
                     ) {
-                        Ok(Some(fence)) => {
-                            if may_use_fast_pass(work) {
-                                record_fast_streak_hit();
-                            } else {
-                                reset_fast_streak();
-                            }
-                            return Ok(Some(Ok(fence)));
-                        }
-                        Ok(None) => reset_fast_streak(),
+                        Ok(Some(fence)) => return Ok(Some(Ok(fence))),
+                        Ok(None) => {}
                         Err(e) => return Ok(Some(Err(e))),
                     }
-                } else {
-                    reset_fast_streak();
                 }
                 let Some(batch) = g31_linux::PreparedLists::prepare_draws(
                     work.dst.size,
@@ -2608,14 +2726,25 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
     std::thread::Builder::new()
         .name(name.into())
         .spawn(move || {
-            if lane == 1 {
-                let allowed = initial_allowed_cpus();
-                let worker_cpus = non_irq_cpus(&allowed);
-                if worker_cpus.len() < allowed.len() {
-                    set_thread_affinity(&worker_cpus);
-                }
+            let allowed = initial_allowed_cpus();
+            let worker_cpus = non_irq_cpus(&allowed);
+            let can_toggle = lane != 1 && worker_cpus.len() < allowed.len();
+            let mut pinned_non_irq = !mt_app_heavy();
+            if worker_cpus.len() < allowed.len() && (lane == 1 || pinned_non_irq) {
+                set_thread_affinity(&worker_cpus);
             }
             loop {
+                if can_toggle {
+                    let want = !mt_app_heavy();
+                    if want != pinned_non_irq {
+                        if want {
+                            set_thread_affinity(&worker_cpus);
+                        } else {
+                            set_thread_affinity(&allowed);
+                        }
+                        pinned_non_irq = want;
+                    }
+                }
                 let msg = match rx.try_recv() {
                     Ok(m) => m,
                     Err(std::sync::mpsc::TryRecvError::Empty) => match rx.recv() {
@@ -2686,6 +2815,9 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     }
                     WorkerMsg::Submit(work) => {
                         let seq = work.ioctl_seq;
+                        if seq == u64::MAX {
+                            reset_fast_streak();
+                        }
                         if seq != u64::MAX
                             && let Some(ioctl_tx) = ioctl_worker()
                         {
@@ -4642,7 +4774,7 @@ fn try_submit_offload(
     let is_small = c.inputs.pending.len() < 8;
     fbo_workers()?;
     ioctl_worker()?;
-    sync_gl_main_affinity(fast_streak_active());
+    sync_gl_main_affinity();
     let dst = colors[0].as_ref()?;
     if dst.samples != 0
         || depth.is_some_and(|z| z.samples != 0)
@@ -4947,15 +5079,18 @@ fn try_submit_offload(
     let mut chained = None;
     let mut deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])> = None;
     let mut deferred_war_wait: Option<WaitSource> = None;
-    let active_cap = if indexed::strict_audit() {
-        MAX_INFLIGHT
-    } else {
+    let mt_heavy = mt_app_heavy();
+    let active_cap = if mt_heavy && !indexed::strict_audit() {
         32
-    };
-    let chained_cap = if indexed::strict_audit() {
-        MAX_CHAINED_INFLIGHT
+    } else if c.inputs.had_server_wait {
+        8
     } else {
+        MAX_INFLIGHT
+    };
+    let chained_cap = if (mt_heavy && !indexed::strict_audit()) || c.inputs.had_server_wait {
         56
+    } else {
+        MAX_CHAINED_INFLIGHT
     };
     match c
         .inputs
@@ -5194,19 +5329,41 @@ fn try_submit_offload(
     let will_save = !expects_color
         && next != 0
         && continuation::may_save(&work, bytes, total_jobs, shader_bytes, all_frozen, c);
-    // Dedicated fast lane `1` is only used during sustained pure fast-pass
-    // streaks; all other passes are dynamically load-balanced across `[0, 2, 3]`
-    // in `send_fbo_work` (including continuation-launched passes), and all
-    // sibling pools share `FastCache`, `tls_ring`, and `shared_heaps`.
-    let lane = if is_small && !will_save && fast_streak_active() {
+    let fast_lane_eligible = work.pending.len() <= 3
+        && work.pending.len().saturating_add(work.clears.len()) <= 3
+        && work.dst.samples == 0
+        && work
+            .pending
+            .iter()
+            .all(|p| p.state.extra_textures.is_empty());
+    let lane = if mt_heavy {
+        pick_least_loaded_lane()
+    } else if fast_lane_eligible && !will_save && fast_streak_active() {
         1
+    } else if is_small {
+        std::thread_local! {
+            static SMALL_LANE: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+        }
+        SMALL_LANE.with(|cell| {
+            let cur = cell.get();
+            cell.set(cur ^ 1);
+            if cur == 0 { 1 } else { 3 }
+        })
     } else {
-        0
+        let l = if c.fbo_large_lane == 0 { 0 } else { 2 };
+        c.fbo_large_lane ^= 1;
+        l
     };
     work.lane = lane;
-    work.pool = c.fbo_worker_pools[lane]
-        .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
-        .clone();
+    work.pool = if mt_heavy {
+        c.inputs.fbo_mt_pools[lane]
+            .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling_shared())
+            .clone()
+    } else {
+        c.fbo_worker_pools[lane]
+            .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
+            .clone()
+    };
     let ok = if expects_color {
         c.inputs
             .detached
@@ -5293,7 +5450,7 @@ fn try_submit_mrt_offload(
         return None;
     }
     let workers = fbo_workers()?;
-    sync_gl_main_affinity(false);
+    sync_gl_main_affinity();
     let count = colors
         .iter()
         .rposition(Option::is_some)
@@ -5401,12 +5558,15 @@ fn try_submit_mrt_offload(
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
-    let active_cap = if c.inputs.had_server_wait {
+    let mt_heavy = mt_app_heavy();
+    let active_cap = if mt_heavy && !indexed::strict_audit() {
+        32
+    } else if c.inputs.had_server_wait {
         8
     } else {
         MAX_INFLIGHT
     };
-    let chained_cap = if c.inputs.had_server_wait {
+    let chained_cap = if (mt_heavy && !indexed::strict_audit()) || c.inputs.had_server_wait {
         56
     } else {
         MAX_CHAINED_INFLIGHT
@@ -5559,9 +5719,15 @@ fn try_submit_mrt_offload(
     let lane = if c.fbo_large_lane == 0 { 0 } else { 2 };
     c.fbo_large_lane ^= 1;
     let tx = &workers[lane];
-    let worker_pool = c.fbo_worker_pools[lane]
-        .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
-        .clone();
+    let worker_pool = if mt_heavy {
+        c.inputs.fbo_mt_pools[lane]
+            .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling_shared())
+            .clone()
+    } else {
+        c.fbo_worker_pools[lane]
+            .get_or_insert_with(|| c.batch_pool.as_ref().unwrap().fork_sibling())
+            .clone()
+    };
     let clear = c.inputs.clear;
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
@@ -5710,15 +5876,18 @@ pub(super) fn submit_default_async(
             depth.map(|z| z.buffer.mapping().reservation)
         },
     };
-    let active_cap = if indexed::strict_audit() {
-        MAX_INFLIGHT
-    } else {
+    let mt_heavy = mt_app_heavy();
+    let active_cap = if mt_heavy && !indexed::strict_audit() {
         32
-    };
-    let chained_cap = if indexed::strict_audit() {
-        MAX_CHAINED_INFLIGHT + 4
+    } else if c.inputs.had_server_wait {
+        8
     } else {
+        MAX_INFLIGHT
+    };
+    let chained_cap = if (mt_heavy && !indexed::strict_audit()) || c.inputs.had_server_wait {
         60
+    } else {
+        MAX_CHAINED_INFLIGHT + 4
     };
     let mut target_chain: Option<ChainedWrite> = None;
     if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)

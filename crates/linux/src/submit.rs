@@ -1699,6 +1699,7 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
     let mut streams_count = 0usize;
     let mut next_order = 0u64;
     let mut fast_retire_count = 0u32;
+    let mut timeout_streak = 0u32;
     let mut slow_gpu = false;
 
     let ep_add = |epfd: &OwnedFd, fd: std::os::fd::RawFd, idx: usize| -> bool {
@@ -2019,7 +2020,10 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                                 break;
                             }
                             if signaled_len == 0 {
-                                slow_gpu = true;
+                                timeout_streak = timeout_streak.saturating_add(1);
+                                if timeout_streak >= 3 {
+                                    slow_gpu = true;
+                                }
                                 check_lost = true;
                             }
                         }
@@ -2096,11 +2100,14 @@ fn retire(mut wake: WakeReader, receiver: RetireRx, in_poll: Arc<AtomicBool>) {
                         }
                     }
                 }
-                if signaled_len > 0 && wait_elapsed_ns < 500_000 {
-                    slow_gpu = false;
+                if signaled_len > 0 {
+                    timeout_streak = 0;
+                    if wait_elapsed_ns < 500_000 {
+                        slow_gpu = false;
+                    }
                 }
                 let fast_window = !cfg!(any(test, debug_assertions))
-                    && wait_elapsed_ns < 200_000_000
+                    && wait_elapsed_ns < if slow_gpu { 200_000_000 } else { 20_000_000 }
                     && !render.lost.load(Ordering::Acquire);
                 if signaled_len > 0 {
                     for &slot_idx in &signaled[..signaled_len] {

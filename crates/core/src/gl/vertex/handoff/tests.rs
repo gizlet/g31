@@ -900,17 +900,25 @@ fn ordered_queue_handles_fast_fallback_fast_and_parallel_fallbacks() {
 fn fast_streak_activates_after_sustained_hits_and_resets_immediately() {
     reset_fast_streak();
     assert!(!fast_streak_active());
-    for _ in 0..31 {
-        record_fast_streak_hit();
-        assert!(!fast_streak_active());
-    }
+    record_fast_streak_hit();
+    assert!(!fast_streak_active());
     record_fast_streak_hit();
     assert!(fast_streak_active());
     for _ in 0..8 {
         record_fast_streak_hit();
     }
     assert!(fast_streak_active());
-    assert_eq!(FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed), 36);
+    assert_eq!(FAST_STREAK.load(std::sync::atomic::Ordering::Relaxed), 4);
     reset_fast_streak();
     assert!(!fast_streak_active());
+}
+
+#[test]
+fn parse_proc_stat_ticks_handles_spaces_and_parens_in_comm() {
+    let normal = "1234 (EmuThread) R 1 2 3 0 -1 4194304 100 0 2 0 42 15 0 0 20 0 4 0 1000";
+    assert_eq!(parse_proc_stat_ticks(normal), Some(57));
+    let nested = "5678 (PoolW (IO) 4) S 1 2 3 0 -1 4194304 10 0 0 0 120 30 0 0 20 0 4 0 1000";
+    assert_eq!(parse_proc_stat_ticks(nested), Some(150));
+    assert_eq!(parse_proc_stat_ticks("malformed no paren"), None);
+    assert_eq!(parse_proc_stat_ticks("12 (short) R 1 2 3"), None);
 }

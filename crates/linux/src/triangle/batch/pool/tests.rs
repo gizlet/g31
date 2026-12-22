@@ -742,3 +742,30 @@ fn fast_pool_uses_distinct_code_bos_across_overlapping_passes() {
     donea4(Status::Success);
     doneb2(Status::Success);
 }
+
+#[test]
+fn fork_sibling_isolates_fast_cache_while_fork_sibling_shared_shares_it() {
+    let base = BatchPool::new().with_fast_cache();
+    let iso = base.fork_sibling();
+    let shared = base.fork_sibling_shared();
+    assert!(!Arc::ptr_eq(&base.slots, &iso.slots));
+    assert!(!Arc::ptr_eq(&base.slots, &shared.slots));
+    assert!(!Arc::ptr_eq(
+        base.fast.as_ref().unwrap(),
+        iso.fast.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        base.fast.as_ref().unwrap(),
+        shared.fast.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(&base.tls_ring, &iso.tls_ring));
+    assert!(Arc::ptr_eq(&base.tls_ring, &shared.tls_ring));
+    assert!(Arc::ptr_eq(
+        base.shared_heaps.as_ref().unwrap(),
+        iso.shared_heaps.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        base.shared_heaps.as_ref().unwrap(),
+        shared.shared_heaps.as_ref().unwrap()
+    ));
+}

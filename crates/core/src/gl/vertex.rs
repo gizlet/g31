@@ -134,6 +134,9 @@ struct Bytes {
     data: Vec<u8>,
     overlays: Vec<(usize, OverlayData)>,
     overlay_bytes: usize,
+    direct_gpu_hits: std::sync::atomic::AtomicU32,
+    wc_gpu_readbacks: u32,
+    avoid_gpu_overlay: bool,
     gpu_cache: Option<(u64, u64, g31_linux::Buffer)>,
     cached_staging: Vec<u8>,
     budget: Arc<AtomicUsize>,
@@ -157,15 +160,36 @@ impl Bytes {
             self.flush_overlays_slow();
         }
     }
+    #[inline]
+    fn record_direct_gpu_hit(&self) {
+        let cur = self.direct_gpu_hits.load(Ordering::Relaxed);
+        self.direct_gpu_hits
+            .store(cur.saturating_add(1), Ordering::Relaxed);
+    }
+    #[inline]
+    fn record_wc_gpu_readback(&mut self) {
+        self.wc_gpu_readbacks = self.wc_gpu_readbacks.saturating_add(1);
+        let direct = self.direct_gpu_hits.load(Ordering::Relaxed);
+        if self.wc_gpu_readbacks >= 16 && self.wc_gpu_readbacks > direct.saturating_mul(3) {
+            self.avoid_gpu_overlay = true;
+        }
+    }
     #[cold]
     fn flush_overlays_slow(&mut self) {
+        let mut wc_flushes = 0u32;
         for (start, ov) in self.overlays.drain(..) {
+            if matches!(ov, OverlayData::Gpu { cpu: None, .. }) {
+                wc_flushes = wc_flushes.saturating_add(1);
+            }
             let end = start + ov.len();
             if end <= self.data.len() {
                 ov.copy_subrange_into(0, &mut self.data[start..end]);
             }
         }
         self.overlay_bytes = 0;
+        for _ in 0..wc_flushes {
+            self.record_wc_gpu_readback();
+        }
     }
     /// Lazily upload a static/read-only GL buffer into a persistent
     /// client-ordered GPU BO for zero-copy multi-BO `GeneralMesh::new_direct_multi`.
@@ -261,7 +285,7 @@ impl Bytes {
     /// Copy `[lo..hi]` out of a GPU-only overlay without flushing the whole
     /// overlay into `self.data`, preserving zero-copy GPU overlays for sibling
     /// draws in the same streaming VBO.
-    fn read_gpu_range(&self, lo: usize, hi: usize, dst: &mut Vec<u8>) -> bool {
+    fn read_gpu_range(&mut self, lo: usize, hi: usize, dst: &mut Vec<u8>) -> bool {
         let Some((bo, gpu_off, cpu)) = self.find_gpu_overlay(lo, hi) else {
             return false;
         };
@@ -275,6 +299,7 @@ impl Bytes {
             dst.copy_from_slice(&sb.as_slice()[rel..rel + len]);
             true
         } else {
+            self.record_wc_gpu_readback();
             bo.read(gpu_off, dst).is_ok()
         }
     }
@@ -448,6 +473,11 @@ impl Bytes {
             self.data.shrink_to_fit();
             self.budget.fetch_sub(old - n, Ordering::AcqRel);
         }
+        if n != old {
+            self.direct_gpu_hits.store(0, Ordering::Relaxed);
+            self.wc_gpu_readbacks = 0;
+            self.avoid_gpu_overlay = false;
+        }
         if n == 0 && !self.cached_staging.is_empty() {
             self.cached_staging = Vec::new();
         }
@@ -465,6 +495,7 @@ struct StoreCell {
     version: std::sync::atomic::AtomicU64,
     dirty: std::sync::atomic::AtomicBool,
     is_static: std::sync::atomic::AtomicBool,
+    has_gpu_overlay: std::sync::atomic::AtomicBool,
     inner: Mutex<Bytes>,
 }
 #[cfg(test)]
@@ -529,6 +560,13 @@ impl Drop for StoreGuard<'_> {
         self.cell
             .is_static
             .store(self.guard.usage == 0x88e4, Ordering::Release);
+        self.cell.has_gpu_overlay.store(
+            self.guard
+                .overlays
+                .iter()
+                .any(|(_, ov)| matches!(ov, OverlayData::Gpu { .. })),
+            Ordering::Release,
+        );
     }
 }
 impl super::objects::LockTarget for StoreCell {
@@ -536,11 +574,14 @@ impl super::objects::LockTarget for StoreCell {
     #[inline]
     fn acquire(&self) -> StoreGuard<'_> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        guard.flush_overlays();
+        let had_overlays = !guard.overlays.is_empty();
+        if had_overlays {
+            guard.flush_overlays();
+        }
         StoreGuard {
             cell: self,
             guard,
-            mutated: false,
+            mutated: had_overlays,
         }
     }
 }
@@ -656,6 +697,7 @@ impl Names {
                     version: std::sync::atomic::AtomicU64::new(0),
                     dirty: std::sync::atomic::AtomicBool::new(false),
                     is_static: std::sync::atomic::AtomicBool::new(true),
+                    has_gpu_overlay: std::sync::atomic::AtomicBool::new(false),
                     inner: Mutex::new(Bytes {
                         texels: Default::default(),
                         mapping: None,
@@ -668,6 +710,9 @@ impl Names {
                         data: Vec::new(),
                         overlays: Vec::new(),
                         overlay_bytes: 0,
+                        direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
+                        wc_gpu_readbacks: 0,
+                        avoid_gpu_overlay: false,
                         gpu_cache: None,
                         cached_staging: Vec::new(),
                         budget: self.budget.clone(),
@@ -723,6 +768,9 @@ pub(super) struct Inputs {
     /// Context-local pool of write-combined GPU slabs for zero-copy streaming
     /// VBO/EBO uploads (`GeneralMesh::new_direct`).
     upload_ring: g31_linux::UploadRing,
+    /// Per-lane shared-`FastCache` sibling pools used when multi-threaded apps
+    /// spill offscreen passes across dynamically balanced worker lanes `[0, 2, 3]`.
+    fbo_mt_pools: [Option<g31_linux::BatchPool>; 4],
 }
 struct FullscreenGridEntry {
     mesh: std::sync::Weak<g31_linux::GeneralMesh>,
@@ -1063,6 +1111,7 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
             let mut written_gpu = false;
             if !cfg!(any(test, debug_assertions))
                 && !indexed::strict_audit()
+                && !b.avoid_gpu_overlay
                 && usage != 0x88e4
                 && matches!(target, ARRAY | ELEMENT)
                 && (GPU_OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&n)
@@ -1071,15 +1120,15 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
                 // SAFETY: caller supplied a readable byte span of length `n`.
                 let src_slice = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), n) };
                 if let Some((bo, gpu_off)) = c.inputs.upload_ring.alloc_write(device, src_slice) {
-                    let cpu = if target == ARRAY
-                        && n <= 4096
-                        && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n)
-                    {
-                        v.extend_from_slice(src_slice);
-                        Some(g31_linux::SharedBuf::from_vec(v))
-                    } else {
-                        None
-                    };
+                    let keep_cpu = (target == ARRAY && n <= 4096)
+                        || (!handoff::mt_app_heavy() && target == ELEMENT && n <= 131_072);
+                    let cpu =
+                        if keep_cpu && let Ok(mut v) = g31_linux::GeneralMesh::take_staged_buf(n) {
+                            v.extend_from_slice(src_slice);
+                            Some(g31_linux::SharedBuf::from_vec(v))
+                        } else {
+                            None
+                        };
                     b.push_fresh_gpu_overlay(0, bo, gpu_off, n, cpu);
                     written_gpu = true;
                 }
@@ -1132,13 +1181,16 @@ unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *cons
             b.sync_range(from..end)?;
             let gpu = if !cfg!(any(test, debug_assertions))
                 && !indexed::strict_audit()
+                && !b.avoid_gpu_overlay
                 && b.usage != 0x88e4
                 && matches!(target, ARRAY | ELEMENT)
             {
+                let keep_cpu = (target == ARRAY && n <= 4096)
+                    || (!handoff::mt_app_heavy() && target == ELEMENT && n <= 131_072);
                 c.frames
                     .device
                     .as_ref()
-                    .map(|dev| (dev, &mut c.inputs.upload_ring, target == ARRAY && n <= 4096))
+                    .map(|dev| (dev, &mut c.inputs.upload_ring, keep_cpu))
             } else {
                 None
             };
@@ -4981,6 +5033,7 @@ mod tests {
             version: std::sync::atomic::AtomicU64::new(0),
             dirty: std::sync::atomic::AtomicBool::new(false),
             is_static: std::sync::atomic::AtomicBool::new(false),
+            has_gpu_overlay: std::sync::atomic::AtomicBool::new(false),
             inner: Mutex::new(Bytes {
                 texels: Default::default(),
                 mapping: None,
@@ -4993,6 +5046,9 @@ mod tests {
                 data: Vec::new(),
                 overlays: Vec::new(),
                 overlay_bytes: 0,
+                direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
+                wc_gpu_readbacks: 0,
+                avoid_gpu_overlay: false,
                 gpu_cache: None,
                 cached_staging: Vec::new(),
                 budget: Arc::default(),
@@ -5065,6 +5121,73 @@ mod tests {
         assert!(flushed.overlays.is_empty());
         assert_eq!(flushed.overlay_bytes, 0);
         assert_eq!(flushed.data, expected);
+    }
+
+    #[test]
+    fn ratio_gated_avoid_gpu_overlay_preserves_direct_ring_and_avoids_wc_churn() {
+        let mut ring = Bytes {
+            texels: Default::default(),
+            mapping: None,
+            writes: VecDeque::new(),
+            vector_spare: None,
+            gpu_budget: Arc::default(),
+            name: 1,
+            usage: 0x88e0,
+            version: 0,
+            data: Vec::new(),
+            overlays: Vec::new(),
+            overlay_bytes: 0,
+            direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
+            wc_gpu_readbacks: 0,
+            avoid_gpu_overlay: false,
+            gpu_cache: None,
+            cached_staging: Vec::new(),
+            budget: Arc::default(),
+        };
+        // A streaming ring with dominant direct GPU draws tolerates occasional
+        // fallback readbacks without disabling zero-copy GPU overlays.
+        for _ in 0..40 {
+            ring.record_direct_gpu_hit();
+        }
+        for _ in 0..20 {
+            ring.record_wc_gpu_readback();
+        }
+        assert!(!ring.avoid_gpu_overlay);
+
+        // A buffer that mostly falls back to uncached WC readbacks (e.g. 2
+        // direct draws vs 30 fallback draws) switches off GPU overlays.
+        ring.resize(4096).unwrap();
+        assert_eq!(ring.direct_gpu_hits.load(Ordering::Relaxed), 0);
+        assert_eq!(ring.wc_gpu_readbacks, 0);
+        assert!(!ring.avoid_gpu_overlay);
+        ring.record_direct_gpu_hit();
+        ring.record_direct_gpu_hit();
+        for _ in 0..15 {
+            ring.record_wc_gpu_readback();
+            assert!(!ring.avoid_gpu_overlay);
+        }
+        ring.record_wc_gpu_readback();
+        assert!(ring.avoid_gpu_overlay);
+
+        // Resizing to a different byte size resets the heuristic.
+        ring.resize(8192).unwrap();
+        assert!(!ring.avoid_gpu_overlay);
+
+        // Recording a direct GPU hit through `StoreGuard` must not mark the
+        // guard mutated (preserving zero-overhead Drop on read-only draws).
+        let cell = Arc::new(StoreCell {
+            name: 2,
+            deleted: std::sync::atomic::AtomicBool::new(false),
+            version: std::sync::atomic::AtomicU64::new(0),
+            dirty: std::sync::atomic::AtomicBool::new(false),
+            is_static: std::sync::atomic::AtomicBool::new(false),
+            has_gpu_overlay: std::sync::atomic::AtomicBool::new(true),
+            inner: Mutex::new(ring),
+        });
+        let guard = lock_raw(&cell);
+        guard.record_direct_gpu_hit();
+        assert!(!guard.mutated);
+        assert_eq!(guard.direct_gpu_hits.load(Ordering::Relaxed), 1);
     }
 
     #[test]

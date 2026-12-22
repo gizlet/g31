@@ -958,6 +958,22 @@ impl BatchPool {
     pub fn fork_sibling(&self) -> Self {
         Self {
             slots: Arc::default(),
+            fast: self.fast.as_ref().map(|_| Arc::default()),
+            tls_ring: Arc::clone(&self.tls_ring),
+            shared_heaps: self.shared_heaps.clone(),
+            mesh: self.mesh,
+            ordered: self.ordered,
+            sparse_upload: self.sparse_upload,
+            mixed: self.mixed,
+        }
+    }
+
+    /// Sibling pool sharing `FastCache` across dynamically load-balanced worker
+    /// lanes so large geometry and compiled shader BOs stay warm when passes
+    /// spill across lanes.
+    pub fn fork_sibling_shared(&self) -> Self {
+        Self {
+            slots: Arc::default(),
             fast: self.fast.clone(),
             tls_ring: Arc::clone(&self.tls_ring),
             shared_heaps: self.shared_heaps.clone(),

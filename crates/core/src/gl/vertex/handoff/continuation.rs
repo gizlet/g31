@@ -795,8 +795,18 @@ pub(super) fn may_save(
                 .depth
                 .as_ref()
                 .is_some_and(|p| p.buffer.private_image())
-    } else {
+    } else if super::mt_app_heavy() {
         work.depth.as_ref().is_none_or(|z| {
+            work.elide_zs
+                && z.buffer.private_image()
+                && matches!(
+                    work.depth_publish,
+                    crate::gl::framebuffer::DepthPublish::Keep
+                        | crate::gl::framebuffer::DepthPublish::UniformClear(_, _)
+                )
+        })
+    } else {
+        work.depth.as_ref().is_some_and(|z| {
             work.elide_zs
                 && z.buffer.private_image()
                 && matches!(

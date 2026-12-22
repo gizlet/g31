@@ -585,8 +585,18 @@ impl Arrays {
                 }
                 let el_ver = el.version.load(Ordering::Acquire);
                 let el_static = el.is_static.load(Ordering::Acquire);
+                let any_gpu_overlay = el.has_gpu_overlay.load(Ordering::Acquire)
+                    || (0..n_attrs).any(|s| {
+                        array.attrs.get(usize::from(loc[s])).is_some_and(|a| {
+                            a.enabled
+                                && a.buffer
+                                    .as_ref()
+                                    .is_some_and(|st| st.has_gpu_overlay.load(Ordering::Acquire))
+                        })
+                    });
                 if !cfg!(any(test, debug_assertions))
-                    && !el_static
+                    && (!el_static || !super::handoff::mt_app_heavy())
+                    && any_gpu_overlay
                     && width == 2
                     && base_vertex == 0
                     && count >= 3
@@ -2306,12 +2316,14 @@ fn build_direct_mesh_common(
                 return Ok(None);
             }
             let mut read_buf = [0u8; 256];
+            let mut hit_gpu_overlay = false;
             let (bo_slot, vb_gpu_off, xy_slice) = if let Some((bo, gpu_off, cpu)) =
                 guard.find_gpu_overlay_ref(start, hi)
             {
                 if bo.file_id() != device.id() {
                     return Ok(None);
                 }
+                hit_gpu_overlay = true;
                 let h = bo.handle();
                 let slot = if let Some(pos) = bos_handles[..n_bos].iter().position(|&bh| bh == h) {
                     pos as u8
@@ -2388,6 +2400,9 @@ fn build_direct_mesh_common(
                     bytes: need as u32,
                 },
             );
+            if hit_gpu_overlay {
+                guard.record_direct_gpu_hit();
+            }
         }
     }
     match GeneralMesh::new_direct_dedup(
@@ -2430,20 +2445,33 @@ fn try_build_direct_mesh(
     });
     if let Some(vertices) = hint_verts {
         let ebo = {
-            let b = lock_raw(el);
+            let mut b = lock_raw(el);
             if b.mapping.is_some()
                 || !b.writes.is_empty()
                 || offset.checked_add(nbytes).is_none_or(|e| e > b.data.len())
             {
                 return Ok(None);
             }
-            let Some((bo, gpu_off, _)) = b.find_gpu_overlay_ref(offset, offset + nbytes) else {
-                return Ok(None);
-            };
-            if bo.file_id() != device.id() || !gpu_off.is_multiple_of(2) {
-                return Ok(None);
+            let mut hit_gpu = false;
+            let ebo_res =
+                if let Some((bo, gpu_off, _)) = b.find_gpu_overlay_ref(offset, offset + nbytes) {
+                    if bo.file_id() != device.id() || !gpu_off.is_multiple_of(2) {
+                        return Ok(None);
+                    }
+                    hit_gpu = true;
+                    (bo.clone(), gpu_off)
+                } else if b.usage == 0x88e4
+                    && offset.is_multiple_of(2)
+                    && let Some(bo) = b.static_gpu_buffer(device)
+                {
+                    (bo, offset as u64)
+                } else {
+                    return Ok(None);
+                };
+            if hit_gpu {
+                b.record_direct_gpu_hit();
             }
-            (bo.clone(), gpu_off)
+            ebo_res
         };
         if let Some((mesh, _)) = build_direct_mesh_common(
             device,
@@ -2459,26 +2487,40 @@ fn try_build_direct_mesh(
         }
     }
     let (ebo_bo, ebo_gpu_off, vertices) = {
-        let b = lock_raw(el);
+        let mut b = lock_raw(el);
         if b.mapping.is_some()
             || !b.writes.is_empty()
             || offset.checked_add(nbytes).is_none_or(|e| e > b.data.len())
         {
             return Ok(None);
         }
-        let Some((bo, gpu_off, Some(idx_slice))) = b.find_gpu_overlay_ref(offset, offset + nbytes)
-        else {
+        let mut hit_gpu = false;
+        let (bo, gpu_off, min_id, max_id) = if let Some((bo, gpu_off, Some(idx_slice))) =
+            b.find_gpu_overlay_ref(offset, offset + nbytes)
+        {
+            if bo.file_id() != device.id() || !gpu_off.is_multiple_of(2) {
+                return Ok(None);
+            }
+            hit_gpu = true;
+            let (lo, hi) = min_max_u16_le(idx_slice);
+            (bo.clone(), gpu_off, lo, hi)
+        } else if b.usage == 0x88e4
+            && offset.is_multiple_of(2)
+            && let Some(bo) = b.static_gpu_buffer(device)
+        {
+            let (lo, hi) = min_max_u16_le(&b.data[offset..offset + nbytes]);
+            (bo, offset as u64, lo, hi)
+        } else {
             return Ok(None);
         };
-        if bo.file_id() != device.id() || !gpu_off.is_multiple_of(2) {
-            return Ok(None);
-        }
-        let (min_id, max_id) = min_max_u16_le(idx_slice);
         let vertices = (usize::from(max_id) + 1).max(3);
         if vertices > usize::from(u16::MAX) || usize::from(min_id) * 2 > vertices {
             return Ok(None);
         }
-        (bo.clone(), gpu_off, vertices)
+        if hit_gpu {
+            b.record_direct_gpu_hit();
+        }
+        (bo, gpu_off, vertices)
     };
     Ok(build_direct_mesh_common(
         device,
@@ -2615,6 +2657,7 @@ fn try_build_raw_mesh(
             if let Some((data, start)) = g.find_overlay(lo[ui], hi[ui]) {
                 bufs.push(RawBuf::Shared { data, start, len });
             } else if let Some((bo, gpu_off, _)) = g.find_gpu_overlay(lo[ui], hi[ui]) {
+                g.record_wc_gpu_readback();
                 let mut v =
                     g31_linux::GeneralMesh::take_staged_buf(len).map_err(|_| OUT_OF_MEMORY)?;
                 v.resize(len, 0);
