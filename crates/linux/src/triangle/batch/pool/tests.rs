@@ -635,6 +635,46 @@ fn sibling_pools_share_warm_heaps() {
 }
 
 #[test]
+fn shared_heaps_waits_for_oldest_fence_after_swap_remove() {
+    let d = fixture();
+    let shared = Mutex::new(SharedHeaps::default());
+    let mut dones = Vec::new();
+    let mut handles = Vec::new();
+    for i in 0..=MAX_SHARED_WARM_HEAPS {
+        let bo = Buffer::batch_fixture(&d, 400 + i as u32, MemoryKind::TilerHeap, HEAP_BYTES);
+        bo.mark_heap_warm();
+        handles.push(bo.handle());
+        let (f, done) = batch_retirement(&d, &[&bo], vec![]);
+        SharedHeaps::insert(&shared, bo, f);
+        dones.push(Some(done));
+    }
+    // Complete and pop slot 0 so `FastCache::pop_bo`'s `swap_remove(0)` moves
+    // the newest active heap (`MAX_SHARED_WARM_HEAPS`) into index 0, leaving
+    // `MAX_SHARED_WARM_HEAPS` active warm heaps with true oldest at index 1.
+    dones[0].take().unwrap()(Status::Success);
+    let popped0 = SharedHeaps::pop_or_wait(&shared, &d, HEAP_BYTES, HEAP_BYTES * 2, HEAP_BYTES)
+        .expect("completed heap 0 must pop");
+    assert_eq!(popped0.bo.handle(), handles[0]);
+    drop(popped0);
+
+    // Complete ONLY the true oldest active heap (index 1) while keeping index 0
+    // (the newest heap) active; `pop_or_wait` must wait on index 1 and return it
+    // without blocking on index 0.
+    let done_oldest = dones[1].take().unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        done_oldest(Status::Success);
+    });
+    let popped1 = SharedHeaps::pop_or_wait(&shared, &d, HEAP_BYTES, HEAP_BYTES * 2, HEAP_BYTES)
+        .expect("pop_or_wait must wake on true oldest active fence");
+    assert_eq!(popped1.bo.handle(), handles[1]);
+    releaser.join().unwrap();
+    for done in dones.into_iter().flatten() {
+        done(Status::Success);
+    }
+}
+
+#[test]
 fn fast_pool_uses_distinct_code_bos_across_overlapping_passes() {
     use crate::triangle::{INPUT, gradient};
     let pool = BatchPool::new().with_fast_cache();

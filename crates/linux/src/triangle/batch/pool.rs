@@ -59,7 +59,10 @@ const FAST_BAKED_SLOTS: usize = 6;
 /// Once this many warm heaps of a matching size are already active in flight
 /// across sibling lanes, wait briefly on the oldest warm heap instead of
 /// allocating a cold heap (which forces a full `SlotGate::drain()` + MMU fault).
-const MAX_SHARED_WARM_HEAPS: usize = 8;
+/// Sized above `MAX_CHAINED_INFLIGHT` (16) so deep FBO chains (`fbo_feedback_atlas`,
+/// `fbo_multipass_chain`, `fbo_mrt_blit`) keep warm heaps cycling without stalling
+/// `g31-submit` workers or triggering mid-batch cold-heap drains.
+const MAX_SHARED_WARM_HEAPS: usize = 18;
 
 #[derive(Default)]
 struct SharedHeaps {
@@ -197,7 +200,11 @@ impl SharedHeaps {
                     && item.finish.status() == Status::Active
                 {
                     active_warm += 1;
-                    if oldest.is_none() {
+                    // `FastCache::pop_bo` uses `swap_remove`, which can move a newly
+                    // submitted heap into index 0. Pick the minimum `Fence::id()` so
+                    // we always wait on the true oldest in-flight pass rather than
+                    // draining the entire GPU queue behind a recent pass.
+                    if oldest.as_ref().is_none_or(|o| item.finish.id() < o.id()) {
                         oldest = Some(item.finish.clone());
                     }
                 }
