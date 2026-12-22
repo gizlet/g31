@@ -633,3 +633,59 @@ fn sibling_pools_share_warm_heaps() {
     let s2 = acquire(&d_b, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
     assert_eq!(s2.heap.handle(), heap_a);
 }
+
+#[test]
+fn fast_pool_uses_distinct_code_bos_across_overlapping_passes() {
+    let pool = BatchPool::new().with_fast_cache();
+    let d = fixture().with_batch_pool(&pool);
+    let program = crate::triangle::sampled::program().unwrap();
+    let draws = crate::triangle::sampled::quad(&program);
+    let plan = Plan::new(&draws).unwrap();
+    let mut id = 300;
+    let mut alloc = |bytes, kind| {
+        id += 1;
+        Ok(Buffer::batch_fixture(&d, id, kind, bytes))
+    };
+
+    // Three overlapping in-flight passes of the same program must each get a
+    // distinct code BO handle so Panfrost's DMA_RESV_USAGE_WRITE never
+    // serializes VT(i+1) on JS1 behind FS(i) on JS0.
+    let s1 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let c1 = s1.code.handle();
+    let (f1, done1) = batch_retirement(&d, &pins(&s1), vec![]);
+    store(s1, &f1);
+
+    let s2 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let c2 = s2.code.handle();
+    assert_ne!(c2, c1);
+    let (f2, done2) = batch_retirement(&d, &pins(&s2), vec![]);
+    store(s2, &f2);
+
+    let s3 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let c3 = s3.code.handle();
+    assert_ne!(c3, c1);
+    assert_ne!(c3, c2);
+    let (f3, done3) = batch_retirement(&d, &pins(&s3), vec![]);
+    store(s3, &f3);
+
+    // A 4th overlapping pass hits the oldest copy (c1) via LRU rotation without
+    // allocating a 4th copy, and avoids colliding with the immediately prior c3.
+    let s4 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(s4.cache.code_hit());
+    assert_eq!(s4.code.handle(), c1);
+    let (f4, done4) = batch_retirement(&d, &pins(&s4), vec![]);
+    store(s4, &f4);
+
+    // Once pass 2 retires, the next pass picks idle c2 without allocating.
+    done2(Status::Success);
+    let s5 = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(s5.cache.code_hit());
+    assert_eq!(s5.code.handle(), c2);
+    let (f5, done5) = batch_retirement(&d, &pins(&s5), vec![]);
+    store(s5, &f5);
+
+    done1(Status::Success);
+    done3(Status::Success);
+    done4(Status::Success);
+    done5(Status::Success);
+}

@@ -306,45 +306,75 @@ impl FastCache {
         let Some(aligned) = needed.max(d.info().page_size).checked_next_power_of_two() else {
             return CodePick::Miss;
         };
-        // Prefer exact code match to skip code.write() and avoid cloning source.
-        // Executable code BOs are strictly read-only once populated, so an exact
-        // hit can be safely shared across overlapping in-flight frames.
-        let exact = if program_id.is_some() {
-            guard.code.iter().position(|item| {
-                item.bo.file_id() == d.id()
-                    && item.program_id == program_id
-                    && matches!(item.finish.status(), Status::Active | Status::Success)
-            })
-        } else if let Some(ids) = program_ids {
-            guard.code.iter().position(|item| {
-                item.bo.file_id() == d.id()
-                    && item.program_id.is_none()
-                    && item.hash == hash
-                    && item.program_ids == ids
-                    && matches!(item.finish.status(), Status::Active | Status::Success)
-            })
-        } else {
-            guard.code.iter().position(|item| {
-                item.bo.file_id() == d.id()
-                    && item.program_id.is_none()
+        // Prefer an idle (`Success` + unshared) exact code BO so consecutive
+        // passes never share a GEM handle in Panfrost's `bo_handles`: Linux
+        // `panfrost_job.c` attaches `DMA_RESV_USAGE_WRITE` to every handle in
+        // `bo_handles`, so sharing an in-flight code BO serializes `VT(i+1)`
+        // on JS1 behind `FS(i)` on JS0. Allow up to 3 distinct copies per hot
+        // shader (matching `SlotGate`'s 3-slot depth) and LRU-rotate hits.
+        const MAX_ACTIVE_CODE_COPIES: usize = 3;
+        let is_match = |item: &RetiredCode| -> bool {
+            if item.bo.file_id() != d.id() {
+                return false;
+            }
+            if program_id.is_some() {
+                item.program_id == program_id
+            } else if let Some(ids) = program_ids {
+                item.program_id.is_none() && item.hash == hash && item.program_ids == ids
+            } else {
+                item.program_id.is_none()
                     && item.program_ids.is_empty()
                     && item.hash == hash
                     && item.source == source
-                    && matches!(item.finish.status(), Status::Active | Status::Success)
-            })
-        };
-        if let Some(idx) = exact {
-            let item = &guard.code[idx];
-            if item.finish.belongs_to(d) && !d.is_lost() {
-                return CodePick::Hit(item.bo.clone());
             }
+        };
+        let mut idle_idx = None;
+        let mut active_idx = None;
+        let mut match_count = 0usize;
+        for (idx, item) in guard.code.iter().enumerate() {
+            if !is_match(item) {
+                continue;
+            }
+            match item.finish.status() {
+                Status::Success => {
+                    match_count += 1;
+                    if item.bo.is_unshared() && idle_idx.is_none() {
+                        idle_idx = Some(idx);
+                    } else if active_idx.is_none() {
+                        active_idx = Some(idx);
+                    }
+                }
+                Status::Active => {
+                    match_count += 1;
+                    if active_idx.is_none() {
+                        active_idx = Some(idx);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let can_grow = guard.code.len() < FAST_CODE_SLOTS
+            && guard.code_bytes.saturating_add(u64::from(aligned)) <= FAST_CODE_BUDGET;
+        let chosen = if let Some(idx) = idle_idx {
+            Some(idx)
+        } else if match_count < MAX_ACTIVE_CODE_COPIES && can_grow {
+            None
+        } else {
+            active_idx
+        };
+        if let Some(idx) = chosen
+            && guard.code[idx].finish.belongs_to(d)
+            && !d.is_lost()
+        {
+            let item = guard.code.remove(idx);
+            let bo = item.bo.clone();
+            guard.code.push(item);
+            return CodePick::Hit(bo);
         }
         // Only steal and overwrite a retired code BO when the cache has reached
         // its slot or byte cap; otherwise let the caller allocate a distinct BO
         // so alternating programs stay hot instead of thrashing one 4 KiB BO.
-        if guard.code.len() < FAST_CODE_SLOTS
-            && guard.code_bytes.saturating_add(u64::from(aligned)) <= FAST_CODE_BUDGET
-        {
+        if can_grow {
             return CodePick::Miss;
         }
         let Some(idx) = guard.code.iter().position(|item| {
