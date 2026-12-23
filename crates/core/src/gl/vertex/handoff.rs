@@ -2138,7 +2138,7 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
             .transpose()
             .map_err(|_| ())?;
         PreparedReads::One(prep)
-    } else if work.pending.len() > 16 {
+    } else if work.pending.len() > 128 {
         #[inline(never)]
         fn prepare_many_reads(
             work: &FboWork,

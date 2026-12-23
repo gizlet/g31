@@ -3677,7 +3677,7 @@ impl Device {
                 .try_reserve(draws.len())
                 .map_err(io::Error::other)?;
         }
-        if tex_cap > 0 && draws.len() > 16 {
+        if tex_cap > 0 && draws.len() > 128 {
             #[inline(never)]
             fn bind_many_textures<'a>(
                 dev: &Device,

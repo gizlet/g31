@@ -621,6 +621,12 @@ struct Values {
 #[inline]
 fn f32_slices_bits_eq(a: &[f32], b: &[f32]) -> bool {
     debug_assert_eq!(a.len(), b.len());
+    if a.is_empty() {
+        return true;
+    }
+    if a[0].to_bits() != b[0].to_bits() {
+        return false;
+    }
     let bytes = std::mem::size_of_val(a);
     // SAFETY: `f32` has no padding bytes and `a.len() == b.len()`.
     unsafe {
@@ -1919,7 +1925,7 @@ impl Binding {
         // SAFETY: caller guarantees `count * width >= n` readable floats.
         let values = unsafe { std::slice::from_raw_parts(value, n) };
         let mut guard = lock(&bin.values);
-        let check_eq = guard.snapshot.is_some() || guard.draws_since_change != 0;
+        let check_eq = guard.snapshot.is_some() || (guard.draws_since_change != 0 && n <= 16);
         let dst = &mut guard.numeric[start..start + n];
         if !check_eq || !f32_slices_bits_eq(dst, values) {
             dst.copy_from_slice(values);
@@ -1962,7 +1968,8 @@ impl Binding {
         let write_elems = count.min(usize::from(u.array_len) - elem);
         let start = usize::from(u.word) + elem * 16;
         let mut guard = lock(&bin.values);
-        let check_eq = guard.snapshot.is_some() || guard.draws_since_change != 0;
+        let check_eq =
+            guard.snapshot.is_some() || (guard.draws_since_change != 0 && write_elems == 1);
         let dst = &mut guard.numeric[start..start + write_elems * 16];
         if !transpose {
             // SAFETY: caller verified `data` has `16 * count` readable `f32`s.
@@ -2040,7 +2047,7 @@ impl Binding {
         let start = usize::from(u.word) + elem * width;
         let n = write_elems * width;
         let mut guard = lock(&bin.values);
-        let check_eq = guard.snapshot.is_some() || guard.draws_since_change != 0;
+        let check_eq = guard.snapshot.is_some() || (guard.draws_since_change != 0 && n <= 16);
         let dst = &mut guard.numeric[start..start + n];
         if !check_eq || !f32_slices_bits_eq(dst, &values[..n]) {
             dst.copy_from_slice(&values[..n]);

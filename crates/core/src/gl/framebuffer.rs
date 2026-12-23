@@ -1109,6 +1109,19 @@ impl Bindings {
                 .and_then(Attachment::depth_state)
         }
     }
+    pub(super) fn draw_color_size(&self) -> Option<[u32; 2]> {
+        if self.draw == 0 {
+            None
+        } else {
+            self.frame(DRAW)
+                .ok()?
+                .colors
+                .first()
+                .and_then(|c| c.as_ref())
+                .and_then(Attachment::color_extent)
+                .map(|(size, _)| size)
+        }
+    }
     pub(super) fn stencil_clean(&self) -> bool {
         if self.draw == 0 {
             self.default_zs && !self.default_stencil_dirty

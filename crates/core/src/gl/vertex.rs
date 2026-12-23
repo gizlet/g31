@@ -2025,14 +2025,25 @@ fn split_mesh_prefix(
     let i = &c.inputs;
     let queued = i.operation_count();
     let near_limit = queued.saturating_add(next) > g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
-    let near_draws = i.pending.len() >= g31_linux::MAX_PACKED_DRAWS - 4;
-    // Start encoding chunks of a large cleared offscreen 3D pass on worker
-    // lanes while the main thread records the remaining draws, overlapping CPU
-    // descriptor encoding with GL draw recording across up to 4 splits so the
-    // final remainder submitted at FBO switch is small enough to hide behind
-    // the default-FB HUD/blit pass.
+    let fbo_pixels = c
+        .frames
+        .draw_color_size()
+        .map_or(0u64, |[w, h]| u64::from(w) * u64::from(h));
+    // Small FBOs (e.g. PSP 480x272 = 130K px, ~1 MiB reload) keep the compact
+    // 124-draw split so passes never spill past STACK_DRAWS=128 and overlap
+    // worker encoding early. Large FBOs (e.g. 1024x768 = 786K px, ~12 MiB
+    // reload) use decaying 260/180/140 splits (max 3) to minimize LPDDR3
+    // color+depth reload bandwidth.
+    let small_fbo = fbo_pixels > 0 && fbo_pixels <= 262_144;
+    let near_draws = if small_fbo {
+        i.pending.len() >= 124
+    } else {
+        i.pending.len() >= g31_linux::MAX_PACKED_DRAWS - 4
+    };
     let fbo_name = c.frames.draw_name();
-    let split_threshold = if i.clear.is_some() {
+    let split_threshold = if small_fbo {
+        None
+    } else if i.clear.is_some() {
         Some(260)
     } else if i.pipeline_split_fbo == fbo_name {
         match i.pipeline_splits {
