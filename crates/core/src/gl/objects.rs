@@ -618,6 +618,17 @@ struct Values {
     snapshot: Option<Arc<[f32]>>,
     draws_since_change: u8,
 }
+#[inline]
+fn f32_slices_bits_eq(a: &[f32], b: &[f32]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    let bytes = std::mem::size_of_val(a);
+    // SAFETY: `f32` has no padding bytes and `a.len() == b.len()`.
+    unsafe {
+        std::slice::from_raw_parts(a.as_ptr().cast::<u8>(), bytes)
+            == std::slice::from_raw_parts(b.as_ptr().cast::<u8>(), bytes)
+    }
+}
+
 impl Values {
     #[inline]
     fn mark_dirty(&mut self) {
@@ -1505,13 +1516,7 @@ fn take_values_vec(needed: usize) -> Result<Vec<f32>> {
             return Ok(v);
         }
     }
-    let alloc_cap = if needed <= 128 {
-        128
-    } else if needed <= 4096 {
-        needed.next_power_of_two().min(4096)
-    } else {
-        needed
-    };
+    let alloc_cap = if needed <= 128 { 128 } else { needed };
     let mut v = Vec::new();
     v.try_reserve_exact(alloc_cap).map_err(|_| OUT_OF_MEMORY)?;
     Ok(v)
@@ -1914,12 +1919,9 @@ impl Binding {
         // SAFETY: caller guarantees `count * width >= n` readable floats.
         let values = unsafe { std::slice::from_raw_parts(value, n) };
         let mut guard = lock(&bin.values);
+        let check_eq = guard.snapshot.is_some() || guard.draws_since_change != 0;
         let dst = &mut guard.numeric[start..start + n];
-        if dst
-            .iter()
-            .zip(values)
-            .any(|(a, b)| a.to_bits() != b.to_bits())
-        {
+        if !check_eq || !f32_slices_bits_eq(dst, values) {
             dst.copy_from_slice(values);
             guard.mark_dirty();
         }
@@ -1960,16 +1962,17 @@ impl Binding {
         let write_elems = count.min(usize::from(u.array_len) - elem);
         let start = usize::from(u.word) + elem * 16;
         let mut guard = lock(&bin.values);
+        let check_eq = guard.snapshot.is_some() || guard.draws_since_change != 0;
         let dst = &mut guard.numeric[start..start + write_elems * 16];
         if !transpose {
             // SAFETY: caller verified `data` has `16 * count` readable `f32`s.
             let src = unsafe { std::slice::from_raw_parts(data, write_elems * 16) };
-            if dst.iter().zip(src).any(|(a, b)| a.to_bits() != b.to_bits()) {
+            if !check_eq || !f32_slices_bits_eq(dst, src) {
                 dst.copy_from_slice(src);
                 guard.mark_dirty();
             }
         } else {
-            let mut changed = false;
+            let mut changed = !check_eq;
             for k in 0..write_elems {
                 // SAFETY: caller verified `data` has `16 * count` readable `f32`s.
                 let mut value = unsafe { data.add(k * 16).cast::<[f32; 16]>().read_unaligned() };
@@ -1979,11 +1982,7 @@ impl Binding {
                     }
                 }
                 let slot = &mut dst[k * 16..(k + 1) * 16];
-                if slot
-                    .iter()
-                    .zip(&value)
-                    .any(|(a, b)| a.to_bits() != b.to_bits())
-                {
+                if changed || !f32_slices_bits_eq(slot, &value) {
                     slot.copy_from_slice(&value);
                     changed = true;
                 }
@@ -2041,12 +2040,9 @@ impl Binding {
         let start = usize::from(u.word) + elem * width;
         let n = write_elems * width;
         let mut guard = lock(&bin.values);
+        let check_eq = guard.snapshot.is_some() || guard.draws_since_change != 0;
         let dst = &mut guard.numeric[start..start + n];
-        if dst
-            .iter()
-            .zip(&values[..n])
-            .any(|(a, b)| a.to_bits() != b.to_bits())
-        {
+        if !check_eq || !f32_slices_bits_eq(dst, &values[..n]) {
             dst.copy_from_slice(&values[..n]);
             guard.mark_dirty();
         }

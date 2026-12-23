@@ -1005,9 +1005,25 @@ impl<'a> Plan<'a> {
                             })
                     });
                     if same_views {
-                        multi_table_offs[i] = multi_table_offs[prev_idx];
+                        if let Some(prev_off) = multi_table_offs.get(prev_idx).copied().flatten() {
+                            multi_table_offs[i] = Some(prev_off);
+                        }
+                    } else if !strict_audit()
+                        && views.len() == 1
+                        && super::raster::pair::ordinary(views[0])
+                    {
+                        let va = views[0].mapping.gpu_va;
+                        cloned[352..360].copy_from_slice(&va.to_le_bytes());
+                        let sampler = va
+                            .checked_add(32)
+                            .ok_or_else(|| invalid("sampler pointer overflow"))?;
+                        cloned[360..368].copy_from_slice(&sampler.to_le_bytes());
+                        cloned[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
                     } else {
-                        let off = tex_table_offs[i]
+                        let off = tex_table_offs
+                            .get(i)
+                            .copied()
+                            .flatten()
                             .ok_or_else(|| invalid("missing general sampler table slot"))?;
                         let descs =
                             super::raster::pair::multi_descriptors(views, self.texture_features)?;
@@ -1538,21 +1554,35 @@ impl<'a> Plan<'a> {
             } else if program.is_general()
                 && let Some(views) = multi_views
             {
-                let off = tex_table_offs[i]
-                    .ok_or_else(|| invalid("missing general sampler table slot"))?;
-                let descs = super::raster::pair::multi_descriptors(views, self.texture_features)?;
-                let table = g31_bifrost::texture::pair::encode_multi_table(&descs)
-                    .map_err(io::Error::other)?;
-                let rel = off - base_bytes;
-                aux[rel..rel + g31_bifrost::texture::pair::MULTI_TABLE_BYTES]
-                    .copy_from_slice(&table);
-                multi_table_offs[i] = Some(off as u64);
-                let table_va = addresses
-                    .geometry
-                    .checked_add(off as u64)
-                    .ok_or_else(|| invalid("sampler table address overflow"))?;
-                g31_bifrost::texture::pair::bind_multi_table(geom, table_va, descs.len())
-                    .map_err(io::Error::other)?;
+                if !strict_audit() && views.len() == 1 && super::raster::pair::ordinary(views[0]) {
+                    let va = views[0].mapping.gpu_va;
+                    geom[352..360].copy_from_slice(&va.to_le_bytes());
+                    let sampler = va
+                        .checked_add(32)
+                        .ok_or_else(|| invalid("sampler pointer overflow"))?;
+                    geom[360..368].copy_from_slice(&sampler.to_le_bytes());
+                    geom[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
+                } else {
+                    let off = tex_table_offs
+                        .get(i)
+                        .copied()
+                        .flatten()
+                        .ok_or_else(|| invalid("missing general sampler table slot"))?;
+                    let descs =
+                        super::raster::pair::multi_descriptors(views, self.texture_features)?;
+                    let table = g31_bifrost::texture::pair::encode_multi_table(&descs)
+                        .map_err(io::Error::other)?;
+                    let rel = off - base_bytes;
+                    aux[rel..rel + g31_bifrost::texture::pair::MULTI_TABLE_BYTES]
+                        .copy_from_slice(&table);
+                    multi_table_offs[i] = Some(off as u64);
+                    let table_va = addresses
+                        .geometry
+                        .checked_add(off as u64)
+                        .ok_or_else(|| invalid("sampler table address overflow"))?;
+                    g31_bifrost::texture::pair::bind_multi_table(geom, table_va, descs.len())
+                        .map_err(io::Error::other)?;
+                }
             } else if let Some(&second) = secondary {
                 let views = super::raster::pair::descriptors(
                     self.textures[i].ok_or_else(|| invalid("missing primary sampled image"))?,
@@ -3639,83 +3669,143 @@ impl Device {
             .iter()
             .map(|item| item.texture.map_or(0, |t| 2 * t.view_count()))
             .sum();
-        textures
-            .try_reserve_exact(tex_cap)
-            .map_err(io::Error::other)?;
         if tex_cap > 0 {
+            textures
+                .try_reserve_exact(tex_cap)
+                .map_err(io::Error::other)?;
             plan.sampled_planes
                 .try_reserve(draws.len())
                 .map_err(io::Error::other)?;
         }
-        let mut seen_tex_ptrs = [0usize; 512];
-        let mut seen_tex_handles = [0u32; 512];
-        let mut seen_tex_overflow = false;
-        let mut push_tex_bo = |bo: &'a Buffer| {
-            let h = bo.handle();
-            if h != 0 && !seen_tex_overflow {
-                let mut idx = (h.wrapping_mul(0x9e37_79b1) >> 23) as usize & 511;
-                for _ in 0..8 {
-                    let cur = seen_tex_handles[idx];
-                    if cur == h {
-                        return;
+        if tex_cap > 0 && draws.len() > 16 {
+            #[inline(never)]
+            fn bind_many_textures<'a>(
+                dev: &Device,
+                draws: &[RasterDraw<'a>],
+                plan: &mut Plan<'a>,
+                textures: &mut Vec<&'a Buffer>,
+                strict: bool,
+            ) -> io::Result<()> {
+                let mut seen_tex_ptrs = [0usize; 512];
+                let mut seen_tex_handles = [0u32; 512];
+                let mut seen_tex_overflow = false;
+                let mut push_tex_bo = |bo: &'a Buffer| {
+                    let h = bo.handle();
+                    if h != 0 && !seen_tex_overflow {
+                        let mut idx = (h.wrapping_mul(0x9e37_79b1) >> 23) as usize & 511;
+                        for _ in 0..8 {
+                            let cur = seen_tex_handles[idx];
+                            if cur == h {
+                                return;
+                            }
+                            if cur == 0 {
+                                seen_tex_handles[idx] = h;
+                                textures.push(bo);
+                                return;
+                            }
+                            idx = (idx + 1) & 511;
+                        }
+                        seen_tex_overflow = true;
                     }
-                    if cur == 0 {
-                        seen_tex_handles[idx] = h;
+                    if !textures.iter().any(|old| old.handle() == h) {
                         textures.push(bo);
-                        return;
                     }
-                    idx = (idx + 1) & 511;
-                }
-                seen_tex_overflow = true;
-            }
-            if !textures.iter().any(|old| old.handle() == h) {
-                textures.push(bo);
-            }
-        };
-        for (i, record) in draws.iter().enumerate() {
-            let skip_gm_extra = !strict
-                && record.extra.is_none()
-                && plan
-                    .packed
-                    .is_some_and(|l| l.block(i).is_ok_and(|b| b.general_mesh.is_some()));
-            if !skip_gm_extra
-                && (strict
-                    || record.extra.is_some()
-                    || record.draw.program.is_general()
-                    || record.draw.program.four_attributes().is_some())
-            {
-                record.validate_extra()?;
-            }
-            if let Some(extra) = record.extra {
-                if plan.extra.is_empty() {
-                    plan.extra
-                        .try_reserve_exact(draws.len())
-                        .map_err(io::Error::other)?;
-                    plan.extra.resize(draws.len(), None);
-                }
-                plan.extra[i] = Some(extra);
-            }
-            if let Some(src) = record.texture {
-                let ptr = std::ptr::from_ref(src) as usize;
-                let slot = (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) & 511;
-                if src.view_count() == 1 && seen_tex_ptrs[slot] == ptr {
-                    plan.textures[i] = Some(src.info);
-                    continue;
-                }
-                src.validate(self)?;
-                plan.bind_texture(i, src)?;
-                if src.view_count() == 1 {
-                    seen_tex_ptrs[slot] = ptr;
-                    push_tex_bo(&src.buffer);
-                    if let Some(s) = &src.source {
-                        push_tex_bo(s);
+                };
+                for (i, record) in draws.iter().enumerate() {
+                    let skip_gm_extra = !strict
+                        && record.extra.is_none()
+                        && plan
+                            .packed
+                            .is_some_and(|l| l.block(i).is_ok_and(|b| b.general_mesh.is_some()));
+                    if !skip_gm_extra
+                        && (strict
+                            || record.extra.is_some()
+                            || record.draw.program.is_general()
+                            || record.draw.program.four_attributes().is_some())
+                    {
+                        record.validate_extra()?;
                     }
-                } else {
+                    if let Some(extra) = record.extra {
+                        if plan.extra.is_empty() {
+                            plan.extra
+                                .try_reserve_exact(draws.len())
+                                .map_err(io::Error::other)?;
+                            plan.extra.resize(draws.len(), None);
+                        }
+                        plan.extra[i] = Some(extra);
+                    }
+                    if let Some(src) = record.texture {
+                        let ptr = std::ptr::from_ref(src) as usize;
+                        let slot = (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) & 511;
+                        if src.view_count() == 1 && seen_tex_ptrs[slot] == ptr {
+                            plan.textures[i] = Some(src.info);
+                            continue;
+                        }
+                        src.validate(dev)?;
+                        plan.bind_texture(i, src)?;
+                        if src.view_count() == 1 {
+                            seen_tex_ptrs[slot] = ptr;
+                            push_tex_bo(&src.buffer);
+                            if let Some(s) = &src.source {
+                                push_tex_bo(s);
+                            }
+                        } else {
+                            for bo in src.views().flat_map(|view| {
+                                std::iter::once(&view.buffer).chain(view.source.iter())
+                            }) {
+                                push_tex_bo(bo);
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            }
+            bind_many_textures(self, draws, &mut plan, &mut textures, strict)?;
+        } else {
+            let mut seen_tex_ptrs = [0usize; 8];
+            let mut seen_tex_next = 0usize;
+            for (i, record) in draws.iter().enumerate() {
+                let skip_gm_extra = !strict
+                    && record.extra.is_none()
+                    && plan
+                        .packed
+                        .is_some_and(|l| l.block(i).is_ok_and(|b| b.general_mesh.is_some()));
+                if !skip_gm_extra
+                    && (strict
+                        || record.extra.is_some()
+                        || record.draw.program.is_general()
+                        || record.draw.program.four_attributes().is_some())
+                {
+                    record.validate_extra()?;
+                }
+                if let Some(extra) = record.extra {
+                    if plan.extra.is_empty() {
+                        plan.extra
+                            .try_reserve_exact(draws.len())
+                            .map_err(io::Error::other)?;
+                        plan.extra.resize(draws.len(), None);
+                    }
+                    plan.extra[i] = Some(extra);
+                }
+                if let Some(src) = record.texture {
+                    let ptr = std::ptr::from_ref(src) as usize;
+                    if src.view_count() == 1 && seen_tex_ptrs.contains(&ptr) {
+                        plan.textures[i] = Some(src.info);
+                        continue;
+                    }
+                    src.validate(self)?;
+                    plan.bind_texture(i, src)?;
+                    if src.view_count() == 1 {
+                        seen_tex_ptrs[seen_tex_next] = ptr;
+                        seen_tex_next = (seen_tex_next + 1) & 7;
+                    }
                     for bo in src
                         .views()
                         .flat_map(|view| std::iter::once(&view.buffer).chain(view.source.iter()))
                     {
-                        push_tex_bo(bo);
+                        if !textures.iter().any(|old| old.handle() == bo.handle()) {
+                            textures.push(bo);
+                        }
                     }
                 }
             }
@@ -3836,16 +3926,53 @@ impl Device {
             mesh_slices
                 .try_reserve_exact(lists.external_meshes.len())
                 .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-            let mut seen_slots: [(usize, usize); 64] = [(0, 0); 64];
-            for entry in &lists.external_meshes {
-                let resolved = match entry {
-                    None => None,
-                    Some(m) => {
-                        let ptr = std::sync::Arc::as_ptr(m) as usize;
-                        let slot = (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) & 63;
-                        if seen_slots[slot].0 == ptr {
-                            mesh_slices[seen_slots[slot].1].clone()
-                        } else {
+            if lists.external_meshes.len() > 4 {
+                #[inline(never)]
+                fn resolve_many_meshes(
+                    dev: &Device,
+                    entries: &[Option<std::sync::Arc<GeneralMesh>>],
+                    mesh_slices: &mut Vec<Option<(Buffer, u64)>>,
+                    extra_mesh_bos: &mut Vec<Buffer>,
+                ) -> io::Result<()> {
+                    let mut seen_slots: [(usize, usize); 64] = [(0, 0); 64];
+                    for entry in entries {
+                        let resolved = match entry {
+                            None => None,
+                            Some(m) => {
+                                let ptr = std::sync::Arc::as_ptr(m) as usize;
+                                let slot = (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) & 63;
+                                if seen_slots[slot].0 == ptr {
+                                    mesh_slices[seen_slots[slot].1].clone()
+                                } else {
+                                    let s = m.gpu_slice(dev)?;
+                                    for extra in m.extra_gpu_bos().iter().flatten() {
+                                        if !extra_mesh_bos
+                                            .iter()
+                                            .any(|prev| prev.handle() == extra.handle())
+                                        {
+                                            extra_mesh_bos.push(extra.clone());
+                                        }
+                                    }
+                                    seen_slots[slot] = (ptr, mesh_slices.len());
+                                    Some(s)
+                                }
+                            }
+                        };
+                        mesh_slices.push(resolved);
+                    }
+                    Ok(())
+                }
+                resolve_many_meshes(
+                    self,
+                    &lists.external_meshes,
+                    &mut mesh_slices,
+                    &mut extra_mesh_bos,
+                )?;
+            } else {
+                for entry in &lists.external_meshes {
+                    let resolved = match entry {
+                        None => None,
+                        Some(m) => {
                             let s = m.gpu_slice(self)?;
                             for extra in m.extra_gpu_bos().iter().flatten() {
                                 if !extra_mesh_bos
@@ -3855,12 +3982,11 @@ impl Device {
                                     extra_mesh_bos.push(extra.clone());
                                 }
                             }
-                            seen_slots[slot] = (ptr, mesh_slices.len());
                             Some(s)
                         }
-                    }
-                };
-                mesh_slices.push(resolved);
+                    };
+                    mesh_slices.push(resolved);
+                }
             }
         }
         let direct_fast = !strict_audit()
@@ -6473,5 +6599,74 @@ mod tests {
         image.draws[0][1284..1288].copy_from_slice(&(2 * HEAP_BYTES).to_le_bytes());
         image.draws[0][1304..1312].copy_from_slice(&(BASE.heap + fake[3].size).to_le_bytes());
         assert!(!valid(&image, fake));
+    }
+
+    #[test]
+    fn encode_with_meshes_ordinary_single_sampler_general_draw_needs_no_aux_table() {
+        use g31_compiler::graphics::{Stage, compile_general_shader, link};
+        let vs = compile_general_shader(
+            Stage::Vertex,
+            "#version 300 es
+             layout(location = 0) in vec2 pos;
+             layout(location = 1) in vec2 uv;
+             out vec2 v_uv;
+             void main() { v_uv = uv; gl_Position = vec4(pos, 0.0, 1.0); }",
+        )
+        .unwrap();
+        let fs = compile_general_shader(
+            Stage::Fragment,
+            "#version 300 es
+             precision highp float;
+             uniform sampler2D tex;
+             in vec2 v_uv;
+             out vec4 color;
+             void main() { color = texture(tex, v_uv); }",
+        )
+        .unwrap();
+        let p = link(&vs, &fs).unwrap();
+        assert!(p.is_general());
+        assert_eq!(p.sampler_count(), 1);
+        let draws = [
+            BatchDraw {
+                program: &p,
+                uniforms: &[],
+                triangle: INPUT,
+            },
+            BatchDraw {
+                program: &p,
+                uniforms: &[],
+                triangle: INPUT,
+            },
+        ];
+        let mut plan = Plan::new(&draws).unwrap();
+        let tex0 = TextureInfo::probe(Mapping {
+            handle: 6,
+            generation: 6,
+            reservation: 6,
+            size: 4096,
+            gpu_va: 0x0700_0000,
+            ..map()[0]
+        });
+        let tex1 = TextureInfo::probe(Mapping {
+            handle: 7,
+            generation: 7,
+            reservation: 7,
+            size: 4096,
+            gpu_va: 0x0800_0000,
+            ..map()[0]
+        });
+        plan.textures[0] = Some(tex0);
+        plan.textures[1] = Some(tex1);
+        let extra_rec = [[[0.0f32, 0.0, 0.0, 1.0]; 3]; 3];
+        plan.extra = vec![Some(&extra_rec), Some(&extra_rec)];
+        // Ordinary 1-sampler general draws bind directly without an aux table
+        // slot in release mode; both initial encode and cloned paths must work
+        // even when `aux_bytes == 0` (regression test for Vulkan fbo_keep_load).
+        let packet = plan.encode(BASE, 0x809).unwrap();
+        assert_eq!(packet.draws.len(), 2);
+        if !strict_audit() {
+            assert_eq!(ptr(&packet.draws[0], 352), tex0.mapping.gpu_va);
+            assert_eq!(ptr(&packet.draws[1], 352), tex1.mapping.gpu_va);
+        }
     }
 }

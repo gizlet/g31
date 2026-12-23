@@ -763,9 +763,70 @@ pub(super) struct Lists {
     pub(super) inline_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline spans avoid per-pass heap allocation on <=16-draw batches"
+)]
+enum SmallSpans {
+    Inline {
+        buf: [(usize, usize, usize); 16],
+        len: usize,
+    },
+    Heap(Vec<(usize, usize, usize)>),
+}
+impl SmallSpans {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [(0, 0, 0); 16],
+            len: 0,
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize, usize)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+    #[inline]
+    fn push(&mut self, item: (usize, usize, usize)) -> io::Result<()> {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < buf.len() {
+                    buf[*len] = item;
+                    *len += 1;
+                    return Ok(());
+                }
+                let mut v = Vec::new();
+                v.try_reserve(buf.len() * 2)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                v.extend_from_slice(buf);
+                v.push(item);
+                *self = Self::Heap(v);
+                Ok(())
+            }
+            Self::Heap(v) => {
+                v.try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                v.push(item);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for SmallSpans {
+    type Target = [(usize, usize, usize)];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 pub(super) struct UploadRanges {
-    spans: Vec<(usize, usize, usize)>,
-    inline_spans: Vec<(usize, usize, usize)>,
+    spans: SmallSpans,
+    inline_spans: SmallSpans,
 }
 impl UploadRanges {
     /// Reinitialize the gaps between complete VS outputs. The closed
@@ -777,7 +838,7 @@ impl UploadRanges {
             .blocks
             .iter()
             .filter(|b| b.general_mesh.is_none())
-            .zip(&self.spans)
+            .zip(self.spans.as_slice())
         {
             let input_end = at + bytes;
             let start = input_end.next_multiple_of(64);
@@ -803,14 +864,14 @@ impl UploadRanges {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn copy(&self, dst: &mut [u8], headers: &[u8], data: &[u8]) {
         dst[..headers.len()].copy_from_slice(headers);
-        for &(at, from, length) in &self.spans {
+        for &(at, from, length) in self.spans.as_slice() {
             dst[at..at + length].copy_from_slice(&data[from..from + length]);
         }
     }
 
     pub(super) fn copy_lists(&self, dst: &mut [u8], headers: &[u8], lists: &Lists) {
         self.copy(dst, headers, lists.staged_bytes());
-        for &(at, block_idx, length) in &self.inline_spans {
+        for &(at, block_idx, length) in self.inline_spans.as_slice() {
             if let Some(mesh) = lists.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) {
                 let _ = mesh.write_payload_into(&mut dst[at..at + length]);
             }
@@ -845,13 +906,9 @@ impl Lists {
     /// the private BO. No previous output data is uploaded.
     pub(super) fn upload_ranges(&self) -> io::Result<UploadRanges> {
         let mut ranges = UploadRanges {
-            spans: Vec::new(),
-            inline_spans: Vec::new(),
+            spans: SmallSpans::new(),
+            inline_spans: SmallSpans::new(),
         };
-        ranges
-            .spans
-            .try_reserve_exact(self.blocks.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         self.validate(self.blocks.len())?;
         for (block_idx, block) in self.blocks.iter().enumerate() {
             if let Some(layout) = block.general_mesh {
@@ -867,7 +924,7 @@ impl Lists {
                 if length > block.bytes()? || length > staged_len {
                     return Err(invalid("general vertex upload exceeds its arena"));
                 }
-                ranges.inline_spans.push((block.start, block_idx, length));
+                ranges.inline_spans.push((block.start, block_idx, length))?;
                 continue;
             }
             let length = if let Some(layout) = block.native {
@@ -878,7 +935,7 @@ impl Lists {
             if length > block.bytes()? || length > block.staged_bytes()? {
                 return Err(invalid("vertex upload exceeds its arena"));
             }
-            ranges.spans.push((block.start, block.source, length));
+            ranges.spans.push((block.start, block.source, length))?;
         }
         Ok(ranges)
     }

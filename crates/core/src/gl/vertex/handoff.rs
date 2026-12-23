@@ -2138,25 +2138,82 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
             .transpose()
             .map_err(|_| ())?;
         PreparedReads::One(prep)
+    } else if work.pending.len() > 16 {
+        #[inline(never)]
+        fn prepare_many_reads(
+            work: &FboWork,
+            owned_writes: &[g31_linux::ImageWrite],
+        ) -> std::result::Result<PreparedReads, ()> {
+            let mut items: Vec<super::super::texture::Prepared> = Vec::new();
+            let mut map: Vec<Option<usize>> = Vec::new();
+            if map.try_reserve_exact(work.pending.len()).is_err() {
+                return Err(());
+            }
+            let mut recent: [Option<(&super::super::texture::Sample, usize)>; 512] = [None; 512];
+            for packet in &work.pending {
+                if packet.state.second_texture.is_none()
+                    && packet.state.extra_textures.is_empty()
+                    && let Some(s) = packet.state.texture.as_ref()
+                {
+                    let slot = s.single_cache_slot();
+                    if let Some((prev_s, idx)) = recent[slot]
+                        && s.same_single_key(prev_s)
+                    {
+                        map.push(Some(idx));
+                        continue;
+                    }
+                }
+                let prep = packet
+                    .state
+                    .texture
+                    .as_ref()
+                    .map(|s| {
+                        s.prepare_draw_all_skip(
+                            &work.device,
+                            packet.state.second_texture.as_deref(),
+                            &packet.state.extra_textures,
+                            owned_writes,
+                            &work.deferred_skip_ids,
+                        )
+                    })
+                    .transpose()
+                    .map_err(|_| ())?;
+                if let Some(p) = prep {
+                    let idx = items.len();
+                    items.push(p);
+                    if packet.state.second_texture.is_none()
+                        && packet.state.extra_textures.is_empty()
+                        && let Some(s) = packet.state.texture.as_ref()
+                    {
+                        recent[s.single_cache_slot()] = Some((s, idx));
+                    }
+                    map.push(Some(idx));
+                } else {
+                    map.push(None);
+                }
+            }
+            Ok(PreparedReads::Unique { items, map })
+        }
+        prepare_many_reads(work, owned_writes)?
     } else {
         let mut items: Vec<super::super::texture::Prepared> = Vec::new();
         let mut map: Vec<Option<usize>> = Vec::new();
         if map.try_reserve_exact(work.pending.len()).is_err() {
             return Err(());
         }
-        let mut recent: [Option<(&super::super::texture::Sample, usize)>; 512] = [None; 512];
+        let mut recent: [Option<(&super::super::texture::Sample, usize)>; 16] = [None; 16];
+        let mut recent_next = 0usize;
         for packet in &work.pending {
             if packet.state.second_texture.is_none()
                 && packet.state.extra_textures.is_empty()
                 && let Some(s) = packet.state.texture.as_ref()
+                && let Some(idx) = recent
+                    .iter()
+                    .flatten()
+                    .find_map(|&(prev_s, idx)| s.same_single_key(prev_s).then_some(idx))
             {
-                let slot = s.single_cache_slot();
-                if let Some((prev_s, idx)) = recent[slot]
-                    && s.same_single_key(prev_s)
-                {
-                    map.push(Some(idx));
-                    continue;
-                }
+                map.push(Some(idx));
+                continue;
             }
             let prep = packet
                 .state
@@ -2180,7 +2237,8 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                     && packet.state.extra_textures.is_empty()
                     && let Some(s) = packet.state.texture.as_ref()
                 {
-                    recent[s.single_cache_slot()] = Some((s, idx));
+                    recent[recent_next] = Some((s, idx));
+                    recent_next = (recent_next + 1) & 15;
                 }
                 map.push(Some(idx));
             } else {

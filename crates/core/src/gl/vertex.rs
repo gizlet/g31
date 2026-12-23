@@ -2044,6 +2044,7 @@ fn split_mesh_prefix(
         None
     };
     let pipeline_split = !indexed::strict_audit()
+        && handoff::mt_app_heavy()
         && split_threshold.is_some_and(|t| i.pending.len() >= t)
         && queued >= 4_500;
     // A single ordinary-only program would expand all earlier meshes, and a
