@@ -988,9 +988,9 @@ static int blocks(const struct g31_gl_api *gl, uint32_t client) {
     void *c=gl->create(client,NULL);
     if (!c || !gl->bind(c)) return 125;
     int es=client==0x30a0;
-    int count=0, formats[40]={-2};
+    int count=0, formats[48]={-2};
     glGetIntegerv(0x86a2,&count);
-    if (count!=(es?38:4)) return 126;
+    if (count!=(es?43:4)) return 126;
     formats[count+1]=-3;
     glGetIntegerv(0x86a3,formats+1);
     if (glGetError() || formats[0]!=-2 || formats[count+1]!=-3) return 127;
