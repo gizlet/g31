@@ -153,6 +153,7 @@ mod tests {
             fragment_glsl: fragment.into(),
             samplers: vec![],
             uniform_copies: vec![],
+            texture_sizes: vec![],
             inputs: vec![],
         }
     }

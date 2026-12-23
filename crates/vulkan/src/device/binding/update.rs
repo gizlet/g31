@@ -55,30 +55,36 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
             // An immutable sampler makes the input sampler field ignored.
             // Do not construct a reference to a potentially uninitialized
             // VkDescriptorImageInfo on the application side of the ABI.
-            let mut image = vk::DescriptorImageInfo::default()
-                .image_view(ptr::addr_of!((*info).image_view).read())
-                .image_layout(ptr::addr_of!((*info).image_layout).read());
-            if !dst.layout.immutable_sampler() {
-                image.sampler = ptr::addr_of!((*info).sampler).read();
+            for (index, slot) in data.values[span].iter_mut().enumerate() {
+                let info = info.add(index);
+                let mut image = vk::DescriptorImageInfo::default()
+                    .image_view(ptr::addr_of!((*info).image_view).read())
+                    .image_layout(ptr::addr_of!((*info).image_layout).read());
+                if !dst.layout.immutable_sampler() {
+                    image.sampler = ptr::addr_of!((*info).sampler).read();
+                }
+                *slot = Some(Value::Texture(sampling::Descriptor::read(
+                    d,
+                    &image,
+                    dst.layout.immutable,
+                )?));
             }
-            data.values[span.start] = Some(Value::Texture(sampling::Descriptor::read(
-                d,
-                &image,
-                dst.layout.immutable,
-            )?));
         } else if s.ty == Ty::STORAGE_IMAGE {
             let info = w.p_image_info;
-            if info.is_null()
-                || !info.is_aligned()
-                || ptr::addr_of!((*info).image_layout).read() != vk::ImageLayout::GENERAL
-            {
+            if info.is_null() || !info.is_aligned() {
                 return Err(INVALID);
             }
             // Ignore the unused sampler field, which need not be initialized.
-            let handle = ptr::addr_of!((*info).image_view).read();
-            let view = handle.get()?;
-            view.storage(d)?;
-            data.values[span.start] = Some(Value::StorageImage(Arc::downgrade(view)));
+            for (index, slot) in data.values[span].iter_mut().enumerate() {
+                let info = info.add(index);
+                if ptr::addr_of!((*info).image_layout).read() != vk::ImageLayout::GENERAL {
+                    return Err(INVALID);
+                }
+                let handle = ptr::addr_of!((*info).image_view).read();
+                let view = handle.get()?;
+                view.storage(d)?;
+                *slot = Some(Value::StorageImage(Arc::downgrade(view)));
+            }
         } else if matches!(s.ty, Ty::SAMPLED_IMAGE | Ty::INPUT_ATTACHMENT) {
             let info = w.p_image_info;
             if info.is_null() || !info.is_aligned() {
@@ -95,6 +101,7 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
                     vk::ImageLayout::GENERAL
                         | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
                         | vk::ImageLayout::READ_ONLY_OPTIMAL
+                        | vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL
                 ) {
                     return Err(INVALID);
                 }
@@ -111,10 +118,13 @@ unsafe fn write(dst: &Set, w: &vk::WriteDescriptorSet<'_>) -> Result {
             if info.is_null() || !info.is_aligned() {
                 return Err(INVALID);
             }
-            let sampler_h = ptr::addr_of!((*info).sampler).read();
-            let sampler = sampler_h.get()?;
-            sampler.settings(d)?;
-            data.values[span.start] = Some(Value::Sampler(Arc::downgrade(sampler)));
+            for (index, slot) in data.values[span].iter_mut().enumerate() {
+                let info = info.add(index);
+                let sampler_h = ptr::addr_of!((*info).sampler).read();
+                let sampler = sampler_h.get()?;
+                sampler.settings(d)?;
+                *slot = Some(Value::Sampler(Arc::downgrade(sampler)));
+            }
         } else {
             let descriptors = items(w.p_buffer_info, w.descriptor_count)?;
             for (out, info) in data.values[span].iter_mut().zip(descriptors) {

@@ -243,6 +243,7 @@ struct Logical {
     draw_indirect_first_instance: bool,
     zero_workgroup: bool,
     host_query_reset: bool,
+    get_memory_requirements2: bool,
     timestamp_bits: u32,
 }
 impl Logical {
@@ -403,6 +404,7 @@ impl Logical {
             draw_indirect_first_instance: false,
             zero_workgroup: false,
             host_query_reset: false,
+            get_memory_requirements2: false,
             timestamp_bits: 0,
         }
     }
@@ -444,11 +446,24 @@ pub(super) unsafe extern "system" fn open(
         if info.s_type != vk::StructureType::DEVICE_CREATE_INFO {
             return Err(INVALID);
         }
+        let mut swapchain_enabled = false;
+        let mut get_mem_req2_enabled = false;
         for &p in items(
             info.pp_enabled_extension_names,
             info.enabled_extension_count,
         )? {
-            if p.is_null() || !physical.wsi || CStr::from_ptr(p) != vk::KHR_SWAPCHAIN_NAME {
+            if p.is_null() {
+                return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
+            }
+            let name = CStr::from_ptr(p);
+            if name == vk::KHR_SWAPCHAIN_NAME {
+                if !physical.wsi {
+                    return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
+                }
+                swapchain_enabled = true;
+            } else if name == vk::KHR_GET_MEMORY_REQUIREMENTS2_NAME {
+                get_mem_req2_enabled = true;
+            } else if name != vk::KHR_DEDICATED_ALLOCATION_NAME {
                 return Err(vk::Result::ERROR_EXTENSION_NOT_PRESENT);
             }
         }
@@ -552,8 +567,9 @@ pub(super) unsafe extern "system" fn open(
         logical.host_query_reset = enabled.host_query_reset;
         logical.timestamp_bits = physical.clock().map_or(0, |info| info.valid_bits);
         logical.max_buffer_size = physical.buffer_limit();
+        logical.get_memory_requirements2 = get_mem_req2_enabled;
         logical.queue.synchronization2 = enabled.synchronization2;
-        logical.queue.swapchain = info.enabled_extension_count != 0;
+        logical.queue.swapchain = swapchain_enabled;
         out.write(vk::Device::new_handle(
             logical,
             Allocator::copy(alloc)?,
@@ -618,10 +634,25 @@ pub(super) unsafe extern "system" fn proc_addr(
         return None;
     }
     let command = unsafe { CStr::from_ptr(name) }.to_bytes();
-    lookup(command).or_else(|| {
-        let p = swapchain::lookup(command)?;
-        unsafe { device.get() }.ok()?.queue.swapchain.then_some(p)
-    })
+    lookup(command)
+        .or_else(|| {
+            let p = swapchain::lookup(command)?;
+            unsafe { device.get() }.ok()?.queue.swapchain.then_some(p)
+        })
+        .or_else(|| {
+            if !unsafe { device.get() }.ok()?.get_memory_requirements2 {
+                return None;
+            }
+            match command {
+                b"vkGetBufferMemoryRequirements2KHR" => {
+                    memory::lookup(b"vkGetBufferMemoryRequirements2")
+                }
+                b"vkGetImageMemoryRequirements2KHR" => {
+                    image::lookup(b"vkGetImageMemoryRequirements2")
+                }
+                _ => None,
+            }
+        })
 }
 
 pub(super) fn lookup(command: &[u8]) -> vk::PFN_vkVoidFunction {

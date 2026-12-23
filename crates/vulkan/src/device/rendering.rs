@@ -30,7 +30,9 @@ fn color_format(format: F) -> Result {
 
 fn color_format_vk(format: F) -> Result {
     match format {
-        F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::R16G16_SFLOAT => Ok(()),
+        F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::A8B8G8R8_UNORM_PACK32 | F::R16G16_SFLOAT => {
+            Ok(())
+        }
         _ => Err(vk::Result::ERROR_FORMAT_NOT_SUPPORTED),
     }
 }
@@ -315,7 +317,10 @@ unsafe extern "system" fn create_view(
             if target.usage.contains(U::DEPTH_STENCIL_ATTACHMENT) {
                 depth_format_vk(d.get()?, info.format)?;
             }
-            if info.view_type != vk::ImageViewType::TYPE_2D {
+            if !matches!(
+                info.view_type,
+                vk::ImageViewType::TYPE_2D | vk::ImageViewType::TYPE_2D_ARRAY
+            ) {
                 return Err(UNSUPPORTED);
             }
         } else if !target.usage.contains(U::SAMPLED) {

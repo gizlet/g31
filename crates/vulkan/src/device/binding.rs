@@ -377,7 +377,7 @@ impl LockedBound<'_> {
         let s = self.layout.slot(binding).ok_or(INVALID)?;
         match &self.data.values[usize::from(s.first)] {
             Some(Value::Sampler(smp)) => smp.upgrade().ok_or(INVALID)?.settings(device),
-            Some(Value::Texture(t)) => t.resolve().map(|r| r.settings),
+            Some(Value::Texture(t)) => t.sampler_settings(),
             _ => Err(INVALID),
         }
     }

@@ -15,7 +15,7 @@ impl Block {
         let (width, height, bytes) = match format {
             F::R8_UNORM => (1, 1, 1),
             F::R8G8_UNORM | F::D16_UNORM => (1, 1, 2),
-            F::R16G16_SFLOAT | F::D24_UNORM_S8_UINT => (1, 1, 4),
+            F::A8B8G8R8_UNORM_PACK32 | F::R16G16_SFLOAT | F::D24_UNORM_S8_UINT => (1, 1, 4),
             F::R16G16B16A16_SFLOAT => (1, 1, 8),
             _ => return Self::of(format),
         };
@@ -95,6 +95,7 @@ pub(crate) fn sampled_vk(format: F) -> bool {
             format,
             F::R8_UNORM
                 | F::R8G8_UNORM
+                | F::A8B8G8R8_UNORM_PACK32
                 | F::R16G16_SFLOAT
                 | F::R16G16B16A16_SFLOAT
                 | F::D16_UNORM
@@ -112,6 +113,13 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
     match format {
         F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM => {
             result.optimal_tiling_features |= Feature::COLOR_ATTACHMENT_BLEND;
+        }
+        F::A8B8G8R8_UNORM_PACK32 => {
+            result.linear_tiling_features |= sample | Feature::COLOR_ATTACHMENT | Feature::BLIT_DST;
+            result.optimal_tiling_features |= sample
+                | Feature::COLOR_ATTACHMENT
+                | Feature::COLOR_ATTACHMENT_BLEND
+                | Feature::BLIT_DST;
         }
         F::R8_UNORM | F::R8G8_UNORM | F::R16G16B16A16_SFLOAT => {
             result.optimal_tiling_features |= sample;
@@ -139,10 +147,19 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
     if matches!(
         format,
         F::R8_UNORM
+            | F::R8_SNORM
             | F::R8G8_UNORM
+            | F::R8G8_SNORM
             | F::R8G8B8A8_UNORM
+            | F::R8G8B8A8_SNORM
+            | F::R16_UNORM
+            | F::R16_SNORM
             | F::R16_SFLOAT
+            | F::R16G16_UNORM
+            | F::R16G16_SNORM
             | F::R16G16_SFLOAT
+            | F::R16G16B16A16_UNORM
+            | F::R16G16B16A16_SNORM
             | F::R16G16B16A16_SFLOAT
             | F::R32_UINT
             | F::R32_SINT
@@ -253,6 +270,7 @@ pub(crate) fn properties_vk(
                 F::R8G8B8A8_UNORM
                     | F::R8G8B8A8_SRGB
                     | F::B8G8R8A8_UNORM
+                    | F::A8B8G8R8_UNORM_PACK32
                     | F::R8_UNORM
                     | F::R8G8_UNORM
                     | F::R16G16_SFLOAT

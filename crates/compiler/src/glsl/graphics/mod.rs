@@ -27,7 +27,9 @@ pub use emit::{
 };
 pub use general::compile_general_shader;
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
-pub use spirv_glsl::{SpirvProgram, SpirvSampler, SpirvUniformCopy, link_spirv_general};
+pub use spirv_glsl::{
+    SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, link_spirv_general,
+};
 use targets::{Builtin, Outputs};
 
 use super::{MAX_DEPTH, MAX_NODES, Parser, Result, error, lex, reserve};

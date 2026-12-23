@@ -141,6 +141,7 @@ type ParsedDraw<'a> = (
 fn validate_depth_attachment(
     device: &Device,
     dst: ColorAttachment<'_>,
+    color_offset: u32,
     size: [u32; 2],
     d: DepthStencil<'_>,
 ) -> io::Result<bool> {
@@ -149,10 +150,9 @@ fn validate_depth_attachment(
     }
     if d.buffer.file_id() != device.id()
         || d.buffer.is_heap()
-        || d.buffer.handle() == dst.buffer.handle()
-        || d.buffer.shares_image(dst.buffer)
         || !(0.0..=1.0).contains(&d.clear_depth)
         || !d.fits(size)?
+        || !d.disjoint_from_color(dst, color_offset)?
     {
         return Err(invalid("invalid packed depth attachment"));
     }
@@ -544,7 +544,7 @@ impl<'a> FastPlan<'a> {
         let offset = u32::try_from(offset).map_err(|_| invalid("packed color offset overflow"))?;
         dst.validate(device, offset)?;
         if let Some(d) = depth
-            && !validate_depth_attachment(device, dst, size, d)?
+            && !validate_depth_attachment(device, dst, offset, size, d)?
         {
             return Ok(None);
         }

@@ -2005,7 +2005,10 @@ impl<'a> GenEmitter<'a> {
                             lk.kind,
                             lookups::LookupKind::Volume { .. }
                                 | lookups::LookupKind::Shadow { .. }
-                                | lookups::LookupKind::Array { .. }
+                                | lookups::LookupKind::Array {
+                                    lod: lookups::ArrayLod::Implicit | lookups::ArrayLod::Zero,
+                                    ..
+                                }
                         );
                         lk.for_each_source(|s| independent &= !dep_lookup[s]);
                         independent
@@ -2911,7 +2914,7 @@ impl<'a> GenEmitter<'a> {
                 }
                 dst_base
             }
-            lookups::LookupKind::Fetch { lod } => {
+            lookups::LookupKind::Fetch { lod, layer: None } => {
                 let desc = 0xf418_6800 | u_bits;
                 if let Expr::Literal(Type::I32 | Type::U32, w) = self.shader.nodes[lod] {
                     self.dec_use(lod);
@@ -2967,6 +2970,89 @@ impl<'a> GenEmitter<'a> {
                     dst_base
                 }
             }
+            lookups::LookupKind::Fetch {
+                lod,
+                layer: Some(layer),
+            } => {
+                // Mesa pan_nir_lower_tex.c: BIFROST_TEX_OP_FETCH + array=1
+                // (0xf41a_6800), SR0 = BI_TEX_SR_LOD (lod << 8), SR1 = BI_TEX_SR_ARRAY (u32 layer).
+                let desc = 0xf41a_6800 | u_bits;
+                let (lod_lit, lod_reg) =
+                    if let Expr::Literal(Type::I32 | Type::U32, w) = self.shader.nodes[lod] {
+                        self.dec_use(lod);
+                        (Some(w), None)
+                    } else {
+                        let (r, tmp) = self.materialize(lod, pin_uv)?;
+                        (None, Some((r, tmp)))
+                    };
+                let pin1 = pin_uv | lod_reg.map_or(0, |(r, _)| 1u64 << r);
+                let (layer_lit, layer_reg) =
+                    if let Expr::Literal(Type::I32 | Type::U32, w) = self.shader.nodes[layer] {
+                        self.dec_use(layer);
+                        (Some(w), None)
+                    } else {
+                        let (r, tmp) = self.materialize(layer, pin1)?;
+                        (None, Some((r, tmp)))
+                    };
+                let pin_all = pin1 | layer_reg.map_or(0, |(r, _)| 1u64 << r);
+                let dst_base = self.alloc_quad(pin_all, lookup.line)?;
+                if let Some(w) = lod_lit {
+                    self.emit(Op::Literal {
+                        dst: dst_base,
+                        bits: w.wrapping_shl(8),
+                    })?;
+                } else if let Some((rlod, _)) = lod_reg {
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: 8,
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::Bitwise {
+                            left: rlod,
+                            right: dst_base + 1,
+                            op: g31_bifrost::isa::Bitwise::Shl,
+                        },
+                    })?;
+                }
+                if let Some(w) = layer_lit {
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: w,
+                    })?;
+                } else if let Some((rlayer, _)) = layer_reg {
+                    self.emit(Op::Move {
+                        dst: dst_base + 1,
+                        src: rlayer,
+                    })?;
+                }
+                self.emit(Op::Literal {
+                    dst: dst_base + 2,
+                    bits: desc,
+                })?;
+                self.emit(Op::Texc {
+                    dst_base,
+                    uv: [ru, rv],
+                    desc_reg: dst_base + 2,
+                    sr_count: 2,
+                    implicit_lod: false,
+                })?;
+                if let Some((rlayer, tlayer)) = layer_reg {
+                    if tlayer {
+                        self.free_temp(rlayer);
+                    } else {
+                        self.dec_use(layer);
+                    }
+                }
+                if let Some((rlod, tlod)) = lod_reg {
+                    if tlod {
+                        self.free_temp(rlod);
+                    } else {
+                        self.dec_use(lod);
+                    }
+                }
+                dst_base
+            }
             lookups::LookupKind::Volume { z } | lookups::LookupKind::Shadow { reference: z } => {
                 // Mesa pan_nir_lower_tex.c, BI_TEX_SR_Z_COORD / BI_TEX_SR_SHADOW.
                 // Each uses one FP32 staging register with implicit LOD. The
@@ -2999,74 +3085,210 @@ impl<'a> GenEmitter<'a> {
                 }
                 dst_base
             }
-            lookups::LookupKind::Array { layer, zero_lod } => {
-                let desc = (if zero_lod { 0xf46a_7800 } else { 0xf47a_7800 }) | u_bits;
-                if let Expr::Literal(Type::F32, bits) = self.shader.nodes[layer] {
-                    self.dec_use(layer);
-                    let idx = (f32::from_bits(bits).max(0.0) + 0.5) as u32;
-                    let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
-                    self.emit(Op::Literal {
-                        dst: dst_base,
-                        bits: idx,
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: desc,
-                    })?;
-                    self.emit(Op::Texc {
-                        dst_base,
-                        uv: [ru, rv],
-                        desc_reg: dst_base + 1,
-                        sr_count: 1,
-                        implicit_lod: !zero_lod,
-                    })?;
-                    dst_base
-                } else {
-                    let (rlayer, tlayer) = self.materialize(layer, pin_uv)?;
-                    let pin_all = pin_uv | (1u64 << rlayer);
-                    let dst_base = self.alloc_quad(pin_all, lookup.line)?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: 0.5f32.to_bits(),
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::FAdd(rlayer, dst_base + 1),
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: 0.0f32.to_bits(),
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::FMax(dst_base, dst_base + 1),
-                    })?;
-                    self.emit(Op::Arithmetic {
-                        dst: dst_base,
-                        op: Alu::FloatToInt {
-                            src: dst_base,
-                            signed: false,
-                        },
-                    })?;
-                    self.emit(Op::Literal {
-                        dst: dst_base + 1,
-                        bits: desc,
-                    })?;
-                    self.emit(Op::Texc {
-                        dst_base,
-                        uv: [ru, rv],
-                        desc_reg: dst_base + 1,
-                        sr_count: 1,
-                        implicit_lod: !zero_lod,
-                    })?;
-                    if tlayer {
-                        self.free_temp(rlayer);
-                    } else {
+            lookups::LookupKind::Array { layer, lod } => match lod {
+                lookups::ArrayLod::Implicit | lookups::ArrayLod::Zero => {
+                    let zero_lod = matches!(lod, lookups::ArrayLod::Zero);
+                    let desc = (if zero_lod { 0xf46a_7800 } else { 0xf47a_7800 }) | u_bits;
+                    if let Expr::Literal(Type::F32, bits) = self.shader.nodes[layer] {
                         self.dec_use(layer);
+                        let idx = (f32::from_bits(bits).max(0.0) + 0.5) as u32;
+                        let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
+                        self.emit(Op::Literal {
+                            dst: dst_base,
+                            bits: idx,
+                        })?;
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: desc,
+                        })?;
+                        self.emit(Op::Texc {
+                            dst_base,
+                            uv: [ru, rv],
+                            desc_reg: dst_base + 1,
+                            sr_count: 1,
+                            implicit_lod: !zero_lod,
+                        })?;
+                        dst_base
+                    } else {
+                        let (rlayer, tlayer) = self.materialize(layer, pin_uv)?;
+                        let pin_all = pin_uv | (1u64 << rlayer);
+                        let dst_base = self.alloc_quad(pin_all, lookup.line)?;
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: 0.5f32.to_bits(),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base,
+                            op: Alu::FAdd(rlayer, dst_base + 1),
+                        })?;
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: 0.0f32.to_bits(),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base,
+                            op: Alu::FMax(dst_base, dst_base + 1),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base,
+                            op: Alu::FloatToInt {
+                                src: dst_base,
+                                signed: false,
+                            },
+                        })?;
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: desc,
+                        })?;
+                        self.emit(Op::Texc {
+                            dst_base,
+                            uv: [ru, rv],
+                            desc_reg: dst_base + 1,
+                            sr_count: 1,
+                            implicit_lod: !zero_lod,
+                        })?;
+                        if tlayer {
+                            self.free_temp(rlayer);
+                        } else {
+                            self.dec_use(layer);
+                        }
+                        dst_base
+                    }
+                }
+                lookups::ArrayLod::Bias(bias) | lookups::ArrayLod::Explicit(bias) => {
+                    let is_bias = matches!(lod, lookups::ArrayLod::Bias(_));
+                    let desc = (if is_bias { 0xf45a_7800 } else { 0xf44a_7800 }) | u_bits;
+                    let (bias_lit, bias_reg) =
+                        if let Expr::Literal(Type::F32, bits) = self.shader.nodes[bias] {
+                            self.dec_use(bias);
+                            let fixed88 = ((f32::from_bits(bits).clamp(-16.0, 16.0) * 256.0).round()
+                                as i32 as u32)
+                                & 0xffff;
+                            (Some(fixed88), None)
+                        } else {
+                            let (r, tmp) = self.materialize(bias, pin_uv)?;
+                            (None, Some((r, tmp)))
+                        };
+                    let pin1 = pin_uv | bias_reg.map_or(0, |(r, _)| 1u64 << r);
+                    let (layer_lit, layer_reg) =
+                        if let Expr::Literal(Type::F32, bits) = self.shader.nodes[layer] {
+                            self.dec_use(layer);
+                            let idx = (f32::from_bits(bits).max(0.0) + 0.5) as u32;
+                            (Some(idx), None)
+                        } else {
+                            let (r, tmp) = self.materialize(layer, pin1)?;
+                            (None, Some((r, tmp)))
+                        };
+                    let pin_all = pin1 | layer_reg.map_or(0, |(r, _)| 1u64 << r);
+                    let dst_base = self.alloc_quad(pin_all, lookup.line)?;
+                    if let Some(fixed88) = bias_lit {
+                        self.emit(Op::Literal {
+                            dst: dst_base,
+                            bits: fixed88,
+                        })?;
+                    } else if let Some((rbias, _)) = bias_reg {
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: (-16.0f32).to_bits(),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base,
+                            op: Alu::FMax(rbias, dst_base + 1),
+                        })?;
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: 16.0f32.to_bits(),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base,
+                            op: Alu::FMin(dst_base, dst_base + 1),
+                        })?;
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: 256.0f32.to_bits(),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base,
+                            op: Alu::FMul(dst_base, dst_base + 1),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base,
+                            op: Alu::FloatToInt {
+                                src: dst_base,
+                                signed: true,
+                            },
+                        })?;
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: 0xffff,
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base,
+                            op: Alu::Bitwise {
+                                left: dst_base,
+                                right: dst_base + 1,
+                                op: g31_bifrost::isa::Bitwise::And,
+                            },
+                        })?;
+                    }
+                    if let Some(idx) = layer_lit {
+                        self.emit(Op::Literal {
+                            dst: dst_base + 1,
+                            bits: idx,
+                        })?;
+                    } else if let Some((rlayer, _)) = layer_reg {
+                        self.emit(Op::Literal {
+                            dst: dst_base + 2,
+                            bits: 0.5f32.to_bits(),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base + 1,
+                            op: Alu::FAdd(rlayer, dst_base + 2),
+                        })?;
+                        self.emit(Op::Literal {
+                            dst: dst_base + 2,
+                            bits: 0.0f32.to_bits(),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base + 1,
+                            op: Alu::FMax(dst_base + 1, dst_base + 2),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: dst_base + 1,
+                            op: Alu::FloatToInt {
+                                src: dst_base + 1,
+                                signed: false,
+                            },
+                        })?;
+                    }
+                    self.emit(Op::Literal {
+                        dst: dst_base + 2,
+                        bits: desc,
+                    })?;
+                    self.emit(Op::Texc {
+                        dst_base,
+                        uv: [ru, rv],
+                        desc_reg: dst_base + 2,
+                        sr_count: 2,
+                        implicit_lod: is_bias,
+                    })?;
+                    if let Some((rlayer, tlayer)) = layer_reg {
+                        if tlayer {
+                            self.free_temp(rlayer);
+                        } else {
+                            self.dec_use(layer);
+                        }
+                    }
+                    if let Some((rbias, tbias)) = bias_reg {
+                        if tbias {
+                            self.free_temp(rbias);
+                        } else {
+                            self.dec_use(bias);
+                        }
                     }
                     dst_base
                 }
-            }
+            },
         };
         if tu {
             self.free_temp(ru);

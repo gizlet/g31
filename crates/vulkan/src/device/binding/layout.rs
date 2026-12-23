@@ -192,6 +192,11 @@ impl Layout {
 }
 
 pub(in crate::device) fn validate_layouts(sets: &[Layout]) -> Result {
+    let vk_fast = sets
+        .first()
+        .and_then(|l| unsafe { l.device.get().ok() })
+        .is_some_and(|d| d.vk_fast);
+    let max_storage_images = if vk_fast { 4 } else { 1 };
     let (mut fixed, mut dynamic, mut inline) = (0, 0, 0);
     let mut per_stage = [0usize; 32];
     let mut inputs = 0;
@@ -207,7 +212,7 @@ pub(in crate::device) fn validate_layouts(sets: &[Layout]) -> Result {
             }
         } else if s.ty == Ty::STORAGE_IMAGE {
             storage_images += usize::from(s.count);
-            if storage_images > 1 {
+            if storage_images > max_storage_images {
                 return Err(UNSUPPORTED);
             }
         } else if s.inline() {
@@ -281,6 +286,8 @@ pub(super) unsafe fn parse_layout(
             Ok(())
         })?;
         let d = device.get()?;
+        let mut combined_samplers = 0usize;
+        let mut storage_buffers = 0usize;
         for (s, b) in layout
             .slots
             .iter_mut()
@@ -321,23 +328,52 @@ pub(super) unsafe fn parse_layout(
                 if s.ty == Ty::SAMPLER && !b.p_immutable_samplers.is_null() {
                     return Err(UNSUPPORTED);
                 }
-            } else if !s.uniform() {
-                if s.count != 1 || layout.binding.replace(b.binding).is_some() {
+            } else if s.ty == Ty::COMBINED_IMAGE_SAMPLER {
+                if s.count != 1 || !s.stages.contains(Stage::FRAGMENT) || storage_buffers != 0 {
                     return Err(UNSUPPORTED);
                 }
-                layout.late = s.late;
-                layout.sampled = s.ty == Ty::COMBINED_IMAGE_SAMPLER;
-                let stage = if layout.sampled {
-                    Stage::FRAGMENT
+                combined_samplers += 1;
+                if combined_samplers == 1 {
+                    if layout.binding.replace(b.binding).is_some() {
+                        return Err(UNSUPPORTED);
+                    }
+                    layout.late = s.late;
+                    layout.sampled = true;
+                    if !b.p_immutable_samplers.is_null() {
+                        layout.sampler = items(b.p_immutable_samplers, 1)?[0];
+                        layout.immutable =
+                            Some(sampling::Sampler::immutable(device, layout.sampler)?);
+                    }
                 } else {
-                    Stage::COMPUTE
-                };
-                if !s.stages.contains(stage) {
+                    if !d.vk_fast
+                        || combined_samplers > 16
+                        || s.late
+                        || layout.late
+                        || !layout.sampled
+                        || layout.immutable.is_some()
+                        || !b.p_immutable_samplers.is_null()
+                    {
+                        return Err(UNSUPPORTED);
+                    }
+                    layout.binding = None;
+                }
+            } else if !s.uniform() {
+                if s.count != 1 || combined_samplers != 0 || !s.stages.contains(Stage::COMPUTE) {
                     return Err(UNSUPPORTED);
                 }
-                if layout.sampled && !b.p_immutable_samplers.is_null() {
-                    layout.sampler = items(b.p_immutable_samplers, 1)?[0];
-                    layout.immutable = Some(sampling::Sampler::immutable(device, layout.sampler)?);
+                storage_buffers += 1;
+                if storage_buffers == 1 {
+                    if layout.binding.replace(b.binding).is_some() {
+                        return Err(UNSUPPORTED);
+                    }
+                    layout.late = s.late;
+                    layout.sampled = false;
+                } else {
+                    if !d.vk_fast || storage_buffers > 4 || s.late || layout.late || layout.sampled
+                    {
+                        return Err(UNSUPPORTED);
+                    }
+                    layout.binding = None;
                 }
             }
         }

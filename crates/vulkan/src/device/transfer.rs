@@ -14,17 +14,18 @@ enum Source<M> {
     Update(Arc<Vec<u8>>),
 }
 
-pub(crate) struct Transfer<M> {
+pub(crate) struct Transfer<M, I = ()> {
     source: Source<M>,
     destination: M,
     offset: u64,
     bytes: u64,
+    dst_image: Option<I>,
 }
 
 // A recording does not extend the validity of a destroyed Vulkan object.
 // Once admitted to the queue, a job keeps both BOs through retirement.
-pub(crate) type Recorded = Transfer<Weak<Backing>>;
-pub(crate) type Invocation = Transfer<Arc<Allocation>>;
+pub(crate) type Recorded = Transfer<Weak<Backing>, Weak<image::Binding>>;
+pub(crate) type Invocation = Transfer<Arc<Allocation>, Arc<image::Binding>>;
 
 impl Recorded {
     #[cfg(all(test, target_os = "linux"))]
@@ -53,6 +54,14 @@ impl Recorded {
                 .map(|b| b.memory.clone())
                 .ok_or(Error::StaleObject)
         };
+        let dst_image = match &self.dst_image {
+            Some(img) => Some(
+                img.upgrade()
+                    .filter(|i| i.live())
+                    .ok_or(Error::StaleObject)?,
+            ),
+            None => None,
+        };
         Ok(Invocation {
             source: match &self.source {
                 Source::Copy(src, offset) => Source::Copy(live(src)?, *offset),
@@ -62,6 +71,7 @@ impl Recorded {
             destination: live(&self.destination)?,
             offset: self.offset,
             bytes: self.bytes,
+            dst_image,
         })
     }
 }
@@ -92,6 +102,7 @@ impl Invocation {
                 destination: dst.clone(),
                 offset: 0,
                 bytes: 24,
+                dst_image: None,
             }),
             None,
             None,
@@ -108,6 +119,7 @@ impl Invocation {
                 destination: dst.clone(),
                 offset: u64::from(i) * 8,
                 bytes: 8,
+                dst_image: None,
             });
         }
         Ok(ops)
@@ -142,6 +154,122 @@ impl Invocation {
                 Source::Copy(src, _) => same(src),
                 _ => true,
             }
+    }
+
+    pub(crate) fn bump_image_generation(&self) {
+        if let Some(img) = &self.dst_image {
+            img.generation
+                .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn execute_cpu(&self) -> std::result::Result<(), Error> {
+        let render = self.destination.render.as_ref().ok_or(Error::DeviceLost)?;
+        if !self.belongs_to(render) || self.destination.bo.is_null() {
+            return Err(Error::DeviceLost);
+        }
+        let dst = self.destination.bo;
+        let len = usize::try_from(self.bytes).map_err(|_| Error::InvalidRange)?;
+        if len == 0 {
+            self.bump_image_generation();
+            return Ok(());
+        }
+        match &self.source {
+            Source::Update(data) => {
+                if data.len() != len {
+                    return Err(Error::InvalidRange);
+                }
+                // SAFETY: `api.transfer(..., true)` reads `len` bytes from `data`.
+                let rc = unsafe {
+                    (render.api.transfer)(dst, self.offset, data.as_ptr().cast_mut(), len, true)
+                };
+                if rc != 0 {
+                    return Err(Error::DeviceLost);
+                }
+            }
+            Source::Pattern(word) => {
+                let pat = word.to_le_bytes();
+                let mut chunk = [0u8; 4096];
+                for slot in chunk.as_chunks_mut::<4>().0 {
+                    *slot = pat;
+                }
+                let mut done = 0usize;
+                while done < len {
+                    let n = (len - done).min(chunk.len());
+                    // SAFETY: `chunk` is valid for `n` bytes; destination range was validated on record.
+                    let rc = unsafe {
+                        (render.api.transfer)(
+                            dst,
+                            self.offset + done as u64,
+                            chunk.as_mut_ptr(),
+                            n,
+                            true,
+                        )
+                    };
+                    if rc != 0 {
+                        return Err(Error::DeviceLost);
+                    }
+                    done += n;
+                }
+            }
+            Source::Copy(src, start) => {
+                if src.bo.is_null() {
+                    return Err(Error::DeviceLost);
+                }
+                const STACK_CAP: usize = 4096;
+                const HEAP_CHUNK: usize = 65536;
+                if len <= STACK_CAP {
+                    let mut buf = [0u8; STACK_CAP];
+                    // SAFETY: validated BO spans and private stack buffer.
+                    let rc_r = unsafe {
+                        (render.api.transfer)(src.bo, *start, buf.as_mut_ptr(), len, false)
+                    };
+                    if rc_r != 0 {
+                        return Err(Error::DeviceLost);
+                    }
+                    let rc_w = unsafe {
+                        (render.api.transfer)(dst, self.offset, buf.as_mut_ptr(), len, true)
+                    };
+                    if rc_w != 0 {
+                        return Err(Error::DeviceLost);
+                    }
+                } else {
+                    let mut buf = vec![0u8; len.min(HEAP_CHUNK)];
+                    let mut done = 0usize;
+                    while done < len {
+                        let n = (len - done).min(buf.len());
+                        // SAFETY: validated BO spans and private heap chunk buffer.
+                        let rc_r = unsafe {
+                            (render.api.transfer)(
+                                src.bo,
+                                *start + done as u64,
+                                buf.as_mut_ptr(),
+                                n,
+                                false,
+                            )
+                        };
+                        if rc_r != 0 {
+                            return Err(Error::DeviceLost);
+                        }
+                        let rc_w = unsafe {
+                            (render.api.transfer)(
+                                dst,
+                                self.offset + done as u64,
+                                buf.as_mut_ptr(),
+                                n,
+                                true,
+                            )
+                        };
+                        if rc_w != 0 {
+                            return Err(Error::DeviceLost);
+                        }
+                        done += n;
+                    }
+                }
+            }
+        }
+        self.bump_image_generation();
+        Ok(())
     }
 
     pub(crate) fn start(
@@ -228,7 +356,7 @@ fn record_copy(
         }
         list.push((src.offset + r.src_offset, dst.offset + r.dst_offset, r.size));
     }
-    copy_spans(stream, src, dst, list)
+    copy_spans(stream, src, dst, list, None)
 }
 
 /// Offsets have already been checked against each bound resource and
@@ -238,6 +366,7 @@ pub(super) fn copy_spans(
     src: &Arc<Backing>,
     dst: &Arc<Backing>,
     list: Vec<(u64, u64, u64)>,
+    dst_image: Option<&Arc<image::Binding>>,
 ) -> Result {
     if !supported_binding(dst) {
         return Err(UNSUPPORTED);
@@ -261,13 +390,17 @@ pub(super) fn copy_spans(
             }
         }
     }
-    for (start, offset, bytes) in list {
+    let last = list.len().saturating_sub(1);
+    for (idx, (start, offset, bytes)) in list.into_iter().enumerate() {
         stream
             .transfer(Recorded {
                 source: Source::Copy(Arc::downgrade(src), start),
                 destination: Arc::downgrade(dst),
                 offset,
                 bytes,
+                dst_image: (idx == last)
+                    .then(|| dst_image.map(Arc::downgrade))
+                    .flatten(),
             })
             .map_err(error)?;
     }
@@ -282,6 +415,7 @@ pub(super) fn fill_span(
     offset: u64,
     bytes: u64,
     word: u32,
+    dst_image: Option<&Arc<image::Binding>>,
 ) -> Result {
     if !supported_binding(dst) {
         return Err(UNSUPPORTED);
@@ -292,6 +426,7 @@ pub(super) fn fill_span(
             destination: Arc::downgrade(dst),
             offset,
             bytes,
+            dst_image: dst_image.map(Arc::downgrade),
         })
         .map_err(error)
 }
@@ -374,6 +509,7 @@ unsafe extern "system" fn fill(
                     destination: Arc::downgrade(binding),
                     offset: binding.offset + offset,
                     bytes,
+                    dst_image: None,
                 })
                 .map_err(error)
         })
@@ -405,6 +541,7 @@ unsafe extern "system" fn update(
                     destination: Arc::downgrade(binding),
                     offset: binding.offset + offset,
                     bytes,
+                    dst_image: None,
                 })
                 .map_err(error)
         })

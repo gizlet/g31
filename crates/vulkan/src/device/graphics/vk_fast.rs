@@ -167,6 +167,16 @@ pub(super) struct BindingInfo {
     pub divisor: u32,
 }
 
+pub(crate) const INLINE_CLEAR_TOPOLOGY: u32 = 0x7FFF_0001;
+
+#[derive(Clone, Copy)]
+pub(in crate::device) struct InlineClear {
+    pub rect: [u32; 4],
+    pub color: Option<(u32, [u8; 4])>,
+    pub depth: Option<f32>,
+    pub stencil: Option<u8>,
+}
+
 pub(in crate::device) struct VkPipeline {
     pub(in crate::device) device: vk::Device,
     program: Arc<Program>,
@@ -186,6 +196,10 @@ pub(in crate::device) struct VkPipeline {
     stencil_back: abi::StencilDesc,
     blends: Vec<abi::BlendDesc>,
     blend_constants: [f32; 4],
+    dyn_blend_constants: bool,
+    dyn_stencil_compare: bool,
+    dyn_stencil_write: bool,
+    dyn_stencil_reference: bool,
     static_viewport: Option<([f32; 4], [f32; 2])>,
     static_scissor: Option<[u32; 4]>,
     color_count: usize,
@@ -294,8 +308,12 @@ pub(super) unsafe fn try_compile(
             return Err(INVALID);
         }
         let topology = match ia.topology {
+            vk::PrimitiveTopology::POINT_LIST => 0,
+            vk::PrimitiveTopology::LINE_LIST => 1,
+            vk::PrimitiveTopology::LINE_STRIP => 2,
             vk::PrimitiveTopology::TRIANGLE_LIST => 3,
             vk::PrimitiveTopology::TRIANGLE_STRIP => 4,
+            vk::PrimitiveTopology::TRIANGLE_FAN => 5,
             _ => return Err(UNSUPPORTED),
         };
         let primitive_restart = ia.primitive_restart_enable != 0;
@@ -426,13 +444,24 @@ pub(super) unsafe fn try_compile(
             });
         }
 
-        let (mut dyn_vp, mut dyn_sc) = (false, false);
+        let (
+            mut dyn_vp,
+            mut dyn_sc,
+            mut dyn_blend_constants,
+            mut dyn_stencil_compare,
+            mut dyn_stencil_write,
+            mut dyn_stencil_reference,
+        ) = (false, false, false, false, false, false);
         if !info.p_dynamic_state.is_null() {
             let ds = &items(info.p_dynamic_state, 1)?[0];
             for &s in items(ds.p_dynamic_states, ds.dynamic_state_count)? {
                 match s {
                     vk::DynamicState::VIEWPORT => dyn_vp = true,
                     vk::DynamicState::SCISSOR => dyn_sc = true,
+                    vk::DynamicState::BLEND_CONSTANTS => dyn_blend_constants = true,
+                    vk::DynamicState::STENCIL_COMPARE_MASK => dyn_stencil_compare = true,
+                    vk::DynamicState::STENCIL_WRITE_MASK => dyn_stencil_write = true,
+                    vk::DynamicState::STENCIL_REFERENCE => dyn_stencil_reference = true,
                     _ => return Err(UNSUPPORTED),
                 }
             }
@@ -532,6 +561,10 @@ pub(super) unsafe fn try_compile(
             stencil_back,
             blends,
             blend_constants: cb.blend_constants,
+            dyn_blend_constants,
+            dyn_stencil_compare,
+            dyn_stencil_write,
+            dyn_stencil_reference,
             static_viewport,
             static_scissor,
             color_count: color_formats.len(),
@@ -570,11 +603,19 @@ pub(super) struct RecordedDraw {
     index: Option<(Weak<memory::Backing>, u64, u64, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
+    blend_constants: [f32; 4],
+    stencil: abi::StencilDesc,
+    stencil_back: abi::StencilDesc,
     count: u32,
     instances: u32,
     first: u32,
     vertex_offset: i32,
     first_instance: u32,
+}
+
+pub(super) enum RecordedItem {
+    Draw(Box<RecordedDraw>),
+    Clear(InlineClear),
 }
 
 type Inputs = Vec<Option<(rendering::Target, vk::ImageLayout)>>;
@@ -587,7 +628,7 @@ pub(in crate::device) struct ScopeData {
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
     depth_clears: Vec<abi::DepthClear>,
-    draws: Vec<RecordedDraw>,
+    draws: Vec<RecordedItem>,
     pub required: bool,
     pub used: bool,
 }
@@ -674,9 +715,47 @@ impl ScopeData {
         Ok(())
     }
 
+    pub(in crate::device) fn color_count(&self) -> usize {
+        self.colors.len()
+    }
+
+    pub(in crate::device) fn depth_format(&self) -> Option<vk::Format> {
+        self.depth
+            .as_ref()
+            .and_then(|d| d.target.resolve_depth().ok().map(|b| b.format))
+    }
+
+    pub(in crate::device) fn clear_inline(&mut self, clear: InlineClear) -> Result {
+        if let Some((idx, _)) = clear.color
+            && idx as usize >= self.colors.len()
+        {
+            return Err(UNSUPPORTED);
+        }
+        if clear.depth.is_some() || clear.stencil.is_some() {
+            let fmt = self.depth_format().ok_or(UNSUPPORTED)?;
+            if clear.stencil.is_some() && fmt != vk::Format::D24_UNORM_S8_UINT {
+                return Err(UNSUPPORTED);
+            }
+        }
+        if let Some(z) = clear.depth
+            && !(0.0..=1.0).contains(&z)
+        {
+            return Err(INVALID);
+        }
+        if !g31_abi::rect_fits(clear.rect, self.size) {
+            return Err(INVALID);
+        }
+        if self.draws.len() >= queue::MAX_OPS {
+            return Err(OOM);
+        }
+        self.used = true;
+        self.draws.push(RecordedItem::Clear(clear));
+        Ok(())
+    }
+
     pub(super) fn push_draw(&mut self, draw: RecordedDraw) {
         self.used = true;
-        self.draws.push(draw);
+        self.draws.push(RecordedItem::Draw(Box::new(draw)));
     }
 
     pub(in crate::device) fn should_emit(&self) -> bool {
@@ -776,6 +855,37 @@ pub(super) fn record_draw(
             None
         }
     });
+    let blend_constants = if p.dyn_blend_constants {
+        state.dyn_blend_constants.unwrap_or(p.blend_constants)
+    } else {
+        p.blend_constants
+    };
+    let mut stencil = p.stencil;
+    let mut stencil_back = p.stencil_back;
+    if p.dyn_stencil_compare {
+        if let Some(m) = state.dyn_stencil_compare_mask[0] {
+            stencil.compare_mask = m;
+        }
+        if let Some(m) = state.dyn_stencil_compare_mask[1] {
+            stencil_back.compare_mask = m;
+        }
+    }
+    if p.dyn_stencil_write {
+        if let Some(m) = state.dyn_stencil_write_mask[0] {
+            stencil.write_mask = m;
+        }
+        if let Some(m) = state.dyn_stencil_write_mask[1] {
+            stencil_back.write_mask = m;
+        }
+    }
+    if p.dyn_stencil_reference {
+        if let Some(r) = state.dyn_stencil_reference[0] {
+            stencil.reference = r;
+        }
+        if let Some(r) = state.dyn_stencil_reference[1] {
+            stencil_back.reference = r;
+        }
+    }
     vk_scope.push_draw(RecordedDraw {
         pipeline: Arc::downgrade(p),
         sets,
@@ -783,6 +893,9 @@ pub(super) fn record_draw(
         index: idx_pair,
         viewport,
         scissor,
+        blend_constants,
+        stencil,
+        stencil_back,
         count,
         instances,
         first,
@@ -800,7 +913,7 @@ pub(crate) struct RecordedPass {
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
     depth_clears: Vec<abi::DepthClear>,
-    draws: Vec<RecordedDraw>,
+    draws: Vec<RecordedItem>,
 }
 
 struct ResolvedUbo {
@@ -914,11 +1027,19 @@ struct ResolvedDraw {
     index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
+    blend_constants: [f32; 4],
+    stencil: abi::StencilDesc,
+    stencil_back: abi::StencilDesc,
     count: u32,
     instances: u32,
     first: u32,
     vertex_offset: i32,
     first_instance: u32,
+}
+
+enum ResolvedItem {
+    Draw(Box<ResolvedDraw>),
+    Clear(InlineClear),
 }
 
 pub(crate) struct ResolvedPass {
@@ -929,7 +1050,7 @@ pub(crate) struct ResolvedPass {
     colors: SmallList<(Arc<image::Binding>, u32, [u8; 4]), 1>,
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
     depth_clears: Vec<abi::DepthClear>,
-    draws: Vec<ResolvedDraw>,
+    draws: Vec<ResolvedItem>,
 }
 
 impl RecordedPass {
@@ -1012,7 +1133,14 @@ impl RecordedPass {
         };
         let mut read_mask = 0;
         let mut draws = Vec::with_capacity(self.draws.len());
-        for d in &self.draws {
+        for item in &self.draws {
+            let d = match item {
+                RecordedItem::Clear(c) => {
+                    draws.push(ResolvedItem::Clear(*c));
+                    continue;
+                }
+                RecordedItem::Draw(d) => d.as_ref(),
+            };
             let p = d.pipeline.upgrade().ok_or(Error::StaleObject)?;
             if p.samples != self.samples {
                 return Err(Error::InvalidRange);
@@ -1152,7 +1280,7 @@ impl RecordedPass {
             } else {
                 None
             };
-            draws.push(ResolvedDraw {
+            draws.push(ResolvedItem::Draw(Box::new(ResolvedDraw {
                 pipeline: p,
                 ubos,
                 textures,
@@ -1160,12 +1288,15 @@ impl RecordedPass {
                 index,
                 viewport: d.viewport,
                 scissor: d.scissor,
+                blend_constants: d.blend_constants,
+                stencil: d.stencil,
+                stencil_back: d.stencil_back,
                 count: d.count,
                 instances: d.instances,
                 first: d.first,
                 vertex_offset: d.vertex_offset,
                 first_instance: d.first_instance,
-            });
+            })));
         }
         Ok(ResolvedPass {
             waits: self.slot.waits(read_mask),
@@ -1190,20 +1321,29 @@ impl ResolvedPass {
     pub(in crate::device) fn draw_rectangles(&self) -> Vec<([f32; 4], [i32; 4])> {
         self.draws
             .iter()
-            .map(|d| (d.viewport.0, d.scissor))
+            .filter_map(|item| match item {
+                ResolvedItem::Draw(d) => Some((d.viewport.0, d.scissor)),
+                ResolvedItem::Clear(_) => None,
+            })
             .collect()
     }
 
     pub(crate) fn sampled_levels(
         &self,
     ) -> impl Iterator<Item = (&Arc<image::Binding>, std::ops::Range<u32>, vk::ImageLayout)> {
-        self.draws.iter().flat_map(|d| {
-            d.textures.iter().map(|t| {
-                (
-                    &t.image,
-                    t.view.first..t.view.first + t.view.count,
-                    t.layout,
-                )
+        self.draws.iter().flat_map(|item| {
+            let slice = match item {
+                ResolvedItem::Draw(d) => Some(&d.textures),
+                ResolvedItem::Clear(_) => None,
+            };
+            slice.into_iter().flat_map(|textures| {
+                textures.iter().map(|t| {
+                    (
+                        &t.image,
+                        t.view.first..t.view.first + t.view.count,
+                        t.layout,
+                    )
+                })
             })
         })
     }
@@ -1216,11 +1356,14 @@ impl ResolvedPass {
                 .depth
                 .as_ref()
                 .is_none_or(|(z, ..)| ok(&z.backing.memory))
-            && self.draws.iter().all(|d| {
-                d.ubos.iter().all(|u| ok(&u.memory))
-                    && d.textures.iter().all(|t| ok(&t.image.backing.memory))
-                    && d.vbs.iter().all(|(_, m, ..)| ok(m))
-                    && d.index.as_ref().is_none_or(|(m, ..)| ok(m))
+            && self.draws.iter().all(|item| match item {
+                ResolvedItem::Clear(_) => true,
+                ResolvedItem::Draw(d) => {
+                    d.ubos.iter().all(|u| ok(&u.memory))
+                        && d.textures.iter().all(|t| ok(&t.image.backing.memory))
+                        && d.vbs.iter().all(|(_, m, ..)| ok(m))
+                        && d.index.as_ref().is_none_or(|(m, ..)| ok(m))
+                }
             })
     }
 
@@ -1236,6 +1379,10 @@ impl ResolvedPass {
         let dst = &next.target;
         let aliases = |memory: &Arc<memory::Allocation>| Arc::ptr_eq(memory, &dst.backing.memory);
         if self.draws.is_empty()
+            || self
+                .draws
+                .iter()
+                .any(|item| matches!(item, ResolvedItem::Clear(_)))
             || next.region.is_some()
             || dst.uid != uid
             || !Arc::ptr_eq(next.resolve_src.as_ref()?, src)
@@ -1245,11 +1392,14 @@ impl ResolvedPass {
                 .depth
                 .as_ref()
                 .is_some_and(|(z, ..)| aliases(&z.backing.memory))
-            || self.draws.iter().any(|d| {
-                d.textures.iter().any(|t| aliases(&t.image.backing.memory))
-                    || d.ubos.iter().any(|u| aliases(&u.memory))
-                    || d.vbs.iter().any(|(_, m, ..)| aliases(m))
-                    || d.index.as_ref().is_some_and(|(m, ..)| aliases(m))
+            || self.draws.iter().any(|item| match item {
+                ResolvedItem::Clear(_) => false,
+                ResolvedItem::Draw(d) => {
+                    d.textures.iter().any(|t| aliases(&t.image.backing.memory))
+                        || d.ubos.iter().any(|u| aliases(&u.memory))
+                        || d.vbs.iter().any(|(_, m, ..)| aliases(m))
+                        || d.index.as_ref().is_some_and(|(m, ..)| aliases(m))
+                }
             })
         {
             return None;
@@ -1377,13 +1527,34 @@ impl ResolvedPass {
         } else {
             None
         };
-        let total_ubos: usize = self.draws.iter().map(|d| d.ubos.len()).sum();
-        let total_texs: usize = self.draws.iter().map(|d| d.textures.len()).sum();
+        let total_ubos: usize = self
+            .draws
+            .iter()
+            .map(|item| match item {
+                ResolvedItem::Draw(d) => d.ubos.len(),
+                ResolvedItem::Clear(_) => 0,
+            })
+            .sum();
+        let total_texs: usize = self
+            .draws
+            .iter()
+            .map(|item| match item {
+                ResolvedItem::Draw(d) => d.textures.len(),
+                ResolvedItem::Clear(_) => 0,
+            })
+            .sum();
         let mut all_ubos: InlineVec<abi::BoundUbo, 8> = InlineVec::with_cap(total_ubos);
         let mut all_texs: InlineVec<abi::BoundTexture, 8> = InlineVec::with_cap(total_texs);
         let mut ranges: InlineVec<(usize, usize, usize, usize), 4> =
             InlineVec::with_cap(self.draws.len());
-        for d in self.draws.iter() {
+        for item in self.draws.iter() {
+            let d = match item {
+                ResolvedItem::Clear(_) => {
+                    ranges.push((0, 0, 0, 0));
+                    continue;
+                }
+                ResolvedItem::Draw(d) => d.as_ref(),
+            };
             let u0 = all_ubos.len();
             for u in d.ubos.iter() {
                 all_ubos.push(abi::BoundUbo {
@@ -1468,7 +1639,69 @@ impl ResolvedPass {
         let ubos_slice = all_ubos.as_slice();
         let texs_slice = all_texs.as_slice();
         let mut draw_descs: InlineVec<abi::DrawDesc, 4> = InlineVec::with_cap(self.draws.len());
-        for (d, &(u0, un, t0, tn)) in self.draws.iter().zip(ranges.as_slice()) {
+        for (item, &(u0, un, t0, tn)) in self.draws.iter().zip(ranges.as_slice()) {
+            let d = match item {
+                ResolvedItem::Clear(c) => {
+                    let mut blends = [abi::BlendDesc::default(); abi::MAX_COLOR_ATTACHMENTS];
+                    let blend_count = if let Some((idx, rgba)) = c.color {
+                        blends[0] = abi::BlendDesc {
+                            enable: 1,
+                            src_rgb: rgba[0],
+                            dst_rgb: rgba[1],
+                            op_rgb: rgba[2],
+                            src_a: rgba[3],
+                            dst_a: idx as u8,
+                            op_a: 0,
+                            mask: 0xf,
+                        };
+                        1
+                    } else {
+                        0
+                    };
+                    draw_descs.push(abi::DrawDesc {
+                        program: ptr::null_mut(),
+                        ubos: ptr::null(),
+                        ubo_count: 0,
+                        texture_count: 0,
+                        textures: ptr::null(),
+                        vb_count: 0,
+                        attr_count: 0,
+                        vbs: [abi::BoundVb::default(); abi::MAX_VERTEX_BINDINGS],
+                        attrs: [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS],
+                        ib_bo: ptr::null_mut(),
+                        ib_offset: 0,
+                        ib_end: 0,
+                        index_width: 0,
+                        topology: INLINE_CLEAR_TOPOLOGY,
+                        primitive_restart: 0,
+                        count: 0,
+                        instances: 0,
+                        first: 0,
+                        vertex_offset: 0,
+                        first_instance: 0,
+                        viewport: [0.0; 4],
+                        depth_range: [c.depth.unwrap_or(1.0), 1.0],
+                        scissor: c.rect.map(|v| v as i32),
+                        cull_mode: 0,
+                        front_face: 0,
+                        depth_test: 0,
+                        depth_write: u32::from(c.depth.is_some()),
+                        depth_compare: 0,
+                        stencil_test: u32::from(c.stencil.is_some()),
+                        stencil: abi::StencilDesc {
+                            reference: c.stencil.unwrap_or(0),
+                            write_mask: 0xff,
+                            ..abi::StencilDesc::default()
+                        },
+                        stencil_back: abi::StencilDesc::default(),
+                        blend_count,
+                        blends,
+                        blend_constants: [0.0; 4],
+                    });
+                    continue;
+                }
+                ResolvedItem::Draw(d) => d.as_ref(),
+            };
             let p = &d.pipeline;
             let mut vbs = [abi::BoundVb::default(); abi::MAX_VERTEX_BINDINGS];
             for (i, (bi, mem, off, end)) in d.vbs.iter().enumerate() {
@@ -1532,11 +1765,11 @@ impl ResolvedPass {
                 depth_write: u32::from(p.depth_write),
                 depth_compare: p.depth_compare,
                 stencil_test: u32::from(p.stencil_test),
-                stencil: p.stencil,
-                stencil_back: p.stencil_back,
+                stencil: d.stencil,
+                stencil_back: d.stencil_back,
                 blend_count: p.blends.len() as u32,
                 blends,
-                blend_constants: p.blend_constants,
+                blend_constants: d.blend_constants,
             });
         }
         let colors_slice = color_descs.as_slice();
@@ -1562,7 +1795,13 @@ impl ResolvedPass {
         let coverage = (self.samples == vk::SampleCountFlags::TYPE_4).then(|| {
             self.draws
                 .iter()
-                .map(|d| d.pipeline.coverage)
+                .map(|item| match item {
+                    ResolvedItem::Draw(d) => d.pipeline.coverage,
+                    ResolvedItem::Clear(_) => abi::Coverage4 {
+                        mask: 0xf,
+                        alpha_to_coverage: 0,
+                    },
+                })
                 .collect::<Vec<_>>()
         });
         submit(&pass_desc, coverage.as_deref())

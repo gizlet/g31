@@ -279,13 +279,23 @@ pub unsafe extern "system" fn instance_proc_addr(
             .or_else(|| unsafe { wsi::lookup(instance, command, false) })
             .or_else(|| {
                 let p = unsafe { physical::for_instance(instance) }?;
-                device::lookup(command).or_else(|| {
-                    if p.wsi {
-                        device::swapchain::lookup(command)
-                    } else {
-                        None
-                    }
-                })
+                device::lookup(command)
+                    .or_else(|| {
+                        if p.wsi {
+                            device::swapchain::lookup(command)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| match command {
+                        b"vkGetBufferMemoryRequirements2KHR" => {
+                            device::lookup(b"vkGetBufferMemoryRequirements2")
+                        }
+                        b"vkGetImageMemoryRequirements2KHR" => {
+                            device::lookup(b"vkGetImageMemoryRequirements2")
+                        }
+                        _ => None,
+                    })
             }),
     }
 }

@@ -21,7 +21,7 @@ fn evaluate(shader: &Shader<'_>, key: i32, direction: [f32; 3]) -> [f32; 3] {
     let lookup = shader.lookups[0];
     let lookups::LookupKind::Array {
         layer,
-        zero_lod: true,
+        lod: lookups::ArrayLod::Zero,
     } = lookup.kind
     else {
         panic!()

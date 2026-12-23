@@ -66,10 +66,71 @@ fn two_tris_rect(tris: [Tri; 2]) -> Option<[f32; 4]> {
     matches!(masks[0] & masks[1], 0b1001 | 0b0110).then_some([x0, y0, x1, y1])
 }
 
+/// Verify that four triangles form a hole-free hub fan covering `[-1, 1]^2`:
+/// all four share one interior hub vertex strictly inside `(-1, 1)^2` and
+/// their outer edges cover the four boundary sides of `[-1, 1]^2` once each.
+fn four_tri_fan_covers_unit_square(tris: [Tri; 4]) -> bool {
+    let corner_id = |[x, y]: [f32; 2]| -> Option<u8> {
+        if x.abs() == 1.0 && y.abs() == 1.0 {
+            Some(u8::from(x > 0.) | (u8::from(y > 0.) << 1))
+        } else {
+            None
+        }
+    };
+    let mut hub: Option<[f32; 2]> = None;
+    let mut edges = 0u8;
+    for tri in tris {
+        let mut t_hub: Option<[f32; 2]> = None;
+        let mut corners = [0u8; 2];
+        let mut nc = 0usize;
+        for v in tri {
+            if !v[0].is_finite() || !v[1].is_finite() {
+                return false;
+            }
+            if let Some(c) = corner_id(v) {
+                if nc >= 2 {
+                    return false;
+                }
+                corners[nc] = c;
+                nc += 1;
+            } else if v[0].abs() < 1.0 && v[1].abs() < 1.0 && t_hub.is_none() {
+                t_hub = Some(v);
+            } else {
+                return false;
+            }
+        }
+        let Some(h) = t_hub else {
+            return false;
+        };
+        if nc != 2 {
+            return false;
+        }
+        match hub {
+            None => hub = Some(h),
+            Some(prev) if prev == h => {}
+            Some(_) => return false,
+        }
+        let (a, b) = (corners[0].min(corners[1]), corners[0].max(corners[1]));
+        let bit = match (a, b) {
+            (0, 1) => 1 << 0,
+            (1, 3) => 1 << 1,
+            (2, 3) => 1 << 2,
+            (0, 2) => 1 << 3,
+            _ => return false,
+        };
+        if edges & bit != 0 {
+            return false;
+        }
+        edges |= bit;
+    }
+    edges == 0b1111
+}
+
 /// Prove hole-free coverage of `[-1, 1]^2` by a list of consecutive
 /// axis-aligned quad pairs (`2 * M` triangles, e.g. a tessellated fullscreen
-/// grid). Every pair must form an exact rectangle with a shared diagonal and
-/// their union must cover every cell overlapping `(-1, 1)^2`.
+/// grid) or a 4-triangle fullscreen hub fan. Every pair must form an exact
+/// rectangle with a shared diagonal and their union must cover every cell
+/// overlapping `(-1, 1)^2`.
 pub(crate) fn quad_grid_covers_unit_square(tris: &[Tri]) -> bool {
     const MAX_GRID_TRIS: usize = 1024;
     const MAX_AXIS: usize = 65;
@@ -78,6 +139,9 @@ pub(crate) fn quad_grid_covers_unit_square(tris: &[Tri]) -> bool {
     }
     if tris.len() == 2 {
         return two_tris_cover_unit_square([tris[0], tris[1]]);
+    }
+    if tris.len() == 4 && four_tri_fan_covers_unit_square([tris[0], tris[1], tris[2], tris[3]]) {
+        return true;
     }
     let mut rects = [[0.0f32; 4]; MAX_GRID_TRIS / 2];
     let mut rect_count = 0usize;
@@ -539,5 +603,29 @@ mod tests {
             }
         }
         assert!(!quad_grid_covers_unit_square(&short));
+    }
+
+    #[test]
+    fn four_tri_fan_coverage_accepts_hub_fans_and_rejects_holes() {
+        let fan = |h: [f32; 2]| -> [Tri; 4] {
+            [
+                [h, [-1.0, -1.0], [1.0, -1.0]],
+                [h, [1.0, -1.0], [1.0, 1.0]],
+                [h, [1.0, 1.0], [-1.0, 1.0]],
+                [h, [-1.0, 1.0], [-1.0, -1.0]],
+            ]
+        };
+        assert!(quad_grid_covers_unit_square(&fan([0.0, 0.0])));
+        assert!(quad_grid_covers_unit_square(&fan([0.25, -0.5])));
+        // Hub on boundary is rejected.
+        assert!(!quad_grid_covers_unit_square(&fan([1.0, 0.0])));
+        // Missing one edge (duplicate edge) is rejected.
+        let mut dup = fan([0.0, 0.0]);
+        dup[3] = dup[0];
+        assert!(!quad_grid_covers_unit_square(&dup));
+        // Mismatched hubs are rejected.
+        let mut bad_hub = fan([0.0, 0.0]);
+        bad_hub[2][0] = [0.1, 0.0];
+        assert!(!quad_grid_covers_unit_square(&bad_hub));
     }
 }

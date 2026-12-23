@@ -34,6 +34,16 @@ pub struct SpirvUniformCopy {
     pub words: u32,
 }
 
+/// One texture-size uniform (`uvec3` at `dst_word`: `[width, height, depth_or_layers]`
+/// stored as raw `u32` bits via `f32::from_bits`) for `OpImageQuerySizeLod` / `OpImageQuerySize`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpirvTextureSize {
+    pub img_set: u32,
+    pub img_binding: u32,
+    pub dst_word: u32,
+    pub components: u8,
+}
+
 /// Linked Vulkan graphics program + reflected descriptor bindings.
 #[derive(Debug)]
 pub struct SpirvProgram {
@@ -42,6 +52,8 @@ pub struct SpirvProgram {
     pub samplers: Vec<SpirvSampler>,
     /// Coalesced uniform word copies from Vulkan UBOs into `Program` uniform words.
     pub uniform_copies: Vec<SpirvUniformCopy>,
+    /// Texture dimension uniforms (`[width, height, depth_or_layers]`) for `textureSize`.
+    pub texture_sizes: Vec<SpirvTextureSize>,
     /// Vertex attribute `(location, hw_stream_index, components, is_int)` list.
     pub inputs: Vec<(u32, u8, u8, bool)>,
     /// Retain translated source for eligible guard variants and debug builds.
@@ -66,7 +78,7 @@ enum Ty {
     Image { dim: u32, arrayed: bool, ms: bool },
     Subpass,
     Sampler,
-    SampledImage,
+    SampledImage(u32),
     Array { elem: u32, len: u32 },
     Struct(Vec<u32>),
     Pointer { pointee: u32 },
@@ -99,6 +111,11 @@ struct Insn {
 enum Term {
     Branch(u32),
     BranchCond(u32, u32, u32),
+    Switch {
+        selector: u32,
+        default: u32,
+        targets: Vec<(u32, u32)>,
+    },
     Kill,
     Return,
     ReturnVal(u32),
@@ -125,6 +142,18 @@ struct Function {
     ret_count: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MatLayout {
+    row_major: bool,
+    stride: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+struct StructDecls {
+    mat_structs: BTreeMap<(u32, u32), String>,
+    user_structs: BTreeMap<u32, String>,
+}
+
 #[derive(Clone, Debug, Default)]
 struct Decs {
     builtin: Option<u32>,
@@ -139,12 +168,14 @@ struct Decs {
     member_offset: HashMap<u32, u32>,
     member_builtin: HashMap<u32, u32>,
     member_matrix_stride: HashMap<u32, u32>,
+    member_row_major: HashSet<u32>,
 }
 
 struct SpvModule {
     stage: Stage,
     glsl450: Option<u32>,
     entry_id: u32,
+    depth_unchanged_entries: HashSet<u32>,
     types: HashMap<u32, Ty>,
     consts: HashMap<u32, (u32, ConstVal)>, // id -> (ty_id, val)
     globals: Vec<GlobalVar>,
@@ -212,6 +243,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
         stage,
         glsl450: None,
         entry_id: 0,
+        depth_unchanged_entries: HashSet::new(),
         types: HashMap::new(),
         consts: HashMap::new(),
         globals: Vec::new(),
@@ -245,6 +277,12 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     m.entry_id = a[1];
                 }
             }
+            16 if a.len() >= 2 => {
+                // OpExecutionMode: DepthUnchanged = 16
+                if a[1] == 16 {
+                    m.depth_unchanged_entries.insert(a[0]);
+                }
+            }
             71 if a.len() >= 2 => {
                 // OpDecorate
                 let d = m.decs.entry(a[0]).or_default();
@@ -265,6 +303,12 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 // OpMemberDecorate
                 let d = m.decs.entry(a[0]).or_default();
                 match a[2] {
+                    4 => {
+                        d.member_row_major.insert(a[1]);
+                    }
+                    5 => {
+                        d.member_row_major.remove(&a[1]);
+                    }
                     7 if a.len() >= 4 => {
                         d.member_matrix_stride.insert(a[1], a[3]);
                     }
@@ -320,7 +364,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 m.types.insert(a[0], Ty::Sampler);
             }
             27 if a.len() == 2 => {
-                m.types.insert(a[0], Ty::SampledImage);
+                m.types.insert(a[0], Ty::SampledImage(a[1]));
             }
             28 if a.len() == 3 => {
                 let len = match m.consts.get(&a[2]) {
@@ -338,16 +382,24 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
             33 if a.len() >= 2 => {
                 m.types.insert(a[0], Ty::Func);
             }
-            41 if a.len() == 2 => {
+            1 if a.len() == 2 => {
+                // OpUndef -> zero-initialized value of its type
+                m.consts.insert(a[1], (a[0], ConstVal::Null));
+            }
+            41 | 48 if a.len() == 2 => {
+                // OpConstantTrue / OpSpecConstantTrue
                 m.consts.insert(a[1], (a[0], ConstVal::Bool(true)));
             }
-            42 if a.len() == 2 => {
+            42 | 49 if a.len() == 2 => {
+                // OpConstantFalse / OpSpecConstantFalse
                 m.consts.insert(a[1], (a[0], ConstVal::Bool(false)));
             }
-            43 if a.len() == 3 => {
+            43 | 50 if a.len() == 3 => {
+                // OpConstant / OpSpecConstant
                 m.consts.insert(a[1], (a[0], ConstVal::Bits(a[2])));
             }
-            44 if a.len() >= 2 => {
+            44 | 51 if a.len() >= 2 => {
+                // OpConstantComposite / OpSpecConstantComposite
                 m.consts
                     .insert(a[1], (a[0], ConstVal::Composite(a[2..].to_vec())));
             }
@@ -438,7 +490,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     b.merge_sel = Some(a[0]);
                 }
             }
-            249 | 250 | 252 | 253 | 254 | 255 => {
+            249 | 250 | 251 | 252 | 253 | 254 | 255 | 4416 => {
                 let mut b = cur_blk
                     .take()
                     .ok_or_else(|| error(i, "terminator outside block"))?;
@@ -448,7 +500,18 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 b.term = match op {
                     249 if a.len() == 1 => Term::Branch(a[0]),
                     250 if a.len() >= 3 => Term::BranchCond(a[0], a[1], a[2]),
-                    252 => Term::Kill,
+                    251 if a.len() >= 2 && (a.len() - 2).is_multiple_of(2) => {
+                        let mut targets = Vec::with_capacity((a.len() - 2) / 2);
+                        for &[lit, tgt] in a[2..].as_chunks::<2>().0 {
+                            targets.push((lit, tgt));
+                        }
+                        Term::Switch {
+                            selector: a[0],
+                            default: a[1],
+                            targets,
+                        }
+                    }
+                    252 | 4416 => Term::Kill,
                     253 => {
                         f.ret_count += 1;
                         Term::Return
@@ -465,7 +528,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                 f.blocks.push(b);
             }
             // Ignored debug/header/annotation instructions.
-            1..=8 | 10 | 14 | 16 | 17 | 18 | 73 | 74 | 75 | 317 | 318 | 330 => {}
+            0 | 2..=8 | 10 | 14 | 17 | 18 | 73 | 74 | 75 | 317 | 318 | 330 | 331 => {}
             _ => {
                 if let Some(b) = cur_blk.as_mut() {
                     b.insns.push(Insn {
@@ -488,6 +551,44 @@ impl SpvModule {
         self.decs.get(&id)
     }
 
+    fn is_depth_unchanged(&self) -> bool {
+        self.depth_unchanged_entries.contains(&self.entry_id)
+    }
+
+    fn is_frag_coord_var(&self, id: u32) -> bool {
+        self.global_by_id.get(&id).is_some_and(|&gi| {
+            self.globals[gi].sc == 1 && self.dec(id).is_some_and(|d| d.builtin == Some(15))
+        })
+    }
+
+    fn member_mat_layout(&self, struct_ty: u32, fi: u32) -> Option<MatLayout> {
+        let d = self.dec(struct_ty)?;
+        let row_major = d.member_row_major.contains(&fi);
+        let stride = d.member_matrix_stride.get(&fi).copied();
+        if row_major || stride.is_some() {
+            Some(MatLayout {
+                row_major,
+                stride: stride.unwrap_or(16),
+            })
+        } else {
+            None
+        }
+    }
+
+    fn mat_dims(&self, ty_id: u32) -> Option<(u32, u32)> {
+        let Some(Ty::Mat(ct, cols)) = self.types.get(&ty_id) else {
+            return None;
+        };
+        let Some(Ty::Vec(_, rows)) = self.types.get(ct) else {
+            return None;
+        };
+        Some((*cols, *rows))
+    }
+
+    fn is_non_square_mat(&self, ty_id: u32) -> bool {
+        self.mat_dims(ty_id).is_some_and(|(c, r)| c != r)
+    }
+
     fn const_u32(&self, id: u32) -> Option<u32> {
         match self.consts.get(&id)? {
             (_, ConstVal::Bits(v)) => Some(*v),
@@ -496,18 +597,31 @@ impl SpvModule {
     }
 
     fn type_size_bytes(&self, ty_id: u32) -> Result<u32> {
+        self.type_size_bytes_with_mat(ty_id, None)
+    }
+
+    fn type_size_bytes_with_mat(&self, ty_id: u32, mat_layout: Option<MatLayout>) -> Result<u32> {
         match self.types.get(&ty_id) {
-            Some(Ty::Scalar(ScalarTy::Int(32, _) | ScalarTy::Float(32))) => Ok(4),
+            Some(Ty::Scalar(ScalarTy::Int(32, _) | ScalarTy::Float(32) | ScalarTy::Bool)) => Ok(4),
             Some(Ty::Vec(_, n)) => Ok(4 * *n),
             Some(Ty::Mat(col, c)) => {
-                let cs = self.type_size_bytes(*col)?;
-                Ok(cs.next_multiple_of(16) * *c)
+                let rows = match self.types.get(col) {
+                    Some(Ty::Vec(_, r)) => *r,
+                    _ => return Err(error(1, "unsupported SPIR-V matrix column type")),
+                };
+                if let Some(ml) = mat_layout {
+                    let count = if ml.row_major { rows } else { *c };
+                    Ok(ml.stride.saturating_mul(count))
+                } else {
+                    let cs = self.type_size_bytes(*col)?;
+                    Ok(cs.next_multiple_of(16) * *c)
+                }
             }
             Some(Ty::Array { elem, len }) => {
-                let stride = self
-                    .dec(ty_id)
-                    .and_then(|d| d.array_stride)
-                    .unwrap_or(self.type_size_bytes(*elem)?.next_multiple_of(16));
+                let stride = self.dec(ty_id).and_then(|d| d.array_stride).unwrap_or(
+                    self.type_size_bytes_with_mat(*elem, mat_layout)?
+                        .next_multiple_of(16),
+                );
                 Ok(stride.saturating_mul(*len))
             }
             Some(Ty::Struct(fields)) => {
@@ -518,7 +632,8 @@ impl SpvModule {
                         .dec(ty_id)
                         .and_then(|d| d.member_offset.get(&(fi as u32)).copied())
                         .unwrap_or(cursor);
-                    let sz = self.type_size_bytes(ft)?;
+                    let ml = self.member_mat_layout(ty_id, fi as u32);
+                    let sz = self.type_size_bytes_with_mat(ft, ml)?;
                     end = end.max(off + sz);
                     cursor = off + sz;
                 }
@@ -528,7 +643,7 @@ impl SpvModule {
         }
     }
 
-    fn glsl_type(&self, ty_id: u32, structs: &mut BTreeMap<u32, String>) -> Result<String> {
+    fn glsl_type(&self, ty_id: u32, structs: &mut StructDecls) -> Result<String> {
         match self.types.get(&ty_id) {
             Some(Ty::Scalar(ScalarTy::Void)) => Ok("void".into()),
             Some(Ty::Scalar(ScalarTy::Bool)) => Ok("bool".into()),
@@ -553,20 +668,29 @@ impl SpvModule {
                 if rows == *cols {
                     Ok(format!("mat{cols}"))
                 } else {
-                    Ok(format!("mat{cols}x{rows}"))
+                    let name = format!("_M{cols}x{rows}");
+                    structs.mat_structs.entry((*cols, rows)).or_insert_with(|| {
+                        let mut body = format!("struct {name} {{\n");
+                        for c in 0..*cols {
+                            let _ = writeln!(body, "    vec{rows} _c{c};");
+                        }
+                        body.push_str("};\n");
+                        body
+                    });
+                    Ok(name)
                 }
             }
             Some(Ty::Struct(fields)) => {
                 let name = format!("_S{ty_id}");
-                if !structs.contains_key(&ty_id) {
-                    structs.insert(ty_id, String::new());
+                if !structs.user_structs.contains_key(&ty_id) {
+                    structs.user_structs.insert(ty_id, String::new());
                     let mut body = format!("struct {name} {{\n");
                     for (fi, &ft) in fields.iter().enumerate() {
                         let decl = self.glsl_var_decl(ft, &format!("_m{fi}"), structs)?;
                         let _ = writeln!(body, "    {decl};");
                     }
                     body.push_str("};\n");
-                    structs.insert(ty_id, body);
+                    structs.user_structs.insert(ty_id, body);
                 }
                 Ok(name)
             }
@@ -575,12 +699,7 @@ impl SpvModule {
         }
     }
 
-    fn glsl_var_decl(
-        &self,
-        ty_id: u32,
-        name: &str,
-        structs: &mut BTreeMap<u32, String>,
-    ) -> Result<String> {
+    fn glsl_var_decl(&self, ty_id: u32, name: &str, structs: &mut StructDecls) -> Result<String> {
         if let Some(Ty::Array { elem, len }) = self.types.get(&ty_id) {
             let base = self.glsl_type(*elem, structs)?;
             Ok(format!("{base} {name}[{len}]"))
@@ -590,7 +709,7 @@ impl SpvModule {
         }
     }
 
-    fn const_expr(&self, id: u32, structs: &mut BTreeMap<u32, String>) -> Result<String> {
+    fn const_expr(&self, id: u32, structs: &mut StructDecls) -> Result<String> {
         let (ty_id, val) = self
             .consts
             .get(&id)
@@ -620,7 +739,7 @@ impl SpvModule {
         }
     }
 
-    fn zero_expr(&self, ty_id: u32, structs: &mut BTreeMap<u32, String>) -> Result<String> {
+    fn zero_expr(&self, ty_id: u32, structs: &mut StructDecls) -> Result<String> {
         match self.types.get(&ty_id) {
             Some(Ty::Scalar(ScalarTy::Bool)) => Ok("false".into()),
             Some(Ty::Scalar(ScalarTy::Int(32, true))) => Ok("0".into()),
@@ -760,13 +879,27 @@ enum SampleSource {
 enum Addr {
     Input(InputAttachment),
     Expr(String, u32), // (lvalue expr, pointee_ty_id)
+    NonSquareDynCol {
+        base: String,
+        col_ty: u32,
+        cols: u32,
+        idx_expr: String,
+        lane: Option<(String, u32)>,
+    },
     Ubo {
         var_id: u32,
         pointee_ty: u32,
         base_bytes: u32,
         dyn_vec4: Vec<String>,
+        mat_layout: Option<MatLayout>,
+        vec_stride: u32,
     },
     ImageVar {
+        set: u32,
+        binding: u32,
+        kind: SamplerKind,
+    },
+    SampledImageVar {
         set: u32,
         binding: u32,
         kind: SamplerKind,
@@ -775,7 +908,7 @@ enum Addr {
         set: u32,
         binding: u32,
     },
-    PerVertex,
+    PerVertex(u32),
 }
 
 #[derive(Clone, Debug)]
@@ -788,6 +921,8 @@ enum Val {
         ty_id: u32,
         base_bytes: u32,
         dyn_vec4: Vec<String>,
+        mat_layout: Option<MatLayout>,
+        vec_stride: u32,
     },
     Addr(Addr),
     Sampled {
@@ -810,10 +945,11 @@ enum Val {
 
 struct Emitter<'a> {
     m: &'a SpvModule,
-    structs: BTreeMap<u32, String>,
+    structs: StructDecls,
     ubo_plans: BTreeMap<u32, UboPlan>, // global var_id -> plan
     samplers: Vec<SpirvSampler>,
     sampler_map: HashMap<(u32, u32, SampleSource, u8), usize>,
+    tex_sizes: BTreeSet<(u32, u32)>,
     next_call_id: u32,
     next_tmp: u32,
     body: String,
@@ -853,6 +989,7 @@ impl<'a> Emitter<'a> {
                 let bytes = m.type_size_bytes(g.pointee)?;
                 let total_vec4 = bytes.div_ceil(16).max(1);
                 let mut inner = g.pointee;
+                let mut inner_mat_layout: Option<MatLayout> = None;
                 while let Some(Ty::Struct(fields)) = m.types.get(&inner)
                     && fields.len() == 1
                     && m.dec(inner)
@@ -860,11 +997,15 @@ impl<'a> Emitter<'a> {
                         .unwrap_or(0)
                         == 0
                 {
+                    if let Some(ml) = m.member_mat_layout(inner, 0) {
+                        inner_mat_layout = Some(ml);
+                    }
                     inner = fields[0];
                 }
                 let mat_array = if let Some(&Ty::Array { elem, len }) = m.types.get(&inner)
                     && let Some(&Ty::Mat(ct, cols)) = m.types.get(&elem)
                     && cols == 4
+                    && !inner_mat_layout.is_some_and(|ml| ml.row_major || ml.stride != 16)
                     && matches!(m.types.get(&ct), Some(&Ty::Vec(et, 4)) if matches!(m.types.get(&et), Some(Ty::Scalar(ScalarTy::Float(32)))))
                     && m.dec(inner).and_then(|dd| dd.array_stride).unwrap_or(64) == 64
                 {
@@ -893,7 +1034,7 @@ impl<'a> Emitter<'a> {
             }
             for b in &f.blocks {
                 for ins in &b.insns {
-                    if ins.op == 65 && ins.words.len() >= 3 {
+                    if matches!(ins.op, 65 | 66) && ins.words.len() >= 3 {
                         let base = ins.words[2];
                         if let Some(&ubo_id) = ptr_to_ubo.get(&base) {
                             ptr_to_ubo.insert(ins.words[1], ubo_id);
@@ -914,10 +1055,11 @@ impl<'a> Emitter<'a> {
         }
         Ok(Self {
             m,
-            structs: BTreeMap::new(),
+            structs: StructDecls::default(),
             ubo_plans,
             samplers: Vec::new(),
             sampler_map: HashMap::new(),
+            tex_sizes: BTreeSet::new(),
             next_call_id: 0,
             next_tmp: 0,
             body: String::new(),
@@ -987,6 +1129,8 @@ impl<'a> Emitter<'a> {
         ty_id: u32,
         base_bytes: u32,
         dyn_vec4: &[String],
+        mat_layout: Option<MatLayout>,
+        vec_stride: u32,
     ) -> Result<String> {
         let ty = self
             .m
@@ -1008,8 +1152,24 @@ impl<'a> Emitter<'a> {
                 })
             }
             Ty::Vec(et, n) => {
-                let v4 = self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4);
                 let start = ((base_bytes % 16) / 4) as usize;
+                let contiguous_in_vec4 = vec_stride == 4 && start + n as usize <= 4;
+                if !contiguous_in_vec4 {
+                    let mut comps = Vec::with_capacity(n as usize);
+                    for k in 0..n {
+                        comps.push(self.load_ubo(
+                            var_id,
+                            et,
+                            base_bytes + k * vec_stride,
+                            dyn_vec4,
+                            None,
+                            4,
+                        )?);
+                    }
+                    let vt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    return Ok(format!("{vt}({})", comps.join(", ")));
+                }
+                let v4 = self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4);
                 let swiz: String = (start..start + n as usize).map(|k| COMP_CHARS[k]).collect();
                 let raw = if start == 0 && n == 4 {
                     v4
@@ -1048,9 +1208,14 @@ impl<'a> Emitter<'a> {
                 })
             }
             Ty::Mat(ct, cols) => {
+                let row_major = mat_layout.is_some_and(|ml| ml.row_major);
+                let stride = mat_layout.map_or(16, |ml| ml.stride);
                 if let Some(plan) = self.ubo_plans.get(&var_id)
                     && plan.mat_array.is_some()
+                    && !row_major
+                    && stride == 16
                     && cols == 4
+                    && !self.m.is_non_square_mat(ty_id)
                     && base_bytes.is_multiple_of(64)
                 {
                     let (set, binding) = (plan.set, plan.binding);
@@ -1076,7 +1241,25 @@ impl<'a> Emitter<'a> {
                 }
                 let mut parts = Vec::with_capacity(cols as usize);
                 for c in 0..cols {
-                    parts.push(self.load_ubo(var_id, ct, base_bytes + c * 16, dyn_vec4)?);
+                    if row_major {
+                        parts.push(self.load_ubo(
+                            var_id,
+                            ct,
+                            base_bytes + c * 4,
+                            dyn_vec4,
+                            None,
+                            stride,
+                        )?);
+                    } else {
+                        parts.push(self.load_ubo(
+                            var_id,
+                            ct,
+                            base_bytes + c * stride,
+                            dyn_vec4,
+                            None,
+                            4,
+                        )?);
+                    }
                 }
                 let mt = self.m.glsl_type(ty_id, &mut self.structs)?;
                 Ok(format!("{mt}({})", parts.join(", ")))
@@ -1089,7 +1272,8 @@ impl<'a> Emitter<'a> {
                         .dec(ty_id)
                         .and_then(|d| d.member_offset.get(&(fi as u32)).copied())
                         .unwrap_or(0);
-                    parts.push(self.load_ubo(var_id, ft, base_bytes + off, dyn_vec4)?);
+                    let ml = self.m.member_mat_layout(ty_id, fi as u32);
+                    parts.push(self.load_ubo(var_id, ft, base_bytes + off, dyn_vec4, ml, 4)?);
                 }
                 let st = self.m.glsl_type(ty_id, &mut self.structs)?;
                 Ok(format!("{st}({})", parts.join(", ")))
@@ -1125,6 +1309,11 @@ impl<'a> Emitter<'a> {
                         binding: d.binding.unwrap_or(0),
                         kind: self.m.image_kind(g.pointee)?,
                     },
+                    Some(Ty::SampledImage(img_ty)) => Addr::SampledImageVar {
+                        set: d.set.unwrap_or(0),
+                        binding: d.binding.unwrap_or(0),
+                        kind: self.m.image_kind(*img_ty)?,
+                    },
                     Some(Ty::Sampler) => Addr::SamplerVar {
                         set: d.set.unwrap_or(0),
                         binding: d.binding.unwrap_or(0),
@@ -1136,6 +1325,7 @@ impl<'a> Emitter<'a> {
                         let unsigned = self.m.is_int_or_ivec(g.pointee) == Some(false);
                         let name: String = match bi {
                             15 => "gl_FragCoord".into(),
+                            16 => "gl_PointCoord".into(),
                             42 if unsigned => "uint(gl_VertexID)".into(),
                             42 => "gl_VertexID".into(),
                             43 if unsigned => "uint(gl_InstanceID)".into(),
@@ -1144,7 +1334,7 @@ impl<'a> Emitter<'a> {
                         };
                         Addr::Expr(name, g.pointee)
                     } else if self.m.is_per_vertex(g.pointee) {
-                        Addr::PerVertex
+                        Addr::PerVertex(g.pointee)
                     } else {
                         let loc = d.location.unwrap_or(0);
                         let name = match self.m.stage {
@@ -1159,12 +1349,18 @@ impl<'a> Emitter<'a> {
                     pointee_ty: g.pointee,
                     base_bytes: 0,
                     dyn_vec4: Vec::new(),
+                    mat_layout: None,
+                    vec_stride: 4,
                 },
                 3 => {
                     if d.builtin == Some(0) {
                         Addr::Expr("_pos".into(), g.pointee)
+                    } else if d.builtin == Some(1) {
+                        Addr::Expr("gl_PointSize".into(), g.pointee)
+                    } else if d.builtin == Some(22) {
+                        Addr::Expr("gl_FragDepth".into(), g.pointee)
                     } else if self.m.is_per_vertex(g.pointee) {
-                        Addr::PerVertex
+                        Addr::PerVertex(g.pointee)
                     } else {
                         let loc = d.location.unwrap_or(0);
                         let name = match self.m.stage {
@@ -1192,8 +1388,11 @@ impl<'a> Emitter<'a> {
                 ty_id,
                 base_bytes,
                 dyn_vec4,
+                mat_layout,
+                vec_stride,
             } => {
-                let e = self.load_ubo(var_id, ty_id, base_bytes, &dyn_vec4)?;
+                let e =
+                    self.load_ubo(var_id, ty_id, base_bytes, &dyn_vec4, mat_layout, vec_stride)?;
                 Ok((e, ty_id))
             }
             _ => Err(error(1, "expected value expression for SPIR-V id")),
@@ -1281,6 +1480,28 @@ impl<'a> Emitter<'a> {
             }
             env.insert(lid, Val::Addr(Addr::Expr(name, pointee)));
         }
+        let mut phi_edges: PhiEdgeMap = HashMap::new();
+        for b in &f.blocks {
+            for ins in &b.insns {
+                if ins.op == 245 && ins.words.len() >= 4 && ins.words.len().is_multiple_of(2) {
+                    let (ty_id, res_id) = (ins.words[0], ins.words[1]);
+                    let name = format!("_phi{call_id}_{res_id}");
+                    let decl = self.m.glsl_var_decl(ty_id, &name, &mut self.structs)?;
+                    if in_loop {
+                        let _ = writeln!(self.local_decls, "    {decl};");
+                    } else {
+                        let _ = writeln!(self.body, "{indent}{decl};");
+                    }
+                    env.insert(res_id, Val::Expr(name.clone(), ty_id));
+                    for &[val_id, pred_lbl] in ins.words[2..].as_chunks::<2>().0 {
+                        let list = phi_edges.entry((pred_lbl, b.label)).or_default();
+                        if !list.iter().any(|(n, _, _)| n == &name) {
+                            list.push((name.clone(), ty_id, val_id));
+                        }
+                    }
+                }
+            }
+        }
         let is_entry = func_id == self.m.entry_id;
         let ret_flag = if !is_entry && f.ret_count > 1 {
             let rf = format!("_rf{call_id}");
@@ -1293,12 +1514,220 @@ impl<'a> Emitter<'a> {
             f,
             call_id,
             env,
+            phi_edges,
             ret_slot,
             ret_flag,
             loop_stack: Vec::new(),
+            frag_coord_ids: HashSet::new(),
+            frag_coord_z_ptrs: HashSet::new(),
+            frag_coord_z_ids: HashSet::new(),
         };
         self.emit_region(&mut ctx, f.entry_label, None, indent)?;
         Ok(())
+    }
+
+    fn emit_phi_edge(&mut self, ctx: &Ctx<'a>, pred: u32, succ: u32, indent: &str) -> Result<()> {
+        let Some(entries) = ctx.phi_edges.get(&(pred, succ)) else {
+            return Ok(());
+        };
+        let mut resolved: Vec<(&str, u32, String)> = Vec::with_capacity(entries.len());
+        for (var_name, ty_id, val_id) in entries {
+            let (expr, _) = self.val_expr(*val_id, &ctx.env)?;
+            if expr != *var_name {
+                resolved.push((var_name.as_str(), *ty_id, expr));
+            }
+        }
+        if resolved.is_empty() {
+            return Ok(());
+        }
+        let mut has_conflict = false;
+        for i in 1..resolved.len() {
+            let rhs = &resolved[i].2;
+            if resolved[..i]
+                .iter()
+                .any(|(lhs, _, _)| expr_mentions_ident(rhs, lhs))
+            {
+                has_conflict = true;
+                break;
+            }
+        }
+        if !has_conflict {
+            for (lhs, _, rhs) in resolved {
+                let _ = writeln!(self.body, "{indent}{lhs} = {rhs};");
+            }
+        } else {
+            let _ = writeln!(self.body, "{indent}{{");
+            let inner = format!("{indent}    ");
+            let mut tmps = Vec::with_capacity(resolved.len());
+            for (lhs, ty_id, rhs) in resolved {
+                let t = self.fresh_tmp("pt");
+                let decl = self.m.glsl_var_decl(ty_id, &t, &mut self.structs)?;
+                let _ = writeln!(self.body, "{inner}{decl} = {rhs};");
+                tmps.push((lhs, t));
+            }
+            for (lhs, t) in tmps {
+                let _ = writeln!(self.body, "{inner}{lhs} = {t};");
+            }
+            let _ = writeln!(self.body, "{indent}}}");
+        }
+        Ok(())
+    }
+
+    fn emit_continue_block(
+        &mut self,
+        ctx: &mut Ctx<'a>,
+        l_cont: u32,
+        header_lbl: u32,
+        l_merge: u32,
+        is_tail: bool,
+        indent: &str,
+    ) -> Result<()> {
+        if l_cont == header_lbl {
+            if !is_tail {
+                let _ = writeln!(self.body, "{indent}continue;");
+            }
+            return Ok(());
+        }
+        if let Some(&cidx) = ctx.f.block_idx.get(&l_cont) {
+            let cblk = &ctx.f.blocks[cidx];
+            self.emit_block_insns(ctx, cblk, indent)?;
+            match cblk.term {
+                Term::Branch(next) => {
+                    self.emit_phi_edge(ctx, l_cont, next, indent)?;
+                    if !is_tail {
+                        let _ = writeln!(self.body, "{indent}continue;");
+                    }
+                }
+                Term::BranchCond(cid, t_lbl, f_lbl)
+                    if (t_lbl == header_lbl && f_lbl == l_merge)
+                        || (f_lbl == header_lbl && t_lbl == l_merge) =>
+                {
+                    let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
+                    let inner = format!("{indent}    ");
+                    if t_lbl == header_lbl {
+                        let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
+                        self.emit_phi_edge(ctx, l_cont, header_lbl, &inner)?;
+                        if !is_tail {
+                            let _ = writeln!(self.body, "{inner}continue;");
+                        }
+                        let _ = writeln!(self.body, "{indent}}} else {{");
+                        self.emit_phi_edge(ctx, l_cont, l_merge, &inner)?;
+                        let _ = writeln!(self.body, "{inner}break;");
+                        let _ = writeln!(self.body, "{indent}}}");
+                    } else {
+                        let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
+                        self.emit_phi_edge(ctx, l_cont, l_merge, &inner)?;
+                        let _ = writeln!(self.body, "{inner}break;");
+                        let _ = writeln!(self.body, "{indent}}} else {{");
+                        self.emit_phi_edge(ctx, l_cont, header_lbl, &inner)?;
+                        if !is_tail {
+                            let _ = writeln!(self.body, "{inner}continue;");
+                        }
+                        let _ = writeln!(self.body, "{indent}}}");
+                    }
+                }
+                _ => {
+                    self.emit_phi_edge(ctx, l_cont, header_lbl, indent)?;
+                    if !is_tail {
+                        let _ = writeln!(self.body, "{indent}continue;");
+                    }
+                }
+            }
+        } else if !is_tail {
+            let _ = writeln!(self.body, "{indent}continue;");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_switch(
+        &mut self,
+        ctx: &mut Ctx<'a>,
+        blk: &Block,
+        selector: u32,
+        default: u32,
+        targets: &[(u32, u32)],
+        stop: Option<u32>,
+        in_loop_body: bool,
+        indent: &str,
+    ) -> Result<Option<u32>> {
+        let (sel_e, sel_ty) = self.val_expr(selector, &ctx.env)?;
+        let unsigned = self.m.is_int_or_ivec(sel_ty) == Some(false);
+        let l_merge = blk.merge_sel;
+        let branch_stop = l_merge.or(stop);
+
+        // Group case literals pointing to the same target label, letting targets
+        // identical to `default` fall through to the `else` branch.
+        let mut groups: Vec<(u32, Vec<u32>)> = Vec::new();
+        for &(lit, tgt) in targets {
+            if tgt == default {
+                continue;
+            }
+            if let Some(g) = groups.iter_mut().find(|(t, _)| *t == tgt) {
+                if !g.1.contains(&lit) {
+                    g.1.push(lit);
+                }
+            } else {
+                groups.push((tgt, vec![lit]));
+            }
+        }
+
+        let inner = format!("{indent}    ");
+        if groups.is_empty() {
+            self.emit_phi_edge(ctx, blk.label, default, indent)?;
+            if Some(default) != branch_stop {
+                self.emit_region(ctx, default, branch_stop, indent)?;
+            }
+        } else {
+            for (gi, (tgt, lits)) in groups.iter().enumerate() {
+                let cond = lits
+                    .iter()
+                    .map(|&lit| {
+                        let ls = if unsigned {
+                            format!("{lit}u")
+                        } else {
+                            fmt_i32(lit as i32)
+                        };
+                        format!("({sel_e} == {ls})")
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                if gi == 0 {
+                    let _ = writeln!(self.body, "{indent}if ({cond}) {{");
+                } else {
+                    let _ = writeln!(self.body, "{indent}}} else if ({cond}) {{");
+                }
+                self.emit_phi_edge(ctx, blk.label, *tgt, &inner)?;
+                if Some(*tgt) != branch_stop {
+                    self.emit_region(ctx, *tgt, branch_stop, &inner)?;
+                }
+            }
+            let emit_default = Some(default) != branch_stop || ctx.has_phi_edge(blk.label, default);
+            if emit_default {
+                let _ = writeln!(self.body, "{indent}}} else {{");
+                self.emit_phi_edge(ctx, blk.label, default, &inner)?;
+                if Some(default) != branch_stop {
+                    self.emit_region(ctx, default, branch_stop, &inner)?;
+                }
+            }
+            let _ = writeln!(self.body, "{indent}}}");
+        }
+
+        if let Some(m_lbl) = l_merge {
+            if !in_loop_body
+                && let Some(rf) = ctx.ret_flag.clone()
+                && Some(m_lbl) != stop
+            {
+                let _ = writeln!(self.body, "{indent}if (!{rf}) {{");
+                let guard_in = format!("{indent}    ");
+                self.emit_region(ctx, m_lbl, stop, &guard_in)?;
+                let _ = writeln!(self.body, "{indent}}}");
+                return Ok(None);
+            }
+            Ok(Some(m_lbl))
+        } else {
+            Ok(None)
+        }
     }
 
     fn emit_region(
@@ -1314,18 +1743,13 @@ impl<'a> Emitter<'a> {
             if steps > 4096 {
                 return Err(error(1, "SPIR-V CFG region limit exceeded"));
             }
-            if let Some(&(l_merge, l_cont)) = ctx.loop_stack.last() {
+            if let Some(&(l_head, l_merge, l_cont)) = ctx.loop_stack.last() {
                 if label == l_merge {
                     let _ = writeln!(self.body, "{indent}break;");
                     return Ok(());
                 }
                 if label == l_cont {
-                    // Emit continue block instructions inline before `continue;`.
-                    if let Some(&cidx) = ctx.f.block_idx.get(&l_cont) {
-                        let cblk = &ctx.f.blocks[cidx];
-                        self.emit_block_insns(ctx, cblk, indent)?;
-                    }
-                    let _ = writeln!(self.body, "{indent}continue;");
+                    self.emit_continue_block(ctx, l_cont, l_head, l_merge, false, indent)?;
                     return Ok(());
                 }
             }
@@ -1338,31 +1762,86 @@ impl<'a> Emitter<'a> {
 
             // Structured loop header.
             if let Some((l_merge, l_cont)) = blk.merge_loop {
-                self.emit_block_insns(ctx, blk, indent)?;
-                let body_lbl = match blk.term {
-                    Term::Branch(t) => t,
-                    _ => return Err(error(1, "expected OpBranch after OpLoopMerge")),
-                };
-                // Check if body starts with `SelMerge [after]; BrCond [exit_cond, brk(Br merge), after]`
-                // where `brk` only branches to `l_merge` and `body` has no side effects.
+                let has_non_phi = blk.insns.iter().any(|ins| ins.op != 245);
                 let mut while_cond: Option<String> = None;
-                let mut start_body = body_lbl;
-                if let Some(&bi) = ctx.f.block_idx.get(&body_lbl) {
-                    let bblk = &ctx.f.blocks[bi];
-                    let pure = bblk.insns.iter().all(|ins| {
-                        !matches!(ins.op, 57 | 62 | 87 | 88 | 89 | 95 | 207 | 208 | 209 | 252)
-                    });
-                    if pure
-                        && let Some(after) = bblk.merge_sel
-                        && let Term::BranchCond(cid, t_lbl, f_lbl) = bblk.term
-                        && f_lbl == after
-                        && self.is_empty_jump_to(ctx.f, t_lbl, l_merge)
-                        && let Some(cond_str) = self.try_emit_pure_neg_cond(ctx, bblk, cid)?
-                    {
-                        while_cond = Some(cond_str);
-                        start_body = after;
+                let mut start_body: u32;
+                let mut emit_header_in_loop = false;
+                let mut cond_check_block: Option<u32> = None;
+
+                match blk.term {
+                    Term::Branch(body_lbl) => {
+                        start_body = body_lbl;
+                        if !has_non_phi && !ctx.has_phi_edge(blk.label, body_lbl) {
+                            if let Some(&bi) = ctx.f.block_idx.get(&body_lbl) {
+                                let bblk = &ctx.f.blocks[bi];
+                                let pure = is_pure_cond_block(bblk);
+                                if pure
+                                    && let Some(after) = bblk.merge_sel
+                                    && let Term::BranchCond(cid, t_lbl, f_lbl) = bblk.term
+                                {
+                                    if f_lbl == after
+                                        && !ctx.has_phi_edge(body_lbl, t_lbl)
+                                        && !ctx.has_phi_edge(body_lbl, after)
+                                        && cond_block_results_only_local(ctx.f, bblk)
+                                        && self.is_empty_jump_to(ctx, t_lbl, l_merge)
+                                        && let Some(cond_str) =
+                                            self.try_emit_pure_cond(ctx, bblk, cid, true)?
+                                    {
+                                        while_cond = Some(cond_str);
+                                        start_body = after;
+                                        cond_check_block = Some(body_lbl);
+                                    } else if t_lbl == after
+                                        && !ctx.has_phi_edge(body_lbl, f_lbl)
+                                        && !ctx.has_phi_edge(body_lbl, after)
+                                        && cond_block_results_only_local(ctx.f, bblk)
+                                        && self.is_empty_jump_to(ctx, f_lbl, l_merge)
+                                        && let Some(cond_str) =
+                                            self.try_emit_pure_cond(ctx, bblk, cid, false)?
+                                    {
+                                        while_cond = Some(cond_str);
+                                        start_body = after;
+                                        cond_check_block = Some(body_lbl);
+                                    }
+                                } else if pure
+                                    && bblk.merge_sel.is_none()
+                                    && let Term::BranchCond(cid, t_lbl, f_lbl) = bblk.term
+                                    && (t_lbl == l_merge || f_lbl == l_merge)
+                                    && !ctx.has_phi_edge(body_lbl, t_lbl)
+                                    && !ctx.has_phi_edge(body_lbl, f_lbl)
+                                    && cond_block_results_only_local(ctx.f, bblk)
+                                {
+                                    let negate = t_lbl == l_merge;
+                                    if let Some(cond_str) =
+                                        self.try_emit_pure_cond(ctx, bblk, cid, negate)?
+                                    {
+                                        while_cond = Some(cond_str);
+                                        start_body = if negate { f_lbl } else { t_lbl };
+                                        cond_check_block = Some(body_lbl);
+                                    }
+                                }
+                            }
+                        } else {
+                            emit_header_in_loop = true;
+                        }
                     }
+                    Term::BranchCond(cid, t_lbl, f_lbl) if t_lbl == l_merge || f_lbl == l_merge => {
+                        let negate = t_lbl == l_merge;
+                        start_body = if negate { f_lbl } else { t_lbl };
+                        if is_pure_cond_block(blk)
+                            && !ctx.has_phi_edge(blk.label, l_merge)
+                            && !ctx.has_phi_edge(blk.label, start_body)
+                            && cond_block_results_only_local(ctx.f, blk)
+                            && let Some(cond_str) =
+                                self.try_emit_pure_cond(ctx, blk, cid, negate)?
+                        {
+                            while_cond = Some(cond_str);
+                        } else {
+                            emit_header_in_loop = true;
+                        }
+                    }
+                    _ => return Err(error(1, "unsupported terminator after OpLoopMerge")),
                 }
+
                 let cond_text = while_cond.unwrap_or_else(|| "true".to_string());
                 let _ = writeln!(self.body, "{indent}while ({cond_text}) {{");
                 let inner = format!("{indent}    ");
@@ -1376,18 +1855,26 @@ impl<'a> Emitter<'a> {
                     }
                     if let Some(&idx) = ctx.f.block_idx.get(&bl) {
                         let b = &ctx.f.blocks[idx];
-                        match b.term {
-                            Term::Branch(t) => work.push(t),
+                        match &b.term {
+                            Term::Branch(t) => work.push(*t),
                             Term::BranchCond(_, t, f) => {
-                                work.push(t);
-                                work.push(f);
+                                work.push(*t);
+                                work.push(*f);
+                            }
+                            Term::Switch {
+                                default, targets, ..
+                            } => {
+                                work.push(*default);
+                                for &(_, t) in targets {
+                                    work.push(t);
+                                }
                             }
                             _ => {}
                         }
                     }
                 }
                 let mut sunk: Vec<(u32, Val)> = Vec::new();
-                if ctx.loop_stack.is_empty() && blk.merge_loop.is_some() {
+                if ctx.loop_stack.is_empty() && !emit_header_in_loop {
                     for &(pointee, lid, _) in &ctx.f.locals {
                         if matches!(self.m.types.get(&pointee), Some(Ty::Array { .. })) {
                             continue;
@@ -1400,13 +1887,14 @@ impl<'a> Emitter<'a> {
                             continue;
                         }
                         let used_in_cond = blk.insns.iter().any(|ins| ins.words.contains(&lid))
-                            || (start_body != body_lbl
-                                && ctx.f.block_idx.get(&body_lbl).is_some_and(|&bi| {
+                            || cond_check_block.is_some_and(|cb| {
+                                ctx.f.block_idx.get(&cb).is_some_and(|&bi| {
                                     ctx.f.blocks[bi]
                                         .insns
                                         .iter()
                                         .any(|ins| ins.words.contains(&lid))
-                                }));
+                                })
+                            });
                         if used_in_cond {
                             continue;
                         }
@@ -1445,14 +1933,33 @@ impl<'a> Emitter<'a> {
                         }
                     }
                 }
-                ctx.loop_stack.push((l_merge, l_cont));
+                ctx.loop_stack.push((blk.label, l_merge, l_cont));
+                if emit_header_in_loop {
+                    self.emit_block_insns(ctx, blk, &inner)?;
+                    match blk.term {
+                        Term::Branch(body_lbl) => {
+                            self.emit_phi_edge(ctx, blk.label, body_lbl, &inner)?;
+                        }
+                        Term::BranchCond(cid, t_lbl, _f_lbl) => {
+                            let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
+                            let br_in = format!("{inner}    ");
+                            if t_lbl == l_merge {
+                                let _ = writeln!(self.body, "{inner}if ({cond_e}) {{");
+                            } else {
+                                let _ = writeln!(self.body, "{inner}if (!({cond_e})) {{");
+                            }
+                            self.emit_phi_edge(ctx, blk.label, l_merge, &br_in)?;
+                            let _ = writeln!(self.body, "{br_in}break;");
+                            let _ = writeln!(self.body, "{inner}}}");
+                            self.emit_phi_edge(ctx, blk.label, start_body, &inner)?;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
                 self.emit_loop_body(ctx, start_body, l_cont, &inner)?;
                 ctx.loop_stack.pop();
                 // Emit continue block at loop tail.
-                if let Some(&cidx) = ctx.f.block_idx.get(&l_cont) {
-                    let cblk = &ctx.f.blocks[cidx];
-                    self.emit_block_insns(ctx, cblk, &inner)?;
-                }
+                self.emit_continue_block(ctx, l_cont, blk.label, l_merge, true, &inner)?;
                 for (lid, prev) in sunk {
                     ctx.env.insert(lid, prev);
                 }
@@ -1464,17 +1971,24 @@ impl<'a> Emitter<'a> {
             // Emit normal block instructions.
             self.emit_block_insns(ctx, blk, indent)?;
 
-            // Structured selection merge.
+            // Structured selection merge (BranchCond).
             if let Some(l_merge) = blk.merge_sel
                 && let Term::BranchCond(cid, t_lbl, f_lbl) = blk.term
             {
                 let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
                 let inner = format!("{indent}    ");
+                let has_f_phi = ctx.has_phi_edge(blk.label, f_lbl);
                 let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                self.emit_region(ctx, t_lbl, Some(l_merge), &inner)?;
-                if f_lbl != l_merge {
+                self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
+                if t_lbl != l_merge {
+                    self.emit_region(ctx, t_lbl, Some(l_merge), &inner)?;
+                }
+                if f_lbl != l_merge || has_f_phi {
                     let _ = writeln!(self.body, "{indent}}} else {{");
-                    self.emit_region(ctx, f_lbl, Some(l_merge), &inner)?;
+                    self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
+                    if f_lbl != l_merge {
+                        self.emit_region(ctx, f_lbl, Some(l_merge), &inner)?;
+                    }
                 }
                 let _ = writeln!(self.body, "{indent}}}");
                 if let Some(rf) = ctx.ret_flag.clone()
@@ -1490,18 +2004,40 @@ impl<'a> Emitter<'a> {
                 continue;
             }
 
-            match blk.term {
+            match &blk.term {
                 Term::Branch(next) => {
+                    let next = *next;
+                    self.emit_phi_edge(ctx, blk.label, next, indent)?;
                     label = next;
                 }
                 Term::BranchCond(cid, t_lbl, f_lbl) => {
+                    let (cid, t_lbl, f_lbl) = (*cid, *t_lbl, *f_lbl);
                     let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
                     let inner = format!("{indent}    ");
                     let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                    self.emit_region(ctx, t_lbl, stop, &inner)?;
+                    self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
+                    if Some(t_lbl) != stop {
+                        self.emit_region(ctx, t_lbl, stop, &inner)?;
+                    }
                     let _ = writeln!(self.body, "{indent}}} else {{");
-                    self.emit_region(ctx, f_lbl, stop, &inner)?;
+                    self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
+                    if Some(f_lbl) != stop {
+                        self.emit_region(ctx, f_lbl, stop, &inner)?;
+                    }
                     let _ = writeln!(self.body, "{indent}}}");
+                    return Ok(());
+                }
+                Term::Switch {
+                    selector,
+                    default,
+                    targets,
+                } => {
+                    if let Some(next_lbl) = self
+                        .emit_switch(ctx, blk, *selector, *default, targets, stop, false, indent)?
+                    {
+                        label = next_lbl;
+                        continue;
+                    }
                     return Ok(());
                 }
                 Term::Kill => {
@@ -1515,7 +2051,7 @@ impl<'a> Emitter<'a> {
                     return Ok(());
                 }
                 Term::ReturnVal(vid) => {
-                    let (ve, _) = self.val_expr(vid, &ctx.env)?;
+                    let (ve, _) = self.val_expr(*vid, &ctx.env)?;
                     if let Some(slot) = &ctx.ret_slot {
                         let _ = writeln!(self.body, "{indent}{slot} = {ve};");
                     }
@@ -1545,9 +2081,8 @@ impl<'a> Emitter<'a> {
             if steps > 4096 {
                 return Err(error(1, "SPIR-V loop body limit exceeded"));
             }
-            if let Some(&(l_merge, _)) = ctx.loop_stack.last()
-                && label == l_merge
-            {
+            let l_merge_cur = ctx.loop_stack.last().map(|&(_, m, _)| m);
+            if Some(label) == l_merge_cur {
                 let _ = writeln!(self.body, "{indent}break;");
                 return Ok(());
             }
@@ -1567,18 +2102,82 @@ impl<'a> Emitter<'a> {
             {
                 let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
                 let inner = format!("{indent}    ");
+                let has_f_phi = ctx.has_phi_edge(blk.label, f_lbl);
                 let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
-                self.emit_region(ctx, t_lbl, Some(l_merge), &inner)?;
-                if f_lbl != l_merge {
+                self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
+                if t_lbl != l_merge {
+                    self.emit_region(ctx, t_lbl, Some(l_merge), &inner)?;
+                }
+                if f_lbl != l_merge || has_f_phi {
                     let _ = writeln!(self.body, "{indent}}} else {{");
-                    self.emit_region(ctx, f_lbl, Some(l_merge), &inner)?;
+                    self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
+                    if f_lbl != l_merge {
+                        self.emit_region(ctx, f_lbl, Some(l_merge), &inner)?;
+                    }
                 }
                 let _ = writeln!(self.body, "{indent}}}");
                 label = l_merge;
                 continue;
             }
-            match blk.term {
-                Term::Branch(next) => label = next,
+            match &blk.term {
+                Term::Branch(next) => {
+                    let next = *next;
+                    self.emit_phi_edge(ctx, blk.label, next, indent)?;
+                    label = next;
+                }
+                Term::BranchCond(cid, t_lbl, f_lbl) => {
+                    let (cid, t_lbl, f_lbl) = (*cid, *t_lbl, *f_lbl);
+                    let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
+                    let inner = format!("{indent}    ");
+                    if Some(t_lbl) == l_merge_cur {
+                        let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
+                        self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
+                        let _ = writeln!(self.body, "{inner}break;");
+                        let _ = writeln!(self.body, "{indent}}}");
+                        self.emit_phi_edge(ctx, blk.label, f_lbl, indent)?;
+                        label = f_lbl;
+                    } else if Some(f_lbl) == l_merge_cur {
+                        let _ = writeln!(self.body, "{indent}if (!({cond_e})) {{");
+                        self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
+                        let _ = writeln!(self.body, "{inner}break;");
+                        let _ = writeln!(self.body, "{indent}}}");
+                        self.emit_phi_edge(ctx, blk.label, t_lbl, indent)?;
+                        label = t_lbl;
+                    } else {
+                        let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
+                        self.emit_phi_edge(ctx, blk.label, t_lbl, &inner)?;
+                        if t_lbl != l_cont {
+                            self.emit_region(ctx, t_lbl, Some(l_cont), &inner)?;
+                        }
+                        let _ = writeln!(self.body, "{indent}}} else {{");
+                        self.emit_phi_edge(ctx, blk.label, f_lbl, &inner)?;
+                        if f_lbl != l_cont {
+                            self.emit_region(ctx, f_lbl, Some(l_cont), &inner)?;
+                        }
+                        let _ = writeln!(self.body, "{indent}}}");
+                        return Ok(());
+                    }
+                }
+                Term::Switch {
+                    selector,
+                    default,
+                    targets,
+                } => {
+                    if let Some(next_lbl) = self.emit_switch(
+                        ctx,
+                        blk,
+                        *selector,
+                        *default,
+                        targets,
+                        Some(l_cont),
+                        true,
+                        indent,
+                    )? {
+                        label = next_lbl;
+                        continue;
+                    }
+                    return Ok(());
+                }
                 Term::Kill => {
                     let _ = writeln!(self.body, "{indent}discard;");
                     return Ok(());
@@ -1591,7 +2190,7 @@ impl<'a> Emitter<'a> {
                     return Ok(());
                 }
                 Term::ReturnVal(vid) => {
-                    let (ve, _) = self.val_expr(vid, &ctx.env)?;
+                    let (ve, _) = self.val_expr(*vid, &ctx.env)?;
                     if let Some(slot) = &ctx.ret_slot {
                         let _ = writeln!(self.body, "{indent}{slot} = {ve};");
                     }
@@ -1601,41 +2200,47 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(self.body, "{indent}break;");
                     return Ok(());
                 }
-                _ => return Err(error(1, "unstructured branch inside SPIR-V loop")),
+                Term::Unreachable => return Ok(()),
             }
         }
         Ok(())
     }
 
-    fn is_empty_jump_to(&self, f: &Function, mut label: u32, target: u32) -> bool {
+    fn is_empty_jump_to(&self, ctx: &Ctx<'a>, mut label: u32, target: u32) -> bool {
         for _ in 0..8 {
             if label == target {
                 return true;
             }
-            let Some(&bi) = f.block_idx.get(&label) else {
+            let Some(&bi) = ctx.f.block_idx.get(&label) else {
                 return false;
             };
-            let b = &f.blocks[bi];
+            let b = &ctx.f.blocks[bi];
             if !b.insns.is_empty() || b.merge_sel.is_some() || b.merge_loop.is_some() {
                 return false;
             }
             match b.term {
-                Term::Branch(next) => label = next,
+                Term::Branch(next) => {
+                    if ctx.has_phi_edge(label, next) {
+                        return false;
+                    }
+                    label = next;
+                }
                 _ => return false,
             }
         }
         false
     }
 
-    fn try_emit_pure_neg_cond(
+    fn try_emit_pure_cond(
         &mut self,
         ctx: &Ctx<'a>,
         blk: &Block,
         cid: u32,
+        negate: bool,
     ) -> Result<Option<String>> {
-        let mut local: HashMap<u32, String> = HashMap::new();
-        let mut load_var = |id: u32, local: &HashMap<u32, String>| -> Option<String> {
-            if let Some(s) = local.get(&id) {
+        let mut local: HashMap<u32, (String, u32)> = HashMap::new();
+        let mut load_var = |id: u32, local: &HashMap<u32, (String, u32)>| -> Option<String> {
+            if let Some((s, _)) = local.get(&id) {
                 return Some(s.clone());
             }
             if let Some(Val::Expr(e, _)) = ctx.env.get(&id) {
@@ -1646,24 +2251,53 @@ impl<'a> Emitter<'a> {
             }
             None
         };
-        let mut last_cmp: Option<(u16, String, String)> = None;
+        let mut last_cmp: Option<(u32, u16, String, String)> = None;
         let mut last_not: Option<(u32, u32)> = None;
         for ins in &blk.insns {
             match ins.op {
+                245 => {} // OpPhi in loop header
                 61 if ins.words.len() >= 3 => {
                     let Some(Val::Addr(Addr::Expr(name, _))) = ctx.env.get(&ins.words[2]) else {
                         return Ok(None);
                     };
-                    local.insert(ins.words[1], name.clone());
+                    local.insert(ins.words[1], (name.clone(), ins.words[0]));
                 }
                 168 if ins.words.len() == 3 => {
                     let Some(x) = load_var(ins.words[2], &local) else {
                         return Ok(None);
                     };
                     last_not = Some((ins.words[1], ins.words[2]));
-                    local.insert(ins.words[1], format!("(!({x}))"));
+                    local.insert(ins.words[1], (format!("(!({x}))"), ins.words[0]));
                 }
-                172..=191 if ins.words.len() == 4 => {
+                170..=191 if ins.words.len() == 4 => {
+                    if (172..=179).contains(&ins.op) {
+                        let want_signed = matches!(ins.op, 173 | 175 | 177 | 179);
+                        let lhs_ty = local
+                            .get(&ins.words[2])
+                            .map(|(_, t)| *t)
+                            .or_else(|| {
+                                ctx.env.get(&ins.words[2]).and_then(|v| match v {
+                                    Val::Expr(_, t) => Some(*t),
+                                    _ => None,
+                                })
+                            })
+                            .or_else(|| self.m.consts.get(&ins.words[2]).map(|(t, _)| *t));
+                        let rhs_ty = local
+                            .get(&ins.words[3])
+                            .map(|(_, t)| *t)
+                            .or_else(|| {
+                                ctx.env.get(&ins.words[3]).and_then(|v| match v {
+                                    Val::Expr(_, t) => Some(*t),
+                                    _ => None,
+                                })
+                            })
+                            .or_else(|| self.m.consts.get(&ins.words[3]).map(|(t, _)| *t));
+                        if lhs_ty.and_then(|t| self.m.is_int_or_ivec(t)) != Some(want_signed)
+                            || rhs_ty.and_then(|t| self.m.is_int_or_ivec(t)) != Some(want_signed)
+                        {
+                            return Ok(None);
+                        }
+                    }
                     let (Some(a), Some(b)) = (
                         load_var(ins.words[2], &local),
                         load_var(ins.words[3], &local),
@@ -1671,14 +2305,17 @@ impl<'a> Emitter<'a> {
                         return Ok(None);
                     };
                     if let Some(sym) = cmp_sym(ins.op) {
-                        local.insert(ins.words[1], format!("({a} {sym} {b})"));
-                        last_cmp = Some((ins.op, a, b));
+                        local.insert(ins.words[1], (format!("({a} {sym} {b})"), ins.words[0]));
+                        last_cmp = Some((ins.words[1], ins.op, a, b));
                     } else {
                         return Ok(None);
                     }
                 }
                 _ => return Ok(None),
             }
+        }
+        if !negate {
+            return Ok(load_var(cid, &local));
         }
         // `exit_cond = !(keep_cond)` -> return `keep_cond` directly!
         if let Some((nid, inner)) = last_not
@@ -1688,13 +2325,13 @@ impl<'a> Emitter<'a> {
             return Ok(Some(keep));
         }
         // `exit_cond = (a >= b)` -> return `(a < b)` directly!
-        if let Some((op, a, b)) = last_cmp
-            && blk.insns.last().is_some_and(|i| i.words[1] == cid)
+        if let Some((cmp_id, op, a, b)) = last_cmp
+            && cmp_id == cid
             && let Some(inv) = inv_cmp_sym(op)
         {
             return Ok(Some(format!("({a} {inv} {b})")));
         }
-        Ok(local.get(&cid).map(|s| format!("(!({s}))")))
+        Ok(load_var(cid, &local).map(|s| format!("(!({s}))")))
     }
 
     fn emit_block_insns(&mut self, ctx: &mut Ctx<'a>, blk: &Block, indent: &str) -> Result<()> {
@@ -1702,9 +2339,49 @@ impl<'a> Emitter<'a> {
         for ins in &blk.insns {
             let w = &ins.words;
             match ins.op {
+                245 => {
+                    // OpPhi: pre-allocated at function entry and assigned on predecessor edges.
+                }
+                5380 => {
+                    // OpDemoteToHelperInvocation
+                    let _ = writeln!(self.body, "{indent}discard;");
+                }
+                83 if w.len() == 3 => {
+                    // OpCopyObject
+                    let (ty_id, res, src_id) = (w[0], w[1], w[2]);
+                    if ctx.frag_coord_ids.contains(&src_id) {
+                        ctx.frag_coord_ids.insert(res);
+                    }
+                    if ctx.frag_coord_z_ids.contains(&src_id) {
+                        ctx.frag_coord_z_ids.insert(res);
+                    }
+                    match self.resolve_val(src_id, &ctx.env)? {
+                        Val::Expr(e, _) => {
+                            if matches!(self.m.types.get(&ty_id), Some(Ty::Array { .. }))
+                                || is_inline_const(&e)
+                            {
+                                ctx.env.insert(res, Val::Expr(e, ty_id));
+                            } else {
+                                let t = format!("_e{}_{}", ctx.call_id, res);
+                                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                                let _ = writeln!(self.body, "{indent}{dt} {t} = {e};");
+                                ctx.env.insert(res, Val::Expr(t, ty_id));
+                            }
+                        }
+                        other => {
+                            ctx.env.insert(res, other);
+                        }
+                    }
+                }
                 61 if w.len() >= 3 => {
                     // OpLoad
                     let (ty_id, res, ptr_id) = (w[0], w[1], w[2]);
+                    if self.m.is_frag_coord_var(ptr_id) {
+                        ctx.frag_coord_ids.insert(res);
+                    }
+                    if ctx.frag_coord_z_ptrs.contains(&ptr_id) {
+                        ctx.frag_coord_z_ids.insert(res);
+                    }
                     let val = match self.resolve_val(ptr_id, &ctx.env)? {
                         Val::Addr(Addr::Expr(name, _)) => {
                             // Snapshot mutable local/global into a temp so later stores don't alias.
@@ -1717,11 +2394,35 @@ impl<'a> Emitter<'a> {
                                 Val::Expr(t, ty_id)
                             }
                         }
+                        Val::Addr(Addr::NonSquareDynCol {
+                            base,
+                            cols,
+                            idx_expr,
+                            lane,
+                            ..
+                        }) => {
+                            let mut expr = String::new();
+                            let suffix = lane.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
+                            for c in (0..cols).rev() {
+                                let col_e = format!("{base}._c{c}{suffix}");
+                                if expr.is_empty() {
+                                    expr = col_e;
+                                } else {
+                                    expr = format!("((int({idx_expr}) == {c}) ? {col_e} : {expr})");
+                                }
+                            }
+                            let t = self.fresh_tmp("t");
+                            let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                            let _ = writeln!(self.body, "{indent}{dt} {t} = {expr};");
+                            Val::Expr(t, ty_id)
+                        }
                         Val::Addr(Addr::Ubo {
                             var_id,
                             pointee_ty,
                             base_bytes,
                             dyn_vec4,
+                            mat_layout,
+                            vec_stride,
                         }) => {
                             if matches!(
                                 self.m.types.get(&pointee_ty),
@@ -1732,9 +2433,14 @@ impl<'a> Emitter<'a> {
                                     ty_id: pointee_ty,
                                     base_bytes,
                                     dyn_vec4,
+                                    mat_layout,
+                                    vec_stride,
                                 }
                             } else {
-                                let e = self.load_ubo(var_id, pointee_ty, base_bytes, &dyn_vec4)?;
+                                let e = self.load_ubo(
+                                    var_id, pointee_ty, base_bytes, &dyn_vec4, mat_layout,
+                                    vec_stride,
+                                )?;
                                 let t = self.fresh_tmp("t");
                                 let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
                                 let _ = writeln!(self.body, "{indent}{dt} {t} = {e};");
@@ -1745,6 +2451,13 @@ impl<'a> Emitter<'a> {
                         Val::Addr(Addr::ImageVar { set, binding, kind }) => {
                             Val::Image { set, binding, kind }
                         }
+                        Val::Addr(Addr::SampledImageVar { set, binding, kind }) => Val::Sampled {
+                            img_set: set,
+                            img_binding: binding,
+                            smp_set: set,
+                            smp_binding: binding,
+                            kind,
+                        },
                         Val::Addr(Addr::SamplerVar { set, binding }) => {
                             Val::Sampler { set, binding }
                         }
@@ -1755,31 +2468,103 @@ impl<'a> Emitter<'a> {
                 62 if w.len() >= 2 => {
                     // OpStore
                     let (ptr_id, obj_id) = (w[0], w[1]);
-                    let (ve, _) = self.val_expr(obj_id, &ctx.env)?;
                     match self.resolve_val(ptr_id, &ctx.env)? {
                         Val::Addr(Addr::Expr(name, _)) => {
+                            if name == "gl_FragDepth"
+                                && self.m.is_depth_unchanged()
+                                && ctx.frag_coord_z_ids.contains(&obj_id)
+                            {
+                                // Elide redundant `gl_FragDepth = gl_FragCoord.z;` under DepthUnchanged.
+                                continue;
+                            }
+                            let (ve, _) = self.val_expr(obj_id, &ctx.env)?;
                             let _ = writeln!(self.body, "{indent}{name} = {ve};");
+                        }
+                        Val::Addr(Addr::NonSquareDynCol {
+                            base,
+                            cols,
+                            idx_expr,
+                            lane,
+                            ..
+                        }) => {
+                            let (ve, _) = self.val_expr(obj_id, &ctx.env)?;
+                            let suffix = lane.as_ref().map(|(l, _)| l.as_str()).unwrap_or("");
+                            for c in 0..cols {
+                                let kw = if c == 0 { "if" } else { "} else if" };
+                                let _ =
+                                    writeln!(self.body, "{indent}{kw} (int({idx_expr}) == {c}) {{");
+                                let _ =
+                                    writeln!(self.body, "{indent}    {base}._c{c}{suffix} = {ve};");
+                            }
+                            let _ = writeln!(self.body, "{indent}}}");
                         }
                         _ => return Err(error(1, "unsupported OpStore pointer")),
                     }
                 }
-                65 if w.len() >= 3 => {
-                    // OpAccessChain
+                65 | 66 if w.len() >= 3 => {
+                    // OpAccessChain / OpInBoundsAccessChain
                     let (res, base_id, idxs) = (w[1], w[2], &w[3..]);
+                    if self.m.is_frag_coord_var(base_id)
+                        && idxs.len() == 1
+                        && self.m.const_u32(idxs[0]) == Some(2)
+                    {
+                        ctx.frag_coord_z_ptrs.insert(res);
+                    }
                     let mut addr = match self.resolve_val(base_id, &ctx.env)? {
                         Val::Addr(a) => a,
                         _ => return Err(error(1, "OpAccessChain on non-pointer")),
                     };
                     for &idx_id in idxs {
                         addr = match addr {
-                            Addr::PerVertex => Addr::Expr("_pos".into(), {
-                                // Resolve BuiltIn Position member type.
-                                let res_ty = w[0];
-                                match self.m.types.get(&res_ty) {
-                                    Some(Ty::Pointer { pointee, .. }) => *pointee,
-                                    _ => return Err(error(1, "bad PerVertex pointer")),
+                            Addr::PerVertex(st_ty) => {
+                                let fi = self
+                                    .m
+                                    .const_u32(idx_id)
+                                    .ok_or_else(|| error(1, "non-const PerVertex index"))?;
+                                let ft = match self.m.types.get(&st_ty) {
+                                    Some(Ty::Struct(fields)) => *fields
+                                        .get(fi as usize)
+                                        .ok_or_else(|| error(1, "PerVertex index out of bounds"))?,
+                                    _ => match self.m.types.get(&w[0]) {
+                                        Some(Ty::Pointer { pointee, .. }) => *pointee,
+                                        _ => return Err(error(1, "bad PerVertex pointer")),
+                                    },
+                                };
+                                match self.m.dec(st_ty).and_then(|d| d.member_builtin.get(&fi)) {
+                                    Some(&0) => Addr::Expr("_pos".into(), ft),
+                                    Some(&1) => Addr::Expr("gl_PointSize".into(), ft),
+                                    _ => Addr::Expr("_pos".into(), ft),
                                 }
-                            }),
+                            }
+                            Addr::NonSquareDynCol {
+                                base,
+                                col_ty,
+                                cols,
+                                idx_expr,
+                                lane: None,
+                            } => match self.m.types.get(&col_ty) {
+                                Some(Ty::Vec(et, _)) => {
+                                    let lane_suffix = if let Some(c) = self.m.const_u32(idx_id) {
+                                        format!(".{}", COMP_CHARS[c as usize])
+                                    } else {
+                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                        format!("[{ie}]")
+                                    };
+                                    Addr::NonSquareDynCol {
+                                        base,
+                                        col_ty,
+                                        cols,
+                                        idx_expr,
+                                        lane: Some((lane_suffix, *et)),
+                                    }
+                                }
+                                _ => {
+                                    return Err(error(
+                                        1,
+                                        "unsupported dynamic non-square matrix OpAccessChain",
+                                    ));
+                                }
+                            },
                             Addr::Expr(mut base, cur_ty) => match self.m.types.get(&cur_ty) {
                                 Some(Ty::Struct(fields)) => {
                                     let fi = self
@@ -1790,16 +2575,17 @@ impl<'a> Emitter<'a> {
                                     let ft = *fields
                                         .get(fi)
                                         .ok_or_else(|| error(1, "struct index out of bounds"))?;
-                                    if self
+                                    match self
                                         .m
                                         .dec(cur_ty)
                                         .and_then(|d| d.member_builtin.get(&(fi as u32)))
-                                        == Some(&0)
                                     {
-                                        Addr::Expr("_pos".into(), ft)
-                                    } else {
-                                        let _ = write!(base, "._m{fi}");
-                                        Addr::Expr(base, ft)
+                                        Some(&0) => Addr::Expr("_pos".into(), ft),
+                                        Some(&1) => Addr::Expr("gl_PointSize".into(), ft),
+                                        _ => {
+                                            let _ = write!(base, "._m{fi}");
+                                            Addr::Expr(base, ft)
+                                        }
                                     }
                                 }
                                 Some(Ty::Array { elem, .. }) => {
@@ -1807,10 +2593,26 @@ impl<'a> Emitter<'a> {
                                     let _ = write!(base, "[{ie}]");
                                     Addr::Expr(base, *elem)
                                 }
-                                Some(Ty::Mat(ct, _)) => {
-                                    let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                    let _ = write!(base, "[{ie}]");
-                                    Addr::Expr(base, *ct)
+                                Some(Ty::Mat(ct, cols)) => {
+                                    if self.m.is_non_square_mat(cur_ty) {
+                                        if let Some(c) = self.m.const_u32(idx_id) {
+                                            let _ = write!(base, "._c{c}");
+                                            Addr::Expr(base, *ct)
+                                        } else {
+                                            let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                            Addr::NonSquareDynCol {
+                                                base,
+                                                col_ty: *ct,
+                                                cols: *cols,
+                                                idx_expr: ie,
+                                                lane: None,
+                                            }
+                                        }
+                                    } else {
+                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                        let _ = write!(base, "[{ie}]");
+                                        Addr::Expr(base, *ct)
+                                    }
                                 }
                                 Some(Ty::Vec(et, _)) => {
                                     if let Some(c) = self.m.const_u32(idx_id) {
@@ -1829,6 +2631,8 @@ impl<'a> Emitter<'a> {
                                 pointee_ty,
                                 mut base_bytes,
                                 mut dyn_vec4,
+                                mat_layout,
+                                vec_stride,
                             } => match self.m.types.get(&pointee_ty) {
                                 Some(Ty::Struct(fields)) => {
                                     let fi = self
@@ -1841,12 +2645,15 @@ impl<'a> Emitter<'a> {
                                         .and_then(|d| d.member_offset.get(&fi).copied())
                                         .unwrap_or(0);
                                     let ft = fields[fi as usize];
+                                    let ml = self.m.member_mat_layout(pointee_ty, fi);
                                     base_bytes += off;
                                     Addr::Ubo {
                                         var_id,
                                         pointee_ty: ft,
                                         base_bytes,
                                         dyn_vec4,
+                                        mat_layout: ml,
+                                        vec_stride: 4,
                                     }
                                 }
                                 Some(Ty::Array { elem, .. }) => {
@@ -1858,6 +2665,12 @@ impl<'a> Emitter<'a> {
                                     if let Some(c) = self.m.const_u32(idx_id) {
                                         base_bytes += c * stride;
                                     } else {
+                                        if !stride.is_multiple_of(16) {
+                                            return Err(error(
+                                                1,
+                                                "dynamic UBO array stride must be a multiple of 16",
+                                            ));
+                                        }
                                         let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
                                         let sv = stride / 16;
                                         if sv == 1 {
@@ -1871,20 +2684,52 @@ impl<'a> Emitter<'a> {
                                         pointee_ty: *elem,
                                         base_bytes,
                                         dyn_vec4,
+                                        mat_layout,
+                                        vec_stride: 4,
                                     }
                                 }
                                 Some(Ty::Mat(ct, _)) => {
-                                    if let Some(c) = self.m.const_u32(idx_id) {
-                                        base_bytes += c * 16;
+                                    let stride = mat_layout.map_or(16, |ml| ml.stride);
+                                    let row_major = mat_layout.is_some_and(|ml| ml.row_major);
+                                    if row_major {
+                                        let c = self.m.const_u32(idx_id).ok_or_else(|| {
+                                            error(1, "dynamic column index on row-major UBO matrix")
+                                        })?;
+                                        base_bytes += c * 4;
+                                        Addr::Ubo {
+                                            var_id,
+                                            pointee_ty: *ct,
+                                            base_bytes,
+                                            dyn_vec4,
+                                            mat_layout: None,
+                                            vec_stride: stride,
+                                        }
                                     } else {
-                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
-                                        dyn_vec4.push(format!("int({ie})"));
-                                    }
-                                    Addr::Ubo {
-                                        var_id,
-                                        pointee_ty: *ct,
-                                        base_bytes,
-                                        dyn_vec4,
+                                        if let Some(c) = self.m.const_u32(idx_id) {
+                                            base_bytes += c * stride;
+                                        } else {
+                                            if !stride.is_multiple_of(16) {
+                                                return Err(error(
+                                                    1,
+                                                    "dynamic UBO matrix stride must be a multiple of 16",
+                                                ));
+                                            }
+                                            let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                            let sv = stride / 16;
+                                            if sv == 1 {
+                                                dyn_vec4.push(format!("int({ie})"));
+                                            } else {
+                                                dyn_vec4.push(format!("(int({ie}) * {sv})"));
+                                            }
+                                        }
+                                        Addr::Ubo {
+                                            var_id,
+                                            pointee_ty: *ct,
+                                            base_bytes,
+                                            dyn_vec4,
+                                            mat_layout: None,
+                                            vec_stride: 4,
+                                        }
                                     }
                                 }
                                 Some(Ty::Vec(et, _)) => {
@@ -1892,12 +2737,14 @@ impl<'a> Emitter<'a> {
                                         .m
                                         .const_u32(idx_id)
                                         .ok_or_else(|| error(1, "dynamic UBO vector lane"))?;
-                                    base_bytes += c * 4;
+                                    base_bytes += c * vec_stride;
                                     Addr::Ubo {
                                         var_id,
                                         pointee_ty: *et,
                                         base_bytes,
                                         dyn_vec4,
+                                        mat_layout: None,
+                                        vec_stride: 4,
                                     }
                                 }
                                 _ => return Err(error(1, "unsupported UBO OpAccessChain")),
@@ -1956,10 +2803,98 @@ impl<'a> Emitter<'a> {
                         _ => return Err(error(1, "invalid OpSampledImage operands")),
                     }
                 }
-                87..=89 if w.len() >= 4 => {
-                    // OpImageSampleImplicitLod, ExplicitLod and DrefImplicitLod.
+                100 if w.len() == 3 => {
+                    // OpImage: unwrap sampled image to underlying image
+                    match self.resolve_val(w[2], &ctx.env)? {
+                        Val::Sampled {
+                            img_set,
+                            img_binding,
+                            kind,
+                            ..
+                        } => {
+                            ctx.env.insert(
+                                w[1],
+                                Val::Image {
+                                    set: img_set,
+                                    binding: img_binding,
+                                    kind,
+                                },
+                            );
+                        }
+                        Val::Image { set, binding, kind } => {
+                            ctx.env.insert(w[1], Val::Image { set, binding, kind });
+                        }
+                        _ => return Err(error(1, "expected sampled image in OpImage")),
+                    }
+                }
+                103 | 104 if w.len() >= 3 => {
+                    // OpImageQuerySizeLod (103) / OpImageQuerySize (104)
+                    let (ty_id, res, img_id) = (w[0], w[1], w[2]);
+                    let (set, binding, kind) = match self.resolve_val(img_id, &ctx.env)? {
+                        Val::Image { set, binding, kind } => (set, binding, kind),
+                        Val::Sampled {
+                            img_set,
+                            img_binding,
+                            kind,
+                            ..
+                        } => (img_set, img_binding, kind),
+                        _ => return Err(error(1, "expected image in OpImageQuerySize")),
+                    };
+                    self.tex_sizes.insert((set, binding));
+                    let ts = format!("_ts{set}_{binding}");
+                    let signed = self.m.is_int_or_ivec(ty_id) != Some(false);
+                    let lod_expr = if ins.op == 103 && w.len() >= 4 {
+                        if self.m.const_u32(w[3]) == Some(0) {
+                            None
+                        } else {
+                            Some(self.val_expr(w[3], &ctx.env)?.0)
+                        }
+                    } else {
+                        None
+                    };
+                    let dim_comp = |ch: char, apply_lod: bool| -> String {
+                        if apply_lod && let Some(ref lod) = lod_expr {
+                            if signed {
+                                format!("max(1, int({ts}.{ch} >> uint({lod})))")
+                            } else {
+                                format!("max(1u, ({ts}.{ch} >> uint({lod})))")
+                            }
+                        } else if signed {
+                            format!("int({ts}.{ch})")
+                        } else {
+                            format!("{ts}.{ch}")
+                        }
+                    };
+                    let n = self.m.vec_len(ty_id);
+                    let pfx = if signed { "i" } else { "u" };
+                    let expr = match n {
+                        1 => dim_comp('x', true),
+                        2 => format!(
+                            "{pfx}vec2({}, {})",
+                            dim_comp('x', true),
+                            dim_comp('y', true)
+                        ),
+                        3 => format!(
+                            "{pfx}vec3({}, {}, {})",
+                            dim_comp('x', true),
+                            dim_comp('y', true),
+                            dim_comp('z', kind != SamplerKind::Tex2DArray)
+                        ),
+                        _ => return Err(error(1, "unsupported OpImageQuerySize result length")),
+                    };
+                    let t = format!("_e{}_{}", ctx.call_id, res);
+                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let _ = writeln!(self.body, "{indent}{dt} {t} = {expr};");
+                    ctx.env.insert(res, Val::Expr(t, ty_id));
+                }
+                87..=89 | 91..=93 if w.len() >= 4 => {
+                    // OpImageSample{ImplicitLod,ExplicitLod,DrefImplicitLod} (87..=89)
+                    // and OpImageSampleProj{ImplicitLod,ExplicitLod,DrefImplicitLod} (91..=93).
                     let (ty_id, res, si_id, coord_id) = (w[0], w[1], w[2], w[3]);
-                    let sname = match self.resolve_val(si_id, &ctx.env)? {
+                    let is_proj = matches!(ins.op, 91..=93);
+                    let is_dref = matches!(ins.op, 89 | 93);
+                    let is_implicit = matches!(ins.op, 87 | 91);
+                    let (sname, resolved_kind) = match self.resolve_val(si_id, &ctx.env)? {
                         Val::Sampled {
                             img_set,
                             img_binding,
@@ -1969,7 +2904,7 @@ impl<'a> Emitter<'a> {
                         } => {
                             // Vulkan image types may have an unknown Depth operand.
                             // The consuming Dref instruction selects comparison sampling.
-                            let kind = if ins.op == 89 {
+                            let kind = if is_dref {
                                 if kind != SamplerKind::Tex2D
                                     || !(w.len() == 5 || (w.len() == 6 && w[5] == 0))
                                 {
@@ -1978,7 +2913,7 @@ impl<'a> Emitter<'a> {
                                 SamplerKind::Tex2DShadow
                             } else {
                                 if kind == SamplerKind::Tex3D
-                                    && (ins.op != 87
+                                    && (!is_implicit
                                         || w.len() > 5
                                         || w.get(4).is_some_and(|&m| m != 0))
                                 {
@@ -1986,21 +2921,72 @@ impl<'a> Emitter<'a> {
                                 }
                                 kind
                             };
-                            self.get_sampler(
+                            let sname = self.get_sampler(
                                 img_set,
                                 img_binding,
                                 SampleSource::Sampler(smp_set, smp_binding),
                                 kind,
-                            )
+                            );
+                            (sname, kind)
                         }
                         _ => return Err(error(1, "expected OpSampledImage")),
                     };
-                    let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
-                    let call = if ins.op == 89 {
+                    let (coord, coord_ty) = self.val_expr(coord_id, &ctx.env)?;
+                    let (sample_coord, q_expr) = if is_proj {
+                        let clen = self.m.vec_len(coord_ty);
+                        let q_ch = match clen {
+                            3 => "z",
+                            4 => "w",
+                            _ => {
+                                return Err(error(
+                                    1,
+                                    "unsupported projective texture coordinate length",
+                                ));
+                            }
+                        };
+                        let q = format!("({coord}).{q_ch}");
+                        let spatial = match resolved_kind {
+                            SamplerKind::Tex2D | SamplerKind::Tex2DShadow => {
+                                format!("(({coord}).xy / {q})")
+                            }
+                            SamplerKind::Tex3D => {
+                                if clen != 4 {
+                                    return Err(error(
+                                        1,
+                                        "3D projective lookup expects vec4 coordinates",
+                                    ));
+                                }
+                                format!("(({coord}).xyz / {q})")
+                            }
+                            _ => {
+                                return Err(error(
+                                    1,
+                                    "unsupported sampler kind for projective lookup",
+                                ));
+                            }
+                        };
+                        (spatial, Some(q))
+                    } else {
+                        (coord.clone(), None)
+                    };
+                    let call = if is_dref {
                         let (reference, _) = self.val_expr(w[4], &ctx.env)?;
-                        format!("texture({sname}, vec3(({coord}).xy, {reference}))")
-                    } else if ins.op == 87 {
-                        format!("texture({sname}, {coord})")
+                        if let Some(q) = q_expr {
+                            format!("texture({sname}, vec3({sample_coord}, ({reference}) / {q}))")
+                        } else {
+                            format!("texture({sname}, vec3(({coord}).xy, {reference}))")
+                        }
+                    } else if is_implicit {
+                        let mask = *w.get(4).unwrap_or(&0);
+                        if mask & 0x1 != 0 {
+                            let bid = *w
+                                .get(5)
+                                .ok_or_else(|| error(1, "missing SPIR-V Bias operand"))?;
+                            let (be, _) = self.val_expr(bid, &ctx.env)?;
+                            format!("texture({sname}, {sample_coord}, {be})")
+                        } else {
+                            format!("texture({sname}, {sample_coord})")
+                        }
                     } else {
                         let mask = *w.get(4).unwrap_or(&0);
                         let mut at = 5usize;
@@ -2020,13 +3006,13 @@ impl<'a> Emitter<'a> {
                         }
                         if let Some(lid) = lod {
                             let (le, _) = self.val_expr(lid, &ctx.env)?;
-                            format!("textureLod({sname}, {coord}, {le})")
+                            format!("textureLod({sname}, {sample_coord}, {le})")
                         } else if let Some((dx, dy)) = grad {
                             let (dxe, _) = self.val_expr(dx, &ctx.env)?;
                             let (dye, _) = self.val_expr(dy, &ctx.env)?;
-                            format!("textureGrad({sname}, {coord}, {dxe}, {dye})")
+                            format!("textureGrad({sname}, {sample_coord}, {dxe}, {dye})")
                         } else {
-                            format!("texture({sname}, {coord})")
+                            format!("texture({sname}, {sample_coord})")
                         }
                     };
                     let t = self.fresh_tmp("tx");
@@ -2099,11 +3085,16 @@ impl<'a> Emitter<'a> {
                 81 if w.len() >= 4 => {
                     // OpCompositeExtract — keep UBO aggregates lazy.
                     let (ty_id, res) = (w[0], w[1]);
+                    if ctx.frag_coord_ids.contains(&w[2]) && w[3..] == [2] {
+                        ctx.frag_coord_z_ids.insert(res);
+                    }
                     if let Val::UboVal {
                         var_id,
                         ty_id: mut ct,
                         mut base_bytes,
                         dyn_vec4,
+                        mut mat_layout,
+                        mut vec_stride,
                     } = self.resolve_val(w[2], &ctx.env)?
                     {
                         for &idx in &w[3..] {
@@ -2114,6 +3105,8 @@ impl<'a> Emitter<'a> {
                                         .dec(ct)
                                         .and_then(|d| d.member_offset.get(&idx).copied())
                                         .unwrap_or(0);
+                                    mat_layout = self.m.member_mat_layout(ct, idx);
+                                    vec_stride = 4;
                                     base_bytes += off;
                                     ct = fields[idx as usize];
                                 }
@@ -2121,14 +3114,26 @@ impl<'a> Emitter<'a> {
                                     let stride =
                                         self.m.dec(ct).and_then(|d| d.array_stride).unwrap_or(16);
                                     base_bytes += idx * stride;
+                                    vec_stride = 4;
                                     ct = elem;
                                 }
                                 Some(Ty::Mat(col, _)) => {
-                                    base_bytes += idx * 16;
+                                    let stride = mat_layout.map_or(16, |ml| ml.stride);
+                                    let row_major = mat_layout.is_some_and(|ml| ml.row_major);
+                                    if row_major {
+                                        base_bytes += idx * 4;
+                                        vec_stride = stride;
+                                    } else {
+                                        base_bytes += idx * stride;
+                                        vec_stride = 4;
+                                    }
+                                    mat_layout = None;
                                     ct = col;
                                 }
                                 Some(Ty::Vec(et, _)) => {
-                                    base_bytes += idx * 4;
+                                    base_bytes += idx * vec_stride;
+                                    mat_layout = None;
+                                    vec_stride = 4;
                                     ct = et;
                                 }
                                 _ => return Err(error(1, "unsupported UBO OpCompositeExtract")),
@@ -2145,10 +3150,14 @@ impl<'a> Emitter<'a> {
                                     ty_id: ct,
                                     base_bytes,
                                     dyn_vec4,
+                                    mat_layout,
+                                    vec_stride,
                                 },
                             );
                         } else {
-                            let e = self.load_ubo(var_id, ct, base_bytes, &dyn_vec4)?;
+                            let e = self.load_ubo(
+                                var_id, ct, base_bytes, &dyn_vec4, mat_layout, vec_stride,
+                            )?;
                             let t = format!("_e{}_{}", ctx.call_id, res);
                             let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
                             let _ = writeln!(self.body, "{indent}{dt} {t} = {e};");
@@ -2201,18 +3210,18 @@ impl<'a> Emitter<'a> {
                     .map(|&a| Ok(self.val_expr(a, env)?.0))
                     .collect::<Result<_>>()?;
                 match ext {
-                    1 | 2 => format!("floor({} + 0.5)", args[0]),
-                    3 => format!("trunc({})", args[0]),
+                    1 | 2 => format!("round({})", args[0]),
+                    3 => format!("(sign({0}) * floor(abs({0})))", args[0]),
                     4 | 5 => format!("abs({})", args[0]),
                     6 | 7 => format!("sign({})", args[0]),
                     8 => format!("floor({})", args[0]),
-                    9 => format!("ceil({})", args[0]),
+                    9 => format!("(-floor(-({})))", args[0]),
                     10 => format!("fract({})", args[0]),
-                    11 => format!("radians({})", args[0]),
-                    12 => format!("degrees({})", args[0]),
+                    11 => format!("(({}) * 0.017453292519943295)", args[0]),
+                    12 => format!("(({}) * 57.29577951308232)", args[0]),
                     13 => format!("sin({})", args[0]),
                     14 => format!("cos({})", args[0]),
-                    15 => format!("tan({})", args[0]),
+                    15 => format!("(sin({0}) / cos({0}))", args[0]),
                     16 => format!("asin({})", args[0]),
                     17 => format!("acos({})", args[0]),
                     18 => format!("atan({})", args[0]),
@@ -2226,20 +3235,36 @@ impl<'a> Emitter<'a> {
                     32 => format!("inversesqrt({})", args[0]),
                     33 => format!("determinant({})", args[0]),
                     34 => format!("inverse({})", args[0]),
-                    37..=39 => format!("min({}, {})", args[0], args[1]),
-                    40..=42 => format!("max({}, {})", args[0], args[1]),
-                    43..=45 => format!("clamp({}, {}, {})", args[0], args[1], args[2]),
+                    37..=39 | 79 => format!("min({}, {})", args[0], args[1]),
+                    40..=42 | 80 => format!("max({}, {})", args[0], args[1]),
+                    43..=45 | 81 => format!("clamp({}, {}, {})", args[0], args[1], args[2]),
                     46 => format!("mix({}, {}, {})", args[0], args[1], args[2]),
                     48 => format!("step({}, {})", args[0], args[1]),
                     49 => format!("smoothstep({}, {}, {})", args[0], args[1], args[2]),
+                    50 => format!("((({}) * ({})) + ({}))", args[0], args[1], args[2]),
+                    54 => {
+                        // PackSnorm4x8
+                        let v = &args[0];
+                        format!(
+                            "((uint(int(round(clamp({v}.x, -1.0, 1.0) * 127.0))) & 255u) | ((uint(int(round(clamp({v}.y, -1.0, 1.0) * 127.0))) & 255u) << 8u) | ((uint(int(round(clamp({v}.z, -1.0, 1.0) * 127.0))) & 255u) << 16u) | ((uint(int(round(clamp({v}.w, -1.0, 1.0) * 127.0))) & 255u) << 24u))"
+                        )
+                    }
                     55 => {
-                        // PackUnorm4x8 (reuse packUnorm2x16-style round-to-nearest-even via floor+0.5 / round)
+                        // PackUnorm4x8
                         let v = &args[0];
                         format!(
                             "(uint(round(clamp({v}.x, 0.0, 1.0) * 255.0)) | (uint(round(clamp({v}.y, 0.0, 1.0) * 255.0)) << 8u) | (uint(round(clamp({v}.z, 0.0, 1.0) * 255.0)) << 16u) | (uint(round(clamp({v}.w, 0.0, 1.0) * 255.0)) << 24u))"
                         )
                     }
                     57 => format!("packUnorm2x16({})", args[0]),
+                    61 => format!("unpackUnorm2x16({})", args[0]),
+                    63 => {
+                        // UnpackSnorm4x8
+                        let u = &args[0];
+                        format!(
+                            "clamp(vec4(float((int({u}) << 24) >> 24), float((int({u}) << 16) >> 24), float((int({u}) << 8) >> 24), float(int({u}) >> 24)) * 0.007874015748031496, -1.0, 1.0)"
+                        )
+                    }
                     64 => {
                         // UnpackUnorm4x8
                         let u = &args[0];
@@ -2251,11 +3276,40 @@ impl<'a> Emitter<'a> {
                     67 => format!("distance({}, {})", args[0], args[1]),
                     68 => format!("cross({}, {})", args[0], args[1]),
                     69 => format!("normalize({})", args[0]),
-                    70 => format!("faceforward({}, {}, {})", args[0], args[1], args[2]),
-                    71 => format!("reflect({}, {})", args[0], args[1]),
+                    70 => format!(
+                        "(dot({2}, {1}) < 0.0 ? ({0}) : (-({0})))",
+                        args[0], args[1], args[2]
+                    ),
+                    71 => format!("(({0}) - (2.0 * dot({1}, {0}) * ({1})))", args[0], args[1]),
                     72 => format!("refract({}, {}, {})", args[0], args[1], args[2]),
                     _ => return Err(error(ext as usize, "unsupported GLSL.std.450 opcode")),
                 }
+            }
+            77 if w.len() == 4 => {
+                // OpVectorExtractDynamic
+                let (v, vt) = self.val_expr(w[2], env)?;
+                let (idx, _) = self.val_expr(w[3], env)?;
+                let n = self.m.vec_len(vt);
+                let mut expr = format!("({v}).{}", COMP_CHARS[(n - 1) as usize]);
+                for k in (0..n - 1).rev() {
+                    expr = format!(
+                        "((int({idx}) == {k}) ? ({v}).{} : {expr})",
+                        COMP_CHARS[k as usize]
+                    );
+                }
+                expr
+            }
+            78 if w.len() == 5 => {
+                // OpVectorInsertDynamic
+                let (v, _) = self.val_expr(w[2], env)?;
+                let (comp, _) = self.val_expr(w[3], env)?;
+                let (idx, _) = self.val_expr(w[4], env)?;
+                let n = self.m.vec_len(ty_id);
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let parts: Vec<String> = (0..n as usize)
+                    .map(|k| format!("((int({idx}) == {k}) ? ({comp}) : ({v}).{})", COMP_CHARS[k]))
+                    .collect();
+                format!("{dt}({})", parts.join(", "))
             }
             79 if w.len() >= 4 => {
                 // OpVectorShuffle
@@ -2265,7 +3319,9 @@ impl<'a> Emitter<'a> {
                 let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
                 let mut parts = Vec::with_capacity(w.len() - 4);
                 for &idx in &w[4..] {
-                    if idx < n1 {
+                    if idx == u32::MAX {
+                        parts.push(format!("{v1}.x"));
+                    } else if idx < n1 {
                         parts.push(format!("{v1}.{}", COMP_CHARS[idx as usize]));
                     } else {
                         parts.push(format!("{v2}.{}", COMP_CHARS[(idx - n1) as usize]));
@@ -2292,7 +3348,11 @@ impl<'a> Emitter<'a> {
                             ct = et;
                         }
                         Some(Ty::Mat(col, _)) => {
-                            let _ = write!(cur, "[{idx}]");
+                            if self.m.is_non_square_mat(ct) {
+                                let _ = write!(cur, "._c{idx}");
+                            } else {
+                                let _ = write!(cur, "[{idx}]");
+                            }
                             ct = col;
                         }
                         Some(Ty::Struct(fields)) => {
@@ -2307,6 +3367,31 @@ impl<'a> Emitter<'a> {
                     }
                 }
                 cur
+            }
+            82 if w.len() >= 5 => {
+                // OpCompositeInsert
+                let (obj, _) = self.val_expr(w[2], env)?;
+                let (comp, _) = self.val_expr(w[3], env)?;
+                let idxs = &w[4..];
+                self.emit_composite_insert(ty_id, &comp, &obj, idxs)?
+            }
+            84 if w.len() == 3 => {
+                // OpTranspose
+                let (m, mt) = self.val_expr(w[2], env)?;
+                let Some((cols, rows)) = self.m.mat_dims(mt) else {
+                    return Err(error(1, "OpTranspose expects matrix operand"));
+                };
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let out_cols: Vec<String> = (0..rows)
+                    .map(|r| {
+                        let ch = COMP_CHARS[r as usize];
+                        let elems: Vec<String> = (0..cols)
+                            .map(|c| format!("{}.{ch}", mat_col_access(&m, cols, rows, c)))
+                            .collect();
+                        format!("vec{cols}({})", elems.join(", "))
+                    })
+                    .collect();
+                format!("{dt}({})", out_cols.join(", "))
             }
             109..=112 => {
                 let (x, _) = self.val_expr(w[2], env)?;
@@ -2332,29 +3417,137 @@ impl<'a> Emitter<'a> {
                 let (x, _) = self.val_expr(w[2], env)?;
                 format!("(-({x}))")
             }
-            128..=138 | 142 | 144..=146 => {
+            128 | 130 | 132 | 134 | 135 | 137 | 138 => {
+                // Integer arithmetic: normalize signedness if SPIR-V mixes int/uint.
+                let (mut a, at) = self.val_expr(w[2], env)?;
+                let (mut b, bt) = self.val_expr(w[3], env)?;
+                let want_signed = match ins.op {
+                    134 | 137 => Some(false),
+                    135 | 138 => Some(true),
+                    _ => self.m.is_int_or_ivec(ty_id),
+                };
+                if let Some(ws) = want_signed {
+                    if self.m.is_int_or_ivec(at) != Some(ws) {
+                        a = int_cast(&a, self.m.vec_len(at), ws);
+                    }
+                    if self.m.is_int_or_ivec(bt) != Some(ws) {
+                        b = int_cast(&b, self.m.vec_len(bt), ws);
+                    }
+                }
+                let sym = match ins.op {
+                    128 => "+",
+                    130 => "-",
+                    132 => "*",
+                    134 | 135 => "/",
+                    137 | 138 => "%",
+                    _ => unreachable!(),
+                };
+                let mut res_e = format!("({a} {sym} {b})");
+                if let (Some(ws), Some(ds)) = (want_signed, self.m.is_int_or_ivec(ty_id))
+                    && ws != ds
+                {
+                    res_e = int_cast(&res_e, self.m.vec_len(ty_id), ds);
+                }
+                res_e
+            }
+            129 | 131 | 133 | 136 | 142 => {
                 let (a, _) = self.val_expr(w[2], env)?;
                 let (b, _) = self.val_expr(w[3], env)?;
                 let sym = match ins.op {
-                    128 | 129 => "+",
-                    130 | 131 => "-",
-                    132 | 133 | 142 | 144..=146 => "*",
-                    134..=136 => "/",
-                    137 | 138 => "%",
+                    129 => "+",
+                    131 => "-",
+                    133 | 142 => "*",
+                    136 => "/",
                     _ => unreachable!(),
                 };
                 format!("({a} {sym} {b})")
             }
-            143 => {
-                // OpMatrixTimesScalar
+            140 => {
+                // OpFRem: a - b * trunc(a / b)
                 let (a, _) = self.val_expr(w[2], env)?;
                 let (b, _) = self.val_expr(w[3], env)?;
+                format!("(({a}) - ({b}) * (sign(({a}) / ({b})) * floor(abs(({a}) / ({b})))))")
+            }
+            143 => {
+                // OpMatrixTimesScalar
+                let (a, at) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
                 let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
-                let cols = match self.m.types.get(&ty_id) {
-                    Some(Ty::Mat(_, c)) => *c,
-                    _ => 4,
+                let (cols, rows) = self.m.mat_dims(at).unwrap_or((4, 4));
+                let parts: Vec<String> = (0..cols)
+                    .map(|c| format!("({} * {b})", mat_col_access(&a, cols, rows, c)))
+                    .collect();
+                format!("{dt}({})", parts.join(", "))
+            }
+            144 => {
+                // OpVectorTimesMatrix: vecR * matCxR -> vecC
+                let (v, _) = self.val_expr(w[2], env)?;
+                let (m, mt) = self.val_expr(w[3], env)?;
+                if let Some((cols, rows)) = self.m.mat_dims(mt)
+                    && cols != rows
+                {
+                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let parts: Vec<String> = (0..cols)
+                        .map(|c| format!("dot({v}, ({m})._c{c})"))
+                        .collect();
+                    format!("{dt}({})", parts.join(", "))
+                } else {
+                    format!("({v} * {m})")
+                }
+            }
+            145 => {
+                // OpMatrixTimesVector: matCxR * vecC -> vecR
+                let (m, mt) = self.val_expr(w[2], env)?;
+                let (v, _) = self.val_expr(w[3], env)?;
+                if let Some((cols, rows)) = self.m.mat_dims(mt)
+                    && cols != rows
+                {
+                    let terms: Vec<String> = (0..cols as usize)
+                        .map(|c| format!("(({m})._c{c} * ({v}).{})", COMP_CHARS[c]))
+                        .collect();
+                    format!("({})", terms.join(" + "))
+                } else {
+                    format!("({m} * {v})")
+                }
+            }
+            146 => {
+                // OpMatrixTimesMatrix: matKxR * matCxK -> matCxR
+                let (a, at) = self.val_expr(w[2], env)?;
+                let (b, bt) = self.val_expr(w[3], env)?;
+                let a_dims = self.m.mat_dims(at);
+                let b_dims = self.m.mat_dims(bt);
+                if let (Some((a_cols, a_rows)), Some((b_cols, b_rows))) = (a_dims, b_dims)
+                    && (a_cols != a_rows || b_cols != b_rows || self.m.is_non_square_mat(ty_id))
+                {
+                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let out_cols: Vec<String> = (0..b_cols)
+                        .map(|c| {
+                            let bcol = mat_col_access(&b, b_cols, b_rows, c);
+                            let terms: Vec<String> = (0..a_cols as usize)
+                                .map(|k| {
+                                    let acol = mat_col_access(&a, a_cols, a_rows, k as u32);
+                                    format!("({acol} * ({bcol}).{})", COMP_CHARS[k])
+                                })
+                                .collect();
+                            format!("({})", terms.join(" + "))
+                        })
+                        .collect();
+                    format!("{dt}({})", out_cols.join(", "))
+                } else {
+                    format!("({a} * {b})")
+                }
+            }
+            147 => {
+                // OpOuterProduct: vecR x vecC -> matCxR
+                let (u, _) = self.val_expr(w[2], env)?;
+                let (v, _) = self.val_expr(w[3], env)?;
+                let Some((cols, _)) = self.m.mat_dims(ty_id) else {
+                    return Err(error(1, "OpOuterProduct expects matrix result type"));
                 };
-                let parts: Vec<String> = (0..cols).map(|c| format!("({a}[{c}] * {b})")).collect();
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let parts: Vec<String> = (0..cols as usize)
+                    .map(|c| format!("(({u}) * ({v}).{})", COMP_CHARS[c]))
+                    .collect();
                 format!("{dt}({})", parts.join(", "))
             }
             141 => {
@@ -2369,10 +3562,32 @@ impl<'a> Emitter<'a> {
             }
             154 => format!("any({})", self.val_expr(w[2], env)?.0),
             155 => format!("all({})", self.val_expr(w[2], env)?.0),
+            156 | 157 => {
+                // OpIsNan (156) / OpIsInf (157) via exact IEEE-754 bit pattern.
+                let (x, xt) = self.val_expr(w[2], env)?;
+                let n = self.m.vec_len(xt);
+                let op_sym = if ins.op == 156 { ">" } else { "==" };
+                if n == 1 {
+                    format!("((floatBitsToUint({x}) & 0x7fffffffu) {op_sym} 0x7f800000u)")
+                } else {
+                    let lanes: Vec<String> = (0..n as usize)
+                        .map(|k| {
+                            let ch = COMP_CHARS[k];
+                            format!(
+                                "((floatBitsToUint(({x}).{ch}) & 0x7fffffffu) {op_sym} 0x7f800000u)"
+                            )
+                        })
+                        .collect();
+                    format!("bvec{n}({})", lanes.join(", "))
+                }
+            }
             164 | 165 => {
                 let (a, _) = self.val_expr(w[2], env)?;
                 let (b, _) = self.val_expr(w[3], env)?;
-                if let (Some(ab), Some(bb)) = (parse_const_bool(&a), parse_const_bool(&b)) {
+                if self.m.vec_len(ty_id) > 1 {
+                    let fn_name = if ins.op == 164 { "equal" } else { "notEqual" };
+                    format!("{fn_name}({a}, {b})")
+                } else if let (Some(ab), Some(bb)) = (parse_const_bool(&a), parse_const_bool(&b)) {
                     let r = if ins.op == 164 { ab == bb } else { ab != bb };
                     if r { "true" } else { "false" }.to_string()
                 } else {
@@ -2426,9 +3641,13 @@ impl<'a> Emitter<'a> {
             }
             168 => {
                 let (a, _) = self.val_expr(w[2], env)?;
-                match parse_const_bool(&a) {
-                    Some(v) => if !v { "true" } else { "false" }.to_string(),
-                    None => format!("(!({a}))"),
+                if self.m.vec_len(ty_id) > 1 {
+                    format!("not({a})")
+                } else {
+                    match parse_const_bool(&a) {
+                        Some(v) => if !v { "true" } else { "false" }.to_string(),
+                        None => format!("(!({a}))"),
+                    }
                 }
             }
             169 => {
@@ -2456,8 +3675,23 @@ impl<'a> Emitter<'a> {
                 }
             }
             170..=191 => {
-                let (a, at) = self.val_expr(w[2], env)?;
-                let (b, _) = self.val_expr(w[3], env)?;
+                let (mut a, at) = self.val_expr(w[2], env)?;
+                let (mut b, bt) = self.val_expr(w[3], env)?;
+                if (170..=179).contains(&ins.op) {
+                    let want_signed = match ins.op {
+                        172 | 174 | 176 | 178 => Some(false),
+                        173 | 175 | 177 | 179 => Some(true),
+                        _ => self.m.is_int_or_ivec(at).or(self.m.is_int_or_ivec(bt)),
+                    };
+                    if let Some(ws) = want_signed {
+                        if self.m.is_int_or_ivec(at) != Some(ws) {
+                            a = int_cast(&a, self.m.vec_len(at), ws);
+                        }
+                        if self.m.is_int_or_ivec(bt) != Some(ws) {
+                            b = int_cast(&b, self.m.vec_len(bt), ws);
+                        }
+                    }
+                }
                 if self.m.vec_len(at) > 1 {
                     let fn_name = match ins.op {
                         170 | 180 | 181 => "equal",
@@ -2496,31 +3730,63 @@ impl<'a> Emitter<'a> {
             194 => {
                 // OpShiftRightLogical
                 let (a, at) = self.val_expr(w[2], env)?;
-                let (b, _) = self.val_expr(w[3], env)?;
-                if self.m.is_int_or_ivec(at) == Some(true) {
-                    format!("int(uint({a}) >> uint({b}))")
+                let (b, bt) = self.val_expr(w[3], env)?;
+                let n = self.m.vec_len(ty_id);
+                let bu = int_cast(&b, self.m.vec_len(bt), false);
+                let au = if self.m.is_int_or_ivec(at) == Some(false) {
+                    a
                 } else {
-                    format!("({a} >> uint({b}))")
+                    int_cast(&a, n, false)
+                };
+                let shifted = format!("({au} >> {bu})");
+                if self.m.is_int_or_ivec(ty_id) == Some(true) {
+                    int_cast(&shifted, n, true)
+                } else {
+                    shifted
                 }
             }
             195 => {
                 // OpShiftRightArithmetic
                 let (a, at) = self.val_expr(w[2], env)?;
-                let (b, _) = self.val_expr(w[3], env)?;
-                if self.m.is_int_or_ivec(at) == Some(false) {
-                    format!("uint(int({a}) >> uint({b}))")
+                let (b, bt) = self.val_expr(w[3], env)?;
+                let n = self.m.vec_len(ty_id);
+                let bu = int_cast(&b, self.m.vec_len(bt), false);
+                let ai = if self.m.is_int_or_ivec(at) == Some(true) {
+                    a
                 } else {
-                    format!("({a} >> uint({b}))")
+                    int_cast(&a, n, true)
+                };
+                let shifted = format!("({ai} >> {bu})");
+                if self.m.is_int_or_ivec(ty_id) == Some(false) {
+                    int_cast(&shifted, n, false)
+                } else {
+                    shifted
                 }
             }
             196 => {
-                let (a, _) = self.val_expr(w[2], env)?;
-                let (b, _) = self.val_expr(w[3], env)?;
-                format!("({a} << uint({b}))")
+                // OpShiftLeftLogical
+                let (mut a, at) = self.val_expr(w[2], env)?;
+                let (b, bt) = self.val_expr(w[3], env)?;
+                let n = self.m.vec_len(ty_id);
+                let bu = int_cast(&b, self.m.vec_len(bt), false);
+                if let Some(ds) = self.m.is_int_or_ivec(ty_id)
+                    && self.m.is_int_or_ivec(at) != Some(ds)
+                {
+                    a = int_cast(&a, n, ds);
+                }
+                format!("({a} << {bu})")
             }
             197..=199 => {
-                let (a, _) = self.val_expr(w[2], env)?;
-                let (b, _) = self.val_expr(w[3], env)?;
+                let (mut a, at) = self.val_expr(w[2], env)?;
+                let (mut b, bt) = self.val_expr(w[3], env)?;
+                if let Some(ds) = self.m.is_int_or_ivec(ty_id) {
+                    if self.m.is_int_or_ivec(at) != Some(ds) {
+                        a = int_cast(&a, self.m.vec_len(at), ds);
+                    }
+                    if self.m.is_int_or_ivec(bt) != Some(ds) {
+                        b = int_cast(&b, self.m.vec_len(bt), ds);
+                    }
+                }
                 let sym = match ins.op {
                     197 => "|",
                     198 => "^",
@@ -2532,10 +3798,70 @@ impl<'a> Emitter<'a> {
             200 => {
                 // OpNot
                 let (a, at) = self.val_expr(w[2], env)?;
-                if self.m.is_int_or_ivec(at) == Some(true) {
-                    format!("int(uint({a}) ^ 0xFFFFFFFFu)")
+                let n = self.m.vec_len(ty_id);
+                let au = if self.m.is_int_or_ivec(at) == Some(false) {
+                    a
                 } else {
-                    format!("({a} ^ 0xFFFFFFFFu)")
+                    int_cast(&a, n, false)
+                };
+                let flipped = if n == 1 {
+                    format!("({au} ^ 0xFFFFFFFFu)")
+                } else {
+                    format!("({au} ^ uvec{n}(0xFFFFFFFFu))")
+                };
+                if self.m.is_int_or_ivec(ty_id) == Some(true) {
+                    int_cast(&flipped, n, true)
+                } else {
+                    flipped
+                }
+            }
+            201 if w.len() == 6 => {
+                // OpBitFieldInsert [ty, res, base, insert, offset, count]
+                let (base, _) = self.val_expr(w[2], env)?;
+                let (insert, _) = self.val_expr(w[3], env)?;
+                let (offset, _) = self.val_expr(w[4], env)?;
+                let (count, _) = self.val_expr(w[5], env)?;
+                let signed = self.m.is_int_or_ivec(ty_id) == Some(true);
+                let n = self.m.vec_len(ty_id);
+                let c_off = self.m.const_u32(w[4]);
+                let c_cnt = self.m.const_u32(w[5]);
+                let scalar_fn = |b: &str, ins_v: &str| {
+                    bitfield_insert_scalar(b, ins_v, &offset, &count, c_off, c_cnt, signed)
+                };
+                if n == 1 {
+                    scalar_fn(&base, &insert)
+                } else {
+                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let parts: Vec<String> = (0..n as usize)
+                        .map(|k| {
+                            let ch = COMP_CHARS[k];
+                            scalar_fn(&format!("({base}).{ch}"), &format!("({insert}).{ch}"))
+                        })
+                        .collect();
+                    format!("{dt}({})", parts.join(", "))
+                }
+            }
+            202 | 203 if w.len() == 5 => {
+                // OpBitFieldSExtract (202) / OpBitFieldUExtract (203) [ty, res, base, offset, count]
+                let (base, _) = self.val_expr(w[2], env)?;
+                let (offset, _) = self.val_expr(w[3], env)?;
+                let (count, _) = self.val_expr(w[4], env)?;
+                let sign_ext = ins.op == 202;
+                let dst_signed = self.m.is_int_or_ivec(ty_id) == Some(true);
+                let n = self.m.vec_len(ty_id);
+                let c_off = self.m.const_u32(w[3]);
+                let c_cnt = self.m.const_u32(w[4]);
+                let scalar_fn = |b: &str| {
+                    bitfield_extract_scalar(b, &offset, &count, c_off, c_cnt, sign_ext, dst_signed)
+                };
+                if n == 1 {
+                    scalar_fn(&base)
+                } else {
+                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let parts: Vec<String> = (0..n as usize)
+                        .map(|k| scalar_fn(&format!("({base}).{}", COMP_CHARS[k])))
+                        .collect();
+                    format!("{dt}({})", parts.join(", "))
                 }
             }
             207 => format!("dFdx({})", self.val_expr(w[2], env)?.0),
@@ -2544,6 +3870,69 @@ impl<'a> Emitter<'a> {
             other => return Err(error(other as usize, "unsupported SPIR-V opcode")),
         };
         Ok((ty_id, res, expr))
+    }
+
+    fn emit_composite_insert(
+        &mut self,
+        ty_id: u32,
+        comp: &str,
+        obj: &str,
+        idxs: &[u32],
+    ) -> Result<String> {
+        let Some((&first, rest)) = idxs.split_first() else {
+            return Ok(obj.to_string());
+        };
+        match self.m.types.get(&ty_id).cloned() {
+            Some(Ty::Vec(_, n)) => {
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let parts: Vec<String> = (0..n)
+                    .map(|k| {
+                        if k == first {
+                            obj.to_string()
+                        } else {
+                            format!("({comp}).{}", COMP_CHARS[k as usize])
+                        }
+                    })
+                    .collect();
+                Ok(format!("{dt}({})", parts.join(", ")))
+            }
+            Some(Ty::Mat(ct, cols)) => {
+                let rows = self.m.vec_len(ct);
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let mut parts = Vec::with_capacity(cols as usize);
+                for c in 0..cols {
+                    let cur_col = mat_col_access(comp, cols, rows, c);
+                    if c == first {
+                        if rest.is_empty() {
+                            parts.push(obj.to_string());
+                        } else {
+                            parts.push(self.emit_composite_insert(ct, &cur_col, obj, rest)?);
+                        }
+                    } else {
+                        parts.push(cur_col);
+                    }
+                }
+                Ok(format!("{dt}({})", parts.join(", ")))
+            }
+            Some(Ty::Struct(fields)) => {
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let mut parts = Vec::with_capacity(fields.len());
+                for (fi, &ft) in fields.iter().enumerate() {
+                    let cur_f = format!("({comp})._m{fi}");
+                    if fi as u32 == first {
+                        if rest.is_empty() {
+                            parts.push(obj.to_string());
+                        } else {
+                            parts.push(self.emit_composite_insert(ft, &cur_f, obj, rest)?);
+                        }
+                    } else {
+                        parts.push(cur_f);
+                    }
+                }
+                Ok(format!("{dt}({})", parts.join(", ")))
+            }
+            _ => Err(error(1, "unsupported OpCompositeInsert type")),
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -2595,8 +3984,15 @@ impl<'a> Emitter<'a> {
         if self.m.stage == Stage::Fragment {
             out.push_str("precision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp samplerCube;\nprecision highp sampler3D;\nprecision highp sampler2DShadow;\n");
         }
-        for s in self.structs.values() {
+        for s in self.structs.mat_structs.values() {
             out.push_str(s);
+        }
+        for s in self.structs.user_structs.values() {
+            out.push_str(s);
+        }
+        // Emit texture-size sysval uniforms for OpImageQuerySizeLod / OpImageQuerySize.
+        for &(set, binding) in &self.tex_sizes {
+            let _ = writeln!(out, "uniform uvec3 _ts{set}_{binding};");
         }
         // Emit UBO declarations.
         for plan in self.ubo_plans.values() {
@@ -2667,6 +4063,11 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
+        if self.m.stage == Stage::Vertex && inputs.is_empty() {
+            // Attributeless vertex shaders (e.g. `gl_VertexIndex` fullscreen draws)
+            // still need one unused declaration for the general shader frontend.
+            out.push_str("layout(location = 0) in vec2 _a_dummy;\n");
+        }
         out.push_str("void main() {\n");
         if self.m.stage == Stage::Vertex {
             out.push_str("    vec4 _pos = vec4(0.0, 0.0, 0.0, 1.0);\n");
@@ -2687,13 +4088,213 @@ impl<'a> Emitter<'a> {
     }
 }
 
+type PhiEdgeMap = HashMap<(u32, u32), Vec<(String, u32, u32)>>;
+
 struct Ctx<'a> {
     f: &'a Function,
     call_id: u32,
     env: HashMap<u32, Val>,
+    phi_edges: PhiEdgeMap,
     ret_slot: Option<String>,
     ret_flag: Option<String>,
-    loop_stack: Vec<(u32, u32)>,
+    loop_stack: Vec<(u32, u32, u32)>, // (header, merge, continue)
+    frag_coord_ids: HashSet<u32>,
+    frag_coord_z_ptrs: HashSet<u32>,
+    frag_coord_z_ids: HashSet<u32>,
+}
+
+impl Ctx<'_> {
+    fn has_phi_edge(&self, pred: u32, succ: u32) -> bool {
+        self.phi_edges
+            .get(&(pred, succ))
+            .is_some_and(|v| !v.is_empty())
+    }
+}
+
+fn is_pure_cond_block(b: &Block) -> bool {
+    b.insns.iter().all(|ins| {
+        !matches!(
+            ins.op,
+            57 | 62 | 87 | 88 | 89 | 91 | 92 | 93 | 95 | 98 | 207 | 208 | 209 | 252 | 4416 | 5380
+        )
+    })
+}
+
+fn cond_block_results_only_local(f: &Function, cond_blk: &Block) -> bool {
+    let defs: HashSet<u32> = cond_blk
+        .insns
+        .iter()
+        .filter(|i| i.op != 245 && i.words.len() >= 2)
+        .map(|i| i.words[1])
+        .collect();
+    if defs.is_empty() {
+        return true;
+    }
+    for b in &f.blocks {
+        if b.label == cond_blk.label {
+            continue;
+        }
+        for ins in &b.insns {
+            if ins.words.iter().any(|w| defs.contains(w)) {
+                return false;
+            }
+        }
+        match &b.term {
+            Term::BranchCond(c, _, _) if defs.contains(c) => return false,
+            Term::Switch { selector, .. } if defs.contains(selector) => return false,
+            Term::ReturnVal(v) if defs.contains(v) => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+fn expr_mentions_ident(expr: &str, ident: &str) -> bool {
+    let bytes = expr.as_bytes();
+    let ilen = ident.len();
+    let mut at = 0usize;
+    while let Some(pos) = expr[at..].find(ident) {
+        let start = at + pos;
+        let end = start + ilen;
+        let left_ok =
+            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+        let right_ok =
+            end == bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
+        if left_ok && right_ok {
+            return true;
+        }
+        at = start + 1;
+    }
+    false
+}
+
+fn mat_col_access(expr: &str, cols: u32, rows: u32, col: u32) -> String {
+    if cols == rows {
+        format!("({expr})[{col}]")
+    } else {
+        format!("({expr})._c{col}")
+    }
+}
+
+fn int_cast(expr: &str, len: u32, signed: bool) -> String {
+    match (len, signed) {
+        (1, true) => format!("int({expr})"),
+        (1, false) => format!("uint({expr})"),
+        (n, true) => format!("ivec{n}({expr})"),
+        (n, false) => format!("uvec{n}({expr})"),
+    }
+}
+
+fn bitfield_extract_scalar(
+    base: &str,
+    offset: &str,
+    count: &str,
+    c_off: Option<u32>,
+    c_cnt: Option<u32>,
+    sign_ext: bool,
+    dst_signed: bool,
+) -> String {
+    if let Some(c) = c_cnt {
+        if c == 0 {
+            return if dst_signed { "0" } else { "0u" }.into();
+        }
+        if c >= 32 {
+            let shifted = if c_off == Some(0) {
+                format!("uint({base})")
+            } else {
+                format!("(uint({base}) >> uint({offset}))")
+            };
+            return if dst_signed {
+                format!("int({shifted})")
+            } else {
+                shifted
+            };
+        }
+        if !sign_ext {
+            let mask = (1u32 << c) - 1;
+            let raw = if c_off == Some(0) {
+                format!("(uint({base}) & {mask}u)")
+            } else {
+                format!("((uint({base}) >> uint({offset})) & {mask}u)")
+            };
+            return if dst_signed {
+                format!("int({raw})")
+            } else {
+                raw
+            };
+        }
+        let sh_r = 32 - c;
+        let sh_l = if let Some(o) = c_off {
+            format!("{}u", 32u32.saturating_sub(c + o))
+        } else {
+            format!("(32u - {c}u - uint({offset}))")
+        };
+        let raw = format!("(int(uint({base}) << {sh_l}) >> {sh_r}u)");
+        return if dst_signed {
+            raw
+        } else {
+            format!("uint({raw})")
+        };
+    }
+    let sh_l = format!("(32u - uint({count}) - uint({offset}))");
+    let sh_r = format!("(32u - uint({count}))");
+    if sign_ext {
+        let extracted =
+            format!("((int({count}) <= 0) ? 0 : (int(uint({base}) << {sh_l}) >> {sh_r}))");
+        if dst_signed {
+            extracted
+        } else {
+            format!("uint({extracted})")
+        }
+    } else {
+        let extracted =
+            format!("((int({count}) <= 0) ? 0u : ((uint({base}) << {sh_l}) >> {sh_r}))");
+        if dst_signed {
+            format!("int({extracted})")
+        } else {
+            extracted
+        }
+    }
+}
+
+fn bitfield_insert_scalar(
+    base: &str,
+    insert: &str,
+    offset: &str,
+    count: &str,
+    c_off: Option<u32>,
+    c_cnt: Option<u32>,
+    dst_signed: bool,
+) -> String {
+    let raw = if let Some(c) = c_cnt {
+        if c == 0 {
+            format!("uint({base})")
+        } else if c >= 32 {
+            format!("uint({insert})")
+        } else {
+            let mask = (1u32 << c) - 1;
+            if let Some(o) = c_off {
+                let inv_mask = !(mask.wrapping_shl(o));
+                format!("((uint({base}) & {inv_mask}u) | ((uint({insert}) & {mask}u) << {o}u))")
+            } else {
+                format!(
+                    "((uint({base}) & (({mask}u << uint({offset})) ^ 0xFFFFFFFFu)) | ((uint({insert}) & {mask}u) << uint({offset})))"
+                )
+            }
+        }
+    } else {
+        let mask = format!(
+            "((int({count}) >= 32) ? 0xFFFFFFFFu : ((int({count}) <= 0) ? 0u : ((1u << uint({count})) - 1u)))"
+        );
+        format!(
+            "((uint({base}) & (({mask} << uint({offset})) ^ 0xFFFFFFFFu)) | ((uint({insert}) & {mask}) << uint({offset})))"
+        )
+    };
+    if dst_signed {
+        format!("int({raw})")
+    } else {
+        raw
+    }
 }
 
 fn parse_const_bool(s: &str) -> Option<bool> {
@@ -2768,6 +4369,7 @@ pub fn link_spirv_general(
     // Build uniform copy table from reflected push uniforms (`_u{s}_{b}_{slot}`)
     // and `std140` uniform block declarations (`_U{s}_{b}`).
     let mut copies: Vec<SpirvUniformCopy> = Vec::new();
+    let mut texture_sizes: Vec<SpirvTextureSize> = Vec::new();
     for u in program.uniforms() {
         if let Some(rest) = u.name.strip_prefix("_u") {
             let mut it = rest.split('_');
@@ -2784,8 +4386,21 @@ pub fn link_spirv_general(
                     words: u32::from(u.components) * u32::from(u.array_len),
                 });
             }
+        } else if let Some(rest) = u.name.strip_prefix("_ts") {
+            let mut it = rest.split('_');
+            if let (Some(ss), Some(bs), None) = (it.next(), it.next(), it.next())
+                && let (Ok(img_set), Ok(img_binding)) = (ss.parse::<u32>(), bs.parse::<u32>())
+            {
+                texture_sizes.push(SpirvTextureSize {
+                    img_set,
+                    img_binding,
+                    dst_word: u32::from(u.word),
+                    components: u.components,
+                });
+            }
         }
     }
+    texture_sizes.sort_by_key(|t| (t.img_set, t.img_binding, t.dst_word));
     let blocks = program.blocks();
     if !blocks.words.is_empty() {
         let ubo_base_word = program.uniform_words().saturating_sub(blocks.words.len());
@@ -2865,6 +4480,7 @@ pub fn link_spirv_general(
         program,
         samplers: ordered_samplers,
         uniform_copies: coalesced,
+        texture_sizes,
         inputs,
         vertex_glsl: if retain { vs_glsl } else { String::new() },
         fragment_glsl: if retain { fs_glsl } else { String::new() },
@@ -2881,6 +4497,7 @@ mod tests {
             stage: Stage::Fragment,
             glsl450: None,
             entry_id: 0,
+            depth_unchanged_entries: HashSet::new(),
             types: HashMap::from([(1, Ty::Scalar(ScalarTy::Bool)), (2, Ty::Vec(1, 2))]),
             globals: Vec::new(),
             global_by_id: HashMap::new(),

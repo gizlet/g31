@@ -102,6 +102,29 @@ impl DepthStencil<'_> {
                 + u64::from(plane_bytes(size, self.stride, self.format.bytes())?)
                 <= self.buffer.size())
     }
+
+    pub(super) fn disjoint_from_color(
+        self,
+        dst: ColorAttachment<'_>,
+        color_offset: u32,
+    ) -> io::Result<bool> {
+        if self.buffer.handle() != dst.buffer.handle() && !self.buffer.shares_image(dst.buffer) {
+            return Ok(true);
+        }
+        // Suballocated color + D24S8 attachments in one linear BO (e.g. VMA)
+        // are valid when their byte ranges are strictly disjoint.
+        if self.format != crate::DepthFormat::D24S8
+            || dst.buffer.storage_layout() != crate::StorageLayout::Linear
+            || self.buffer.storage_layout() != crate::StorageLayout::Linear
+        {
+            return Ok(false);
+        }
+        let c_start = u64::from(color_offset);
+        let c_end = c_start + u64::from(footprint(dst.size, dst.stride)?);
+        let d_start = u64::from(self.offset);
+        let d_end = d_start + u64::from(plane_bytes(dst.size, self.stride, self.format.bytes())?);
+        Ok(c_end <= d_start || d_end <= c_start)
+    }
 }
 
 impl ColorAttachment<'_> {
@@ -746,9 +769,9 @@ impl Device {
         if let Some(d) = depth
             && (d.buffer.file_id() != self.id()
                 || d.buffer.is_heap()
-                || d.buffer.handle() == dst.buffer.handle()
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || !d.fits(dst.size)?)
+                || !d.fits(dst.size)?
+                || !d.disjoint_from_color(dst, offset)?)
         {
             return Err(invalid("invalid depth pass attachment"));
         }
@@ -1030,7 +1053,7 @@ impl Device {
             bgra: false,
         };
         raw.validate(self, depth.offset)?;
-        if dst.buffer.handle() == raw.buffer.handle()
+        if !depth.disjoint_from_color(dst, offset)?
             || pass_count(ops, !matches!(load, ColorLoad::Clear(_)), true)? > MAX_BATCH_DRAWS - 2
         {
             return Err(invalid(

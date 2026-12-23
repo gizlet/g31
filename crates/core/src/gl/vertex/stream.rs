@@ -574,6 +574,7 @@ impl Layout {
         }
         if !self.has_stencil {
             state.stencil = None;
+            state.stencil_back = None;
         }
         if self.opaque && !self.multi {
             state.blend = state.blend.for_opaque_target();

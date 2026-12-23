@@ -42,11 +42,11 @@ unsafe extern "system" fn image(
         {
             return;
         }
-        let requirements = items((*info).p_create_info, 1)
+        let (requirements, dedicated) = items((*info).p_create_info, 1)
             .and_then(|desc| image::Image::describe(device, &desc[0]))
-            .map(|image| image.requirements())
+            .map(|image| (image.requirements(), image.prefers_dedicated()))
             .unwrap_or_default();
-        memory::write_requirements(out, requirements);
+        memory::write_requirements_dedicated(out, requirements, dedicated);
     }
 }
 

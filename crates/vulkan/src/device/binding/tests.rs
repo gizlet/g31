@@ -282,3 +282,53 @@ fn support_matches_creation_and_limits_count_visibility_across_sets() {
     assert!(p.sets[0].uniform(3, Stage::COMPUTE, 12, 4).is_err());
     assert!(p.sets[0].uniform(3, Stage::FRAGMENT, 16, 4).is_err());
 }
+
+#[test]
+fn vk_fast_accepts_multi_combined_samplers_and_compute_storage_layouts() {
+    let mut h = Host::new(false, false);
+    // Enable vk_fast and vector compute support on the fixture device.
+    unsafe {
+        let dev = h.api.handle();
+        let d = dev.get().unwrap() as *const Logical as *mut Logical;
+        (*d).vk_fast = true;
+    }
+    // PPSSPP thin3d layout: 1 dynamic UBO + 3 combined image samplers.
+    let thin3d = h
+        .layout(
+            &[
+                bind(0, DYN, 1).stage_flags(Stage::VERTEX | Stage::FRAGMENT),
+                bind(1, Ty::COMBINED_IMAGE_SAMPLER, 1).stage_flags(Stage::FRAGMENT),
+                bind(2, Ty::COMBINED_IMAGE_SAMPLER, 1).stage_flags(Stage::FRAGMENT),
+                bind(3, Ty::COMBINED_IMAGE_SAMPLER, 1).stage_flags(Stage::FRAGMENT),
+            ],
+            &[],
+        )
+        .unwrap();
+    h.pipeline(&[thin3d]).unwrap();
+    // PPSSPP drawengine layout: 3 combined image samplers + 2 dynamic UBOs.
+    let drawengine = h
+        .layout(
+            &[
+                bind(0, Ty::COMBINED_IMAGE_SAMPLER, 1).stage_flags(Stage::FRAGMENT),
+                bind(1, Ty::COMBINED_IMAGE_SAMPLER, 1).stage_flags(Stage::FRAGMENT),
+                bind(2, Ty::COMBINED_IMAGE_SAMPLER, 1).stage_flags(Stage::FRAGMENT),
+                bind(3, DYN, 1).stage_flags(Stage::VERTEX | Stage::FRAGMENT),
+                bind(4, DYN, 1).stage_flags(Stage::VERTEX),
+            ],
+            &[],
+        )
+        .unwrap();
+    h.pipeline(&[drawengine]).unwrap();
+    // PPSSPP compute manager layout: 2 storage buffers + 1 UBO (+ storage images when vector enabled).
+    let compute = h
+        .layout(
+            &[
+                bind(1, STORAGE, 1).stage_flags(Stage::COMPUTE),
+                bind(2, STORAGE, 1).stage_flags(Stage::COMPUTE),
+                bind(4, UBO, 1).stage_flags(Stage::COMPUTE),
+            ],
+            &[],
+        )
+        .unwrap();
+    h.pipeline(&[compute]).unwrap();
+}

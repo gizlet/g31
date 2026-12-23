@@ -409,10 +409,12 @@ impl Device {
         if let Some(d) = depth
             && (d.buffer.file_id() != self.id()
                 || d.buffer.is_heap()
-                || d.buffer.handle() == dst.buffer.handle()
-                || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || !d.fits(dst.size)?)
+                || !d.fits(dst.size)?
+                || (mode == SampleMode::Layered4
+                    && (d.buffer.handle() == dst.buffer.handle()
+                        || d.buffer.shares_image(dst.buffer)))
+                || !d.disjoint_from_color(dst, offset)?)
         {
             return Err(invalid("invalid packed depth attachment"));
         }

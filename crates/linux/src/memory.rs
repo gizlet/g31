@@ -184,7 +184,7 @@ impl Drop for TextureCharge {
 }
 
 /// Storage layout of a private GPU render target or depth attachment BO.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 #[repr(u8)]
 pub enum StorageLayout {
     #[default]
@@ -1117,6 +1117,11 @@ impl Buffer {
 
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         self.read_with(offset, dst, None)
+    }
+
+    pub fn read_owned(&self, offset: u64, dst: &mut [u8], owned: &[ImageWrite]) -> io::Result<()> {
+        let owner = owned.iter().find(|w| w.owns(self));
+        self.read_with(offset, dst, owner)
     }
     pub(super) fn read_with(
         &self,
