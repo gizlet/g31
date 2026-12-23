@@ -124,7 +124,7 @@ impl Default for Params {
     }
 }
 impl Params {
-    pub fn set(&mut self, client: Client, p: u32, value: Value) -> Result<()> {
+    pub fn set(&mut self, client: Client, p: u32, value: Value) -> Result<bool> {
         let prev = *self;
         let res = if matches!(p, BASE_LEVEL | MAX_LEVEL) {
             let v = value.integer()?;
@@ -154,15 +154,12 @@ impl Params {
         } else {
             self.sampling.set(client, p, value)
         };
-        if res.is_ok()
-            && (self.base_level != prev.base_level
+        res.map(|()| {
+            self.base_level != prev.base_level
                 || self.max_level != prev.max_level
                 || self.swizzle != prev.swizzle
-                || !self.sampling.same_key(&prev.sampling))
-        {
-            super::bump_mutation_epoch();
-        }
-        res
+                || !self.sampling.same_key(&prev.sampling)
+        })
     }
 }
 fn sampler_object(c: &Binding, name: u32) -> Result<Arc<sampler::Object>> {

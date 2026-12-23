@@ -3248,6 +3248,7 @@ pub(crate) mod faults {
             image_scratch: Default::default(),
             progress: Default::default(),
             syncobj_pool: Default::default(),
+            tex_bo_pool: Default::default(),
             slot_gate: Default::default(),
             heap_fault_gate: std::sync::RwLock::new(()),
             mesh_arena: Default::default(),

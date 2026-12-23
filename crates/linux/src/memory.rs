@@ -27,6 +27,30 @@ const DMA_BUF_END: u64 = 4;
 // Match the GL group's texture budget. This is also the aggregate
 // allowance for uncharged destinations on each render file.
 const IMAGE_SCRATCH_LIMIT: usize = 96 << 20;
+const SMALL_TEX_BO_MAX_BYTES: u32 = 64 << 10;
+const SMALL_TEX_BO_POOL_LIMIT: usize = 32;
+
+#[derive(Debug)]
+pub(crate) struct PooledBo {
+    handle: u32,
+    size: u32,
+    flags: u32,
+    va: u64,
+    map: Option<Mapping>,
+}
+
+impl Drop for Render {
+    fn drop(&mut self) {
+        let pool = self
+            .tex_bo_pool
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        for bo in pool.drain(..) {
+            drop(bo.map);
+            close(&self.fd, bo.handle);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryKind {
@@ -234,6 +258,8 @@ pub(super) struct Storage {
     sealed: AtomicBool,
     // Storage layout of this private render target / depth plane (Linear, UTiled, or AFBC).
     storage_layout: AtomicU8,
+    // Private small texture upload BO eligible for `Render::tex_bo_pool` on drop.
+    poolable: bool,
 }
 
 fn close(fd: &File, handle: u32) {
@@ -242,6 +268,52 @@ fn close(fd: &File, handle: u32) {
 
 impl Drop for Storage {
     fn drop(&mut self) {
+        if self.poolable
+            && !cfg!(any(test, debug_assertions))
+            && !crate::triangle::batch::strict_audit()
+            && self.dma_buf.is_none()
+            && self.flags == NOEXEC
+            && self.size <= SMALL_TEX_BO_MAX_BYTES
+            && !self.client_ordered.load(Ordering::Acquire)
+            && self
+                .client_map
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            && self.image.private_idle()
+            && !self.device.lost.load(Ordering::Acquire)
+        {
+            self.texture_charge.take();
+            {
+                let mut table = self
+                    .device
+                    .buffers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                table.remove(&self.handle);
+            }
+            {
+                let mut pool = self
+                    .device
+                    .tex_bo_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if pool.len() < SMALL_TEX_BO_POOL_LIMIT {
+                    let map = self.map.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+                    pool.push(PooledBo {
+                        handle: self.handle,
+                        size: self.size,
+                        flags: self.flags,
+                        va: self.va,
+                        map,
+                    });
+                    return;
+                }
+            }
+            self.map.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+            close(&self.device.fd, self.handle);
+            return;
+        }
         self.map.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         self.client_map
             .get_mut()
@@ -350,10 +422,82 @@ impl Device {
         )
     }
 
+    pub(crate) fn allocate_tex_upload(&self, bytes: u32) -> io::Result<Buffer> {
+        let (size, flags) = MemoryKind::Data.layout(bytes, self.0.info.page_size)?;
+        let can_pool = !cfg!(any(test, debug_assertions))
+            && !crate::triangle::batch::strict_audit()
+            && size <= SMALL_TEX_BO_MAX_BYTES;
+        if can_pool {
+            let popped = {
+                let mut pool = self.0.tex_bo_pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.iter()
+                    .rposition(|bo| bo.size == size && bo.flags == flags)
+                    .map(|idx| pool.swap_remove(idx))
+            };
+            if let Some(bo) = popped {
+                let generation = next_id()?;
+                let storage = Arc::new(Storage {
+                    image: Arc::default(),
+                    device: self.0.clone(),
+                    handle: bo.handle,
+                    generation,
+                    size: bo.size,
+                    flags: bo.flags,
+                    va: bo.va,
+                    dma_buf: None,
+                    map: Mutex::new(bo.map),
+                    client_map: Mutex::new(None),
+                    texture_charge: OnceLock::new(),
+                    submitted: AtomicBool::new(false),
+                    client_ordered: AtomicBool::new(false),
+                    heap_warm: AtomicBool::new(true),
+                    sealed: AtomicBool::new(false),
+                    storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+                    poolable: true,
+                });
+                let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
+                table.insert(bo.handle, Arc::downgrade(&storage));
+                return Ok(Buffer(storage));
+            }
+        }
+        let mut arg = drm::CreateBo {
+            size,
+            flags,
+            ..Default::default()
+        };
+        let _fault_guard = self
+            .0
+            .heap_fault_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        drm::CREATE_BO.call(&self.0.fd, &mut arg)?;
+        self.register_with_pool(
+            &mut table,
+            Allocation {
+                handle: arg.handle,
+                size,
+                flags,
+                va: arg.offset,
+                dma_buf: None,
+            },
+            can_pool,
+        )
+    }
+
     fn register(
         &self,
         table: &mut HashMap<u32, Weak<Storage>>,
         a: Allocation,
+    ) -> io::Result<Buffer> {
+        self.register_with_pool(table, a, false)
+    }
+
+    fn register_with_pool(
+        &self,
+        table: &mut HashMap<u32, Weak<Storage>>,
+        a: Allocation,
+        poolable: bool,
     ) -> io::Result<Buffer> {
         if a.handle == 0 || table.contains_key(&a.handle) {
             return Err(invalid("invalid GEM handle returned"));
@@ -406,6 +550,7 @@ impl Device {
             heap_warm: AtomicBool::new(flags & HEAP == 0),
             sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+            poolable,
         });
         table.insert(a.handle, Arc::downgrade(&storage));
         Ok(Buffer(storage))
@@ -529,6 +674,7 @@ impl Buffer {
             heap_warm: AtomicBool::new(true),
             sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+            poolable: false,
         }))
     }
     pub(crate) fn mark_submitted(&self) {
@@ -1311,5 +1457,16 @@ mod tests {
         bo.seal();
         assert!(bo.is_sealed());
         assert!(bo.write_arena_slice(0, &[1, 2, 3, 4]).is_err());
+    }
+    #[test]
+    fn small_tex_bo_pool_bounds_match_page_layout() {
+        assert_eq!(SMALL_TEX_BO_MAX_BYTES, 64 * 1024);
+        let (size, flags) = MemoryKind::Data.layout(4096, 4096).unwrap();
+        assert!(size <= SMALL_TEX_BO_MAX_BYTES);
+        assert_eq!(flags, NOEXEC);
+        let (large, _) = MemoryKind::Data
+            .layout(SMALL_TEX_BO_MAX_BYTES + 1, 4096)
+            .unwrap();
+        assert!(large > SMALL_TEX_BO_MAX_BYTES);
     }
 }

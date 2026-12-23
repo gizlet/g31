@@ -15,6 +15,9 @@ mod geometry;
 mod gpu_draw;
 pub(super) mod handoff;
 mod indexed;
+pub(super) fn strict_audit() -> bool {
+    indexed::strict_audit()
+}
 mod multi;
 mod polygon;
 pub(super) mod query;

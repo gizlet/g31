@@ -67,8 +67,26 @@ impl Upload {
                 if tex.immutable {
                     return Err(INVALID_OPERATION);
                 }
-                *tex.at_mut(*i)? = Some(image.clone());
-                tex.chain = None;
+                let old_level = tex
+                    .at_mut_for_slot(*i, Arc::as_ptr(&slot) as usize)?
+                    .replace(image.clone());
+                let old_cached = tex.cached_sample.take();
+                let old_chain = tex.chain.take();
+                drop(tex);
+                if let Some(old) = old_level {
+                    let large = match &old.source {
+                        Source::Owned(p) | Source::Blocks(p) => p.bytes.len() > 65_536,
+                        _ => false,
+                    };
+                    if large {
+                        TEX_DELETE_EPOCH.fetch_add(1, Ordering::Release);
+                    }
+                    retire_level(old);
+                }
+                if let Some((_, _, _, _, _, old)) = old_cached {
+                    retire_sample(old);
+                }
+                drop(old_chain);
                 framebuffer::invalidate_completeness();
                 Ok(())
             }
@@ -177,6 +195,117 @@ pub(super) unsafe extern "C" fn image(
         let record = legacy::recording_upload(c);
         if !record && lock(slot).immutable {
             return Err(INVALID_OPERATION);
+        }
+        // Fast path for small (<= 64 KiB) host 2D uploads (such as dynamic
+        // 1024x1 RGB565 CLUT palettes): unpack into thread-local scratch and
+        // preserve the existing Level + GPU BO if the texels are byte-identical.
+        let small_len = (size[0] as usize)
+            .checked_mul(size[1] as usize)
+            .and_then(|px| px.checked_mul(4));
+        if !record
+            && target == TARGET
+            && !is_depth
+            && rgtc.is_none()
+            && !is_half
+            && word_type(internal).is_none()
+            && let Some(pixel_len) = small_len
+            && pixel_len > 0
+            && pixel_len <= 65_536
+        {
+            let rows = c.textures.unpack.rows(size, format, ty)?;
+            let slot_arc = slot.clone();
+            let has_matching_owned = {
+                let tex = lock(&slot_arc);
+                if tex.immutable {
+                    return Err(INVALID_OPERATION);
+                }
+                tex.at(level as usize).is_some_and(|existing| {
+                    existing.size == size
+                        && existing.internal == internal
+                        && matches!(&existing.source, Source::Owned(old) if old.written)
+                })
+            };
+            if has_matching_owned {
+                let mut unpacked_non_null = false;
+                thread_local! {
+                    static SMALL_TEX_SCRATCH: std::cell::RefCell<Vec<u8>> =
+                        const { std::cell::RefCell::new(Vec::new()) };
+                }
+                let same_existing =
+                    SMALL_TEX_SCRATCH.with_borrow_mut(|scratch| -> Result<bool> {
+                        if scratch.len() < pixel_len {
+                            scratch.resize(pixel_len, 0);
+                        }
+                        vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
+                            if !source.is_null() {
+                                unpacked_non_null = true;
+                                // SAFETY: `vertex::unpack` validates PBO bounds or passes
+                                // the application's validated row layout.
+                                unsafe {
+                                    rows.copy(
+                                        source,
+                                        size,
+                                        &mut scratch[..pixel_len],
+                                        [0; 2],
+                                        size[0],
+                                        components(internal),
+                                    );
+                                }
+                            }
+                            Ok(())
+                        })?;
+                        if !unpacked_non_null {
+                            return Ok(false);
+                        }
+                        framebuffer::before_update(c, &slot_arc, level)?;
+                        let tex = lock(&slot_arc);
+                        if tex.immutable {
+                            return Err(INVALID_OPERATION);
+                        }
+                        Ok(tex.at(level as usize).is_some_and(|existing| {
+                        existing.size == size
+                            && existing.internal == internal
+                            && matches!(
+                                &existing.source,
+                                Source::Owned(old)
+                                    if old.written && old.bytes.as_slice() == &scratch[..pixel_len]
+                            )
+                    }))
+                    })?;
+                if same_existing {
+                    return Ok(());
+                }
+                let mut bytes =
+                    blank(&budget, size, internal).map_err(|_| legacy::upload_oom(c))?;
+                if unpacked_non_null {
+                    bytes.written = true;
+                    SMALL_TEX_SCRATCH.with_borrow(|scratch| {
+                        bytes.bytes.copy_from_slice(&scratch[..pixel_len]);
+                    });
+                } else {
+                    framebuffer::before_update(c, &slot_arc, level)?;
+                }
+                let image = Arc::new(Level::new(size, internal, Source::Owned(bytes)));
+                let mut tex = lock(&slot_arc);
+                if tex.immutable {
+                    return Err(INVALID_OPERATION);
+                }
+                let old_level = tex
+                    .at_mut_for_slot(level, Arc::as_ptr(&slot_arc) as usize)?
+                    .replace(image);
+                let old_cached = tex.cached_sample.take();
+                let old_chain = tex.chain.take();
+                drop(tex);
+                if let Some(old) = old_level {
+                    retire_level(old);
+                }
+                if let Some((_, _, _, _, _, old)) = old_cached {
+                    retire_sample(old);
+                }
+                drop(old_chain);
+                framebuffer::invalidate_completeness();
+                return Ok(());
+            }
         }
         let mut bytes = blank(&budget, size, internal).map_err(|_| legacy::upload_oom(c))?;
         if is_depth {
@@ -368,7 +497,10 @@ fn depth_sub(
         Ok(())
     })?;
     let mut tex = lock(&slot);
-    let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
+    let old = tex
+        .at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?
+        .as_mut()
+        .ok_or(INVALID_OPERATION)?;
     let full = old.size;
     let stencil = matches!(old.internal, DEPTH_STENCIL | D24S8 | D32FS8);
     if let Source::Owned(store) = &old.source {
@@ -478,7 +610,10 @@ fn patch(
     framebuffer::before_update(c, &slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
     let mut tex = lock(&slot);
-    let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
+    let old = tex
+        .at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?
+        .as_mut()
+        .ok_or(INVALID_OPERATION)?;
     if word_type(old.internal) != rows.integer
         || half_float_bpp(old.internal).is_some() != rows.half_float
         || (legacy_color(old.internal) || legacy_color(rows.format)) && old.internal != rows.format
@@ -567,7 +702,7 @@ fn patch(
         }
         update(&replacement)?;
         let mut tex = lock(&slot);
-        let dest = tex.at_mut(level)?;
+        let dest = tex.at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?;
         if dest.as_ref().is_none_or(|v| !Arc::ptr_eq(v, &previous)) {
             return Err(INVALID_OPERATION);
         }
@@ -578,7 +713,6 @@ fn patch(
         )));
         tex.chain = None;
         drop(tex);
-        super::bump_storage_epoch();
         framebuffer::invalidate_completeness();
         return Ok(());
     }

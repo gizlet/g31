@@ -110,11 +110,15 @@ impl Pixels {
         Self::allocate(budget, len)
     }
     fn allocate(budget: &Arc<AtomicUsize>, len: usize) -> Result<Self> {
-        budget
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        let reserve = || {
+            budget.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(len).filter(|n| *n <= MAX_STORAGE)
             })
-            .map_err(|_| OUT_OF_MEMORY)?;
+        };
+        if reserve().is_err() {
+            drain_retired();
+            reserve().map_err(|_| OUT_OF_MEMORY)?;
+        }
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(len).is_err() {
             budget.fetch_sub(len, Ordering::AcqRel);
@@ -417,12 +421,24 @@ impl Sample {
             sources[i] = &p.bytes;
         }
         let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len())?;
-        let charge = g31_linux::TextureCharge::reserve(
+        let charge = match g31_linux::TextureCharge::reserve(
             &base.budget,
             MAX_STORAGE,
             bytes,
             device.info().page_size,
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                drain_retired();
+                g31_linux::TextureCharge::reserve(
+                    &base.budget,
+                    MAX_STORAGE,
+                    bytes,
+                    device.info().page_size,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
         let image = device.upload_utiled_rgba8_srgb(
             self.level.size,
             &sources[..levels.len()],
@@ -897,6 +913,16 @@ impl Texture {
             .get_mut(index.wrapping_sub(1) as usize)
             .ok_or(INVALID_VALUE)
     }
+    fn at_mut_for_slot(&mut self, index: i32, slot_ptr: usize) -> Result<&mut Option<Arc<Level>>> {
+        TEX_STORAGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        bump_slot_mutation(slot_ptr);
+        if index == 0 {
+            return Ok(&mut self.level);
+        }
+        self.higher
+            .get_mut(index.wrapping_sub(1) as usize)
+            .ok_or(INVALID_VALUE)
+    }
     fn at(&self, index: usize) -> Option<&Arc<Level>> {
         if index == 0 {
             self.level.as_ref()
@@ -1082,15 +1108,18 @@ impl Texture {
             inner.cached_host = Some(std::sync::OnceLock::new());
         }
         let sample = Sample::from_inner(inner);
-        if !external && same_base {
-            self.cached_sample = Some((
+        if !external
+            && same_base
+            && let Some((_, _, _, _, _, old)) = self.cached_sample.replace((
                 sampling,
                 self.params.swizzle,
                 first,
                 last,
                 allow_utiled,
                 sample.clone(),
-            ));
+            ))
+        {
+            retire_sample(old);
         }
         Ok(Some(sample))
     }
@@ -1510,7 +1539,7 @@ pub(super) fn local_render_target(
             plane.local(device)?
         };
         if tex.chain.take().is_some() {
-            bump_mutation_epoch();
+            bump_slot_mutation(Arc::as_ptr(slot) as usize);
         }
         return Ok(Some(plane));
     }
@@ -1520,7 +1549,7 @@ pub(super) fn local_render_target(
         tex.chain = None;
         if let Source::Owned(store) = &old.source {
             tex.plane_budget = Some(store.budget.clone());
-            *tex.at_mut(level)? = Some(Arc::new(Level::new(
+            *tex.at_mut_for_slot(level, Arc::as_ptr(slot) as usize)? = Some(Arc::new(Level::new(
                 old.size,
                 old.internal,
                 Source::Rendered(plane.clone()),
@@ -1531,7 +1560,7 @@ pub(super) fn local_render_target(
     }
     let plane = image_plane(old_ref, device)?;
     if tex.chain.take().is_some() {
-        bump_mutation_epoch();
+        bump_slot_mutation(Arc::as_ptr(slot) as usize);
     }
     Ok(Some(plane))
 }
@@ -1550,7 +1579,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
             plane.local(device)?
         };
         if tex.chain.take().is_some() {
-            bump_mutation_epoch();
+            bump_slot_mutation(Arc::as_ptr(slot) as usize);
         }
         return Ok(plane);
     }
@@ -1560,7 +1589,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
         tex.chain = None;
         if let Source::Owned(store) = &old.source {
             tex.plane_budget = Some(store.budget.clone());
-            *tex.at_mut(level)? = Some(Arc::new(Level::new(
+            *tex.at_mut_for_slot(level, Arc::as_ptr(slot) as usize)? = Some(Arc::new(Level::new(
                 old.size,
                 old.internal,
                 Source::Rendered(plane.clone()),
@@ -1571,7 +1600,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
     }
     let plane = image_plane(old_ref, device)?;
     if tex.chain.take().is_some() {
-        bump_mutation_epoch();
+        bump_slot_mutation(Arc::as_ptr(slot) as usize);
     }
     Ok(plane)
 }
@@ -1902,6 +1931,8 @@ impl Rows {
             return;
         }
         if let Some(p16) = self.packed16 {
+            let mask_rgb = channels < 3;
+            let keep = channels as usize;
             for y in 0..size[1] as usize {
                 let from = self.start + y * self.pitch;
                 let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
@@ -1910,48 +1941,61 @@ impl Rows {
                 let row = unsafe {
                     std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes)
                 };
-                for (&p, rgba) in row
+                let pairs = row
                     .as_chunks::<2>()
                     .0
                     .iter()
-                    .zip(output.as_chunks_mut::<4>().0)
-                {
-                    let v = u16::from_le_bytes(p);
-                    *rgba = match p16 {
-                        UNSIGNED_SHORT_5_6_5 => {
+                    .zip(output.as_chunks_mut::<4>().0);
+                match p16 {
+                    UNSIGNED_SHORT_5_6_5 => {
+                        for (&p, rgba) in pairs {
+                            let v = u16::from_le_bytes(p);
                             let r = ((v >> 11) & 0x1f) as u8;
                             let g = ((v >> 5) & 0x3f) as u8;
                             let b = (v & 0x1f) as u8;
-                            [
+                            *rgba = [
                                 (r << 3) | (r >> 2),
                                 (g << 2) | (g >> 4),
                                 (b << 3) | (b >> 2),
                                 255,
-                            ]
+                            ];
+                            if mask_rgb {
+                                rgba[keep..3].fill(0);
+                            }
                         }
-                        UNSIGNED_SHORT_4_4_4_4 => {
+                    }
+                    UNSIGNED_SHORT_4_4_4_4 => {
+                        for (&p, rgba) in pairs {
+                            let v = u16::from_le_bytes(p);
                             let r = ((v >> 12) & 0xf) as u8;
                             let g = ((v >> 8) & 0xf) as u8;
                             let b = ((v >> 4) & 0xf) as u8;
                             let a = (v & 0xf) as u8;
-                            [r * 17, g * 17, b * 17, a * 17]
+                            *rgba = [r * 17, g * 17, b * 17, a * 17];
+                            if channels < 4 {
+                                rgba[keep..3].fill(0);
+                                rgba[3] = 255;
+                            }
                         }
-                        _ => {
+                    }
+                    _ => {
+                        for (&p, rgba) in pairs {
+                            let v = u16::from_le_bytes(p);
                             let r = ((v >> 11) & 0x1f) as u8;
                             let g = ((v >> 6) & 0x1f) as u8;
                             let b = ((v >> 1) & 0x1f) as u8;
                             let a = if (v & 1) != 0 { 255 } else { 0 };
-                            [
+                            *rgba = [
                                 (r << 3) | (r >> 2),
                                 (g << 3) | (g >> 2),
                                 (b << 3) | (b >> 2),
                                 a,
-                            ]
+                            ];
+                            if channels < 4 {
+                                rgba[keep..3].fill(0);
+                                rgba[3] = 255;
+                            }
                         }
-                    };
-                    if channels < 4 {
-                        rgba[channels as usize..3].fill(0);
-                        rgba[3] = 255;
                     }
                 }
             }
@@ -1996,6 +2040,27 @@ impl Rows {
 static TEX_DELETE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static TEX_MUTATION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static TEX_STORAGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const MUT_EPOCH_BUCKETS: usize = 64;
+static TEX_MUT_BUCKETS: [std::sync::atomic::AtomicU64; MUT_EPOCH_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(1) }; MUT_EPOCH_BUCKETS];
+
+#[inline]
+fn slot_mut_bucket(slot_ptr: usize) -> usize {
+    ((slot_ptr >> 6).wrapping_mul(0x9e37_79b9)) & (MUT_EPOCH_BUCKETS - 1)
+}
+
+#[inline]
+pub(super) fn bump_slot_mutation(slot_ptr: usize) {
+    TEX_MUT_BUCKETS[slot_mut_bucket(slot_ptr)].fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn combined_mut_epoch(slot_ptr: usize) -> u64 {
+    let global = TEX_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let local =
+        TEX_MUT_BUCKETS[slot_mut_bucket(slot_ptr)].load(std::sync::atomic::Ordering::Acquire);
+    (global << 32) | (local & 0xffff_ffff)
+}
 
 #[inline]
 pub(super) fn bump_mutation_epoch() {
@@ -2014,6 +2079,7 @@ pub(super) fn storage_epoch() -> u64 {
 }
 
 struct SampleMruEntry {
+    epoch: u64,
     slot_ptr: usize,
     sampler_ptr: usize,
     utiled: bool,
@@ -2021,7 +2087,64 @@ struct SampleMruEntry {
     sample: Sample,
 }
 
-const SAMPLE_MRU_SETS: usize = 256;
+enum RetiredTex {
+    Sample(Sample),
+    Level(Arc<Level>),
+    Drain(std::sync::mpsc::SyncSender<()>),
+}
+
+static TEX_RETIRE_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<RetiredTex>> =
+    std::sync::OnceLock::new();
+
+fn retire_sender() -> Option<&'static std::sync::mpsc::SyncSender<RetiredTex>> {
+    if cfg!(any(test, debug_assertions)) || super::vertex::strict_audit() {
+        return None;
+    }
+    Some(TEX_RETIRE_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RetiredTex>(64);
+        let _ = std::thread::Builder::new()
+            .name("g31-tex-retire".into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    match item {
+                        RetiredTex::Sample(s) => drop(s),
+                        RetiredTex::Level(l) => drop(l),
+                        RetiredTex::Drain(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    }))
+}
+
+fn retire_sample(sample: Sample) {
+    if Arc::strong_count(&sample.0) == 1
+        && let Some(tx) = retire_sender()
+    {
+        let _ = tx.try_send(RetiredTex::Sample(sample));
+    }
+}
+
+fn retire_level(level: Arc<Level>) {
+    if Arc::strong_count(&level) == 1
+        && let Some(tx) = retire_sender()
+    {
+        let _ = tx.try_send(RetiredTex::Level(level));
+    }
+}
+
+fn drain_retired() {
+    if let Some(tx) = TEX_RETIRE_TX.get() {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.send(RetiredTex::Drain(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+const SAMPLE_MRU_SETS: usize = 128;
 const SAMPLE_MRU_SLOTS: usize = SAMPLE_MRU_SETS * 2;
 const TEX2D_CACHE_SLOTS: usize = 1024;
 
@@ -2033,7 +2156,7 @@ fn sample_mru_base(slot_ptr: usize, sampler_ptr: usize) -> usize {
 
 #[derive(Default)]
 struct SampleMruCache {
-    epoch: u64,
+    delete_epoch: u64,
     entries: Vec<Option<SampleMruEntry>>,
 }
 
@@ -2155,13 +2278,15 @@ impl Units {
         let sampler_ptr = self.samplers[idx]
             .as_ref()
             .map_or(0usize, |s| Arc::as_ptr(s) as usize);
-        let mut_epoch = TEX_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let mut_epoch = combined_mut_epoch(slot_ptr);
+        let del_epoch = TEX_DELETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         let mru_base = sample_mru_base(slot_ptr, sampler_ptr);
         {
             let mru = self.sample_mru.borrow();
-            if mru.epoch == mut_epoch && mru.entries.len() == SAMPLE_MRU_SLOTS {
+            if mru.delete_epoch == del_epoch && mru.entries.len() == SAMPLE_MRU_SLOTS {
                 for off in 0..2 {
                     if let Some(entry) = mru.entries[mru_base + off].as_ref()
+                        && entry.epoch == mut_epoch
                         && entry.slot_ptr == slot_ptr
                         && entry.sampler_ptr == sampler_ptr
                         && entry.utiled == self.utiled
@@ -2181,6 +2306,11 @@ impl Units {
                 }
             }
         }
+        let pre_epoch = if sampler_ptr != 0 {
+            combined_mut_epoch(slot_ptr)
+        } else {
+            0
+        };
         let state = self.samplers[idx].as_ref().map(|s| *lock(&s.state));
         let mut texture = lock(slot);
         let sampling = state.unwrap_or(texture.params.sampling);
@@ -2216,36 +2346,60 @@ impl Units {
             }
         }
         let snapshot = texture.snapshot(state, self.utiled)?;
+        let cur_epoch = if sampler_ptr != 0 {
+            pre_epoch
+        } else {
+            combined_mut_epoch(slot_ptr)
+        };
+        let cur_del = TEX_DELETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         drop(texture);
         if let Some(sample) = snapshot {
             if sample.array.is_none()
                 && !matches!(sample.level.source, Source::External(_))
                 && (sample.chain.is_none() || no_mip_sync)
             {
-                let cur_epoch = TEX_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
                 let mut mru = self.sample_mru.borrow_mut();
-                if mru.epoch != cur_epoch || mru.entries.len() != SAMPLE_MRU_SLOTS {
-                    mru.entries.clear();
-                    mru.entries.resize_with(SAMPLE_MRU_SLOTS, || None);
-                    mru.epoch = cur_epoch;
+                if mru.delete_epoch != cur_del || mru.entries.len() != SAMPLE_MRU_SLOTS {
+                    for slot_entry in &mut mru.entries {
+                        if let Some(old) = slot_entry.take() {
+                            retire_sample(old.sample);
+                        }
+                    }
+                    if mru.entries.len() != SAMPLE_MRU_SLOTS {
+                        mru.entries.resize_with(SAMPLE_MRU_SLOTS, || None);
+                    }
+                    mru.delete_epoch = cur_del;
                 }
                 let new_entry = SampleMruEntry {
+                    epoch: cur_epoch,
                     slot_ptr,
                     sampler_ptr,
                     utiled: self.utiled,
                     no_mip_sync,
                     sample: sample.clone(),
                 };
-                if mru.entries[mru_base]
-                    .as_ref()
-                    .is_some_and(|e| e.slot_ptr == slot_ptr && e.sampler_ptr == sampler_ptr)
-                {
-                    mru.entries[mru_base] = Some(new_entry);
+                let replace_way0 = mru.entries[mru_base].as_ref().is_none_or(|e| {
+                    (e.slot_ptr == slot_ptr && e.sampler_ptr == sampler_ptr)
+                        || e.epoch != combined_mut_epoch(e.slot_ptr)
+                });
+                if replace_way0 {
+                    if let Some(old) = mru.entries[mru_base].replace(new_entry) {
+                        retire_sample(old.sample);
+                    }
+                    if mru.entries[mru_base + 1]
+                        .as_ref()
+                        .is_some_and(|e| e.slot_ptr == slot_ptr && e.sampler_ptr == sampler_ptr)
+                        && let Some(old) = mru.entries[mru_base + 1].take()
+                    {
+                        retire_sample(old.sample);
+                    }
                 } else {
                     // Promote new entry into way 0, demoting previous way 0 to way 1 (2-way LRU).
                     let old0 = mru.entries[mru_base].replace(new_entry);
-                    if old0.is_some() {
-                        mru.entries[mru_base + 1] = old0;
+                    if let Some(prev0) = old0
+                        && let Some(evicted) = mru.entries[mru_base + 1].replace(prev0)
+                    {
+                        retire_sample(evicted.sample);
                     }
                 }
             }
@@ -2459,7 +2613,7 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
             c.textures.tex2d_cache = Default::default();
             c.textures.tex2d_cache_epoch = 0;
             c.textures.sample_mru.get_mut().entries = Default::default();
-            c.textures.sample_mru.get_mut().epoch = 0;
+            c.textures.sample_mru.get_mut().delete_epoch = 0;
         }
         Ok(())
     })
@@ -2652,9 +2806,13 @@ extern "C" fn pixel_store(name: u32, value: i32) {
     })
 }
 pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: Value) -> Result<()> {
-    lock(c.textures.sampling_target(target)?)
-        .params
-        .set(c.client, p, v)?;
+    let slot = c.textures.sampling_target(target)?;
+    {
+        let mut tex = lock(slot);
+        if tex.params.set(c.client, p, v)? {
+            bump_slot_mutation(Arc::as_ptr(slot) as usize);
+        }
+    }
     if matches!(p, BASE_LEVEL | MAX_LEVEL) {
         super::framebuffer::invalidate_completeness();
     }
@@ -2895,7 +3053,7 @@ extern "C" fn generate_mipmap(target: u32) {
         tex.higher = levels;
         tex.chain = None;
         tex.cached_sample = None;
-        bump_mutation_epoch();
+        bump_slot_mutation(Arc::as_ptr(&texture) as usize);
         super::framebuffer::invalidate_completeness();
         Ok(())
     })
@@ -3543,6 +3701,173 @@ mod tests {
             assert_eq!(b.sampler.mag, Filter::Nearest);
             assert!(c.textures.capture(-1).is_err());
             assert!(c.textures.capture(32).is_err());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn small_packed16_upload_dedups_identical_and_updates_on_change() {
+        let _session = Session::open();
+        let id = named_texture();
+        bind(TARGET, id);
+        param(TARGET, MIN_FILTER, NEAREST);
+        // RGB565: pure red = 0xf800, pure green = 0x07e0, pure blue = 0x001f.
+        let mut clut: [u16; 4] = [0xf800, 0x07e0, 0x001f, 0xffff];
+        // SAFETY: valid 4x1 RGB565 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGB as i32,
+                4,
+                1,
+                0,
+                RGB,
+                UNSIGNED_SHORT_5_6_5,
+                clut.as_ptr().cast(),
+            );
+        }
+        let first = checked_capture();
+        assert_eq!(
+            rgba(&first),
+            [
+                255, 0, 0, 255, // red
+                0, 255, 0, 255, // green
+                0, 0, 255, 255, // blue
+                255, 255, 255, 255, // white
+            ]
+        );
+        // Byte-identical re-upload must preserve the existing Level Arc.
+        // SAFETY: valid 4x1 RGB565 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGB as i32,
+                4,
+                1,
+                0,
+                RGB,
+                UNSIGNED_SHORT_5_6_5,
+                clut.as_ptr().cast(),
+            );
+        }
+        let same = checked_capture();
+        assert!(Arc::ptr_eq(&first.level, &same.level));
+        // Mutating one pixel must allocate a new Level with updated RGBA8 values.
+        clut[1] = 0x0000;
+        // SAFETY: valid 4x1 RGB565 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGB as i32,
+                4,
+                1,
+                0,
+                RGB,
+                UNSIGNED_SHORT_5_6_5,
+                clut.as_ptr().cast(),
+            );
+        }
+        let changed = checked_capture();
+        assert!(!Arc::ptr_eq(&first.level, &changed.level));
+        assert_eq!(&rgba(&changed)[4..8], [0, 0, 0, 255]);
+        assert_eq!(&rgba(&changed)[0..4], [255, 0, 0, 255]);
+        // Also verify RGBA4444 and RGBA5551 unpacking with hoisted loop.
+        let p4444: [u16; 2] = [0xf008, 0x0f0f];
+        // SAFETY: valid 2x1 RGBA4444 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGBA as i32,
+                2,
+                1,
+                0,
+                RGBA,
+                UNSIGNED_SHORT_4_4_4_4,
+                p4444.as_ptr().cast(),
+            );
+        }
+        let s4444 = checked_capture();
+        assert_eq!(rgba(&s4444), [255, 0, 0, 0x88, 0, 255, 0, 255]);
+        let p5551: [u16; 2] = [0xf801, 0x07c0];
+        // SAFETY: valid 2x1 RGBA5551 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGBA as i32,
+                2,
+                1,
+                0,
+                RGBA,
+                UNSIGNED_SHORT_5_5_5_1,
+                p5551.as_ptr().cast(),
+            );
+        }
+        let s5551 = checked_capture();
+        assert_eq!(rgba(&s5551), [255, 0, 0, 255, 0, 255, 0, 0]);
+    }
+
+    #[test]
+    fn per_slot_mru_epoch_invalidates_mutated_texture_without_evicting_other() {
+        let _session = Session::open();
+        let mut ids = [0u32; 2];
+        // SAFETY: two writable texture names.
+        unsafe { generate(2, ids.as_mut_ptr()) }
+        for (i, id) in ids.iter().enumerate() {
+            active(UNIT0 + i as u32);
+            bind(TARGET, *id);
+            let px = [i as u8 * 50 + 10, 20, 30, 255];
+            // SAFETY: valid 1x1 RGBA8 input.
+            unsafe {
+                image(
+                    TARGET,
+                    0,
+                    RGBA as i32,
+                    1,
+                    1,
+                    0,
+                    RGBA,
+                    U8,
+                    px.as_ptr().cast(),
+                );
+            }
+        }
+        let (slot_a, slot_b, snap_a1, snap_b1) = current(|c| {
+            let sa = Arc::as_ptr(c.textures.unit(0)) as usize;
+            let sb = Arc::as_ptr(c.textures.unit(1)) as usize;
+            let a = c.textures.capture_tex2d_or_sync(0, false)?.unwrap();
+            let b = c.textures.capture_tex2d_or_sync(1, false)?.unwrap();
+            Ok(Some((sa, sb, a, b)))
+        })
+        .unwrap();
+        assert_eq!(snap_a1.sampler.mag, Filter::Linear);
+        assert_eq!(snap_b1.sampler.mag, Filter::Linear);
+        let bucket_a_before = TEX_MUT_BUCKETS[slot_mut_bucket(slot_a)].load(Ordering::Acquire);
+        // Mutate texture A's filter on unit 0.
+        active(UNIT0);
+        param(TARGET, MAG_FILTER, NEAREST);
+        let bucket_a_after = TEX_MUT_BUCKETS[slot_mut_bucket(slot_a)].load(Ordering::Acquire);
+        assert!(bucket_a_after > bucket_a_before);
+        current(|c| {
+            let a2 = c.textures.capture_tex2d_or_sync(0, false)?.unwrap();
+            let b2 = c.textures.capture_tex2d_or_sync(1, false)?.unwrap();
+            assert_eq!(a2.sampler.mag, Filter::Nearest);
+            assert_eq!(b2.sampler.mag, Filter::Linear);
+            assert!(Arc::ptr_eq(&b2.0, &snap_b1.0));
+            let mru = c.textures.sample_mru.borrow();
+            let base_b = sample_mru_base(slot_b, 0);
+            assert!(
+                (0..2).any(|off| {
+                    mru.entries[base_b + off]
+                        .as_ref()
+                        .is_some_and(|e| e.slot_ptr == slot_b && Arc::ptr_eq(&e.sample.0, &b2.0))
+                }),
+                "texture B should remain present in sample_mru"
+            );
             Ok(())
         });
     }

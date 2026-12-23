@@ -1117,7 +1117,7 @@ impl Device {
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
         let plan = upload::Upload::new(size, levels, format, sampler, clamped)?;
-        let mut buffer = self.allocate(plan.bytes, MemoryKind::Data)?;
+        let mut buffer = self.allocate_tex_upload(plan.bytes)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
@@ -1180,7 +1180,7 @@ impl Device {
                 old.format()?,
             )?;
         }
-        let buffer = self.allocate(TEXTURE_BYTES as u32, MemoryKind::Data)?;
+        let buffer = self.allocate_tex_upload(TEXTURE_BYTES as u32)?;
         let info = old.rebound(buffer.mapping(), sampler, params);
         let source = image.source.as_ref().unwrap_or(&image.buffer).clone();
         info.check_owner(self.id(), buffer.mapping(), Some(source.mapping()))?;
@@ -1245,7 +1245,7 @@ impl Device {
             };
             return Ok((buffer, info));
         }
-        let buffer = self.allocate(TEXTURE_BYTES as u32, MemoryKind::Data)?;
+        let buffer = self.allocate_tex_upload(TEXTURE_BYTES as u32)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
