@@ -37,7 +37,7 @@ pub(super) fn save(c: &mut Binding, mask: u32) -> Result<()> {
         current: c.legacy.current,
         extra: c.legacy.other_coords,
         generic: CurrentValues::save(c),
-        raster: c.raster,
+        raster: c.raster.clone(),
         textures: c.legacy.enabled,
         clip: c.clip_mask,
         alpha: c.legacy.alpha,

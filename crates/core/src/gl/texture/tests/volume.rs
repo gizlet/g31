@@ -84,7 +84,7 @@ fn immutable_volume_and_depth_comparison_are_distinct_sampler_types() {
     bind(TEXTURE_3D, id);
     upload::storage_3d(TEXTURE_3D, 1, RGBA8, 2, 2, 24);
     let volume = sample(SamplerKind::Tex3D);
-    assert_eq!(volume.array.unwrap().layers.len(), 24);
+    assert_eq!(volume.array.as_ref().unwrap().layers.len(), 24);
     named_texture();
     param(TARGET, MIN_FILTER, LINEAR);
     let z = [0x8000u16; 4];

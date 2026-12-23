@@ -84,6 +84,122 @@ fn growing_index_draws_keep_first_use_order_and_reuse_clean_scratch() {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+struct CompactAttrMeta {
+    offset: u32,
+    divisor: u32,
+    stride: u16,
+    ty: u16,
+    /// Bits 0..3: size (`1..=4`, `5` = `BGRA`); bit 3: normalized; bit 4: enabled.
+    flags: u8,
+}
+
+impl CompactAttrMeta {
+    const DISABLED: Self = Self {
+        offset: 0,
+        divisor: 0,
+        stride: 0,
+        ty: 0,
+        flags: 0,
+    };
+
+    #[inline]
+    fn from_attr(a: &Attribute) -> Option<Self> {
+        if !a.enabled {
+            return Some(Self::DISABLED);
+        }
+        let offset = u32::try_from(a.offset).ok()?;
+        let stride = u16::try_from(a.stride).ok()?;
+        let ty = u16::try_from(a.ty).ok()?;
+        let size_code: u8 = match a.size {
+            1..=4 => a.size as u8,
+            BGRA => 5,
+            _ => return None,
+        };
+        let flags = size_code | (u8::from(a.normalized) << 3) | 0x10;
+        Some(Self {
+            offset,
+            divisor: a.divisor,
+            stride,
+            ty,
+            flags,
+        })
+    }
+
+    #[inline]
+    fn from_meta(enabled: bool, m: &AttrMeta) -> Option<Self> {
+        if !enabled {
+            return Some(Self::DISABLED);
+        }
+        let offset = u32::try_from(m.offset).ok()?;
+        let stride = u16::try_from(m.stride).ok()?;
+        let ty = u16::try_from(m.ty).ok()?;
+        let size_code: u8 = match m.size {
+            1..=4 => m.size as u8,
+            BGRA => 5,
+            _ => return None,
+        };
+        let flags = size_code | (u8::from(m.normalized) << 3) | 0x10;
+        Some(Self {
+            offset,
+            divisor: m.divisor,
+            stride,
+            ty,
+            flags,
+        })
+    }
+
+    #[inline]
+    fn enabled(self) -> bool {
+        (self.flags & 0x10) != 0
+    }
+}
+
+type MultiVboSlots = ([Option<Weak<StoreCell>>; 8], [u64; 8]);
+
+enum CachedVbos {
+    Single(Weak<StoreCell>, u64),
+    Multi(Box<MultiVboSlots>),
+}
+
+impl CachedVbos {
+    fn from_slots(
+        n_attrs: usize,
+        enabled: &[bool; 8],
+        mut buffers: [Option<Weak<StoreCell>>; 8],
+        versions: [u64; 8],
+    ) -> Self {
+        let mut first: Option<(usize, *const StoreCell, u64)> = None;
+        let mut all_same = true;
+        for s in 0..n_attrs {
+            if !enabled[s] {
+                continue;
+            }
+            let Some(w) = buffers[s].as_ref() else {
+                all_same = false;
+                break;
+            };
+            let ptr = Weak::as_ptr(w);
+            match first {
+                None => first = Some((s, ptr, versions[s])),
+                Some((_, p0, v0)) => {
+                    if ptr != p0 || versions[s] != v0 {
+                        all_same = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if all_same
+            && let Some((slot0, _, ver0)) = first
+            && let Some(w0) = buffers[slot0].take()
+        {
+            return Self::Single(w0, ver0);
+        }
+        Self::Multi(Box::new((buffers, versions)))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct AttrMeta {
     offset: usize,
     stride: usize,
@@ -386,13 +502,12 @@ impl Arrays {
         }
         let elem_ptr = array.element.as_ref().map(Arc::as_ptr);
         let skip_static = index.is_some()
-            && array
-                .element
-                .as_ref()
-                .is_some_and(|el| !el.is_static.load(Ordering::Acquire));
+            && array.element.as_ref().is_some_and(|el| {
+                !el.is_static.load(Ordering::Acquire) && el.version.load(Ordering::Acquire) > 2
+            });
         if !skip_static {
             let guard = array.general_mesh_cache.borrow();
-            let len = guard.len();
+            let len = guard.entries.len();
             if len != 0 {
                 let loc_mask = if n_attrs == 8 {
                     u64::MAX
@@ -400,46 +515,52 @@ impl Arrays {
                     (1u64 << (n_attrs * 8)) - 1
                 };
                 let want_loc = u64::from_le_bytes(loc) & loc_mask;
+                let (vbo0_ptr, off0) = array
+                    .attrs
+                    .get(usize::from(loc[0]))
+                    .filter(|a| a.enabled)
+                    .map_or((0usize, 0usize), |a| {
+                        (
+                            a.buffer
+                                .as_ref()
+                                .map_or(0usize, |b| Arc::as_ptr(b) as usize),
+                            a.offset,
+                        )
+                    });
+                let key_hash = general_cache_hash(
+                    elem_ptr.map_or(0, |p| p as usize),
+                    index,
+                    first,
+                    count,
+                    mode,
+                    attr_count,
+                    want_loc,
+                    base_vertex,
+                    vbo0_ptr,
+                    off0,
+                );
+                let want_index = match index {
+                    None => Some(None),
+                    Some((off, w)) => u32::try_from(off)
+                        .ok()
+                        .and_then(|o| u8::try_from(w).ok().map(|w| Some((o, w)))),
+                };
+                let want_first = u32::try_from(first).ok();
+                let want_count = u32::try_from(count).ok();
+                let want_inst = u32::try_from(instances).ok();
                 let check_entry = |entry: &CachedGeneralMesh| -> Result<Option<CachedGeneralHit>> {
-                    if entry.index != index
-                        || entry.count != count
-                        || entry.first != first
+                    if Some(entry.index) != want_index
+                        || Some(entry.count) != want_count
+                        || Some(entry.first) != want_first
                         || entry.attr_count != attr_count
                         || (u64::from_le_bytes(entry.loc) & loc_mask) != want_loc
-                        || entry.instances != instances
+                        || Some(entry.instances) != want_inst
                         || entry.mode != mode
                         || entry.restart != restart
                         || entry.base_vertex != base_vertex
                         || entry.element.as_ref().map(Weak::as_ptr) != elem_ptr
                     {
                         return Ok(None);
-                    }
-                    let mut bufs: [Option<&Store>; 8] = [None; 8];
-                    for slot in 0..n_attrs {
-                        let idx = usize::from(loc[slot]);
-                        let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
-                        if attr.enabled != entry.enabled[slot] {
-                            return Ok(None);
-                        }
-                        if !attr.enabled {
-                            let cur = self.values[idx].floats();
-                            if cur.map(f32::to_bits) != entry.constants[slot].map(f32::to_bits) {
-                                return Ok(None);
-                            }
-                            continue;
-                        }
-                        let Some(buffer) = attr.buffer.as_ref() else {
-                            return Ok(None);
-                        };
-                        if attr.client
-                            || (instances == 1 && attr.divisor != 0)
-                            || AttrMeta::from(attr) != entry.attrs[slot]
-                            || entry.buffers[slot].as_ref().map(Weak::as_ptr)
-                                != Some(Arc::as_ptr(buffer))
-                        {
-                            return Ok(None);
-                        }
-                        bufs[slot] = Some(buffer);
                     }
                     let check = |store: &Store, expected: u64| -> Result<bool> {
                         if !store.dirty.load(Ordering::Acquire) {
@@ -451,34 +572,119 @@ impl Arrays {
                         }
                         Ok(b.writes.is_empty() && b.version == expected)
                     };
-                    if let Some(element) = array.element.as_ref()
-                        && !check(element, entry.element_version)?
-                    {
-                        return Ok(None);
-                    }
-                    for slot in 0..n_attrs {
-                        let Some(store) = bufs[slot] else {
-                            continue;
-                        };
-                        if let Some(element) = array.element.as_ref()
-                            && Arc::ptr_eq(store, element)
-                        {
-                            if entry.versions[slot] != entry.element_version {
+                    match &entry.vbos {
+                        CachedVbos::Single(vbo_weak, vbo_ver) => {
+                            let vbo_ptr = Weak::as_ptr(vbo_weak);
+                            let mut vbo_store: Option<&Store> = None;
+                            for slot in 0..n_attrs {
+                                let idx = usize::from(loc[slot]);
+                                let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
+                                let want_meta = entry.attrs[slot];
+                                if attr.enabled != want_meta.enabled() {
+                                    return Ok(None);
+                                }
+                                if !attr.enabled {
+                                    let Some(consts) = entry.constants.as_deref() else {
+                                        return Ok(None);
+                                    };
+                                    let cur = self.values[idx].floats();
+                                    if cur.map(f32::to_bits) != consts[slot].map(f32::to_bits) {
+                                        return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                let Some(buffer) = attr.buffer.as_ref() else {
+                                    return Ok(None);
+                                };
+                                if attr.client
+                                    || (instances == 1 && attr.divisor != 0)
+                                    || Arc::as_ptr(buffer) != vbo_ptr
+                                    || CompactAttrMeta::from_attr(attr) != Some(want_meta)
+                                {
+                                    return Ok(None);
+                                }
+                                vbo_store = Some(buffer);
+                            }
+                            if let Some(element) = array.element.as_ref()
+                                && !check(element, entry.element_version)?
+                            {
                                 return Ok(None);
                             }
-                            continue;
+                            if let Some(store) = vbo_store {
+                                if let Some(element) = array.element.as_ref()
+                                    && Arc::ptr_eq(store, element)
+                                {
+                                    if *vbo_ver != entry.element_version {
+                                        return Ok(None);
+                                    }
+                                } else if !check(store, *vbo_ver)? {
+                                    return Ok(None);
+                                }
+                            }
                         }
-                        if let Some(prev_slot) = bufs[..slot]
-                            .iter()
-                            .position(|prev| prev.is_some_and(|p| Arc::ptr_eq(p, store)))
-                        {
-                            if entry.versions[slot] != entry.versions[prev_slot] {
+                        CachedVbos::Multi(multi) => {
+                            let (buffers, versions) = multi.as_ref();
+                            let mut bufs: [Option<&Store>; 8] = [None; 8];
+                            for slot in 0..n_attrs {
+                                let idx = usize::from(loc[slot]);
+                                let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
+                                let want_meta = entry.attrs[slot];
+                                if attr.enabled != want_meta.enabled() {
+                                    return Ok(None);
+                                }
+                                if !attr.enabled {
+                                    let Some(consts) = entry.constants.as_deref() else {
+                                        return Ok(None);
+                                    };
+                                    let cur = self.values[idx].floats();
+                                    if cur.map(f32::to_bits) != consts[slot].map(f32::to_bits) {
+                                        return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                let Some(buffer) = attr.buffer.as_ref() else {
+                                    return Ok(None);
+                                };
+                                if attr.client
+                                    || (instances == 1 && attr.divisor != 0)
+                                    || buffers[slot].as_ref().map(Weak::as_ptr)
+                                        != Some(Arc::as_ptr(buffer))
+                                    || CompactAttrMeta::from_attr(attr) != Some(want_meta)
+                                {
+                                    return Ok(None);
+                                }
+                                bufs[slot] = Some(buffer);
+                            }
+                            if let Some(element) = array.element.as_ref()
+                                && !check(element, entry.element_version)?
+                            {
                                 return Ok(None);
                             }
-                            continue;
-                        }
-                        if !check(store, entry.versions[slot])? {
-                            return Ok(None);
+                            for slot in 0..n_attrs {
+                                let Some(store) = bufs[slot] else {
+                                    continue;
+                                };
+                                if let Some(element) = array.element.as_ref()
+                                    && Arc::ptr_eq(store, element)
+                                {
+                                    if versions[slot] != entry.element_version {
+                                        return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                if let Some(prev_slot) = bufs[..slot]
+                                    .iter()
+                                    .position(|prev| prev.is_some_and(|p| Arc::ptr_eq(p, store)))
+                                {
+                                    if versions[slot] != versions[prev_slot] {
+                                        return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                if !check(store, versions[slot])? {
+                                    return Ok(None);
+                                }
+                            }
                         }
                     }
                     Ok(Some((
@@ -491,27 +697,37 @@ impl Arrays {
                 // Probe cyclic next entry first (hits on probe 1 for fixed-order
                 // multi-draw loops like `fbo_feedback_atlas`), then last hit
                 // (hits on probe 2 for repeated single-draw loops like `batch_2d`),
-                // then scan remaining entries in reverse insertion order.
+                // then O(1) open-addressed hash table lookup. Check compact
+                // `guard.hashes` first so hash misses never fault `entries[]`.
                 let last = array.last_general_hit.get();
                 let p0 = if last + 1 < len { last + 1 } else { 0 };
-                if let Some(hit) = check_entry(&guard[p0])? {
+                if guard.hashes[p0] == key_hash
+                    && let Some(hit) = check_entry(&guard.entries[p0])?
+                {
                     array.last_general_hit.set(p0);
                     return Ok(Some(hit));
                 }
                 let p1 = if last < len { last } else { p0 };
                 if p1 != p0
-                    && let Some(hit) = check_entry(&guard[p1])?
+                    && guard.hashes[p1] == key_hash
+                    && let Some(hit) = check_entry(&guard.entries[p1])?
                 {
                     array.last_general_hit.set(p1);
                     return Ok(Some(hit));
                 }
-                for i in (0..len).rev() {
-                    if i == p0 || i == p1 {
-                        continue;
-                    }
-                    if let Some(hit) = check_entry(&guard[i])? {
-                        array.last_general_hit.set(i);
-                        return Ok(Some(hit));
+                if !guard.buckets.is_empty() {
+                    let mut pos = (key_hash as usize) & GENERAL_BUCKET_MASK;
+                    while guard.buckets[pos] != u16::MAX {
+                        let i = usize::from(guard.buckets[pos]);
+                        if i != p0
+                            && i != p1
+                            && guard.hashes[i] == key_hash
+                            && let Some(hit) = check_entry(&guard.entries[i])?
+                        {
+                            array.last_general_hit.set(i);
+                            return Ok(Some(hit));
+                        }
+                        pos = (pos + 1) & GENERAL_BUCKET_MASK;
                     }
                 }
             }
@@ -1172,24 +1388,71 @@ impl Arrays {
             return Ok(None);
         }
         let array = self.active()?;
-        let element_info = if index.is_some() {
-            let Some(el) = array.element.as_ref() else {
-                return Ok(None);
-            };
-            let b = lock_raw(el);
-            if b.mapping.is_some() || !b.writes.is_empty() {
+        // Reject client-pointer or missing-VBO attributes before allocating
+        // remapped index buffers so `general_mesh_from_gather` runs immediately.
+        for &slot_idx in &loc[..n_attrs] {
+            let attr = array
+                .attrs
+                .get(usize::from(slot_idx))
+                .ok_or(INVALID_VALUE)?;
+            if attr.enabled
+                && (attr.client
+                    || attr.buffer.is_none()
+                    || (order.instances == 1 && attr.divisor != 0))
+            {
                 return Ok(None);
             }
-            Some((el, b.version, b.usage == STATIC_DRAW))
+        }
+        let element_info = if index.is_some() {
+            if let Some(el) = array.element.as_ref() {
+                let b = lock_raw(el);
+                if b.mapping.is_some() || !b.writes.is_empty() {
+                    return Ok(None);
+                }
+                Some((el, b.version, b.usage == STATIC_DRAW || b.version <= 2))
+            } else {
+                // Client-side index array: `order.indices` already decoded it.
+                None
+            }
         } else {
             None
         };
 
         // Build compact vertex list and optional u16 index stream in O(N).
+        // For indexed triangle strips (`mode == 5`), discard zero-area
+        // degenerate stitching triangles (`a == b || b == c || a == c`).
+        let mut stripped_indices: Vec<usize> = Vec::new();
+        let src_indices: &[usize] = if mode == 5 && index.is_some() {
+            let mut has_degen = false;
+            for tri in order.indices.as_chunks::<3>().0 {
+                if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                    has_degen = true;
+                    break;
+                }
+            }
+            if has_degen {
+                stripped_indices
+                    .try_reserve(order.indices.len())
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                for tri in order.indices.as_chunks::<3>().0 {
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
+                        stripped_indices.extend_from_slice(tri);
+                    }
+                }
+                if stripped_indices.is_empty() {
+                    return Ok(None);
+                }
+                &stripped_indices
+            } else {
+                &order.indices
+            }
+        } else {
+            &order.indices
+        };
         let (unique, indices): (Vec<usize>, Vec<u16>) = if let Some(idx_spec) = index {
             let mut min_id = usize::MAX;
             let mut max_id = 0usize;
-            for &id in &order.indices {
+            for &id in src_indices {
                 min_id = min_id.min(id);
                 max_id = max_id.max(id);
             }
@@ -1197,10 +1460,10 @@ impl Arrays {
             let mut unique = Vec::new();
             let mut indices = Vec::new();
             indices
-                .try_reserve_exact(order.indices.len())
+                .try_reserve_exact(src_indices.len())
                 .map_err(|_| OUT_OF_MEMORY)?;
-            if order.indices.len() <= 64 && span > order.indices.len() * 8 {
-                for &id in &order.indices {
+            if src_indices.len() <= 64 && span > src_indices.len() * 8 {
+                for &id in src_indices {
                     let slot = if let Some(pos) = unique.iter().position(|&u| u == id) {
                         pos as u16
                     } else {
@@ -1221,7 +1484,7 @@ impl Arrays {
                             .map_err(|_| OUT_OF_MEMORY)?;
                         remap.resize(span + 1, u16::MAX);
                     }
-                    for &id in &order.indices {
+                    for &id in src_indices {
                         let slot = &mut remap[id - min_id];
                         if *slot == u16::MAX {
                             let next = unique.len();
@@ -1246,7 +1509,7 @@ impl Arrays {
                 }
             } else {
                 let mut map: HashMap<usize, u16> = HashMap::new();
-                for &id in &order.indices {
+                for &id in src_indices {
                     let idx = match map.get(&id) {
                         Some(&v) => v,
                         None => {
@@ -1264,61 +1527,67 @@ impl Arrays {
                 }
             }
             if unique.len() < 3 {
-                return Ok(None);
-            }
-            if mode == 4
-                && restart.is_none()
-                && order.instances == 1
-                && let Some((el, el_ver, el_static)) = element_info
-                && (el_static || {
-                    let key = (
-                        Arc::as_ptr(el) as usize,
-                        el_ver,
-                        idx_spec.0,
-                        idx_spec.1,
+                let mut unindexed = Vec::new();
+                unindexed
+                    .try_reserve_exact(src_indices.len())
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                unindexed.extend_from_slice(src_indices);
+                (unindexed, Vec::new())
+            } else {
+                if mode == 4
+                    && restart.is_none()
+                    && order.instances == 1
+                    && let Some((el, el_ver, el_static)) = element_info
+                    && (el_static || {
+                        let key = (
+                            Arc::as_ptr(el) as usize,
+                            el_ver,
+                            idx_spec.0,
+                            idx_spec.1,
+                            count,
+                            base_vertex,
+                        );
+                        array.last_dyn_remap.replace(key) == key
+                    })
+                {
+                    let mut index_bytes = Vec::new();
+                    index_bytes
+                        .try_reserve_exact(indices.len() * 2)
+                        .map_err(|_| OUT_OF_MEMORY)?;
+                    for &id in &indices {
+                        index_bytes.extend_from_slice(&id.to_le_bytes());
+                    }
+                    let max_id = unique.iter().copied().max().unwrap_or(0);
+                    let contiguous_base = unique
+                        .first()
+                        .copied()
+                        .filter(|&base| unique.iter().enumerate().all(|(i, &id)| id == base + i));
+                    let mut cache = array.index_remap_cache.borrow_mut();
+                    let entry = CachedIndexRemap {
+                        element: Arc::downgrade(el),
+                        element_version: el_ver,
+                        index: idx_spec,
                         count,
                         base_vertex,
-                    );
-                    array.last_dyn_remap.replace(key) == key
-                })
-            {
-                let mut index_bytes = Vec::new();
-                index_bytes
-                    .try_reserve_exact(indices.len() * 2)
-                    .map_err(|_| OUT_OF_MEMORY)?;
-                for &id in &indices {
-                    index_bytes.extend_from_slice(&id.to_le_bytes());
-                }
-                let max_id = unique.iter().copied().max().unwrap_or(0);
-                let contiguous_base = unique
-                    .first()
-                    .copied()
-                    .filter(|&base| unique.iter().enumerate().all(|(i, &id)| id == base + i));
-                let mut cache = array.index_remap_cache.borrow_mut();
-                let entry = CachedIndexRemap {
-                    element: Arc::downgrade(el),
-                    element_version: el_ver,
-                    index: idx_spec,
-                    count,
-                    base_vertex,
-                    unique: unique.clone(),
-                    indices: indices.clone(),
-                    index_bytes,
-                    max_id,
-                    contiguous_base,
-                };
-                if let Some(existing) = cache.iter_mut().find(|r| {
-                    r.index == idx_spec && r.count == count && r.base_vertex == base_vertex
-                }) {
-                    *existing = entry;
-                } else {
-                    if cache.len() >= 128 {
-                        cache.remove(0);
+                        unique: unique.clone(),
+                        indices: indices.clone(),
+                        index_bytes,
+                        max_id,
+                        contiguous_base,
+                    };
+                    if let Some(existing) = cache.iter_mut().find(|r| {
+                        r.index == idx_spec && r.count == count && r.base_vertex == base_vertex
+                    }) {
+                        *existing = entry;
+                    } else {
+                        if cache.len() >= 128 {
+                            cache.remove(0);
+                        }
+                        cache.push(entry);
                     }
-                    cache.push(entry);
                 }
+                (unique, indices)
             }
-            (unique, indices)
         } else {
             let mut unique = Vec::new();
             unique
@@ -1362,6 +1631,82 @@ impl Arrays {
         )
     }
 
+    /// Universal unindexed `GeneralMesh` fallback built via `gather_with` /
+    /// `gather_integer` so `5..=8`-attribute triangle draws with client-side
+    /// pointers, mapped VBOs, or non-standard divisors never fall through to
+    /// the 4-attribute unpacked inline path.
+    ///
+    /// # Safety
+    /// Every client stream referenced by `order` stays readable until return.
+    pub(in crate::gl::vertex) unsafe fn general_mesh_from_gather(
+        &self,
+        attr_count: u8,
+        loc: [u8; 8],
+        order: &VertexOrder,
+    ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
+        let n_attrs = usize::from(attr_count);
+        let n_tris = (order.indices.len() / 3).saturating_mul(order.instances);
+        let n_verts = n_tris.saturating_mul(3);
+        if !(1..=8).contains(&n_attrs)
+            || order.width != 3
+            || n_tris == 0
+            || n_tris > g31_linux::MAX_MESH_PASS_TRIANGLES
+        {
+            return Ok(None);
+        }
+        let Ok((stride, _, _, _, input_bytes)) =
+            g31_linux::GeneralMesh::staged_layout_instanced(n_verts, 0, 1, attr_count, 0)
+        else {
+            return Ok(None);
+        };
+        let mut staged =
+            g31_linux::GeneralMesh::take_staged_buf(input_bytes).map_err(|_| OUT_OF_MEMORY)?;
+        staged.resize(input_bytes, 0);
+        let array = self.active()?;
+        let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+        for slot in 0..n_attrs {
+            let location = usize::from(loc[slot]);
+            let attr = array.attrs.get(location).ok_or(INVALID_VALUE)?;
+            if attr.enabled && attr.integer {
+                // SAFETY: caller pins client streams for the duration of this draw.
+                let rows = unsafe { self.gather_integer::<4>(location, order, false)? };
+                for (ti, tri) in rows.iter().enumerate() {
+                    for (vi, words) in tri.iter().enumerate() {
+                        let at = (ti * 3 + vi) * stride + slot * 16;
+                        for (lane, w) in words.iter().enumerate() {
+                            staged[at + lane * 4..at + lane * 4 + 4]
+                                .copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                }
+            } else {
+                let mut ti = 0usize;
+                // SAFETY: caller pins client streams for the duration of this draw.
+                unsafe {
+                    self.gather_with(location, false, order, |tri| {
+                        if ti == 0 {
+                            first_tri[slot] = tri;
+                        }
+                        for (vi, vec4) in tri.iter().enumerate() {
+                            let at = (ti * 3 + vi) * stride + slot * 16;
+                            for (lane, f) in vec4.iter().enumerate() {
+                                staged[at + lane * 4..at + lane * 4 + 4]
+                                    .copy_from_slice(&f.to_le_bytes());
+                            }
+                        }
+                        ti += 1;
+                    })?;
+                }
+            }
+        }
+        match g31_linux::GeneralMesh::new_instanced(
+            n_verts, 1, attr_count, 0, 0, staged, first_tri, true,
+        ) {
+            Ok(mesh) => Ok(Some(Arc::new(mesh))),
+            Err(_) => Ok(None),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pack_general_mesh_fast(
         &self,
@@ -1384,7 +1729,7 @@ impl Arrays {
         let n_attrs = usize::from(attr_count);
         let n_verts = verts.len();
         let indices_len = idx_src.len();
-        let mut all_static = element_info.is_none_or(|(_, _, s)| s);
+        let mut all_static = index.is_none() || element_info.is_some_and(|(_, _, s)| s);
         let mut enabled = [false; 8];
         let mut constants = [[0.0f32; 4]; 8];
         let mut attr_meta = [AttrMeta::from(&array.attrs[0]); 8];
@@ -1449,7 +1794,7 @@ impl Arrays {
             if g.mapping.is_some() || !g.writes.is_empty() {
                 return Ok(None);
             }
-            if g.usage != STATIC_DRAW {
+            if g.usage != STATIC_DRAW && g.version > 2 {
                 all_static = false;
             }
             guards[ui] = Some(g);
@@ -1498,8 +1843,25 @@ impl Arrays {
             drop(guards);
             if all_static {
                 let buffers = std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
-                let mut cache = array.general_mesh_cache.borrow_mut();
-                let entry = CachedGeneralMesh {
+                let loc_mask = if n_attrs == 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (n_attrs * 8)) - 1
+                };
+                let hash = general_cache_hash(
+                    element_info.map_or(0, |(el, _, _)| Arc::as_ptr(el) as usize),
+                    index,
+                    first,
+                    count,
+                    mode,
+                    attr_count,
+                    u64::from_le_bytes(loc) & loc_mask,
+                    base_vertex,
+                    inputs[0].map_or(0, |(_, b)| Arc::as_ptr(b) as usize),
+                    if enabled[0] { attr_meta[0].offset } else { 0 },
+                );
+                if let Some(entry) = CachedGeneralMesh::new(
+                    hash,
                     attr_count,
                     loc,
                     index,
@@ -1509,47 +1871,18 @@ impl Arrays {
                     mode,
                     restart,
                     base_vertex,
-                    element: element_info.map(|(el, _, _)| Arc::downgrade(el)),
-                    element_version: element_info.map_or(0, |(_, v, _)| v),
+                    element_info.map(|(el, _, _)| Arc::downgrade(el)),
+                    element_info.map_or(0, |(_, v, _)| v),
                     enabled,
                     constants,
-                    attrs: attr_meta,
+                    &attr_meta,
                     buffers,
                     versions,
-                    xy_pair0: compute_xy_pair0(&raw_mesh),
-                    xyuv_ok: (attr_count == 2).then(|| raw_mesh.xyuv_bounds().is_some()),
-                    mesh: raw_mesh.clone(),
-                };
-                if let Some(existing) = cache.iter_mut().find(|e| {
-                    e.attr_count == attr_count
-                        && e.loc[..n_attrs] == loc[..n_attrs]
-                        && e.index == index
-                        && e.first == first
-                        && e.count == count
-                        && e.instances == instances
-                        && e.mode == mode
-                        && e.restart == restart
-                        && e.base_vertex == base_vertex
-                        && e.element.as_ref().map(Weak::as_ptr)
-                            == element_info.map(|(el, _, _)| Arc::as_ptr(el))
-                        && (0..n_attrs).all(|s| {
-                            e.enabled[s] == enabled[s]
-                                && if enabled[s] {
-                                    e.attrs[s] == attr_meta[s]
-                                        && e.buffers[s].as_ref().map(Weak::as_ptr)
-                                            == inputs[s].map(|(_, b)| Arc::as_ptr(b))
-                                } else {
-                                    e.constants[s].map(f32::to_bits)
-                                        == constants[s].map(f32::to_bits)
-                                }
-                        })
-                }) {
-                    *existing = entry;
-                } else {
-                    if cache.len() >= 256 {
-                        cache.remove(0);
-                    }
-                    cache.push(entry);
+                    compute_xy_pair0(&raw_mesh),
+                    (attr_count == 2).then(|| raw_mesh.xyuv_bounds().is_some()),
+                    raw_mesh.clone(),
+                ) {
+                    array.general_mesh_cache.borrow_mut().insert(entry);
                 }
             }
             return Ok(Some(raw_mesh));
@@ -2019,8 +2352,25 @@ impl Arrays {
                 if all_static {
                     let buffers =
                         std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
-                    let mut cache = array.general_mesh_cache.borrow_mut();
-                    let entry = CachedGeneralMesh {
+                    let loc_mask = if n_attrs == 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (n_attrs * 8)) - 1
+                    };
+                    let hash = general_cache_hash(
+                        element_info.map_or(0, |(el, _, _)| Arc::as_ptr(el) as usize),
+                        index,
+                        first,
+                        count,
+                        mode,
+                        attr_count,
+                        u64::from_le_bytes(loc) & loc_mask,
+                        base_vertex,
+                        inputs[0].map_or(0, |(_, b)| Arc::as_ptr(b) as usize),
+                        if enabled[0] { attr_meta[0].offset } else { 0 },
+                    );
+                    if let Some(entry) = CachedGeneralMesh::new(
+                        hash,
                         attr_count,
                         loc,
                         index,
@@ -2030,47 +2380,18 @@ impl Arrays {
                         mode,
                         restart,
                         base_vertex,
-                        element: element_info.map(|(el, _, _)| Arc::downgrade(el)),
-                        element_version: element_info.map_or(0, |(_, v, _)| v),
+                        element_info.map(|(el, _, _)| Arc::downgrade(el)),
+                        element_info.map_or(0, |(_, v, _)| v),
                         enabled,
                         constants,
-                        attrs: attr_meta,
+                        &attr_meta,
                         buffers,
                         versions,
-                        xy_pair0: compute_xy_pair0(&mesh),
-                        xyuv_ok: (attr_count == 2).then(|| mesh.xyuv_bounds().is_some()),
-                        mesh: mesh.clone(),
-                    };
-                    if let Some(existing) = cache.iter_mut().find(|e| {
-                        e.attr_count == attr_count
-                            && e.loc[..n_attrs] == loc[..n_attrs]
-                            && e.index == index
-                            && e.first == first
-                            && e.count == count
-                            && e.instances == instances
-                            && e.mode == mode
-                            && e.restart == restart
-                            && e.base_vertex == base_vertex
-                            && e.element.as_ref().map(Weak::as_ptr)
-                                == element_info.map(|(el, _, _)| Arc::as_ptr(el))
-                            && (0..n_attrs).all(|s| {
-                                e.enabled[s] == enabled[s]
-                                    && if enabled[s] {
-                                        e.attrs[s] == attr_meta[s]
-                                            && e.buffers[s].as_ref().map(Weak::as_ptr)
-                                                == inputs[s].map(|(_, b)| Arc::as_ptr(b))
-                                    } else {
-                                        e.constants[s].map(f32::to_bits)
-                                            == constants[s].map(f32::to_bits)
-                                    }
-                            })
-                    }) {
-                        *existing = entry;
-                    } else {
-                        if cache.len() >= 256 {
-                            cache.remove(0);
-                        }
-                        cache.push(entry);
+                        compute_xy_pair0(&mesh),
+                        (attr_count == 2).then(|| mesh.xyuv_bounds().is_some()),
+                        mesh.clone(),
+                    ) {
+                        array.general_mesh_cache.borrow_mut().insert(entry);
                     }
                 }
                 Ok(Some(mesh))
@@ -4338,24 +4659,250 @@ fn compute_xy_pair0(mesh: &g31_linux::GeneralMesh) -> Option<Arc<[[[f32; 2]; 3];
     Some(Arc::new(tris))
 }
 
-pub(super) struct CachedGeneralMesh {
-    attr_count: u8,
-    loc: [u8; 8],
+const MAX_GENERAL_CACHE: usize = 2048;
+const GENERAL_BUCKETS: usize = 4096;
+const GENERAL_BUCKET_MASK: usize = GENERAL_BUCKETS - 1;
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn general_cache_hash(
+    elem_ptr: usize,
     index: Option<(usize, usize)>,
     first: usize,
     count: usize,
-    instances: usize,
+    mode: u32,
+    attr_count: u8,
+    want_loc: u64,
+    base_vertex: i32,
+    vbo0_ptr: usize,
+    off0: usize,
+) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let mut h = (elem_ptr as u64).wrapping_mul(K);
+    h = (h ^ (vbo0_ptr as u64)).wrapping_mul(K);
+    h = (h ^ (off0 as u64)).wrapping_mul(K);
+    let (idx_off, idx_w) = index.unwrap_or((usize::MAX, 0));
+    h = (h ^ (idx_off as u64)).wrapping_mul(K);
+    h = (h
+        ^ (((count as u64) << 16)
+            ^ ((first as u64) << 3)
+            ^ u64::from(mode)
+            ^ ((idx_w as u64) << 56)))
+        .wrapping_mul(K);
+    h = (h ^ want_loc ^ (u64::from(attr_count) << 48) ^ (base_vertex as u32 as u64))
+        .wrapping_mul(K);
+    h ^ (h >> 32)
+}
+
+#[derive(Default)]
+pub(super) struct GeneralMeshCache {
+    hashes: Vec<u64>,
+    entries: Vec<CachedGeneralMesh>,
+    buckets: Vec<u16>,
+    evict_cursor: usize,
+}
+
+impl GeneralMeshCache {
+    fn same_key(a: &CachedGeneralMesh, b: &CachedGeneralMesh) -> bool {
+        let n = usize::from(a.attr_count);
+        a.hash == b.hash
+            && a.attr_count == b.attr_count
+            && a.loc[..n] == b.loc[..n]
+            && a.index == b.index
+            && a.first == b.first
+            && a.count == b.count
+            && a.instances == b.instances
+            && a.mode == b.mode
+            && a.restart == b.restart
+            && a.base_vertex == b.base_vertex
+            && a.element.as_ref().map(Weak::as_ptr) == b.element.as_ref().map(Weak::as_ptr)
+            && (0..n).all(|s| {
+                a.attrs[s] == b.attrs[s]
+                    && if a.attrs[s].enabled() {
+                        a.vbo_ptr(s) == b.vbo_ptr(s)
+                    } else {
+                        a.const_bits(s) == b.const_bits(s)
+                    }
+            })
+    }
+
+    fn is_dead(e: &CachedGeneralMesh) -> bool {
+        if e.element.as_ref().is_some_and(|w| w.strong_count() == 0) {
+            return true;
+        }
+        match &e.vbos {
+            CachedVbos::Single(w, _) => w.strong_count() == 0,
+            CachedVbos::Multi(m) => m.0[..usize::from(e.attr_count)]
+                .iter()
+                .flatten()
+                .any(|w| w.strong_count() == 0),
+        }
+    }
+
+    fn remove_bucket(&mut self, slot: u16, hash: u64) {
+        let mut pos = (hash as usize) & GENERAL_BUCKET_MASK;
+        while self.buckets[pos] != u16::MAX {
+            if self.buckets[pos] == slot {
+                let mut hole = pos;
+                let mut cur = (hole + 1) & GENERAL_BUCKET_MASK;
+                while self.buckets[cur] != u16::MAX {
+                    let entry_idx = usize::from(self.buckets[cur]);
+                    let home = (self.hashes[entry_idx] as usize) & GENERAL_BUCKET_MASK;
+                    let dist_cur = cur.wrapping_sub(home) & GENERAL_BUCKET_MASK;
+                    let dist_hole = hole.wrapping_sub(home) & GENERAL_BUCKET_MASK;
+                    if dist_hole < dist_cur {
+                        self.buckets[hole] = self.buckets[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1) & GENERAL_BUCKET_MASK;
+                }
+                self.buckets[hole] = u16::MAX;
+                return;
+            }
+            pos = (pos + 1) & GENERAL_BUCKET_MASK;
+        }
+    }
+
+    fn insert_bucket(&mut self, slot: u16, hash: u64) {
+        let mut pos = (hash as usize) & GENERAL_BUCKET_MASK;
+        while self.buckets[pos] != u16::MAX {
+            pos = (pos + 1) & GENERAL_BUCKET_MASK;
+        }
+        self.buckets[pos] = slot;
+    }
+
+    fn insert(&mut self, entry: CachedGeneralMesh) {
+        if self.buckets.is_empty() {
+            self.buckets = vec![u16::MAX; GENERAL_BUCKETS];
+        }
+        let mut pos = (entry.hash as usize) & GENERAL_BUCKET_MASK;
+        while self.buckets[pos] != u16::MAX {
+            let idx = usize::from(self.buckets[pos]);
+            if self.hashes[idx] == entry.hash && Self::same_key(&self.entries[idx], &entry) {
+                self.entries[idx] = entry;
+                return;
+            }
+            pos = (pos + 1) & GENERAL_BUCKET_MASK;
+        }
+        if self.entries.len() < MAX_GENERAL_CACHE {
+            let slot = self.entries.len() as u16;
+            self.hashes.push(entry.hash);
+            self.entries.push(entry);
+            self.buckets[pos] = slot;
+            return;
+        }
+        let mut victim = self.evict_cursor;
+        for step in 0..16 {
+            let cand = (self.evict_cursor + step) % MAX_GENERAL_CACHE;
+            if Self::is_dead(&self.entries[cand]) {
+                victim = cand;
+                break;
+            }
+        }
+        self.evict_cursor = (victim + 1) % MAX_GENERAL_CACHE;
+        let old_hash = self.hashes[victim];
+        self.remove_bucket(victim as u16, old_hash);
+        let new_hash = entry.hash;
+        self.hashes[victim] = new_hash;
+        self.entries[victim] = entry;
+        self.insert_bucket(victim as u16, new_hash);
+    }
+}
+
+pub(super) struct CachedGeneralMesh {
+    hash: u64,
+    element_version: u64,
+    element: Option<Weak<StoreCell>>,
+    vbos: CachedVbos,
+    attrs: [CompactAttrMeta; 8],
+    constants: Option<Box<[[f32; 4]; 8]>>,
+    index: Option<(u32, u8)>,
+    first: u32,
+    count: u32,
+    instances: u32,
     mode: u32,
     restart: Option<u32>,
     base_vertex: i32,
-    element: Option<Weak<StoreCell>>,
-    element_version: u64,
-    enabled: [bool; 8],
-    constants: [[f32; 4]; 8],
-    attrs: [AttrMeta; 8],
-    buffers: [Option<Weak<StoreCell>>; 8],
-    versions: [u64; 8],
-    xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
+    loc: [u8; 8],
+    attr_count: u8,
     xyuv_ok: Option<bool>,
+    xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
     mesh: Arc<g31_linux::GeneralMesh>,
+}
+
+impl CachedGeneralMesh {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        hash: u64,
+        attr_count: u8,
+        loc: [u8; 8],
+        index: Option<(usize, usize)>,
+        first: usize,
+        count: usize,
+        instances: usize,
+        mode: u32,
+        restart: Option<u32>,
+        base_vertex: i32,
+        element: Option<Weak<StoreCell>>,
+        element_version: u64,
+        enabled: [bool; 8],
+        constants: [[f32; 4]; 8],
+        attr_meta: &[AttrMeta; 8],
+        buffers: [Option<Weak<StoreCell>>; 8],
+        versions: [u64; 8],
+        xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
+        xyuv_ok: Option<bool>,
+        mesh: Arc<g31_linux::GeneralMesh>,
+    ) -> Option<Self> {
+        let index = match index {
+            None => None,
+            Some((off, w)) => Some((u32::try_from(off).ok()?, u8::try_from(w).ok()?)),
+        };
+        let first = u32::try_from(first).ok()?;
+        let count = u32::try_from(count).ok()?;
+        let instances = u32::try_from(instances).ok()?;
+        let n = usize::from(attr_count);
+        let mut compact = [CompactAttrMeta::DISABLED; 8];
+        let mut any_disabled = false;
+        for s in 0..n {
+            if !enabled[s] {
+                any_disabled = true;
+            }
+            compact[s] = CompactAttrMeta::from_meta(enabled[s], &attr_meta[s])?;
+        }
+        let vbos = CachedVbos::from_slots(n, &enabled, buffers, versions);
+        Some(Self {
+            hash,
+            element_version,
+            element,
+            vbos,
+            attrs: compact,
+            constants: any_disabled.then(|| Box::new(constants)),
+            index,
+            first,
+            count,
+            instances,
+            mode,
+            restart,
+            base_vertex,
+            loc,
+            attr_count,
+            xyuv_ok,
+            xy_pair0,
+            mesh,
+        })
+    }
+
+    #[inline]
+    fn vbo_ptr(&self, slot: usize) -> Option<*const StoreCell> {
+        match &self.vbos {
+            CachedVbos::Single(w, _) => Some(Weak::as_ptr(w)),
+            CachedVbos::Multi(m) => m.0[slot].as_ref().map(Weak::as_ptr),
+        }
+    }
+
+    #[inline]
+    fn const_bits(&self, slot: usize) -> Option<[u32; 4]> {
+        self.constants.as_deref().map(|c| c[slot].map(f32::to_bits))
+    }
 }

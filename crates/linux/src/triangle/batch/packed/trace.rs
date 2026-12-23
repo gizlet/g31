@@ -75,7 +75,7 @@ impl<'a> Markers<'a> {
         }
         let ranges = self.lists.upload_ranges()?;
         let headers = self.lists.blocks.len() * GEOMETRY_BYTES;
-        let payload: usize = ranges.spans[..ranges.count].iter().map(|span| span.2).sum();
+        let payload: usize = ranges.spans.iter().map(|span| span.2).sum();
         let ids = [
             self.start.fence().id(),
             ready.id(),

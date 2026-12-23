@@ -66,20 +66,42 @@ impl SampledImage {
         self.views().count()
     }
     pub(super) fn validate(&self, device: &Device) -> io::Result<()> {
+        if self.second.is_none() {
+            if !super::batch::strict_audit()
+                && !self.attachment_load
+                && self.info.texels().is_none()
+                && self.info.plane().is_none()
+                && self.info.external(0).is_none()
+                && !matches!(
+                    self.info.source,
+                    TextureSource::UTiled(_) | TextureSource::Afbc(_)
+                )
+            {
+                let dev_id = device.id();
+                if self.buffer.file_id() != dev_id
+                    || !self.buffer.transfer_data()
+                    || self
+                        .source
+                        .as_ref()
+                        .is_some_and(|b| b.file_id() != dev_id || !b.transfer_data())
+                {
+                    return Err(invalid("invalid or failed sampled storage"));
+                }
+                return Ok(());
+            }
+            return self.validate_view(device);
+        }
         let count = self.view_count();
         if count > g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS {
             return Err(invalid("more than 8 sampled textures per draw"));
         }
-        if count > 1 {
-            for view in self.views() {
-                if view.attachment_load || !pair::ordinary(view.info) {
-                    return Err(invalid("invalid nonordinary multi-sampler view"));
-                }
-                view.validate_view(device)?;
+        for view in self.views() {
+            if view.attachment_load || !pair::ordinary(view.info) {
+                return Err(invalid("invalid nonordinary multi-sampler view"));
             }
-            return Ok(());
+            view.validate_view(device)?;
         }
-        self.validate_view(device)
+        Ok(())
     }
     fn validate_view(&self, device: &Device) -> io::Result<()> {
         if matches!(

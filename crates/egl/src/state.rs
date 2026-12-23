@@ -285,9 +285,16 @@ impl Context {
     }
 
     pub(super) fn lose(&mut self) {
+        invalidate_fast_draw();
         self.lost = true;
         self.markers.settle(Err(CONTEXT_LOST));
         self.dependencies.clear();
+    }
+    #[inline]
+    pub(super) fn arm_fast_draw(&self) {
+        if let Some(shader) = &self.shader {
+            FAST_DRAW.set(Some((shader.table.is_current, shader.handle)));
+        }
     }
     // Unlike submit(), this path never drains compute or waits on an
     // imported dependency. Polling a raster generation is not a release
@@ -407,6 +414,25 @@ pub(super) fn draw_owner() -> Option<Weak<Mutex<Context>>> {
 }
 thread_local! {
     static CURRENT:RefCell<Option<Current>>=const{RefCell::new(None)};
+    static FAST_DRAW: std::cell::Cell<Option<(unsafe extern "C" fn(P) -> bool, P)>> =
+        const { std::cell::Cell::new(None) };
+}
+#[inline]
+pub(super) fn invalidate_fast_draw() {
+    FAST_DRAW.set(None);
+}
+#[inline(always)]
+pub(super) fn fast_draw_ready() -> bool {
+    if let Some((is_curr, handle)) = FAST_DRAW.get() {
+        // SAFETY: `FAST_DRAW` is armed only while `CURRENT` pins the context
+        // owning `handle` and resident `table`, and cleared on every context
+        // switch, unbind, loss, sync dependency, or indirect pending mark.
+        if unsafe { is_curr(handle) } {
+            return true;
+        }
+        FAST_DRAW.set(None);
+    }
+    false
 }
 fn busy<T>(target: &Arc<T>, ours: Option<&Arc<T>>) -> bool {
     Arc::strong_count(target) > 1 && !ours.is_some_and(|o| Arc::ptr_eq(o, target))
@@ -608,6 +634,7 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
         let pending = (table.pending)();
         if indirect && pending {
             context.indirect_pending = true;
+            invalidate_fast_draw();
         }
         let fbo = frames(table);
         let fbo_bound = (fbo.bound)(false);
@@ -701,6 +728,7 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
     })
 }
 pub fn unbind() {
+    invalidate_fast_draw();
     CURRENT.with_borrow_mut(|b| {
         if let Some(prev) = b.as_ref()
             && let Some(shader) = &lock(&prev.context).shader
@@ -804,6 +832,7 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
                     (shader.table.configure)(w, h, zs);
                 }
             }
+            invalidate_fast_draw();
             *prev = Some(Current {
                 display: handle as usize,
                 context: c.clone(),

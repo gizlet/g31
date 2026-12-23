@@ -196,13 +196,13 @@ fn capture(u: f32, v: f32, span: f32) -> Sample {
         assert_eq!(record.program.sampler(), Some("source"));
         assert_eq!(record.locations[..2], [0, 1]);
         let image = record.texture.clone().unwrap();
-        let before = Arc::strong_count(&image.level);
+        let before = Arc::strong_count(&image.0);
         pfn!(c"glDrawArrays", unsafe extern "C" fn(u32, i32, i32))(4, 0, 6);
         assert_eq!(error(), 0);
         assert!((api.pending)());
         // A full clear alone is pending. Distinguish a recorded draw by
         // checking that it pinned the unit's exact image generation.
-        assert_eq!(Arc::strong_count(&image.level), before + 1);
+        assert_eq!(Arc::strong_count(&image.0), before + 1);
         image
     }
 }
@@ -289,7 +289,7 @@ fn exercise(client: u32) {
         assert_eq!(capture(0., 0., 0.).params.min_lod, 1.);
         set_f(mip, parameter::MIN_LOD, -1000.);
         texture(TARGET, MAX_LEVEL, 1);
-        assert_eq!(capture(0., 0., 16.).chain.unwrap().levels.len(), 2);
+        assert_eq!(capture(0., 0., 16.).chain.as_ref().unwrap().levels.len(), 2);
         texture(TARGET, MAX_LEVEL, 2);
         texture(TARGET, BASE_LEVEL, 1);
         let half = capture(0., 0., 0.);
@@ -299,11 +299,11 @@ fn exercise(client: u32) {
         let last = capture(0., 0., 0.);
         assert_eq!(rgba(&last), [211, 29, 125, 255]);
         assert!(last.chain.is_none());
-        let refs = Arc::strong_count(&last.level);
+        let refs = Arc::strong_count(&last.0);
         // No DRM device exists. Drop the last packet without submitting it.
         (api.begin)(0);
         assert!(!(api.pending)());
-        assert_eq!(Arc::strong_count(&last.level), refs - 1);
+        assert_eq!(Arc::strong_count(&last.0), refs - 1);
 
         texture(TARGET, BASE_LEVEL, 0);
         let generated = [17u8, 113, 201, 255];
@@ -323,9 +323,13 @@ fn exercise(client: u32) {
             pixels.as_ptr().cast(),
         );
         pfn!(c"glGenerateMipmap", extern "C" fn(u32))(TARGET);
-        let new = capture(0., 0., 16.).chain.unwrap();
+        let new = capture(0., 0., 16.).chain.clone().unwrap();
         assert_eq!(new.levels.len(), 3);
-        for (level, previous) in new.levels.iter().zip(&pyramid.chain.unwrap().levels) {
+        for (level, previous) in new
+            .levels
+            .iter()
+            .zip(&pyramid.chain.as_ref().unwrap().levels)
+        {
             assert!(!Arc::ptr_eq(level, previous));
             let Source::Owned(data) = &level.source else {
                 panic!("expected host mip")

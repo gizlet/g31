@@ -755,6 +755,12 @@ pub(super) struct Inputs {
     stencil: u8,
     pending: Vec<Packet>,
     has_wide_general: bool,
+    pending_written_slots: u8,
+    has_logic_or_advanced_blend: bool,
+    has_occlusion: bool,
+    has_mesh: bool,
+    pipeline_splits: u8,
+    pipeline_split_fbo: u32,
     // A GPU argument stream can only own a complete, isolated color pass.
     gpu_draw: Option<Box<gpu_draw::Packet>>,
     #[cfg(test)]
@@ -1592,7 +1598,7 @@ pub(super) fn try_promote_leading_clear(
     };
     let (has_depth, has_stencil) = c.frames.aspects();
     let full_zs_view = c.frames.full_zs_view();
-    while let Some(&(at, state, mask, rgba)) = c.inputs.clears.first() {
+    while let Some(&(at, ref state, mask, rgba)) = c.inputs.clears.first() {
         if at != 0 || !state.covers_full_scissor(dst.size) {
             break;
         }
@@ -1938,6 +1944,7 @@ pub(super) fn append_legacy(c: &mut Binding, class: u32, draws: Vec<LegacyDraw>)
     if result.is_err() {
         c.inputs.pending.truncate(previous);
         c.inputs.budget = usage;
+        c.inputs.recompute_pending_flags();
     }
     result
 }
@@ -2019,12 +2026,32 @@ fn split_mesh_prefix(
     let queued = i.operation_count();
     let near_limit = queued.saturating_add(next) > g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
     let near_draws = i.pending.len() >= g31_linux::MAX_PACKED_DRAWS - 4;
+    // Start encoding chunks of a large cleared offscreen 3D pass on worker
+    // lanes while the main thread records the remaining draws, overlapping CPU
+    // descriptor encoding with GL draw recording across up to 4 splits so the
+    // final remainder submitted at FBO switch is small enough to hide behind
+    // the default-FB HUD/blit pass.
+    let fbo_name = c.frames.draw_name();
+    let split_threshold = if i.clear.is_some() {
+        Some(260)
+    } else if i.pipeline_split_fbo == fbo_name {
+        match i.pipeline_splits {
+            1 => Some(180),
+            2 => Some(140),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let pipeline_split = !indexed::strict_audit()
+        && split_threshold.is_some_and(|t| i.pending.len() >= t)
+        && queued >= 4_500;
     // A single ordinary-only program would expand all earlier meshes, and a
     // >4-attribute GeneralMesh cannot fall back to unpacked inline storage.
     let has_wide_general = i.has_wide_general;
     let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || has_wide_general)
         && !g31_linux::is_packable_program(program);
-    if !(near_limit || near_draws || incompatible)
+    if !(near_limit || near_draws || incompatible || pipeline_split)
         || c.frames.draw_name() == 0
         || c.frames.draw_slots() != 1
         || !matches!(c.fbo_handoff, handoff::Mode::Pair | handoff::Mode::Batch)
@@ -2037,7 +2064,7 @@ fn split_mesh_prefix(
         || i.discard_zs
         || !i.clears.is_empty()
         || !i.server_waits.is_empty()
-        || !i.pending.iter().any(Packet::mesh)
+        || !i.has_mesh
         || !handoff::eligible(c)
     {
         return Ok(());
@@ -2045,6 +2072,7 @@ fn split_mesh_prefix(
     let (depth, stencil) = c.frames.aspects();
     if incompatible
         || near_draws
+        || pipeline_split
         || crosses_mesh_limit(
             queued,
             next,
@@ -2052,7 +2080,20 @@ fn split_mesh_prefix(
             (depth || stencil) && !i.reset_zs,
         )
     {
+        let next_splits = if pipeline_split {
+            if c.inputs.clear.is_some() {
+                1
+            } else {
+                c.inputs.pipeline_splits.saturating_add(1)
+            }
+        } else {
+            0
+        };
         super::framebuffer::finish_mesh_prefix(c)?;
+        if pipeline_split && c.inputs.pending.is_empty() {
+            c.inputs.pipeline_splits = next_splits;
+            c.inputs.pipeline_split_fbo = fbo_name;
+        }
     }
     Ok(())
 }
@@ -2236,19 +2277,7 @@ impl Draw {
         {
             return Err(INVALID_OPERATION);
         }
-        // A packed list charges one entry per assembled primitive, including
-        // points and lines. Restart markers make maximum only an upper bound.
-        // Capture the program before testing eligibility, and finish the
-        // prefix before creating rollback state for this draw.
-        if !cfg!(any(test, debug_assertions))
-            && !c.inputs.pending.is_empty()
-            && c.client == Client::Es
-            && !discard
-            && !restart
-            && geometry.is_none()
-        {
-            split_mesh_prefix(c, maximum, &state.program)?;
-        }
+        let restart_key = index.and_then(|(_, width)| c.inputs.feedback.restart(c.client, width));
         let rotations = if matches!(mode, 5 | 6) && c.raster.first_provoking() && !discard {
             primitives.div_ceil(size_of::<usize>())
         } else {
@@ -2261,7 +2290,6 @@ impl Draw {
             } else {
                 0
             };
-        let restart_key = index.and_then(|(_, width)| c.inputs.feedback.restart(c.client, width));
         if let Some(attr_count) = mesh_attrs
             && matches!(mode, TRIANGLES | 5 | 6)
             && !discard
@@ -2283,14 +2311,37 @@ impl Draw {
                 range_hint,
             )?
         {
+            let actual_tris = capture.mesh.triangles();
+            let pending_before = c.inputs.pending.len();
+            if !cfg!(any(test, debug_assertions))
+                && pending_before > 0
+                && c.client == Client::Es
+                && !restart
+            {
+                split_mesh_prefix(c, actual_tris, &state.program)?;
+            }
             if restart {
-                c.inputs
-                    .check_draw(&state, capture.mesh.triangles(), scratch)?;
+                c.inputs.check_draw(&state, actual_tris, scratch)?;
                 capture.enqueue(c, state, false)?;
+            } else if c.inputs.pending.len() != pending_before {
+                capture.enqueue(c, state, true)?;
             } else {
                 capture.enqueue_prechecked(c, state, draw_slots, next_usage)?;
             }
             return Ok(());
+        }
+        // A packed list charges one entry per assembled primitive, including
+        // points and lines. Restart markers make maximum only an upper bound.
+        // Capture the program before testing eligibility, and finish the
+        // prefix before creating rollback state for this draw.
+        if !cfg!(any(test, debug_assertions))
+            && !c.inputs.pending.is_empty()
+            && c.client == Client::Es
+            && !discard
+            && !restart
+            && geometry.is_none()
+        {
+            split_mesh_prefix(c, maximum, &state.program)?;
         }
         if !discard && !restart && mode != PATCHES {
             c.inputs.check_draw(&state, maximum, scratch)?
@@ -2401,9 +2452,31 @@ impl Draw {
                 n,
             )?
         {
+            let per_instance = capture.mesh.triangles() / order.instances;
             let old = c.inputs.budget;
             capture.enqueue(c, state, !restart)?;
-            return Self::complete(c, old, plan, &order, n / order.instances);
+            return Self::complete(c, old, plan, &order, per_instance);
+        }
+        if general
+            && let Some(attr_count) = mesh_attrs
+            && (attr_count > 4
+                || (!cfg!(any(test, debug_assertions))
+                    && !indexed::strict_audit()
+                    && indexed::eligible_general(c, &state, n)))
+            && width == 3
+            && c.mesh_lists
+            // SAFETY: caller pins all client vertex streams through Draw::record.
+            && let Some(mesh) = unsafe {
+                c.inputs
+                    .vaos
+                    .general_mesh_from_gather(attr_count, state.all_locations, &order)?
+            }
+            && let Some((capture, _next)) = indexed::GeneralCapture::checked(c, &state, mesh)
+        {
+            let per_instance = capture.mesh.triangles() / order.instances;
+            let old = c.inputs.budget;
+            capture.enqueue(c, state, !restart)?;
+            return Self::complete(c, old, plan, &order, per_instance);
         }
         if dense
             && index.is_some()
@@ -2552,6 +2625,7 @@ impl Draw {
         if outcome.is_err() {
             c.inputs.pending.pop();
             c.inputs.budget = old;
+            c.inputs.recompute_pending_flags();
         } else if let Some(packet) = c.inputs.pending.last_mut() {
             packet.per_instance = per_instance;
             order.prepare_raster(packet)
@@ -2742,7 +2816,11 @@ pub(super) extern "C" fn configure(w: u32, h: u32, depth_stencil: bool) {
     })
 }
 pub(super) extern "C" fn clear_mask(mask: u32, color: u32) -> u32 {
-    current(|c| Ok(clear_bound(c, mask, color, c.raster).err().unwrap_or(0)))
+    current(|c| {
+        Ok(clear_bound(c, mask, color, c.raster.clone())
+            .err()
+            .unwrap_or(0))
+    })
 }
 
 /// Record a clear while holding the binding. Per-command overrides are
@@ -2969,8 +3047,9 @@ impl Inputs {
         (expected == ops).then_some(sizes)
     }
 
+    #[inline]
     fn observed(&self) -> bool {
-        self.pending.iter().any(|p| p.occlusion.is_some())
+        self.has_occlusion
     }
 
     fn submitted(&mut self, success: bool) {
@@ -2981,6 +3060,8 @@ impl Inputs {
         }
         self.discard_packets();
         self.clear = None;
+        self.pipeline_splits = 0;
+        self.pipeline_split_fbo = 0;
         self.copy_target = None;
         self.load_dirty = false;
         self.reset_zs = false;
@@ -3002,15 +3083,24 @@ pub(super) fn written_slots(c: &Binding) -> u8 {
     if c.inputs.clear.is_some() {
         return c.frames.all_slots();
     }
-    let clears = c
-        .inputs
+    c.inputs
         .clears
         .iter()
-        .fold(0, |bits, (_, s, _, _)| bits | s.written());
-    c.inputs
-        .pending
-        .iter()
-        .fold(clears, |bits, p| bits | p.raster.written())
+        .fold(c.inputs.pending_written_slots, |bits, (_, s, _, _)| {
+            bits | s.written()
+        })
+}
+pub(super) fn prefix_zs_info(c: &Binding) -> (bool, bool, f32, u8, bool, bool) {
+    let touched_zs = c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0)
+        || c.inputs.pending.iter().any(|p| p.raster.uses_zs());
+    (
+        touched_zs,
+        c.inputs.reset_zs,
+        c.inputs.depth,
+        c.inputs.stencil,
+        c.inputs.discard_zs,
+        indexed::strict_audit(),
+    )
 }
 pub(super) fn pending_indirect(c: &Binding) -> bool {
     c.inputs.gpu_draw.is_some()
@@ -3888,14 +3978,10 @@ fn submit_bound_with(
     let opaque_needs_mrt = dst.opaque()
         && (cfg!(any(test, debug_assertions))
             || c.inputs.pending.iter().any(|p| {
-                let b0 = p.blend0();
-                b0.reads_dst_alpha()
-                    || matches!(
-                        b0,
-                        g31_linux::BlendMode::Logic(_)
-                            | g31_linux::BlendMode::Arithmetic(_)
-                            | g31_linux::BlendMode::Advanced(_)
-                    )
+                matches!(
+                    p.blend0(),
+                    g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
+                )
             }));
     let multi = count > 1
         || opaque_needs_mrt
@@ -4112,6 +4198,7 @@ fn submit_bound_with(
     };
     let layout = stream::Layout {
         multi,
+        opaque: dst.opaque(),
         flip_y,
         attached: attached && !elide_zs,
         has_depth: has_depth && !elide_zs,
@@ -4942,13 +5029,13 @@ mod tests {
             assert_eq!(clear_mask(0x500, 0), 0);
             current(|c| {
                 assert_eq!(c.inputs.clears.len(), 2);
-                let (_, state, mask, color) = c.inputs.clears[0];
+                let (_, ref state, mask, color) = c.inputs.clears[0];
                 let first = state.rect_clear(48, true, true, mask, color)?;
                 assert_eq!(first.scissor, Some([2, 40, 7, 5]));
                 assert_eq!(first.color, [0x44, 0x33, 0x22, 0x11]);
                 assert_eq!(first.color_mask, 15);
                 assert!(first.depth.is_none() && first.stencil.is_none());
-                let (_, state, mask, color) = c.inputs.clears[1];
+                let (_, ref state, mask, color) = c.inputs.clears[1];
                 let second = state.rect_clear(48, false, true, mask, color)?;
                 assert_eq!(second.scissor, Some([4, 8, 1, 2]));
                 assert_eq!(second.depth, Some(1.));

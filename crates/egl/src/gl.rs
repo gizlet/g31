@@ -131,9 +131,18 @@ extern "C" fn finish() {
 // is discarded. Do not wait with the EGL context mutex held, and do not
 // split ordinary tiler batches merely to check for an EGL server wait.
 fn before_draw() -> bool {
+    if !cfg!(any(test, debug_assertions)) && state::fast_draw_ready() {
+        return true;
+    }
     let Some((wait, retry)) = current(false, None, |c, _| {
-        c.gl()
-            .map(|_| (c.lost || !c.dependencies.is_empty(), c.indirect_pending))
+        c.gl().map(|_| {
+            let wait = c.lost || !c.dependencies.is_empty();
+            let retry = c.indirect_pending;
+            if !cfg!(any(test, debug_assertions)) && !wait && !retry {
+                c.arm_fast_draw();
+            }
+            (wait, retry)
+        })
     }) else {
         return false;
     };
@@ -329,6 +338,13 @@ extern "C" fn blit_framebuffer(
 }
 extern "C" fn bind_framebuffer(target: u32, name: u32) {
     if let Some(result) = current(false, None, |c, _| c.switch_fbo(target, name)) {
+        submitted(result);
+        return;
+    }
+    if !cfg!(any(test, debug_assertions))
+        && submitted(state::async_flush_current())
+        && let Some(result) = current(false, None, |c, _| c.switch_fbo(target, name))
+    {
         submitted(result);
         return;
     }

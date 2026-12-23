@@ -1750,3 +1750,45 @@ void main() {
     assert!(p5.fragment_config().fp16_blend);
     assert!(p5.uses_quad_helpers());
 }
+
+#[test]
+fn gles100_fragcolor_partial_writes_matrix_col_assign_and_distance() {
+    let vs_src = r#"
+#version 100
+attribute vec3 aPos;
+attribute vec2 aUv;
+uniform vec4 uCol0;
+uniform vec4 uCol1;
+uniform vec4 uCol2;
+uniform vec4 uCol3;
+varying vec2 vUv;
+varying float vDist;
+void main() {
+    mat4 m = mat4(1.0);
+    m[0] = uCol0;
+    m[1] = uCol1;
+    m[2] = uCol2;
+    m[3] = uCol3;
+    vUv = aUv;
+    vDist = distance(aPos, vec3(0.0, 1.0, 2.0));
+    gl_Position = m * vec4(aPos, 1.0);
+}
+"#;
+    let fs_src = r#"
+#version 100
+precision mediump float;
+varying vec2 vUv;
+varying float vDist;
+uniform vec4 uTint;
+void main() {
+    gl_FragColor = vec4(vUv, 0.0, 1.0);
+    gl_FragColor.rgb = gl_FragColor.rgb * uTint.rgb + vec3(vDist * 0.01);
+    gl_FragColor.a = gl_FragColor.a * uTint.a;
+}
+"#;
+    let vs = compile_general_shader(Stage::Vertex, vs_src).expect("vs compile");
+    let fs = compile_general_shader(Stage::Fragment, fs_src).expect("fs compile");
+    let prog = link(&vs, &fs).expect("link");
+    assert!(prog.is_general());
+    assert_eq!(prog.general_attributes().len(), 2);
+}

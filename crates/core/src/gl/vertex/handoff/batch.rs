@@ -635,6 +635,7 @@ impl Batch {
         let (has_depth, has_stencil) = self.target.aspects;
         stream::Layout {
             multi: false,
+            opaque: false,
             flip_y: false,
             attached: keep_zs && self.depth.is_some(),
             has_depth: keep_zs && has_depth,
@@ -778,6 +779,7 @@ fn try_append_mesh(
     let aspects = c.frames.aspects();
     let layout = stream::Layout {
         multi: false,
+        opaque: color.opaque(),
         flip_y: false,
         attached: depth.is_some(),
         has_depth: depth.is_some() && aspects.0,

@@ -415,7 +415,7 @@ impl<'a> Reader<'a> {
         self.p.push(Expr::FSub(one, p), line)
     }
 
-    fn and_pred(
+    pub(super) fn and_pred(
         &mut self,
         a: Option<usize>,
         b: Option<usize>,
@@ -1362,7 +1362,7 @@ impl<'a> Reader<'a> {
             let new_val = if swizzle_len == 0 && op.text == "=" {
                 rhs
             } else {
-                let cur = self
+                let existing = self
                     .outputs
                     .entries
                     .iter()
@@ -1377,11 +1377,32 @@ impl<'a> Reader<'a> {
                                 && e.name.is_none()
                                 && e.index == 1)
                     })
-                    .and_then(|e| e.value)
-                    .ok_or(error(
+                    .and_then(|e| e.value);
+                let cur = if let Some(v) = existing {
+                    v
+                } else if op.text == "="
+                    && swizzle_len > 0
+                    && ((matches!(target.text, "gl_FragColor" | "gl_SecondaryFragColorEXT")
+                        && !self.language.modern())
+                        || self
+                            .outputs
+                            .entries
+                            .iter()
+                            .any(|e| e.name == Some(target.text)))
+                {
+                    let z = self.p.push(Expr::Literal(Type::F32, 0), target.line)?;
+                    let one = self
+                        .p
+                        .push(Expr::Literal(Type::F32, 1.0f32.to_bits()), target.line)?;
+                    let mut v = Value::floats(4, 1);
+                    v.idx[..4].copy_from_slice(&[z, z, z, one]);
+                    v
+                } else {
+                    return Err(error(
                         target.line,
                         "fragment output modified before assignment",
-                    ))?;
+                    ));
+                };
                 self.apply_assign_op(cur, &swizzle_lanes[..swizzle_len], op.text, rhs, op.line)?
             };
             self.assign_general_fragment_output(target.text, new_val, target.line)?;
@@ -3381,12 +3402,28 @@ impl<'a> Reader<'a> {
             name => self
                 .lookup(name)
                 .or_else(|| {
-                    (self.stage == Stage::Vertex).then(|| {
+                    if self.stage == Stage::Vertex {
                         self.general_out_values
                             .iter()
                             .rev()
                             .find_map(|&(n, v)| (n == name).then_some(v))
-                    })?
+                    } else {
+                        self.outputs
+                            .entries
+                            .iter()
+                            .find(|e| {
+                                e.name == Some(name)
+                                    || (name == "gl_FragColor"
+                                        && !self.language.modern()
+                                        && e.name.is_none()
+                                        && e.index == 0)
+                                    || (name == "gl_SecondaryFragColorEXT"
+                                        && !self.language.modern()
+                                        && e.name.is_none()
+                                        && e.index == 1)
+                            })
+                            .and_then(|e| e.value)
+                    }
                 })
                 .ok_or(error(
                     t.line,

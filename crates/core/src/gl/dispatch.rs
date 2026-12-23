@@ -292,8 +292,14 @@ unsafe extern "C" fn is_current(expected: Handle) -> bool {
     let Some(expected) = (unsafe { expected.cast::<Arc<Session>>().as_ref() }) else {
         return false;
     };
-    valid_copy_owner()
-        && CURRENT.with_borrow(|slot| slot.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, expected)))
+    if !valid_copy_owner() {
+        return false;
+    }
+    let ptr = CURRENT_STATE.get();
+    if !ptr.is_null() {
+        return ptr == expected.state.get();
+    }
+    CURRENT.with_borrow(|slot| slot.as_ref().is_some_and(|b| Arc::ptr_eq(&b.0, expected)))
 }
 unsafe extern "C" fn unbind(expected: Handle) -> bool {
     // SAFETY: the window system retains the expected context until return.
@@ -1015,6 +1021,15 @@ const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
     c"GL_EXT_frag_depth",
     c"GL_EXT_discard_framebuffer",
     c"GL_EXT_texture_filter_anisotropic",
+    c"GL_OES_compressed_ETC1_RGB8_texture",
+    c"GL_EXT_compressed_ETC1_RGB8_sub_texture",
+    c"GL_EXT_texture_compression_dxt1",
+    c"GL_EXT_texture_compression_s3tc",
+    c"GL_ANGLE_texture_compression_dxt3",
+    c"GL_ANGLE_texture_compression_dxt5",
+    c"GL_OES_rgb8_rgba8",
+    c"GL_OES_depth24",
+    c"GL_OES_texture_npot",
     c"GL_KHR_texture_compression_astc_ldr",
 ];
 

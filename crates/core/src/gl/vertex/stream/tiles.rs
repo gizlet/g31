@@ -116,6 +116,7 @@ mod tests {
     ];
     const LAYOUT: Layout = Layout {
         multi: false,
+        opaque: false,
         flip_y: false,
         attached: true,
         has_depth: false,

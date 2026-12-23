@@ -73,7 +73,7 @@ pub(super) struct Array {
     pub attrs: [Attribute; MAX],
     pub conventional: HashMap<u32, Attribute>,
     mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
-    general_mesh_cache: std::cell::RefCell<Vec<indexed::CachedGeneralMesh>>,
+    general_mesh_cache: std::cell::RefCell<indexed::GeneralMeshCache>,
     last_general_hit: std::cell::Cell<usize>,
     index_remap_cache: std::cell::RefCell<Vec<indexed::CachedIndexRemap>>,
     next_remap: std::cell::Cell<usize>,
@@ -174,6 +174,7 @@ impl Arrays {
         for attr in array.attrs.iter().chain(array.conventional.values()) {
             if attr.enabled
                 && let Some(store) = &attr.buffer
+                && store.dirty.load(Ordering::Acquire)
                 && lock(store).mapping.is_some()
             {
                 return Err(INVALID_OPERATION);

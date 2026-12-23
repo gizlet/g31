@@ -392,6 +392,7 @@ impl<'a> Plan<'a> {
         let mut unique_inline: [Option<&Program>; 16] = [None; 16];
         let mut unique_len = 0usize;
         let mut unique_vec: Vec<&Program> = Vec::new();
+        let mut last_prog: Option<(*const Program, usize)> = None;
         // Reuse the final offsets allocation to hold the provisional program
         // indices. Canonicalization below assigns the actual code addresses.
         let mut offsets = Vec::new();
@@ -410,37 +411,46 @@ impl<'a> Plan<'a> {
                     "mismatched clear, target, uniform layout or invalid vertex",
                 ));
             }
-            let pos = if unique_vec.is_empty() {
-                unique_inline[..unique_len]
-                    .iter()
-                    .position(|old| std::ptr::eq(old.unwrap(), draw.program))
+            let p_ptr = std::ptr::from_ref(draw.program);
+            let idx = if let Some((lp, li)) = last_prog
+                && lp == p_ptr
+            {
+                li
             } else {
-                unique_vec
-                    .iter()
-                    .position(|&old| std::ptr::eq(old, draw.program))
-            };
-            let idx = if let Some(n) = pos {
-                n
-            } else {
-                if strict {
-                    super::interface::validate(draw.program)?;
-                }
-                if unique_vec.is_empty() {
-                    if unique_len < unique_inline.len() {
-                        unique_inline[unique_len] = Some(draw.program);
-                        unique_len += 1;
-                        unique_len - 1
+                let pos = if unique_vec.is_empty() {
+                    unique_inline[..unique_len]
+                        .iter()
+                        .position(|old| std::ptr::eq(old.unwrap(), draw.program))
+                } else {
+                    unique_vec
+                        .iter()
+                        .position(|&old| std::ptr::eq(old, draw.program))
+                };
+                let found = if let Some(n) = pos {
+                    n
+                } else {
+                    if strict {
+                        super::interface::validate(draw.program)?;
+                    }
+                    if unique_vec.is_empty() {
+                        if unique_len < unique_inline.len() {
+                            unique_inline[unique_len] = Some(draw.program);
+                            unique_len += 1;
+                            unique_len - 1
+                        } else {
+                            unique_vec.try_reserve(17).map_err(io::Error::other)?;
+                            unique_vec.extend(unique_inline.iter().map(|p| p.unwrap()));
+                            unique_vec.push(draw.program);
+                            unique_vec.len() - 1
+                        }
                     } else {
-                        unique_vec.try_reserve(17).map_err(io::Error::other)?;
-                        unique_vec.extend(unique_inline.iter().map(|p| p.unwrap()));
+                        unique_vec.try_reserve(1).map_err(io::Error::other)?;
                         unique_vec.push(draw.program);
                         unique_vec.len() - 1
                     }
-                } else {
-                    unique_vec.try_reserve(1).map_err(io::Error::other)?;
-                    unique_vec.push(draw.program);
-                    unique_vec.len() - 1
-                }
+                };
+                last_prog = Some((p_ptr, found));
+                found
             };
             offsets.push(idx as u64);
         }
@@ -679,14 +689,21 @@ impl<'a> Plan<'a> {
 
     // Both encoders and the size calculation must walk the same aligned
     // layout. The streaming encoder consumes these offsets in draw order.
-    fn aux_slots(program: &Program, cursor: &mut usize) -> (Option<usize>, Option<usize>) {
+    fn aux_slots_for(&self, i: usize, cursor: &mut usize) -> (Option<usize>, Option<usize>) {
+        let program = self.draws[i].program;
         let mut take = |bytes: usize| {
             let offset = *cursor;
             *cursor += bytes;
             offset
         };
-        let table = (program.is_general() && program.sampler_count() > 0)
-            .then(|| take(g31_bifrost::texture::pair::MULTI_TABLE_BYTES));
+        let needs_table = program.is_general()
+            && program.sampler_count() > 0
+            && (strict_audit()
+                || program.sampler_count() > 1
+                || self
+                    .general_views(i)
+                    .is_none_or(|v| v.len() != 1 || !super::raster::pair::ordinary(v[0])));
+        let table = needs_table.then(|| take(g31_bifrost::texture::pair::MULTI_TABLE_BYTES));
         let uniforms = program
             .uses_uniform_buffer()
             .then(|| take((program.uniform_words() * 4).next_multiple_of(64)));
@@ -696,8 +713,8 @@ impl<'a> Plan<'a> {
     fn aux_bytes(&self, base_bytes: usize) -> usize {
         let mut cursor = base_bytes.next_multiple_of(64);
         let mut any = false;
-        for draw in self.draws {
-            let (t, u) = Self::aux_slots(draw.program, &mut cursor);
+        for i in 0..self.draws.len() {
+            let (t, u) = self.aux_slots_for(i, &mut cursor);
             any |= t.is_some() || u.is_some();
         }
         if any { cursor - base_bytes } else { 0 }
@@ -709,10 +726,8 @@ impl<'a> Plan<'a> {
             return (0, Vec::new(), Vec::new());
         }
         let mut cursor = base_bytes.next_multiple_of(64);
-        let (tex_offs, ubuf_offs) = self
-            .draws
-            .iter()
-            .map(|d| Self::aux_slots(d.program, &mut cursor))
+        let (tex_offs, ubuf_offs) = (0..self.draws.len())
+            .map(|i| self.aux_slots_for(i, &mut cursor))
             .unzip();
         (aux_bytes, tex_offs, ubuf_offs)
     }
@@ -1700,6 +1715,7 @@ impl<'a> Plan<'a> {
             has_aux,
             None,
         )
+        .map(|_| ())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1714,7 +1730,158 @@ impl<'a> Plan<'a> {
         base_bytes: usize,
         has_aux: bool,
         tls_desc: Option<(usize, [u8; 32])>,
-    ) -> io::Result<()> {
+    ) -> io::Result<(usize, usize)> {
+        let count = self.draws.len();
+        let mut aux_offs: Vec<(Option<usize>, Option<usize>)> = Vec::new();
+        if has_aux {
+            aux_offs
+                .try_reserve_exact(count)
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            let mut aux_cursor = base_bytes.next_multiple_of(64);
+            for i in 0..count {
+                aux_offs.push(self.aux_slots_for(i, &mut aux_cursor));
+            }
+        }
+        if !strict_audit() && (384..=1024).contains(&count) {
+            let mid = count / 2;
+            struct SendPlan<'a>(*const Plan<'a>);
+            // SAFETY: `encode_packed_range` reads only immutable `Plan` fields.
+            unsafe impl Sync for SendPlan<'_> {}
+            unsafe impl Send for SendPlan<'_> {}
+            struct SendPtr(*mut u8);
+            // SAFETY: halves `[0..mid)` and `[mid..count)` write strictly
+            // disjoint descriptor (`i * GEOMETRY_BYTES`) and precomputed aux ranges.
+            unsafe impl Send for SendPtr {}
+            let sp = SendPlan(self);
+            let dst_ptr = dst_slice.as_mut_ptr();
+            let dst_len = dst_slice.len();
+            let dp_hi = SendPtr(dst_ptr);
+            let aux_ref = aux_offs.as_slice();
+            let (lo_res, hi_res) = std::thread::scope(|s| {
+                let hi = s.spawn(move || {
+                    // SAFETY: `sp` lives through `scope`; `dp_hi` writes only `mid..count` slots.
+                    unsafe {
+                        let sp = sp;
+                        let dp = dp_hi;
+                        let plan_ref = &*sp.0;
+                        plan_ref.encode_packed_range(
+                            mid..count,
+                            dp.0,
+                            dst_len,
+                            None,
+                            addresses,
+                            features,
+                            mesh_slices,
+                            lists,
+                            aux_ref,
+                            tls_desc,
+                            true,
+                        )
+                    }
+                });
+                // SAFETY: `0..mid` writes strictly disjoint descriptor and aux ranges.
+                let lo = unsafe {
+                    self.encode_packed_range(
+                        0..mid,
+                        dst_ptr,
+                        dst_len,
+                        Some(fragment_out),
+                        addresses,
+                        features,
+                        mesh_slices,
+                        lists,
+                        aux_ref,
+                        tls_desc,
+                        false,
+                    )
+                };
+                let hi = hi
+                    .join()
+                    .map_err(|_| io::Error::other("parallel encode panicked"))?;
+                Ok::<_, io::Error>((lo?, hi?))
+            })?;
+            let (hits_lo, tpls_lo, mut job_index, mut prev_tiler, _) = lo_res;
+            let (hits_hi, tpls_hi, _, _, idvs_hi) = hi_res;
+            let context_gpu = addresses.geometry + triangle::CONTEXT as u64;
+            for i in mid..count {
+                let base_off = i * GEOMETRY_BYTES;
+                let next = if i + 1 == count {
+                    0
+                } else {
+                    addresses.geometry + ((i + 1) * GEOMETRY_BYTES) as u64
+                };
+                let is_idvs = (idvs_hi[i >> 6] & (1u64 << (i & 63))) != 0;
+                if is_idvs {
+                    job_index += 1;
+                    let idx = job_index;
+                    let h = (idx << 16) | ((g31_bifrost::JobType::IndexedVertex as u32) << 1) | 1;
+                    let mut hdr = [0u8; 16];
+                    hdr[0..4].copy_from_slice(&h.to_le_bytes());
+                    hdr[4..8].copy_from_slice(&prev_tiler.to_le_bytes());
+                    hdr[8..16].copy_from_slice(&next.to_le_bytes());
+                    dst_slice[base_off + 16..base_off + 32].copy_from_slice(&hdr);
+                    dst_slice[base_off + 72..base_off + 80]
+                        .copy_from_slice(&context_gpu.to_le_bytes());
+                    prev_tiler = idx;
+                } else {
+                    let v_idx = job_index + 1;
+                    let t_idx = job_index + 2;
+                    job_index = t_idx;
+                    let vh = (v_idx << 16) | ((g31_bifrost::JobType::Vertex as u32) << 1) | 1;
+                    let th = (t_idx << 16) | ((g31_bifrost::JobType::Tiler as u32) << 1) | 1;
+                    let dep = (prev_tiler << 16) | v_idx;
+                    dst_slice[base_off + 16..base_off + 20].copy_from_slice(&vh.to_le_bytes());
+                    let mut thdr = [0u8; 16];
+                    thdr[0..4].copy_from_slice(&th.to_le_bytes());
+                    thdr[4..8].copy_from_slice(&dep.to_le_bytes());
+                    thdr[8..16].copy_from_slice(&next.to_le_bytes());
+                    dst_slice
+                        [base_off + triangle::TILER_JOB + 16..base_off + triangle::TILER_JOB + 32]
+                        .copy_from_slice(&thdr);
+                    dst_slice
+                        [base_off + triangle::TILER_JOB + 72..base_off + triangle::TILER_JOB + 80]
+                        .copy_from_slice(&context_gpu.to_le_bytes());
+                    prev_tiler = t_idx;
+                }
+            }
+            return Ok((hits_lo + hits_hi, tpls_lo.max(tpls_hi)));
+        }
+        // SAFETY: single-threaded full slice ownership.
+        let (hits, tpls, _, _, _) = unsafe {
+            self.encode_packed_range(
+                0..count,
+                dst_slice.as_mut_ptr(),
+                dst_slice.len(),
+                Some(fragment_out),
+                addresses,
+                features,
+                mesh_slices,
+                lists,
+                aux_offs.as_slice(),
+                tls_desc,
+                false,
+            )?
+        };
+        Ok((hits, tpls))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn encode_packed_range(
+        &self,
+        range: std::ops::Range<usize>,
+        dst_ptr: *mut u8,
+        dst_len: usize,
+        mut fragment_out: Option<&mut [u8]>,
+        addresses: Addresses,
+        features: u64,
+        mesh_slices: &[Option<(Buffer, u64)>],
+        lists: &packed::Lists,
+        aux_offs: &[(Option<usize>, Option<usize>)],
+        tls_desc: Option<(usize, [u8; 32])>,
+        defer_chain: bool,
+    ) -> io::Result<(usize, usize, u32, u32, [u64; 16])> {
+        // SAFETY: caller guarantees disjoint byte ranges per concurrent range invocation.
+        let dst_slice = unsafe { std::slice::from_raw_parts_mut(dst_ptr, dst_len) };
         let heap_bytes = self.heap_bytes()?;
         let addresses = Addresses {
             target: addresses
@@ -1724,10 +1891,14 @@ impl<'a> Plan<'a> {
             ..addresses
         };
         let count = self.draws.len();
-        let mut aux_cursor = base_bytes.next_multiple_of(64);
+        let range_end = range.end;
         let context_gpu = addresses.geometry + triangle::CONTEXT as u64;
         let mut job_index = 0u32;
         let mut prev_tiler = 0u32;
+        let mut idvs_mask = [0u64; 16];
+        let mut prev_ubuf: Option<(*const f32, usize, u64)> = None;
+        let mut prev_ubuf_push: Option<(usize, u64, [u32; 2], bool, usize, usize)> = None;
+        let mut last_tpl_hit = 0usize;
         struct TplGuard(Vec<[u8; GEOMETRY_BYTES]>);
         impl Drop for TplGuard {
             fn drop(&mut self) {
@@ -1768,7 +1939,7 @@ impl<'a> Plan<'a> {
             has_tex: bool,
             is_compact: bool,
         }
-        let mut tpl_keys: [TplKey; 10] = [TplKey {
+        let mut tpl_keys: [TplKey; 32] = [TplKey {
             idx: 0,
             program: 0,
             size: [0, 0],
@@ -1777,59 +1948,66 @@ impl<'a> Plan<'a> {
             idvs_ok: false,
             has_tex: false,
             is_compact: false,
-        }; 10];
+        }; 32];
         let mut tpl_len = 0usize;
+        let mut tpl_hits = 0usize;
         let mut rec = [0u8; GEOMETRY_BYTES];
         let mut vs_stack = [0u32; 64];
         let mut fs_stack = [0u32; 64];
-        let chain_one =
-            |b: &mut [u8; GEOMETRY_BYTES], i: usize, job_index: &mut u32, prev_tiler: &mut u32| {
-                let next = if i + 1 == count {
-                    0
-                } else {
-                    addresses.geometry + ((i + 1) * GEOMETRY_BYTES) as u64
-                };
-                let is_idvs = ((b[16] >> 1) & 0x7f) == g31_bifrost::JobType::IndexedVertex as u8;
-                if is_idvs {
-                    *job_index += 1;
-                    let idx = *job_index;
-                    let h = (idx << 16) | ((g31_bifrost::JobType::IndexedVertex as u32) << 1) | 1;
-                    b[16..20].copy_from_slice(&h.to_le_bytes());
-                    b[20..24].copy_from_slice(&(*prev_tiler).to_le_bytes());
-                    b[24..32].copy_from_slice(&next.to_le_bytes());
-                    b[72..80].copy_from_slice(&context_gpu.to_le_bytes());
-                    *prev_tiler = idx;
-                } else {
-                    let v_idx = *job_index + 1;
-                    let t_idx = *job_index + 2;
-                    *job_index = t_idx;
-                    let vh = (v_idx << 16) | ((g31_bifrost::JobType::Vertex as u32) << 1) | 1;
-                    let th = (t_idx << 16) | ((g31_bifrost::JobType::Tiler as u32) << 1) | 1;
-                    b[16..20].copy_from_slice(&vh.to_le_bytes());
-                    b[triangle::TILER_JOB + 16..triangle::TILER_JOB + 20]
-                        .copy_from_slice(&th.to_le_bytes());
-                    let dep = (*prev_tiler << 16) | v_idx;
-                    b[triangle::TILER_JOB + 20..triangle::TILER_JOB + 24]
-                        .copy_from_slice(&dep.to_le_bytes());
-                    b[triangle::TILER_JOB + 24..triangle::TILER_JOB + 32]
-                        .copy_from_slice(&next.to_le_bytes());
-                    b[triangle::TILER_JOB + 72..triangle::TILER_JOB + 80]
-                        .copy_from_slice(&context_gpu.to_le_bytes());
-                    *prev_tiler = t_idx;
+        let chain_one = |b: &mut [u8; GEOMETRY_BYTES],
+                         i: usize,
+                         job_index: &mut u32,
+                         prev_tiler: &mut u32,
+                         idvs_mask: &mut [u64; 16]| {
+            let is_idvs = ((b[16] >> 1) & 0x7f) == g31_bifrost::JobType::IndexedVertex as u8;
+            if defer_chain {
+                if is_idvs && i < 1024 {
+                    idvs_mask[i >> 6] |= 1u64 << (i & 63);
                 }
-            };
-
-        for (i, item) in self.draws.iter().enumerate() {
-            let (tex_table_off, ubuf_off) = if has_aux {
-                Self::aux_slots(item.program, &mut aux_cursor)
+                return;
+            }
+            let next = if i + 1 == count {
+                0
             } else {
-                (None, None)
+                addresses.geometry + ((i + 1) * GEOMETRY_BYTES) as u64
             };
+            if is_idvs {
+                *job_index += 1;
+                let idx = *job_index;
+                let h = (idx << 16) | ((g31_bifrost::JobType::IndexedVertex as u32) << 1) | 1;
+                b[16..20].copy_from_slice(&h.to_le_bytes());
+                b[20..24].copy_from_slice(&(*prev_tiler).to_le_bytes());
+                b[24..32].copy_from_slice(&next.to_le_bytes());
+                b[72..80].copy_from_slice(&context_gpu.to_le_bytes());
+                *prev_tiler = idx;
+            } else {
+                let v_idx = *job_index + 1;
+                let t_idx = *job_index + 2;
+                *job_index = t_idx;
+                let vh = (v_idx << 16) | ((g31_bifrost::JobType::Vertex as u32) << 1) | 1;
+                let th = (t_idx << 16) | ((g31_bifrost::JobType::Tiler as u32) << 1) | 1;
+                b[16..20].copy_from_slice(&vh.to_le_bytes());
+                b[triangle::TILER_JOB + 16..triangle::TILER_JOB + 20]
+                    .copy_from_slice(&th.to_le_bytes());
+                let dep = (*prev_tiler << 16) | v_idx;
+                b[triangle::TILER_JOB + 20..triangle::TILER_JOB + 24]
+                    .copy_from_slice(&dep.to_le_bytes());
+                b[triangle::TILER_JOB + 24..triangle::TILER_JOB + 32]
+                    .copy_from_slice(&next.to_le_bytes());
+                b[triangle::TILER_JOB + 72..triangle::TILER_JOB + 80]
+                    .copy_from_slice(&context_gpu.to_le_bytes());
+                *prev_tiler = t_idx;
+            }
+        };
+
+        for i in range {
+            let item = &self.draws[i];
+            let (tex_table_off, ubuf_off) = aux_offs.get(i).copied().unwrap_or((None, None));
             let draw_uses_tls = item.program.fragment_config().tls_per_thread != 0;
             let save_template = !draw_uses_tls
-                && i + 1 < count
+                && i + 1 < range_end
                 && templates.len() < tpl_keys.len()
-                && self.draws[i + 1..]
+                && self.draws[i + 1..(i + 64).min(range_end)]
                     .iter()
                     .any(|d| std::ptr::eq(d.program, item.program));
             let state = self.states[i];
@@ -1891,20 +2069,35 @@ impl<'a> Plan<'a> {
                 && item.program.is_general()
                 && !item.program.reads_instance_id()
                 && !item.program.writes_point_size()
-                && let Some((tpl_pos, prev_idx, exact_fs)) = tpl_keys[..tpl_len]
-                    .iter()
-                    .enumerate()
-                    .rev()
-                    .find(|(_, k)| {
-                        k.program == cur_prog
+                && let Some((tpl_pos, prev_idx, exact_fs)) = (last_tpl_hit < tpl_len)
+                    .then(|| {
+                        let k = &tpl_keys[last_tpl_hit];
+                        (k.program == cur_prog
                             && k.size == item.triangle.size
                             && k.fpk == cur_fpk
                             && k.instanced == cur_inst
                             && k.idvs_ok == wants_idvs
                             && (!k.is_compact || cur_is_compact)
-                            && same_fixed_state(&self.states[k.idx], &state)
+                            && same_fixed_state(&self.states[k.idx], &state))
+                        .then_some((last_tpl_hit, k.idx, true))
                     })
-                    .map(|(ti, k)| (ti, k.idx, true))
+                    .flatten()
+                    .or_else(|| {
+                        tpl_keys[..tpl_len]
+                            .iter()
+                            .enumerate()
+                            .rev()
+                            .find(|(_, k)| {
+                                k.program == cur_prog
+                                    && k.size == item.triangle.size
+                                    && k.fpk == cur_fpk
+                                    && k.instanced == cur_inst
+                                    && k.idvs_ok == wants_idvs
+                                    && (!k.is_compact || cur_is_compact)
+                                    && same_fixed_state(&self.states[k.idx], &state)
+                            })
+                            .map(|(ti, k)| (ti, k.idx, true))
+                    })
                     .or_else(|| {
                         can_relax_fs.then(|| {
                             tpl_keys[..tpl_len]
@@ -1928,6 +2121,8 @@ impl<'a> Plan<'a> {
                         })?
                     })
             {
+                last_tpl_hit = tpl_pos;
+                tpl_hits += 1;
                 let program = item.program;
                 let multi_views = self.general_views(i);
                 let prev_views = self.general_views(prev_idx);
@@ -1974,43 +2169,70 @@ impl<'a> Plan<'a> {
                 let mut vs_push_len = 0usize;
                 let mut fs_push_len = 0usize;
                 if program.uses_uniform_buffer() {
-                    let off = ubuf_off.ok_or_else(|| invalid("missing uniform buffer slot"))?;
-                    let nbytes = item.uniforms.len() * 4;
-                    // SAFETY: little-endian AArch64/x86_64; dst_slice has exact reserved size.
-                    unsafe {
-                        std::ptr::copy_nonoverlapping(
-                            item.uniforms.as_ptr().cast::<u8>(),
-                            dst_slice.as_mut_ptr().add(off),
-                            nbytes,
+                    let ubuf_va = if let Some((pp, pl, pva)) = prev_ubuf
+                        && pp == item.uniforms.as_ptr()
+                        && pl == item.uniforms.len()
+                    {
+                        pva
+                    } else {
+                        let off = ubuf_off.ok_or_else(|| invalid("missing uniform buffer slot"))?;
+                        let nbytes = item.uniforms.len() * 4;
+                        // SAFETY: little-endian AArch64/x86_64; dst_slice has exact reserved size.
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(
+                                item.uniforms.as_ptr().cast::<u8>(),
+                                dst_slice.as_mut_ptr().add(off),
+                                nbytes,
+                            );
+                        }
+                        let va = addresses
+                            .geometry
+                            .checked_add(off as u64)
+                            .ok_or_else(|| invalid("uniform buffer address overflow"))?;
+                        prev_ubuf = Some((item.uniforms.as_ptr(), item.uniforms.len(), va));
+                        va
+                    };
+                    if let Some((pp, pva, psize, pflip, pvs, pfs)) = prev_ubuf_push
+                        && pp == cur_prog
+                        && pva == ubuf_va
+                        && psize == item.triangle.size
+                        && pflip == self.states[i].flip_y
+                    {
+                        vs_push_len = pvs;
+                        fs_push_len = pfs;
+                    } else {
+                        vs_push_len = program
+                            .push_into_with_ubuf(
+                                ShaderStage::Vertex,
+                                item.triangle.size,
+                                item.uniforms,
+                                ubuf_va,
+                                &mut vs_stack,
+                            )
+                            .map_err(io::Error::other)?;
+                        fs_push_len = program
+                            .push_into_with_ubuf(
+                                ShaderStage::Fragment,
+                                item.triangle.size,
+                                item.uniforms,
+                                ubuf_va,
+                                &mut fs_stack,
+                            )
+                            .map_err(io::Error::other)?;
+                        program.fragment_config().patch_fs_push(
+                            &mut fs_stack[..fs_push_len],
+                            item.triangle.size[1],
+                            self.states[i].flip_y,
                         );
+                        prev_ubuf_push = Some((
+                            cur_prog,
+                            ubuf_va,
+                            item.triangle.size,
+                            self.states[i].flip_y,
+                            vs_push_len,
+                            fs_push_len,
+                        ));
                     }
-                    let ubuf_va = addresses
-                        .geometry
-                        .checked_add(off as u64)
-                        .ok_or_else(|| invalid("uniform buffer address overflow"))?;
-                    vs_push_len = program
-                        .push_into_with_ubuf(
-                            ShaderStage::Vertex,
-                            item.triangle.size,
-                            item.uniforms,
-                            ubuf_va,
-                            &mut vs_stack,
-                        )
-                        .map_err(io::Error::other)?;
-                    fs_push_len = program
-                        .push_into_with_ubuf(
-                            ShaderStage::Fragment,
-                            item.triangle.size,
-                            item.uniforms,
-                            ubuf_va,
-                            &mut fs_stack,
-                        )
-                        .map_err(io::Error::other)?;
-                    program.fragment_config().patch_fs_push(
-                        &mut fs_stack[..fs_push_len],
-                        item.triangle.size[1],
-                        self.states[i].flip_y,
-                    );
                     if vs_push_len > 0 {
                         rec[112..120]
                             .copy_from_slice(&(geometry + triangle::VS_PUSH as u64).to_le_bytes());
@@ -2020,6 +2242,7 @@ impl<'a> Plan<'a> {
                             .copy_from_slice(&(geometry + triangle::FS_PUSH as u64).to_le_bytes());
                     }
                 } else if item.uniforms != self.draws[prev_idx].uniforms {
+                    prev_ubuf_push = None;
                     vs_push_len = program
                         .push_into(
                             ShaderStage::Vertex,
@@ -2134,7 +2357,7 @@ impl<'a> Plan<'a> {
                     idvs_va,
                     external_va,
                 )?;
-                chain_one(&mut rec, i, &mut job_index, &mut prev_tiler);
+                chain_one(&mut rec, i, &mut job_index, &mut prev_tiler, &mut idvs_mask);
                 dst_slice[base_off..base_off + 448].copy_from_slice(&rec[..448]);
                 if !exact_fs {
                     dst_slice[base_off + 512..base_off + 592].copy_from_slice(&rec[512..592]);
@@ -2303,6 +2526,7 @@ impl<'a> Plan<'a> {
                 let mut vs_push_len = 0usize;
                 let mut fs_push_len = 0usize;
                 if item.uniforms != self.draws[prev_idx].uniforms {
+                    prev_ubuf_push = None;
                     vs_push_len = item
                         .program
                         .push_into(
@@ -2371,7 +2595,7 @@ impl<'a> Plan<'a> {
                     None,
                     external_va,
                 )?;
-                chain_one(&mut rec, i, &mut job_index, &mut prev_tiler);
+                chain_one(&mut rec, i, &mut job_index, &mut prev_tiler, &mut idvs_mask);
                 dst_slice[base_off..base_off + 448].copy_from_slice(&rec[..448]);
                 if !exact_fs {
                     dst_slice[base_off + 512..base_off + 592].copy_from_slice(&rec[512..592]);
@@ -2441,6 +2665,7 @@ impl<'a> Plan<'a> {
                         );
                     }
                 }
+                tpl_hits += 1;
                 continue;
             }
 
@@ -2462,19 +2687,28 @@ impl<'a> Plan<'a> {
                 return Err(invalid("shader disagrees with paired texture table"));
             }
             let ubuf_va = if let Some(off) = ubuf_off {
-                let nbytes = item.uniforms.len() * 4;
-                // SAFETY: little-endian target; dst_slice has exact reserved capacity.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        item.uniforms.as_ptr().cast::<u8>(),
-                        dst_slice.as_mut_ptr().add(off),
-                        nbytes,
-                    );
+                if let Some((pp, pl, pva)) = prev_ubuf
+                    && pp == item.uniforms.as_ptr()
+                    && pl == item.uniforms.len()
+                {
+                    pva
+                } else {
+                    let nbytes = item.uniforms.len() * 4;
+                    // SAFETY: little-endian target; dst_slice has exact reserved capacity.
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(
+                            item.uniforms.as_ptr().cast::<u8>(),
+                            dst_slice.as_mut_ptr().add(off),
+                            nbytes,
+                        );
+                    }
+                    let va = addresses
+                        .geometry
+                        .checked_add(off as u64)
+                        .ok_or_else(|| invalid("uniform buffer address overflow"))?;
+                    prev_ubuf = Some((item.uniforms.as_ptr(), item.uniforms.len(), va));
+                    va
                 }
-                addresses
-                    .geometry
-                    .checked_add(off as u64)
-                    .ok_or_else(|| invalid("uniform buffer address overflow"))?
             } else {
                 0
             };
@@ -2501,6 +2735,7 @@ impl<'a> Plan<'a> {
                 && state.primitive_id == 0
                 && program.has_fast_push();
             let (vertex_push, fragment_push): (&[u32], &[u32]) = if simple_push {
+                prev_ubuf_push = None;
                 let (vl, fl) = if program.uses_uniform_buffer() {
                     (
                         program
@@ -2633,8 +2868,10 @@ impl<'a> Plan<'a> {
                     i == 0,
                 )
                 .map_err(io::Error::other)?;
-            if i == 0 {
-                let part = &mut fragment_out[..self.fragment_bytes()];
+            if i == 0
+                && let Some(frag) = fragment_out.as_deref_mut()
+            {
+                let part = &mut frag[..self.fragment_bytes()];
                 let color_bytes = if self.color_layout.is_afbc() {
                     self.output_bytes
                 } else {
@@ -2913,7 +3150,7 @@ impl<'a> Plan<'a> {
                 };
                 tpl_len += 1;
             }
-            chain_one(geom, i, &mut job_index, &mut prev_tiler);
+            chain_one(geom, i, &mut job_index, &mut prev_tiler, &mut idvs_mask);
             if i == 0 {
                 dst_slice[base_off..base_off + GEOMETRY_BYTES].copy_from_slice(geom);
             } else {
@@ -2923,7 +3160,7 @@ impl<'a> Plan<'a> {
                     .copy_from_slice(&geom[triangle::VS_PUSH..]);
             }
         }
-        Ok(())
+        Ok((tpl_hits, tpl_len, job_index, prev_tiler, idvs_mask))
     }
 
     fn graph(
@@ -3410,13 +3647,42 @@ impl Device {
                 .try_reserve(draws.len())
                 .map_err(io::Error::other)?;
         }
-        let mut seen_tex_ptrs = [0usize; 8];
-        let mut seen_tex_next = 0usize;
+        let mut seen_tex_ptrs = [0usize; 512];
+        let mut seen_tex_handles = [0u32; 512];
+        let mut seen_tex_overflow = false;
+        let mut push_tex_bo = |bo: &'a Buffer| {
+            let h = bo.handle();
+            if h != 0 && !seen_tex_overflow {
+                let mut idx = (h.wrapping_mul(0x9e37_79b1) >> 23) as usize & 511;
+                for _ in 0..8 {
+                    let cur = seen_tex_handles[idx];
+                    if cur == h {
+                        return;
+                    }
+                    if cur == 0 {
+                        seen_tex_handles[idx] = h;
+                        textures.push(bo);
+                        return;
+                    }
+                    idx = (idx + 1) & 511;
+                }
+                seen_tex_overflow = true;
+            }
+            if !textures.iter().any(|old| old.handle() == h) {
+                textures.push(bo);
+            }
+        };
         for (i, record) in draws.iter().enumerate() {
-            if strict
-                || record.extra.is_some()
-                || record.draw.program.is_general()
-                || record.draw.program.four_attributes().is_some()
+            let skip_gm_extra = !strict
+                && record.extra.is_none()
+                && plan
+                    .packed
+                    .is_some_and(|l| l.block(i).is_ok_and(|b| b.general_mesh.is_some()));
+            if !skip_gm_extra
+                && (strict
+                    || record.extra.is_some()
+                    || record.draw.program.is_general()
+                    || record.draw.program.four_attributes().is_some())
             {
                 record.validate_extra()?;
             }
@@ -3431,33 +3697,25 @@ impl Device {
             }
             if let Some(src) = record.texture {
                 let ptr = std::ptr::from_ref(src) as usize;
-                if src.view_count() == 1 && seen_tex_ptrs.contains(&ptr) {
+                let slot = (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) & 511;
+                if src.view_count() == 1 && seen_tex_ptrs[slot] == ptr {
                     plan.textures[i] = Some(src.info);
                     continue;
                 }
                 src.validate(self)?;
                 plan.bind_texture(i, src)?;
                 if src.view_count() == 1 {
-                    seen_tex_ptrs[seen_tex_next] = ptr;
-                    seen_tex_next = (seen_tex_next + 1) & 7;
-                    let h = src.buffer.handle();
-                    if !textures.iter().any(|old| old.handle() == h) {
-                        textures.push(&src.buffer);
-                    }
+                    seen_tex_ptrs[slot] = ptr;
+                    push_tex_bo(&src.buffer);
                     if let Some(s) = &src.source {
-                        let sh = s.handle();
-                        if !textures.iter().any(|old| old.handle() == sh) {
-                            textures.push(s);
-                        }
+                        push_tex_bo(s);
                     }
                 } else {
                     for bo in src
                         .views()
                         .flat_map(|view| std::iter::once(&view.buffer).chain(view.source.iter()))
                     {
-                        if !textures.iter().any(|old| old.handle() == bo.handle()) {
-                            textures.push(bo);
-                        }
+                        push_tex_bo(bo);
                     }
                 }
             }
@@ -3578,16 +3836,15 @@ impl Device {
             mesh_slices
                 .try_reserve_exact(lists.external_meshes.len())
                 .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-            let mut seen_ptrs = [0usize; 8];
-            let mut seen_idxs = [0usize; 8];
-            let mut seen_len = 0usize;
+            let mut seen_slots: [(usize, usize); 64] = [(0, 0); 64];
             for entry in &lists.external_meshes {
                 let resolved = match entry {
                     None => None,
                     Some(m) => {
                         let ptr = std::sync::Arc::as_ptr(m) as usize;
-                        if let Some(pos) = seen_ptrs[..seen_len].iter().position(|&p| p == ptr) {
-                            mesh_slices[seen_idxs[pos]].clone()
+                        let slot = (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 58) & 63;
+                        if seen_slots[slot].0 == ptr {
+                            mesh_slices[seen_slots[slot].1].clone()
                         } else {
                             let s = m.gpu_slice(self)?;
                             for extra in m.extra_gpu_bos().iter().flatten() {
@@ -3598,11 +3855,7 @@ impl Device {
                                     extra_mesh_bos.push(extra.clone());
                                 }
                             }
-                            if seen_len < seen_ptrs.len() {
-                                seen_ptrs[seen_len] = ptr;
-                                seen_idxs[seen_len] = mesh_slices.len();
-                                seen_len += 1;
-                            }
+                            seen_slots[slot] = (ptr, mesh_slices.len());
                             Some(s)
                         }
                     }

@@ -37,7 +37,18 @@ const STENCIL: u32 = 0x8d20;
 const DEPTH_STENCIL: u32 = 0x821a;
 const TEXTURE_2D: u32 = 0xde1;
 const RGBA8: u32 = 0x8058;
+const RGB8: u32 = 0x8051;
+const RGBA4: u32 = 0x8056;
+const RGB5_A1: u32 = 0x8057;
+const RGB565: u32 = 0x8d62;
 const D24S8: u32 = 0x88f0;
+
+fn is_color_renderbuffer(format: u32) -> bool {
+    matches!(format, RGBA8 | RGB8 | RGB565 | RGBA4 | RGB5_A1)
+}
+fn is_opaque_renderbuffer(format: u32) -> bool {
+    matches!(format, RGB8 | RGB565)
+}
 const DEPTH16: u32 = 0x81a5;
 const DEPTH24: u32 = 0x81a6;
 const DEPTH32F: u32 = 0x8cac;
@@ -628,7 +639,7 @@ impl Attachment {
             Self::Texture(tex, level) => (texture::dimensions(tex, *level)?, 0),
             Self::Buffer(buf) => {
                 let b = lock(buf);
-                (b.format == RGBA8).then_some((b.size, b.samples))?
+                is_color_renderbuffer(b.format).then_some((b.size, b.samples))?
             }
         };
         (!size.contains(&0)).then_some((size, samples))
@@ -639,12 +650,16 @@ impl Attachment {
             Self::Buffer(buf) => {
                 let mut b = lock(buf);
                 if b.plane.is_none() {
-                    b.plane = Some(Plane::storage_for_format(
+                    let mut plane = Plane::storage_for_format(
                         device,
                         b.size,
                         b.samples,
-                        b.format == RGBA8,
-                    )?)
+                        is_color_renderbuffer(b.format),
+                    )?;
+                    if is_opaque_renderbuffer(b.format) {
+                        plane.format = u32::from_le_bytes(*b"XB24");
+                    }
+                    b.plane = Some(plane);
                 }
                 b.plane.as_ref().ok_or(INVALID_FRAMEBUFFER)?.local(device)
             }
@@ -1082,6 +1097,18 @@ impl Bindings {
                 .as_ref()
                 .is_some_and(|z| !z.buffer.is_imported() && z.initialized.stencil_known_zero())
     }
+    pub(super) fn draw_depth_state(&self) -> Option<Arc<DepthState>> {
+        if self.draw == 0 {
+            None
+        } else {
+            self.frame(DRAW)
+                .ok()?
+                .depth
+                .as_ref()
+                .or_else(|| self.frame(DRAW).ok()?.stencil.as_ref())
+                .and_then(Attachment::depth_state)
+        }
+    }
     pub(super) fn stencil_clean(&self) -> bool {
         if self.draw == 0 {
             self.default_zs && !self.default_stencil_dirty
@@ -1376,9 +1403,24 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, overwrite: bo
 /// path. Wait for publication of the stored depth/stencil before the next
 /// draw can decide which planes to reload. A decline preserves the queue.
 pub(super) fn finish_mesh_prefix(c: &mut Binding) -> Result<()> {
+    let (touched_zs, reset_zs, clear_depth, clear_stencil, discard_zs, strict) =
+        vertex::prefix_zs_info(c);
     match handoff::flush_draw_async(c)? {
         g31_abi::FRAME_DECLINED => Ok(()),
-        0 => vertex::handoff::join(c),
+        0 => {
+            if !cfg!(any(test, debug_assertions)) && !strict && !discard_zs {
+                if let Some(z) = c.frames.draw_depth_state() {
+                    if touched_zs {
+                        z.set_materialized();
+                    } else if reset_zs {
+                        z.set_uniform_clear(clear_depth, clear_stencil);
+                    }
+                }
+                Ok(())
+            } else {
+                vertex::handoff::join(c)
+            }
+        }
         status => flush_result(status),
     }
 }
@@ -1567,7 +1609,10 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
         return;
     }
     current(|c| {
-        if target != RBO || !matches!(format, RGBA8 | D24S8 | DEPTH24 | DEPTH16 | STENCIL8) {
+        if target != RBO
+            || !(is_color_renderbuffer(format)
+                || matches!(format, D24S8 | DEPTH24 | DEPTH16 | STENCIL8))
+        {
             return Err(INVALID_ENUM);
         }
         if c.legacy.in_begin() {
@@ -1594,12 +1639,14 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
             .and_then(|n| n.checked_mul(samples.max(1)))
             .ok_or(OUT_OF_MEMORY)?;
         let plane = match &c.frames.device {
-            Some(d) if !size.contains(&0) => Some(Plane::storage_for_format(
-                d,
-                size,
-                samples,
-                format == RGBA8,
-            )?),
+            Some(d) if !size.contains(&0) => {
+                let mut plane =
+                    Plane::storage_for_format(d, size, samples, is_color_renderbuffer(format))?;
+                if is_opaque_renderbuffer(format) {
+                    plane.format = u32::from_le_bytes(*b"XB24");
+                }
+                Some(plane)
+            }
             _ => None,
         };
         *lock(buf) = Renderbuffer {
@@ -1982,5 +2029,29 @@ mod tests {
         assert_eq!(check(FBO), MISSING);
         assert_eq!(vertex::clear_mask(0x4000, u32::MAX), INVALID_FRAMEBUFFER);
         assert!(!vertex::pending());
+    }
+
+    #[test]
+    fn rgb_and_rgb565_attachments_are_complete() {
+        let _c = Context::create(std::ptr::null_mut());
+        let mut fb = 0;
+        let mut rb = 0;
+        // SAFETY: both outputs are stack-owned GLuints.
+        unsafe {
+            generate::<true>(1, &mut fb);
+            generate::<false>(1, &mut rb);
+        }
+        bind(FBO, fb);
+        bind_renderbuffer(RBO, rb);
+        for fmt in [RGB8, RGB565] {
+            renderbuffer_storage(RBO, fmt, 32, 32);
+            attach_buffer(FBO, COLOR0, RBO, rb);
+            assert_eq!(check(FBO), COMPLETE);
+        }
+        // SAFETY: valid owned names in this context.
+        unsafe {
+            delete::<true>(1, &fb);
+            delete::<false>(1, &rb);
+        }
     }
 }

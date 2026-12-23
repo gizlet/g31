@@ -2144,19 +2144,19 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
         if map.try_reserve_exact(work.pending.len()).is_err() {
             return Err(());
         }
-        let mut recent: [Option<(&super::super::texture::Sample, usize)>; 16] = [None; 16];
-        let mut recent_next = 0usize;
+        let mut recent: [Option<(&super::super::texture::Sample, usize)>; 512] = [None; 512];
         for packet in &work.pending {
             if packet.state.second_texture.is_none()
                 && packet.state.extra_textures.is_empty()
                 && let Some(s) = packet.state.texture.as_ref()
-                && let Some(idx) = recent
-                    .iter()
-                    .flatten()
-                    .find_map(|&(prev_s, idx)| s.same_single_key(prev_s).then_some(idx))
             {
-                map.push(Some(idx));
-                continue;
+                let slot = s.single_cache_slot();
+                if let Some((prev_s, idx)) = recent[slot]
+                    && s.same_single_key(prev_s)
+                {
+                    map.push(Some(idx));
+                    continue;
+                }
             }
             let prep = packet
                 .state
@@ -2180,8 +2180,7 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                     && packet.state.extra_textures.is_empty()
                     && let Some(s) = packet.state.texture.as_ref()
                 {
-                    recent[recent_next] = Some((s, idx));
-                    recent_next = (recent_next + 1) & 15;
+                    recent[s.single_cache_slot()] = Some((s, idx));
                 }
                 map.push(Some(idx));
             } else {
@@ -4477,11 +4476,15 @@ pub(in crate::gl) fn submit_switch(
     }
     let active_colors: usize = colors.iter().flatten().count();
     let multi_rt = colors[1..].iter().any(Option::is_some);
+    let opaque_unsupported = colors.iter().flatten().any(|p| p.opaque())
+        && (!release || c.inputs.has_logic_or_advanced_blend);
     let bad_color = active_colors == 0
         || (!release && multi_rt)
-        || colors.iter().flatten().any(|p| {
-            (p.samples != 0 && !msaa) || p.opaque() || p.bgra() || !valid_target(device, p)
-        });
+        || opaque_unsupported
+        || colors
+            .iter()
+            .flatten()
+            .any(|p| (p.samples != 0 && !msaa) || p.bgra() || !valid_target(device, p));
     if bad_color || (!release && depth.is_some() && !c.inputs.reset_zs) {
         return g31_abi::FRAME_DECLINED;
     }
@@ -4865,6 +4868,7 @@ fn try_submit_offload(
     let attached = depth.is_some();
     let pre_layout = stream::Layout {
         multi: false,
+        opaque: dst.opaque(),
         flip_y: false,
         attached,
         has_depth,
@@ -4887,6 +4891,8 @@ fn try_submit_offload(
     let mut sampled_inline = [0u64; 8];
     let mut sampled_inline_len = 0usize;
     let mut sampled_spill: Option<Vec<u64>> = None;
+    let mut sampled_hash: Option<Box<[u64; 256]>> = None;
+    let mut sampled_hash_overflow = false;
     let mut last_prog_ptr = 0usize;
     let mut last_prog_needs_tex = false;
     let mut last_packable_key: Option<(
@@ -4994,17 +5000,63 @@ fn try_submit_offload(
         let mut push_sampled = |s: &super::super::texture::Sample| {
             if let Some(id) = s.gpu_reservation() {
                 if let Some(vec) = sampled_spill.as_mut() {
+                    if id != 0 && !sampled_hash_overflow {
+                        let table = sampled_hash.get_or_insert_with(|| Box::new([0u64; 256]));
+                        let mut idx = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
+                        let mut inserted = false;
+                        for _ in 0..8 {
+                            let cur = table[idx];
+                            if cur == id {
+                                return;
+                            }
+                            if cur == 0 {
+                                table[idx] = id;
+                                inserted = true;
+                                break;
+                            }
+                            idx = (idx + 1) & 255;
+                        }
+                        if inserted {
+                            vec.push(id);
+                            return;
+                        }
+                        sampled_hash_overflow = true;
+                    }
                     if !vec.contains(&id) {
                         vec.push(id);
                     }
-                } else if !sampled_inline[..sampled_inline_len].contains(&id) {
+                    return;
+                }
+                if !sampled_inline[..sampled_inline_len].contains(&id) {
                     if sampled_inline_len < sampled_inline.len() {
                         sampled_inline[sampled_inline_len] = id;
                         sampled_inline_len += 1;
                     } else {
-                        let mut v = Vec::with_capacity(16);
+                        let mut v = Vec::with_capacity(32);
                         v.extend_from_slice(&sampled_inline);
                         v.push(id);
+                        let mut table = Box::new([0u64; 256]);
+                        for &existing in &v {
+                            if existing == 0 {
+                                continue;
+                            }
+                            let mut idx =
+                                (existing.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
+                            let mut placed = false;
+                            for _ in 0..8 {
+                                if table[idx] == 0 {
+                                    table[idx] = existing;
+                                    placed = true;
+                                    break;
+                                }
+                                idx = (idx + 1) & 255;
+                            }
+                            if !placed {
+                                sampled_hash_overflow = true;
+                                break;
+                            }
+                        }
+                        sampled_hash = Some(table);
                         sampled_spill = Some(v);
                     }
                 }
@@ -5065,9 +5117,12 @@ fn try_submit_offload(
     if ops + preload_extra * 2 > g31_linux::MAX_MESH_PASS_TRIANGLES
         || total_jobs + preload_extra > g31_linux::MAX_PACKED_DRAWS
         || (!arrays_ok
-            && !c
-                .inputs
-                .prepare_arrays(ops, c.mesh_lists, c.trace_lists, c.packed_arrays))
+            && !c.inputs.prepare_arrays(
+                ops + c.inputs.clears.len(),
+                c.mesh_lists,
+                c.trace_lists,
+                c.packed_arrays,
+            ))
     {
         put_rasters_buf(rasters);
         return None;
@@ -5091,6 +5146,7 @@ fn try_submit_offload(
     }
     let layout = stream::Layout {
         multi: false,
+        opaque: dst.opaque(),
         flip_y: false,
         attached: attached && !elide_zs,
         has_depth: has_depth && !elide_zs,
@@ -5360,7 +5416,10 @@ fn try_submit_offload(
     } else {
         super::super::framebuffer::DepthPublish::Materialized
     };
-    let clear_rgba = c.inputs.clear.map_or([0; 4], u32::to_le_bytes);
+    let mut clear_rgba = c.inputs.clear.map_or([0; 4], u32::to_le_bytes);
+    if dst.opaque() {
+        clear_rgba[3] = 255;
+    }
     let discard_zs = c.inputs.discard_zs;
     let bytes = c.inputs.packet_bytes();
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
@@ -5555,6 +5614,8 @@ fn try_submit_mrt_offload(
     let mut sampled_inline = [0u64; 8];
     let mut sampled_inline_len = 0usize;
     let mut sampled_spill: Option<Vec<u64>> = None;
+    let mut sampled_hash: Option<Box<[u64; 256]>> = None;
+    let mut sampled_hash_overflow = false;
     for p in &c.inputs.pending {
         any_uses_zs |= p.raster.uses_zs();
         let prims = p.primitives();
@@ -5562,17 +5623,63 @@ fn try_submit_mrt_offload(
         let mut push_sampled = |s: &super::super::texture::Sample| {
             if let Some(id) = s.gpu_reservation() {
                 if let Some(vec) = sampled_spill.as_mut() {
+                    if id != 0 && !sampled_hash_overflow {
+                        let table = sampled_hash.get_or_insert_with(|| Box::new([0u64; 256]));
+                        let mut idx = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
+                        let mut inserted = false;
+                        for _ in 0..8 {
+                            let cur = table[idx];
+                            if cur == id {
+                                return;
+                            }
+                            if cur == 0 {
+                                table[idx] = id;
+                                inserted = true;
+                                break;
+                            }
+                            idx = (idx + 1) & 255;
+                        }
+                        if inserted {
+                            vec.push(id);
+                            return;
+                        }
+                        sampled_hash_overflow = true;
+                    }
                     if !vec.contains(&id) {
                         vec.push(id);
                     }
-                } else if !sampled_inline[..sampled_inline_len].contains(&id) {
+                    return;
+                }
+                if !sampled_inline[..sampled_inline_len].contains(&id) {
                     if sampled_inline_len < sampled_inline.len() {
                         sampled_inline[sampled_inline_len] = id;
                         sampled_inline_len += 1;
                     } else {
-                        let mut v = Vec::with_capacity(16);
+                        let mut v = Vec::with_capacity(32);
                         v.extend_from_slice(&sampled_inline);
                         v.push(id);
+                        let mut table = Box::new([0u64; 256]);
+                        for &existing in &v {
+                            if existing == 0 {
+                                continue;
+                            }
+                            let mut idx =
+                                (existing.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
+                            let mut placed = false;
+                            for _ in 0..8 {
+                                if table[idx] == 0 {
+                                    table[idx] = existing;
+                                    placed = true;
+                                    break;
+                                }
+                                idx = (idx + 1) & 255;
+                            }
+                            if !placed {
+                                sampled_hash_overflow = true;
+                                break;
+                            }
+                        }
+                        sampled_hash = Some(table);
                         sampled_spill = Some(v);
                     }
                 }
@@ -5617,6 +5724,7 @@ fn try_submit_mrt_offload(
     let (has_depth, has_stencil) = c.frames.aspects();
     let layout = stream::Layout {
         multi: true,
+        opaque: dst.opaque(),
         flip_y: false,
         attached: depth.is_some() && !elide_zs,
         has_depth: has_depth && !elide_zs,
@@ -5942,6 +6050,140 @@ pub(super) fn submit_default_async(
     {
         return None;
     }
+    let max_draws = g31_linux::MAX_PACKED_DRAWS - 4;
+    let max_tris = g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
+    let needs_split = c.inputs.pending.len() + c.inputs.clears.len() > max_draws
+        || c.inputs.operation_count() + c.inputs.clears.len() * 2 > max_tris
+        || (c.inputs.has_wide_general
+            && c.inputs
+                .pending
+                .iter()
+                .any(|p| !g31_linux::is_packable_program(&p.state.program)));
+    if needs_split && c.inputs.pending.len() > 1 {
+        let mut all_pending =
+            std::collections::VecDeque::from(std::mem::take(&mut c.inputs.pending));
+        let mut all_clears = std::collections::VecDeque::from(std::mem::take(&mut c.inputs.clears));
+        let saved_clear = c.inputs.clear.take();
+        let saved_load_dirty = std::mem::take(&mut c.inputs.load_dirty);
+        let saved_reset_zs = std::mem::take(&mut c.inputs.reset_zs);
+        let saved_discard_zs = std::mem::take(&mut c.inputs.discard_zs);
+        let saved_depth = c.inputs.depth;
+        let saved_stencil = c.inputs.stencil;
+        c.inputs.has_wide_general = false;
+        c.inputs.budget.set_triangles(0);
+
+        let mut draw_base = 0usize;
+        let mut first_chunk = true;
+
+        while !all_pending.is_empty() {
+            let mut take_draws = 0usize;
+            let mut take_clears = 0usize;
+            let mut draw_tris = 0usize;
+            let mut chunk_wide = false;
+            let mut chunk_nonpack = false;
+
+            while take_draws < all_pending.len() {
+                let global_idx = draw_base + take_draws;
+                let mut added_clears = 0usize;
+                while take_clears + added_clears < all_clears.len()
+                    && all_clears[take_clears + added_clears].0 <= global_idx
+                {
+                    added_clears += 1;
+                }
+                let p = &all_pending[take_draws];
+                let p_tris = p.primitives() * p.raster.passes();
+                let p_wide =
+                    p.state.program.is_general() && p.state.program.general_attributes().len() > 4;
+                let p_nonpack = !g31_linux::is_packable_program(&p.state.program);
+
+                let next_d = take_draws + 1;
+                let next_c = take_clears + added_clears;
+                let next_ops_budget = draw_tris + p_tris + next_c * 3;
+                let mixes_incompatible = (chunk_wide || p_wide) && (chunk_nonpack || p_nonpack);
+
+                if take_draws > 0
+                    && (next_d + next_c > max_draws
+                        || next_ops_budget > max_tris
+                        || mixes_incompatible)
+                {
+                    break;
+                }
+                take_clears = next_c;
+                take_draws = next_d;
+                draw_tris += p_tris;
+                chunk_wide |= p_wide;
+                chunk_nonpack |= p_nonpack;
+            }
+            let is_last = take_draws == all_pending.len();
+            if is_last {
+                take_clears = all_clears.len();
+            }
+
+            let chunk_pending: Vec<Packet> = all_pending.drain(..take_draws).collect();
+            let chunk_clears: Vec<(usize, super::super::raster::State, u32, [u8; 4])> = all_clears
+                .drain(..take_clears)
+                .map(|(idx, st, mask, rgba)| (idx.saturating_sub(draw_base), st, mask, rgba))
+                .collect();
+            let chunk_clear_cnt = chunk_clears.len();
+            let chunk_uses_zs = chunk_clears.iter().any(|cl| cl.2 & 0x500 != 0)
+                || chunk_pending.iter().any(|p| p.raster.uses_zs());
+
+            c.inputs.pending = chunk_pending;
+            c.inputs.clears = chunk_clears;
+            c.inputs.has_wide_general = chunk_wide;
+            c.inputs
+                .budget
+                .set_triangles(draw_tris + 2 * chunk_clear_cnt);
+            c.inputs.depth = saved_depth;
+            c.inputs.stencil = saved_stencil;
+            if first_chunk {
+                c.inputs.clear = saved_clear;
+                c.inputs.load_dirty = saved_load_dirty;
+                c.inputs.reset_zs = saved_reset_zs;
+            } else {
+                c.inputs.clear = None;
+                c.inputs.load_dirty = false;
+                c.inputs.reset_zs = false;
+            }
+            c.inputs.discard_zs = is_last && saved_discard_zs;
+
+            let rc = submit_default_async_single(c, device, colors, depth, is_last)?;
+            if rc != 0 {
+                return Some(rc);
+            }
+            // Mark depth materialized on CPU immediately after an async chunk
+            // that actually rendered to ZS, so the chained next chunk restores
+            // depth rather than assuming an uninitialized depth buffer.
+            if let Some(d) = depth
+                && c.frames.default_zs_clear.is_none()
+                && (chunk_uses_zs || (first_chunk && saved_reset_zs))
+            {
+                d.initialized.set_materialized();
+            }
+            draw_base += take_draws;
+            first_chunk = false;
+        }
+        return Some(0);
+    }
+    submit_default_async_single(c, device, colors, depth, true)
+}
+
+fn submit_default_async_single(
+    c: &mut Binding,
+    device: &Device,
+    colors: &Colors,
+    depth: Option<&Plane>,
+    end_frame: bool,
+) -> Option<i32> {
+    let dst = colors[0].as_ref()?;
+    let zs_prior_dead = depth.is_some_and(|p| !p.initialized.is_materialized());
+    super::try_promote_leading_clear(c, colors, true, depth.is_some(), zs_prior_dead);
+    if c.inputs.pending.len() > 1 {
+        super::try_promote_fullscreen_clear(c, colors);
+    }
+    if c.inputs.pending.is_empty() {
+        return None;
+    }
     if dispatch_batches(c).is_err() {
         return Some(-1);
     }
@@ -6218,7 +6460,9 @@ pub(super) fn submit_default_async(
         held_deferred_steal: false,
         superseded: false,
     });
-    c.inputs.upload_ring.end_frame();
+    if end_frame {
+        c.inputs.upload_ring.end_frame();
+    }
     Some(0)
 }
 

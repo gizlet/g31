@@ -13,7 +13,7 @@ fn pixels(level: &Level) -> &[u8] {
     &data.bytes
 }
 fn chain() -> Arc<Mips> {
-    current(|c| Ok(c.textures.capture(0)?.chain)).unwrap()
+    current(|c| Ok(c.textures.capture(0)?.chain.clone())).unwrap()
 }
 
 // A CPU-only completion supplies a new image to the real generation

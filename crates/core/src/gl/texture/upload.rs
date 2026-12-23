@@ -156,8 +156,8 @@ pub(super) unsafe extern "C" fn image(
             || is_depth
             || matches!(
                 (internal, format),
-                (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
-                    | (RGB | RGB8 | SRGB8, RGB)
+                (RGBA | RGBA8 | RGBA4 | RGB5_A1 | SRGB8_ALPHA8, RGBA | BGRA)
+                    | (RGB | RGB8 | RGB565 | SRGB8, RGB)
                     | (RED | R8, RED)
                     | (RG | RG8, RG)
                     | (RG16F, RG)

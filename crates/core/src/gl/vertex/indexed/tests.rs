@@ -167,6 +167,7 @@ fn dense_rows_ignore_holes_and_keep_original_order_after_overwrite_and_delete() 
         assert!(c.inputs.triangle_runs(4 * N, &mut sizes, false).is_none());
         let layout = stream::Layout {
             multi: false,
+            opaque: false,
             flip_y: false,
             attached: true,
             has_depth: true,
@@ -267,6 +268,27 @@ fn active_sample_queries_and_constant_attributes_use_ordered_capture() {
             assert!(p.indexed.is_none() && p.extra.is_some());
         }
         assert!(c.inputs.triangle_runs(N * 4, &mut [0; 2], true).is_none());
+        Ok(())
+    });
+}
+
+#[test]
+fn inputs_incremental_flags_track_and_recompute_on_rollback() {
+    let (_ctx, error, _) = open();
+    issue(TRIANGLES, N as i32);
+    assert_eq!(error(), 0);
+    current(|c| {
+        assert_eq!(c.inputs.pending.len(), 1);
+        assert_eq!(c.inputs.pending_written_slots, 1);
+        assert!(c.inputs.has_mesh);
+        assert!(!c.inputs.has_occlusion);
+        assert!(!c.inputs.has_logic_or_advanced_blend);
+        c.inputs.pending.clear();
+        c.inputs.recompute_pending_flags();
+        assert_eq!(c.inputs.pending_written_slots, 0);
+        assert!(!c.inputs.has_mesh);
+        assert!(!c.inputs.has_occlusion);
+        assert!(!c.inputs.has_logic_or_advanced_blend);
         Ok(())
     });
 }

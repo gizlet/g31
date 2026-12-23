@@ -520,10 +520,41 @@ impl BlendMode {
     pub fn uses_src1(self) -> bool {
         matches!(self,Self::Arithmetic(a) if a.uses_src1())
     }
-    /// True if a fixed-function `BlendMode` samples destination alpha (C = 6),
-    /// which requires implicit alpha = 1.0 on opaque XRGB/XBGR surfaces.
+    /// True if a `BlendMode` samples destination alpha (fixed-function C = 6 or
+    /// arithmetic `DstAlpha`/`OneMinusDstAlpha`/`SrcAlphaSaturate`), which
+    /// requires implicit alpha = 1.0 on opaque XRGB/XBGR surfaces.
     pub fn reads_dst_alpha(self) -> bool {
-        matches!(self, Self::Fixed(r, a) | Self::FixedConst(r, a, _) if ((r >> 8) & 7) == 6 || ((a >> 8) & 7) == 6)
+        match self {
+            Self::Fixed(r, a) | Self::FixedConst(r, a, _) => {
+                ((r >> 8) & 7) == 6 || ((a >> 8) & 7) == 6
+            }
+            Self::Arithmetic(a) => a.reads_dst_alpha(),
+            _ => false,
+        }
+    }
+    /// Fold destination-alpha blend factors assuming an opaque target where
+    /// destination alpha is identically `1.0` (`DstAlpha -> 1`,
+    /// `OneMinusDstAlpha -> 0`, `SrcAlphaSaturate -> 0/1`).
+    pub fn for_opaque_target(self) -> Self {
+        let fold_fixed = |w: u16| -> u16 {
+            if ((w >> 8) & 7) == 6 {
+                // Replace C_DA (6) with C_ZERO (1) and toggle invert_c (bit 11):
+                // Ad=1 -> 1-0=1, 1-Ad=0 -> 0.
+                ((w & !0x0700) | 0x0100) ^ 0x0800
+            } else {
+                w
+            }
+        };
+        match self {
+            Self::Fixed(r, a) => Self::Fixed(fold_fixed(r), fold_fixed(a)),
+            Self::FixedConst(r, a, c) => Self::FixedConst(fold_fixed(r), fold_fixed(a), c),
+            Self::Arithmetic(a) if a.reads_dst_alpha() => {
+                let folded = a.for_opaque_target();
+                Self::from_channels_const(folded.rgb, folded.alpha, folded.constant)
+                    .unwrap_or(Self::Arithmetic(folded))
+            }
+            other => other,
+        }
     }
     fn equation(self, mask: u8) -> u32 {
         // A + B*C. The low 12 bits apply to RGB and the next 12 to A.

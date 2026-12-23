@@ -768,6 +768,7 @@ fn full_instanced_draw(indexed: bool) {
         assert_eq!(packet.per_instance, 352);
         let layout = stream::Layout {
             multi: false,
+            opaque: false,
             flip_y: false,
             attached: true,
             has_depth: true,

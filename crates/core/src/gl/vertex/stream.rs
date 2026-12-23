@@ -546,6 +546,7 @@ use g31_linux::{
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub multi: bool,
+    pub opaque: bool,
     pub flip_y: bool,
     pub attached: bool,
     pub has_depth: bool,
@@ -573,6 +574,9 @@ impl Layout {
         }
         if !self.has_stencil {
             state.stencil = None;
+        }
+        if self.opaque && !self.multi {
+            state.blend = state.blend.for_opaque_target();
         }
         Ok(state)
     }
@@ -1335,6 +1339,7 @@ mod tests {
         assert!(current(|c| {
             let layout = Layout {
                 multi: false,
+                opaque: false,
                 flip_y: false,
                 attached: true,
                 has_depth: true,

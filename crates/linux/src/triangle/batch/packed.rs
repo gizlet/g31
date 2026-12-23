@@ -442,10 +442,10 @@ impl Device {
                 }
             }
         }
-        let mut commands_stack =
-            [std::mem::MaybeUninit::<BatchDraw<'_>>::uninit(); MAX_PACKED_DRAWS];
+        const STACK_DRAWS: usize = 128;
+        let mut commands_stack = [std::mem::MaybeUninit::<BatchDraw<'_>>::uninit(); STACK_DRAWS];
         let mut commands_vec: Vec<BatchDraw<'_>> = Vec::new();
-        let commands: &[BatchDraw<'_>] = if draws.len() <= MAX_PACKED_DRAWS {
+        let commands: &[BatchDraw<'_>] = if draws.len() <= STACK_DRAWS {
             for (slot, d) in commands_stack.iter_mut().zip(&draws) {
                 slot.write(d.draw);
             }
@@ -511,7 +511,7 @@ fn max_packed_draws() -> usize {
 /// Maximum triangle count represented by one packed VS/Tiler pair.
 pub const MAX_PACKED_TRIANGLES: usize = 64;
 /// Maximum application draws in one packed pass (release builds; strict audit caps at 64).
-pub const MAX_PACKED_DRAWS: usize = 128;
+pub const MAX_PACKED_DRAWS: usize = 1024;
 /// A tighter per-pass limit applies when the scissor does not restrict coverage.
 pub const MAX_PACKED_PASS_TRIANGLES: usize = 2 * input::MAX_BATCH_DRAWS;
 
@@ -764,10 +764,8 @@ pub(super) struct Lists {
 }
 
 pub(super) struct UploadRanges {
-    count: usize,
-    spans: [(usize, usize, usize); MAX_PACKED_DRAWS],
-    inline_count: usize,
-    inline_spans: [(usize, usize, usize); MAX_PACKED_DRAWS],
+    spans: Vec<(usize, usize, usize)>,
+    inline_spans: Vec<(usize, usize, usize)>,
 }
 impl UploadRanges {
     /// Reinitialize the gaps between complete VS outputs. The closed
@@ -779,7 +777,7 @@ impl UploadRanges {
             .blocks
             .iter()
             .filter(|b| b.general_mesh.is_none())
-            .zip(&self.spans[..self.count])
+            .zip(&self.spans)
         {
             let input_end = at + bytes;
             let start = input_end.next_multiple_of(64);
@@ -805,14 +803,14 @@ impl UploadRanges {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn copy(&self, dst: &mut [u8], headers: &[u8], data: &[u8]) {
         dst[..headers.len()].copy_from_slice(headers);
-        for &(at, from, length) in &self.spans[..self.count] {
+        for &(at, from, length) in &self.spans {
             dst[at..at + length].copy_from_slice(&data[from..from + length]);
         }
     }
 
     pub(super) fn copy_lists(&self, dst: &mut [u8], headers: &[u8], lists: &Lists) {
         self.copy(dst, headers, lists.staged_bytes());
-        for &(at, block_idx, length) in &self.inline_spans[..self.inline_count] {
+        for &(at, block_idx, length) in &self.inline_spans {
             if let Some(mesh) = lists.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) {
                 let _ = mesh.write_payload_into(&mut dst[at..at + length]);
             }
@@ -847,11 +845,13 @@ impl Lists {
     /// the private BO. No previous output data is uploaded.
     pub(super) fn upload_ranges(&self) -> io::Result<UploadRanges> {
         let mut ranges = UploadRanges {
-            count: 0,
-            spans: [(0, 0, 0); MAX_PACKED_DRAWS],
-            inline_count: 0,
-            inline_spans: [(0, 0, 0); MAX_PACKED_DRAWS],
+            spans: Vec::new(),
+            inline_spans: Vec::new(),
         };
+        ranges
+            .spans
+            .try_reserve_exact(self.blocks.len())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
         self.validate(self.blocks.len())?;
         for (block_idx, block) in self.blocks.iter().enumerate() {
             if let Some(layout) = block.general_mesh {
@@ -867,8 +867,7 @@ impl Lists {
                 if length > block.bytes()? || length > staged_len {
                     return Err(invalid("general vertex upload exceeds its arena"));
                 }
-                ranges.inline_spans[ranges.inline_count] = (block.start, block_idx, length);
-                ranges.inline_count += 1;
+                ranges.inline_spans.push((block.start, block_idx, length));
                 continue;
             }
             let length = if let Some(layout) = block.native {
@@ -879,8 +878,7 @@ impl Lists {
             if length > block.bytes()? || length > block.staged_bytes()? {
                 return Err(invalid("vertex upload exceeds its arena"));
             }
-            ranges.spans[ranges.count] = (block.start, block.source, length);
-            ranges.count += 1;
+            ranges.spans.push((block.start, block.source, length));
         }
         Ok(ranges)
     }
@@ -1200,7 +1198,8 @@ fn pack<'a>(
     let job_bytes = GEOMETRY_BYTES * jobs;
     let mut end = job_bytes;
     let mut staged = 0;
-    let mut last_prog: Option<(*const Program, Inputs)> = None;
+    let mut seen_progs: [Option<(*const Program, Inputs)>; 16] = [None; 16];
+    let mut seen_progs_len = 0usize;
     for (&group, &n) in groups.iter().zip(sizes) {
         let Some(first) = group.head(0, size, stride) else {
             return Ok(None);
@@ -1221,7 +1220,10 @@ fn pack<'a>(
                 )
                 && group.indexed().is_none()
                 && group.general_mesh().is_none());
-        let cached_inputs = last_prog.and_then(|(lp, inp)| (lp == p_ptr).then_some(inp));
+        let cached_inputs = seen_progs[..seen_progs_len]
+            .iter()
+            .flatten()
+            .find_map(|&(lp, inp)| (lp == p_ptr).then_some(inp));
         if (cached_inputs.is_none() && !compatible(p))
             || first.texture.is_some() != p.needs_sampled_image()
             || first.texture.is_some_and(|s| {
@@ -1257,7 +1259,10 @@ fn pack<'a>(
                 let Some(inp) = Inputs::for_program(p) else {
                     return Ok(None);
                 };
-                last_prog = Some((p_ptr, inp));
+                if seen_progs_len < seen_progs.len() {
+                    seen_progs[seen_progs_len] = Some((p_ptr, inp));
+                    seen_progs_len += 1;
+                }
                 inp
             }
         };

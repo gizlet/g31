@@ -1059,6 +1059,7 @@ struct StagedMesh {
     first_z: [f32; 3],
     first_w: [f32; 3],
     first_extra: [[[f32; 4]; 3]; 3],
+    gpu_fast: OnceLock<(u64, Buffer, u64)>,
     gpu: Mutex<Option<(u64, Buffer, u64)>>,
 }
 
@@ -1272,6 +1273,7 @@ impl GeneralMesh {
                 first_z,
                 first_w,
                 first_extra,
+                gpu_fast: OnceLock::new(),
                 gpu: Mutex::new(None),
             })),
         })
@@ -1698,6 +1700,7 @@ impl GeneralMesh {
                 first_z,
                 first_w,
                 first_extra,
+                gpu_fast: OnceLock::new(),
                 gpu: Mutex::new(None),
             })),
         })
@@ -2070,16 +2073,24 @@ impl GeneralMesh {
                 Ok((primary.clone(), 0))
             }
             MeshStorage::Staged(st) => {
+                if let Some((id, bo, off)) = st.gpu_fast.get()
+                    && *id == dev_id
+                    && !device.is_lost()
+                {
+                    return Ok((bo.clone(), *off));
+                }
                 {
                     let guard = st.gpu.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some((id, bo, off)) = guard.as_ref()
                         && *id == dev_id
                         && !device.is_lost()
                     {
+                        let _ = st.gpu_fast.set((dev_id, bo.clone(), *off));
                         return Ok((bo.clone(), *off));
                     }
                 }
                 let (bo, off) = device.allocate_mesh_slice(self.staged())?;
+                let _ = st.gpu_fast.set((dev_id, bo.clone(), off));
                 let mut guard = st.gpu.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some((dev_id, bo.clone(), off));
                 Ok((bo, off))
@@ -2111,7 +2122,8 @@ impl<'a> GeneralDraw<'_, 'a> {
         RasterDraw {
             texture: self.texture,
             occlusion: None,
-            extra: (is_general && self.mesh.attrs > 1).then_some(first_extra),
+            extra: (super::super::strict_audit() && is_general && self.mesh.attrs > 1)
+                .then_some(first_extra),
             draw: BatchDraw {
                 program: self.program,
                 uniforms: self.uniforms,

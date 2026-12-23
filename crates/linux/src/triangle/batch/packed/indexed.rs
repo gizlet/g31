@@ -181,18 +181,31 @@ impl<'a> PreparedLists<'a> {
         if draws.is_empty() || draws.len() > max_packed_draws() {
             return Ok(None);
         }
-        let mut counts_stack: [std::mem::MaybeUninit<usize>; MAX_PACKED_DRAWS] =
-            [const { std::mem::MaybeUninit::uninit() }; MAX_PACKED_DRAWS];
-        let mut groups_stack: [std::mem::MaybeUninit<Group<'_, 'a>>; MAX_PACKED_DRAWS] =
-            [const { std::mem::MaybeUninit::uninit() }; MAX_PACKED_DRAWS];
-        for ((slot, draw), n) in groups_stack.iter_mut().zip(draws).zip(&mut counts_stack) {
-            slot.write(match draw {
+        const STACK_DRAWS: usize = 128;
+        let mut counts_stack: [std::mem::MaybeUninit<usize>; STACK_DRAWS] =
+            [const { std::mem::MaybeUninit::uninit() }; STACK_DRAWS];
+        let mut groups_stack: [std::mem::MaybeUninit<Group<'_, 'a>>; STACK_DRAWS] =
+            [const { std::mem::MaybeUninit::uninit() }; STACK_DRAWS];
+        let use_stack = draws.len() <= STACK_DRAWS;
+        let mut counts_vec: Vec<usize> = Vec::new();
+        let mut groups_vec: Vec<Group<'_, 'a>> = Vec::new();
+        if !use_stack {
+            counts_vec
+                .try_reserve_exact(draws.len())
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+            groups_vec
+                .try_reserve_exact(draws.len())
+                .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        }
+        let strict = super::super::strict_audit();
+        let mut last_gm_prog: Option<(*const Program, u8)> = None;
+        for (i, draw) in draws.iter().enumerate() {
+            let (group, count) = match draw {
                 ListDraw::Arrays(a) => {
                     if !a.valid_shape() {
                         return Err(invalid("inconsistent packed attribute arrays"));
                     }
-                    n.write(a.points.len());
-                    Group::Arrays(a)
+                    (Group::Arrays(a), a.points.len())
                 }
                 ListDraw::Indexed {
                     mesh,
@@ -207,13 +220,15 @@ impl<'a> PreparedLists<'a> {
                     {
                         return Ok(None);
                     }
-                    n.write(mesh.triangles());
-                    Group::Indexed(Indexed {
-                        mesh,
-                        program,
-                        uniforms,
-                        state,
-                    })
+                    (
+                        Group::Indexed(Indexed {
+                            mesh,
+                            program,
+                            uniforms,
+                            state,
+                        }),
+                        mesh.triangles(),
+                    )
                 }
                 ListDraw::GeneralMesh {
                     mesh,
@@ -222,40 +237,60 @@ impl<'a> PreparedLists<'a> {
                     texture,
                     state,
                 } => {
-                    let ok_prog = if program.is_general() {
-                        program.general_attributes().len() == usize::from(mesh.attrs())
-                    } else if GeneralMesh::supports_xyuv(program) {
-                        mesh.xyuv_bounds().is_some()
-                    } else {
-                        Inputs::for_program(program) == Some(Inputs::Color) && mesh.attrs() == 3
-                    };
-                    if super::super::strict_audit()
-                        || !compatible(program)
-                        || !ok_prog
-                        || !is_fixed(state)
-                    {
+                    if strict || !is_fixed(state) {
                         return Ok(None);
                     }
-                    n.write(mesh.triangles());
-                    Group::GeneralMesh(general::GeneralDraw {
-                        mesh,
-                        program,
-                        uniforms,
-                        texture: *texture,
-                        state,
-                    })
+                    let p_ptr = std::ptr::from_ref(*program);
+                    let m_attrs = mesh.attrs();
+                    let fast_ok = last_gm_prog == Some((p_ptr, m_attrs));
+                    if !fast_ok {
+                        let ok_prog = if program.is_general() {
+                            program.general_attributes().len() == usize::from(m_attrs)
+                        } else if GeneralMesh::supports_xyuv(program) {
+                            mesh.xyuv_bounds().is_some()
+                        } else {
+                            Inputs::for_program(program) == Some(Inputs::Color) && m_attrs == 3
+                        };
+                        if !compatible(program) || !ok_prog {
+                            return Ok(None);
+                        }
+                        if program.is_general() {
+                            last_gm_prog = Some((p_ptr, m_attrs));
+                        }
+                    }
+                    (
+                        Group::GeneralMesh(general::GeneralDraw {
+                            mesh,
+                            program,
+                            uniforms,
+                            texture: *texture,
+                            state,
+                        }),
+                        mesh.triangles(),
+                    )
                 }
-            });
+            };
+            if use_stack {
+                groups_stack[i].write(group);
+                counts_stack[i].write(count);
+            } else {
+                groups_vec.push(group);
+                counts_vec.push(count);
+            }
         }
-        // SAFETY: `Group` and `usize` are Copy and the first `draws.len()` entries were initialized above.
-        let (groups, counts) = unsafe {
-            (
-                std::slice::from_raw_parts(
-                    groups_stack.as_ptr().cast::<Group<'_, 'a>>(),
-                    draws.len(),
-                ),
-                std::slice::from_raw_parts(counts_stack.as_ptr().cast::<usize>(), draws.len()),
-            )
+        // SAFETY: `Group` and `usize` are Copy and when `use_stack`, the first `draws.len()` entries were initialized above.
+        let (groups, counts) = if use_stack {
+            unsafe {
+                (
+                    std::slice::from_raw_parts(
+                        groups_stack.as_ptr().cast::<Group<'_, 'a>>(),
+                        draws.len(),
+                    ),
+                    std::slice::from_raw_parts(counts_stack.as_ptr().cast::<usize>(), draws.len()),
+                )
+            }
+        } else {
+            (groups_vec.as_slice(), counts_vec.as_slice())
         };
         Ok(
             pack(size, stride, clear, groups, counts, depth)?.map(|(draws, lists)| Self {

@@ -116,6 +116,7 @@ fn static_xyuv_keeps_remapped_slots_fallback_vertices_and_clipped_tiles() {
         for flip_y in [false, true] {
             let layout = stream::Layout {
                 multi: false,
+                opaque: false,
                 flip_y,
                 attached: true,
                 has_depth: false,

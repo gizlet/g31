@@ -17,6 +17,7 @@ pub(super) fn builtin(name: &str) -> bool {
             | "inversesqrt"
             | "sqrt"
             | "length"
+            | "distance"
             | "normalize"
             | "dot"
             | "min"
@@ -144,6 +145,98 @@ impl Reader<'_> {
             }
             let committed = self.predicate_value(lhs, rhs, token.line)?;
             self.names[index].1 = committed;
+            return Ok(true);
+        }
+
+        // Matrix column subscript assignment (`m[0] = ...; m[0] += ...; m[0].xyz = ...;`).
+        if self.profile == Profile::General
+            && lhs.struct_id.is_none()
+            && lhs.columns > 1
+            && self.p.eat("[")
+        {
+            let idx_val = self.expr(0, 0)?;
+            self.p.expect("]")?;
+            if idx_val.len != 1 || idx_val.columns != 1 || idx_val.class == Class::Float {
+                return Err(error(
+                    token.line,
+                    "matrix column index must be scalar integer",
+                ));
+            }
+            let rows = lhs.len / lhs.columns;
+            let mut swizzle_lanes = [0usize; 4];
+            let mut swizzle_len = 0usize;
+            if self.p.eat(".") {
+                let sw = self.p.take()?;
+                let alphabet = ["xyzw", "rgba", "stpq"]
+                    .into_iter()
+                    .find(|set| sw.text.chars().all(|c| set.contains(c)))
+                    .ok_or(error(sw.line, "invalid assignment swizzle"))?;
+                if sw.text.is_empty() || sw.text.len() > 4 {
+                    return Err(error(sw.line, "invalid assignment swizzle size"));
+                }
+                for c in sw.text.chars() {
+                    let lane = alphabet.find(c).unwrap();
+                    if lane >= rows || swizzle_lanes[..swizzle_len].contains(&lane) {
+                        return Err(error(
+                            sw.line,
+                            "duplicate or out-of-range assignment swizzle",
+                        ));
+                    }
+                    swizzle_lanes[swizzle_len] = lane;
+                    swizzle_len += 1;
+                }
+            }
+            let op = self.p.take()?;
+            if !matches!(op.text, "=" | "+=" | "-=" | "*=" | "/=") {
+                self.p.at = saved;
+                return Ok(false);
+            }
+            let rhs = self.expr(0, 0)?;
+            let mut updated_mat = lhs;
+            if let Expr::Literal(_, k) = self.p.nodes[idx_val.idx[0]] {
+                let ci = k as usize;
+                if ci >= lhs.columns {
+                    return Err(error(token.line, "matrix column out of range"));
+                }
+                let mut cur_col = Value::floats(rows, 1);
+                cur_col.class = lhs.class;
+                cur_col.idx[..rows].copy_from_slice(&lhs.idx[ci * rows..(ci + 1) * rows]);
+                let next_col = self.apply_assign_op(
+                    cur_col,
+                    &swizzle_lanes[..swizzle_len],
+                    op.text,
+                    rhs,
+                    op.line,
+                )?;
+                let committed = self.predicate_value(cur_col, next_col, op.line)?;
+                updated_mat.idx[ci * rows..(ci + 1) * rows].copy_from_slice(&committed.idx[..rows]);
+            } else {
+                for ci in 0..lhs.columns {
+                    let k_lit = self.p.push(Expr::Literal(Type::U32, ci as u32), op.line)?;
+                    let eq = self.p.push(
+                        Expr::FCompare(g31_bifrost::isa::FloatCmp::IEq, idx_val.idx[0], k_lit),
+                        op.line,
+                    )?;
+                    let write_pred = self.and_pred(self.cf.active, Some(eq), op.line)?;
+                    let mut cur_col = Value::floats(rows, 1);
+                    cur_col.class = lhs.class;
+                    cur_col.idx[..rows].copy_from_slice(&lhs.idx[ci * rows..(ci + 1) * rows]);
+                    let next_col = self.apply_assign_op(
+                        cur_col,
+                        &swizzle_lanes[..swizzle_len],
+                        op.text,
+                        rhs,
+                        op.line,
+                    )?;
+                    let prev_act = self.cf.active;
+                    self.cf.active = write_pred;
+                    let committed = self.predicate_value(cur_col, next_col, op.line)?;
+                    self.cf.active = prev_act;
+                    updated_mat.idx[ci * rows..(ci + 1) * rows]
+                        .copy_from_slice(&committed.idx[..rows]);
+                }
+            }
+            self.names[index].1 = updated_mat;
             return Ok(true);
         }
 
@@ -851,7 +944,7 @@ impl Reader<'_> {
         self.p.expect("(")?;
         let (min_arity, max_arity) = match name {
             "atan" => (1, 2),
-            "min" | "max" | "mod" | "dot" | "pow" | "cross" | "step" | "lessThan"
+            "min" | "max" | "mod" | "dot" | "distance" | "pow" | "cross" | "step" | "lessThan"
             | "lessThanEqual" | "greaterThan" | "greaterThanEqual" | "equal" | "notEqual" => (2, 2),
             "mix" | "clamp" | "smoothstep" => (3, 3),
             _ => (1, 1),
@@ -1180,7 +1273,7 @@ impl Reader<'_> {
             return self.unary(name, a, line);
         }
         let ok = match name {
-            "dot" | "pow" => a.len == b.len,
+            "dot" | "distance" | "pow" => a.len == b.len,
             "cross" => a.len == 3 && b.len == 3,
             "step" => a.len == 1 || a.len == b.len,
             "mix" => a.len == b.len && (c.len == 1 || c.len == a.len),
@@ -1193,6 +1286,13 @@ impl Reader<'_> {
         }
         if name == "dot" {
             return Ok(Value::single(self.dot(a, b, line)?));
+        }
+        if name == "distance" {
+            let mut diff = a;
+            for i in 0..a.len {
+                diff.idx[i] = self.p.push(Expr::FSub(a.idx[i], b.idx[i]), line)?;
+            }
+            return self.unary("length", diff, line);
         }
         if name == "cross" {
             let mut out = Value::floats(3, 1);

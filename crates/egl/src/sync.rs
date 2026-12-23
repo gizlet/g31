@@ -313,6 +313,7 @@ extern "C" fn server_wait(d: P, key: P, flags: i32) -> u32 {
             let mut context = lock(&ctx);
             context.dependencies.try_reserve(1).map_err(|_| BAD_ALLOC)?;
             context.dependencies.push(sync);
+            state::invalidate_fast_draw();
         }
         Ok(1)
     }))

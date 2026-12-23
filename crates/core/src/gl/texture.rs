@@ -63,6 +63,12 @@ const BGRA: u32 = 0x80e1;
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
 const U8: u32 = 0x1401;
+const UNSIGNED_SHORT_4_4_4_4: u32 = 0x8033;
+const UNSIGNED_SHORT_5_5_5_1: u32 = 0x8034;
+const UNSIGNED_SHORT_5_6_5: u32 = 0x8363;
+const RGBA4: u32 = 0x8056;
+const RGB5_A1: u32 = 0x8057;
+const RGB565: u32 = 0x8d62;
 const U16: u32 = 0x1403;
 const FLOAT: u32 = 0x1406;
 const UNSIGNED_INT_24_8: u32 = 0x84fa;
@@ -74,7 +80,7 @@ const DEPTH24: u32 = 0x81a6;
 const DEPTH32F: u32 = 0x8cac;
 const D24S8: u32 = 0x88f0;
 const D32FS8: u32 = 0x8cad;
-pub(super) const MAX_STORAGE: usize = 96 << 20;
+pub(super) const MAX_STORAGE: usize = 256 << 20;
 const NEAREST: i32 = 0x2600;
 const LINEAR: i32 = 0x2601;
 const REPEAT: i32 = 0x2901;
@@ -188,7 +194,7 @@ impl Level {
         self.block().is_none()
             && !self.srgb()
             && ((self.channels() == 4 && self.internal != RGBA16F)
-                || self.internal == RG16F
+                || matches!(self.internal, RGB | RGB565 | RG16F)
                 || matches!(self.source, Source::External(_)))
     }
 }
@@ -231,7 +237,7 @@ fn components(format: u32) -> u32 {
     match format {
         ALPHA | LUMINANCE | RED | R8 | R32I | R32UI => 1,
         LUMINANCE_ALPHA | RG | RG8 | RG16F => 2,
-        RGB | RGB8 | SRGB8 => 3,
+        RGB | RGB8 | SRGB8 | RGB565 => 3,
         _ if is_depth_format(format) => 1,
         _ => 4,
     }
@@ -260,7 +266,8 @@ fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pix
     Ok(pixels)
 }
 #[derive(Clone)]
-pub(super) struct Sample {
+pub(super) struct Sample(Arc<SampleInner>);
+pub(super) struct SampleInner {
     utiled: bool,
     texels: Option<g31_linux::TexelFormat>,
     level: Arc<Level>,
@@ -268,6 +275,14 @@ pub(super) struct Sample {
     array: Option<Arc<ArrayLayers>>,
     sampler: Sampler,
     params: SamplerParams,
+    cached_host: Option<std::sync::OnceLock<(u64, blocks::gpu::View<SampledImage>)>>,
+}
+impl std::ops::Deref for Sample {
+    type Target = SampleInner;
+    #[inline]
+    fn deref(&self) -> &SampleInner {
+        &self.0
+    }
 }
 struct ArrayLayers {
     volume: bool,
@@ -310,21 +325,7 @@ impl Prepared {
         }
     }
 }
-impl Sample {
-    pub(super) fn same_single_key(&self, other: &Self) -> bool {
-        self.utiled == other.utiled
-            && self.texels == other.texels
-            && self.sampler == other.sampler
-            && self.params == other.params
-            && self.chain.is_none()
-            && other.chain.is_none()
-            && self.array.is_none()
-            && other.array.is_none()
-            && Arc::ptr_eq(&self.level, &other.level)
-    }
-    pub(super) fn same_host_key(&self, other: &Self) -> bool {
-        self.same_single_key(other) && self.level.source.buffer().is_none()
-    }
+impl SampleInner {
     // A materialized external image can also look like an owned level.
     // Compare each Arc with the original texture while still holding its
     // lock. Only a complete, private RGBA8 pyramid starting at zero fits.
@@ -362,7 +363,33 @@ impl Sample {
                 .at(0)
                 .is_some_and(|original| Arc::ptr_eq(&self.level, original))
     }
-
+}
+impl Sample {
+    #[inline]
+    fn from_inner(inner: SampleInner) -> Self {
+        Self(Arc::new(inner))
+    }
+    #[inline]
+    pub(super) fn same_single_key(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return self.array.is_none();
+        }
+        self.utiled == other.utiled
+            && self.texels == other.texels
+            && self.sampler == other.sampler
+            && self.params == other.params
+            && self.array.is_none()
+            && other.array.is_none()
+            && Arc::ptr_eq(&self.level, &other.level)
+            && match (&self.chain, &other.chain) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+    pub(super) fn same_host_key(&self, other: &Self) -> bool {
+        self.same_single_key(other) && self.host_snapshot()
+    }
     fn tiled_upload(
         &self,
         device: &Device,
@@ -430,6 +457,14 @@ impl Sample {
 
     pub(super) fn is_texel_buffer(&self) -> bool {
         self.texels.is_some()
+    }
+    #[inline]
+    pub(super) fn single_cache_slot(&self) -> usize {
+        let ptr = match &self.chain {
+            Some(c) => Arc::as_ptr(c) as usize,
+            None => Arc::as_ptr(&self.level) as usize,
+        };
+        (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) & 511
     }
 
     pub(super) fn prepare_except_skip(
@@ -521,6 +556,26 @@ impl Sample {
     }
 
     fn descriptor(&self, device: &Device) -> std::io::Result<blocks::gpu::View<SampledImage>> {
+        if let Some(cell) = &self.cached_host
+            && let Some((dev_id, view)) = cell.get()
+            && *dev_id == device.id()
+            && !device.is_lost()
+        {
+            return Ok(view.clone());
+        }
+        let view = self.descriptor_uncached(device)?;
+        if let Some(cell) = &self.cached_host
+            && !device.is_lost()
+        {
+            let _ = cell.set((device.id(), view.clone()));
+        }
+        Ok(view)
+    }
+
+    fn descriptor_uncached(
+        &self,
+        device: &Device,
+    ) -> std::io::Result<blocks::gpu::View<SampledImage>> {
         if let Some(arr) = &self.array {
             let page = device.info().page_size;
             let fmt = match arr.internal {
@@ -972,12 +1027,15 @@ impl Texture {
                     *level = self.materialize(level)?;
                 }
             }
+            let replaced = self.chain.is_some();
             self.chain = Some(Arc::new(Mips {
                 first,
                 levels,
                 gpu: Mutex::default(),
             }));
-            bump_mutation_epoch();
+            if replaced {
+                bump_mutation_epoch();
+            }
         }
         let chain = if mip { self.chain.clone() } else { None };
         // Uploaded normalized formats share an RGBA8 backing. Apply the
@@ -1002,7 +1060,7 @@ impl Texture {
             .as_ref()
             .map_or_else(|| base.clone(), |m| m.levels[0].clone());
         let same_base = Arc::ptr_eq(&level, &base);
-        let mut sample = Sample {
+        let mut inner = SampleInner {
             utiled: false,
             texels: None,
             level,
@@ -1010,10 +1068,20 @@ impl Texture {
             array: None,
             sampler: sampling.sampler(mip),
             params,
+            cached_host: None,
         };
         if allow_utiled {
-            sample.utiled = sample.owned_utiled(self);
+            inner.utiled = inner.owned_utiled(self);
         }
+        let host_snap = inner.level.source.buffer().is_none()
+            && inner
+                .chain
+                .as_ref()
+                .is_none_or(|mips| mips.levels.iter().all(|l| l.source.buffer().is_none()));
+        if !external && same_base && host_snap {
+            inner.cached_host = Some(std::sync::OnceLock::new());
+        }
+        let sample = Sample::from_inner(inner);
         if !external && same_base {
             self.cached_sample = Some((
                 sampling,
@@ -1064,7 +1132,7 @@ impl Texture {
         params.swizzle = self.params.swizzle;
         let mut sampler = sampling.sampler(false);
         sampler.wrap = [Wrap::Clamp, Wrap::Clamp];
-        Ok(Some(Sample {
+        Ok(Some(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: arr.layers[0].clone(),
@@ -1072,7 +1140,8 @@ impl Texture {
             array: Some(arr),
             sampler,
             params,
-        }))
+            cached_host: None,
+        })))
     }
 
     fn snapshot_array(
@@ -1099,7 +1168,7 @@ impl Texture {
             params.wrap_r = sampling.wrap_r();
         }
         params.swizzle = self.params.swizzle;
-        Ok(Some(Sample {
+        Ok(Some(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: arr.layers[0].clone(),
@@ -1107,7 +1176,8 @@ impl Texture {
             array: Some(arr),
             sampler: sampling.sampler(false),
             params,
-        }))
+            cached_host: None,
+        })))
     }
 }
 pub(super) type Slot = Arc<Mutex<Texture>>;
@@ -1192,7 +1262,7 @@ pub(super) fn copy_src_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], Optio
         && !plane.bgra()
         && !plane.rg16f()
     {
-        Some(Sample {
+        Some(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: image.clone(),
@@ -1205,7 +1275,8 @@ pub(super) fn copy_src_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], Optio
                 ..Sampler::NEAREST
             },
             params: SamplerParams::default(),
-        })
+            cached_host: None,
+        }))
     } else {
         None
     };
@@ -1294,7 +1365,7 @@ pub(super) fn cpu_copy_subrect(
 pub(super) fn color_layer(mut plane: Plane, offset: u32) -> Sample {
     plane.samples = 0;
     plane.offset = offset;
-    Sample {
+    Sample::from_inner(SampleInner {
         utiled: false,
         texels: None,
         level: Arc::new(Level::new(plane.size, RGBA8, Source::Rendered(plane))),
@@ -1302,7 +1373,8 @@ pub(super) fn color_layer(mut plane: Plane, offset: u32) -> Sample {
         array: None,
         sampler: Sampler::NEAREST,
         params: SamplerParams::default(),
-    }
+        cached_host: None,
+    })
 }
 
 pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sample> {
@@ -1323,7 +1395,7 @@ pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sampl
     } else {
         g31_linux::Filter::Nearest
     };
-    Some(Sample {
+    Some(Sample::from_inner(SampleInner {
         utiled: false,
         texels: None,
         level: image,
@@ -1336,7 +1408,8 @@ pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sampl
             ..Sampler::NEAREST
         },
         params: SamplerParams::default(),
-    })
+        cached_host: None,
+    }))
 }
 
 fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
@@ -1354,6 +1427,8 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
                 Plane::texture_with_layout(device, old.size, &store.budget, allow_tiled)?;
             if is_rg16f {
                 plane.format = super::framebuffer::RG16F_FOURCC;
+            } else if old.channels() == 3 {
+                plane.format = u32::from_le_bytes(*b"XB24");
             }
             copy::seed(device, old, &plane)?;
             Ok(plane)
@@ -1434,8 +1509,8 @@ pub(super) fn local_render_target(
         } else {
             plane.local(device)?
         };
-        if tex.chain.is_some() {
-            tex.chain = None;
+        if tex.chain.take().is_some() {
+            bump_mutation_epoch();
         }
         return Ok(Some(plane));
     }
@@ -1455,8 +1530,8 @@ pub(super) fn local_render_target(
         return Ok(Some(plane));
     }
     let plane = image_plane(old_ref, device)?;
-    if tex.chain.is_some() {
-        tex.chain = None;
+    if tex.chain.take().is_some() {
+        bump_mutation_epoch();
     }
     Ok(Some(plane))
 }
@@ -1474,8 +1549,8 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
         } else {
             plane.local(device)?
         };
-        if tex.chain.is_some() {
-            tex.chain = None;
+        if tex.chain.take().is_some() {
+            bump_mutation_epoch();
         }
         return Ok(plane);
     }
@@ -1495,8 +1570,8 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
         return Ok(plane);
     }
     let plane = image_plane(old_ref, device)?;
-    if tex.chain.is_some() {
-        tex.chain = None;
+    if tex.chain.take().is_some() {
+        bump_mutation_epoch();
     }
     Ok(plane)
 }
@@ -1592,6 +1667,7 @@ struct Rows {
     format: u32,
     integer: Option<u32>,
     half_float: bool,
+    packed16: Option<u32>,
 }
 /// Client depth/depth-stencil formats accepted for a sized or unsized depth
 /// image, as for TexImage. Both TexImage and TexSubImage use this table.
@@ -1664,6 +1740,7 @@ impl Unpack {
             format,
             integer: None,
             half_float: false,
+            packed16: None,
         })
     }
 
@@ -1703,12 +1780,20 @@ impl Unpack {
 
     fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
         let half_float = ty == HALF_FLOAT;
+        let packed16 = match (format, ty) {
+            (RGB, UNSIGNED_SHORT_5_6_5) => Some(UNSIGNED_SHORT_5_6_5),
+            (RGBA, UNSIGNED_SHORT_4_4_4_4) => Some(UNSIGNED_SHORT_4_4_4_4),
+            (RGBA, UNSIGNED_SHORT_5_5_5_1) => Some(UNSIGNED_SHORT_5_5_5_1),
+            _ => None,
+        };
         if (format == RED_INTEGER && !matches!(ty, INT | UINT))
-            || (format != RED_INTEGER && ty != U8 && !half_float)
+            || (format != RED_INTEGER && ty != U8 && !half_float && packed16.is_none())
         {
             return Err(INVALID_ENUM);
         }
-        let bpp = if half_float {
+        let bpp = if packed16.is_some() {
+            2
+        } else if half_float {
             match format {
                 RED => 2,
                 RG => 4,
@@ -1734,6 +1819,7 @@ impl Unpack {
             format,
             integer: (format == RED_INTEGER).then_some(ty),
             half_float,
+            packed16,
         })
     }
 }
@@ -1815,6 +1901,62 @@ impl Rows {
             }
             return;
         }
+        if let Some(p16) = self.packed16 {
+            for y in 0..size[1] as usize {
+                let from = self.start + y * self.pitch;
+                let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
+                let output = &mut dst[offset..offset + 4 * w];
+                // SAFETY: checked end arithmetic, caller guarantees active rows.
+                let row = unsafe {
+                    std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes)
+                };
+                for (&p, rgba) in row
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(output.as_chunks_mut::<4>().0)
+                {
+                    let v = u16::from_le_bytes(p);
+                    *rgba = match p16 {
+                        UNSIGNED_SHORT_5_6_5 => {
+                            let r = ((v >> 11) & 0x1f) as u8;
+                            let g = ((v >> 5) & 0x3f) as u8;
+                            let b = (v & 0x1f) as u8;
+                            [
+                                (r << 3) | (r >> 2),
+                                (g << 2) | (g >> 4),
+                                (b << 3) | (b >> 2),
+                                255,
+                            ]
+                        }
+                        UNSIGNED_SHORT_4_4_4_4 => {
+                            let r = ((v >> 12) & 0xf) as u8;
+                            let g = ((v >> 8) & 0xf) as u8;
+                            let b = ((v >> 4) & 0xf) as u8;
+                            let a = (v & 0xf) as u8;
+                            [r * 17, g * 17, b * 17, a * 17]
+                        }
+                        _ => {
+                            let r = ((v >> 11) & 0x1f) as u8;
+                            let g = ((v >> 6) & 0x1f) as u8;
+                            let b = ((v >> 1) & 0x1f) as u8;
+                            let a = if (v & 1) != 0 { 255 } else { 0 };
+                            [
+                                (r << 3) | (r >> 2),
+                                (g << 3) | (g >> 2),
+                                (b << 3) | (b >> 2),
+                                a,
+                            ]
+                        }
+                    };
+                    if channels < 4 {
+                        rgba[channels as usize..3].fill(0);
+                        rgba[3] = 255;
+                    }
+                }
+            }
+            return;
+        }
         for y in 0..size[1] as usize {
             let from = self.start + y * self.pitch;
             let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
@@ -1879,12 +2021,14 @@ struct SampleMruEntry {
     sample: Sample,
 }
 
-const SAMPLE_MRU_SLOTS: usize = 128;
-const TEX2D_CACHE_SLOTS: usize = 128;
+const SAMPLE_MRU_SETS: usize = 256;
+const SAMPLE_MRU_SLOTS: usize = SAMPLE_MRU_SETS * 2;
+const TEX2D_CACHE_SLOTS: usize = 1024;
 
 #[inline]
-fn sample_mru_slot(slot_ptr: usize, sampler_ptr: usize) -> usize {
-    (((slot_ptr >> 6).wrapping_mul(0x9e37_79b9)) ^ (sampler_ptr >> 4)) & (SAMPLE_MRU_SLOTS - 1)
+fn sample_mru_base(slot_ptr: usize, sampler_ptr: usize) -> usize {
+    ((((slot_ptr >> 6).wrapping_mul(0x9e37_79b9)) ^ (sampler_ptr >> 4)) & (SAMPLE_MRU_SETS - 1))
+        << 1
 }
 
 #[derive(Default)]
@@ -2012,26 +2156,29 @@ impl Units {
             .as_ref()
             .map_or(0usize, |s| Arc::as_ptr(s) as usize);
         let mut_epoch = TEX_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-        let mru_pos = sample_mru_slot(slot_ptr, sampler_ptr);
+        let mru_base = sample_mru_base(slot_ptr, sampler_ptr);
         {
             let mru = self.sample_mru.borrow();
-            if mru.epoch == mut_epoch
-                && let Some(Some(entry)) = mru.entries.get(mru_pos)
-                && entry.slot_ptr == slot_ptr
-                && entry.sampler_ptr == sampler_ptr
-                && entry.utiled == self.utiled
-                && (!check_mip_sync || entry.no_mip_sync)
-            {
-                if entry
-                    .sample
-                    .level
-                    .source
-                    .buffer()
-                    .is_some_and(|b| b.image_failed())
-                {
-                    return Err(INVALID_OPERATION);
+            if mru.epoch == mut_epoch && mru.entries.len() == SAMPLE_MRU_SLOTS {
+                for off in 0..2 {
+                    if let Some(entry) = mru.entries[mru_base + off].as_ref()
+                        && entry.slot_ptr == slot_ptr
+                        && entry.sampler_ptr == sampler_ptr
+                        && entry.utiled == self.utiled
+                        && (!check_mip_sync || entry.no_mip_sync)
+                    {
+                        if entry
+                            .sample
+                            .level
+                            .source
+                            .buffer()
+                            .is_some_and(|b| b.image_failed())
+                        {
+                            return Err(INVALID_OPERATION);
+                        }
+                        return Ok(Some(entry.sample.clone()));
+                    }
                 }
-                return Ok(Some(entry.sample.clone()));
             }
         }
         let state = self.samplers[idx].as_ref().map(|s| *lock(&s.state));
@@ -2047,20 +2194,23 @@ impl Units {
                 let n = levels_for(base.size).min(last - first + 1);
                 if n <= 1 {
                     no_mip_sync = true;
-                } else if check_mip_sync {
-                    let needs_chain = texture.chain.as_ref().is_none_or(|chain| {
-                        chain.levels.len() != n
-                            || chain.first != first
-                            || matches!(base.source, Source::External(_))
+                } else {
+                    let any_gpu = (0..n).any(|i| {
+                        texture
+                            .at(first + i)
+                            .is_some_and(|v| v.source.buffer().is_some())
                     });
-                    if needs_chain
-                        && (0..n).any(|i| {
-                            texture
-                                .at(first + i)
-                                .is_some_and(|v| v.source.buffer().is_some())
-                        })
-                    {
-                        return Ok(None);
+                    if !any_gpu {
+                        no_mip_sync = true;
+                    } else if check_mip_sync {
+                        let needs_chain = texture.chain.as_ref().is_none_or(|chain| {
+                            chain.levels.len() != n
+                                || chain.first != first
+                                || matches!(base.source, Source::External(_))
+                        });
+                        if needs_chain {
+                            return Ok(None);
+                        }
                     }
                 }
             }
@@ -2068,23 +2218,36 @@ impl Units {
         let snapshot = texture.snapshot(state, self.utiled)?;
         drop(texture);
         if let Some(sample) = snapshot {
-            if sample.chain.is_none()
-                && sample.array.is_none()
+            if sample.array.is_none()
                 && !matches!(sample.level.source, Source::External(_))
+                && (sample.chain.is_none() || no_mip_sync)
             {
+                let cur_epoch = TEX_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
                 let mut mru = self.sample_mru.borrow_mut();
-                if mru.epoch != mut_epoch || mru.entries.len() != SAMPLE_MRU_SLOTS {
+                if mru.epoch != cur_epoch || mru.entries.len() != SAMPLE_MRU_SLOTS {
                     mru.entries.clear();
                     mru.entries.resize_with(SAMPLE_MRU_SLOTS, || None);
-                    mru.epoch = mut_epoch;
+                    mru.epoch = cur_epoch;
                 }
-                mru.entries[mru_pos] = Some(SampleMruEntry {
+                let new_entry = SampleMruEntry {
                     slot_ptr,
                     sampler_ptr,
                     utiled: self.utiled,
                     no_mip_sync,
                     sample: sample.clone(),
-                });
+                };
+                if mru.entries[mru_base]
+                    .as_ref()
+                    .is_some_and(|e| e.slot_ptr == slot_ptr && e.sampler_ptr == sampler_ptr)
+                {
+                    mru.entries[mru_base] = Some(new_entry);
+                } else {
+                    // Promote new entry into way 0, demoting previous way 0 to way 1 (2-way LRU).
+                    let old0 = mru.entries[mru_base].replace(new_entry);
+                    if old0.is_some() {
+                        mru.entries[mru_base + 1] = old0;
+                    }
+                }
             }
             return Ok(Some(sample));
         }
@@ -2095,7 +2258,7 @@ impl Units {
                 .black
                 .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
         }
-        Ok(Some(Sample {
+        Ok(Some(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
@@ -2103,7 +2266,8 @@ impl Units {
             array: None,
             sampler: Sampler::NEAREST,
             params: SamplerParams::default(),
-        }))
+            cached_host: None,
+        })))
     }
     pub(super) fn capture(&self, index: i32) -> Result<Sample> {
         if let Some(sample) = self.selected(index)? {
@@ -2119,7 +2283,7 @@ impl Units {
                 .black
                 .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
         }
-        Ok(Sample {
+        Ok(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
@@ -2127,7 +2291,8 @@ impl Units {
             array: None,
             sampler: Sampler::NEAREST,
             params: SamplerParams::default(),
-        })
+            cached_host: None,
+        }))
     }
     pub(super) fn capture_kind(
         &self,
@@ -2146,14 +2311,24 @@ impl Units {
                     .map(|s| *lock(&s.state));
                 let mut texture = lock(self.unit(index as usize));
                 let (sampling, compare) = state.unwrap_or(texture.params.sampling).shadow()?;
-                let mut sample = texture
+                let sample = texture
                     .snapshot(Some(sampling), false)?
                     .ok_or(INVALID_OPERATION)?;
                 if !is_depth_format(sample.level.internal) {
                     return Err(INVALID_OPERATION);
                 }
-                sample.params.compare = Some(compare);
-                Ok(sample)
+                let mut params = sample.params;
+                params.compare = Some(compare);
+                Ok(Sample::from_inner(SampleInner {
+                    utiled: sample.utiled,
+                    texels: sample.texels,
+                    level: sample.level.clone(),
+                    chain: sample.chain.clone(),
+                    array: sample.array.clone(),
+                    sampler: sample.sampler,
+                    params,
+                    cached_host: None,
+                }))
             }
             SamplerKind::Cube | SamplerKind::Tex2DArray | SamplerKind::Tex3D => {
                 if !(0..UNITS as i32).contains(&index) {
@@ -2195,7 +2370,7 @@ impl Units {
                     layers: vec![lvl.clone(); fallback_layers],
                     gpu: Mutex::default(),
                 });
-                Ok(Sample {
+                Ok(Sample::from_inner(SampleInner {
                     utiled: false,
                     texels: None,
                     level: lvl,
@@ -2203,7 +2378,8 @@ impl Units {
                     array: Some(arr),
                     sampler: Sampler::NEAREST,
                     params: SamplerParams::default(),
-                })
+                    cached_host: None,
+                }))
             }
         }
     }
@@ -2718,6 +2894,8 @@ extern "C" fn generate_mipmap(target: u32) {
         }
         tex.higher = levels;
         tex.chain = None;
+        tex.cached_sample = None;
+        bump_mutation_epoch();
         super::framebuffer::invalidate_completeness();
         Ok(())
     })
@@ -3170,7 +3348,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&pyramid[2], &next[2]));
         assert_eq!(last.bytes, [51, 85, 0, 255]);
         param(TARGET, MAX_LEVEL, 1);
-        assert_eq!(checked_capture().chain.unwrap().levels.len(), 2);
+        assert_eq!(checked_capture().chain.as_ref().unwrap().levels.len(), 2);
         param(TARGET, MAX_LEVEL, 0);
         assert!(checked_capture().chain.is_none());
     }
@@ -3180,15 +3358,15 @@ mod tests {
         named_texture();
         storage(TARGET, 3, RGBA8, 32, 16);
         let sample = checked_capture();
-        assert_eq!(sample.chain.unwrap().levels.len(), 3);
+        assert_eq!(sample.chain.as_ref().unwrap().levels.len(), 3);
         assert_eq!(sample.sampler.mip, Some(Filter::Linear));
         let fresh = checked_capture();
-        let before = fresh.chain.unwrap();
+        let before = fresh.chain.as_ref().unwrap().clone();
         // SAFETY: level three is unallocated and must not consume the pointer.
         unsafe { sub(TARGET, 3, 0, 0, 1, 1, RGBA, U8, null()) };
         assert!(Arc::ptr_eq(
             &before.levels[2],
-            &checked_capture().chain.unwrap().levels[2]
+            &checked_capture().chain.as_ref().unwrap().levels[2]
         ));
     }
     struct Session(g31_abi::Handle);

@@ -243,7 +243,7 @@ pub(super) fn is_color3(p: &g31_compiler::graphics::Program) -> bool {
         && !p.polygon_input()
 }
 
-fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
+pub(super) fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
     let p = &state.program;
     !cfg!(any(test, debug_assertions))
         && !strict_audit()
@@ -316,7 +316,7 @@ pub(super) fn try_cached_general(
     else {
         return Ok(None);
     };
-    let tris_ok = if restart.is_some() {
+    let tris_ok = if restart.is_some() || mode == 5 {
         mesh.triangles() <= triangles
     } else {
         mesh.triangles() == triangles
@@ -361,14 +361,19 @@ pub(super) fn capture_general(
     else {
         return Ok(None);
     };
-    if mesh.triangles() != triangles {
+    let tris_ok = if mode == 5 {
+        mesh.triangles() <= triangles
+    } else {
+        mesh.triangles() == triangles
+    };
+    if !tris_ok {
         return Ok(None);
     }
     Ok(GeneralCapture::checked(c, state, mesh))
 }
 
 impl GeneralCapture {
-    fn checked(
+    pub(super) fn checked(
         c: &Binding,
         state: &Recorded,
         mesh: Arc<g31_linux::GeneralMesh>,
