@@ -1638,4 +1638,96 @@ mod trusted_tests {
             }
         }
     }
+
+    #[test]
+    fn patch_vs_push_matches_apply_linked_window_words() {
+        let tri = Triangle {
+            size: [1024, 768],
+            stride: 4096,
+            points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+            color: [10, 20, 30, 255],
+            clear: [0; 4],
+        };
+        let addrs = Addresses {
+            geometry: 0x0200_0000,
+            fragment: 0x0300_0000,
+            code: 0x0400_0000,
+            heap: 0x0500_0000,
+            target: 0x0600_0000,
+        };
+        let code = [0u8; 256];
+        let base_vpush = [
+            512.0f32.to_bits(),
+            512.0f32.to_bits(),
+            384.0f32.to_bits(),
+            384.0f32.to_bits(),
+            0.5f32.to_bits(),
+            0.5f32.to_bits(),
+            0xdead_beef,
+            0xcafe_babe,
+        ];
+        let fpush = [7u32, 8];
+        let cases = [
+            RasterState {
+                flip_y: false,
+                ..Default::default()
+            },
+            RasterState {
+                flip_y: true,
+                ..Default::default()
+            },
+            RasterState {
+                flip_y: true,
+                viewport: Some([120, 60, 640, 480]),
+                depth_range: [0.25, 0.75],
+                ..Default::default()
+            },
+            RasterState {
+                flip_y: false,
+                viewport: Some([0, 0, 512, 384]),
+                scissor: Some([600, 0, 100, 100]),
+                depth_range: [0.1, 0.9],
+                ..Default::default()
+            },
+            RasterState {
+                primitive: Primitive::Points,
+                flip_y: true,
+                scissor: Some([2000, 2000, 10, 10]),
+                ..Default::default()
+            },
+        ];
+        for state in cases {
+            let mut geom = [0u8; GEOMETRY_BYTES];
+            tri.encode_linked_geometry_into(
+                &mut geom,
+                addrs,
+                0x209,
+                Stages {
+                    code: &code,
+                    fragment_entry: 128,
+                    vertex_push: &base_vpush,
+                    fragment_push: &fpush,
+                    varying: true,
+                },
+                SampleMode::Single,
+                HEAP_BYTES,
+                true,
+            )
+            .unwrap();
+            state
+                .apply_linked(&mut geom, tri.size, true, &[None; 8])
+                .unwrap();
+
+            let mut patched = base_vpush;
+            state.patch_vs_push(&mut patched, tri.size);
+            for slot in 0..base_vpush.len() {
+                let got = u32::from_le_bytes(
+                    geom[VS_PUSH + slot * 4..VS_PUSH + (slot + 1) * 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(patched[slot], got, "slot {slot} for state {state:?}");
+            }
+        }
+    }
 }

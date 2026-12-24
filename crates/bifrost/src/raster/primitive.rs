@@ -245,6 +245,44 @@ impl RasterState {
         word(b, 732, hi);
     }
 
+    /// Patch the six viewport/depth-range words (`VS_PUSH[0..6]`) in a freshly
+    /// computed vertex push buffer to match [`Self::patch_window`]. Cloned and
+    /// baked-replay draws that recompute vertex push constants via `push_into`
+    /// without re-running `apply_linked` must call this so `flip_y`, custom
+    /// viewports, and custom depth ranges are preserved.
+    pub fn patch_vs_push(&self, vs_push: &mut [u32], size: [u32; 2]) {
+        if vs_push.len() < 6 {
+            return;
+        }
+        let full = [0, 0, size[0] as i32, size[1] as i32];
+        let vp = self.viewport.unwrap_or(full);
+        let sc = self.scissor.unwrap_or(full);
+        let mut culled = false;
+        for i in 0..2 {
+            let min = vp[i].max(sc[i]).max(0);
+            let max = vp[i]
+                .saturating_add(vp[i + 2])
+                .min(sc[i].saturating_add(sc[i + 2]))
+                .min(full[i + 2]);
+            if min >= max {
+                culled = true;
+            }
+            let scale = vp[i + 2] as f32 * 0.5;
+            let signed_scale = if i == 1 && self.flip_y { -scale } else { scale };
+            vs_push[i * 2] = signed_scale.to_bits();
+            vs_push[i * 2 + 1] = (vp[i] as f32 + scale).to_bits();
+        }
+        let polygon = self.primitive == Primitive::Triangles;
+        let [near, far] = self.depth_range;
+        if culled && !polygon {
+            vs_push[4] = 0;
+            vs_push[5] = 2f32.to_bits();
+        } else {
+            vs_push[4] = ((far - near) * 0.5).to_bits();
+            vs_push[5] = ((near + far) * 0.5).to_bits();
+        }
+    }
+
     fn patch_window(&self, b: &mut [u8; GEOMETRY_BYTES], size: [u32; 2]) {
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp = self.viewport.unwrap_or(full);
