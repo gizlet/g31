@@ -41,14 +41,15 @@ impl Loads<'_> {
         offset: u32,
         rg16f: bool,
     ) -> io::Result<()> {
+        let format = if rg16f {
+            crate::TargetFormat::Rg16Float
+        } else {
+            src.buffer.target_format()
+        };
         let layers = self.mode.color_planes();
         if self.mode == SampleMode::Single && !super::super::batch::strict_audit() {
             let (program, image, raster) = if let Some(index) = slot {
-                let view = if rg16f {
-                    src.load_view_rg16f(self.device, offset)?
-                } else {
-                    src.load_view(self.device, offset)?
-                };
+                let view = src.load_view_target_format(self.device, offset, format)?;
                 (program(index, true)?, view, RasterState::default())
             } else {
                 (
@@ -70,7 +71,7 @@ impl Loads<'_> {
                 .map_err(io::Error::other)?
                 .total_bytes
         } else {
-            footprint(src.size, src.stride)?
+            crate::triangle::pass::plane_bytes(src.size, src.stride, format.bytes_per_pixel())?
         };
         let bytes = step
             .checked_mul(layers)
@@ -93,11 +94,7 @@ impl Loads<'_> {
         for layer in 0..layers {
             let offset = layer * step;
             let (program, image, mut raster) = if let Some(index) = slot {
-                let view = if rg16f {
-                    snapshot.load_view_rg16f(self.device, offset)?
-                } else {
-                    snapshot.load_view(self.device, offset)?
-                };
+                let view = snapshot.load_view_target_format(self.device, offset, format)?;
                 (program(index, true)?, view, RasterState::default())
             } else {
                 (
@@ -198,11 +195,12 @@ impl Pass<'_> {
                     } else {
                         0
                     };
-                    let image = if color.rg16f {
-                        src.load_view_rg16f(d, at)?
+                    let format = if color.rg16f {
+                        crate::TargetFormat::Rg16Float
                     } else {
-                        src.load_view(d, at)?
+                        src.buffer.target_format()
                     };
+                    let image = src.load_view_target_format(d, at, format)?;
                     loads.seeds.push(Seed {
                         program: program(slot, true)?,
                         image,

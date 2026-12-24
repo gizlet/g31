@@ -58,6 +58,15 @@ fn pack_rg16f_clear(clear: [u8; 4]) -> u32 {
     u32::from(r) | (u32::from(g) << 16)
 }
 
+fn pack_rgba16f_clear(clear: [u8; 4]) -> [u16; 4] {
+    [
+        f32_to_f16(f32::from(clear[0]) / 255.0),
+        f32_to_f16(f32::from(clear[1]) / 255.0),
+        f32_to_f16(f32::from(clear[2]) / 255.0),
+        f32_to_f16(f32::from(clear[3]) / 255.0),
+    ]
+}
+
 impl Plane {
     pub(super) fn clear_color(self) -> [u8; 4] {
         let mut color = self.clear;
@@ -67,6 +76,25 @@ impl Plane {
         color
     }
     fn span(self, size: [u32; 2], mode: SampleMode) -> io::Result<u64> {
+        self.span_format(
+            size,
+            mode,
+            self.effective_format(crate::TargetFormat::Rgba8),
+        )
+    }
+    fn effective_format(self, fallback: crate::TargetFormat) -> crate::TargetFormat {
+        if self.rg16f {
+            crate::TargetFormat::Rg16Float
+        } else {
+            fallback
+        }
+    }
+    fn span_format(
+        self,
+        size: [u32; 2],
+        mode: SampleMode,
+        format: crate::TargetFormat,
+    ) -> io::Result<u64> {
         let bytes = if self.layout.is_afbc() {
             u64::from(
                 g31_bifrost::afbc_tiled_layout(size, 4)
@@ -74,45 +102,75 @@ impl Plane {
                     .total_bytes,
             )
         } else {
-            u64::from(footprint(size, self.stride)?) * u64::from(mode.color_planes())
+            let cpp = format.bytes_per_pixel();
+            u64::from(crate::triangle::pass::plane_bytes(size, self.stride, cpp)?)
+                * u64::from(mode.color_planes())
         };
         if !self.offset.is_multiple_of(64) || u64::from(self.offset) + bytes > self.mapping.size {
             return Err(invalid("color slot exceeds its BO"));
         }
         Ok(bytes)
     }
-    fn target(self, size: [u32; 2], mode: SampleMode) -> io::Result<Target> {
+    fn target(
+        self,
+        size: [u32; 2],
+        mode: SampleMode,
+        format: crate::TargetFormat,
+    ) -> io::Result<Target> {
+        let format = self.effective_format(format);
         let gpu = self
             .mapping
             .gpu_va
             .checked_add(u64::from(self.offset))
             .ok_or(invalid("MRT address overflow"))?;
+        let clear = match format {
+            crate::TargetFormat::Rg16Float => Color::Raw32(pack_rg16f_clear(self.clear)),
+            crate::TargetFormat::R8 => Color::R8(self.clear[0]),
+            crate::TargetFormat::Rg8 => Color::Rg8([self.clear[0], self.clear[1]]),
+            crate::TargetFormat::Srgb8Alpha8 => Color::Srgb8Alpha8(self.clear_color()),
+            crate::TargetFormat::Rgba16Float => Color::Rgba16Float(pack_rgba16f_clear(self.clear)),
+            crate::TargetFormat::Rgba8 => {
+                if self.bgra {
+                    Color::Bgra8(self.clear_color())
+                } else {
+                    Color::Rgba8(self.clear_color())
+                }
+            }
+        };
         Ok(Target {
             surface: Surface {
                 gpu,
-                bytes: self.span(size, mode)?,
+                bytes: self.span_format(size, mode, format)?,
                 layout: self.layout.to_bifrost(self.stride),
             },
-            clear: if self.rg16f {
-                Color::Raw32(pack_rg16f_clear(self.clear))
-            } else if self.bgra {
-                Color::Bgra8(self.clear_color())
-            } else {
-                Color::Rgba8(self.clear_color())
-            },
+            clear,
             resolve: false,
         })
     }
 }
 
 impl Frame {
-    pub(in crate::triangle) fn rg16f_mask(&self) -> u8 {
-        self.slots
-            .iter()
-            .enumerate()
-            .fold(0, |bits, (slot, plane)| {
-                bits | (u8::from(plane.is_some_and(|p| p.rg16f)) << slot)
-            })
+    pub(in crate::triangle) fn target_formats_for(
+        &self,
+        primary: &Buffer,
+        extra: &[&Buffer],
+    ) -> [crate::TargetFormat; 8] {
+        std::array::from_fn(|slot| {
+            let Some(plane) = self.slots[slot] else {
+                return crate::TargetFormat::Rgba8;
+            };
+            if plane.rg16f {
+                return crate::TargetFormat::Rg16Float;
+            }
+            let handle = plane.mapping.handle;
+            if primary.handle() == handle {
+                return primary.target_format();
+            }
+            extra
+                .iter()
+                .find(|b| b.handle() == handle)
+                .map_or(crate::TargetFormat::Rgba8, |b| b.target_format())
+        })
     }
     pub(super) fn opaque(&self) -> u8 {
         self.slots
@@ -146,6 +204,17 @@ impl Frame {
         mode: SampleMode,
         out: &mut [u8],
     ) -> io::Result<()> {
+        self.encode_with_formats(a, depth, mode, &[crate::TargetFormat::Rgba8; 8], out)
+    }
+
+    pub fn encode_with_formats(
+        &self,
+        a: Addresses,
+        depth: Option<DepthInfo>,
+        mode: SampleMode,
+        formats: &[crate::TargetFormat; 8],
+        out: &mut [u8],
+    ) -> io::Result<()> {
         if !(1..=8).contains(&self.count)
             || self.slots[self.count..].iter().any(Option::is_some)
             || mode.resolve()
@@ -155,7 +224,7 @@ impl Frame {
         let mut colors = [None; 8];
         for (i, slot) in self.slots.iter().copied().enumerate() {
             if let Some(plane) = slot {
-                colors[i] = Some(plane.target(self.extent, mode)?);
+                colors[i] = Some(plane.target(self.extent, mode, formats[i])?);
             }
         }
         if colors

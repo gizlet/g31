@@ -144,10 +144,10 @@ impl Drop for Session {
     }
 }
 
-pub(super) struct Program {
-    ops: &'static GraphicsVk,
-    pub(super) raw: Token,
-    pub(super) info: abi::ProgramInfo,
+pub(in crate::device) struct Program {
+    pub(in crate::device) ops: &'static GraphicsVk,
+    pub(in crate::device) raw: Token,
+    pub(in crate::device) info: abi::ProgramInfo,
 }
 
 unsafe impl Send for Program {}
@@ -501,20 +501,31 @@ pub(super) unsafe fn try_compile(
         let [Some((vw, vn)), Some((fw, fn_))] = stages else {
             return Err(INVALID);
         };
-        let raw = (ops.compile_vk)(vw.as_ptr(), vw.len(), vn, fw.as_ptr(), fw.len(), fn_);
-        if raw.is_null() {
-            return Err(UNSUPPORTED);
-        }
-        let mut pinfo = abi::ProgramInfo::default();
-        if !(ops.program_vk_info)(raw, &mut pinfo) {
-            (ops.destroy_vk_program)(raw);
-            return Err(UNSUPPORTED);
-        }
-        let program = Arc::new(Program {
-            ops,
-            raw,
-            info: pinfo,
-        });
+        let key = cache::VkFastKey::new(vw, CStr::from_ptr(vn), fw, CStr::from_ptr(fn_))?;
+        let (program, _) = request.logical.vk_fast_cache.get_or_compile(key, |k| {
+            let raw = (ops.compile_vk)(
+                k.vs_words.as_ptr(),
+                k.vs_words.len(),
+                k.vs_entry.as_ptr(),
+                k.fs_words.as_ptr(),
+                k.fs_words.len(),
+                k.fs_entry.as_ptr(),
+            );
+            if raw.is_null() {
+                return Err(UNSUPPORTED);
+            }
+            let mut pinfo = abi::ProgramInfo::default();
+            if !(ops.program_vk_info)(raw, &mut pinfo) {
+                (ops.destroy_vk_program)(raw);
+                return Err(UNSUPPORTED);
+            }
+            Ok(Arc::new(Program {
+                ops,
+                raw,
+                info: pinfo,
+            }))
+        })?;
+        let pinfo = &program.info;
         for binding in pinfo
             .samplers
             .get(..pinfo.sampler_count as usize)

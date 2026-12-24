@@ -335,7 +335,29 @@ pub(super) fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
                 .wait(std::time::Duration::from_secs(5))
                 .map_err(|_| 0x507u32)
         }
-        Source::Owned(pixels) => dst.write_linear_rect([0, 0], old.size, &pixels.bytes),
+        Source::Owned(pixels) => {
+            let bpp = dst.bpp();
+            if bpp == 1 && pixels.bytes.len() == (old.size[0] as usize) * (old.size[1] as usize) * 4
+            {
+                let mut packed =
+                    Vec::with_capacity((old.size[0] as usize) * (old.size[1] as usize));
+                for p in pixels.bytes.as_chunks::<4>().0 {
+                    packed.push(p[0]);
+                }
+                dst.write_linear_rect([0, 0], old.size, &packed)
+            } else if bpp == 2
+                && pixels.bytes.len() == (old.size[0] as usize) * (old.size[1] as usize) * 4
+            {
+                let mut packed =
+                    Vec::with_capacity((old.size[0] as usize) * (old.size[1] as usize) * 2);
+                for p in pixels.bytes.as_chunks::<4>().0 {
+                    packed.extend_from_slice(&p[..2]);
+                }
+                dst.write_linear_rect([0, 0], old.size, &packed)
+            } else {
+                dst.write_linear_rect([0, 0], old.size, &pixels.bytes)
+            }
+        }
         Source::Rendered(existing) => {
             let src = existing.local(device)?;
             fn attachment(p: &Plane) -> g31_linux::ColorAttachment<'_> {

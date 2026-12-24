@@ -133,7 +133,12 @@ impl ColorAttachment<'_> {
             || self.buffer.is_heap()
             || !offset.is_multiple_of(64)
             || self.buffer.size()
-                < u64::from(offset) + u64::from(footprint(self.size, self.stride)?)
+                < u64::from(offset)
+                    + u64::from(plane_bytes(
+                        self.size,
+                        self.stride,
+                        self.buffer.target_format().bytes_per_pixel(),
+                    )?)
         {
             return Err(invalid("invalid linear render target"));
         }
@@ -180,8 +185,27 @@ impl ColorAttachment<'_> {
         view.attachment_load = true;
         Ok(view)
     }
-    pub(super) fn load_view_rg16f(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
-        let mut view = self.sample_at_format(device, offset, *b"RF16", Sampler::NEAREST)?;
+    pub(super) fn load_view_target_format(
+        &self,
+        device: &Device,
+        offset: u32,
+        format: crate::TargetFormat,
+    ) -> io::Result<SampledImage> {
+        let fourcc = match format {
+            crate::TargetFormat::Rgba8 => {
+                if self.bgra {
+                    *b"AR24"
+                } else {
+                    *b"AB24"
+                }
+            }
+            crate::TargetFormat::R8 => *b"R8  ",
+            crate::TargetFormat::Rg8 => *b"GR88",
+            crate::TargetFormat::Srgb8Alpha8 => *b"SB24",
+            crate::TargetFormat::Rg16Float => *b"RF16",
+            crate::TargetFormat::Rgba16Float => *b"AB4H",
+        };
+        let mut view = self.sample_at_format(device, offset, fourcc, Sampler::NEAREST)?;
         view.attachment_load = true;
         Ok(view)
     }
@@ -397,11 +421,15 @@ fn pass_count(ops: &[RenderOp<'_>], seed: bool, depth: bool) -> io::Result<usize
 }
 
 fn color_layout(size: [u32; 2]) -> io::Result<(u32, u32)> {
+    color_layout_bpp(size, 4)
+}
+
+fn color_layout_bpp(size: [u32; 2], cpp: u32) -> io::Result<(u32, u32)> {
     let pitch = size[0]
-        .checked_mul(4)
+        .checked_mul(cpp)
         .and_then(|n| n.checked_next_multiple_of(64))
         .ok_or(invalid("invalid color extent"))?;
-    Ok((footprint(size, pitch)?, pitch))
+    Ok((plane_bytes(size, pitch, cpp)?, pitch))
 }
 
 impl Device {
@@ -409,6 +437,18 @@ impl Device {
     pub fn allocate_color(&self, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
         let (bytes, stride) = color_layout(size)?;
         Ok((self.allocate(bytes, MemoryKind::Data)?, stride))
+    }
+
+    /// Allocate a renderable plane using the exact byte stride for `format`.
+    pub fn allocate_color_format(
+        &self,
+        size: [u32; 2],
+        format: crate::TargetFormat,
+    ) -> io::Result<(Buffer, u32)> {
+        let (bytes, stride) = color_layout_bpp(size, format.bytes_per_pixel())?;
+        let buffer = self.allocate(bytes, MemoryKind::Data)?;
+        buffer.set_target_format(format);
+        Ok((buffer, stride))
     }
 
     /// Allocate a private single-sample 32-bit plane backed by Bifrost v7 AFBC Tiled storage.
@@ -432,9 +472,22 @@ impl Device {
         budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         limit: usize,
     ) -> io::Result<(Buffer, u32)> {
-        let (bytes, stride) = color_layout(size)?;
+        self.allocate_texture_color_format(size, crate::TargetFormat::Rgba8, budget, limit)
+    }
+
+    /// Reserve texture-budgeted backing for a renderable target format at its
+    /// native bytes per pixel (`R8`: 1, `RG8`: 2, `RGBA8`/`SRGB8_ALPHA8`: 4, `RGBA16F`: 8).
+    pub fn allocate_texture_color_format(
+        &self,
+        size: [u32; 2],
+        format: crate::TargetFormat,
+        budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> io::Result<(Buffer, u32)> {
+        let (bytes, stride) = color_layout_bpp(size, format.bytes_per_pixel())?;
         let charge = crate::TextureCharge::reserve(budget, limit, bytes, self.info().page_size)?;
         let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
+        buffer.set_target_format(format);
         buffer.charge_texture(&charge, None)?;
         Ok((buffer, stride))
     }

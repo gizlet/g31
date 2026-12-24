@@ -62,7 +62,7 @@ impl Upload {
                     tex.cube_cache = None;
                     return Ok(());
                 }
-                framebuffer::before_update(c, &slot, *i)?;
+                framebuffer::before_orphan(c, &slot, Some(*i))?;
                 let mut tex = lock(&slot);
                 if tex.immutable {
                     return Err(INVALID_OPERATION);
@@ -161,6 +161,7 @@ pub(super) unsafe extern "C" fn image(
             return Err(INVALID_OPERATION);
         }
         let is_half = half_float_bpp(internal).is_some();
+        let is_ext = is_extended_format(internal);
         if (is_half && ty != HALF_FLOAT) || (!is_half && ty == HALF_FLOAT) {
             return Err(INVALID_OPERATION);
         }
@@ -168,10 +169,25 @@ pub(super) unsafe extern "C" fn image(
         if is_depth_format(internal) && !is_depth {
             return Err(INVALID_OPERATION);
         }
+        let ext_accepted = matches!(
+            (internal, format, ty),
+            (R16F, RED, HALF_FLOAT)
+                | (R32F, RED, FLOAT)
+                | (RG32F, RG, FLOAT)
+                | (RGB32F, RGB, FLOAT)
+                | (RGBA32F, RGBA, FLOAT)
+                | (RGB10_A2, RGBA, UNSIGNED_INT_2_10_10_10_REV)
+                | (R11F_G11F_B10F, RGB, UNSIGNED_INT_10F_11F_11F_REV)
+                | (R8_SNORM, RED, BYTE)
+                | (RG8_SNORM, RG, BYTE)
+                | (RGB8_SNORM, RGB, BYTE)
+                | (RGBA8_SNORM, RGBA, BYTE)
+        );
         let accepted = legacy
             || rgtc.is_some()
             || word_type(internal).is_some()
             || is_depth
+            || ext_accepted
             || matches!(
                 (internal, format),
                 (RGBA | RGBA8 | RGBA4 | RGB5_A1 | SRGB8_ALPHA8, RGBA | BGRA)
@@ -207,6 +223,7 @@ pub(super) unsafe extern "C" fn image(
             && !is_depth
             && rgtc.is_none()
             && !is_half
+            && !is_ext
             && word_type(internal).is_none()
             && let Some(pixel_len) = small_len
             && pixel_len > 0
@@ -257,7 +274,7 @@ pub(super) unsafe extern "C" fn image(
                         if !unpacked_non_null {
                             return Ok(false);
                         }
-                        framebuffer::before_update(c, &slot_arc, level)?;
+                        framebuffer::before_orphan(c, &slot_arc, Some(level))?;
                         let tex = lock(&slot_arc);
                         if tex.immutable {
                             return Err(INVALID_OPERATION);
@@ -283,7 +300,7 @@ pub(super) unsafe extern "C" fn image(
                         bytes.bytes.copy_from_slice(&scratch[..pixel_len]);
                     });
                 } else {
-                    framebuffer::before_update(c, &slot_arc, level)?;
+                    framebuffer::before_orphan(c, &slot_arc, Some(level))?;
                 }
                 let image = Arc::new(Level::new(size, internal, Source::Owned(bytes)));
                 let mut tex = lock(&slot_arc);
@@ -329,6 +346,19 @@ pub(super) unsafe extern "C" fn image(
                     }
                 }
             }
+        } else if is_ext {
+            let raw_bpp = native_bpp(internal).ok_or(INVALID_ENUM)?;
+            let rows = c.textures.unpack.raw_rows(size, format, ty, raw_bpp)?;
+            vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
+                if !source.is_null() {
+                    bytes.written = true;
+                    // SAFETY: validated unpack bounds and matching native bpp.
+                    unsafe {
+                        rows.copy_raw(source, size, &mut bytes.bytes, [0; 2], size[0], raw_bpp);
+                    }
+                }
+                Ok(())
+            })?;
         } else {
             let signed = rgtc.is_some() && ty == 0x1400;
             let rows = c
@@ -548,7 +578,8 @@ fn depth_sub(
     };
     // The slot and the local pin are the only references: no draw holds
     // this generation, so the CPU may write the linear plane directly.
-    if !plane.buffer.is_afbc() && Arc::strong_count(&previous) == 2 {
+    if !plane.buffer.is_afbc() && Arc::strong_count(&previous) == 2 && plane.buffer.is_image_idle()
+    {
         if partial && let Some((d, s)) = uniform {
             fill(&plane, super::packed_depth_clear(d, s))?;
         }
@@ -668,7 +699,24 @@ fn patch(
             Ok(())
         })?;
         let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
-        let update = |p: &Plane| p.write_linear_rect(at, size, &data.bytes);
+        let update = |p: &Plane| -> Result<()> {
+            let bpp = p.bpp();
+            if bpp == 1 && data.bytes.len() == (size[0] as usize) * (size[1] as usize) * 4 {
+                let mut packed = Vec::with_capacity((size[0] as usize) * (size[1] as usize));
+                for px in data.bytes.as_chunks::<4>().0 {
+                    packed.push(px[0]);
+                }
+                p.write_linear_rect(at, size, &packed)
+            } else if bpp == 2 && data.bytes.len() == (size[0] as usize) * (size[1] as usize) * 4 {
+                let mut packed = Vec::with_capacity((size[0] as usize) * (size[1] as usize) * 2);
+                for px in data.bytes.as_chunks::<4>().0 {
+                    packed.extend_from_slice(&px[..2]);
+                }
+                p.write_linear_rect(at, size, &packed)
+            } else {
+                p.write_linear_rect(at, size, &data.bytes)
+            }
+        };
         let mut tex = lock(&slot);
         let current = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
         if !Arc::ptr_eq(current, &previous) {
@@ -677,7 +725,9 @@ fn patch(
         // The slot and our local pin are the only two references. No draw
         // can capture a new one under the slot lock during this one write.
         let can_in_place = match &previous.source {
-            Source::Rendered(existing) => !existing.buffer.is_afbc(),
+            Source::Rendered(existing) => {
+                !existing.buffer.is_afbc() && existing.buffer.is_image_idle()
+            }
             _ => false,
         };
         if Arc::strong_count(&previous) == 2 && can_in_place {
@@ -689,10 +739,8 @@ fn patch(
             return Ok(());
         }
         drop(tex);
-        let mut replacement = Plane::texture_linear(device, full, &budget)?;
-        if previous.internal == RG16F {
-            replacement.format = super::super::framebuffer::RG16F_FOURCC;
-        }
+        let replacement =
+            Plane::texture_for_format(device, full, previous.internal, &budget, false)?;
         if size != full {
             if word_type(previous.internal).is_some() {
                 image::seed_word(device, &previous, &replacement)?;

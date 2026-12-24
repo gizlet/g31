@@ -81,11 +81,20 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         None => (None, request.rect),
     };
     let request = Request { rect, ..request };
+    let src_bpp = level.as_ref().map_or(4, |l| {
+        if view.is_some() {
+            plane_bpp(l.internal)
+        } else {
+            native_bpp(l.internal).unwrap_or(4)
+        }
+    });
     let layout = Layout {
         size: view.as_ref().map_or(size, |v| v.size()),
         top_down: false,
         offset: view.as_ref().map_or(0, |v| v.offset()),
-        stride: view.as_ref().map_or(size[0] * 4, |v| v.stride()),
+        stride: view
+            .as_ref()
+            .map_or(size[0] * src_bpp as u32, |v| v.stride()),
         bgra: view.as_ref().is_some_and(|v| v.bgra()),
         opaque: level
             .as_ref()
@@ -93,6 +102,29 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
     };
     let fetch = |at: u64, row: &mut [u8]| {
         if let Some(v) = &view {
+            if src_bpp == 1 {
+                let n = row.len() / 4;
+                let mut raw = vec![0u8; n];
+                v.read_linear(at, &mut raw)?;
+                for (r, out) in raw.into_iter().zip(row.as_chunks_mut::<4>().0) {
+                    *out = [r, 0, 0, 255];
+                }
+                return Ok(());
+            }
+            if src_bpp == 2 && matches!(level.map(|l| l.internal), Some(RG8)) {
+                let n = row.len() / 4;
+                let mut raw = vec![0u8; n * 2];
+                v.read_linear(at, &mut raw)?;
+                for (rg, out) in raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(row.as_chunks_mut::<4>().0)
+                {
+                    *out = [rg[0], rg[1], 0, 255];
+                }
+                return Ok(());
+            }
             return v.read_linear(at, row);
         }
         let Some(Source::Owned(pixels)) = level.as_ref().map(|v| &v.source) else {
@@ -129,6 +161,7 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
 
 /// Materialize only the color rows used by the selected mip base. The
 /// caller pins the plane for the duration of this conversion.
+#[cfg(test)]
 pub(super) fn copy_plane(
     budget: &Arc<AtomicUsize>,
     size: [u32; 2],
@@ -138,25 +171,70 @@ pub(super) fn copy_plane(
     opaque: bool,
     mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<Pixels> {
-    let row_len = size[0]
-        .checked_mul(4)
-        .filter(|n| *n > 0 && *n <= stride)
+    copy_plane_bpp(budget, size, stride, offset, 4, bgra, opaque, &mut fetch)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn copy_plane_bpp(
+    budget: &Arc<AtomicUsize>,
+    size: [u32; 2],
+    stride: u32,
+    offset: u32,
+    src_bpp: usize,
+    bgra: bool,
+    opaque: bool,
+    mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+) -> Result<Pixels> {
+    let raw_row_len = (size[0] as usize)
+        .checked_mul(src_bpp)
+        .filter(|n| *n > 0 && *n <= stride as usize)
         .ok_or(INVALID_OPERATION)?;
     if size[1] == 0 {
         return Err(INVALID_OPERATION);
     }
-    let mut pixels = Pixels::new(budget, size)?;
-    for (i, row) in pixels.bytes.chunks_exact_mut(row_len as usize).enumerate() {
-        fetch(u64::from(offset) + i as u64 * u64::from(stride), row)?;
-        if bgra || opaque {
-            for pixel in row.as_chunks_mut::<4>().0 {
-                if bgra {
-                    pixel.swap(0, 2);
-                }
-                if opaque {
-                    pixel[3] = 255;
+    let dst_bpp = if src_bpp == 8 { 8 } else { 4 };
+    let dst_len = (size[0] as usize)
+        .checked_mul(size[1] as usize)
+        .and_then(|v| v.checked_mul(dst_bpp))
+        .ok_or(OUT_OF_MEMORY)?;
+    let mut pixels = Pixels::allocate(budget, dst_len)?;
+    if src_bpp == dst_bpp {
+        for (i, row) in pixels.bytes.chunks_exact_mut(raw_row_len).enumerate() {
+            fetch(u64::from(offset) + i as u64 * u64::from(stride), row)?;
+            if src_bpp == 4 && (bgra || opaque) {
+                for pixel in row.as_chunks_mut::<4>().0 {
+                    if bgra {
+                        pixel.swap(0, 2);
+                    }
+                    if opaque {
+                        pixel[3] = 255;
+                    }
                 }
             }
+        }
+        return Ok(pixels);
+    }
+    let mut raw = vec![0u8; raw_row_len];
+    let dst_row_len = (size[0] as usize) * 4;
+    for (i, row) in pixels.bytes.chunks_exact_mut(dst_row_len).enumerate() {
+        fetch(u64::from(offset) + i as u64 * u64::from(stride), &mut raw)?;
+        match src_bpp {
+            1 => {
+                for (&r, pixel) in raw.iter().zip(row.as_chunks_mut::<4>().0) {
+                    *pixel = [r, 0, 0, 255];
+                }
+            }
+            2 => {
+                for (rg, pixel) in raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(row.as_chunks_mut::<4>().0)
+                {
+                    *pixel = [rg[0], rg[1], 0, 255];
+                }
+            }
+            _ => return Err(INVALID_OPERATION),
         }
     }
     Ok(pixels)

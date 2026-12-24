@@ -238,7 +238,11 @@ fn check(
             .map_err(io::Error::other)?
             .total_bytes
     } else {
-        footprint(target.size, target.stride)?
+        crate::triangle::pass::plane_bytes(
+            target.size,
+            target.stride,
+            target.buffer.target_format().bytes_per_pixel(),
+        )?
     };
     let bytes = plane_bytes
         .checked_mul(mode.color_planes())
