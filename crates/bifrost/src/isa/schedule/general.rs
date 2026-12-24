@@ -267,6 +267,8 @@ enum MsgKind {
     AttributeInto {
         index: u8,
         dst_base: u8,
+        /// `1` = `f32` (`0x43800`), `2` = `s32` (`0x45800`), `3` = `u32` (`0x47800`).
+        reg_fmt: u8,
     },
     VaryingAddress(u8),
     StoreVarying(u8),
@@ -711,8 +713,21 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         Attribute => Lowered::Msg(MsgKind::Attribute(0)),
         AttributeAt(i) if i < 16 => Lowered::Msg(MsgKind::Attribute(i)),
         AttributeInto { index, dst_base } if index < 16 && dst_base <= 56 => {
-            Lowered::Msg(MsgKind::AttributeInto { index, dst_base })
+            Lowered::Msg(MsgKind::AttributeInto {
+                index,
+                dst_base,
+                reg_fmt: 1,
+            })
         }
+        AttributeIntoTyped {
+            index,
+            dst_base,
+            signed,
+        } if index < 16 && dst_base <= 56 => Lowered::Msg(MsgKind::AttributeInto {
+            index,
+            dst_base,
+            reg_fmt: if signed { 2 } else { 3 },
+        }),
         VaryingAddress(i) if i < 16 => Lowered::Msg(MsgKind::VaryingAddress(i)),
         StoreVarying => Lowered::Msg(MsgKind::StoreVarying(4)),
         StoreVaryingN(n) if (1..=4).contains(&n) => Lowered::Msg(MsgKind::StoreVarying(n)),
@@ -2354,10 +2369,19 @@ fn pack_tuple_bits(
             }
         }
         Some(SlotOp::Msg(msg, srcs)) => match msg {
-            MsgKind::Attribute(idx) | MsgKind::AttributeInto { index: idx, .. } => {
+            MsgKind::Attribute(idx) => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
                 0x43800 | s0 | (s1 << 3) | (u32::from(idx) << 6)
+            }
+            MsgKind::AttributeInto {
+                index: idx,
+                reg_fmt,
+                ..
+            } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                0x41800 | (u32::from(reg_fmt) << 13) | s0 | (s1 << 3) | (u32::from(idx) << 6)
             }
             MsgKind::VaryingAddress(idx) => {
                 let s0 = sel_of(srcs[0]);

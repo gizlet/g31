@@ -38,22 +38,65 @@ const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
 
 const VK_FMT_R8_UNORM: u32 = 9;
 const VK_FMT_R8_SNORM: u32 = 10;
+const VK_FMT_R8_USCALED: u32 = 11;
+const VK_FMT_R8_SSCALED: u32 = 12;
+const VK_FMT_R8_UINT: u32 = 13;
+const VK_FMT_R8_SINT: u32 = 14;
 const VK_FMT_R8G8_UNORM: u32 = 16;
 const VK_FMT_R8G8_SNORM: u32 = 17;
+const VK_FMT_R8G8_USCALED: u32 = 18;
+const VK_FMT_R8G8_SSCALED: u32 = 19;
+const VK_FMT_R8G8_UINT: u32 = 20;
+const VK_FMT_R8G8_SINT: u32 = 21;
+const VK_FMT_R8G8B8_UNORM: u32 = 23;
+const VK_FMT_R8G8B8_SNORM: u32 = 24;
+const VK_FMT_R8G8B8_USCALED: u32 = 25;
+const VK_FMT_R8G8B8_SSCALED: u32 = 26;
+const VK_FMT_R8G8B8_UINT: u32 = 27;
+const VK_FMT_R8G8B8_SINT: u32 = 28;
 const VK_FMT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FMT_R8G8B8A8_SNORM: u32 = 38;
+const VK_FMT_R8G8B8A8_USCALED: u32 = 39;
+const VK_FMT_R8G8B8A8_SSCALED: u32 = 40;
+const VK_FMT_R8G8B8A8_UINT: u32 = 41;
+const VK_FMT_R8G8B8A8_SINT: u32 = 42;
 const VK_FMT_R8G8B8A8_SRGB: u32 = 43;
 const VK_FMT_B8G8R8A8_UNORM: u32 = 44;
 const VK_FMT_A8B8G8R8_UNORM_PACK32: u32 = 51;
+const VK_FMT_A2B10G10R10_UNORM_PACK32: u32 = 64;
+const VK_FMT_A2B10G10R10_SNORM_PACK32: u32 = 65;
+const VK_FMT_A2B10G10R10_USCALED_PACK32: u32 = 66;
+const VK_FMT_A2B10G10R10_SSCALED_PACK32: u32 = 67;
+const VK_FMT_A2B10G10R10_UINT_PACK32: u32 = 68;
+const VK_FMT_A2B10G10R10_SINT_PACK32: u32 = 69;
 const INLINE_CLEAR_TOPOLOGY: u32 = 0x7FFF_0001;
 const VK_FMT_R16_UNORM: u32 = 70;
 const VK_FMT_R16_SNORM: u32 = 71;
+const VK_FMT_R16_USCALED: u32 = 72;
+const VK_FMT_R16_SSCALED: u32 = 73;
+const VK_FMT_R16_UINT: u32 = 74;
+const VK_FMT_R16_SINT: u32 = 75;
 const VK_FMT_R16_SFLOAT: u32 = 76;
 const VK_FMT_R16G16_UNORM: u32 = 77;
 const VK_FMT_R16G16_SNORM: u32 = 78;
+const VK_FMT_R16G16_USCALED: u32 = 79;
+const VK_FMT_R16G16_SSCALED: u32 = 80;
+const VK_FMT_R16G16_UINT: u32 = 81;
+const VK_FMT_R16G16_SINT: u32 = 82;
 const VK_FMT_R16G16_SFLOAT: u32 = 83;
+const VK_FMT_R16G16B16_UNORM: u32 = 84;
+const VK_FMT_R16G16B16_SNORM: u32 = 85;
+const VK_FMT_R16G16B16_USCALED: u32 = 86;
+const VK_FMT_R16G16B16_SSCALED: u32 = 87;
+const VK_FMT_R16G16B16_UINT: u32 = 88;
+const VK_FMT_R16G16B16_SINT: u32 = 89;
+const VK_FMT_R16G16B16_SFLOAT: u32 = 90;
 const VK_FMT_R16G16B16A16_UNORM: u32 = 91;
 const VK_FMT_R16G16B16A16_SNORM: u32 = 92;
+const VK_FMT_R16G16B16A16_USCALED: u32 = 93;
+const VK_FMT_R16G16B16A16_SSCALED: u32 = 94;
+const VK_FMT_R16G16B16A16_UINT: u32 = 95;
+const VK_FMT_R16G16B16A16_SINT: u32 = 96;
 const VK_FMT_R16G16B16A16_SFLOAT: u32 = 97;
 const VK_FMT_R32_UINT: u32 = 98;
 const VK_FMT_R32_SINT: u32 = 99;
@@ -61,6 +104,8 @@ const VK_FMT_R32_SFLOAT: u32 = 100;
 const VK_FMT_R32G32_UINT: u32 = 101;
 const VK_FMT_R32G32_SINT: u32 = 102;
 const VK_FMT_R32G32_SFLOAT: u32 = 103;
+const VK_FMT_R32G32B32_UINT: u32 = 104;
+const VK_FMT_R32G32B32_SINT: u32 = 105;
 const VK_FMT_R32G32B32_SFLOAT: u32 = 106;
 const VK_FMT_R32G32B32A32_UINT: u32 = 107;
 const VK_FMT_R32G32B32A32_SINT: u32 = 108;
@@ -605,30 +650,6 @@ fn copy_uv_shader() -> io::Result<&'static Program> {
     }
     let program = link(&vs, &fs).map_err(io::Error::other)?;
     Ok(COPY_UV.get_or_init(|| program))
-}
-
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let mant = u32::from(bits & 0x3ff);
-    let out = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut m = mant;
-            let mut e = 127i32 - 14;
-            while (m & 0x400) == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
-        }
-    } else if exp == 31 {
-        sign | (0xff << 23) | (mant << 13)
-    } else {
-        sign | ((exp + (127 - 15)) << 23) | (mant << 13)
-    };
-    f32::from_bits(out)
 }
 
 fn levels_for(size: [u32; 2]) -> u32 {
@@ -1270,149 +1291,108 @@ fn resolve_draw_texture(
     Ok(Some(combined))
 }
 
-fn attr_size(fmt: u32) -> io::Result<usize> {
-    Ok(match fmt {
-        VK_FMT_R8_UNORM | VK_FMT_R8_SNORM => 1,
-        VK_FMT_R8G8_UNORM | VK_FMT_R8G8_SNORM | VK_FMT_R16_UNORM | VK_FMT_R16_SNORM
-        | VK_FMT_R16_SFLOAT => 2,
-        VK_FMT_R8G8B8A8_UNORM
-        | VK_FMT_R8G8B8A8_SNORM
-        | VK_FMT_R16G16_UNORM
-        | VK_FMT_R16G16_SNORM
-        | VK_FMT_R16G16_SFLOAT
-        | VK_FMT_R32_UINT
-        | VK_FMT_R32_SINT
-        | VK_FMT_R32_SFLOAT => 4,
-        VK_FMT_R16G16B16A16_UNORM
-        | VK_FMT_R16G16B16A16_SNORM
-        | VK_FMT_R16G16B16A16_SFLOAT
-        | VK_FMT_R32G32_UINT
-        | VK_FMT_R32G32_SINT
-        | VK_FMT_R32G32_SFLOAT => 8,
-        VK_FMT_R32G32B32_SFLOAT => 12,
-        VK_FMT_R32G32B32A32_UINT | VK_FMT_R32G32B32A32_SINT | VK_FMT_R32G32B32A32_SFLOAT => 16,
-        _ => return Err(io::Error::from(io::ErrorKind::Unsupported)),
+fn vk_attr_to_raw_fmt(fmt: u32, is_int: bool) -> Option<g31_linux::RawAttrFmt> {
+    use g31_linux::RawAttrFmt as F;
+    Some(if is_int {
+        match fmt {
+            VK_FMT_R8_UINT => F::U8I1,
+            VK_FMT_R8G8_UINT => F::U8I2,
+            VK_FMT_R8G8B8_UINT => F::U8I3,
+            VK_FMT_R8G8B8A8_UINT => F::U8I4,
+            VK_FMT_R8_SINT => F::I8I1,
+            VK_FMT_R8G8_SINT => F::I8I2,
+            VK_FMT_R8G8B8_SINT => F::I8I3,
+            VK_FMT_R8G8B8A8_SINT => F::I8I4,
+            VK_FMT_R16_UINT => F::U16I1,
+            VK_FMT_R16G16_UINT => F::U16I2,
+            VK_FMT_R16G16B16_UINT => F::U16I3,
+            VK_FMT_R16G16B16A16_UINT => F::U16I4,
+            VK_FMT_R16_SINT => F::I16I1,
+            VK_FMT_R16G16_SINT => F::I16I2,
+            VK_FMT_R16G16B16_SINT => F::I16I3,
+            VK_FMT_R16G16B16A16_SINT => F::I16I4,
+            VK_FMT_R32_UINT => F::U32I1,
+            VK_FMT_R32G32_UINT => F::U32I2,
+            VK_FMT_R32G32B32_UINT => F::U32I3,
+            VK_FMT_R32G32B32A32_UINT => F::U32I4,
+            VK_FMT_R32_SINT => F::I32I1,
+            VK_FMT_R32G32_SINT => F::I32I2,
+            VK_FMT_R32G32B32_SINT => F::I32I3,
+            VK_FMT_R32G32B32A32_SINT => F::I32I4,
+            VK_FMT_A2B10G10R10_UINT_PACK32 => F::Rgb10A2Uint,
+            VK_FMT_A2B10G10R10_SINT_PACK32 => F::Rgb10A2Sint,
+            _ => return None,
+        }
+    } else {
+        match fmt {
+            VK_FMT_R32_SFLOAT => F::F32_1,
+            VK_FMT_R32G32_SFLOAT => F::F32_2,
+            VK_FMT_R32G32B32_SFLOAT => F::F32_3,
+            VK_FMT_R32G32B32A32_SFLOAT => F::F32_4,
+            VK_FMT_R16_SFLOAT => F::F16_1,
+            VK_FMT_R16G16_SFLOAT => F::F16_2,
+            VK_FMT_R16G16B16_SFLOAT => F::F16_3,
+            VK_FMT_R16G16B16A16_SFLOAT => F::F16_4,
+            VK_FMT_R8_UNORM => F::U8N1,
+            VK_FMT_R8G8_UNORM => F::U8N2,
+            VK_FMT_R8G8B8_UNORM => F::U8N3,
+            VK_FMT_R8G8B8A8_UNORM => F::U8N4,
+            VK_FMT_R8_SNORM => F::I8N1,
+            VK_FMT_R8G8_SNORM => F::I8N2,
+            VK_FMT_R8G8B8_SNORM => F::I8N3,
+            VK_FMT_R8G8B8A8_SNORM => F::I8N4,
+            VK_FMT_R8_USCALED => F::U8S1,
+            VK_FMT_R8G8_USCALED => F::U8S2,
+            VK_FMT_R8G8B8_USCALED => F::U8S3,
+            VK_FMT_R8G8B8A8_USCALED => F::U8S4,
+            VK_FMT_R8_SSCALED => F::I8S1,
+            VK_FMT_R8G8_SSCALED => F::I8S2,
+            VK_FMT_R8G8B8_SSCALED => F::I8S3,
+            VK_FMT_R8G8B8A8_SSCALED => F::I8S4,
+            VK_FMT_R16_UNORM => F::U16N1,
+            VK_FMT_R16G16_UNORM => F::U16N2,
+            VK_FMT_R16G16B16_UNORM => F::U16N3,
+            VK_FMT_R16G16B16A16_UNORM => F::U16N4,
+            VK_FMT_R16_SNORM => F::I16N1,
+            VK_FMT_R16G16_SNORM => F::I16N2,
+            VK_FMT_R16G16B16_SNORM => F::I16N3,
+            VK_FMT_R16G16B16A16_SNORM => F::I16N4,
+            VK_FMT_R16_USCALED => F::U16S1,
+            VK_FMT_R16G16_USCALED => F::U16S2,
+            VK_FMT_R16G16B16_USCALED => F::U16S3,
+            VK_FMT_R16G16B16A16_USCALED => F::U16S4,
+            VK_FMT_R16_SSCALED => F::I16S1,
+            VK_FMT_R16G16_SSCALED => F::I16S2,
+            VK_FMT_R16G16B16_SSCALED => F::I16S3,
+            VK_FMT_R16G16B16A16_SSCALED => F::I16S4,
+            VK_FMT_A2B10G10R10_UNORM_PACK32 => F::Rgb10A2Unorm,
+            VK_FMT_A2B10G10R10_SNORM_PACK32 => F::Rgb10A2Snorm,
+            VK_FMT_A2B10G10R10_USCALED_PACK32 => F::Rgb10A2Uscaled,
+            VK_FMT_A2B10G10R10_SSCALED_PACK32 => F::Rgb10A2Sscaled,
+            _ => return None,
+        }
     })
+}
+
+fn attr_size(fmt: u32) -> io::Result<usize> {
+    vk_attr_to_raw_fmt(fmt, false)
+        .or_else(|| vk_attr_to_raw_fmt(fmt, true))
+        .map(|f| f.hw().1)
+        .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))
 }
 
 #[inline]
 fn decode_attr_bytes(fmt: u32, src: &[u8], is_int: bool) -> [u8; 16] {
-    let mut out = if is_int {
-        let mut b = [0u8; 16];
-        b[12..16].copy_from_slice(&1u32.to_le_bytes());
-        b
+    let words = if let Some(raw_fmt) = vk_attr_to_raw_fmt(fmt, is_int) {
+        g31_linux::decode_raw_attr_bits(raw_fmt, src)
+    } else if is_int {
+        [0, 0, 0, 1u32.to_le()]
     } else {
-        let mut b = [0u8; 16];
-        b[12..16].copy_from_slice(&1.0f32.to_le_bytes());
-        b
+        [0, 0, 0, 1.0f32.to_bits().to_le()]
     };
-    let put_f = |o: &mut [u8; 16], lane: usize, v: f32| {
-        o[lane * 4..lane * 4 + 4].copy_from_slice(&v.to_le_bytes());
-    };
-    match fmt {
-        VK_FMT_R32_SFLOAT | VK_FMT_R32_UINT | VK_FMT_R32_SINT => {
-            out[0..4].copy_from_slice(&src[0..4]);
-        }
-        VK_FMT_R32G32_SFLOAT | VK_FMT_R32G32_UINT | VK_FMT_R32G32_SINT => {
-            out[0..8].copy_from_slice(&src[0..8]);
-        }
-        VK_FMT_R32G32B32_SFLOAT => {
-            out[0..12].copy_from_slice(&src[0..12]);
-        }
-        VK_FMT_R32G32B32A32_SFLOAT | VK_FMT_R32G32B32A32_UINT | VK_FMT_R32G32B32A32_SINT => {
-            out[0..16].copy_from_slice(&src[0..16]);
-        }
-        VK_FMT_R16_SFLOAT => {
-            put_f(
-                &mut out,
-                0,
-                f16_to_f32(u16::from_le_bytes([src[0], src[1]])),
-            );
-        }
-        VK_FMT_R16G16_SFLOAT => {
-            put_f(
-                &mut out,
-                0,
-                f16_to_f32(u16::from_le_bytes([src[0], src[1]])),
-            );
-            put_f(
-                &mut out,
-                1,
-                f16_to_f32(u16::from_le_bytes([src[2], src[3]])),
-            );
-        }
-        VK_FMT_R16G16B16A16_SFLOAT => {
-            for i in 0..4 {
-                put_f(
-                    &mut out,
-                    i,
-                    f16_to_f32(u16::from_le_bytes([src[i * 2], src[i * 2 + 1]])),
-                );
-            }
-        }
-        VK_FMT_R8_UNORM => {
-            put_f(&mut out, 0, f32::from(src[0]) / 255.0);
-        }
-        VK_FMT_R8_SNORM => {
-            put_f(&mut out, 0, (f32::from(src[0] as i8) / 127.0).max(-1.0));
-        }
-        VK_FMT_R8G8_UNORM => {
-            put_f(&mut out, 0, f32::from(src[0]) / 255.0);
-            put_f(&mut out, 1, f32::from(src[1]) / 255.0);
-        }
-        VK_FMT_R8G8_SNORM => {
-            put_f(&mut out, 0, (f32::from(src[0] as i8) / 127.0).max(-1.0));
-            put_f(&mut out, 1, (f32::from(src[1] as i8) / 127.0).max(-1.0));
-        }
-        VK_FMT_R8G8B8A8_UNORM => {
-            for (i, &byte) in src.iter().take(4).enumerate() {
-                put_f(&mut out, i, f32::from(byte) / 255.0);
-            }
-        }
-        VK_FMT_R8G8B8A8_SNORM => {
-            for (i, &byte) in src.iter().take(4).enumerate() {
-                put_f(&mut out, i, (f32::from(byte as i8) / 127.0).max(-1.0));
-            }
-        }
-        VK_FMT_R16_UNORM => {
-            put_f(
-                &mut out,
-                0,
-                f32::from(u16::from_le_bytes([src[0], src[1]])) / 65535.0,
-            );
-        }
-        VK_FMT_R16_SNORM => {
-            put_f(
-                &mut out,
-                0,
-                (f32::from(i16::from_le_bytes([src[0], src[1]])) / 32767.0).max(-1.0),
-            );
-        }
-        VK_FMT_R16G16_UNORM => {
-            for i in 0..2 {
-                let v = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
-                put_f(&mut out, i, f32::from(v) / 65535.0);
-            }
-        }
-        VK_FMT_R16G16_SNORM => {
-            for i in 0..2 {
-                let v = i16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
-                put_f(&mut out, i, (f32::from(v) / 32767.0).max(-1.0));
-            }
-        }
-        VK_FMT_R16G16B16A16_UNORM => {
-            for i in 0..4 {
-                let v = u16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
-                put_f(&mut out, i, f32::from(v) / 65535.0);
-            }
-        }
-        VK_FMT_R16G16B16A16_SNORM => {
-            for i in 0..4 {
-                let v = i16::from_le_bytes([src[i * 2], src[i * 2 + 1]]);
-                put_f(&mut out, i, (f32::from(v) / 32767.0).max(-1.0));
-            }
-        }
-        _ => {}
+    let mut out = [0u8; 16];
+    for (i, w) in words.into_iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&w.to_le_bytes());
     }
     out
 }
@@ -1991,19 +1971,32 @@ fn direct_mesh(
     prog: &VkProgram,
     draw: &abi::DrawDesc,
 ) -> io::Result<Option<Arc<GeneralMesh>>> {
-    use g31_linux::{DirectBuf, RawAttrFmt, RawAttrSpec};
+    use g31_linux::{DirectBuf, IndexType, MAX_DIRECT_BUFFERS, RawAttrFmt, RawAttrSpec};
     let n_attrs = prog.inner.inputs.len();
     let indexed = !draw.ib_bo.is_null();
+    let instances = draw.instances as usize;
+    let index_type = if indexed {
+        let Some(ity) = IndexType::from_byte_width(draw.index_width as usize) else {
+            return Ok(None);
+        };
+        if ity == IndexType::None
+            || !draw.ib_bo.cast::<Buffer>().is_aligned()
+            || draw.vertex_offset < 0
+        {
+            return Ok(None);
+        }
+        ity
+    } else {
+        if draw.index_width != 0 {
+            return Ok(None);
+        }
+        IndexType::None
+    };
     if draw.topology != 3
-        || draw.instances != 1
+        || instances == 0
         || draw.primitive_restart != 0
         || !prog.inner.program.is_general()
         || !(1..=8).contains(&n_attrs)
-        || (indexed
-            && (draw.index_width != 2
-                || !draw.ib_bo.cast::<Buffer>().is_aligned()
-                || draw.vertex_offset < 0))
-        || (!indexed && draw.index_width != 0)
     {
         return Ok(None);
     }
@@ -2016,7 +2009,8 @@ fn direct_mesh(
         stride: 0,
     }; 8];
     let mut ends = [0usize; 8];
-    let mut bindings = [0usize; 3];
+    let mut bindings = [0usize; MAX_DIRECT_BUFFERS];
+    let mut divisors = [0u32; MAX_DIRECT_BUFFERS];
     let mut n_bufs = 0usize;
     for (slot, &(loc, _, _, is_int)) in prog.inner.inputs.iter().enumerate() {
         let Some(attr) = draw.attrs[..attr_count].iter().find(|a| a.location == loc) else {
@@ -2026,23 +2020,20 @@ fn direct_mesh(
             return Ok(None);
         };
         let vb = &draw.vbs[vb_idx];
-        let fmt = match attr.format {
-            VK_FMT_R32_SFLOAT => RawAttrFmt::F32_1,
-            VK_FMT_R32G32_SFLOAT => RawAttrFmt::F32_2,
-            VK_FMT_R32G32B32_SFLOAT => RawAttrFmt::F32_3,
-            VK_FMT_R32G32B32A32_SFLOAT => RawAttrFmt::F32_4,
-            VK_FMT_R8G8B8A8_UNORM => RawAttrFmt::U8N4,
-            VK_FMT_R8G8B8A8_SNORM => RawAttrFmt::I8N4,
-            _ => return Ok(None),
+        let Some(fmt) = vk_attr_to_raw_fmt(attr.format, is_int) else {
+            return Ok(None);
         };
-        let end = attr.offset as usize + attr_size(attr.format)?;
+        let (hw, elem_bytes) = fmt.hw();
+        let align = hw.comp_align() as u32;
+        let end = attr.offset as usize + elem_bytes;
+        let div = if vb.rate == 0 { 0 } else { vb.divisor.max(1) };
         if is_int
-            || vb.rate != 0
+            || (div > 0 && instances == 1)
+            || (div > 1 && draw.first_instance != 0)
             || vb.bo.is_null()
             || !vb.bo.cast::<Buffer>().is_aligned()
             || vb.stride == 0
-            || !vb.stride.is_multiple_of(4)
-            || !attr.offset.is_multiple_of(4)
+            || !attr.offset.is_multiple_of(align)
             || end > vb.stride as usize
         {
             return Ok(None);
@@ -2051,6 +2042,7 @@ fn direct_mesh(
             Some(b) => b,
             None if n_bufs < bindings.len() => {
                 bindings[n_bufs] = vb_idx;
+                divisors[n_bufs] = div;
                 n_bufs += 1;
                 n_bufs - 1
             }
@@ -2065,7 +2057,7 @@ fn direct_mesh(
         ends[slot] = end;
     }
 
-    let mut bos: [Option<Buffer>; 4] = [None, None, None, None];
+    let mut bos: [Option<Buffer>; 8] = Default::default();
     let mut n_bos = 0usize;
     let mut intern_bo = |bo: &Buffer| -> Option<u8> {
         let h = bo.handle();
@@ -2075,7 +2067,7 @@ fn direct_mesh(
         {
             return Some(pos as u8);
         }
-        if n_bos >= 4 {
+        if n_bos >= 8 {
             return None;
         }
         let pos = n_bos;
@@ -2088,23 +2080,54 @@ fn direct_mesh(
         // SAFETY: the caller keeps every bound BO live during submission.
         let ib_bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
         let count = draw.count as usize / 3 * 3;
-        let start = draw.ib_offset + u64::from(draw.first) * 2;
-        let ib_end = start + count as u64 * 2;
-        if count == 0 || !start.is_multiple_of(2) || ib_end > draw.ib_end || ib_end > ib_bo.size() {
+        let iw = index_type.byte_width() as u64;
+        let start = draw.ib_offset + u64::from(draw.first) * iw;
+        let ib_end = start + count as u64 * iw;
+        if count == 0
+            || (iw > 1 && !start.is_multiple_of(iw))
+            || ib_end > draw.ib_end
+            || ib_end > ib_bo.size()
+        {
             return Ok(None);
         }
-        let ib = InlineBuf::read_from(ib_bo, start, count * 2, st)?;
-        let words = ib.as_slice().as_chunks::<2>().0;
-        let (mut lo, mut hi) = (u16::MAX, 0u16);
-        for &w in words {
-            let v = u16::from_le_bytes(w);
-            lo = lo.min(v);
-            hi = hi.max(v);
-        }
-        // Shade `0..=hi` from each buffer's base vertex. A large unused prefix
-        // is cheaper to compact on the CPU path.
-        let vertices = (usize::from(hi) + 1).max(3);
-        if vertices > usize::from(u16::MAX) || usize::from(lo) * 2 > vertices {
+        let ib = InlineBuf::read_from(ib_bo, start, count * iw as usize, st)?;
+        let (lo, hi) = match index_type {
+            IndexType::U8 => {
+                let (mut lo, mut hi) = (u8::MAX, 0u8);
+                for &v in ib.as_slice() {
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (usize::from(lo), usize::from(hi))
+            }
+            IndexType::U16 => {
+                let (mut lo, mut hi) = (u16::MAX, 0u16);
+                for &w in ib.as_slice().as_chunks::<2>().0 {
+                    let v = u16::from_le_bytes(w);
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (usize::from(lo), usize::from(hi))
+            }
+            IndexType::U32 => {
+                let (mut lo, mut hi) = (u32::MAX, 0u32);
+                for &w in ib.as_slice().as_chunks::<4>().0 {
+                    let v = u32::from_le_bytes(w);
+                    lo = lo.min(v);
+                    hi = hi.max(v);
+                }
+                (lo as usize, hi as usize)
+            }
+            IndexType::None => return Ok(None),
+        };
+        let max_v = match index_type {
+            IndexType::U8 => usize::from(u8::MAX) + 1,
+            IndexType::U16 => usize::from(u16::MAX),
+            IndexType::U32 => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
+            IndexType::None => return Ok(None),
+        };
+        let vertices = hi.saturating_add(1).max(3);
+        if vertices > max_v || lo.saturating_mul(2) > vertices {
             return Ok(None);
         }
         let Some(ib_slot) = intern_bo(ib_bo) else {
@@ -2113,11 +2136,11 @@ fn direct_mesh(
         (
             vertices,
             draw.vertex_offset as u64,
-            Some((ib_slot, start, count)),
+            Some((ib_slot, start, count, index_type)),
         )
     } else {
         let vertices = draw.count as usize / 3 * 3;
-        if vertices < 3 || vertices > usize::from(u16::MAX) {
+        if !(3..=6 * g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&vertices) {
             return Ok(None);
         }
         (vertices, u64::from(draw.first), None)
@@ -2130,7 +2153,7 @@ fn direct_mesh(
             stride: 0,
             bytes: 0,
         },
-    ); 3];
+    ); MAX_DIRECT_BUFFERS];
     for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
         let vb = &draw.vbs[vb_idx];
         // SAFETY: validated aligned non-null BO above.
@@ -2141,13 +2164,22 @@ fn direct_mesh(
             .map(|s| ends[s])
             .max()
             .unwrap_or(0) as u64;
-        let Some(offset) = base_vertex
+        let div = divisors[b];
+        let (elem_first, elem_count) = if div == 0 {
+            (base_vertex, vertices as u64)
+        } else {
+            (
+                u64::from(draw.first_instance) / u64::from(div),
+                ((instances - 1) / div as usize) as u64 + 1,
+            )
+        };
+        let Some(offset) = elem_first
             .checked_mul(stride)
             .and_then(|o| o.checked_add(vb.offset))
         else {
             return Ok(None);
         };
-        let need = (vertices as u64 - 1) * stride + max_end;
+        let need = (elem_count - 1) * stride + max_end;
         if offset
             .checked_add(need)
             .is_none_or(|e| e > vb.end || e > vb_bo.size())
@@ -2168,15 +2200,17 @@ fn direct_mesh(
         );
     }
 
-    match GeneralMesh::new_direct_dedup(
+    match GeneralMesh::new_direct_dedup_ext(
         device,
         bos,
         n_bos,
         index_arg,
         buf_slots,
+        divisors,
         n_bufs,
         &specs[..n_attrs],
         vertices,
+        instances,
         None,
     ) {
         Ok(mesh) => Ok(Some(Arc::new(mesh))),
@@ -2315,23 +2349,51 @@ fn build_or_get_mesh(
         None
     };
 
-    let Some((tris, min_v, max_v)) =
+    let Some((raw_tris, min_v, max_v)) =
         MeshIndices::capture(draw, ib_data.as_ref().map(InlineBuf::as_slice))?
     else {
         return Ok(None);
     };
     let span_v = (max_v - min_v) as usize;
     let unrebased = n_attrs == 0;
-    if unrebased {
+    let (tris, sparse_unique): (MeshIndices<'_>, Option<Vec<u32>>) = if unrebased {
         if usize::from(u16::MAX) <= max_v as usize {
             return Ok(None);
         }
+        (raw_tris, None)
     } else if usize::from(u16::MAX) <= span_v {
-        // Fallback to non-indexed expansion when vertex index span exceeds u16::MAX.
-        return Ok(None);
-    }
+        // Compact sparse `u32` (or wide `u16`) indices into `0..distinct` so
+        // draws referencing e.g. `0..256` and `65536..65792` run on the fast
+        // hardware `GeneralMesh` path (preserving `r62` `gl_InstanceIndex`)
+        // instead of falling back to CPU `expand_draw_tris`.
+        let mut map: std::collections::HashMap<u32, u32> =
+            std::collections::HashMap::with_capacity(raw_tris.len().min(4096));
+        let mut unique: Vec<u32> = Vec::new();
+        let mut remapped: Vec<u32> = Vec::with_capacity(raw_tris.len());
+        for i in 0..raw_tris.len() {
+            let vi = raw_tris.relative(i) as u32 + min_v;
+            let slot = match map.entry(vi) {
+                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    if unique.len() >= usize::from(u16::MAX) {
+                        return Ok(None);
+                    }
+                    let id = unique.len() as u32;
+                    unique.push(vi);
+                    e.insert(id);
+                    id
+                }
+            };
+            remapped.push(slot);
+        }
+        (MeshIndices::Assembled(remapped, 0), Some(unique))
+    } else {
+        (raw_tris, None)
+    };
     let count_v = if unrebased {
         max_v as usize + 1
+    } else if let Some(u) = &sparse_unique {
+        u.len()
     } else {
         span_v + 1
     };
@@ -2355,7 +2417,27 @@ fn build_or_get_mesh(
         slot_bind.push((vb_idx, attr, is_int));
     }
 
-    // Read needed contiguous slice of each referenced VB (`min_v..=max_v`).
+    // Coalesce sparse vertex IDs into contiguous runs once (if remapped).
+    let sparse_runs: Vec<(u32, u32)> = if let Some(unique) = &sparse_unique {
+        let mut sorted = unique.clone();
+        sorted.sort_unstable();
+        let mut runs: Vec<(u32, u32)> = Vec::new();
+        for id in sorted {
+            if let Some(last) = runs.last_mut()
+                && id <= last.1.saturating_add(16)
+            {
+                last.1 = last.1.max(id.saturating_add(1));
+            } else {
+                runs.push((id, id.saturating_add(1)));
+            }
+        }
+        runs
+    } else {
+        Vec::new()
+    };
+
+    // Read needed slice of each referenced VB (`min_v..=max_v`, or gathered
+    // densely in `unique` order when sparse `u32` indices were remapped).
     let mut vb_data: [Option<(u64, InlineBuf)>; abi::MAX_VERTEX_BINDINGS] =
         std::array::from_fn(|_| None);
     for &(vb_idx, attr, _) in &slot_bind {
@@ -2367,6 +2449,65 @@ fn build_or_get_mesh(
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
         let bo = unsafe { &*vb.bo.cast::<Buffer>() };
+        let asz = attr_size(attr.format)? as u64;
+        // Find widest attr end on this VB.
+        let mut max_attr_end = u64::from(attr.offset) + asz;
+        for &(vi2, a2, _) in &slot_bind {
+            if vi2 == vb_idx {
+                max_attr_end =
+                    max_attr_end.max(u64::from(a2.offset) + attr_size(a2.format)? as u64);
+            }
+        }
+        if vb.rate != 1
+            && let Some(unique) = &sparse_unique
+        {
+            let stride = vb.stride as usize;
+            let stride_u64 = u64::from(vb.stride);
+            let mut run_bufs: Vec<(u32, u32, InlineBuf)> = Vec::with_capacity(sparse_runs.len());
+            for &(lo, hi) in &sparse_runs {
+                let byte_start = u64::from(lo) * stride_u64;
+                let byte_end = u64::from(hi - 1) * stride_u64 + max_attr_end;
+                let len = (byte_end - byte_start) as usize;
+                let abs_start = vb.offset + byte_start;
+                if abs_start + len as u64 > vb.end || abs_start + len as u64 > bo.size() {
+                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                }
+                let rbuf = InlineBuf::read_from(bo, abs_start, len, st)?;
+                if cacheable {
+                    total_snap += len;
+                    if total_snap <= MAX_MESH_SNAPSHOT_BYTES {
+                        spans.push((0, vb_idx as u8, abs_start, rbuf.as_slice().to_vec()));
+                    } else {
+                        cacheable = false;
+                        spans.clear();
+                    }
+                }
+                run_bufs.push((lo, hi, rbuf));
+            }
+            let copy_w = max_attr_end as usize;
+            let rec_stride = stride.max(copy_w);
+            let mut packed = vec![0u8; unique.len() * rec_stride];
+            for (dst_i, &vi) in unique.iter().enumerate() {
+                let ri = run_bufs
+                    .binary_search_by(|&(lo, hi, _)| {
+                        if hi <= vi {
+                            std::cmp::Ordering::Less
+                        } else if lo > vi {
+                            std::cmp::Ordering::Greater
+                        } else {
+                            std::cmp::Ordering::Equal
+                        }
+                    })
+                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
+                let (lo, _, ref rbuf) = run_bufs[ri];
+                let src_off = (vi - lo) as usize * stride;
+                let dst_off = dst_i * rec_stride;
+                packed[dst_off..dst_off + copy_w]
+                    .copy_from_slice(&rbuf.as_slice()[src_off..src_off + copy_w]);
+            }
+            vb_data[vb_idx] = Some((0, InlineBuf::Heap(packed)));
+            continue;
+        }
         let max_elem = if vb.rate == 1 {
             let div = vb.divisor.max(1);
             (draw.first_instance + draw.instances - 1) / div
@@ -2379,15 +2520,6 @@ fn build_or_get_mesh(
         } else {
             min_v
         };
-        let asz = attr_size(attr.format)? as u64;
-        // Find widest attr end on this VB.
-        let mut max_attr_end = u64::from(attr.offset) + asz;
-        for &(vi2, a2, _) in &slot_bind {
-            if vi2 == vb_idx {
-                max_attr_end =
-                    max_attr_end.max(u64::from(a2.offset) + attr_size(a2.format)? as u64);
-            }
-        }
         let byte_start = u64::from(min_elem) * u64::from(vb.stride);
         let byte_end = u64::from(max_elem) * u64::from(vb.stride) + max_attr_end;
         let len = (byte_end - byte_start) as usize;
@@ -2410,10 +2542,16 @@ fn build_or_get_mesh(
     let indices_len = tris.len();
     // Fast compact hardware-format `RawMesh` path: skip CPU float unpacking for
     // single-instance draws whose attributes map directly to native Bifrost v7
-    // hardware attribute formats (`F32_1..4`, `RGBA8_UNORM`, `RGBA8_SNORM`).
-    // Only a pair of triangles needs decoded vertices for the fullscreen proof.
+    // hardware attribute formats. Only a pair of triangles needs decoded
+    // vertices for the fullscreen proof.
     let need_pair = first_load && indices_len == 6;
-    if n_attrs > 0 && instances == 1 && !need_pair && count_v >= 3 && n_attrs <= 8 {
+    if sparse_unique.is_none()
+        && n_attrs > 0
+        && instances == 1
+        && !need_pair
+        && count_v >= 3
+        && n_attrs <= 8
+    {
         use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
         let mut raw_ok = true;
         let mut raw_attrs = [RawAttrSpec {
@@ -2429,15 +2567,7 @@ fn build_or_get_mesh(
             let fmt = if is_int || vb.rate != 0 {
                 None
             } else {
-                match attr.format {
-                    VK_FMT_R32_SFLOAT => Some(RawAttrFmt::F32_1),
-                    VK_FMT_R32G32_SFLOAT => Some(RawAttrFmt::F32_2),
-                    VK_FMT_R32G32B32_SFLOAT => Some(RawAttrFmt::F32_3),
-                    VK_FMT_R32G32B32A32_SFLOAT => Some(RawAttrFmt::F32_4),
-                    VK_FMT_R8G8B8A8_UNORM => Some(RawAttrFmt::U8N4),
-                    VK_FMT_R8G8B8A8_SNORM => Some(RawAttrFmt::I8N4),
-                    _ => None,
-                }
+                vk_attr_to_raw_fmt(attr.format, false)
             };
             let Some(fmt) = fmt else {
                 raw_ok = false;
@@ -2576,8 +2706,27 @@ fn build_or_get_mesh(
             }
             v_slot += 1;
         } else {
+            let src_stride = if sparse_unique.is_some() {
+                stride.max(
+                    (0..n_attrs)
+                        .filter(|&s| slot_bind[s].0 == vb_idx)
+                        .map(|s| {
+                            slot_bind[s].1.offset as usize
+                                + attr_size(slot_bind[s].1.format).unwrap_or(0)
+                        })
+                        .max()
+                        .unwrap_or(stride),
+                )
+            } else {
+                stride
+            };
+            let base_v = if sparse_unique.is_some() {
+                0
+            } else {
+                min_v as usize
+            };
             for v in 0..count_v {
-                let rel = (min_v as usize + v) * stride + aoff - *base_rel as usize;
+                let rel = (base_v + v) * src_stride + aoff - *base_rel as usize;
                 let packed = decode_attr_bytes(attr.format, &buf[rel..], is_int);
                 let dst = v * v_stride + v_slot * 16;
                 staged[dst..dst + 16].copy_from_slice(&packed);
@@ -5603,5 +5752,48 @@ mod texture_tests {
         };
         assert!(d0 != d1);
         assert_ne!(direct_mesh_key_hash(&d0), direct_mesh_key_hash(&d1));
+    }
+
+    #[test]
+    fn vk_attr_matrix_covers_sfloat_sscaled_unorm_and_packed_formats() {
+        use g31_linux::RawAttrFmt as F;
+        assert_eq!(
+            vk_attr_to_raw_fmt(VK_FMT_R16G16B16A16_SFLOAT, false),
+            Some(F::F16_4)
+        );
+        assert_eq!(
+            vk_attr_to_raw_fmt(VK_FMT_R16G16B16A16_SSCALED, false),
+            Some(F::I16S4)
+        );
+        assert_eq!(vk_attr_to_raw_fmt(VK_FMT_R8G8_UNORM, false), Some(F::U8N2));
+        assert_eq!(
+            vk_attr_to_raw_fmt(VK_FMT_R8G8B8_USCALED, false),
+            Some(F::U8S3)
+        );
+        assert_eq!(
+            vk_attr_to_raw_fmt(VK_FMT_A2B10G10R10_UNORM_PACK32, false),
+            Some(F::Rgb10A2Unorm)
+        );
+        assert_eq!(
+            vk_attr_to_raw_fmt(VK_FMT_A2B10G10R10_UINT_PACK32, true),
+            Some(F::Rgb10A2Uint)
+        );
+        assert_eq!(attr_size(VK_FMT_R16G16B16A16_SSCALED).unwrap(), 8);
+        assert_eq!(attr_size(VK_FMT_R8G8B8_UNORM).unwrap(), 3);
+        assert_eq!(attr_size(VK_FMT_R16G16B16_SFLOAT).unwrap(), 6);
+
+        let sscaled = [-10i16, 20, -30, 40]
+            .into_iter()
+            .flat_map(i16::to_le_bytes)
+            .collect::<Vec<_>>();
+        let decoded = decode_attr_bytes(VK_FMT_R16G16B16A16_SSCALED, &sscaled, false);
+        let vals: [f32; 4] = std::array::from_fn(|i| {
+            f32::from_le_bytes(decoded[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        assert_eq!(vals, [-10.0, 20.0, -30.0, 40.0]);
+        let rg8 = decode_attr_bytes(VK_FMT_R8G8_UNORM, &[0, 255], false);
+        let rg8_f: [f32; 4] =
+            std::array::from_fn(|i| f32::from_le_bytes(rg8[i * 4..i * 4 + 4].try_into().unwrap()));
+        assert_eq!(rg8_f, [0.0, 1.0, 0.0, 1.0]);
     }
 }

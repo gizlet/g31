@@ -13,11 +13,11 @@ pub(super) mod packed;
 pub use fast_pass::PreparedFastSubmit;
 pub use packed::compatible as is_packable_program;
 pub use packed::{
-    DirectBuf, GeneralMesh, IndexedMesh, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES,
-    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt,
-    RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
-    color_preload_program, depth_only_restore_program, depth_restore_program, is_packable_draw,
-    is_packable_draw_state,
+    DirectBuf, GeneralMesh, IndexType, IndexedMesh, ListDraw, ListSubmitOpts, MAX_DIRECT_BUFFERS,
+    MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
+    PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
+    clear_quad_program, color_preload_program, decode_raw_attr_bits, depth_only_restore_program,
+    depth_restore_program, f16_to_f32, is_packable_draw, is_packable_draw_state,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -2435,7 +2435,11 @@ impl<'a> Plan<'a> {
                 }
                 if let Some(m) = cur_mesh {
                     if m.instances > 1 || m.direct.is_some() {
-                        let vd_len = if m.instances > 1 { 192 } else { 64 };
+                        let vd_len = if m.instances > 1 {
+                            192
+                        } else {
+                            m.direct.map_or(64, |d| (usize::from(d.count) + 1) * 16)
+                        };
                         dst_slice[base_off + triangle::VARYING_DATA
                             ..base_off + triangle::VARYING_DATA + vd_len]
                             .copy_from_slice(
@@ -2673,7 +2677,11 @@ impl<'a> Plan<'a> {
                 }
                 if let Some(m) = cur_mesh {
                     if m.instances > 1 || m.direct.is_some() {
-                        let vd_len = if m.instances > 1 { 192 } else { 64 };
+                        let vd_len = if m.instances > 1 {
+                            192
+                        } else {
+                            m.direct.map_or(64, |d| (usize::from(d.count) + 1) * 16)
+                        };
                         dst_slice[base_off + triangle::VARYING_DATA
                             ..base_off + triangle::VARYING_DATA + vd_len]
                             .copy_from_slice(

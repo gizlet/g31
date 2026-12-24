@@ -493,7 +493,11 @@ mod arrays;
 use arrays::Group;
 pub use arrays::{PreparedLists, TriangleArrays};
 mod general;
-pub use general::{DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf};
+pub use general::{
+    DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
+    decode_raw_attr_bits, f16_to_f32,
+};
+pub use triangle::list::{IndexType, MAX_DIRECT_BUFFERS};
 mod heap;
 mod indexed;
 pub(super) mod trace;
@@ -1142,7 +1146,8 @@ pub fn compatible(p: &Program) -> bool {
         && p.clip_distance_mask() == 0
         && (p.flat_mask() == 0 || (p.is_general() && !super::strict_audit()))
         && (!p.may_discard() || (p.is_general() && !super::strict_audit()))
-        && !p.reads_instance_id()
+        && !p.fragment_reads_instance_id()
+        && (!p.reads_instance_id() || p.hw_instance_id())
         && !p.reads_primitive_id()
         && p.flat_integer_attribute().is_none()
         && p.draw_slots() == [None; 3]
@@ -1331,6 +1336,7 @@ fn pack<'a>(
             .flatten()
             .find_map(|&(lp, inp)| (lp == p_ptr).then_some(inp));
         if (cached_inputs.is_none() && !compatible(p))
+            || (p.reads_instance_id() && group.general_mesh().is_none() && state.instance_id != 0)
             || first.texture.is_some() != p.needs_sampled_image()
             || first.texture.is_some_and(|s| {
                 (s.attachment_load && super::strict_audit()) || s.info.texels().is_some()

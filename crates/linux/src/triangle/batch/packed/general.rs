@@ -4,7 +4,9 @@
 //! expansion, repacking and staging copies.
 use super::*;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
-use triangle::list::{AttrFormat, CompactAttrs, DirectInputs, GeneralMeshLayout};
+use triangle::list::{
+    AttrFormat, CompactAttrs, DirectInputs, GeneralMeshLayout, IndexType, MAX_DIRECT_BUFFERS,
+};
 
 pub(in crate::triangle::batch) type MeshHead<'a> =
     ([[f32; 2]; 3], [f32; 3], &'a [[[f32; 4]; 3]; 3]);
@@ -45,17 +47,148 @@ const I8_NORM_BITS: [u32; 256] = {
     table
 };
 
-#[derive(Clone, Copy, Debug)]
+/// Convert an IEEE 754 binary16 bit pattern to `f32` (handling normals, subnormals, inf, NaN).
+#[inline]
+pub fn f16_to_f32(raw: u16) -> f32 {
+    let sign = u32::from(raw & 0x8000) << 16;
+    let exp = (raw >> 10) & 0x1f;
+    let frac = u32::from(raw & 0x03ff);
+    let bits = if exp == 0 {
+        if frac == 0 {
+            sign
+        } else {
+            let mut m = frac;
+            let mut e = 113u32;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (frac << 13)
+    } else {
+        sign | ((u32::from(exp) + 112) << 23) | (frac << 13)
+    };
+    f32::from_bits(bits)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RawAttrFmt {
     F32_1,
     F32_2,
     F32_3,
     F32_4,
+    F16_1,
+    F16_2,
+    F16_3,
+    F16_4,
+    U8N1,
+    U8N2,
     U8N3,
     U8N4,
+    I8N1,
+    I8N2,
     I8N3,
     I8N4,
+    U8S1,
+    U8S2,
+    U8S3,
+    U8S4,
+    I8S1,
+    I8S2,
+    I8S3,
+    I8S4,
+    U16N1,
+    U16N2,
+    U16N3,
+    U16N4,
+    I16N1,
+    I16N2,
+    I16N3,
+    I16N4,
+    U16S1,
+    U16S2,
+    U16S3,
+    U16S4,
+    I16S1,
+    I16S2,
+    I16S3,
+    I16S4,
+    Rgb10A2Unorm,
+    Rgb10A2Snorm,
+    Rgb10A2Uscaled,
+    Rgb10A2Sscaled,
+    Rgb10A2Uint,
+    Rgb10A2Sint,
+    U8I1,
+    U8I2,
+    U8I3,
+    U8I4,
+    I8I1,
+    I8I2,
+    I8I3,
+    I8I4,
+    U16I1,
+    U16I2,
+    U16I3,
+    U16I4,
+    I16I1,
+    I16I2,
+    I16I3,
+    I16I4,
+    U32I1,
+    U32I2,
+    U32I3,
+    U32I4,
+    I32I1,
+    I32I2,
+    I32I3,
+    I32I4,
     Const([u32; 4]),
+}
+
+impl RawAttrFmt {
+    /// Returns `true` for pure integer (`UINT`/`SINT`) vertex attributes that
+    /// should not be converted to float.
+    #[inline]
+    pub const fn is_integer(self) -> bool {
+        matches!(
+            self,
+            Self::U8I1
+                | Self::U8I2
+                | Self::U8I3
+                | Self::U8I4
+                | Self::I8I1
+                | Self::I8I2
+                | Self::I8I3
+                | Self::I8I4
+                | Self::U16I1
+                | Self::U16I2
+                | Self::U16I3
+                | Self::U16I4
+                | Self::I16I1
+                | Self::I16I2
+                | Self::I16I3
+                | Self::I16I4
+                | Self::U32I1
+                | Self::U32I2
+                | Self::U32I3
+                | Self::U32I4
+                | Self::I32I1
+                | Self::I32I2
+                | Self::I32I3
+                | Self::Rgb10A2Uint
+                | Self::Rgb10A2Sint
+                | Self::I32I4
+        )
+    }
+
+    /// Returns `(hw_format, byte_width)`.
+    #[inline]
+    pub const fn hw(self) -> (AttrFormat, usize) {
+        raw_fmt_hw(self)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -152,17 +285,288 @@ pub struct RawMesh {
     pub compact: Option<CompactAttrs>,
 }
 
-fn raw_fmt_hw(fmt: RawAttrFmt) -> (AttrFormat, usize) {
-    match fmt {
-        RawAttrFmt::F32_1 => (AttrFormat::R32F, 4),
-        RawAttrFmt::F32_2 => (AttrFormat::Rg32F, 8),
-        RawAttrFmt::F32_3 => (AttrFormat::Rgb32F, 12),
-        RawAttrFmt::F32_4 | RawAttrFmt::Const(_) => (AttrFormat::Rgba32F, 16),
-        RawAttrFmt::U8N3 => (AttrFormat::Rgb8Unorm, 3),
-        RawAttrFmt::U8N4 => (AttrFormat::Rgba8Unorm, 4),
-        RawAttrFmt::I8N3 => (AttrFormat::Rgb8Snorm, 3),
-        RawAttrFmt::I8N4 => (AttrFormat::Rgba8Snorm, 4),
+const fn raw_fmt_hw(fmt: RawAttrFmt) -> (AttrFormat, usize) {
+    let hw = match fmt {
+        RawAttrFmt::F32_1 => AttrFormat::R32F,
+        RawAttrFmt::F32_2 => AttrFormat::Rg32F,
+        RawAttrFmt::F32_3 => AttrFormat::Rgb32F,
+        RawAttrFmt::F32_4 | RawAttrFmt::Const(_) => AttrFormat::Rgba32F,
+        RawAttrFmt::F16_1 => AttrFormat::R16F,
+        RawAttrFmt::F16_2 => AttrFormat::Rg16F,
+        RawAttrFmt::F16_3 => AttrFormat::Rgb16F,
+        RawAttrFmt::F16_4 => AttrFormat::Rgba16F,
+        RawAttrFmt::U8N1 => AttrFormat::R8Unorm,
+        RawAttrFmt::U8N2 => AttrFormat::Rg8Unorm,
+        RawAttrFmt::U8N3 => AttrFormat::Rgb8Unorm,
+        RawAttrFmt::U8N4 => AttrFormat::Rgba8Unorm,
+        RawAttrFmt::I8N1 => AttrFormat::R8Snorm,
+        RawAttrFmt::I8N2 => AttrFormat::Rg8Snorm,
+        RawAttrFmt::I8N3 => AttrFormat::Rgb8Snorm,
+        RawAttrFmt::I8N4 => AttrFormat::Rgba8Snorm,
+        RawAttrFmt::U8S1 | RawAttrFmt::U8I1 => AttrFormat::R8Uint,
+        RawAttrFmt::U8S2 | RawAttrFmt::U8I2 => AttrFormat::Rg8Uint,
+        RawAttrFmt::U8S3 | RawAttrFmt::U8I3 => AttrFormat::Rgb8Uint,
+        RawAttrFmt::U8S4 | RawAttrFmt::U8I4 => AttrFormat::Rgba8Uint,
+        RawAttrFmt::I8S1 | RawAttrFmt::I8I1 => AttrFormat::R8Sint,
+        RawAttrFmt::I8S2 | RawAttrFmt::I8I2 => AttrFormat::Rg8Sint,
+        RawAttrFmt::I8S3 | RawAttrFmt::I8I3 => AttrFormat::Rgb8Sint,
+        RawAttrFmt::I8S4 | RawAttrFmt::I8I4 => AttrFormat::Rgba8Sint,
+        RawAttrFmt::U16N1 => AttrFormat::R16Unorm,
+        RawAttrFmt::U16N2 => AttrFormat::Rg16Unorm,
+        RawAttrFmt::U16N3 => AttrFormat::Rgb16Unorm,
+        RawAttrFmt::U16N4 => AttrFormat::Rgba16Unorm,
+        RawAttrFmt::I16N1 => AttrFormat::R16Snorm,
+        RawAttrFmt::I16N2 => AttrFormat::Rg16Snorm,
+        RawAttrFmt::I16N3 => AttrFormat::Rgb16Snorm,
+        RawAttrFmt::I16N4 => AttrFormat::Rgba16Snorm,
+        RawAttrFmt::U16S1 | RawAttrFmt::U16I1 => AttrFormat::R16Uint,
+        RawAttrFmt::U16S2 | RawAttrFmt::U16I2 => AttrFormat::Rg16Uint,
+        RawAttrFmt::U16S3 | RawAttrFmt::U16I3 => AttrFormat::Rgb16Uint,
+        RawAttrFmt::U16S4 | RawAttrFmt::U16I4 => AttrFormat::Rgba16Uint,
+        RawAttrFmt::I16S1 | RawAttrFmt::I16I1 => AttrFormat::R16Sint,
+        RawAttrFmt::I16S2 | RawAttrFmt::I16I2 => AttrFormat::Rg16Sint,
+        RawAttrFmt::I16S3 | RawAttrFmt::I16I3 => AttrFormat::Rgb16Sint,
+        RawAttrFmt::I16S4 | RawAttrFmt::I16I4 => AttrFormat::Rgba16Sint,
+        RawAttrFmt::U32I1 => AttrFormat::R32Uint,
+        RawAttrFmt::U32I2 => AttrFormat::Rg32Uint,
+        RawAttrFmt::U32I3 => AttrFormat::Rgb32Uint,
+        RawAttrFmt::U32I4 => AttrFormat::Rgba32Uint,
+        RawAttrFmt::I32I1 => AttrFormat::R32Sint,
+        RawAttrFmt::I32I2 => AttrFormat::Rg32Sint,
+        RawAttrFmt::I32I3 => AttrFormat::Rgb32Sint,
+        RawAttrFmt::I32I4 => AttrFormat::Rgba32Sint,
+        RawAttrFmt::Rgb10A2Unorm => AttrFormat::Rgb10A2Unorm,
+        RawAttrFmt::Rgb10A2Snorm => AttrFormat::Rgb10A2Snorm,
+        RawAttrFmt::Rgb10A2Uscaled | RawAttrFmt::Rgb10A2Uint => AttrFormat::Rgb10A2Uint,
+        RawAttrFmt::Rgb10A2Sscaled | RawAttrFmt::Rgb10A2Sint => AttrFormat::Rgb10A2Sint,
+    };
+    (hw, hw.bytes())
+}
+
+/// Decode one packed vertex attribute element into 4 little-endian 32-bit words
+/// (FP32 bits for float/norm/scaled formats, raw `u32`/`i32` for integer formats).
+#[inline]
+pub fn decode_raw_attr_bits(fmt: RawAttrFmt, src: &[u8]) -> [u32; 4] {
+    if let RawAttrFmt::Const(c) = fmt {
+        return c;
     }
+    let is_int = fmt.is_integer();
+    let one = if is_int { 1u32 } else { 1.0f32.to_bits() };
+    let mut out = [0u32, 0, 0, one];
+    let rd_u16 = |i: usize| u16::from_le_bytes([src[i], src[i + 1]]);
+    let rd_i16 = |i: usize| i16::from_le_bytes([src[i], src[i + 1]]);
+    let rd_u32 = |i: usize| u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+    let rd_i32 = |i: usize| i32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+    let u16n = |i: usize| (f32::from(rd_u16(i)) / 65535.0).to_bits();
+    let i16n = |i: usize| (f32::from(rd_i16(i)) / 32767.0).max(-1.0).to_bits();
+    fn fill(out: &mut [u32; 4], n: usize, mut f: impl FnMut(usize) -> u32) {
+        for (i, slot) in out.iter_mut().take(n).enumerate() {
+            *slot = f(i);
+        }
+    }
+    match fmt {
+        RawAttrFmt::F32_1 => fill(&mut out, 1, |i| rd_u32(i * 4)),
+        RawAttrFmt::F32_2 => fill(&mut out, 2, |i| rd_u32(i * 4)),
+        RawAttrFmt::F32_3 => fill(&mut out, 3, |i| rd_u32(i * 4)),
+        RawAttrFmt::F32_4 => fill(&mut out, 4, |i| rd_u32(i * 4)),
+        RawAttrFmt::F16_1 => fill(&mut out, 1, |i| f16_to_f32(rd_u16(i * 2)).to_bits()),
+        RawAttrFmt::F16_2 => fill(&mut out, 2, |i| f16_to_f32(rd_u16(i * 2)).to_bits()),
+        RawAttrFmt::F16_3 => fill(&mut out, 3, |i| f16_to_f32(rd_u16(i * 2)).to_bits()),
+        RawAttrFmt::F16_4 => fill(&mut out, 4, |i| f16_to_f32(rd_u16(i * 2)).to_bits()),
+        RawAttrFmt::U8N1 => fill(&mut out, 1, |i| U8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::U8N2 => fill(&mut out, 2, |i| U8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::U8N3 => fill(&mut out, 3, |i| U8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::U8N4 => fill(&mut out, 4, |i| U8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::I8N1 => fill(&mut out, 1, |i| I8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::I8N2 => fill(&mut out, 2, |i| I8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::I8N3 => fill(&mut out, 3, |i| I8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::I8N4 => fill(&mut out, 4, |i| I8_NORM_BITS[src[i] as usize]),
+        RawAttrFmt::U8S1 => fill(&mut out, 1, |i| f32::from(src[i]).to_bits()),
+        RawAttrFmt::U8S2 => fill(&mut out, 2, |i| f32::from(src[i]).to_bits()),
+        RawAttrFmt::U8S3 => fill(&mut out, 3, |i| f32::from(src[i]).to_bits()),
+        RawAttrFmt::U8S4 => fill(&mut out, 4, |i| f32::from(src[i]).to_bits()),
+        RawAttrFmt::I8S1 => fill(&mut out, 1, |i| f32::from(src[i] as i8).to_bits()),
+        RawAttrFmt::I8S2 => fill(&mut out, 2, |i| f32::from(src[i] as i8).to_bits()),
+        RawAttrFmt::I8S3 => fill(&mut out, 3, |i| f32::from(src[i] as i8).to_bits()),
+        RawAttrFmt::I8S4 => fill(&mut out, 4, |i| f32::from(src[i] as i8).to_bits()),
+        RawAttrFmt::U16N1 => fill(&mut out, 1, |i| u16n(i * 2)),
+        RawAttrFmt::U16N2 => fill(&mut out, 2, |i| u16n(i * 2)),
+        RawAttrFmt::U16N3 => fill(&mut out, 3, |i| u16n(i * 2)),
+        RawAttrFmt::U16N4 => fill(&mut out, 4, |i| u16n(i * 2)),
+        RawAttrFmt::I16N1 => fill(&mut out, 1, |i| i16n(i * 2)),
+        RawAttrFmt::I16N2 => fill(&mut out, 2, |i| i16n(i * 2)),
+        RawAttrFmt::I16N3 => fill(&mut out, 3, |i| i16n(i * 2)),
+        RawAttrFmt::I16N4 => fill(&mut out, 4, |i| i16n(i * 2)),
+        RawAttrFmt::U16S1 => fill(&mut out, 1, |i| f32::from(rd_u16(i * 2)).to_bits()),
+        RawAttrFmt::U16S2 => fill(&mut out, 2, |i| f32::from(rd_u16(i * 2)).to_bits()),
+        RawAttrFmt::U16S3 => fill(&mut out, 3, |i| f32::from(rd_u16(i * 2)).to_bits()),
+        RawAttrFmt::U16S4 => fill(&mut out, 4, |i| f32::from(rd_u16(i * 2)).to_bits()),
+        RawAttrFmt::I16S1 => fill(&mut out, 1, |i| f32::from(rd_i16(i * 2)).to_bits()),
+        RawAttrFmt::I16S2 => fill(&mut out, 2, |i| f32::from(rd_i16(i * 2)).to_bits()),
+        RawAttrFmt::I16S3 => fill(&mut out, 3, |i| f32::from(rd_i16(i * 2)).to_bits()),
+        RawAttrFmt::I16S4 => fill(&mut out, 4, |i| f32::from(rd_i16(i * 2)).to_bits()),
+        RawAttrFmt::U8I1 => fill(&mut out, 1, |i| u32::from(src[i])),
+        RawAttrFmt::U8I2 => fill(&mut out, 2, |i| u32::from(src[i])),
+        RawAttrFmt::U8I3 => fill(&mut out, 3, |i| u32::from(src[i])),
+        RawAttrFmt::U8I4 => fill(&mut out, 4, |i| u32::from(src[i])),
+        RawAttrFmt::I8I1 => fill(&mut out, 1, |i| i32::from(src[i] as i8) as u32),
+        RawAttrFmt::I8I2 => fill(&mut out, 2, |i| i32::from(src[i] as i8) as u32),
+        RawAttrFmt::I8I3 => fill(&mut out, 3, |i| i32::from(src[i] as i8) as u32),
+        RawAttrFmt::I8I4 => fill(&mut out, 4, |i| i32::from(src[i] as i8) as u32),
+        RawAttrFmt::U16I1 => fill(&mut out, 1, |i| u32::from(rd_u16(i * 2))),
+        RawAttrFmt::U16I2 => fill(&mut out, 2, |i| u32::from(rd_u16(i * 2))),
+        RawAttrFmt::U16I3 => fill(&mut out, 3, |i| u32::from(rd_u16(i * 2))),
+        RawAttrFmt::U16I4 => fill(&mut out, 4, |i| u32::from(rd_u16(i * 2))),
+        RawAttrFmt::I16I1 => fill(&mut out, 1, |i| i32::from(rd_i16(i * 2)) as u32),
+        RawAttrFmt::I16I2 => fill(&mut out, 2, |i| i32::from(rd_i16(i * 2)) as u32),
+        RawAttrFmt::I16I3 => fill(&mut out, 3, |i| i32::from(rd_i16(i * 2)) as u32),
+        RawAttrFmt::I16I4 => fill(&mut out, 4, |i| i32::from(rd_i16(i * 2)) as u32),
+        RawAttrFmt::U32I1 => fill(&mut out, 1, |i| rd_u32(i * 4)),
+        RawAttrFmt::U32I2 => fill(&mut out, 2, |i| rd_u32(i * 4)),
+        RawAttrFmt::U32I3 => fill(&mut out, 3, |i| rd_u32(i * 4)),
+        RawAttrFmt::U32I4 => fill(&mut out, 4, |i| rd_u32(i * 4)),
+        RawAttrFmt::I32I1 => fill(&mut out, 1, |i| rd_i32(i * 4) as u32),
+        RawAttrFmt::I32I2 => fill(&mut out, 2, |i| rd_i32(i * 4) as u32),
+        RawAttrFmt::I32I3 => fill(&mut out, 3, |i| rd_i32(i * 4) as u32),
+        RawAttrFmt::I32I4 => fill(&mut out, 4, |i| rd_i32(i * 4) as u32),
+        RawAttrFmt::Rgb10A2Unorm | RawAttrFmt::Rgb10A2Uscaled | RawAttrFmt::Rgb10A2Uint => {
+            let v = rd_u32(0);
+            let norm = matches!(fmt, RawAttrFmt::Rgb10A2Unorm);
+            let raw_int = matches!(fmt, RawAttrFmt::Rgb10A2Uint);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let bits = if i == 3 { 2 } else { 10 };
+                let raw = (v >> (i * 10)) & ((1u32 << bits) - 1);
+                *slot = if raw_int {
+                    raw
+                } else if norm {
+                    (raw as f32 / ((1u32 << bits) - 1) as f32).to_bits()
+                } else {
+                    (raw as f32).to_bits()
+                };
+            }
+        }
+        RawAttrFmt::Rgb10A2Snorm | RawAttrFmt::Rgb10A2Sscaled | RawAttrFmt::Rgb10A2Sint => {
+            let v = rd_u32(0);
+            let norm = matches!(fmt, RawAttrFmt::Rgb10A2Snorm);
+            let raw_int = matches!(fmt, RawAttrFmt::Rgb10A2Sint);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let bits = if i == 3 { 2 } else { 10 };
+                let raw = (v >> (i * 10)) & ((1u32 << bits) - 1);
+                let s = ((raw << (32 - bits)) as i32) >> (32 - bits);
+                *slot = if raw_int {
+                    s as u32
+                } else if norm {
+                    (s as f32 / ((1i32 << (bits - 1)) - 1) as f32)
+                        .max(-1.0)
+                        .to_bits()
+                } else {
+                    (s as f32).to_bits()
+                };
+            }
+        }
+        RawAttrFmt::Const(_) => unreachable!(),
+    }
+    out.map(u32::to_le)
+}
+
+fn decode_hw_attr_f32(fmt: AttrFormat, src: &[u8]) -> [f32; 4] {
+    let mut out = [0.0f32, 0.0, 0.0, 1.0];
+    let rd_u16 = |i: usize| u16::from_le_bytes([src[i], src[i + 1]]);
+    let rd_i16 = |i: usize| i16::from_le_bytes([src[i], src[i + 1]]);
+    let rd_u32 = |i: usize| u32::from_le_bytes([src[i], src[i + 1], src[i + 2], src[i + 3]]);
+    let rd_f32 = |i: usize| f32::from_bits(rd_u32(i));
+    let u8n = |i: usize| f32::from_bits(U8_NORM_BITS[src[i] as usize]);
+    let i8n = |i: usize| f32::from_bits(I8_NORM_BITS[src[i] as usize]);
+    let u16n = |i: usize| f32::from(rd_u16(i)) / 65535.0;
+    let i16n = |i: usize| (f32::from(rd_i16(i)) / 32767.0).max(-1.0);
+    fn fill(out: &mut [f32; 4], n: usize, mut f: impl FnMut(usize) -> f32) {
+        for (i, slot) in out.iter_mut().take(n).enumerate() {
+            *slot = f(i);
+        }
+    }
+    match fmt {
+        AttrFormat::R32F => fill(&mut out, 1, |i| rd_f32(i * 4)),
+        AttrFormat::Rg32F => fill(&mut out, 2, |i| rd_f32(i * 4)),
+        AttrFormat::Rgb32F => fill(&mut out, 3, |i| rd_f32(i * 4)),
+        AttrFormat::Rgba32F => fill(&mut out, 4, |i| rd_f32(i * 4)),
+        AttrFormat::R16F => fill(&mut out, 1, |i| f16_to_f32(rd_u16(i * 2))),
+        AttrFormat::Rg16F => fill(&mut out, 2, |i| f16_to_f32(rd_u16(i * 2))),
+        AttrFormat::Rgb16F => fill(&mut out, 3, |i| f16_to_f32(rd_u16(i * 2))),
+        AttrFormat::Rgba16F => fill(&mut out, 4, |i| f16_to_f32(rd_u16(i * 2))),
+        AttrFormat::R8Unorm => fill(&mut out, 1, u8n),
+        AttrFormat::Rg8Unorm => fill(&mut out, 2, u8n),
+        AttrFormat::Rgb8Unorm => fill(&mut out, 3, u8n),
+        AttrFormat::Rgba8Unorm => fill(&mut out, 4, u8n),
+        AttrFormat::R8Snorm => fill(&mut out, 1, i8n),
+        AttrFormat::Rg8Snorm => fill(&mut out, 2, i8n),
+        AttrFormat::Rgb8Snorm => fill(&mut out, 3, i8n),
+        AttrFormat::Rgba8Snorm => fill(&mut out, 4, i8n),
+        AttrFormat::R16Unorm => fill(&mut out, 1, |i| u16n(i * 2)),
+        AttrFormat::Rg16Unorm => fill(&mut out, 2, |i| u16n(i * 2)),
+        AttrFormat::Rgb16Unorm => fill(&mut out, 3, |i| u16n(i * 2)),
+        AttrFormat::Rgba16Unorm => fill(&mut out, 4, |i| u16n(i * 2)),
+        AttrFormat::R16Snorm => fill(&mut out, 1, |i| i16n(i * 2)),
+        AttrFormat::Rg16Snorm => fill(&mut out, 2, |i| i16n(i * 2)),
+        AttrFormat::Rgb16Snorm => fill(&mut out, 3, |i| i16n(i * 2)),
+        AttrFormat::Rgba16Snorm => fill(&mut out, 4, |i| i16n(i * 2)),
+        AttrFormat::R8Uint => fill(&mut out, 1, |i| f32::from(src[i])),
+        AttrFormat::Rg8Uint => fill(&mut out, 2, |i| f32::from(src[i])),
+        AttrFormat::Rgb8Uint => fill(&mut out, 3, |i| f32::from(src[i])),
+        AttrFormat::Rgba8Uint => fill(&mut out, 4, |i| f32::from(src[i])),
+        AttrFormat::R8Sint => fill(&mut out, 1, |i| f32::from(src[i] as i8)),
+        AttrFormat::Rg8Sint => fill(&mut out, 2, |i| f32::from(src[i] as i8)),
+        AttrFormat::Rgb8Sint => fill(&mut out, 3, |i| f32::from(src[i] as i8)),
+        AttrFormat::Rgba8Sint => fill(&mut out, 4, |i| f32::from(src[i] as i8)),
+        AttrFormat::R16Uint => fill(&mut out, 1, |i| f32::from(rd_u16(i * 2))),
+        AttrFormat::Rg16Uint => fill(&mut out, 2, |i| f32::from(rd_u16(i * 2))),
+        AttrFormat::Rgb16Uint => fill(&mut out, 3, |i| f32::from(rd_u16(i * 2))),
+        AttrFormat::Rgba16Uint => fill(&mut out, 4, |i| f32::from(rd_u16(i * 2))),
+        AttrFormat::R16Sint => fill(&mut out, 1, |i| f32::from(rd_i16(i * 2))),
+        AttrFormat::Rg16Sint => fill(&mut out, 2, |i| f32::from(rd_i16(i * 2))),
+        AttrFormat::Rgb16Sint => fill(&mut out, 3, |i| f32::from(rd_i16(i * 2))),
+        AttrFormat::Rgba16Sint => fill(&mut out, 4, |i| f32::from(rd_i16(i * 2))),
+        AttrFormat::R32Uint => fill(&mut out, 1, |i| f32::from_bits(rd_u32(i * 4))),
+        AttrFormat::Rg32Uint => fill(&mut out, 2, |i| f32::from_bits(rd_u32(i * 4))),
+        AttrFormat::Rgb32Uint => fill(&mut out, 3, |i| f32::from_bits(rd_u32(i * 4))),
+        AttrFormat::Rgba32Uint => fill(&mut out, 4, |i| f32::from_bits(rd_u32(i * 4))),
+        AttrFormat::R32Sint => fill(&mut out, 1, |i| f32::from_bits(rd_u32(i * 4))),
+        AttrFormat::Rg32Sint => fill(&mut out, 2, |i| f32::from_bits(rd_u32(i * 4))),
+        AttrFormat::Rgb32Sint => fill(&mut out, 3, |i| f32::from_bits(rd_u32(i * 4))),
+        AttrFormat::Rgba32Sint => fill(&mut out, 4, |i| f32::from_bits(rd_u32(i * 4))),
+        AttrFormat::Rgb10A2Unorm => {
+            let v = rd_u32(0);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let bits = if i == 3 { 2 } else { 10 };
+                *slot =
+                    ((v >> (i * 10)) & ((1u32 << bits) - 1)) as f32 / ((1u32 << bits) - 1) as f32;
+            }
+        }
+        AttrFormat::Rgb10A2Snorm => {
+            let v = rd_u32(0);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let bits = if i == 3 { 2 } else { 10 };
+                let raw = (v >> (i * 10)) & ((1u32 << bits) - 1);
+                let s = ((raw << (32 - bits)) as i32) >> (32 - bits);
+                *slot = (s as f32 / ((1i32 << (bits - 1)) - 1) as f32).max(-1.0);
+            }
+        }
+        AttrFormat::Rgb10A2Uint => {
+            let v = rd_u32(0);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let bits = if i == 3 { 2 } else { 10 };
+                *slot = ((v >> (i * 10)) & ((1u32 << bits) - 1)) as f32;
+            }
+        }
+        AttrFormat::Rgb10A2Sint => {
+            let v = rd_u32(0);
+            for (i, slot) in out.iter_mut().enumerate() {
+                let bits = if i == 3 { 2 } else { 10 };
+                let raw = (v >> (i * 10)) & ((1u32 << bits) - 1);
+                *slot = (((raw << (32 - bits)) as i32) >> (32 - bits)) as f32;
+            }
+        }
+    }
+    out
 }
 
 // Group complete, independently strided source rows before starting the
@@ -266,11 +670,12 @@ impl RawMesh {
                     can_direct = false;
                     break;
                 }
-                let (_, eb) = raw_fmt_hw(spec.fmt);
+                let (hw, eb) = raw_fmt_hw(spec.fmt);
+                let align = hw.comp_align();
                 if spec.buf_idx != b0
                     || spec.stride != s0
                     || spec.offset + eb > s0
-                    || (eb >= 4 && !spec.offset.is_multiple_of(4))
+                    || !spec.offset.is_multiple_of(align)
                 {
                     can_direct = false;
                     break;
@@ -297,9 +702,7 @@ impl RawMesh {
             let mut offsets = [0u16; 8];
             for s in 0..n_attrs {
                 let (hw, eb) = raw_fmt_hw(self.attrs[s].fmt);
-                if eb >= 4 {
-                    off = off.next_multiple_of(4);
-                }
+                off = off.next_multiple_of(hw.comp_align());
                 formats[s] = hw;
                 offsets[s] = off as u16;
                 off += eb;
@@ -383,15 +786,10 @@ impl RawMesh {
             usize::from(self.unique.iter().copied().max().unwrap_or(0))
         };
         for spec in &self.attrs[..n_attrs] {
-            let elem_bytes = match spec.fmt {
-                RawAttrFmt::Const(_) => continue,
-                RawAttrFmt::F32_1 => 4,
-                RawAttrFmt::F32_2 => 8,
-                RawAttrFmt::F32_3 => 12,
-                RawAttrFmt::F32_4 => 16,
-                RawAttrFmt::U8N3 | RawAttrFmt::I8N3 => 3,
-                RawAttrFmt::U8N4 | RawAttrFmt::I8N4 => 4,
-            };
+            if matches!(spec.fmt, RawAttrFmt::Const(_)) {
+                continue;
+            }
+            let (_, elem_bytes) = raw_fmt_hw(spec.fmt);
             let Some(buf) = self.bufs.get(usize::from(spec.buf_idx)) else {
                 return Err(invalid("raw mesh buffer index out of range"));
             };
@@ -509,32 +907,41 @@ impl RawMesh {
                 #[inline(always)]
                 unsafe fn copy_attr_raw(fmt: RawAttrFmt, src: *const u8, dst: *mut u8) {
                     unsafe {
-                        match fmt {
-                            RawAttrFmt::F32_1 | RawAttrFmt::U8N4 | RawAttrFmt::I8N4 => {
-                                let v = src.cast::<u32>().read_unaligned();
-                                dst.cast::<u32>().write_unaligned(v);
+                        if let RawAttrFmt::Const(c) = fmt {
+                            dst.cast::<[u32; 4]>().write_unaligned(c);
+                            return;
+                        }
+                        let n = raw_fmt_hw(fmt).1;
+                        match n {
+                            1 => *dst = *src,
+                            2 => dst
+                                .cast::<u16>()
+                                .write_unaligned(src.cast::<u16>().read_unaligned()),
+                            3 => dst.cast::<[u8; 3]>().write(src.cast::<[u8; 3]>().read()),
+                            4 => dst
+                                .cast::<u32>()
+                                .write_unaligned(src.cast::<u32>().read_unaligned()),
+                            6 => {
+                                dst.cast::<u32>()
+                                    .write_unaligned(src.cast::<u32>().read_unaligned());
+                                dst.add(4)
+                                    .cast::<u16>()
+                                    .write_unaligned(src.add(4).cast::<u16>().read_unaligned());
                             }
-                            RawAttrFmt::F32_2 => {
-                                let v = src.cast::<u64>().read_unaligned();
-                                dst.cast::<u64>().write_unaligned(v);
+                            8 => dst
+                                .cast::<u64>()
+                                .write_unaligned(src.cast::<u64>().read_unaligned()),
+                            12 => {
+                                dst.cast::<u64>()
+                                    .write_unaligned(src.cast::<u64>().read_unaligned());
+                                dst.add(8)
+                                    .cast::<u32>()
+                                    .write_unaligned(src.add(8).cast::<u32>().read_unaligned());
                             }
-                            RawAttrFmt::F32_3 => {
-                                let lo = src.cast::<u64>().read_unaligned();
-                                let hi = src.add(8).cast::<u32>().read_unaligned();
-                                dst.cast::<u64>().write_unaligned(lo);
-                                dst.add(8).cast::<u32>().write_unaligned(hi);
-                            }
-                            RawAttrFmt::F32_4 => {
-                                let v = src.cast::<[u64; 2]>().read_unaligned();
-                                dst.cast::<[u64; 2]>().write_unaligned(v);
-                            }
-                            RawAttrFmt::U8N3 | RawAttrFmt::I8N3 => {
-                                let v = src.cast::<[u8; 3]>().read();
-                                dst.cast::<[u8; 3]>().write(v);
-                            }
-                            RawAttrFmt::Const(c) => {
-                                dst.cast::<[u32; 4]>().write_unaligned(c);
-                            }
+                            16 => dst
+                                .cast::<[u64; 2]>()
+                                .write_unaligned(src.cast::<[u64; 2]>().read_unaligned()),
+                            _ => std::ptr::copy_nonoverlapping(src, dst, n),
                         }
                     }
                 }
@@ -860,6 +1267,10 @@ impl RawMesh {
                         }
                     }
                     RawAttrFmt::Const(c) => c,
+                    other => {
+                        let bytes = std::slice::from_raw_parts(q, raw_fmt_hw(other).1);
+                        decode_raw_attr_bits(other, bytes)
+                    }
                 };
                 dst.cast::<[u32; 4]>().write_unaligned(v);
             }
@@ -1038,10 +1449,10 @@ struct FirstHead {
 #[derive(Debug)]
 struct DirectMesh {
     /// Deduplicated GPU BOs: `bos[0]` is primary (index BO if indexed, else
-    /// first attribute BO); `bos[1..4]` hold up to 3 additional distinct BOs.
-    bos: [Option<Buffer>; 4],
-    buf_bo_idx: [u8; 3],
-    buf_offs: [u64; 3],
+    /// first attribute BO); `bos[1..8]` hold up to 7 additional distinct BOs.
+    bos: [Option<Buffer>; 8],
+    buf_bo_idx: [u8; MAX_DIRECT_BUFFERS],
+    buf_offs: [u64; MAX_DIRECT_BUFFERS],
     index_off: u64,
     layout: GeneralMeshLayout,
     first_head: Option<Box<FirstHead>>,
@@ -1066,8 +1477,8 @@ struct StagedMesh {
 #[derive(Debug)]
 #[allow(clippy::large_enum_variant)]
 enum MeshStorage {
-    /// Client memory fetched in place across `1..=4` GPU BOs. No CPU copy.
-    Direct(DirectMesh),
+    /// Client memory fetched in place across `1..=8` GPU BOs. No CPU copy.
+    Direct(Box<DirectMesh>),
     Staged(Box<StagedMesh>),
 }
 
@@ -1363,8 +1774,57 @@ impl GeneralMesh {
         vertices: usize,
         first: Option<&[[[f32; 4]; 3]; 8]>,
     ) -> io::Result<Self> {
+        let mut wide_bos: [Option<Buffer>; 8] = Default::default();
+        for (dst, src) in wide_bos[..4].iter_mut().zip(bos) {
+            *dst = src;
+        }
+        let mut wide_slots = [(
+            0u8,
+            DirectBuf {
+                offset: 0,
+                stride: 0,
+                bytes: 0,
+            },
+        ); MAX_DIRECT_BUFFERS];
+        wide_slots[..3].copy_from_slice(&buf_slots);
+        let index_ext = index.map(|(bi, off, len)| (bi, off, len, IndexType::U16));
+        Self::new_direct_dedup_ext(
+            device,
+            wide_bos,
+            n_bos,
+            index_ext,
+            wide_slots,
+            [0; MAX_DIRECT_BUFFERS],
+            buf_count,
+            attrs,
+            vertices,
+            1,
+            first,
+        )
+    }
+
+    /// Extended zero-copy direct mesh constructor supporting up to 6 attribute
+    /// buffer streams, up to 8 deduplicated GPU BOs, `U8`/`U16`/`U32` indices,
+    /// and multi-instance draws with per-buffer divisors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_direct_dedup_ext(
+        device: &Device,
+        bos: [Option<Buffer>; 8],
+        n_bos: usize,
+        index: Option<(u8, u64, usize, IndexType)>,
+        buf_slots: [(u8, DirectBuf); MAX_DIRECT_BUFFERS],
+        divisors: [u32; MAX_DIRECT_BUFFERS],
+        buf_count: usize,
+        attrs: &[RawAttrSpec],
+        vertices: usize,
+        instances: usize,
+        first: Option<&[[[f32; 4]; 3]; 8]>,
+    ) -> io::Result<Self> {
         let n_attrs = attrs.len();
-        if !(1..=3).contains(&buf_count) || !(1..=8).contains(&n_attrs) || !(1..=4).contains(&n_bos)
+        if !(1..=MAX_DIRECT_BUFFERS).contains(&buf_count)
+            || !(1..=8).contains(&n_attrs)
+            || !(1..=8).contains(&n_bos)
+            || instances == 0
         {
             return Err(invalid("invalid direct general mesh"));
         }
@@ -1377,31 +1837,34 @@ impl GeneralMesh {
                 return Err(invalid("invalid direct buffer"));
             }
         }
-        let (index_va, indices_len, index_off) = match index {
-            Some((bo_idx, off, len)) => {
+        let (index_va, indices_len, index_off, index_type) = match index {
+            Some((bo_idx, off, len, ity)) => {
                 let Some(ibo) = bos.get(usize::from(bo_idx)).and_then(Option::as_ref) else {
                     return Err(invalid("invalid direct index buffer"));
                 };
+                let iw = ity.byte_width() as u64;
                 if len == 0
+                    || iw == 0
                     || off
-                        .checked_add(len as u64 * 2)
+                        .checked_add((len as u64).saturating_mul(iw))
                         .is_none_or(|end| end > ibo.size())
                 {
                     return Err(invalid("invalid direct index buffer"));
                 }
-                (ibo.gpu_va() + off, len, off)
+                (ibo.gpu_va() + off, len, off, ity)
             }
-            None => (0, 0, 0),
+            None => (0, 0, 0, IndexType::None),
         };
         let mut table = DirectInputs {
-            buffers: [(0, 0, 0); 3],
+            buffers: [(0, 0, 0); MAX_DIRECT_BUFFERS],
+            divisors,
             count: buf_count as u8,
             buffer_of: [0; 8],
             index_offset: index_va,
             absolute_va: true,
         };
-        let mut buf_bo_idx = [0u8; 3];
-        let mut buf_offs = [0u64; 3];
+        let mut buf_bo_idx = [0u8; MAX_DIRECT_BUFFERS];
+        let mut buf_offs = [0u64; MAX_DIRECT_BUFFERS];
         let mut max_stride = 0u32;
         for (i, &(bo_idx, b)) in buf_slots.iter().enumerate().take(buf_count) {
             let Some(bo) = bos.get(usize::from(bo_idx)).and_then(Option::as_ref) else {
@@ -1423,6 +1886,7 @@ impl GeneralMesh {
             formats: [AttrFormat::Rgba32F; 8],
             offsets: [0; 8],
         };
+        let mut inst_mask = 0u8;
         for (s, spec) in attrs.iter().enumerate() {
             if matches!(spec.fmt, RawAttrFmt::Const(_)) || usize::from(spec.buf_idx) >= buf_count {
                 return Err(invalid("invalid direct attribute"));
@@ -1431,12 +1895,22 @@ impl GeneralMesh {
             compact.offsets[s] =
                 u16::try_from(spec.offset).map_err(|_| invalid("direct attribute offset"))?;
             table.buffer_of[s] = spec.buf_idx;
+            if divisors[usize::from(spec.buf_idx)] != 0 {
+                inst_mask |= 1u8 << s;
+            }
         }
-        let layout =
-            GeneralMeshLayout::new_instanced(vertices, indices_len, 1, n_attrs as u8, 0, 0)
-                .and_then(|l| l.with_compact(compact))
-                .and_then(|l| l.with_direct(table))
-                .map_err(io::Error::other)?;
+        let layout = GeneralMeshLayout::new_instanced_typed(
+            vertices,
+            indices_len,
+            index_type,
+            instances,
+            n_attrs as u8,
+            inst_mask,
+            0,
+        )
+        .and_then(|l| l.with_compact(compact))
+        .and_then(|l| l.with_direct(table))
+        .map_err(io::Error::other)?;
         let first_head = match first {
             Some(f) => {
                 if f.iter()
@@ -1456,27 +1930,27 @@ impl GeneralMesh {
             }
             None => None,
         };
-        let triangles = if indices_len > 0 {
+        let triangles = (if indices_len > 0 {
             indices_len / 3
         } else {
             vertices / 3
-        };
+        }) * instances;
         Ok(Self {
             vertices,
-            instances: 1,
+            instances,
             attrs: n_attrs as u8,
-            inst_mask: 0,
+            inst_mask,
             indices_len,
             triangles,
             input_bytes: 0,
-            storage: MeshStorage::Direct(DirectMesh {
+            storage: MeshStorage::Direct(Box::new(DirectMesh {
                 bos,
                 buf_bo_idx,
                 buf_offs,
                 index_off,
                 layout,
                 first_head,
-            }),
+            })),
         })
     }
 
@@ -1498,9 +1972,9 @@ impl GeneralMesh {
             return Err(invalid("invalid direct general mesh"));
         }
         let dev_id = device.id();
-        let mut bos: [Option<Buffer>; 4] = [None, None, None, None];
+        let mut bos: [Option<Buffer>; 8] = Default::default();
         let mut n_bos = 0usize;
-        let (index_va, indices_len, index_off) = match index {
+        let index_ext = match index {
             Some((ibo, off, len)) => {
                 if len == 0
                     || ibo.file_id() != dev_id
@@ -1511,23 +1985,20 @@ impl GeneralMesh {
                 {
                     return Err(invalid("invalid direct index buffer"));
                 }
-                let va = ibo.gpu_va() + off;
                 bos[0] = Some(ibo);
                 n_bos = 1;
-                (va, len, off)
+                Some((0u8, off, len, IndexType::U16))
             }
-            None => (0, 0, 0),
+            None => None,
         };
-        let mut table = DirectInputs {
-            buffers: [(0, 0, 0); 3],
-            count: buf_count as u8,
-            buffer_of: [0; 8],
-            index_offset: index_va,
-            absolute_va: true,
-        };
-        let mut buf_bo_idx = [0u8; 3];
-        let mut buf_offs = [0u64; 3];
-        let mut max_stride = 0u32;
+        let mut slots = [(
+            0u8,
+            DirectBuf {
+                offset: 0,
+                stride: 0,
+                bytes: 0,
+            },
+        ); MAX_DIRECT_BUFFERS];
         for i in 0..buf_count {
             let Some((bo, b)) = buffers[i].take() else {
                 return Err(invalid("missing direct vertex buffer"));
@@ -1540,9 +2011,6 @@ impl GeneralMesh {
             {
                 return Err(invalid("direct vertex buffer out of bounds"));
             }
-            max_stride = max_stride.max(b.stride);
-            table.buffers[i] = (bo.gpu_va() + b.offset, b.stride, b.bytes);
-            buf_offs[i] = b.offset;
             let h = bo.handle();
             let slot = if let Some(pos) = bos[..n_bos]
                 .iter()
@@ -1555,63 +2023,21 @@ impl GeneralMesh {
                 n_bos += 1;
                 pos
             };
-            buf_bo_idx[i] = slot as u8;
+            slots[i] = (slot as u8, b);
         }
-        let mut compact = CompactAttrs {
-            stride: u16::try_from(max_stride).map_err(|_| invalid("direct stride"))?,
-            formats: [AttrFormat::Rgba32F; 8],
-            offsets: [0; 8],
-        };
-        for (s, spec) in attrs.iter().enumerate() {
-            if matches!(spec.fmt, RawAttrFmt::Const(_)) || usize::from(spec.buf_idx) >= buf_count {
-                return Err(invalid("invalid direct attribute"));
-            }
-            compact.formats[s] = raw_fmt_hw(spec.fmt).0;
-            compact.offsets[s] =
-                u16::try_from(spec.offset).map_err(|_| invalid("direct attribute offset"))?;
-            table.buffer_of[s] = spec.buf_idx;
-        }
-        let layout =
-            GeneralMeshLayout::new_instanced(vertices, indices_len, 1, n_attrs as u8, 0, 0)
-                .and_then(|l| l.with_compact(compact))
-                .and_then(|l| l.with_direct(table))
-                .map_err(io::Error::other)?;
-        if first
-            .iter()
-            .take(n_attrs)
-            .flatten()
-            .flatten()
-            .any(|v| !v.is_finite())
-        {
-            return Err(invalid("unsupported direct general mesh"));
-        }
-        let triangles = if indices_len > 0 {
-            indices_len / 3
-        } else {
-            vertices / 3
-        };
-        Ok(Self {
+        Self::new_direct_dedup_ext(
+            device,
+            bos,
+            n_bos,
+            index_ext,
+            slots,
+            [0; MAX_DIRECT_BUFFERS],
+            buf_count,
+            attrs,
             vertices,
-            instances: 1,
-            attrs: n_attrs as u8,
-            inst_mask: 0,
-            indices_len,
-            triangles,
-            input_bytes: 0,
-            storage: MeshStorage::Direct(DirectMesh {
-                bos,
-                buf_bo_idx,
-                buf_offs,
-                index_off,
-                layout,
-                first_head: Some(Box::new(FirstHead {
-                    points: std::array::from_fn(|v| [first[0][v][0], first[0][v][1]]),
-                    z: std::array::from_fn(|v| first[0][v][2]),
-                    w: std::array::from_fn(|v| first[0][v][3]),
-                    extra: [first[1], first[2], first[3]],
-                })),
-            }),
-        })
+            1,
+            Some(&first),
+        )
     }
 
     pub fn is_direct(&self) -> bool {
@@ -1971,19 +2397,69 @@ impl GeneralMesh {
             .map_err(io::Error::other)
     }
 
+    pub fn index_type(&self) -> IndexType {
+        match &self.storage {
+            MeshStorage::Direct(dm) => dm.layout.index_type,
+            MeshStorage::Staged(_) if self.indices_len > 0 => IndexType::U16,
+            MeshStorage::Staged(_) => IndexType::None,
+        }
+    }
+
     pub fn read_index_u16(&self, pos: usize) -> u16 {
         if let MeshStorage::Direct(dm) = &self.storage
             && self.indices_len > 0
             && let Some(bo) = &dm.bos[0]
         {
-            let mut raw = [0u8; 2];
-            let _ = bo.read(dm.index_off + (pos as u64) * 2, &mut raw);
-            return u16::from_le_bytes(raw);
+            return match dm.layout.index_type {
+                IndexType::U8 => {
+                    let mut raw = [0u8; 1];
+                    let _ = bo.read(dm.index_off + pos as u64, &mut raw);
+                    u16::from(raw[0])
+                }
+                IndexType::U16 => {
+                    let mut raw = [0u8; 2];
+                    let _ = bo.read(dm.index_off + (pos as u64) * 2, &mut raw);
+                    u16::from_le_bytes(raw)
+                }
+                IndexType::U32 => {
+                    let mut raw = [0u8; 4];
+                    let _ = bo.read(dm.index_off + (pos as u64) * 4, &mut raw);
+                    u32::from_le_bytes(raw) as u16
+                }
+                IndexType::None => 0,
+            };
         }
         let staged = self.staged();
         let layout = self.layout(0).expect("validated general mesh layout");
         let off = layout.index_offset() + pos * 2;
         u16::from_le_bytes([staged[off], staged[off + 1]])
+    }
+
+    pub fn read_index_u32(&self, pos: usize) -> u32 {
+        if let MeshStorage::Direct(dm) = &self.storage
+            && self.indices_len > 0
+            && let Some(bo) = &dm.bos[0]
+        {
+            return match dm.layout.index_type {
+                IndexType::U8 => {
+                    let mut raw = [0u8; 1];
+                    let _ = bo.read(dm.index_off + pos as u64, &mut raw);
+                    u32::from(raw[0])
+                }
+                IndexType::U16 => {
+                    let mut raw = [0u8; 2];
+                    let _ = bo.read(dm.index_off + (pos as u64) * 2, &mut raw);
+                    u32::from(u16::from_le_bytes(raw))
+                }
+                IndexType::U32 => {
+                    let mut raw = [0u8; 4];
+                    let _ = bo.read(dm.index_off + (pos as u64) * 4, &mut raw);
+                    u32::from_le_bytes(raw)
+                }
+                IndexType::None => 0,
+            };
+        }
+        u32::from(self.read_index_u16(pos))
     }
 
     pub fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
@@ -1994,27 +2470,19 @@ impl GeneralMesh {
             let b = usize::from(inputs.buffer_of[slot]);
             if let Some(bo) = &dm.bos[usize::from(dm.buf_bo_idx[b])] {
                 let (_, stride, _) = inputs.buffers[b];
+                let div = inputs.divisors[b];
+                let elem = if div == 0 {
+                    vertex
+                } else {
+                    inst / div as usize
+                };
                 let at = dm.buf_offs[b]
-                    + (vertex as u64) * u64::from(stride)
+                    + (elem as u64) * u64::from(stride)
                     + u64::from(compact.offsets[slot]);
                 let fmt = compact.formats[slot];
                 let mut raw = [0u8; 16];
                 let _ = bo.read(at, &mut raw[..fmt.bytes()]);
-                let f = |off: usize| -> f32 {
-                    f32::from_le_bytes(raw[off..off + 4].try_into().unwrap())
-                };
-                let u8n = |off: usize| -> f32 { f32::from_bits(U8_NORM_BITS[raw[off] as usize]) };
-                let i8n = |off: usize| -> f32 { f32::from_bits(I8_NORM_BITS[raw[off] as usize]) };
-                return match fmt {
-                    AttrFormat::R32F => [f(0), 0.0, 0.0, 1.0],
-                    AttrFormat::Rg32F => [f(0), f(4), 0.0, 1.0],
-                    AttrFormat::Rgb32F => [f(0), f(4), f(8), 1.0],
-                    AttrFormat::Rgba32F => [f(0), f(4), f(8), f(12)],
-                    AttrFormat::Rgb8Unorm => [u8n(0), u8n(1), u8n(2), 1.0],
-                    AttrFormat::Rgba8Unorm => [u8n(0), u8n(1), u8n(2), u8n(3)],
-                    AttrFormat::Rgb8Snorm => [i8n(0), i8n(1), i8n(2), 1.0],
-                    AttrFormat::Rgba8Snorm => [i8n(0), i8n(1), i8n(2), i8n(3)],
-                };
+                return decode_hw_attr_f32(fmt, &raw[..fmt.bytes()]);
             }
         }
         let staged = self.staged();
@@ -2030,23 +2498,8 @@ impl GeneralMesh {
         }
         if let Some(compact) = layout.compact {
             let at = vertex * layout.stride() + usize::from(compact.offsets[slot]);
-            let f = |off: usize| -> f32 {
-                f32::from_le_bytes(staged[at + off..at + off + 4].try_into().unwrap())
-            };
-            let u8n =
-                |off: usize| -> f32 { f32::from_bits(U8_NORM_BITS[staged[at + off] as usize]) };
-            let i8n =
-                |off: usize| -> f32 { f32::from_bits(I8_NORM_BITS[staged[at + off] as usize]) };
-            return match compact.formats[slot] {
-                AttrFormat::R32F => [f(0), 0.0, 0.0, 1.0],
-                AttrFormat::Rg32F => [f(0), f(4), 0.0, 1.0],
-                AttrFormat::Rgb32F => [f(0), f(4), f(8), 1.0],
-                AttrFormat::Rgba32F => [f(0), f(4), f(8), f(12)],
-                AttrFormat::Rgb8Unorm => [u8n(0), u8n(1), u8n(2), 1.0],
-                AttrFormat::Rgba8Unorm => [u8n(0), u8n(1), u8n(2), u8n(3)],
-                AttrFormat::Rgb8Snorm => [i8n(0), i8n(1), i8n(2), 1.0],
-                AttrFormat::Rgba8Snorm => [i8n(0), i8n(1), i8n(2), i8n(3)],
-            };
+            let fmt = compact.formats[slot];
+            return decode_hw_attr_f32(fmt, &staged[at..at + fmt.bytes()]);
         }
         let v_slot = (0..slot)
             .filter(|s| (self.inst_mask & (1 << s)) == 0)

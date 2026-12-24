@@ -53,12 +53,13 @@ pub use submit::{
 };
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
-    BatchDraw, BatchPool, DirectBuf, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,
-    ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
-    MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedFastSubmit,
-    PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
-    clear_quad_program, color_preload_program, depth_only_restore_program, depth_restore_program,
-    is_packable_draw, is_packable_draw_state, is_packable_program,
+    BatchDraw, BatchPool, DirectBuf, GeneralMesh, HostBatch, IndexType, IndexedMesh, IndirectBatch,
+    ListDraw, ListSubmitOpts, MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
+    MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp,
+    PreparedFastSubmit, PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
+    TriangleArrays, clear_quad_program, color_preload_program, decode_raw_attr_bits,
+    depth_only_restore_program, depth_restore_program, f16_to_f32, is_packable_draw,
+    is_packable_draw_state, is_packable_program,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{

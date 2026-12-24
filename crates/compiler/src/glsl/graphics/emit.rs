@@ -571,6 +571,7 @@ struct PushFlags {
     uses_uniform_buffer: bool,
     reads_primitive_id: bool,
     reads_instance_id: bool,
+    fragment_reads_instance_id: bool,
     buffer_sampler: bool,
     extent_slot: Option<u8>,
     draw_slots: [Option<u8>; 3],
@@ -580,14 +581,16 @@ struct PushFlags {
 
 impl PushFlags {
     fn from_pushes(vertex_push: &[Push], fragment_push: &[Push], words: usize) -> Self {
+        let fragment_reads_instance_id = fragment_push
+            .iter()
+            .any(|p| matches!(p, Push::FlatInstance(_)));
         Self {
             uses_uniform_buffer: vertex_push.contains(&Push::UniformBufferLo)
                 || fragment_push.contains(&Push::UniformBufferLo),
             reads_primitive_id: fragment_push.contains(&Push::PrimitiveId),
             reads_instance_id: vertex_push.contains(&Push::InstanceId)
-                || fragment_push
-                    .iter()
-                    .any(|p| matches!(p, Push::FlatInstance(_))),
+                || fragment_reads_instance_id,
+            fragment_reads_instance_id,
             buffer_sampler: fragment_push
                 .iter()
                 .any(|p| matches!(p, Push::TexelCount | Push::TexelExtent)),
@@ -1018,6 +1021,16 @@ impl Program {
     #[inline]
     pub fn reads_instance_id(&self) -> bool {
         self.push_flags.reads_instance_id
+    }
+    /// True when the fragment stage reads `Push::FlatInstance` (requires per-instance push).
+    #[inline]
+    pub fn fragment_reads_instance_id(&self) -> bool {
+        self.push_flags.fragment_reads_instance_id
+    }
+    /// True when vertex `gl_InstanceID` reads hardware `r62` (+ optional base offset in push).
+    #[inline]
+    pub fn hw_instance_id(&self) -> bool {
+        self.is_general() || (self.fast_scheduled && !self.push_flags.fragment_reads_instance_id)
     }
     /// This signed scalar is supplied as a per-primitive raw word. It
     /// does not consume a position, UV or color attribute stream.
@@ -1608,15 +1621,39 @@ impl Emitter<'_> {
                         .position(|p| matches!(p, Push::TexelCount | Push::TexelExtent))
                         .ok_or(error(line, "unbound texel size"))? as u8,
                 },
-                Expr::Input(_, super::INSTANCE_INPUT) => Op::SignedPush {
-                    dst,
-                    word: self
+                Expr::Input(_, super::INSTANCE_INPUT) => {
+                    let word = self
                         .slots
                         .iter()
                         .position(|s| *s == Push::InstanceId)
                         .ok_or(error(line, "unbound GL instance ordinal"))?
-                        as u8,
-                },
+                        as u8;
+                    if self.shader.fast_opt
+                        && self.shader.stage == Stage::Vertex
+                        && self.shader.language != Language::Spirv
+                    {
+                        let avail = free & !(1 << dst);
+                        if avail == 0 {
+                            return Err(error(line, Self::SCALAR_LIMIT));
+                        }
+                        let tmp = avail.trailing_zeros() as u8;
+                        self.emit(Op::Move { dst: tmp, src: 62 })?;
+                        self.emit(Op::Push { dst, word })?;
+                        self.emit(Op::Arithmetic {
+                            dst,
+                            op: Alu::Add(dst, tmp),
+                        })?;
+                        Op::Arithmetic {
+                            dst,
+                            op: Alu::IntegerToFloat {
+                                src: dst,
+                                signed: true,
+                            },
+                        }
+                    } else {
+                        Op::SignedPush { dst, word }
+                    }
+                }
                 Expr::Input(_, super::TABLE_INPUT) => {
                     self.table(i, dst, free & !(1 << dst), line)?
                 }

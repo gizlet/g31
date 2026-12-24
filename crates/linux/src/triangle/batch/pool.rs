@@ -1075,7 +1075,8 @@ impl Device {
             || program.output_mask() != 1
             || program.needs_sampled_image()
             || program.may_discard()
-            || program.reads_instance_id()
+            || program.fragment_reads_instance_id()
+            || (program.reads_instance_id() && !program.hw_instance_id())
             || program.reads_primitive_id()
             || program.clip_distance_mask() != 0
             || program.writes_point_size()
@@ -1620,7 +1621,8 @@ impl Device {
                         || program.restores_depth()
                         || program.writes_depth()
                         || program.reads_tile()
-                        || program.reads_instance_id()
+                        || program.fragment_reads_instance_id()
+                        || (program.reads_instance_id() && !program.hw_instance_id())
                         || program.reads_primitive_id()
                         || program.flat_integer_attribute().is_some()
                         || program.draw_slots() != [None; 3]

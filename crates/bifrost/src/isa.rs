@@ -551,6 +551,13 @@ pub enum GraphicsOp {
         index: u8,
         dst_base: u8,
     },
+    /// Fetch four integer lanes (`s32` when `signed`, `u32` otherwise) from a
+    /// vertex attribute into `r{dst_base}..r{dst_base+3}` via `LD_ATTR_IMM.v4.{s32,u32}`.
+    AttributeIntoTyped {
+        index: u8,
+        dst_base: u8,
+        signed: bool,
+    },
     Interpolate,
     /// LD_VAR_SPECIAL.point produces the two point coordinates in r8..9.
     PointCoord,
@@ -805,6 +812,7 @@ impl GraphicsOp {
             Self::Attribute
             | Self::AttributeAt(_)
             | Self::AttributeInto { .. }
+            | Self::AttributeIntoTyped { .. }
             | Self::VaryingAddress(_) => 2,
             Self::TexelAddress => 2,
             Self::TexelLoad | Self::LoadUniform { .. } => 5,
@@ -905,6 +913,7 @@ impl GraphicsOp {
             | FmaLiterals { .. }
             | ForwardLiteral { .. }
             | AttributeInto { .. }
+            | AttributeIntoTyped { .. }
             | InterpolateInto { .. }
             | Sample2DInto { .. }
             | Texc { .. }
