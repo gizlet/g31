@@ -8,6 +8,7 @@ on:
     types: [created]
   push:
     branches: [main, codex/native-g31]
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       upload:
@@ -73,7 +74,7 @@ jobs:
     steps:
       - id: checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        continue-on-error: ${{ github.event_name == 'push' && github.repository == 'gizlet/g31' && github.event.repository.visibility == 'public' }}
+        continue-on-error: ${{ github.event_name == 'push' && github.event.head_commit.tree_id != '' && github.repository == 'gizlet/g31' && github.event.repository.visibility == 'public' }}
         with:
           ref: ${{ needs.start.outputs.head_sha || github.sha }}
           persist-credentials: false
@@ -208,7 +209,7 @@ jobs:
     name: Retain matching development package
     needs: package
     if: >-
-      (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+      (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))) ||
       (github.event_name == 'workflow_dispatch' && inputs.upload && inputs.pull_request_number == '')
     runs-on: ${{ fromJSON(vars.RUNNERS || '{}')['linux-arm64'] || 'gizlet-orbstack-arm64' }}
     timeout-minutes: 150
@@ -217,7 +218,7 @@ jobs:
     steps:
       - id: checkout
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
-        continue-on-error: ${{ github.event_name == 'push' && github.repository == 'gizlet/g31' && github.event.repository.visibility == 'public' && needs.package.outputs.revision == github.sha }}
+        continue-on-error: ${{ github.event_name == 'push' && github.event.head_commit.tree_id != '' && github.repository == 'gizlet/g31' && github.event.repository.visibility == 'public' && needs.package.outputs.revision == github.sha }}
         with:
           ref: ${{ needs.package.outputs.revision }}
           persist-credentials: false
@@ -246,6 +247,85 @@ jobs:
             dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 7
+
+  release:
+    name: Publish GitHub Release
+    needs: [package, archive]
+    if: >-
+      !cancelled()
+      && github.event_name == 'push'
+      && startsWith(github.ref, 'refs/tags/v')
+      && needs.package.result == 'success'
+      && needs.archive.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: ${{ needs.package.outputs.revision }}
+          persist-credentials: false
+      - name: Check tag matches workspace version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          case "$GITHUB_REF_NAME" in
+            "v$version"|"v$version-"*) ;;
+            *)
+              echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $version" >&2
+              exit 1
+              ;;
+          esac
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: g31-arm64-development
+          path: dist
+      - name: Verify release package integrity and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TESTED: ${{ needs.package.outputs.digest }}
+          REVISION: ${{ needs.package.outputs.revision }}
+        run: |
+          set -euo pipefail
+          cd dist
+          printf '%s  SHA256SUMS\n' "$TESTED" | sha256sum -c -
+          files=(
+            g31-runtime-aarch64.tar
+            g31-weston-aarch64.tar
+            g31-sdk-aarch64.tar
+            g31-fixtures-aarch64.tar
+            g31-symbols-aarch64.tar
+            graphics.json
+          )
+          for f in "${files[@]}"; do
+            test -s "$f" || { echo "missing release artifact: $f" >&2; exit 1; }
+            grep -Fx "$(sha256sum "$f")" SHA256SUMS >/dev/null || {
+              echo "checksum mismatch for $f" >&2
+              exit 1
+            }
+          done
+          prerelease=()
+          case "$GITHUB_REF_NAME" in
+            *-*) prerelease=(--prerelease) ;;
+          esac
+          {
+            echo "G31 $GITHUB_REF_NAME — Experimental Rust userspace graphics drivers (GLES / EGL / GBM / GLX / Vulkan) for Mali-G31 (ARM64)."
+            echo
+            echo "- Commit: \`$REVISION\`"
+            echo '- `g31-runtime-aarch64.tar`: `libg31_core.so.1`, `libEGL_g31.so.0`, `libgbm.so.1`, `libvulkan_g31.so`, EGL vendor JSON, Vulkan ICD JSON, `NOTICE`'
+            echo '- `g31-weston-aarch64.tar`: `libGLX_g31.so.0`, `NOTICE`'
+            echo '- `g31-sdk-aarch64.tar`, `g31-fixtures-aarch64.tar`, `g31-symbols-aarch64.tar`: headers, probes, and detached debug symbols'
+            echo '- `graphics.json`, `SHA256SUMS`: reproducible package manifest and checksums verified against two independent ARM64 builds'
+            echo
+            echo '```'
+            sha256sum "${files[@]}" SHA256SUMS
+            echo '```'
+          } > notes.md
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --draft ${prerelease[@]+"${prerelease[@]}"} --title "G31 $GITHUB_REF_NAME" --notes-file notes.md
+          gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            "${files[@]}" SHA256SUMS
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false
 
   finish:
     needs: [start, package]
