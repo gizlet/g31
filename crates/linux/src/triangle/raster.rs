@@ -453,15 +453,19 @@ pub(super) struct Plane {
     pub format: Format,
 }
 
-fn fourcc(value: u32) -> io::Result<Format> {
+fn fourcc(value: u32) -> io::Result<(Format, bool)> {
     match &value.to_le_bytes() {
-        b"AB24" => Ok(Format::Rgba8),
-        b"XB24" => Ok(Format::Rgbx8),
-        b"AR24" => Ok(Format::Bgra8),
-        b"XR24" => Ok(Format::Bgrx8),
-        b"RF16" => Ok(Format::Rg16Float),
-        b"Z16 " => Ok(Format::Z16),
-        b"Z24X" => Ok(Format::Z24X8),
+        b"AB24" => Ok((Format::Rgba8, false)),
+        b"SB24" => Ok((Format::Rgba8, true)),
+        b"XB24" => Ok((Format::Rgbx8, false)),
+        b"AR24" => Ok((Format::Bgra8, false)),
+        b"XR24" => Ok((Format::Bgrx8, false)),
+        b"R8  " => Ok((Format::R8Unorm, false)),
+        b"GR88" => Ok((Format::Rg8Unorm, false)),
+        b"RF16" => Ok((Format::Rg16Float, false)),
+        b"AB4H" => Ok((Format::Rgba16Float, false)),
+        b"Z16 " => Ok((Format::Z16, false)),
+        b"Z24X" => Ok((Format::Z24X8, false)),
         _ => Err(invalid("unsupported linear texture FourCC")),
     }
 }
@@ -695,19 +699,24 @@ impl TextureInfo {
             layout: Layout::Linear { pitch: 0 },
         }; MAX_MIPS];
         if let Some(plane) = self.plane() {
-            if self.srgb
+            if (self.srgb && plane.depth_pair)
                 || !matches!(
-                    format,
-                    Format::Rgba8
-                        | Format::Bgra8
-                        | Format::Rgbx8
-                        | Format::Bgrx8
-                        | Format::Rg16Float
-                        | Format::Z16
-                        | Format::Z24X8
+                    (format, self.srgb),
+                    (
+                        Format::Rgba8 | Format::Bgra8 | Format::Rgbx8 | Format::Bgrx8,
+                        _
+                    ) | (
+                        Format::R8Unorm
+                            | Format::Rg8Unorm
+                            | Format::Rg16Float
+                            | Format::Rgba16Float
+                            | Format::Z16
+                            | Format::Z24X8,
+                        false
+                    )
                 )
             {
-                return Err(invalid("external image must be a linear 8-bit color plane"));
+                return Err(invalid("unsupported linear texture plane format"));
             }
             let offset = u64::from(plane.offset);
             surfaces[0] = Surface {
@@ -1238,7 +1247,7 @@ impl Device {
                 size,
                 levels: 1,
                 clamped: false,
-                srgb: false,
+                srgb: key.srgb,
                 sampler,
                 params: SamplerParams::default(),
                 source: TextureSource::Plane(plane),
@@ -1251,7 +1260,7 @@ impl Device {
             size,
             levels: 1,
             clamped: false,
-            srgb: false,
+            srgb: key.srgb,
             sampler,
             params: SamplerParams::default(),
             source: TextureSource::Plane(plane),
@@ -1290,11 +1299,12 @@ impl Device {
             let fd = bo.export()?;
             let imported = self.import(fd.as_fd())?;
             imported.set_storage_layout(bo.storage_layout());
+            imported.set_target_format(bo.target_format());
             imported
         };
         let layout = local.storage_layout();
         let mapping = local.mapping();
-        let fmt = fourcc(format)?;
+        let (fmt, srgb) = fourcc(format)?;
         let plane = Plane {
             depth_pair: false,
             layout,
@@ -1310,6 +1320,7 @@ impl Device {
             size,
             stride,
             format: fmt,
+            srgb,
             layout,
             sampler,
             depth_pair: false,
@@ -1350,6 +1361,7 @@ impl Device {
             size,
             stride,
             format: Format::Rgba8,
+            srgb: false,
             layout,
             sampler: Sampler::NEAREST,
             depth_pair: true,
@@ -1506,7 +1518,7 @@ mod tests {
     }
 
     #[test]
-    fn external_planes_and_depth_restore_cannot_opt_in_to_srgb() {
+    fn depth_restore_cannot_opt_in_to_srgb_while_color_planes_may() {
         for depth_pair in [false, true] {
             let original = TextureInfo {
                 source: TextureSource::Plane(Plane {
@@ -1520,13 +1532,16 @@ mod tests {
                 ..TextureInfo::probe(BO)
             };
             original.descriptor().unwrap();
-            let err = TextureInfo {
+            let srgb_res = TextureInfo {
                 srgb: true,
                 ..original
             }
-            .descriptor()
-            .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            .descriptor();
+            if depth_pair {
+                assert_eq!(srgb_res.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            } else {
+                assert!(srgb_res.is_ok());
+            }
         }
     }
 
@@ -1760,7 +1775,7 @@ mod tests {
                     mapping: SRC,
                     offset: 192,
                     stride: 128,
-                    format: fourcc(u32::from_le_bytes(four)).unwrap(),
+                    format: fourcc(u32::from_le_bytes(four)).unwrap().0,
                 }),
             };
             let bytes = info.descriptor().unwrap();

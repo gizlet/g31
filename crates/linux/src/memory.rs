@@ -258,6 +258,8 @@ pub(super) struct Storage {
     sealed: AtomicBool,
     // Storage layout of this private render target / depth plane (Linear, UTiled, or AFBC).
     storage_layout: AtomicU8,
+    // Render-target pixel encoding format (`TargetFormat`, defaults to `Rgba8`).
+    target_format: AtomicU8,
     // Private small texture upload BO eligible for `Render::tex_bo_pool` on drop.
     poolable: bool,
 }
@@ -453,6 +455,7 @@ impl Device {
                     heap_warm: AtomicBool::new(true),
                     sealed: AtomicBool::new(false),
                     storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+                    target_format: AtomicU8::new(crate::TargetFormat::Rgba8 as u8),
                     poolable: true,
                 });
                 let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
@@ -550,6 +553,7 @@ impl Device {
             heap_warm: AtomicBool::new(flags & HEAP == 0),
             sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+            target_format: AtomicU8::new(crate::TargetFormat::Rgba8 as u8),
             poolable,
         });
         table.insert(a.handle, Arc::downgrade(&storage));
@@ -674,6 +678,7 @@ impl Buffer {
             heap_warm: AtomicBool::new(true),
             sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+            target_format: AtomicU8::new(crate::TargetFormat::Rgba8 as u8),
             poolable: false,
         }))
     }
@@ -880,6 +885,12 @@ impl Buffer {
     }
     pub fn set_storage_layout(&self, layout: StorageLayout) {
         self.0.storage_layout.store(layout as u8, Ordering::Relaxed);
+    }
+    pub fn target_format(&self) -> crate::TargetFormat {
+        crate::TargetFormat::from_u8(self.0.target_format.load(Ordering::Relaxed))
+    }
+    pub fn set_target_format(&self, format: crate::TargetFormat) {
+        self.0.target_format.store(format as u8, Ordering::Relaxed);
     }
     pub fn set_utiled(&self, tiled: bool) {
         self.set_storage_layout(if tiled {

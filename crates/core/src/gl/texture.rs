@@ -43,9 +43,23 @@ const RGBA: u32 = 0x1908;
 const RGBA8: u32 = 0x8058;
 pub(super) const R32I: u32 = 0x8235;
 pub(super) const R32UI: u32 = 0x8236;
+pub(super) const R16F: u32 = 0x822d;
 pub(super) const RG16F: u32 = 0x822f;
 pub(super) const RGBA16F: u32 = 0x881a;
+pub(super) const R32F: u32 = 0x822e;
+pub(super) const RG32F: u32 = 0x8230;
+pub(super) const RGB32F: u32 = 0x8815;
+pub(super) const RGBA32F: u32 = 0x8814;
+pub(super) const RGB10_A2: u32 = 0x8059;
+pub(super) const R11F_G11F_B10F: u32 = 0x8c3a;
+pub(super) const R8_SNORM: u32 = 0x8f94;
+pub(super) const RG8_SNORM: u32 = 0x8f95;
+pub(super) const RGB8_SNORM: u32 = 0x8f96;
+pub(super) const RGBA8_SNORM: u32 = 0x8f97;
+const BYTE: u32 = 0x1400;
 const HALF_FLOAT: u32 = 0x140b;
+const UNSIGNED_INT_2_10_10_10_REV: u32 = 0x8368;
+const UNSIGNED_INT_10F_11F_11F_REV: u32 = 0x8c3b;
 const RED_INTEGER: u32 = 0x8d94;
 const RGBA_INTEGER: u32 = 0x8d99;
 const INT: u32 = 0x1404;
@@ -188,6 +202,8 @@ impl Level {
                 || self.internal == other.internal)
             && word_type(self.internal) == word_type(other.internal)
             && half_float_bpp(self.internal) == half_float_bpp(other.internal)
+            && is_extended_format(self.internal) == is_extended_format(other.internal)
+            && (!is_extended_format(self.internal) || self.internal == other.internal)
             && is_depth_format(self.internal) == is_depth_format(other.internal)
             && self.srgb() == other.srgb()
             && self.block() == other.block()
@@ -196,9 +212,11 @@ impl Level {
     // RGBA8 colors. Only integer-aware paths may access those levels.
     fn renderable(&self) -> bool {
         self.block().is_none()
-            && !self.srgb()
-            && ((self.channels() == 4 && self.internal != RGBA16F)
-                || matches!(self.internal, RGB | RGB565 | RG16F)
+            && ((self.channels() == 4 && !is_extended_format(self.internal))
+                || matches!(
+                    self.internal,
+                    R8 | RG8 | RGB | RGB565 | SRGB8_ALPHA8 | RG16F | RGBA16F
+                )
                 || matches!(self.source, Source::External(_)))
     }
 }
@@ -213,9 +231,44 @@ pub(super) fn word_type(internal: u32) -> Option<u32> {
 }
 pub(super) fn half_float_bpp(internal: u32) -> Option<usize> {
     match internal {
+        R16F => Some(2),
         RG16F => Some(4),
         RGBA16F => Some(8),
         _ => None,
+    }
+}
+pub(super) fn is_extended_format(internal: u32) -> bool {
+    matches!(
+        internal,
+        R16F | R32F
+            | RG32F
+            | RGB32F
+            | RGBA32F
+            | RGB10_A2
+            | R11F_G11F_B10F
+            | R8_SNORM
+            | RG8_SNORM
+            | RGB8_SNORM
+            | RGBA8_SNORM
+    )
+}
+pub(super) fn native_bpp(internal: u32) -> Option<usize> {
+    match internal {
+        R8_SNORM => Some(1),
+        RG8_SNORM | R16F => Some(2),
+        RGBA8_SNORM | RGB10_A2 | R11F_G11F_B10F | R32F | RG16F => Some(4),
+        RGBA16F | RG32F => Some(8),
+        RGB32F => Some(12),
+        RGBA32F => Some(16),
+        _ => None,
+    }
+}
+pub(super) fn plane_bpp(internal: u32) -> usize {
+    match internal {
+        R8 => 1,
+        RG8 => 2,
+        RGBA16F => 8,
+        _ => 4,
     }
 }
 pub(super) fn is_depth_format(internal: u32) -> bool {
@@ -239,15 +292,15 @@ fn legacy_color(format: u32) -> bool {
 }
 fn components(format: u32) -> u32 {
     match format {
-        ALPHA | LUMINANCE | RED | R8 | R32I | R32UI => 1,
-        LUMINANCE_ALPHA | RG | RG8 | RG16F => 2,
-        RGB | RGB8 | SRGB8 | RGB565 => 3,
+        ALPHA | LUMINANCE | RED | R8 | R8_SNORM | R16F | R32F | R32I | R32UI => 1,
+        LUMINANCE_ALPHA | RG | RG8 | RG8_SNORM | RG16F | RG32F => 2,
+        RGB | RGB8 | RGB8_SNORM | SRGB8 | RGB565 | R11F_G11F_B10F | RGB32F => 3,
         _ if is_depth_format(format) => 1,
         _ => 4,
     }
 }
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
-    if let Some(bpp) = half_float_bpp(internal) {
+    if let Some(bpp) = native_bpp(internal) {
         let len = (size[0] as usize)
             .checked_mul(size[1] as usize)
             .and_then(|v| v.checked_mul(bpp))
@@ -725,23 +778,65 @@ impl Sample {
                     };
                     *dst = &data.bytes;
                 }
-                if level.internal == RGBA16F {
+                if let Some(gpu_fmt) = match level.internal {
+                    R16F => Some(g31_linux::TextureFormat::R16Float),
+                    RG16F => Some(g31_linux::TextureFormat::Rg16Float),
+                    RGBA16F => Some(g31_linux::TextureFormat::Rgba16Float),
+                    R32F => Some(g31_linux::TextureFormat::R32Float),
+                    RG32F => Some(g31_linux::TextureFormat::Rg32Float),
+                    RGB32F => Some(g31_linux::TextureFormat::Rgb32Float),
+                    RGBA32F => Some(g31_linux::TextureFormat::Rgba32Float),
+                    RGB10_A2 => Some(g31_linux::TextureFormat::Rgb10A2Unorm),
+                    R11F_G11F_B10F => Some(g31_linux::TextureFormat::R11fG11fB10f),
+                    R8_SNORM => Some(g31_linux::TextureFormat::R8Snorm),
+                    RG8_SNORM => Some(g31_linux::TextureFormat::Rg8Snorm),
+                    RGBA8_SNORM => Some(g31_linux::TextureFormat::Rgba8Snorm),
+                    _ => None,
+                } {
                     return device.upload_levels_with_format(
                         level.size,
                         &src[..levels.len()],
                         self.sampler,
                         self.params,
-                        g31_linux::TextureFormat::Rgba16Float,
+                        gpu_fmt,
                         false,
                     );
                 }
-                if level.internal == RG16F {
+                if level.internal == R8 {
+                    let mut packed: Vec<Vec<u8>> = Vec::with_capacity(levels.len());
+                    for data in &src[..levels.len()] {
+                        let mut out = Vec::with_capacity(data.len() / 4);
+                        for px in data.as_chunks::<4>().0 {
+                            out.push(px[0]);
+                        }
+                        packed.push(out);
+                    }
+                    let refs: Vec<&[u8]> = packed.iter().map(Vec::as_slice).collect();
                     return device.upload_levels_with_format(
                         level.size,
-                        &src[..levels.len()],
+                        &refs,
                         self.sampler,
                         self.params,
-                        g31_linux::TextureFormat::Rg16Float,
+                        g31_linux::TextureFormat::R8Unorm,
+                        false,
+                    );
+                }
+                if level.internal == RG8 {
+                    let mut packed: Vec<Vec<u8>> = Vec::with_capacity(levels.len());
+                    for data in &src[..levels.len()] {
+                        let mut out = Vec::with_capacity(data.len() / 2);
+                        for px in data.as_chunks::<4>().0 {
+                            out.extend_from_slice(&px[..2]);
+                        }
+                        packed.push(out);
+                    }
+                    let refs: Vec<&[u8]> = packed.iter().map(Vec::as_slice).collect();
+                    return device.upload_levels_with_format(
+                        level.size,
+                        &refs,
+                        self.sampler,
+                        self.params,
+                        g31_linux::TextureFormat::Rg8Unorm,
                         false,
                     );
                 }
@@ -767,17 +862,13 @@ impl Sample {
                 let local = p
                     .local(device)
                     .map_err(|_| std::io::ErrorKind::InvalidInput)?;
-                return device.sample_mips(
+                return device.sample_linear_with_sampler(
                     &local.buffer,
+                    local.offset,
                     level.size,
-                    &[g31_linux::LinearMip {
-                        offset: local.offset,
-                        row_pitch: local.stride,
-                    }],
-                    g31_linux::TextureFormat::Rgba8,
-                    true,
+                    local.stride,
+                    super::framebuffer::SRGB8_ALPHA8_FOURCC,
                     self.sampler,
-                    self.params,
                 );
             }
             Source::Rendered(p) if is_depth_format(level.internal) => device
@@ -964,11 +1055,12 @@ impl Texture {
         let _pin = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
         let plane = plane.linear_view()?;
         let budget = self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?;
-        let pixels = readback::copy_plane(
+        let pixels = readback::copy_plane_bpp(
             budget,
             plane.size,
             plane.stride,
             plane.offset,
+            plane.bpp(),
             plane.bgra(),
             word_type(image.internal).is_none()
                 && !is_depth_format(image.internal)
@@ -1275,6 +1367,32 @@ pub(super) fn has_gpu_storage(slot: &Slot) -> bool {
         .chain(t.higher.iter().flatten())
         .any(|v| v.source.buffer().is_some())
 }
+/// Returns `(has_gpu_backing, reservation_id)` for the targeted level (or all
+/// levels when `level` is `None`). `reservation_id` is `Some(id)` when there is
+/// a single known reservation ID across the inspected GPU backing buffer(s).
+pub(super) fn gpu_reservation(slot: &Slot, level: Option<i32>) -> (bool, Option<u64>) {
+    let t = lock(slot);
+    if let Some(i) = level {
+        return match t.at(i as usize).and_then(|v| v.source.buffer()) {
+            Some(buf) => (true, buf.image_reservation()),
+            None => (false, None),
+        };
+    }
+    let mut found: Option<u64> = None;
+    for lvl in t.level.iter().chain(t.higher.iter().flatten()) {
+        if let Some(buf) = lvl.source.buffer() {
+            let Some(id) = buf.image_reservation() else {
+                return (true, None);
+            };
+            match found {
+                None => found = Some(id),
+                Some(prev) if prev == id => (),
+                Some(_) => return (true, None),
+            }
+        }
+    }
+    (found.is_some(), found)
+}
 /// Single-lock inspection for the RGBA8 `glCopyTexSubImage2D` fast path:
 /// validates format and returns `(size, ready_nearest_sample)`.
 pub(super) fn copy_src_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], Option<Sample>)> {
@@ -1450,13 +1568,17 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
         Source::External(source) => Plane::imported(source)?.local(device),
         Source::Rendered(plane) => plane.local(device),
         Source::Owned(store) => {
-            let is_rg16f = old.internal == RG16F;
-            let allow_tiled = !old.srgb() && !is_rg16f && word_type(old.internal).is_none();
-            let mut plane =
-                Plane::texture_with_layout(device, old.size, &store.budget, allow_tiled)?;
-            if is_rg16f {
-                plane.format = super::framebuffer::RG16F_FOURCC;
-            } else if old.channels() == 3 {
+            let allow_tiled = !old.srgb()
+                && !matches!(old.internal, R8 | RG8 | RG16F | RGBA16F)
+                && word_type(old.internal).is_none();
+            let mut plane = Plane::texture_for_format(
+                device,
+                old.size,
+                old.internal,
+                &store.budget,
+                allow_tiled,
+            )?;
+            if matches!(old.internal, RGB | RGB8 | RGB565) {
                 plane.format = u32::from_le_bytes(*b"XB24");
             }
             copy::seed(device, old, &plane)?;
@@ -1807,6 +1929,20 @@ impl Unpack {
         ))
     }
 
+    fn raw_rows(self, size: [u32; 2], format: u32, ty: u32, bpp: usize) -> Result<Rows> {
+        let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
+        Ok(Rows {
+            span,
+            start,
+            pitch,
+            row_bytes,
+            format,
+            integer: None,
+            half_float: ty == HALF_FLOAT,
+            packed16: None,
+        })
+    }
+
     fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
         let half_float = ty == HALF_FLOAT;
         let packed16 = match (format, ty) {
@@ -1853,6 +1989,31 @@ impl Unpack {
     }
 }
 impl Rows {
+    /// Copy tight rows of raw texels (float, snorm, packed 10:10:10:2 / 11:11:10F).
+    /// SAFETY: caller guarantees `base` has the validated unpack span.
+    unsafe fn copy_raw(
+        &self,
+        base: *const c_void,
+        size: [u32; 2],
+        dst: &mut [u8],
+        at: [u32; 2],
+        dst_width: u32,
+        bpp: usize,
+    ) {
+        if size.contains(&0) {
+            return;
+        }
+        let w = size[0] as usize;
+        for y in 0..size[1] as usize {
+            let from = self.start + y * self.pitch;
+            let offset = bpp * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
+            // SAFETY: checked end arithmetic, caller guarantees active rows.
+            let row =
+                unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
+            dst[offset..offset + bpp * w].copy_from_slice(row);
+        }
+    }
+
     /// Convert depth rows from `depth_rows` into Z24X8 words at `at` in a
     /// destination `dst_width` texels wide.
     /// SAFETY: as `copy`.
@@ -2879,8 +3040,19 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
                     | RGBA8
                     | SRGB8
                     | SRGB8_ALPHA8
+                    | R16F
                     | RG16F
                     | RGBA16F
+                    | R32F
+                    | RG32F
+                    | RGB32F
+                    | RGBA32F
+                    | RGB10_A2
+                    | R11F_G11F_B10F
+                    | R8_SNORM
+                    | RG8_SNORM
+                    | RGB8_SNORM
+                    | RGBA8_SNORM
                     | DEPTH16
                     | DEPTH24
                     | DEPTH32F
@@ -2897,7 +3069,7 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         if levels as usize > levels_for(size) {
             return Err(INVALID_OPERATION);
         }
-        super::framebuffer::before_replace(c, &slot)?;
+        super::framebuffer::before_orphan(c, &slot, None)?;
         let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(&slot);
         if tex.immutable {
@@ -2942,7 +3114,7 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
         {
             return Err(INVALID_OPERATION);
         }
-        super::framebuffer::before_replace(c, &slot)?;
+        super::framebuffer::before_orphan(c, &slot, None)?;
         let budget = lock(&c.objects).textures.budget.clone();
         let mut tex = lock(&slot);
         if tex.immutable {
@@ -2965,9 +3137,174 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
         Ok(())
     })
 }
-// Average in linear light. Each destination texel covers a rational rectangle of source
-// texels. Exact area weights include the trailing row and column of NPOT
-// levels, and exactly one rounding step is used for each channel.
+fn f16_to_f32(h: u16) -> f32 {
+    let sign = u32::from(h >> 15) << 31;
+    let exp = (h >> 10) & 0x1f;
+    let mant = u32::from(h & 0x03ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut m = mant;
+            let mut e: i32 = -14;
+            while (m & 0x0400) == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            m &= 0x03ff;
+            sign | (((e + 127) as u32) << 23) | (m << 13)
+        }
+    } else if exp == 31 {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((u32::from(exp) + 112) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
+}
+
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mant = bits & 0x007f_ffff;
+    if exp > 15 {
+        sign | 0x7c00
+    } else if exp < -14 {
+        if exp < -24 {
+            sign
+        } else {
+            let shift = (-14 - exp) as u32;
+            sign | (((mant | 0x0080_0000) >> (shift + 13)) as u16)
+        }
+    } else {
+        sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
+    }
+}
+
+fn gpu_downsample_shader() -> Result<&'static g31_compiler::graphics::Program> {
+    static PROG: std::sync::OnceLock<std::result::Result<g31_compiler::graphics::Program, ()>> =
+        std::sync::OnceLock::new();
+    let res = PROG.get_or_init(|| {
+        let vs = g31_compiler::graphics::compile_general_shader(
+            g31_compiler::graphics::Stage::Vertex,
+            "#version 300 es\nlayout(location=0) in vec2 position;out vec2 v_uv;void main(){v_uv=position*0.5+0.5;gl_Position=vec4(position,0.0,1.0);}",
+        )
+        .map_err(|_| ())?;
+        let fs = g31_compiler::graphics::compile_general_shader(
+            g31_compiler::graphics::Stage::Fragment,
+            "#version 300 es\nprecision highp float;in vec2 v_uv;uniform sampler2D src;layout(location=0) out vec4 color;void main(){color=texture(src,v_uv);}",
+        )
+        .map_err(|_| ())?;
+        g31_compiler::graphics::link_with_indexed_targets(&vs, &fs, 0, &[], 1).map_err(|_| ())
+    });
+    res.as_ref().map_err(|_| INVALID_OPERATION)
+}
+
+fn generate_mips_gpu(
+    device: &Device,
+    base_plane: &Plane,
+    base_size: [u32; 2],
+    internal: u32,
+    max: usize,
+    budget: &Arc<AtomicUsize>,
+) -> Result<Vec<Arc<Level>>> {
+    let shader = gpu_downsample_shader()?;
+    let mut prev = base_plane.local(device)?;
+    let mut prev_size = base_size;
+    let mut out = Vec::with_capacity(max);
+    let mut last_fence: Option<g31_linux::Fence> = None;
+    let points = [
+        [[-1., -1.], [1., -1.], [-1., 1.]],
+        [[1., -1.], [1., 1.], [-1., 1.]],
+    ];
+    let sampler = Sampler {
+        min: Filter::Linear,
+        mag: Filter::Linear,
+        wrap: [Wrap::Clamp, Wrap::Clamp],
+        ..Sampler::NEAREST
+    };
+    for _ in 0..max {
+        let next = mip_extent(prev_size, 1);
+        let dst = Plane::texture_for_format(device, next, internal, budget, false)?;
+        let sampled = device
+            .sample_linear_with_sampler(
+                &prev.buffer,
+                prev.offset,
+                prev_size,
+                prev.stride,
+                prev.format,
+                sampler,
+            )
+            .map_err(|_| INVALID_OPERATION)?;
+        let ops = [
+            g31_linux::RenderOp::Draw(g31_linux::RasterDraw {
+                extra: None,
+                occlusion: None,
+                state: g31_linux::RasterState::default(),
+                texture: Some(&sampled),
+                draw: g31_linux::BatchDraw {
+                    program: shader,
+                    uniforms: &[],
+                    triangle: g31_linux::Triangle {
+                        size: next,
+                        stride: dst.stride,
+                        points: points[0],
+                        clear: [0; 4],
+                        color: [0; 4],
+                    },
+                },
+            }),
+            g31_linux::RenderOp::Draw(g31_linux::RasterDraw {
+                extra: None,
+                occlusion: None,
+                state: g31_linux::RasterState::default(),
+                texture: Some(&sampled),
+                draw: g31_linux::BatchDraw {
+                    program: shader,
+                    uniforms: &[],
+                    triangle: g31_linux::Triangle {
+                        size: next,
+                        stride: dst.stride,
+                        points: points[1],
+                        clear: [0; 4],
+                        color: [0; 4],
+                    },
+                },
+            }),
+        ];
+        let target = g31_linux::ColorAttachment {
+            buffer: &dst.buffer,
+            size: next,
+            stride: dst.stride,
+            bgra: dst.bgra(),
+        };
+        let wait_ref = last_fence.as_ref().map(|f| [f]);
+        let deps: &[&g31_linux::Fence] = wait_ref.as_ref().map_or(&[], |a| a.as_slice());
+        let fence = device
+            .render_pass_at(
+                target,
+                dst.offset,
+                g31_linux::ColorLoad::Clear([0; 4]),
+                &ops,
+                None,
+                deps,
+            )
+            .map_err(|_| INVALID_OPERATION)?;
+        last_fence = Some(fence);
+        prev = dst.clone();
+        prev_size = next;
+        out.push(Arc::new(Level::new(next, internal, Source::Rendered(dst))));
+    }
+    if let Some(fence) = last_fence {
+        fence
+            .wait(std::time::Duration::from_secs(5))
+            .map_err(|_| 0x507u32)?;
+    }
+    Ok(out)
+}
+
+// Average in linear light. Fast 2x2 box-filter path for power-of-two downsamples
+// and native half-float support; exact rational-rectangle area average for NPOT.
 fn shrink(source: &Level) -> Result<Arc<Level>> {
     let Source::Owned(pixels) = &source.source else {
         return Err(INVALID_OPERATION);
@@ -2976,11 +3313,103 @@ fn shrink(source: &Level) -> Result<Arc<Level>> {
         return Err(INVALID_OPERATION);
     }
     let next = mip_extent(source.size, 1);
-    let mut dst = Pixels::new(&pixels.budget, next)?;
     let [w, h] = source.size.map(|v| v as usize);
     let [nw, nh] = next.map(|v| v as usize);
-    let total = (w * h) as u64;
+    if let Some(bpp) = half_float_bpp(source.internal) {
+        let ch = bpp / 2;
+        let mut dst = Pixels::allocate(&pixels.budget, nw * nh * bpp)?;
+        let total = (w * h) as f32;
+        for y in 0..nh {
+            for x in 0..nw {
+                let (x0, y0) = (x * w, y * h);
+                let (x1, y1) = (x0 + w, y0 + h);
+                let mut sum = [0.0f32; 4];
+                for py in y0 / nh..y1.div_ceil(nh) {
+                    let wy = (y1.min((py + 1) * nh) - y0.max(py * nh)) as f32;
+                    for px in x0 / nw..x1.div_ceil(nw) {
+                        let wx = (x1.min((px + 1) * nw) - x0.max(px * nw)) as f32;
+                        let wt = wy * wx;
+                        let at = (py * w + px) * bpp;
+                        for (c, s) in sum.iter_mut().enumerate().take(ch) {
+                            let bits = u16::from_le_bytes([
+                                pixels.bytes[at + c * 2],
+                                pixels.bytes[at + c * 2 + 1],
+                            ]);
+                            *s += f16_to_f32(bits) * wt;
+                        }
+                    }
+                }
+                let at = (y * nw + x) * bpp;
+                for (c, &s) in sum.iter().enumerate().take(ch) {
+                    dst.bytes[at + c * 2..at + c * 2 + 2]
+                        .copy_from_slice(&f32_to_f16(s / total).to_le_bytes());
+                }
+            }
+        }
+        return Ok(Arc::new(Level::new(
+            next,
+            source.internal,
+            Source::Owned(dst),
+        )));
+    }
+    let mut dst = Pixels::new(&pixels.budget, next)?;
     let transfer = source.srgb().then(|| &*srgb::DECODE);
+    // Exact 2x2 fast path for power-of-two halving (avoids per-texel division).
+    if w == nw * 2 && h == nh * 2 {
+        let src = &pixels.bytes;
+        let out = &mut dst.bytes;
+        let row_stride = w * 4;
+        if let Some(lut) = transfer {
+            for y in 0..nh {
+                let r0 = y * 2 * row_stride;
+                let r1 = r0 + row_stride;
+                for x in 0..nw {
+                    let i00 = r0 + x * 8;
+                    let i01 = i00 + 4;
+                    let i10 = r1 + x * 8;
+                    let i11 = i10 + 4;
+                    let o = (y * nw + x) * 4;
+                    for c in 0..3 {
+                        let sum = u64::from(lut[src[i00 + c] as usize])
+                            + u64::from(lut[src[i01 + c] as usize])
+                            + u64::from(lut[src[i10 + c] as usize])
+                            + u64::from(lut[src[i11 + c] as usize]);
+                        out[o + c] = srgb::encode(sum, 4);
+                    }
+                    let a = u32::from(src[i00 + 3])
+                        + u32::from(src[i01 + 3])
+                        + u32::from(src[i10 + 3])
+                        + u32::from(src[i11 + 3]);
+                    out[o + 3] = ((a + 2) >> 2) as u8;
+                }
+            }
+        } else {
+            for y in 0..nh {
+                let r0 = y * 2 * row_stride;
+                let r1 = r0 + row_stride;
+                for x in 0..nw {
+                    let i00 = r0 + x * 8;
+                    let i01 = i00 + 4;
+                    let i10 = r1 + x * 8;
+                    let i11 = i10 + 4;
+                    let o = (y * nw + x) * 4;
+                    for c in 0..4 {
+                        let sum = u32::from(src[i00 + c])
+                            + u32::from(src[i01 + c])
+                            + u32::from(src[i10 + c])
+                            + u32::from(src[i11 + c]);
+                        out[o + c] = ((sum + 2) >> 2) as u8;
+                    }
+                }
+            }
+        }
+        return Ok(Arc::new(Level::new(
+            next,
+            source.internal,
+            Source::Owned(dst),
+        )));
+    }
+    let total = (w * h) as u64;
     for y in 0..nh {
         for x in 0..nw {
             let (x0, y0) = (x * w, y * h);
@@ -3023,32 +3452,77 @@ extern "C" fn generate_mipmap(target: u32) {
             return Err(INVALID_OPERATION);
         }
         let texture = c.textures.active(target)?.clone();
-        super::framebuffer::before_replace(c, &texture)?;
-        let mut tex = lock(&texture);
-        let (first, last) = tex.window();
-        let base = tex.at(first).ok_or(INVALID_OPERATION)?;
-        if word_type(base.internal).is_some() || (base.block().is_some() && c.client == Client::Es)
-        {
-            return Err(INVALID_OPERATION);
-        }
-        let max = levels_for(base.size)
-            .saturating_sub(1)
-            .min(last.saturating_sub(first));
-        if max == 0 {
-            return Ok(());
-        }
-        let mut previous = tex.materialize(base)?;
-        let mut levels = tex.higher.clone();
-        for slot in levels.iter_mut().skip(first).take(max) {
-            if tex.immutable && slot.is_none() {
-                break;
+        let base_level = lock(&texture).window().0 as i32;
+        super::framebuffer::before_generate_mipmap(c, &texture, base_level)?;
+        let (first, max, base, immutable, existing_budget) = {
+            let tex = lock(&texture);
+            let (first, last) = tex.window();
+            let base = tex.at(first).ok_or(INVALID_OPERATION)?.clone();
+            if word_type(base.internal).is_some()
+                || (base.block().is_some() && c.client == Client::Es)
+                || (is_extended_format(base.internal) && half_float_bpp(base.internal).is_none())
+            {
+                return Err(INVALID_OPERATION);
             }
-            previous = if previous.block().is_some() {
-                blocks::rgtc::mip(&previous)?
+            let max = levels_for(base.size)
+                .saturating_sub(1)
+                .min(last.saturating_sub(first));
+            if max == 0 {
+                return Ok(());
+            }
+            (first, max, base, tex.immutable, tex.plane_budget.clone())
+        };
+        // Fast GPU downsample path when the base level was just rendered on the GPU
+        // (avoids a full GPU -> CPU -> GPU round-trip).
+        let gpu_generated = if !base.srgb()
+            && matches!(base.internal, RGBA | RGBA8)
+            && base.size[0].is_power_of_two()
+            && base.size[1].is_power_of_two()
+            && let Source::Rendered(plane) = &base.source
+            && plane.samples == 0
+            && !plane.opaque()
+            && !plane.bgra()
+            && let Some(device) = c.frames.device.as_ref()
+            && let Some(budget) = existing_budget.as_ref()
+        {
+            let count = if immutable {
+                let tex = lock(&texture);
+                tex.higher
+                    .iter()
+                    .skip(first)
+                    .take(max)
+                    .take_while(|s| s.is_some())
+                    .count()
             } else {
-                shrink(&previous)?
+                max
             };
-            *slot = Some(previous.clone());
+            if count > 0 {
+                generate_mips_gpu(device, plane, base.size, base.internal, count, budget).ok()
+            } else {
+                Some(Vec::new())
+            }
+        } else {
+            None
+        };
+        let mut tex = lock(&texture);
+        let mut levels = tex.higher.clone();
+        if let Some(generated) = gpu_generated {
+            for (slot, lvl) in levels.iter_mut().skip(first).zip(generated) {
+                *slot = Some(lvl);
+            }
+        } else {
+            let mut previous = tex.materialize(&base)?;
+            for slot in levels.iter_mut().skip(first).take(max) {
+                if tex.immutable && slot.is_none() {
+                    break;
+                }
+                previous = if previous.block().is_some() {
+                    blocks::rgtc::mip(&previous)?
+                } else {
+                    shrink(&previous)?
+                };
+                *slot = Some(previous.clone());
+            }
         }
         tex.higher = levels;
         tex.chain = None;
@@ -3711,6 +4185,7 @@ mod tests {
         let id = named_texture();
         bind(TARGET, id);
         param(TARGET, MIN_FILTER, NEAREST);
+        param(TARGET, MIN_FILTER, NEAREST);
         // RGB565: pure red = 0xf800, pure green = 0x07e0, pure blue = 0x001f.
         let mut clut: [u16; 4] = [0xf800, 0x07e0, 0x001f, 0xffff];
         // SAFETY: valid 4x1 RGB565 buffer.
@@ -3870,5 +4345,124 @@ mod tests {
             );
             Ok(())
         });
+    }
+
+    #[test]
+    fn extended_es30_formats_store_native_bpp_and_mipgen_pot_and_half_float() {
+        let _s = Session::open();
+        let id = named_texture();
+        bind(TARGET, id);
+        param(TARGET, MIN_FILTER, NEAREST);
+        let cases: &[(u32, u32, u32, usize)] = &[
+            (R16F, RED, HALF_FLOAT, 2),
+            (R32F, RED, FLOAT, 4),
+            (RG32F, RG, FLOAT, 8),
+            (RGB32F, RGB, FLOAT, 12),
+            (RGBA32F, RGBA, FLOAT, 16),
+            (RGB10_A2, RGBA, UNSIGNED_INT_2_10_10_10_REV, 4),
+            (R11F_G11F_B10F, RGB, UNSIGNED_INT_10F_11F_11F_REV, 4),
+            (R8_SNORM, RED, BYTE, 1),
+            (RG8_SNORM, RG, BYTE, 2),
+            (RGBA8_SNORM, RGBA, BYTE, 4),
+        ];
+        for &(internal, format, ty, bpp) in cases {
+            let payload = vec![0x3cu8; 4 * 2 * bpp];
+            // SAFETY: tightly packed 4x2 payload matching `bpp`.
+            unsafe {
+                image(
+                    TARGET,
+                    0,
+                    internal as i32,
+                    4,
+                    2,
+                    0,
+                    format,
+                    ty,
+                    payload.as_ptr().cast(),
+                );
+            }
+            let snap = checked_capture();
+            let Source::Owned(px) = &snap.level.source else {
+                panic!("expected Owned storage for {internal:#x}");
+            };
+            assert_eq!(
+                px.bytes.len(),
+                4 * 2 * bpp,
+                "bpp mismatch for {internal:#x}"
+            );
+            assert_eq!(px.bytes, payload);
+        }
+
+        // Fast POT 2x2 RGBA8 box filter.
+        let pot_rgba: [u8; 4 * 2 * 4] = [
+            0, 10, 20, 255, 100, 10, 20, 255, 200, 30, 40, 255, 255, 50, 60, 255, 0, 10, 20, 255,
+            100, 10, 20, 255, 200, 30, 40, 255, 255, 50, 60, 255,
+        ];
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGBA8 as i32,
+                4,
+                2,
+                0,
+                RGBA,
+                U8,
+                pot_rgba.as_ptr().cast(),
+            );
+        }
+        generate_mipmap(TARGET);
+        let mip1 = current(|c| {
+            let slot = c.textures.active(TARGET)?;
+            let tex = lock(slot);
+            let lvl = tex.at(1).unwrap();
+            let Source::Owned(px) = &lvl.source else {
+                panic!("expected Owned mip1");
+            };
+            Ok(px.bytes.clone())
+        });
+        assert_eq!(mip1, [50, 10, 20, 255, 228, 40, 50, 255]);
+
+        // Half-float mipgen (RGBA16F 2x1 -> 1x1).
+        let hf: [u16; 8] = [
+            f32_to_f16(1.0),
+            f32_to_f16(2.0),
+            f32_to_f16(0.0),
+            f32_to_f16(1.0),
+            f32_to_f16(3.0),
+            f32_to_f16(4.0),
+            f32_to_f16(2.0),
+            f32_to_f16(1.0),
+        ];
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGBA16F as i32,
+                2,
+                1,
+                0,
+                RGBA,
+                HALF_FLOAT,
+                hf.as_ptr().cast(),
+            );
+        }
+        generate_mipmap(TARGET);
+        let hf_mip1 = current(|c| {
+            let slot = c.textures.active(TARGET)?;
+            let tex = lock(slot);
+            let lvl = tex.at(1).unwrap();
+            let Source::Owned(px) = &lvl.source else {
+                panic!("expected Owned half-float mip1");
+            };
+            Ok(px
+                .bytes
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|b| f16_to_f32(u16::from_le_bytes(*b)))
+                .collect::<Vec<_>>())
+        });
+        assert_eq!(hf_mip1, [2.0, 3.0, 1.0, 1.0]);
     }
 }

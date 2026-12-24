@@ -36,6 +36,9 @@ const DEPTH: u32 = 0x8d00;
 const STENCIL: u32 = 0x8d20;
 const DEPTH_STENCIL: u32 = 0x821a;
 const TEXTURE_2D: u32 = 0xde1;
+const R8: u32 = 0x8229;
+const RG8: u32 = 0x822b;
+const SRGB8_ALPHA8: u32 = 0x8c43;
 const RGBA8: u32 = 0x8058;
 const RGB8: u32 = 0x8051;
 const RGBA4: u32 = 0x8056;
@@ -44,10 +47,42 @@ const RGB565: u32 = 0x8d62;
 const D24S8: u32 = 0x88f0;
 
 fn is_color_renderbuffer(format: u32) -> bool {
-    matches!(format, RGBA8 | RGB8 | RGB565 | RGBA4 | RGB5_A1)
+    matches!(
+        format,
+        RGBA8
+            | RGB8
+            | RGB565
+            | RGBA4
+            | RGB5_A1
+            | R8
+            | RG8
+            | SRGB8_ALPHA8
+            | texture::RG16F
+            | texture::RGBA16F
+    )
 }
 fn is_opaque_renderbuffer(format: u32) -> bool {
     matches!(format, RGB8 | RGB565)
+}
+pub(super) fn target_format_for_gl(format: u32) -> g31_linux::TargetFormat {
+    match format {
+        R8 => g31_linux::TargetFormat::R8,
+        RG8 => g31_linux::TargetFormat::Rg8,
+        SRGB8_ALPHA8 => g31_linux::TargetFormat::Srgb8Alpha8,
+        texture::RG16F => g31_linux::TargetFormat::Rg16Float,
+        texture::RGBA16F => g31_linux::TargetFormat::Rgba16Float,
+        _ => g31_linux::TargetFormat::Rgba8,
+    }
+}
+pub(super) fn fourcc_for_gl(format: u32) -> u32 {
+    match format {
+        R8 => R8_FOURCC,
+        RG8 => RG8_FOURCC,
+        SRGB8_ALPHA8 => SRGB8_ALPHA8_FOURCC,
+        texture::RG16F => RG16F_FOURCC,
+        texture::RGBA16F => RGBA16F_FOURCC,
+        _ => u32::from_le_bytes(*b"AB24"),
+    }
 }
 const DEPTH16: u32 = 0x81a5;
 const DEPTH24: u32 = 0x81a6;
@@ -55,7 +90,11 @@ const DEPTH32F: u32 = 0x8cac;
 const D32FS8: u32 = 0x8cad;
 const STENCIL8: u32 = 0x8d48;
 const COMPLETE: u32 = 0x8cd5;
+pub(super) const R8_FOURCC: u32 = u32::from_le_bytes(*b"R8  ");
+pub(super) const RG8_FOURCC: u32 = u32::from_le_bytes(*b"GR88");
+pub(super) const SRGB8_ALPHA8_FOURCC: u32 = u32::from_le_bytes(*b"SB24");
 pub(super) const RG16F_FOURCC: u32 = u32::from_le_bytes(*b"RF16");
+pub(super) const RGBA16F_FOURCC: u32 = u32::from_le_bytes(*b"AB4H");
 pub(super) const Z24X8_FOURCC: u32 = u32::from_le_bytes(*b"Z24X");
 const MISSING: u32 = 0x8cd7;
 const INCOMPLETE: u32 = 0x8cd6;
@@ -261,16 +300,70 @@ impl Plane {
         budget: &Arc<std::sync::atomic::AtomicUsize>,
         allow_compressed: bool,
     ) -> Result<Self> {
-        let (buffer, stride) = if allow_compressed && afbc_eligible(size, 0) {
-            device.allocate_texture_color_afbc(size, budget, texture::MAX_STORAGE)
+        Self::texture_for_format(device, size, RGBA8, budget, allow_compressed)
+    }
+    pub fn texture_for_format(
+        device: &Device,
+        size: [u32; 2],
+        internal: u32,
+        budget: &Arc<std::sync::atomic::AtomicUsize>,
+        allow_compressed: bool,
+    ) -> Result<Self> {
+        let target_fmt = target_format_for_gl(internal);
+        let can_afbc = allow_compressed
+            && afbc_eligible(size, 0)
+            && matches!(
+                target_fmt,
+                g31_linux::TargetFormat::Rgba8 | g31_linux::TargetFormat::Srgb8Alpha8
+            );
+        let (buffer, stride) = if can_afbc {
+            let (b, s) = device
+                .allocate_texture_color_afbc(size, budget, texture::MAX_STORAGE)
+                .map_err(|_| OUT_OF_MEMORY)?;
+            b.set_target_format(target_fmt);
+            (b, s)
         } else {
-            device.allocate_texture_color(size, budget, texture::MAX_STORAGE)
-        }
-        .map_err(|_| OUT_OF_MEMORY)?;
-        Ok(Self::owned(size, 0, buffer, stride))
+            device
+                .allocate_texture_color_format(size, target_fmt, budget, texture::MAX_STORAGE)
+                .map_err(|_| OUT_OF_MEMORY)?
+        };
+        let mut plane = Self::owned(size, 0, buffer, stride);
+        plane.format = fourcc_for_gl(internal);
+        Ok(plane)
     }
     fn storage(device: &Device, size: [u32; 2], samples: u32) -> Result<Self> {
         Self::storage_for_format(device, size, samples, true)
+    }
+    pub(super) fn storage_for_gl_format(
+        device: &Device,
+        size: [u32; 2],
+        samples: u32,
+        gl_format: u32,
+    ) -> Result<Self> {
+        let target_fmt = target_format_for_gl(gl_format);
+        if target_fmt == g31_linux::TargetFormat::Rgba8 {
+            let mut plane =
+                Self::storage_for_format(device, size, samples, is_color_renderbuffer(gl_format))?;
+            if is_opaque_renderbuffer(gl_format) {
+                plane.format = u32::from_le_bytes(*b"XB24");
+            }
+            return Ok(plane);
+        }
+        if target_fmt == g31_linux::TargetFormat::Srgb8Alpha8 {
+            let mut plane = Self::storage_for_format(device, size, samples, true)?;
+            plane.buffer.set_target_format(target_fmt);
+            plane.format = SRGB8_ALPHA8_FOURCC;
+            return Ok(plane);
+        }
+        if samples != 0 {
+            return Err(INVALID_OPERATION);
+        }
+        let (buffer, stride) = device
+            .allocate_color_format(size, target_fmt)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        let mut plane = Self::owned(size, 0, buffer, stride);
+        plane.format = fourcc_for_gl(gl_format);
+        Ok(plane)
     }
     pub(super) fn storage_for_format(
         device: &Device,
@@ -338,9 +431,11 @@ impl Plane {
         let mut plane = self.clone();
         if device.id() != plane.buffer.file_id() {
             let layout = plane.buffer.storage_layout();
+            let target_fmt = plane.buffer.target_format();
             let fd = plane.buffer.export().map_err(|_| INVALID_OPERATION)?;
             plane.buffer = device.import(fd.as_fd()).map_err(|_| INVALID_OPERATION)?;
             plane.buffer.set_storage_layout(layout);
+            plane.buffer.set_target_format(target_fmt);
         }
         Ok(plane)
     }
@@ -411,6 +506,7 @@ impl Plane {
         let shifted = [rect[0] - rx as i32, rect[1] - ry as i32, rect[2], rect[3]];
         if self.samples == 0
             && !self.bgra()
+            && self.bpp() == 4
             && !self.rg16f()
             && let Some((bytes, stride)) =
                 crate::afbc::try_read_rect(&self.buffer, self.offset, self.size, [rx, ry, rw, rh])
@@ -464,6 +560,14 @@ impl Plane {
     pub fn rg16f(&self) -> bool {
         self.format == RG16F_FOURCC
     }
+    pub fn bpp(&self) -> usize {
+        match self.format {
+            R8_FOURCC => 1,
+            RG8_FOURCC => 2,
+            RGBA16F_FOURCC => 8,
+            _ => 4,
+        }
+    }
     pub fn read_linear(&self, at: u64, row: &mut [u8]) -> Result<()> {
         if !self.buffer.is_utiled() {
             return self.buffer.read(at, row).map_err(|_| INVALID_OPERATION);
@@ -514,12 +618,13 @@ impl Plane {
             return Ok(());
         }
         if !self.buffer.is_utiled() {
+            let bpp = self.bpp() as u32;
             let offset = u64::from(self.offset)
                 + u64::from(at_xy[1]) * u64::from(self.stride)
-                + u64::from(at_xy[0]) * 4;
+                + u64::from(at_xy[0]) * u64::from(bpp);
             return self
                 .buffer
-                .write_rows(offset, self.stride, size[0] * 4, data)
+                .write_rows(offset, self.stride, size[0] * bpp, data)
                 .map_err(|_| INVALID_OPERATION);
         }
         let x0 = at_xy[0];
@@ -650,15 +755,7 @@ impl Attachment {
             Self::Buffer(buf) => {
                 let mut b = lock(buf);
                 if b.plane.is_none() {
-                    let mut plane = Plane::storage_for_format(
-                        device,
-                        b.size,
-                        b.samples,
-                        is_color_renderbuffer(b.format),
-                    )?;
-                    if is_opaque_renderbuffer(b.format) {
-                        plane.format = u32::from_le_bytes(*b"XB24");
-                    }
+                    let plane = Plane::storage_for_gl_format(device, b.size, b.samples, b.format)?;
                     b.plane = Some(plane);
                 }
                 b.plane.as_ref().ok_or(INVALID_FRAMEBUFFER)?.local(device)
@@ -1367,35 +1464,68 @@ pub(super) fn synchronize() -> bool {
     true
 }
 
-/// A texture upload from a display list can change the attachment after
-/// earlier draws were recorded. Flush only that case, without recursively
-/// borrowing the current GL context or keeping any texture locks held.
+/// A texture upload from a display list or sub-image patch can change the
+/// attachment after earlier draws were recorded. Wait only for detached passes
+/// that actually write this level's GPU backing (or have untracked outputs),
+/// and flush the active draw FBO only if this level is attached to it.
 pub(super) fn before_update(c: &mut Binding, slot: &Slot, level: i32) -> Result<()> {
-    before_change(c, slot, Some(level), false)
+    before_change(c, slot, Some(level), ChangeMode::Update)
+}
+/// Replacing a level (`glTexImage2D`, `glTexStorage2D`, `glEGLImageTargetTexture2DOES`)
+/// allocates a brand-new `Level` generation without touching any previous GPU
+/// plane. In-flight detached passes keep their own pinned references to the old
+/// plane, so we never drain detached passes—only flush the active draw FBO if
+/// this texture/level is currently attached to it.
+pub(super) fn before_orphan(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()> {
+    before_change(c, slot, level, ChangeMode::Replace)
+}
+/// `glGenerateMipmap` reads `base_level` and replaces higher levels with fresh
+/// allocations. Join detached writers only if `base_level` itself has GPU
+/// storage actively targeted by an in-flight pass.
+pub(super) fn before_generate_mipmap(c: &mut Binding, slot: &Slot, base_level: i32) -> Result<()> {
+    before_change(c, slot, Some(base_level), ChangeMode::ReadBase)
 }
 /// A compute image store that publishes a fresh (or provably idle) plane
 /// for `level`. A detached pass that only samples or renders the current
 /// planes keeps running: the store never touches them. Passes that need
 /// full serialization, and this FBO's own unflushed draws, still come first.
 pub(super) fn before_overwrite(c: &mut Binding, slot: &Slot, level: i32) -> Result<()> {
-    before_change(c, slot, Some(level), true)
+    before_change(c, slot, Some(level), ChangeMode::Overwrite)
 }
-pub(super) fn before_replace(c: &mut Binding, slot: &Slot) -> Result<()> {
-    before_change(c, slot, None, false)
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChangeMode {
+    Replace,
+    Update,
+    ReadBase,
+    Overwrite,
 }
-fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, overwrite: bool) -> Result<()> {
+fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, mode: ChangeMode) -> Result<()> {
+    let flush_level = match mode {
+        ChangeMode::ReadBase => None,
+        _ => level,
+    };
     if c.inputs
         .copy_target
         .as_ref()
-        .is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i))
+        .is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && flush_level.is_none_or(|n| n == *i))
     {
         vertex::flush_copy_target(c, false)?;
     }
-    if texture::has_gpu_storage(slot) {
-        if overwrite {
-            vertex::handoff::join_unknown(c)?;
-        } else {
-            vertex::handoff::join(c)?;
+    match mode {
+        ChangeMode::Replace => {}
+        ChangeMode::Overwrite => {
+            if texture::has_gpu_storage(slot) {
+                vertex::handoff::join_unknown(c)?;
+            }
+        }
+        ChangeMode::Update | ChangeMode::ReadBase => {
+            let (has_gpu, reservation) = texture::gpu_reservation(slot, level);
+            if has_gpu {
+                match reservation {
+                    Some(id) => vertex::handoff::join_writers(c, Some(id), false)?,
+                    None => vertex::handoff::join_unknown(c)?,
+                }
+            }
         }
     }
     if !vertex::has_work(c) || c.frames.draw == 0 {
@@ -1406,7 +1536,7 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, overwrite: bo
         f.colors
             .iter()
             .chain([&f.depth, &f.stencil])
-            .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i)))
+            .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && flush_level.is_none_or(|n| n == *i)))
     } {
         return Ok(());
     }
@@ -1646,19 +1776,18 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
         let samples = if requested == 0 { 0 } else { 4 };
         // Reject a 4 GiB span before replacing the previous definition.
         // The kernel's BO size field and all sample-plane offsets are u32.
-        let pitch = (size[0] * 4).next_multiple_of(64);
+        let bpp = target_format_for_gl(format).bytes_per_pixel();
+        let pitch = size[0]
+            .checked_mul(bpp)
+            .and_then(|n| n.checked_next_multiple_of(64))
+            .ok_or(OUT_OF_MEMORY)?;
         pitch
             .checked_mul(size[1])
             .and_then(|n| n.checked_mul(samples.max(1)))
             .ok_or(OUT_OF_MEMORY)?;
         let plane = match &c.frames.device {
             Some(d) if !size.contains(&0) => {
-                let mut plane =
-                    Plane::storage_for_format(d, size, samples, is_color_renderbuffer(format))?;
-                if is_opaque_renderbuffer(format) {
-                    plane.format = u32::from_le_bytes(*b"XB24");
-                }
-                Some(plane)
+                Some(Plane::storage_for_gl_format(d, size, samples, format)?)
             }
             _ => None,
         };
@@ -2062,6 +2191,77 @@ mod tests {
             assert_eq!(check(FBO), COMPLETE);
         }
         // SAFETY: valid owned names in this context.
+        unsafe {
+            delete::<true>(1, &fb);
+            delete::<false>(1, &rb);
+        }
+    }
+
+    #[test]
+    fn r8_rg8_srgb8_alpha8_and_rgba16f_fbo_attachments_are_complete() {
+        let _c = Context::create(std::ptr::null_mut());
+        let mut fb = 0;
+        let mut rb = 0;
+        let mut tex = 0u32;
+        unsafe {
+            generate::<true>(1, &mut fb);
+            generate::<false>(1, &mut rb);
+        }
+        bind(FBO, fb);
+        bind_renderbuffer(RBO, rb);
+        for fmt in [R8, RG8, SRGB8_ALPHA8, texture::RG16F, texture::RGBA16F] {
+            renderbuffer_storage(RBO, fmt, 32, 32);
+            attach_buffer(FBO, COLOR0, RBO, rb);
+            assert_eq!(check(FBO), COMPLETE, "renderbuffer fmt {fmt:#x}");
+        }
+        let gen_tex = unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "C" fn(i32, *mut u32)>(
+                texture::lookup(b"glGenTextures"),
+            )
+        };
+        let bind_tex = unsafe {
+            std::mem::transmute::<*const c_void, unsafe extern "C" fn(u32, u32)>(texture::lookup(
+                b"glBindTexture",
+            ))
+        };
+        let tex_image = unsafe {
+            std::mem::transmute::<
+                *const c_void,
+                unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void),
+            >(texture::lookup(b"glTexImage2D"))
+        };
+        unsafe {
+            gen_tex(1, &mut tex);
+            bind_tex(TEXTURE_2D, tex);
+        }
+        for (internal, format, ty, expected) in [
+            (R8, 0x1903, 0x1401, COMPLETE),
+            (RG8, 0x8227, 0x1401, COMPLETE),
+            (SRGB8_ALPHA8, 0x1908, 0x1401, COMPLETE),
+            (texture::RGBA16F, 0x1908, 0x140b, COMPLETE),
+            (0x8c41, 0x1907, 0x1401, INCOMPLETE), // SRGB8 is not color-renderable
+        ] {
+            unsafe {
+                tex_image(
+                    TEXTURE_2D,
+                    0,
+                    internal as i32,
+                    16,
+                    16,
+                    0,
+                    format,
+                    ty,
+                    null(),
+                );
+            }
+            attach_texture(FBO, COLOR0, TEXTURE_2D, tex, 0);
+            assert_eq!(check(FBO), expected, "texture fmt {internal:#x}");
+        }
+        // Unattached CPU texture reports no GPU backing / reservation and
+        // `before_orphan` succeeds cleanly without joining.
+        let slot = current(|c| lock(&c.objects).textures.lookup(tex));
+        assert_eq!(texture::gpu_reservation(&slot, Some(0)), (false, None));
+        assert!(current(|c| before_orphan(c, &slot, Some(0)).map(|_| true)));
         unsafe {
             delete::<true>(1, &fb);
             delete::<false>(1, &rb);

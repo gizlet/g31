@@ -214,7 +214,7 @@ fn mutable_es_mip_completeness_respects_the_base_window_independently_of_filteri
         assert_eq!(check(FBO), sparse);
         assert_eq!(gl.sizes(COLOR0), [8, 8, 8, 8, 0, 0]);
         allocate(&gl, 1, 2, SRGB8_ALPHA8);
-        assert_eq!(check(FBO), INCOMPLETE);
+        assert_eq!(check(FBO), sparse);
         assert_eq!(gl.fb(FBO, COLOR0, ENCODING), Ok(SRGB));
         allocate(&gl, 1, 2, RGB8);
         assert_eq!(check(FBO), INCOMPLETE);

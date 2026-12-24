@@ -36,9 +36,12 @@ impl Root {
         Disk::at(&self.0, UUID, APP).unwrap()
     }
     fn folder(&self) -> PathBuf {
-        self.0
-            .join("g31-vulkan")
-            .join(namespace(APP).unwrap().to_str().unwrap())
+        self.0.join("g31-vulkan").join(
+            namespace(b"g31-vulkan-v1\0", APP)
+                .unwrap()
+                .to_str()
+                .unwrap(),
+        )
     }
     fn data(&self, d: &Disk) -> PathBuf {
         self.folder().join(d.name.to_str().unwrap())

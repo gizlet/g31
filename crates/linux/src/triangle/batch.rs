@@ -154,6 +154,7 @@ struct Plan<'a> {
     states: Vec<RasterState>,
     extra: Vec<Option<g31_bifrost::triangle::ExtraAttributes<'a>>>,
     color_layout: crate::StorageLayout,
+    target_formats: [crate::TargetFormat; 8],
     depth: Option<DepthInfo>,
     store_zs: bool,
     allow_crc: bool,
@@ -553,6 +554,7 @@ impl<'a> Plan<'a> {
             states,
             extra: Vec::new(),
             color_layout: crate::StorageLayout::Linear,
+            target_formats: [crate::TargetFormat::Rgba8; 8],
             depth: None,
             store_zs: true,
             allow_crc: true,
@@ -1381,7 +1383,13 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
                 let part = &mut fragment[..self.fragment_bytes()];
                 if let Some(mrt) = self.mrt {
-                    mrt.frame.encode(addresses, self.depth, self.mode, part)?;
+                    mrt.frame.encode_with_formats(
+                        addresses,
+                        self.depth,
+                        self.mode,
+                        &self.target_formats,
+                        part,
+                    )?;
                 } else if let Some(depth) = self.depth {
                     depth.frame_with_store(
                         item.triangle,
@@ -1482,13 +1490,13 @@ impl<'a> Plan<'a> {
                     ));
                 }
                 state
-                    .apply_mrt_linked_formats(
+                    .apply_mrt_linked_target_formats(
                         geom,
                         item.triangle.size,
                         self.depth.is_some(),
                         &routes[..mrt.frame.count],
                         &links,
-                        mrt.frame.rg16f_mask(),
+                        &self.target_formats,
                     )
                     .map_err(io::Error::other)?;
             } else {
@@ -3294,11 +3302,11 @@ impl<'a> Plan<'a> {
                     .checked_add(offset.into())
                     .ok_or_else(|| invalid("invalid indirect VS push VA"))?;
                 self.states[i]
-                    .validate_mrt_storage(
+                    .validate_mrt_storage_formats(
                         geometry,
                         &mrt.routes[i][..mrt.frame.count],
                         &links,
-                        mrt.frame.rg16f_mask(),
+                        &self.target_formats,
                         Some(push),
                         self.tls_for(i, mappings[0])?,
                     )
@@ -3313,11 +3321,11 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             } else if let Some(mrt) = self.mrt {
                 self.states[i]
-                    .validate_mrt_storage(
+                    .validate_mrt_storage_formats(
                         geometry,
                         &mrt.routes[i][..mrt.frame.count],
                         &links,
-                        mrt.frame.rg16f_mask(),
+                        &self.target_formats,
                         None,
                         self.tls_for(i, mappings[0])?,
                     )
@@ -3679,6 +3687,9 @@ impl Device {
         }
         plan.texture_features = self.info().texture_features;
         plan.color_layout = dst.storage_layout();
+        if let Some(mrt) = plan.mrt {
+            plan.target_formats = mrt.frame.target_formats_for(dst, &mrt.extra);
+        }
         if plan.color_layout.is_afbc() && !draws.is_empty() {
             plan.output_bytes = u64::from(
                 g31_bifrost::afbc_tiled_layout(draws[0].draw.triangle.size, 4)

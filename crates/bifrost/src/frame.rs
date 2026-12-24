@@ -188,6 +188,14 @@ pub enum Color {
     /// Clear bytes are always supplied in logical r,g,b,a order.
     Rgba8([u8; 4]),
     Bgra8([u8; 4]),
+    /// Linear RGBA8 tile buffer encoded to sRGB on writeback (FBD `sRGB` bit).
+    Srgb8Alpha8([u8; 4]),
+    /// Single-channel 8-bit UNORM writeback (v7 `Color Format::R8` = 16).
+    R8(u8),
+    /// Two-channel 8-bit UNORM writeback (v7 `Color Format::R8G8` = 17).
+    Rg8([u8; 2]),
+    /// Four-channel IEEE-754 binary16 writeback (v7 `RAW64` = 35/5).
+    Rgba16Float([u16; 4]),
     Raw32(u32),
     Raw64([u32; 2]),
     Raw128([u32; 4]),
@@ -205,17 +213,40 @@ pub struct Target {
 impl Color {
     fn cpp(self) -> u32 {
         match self {
+            Self::R8(_) => 1,
+            Self::Rg8(_) => 2,
+            Self::Rgba16Float(_) | Self::Raw64(_) => 8,
             Self::Raw128(_) => 16,
-            Self::Raw64(_) => 8,
             _ => 4,
         }
+    }
+    /// Internal tile-buffer bytes per sample. Normalized 8-bit formats
+    /// (including R8/RG8) occupy 4 bytes in the v7 tile buffer.
+    fn tile_cpp(self) -> u32 {
+        match self {
+            Self::Rgba16Float(_) | Self::Raw64(_) => 8,
+            Self::Raw128(_) => 16,
+            _ => 4,
+        }
+    }
+    fn srgb(self) -> bool {
+        matches!(self, Self::Srgb8Alpha8(_))
     }
     fn fields(self) -> (u32, u32, u32, [u32; 4]) {
         const RGBA: u32 = 0x688;
         const BGRA: u32 = 0x60a;
         match self {
-            Self::Rgba8(bytes) => (1, 19, RGBA, [u32::from_le_bytes(bytes); 4]),
+            Self::Rgba8(bytes) | Self::Srgb8Alpha8(bytes) => {
+                (1, 19, RGBA, [u32::from_le_bytes(bytes); 4])
+            }
             Self::Bgra8(bytes) => (1, 19, BGRA, [u32::from_le_bytes(bytes); 4]),
+            Self::R8(v) => (1, 16, RGBA, [u32::from_le_bytes([v, 0, 0, 255]); 4]),
+            Self::Rg8([r, g]) => (1, 17, RGBA, [u32::from_le_bytes([r, g, 0, 255]); 4]),
+            Self::Rgba16Float([r, g, b, a]) => {
+                let lo = u32::from(r) | (u32::from(g) << 16);
+                let hi = u32::from(b) | (u32::from(a) << 16);
+                (35, 5, RGBA, [lo, hi, lo, hi])
+            }
             Self::Raw32(x) => (34, 3, RGBA, [x; 4]),
             Self::Raw64([x, y]) => (35, 5, RGBA, [x, y, x, y]),
             Self::Raw128(words) => (36, 7, RGBA, words),
@@ -380,7 +411,7 @@ impl MrtPass<'_> {
         };
         let mut widths = [0; MAX_COLORS];
         for (slot, rt) in self.colors.iter().enumerate() {
-            widths[slot] = rt.map_or(0, |t| t.clear.cpp() as u8);
+            widths[slot] = rt.map_or(0, |t| t.clear.tile_cpp() as u8);
         }
         let tile = TileLayout::select(&widths, self.samples)?;
         let count = self.colors.len().max(1) as u32;
@@ -471,6 +502,7 @@ impl MrtPass<'_> {
                 (1 << 31)
                     | (swizzle << 16)
                     | (1 << 15)
+                    | (u32::from(rt.clear.srgb()) << 14)
                     | (mode << 12)
                     | (plane.block << 8)
                     | (format << 3)
@@ -1086,6 +1118,60 @@ mod tests {
         assert_eq!(
             u32::from_le_bytes(tex[76..80].try_into().unwrap()),
             1_331_200
+        );
+    }
+
+    #[test]
+    fn compact_srgb_and_half_float_color_descriptors_match_v7_xml() {
+        let mut buf = [0u8; MAX_CLEAR_BYTES];
+        let cases = [
+            (Color::R8(0x42), 64u32, 1u32, 16u32, false),
+            (Color::Rg8([0x12, 0x34]), 64, 1, 17, false),
+            (
+                Color::Srgb8Alpha8([0x10, 0x20, 0x30, 0xff]),
+                128,
+                1,
+                19,
+                true,
+            ),
+            (
+                Color::Rgba16Float([0x3c00, 0, 0, 0x3c00]),
+                256,
+                35,
+                5,
+                false,
+            ),
+        ];
+        for (color, pitch, expected_internal, expected_fmt, expected_srgb) in cases {
+            let rt = Target {
+                surface: Surface {
+                    gpu: 64 << 20,
+                    bytes: u64::from(pitch) * 16,
+                    layout: Layout::Linear { pitch },
+                },
+                clear: color,
+                resolve: false,
+            };
+            let pass = ClearPass {
+                extent: [16, 16],
+                samples: Samples::One,
+                colors: &[rt],
+                depth: None,
+            };
+            let len = pass.encode(32 << 20, &mut buf).unwrap();
+            assert!(len >= 256);
+            let w0 = u32::from_le_bytes(buf[192..196].try_into().unwrap());
+            let w1 = u32::from_le_bytes(buf[196..200].try_into().unwrap());
+            assert_eq!(w0 >> 26, expected_internal);
+            assert_eq!((w1 >> 3) & 0x1f, expected_fmt);
+            assert_eq!((w1 >> 14) & 1 != 0, expected_srgb);
+        }
+        // Blend descriptor formats match v7.xml Pixel Format indices + Blend.sRGB (bit 10).
+        assert_eq!(crate::raster::TargetFormat::R8.bytes_per_pixel(), 1);
+        assert_eq!(crate::raster::TargetFormat::Rg8.bytes_per_pixel(), 2);
+        assert_eq!(
+            crate::raster::TargetFormat::Rgba16Float.bytes_per_pixel(),
+            8
         );
     }
 }
