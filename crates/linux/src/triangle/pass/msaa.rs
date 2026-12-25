@@ -1,6 +1,7 @@
 //! Native four-sample storage, continuation and explicit resolves.
 //! Each plane is a complete linear image. A restore samples four immutable
 //! views of a GPU snapshot. Each full-screen pair writes exactly one sample.
+pub(in crate::triangle) mod average;
 mod region;
 use super::{
     ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MemoryKind, RasterState, RenderOp,
@@ -52,7 +53,10 @@ pub(in crate::triangle) fn validate(
 ) -> io::Result<()> {
     checked(device, dst, offset)?;
     if let Some(zs) = depth {
-        if zs.buffer.handle() == dst.buffer.handle() || !(0.0..=1.0).contains(&zs.clear_depth) {
+        if zs.format != crate::DepthFormat::D24S8
+            || zs.buffer.handle() == dst.buffer.handle()
+            || !(0.0..=1.0).contains(&zs.clear_depth)
+        {
             return Err(invalid("aliased or invalid four-sample depth attachment"));
         }
         checked(
@@ -63,7 +67,7 @@ pub(in crate::triangle) fn validate(
                 stride: zs.stride,
                 bgra: false,
             },
-            0,
+            zs.offset,
         )?;
     }
     let feedback = |bo: &crate::Buffer| {
@@ -184,6 +188,7 @@ pub(in crate::triangle) fn submit(
     restore: bool,
     inputs: &[&Fence],
     external: Option<External<'_>>,
+    owned_writes: &[crate::ImageWrite],
 ) -> io::Result<Fence> {
     let pin = if matches!(load, ColorLoad::Keep) {
         external.as_ref().and_then(|e| e.writer.clone())
@@ -191,7 +196,7 @@ pub(in crate::triangle) fn submit(
         None
     };
     let draw = |load, batch: &[RenderOp<'_>], deps: &[&Fence]| {
-        device.render_pass_inner(
+        device.issue_pass_chained(
             dst,
             offset,
             load,
@@ -200,6 +205,9 @@ pub(in crate::triangle) fn submit(
             deps,
             external,
             SampleMode::Layered4,
+            super::Work::Ordinary,
+            &[],
+            owned_writes,
         )
     };
     if !matches!(load, ColorLoad::Keep) && !restore {
@@ -229,7 +237,7 @@ pub(in crate::triangle) fn submit(
             stride: d.stride,
             bgra: false,
         };
-        zs = snapshot(device, raw, 0, true, deps, None)?;
+        zs = snapshot(device, raw, d.offset, true, deps, None)?;
         append(&mut combined, dst, &zs.0, true)?;
         depth_wait = [&zs.1];
         deps = &depth_wait;

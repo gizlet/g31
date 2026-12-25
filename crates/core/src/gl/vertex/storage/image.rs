@@ -30,6 +30,8 @@ struct Pending {
     // Pin a CPU-backed source generation (and its upload charge) until
     // the kernel has finished reading. Later subuploads must copy on write.
     _source: Option<LoadPlan>,
+    // Keep a frozen SSBO and its GL page charge through the image fence.
+    _storage: Option<draw::Frozen>,
     write: Option<(StorePlan, Plane)>,
     fence: Fence,
 }
@@ -303,6 +305,7 @@ fn issue(
     c.inputs.storage.images.0.push_back(Pending {
         indirect,
         _source: load,
+        _storage: None,
         write: Some((plan, plane)),
         fence,
     });
@@ -387,6 +390,7 @@ fn issue_word(
     c.inputs.storage.images.0.push_back(Pending {
         indirect,
         _source: source,
+        _storage: None,
         write: destination,
         fence,
     });
@@ -479,4 +483,241 @@ fn stale_level_does_not_discard_other_completed_targets() {
     assert_eq!(r, Err(INVALID_OPERATION));
     assert_eq!(done, [2, 4]);
     assert!(writes.is_empty());
+}
+
+pub(in crate::gl) fn dispatch_vector(
+    c: &mut Binding,
+    slot: u32,
+    kernel: &g31_linux::VectorKernel,
+    grid: ImageStoreGrid,
+    image: Option<u32>,
+    words: &[u32],
+) -> Result<()> {
+    let result = if let Some(unit) = image {
+        issue_vector_image(c, slot, kernel, grid, unit, words)
+    } else {
+        let [x, y] = grid.dimensions().0;
+        atomic::issue(
+            c,
+            slot,
+            atomic::Operand::Vector(kernel, words),
+            kernel.local()[0],
+            Dispatch::Direct([x, y, 1]),
+        )
+        .map(|_| ())
+    };
+    observe(c, result)
+}
+fn issue_vector_image(
+    c: &mut Binding,
+    slot: u32,
+    kernel: &g31_linux::VectorKernel,
+    grid: ImageStoreGrid,
+    unit: u32,
+    words: &[u32],
+) -> Result<()> {
+    progress(c, false)?;
+    // A full store writes a fresh or provably idle plane (COW), so detached
+    // passes that sample or render the current plane keep running; only
+    // untracked passes are joined. A partial store seeds from the current
+    // plane and first waits for every pass that writes or holds it.
+    let Some(probe) = StorePlan::new_overwrite(c, unit)? else {
+        return Ok(());
+    };
+    let current = probe.current_reservation();
+    let full = grid.covered() == probe.size();
+    drop(probe);
+    super::super::handoff::join_writers(c, current, full)?;
+    let Some(mut plan) = StorePlan::new_overwrite(c, unit)? else {
+        return Ok(());
+    };
+    if c.inputs
+        .storage
+        .images
+        .before_access(|p| plan.same_target(p))?
+    {
+        drop(plan);
+        let Some(current) = StorePlan::new(c, unit)? else {
+            return Ok(());
+        };
+        plan = current;
+    }
+    let device = &c.frames.device.as_ref().ok_or(INVALID_OPERATION)?.clone();
+    let len = usize::try_from(kernel.storage_bytes(grid).map_err(|_| INVALID_OPERATION)?)
+        .map_err(|_| OUT_OF_MEMORY)?;
+    let binding = c
+        .inputs
+        .storage
+        .slots
+        .get(slot as usize)
+        .and_then(Option::as_ref)
+        .ok_or(INVALID_OPERATION)?;
+    let span = binding.output(lock(&binding.store).data.len(), len)?;
+    // Preserve a live GPU-produced interval as-is. Mixed histories use the
+    // same GPU overlays as indirect draws, never a host SSBO readback. A
+    // live same-file producer is ordered by an in_sync, not a CPU wait.
+    let (source, producer) = draw::freeze_command_chained(device, &binding.store, span)?;
+    let plane = plan.prepare(device, grid.covered() == plan.size())?;
+    if super::super::handoff::can_publish_compute(c, device, &plane) {
+        // Publish now; the exclusive write lease goes to the detached-pass
+        // queue, so glMemoryBarrier never waits and a consuming pass chains
+        // on this fence. Any failure before acceptance drops the lease
+        // incomplete on a plane nobody else can see.
+        let writer = plane
+            .buffer
+            .begin_image_write(None)
+            .map_err(|e| classify(device, e))?;
+        let fence = chain_or_wait(
+            producer.as_ref(),
+            |deps: &[&Fence]| {
+                device.dispatch_vector_owned(
+                    kernel,
+                    grid,
+                    words,
+                    (&source.buffer, source.offset, source.bytes),
+                    texture_image::view(&plane),
+                    &writer,
+                    deps,
+                )
+            },
+            |prior| prior.wait(TIMEOUT).map_err(|_| CONTEXT_LOST),
+        )?
+        .map_err(|e| classify(device, e))?;
+        plane.initialized.set_materialized();
+        if fault_no_publish_wait() {
+            // Negative control only: release the lease at once, so a
+            // consumer samples without any dependency on this job.
+            writer.complete();
+            fence.on_complete(move |_| drop(source));
+        } else {
+            super::super::handoff::push_compute_write(
+                c,
+                device,
+                fence,
+                &plane,
+                writer,
+                Box::new(source),
+            );
+        }
+        return plan.publish(plane);
+    }
+    let submit = |deps: &[&Fence]| {
+        device.dispatch_vector(
+            kernel,
+            grid,
+            words,
+            (&source.buffer, source.offset, source.bytes),
+            Some(texture_image::view(&plane)),
+            deps,
+        )
+    };
+    let fence = chain_or_wait(producer.as_ref(), submit, |prior| {
+        prior.wait(TIMEOUT).map_err(|_| CONTEXT_LOST)
+    })?
+    .map_err(|e| classify(device, e))?;
+    c.inputs.storage.images.0.push_back(Pending {
+        indirect: None,
+        _source: None,
+        _storage: Some(source),
+        write: Some((plan, plane)),
+        fence,
+    });
+    Ok(())
+}
+
+fn fault_no_publish_wait() -> bool {
+    static FAULT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAULT.get_or_init(|| std::env::var_os("G31_FAULT_EARLY_PUBLISH").is_some())
+}
+
+// Submit behind `prior` with a GPU dependency. A refused chained read lease
+// (WouldBlock, for example while the producer is retiring) means nothing
+// reached the kernel, so wait for the producer on the CPU and submit
+// unchained: the original order. Chaining can never surface as a GL error.
+fn chain_or_wait<F, T>(
+    prior: Option<&F>,
+    mut submit: impl FnMut(&[&F]) -> std::io::Result<T>,
+    wait: impl FnOnce(&F) -> Result<()>,
+) -> Result<std::io::Result<T>> {
+    let Some(prior) = prior else {
+        return Ok(submit(&[]));
+    };
+    match submit(&[prior]) {
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            wait(prior)?;
+            Ok(submit(&[]))
+        }
+        other => Ok(other),
+    }
+}
+
+#[test]
+fn refused_chain_waits_for_the_producer_then_submits_unchained() {
+    use std::{cell::RefCell, io};
+    let prior = 7u32;
+    for (first, waited_ok) in [
+        (None, true),
+        (Some(io::ErrorKind::WouldBlock), true),
+        (Some(io::ErrorKind::WouldBlock), false),
+        (Some(io::ErrorKind::InvalidInput), true),
+    ] {
+        let calls = RefCell::new(Vec::new());
+        let waits = RefCell::new(0);
+        let result = chain_or_wait(
+            Some(&prior),
+            |deps: &[&u32]| {
+                calls
+                    .borrow_mut()
+                    .push(deps.iter().map(|d| **d).collect::<Vec<_>>());
+                match (calls.borrow().len(), first) {
+                    (1, Some(kind)) => Err(io::Error::from(kind)),
+                    _ => Ok(()),
+                }
+            },
+            |p| {
+                assert_eq!(*p, 7);
+                *waits.borrow_mut() += 1;
+                if waited_ok { Ok(()) } else { Err(CONTEXT_LOST) }
+            },
+        );
+        let calls = calls.into_inner();
+        // The first attempt always carries the producer as its in_sync.
+        assert_eq!(calls[0], [7]);
+        match first {
+            None => {
+                assert_eq!(calls.len(), 1);
+                assert_eq!(*waits.borrow(), 0);
+                assert!(matches!(result, Ok(Ok(()))));
+            }
+            Some(io::ErrorKind::WouldBlock) if waited_ok => {
+                // CPU wait first, then exactly one unchained submission.
+                assert_eq!(*waits.borrow(), 1);
+                assert_eq!(calls, [vec![7], vec![]]);
+                assert!(matches!(result, Ok(Ok(()))));
+            }
+            Some(io::ErrorKind::WouldBlock) => {
+                // A failed producer is context loss; never submit unordered.
+                assert_eq!(calls.len(), 1);
+                assert_eq!(result.err(), Some(CONTEXT_LOST));
+            }
+            Some(_) => {
+                // Other errors are reported unchanged, without a CPU wait.
+                assert_eq!(calls.len(), 1);
+                assert_eq!(*waits.borrow(), 0);
+                assert!(matches!(result, Ok(Err(_))));
+            }
+        }
+    }
+    // Without a live producer there is a single, unchained submission.
+    let mut seen = Vec::new();
+    let r = chain_or_wait::<u32, ()>(
+        None,
+        |deps| {
+            seen.push(deps.len());
+            Ok(())
+        },
+        |_| unreachable!(),
+    );
+    assert!(matches!(r, Ok(Ok(()))));
+    assert_eq!(seen, [0]);
 }

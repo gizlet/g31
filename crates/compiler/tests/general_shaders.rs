@@ -820,6 +820,61 @@ void main() {
 }
 
 #[test]
+fn balanced_reduction_fits_narrow_fragment_registers() {
+    // Source order keeps all 32 leaf results live until the first reduction.
+    let mut src = String::from(
+        "#version 300 es\nprecision highp float;\nin vec2 fragTexCoord;\nout vec4 color;\nvoid main() {\n",
+    );
+    let mut names = Vec::new();
+    for i in 0..32 {
+        src.push_str(&format!("float p{i} = min(fragTexCoord.x, {i}.25);\n"));
+        names.push(format!("p{i}"));
+    }
+    while names.len() > 1 {
+        names = names
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| format!("({} + {})", pair[0], pair[1]))
+            .collect();
+    }
+    src.push_str(&format!("color = vec4({});\n}}", names[0]));
+    let vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
+    let fs = compile_general_shader(Stage::Fragment, &src).unwrap();
+    let program = link(&vs, &fs).unwrap();
+    assert!(!program.fragment_config().fs_wide_regs);
+    assert!(program.fragment_tuples() >= 32);
+}
+
+#[test]
+fn direct_varying_sample_precedes_independent_lighting() {
+    let vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
+    let src = r#"#version 300 es
+precision highp float;
+in vec2 fragTexCoord;
+in vec4 fragColor;
+uniform sampler2D tex;
+out vec4 color;
+void main() {
+    vec3 n = normalize(fragColor.rgb);
+    float light = max(dot(n, vec3(0.2, 0.5, 0.1)), 0.0);
+    color = texture(tex, fragTexCoord) * light;
+}
+"#;
+    let fs = compile_general_shader(Stage::Fragment, src).unwrap();
+    let program = link(&vs, &fs).unwrap();
+    assert_ne!(program.fragment_config().message_preload, 0);
+    let offset = program.fragment_entry();
+    let first = u128::from_le_bytes(program.code()[offset..offset + 16].try_into().unwrap());
+    // The UV varying is preloaded. The first clause issues TEX, then the
+    // second issues LD_VAR for the independent color calculation.
+    assert_eq!(program.fragment_config().message_preload_2, 0);
+    assert_eq!((first >> 118) & 31, 3);
+    assert_eq!((first >> 123) & 31, 1);
+    assert_eq!((first >> 107) & 63, 0);
+}
+
+#[test]
 fn vs_uint_ubershader_specializes_and_shrinks() {
     let vs_src = r#"#version 310 es
 precision highp float;
@@ -1041,4 +1096,699 @@ vec4 expand_outline(vec4 c, vec4 c2, float width) {
         );
         enc_res.unwrap();
     }
+}
+
+#[test]
+fn fbfetch_es2_and_es3_compile_and_set_reads_tile() {
+    let vs_es2 = r#"#version 100
+attribute vec2 aPos;
+attribute vec2 aUv;
+varying vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}"#;
+    let fs_es2 = r#"#version 100
+#extension GL_EXT_shader_framebuffer_fetch : require
+precision highp float;
+varying vec2 vUv;
+uniform vec4 uParams;
+void main() {
+    vec3 dst = gl_LastFragData[0].rgb;
+    float a = vUv.x + uParams.x;
+    vec3 src = vec3(a, vUv.y, 0.5);
+    gl_FragColor = vec4(clamp(dst * dst * 0.65 + src * (1.0 - dst * 0.5), 0.0, 1.0), 1.0);
+}"#;
+    let vs2 = compile_general_shader(Stage::Vertex, vs_es2).unwrap();
+    let fs2 = compile_general_shader(Stage::Fragment, fs_es2).unwrap();
+    let prog2 = link(&vs2, &fs2).unwrap();
+    assert!(prog2.reads_tile());
+    assert!(prog2.fragment_config().reads_tile);
+
+    let vs_es3 = r#"#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() {
+    vUv = aUv;
+    gl_Position = vec4(aPos, 0.0, 1.0);
+}"#;
+    let fs_es3_nc = r#"#version 300 es
+#extension GL_EXT_shader_framebuffer_fetch_non_coherent : require
+precision highp float;
+in vec2 vUv;
+uniform vec4 uParams;
+layout(noncoherent, location = 0) inout vec4 fragOut;
+void main() {
+    vec3 dst = fragOut.rgb;
+    float a = vUv.x + uParams.x;
+    vec3 src = vec3(a, vUv.y, 0.5);
+    fragOut = vec4(clamp(dst * dst * 0.65 + src * (1.0 - dst * 0.5), 0.0, 1.0), 1.0);
+}"#;
+    let vs3 = compile_general_shader(Stage::Vertex, vs_es3).unwrap();
+    let fs3 = compile_general_shader(Stage::Fragment, fs_es3_nc).unwrap();
+    let prog3 = link(&vs3, &fs3).unwrap();
+    assert!(prog3.reads_tile());
+    assert!(prog3.fragment_config().reads_tile);
+}
+
+#[test]
+fn blend_func_extended_and_frag_depth_ext_compile() {
+    let vs2 = r#"#version 100
+attribute vec2 aPos;
+attribute vec2 aUv;
+varying vec2 vUv;
+void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }"#;
+    let fs2_dual = r#"#version 100
+#extension GL_EXT_blend_func_extended : require
+precision highp float;
+varying vec2 vUv;
+void main() {
+    gl_FragColor = vec4(vUv, 0.25, 0.5);
+    gl_SecondaryFragColorEXT = vec4(1.0 - vUv.x, 1.0 - vUv.y, 0.75, 1.0);
+}"#;
+    let p2 = link(
+        &compile_general_shader(Stage::Vertex, vs2).unwrap(),
+        &compile_general_shader(Stage::Fragment, fs2_dual).unwrap(),
+    )
+    .unwrap();
+    assert!(p2.dual_source());
+    assert_eq!(p2.output_mask(), 1);
+
+    let fs2_depth = r#"#version 100
+#extension GL_EXT_frag_depth : require
+precision highp float;
+varying vec2 vUv;
+void main() {
+    gl_FragDepthEXT = vUv.x;
+    gl_FragColor = vec4(vUv, 0.0, 1.0);
+}"#;
+    let p2d = link(
+        &compile_general_shader(Stage::Vertex, vs2).unwrap(),
+        &compile_general_shader(Stage::Fragment, fs2_depth).unwrap(),
+    )
+    .unwrap();
+    assert!(p2d.writes_depth());
+
+    let vs3 = r#"#version 300 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }"#;
+    let fs3_dual = r#"#version 300 es
+#extension GL_EXT_blend_func_extended : require
+precision highp float;
+in vec2 vUv;
+layout(location = 0, index = 0) out vec4 fragOut0;
+layout(location = 0, index = 1) out vec4 fragOut1;
+void main() {
+    fragOut0 = vec4(vUv, 0.25, 0.5);
+    fragOut1 = vec4(1.0 - vUv.x, 1.0 - vUv.y, 0.75, 1.0);
+}"#;
+    let p3 = link(
+        &compile_general_shader(Stage::Vertex, vs3).unwrap(),
+        &compile_general_shader(Stage::Fragment, fs3_dual).unwrap(),
+    )
+    .unwrap();
+    assert!(p3.dual_source());
+    assert_eq!(p3.output_mask(), 1);
+
+    let vs31 = r#"#version 310 es
+layout(location = 0) in vec2 aPos;
+layout(location = 1) in vec2 aUv;
+out vec2 vUv;
+void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }"#;
+    let fs3_unlocated_dual = r#"#version 310 es
+#extension GL_EXT_blend_func_extended : require
+#extension GL_EXT_shader_framebuffer_fetch : require
+precision lowp float;
+in vec2 vUv;
+out vec4 fragColor0;
+out vec4 fragColor1;
+void main() {
+    fragColor0 = vec4(vUv, 0.25, 0.5);
+    fragColor1 = vec4(0.0, 0.0, 0.0, vUv.x);
+}"#;
+    let p3_bound = g31_compiler::graphics::link_with_indexed_targets(
+        &compile_general_shader(Stage::Vertex, vs31).unwrap(),
+        &compile_general_shader(Stage::Fragment, fs3_unlocated_dual).unwrap(),
+        0,
+        &[("fragColor0", 0, 0), ("fragColor1", 0, 1)],
+        1,
+    )
+    .unwrap();
+    assert!(p3_bound.dual_source());
+    assert_eq!(p3_bound.output_mask(), 1);
+}
+
+#[test]
+fn vector_alu_guard_specializes_both_arms() {
+    let src = r#"#version 300 es
+precision highp float;
+in vec4 fragColor;
+uniform float mode;
+out vec4 color;
+void main() {
+    if (mode > 0.5) {
+        vec4 a = fract(fragColor * vec4(1.25, 1.75, 2.25, 2.75));
+        color = abs(a * 2.0 - 1.0) * 0.7 + 0.1;
+    } else {
+        vec4 b = fract(fragColor * vec4(3.25, 3.75, 4.25, 4.75));
+        color = abs(b * 3.0 - 2.0) * 0.4 + 0.2;
+    }
+}
+"#;
+    let mut vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
+    let mut fs = compile_general_shader(Stage::Fragment, src).unwrap();
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let base = link(&vs, &fs).unwrap();
+    let [guard] = base.uniform_guards() else {
+        panic!("expected a single shared guard");
+    };
+    for val in [0.0, 1.0] {
+        fs.set_uniform_guard_specs(vec![(
+            guard.slot,
+            guard.cmp,
+            guard.rhs_bits,
+            guard.rhs_on_left,
+            guard.eval(val),
+        )]);
+        let specialized = link(&vs, &fs).unwrap();
+        assert!(specialized.uniform_guards().is_empty());
+        assert!(specialized.fragment_tuples() < base.fragment_tuples());
+    }
+}
+
+#[test]
+fn many_distinct_samples_do_not_alias_coordinates_or_color_inputs() {
+    let vs = compile_general_shader(Stage::Vertex, RAYLIB_DEFAULT_VS).unwrap();
+    let mut src = String::from(
+        "#version 300 es\nprecision highp float; in vec2 fragTexCoord; in vec4 fragColor; out vec4 color; uniform sampler2D tex; void main() { vec4 sum = fragColor;",
+    );
+    for i in 0..22 {
+        src.push_str(&format!(
+            "sum += texture(tex, fragTexCoord + vec2({i}.0, 0.0) * 0.01);\n"
+        ));
+    }
+    let complete = format!("{src} color = sum * (gl_FragCoord.x * 0.00001); }}");
+    let mut fs = compile_general_shader(Stage::Fragment, &complete).unwrap();
+    fs.enable_fast_opt();
+    let program = link(&vs, &fs).unwrap();
+    assert_eq!(program.sampler_count(), 1);
+    assert!(program.fragment_tuples() >= 22);
+    src.push_str("color = sum + texture(tex, fragTexCoord.yx); }");
+    assert!(compile_general_shader(Stage::Fragment, &src).is_err());
+}
+
+#[test]
+fn shared_mul_reassoc_sum_factoring_preload2_and_vs_branch_shrink_lighting() {
+    let lit_vs = format!("#version 100\n{LIT_VS}");
+    let lit_fs = format!(
+        "#version 100\nprecision mediump float;\n#define FRAG gl_FragColor\n{LIGHTING_GLSL}{LIT_FS}"
+    );
+    let mut vs = compile_general_shader(Stage::Vertex, &lit_vs).unwrap();
+    let mut fs = compile_general_shader(Stage::Fragment, &lit_fs).unwrap();
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let base = link(&vs, &fs).unwrap();
+    // Untextured multi-varying FS preloads both slot 0 and slot 1 in hardware.
+    assert_eq!(
+        base.fragment_config().message_preload,
+        g31_bifrost::raster::FragmentConfig::ld_var(0, false, 3)
+    );
+    assert_eq!(
+        base.fragment_config().message_preload_2,
+        g31_bifrost::raster::FragmentConfig::ld_var(1, false, 3)
+    );
+    assert!(!base.fragment_config().fs_wide_regs);
+
+    let guards = base.uniform_guards().to_vec();
+    assert_eq!(guards.len(), 2);
+    // Lamp-off variant (mask 0): shrunk from 87 tuples to <= 76.
+    let mut fs0 = compile_general_shader(Stage::Fragment, &lit_fs).unwrap();
+    fs0.enable_fast_opt();
+    fs0.set_guard_outcomes(&guards, 0b00);
+    let p0 = link(&vs, &fs0).unwrap();
+    assert!(!p0.fragment_config().fs_wide_regs);
+    assert!(
+        p0.fragment_tuples() <= 76,
+        "expected lamp-off LIT_FS <= 76 tuples, got {}",
+        p0.fragment_tuples()
+    );
+    // Lamp-on variant (mask 1): shrunk from 112 tuples to <= 92.
+    let mut fs1 = compile_general_shader(Stage::Fragment, &lit_fs).unwrap();
+    fs1.enable_fast_opt();
+    fs1.set_guard_outcomes(&guards, 0b01);
+    let p1 = link(&vs, &fs1).unwrap();
+    assert!(!p1.fragment_config().fs_wide_regs);
+    assert!(
+        p1.fragment_tuples() <= 92,
+        "expected lamp-on LIT_FS <= 92 tuples, got {}",
+        p1.fragment_tuples()
+    );
+
+    // Vertex-lit scenery shader (`LITV_VS`): heavy optional `if (k > 0.0)` and
+    // `if (lampCol.r > 0.0)` lower to `BRANCHZ` in narrow IDVS stages.
+    let litv_vs = format!("#version 100\n{LIGHTING_GLSL}{LITV_VS}");
+    let litv_fs =
+        format!("#version 100\nprecision mediump float;\n#define FRAG gl_FragColor\n{LITV_FS}");
+    let mut lvs = compile_general_shader(Stage::Vertex, &litv_vs).unwrap();
+    let mut lfs = compile_general_shader(Stage::Fragment, &litv_fs).unwrap();
+    lvs.enable_fast_opt();
+    lfs.enable_fast_opt();
+    let litv = link(&lvs, &lfs).unwrap();
+    assert_eq!(litv.idvs_wide(), (false, false));
+    assert!(litv.idvs_entries().is_some());
+
+    // Multi-output conditional skinning VS (`g11_uber_vs` pattern: 6 selects
+    // on `(uFlags & 1) != 0` split across `gl_Position` and `vNormFog`) must
+    // link cleanly in narrow/wide without losing vertex attribute lanes.
+    let uber_vs = r#"#version 300 es
+precision highp float;
+in vec3 aPos; in vec3 aNrm; in vec2 aUv; in vec4 aBoneIdx; in vec4 aBoneW;
+uniform mat4 uBones[16]; uniform vec4 uTileRect; uniform vec4 uParams;
+uniform int uFlags; uniform vec4 uLightPos[3];
+out vec4 vWorldPos; out vec4 vNormFog; out vec4 vUvDiff; out vec4 vSpecTint;
+void main() {
+    vec4 sp = vec4(aPos, 1.0);
+    vec3 sn = normalize(aNrm);
+    if ((uFlags & 1) != 0) {
+        int b0 = int(aBoneIdx.x); int b1 = int(aBoneIdx.y);
+        int b2 = int(aBoneIdx.z); int b3 = int(aBoneIdx.w);
+        mat4 skin = uBones[b0] * aBoneW.x + uBones[b1] * aBoneW.y
+                  + uBones[b2] * aBoneW.z + uBones[b3] * aBoneW.w;
+        sp = skin * vec4(aPos, 1.0);
+        sn = normalize(mat3(skin) * aNrm);
+    }
+    vec3 wpos = vec3(sp.x + uTileRect.x * 0.5, sp.y + uTileRect.y * 0.5, sp.z);
+    vec3 toEye = vec3(0.0, 0.2, 2.5) - wpos;
+    float viewDist = length(toEye);
+    float fogF = clamp(exp(-viewDist * uParams.z), 0.0, 1.0);
+    vec3 viewDir = normalize(toEye);
+    vec3 l0 = normalize(uLightPos[0].xyz - wpos);
+    vec3 l1 = normalize(uLightPos[1].xyz - wpos);
+    vWorldPos = vec4(wpos, viewDist);
+    vNormFog = vec4(sn, fogF);
+    vUvDiff = vec4(aUv, max(dot(sn, l0), 0.0), max(dot(sn, l1), 0.0));
+    vSpecTint = vec4(normalize(l0 + viewDir), uParams.w);
+    gl_Position = vec4(uTileRect.xy + sp.xy * uTileRect.zw, clamp(-sp.z * 0.5, -0.9, 0.9), 1.0);
+}"#;
+    let uber_fs = r#"#version 300 es
+precision mediump float;
+in vec4 vWorldPos; in vec4 vNormFog; in vec4 vUvDiff; in vec4 vSpecTint;
+out vec4 fragOut;
+void main() { fragOut = vWorldPos + vNormFog + vUvDiff + vSpecTint; }"#;
+    let mut uvs = compile_general_shader(Stage::Vertex, uber_vs).unwrap();
+    let mut ufs = compile_general_shader(Stage::Fragment, uber_fs).unwrap();
+    uvs.enable_fast_opt();
+    ufs.enable_fast_opt();
+    let uber = link(&uvs, &ufs).unwrap();
+    assert!(uber.vs_spec_uniform().is_some());
+}
+
+#[test]
+fn integer_float_compare_canonicalization_and_conjunction_factoring_shrink_ternary() {
+    let vs_src = "#version 300 es\n\
+        in vec2 aPos; in vec2 aUv; out vec2 vUv;\n\
+        void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }";
+    let gles3_fs = r#"#version 300 es
+precision highp float;
+in vec2 vUv; uniform vec4 uParams; out vec4 fragOut;
+void main() {
+    float cx = clamp(floor(vUv.x * 4.0), 0.0, 3.0);
+    float cy = clamp(floor(vUv.y * 3.0), 0.0, 2.0);
+    bool a = mod(cx, 2.0) > 0.5;
+    bool b = cx >= 1.5;
+    bool c = cy >= 0.5;
+    bool d = cy >= 1.5;
+    float side = 0.20 + 0.02 * fract(uParams.x);
+    bool sc_and = a && (((side += 0.30) > -1.0) && b);
+    bool sc_or = c || (((side += 0.25) > -1.0) && d);
+    vec3 va = vec3(cx * 0.25, cy * 0.35, 0.5);
+    vec3 vb = vec3(0.4, 0.4, 0.4);
+    bvec3 lt = lessThan(va, vb);
+    bool any_lt = any(lt);
+    bool all_lt = all(lt);
+    float r = sc_and ? (any_lt ? 0.86 : 0.64) : (sc_or ? 0.42 : 0.18);
+    float g = clamp(side, 0.0, 1.0);
+    float bv = all_lt ? 0.90 : (any_lt ? (d ? 0.72 : 0.52) : 0.24);
+    fragOut = vec4(r, g, bv, 1.0);
+}"#;
+    let vk_fs = r#"#version 300 es
+precision highp float;
+in vec2 vUv; uniform vec4 uParams; out vec4 fragOut;
+void main() {
+    int cx = int(clamp(floor(vUv.x * 4.0), 0.0, 3.0));
+    int cy = int(clamp(floor(vUv.y * 3.0), 0.0, 2.0));
+    bool a = (cx & 1) != 0;
+    bool b = (cx & 2) != 0;
+    bool c = cy >= 1;
+    bool d = cy >= 2;
+    float side = 0.20 + 0.02 * fract(uParams.x);
+    bool sc_and = false;
+    if (a) { side += 0.30; sc_and = (side > -1.0) && b; }
+    bool sc_or = true;
+    if (!c) { side += 0.25; sc_or = (side > -1.0) && d; }
+    vec3 va = vec3(float(cx) * 0.25, float(cy) * 0.35, 0.5);
+    vec3 vb = vec3(0.4, 0.4, 0.4);
+    bvec3 lt = lessThan(va, vb);
+    bool any_lt = any(lt);
+    bool all_lt = all(lt);
+    float r = sc_and ? (any_lt ? 0.86 : 0.64) : (sc_or ? 0.42 : 0.18);
+    float g = clamp(side, 0.0, 1.0);
+    float bv = all_lt ? 0.90 : (any_lt ? (d ? 0.72 : 0.52) : 0.24);
+    fragOut = vec4(r, g, bv, 1.0);
+}"#;
+    for (label, fs_src) in [("gles3", gles3_fs), ("vk", vk_fs)] {
+        let mut vs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+        let mut fs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+        let prog = link(&vs, &fs).unwrap();
+        assert!(!prog.fragment_config().fs_wide_regs);
+        assert!(
+            prog.fragment_tuples() <= 20,
+            "expected {label} cf_ternary_select <= 20 tuples, got {}",
+            prog.fragment_tuples()
+        );
+    }
+
+    // Half-integer upper-bound guards (`cell < 5.5`, `cell < 10.5`) inside a
+    // dynamic loop must keep loop-exit hoisting intact (no `cf_loop_dynamic` regression).
+    let es2_vs = "#version 100\nattribute vec2 aPos; attribute vec2 aUv; varying vec2 vUv;\n\
+        void main() { vUv = aUv; gl_Position = vec4(aPos, 0.0, 1.0); }";
+    let g2_loop_fs = r#"#version 100
+precision highp float;
+varying vec2 vUv; uniform vec4 uParams;
+void main() {
+    float cx = clamp(floor(vUv.x * 4.0), 0.0, 3.0);
+    float cy = clamp(floor(vUv.y * 4.0), 0.0, 3.0);
+    float cell = cy * 4.0 + cx;
+    float lim = clamp(floor(uParams.x + 0.5), 1.0, 32.0);
+    float acc = 0.0; float taken = 0.0; float skipped = 0.0;
+    for (int i = 0; i < 32; i++) {
+        float fi = float(i);
+        if (fi >= lim) { break; }
+        if (cell < 5.5 && fi >= 4.0 + cell * 2.0) { break; }
+        if (cell >= 5.5 && cell < 10.5 && abs(mod(fi, 3.0) - mod(cell - 6.0, 3.0)) < 0.25) {
+            skipped += 1.0; continue;
+        }
+        taken += 1.0; acc += (fi + 1.0) * 0.017;
+    }
+    gl_FragColor = vec4(clamp(taken / 24.0, 0.0, 1.0), clamp(skipped / 12.0 + 0.15, 0.0, 1.0), clamp(fract(acc * 0.5 + 0.12), 0.0, 1.0), 1.0);
+}"#;
+    let mut lvs = compile_general_shader(Stage::Vertex, es2_vs).unwrap();
+    let mut lfs = compile_general_shader(Stage::Fragment, g2_loop_fs).unwrap();
+    lvs.enable_fast_opt();
+    lfs.enable_fast_opt();
+    let lprog = link(&lvs, &lfs).unwrap();
+    assert!(!lprog.fragment_config().fs_wide_regs);
+    assert!(
+        lprog.fragment_tuples() <= 40,
+        "expected ES2 cf_loop_dynamic <= 40 tuples, got {}",
+        lprog.fragment_tuples()
+    );
+
+    // Dynamic-index local-array writeback (`arr[idx] = fold(arr[idx] + 0.25)`)
+    // shares a 4-way `FSelect` mux across `arr[0..3]`; `assume_select_arm` must
+    // not clone the shared mux across every arm (prevents Vulkan `cf_func_inout`
+    // 49 -> 58 tuple blow-up).
+    let g3_func_fs = r#"#version 300 es
+precision highp float;
+in vec2 vUv; uniform vec4 uParams; out vec4 fragOut;
+float fold1(float x) { return fract(x * 1.37 + 0.19); }
+float fold2(vec2 xy) { return fract(xy.x * 0.73 + xy.y * 1.19 + 0.11); }
+void main() {
+    float cx = clamp(floor(vUv.x * 4.0), 0.0, 3.0);
+    float cy = clamp(floor(vUv.y * 3.0), 0.0, 2.0);
+    float a0 = 0.15 + 0.18 * cx;
+    float a1 = 0.20 + 0.22 * cy;
+    float a2 = 0.35 + 0.10 * fract(uParams.x);
+    float a3 = 0.50 + 0.08 * abs(cx - cy);
+    int idx = (int(cx) + int(cy)) & 3;
+    float picked = (idx == 0) ? a0 : ((idx == 1) ? a1 : ((idx == 2) ? a2 : a3));
+    float upd = fold1(picked + 0.25);
+    float b0 = (idx == 0) ? upd : a0;
+    float b1 = (idx == 1) ? upd : a1;
+    float b2 = (idx == 2) ? upd : a2;
+    float b3 = (idx == 3) ? upd : a3;
+    float ix = fold1(b0 + b3 * 0.5);
+    float iy = fold2(vec2(b1, ix));
+    float iz = fold2(vec2(b2, upd));
+    float ow = (ix + iy + iz) / 3.0;
+    fragOut = vec4(
+        clamp(0.15 + 0.75 * fold1(ix + ow * 0.4), 0.0, 1.0),
+        clamp(0.15 + 0.75 * fold1(iy + upd * 0.3), 0.0, 1.0),
+        clamp(0.15 + 0.75 * fold2(vec2(iz, ow)), 0.0, 1.0),
+        1.0
+    );
+}"#;
+    let mut fvs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    let mut ffs = compile_general_shader(Stage::Fragment, g3_func_fs).unwrap();
+    fvs.enable_fast_opt();
+    ffs.enable_fast_opt();
+    let fprog = link(&fvs, &ffs).unwrap();
+    assert!(!fprog.fragment_config().fs_wide_regs);
+    assert!(
+        fprog.fragment_tuples() <= 49,
+        "expected cf_func_inout array mux <= 49 tuples, got {}",
+        fprog.fragment_tuples()
+    );
+}
+
+#[test]
+fn mat4_skinning_caches_base_address_and_precomputes_strided_row_addrs() {
+    let es3_vs = r#"#version 300 es
+precision highp float;
+in vec3 aPos; in vec3 aNrm; in vec4 aBoneIdx; in vec4 aBoneW; in vec3 aColor;
+layout(std140) uniform BoneUbo { mat4 uBones[64]; };
+out vec3 vColor;
+void main() {
+    int b0 = int(aBoneIdx.x); int b1 = int(aBoneIdx.y);
+    int b2 = int(aBoneIdx.z); int b3 = int(aBoneIdx.w);
+    mat4 m = uBones[b0] * aBoneW.x + uBones[b1] * aBoneW.y
+           + uBones[b2] * aBoneW.z + uBones[b3] * aBoneW.w;
+    vec4 sp = m * vec4(aPos, 1.0);
+    vec3 sn = normalize(mat3(m) * aNrm);
+    float diff = max(dot(sn, normalize(vec3(0.3, 0.4, 0.85))), 0.0);
+    vColor = aColor * (0.35 + 0.65 * diff);
+    gl_Position = vec4(sp.x, sp.y, sp.z, 1.0);
+}"#;
+    let es3_fs = "#version 300 es\nprecision mediump float;\nin vec3 vColor; out vec4 fragOut;\n\
+        void main() { fragOut = vec4(vColor, 1.0); }";
+    let mut vs3 = compile_general_shader(Stage::Vertex, es3_vs).unwrap();
+    let mut fs3 = compile_general_shader(Stage::Fragment, es3_fs).unwrap();
+    vs3.enable_fast_opt();
+    fs3.enable_fast_opt();
+    let p3 = link(&vs3, &fs3).unwrap();
+    assert!(!p3.fragment_config().vs_wide_regs);
+    assert_eq!(p3.idvs_wide(), (false, false));
+    let (pos3, var3) = p3.idvs_entries().expect("ES3 skinning IDVS");
+    let pos3_bytes = var3 - pos3;
+    let var3_bytes = p3.code().len() - var3;
+    // Before 1-reg mat_base_cache: IDVS_POS = 1968 B (132t), IDVS_VAR = 1664 B (112t).
+    assert!(
+        pos3_bytes <= 1600,
+        "expected ES3 skinning IDVS_POS <= 1600 B, got {pos3_bytes}"
+    );
+    assert!(
+        var3_bytes <= 1440,
+        "expected ES3 skinning IDVS_VAR <= 1440 B, got {var3_bytes}"
+    );
+
+    let es2_vs = r#"#version 100
+attribute vec3 aPos; attribute vec3 aNrm; attribute vec4 aBoneIdx;
+attribute vec4 aBoneW; attribute vec3 aColor;
+uniform vec4 uBones[96]; varying vec3 vColor;
+vec3 xform(int b, vec3 p) {
+    vec4 r0 = uBones[b * 3]; vec4 r1 = uBones[b * 3 + 1]; vec4 r2 = uBones[b * 3 + 2];
+    return vec3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+}
+void main() {
+    int b0 = int(aBoneIdx.x); int b1 = int(aBoneIdx.y);
+    int b2 = int(aBoneIdx.z); int b3 = int(aBoneIdx.w);
+    vec3 sp = xform(b0, aPos) * aBoneW.x + xform(b1, aPos) * aBoneW.y
+            + xform(b2, aPos) * aBoneW.z + xform(b3, aPos) * aBoneW.w;
+    float diff = max(dot(normalize(aNrm), normalize(vec3(0.3, 0.4, 0.85))), 0.0);
+    vColor = aColor * (0.35 + 0.65 * diff);
+    gl_Position = vec4(sp.x, sp.y, sp.z, 1.0);
+}"#;
+    let es2_fs = "#version 100\nprecision mediump float;\nvarying vec3 vColor;\n\
+        void main() { gl_FragColor = vec4(vColor, 1.0); }";
+    let mut vs2 = compile_general_shader(Stage::Vertex, es2_vs).unwrap();
+    let mut fs2 = compile_general_shader(Stage::Fragment, es2_fs).unwrap();
+    vs2.enable_fast_opt();
+    fs2.enable_fast_opt();
+    let p2 = link(&vs2, &fs2).unwrap();
+    assert!(!p2.fragment_config().vs_wide_regs);
+    assert_eq!(p2.idvs_wide(), (false, false));
+    let (pos2, var2) = p2.idvs_entries().expect("ES2 skinning IDVS");
+    let pos2_bytes = var2 - pos2;
+    assert!(
+        pos2_bytes <= 1344,
+        "expected ES2 skinning IDVS_POS <= 1344 B, got {pos2_bytes}"
+    );
+}
+
+#[test]
+fn g11_fg_post_fs_specializes_modes_3_4_5_to_var_tex_fp16() {
+    use g31_bifrost::raster::FragmentConfig;
+    let vs_src = r#"#version 300 es
+precision highp float;
+in vec2 aPos;
+in vec2 aUv;
+uniform vec4 uPosScaleBias;
+uniform vec4 uUvLayer;
+uniform float uZ;
+out vec2 vUv;
+void main() {
+    vUv = aUv * uUvLayer.zw + uUvLayer.xy;
+    vec2 p = aPos * uPosScaleBias.xy + uPosScaleBias.zw;
+    gl_Position = vec4(p, uZ, 1.0);
+}"#;
+    let fs_src = r#"#version 300 es
+precision highp float;
+in vec2 vUv;
+uniform sampler2D uT0;
+uniform sampler2D uT1;
+uniform vec4 uParams;
+uniform vec4 uStep;
+out vec4 fragOut;
+void main() {
+    float m = uParams.x;
+    vec2 d = uStep.xy;
+    vec3 outc = vec3(0.0);
+    if (m < 0.5) {
+        vec3 s0 = texture(uT0, vUv + vec2(-d.x, -d.y)).rgb;
+        vec3 s1 = texture(uT0, vUv + vec2( d.x, -d.y)).rgb;
+        vec3 s2 = texture(uT0, vUv + vec2(-d.x,  d.y)).rgb;
+        vec3 s3 = texture(uT0, vUv + vec2( d.x,  d.y)).rgb;
+        outc = 0.25 * (s0 + s1 + s2 + s3);
+    } else if (m < 1.5) {
+        vec3 s0 = texture(uT0, vUv + vec2(-d.x, -d.y)).rgb;
+        vec3 s1 = texture(uT0, vUv + vec2( d.x, -d.y)).rgb;
+        vec3 s2 = texture(uT0, vUv + vec2(-d.x,  d.y)).rgb;
+        vec3 s3 = texture(uT0, vUv + vec2( d.x,  d.y)).rgb;
+        vec3 avg = 0.25 * (s0 + s1 + s2 + s3);
+        outc = clamp(max(avg - vec3(0.55), vec3(0.0)) * 1.8, 0.0, 1.0);
+    } else if (m < 2.5) {
+        vec3 c0 = texture(uT0, vUv).rgb;
+        vec3 p1 = texture(uT0, vUv + d).rgb;
+        vec3 m1 = texture(uT0, vUv - d).rgb;
+        vec3 p2 = texture(uT0, vUv + 2.0 * d).rgb;
+        vec3 m2 = texture(uT0, vUv - 2.0 * d).rgb;
+        outc = clamp(c0 * 0.25 + (p1 + m1) * 0.21 + (p2 + m2) * 0.165, 0.0, 1.0);
+    } else if (m < 3.5) {
+        outc = texture(uT0, vUv).rgb * 0.45;
+    } else if (m < 4.5) {
+        vec3 c0 = texture(uT0, vUv).rgb;
+        vec3 c1 = texture(uT1, vUv).rgb;
+        outc = clamp(c0 * 0.72 + c1 * 0.38, 0.0, 1.0);
+    } else {
+        outc = texture(uT0, vUv).rgb;
+    }
+    fragOut = vec4(outc, 1.0);
+}"#;
+    let mut vs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    let mut fs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let base = link(&vs, &fs).unwrap();
+    let guards = base.uniform_guards().to_vec();
+    assert_eq!(guards.len(), 5);
+
+    let eval_mask = |m_val: f32| -> u8 {
+        let mut mask = 0u8;
+        for (i, g) in guards.iter().enumerate() {
+            if g.try_eval(m_val).unwrap() {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    };
+
+    // Mode 3: scaled single sample (t.rgb * 0.45, 1.0) -> VAR_TEX FP16
+    let mut fs3 = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    fs3.enable_fast_opt();
+    fs3.set_guard_outcomes(&guards, eval_mask(3.0));
+    let p3 = link(&vs, &fs3).unwrap();
+    assert_eq!(
+        p3.fragment_config().message_preload,
+        FragmentConfig::var_tex(0, 0, true, true, false)
+    );
+    assert_eq!(p3.fragment_config().message_preload_2, 0);
+    assert!(p3.fragment_config().fp16_blend);
+    assert!(p3.uses_quad_helpers());
+
+    // Mode 4: dual-sampler composite (c0 * 0.72 + c1 * 0.38) -> dual VAR_TEX FP16
+    let mut fs4 = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    fs4.enable_fast_opt();
+    fs4.set_guard_outcomes(&guards, eval_mask(4.0));
+    let p4 = link(&vs, &fs4).unwrap();
+    assert_eq!(
+        p4.fragment_config().message_preload,
+        FragmentConfig::var_tex(0, 0, true, true, false)
+    );
+    assert_eq!(
+        p4.fragment_config().message_preload_2,
+        FragmentConfig::var_tex(0, 1, true, true, false)
+    );
+    assert!(p4.fragment_config().fp16_blend);
+    assert!(p4.uses_quad_helpers());
+
+    // Mode 5: fullscreen copy (t.rgb, 1.0) -> VAR_TEX FP16
+    let mut fs5 = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    fs5.enable_fast_opt();
+    fs5.set_guard_outcomes(&guards, eval_mask(5.0));
+    let p5 = link(&vs, &fs5).unwrap();
+    assert_eq!(
+        p5.fragment_config().message_preload,
+        FragmentConfig::var_tex(0, 0, true, true, false)
+    );
+    assert_eq!(p5.fragment_config().message_preload_2, 0);
+    assert!(p5.fragment_config().fp16_blend);
+    assert!(p5.uses_quad_helpers());
+}
+
+#[test]
+fn gles100_fragcolor_partial_writes_matrix_col_assign_and_distance() {
+    let vs_src = r#"
+#version 100
+attribute vec3 aPos;
+attribute vec2 aUv;
+uniform vec4 uCol0;
+uniform vec4 uCol1;
+uniform vec4 uCol2;
+uniform vec4 uCol3;
+varying vec2 vUv;
+varying float vDist;
+void main() {
+    mat4 m = mat4(1.0);
+    m[0] = uCol0;
+    m[1] = uCol1;
+    m[2] = uCol2;
+    m[3] = uCol3;
+    vUv = aUv;
+    vDist = distance(aPos, vec3(0.0, 1.0, 2.0));
+    gl_Position = m * vec4(aPos, 1.0);
+}
+"#;
+    let fs_src = r#"
+#version 100
+precision mediump float;
+varying vec2 vUv;
+varying float vDist;
+uniform vec4 uTint;
+void main() {
+    gl_FragColor = vec4(vUv, 0.0, 1.0);
+    gl_FragColor.rgb = gl_FragColor.rgb * uTint.rgb + vec3(vDist * 0.01);
+    gl_FragColor.a = gl_FragColor.a * uTint.a;
+}
+"#;
+    let vs = compile_general_shader(Stage::Vertex, vs_src).expect("vs compile");
+    let fs = compile_general_shader(Stage::Fragment, fs_src).expect("fs compile");
+    let prog = link(&vs, &fs).expect("link");
+    assert!(prog.is_general());
+    assert_eq!(prog.general_attributes().len(), 2);
 }

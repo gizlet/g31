@@ -67,6 +67,9 @@ impl Kernel {
     ) -> Result<Vec<(usize, Bound)>> {
         let mut captured = Vec::new();
         let mut mask = 0u32;
+        if let Some([set, _]) = self.image_slot() {
+            mask |= 1u32.checked_shl(set).ok_or(INVALID)?;
+        }
         for input in &self.uniforms {
             mask |= 1u32.checked_shl(input.set).ok_or(INVALID)?;
         }
@@ -103,6 +106,7 @@ impl Recorded {
         )
     }
     pub(super) fn check_inputs(&self) -> Result {
+        self.image()?;
         for word in &self.kernel.uniforms {
             self.read(word, false)?;
         }

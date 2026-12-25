@@ -28,6 +28,43 @@ fn auxiliary_allowance_covers_all_eight_copies_clears_and_depth_restore() {
     assert!(total <= AUXILIARY);
 }
 
+#[cfg(test)]
+#[test]
+fn compile_single_slot0_caches_id_and_bytes() {
+    let a = ColorState {
+        blend: crate::BlendMode::Logic(g31_bifrost::blend::LogicOp::Xor),
+        mask: 0xf,
+    };
+    let b = ColorState {
+        blend: crate::BlendMode::Logic(g31_bifrost::blend::LogicOp::And),
+        mask: 0xf,
+    };
+    let (id1, bytes1) = compile_single_slot0(a).unwrap();
+    let (id2, bytes2) = compile_single_slot0(a).unwrap();
+    let (id3, bytes3) = compile_single_slot0(b).unwrap();
+    assert_eq!(id1, id2);
+    assert!(std::sync::Arc::ptr_eq(&bytes1, &bytes2));
+    assert_ne!(id1, id3);
+    assert_ne!(bytes1.as_ref(), bytes3.as_ref());
+    // Evict past the 4-entry TLS ring and confirm global cache still returns the same entry.
+    for op in [
+        g31_bifrost::blend::LogicOp::Or,
+        g31_bifrost::blend::LogicOp::Nor,
+        g31_bifrost::blend::LogicOp::Nand,
+        g31_bifrost::blend::LogicOp::Equiv,
+        g31_bifrost::blend::LogicOp::CopyInverted,
+    ] {
+        let _ = compile_single_slot0(ColorState {
+            blend: crate::BlendMode::Logic(op),
+            mask: 0xf,
+        })
+        .unwrap();
+    }
+    let (id4, bytes4) = compile_single_slot0(a).unwrap();
+    assert_eq!(id1, id4);
+    assert!(std::sync::Arc::ptr_eq(&bytes1, &bytes4));
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct Key {
     slot: u8,
@@ -45,14 +82,17 @@ impl Key {
             alpha_one: multisample && state.alpha_to_one,
         }
     }
-    fn compile(self) -> io::Result<std::sync::Arc<[u8]>> {
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<Key, std::sync::Arc<[u8]>>>> =
-            std::sync::OnceLock::new();
+    fn compile_with_id(self) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        type CacheEntry = (u64, std::sync::Arc<[u8]>);
+        type BlendCache = std::sync::Mutex<HashMap<Key, CacheEntry>>;
+        static NEXT_ID: AtomicU64 = AtomicU64::new(1u64 << 62);
+        static CACHE: std::sync::OnceLock<BlendCache> = std::sync::OnceLock::new();
         let cache = CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
         if let Ok(guard) = cache.lock()
             && let Some(hit) = guard.get(&self)
         {
-            return Ok(hit.clone());
+            return Ok((hit.0, hit.1.clone()));
         }
         let bytes = blend::compile(self.slot, self.color, self.alpha_one, self.multisample)
             .map_err(io::Error::other)?;
@@ -66,14 +106,51 @@ impl Key {
             return Err(invalid("invalid blend shader size or prefetch tail"));
         }
         let arc: std::sync::Arc<[u8]> = bytes.into();
+        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = cache.lock() {
             if guard.len() >= 512 {
                 guard.clear();
             }
-            guard.insert(self, arc.clone());
+            let entry = guard.entry(self).or_insert_with(|| (id, arc.clone()));
+            return Ok((entry.0, entry.1.clone()));
         }
-        Ok(arc)
+        Ok((id, arc))
     }
+    fn compile(self) -> io::Result<std::sync::Arc<[u8]>> {
+        self.compile_with_id().map(|(_, bytes)| bytes)
+    }
+}
+
+pub(super) fn compile_single_slot0(color: ColorState) -> io::Result<(u64, std::sync::Arc<[u8]>)> {
+    type TlsSlot = Option<(ColorState, u64, std::sync::Arc<[u8]>)>;
+    std::thread_local! {
+        static TLS_CACHE: std::cell::RefCell<([TlsSlot; 4], usize)> =
+            const { std::cell::RefCell::new(([None, None, None, None], 0)) };
+    }
+    if let Ok(Some(hit)) = TLS_CACHE.try_with(|cell| {
+        let cache = cell.borrow();
+        cache
+            .0
+            .iter()
+            .flatten()
+            .find_map(|(c, id, bytes)| (*c == color).then(|| (*id, bytes.clone())))
+    }) {
+        return Ok(hit);
+    }
+    let res = Key {
+        slot: 0,
+        color,
+        multisample: false,
+        alpha_one: false,
+    }
+    .compile_with_id()?;
+    let _ = TLS_CACHE.try_with(|cell| {
+        let mut cache = cell.borrow_mut();
+        let next = cache.1;
+        cache.0[next] = Some((color, res.0, res.1.clone()));
+        cache.1 = (next + 1) & 3;
+    });
+    Ok(res)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -135,7 +212,7 @@ pub(in crate::triangle) fn validate(
         }
         worst = worst
             .checked_add(blend::MAX_BYTES)
-            .ok_or(invalid("shader size overflow"))?;
+            .ok_or_else(|| invalid("shader size overflow"))?;
         if let crate::BlendMode::Arithmetic(a) = color.blend {
             a.validate()
                 .map_err(|_| invalid("invalid blend constant"))?;
@@ -197,13 +274,8 @@ impl Default for CodeBudget {
     }
 }
 impl CodeBudget {
-    pub fn admit(
-        &mut self,
-        draw: &RasterDraw<'_>,
-        colors: [Option<ColorState>; 8],
-        mode: SampleMode,
-    ) -> io::Result<bool> {
-        let ptr = std::ptr::from_ref(draw.draw.program);
+    pub fn admit_program(&mut self, program: &Program) -> io::Result<bool> {
+        let ptr = std::ptr::from_ref(program);
         let seen = self.shaders_inline[..self.shaders_len].contains(&ptr)
             || self.shaders_extra.contains(&ptr);
         if !seen {
@@ -216,7 +288,19 @@ impl CodeBudget {
                     .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
                 self.shaders_extra.push(ptr);
             }
-            self.bytes += draw.draw.program.code().len();
+            self.bytes += program.code().len();
+        }
+        Ok(self.bytes <= LIMIT - AUXILIARY)
+    }
+
+    pub fn admit(
+        &mut self,
+        draw: &RasterDraw<'_>,
+        colors: [Option<ColorState>; 8],
+        mode: SampleMode,
+    ) -> io::Result<bool> {
+        if !self.admit_program(draw.draw.program)? {
+            return Ok(false);
         }
         for (slot, entry) in colors.into_iter().enumerate() {
             let Some(color) = entry.filter(|c| c.needs_shader()) else {
@@ -243,12 +327,58 @@ impl Plan<'_> {
                 .routes
                 .get(index)
                 .copied()
-                .ok_or(invalid("missing MRT routes")),
+                .ok_or_else(|| invalid("missing MRT routes")),
         }
     }
 
     pub(super) fn link_blends(&mut self) -> io::Result<()> {
         let strict = super::strict_audit();
+        if !strict && self.mrt.is_none() {
+            for (i, item) in self.draws.iter().enumerate() {
+                let st = self.states[i];
+                let color = ColorState {
+                    blend: st.blend,
+                    mask: st.color_mask,
+                };
+                if !color.needs_shader() {
+                    continue;
+                }
+                let colors = single(&st);
+                let active = u8::from(color.mask != 0);
+                validate(item.program, &colors, active)?;
+                let key = Key::new(0, color, &st, self.mode);
+                if self.blends.kernels.contains_key(&key) {
+                    continue;
+                }
+                let (blend_id, bytes) = key.compile_with_id()?;
+                let start = self.code_bytes;
+                if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
+                    return Err(invalid("blend programs exceed the executable BO limit"));
+                }
+                self.code_blends
+                    .try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                self.code_ids
+                    .try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                self.blends
+                    .kernels
+                    .try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                let blen = bytes.len();
+                self.code_blends.push(bytes);
+                self.code_ids.push(blend_id);
+                self.code_bytes = start + blen;
+                self.blends.kernels.insert(
+                    key,
+                    Binary {
+                        offset: start as u32,
+                        bytes: blen as u32,
+                    },
+                );
+            }
+            return Ok(());
+        }
         for (i, item) in self.draws.iter().enumerate() {
             let colors = self.colors(i)?;
             if strict || self.mrt.is_some() {
@@ -269,28 +399,57 @@ impl Plan<'_> {
                 if self.blends.kernels.contains_key(&key) {
                     continue;
                 }
-                self.materialize_code()?;
-                let bytes = key.compile()?;
-                let start = self.code.len();
-                if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
-                    return Err(invalid("blend programs exceed the executable BO limit"));
+                if !strict && self.code.is_empty() {
+                    let (blend_id, bytes) = key.compile_with_id()?;
+                    let start = self.code_bytes;
+                    if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
+                        return Err(invalid("blend programs exceed the executable BO limit"));
+                    }
+                    self.code_blends
+                        .try_reserve(1)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    self.code_ids
+                        .try_reserve(1)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    self.blends
+                        .kernels
+                        .try_reserve(1)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    let blen = bytes.len();
+                    self.code_blends.push(bytes);
+                    self.code_ids.push(blend_id);
+                    self.code_bytes = start + blen;
+                    self.blends.kernels.insert(
+                        key,
+                        Binary {
+                            offset: start as u32,
+                            bytes: blen as u32,
+                        },
+                    );
+                } else {
+                    self.materialize_code()?;
+                    let bytes = key.compile()?;
+                    let start = self.code.len();
+                    if !start.is_multiple_of(CLAUSE) || start + bytes.len() > LIMIT {
+                        return Err(invalid("blend programs exceed the executable BO limit"));
+                    }
+                    self.code
+                        .try_reserve(bytes.len())
+                        .map_err(io::Error::other)?;
+                    self.blends
+                        .kernels
+                        .try_reserve(1)
+                        .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                    self.code.extend_from_slice(&bytes);
+                    self.code_bytes = self.code.len();
+                    self.blends.kernels.insert(
+                        key,
+                        Binary {
+                            offset: start as u32,
+                            bytes: bytes.len() as u32,
+                        },
+                    );
                 }
-                self.code
-                    .try_reserve(bytes.len())
-                    .map_err(io::Error::other)?;
-                self.blends
-                    .kernels
-                    .try_reserve(1)
-                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-                self.code.extend_from_slice(&bytes);
-                self.code_bytes = self.code.len();
-                self.blends.kernels.insert(
-                    key,
-                    Binary {
-                        offset: start as u32,
-                        bytes: bytes.len() as u32,
-                    },
-                );
             }
         }
         Ok(())
@@ -301,7 +460,10 @@ impl Plan<'_> {
         let colors = self.colors(index)?;
         let mut links = [None; 8];
         let mut calls = [None; 8];
-        let pointer = |offset: u64| base.checked_add(offset).ok_or(invalid("blend PC overflow"));
+        let pointer = |offset: u64| {
+            base.checked_add(offset)
+                .ok_or_else(|| invalid("blend PC overflow"))
+        };
         for (slot, entry) in colors.into_iter().enumerate() {
             let Some(color) = entry.filter(|c| c.needs_shader()) else {
                 continue;
@@ -311,14 +473,14 @@ impl Plan<'_> {
                 .blends
                 .kernels
                 .get(&key)
-                .ok_or(invalid("missing linked blend shader"))?;
+                .ok_or_else(|| invalid("missing linked blend shader"))?;
             let next = program.blend_return(slot);
             let return_pc = if next == 0 {
                 0
             } else {
                 let off = self.offsets[index]
                     .checked_add(next as u64)
-                    .ok_or(invalid("blend return overflow"))?;
+                    .ok_or_else(|| invalid("blend return overflow"))?;
                 pointer(off)?
             };
             links[slot] = Some(BlendLink {
@@ -342,7 +504,7 @@ impl Plan<'_> {
             let start = usize::try_from(offset).map_err(io::Error::other)?;
             let stop = start
                 .checked_add(bytes.len())
-                .ok_or(invalid("program end overflow"))?;
+                .ok_or_else(|| invalid("program end overflow"))?;
             if start > end
                 || !start.is_multiple_of(CLAUSE)
                 || self.code.get(start..stop) != Some(bytes)

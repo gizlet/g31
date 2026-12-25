@@ -105,6 +105,18 @@ impl Bindings {
                 .is_ok_and(|f| f.read_attachment().is_some())
         }
     }
+    #[inline]
+    pub(in crate::gl) fn require_draw_slots(&self) -> Result<(u8, u8)> {
+        if self.draw == 0 {
+            let s = u8::from(self.default_draw != Some(NONE));
+            return Ok((s, s));
+        }
+        let f = self.frame(DRAW)?;
+        if f.status() != COMPLETE {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        Ok((f.routes.active, f.attached() & f.routes.active))
+    }
     pub(in crate::gl) fn selected_slots(&self) -> u8 {
         if self.draw == 0 {
             u8::from(self.default_draw != Some(NONE))

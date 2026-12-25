@@ -174,7 +174,7 @@ fn utiled_activation_matches_the_two_explicit_context_flags() {
     param(TARGET, MAG_FILTER, LINEAR);
     let frozen = checked_capture();
     assert_eq!(frozen.utiled, expected);
-    let chain = frozen.chain.unwrap();
+    let chain = frozen.chain.clone().unwrap();
     assert_eq!(chain.levels.len(), 11);
     for (i, mip) in chain.levels.iter().enumerate() {
         assert_eq!(mip.size, [1024 >> i; 2]);

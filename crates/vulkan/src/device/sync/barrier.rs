@@ -45,6 +45,9 @@ pub(in crate::device) fn barrier_scope(stage: Stage, access: Access) -> Result {
     if graphics || stage.intersects(Stage::VERTEX_INPUT | Stage::VERTEX_ATTRIBUTE_INPUT) {
         valid |= Access::VERTEX_ATTRIBUTE_READ;
     }
+    if graphics || stage.contains(Stage::FRAGMENT_SHADER) {
+        valid |= Access::INPUT_ATTACHMENT_READ;
+    }
     if graphics || stage.contains(Stage::COLOR_ATTACHMENT_OUTPUT) {
         valid |= Access::COLOR_ATTACHMENT_READ | Access::COLOR_ATTACHMENT_WRITE;
     }

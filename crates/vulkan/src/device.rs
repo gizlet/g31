@@ -229,8 +229,10 @@ struct Logical {
     sampled_update: bool,
     sampled: bool,
     pub(super) vk_fast: bool,
+    pub(super) input_attachments: bool,
     etc2: bool,
     astc: bool,
+    dual_src_blend: bool,
     timeline: bool,
     synchronization2: bool,
     dynamic_rendering: bool,
@@ -242,6 +244,13 @@ struct Logical {
     zero_workgroup: bool,
     host_query_reset: bool,
     timestamp_bits: u32,
+}
+impl Logical {
+    fn vector_ops(&self) -> Option<&'static g31_abi::ComputeVector> {
+        let render = self.queue.backend.render.as_ref()?;
+        // SAFETY: the core table is immutable and process-lifetime.
+        unsafe { render.api.compute_vector() }
+    }
 }
 impl Object for vk::Device {
     type Data = Logical;
@@ -287,6 +296,35 @@ impl Queue {
 }
 
 impl Logical {
+    fn msaa_support(&self) -> bool {
+        self.vk_fast
+            && self
+                .queue
+                .backend
+                .render
+                .as_deref()
+                .is_some_and(graphics::msaa_support)
+    }
+
+    fn d16_support(&self) -> bool {
+        self.vk_fast
+            && self
+                .queue
+                .backend
+                .render
+                .as_deref()
+                .is_some_and(graphics::d16_support)
+    }
+
+    fn volume_support(&self) -> bool {
+        self.vk_fast
+            && self
+                .queue
+                .backend
+                .render
+                .as_deref()
+                .is_some_and(graphics::volume_support)
+    }
     fn new(
         backend: queue::Queue,
         compute: &'static g31_abi::Compute,
@@ -318,6 +356,11 @@ impl Logical {
             robust: false,
             sampled,
             vk_fast,
+            input_attachments: vk_fast
+                && backend
+                    .render
+                    .as_ref()
+                    .is_some_and(|r| graphics::input_attachments(r)),
             private: private::State::default(),
             addresses: None,
             arithmetic: arithmetic::Enabled::default(),
@@ -338,6 +381,7 @@ impl Logical {
             sampled_update: false,
             etc2: sampled,
             astc: sampled,
+            dual_src_blend: false,
             compute,
             max_buffer_size: u64::from(u32::MAX),
             queue: Queue {
@@ -437,6 +481,9 @@ pub(super) unsafe extern "system" fn open(
         if enabled.zero_workgroup && !physical.workgroup() {
             return Err(UNSUPPORTED);
         }
+        if enabled.dual_src_blend && !physical.dual_src_blend() {
+            return Err(UNSUPPORTED);
+        }
         if (enabled.dynamic_rendering
             || enabled.imageless
             || enabled.etc2
@@ -493,6 +540,7 @@ pub(super) unsafe extern "system" fn open(
         logical.sampled_update = enabled.sampled_update;
         logical.etc2 = enabled.etc2;
         logical.astc = enabled.astc;
+        logical.dual_src_blend = enabled.dual_src_blend;
         logical.synchronization2 = enabled.synchronization2;
         logical.dynamic_rendering = enabled.dynamic_rendering;
         logical.imageless = enabled.imageless;

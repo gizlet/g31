@@ -12,11 +12,14 @@ use std::{
     },
     sync::{
         Arc, LazyLock, Mutex, OnceLock, Weak,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
 
-const WRITING: usize = usize::MAX - 1;
+// A writer sets this flag. While it is set, the low bits count GPU readers
+// chained behind that exact writer's fence; they become ordinary readers
+// when the writer completes, and a later writer still waits for them.
+const WRITING: usize = 1 << (usize::BITS - 2);
 const FAILED: usize = usize::MAX;
 
 type Key = (u64, u64);
@@ -61,6 +64,8 @@ pub(super) struct Access {
     reservation: OnceLock<u64>,
     pin: OnceLock<Pin>,
     state: AtomicUsize,
+    // Fence id of the accepted GPU job holding the write, or 0.
+    writer: AtomicU64,
     crc: Mutex<CrcState>,
 }
 impl Drop for Access {
@@ -154,6 +159,29 @@ impl Access {
         self.acquire(false)?;
         Ok(ImageRead(self.clone()))
     }
+
+    /// Join a GPU write in flight as a reader ordered after `writer` by the
+    /// caller's own submission. Only the job tagged with that exact fence
+    /// admits it; any other writer, a host write or a failure still blocks.
+    fn read_after(self: &Arc<Self>, writer: u64) -> io::Result<ImageRead> {
+        if writer == 0 || self.writer.load(Ordering::SeqCst) != writer {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.state
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n != FAILED && n & WRITING != 0 && (n & !WRITING) + 1 < WRITING).then_some(n + 1)
+            })
+            .map_err(|_| io::Error::from(io::ErrorKind::WouldBlock))?;
+        let read = ImageRead(self.clone());
+        // The tagged writer clears its id before releasing the flag. A
+        // successor sets its flag before its id. So an unchanged id here
+        // proves the counted flag belonged to `writer`.
+        if self.writer.load(Ordering::SeqCst) != writer {
+            drop(read);
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        Ok(read)
+    }
     fn invalidate_crc(&self) {
         let mut s = self.crc.lock().unwrap_or_else(|e| e.into_inner());
         s.valid = false;
@@ -203,7 +231,13 @@ impl Access {
 pub struct ImageRead(Arc<Access>);
 impl Drop for ImageRead {
     fn drop(&mut self) {
-        self.0.state.fetch_sub(1, Ordering::Release);
+        // A chained reader can outlive a failed writer. Never revive it.
+        let _ = self
+            .0
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n != FAILED).then(|| n - 1)
+            });
     }
 }
 
@@ -236,14 +270,31 @@ impl ImageWrite {
             .then(|| self.color.reservation.get().copied())
             .flatten()
     }
+
+    /// Record the accepted job's fence so that a same-file GPU reader that
+    /// depends on exactly this fence may chain behind the write.
+    pub(crate) fn tag(&self, fence: u64) {
+        if !self.completed {
+            self.color.writer.store(fence, Ordering::SeqCst);
+        }
+    }
 }
 impl Drop for ImageWrite {
     fn drop(&mut self) {
-        let value = if self.completed { 0 } else { FAILED };
-        if let Some(depth) = &self.depth {
-            depth.state.store(value, Ordering::Release);
+        let failed = !self.completed;
+        for plane in self.depth.iter().chain([&self.color]) {
+            plane.writer.store(0, Ordering::SeqCst);
+            if failed {
+                plane.state.store(FAILED, Ordering::SeqCst);
+            } else {
+                // Chained readers become ordinary readers of the result.
+                let _ = plane
+                    .state
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                        (n != FAILED).then_some(n & !WRITING)
+                    });
+            }
         }
-        self.color.state.store(value, Ordering::Release);
     }
 }
 
@@ -267,13 +318,28 @@ impl Buffer {
     pub fn image_read(&self) -> io::Result<ImageRead> {
         self.0.image.read()
     }
+    /// A read lease for a GPU job that has `writer` among its in_syncs.
+    /// Without a live tagged writer this is exactly `image_read`.
+    pub(crate) fn image_read_after(&self, writers: &[&crate::Fence]) -> io::Result<ImageRead> {
+        match self.0.image.read() {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => writers
+                .iter()
+                .filter(|w| w.file_id() == self.file_id())
+                .find_map(|w| self.0.image.read_after(w.id()).ok())
+                .ok_or(e),
+            other => other,
+        }
+    }
     pub fn begin_image_write(&self, depth: Option<&Self>) -> io::Result<ImageWrite> {
         self.0.image.write(depth.map(|buffer| &buffer.0.image))
     }
 
-    /// True if this color BO is strictly process-private (neither imported nor
-    /// exported via PRIME) and thus eligible for hardware CRC tracking.
     pub(crate) fn crc_eligible(&self) -> bool {
+        self.private_image()
+    }
+    /// Neither imported nor exported via PRIME. Shared GL contexts must
+    /// still separately account for their common texture namespace.
+    pub fn private_image(&self) -> bool {
         !self.is_imported() && self.0.image.pin.get().is_none()
     }
 
@@ -374,6 +440,81 @@ mod tests {
             assert!(plane.write(None).is_err());
             assert!(plane.host_write().is_err());
         }
+    }
+
+    #[test]
+    fn gpu_reader_chains_only_behind_the_tagged_writer_and_blocks_war() {
+        let a = Arc::<Access>::default();
+        // No live writer: an ordinary reader, never a chained one.
+        assert_eq!(
+            a.read_after(7).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        let w = a.write(None).unwrap();
+        // Untagged (host or not yet accepted) writes admit no reader.
+        assert!(a.read().is_err());
+        assert!(a.read_after(7).is_err());
+        w.tag(7);
+        // A different fence, or no fence, must still block.
+        assert!(a.read_after(8).is_err());
+        assert!(a.read_after(0).is_err());
+        assert!(a.read().is_err());
+        let r1 = a.read_after(7).unwrap();
+        let r2 = a.read_after(7).unwrap();
+        // While chained readers are live no other writer or host write starts.
+        assert!(a.write(None).is_err());
+        assert!(a.host_write().is_err());
+        assert!(!a.private_idle());
+        drop(r2);
+        w.complete();
+        // The remaining chained reader is now an ordinary reader of the
+        // result: plain reads are admitted, every writer waits for it (WAR).
+        assert_eq!(a.writer.load(Ordering::SeqCst), 0);
+        drop(a.read().unwrap());
+        assert_eq!(
+            a.write(None).err().unwrap().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert!(a.host_write().is_err());
+        assert!(a.read_after(7).is_err());
+        drop(r1);
+        assert!(a.private_idle());
+        a.write(None).unwrap().complete();
+    }
+
+    #[test]
+    fn failed_writer_poisons_chained_readers_without_revival() {
+        let a = Arc::<Access>::default();
+        let w = a.write(None).unwrap();
+        w.tag(3);
+        let r = a.read_after(3).unwrap();
+        // Writer dropped without completion: its submit failed or the job
+        // retired with an error. The plane must stay failed.
+        drop(w);
+        assert!(a.read_after(3).is_err());
+        drop(r);
+        assert_eq!(a.state.load(Ordering::SeqCst), FAILED);
+        assert!(a.read().is_err());
+        assert!(a.write(None).is_err());
+        assert!(a.host_write().is_err());
+    }
+
+    #[test]
+    fn successor_writer_never_inherits_a_stale_chain() {
+        let a = Arc::<Access>::default();
+        let w = a.write(None).unwrap();
+        w.tag(5);
+        w.complete();
+        // A new writer has the flag but is not yet tagged (or has another
+        // fence). A reader that only waits on the old fence must block.
+        let next = a.write(None).unwrap();
+        assert!(a.read_after(5).is_err());
+        next.tag(6);
+        assert!(a.read_after(5).is_err());
+        let r = a.read_after(6).unwrap();
+        next.complete();
+        drop(r);
+        assert!(a.private_idle());
     }
 
     #[test]

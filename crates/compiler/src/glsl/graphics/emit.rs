@@ -22,6 +22,20 @@ use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
 pub use polygon::PolygonProgram;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardInput {
+    Raw,
+    /// Positive float word ordering tests |offset| against a finite bound.
+    Magnitude,
+    /// An exact +1.0 permits substituting the entire scalar push lane.
+    UnitScale,
+    /// GLSL int/uint conversion, optionally after a constant FP32 add.
+    Truncate {
+        signed: bool,
+        bias_bits: u32,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UniformGuard {
     /// Linked word offset in the caller's packed numeric uniform slice.
     pub word: u16,
@@ -33,17 +47,47 @@ pub struct UniformGuard {
     pub rhs_bits: u32,
     /// True when the literal is the LHS (`rhs <cmp> uniform`).
     pub rhs_on_left: bool,
+    pub(super) input: GuardInput,
 }
 
 impl UniformGuard {
-    #[inline]
-    pub fn eval(self, val: f32) -> bool {
-        let (a_bits, b_bits) = if self.rhs_on_left {
-            (self.rhs_bits, val.to_bits())
-        } else {
-            (val.to_bits(), self.rhs_bits)
+    /// A guard can only eliminate a shader comparison if the CPU can
+    /// reproduce its operands. Keep the unspecialized program for NaNs,
+    /// out-of-range conversions and rounding-sensitive additions.
+    pub fn try_eval(self, val: f32) -> Option<bool> {
+        let bits = match self.input {
+            GuardInput::Raw | GuardInput::UnitScale => val.to_bits(),
+            GuardInput::Magnitude => val.to_bits() & 0x7fff_ffff,
+            GuardInput::Truncate { signed, bias_bits } => {
+                let bias = f32::from_bits(bias_bits);
+                let sum = val + bias;
+                if !sum.is_finite()
+                    || val.is_subnormal()
+                    || bias.is_subnormal()
+                    || sum.is_subnormal()
+                    || f64::from(sum) != f64::from(val) + f64::from(bias)
+                {
+                    return None;
+                }
+                if signed {
+                    if !(-2147483648.0..2147483648.0).contains(&sum) {
+                        return None;
+                    }
+                    sum as i32 as u32
+                } else {
+                    if !(0.0..4294967296.0).contains(&sum) {
+                        return None;
+                    }
+                    sum as u32
+                }
+            }
         };
-        match self.cmp {
+        let (a_bits, b_bits) = if self.rhs_on_left {
+            (self.rhs_bits, bits)
+        } else {
+            (bits, self.rhs_bits)
+        };
+        Some(match self.cmp {
             0 => f32::from_bits(a_bits) == f32::from_bits(b_bits),
             1 => f32::from_bits(a_bits) > f32::from_bits(b_bits),
             2 => f32::from_bits(a_bits) >= f32::from_bits(b_bits),
@@ -52,8 +96,12 @@ impl UniformGuard {
             5 => (a_bits as i32) >= (b_bits as i32),
             6 => a_bits > b_bits,
             7 => a_bits >= b_bits,
-            _ => false,
-        }
+            _ => return None,
+        })
+    }
+
+    pub fn eval(self, val: f32) -> bool {
+        self.try_eval(val).unwrap_or(false)
     }
 }
 
@@ -88,6 +136,8 @@ enum Push {
     Uniform(u16),
     /// Two FP32 uniform components packed into one `v2f16` push word (lo, hi).
     UniformF16Pair(u16, u16),
+    /// One FP32 uniform component in lo f16 and a constant raw f16 word in hi.
+    UniformF16ConstHi(u16, u16),
     /// Low 32 bits of the draw's uniform buffer GPU virtual address.
     UniformBufferLo,
     /// High 32 bits of the draw's uniform buffer GPU virtual address.
@@ -165,7 +215,7 @@ impl AffinePos2D {
     pub fn z_in_clip(self, values: &[f32]) -> bool {
         self.z
             .eval(values)
-            .is_some_and(|z| (z * self.inv_w).abs() <= 1.0 + 1e-5)
+            .is_some_and(|z| (z * self.inv_w).abs() <= 1.0)
     }
     pub fn eval(self, xy: [f32; 2], values: &[f32]) -> Option<[f32; 2]> {
         let sx = self.sx.eval(values)?;
@@ -187,6 +237,15 @@ pub struct LinearPos3D {
     pub rows: [[AffineTerm; 4]; 4],
 }
 
+// Both vertex emitters clamp FRCP to ±32768. A smaller W would make a
+// mathematical divide overestimate coverage. Also exclude reciprocals that
+// can flush to zero before the position multiplies.
+fn projection_inv_w(w: f32) -> Option<f32> {
+    (1.0 / 32768.0..=1.0 / f32::MIN_POSITIVE)
+        .contains(&w)
+        .then(|| 1.0 / w)
+}
+
 impl LinearPos3D {
     pub fn eval_ndc(self, xyz: [f32; 3], values: &[f32]) -> Option<[f32; 3]> {
         let mut out = [0.0f32; 4];
@@ -199,11 +258,7 @@ impl LinearPos3D {
             }
             out[r] = sum;
         }
-        let w = out[3];
-        if !w.is_finite() || w <= 1e-6 {
-            return None;
-        }
-        let inv_w = 1.0 / w;
+        let inv_w = projection_inv_w(out[3])?;
         let ndc = [out[0] * inv_w, out[1] * inv_w, out[2] * inv_w];
         (ndc[0].is_finite() && ndc[1].is_finite() && ndc[2].is_finite()).then_some(ndc)
     }
@@ -346,9 +401,7 @@ pub(super) fn detect_affine_pos2d_with(
         Expr::Literal(crate::Type::F32, bits) => f32::from_bits(*bits),
         _ => return None,
     };
-    if !w.is_finite() || w <= 0.0 {
-        return None;
-    }
+    let inv_w = projection_inv_w(w)?;
     let parse_scaled = |idx: usize| -> Option<(u8, u8, AffineTerm)> {
         if let Some((hw, lane)) = attr_of(idx) {
             return Some((hw, lane, AffineTerm::Const(1.0)));
@@ -418,11 +471,102 @@ pub(super) fn detect_affine_pos2d_with(
         sy,
         by,
         z,
-        inv_w: 1.0 / w,
+        inv_w,
     })
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug)]
+enum FastPushOp {
+    CopyRun { dst: u8, src: u16, len: u8 },
+    F16Pair { dst: u8, lo: u16, hi: u16 },
+    F16ConstHi { dst: u8, lo: u16, hi: u16 },
+    UbufLo { dst: u8 },
+    UbufHi { dst: u8 },
+    Literal { dst: u8, bits: u32 },
+    Viewport { dst: u8, axis: u8 },
+}
+
+fn compile_fast_push(slots: &[Push], words: usize) -> Option<(Vec<FastPushOp>, u8)> {
+    let padded = slots.len().next_multiple_of(2);
+    if padded > 64 {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(slots.len().min(16));
+    for (i, s) in slots.iter().enumerate() {
+        let dst = i as u8;
+        match *s {
+            Push::Uniform(u) => {
+                if usize::from(u) >= words {
+                    return None;
+                }
+                if let Some(FastPushOp::CopyRun {
+                    dst: prev_dst,
+                    src,
+                    len,
+                }) = ops.last_mut()
+                    && usize::from(*prev_dst) + usize::from(*len) == i
+                    && src.checked_add(u16::from(*len)) == Some(u)
+                    && *len < 64
+                {
+                    *len += 1;
+                } else {
+                    ops.push(FastPushOp::CopyRun {
+                        dst,
+                        src: u,
+                        len: 1,
+                    });
+                }
+            }
+            Push::UniformF16Pair(lo, hi) => {
+                if usize::from(lo) >= words || usize::from(hi) >= words {
+                    return None;
+                }
+                ops.push(FastPushOp::F16Pair { dst, lo, hi });
+            }
+            Push::UniformF16ConstHi(lo, hi) => {
+                if usize::from(lo) >= words {
+                    return None;
+                }
+                ops.push(FastPushOp::F16ConstHi { dst, lo, hi });
+            }
+            Push::UniformBufferLo => ops.push(FastPushOp::UbufLo { dst }),
+            Push::UniformBufferHi => ops.push(FastPushOp::UbufHi { dst }),
+            Push::FragCoordYScale => ops.push(FastPushOp::Literal {
+                dst,
+                bits: 1.0f32.to_bits(),
+            }),
+            Push::FragCoordYBias | Push::Depth => ops.push(FastPushOp::Literal {
+                dst,
+                bits: 0.5f32.to_bits(),
+            }),
+            Push::Literal(bits) => ops.push(FastPushOp::Literal { dst, bits }),
+            Push::Viewport(axis) => {
+                if usize::from(axis) >= 2 {
+                    return None;
+                }
+                ops.push(FastPushOp::Viewport { dst, axis });
+            }
+            Push::AlphaReference
+            | Push::Block(_)
+            | Push::PrimitiveId
+            | Push::InstanceId
+            | Push::TexelCount
+            | Push::TexelExtent
+            | Push::FlatInteger
+            | Push::FlatInstance(_)
+            | Push::Draw(_) => return None,
+        }
+    }
+    if padded > slots.len() {
+        ops.push(FastPushOp::Literal {
+            dst: slots.len() as u8,
+            bits: 0,
+        });
+    }
+    Some((ops, padded as u8))
+}
+
+#[derive(Clone, Debug, Default)]
 struct PushFlags {
     uses_uniform_buffer: bool,
     reads_primitive_id: bool,
@@ -430,10 +574,12 @@ struct PushFlags {
     buffer_sampler: bool,
     extent_slot: Option<u8>,
     draw_slots: [Option<u8>; 3],
+    vertex_fast: Option<(Vec<FastPushOp>, u8)>,
+    fragment_fast: Option<(Vec<FastPushOp>, u8)>,
 }
 
 impl PushFlags {
-    fn from_pushes(vertex_push: &[Push], fragment_push: &[Push]) -> Self {
+    fn from_pushes(vertex_push: &[Push], fragment_push: &[Push], words: usize) -> Self {
         Self {
             uses_uniform_buffer: vertex_push.contains(&Push::UniformBufferLo)
                 || fragment_push.contains(&Push::UniformBufferLo),
@@ -455,6 +601,8 @@ impl PushFlags {
                     .position(|slot| *slot == Push::Draw(i as u8))
                     .map(|j| j as u8)
             }),
+            vertex_fast: compile_fast_push(vertex_push, words),
+            fragment_fast: compile_fast_push(fragment_push, words),
         }
     }
 }
@@ -489,11 +637,13 @@ pub struct Program {
     direct_clip_xy: bool,
     affine_pos2d: Option<AffinePos2D>,
     linear_pos3d: Option<LinearPos3D>,
+    tile_position: Option<Box<general::TilePosition>>,
     locations: [Option<u8>; 3],
     color: Option<String>,
     targets: Vec<(u8, u8, String)>,
     blend_returns: [usize; 8],
     output_mask: u8,
+    dual_source: bool,
     broadcast: bool,
     advanced: super::targets::BlendSupport,
     varying: Option<String>,
@@ -523,6 +673,7 @@ pub struct Program {
     raster_validated: std::sync::atomic::AtomicBool,
     uniform_guards: Vec<UniformGuard>,
     vs_spec_uniform: Option<VsSpecUniform>,
+    fs_spec_uniform: Option<VsSpecUniform>,
     mrt_preserves_regs: bool,
     push_flags: PushFlags,
     id: u64,
@@ -548,6 +699,9 @@ impl Program {
     }
     pub fn vs_spec_uniform(&self) -> Option<VsSpecUniform> {
         self.vs_spec_uniform
+    }
+    pub fn fs_spec_uniform(&self) -> Option<VsSpecUniform> {
+        self.fs_spec_uniform
     }
     pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
         self.fragment_config
@@ -649,6 +803,7 @@ impl Program {
             .any(|slot| match *slot {
                 Push::Uniform(i) => words.contains(&i),
                 Push::UniformF16Pair(a, b) => words.contains(&a) || words.contains(&b),
+                Push::UniformF16ConstHi(a, _) => words.contains(&a),
                 _ => false,
             })
     }
@@ -688,7 +843,8 @@ impl Program {
     /// Whether either stage loads uniforms from the draw's uniform buffer (`LOAD.i32`/`LOAD.i128`).
     #[inline]
     fn refresh_push_flags(&mut self) {
-        self.push_flags = PushFlags::from_pushes(&self.vertex_push, &self.fragment_push);
+        self.push_flags =
+            PushFlags::from_pushes(&self.vertex_push, &self.fragment_push, self.words);
     }
 
     pub fn uses_uniform_buffer(&self) -> bool {
@@ -708,6 +864,10 @@ impl Program {
     }
     pub fn linear_pos3d(&self) -> Option<LinearPos3D> {
         self.linear_pos3d
+    }
+    /// Only bounds possible coverage. This cannot establish that any pixel is covered.
+    pub fn tile_position(&self) -> Option<&general::TilePosition> {
+        self.tile_position.as_deref()
     }
     pub fn color_attribute(&self) -> Option<&str> {
         self.color.as_deref()
@@ -731,7 +891,7 @@ impl Program {
             .map(|(slot, index, name)| (*slot, *index, name.as_str()))
     }
     pub fn dual_source(&self) -> bool {
-        self.targets.iter().any(|&(_, index, _)| index == 1)
+        self.dual_source
     }
     /// Byte offset from code() of the clause following this BLEND.
     /// Bifrost terminates on a zero link. An absent target also returns 0.
@@ -807,6 +967,10 @@ impl Program {
     /// A fragment shader writes `gl_FragDepth` via `ZS_EMIT` (force-late depth).
     pub fn writes_depth(&self) -> bool {
         self.fragment_config.writes_depth
+    }
+    /// A fragment shader reads the tilebuffer via `LD_TILE` (`GL_EXT_shader_framebuffer_fetch`).
+    pub fn reads_tile(&self) -> bool {
+        self.fragment_config.reads_tile
     }
     /// LD_VAR_SPECIAL reads the hardware point coordinate, with no extra
     /// interpolation descriptor or vertex output.
@@ -1068,6 +1232,9 @@ impl Program {
                 Push::UniformF16Pair(lo, hi) => {
                     pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
                 }
+                Push::UniformF16ConstHi(lo, hi) => {
+                    u32::from(f32_to_f16(values[usize::from(lo)])) | (u32::from(hi) << 16)
+                }
                 Push::UniformBufferLo | Push::UniformBufferHi => {
                     return Err(error(1, "uniform buffer address required"));
                 }
@@ -1108,21 +1275,9 @@ impl Program {
     }
 
     pub fn has_fast_push(&self) -> bool {
-        let ok = |s: &Push| {
-            matches!(
-                s,
-                Push::Uniform(_)
-                    | Push::UniformF16Pair(_, _)
-                    | Push::UniformBufferLo
-                    | Push::UniformBufferHi
-                    | Push::FragCoordYScale
-                    | Push::FragCoordYBias
-                    | Push::Literal(_)
-                    | Push::Viewport(_)
-                    | Push::Depth
-            )
-        };
-        !self.vertex_only() && self.vertex_push.iter().all(ok) && self.fragment_push.iter().all(ok)
+        !self.vertex_only()
+            && self.push_flags.vertex_fast.is_some()
+            && self.push_flags.fragment_fast.is_some()
     }
 
     /// Zero-allocation uniform push resolution into a caller-supplied 64-word
@@ -1150,8 +1305,48 @@ impl Program {
         if self.vertex_only() || values.len() != self.words {
             return Err(error(1, "uniform data size mismatch"));
         }
-        if viewport.iter().any(|n| !(1..=65536).contains(n)) {
+        if viewport[0] == 0 || viewport[0] > 65536 || viewport[1] == 0 || viewport[1] > 65536 {
             return Err(error(1, "invalid viewport"));
+        }
+        let fast = match stage {
+            Stage::Vertex => self.push_flags.vertex_fast.as_ref(),
+            Stage::Fragment => self.push_flags.fragment_fast.as_ref(),
+        };
+        if let Some((ops, padded)) = fast {
+            for &op in ops {
+                match op {
+                    FastPushOp::CopyRun { dst, src, len } => {
+                        let d = usize::from(dst);
+                        let s = usize::from(src);
+                        let n = usize::from(len);
+                        for (o, &v) in out[d..d + n].iter_mut().zip(&values[s..s + n]) {
+                            *o = v.to_bits();
+                        }
+                    }
+                    FastPushOp::F16Pair { dst, lo, hi } => {
+                        out[usize::from(dst)] =
+                            pack_v2f16(values[usize::from(lo)], values[usize::from(hi)]);
+                    }
+                    FastPushOp::F16ConstHi { dst, lo, hi } => {
+                        out[usize::from(dst)] =
+                            u32::from(f32_to_f16(values[usize::from(lo)])) | (u32::from(hi) << 16);
+                    }
+                    FastPushOp::UbufLo { dst } => {
+                        out[usize::from(dst)] = ubuf_va as u32;
+                    }
+                    FastPushOp::UbufHi { dst } => {
+                        out[usize::from(dst)] = (ubuf_va >> 32) as u32;
+                    }
+                    FastPushOp::Literal { dst, bits } => {
+                        out[usize::from(dst)] = bits;
+                    }
+                    FastPushOp::Viewport { dst, axis } => {
+                        out[usize::from(dst)] =
+                            (viewport[usize::from(axis)] as f32 * 0.5).to_bits();
+                    }
+                }
+            }
+            return Ok(usize::from(*padded));
         }
         let slots = match stage {
             Stage::Vertex => &self.vertex_push,
@@ -1166,6 +1361,9 @@ impl Program {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
                 Push::UniformF16Pair(lo, hi) => {
                     pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
+                }
+                Push::UniformF16ConstHi(lo, hi) => {
+                    u32::from(f32_to_f16(values[usize::from(lo)])) | (u32::from(hi) << 16)
                 }
                 Push::UniformBufferLo => ubuf_va as u32,
                 Push::UniformBufferHi => (ubuf_va >> 32) as u32,
@@ -1267,6 +1465,7 @@ struct Emitter<'a> {
     draw_slots: [Option<u8>; 3],
     point_coord: bool,
     preload_override: Option<u16>,
+    preload_override_2: Option<u16>,
     fp16_blend: bool,
 }
 
@@ -1711,8 +1910,7 @@ impl Emitter<'_> {
             return Ok(false);
         }
         let nodes = &self.shader.nodes;
-        let can_var_tex_fp16 = self.shader.fast_opt
-            && !self.shader.disable_fp16_blend
+        let can_var_tex = self.shader.fast_opt
             && !self.shader.sample_point
             && self.shader.color_varying.is_none()
             && self.shader.alpha_test.is_none()
@@ -1721,16 +1919,292 @@ impl Emitter<'_> {
                 .shader
                 .input
                 .is_some_and(|d| d.interpolation == Interpolation::Flat);
-        if can_var_tex_fp16
+        let use_fp16 = !self.shader.disable_fp16_blend;
+        if can_var_tex
             && (0..4).all(|i| nodes[value.idx[i]] == Expr::Input(crate::Type::F32, i as u8))
         {
             self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
-                0, 0, true, true, false,
+                0, 0, use_fp16, true, false,
             ));
-            self.fp16_blend = true;
-            self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
-            self.emit(Op::BlendTargetF16(0))?;
+            if use_fp16 {
+                self.fp16_blend = true;
+                self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                self.emit(Op::BlendTargetF16(0))?;
+            } else {
+                self.emit(Op::AlphaTest)?;
+                self.emit(Op::BlendTarget(0))?;
+            }
             return Ok(true);
+        }
+        // Fast hardware VAR_TEX path for alpha-folding RGB tint shaders:
+        // `vec4(t.rgb * k_rgb + vec3(t.a * k_a), t.a)` (e.g. fbo_feedback_atlas).
+        // Uses 3-FMA native v2f16 swizzles when FP16 blend is enabled, or 4-FMA
+        // FP32 VAR_TEX preload when a software blend shader requires FP32 ABI.
+        if can_var_tex
+            && self.shader.frag_depth.is_none()
+            && nodes[value.idx[3]] == Expr::Input(crate::Type::F32, 3)
+        {
+            let uniform_word = |expr_idx: usize| -> Option<u16> {
+                let Expr::Input(crate::Type::F32, slot @ 4..=59) = *nodes.get(expr_idx)? else {
+                    return None;
+                };
+                let push_idx = usize::from(self.uniform_map[usize::from(slot - 4)]);
+                match self.slots.get(push_idx) {
+                    Some(&Push::Uniform(u)) => Some(u),
+                    _ => None,
+                }
+            };
+            let match_mul = |expr_idx: usize, lane: u8| -> Option<u16> {
+                let Expr::FMul(a, b) = *nodes.get(expr_idx)? else {
+                    return None;
+                };
+                let tex = Expr::Input(crate::Type::F32, lane);
+                if *nodes.get(a)? == tex {
+                    uniform_word(b)
+                } else if *nodes.get(b)? == tex {
+                    uniform_word(a)
+                } else {
+                    None
+                }
+            };
+            let match_pair = |a: usize, b: usize, lane: u8| -> Option<u16> {
+                let tex = Expr::Input(crate::Type::F32, lane);
+                if *nodes.get(a)? == tex {
+                    uniform_word(b)
+                } else if *nodes.get(b)? == tex {
+                    uniform_word(a)
+                } else {
+                    None
+                }
+            };
+            let match_rgb_fold = |expr_idx: usize, lane: u8| -> Option<(u16, u16)> {
+                match *nodes.get(expr_idx)? {
+                    Expr::FAdd(a, b) => {
+                        if let (Some(ks), Some(ka)) = (match_mul(a, lane), match_mul(b, 3)) {
+                            Some((ks, ka))
+                        } else if let (Some(ka), Some(ks)) = (match_mul(a, 3), match_mul(b, lane)) {
+                            Some((ks, ka))
+                        } else {
+                            None
+                        }
+                    }
+                    Expr::Fma(a, b, c) => {
+                        if let (Some(ks), Some(ka)) = (match_pair(a, b, lane), match_mul(c, 3)) {
+                            Some((ks, ka))
+                        } else if let (Some(ka), Some(ks)) =
+                            (match_pair(a, b, 3), match_mul(c, lane))
+                        {
+                            Some((ks, ka))
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                }
+            };
+            if let (Some((kr, ka0)), Some((kg, ka1)), Some((kb, ka2))) = (
+                match_rgb_fold(value.idx[0], 0),
+                match_rgb_fold(value.idx[1], 1),
+                match_rgb_fold(value.idx[2], 2),
+            ) && ka0 == ka1
+                && ka1 == ka2
+            {
+                self.slots.clear();
+                if use_fp16 {
+                    self.slots.push(Push::UniformF16Pair(kr, kg));
+                    self.slots.push(Push::UniformF16ConstHi(kb, 0x3c00));
+                    self.slots.push(Push::UniformF16ConstHi(ka0, 0x0000));
+                    self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                        0, 0, true, true, false,
+                    ));
+                    self.fp16_blend = true;
+                    // r0 = (t.r, t.g), r1 = (t.b, t.a) from hardware VAR_TEX preload.
+                    // 3-FMA native v2f16 swizzle schedule (0 literals, 0 bitwise ops):
+                    // r2 = (t.a * ka, 0.0) via FMul.v2f16(r1.h11, u2.h01)
+                    self.emit(Op::FMulV2F16PushSwz {
+                        dst: 2,
+                        src: 1,
+                        swz0: 3,
+                        word: 2,
+                    })?;
+                    // r0 = (t.r * kr + t.a * ka, t.g * kg + t.a * ka) via r2.h00
+                    self.emit(Op::FmaV2F16Push {
+                        dst: 0,
+                        src0: 0,
+                        word: 0,
+                        src2: 2,
+                        swz2: 0,
+                    })?;
+                    // r1 = (t.b * kb + t.a * ka, t.a * 1.0 + 0.0) via r2.h01
+                    self.emit(Op::FmaV2F16Push {
+                        dst: 1,
+                        src0: 1,
+                        word: 1,
+                        src2: 2,
+                        swz2: 2,
+                    })?;
+                    self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                    self.emit(Op::BlendTargetF16(0))?;
+                } else {
+                    let mut intern = |u: u16| -> u8 {
+                        let p = Push::Uniform(u);
+                        if let Some(pos) = self.slots.iter().position(|&s| s == p) {
+                            pos as u8
+                        } else {
+                            let pos = self.slots.len() as u8;
+                            self.slots.push(p);
+                            pos
+                        }
+                    };
+                    let u_ka = intern(ka0);
+                    let u_kr = intern(kr);
+                    let u_kg = intern(kg);
+                    let u_kb = intern(kb);
+                    self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                        0, 0, false, true, false,
+                    ));
+                    // r0..r3 = (t.r, t.g, t.b, t.a) from hardware FP32 VAR_TEX preload.
+                    self.emit(Op::Push { dst: 5, word: u_ka })?;
+                    self.emit(Op::Arithmetic {
+                        dst: 4,
+                        op: Alu::FMul(3, 5),
+                    })?;
+                    for (dst, word) in [(0, u_kr), (1, u_kg), (2, u_kb)] {
+                        self.emit(Op::Push { dst: 5, word })?;
+                        self.emit(Op::Arithmetic {
+                            dst,
+                            op: Alu::Fma(dst, 5, 4),
+                        })?;
+                    }
+                    self.emit(Op::AlphaTest)?;
+                    self.emit(Op::BlendTarget(0))?;
+                }
+                return Ok(true);
+            }
+        }
+        // Fast dual hardware preload (`VAR_TEX` FP16 -> r0:r1, `LD_VAR(1)` FP16 -> r4:r5)
+        // + `FMUL.v2f16` for vertex-tinted sprites/glows/text:
+        // `texel * fragColor` and `texel * colDiffuse * fragColor` (e.g. raylib default FS).
+        if self.shader.fast_opt
+            && !self.shader.disable_fp16_blend
+            && !self.shader.sample_point
+            && self.shader.alpha_test.is_none()
+            && self.shader.frag_depth.is_none()
+            && self.instructions.is_empty()
+            && !self
+                .shader
+                .input
+                .is_some_and(|d| d.interpolation == Interpolation::Flat)
+            && let Some(cv) = self.shader.color_varying
+            && cv.interpolation != Interpolation::Flat
+            && cv.width == 4
+        {
+            let uniform_word = |expr_idx: usize| -> Option<u16> {
+                let Expr::Input(crate::Type::F32, slot @ 4..=59) = *nodes.get(expr_idx)? else {
+                    return None;
+                };
+                let push_idx = usize::from(self.uniform_map[usize::from(slot - 4)]);
+                match self.slots.get(push_idx) {
+                    Some(&Push::Uniform(u)) => Some(u),
+                    _ => None,
+                }
+            };
+            // Collect multiplicative leaves (up to 3) of `value.idx[lane]`.
+            let match_lane = |root: usize, lane: u8| -> Option<Option<u16>> {
+                let tex = Expr::Input(crate::Type::F32, lane);
+                let col = Expr::Input(crate::Type::F32, COLOR_INPUT + lane);
+                let mut leaves = [0usize; 3];
+                let mut nleaves = 0usize;
+                let mut stack = [root, 0, 0];
+                let mut sp = 1usize;
+                while sp > 0 {
+                    sp -= 1;
+                    let id = stack[sp];
+                    if let Expr::FMul(a, b) = *nodes.get(id)? {
+                        if sp + 2 > 3 || nleaves + sp + 2 > 3 {
+                            return None;
+                        }
+                        stack[sp] = a;
+                        stack[sp + 1] = b;
+                        sp += 2;
+                    } else {
+                        if nleaves >= 3 {
+                            return None;
+                        }
+                        leaves[nleaves] = id;
+                        nleaves += 1;
+                    }
+                }
+                let mut has_tex = false;
+                let mut has_col = false;
+                let mut uword = None;
+                for &id in &leaves[..nleaves] {
+                    let e = *nodes.get(id)?;
+                    if e == tex && !has_tex {
+                        has_tex = true;
+                    } else if e == col && !has_col {
+                        has_col = true;
+                    } else if uword.is_none()
+                        && let Some(uw) = uniform_word(id)
+                    {
+                        uword = Some(uw);
+                    } else {
+                        return None;
+                    }
+                }
+                (has_tex && has_col).then_some(uword)
+            };
+            let mut uwords = [None::<u16>; 4];
+            let mut matched = true;
+            for (i, dst) in uwords.iter_mut().enumerate() {
+                if let Some(uw) = match_lane(value.idx[i], i as u8) {
+                    *dst = uw;
+                } else {
+                    matched = false;
+                    break;
+                }
+            }
+            if matched {
+                let all_none = uwords.iter().all(Option::is_none);
+                let all_some = uwords.iter().all(Option::is_some);
+                if all_none || all_some {
+                    let push_base = if all_some {
+                        let [Some(u0), Some(u1), Some(u2), Some(u3)] = uwords else {
+                            unreachable!()
+                        };
+                        self.slots.clear();
+                        self.slots.push(Push::UniformF16Pair(u0, u1));
+                        self.slots.push(Push::UniformF16Pair(u2, u3));
+                        Some(0u8)
+                    } else {
+                        self.slots.clear();
+                        None
+                    };
+                    self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                        0, 0, true, true, false,
+                    ));
+                    self.preload_override_2 =
+                        Some(g31_bifrost::raster::FragmentConfig::ld_var(1, true, 4));
+                    self.fp16_blend = true;
+                    if let Some(base) = push_base {
+                        self.emit(Op::FMulV2F16Push {
+                            dst: 0,
+                            src: 0,
+                            word: base,
+                        })?;
+                        self.emit(Op::FMulV2F16Push {
+                            dst: 1,
+                            src: 1,
+                            word: base + 1,
+                        })?;
+                    }
+                    self.emit(Op::FMulV2F16 { dst: 0, a: 0, b: 4 })?;
+                    self.emit(Op::FMulV2F16 { dst: 1, a: 1, b: 5 })?;
+                    self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                    self.emit(Op::BlendTargetF16(0))?;
+                    return Ok(true);
+                }
+            }
         }
         let mut words = [0; 4];
         for (i, word) in words.iter_mut().enumerate() {
@@ -2244,6 +2718,7 @@ fn prepare<'a>(
         cuts: Default::default(),
         point_coord,
         preload_override: None,
+        preload_override_2: None,
         fp16_blend: false,
         slots,
         uniform_map,
@@ -2457,6 +2932,7 @@ fn build(
     let mut scheduled_tuples = None;
     let mut fragment_config = g31_bifrost::raster::FragmentConfig {
         message_preload: emitter.preload_override.unwrap_or(0),
+        message_preload_2: emitter.preload_override_2.unwrap_or(0),
         wait_6: false,
         wait_7: false,
         fp16_blend: emitter.fp16_blend,
@@ -2826,7 +3302,12 @@ fn link_bound(
     let linear_pos3d = (mask == 0 && position.width >= 2 && vertex.attributes.is_empty())
         .then(|| {
             let attr_of = |idx: usize| match *vertex.nodes.get(idx)? {
-                Expr::Input(crate::Type::F32, lane @ 0..=2) => Some((0, lane)),
+                // With packed vec2 positions, lanes 2 and 3 contain UV.
+                Expr::Input(crate::Type::F32, lane @ 0..=2)
+                    if usize::from(lane) < position.width =>
+                {
+                    Some((0, lane))
+                }
                 _ => None,
             };
             detect_linear_pos3d_with(vertex, &term_of, &attr_of)
@@ -2863,7 +3344,7 @@ fn link_bound(
     } else {
         None
     };
-    let push_flags = PushFlags::from_pushes(&vs.push, &fs.push);
+    let push_flags = PushFlags::from_pushes(&vs.push, &fs.push, words);
     Ok(Program {
         code,
         depth_restore: false,
@@ -2880,6 +3361,7 @@ fn link_bound(
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         uniform_guards: Vec::new(),
         vs_spec_uniform: None,
+        fs_spec_uniform: None,
         mrt_preserves_regs: false,
         push_flags,
         id: next_program_id(),
@@ -2928,6 +3410,7 @@ fn link_bound(
         direct_clip_xy,
         affine_pos2d,
         linear_pos3d,
+        tile_position: None,
         locations: vertex.locations,
         color,
         uv: vertex
@@ -2938,6 +3421,7 @@ fn link_bound(
         targets,
         blend_returns: fs.returns,
         output_mask: colors.mask(),
+        dual_source: colors.secondary.is_some(),
         broadcast,
         advanced: fragment.outputs.advanced,
         sampler: fragment.sampler.map(owned).transpose()?,
@@ -2994,6 +3478,20 @@ fn depth_restore_inner(with_uv: bool) -> Result<Program> {
         Op::AlphaTest,
         Op::EmitDepthStencil,
     ];
+    // In the packed UV layout both views use the same smooth coordinates.
+    // FP32 VAR_TEX 0 provides stencil in r3 and VAR_TEX 1 depth in r4,
+    // exactly the inputs of the explicit program's conversion and export.
+    let instructions = if with_uv {
+        use g31_bifrost::raster::FragmentConfig;
+        let cfg = &mut program.fragment_config;
+        cfg.message_preload = FragmentConfig::var_tex(0, 0, false, true, true);
+        cfg.message_preload_2 = FragmentConfig::var_tex(0, 1, false, true, true);
+        cfg.wait_6 = true;
+        cfg.wait_7 = true;
+        &instructions[3..]
+    } else {
+        &instructions[..]
+    };
     program
         .code
         .try_reserve_exact(instructions.len() * 16 + PREFETCH_PADDING)
@@ -3148,5 +3646,121 @@ mod embedded_tests {
         near_limit[2047] = x;
         assert!(encode_ops(&near_limit, &mut full).is_err());
         assert_eq!(full.len(), 4096 * 16 + PREFETCH_PADDING);
+    }
+
+    #[test]
+    fn alpha_fold_sampled_shader_uses_var_tex_fp16_fast_path() {
+        let mut vs = super::super::compile_uv_vertex(
+            "#version 300 es
+            in vec2 aPos;
+            in vec2 aUv;
+            uniform vec4 uShift;
+            out vec2 vUv;
+            void main() {
+                vUv = aUv + uShift.xy;
+                gl_Position = vec4(aPos, 0.0, 1.0);
+            }",
+        )
+        .unwrap();
+        let mut fs = super::super::compile_sampled_fragment(
+            "#version 300 es
+            precision highp float;
+            in vec2 vUv;
+            uniform sampler2D uTex;
+            uniform vec4 uK;
+            out vec4 o;
+            void main() {
+                vec4 t = texture(uTex, vUv);
+                o = vec4(t.rgb * uK.x + vec3(t.a * uK.y), t.a);
+            }",
+        )
+        .unwrap();
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+        let prog = super::link(&vs, &fs).unwrap();
+        let cfg = prog.fragment_config();
+        assert!(cfg.fp16_blend, "expected fp16_blend for alpha-fold shader");
+        assert!(cfg.wait_6 && !cfg.wait_7);
+        assert!(
+            prog.fragment_tuples() <= 5,
+            "expected <= 5 tuples for 3-FMA alpha-fold shader, got {}",
+            prog.fragment_tuples()
+        );
+        assert_eq!(
+            cfg.message_preload,
+            g31_bifrost::raster::FragmentConfig::var_tex(0, 0, true, true, false)
+        );
+        // FP32 fallback (for software blend shaders like AddConst) must also
+        // use hardware FP32 VAR_TEX preload and pack into <= 6 tuples.
+        let mut fs32 = crate::graphics::compile_sampled_fragment(
+            "#version 300 es\nprecision mediump float;\nin vec2 vUv;\nuniform sampler2D uTex;\nuniform vec4 uK;\nout vec4 fragColor;\nvoid main() {\n    vec4 t = texture(uTex, vUv);\n    fragColor = vec4(t.rgb * uK.x + vec3(t.a * uK.y), t.a);\n}\n",
+        )
+        .unwrap();
+        fs32.enable_fast_opt();
+        fs32.disable_fp16_blend = true;
+        let prog32 = super::link(&vs, &fs32).unwrap();
+        let cfg32 = prog32.fragment_config();
+        assert!(!cfg32.fp16_blend);
+        assert_eq!(
+            cfg32.message_preload,
+            g31_bifrost::raster::FragmentConfig::var_tex(0, 0, false, true, false)
+        );
+        assert!(
+            prog32.fragment_tuples() <= 6,
+            "expected <= 6 tuples for FP32 VAR_TEX alpha-fold shader, got {}",
+            prog32.fragment_tuples()
+        );
+        assert!(prog.has_fast_push());
+        let mut out = [0u32; 64];
+        let vals = [0.0f32, 0.0, 0.0, 0.0, 0.5, 0.25, 0.0, 0.0];
+        let n = prog
+            .push_into(Stage::Fragment, [640, 480], &vals, &mut out)
+            .unwrap();
+        assert_eq!(n, 4);
+        assert_eq!(out[0], pack_v2f16(0.5, 0.5));
+        assert_eq!(out[1], pack_v2f16(0.5, 1.0));
+        assert_eq!(out[2], pack_v2f16(0.25, 0.0));
+    }
+
+    #[test]
+    fn fast_push_coalesces_runs_and_rejects_unsupported_slots() {
+        let slots = [
+            Push::Uniform(2),
+            Push::Uniform(3),
+            Push::Uniform(4),
+            Push::Uniform(1),
+            Push::UniformF16Pair(0, 5),
+            Push::UniformF16ConstHi(2, 0x3c00),
+            Push::UniformBufferLo,
+            Push::UniformBufferHi,
+            Push::Viewport(0),
+            Push::Literal(0x1234_5678),
+            Push::FragCoordYScale,
+        ];
+        let (ops, padded) = compile_fast_push(&slots, 6).expect("expected fast push plan");
+        assert_eq!(padded, 12);
+        assert!(matches!(
+            ops[0],
+            FastPushOp::CopyRun {
+                dst: 0,
+                src: 2,
+                len: 3
+            }
+        ));
+        assert!(matches!(
+            ops[1],
+            FastPushOp::CopyRun {
+                dst: 3,
+                src: 1,
+                len: 1
+            }
+        ));
+        assert!(matches!(
+            ops.last(),
+            Some(FastPushOp::Literal { dst: 11, bits: 0 })
+        ));
+        assert!(compile_fast_push(&[Push::Uniform(6)], 6).is_none());
+        assert!(compile_fast_push(&[Push::PrimitiveId], 6).is_none());
+        assert!(compile_fast_push(&[Push::Viewport(2)], 6).is_none());
     }
 }

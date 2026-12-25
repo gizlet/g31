@@ -1,8 +1,8 @@
 //! A name is shared by the GL share group, its binding by no other context.
 //! Recordings copy the parameter values, so they never follow later edits.
 use super::parameter::{
-    BORDER, BORDER_COLOR, COMPARE_FUNC, COMPARE_MODE, Color, LOD_BIAS, MAX_LOD, MIN_LOD, Value,
-    WRAP_R,
+    BORDER, BORDER_COLOR, COMPARE_FUNC, COMPARE_MODE, Color, LOD_BIAS, MAX_ANISOTROPY, MAX_LOD,
+    MIN_LOD, Value, WRAP_R,
 };
 use super::*;
 
@@ -17,6 +17,7 @@ pub(super) struct Sampling {
     compare: i32,
     function: i32,
     border: Color,
+    max_anisotropy: f32,
 }
 impl Default for Sampling {
     fn default() -> Self {
@@ -30,6 +31,7 @@ impl Default for Sampling {
             compare: 0,
             function: 0x0203,
             border: Color::Float([0.; 4]),
+            max_anisotropy: 1.0,
         }
     }
 }
@@ -45,6 +47,7 @@ impl Sampling {
             && self.compare == other.compare
             && self.function == other.function
             && self.border.same_key(other.border)
+            && self.max_anisotropy.to_bits() == other.max_anisotropy.to_bits()
     }
     pub(super) fn integer_complete(&self) -> bool {
         self.mag == NEAREST && matches!(self.min, NEAREST | 0x2700)
@@ -71,6 +74,13 @@ impl Sampling {
             COMPARE_MODE => self.compare = checked(|v| matches!(v, 0 | 0x884e))?,
             COMPARE_FUNC => self.function = checked(|v| matches!(v, 0x0200..=0x0207))?,
             BORDER_COLOR => self.border = value.color()?,
+            MAX_ANISOTROPY => {
+                let v = value.float()?;
+                if v < 1.0 {
+                    return Err(INVALID_VALUE);
+                }
+                self.max_anisotropy = v.min(16.0);
+            }
             _ => return Err(INVALID_ENUM),
         }
         Ok(())
@@ -88,16 +98,31 @@ impl Sampling {
             MAX_LOD => return Ok(Value::Float(self.max_lod)),
             LOD_BIAS if client == Client::Desktop => return Ok(Value::Float(self.bias)),
             BORDER_COLOR => return Ok(Value::Border(self.border)),
+            MAX_ANISOTROPY => return Ok(Value::Float(self.max_anisotropy)),
             _ => return Err(INVALID_ENUM),
         }))
     }
-    pub fn sampler(self, mip: bool) -> Sampler {
-        let wrap = |v| match v {
+    fn wrap_axis(v: i32) -> Wrap {
+        match v {
             CLAMP => Wrap::Clamp,
             MIRRORED => Wrap::Mirrored,
             BORDER => Wrap::Border,
             _ => Wrap::Repeat,
-        };
+        }
+    }
+    pub(super) fn wrap_r(self) -> Wrap {
+        Self::wrap_axis(self.wrap[2])
+    }
+    /// Keep immutable storage selection independent of the sampler comparison.
+    pub(super) fn shadow(mut self) -> Result<(Self, g31_linux::Compare)> {
+        if self.compare != 0x884e {
+            return Err(INVALID_OPERATION);
+        }
+        let func = super::super::raster::compare(self.function as u32)?;
+        self.compare = 0;
+        Ok((self, func))
+    }
+    pub fn sampler(self, mip: bool) -> Sampler {
         Sampler {
             min: if matches!(self.min, NEAREST | 0x2700 | 0x2702) {
                 Filter::Nearest
@@ -109,7 +134,7 @@ impl Sampling {
             } else {
                 Filter::Nearest
             },
-            wrap: [wrap(self.wrap[0]), wrap(self.wrap[1])],
+            wrap: [Self::wrap_axis(self.wrap[0]), Self::wrap_axis(self.wrap[1])],
             mip: mip.then_some(if self.min >= 0x2702 {
                 Filter::Linear
             } else {
@@ -118,8 +143,7 @@ impl Sampling {
         }
     }
     pub fn params(self) -> Result<SamplerParams> {
-        // Only normalized 2D color surfaces are supported. A shadow compare
-        // requires depth storage and an appropriate shader.
+        // Only a validated shadow lookup may consume comparison state.
         if self.compare != 0 || self.min_lod > self.max_lod {
             return Err(INVALID_OPERATION);
         }
@@ -129,6 +153,8 @@ impl Sampling {
             bias: self.bias,
             border: self.border.normalized(),
             swizzle: [0, 1, 2, 3],
+            max_anisotropy: self.max_anisotropy.clamp(1.0, 16.0).round() as u8,
+            ..SamplerParams::default()
         })
     }
 }
@@ -197,17 +223,22 @@ unsafe extern "C" fn delete(n: i32, names: *const u32) {
             return Err(INVALID_VALUE);
         }
         let mut objects = lock(&c.objects);
+        let mut deleted_any = false;
         for i in 0..n as usize {
             // SAFETY: names points to n caller-owned GLuints.
             let id = unsafe { names.add(i).read_unaligned() };
             let Some(object) = objects.textures.samplers.objects.remove(&id) else {
                 continue;
             };
+            deleted_any = true;
             for slot in &mut c.textures.samplers {
                 if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &object)) {
                     *slot = None;
                 }
             }
+        }
+        if deleted_any {
+            super::bump_mutation_epoch();
         }
         Ok(())
     })

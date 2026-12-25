@@ -3,7 +3,7 @@
 use super::*;
 
 mod upload;
-pub(super) use upload::freeze_command;
+pub(super) use upload::{freeze_command, freeze_command_chained};
 
 #[cfg(test)]
 mod tests;

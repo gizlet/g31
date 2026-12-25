@@ -1,4 +1,4 @@
-//! A single-sample GL list keeps each draw's ordering and frozen state.
+//! A packed list keeps each draw's ordering and frozen state.
 use super::*;
 use crate::{ColorAttachment, ColorLoad, RenderOp};
 
@@ -200,7 +200,10 @@ impl Device {
         depth: &DepthStencil<'_>,
         size: [u32; 2],
     ) -> io::Result<crate::SampledImage> {
-        self.depth_pair(depth.buffer, 0, size, depth.stride)
+        if depth.format != crate::DepthFormat::D24S8 {
+            return Err(invalid("packed depth-pair load requires D24S8"));
+        }
+        self.depth_pair(depth.buffer, depth.offset, size, depth.stride)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -244,6 +247,155 @@ impl Device {
         deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
         opts: ListSubmitOpts,
     ) -> io::Result<Fence> {
+        self.submit_lists_mode(
+            batch,
+            dst,
+            offset,
+            depth,
+            inputs,
+            fs_waits,
+            fs_wait_fn,
+            owned_writes,
+            deferred_owned,
+            opts,
+            SampleMode::Single,
+        )
+    }
+
+    /// Submit a cleared four-plane color pass with optional four-plane D24S8.
+    /// LOAD needs per-sample snapshots and stays on the streamed path.
+    pub fn submit_lists_msaa4(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        self.submit_lists_msaa4_waits(batch, dst, offset, depth, inputs, &[], owned_writes)
+    }
+
+    /// As `submit_lists_msaa4`, with additional fences which gate only the
+    /// fragment job. They must already be signalled or submitted fences; the
+    /// geometry job cannot touch the four-sample planes they protect.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_lists_msaa4_waits(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        self.submit_lists_mode(
+            batch,
+            dst,
+            offset,
+            depth,
+            inputs,
+            fs_waits,
+            None,
+            owned_writes,
+            None,
+            ListSubmitOpts {
+                allow_crc: false,
+                ..Default::default()
+            },
+            SampleMode::Layered4,
+        )
+    }
+
+    /// Full clear, four tile samples and one resolved writeback. The caller
+    /// has proved that both multisample attachments can be discarded. Keep
+    /// their leases and check their entire ranges even though no sample
+    /// planes will be materialized in memory.
+    #[allow(clippy::too_many_arguments)]
+    pub fn submit_lists_tile_resolve4(
+        &self,
+        batch: PreparedLists<'_>,
+        src: ColorAttachment<'_>,
+        src_offset: u64,
+        dst: ColorAttachment<'_>,
+        dst_offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        let owns = |bo: &Buffer| owned_writes.iter().any(|w| w.owns(bo));
+        if src.size != dst.size
+            || src.bgra != dst.bgra
+            || src.buffer.shares_image(dst.buffer)
+            || src.buffer.storage_layout() != crate::StorageLayout::Linear
+            || !matches!(
+                dst.buffer.storage_layout(),
+                crate::StorageLayout::Linear | crate::StorageLayout::AfbcColor
+            )
+            || !dst.buffer.transfer_data()
+            || (dst.buffer.is_afbc() && dst_offset != 0)
+            || !owns(src.buffer)
+            || !owns(dst.buffer)
+            || depth.is_some_and(|z| {
+                !owns(z.buffer)
+                    || z.buffer.shares_image(src.buffer)
+                    || z.buffer.storage_layout() != crate::StorageLayout::Linear
+            })
+        {
+            return Err(invalid("invalid transient resolve attachment or lease"));
+        }
+        let from = u32::try_from(src_offset).map_err(|_| invalid("MSAA source offset overflow"))?;
+        pass::msaa::validate(self, src, from, ColorLoad::Clear([0; 4]), &[], depth)?;
+        for draw in &batch.draws {
+            if draw.draw.program.restores_depth() || draw.occlusion.is_some() {
+                return Err(invalid("cannot discard restored depth or query results"));
+            }
+            for view in draw.texture.into_iter().flat_map(|t| t.views()) {
+                for bo in std::iter::once(&view.buffer).chain(view.source.iter()) {
+                    if bo.shares_image(src.buffer)
+                        || bo.shares_image(dst.buffer)
+                        || depth.is_some_and(|z| bo.shares_image(z.buffer))
+                    {
+                        return Err(invalid("transient resolve feedback"));
+                    }
+                }
+            }
+        }
+        self.submit_lists_mode(
+            batch,
+            dst,
+            dst_offset,
+            depth,
+            inputs,
+            &[],
+            None,
+            owned_writes,
+            None,
+            ListSubmitOpts {
+                store_zs: false,
+                allow_crc: false,
+                tile_bounds: None,
+            },
+            SampleMode::Resolve4,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_lists_mode(
+        &self,
+        batch: PreparedLists<'_>,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        fs_wait_fn: Option<&dyn Fn() -> io::Result<Vec<Fence>>>,
+        owned_writes: &[crate::ImageWrite],
+        deferred_owned: Option<&std::sync::Mutex<Vec<crate::ImageWrite>>>,
+        opts: ListSubmitOpts,
+        mode: SampleMode,
+    ) -> io::Result<Fence> {
         if (dst.bgra && super::strict_audit())
             || dst.size != batch.size
             || dst.stride != batch.stride
@@ -260,14 +412,40 @@ impl Device {
                 || d.buffer.handle() == dst.buffer.handle()
                 || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || d.buffer.size() < u64::from(pass::footprint(dst.size, d.stride)?))
+                || !d.fits(dst.size)?)
         {
-            return Err(invalid("invalid packed D24S8 attachment"));
+            return Err(invalid("invalid packed depth attachment"));
         }
-        let mut commands_stack =
-            [std::mem::MaybeUninit::<BatchDraw<'_>>::uninit(); MAX_PACKED_DRAWS];
+        if mode == SampleMode::Layered4 {
+            // Prove all four planes, including the last Z/S layer, before
+            // uploading geometry or admitting any work to either job slot.
+            if dst.buffer.storage_layout() != crate::StorageLayout::Linear
+                || depth.is_some_and(|z| z.buffer.storage_layout() != crate::StorageLayout::Linear)
+                || draws
+                    .iter()
+                    .any(|d| d.draw.program.restores_depth() || d.occlusion.is_some())
+            {
+                return Err(invalid("invalid layered list attachments or operations"));
+            }
+            pass::msaa::validate(self, dst, offset, ColorLoad::Clear([0; 4]), &[], depth)?;
+            for view in draws
+                .iter()
+                .filter_map(|d| d.texture)
+                .flat_map(|t| t.views())
+            {
+                for bo in std::iter::once(&view.buffer).chain(view.source.iter()) {
+                    if bo.shares_image(dst.buffer)
+                        || depth.is_some_and(|z| bo.shares_image(z.buffer))
+                    {
+                        return Err(invalid("layered list attachment feedback"));
+                    }
+                }
+            }
+        }
+        const STACK_DRAWS: usize = 128;
+        let mut commands_stack = [std::mem::MaybeUninit::<BatchDraw<'_>>::uninit(); STACK_DRAWS];
         let mut commands_vec: Vec<BatchDraw<'_>> = Vec::new();
-        let commands: &[BatchDraw<'_>] = if draws.len() <= MAX_PACKED_DRAWS {
+        let commands: &[BatchDraw<'_>] = if draws.len() <= STACK_DRAWS {
             for (slot, d) in commands_stack.iter_mut().zip(&draws) {
                 slot.write(d.draw);
             }
@@ -285,7 +463,8 @@ impl Device {
             commands_vec.extend(draws.iter().map(|d| d.draw));
             &commands_vec
         };
-        let mut plan = Plan::new(commands)?;
+        let mut plan = Plan::new_for_rasters(commands, &draws)?;
+        plan.mode = mode;
         if dst.bgra {
             plan.order = StoreOrder::Bgra;
         }
@@ -312,7 +491,7 @@ mod arrays;
 use arrays::Group;
 pub use arrays::{PreparedLists, TriangleArrays};
 mod general;
-pub use general::{GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf};
+pub use general::{DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf};
 mod heap;
 mod indexed;
 pub(super) mod trace;
@@ -332,7 +511,7 @@ fn max_packed_draws() -> usize {
 /// Maximum triangle count represented by one packed VS/Tiler pair.
 pub const MAX_PACKED_TRIANGLES: usize = 64;
 /// Maximum application draws in one packed pass (release builds; strict audit caps at 64).
-pub const MAX_PACKED_DRAWS: usize = 128;
+pub const MAX_PACKED_DRAWS: usize = 1024;
 /// A tighter per-pass limit applies when the scissor does not restrict coverage.
 pub const MAX_PACKED_PASS_TRIANGLES: usize = 2 * input::MAX_BATCH_DRAWS;
 
@@ -348,7 +527,7 @@ const LIMIT: usize =
     MAX_MESH_PASS_TRIANGLES * 3 * 192 + MAX_PACKED_DRAWS * (GEOMETRY_BYTES + 4 * 48);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Inputs {
+pub(in crate::triangle::batch) enum Inputs {
     Quad,
     Color,
     Four,
@@ -357,11 +536,11 @@ enum Inputs {
 }
 
 impl Inputs {
-    fn for_program(p: &Program) -> Option<Self> {
+    pub(in crate::triangle::batch) fn for_program(p: &Program) -> Option<Self> {
         if p.is_general() {
             let attrs = p.general_attributes().len();
             let streams = p.general_streams();
-            return ((1..=8).contains(&attrs) && streams <= 3).then_some(Self::General {
+            return ((1..=8).contains(&attrs) && streams <= 6).then_some(Self::General {
                 attrs: attrs as u8,
                 streams,
             });
@@ -425,6 +604,20 @@ pub(in crate::triangle) struct Block {
 }
 
 impl Block {
+    // Linear list entries use one, two or three vertices per primitive.
+    // Indexed and general mesh layouts always describe triangles.
+    fn primitive_count(self) -> io::Result<usize> {
+        let width = usize::from(self.verts_per_prim);
+        if !(1..=3).contains(&width)
+            || self.vertices == 0
+            || !self.vertices.is_multiple_of(width)
+            || (width != 3 && (self.native.is_some() || self.general_mesh.is_some()))
+        {
+            return Err(invalid("incomplete packed primitive"));
+        }
+        Ok(self.vertices / width)
+    }
+
     fn staged_bytes(self) -> io::Result<usize> {
         if self.general_mesh.is_some() {
             return Ok(0);
@@ -471,7 +664,7 @@ impl Block {
     }
     fn arena(self, base: u64) -> io::Result<u64> {
         base.checked_add(self.start as u64)
-            .ok_or(invalid("packed storage address overflow"))
+            .ok_or_else(|| invalid("packed storage address overflow"))
     }
     pub(super) fn bind(
         self,
@@ -488,7 +681,8 @@ impl Block {
                 let outputs_va = inputs_va + layout.input_bytes().next_multiple_of(64) as u64;
                 (inputs_va, outputs_va)
             } else {
-                let inputs_va = external_va.ok_or(invalid("missing general mesh GPU buffer"))?;
+                let inputs_va =
+                    external_va.ok_or_else(|| invalid("missing general mesh GPU buffer"))?;
                 (inputs_va, self.arena(base)?)
             };
             if !super::strict_audit()
@@ -539,7 +733,7 @@ impl Block {
     ) -> io::Result<()> {
         let geometry = base
             .checked_add((index * GEOMETRY_BYTES) as u64)
-            .ok_or(invalid("packed job address overflow"))?;
+            .ok_or_else(|| invalid("packed job address overflow"))?;
         if let Some(layout) = self.native {
             return layout
                 .validate_staged(
@@ -569,11 +763,70 @@ pub(super) struct Lists {
     pub(super) inline_meshes: Vec<Option<std::sync::Arc<GeneralMesh>>>,
 }
 
+#[allow(
+    clippy::large_enum_variant,
+    reason = "inline spans avoid per-pass heap allocation on <=16-draw batches"
+)]
+enum SmallSpans {
+    Inline {
+        buf: [(usize, usize, usize); 16],
+        len: usize,
+    },
+    Heap(Vec<(usize, usize, usize)>),
+}
+impl SmallSpans {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline {
+            buf: [(0, 0, 0); 16],
+            len: 0,
+        }
+    }
+    #[inline]
+    fn as_slice(&self) -> &[(usize, usize, usize)] {
+        match self {
+            Self::Inline { buf, len } => &buf[..*len],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+    #[inline]
+    fn push(&mut self, item: (usize, usize, usize)) -> io::Result<()> {
+        match self {
+            Self::Inline { buf, len } => {
+                if *len < buf.len() {
+                    buf[*len] = item;
+                    *len += 1;
+                    return Ok(());
+                }
+                let mut v = Vec::new();
+                v.try_reserve(buf.len() * 2)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                v.extend_from_slice(buf);
+                v.push(item);
+                *self = Self::Heap(v);
+                Ok(())
+            }
+            Self::Heap(v) => {
+                v.try_reserve(1)
+                    .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+                v.push(item);
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::ops::Deref for SmallSpans {
+    type Target = [(usize, usize, usize)];
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.as_slice()
+    }
+}
+
 pub(super) struct UploadRanges {
-    count: usize,
-    spans: [(usize, usize, usize); MAX_PACKED_DRAWS],
-    inline_count: usize,
-    inline_spans: [(usize, usize, usize); MAX_PACKED_DRAWS],
+    spans: SmallSpans,
+    inline_spans: SmallSpans,
 }
 impl UploadRanges {
     /// Reinitialize the gaps between complete VS outputs. The closed
@@ -585,7 +838,7 @@ impl UploadRanges {
             .blocks
             .iter()
             .filter(|b| b.general_mesh.is_none())
-            .zip(&self.spans[..self.count])
+            .zip(self.spans.as_slice())
         {
             let input_end = at + bytes;
             let start = input_end.next_multiple_of(64);
@@ -611,14 +864,14 @@ impl UploadRanges {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn copy(&self, dst: &mut [u8], headers: &[u8], data: &[u8]) {
         dst[..headers.len()].copy_from_slice(headers);
-        for &(at, from, length) in &self.spans[..self.count] {
+        for &(at, from, length) in self.spans.as_slice() {
             dst[at..at + length].copy_from_slice(&data[from..from + length]);
         }
     }
 
     pub(super) fn copy_lists(&self, dst: &mut [u8], headers: &[u8], lists: &Lists) {
         self.copy(dst, headers, lists.staged_bytes());
-        for &(at, block_idx, length) in &self.inline_spans[..self.inline_count] {
+        for &(at, block_idx, length) in self.inline_spans.as_slice() {
             if let Some(mesh) = lists.inline_meshes.get(block_idx).and_then(|o| o.as_ref()) {
                 let _ = mesh.write_payload_into(&mut dst[at..at + length]);
             }
@@ -653,10 +906,8 @@ impl Lists {
     /// the private BO. No previous output data is uploaded.
     pub(super) fn upload_ranges(&self) -> io::Result<UploadRanges> {
         let mut ranges = UploadRanges {
-            count: 0,
-            spans: [(0, 0, 0); MAX_PACKED_DRAWS],
-            inline_count: 0,
-            inline_spans: [(0, 0, 0); MAX_PACKED_DRAWS],
+            spans: SmallSpans::new(),
+            inline_spans: SmallSpans::new(),
         };
         self.validate(self.blocks.len())?;
         for (block_idx, block) in self.blocks.iter().enumerate() {
@@ -673,8 +924,7 @@ impl Lists {
                 if length > block.bytes()? || length > staged_len {
                     return Err(invalid("general vertex upload exceeds its arena"));
                 }
-                ranges.inline_spans[ranges.inline_count] = (block.start, block_idx, length);
-                ranges.inline_count += 1;
+                ranges.inline_spans.push((block.start, block_idx, length))?;
                 continue;
             }
             let length = if let Some(layout) = block.native {
@@ -685,8 +935,7 @@ impl Lists {
             if length > block.bytes()? || length > block.staged_bytes()? {
                 return Err(invalid("vertex upload exceeds its arena"));
             }
-            ranges.spans[ranges.count] = (block.start, block.source, length);
-            ranges.count += 1;
+            ranges.spans.push((block.start, block.source, length))?;
         }
         Ok(ranges)
     }
@@ -746,14 +995,16 @@ impl Lists {
         }
         let mut next = draws * GEOMETRY_BYTES;
         let mut staged = 0;
-        let mut total = 0;
+        let mut total = 0usize;
         for &block in &self.blocks {
             if next != block.start || staged != block.source {
                 return Err(invalid("overlapping or missing packed arrays"));
             }
             next += block.bytes()?;
             staged += block.staged_bytes()?;
-            total += block.vertices / 3;
+            total = total
+                .checked_add(block.primitive_count()?)
+                .ok_or_else(|| invalid("packed primitive count overflow"))?;
         }
         let limit = if !super::strict_audit()
             || self
@@ -777,7 +1028,7 @@ impl Lists {
         self.blocks
             .get(i)
             .copied()
-            .ok_or(invalid("missing packed draw"))
+            .ok_or_else(|| invalid("missing packed draw"))
     }
 }
 
@@ -803,6 +1054,13 @@ fn tiles([w, h]: [u32; 2], scissor: Option<[i32; 4]>) -> u64 {
 
 /// Returns true if `(p, state)` can enter the packed-lists fast path.
 pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
+    compatible(p) && is_packable_draw_state(p, state)
+}
+
+/// State-only packed-lists check when `compatible(p)` has already been verified
+/// for `p` (e.g., consecutive draws sharing the same `Arc<Program>`).
+#[inline]
+pub fn is_packable_draw_state(p: &Program, state: &RasterState) -> bool {
     let colors = blends::single(state);
     let blend_ok = !colors[0].is_some_and(|c| c.needs_shader())
         || (!super::strict_audit() && blends::validate(p, &colors, 1).is_ok());
@@ -812,8 +1070,7 @@ pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
                 state.primitive,
                 crate::Primitive::Lines | crate::Primitive::Points
             ));
-    compatible(p)
-        && prim_ok
+    prim_ok
         && !(state.position_w.is_some() && !p.is_general())
         && state.flat_integer.is_none()
         && state.texel_extent.is_none()
@@ -821,12 +1078,14 @@ pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
         && blend_ok
 }
 
-fn compatible(p: &Program) -> bool {
+/// Program-only eligibility for a packed list. A positive answer still
+/// requires the draw's raster, image and resource checks at submission.
+pub fn compatible(p: &Program) -> bool {
     Inputs::for_program(p).is_some()
         && !p.buffer_sampler()
         && ((p.output_mask() == 1 && !p.restores_depth())
             || (!super::strict_audit() && p.output_mask() == 0 && p.restores_depth()))
-        && !p.dual_source()
+        && (!p.dual_source() || !super::strict_audit())
         && !p.vertex_only()
         && !p.polygon_input()
         && !p.writes_point_size()
@@ -851,6 +1110,15 @@ pub(super) fn fixed(state: RasterState) -> RasterState {
         instance_id: 0,
         ..state
     }
+}
+
+#[inline]
+pub(in crate::triangle::batch) fn is_fixed(state: &RasterState) -> bool {
+    state.uv.is_none()
+        && state.colors.is_none()
+        && state.position_z.is_none()
+        && state.primitive_id == 0
+        && state.instance_id == 0
 }
 fn matches(
     first: &RasterDraw<'_>,
@@ -987,13 +1255,20 @@ fn pack<'a>(
     let job_bytes = GEOMETRY_BYTES * jobs;
     let mut end = job_bytes;
     let mut staged = 0;
+    let mut seen_progs: [Option<(*const Program, Inputs)>; 16] = [None; 16];
+    let mut seen_progs_len = 0usize;
     for (&group, &n) in groups.iter().zip(sizes) {
         let Some(first) = group.head(0, size, stride) else {
             return Ok(None);
         };
         let p = first.draw.program;
+        let p_ptr = std::ptr::from_ref(p);
         let state = first.state;
-        let colors = blends::single(&state);
+        let color0 = g31_bifrost::raster::ColorState {
+            blend: state.blend,
+            mask: state.color_mask,
+        };
+        let needs_blend_shader = color0.needs_shader();
         let prim_ok = state.primitive == crate::Primitive::Triangles
             || (!super::strict_audit()
                 && matches!(
@@ -1002,7 +1277,11 @@ fn pack<'a>(
                 )
                 && group.indexed().is_none()
                 && group.general_mesh().is_none());
-        if !compatible(p)
+        let cached_inputs = seen_progs[..seen_progs_len]
+            .iter()
+            .flatten()
+            .find_map(|&(lp, inp)| (lp == p_ptr).then_some(inp));
+        if (cached_inputs.is_none() && !compatible(p))
             || first.texture.is_some() != p.needs_sampled_image()
             || first.texture.is_some_and(|s| {
                 (s.attachment_load && super::strict_audit()) || s.info.texels().is_some()
@@ -1012,27 +1291,55 @@ fn pack<'a>(
             || state.flat_integer.is_some()
             || state.texel_extent.is_some()
             || state.programmable_point_size
-            || (super::strict_audit() && colors[0].is_some_and(|c| c.needs_shader()))
-            || !budget.admit(&first, colors, SampleMode::Single)?
+            || (super::strict_audit() && needs_blend_shader)
         {
+            return Ok(None);
+        }
+        let admitted = if needs_blend_shader {
+            let colors = blends::single(&state);
+            budget.admit(&first, colors, SampleMode::Single)?
+        } else if cached_inputs.is_some() {
+            true
+        } else {
+            budget.admit_program(p)?
+        };
+        if !admitted {
             return Ok(None);
         }
         let Some(left) = remaining.checked_sub(tiles(size, state.scissor) * n as u64) else {
             return Ok(None);
         };
         remaining = left;
-        let fast_gm = !super::strict_audit() && group.general_mesh().is_some();
+        let inputs = match cached_inputs {
+            Some(inp) => inp,
+            None => {
+                let Some(inp) = Inputs::for_program(p) else {
+                    return Ok(None);
+                };
+                if seen_progs_len < seen_progs.len() {
+                    seen_progs[seen_progs_len] = Some((p_ptr, inp));
+                    seen_progs_len += 1;
+                }
+                inp
+            }
+        };
+        // Keep all raster, blend and binding checks for legacy packed XYUV.
+        let fast_gm =
+            !super::strict_audit() && group.general_mesh().is_some() && inputs != Inputs::Quad;
         if !fast_gm {
             state
                 .validate_raster(size, depth)
                 .map_err(io::Error::other)?;
-            blends::validate(p, &colors, 1)?;
-        } else if colors[0].is_some_and(|c| c.needs_shader()) {
+            if needs_blend_shader {
+                let colors = blends::single(&state);
+                blends::validate(p, &colors, 1)?;
+            } else if state.color_mask > 15 {
+                return Err(invalid("invalid blend write mask"));
+            }
+        } else if needs_blend_shader {
+            let colors = blends::single(&state);
             blends::validate(p, &colors, 1)?;
         }
-        let Some(inputs) = Inputs::for_program(p) else {
-            return Ok(None);
-        };
         if matches!(inputs, Inputs::General { attrs, .. } if attrs > 4)
             && group.general_mesh().is_none()
         {
@@ -1060,7 +1367,7 @@ fn pack<'a>(
             };
             let general_mesh = group
                 .general_mesh()
-                .map(|m| m.layout(inputs.streams() as u8))
+                .map(|m| m.draw_layout(inputs))
                 .transpose()?;
             let general_inline = group.general_mesh().is_some_and(|m| m.is_inline());
             let vpp = state.primitive.vertices();
@@ -1124,7 +1431,9 @@ fn pack<'a>(
         for (&group, &n) in groups.iter().zip(sizes) {
             let mut index = 0;
             while index < n {
-                let block = remaining.next().ok_or(invalid("missing packed block"))?;
+                let block = remaining
+                    .next()
+                    .ok_or_else(|| invalid("missing packed block"))?;
                 if block.general_mesh.is_some() {
                     break;
                 }
@@ -1136,6 +1445,28 @@ fn pack<'a>(
                 }
                 let layout = block.layout()?;
                 let vpp = usize::from(block.verts_per_prim);
+                if !super::strict_audit()
+                    && block.inputs == Inputs::Quad
+                    && vpp == 3
+                    && let Group::Arrays(a) = group
+                    && let Some(uvs) = a.uv
+                {
+                    let count = block.vertices / 3;
+                    for i in 0..count {
+                        let pts = a.points[index];
+                        let uv = uvs[index];
+                        let base = i * 48;
+                        for j in 0..3 {
+                            let off = base + j * 16;
+                            dst[off..off + 4].copy_from_slice(&pts[j][0].to_le_bytes());
+                            dst[off + 4..off + 8].copy_from_slice(&pts[j][1].to_le_bytes());
+                            dst[off + 8..off + 12].copy_from_slice(&uv[j][0].to_le_bytes());
+                            dst[off + 12..off + 16].copy_from_slice(&uv[j][1].to_le_bytes());
+                        }
+                        index += 1;
+                    }
+                    continue;
+                }
                 for i in 0..block.vertices / vpp {
                     group.write(index, layout, block.inputs, vpp, dst, i)?;
                     index += 1;

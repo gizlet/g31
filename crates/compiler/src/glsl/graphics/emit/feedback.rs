@@ -100,6 +100,9 @@ impl FeedbackProgram {
                 Push::UniformF16Pair(lo, hi) => {
                     pack_v2f16(values[lo as usize], values[hi as usize])
                 }
+                Push::UniformF16ConstHi(lo, hi) => {
+                    u32::from(super::f32_to_f16(values[lo as usize])) | (u32::from(hi) << 16)
+                }
                 Push::UniformBufferLo
                 | Push::UniformBufferHi
                 | Push::FragCoordYScale
@@ -121,6 +124,7 @@ impl FeedbackProgram {
 }
 
 #[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)]
 enum Source {
     Vector(Value),
     Attribute(u8),
@@ -138,6 +142,7 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         idvs_wide: (false, false),
         uniform_guards: Vec::new(),
         vs_spec_uniform: None,
+        fs_spec_uniform: None,
         mrt_preserves_regs: false,
         push_flags: super::PushFlags::default(),
         id: super::next_program_id(),
@@ -164,11 +169,13 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         direct_clip_xy: false,
         affine_pos2d: None,
         linear_pos3d: None,
+        tile_position: None,
         locations: v.locations,
         color: None,
         targets: Vec::new(),
         blend_returns: [0; 8],
         output_mask: 0,
+        dual_source: false,
         broadcast: false,
         advanced: Default::default(),
         varying: None,

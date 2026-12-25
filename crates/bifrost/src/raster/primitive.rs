@@ -55,11 +55,11 @@ fn layout(b: &[u8; GEOMETRY_BYTES]) -> Result<(u64, usize, usize, bool), Error> 
     end(base, GEOMETRY_BYTES as u64, 64)?;
     let streams = (get(b, 524) >> 16) as usize;
     let count = (get(b, 460) >> 16) as usize;
-    if streams > 3 || !(streams + 1..=streams + 2).contains(&count) {
+    if streams > 6 || !(streams + 1..=streams + 2).contains(&count) {
         return Err(Error::InvalidTarget);
     }
     let size = count == streams + 2;
-    let table = if size || streams == 3 || streams != 0 && ptr(b, 144) == base + CLIP_BUFFERS as u64
+    let table = if size || streams >= 3 || streams != 0 && ptr(b, 144) == base + CLIP_BUFFERS as u64
     {
         CLIP_BUFFERS
     } else if streams == 0 {

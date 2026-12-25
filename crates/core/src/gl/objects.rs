@@ -62,6 +62,56 @@ pub enum Client {
     Desktop,
 }
 
+fn has_leading_version_directive(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => i += 1,
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'/' => {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if i + 1 < bytes.len() && bytes[i + 1] == b'*' => {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+            }
+            _ => break,
+        }
+    }
+    if i >= bytes.len() || bytes[i] != b'#' {
+        return false;
+    }
+    i += 1;
+    while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
+        i += 1;
+    }
+    let rest = &bytes[i..];
+    rest.starts_with(b"version")
+        && !rest
+            .get(7)
+            .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_')
+}
+
+fn effective_graphics_source(source: &Arc<str>, client: Client) -> Arc<str> {
+    if has_leading_version_directive(source) {
+        return source.clone();
+    }
+    let header = match client {
+        Client::Es => "#version 100\n",
+        Client::Desktop => "#version 110\n",
+    };
+    let mut combined = String::with_capacity(header.len() + source.len());
+    combined.push_str(header);
+    combined.push_str(source);
+    Arc::from(combined)
+}
+
 fn compile_stage(
     stage: Stage,
     source: &str,
@@ -170,9 +220,10 @@ impl Shader {
             }
             return;
         };
+        let effective = effective_graphics_source(&self.source, client);
         match compile_stage(
             stage,
-            &self.source,
+            &effective,
             compatibility && client == Client::Desktop,
         ) {
             Ok(shader)
@@ -181,7 +232,7 @@ impl Shader {
                     (Client::Desktop, Language::Desktop(_)) | (Client::Es, Language::Es(_))
                 ) =>
             {
-                self.compiled = Some(self.source.clone());
+                self.compiled = Some(effective);
             }
             Ok(_) => self
                 .log
@@ -225,9 +276,23 @@ struct Stages {
     sources: [Arc<str>; 2],
     geometry: Option<Arc<Geometry>>,
 }
+#[derive(Clone, Copy)]
+struct FastUniform {
+    word: u16,
+    array_len: u16,
+    components: u8,
+    scalar: g31_compiler::graphics::blocks::Scalar,
+    builtin: bool,
+}
+
+static NEXT_EXEC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct Executable {
+    id: u64,
     geometry: Option<Arc<Geometry>>,
     program: Arc<Program>,
+    uniform_fast: Box<[FastUniform]>,
+    sampler_count: usize,
     builtin_mvp: Option<usize>,
     needs_compatibility: bool,
     staged_discard: bool,
@@ -247,11 +312,23 @@ struct Executable {
     gather: Vec<blocks::Gather>,
     values: Mutex<Values>,
 }
-type SpecEntry = ((u8, u32), Option<SpecVariant>);
+type SpecEntry = ((u8, u32, u32), Option<SpecVariant>);
+type SpecMruEntry = (u64, (u8, u32, u32), Option<SpecVariant>);
+const SPEC_MRU_SLOTS: usize = 16;
+
+#[inline]
+fn spec_mru_slot(exec_id: u64, key: (u8, u32, u32)) -> usize {
+    ((exec_id as usize).wrapping_mul(0x9e37_79b9)
+        ^ (key.0 as usize)
+        ^ (key.1 as usize).wrapping_mul(0x517c_c1b7)
+        ^ (key.2 as usize).wrapping_mul(0x27d4_eb2d))
+        & (SPEC_MRU_SLOTS - 1)
+}
 #[derive(Clone)]
 struct SpecVariant {
     program: Arc<Program>,
-    word_map: Arc<[u16]>,
+    word_len: usize,
+    word_runs: Arc<[(u16, u16)]>,
     sampler_map: [u8; 8],
     locations: [u8; 4],
     all_locations: [u8; 8],
@@ -409,14 +486,14 @@ impl Executable {
     }
 }
 impl Executable {
-    fn try_cached_specialize(&self, key: (u8, u32)) -> Option<Option<SpecVariant>> {
+    fn try_cached_specialize(&self, key: (u8, u32, u32)) -> Option<Option<SpecVariant>> {
         let cache = lock(&self.spec_variants);
         cache
             .iter()
             .find(|(k, _)| *k == key)
             .map(|(_, entry)| entry.clone())
     }
-    fn specialize(&self, key: (u8, u32)) -> Option<SpecVariant> {
+    fn specialize(&self, key: (u8, u32, u32)) -> Option<SpecVariant> {
         {
             let cache = lock(&self.spec_variants);
             if let Some((_, entry)) = cache.iter().find(|(k, _)| *k == key) {
@@ -426,30 +503,20 @@ impl Executable {
                 return None;
             }
         }
-        let (spec_mask, vs_bits) = key;
+        let (spec_mask, vs_bits, fs_bits) = key;
         let guards = self.program.uniform_guards();
-        let specs: Vec<(u8, u8, u32, bool, bool)> = guards
-            .iter()
-            .enumerate()
-            .map(|(i, g)| {
-                (
-                    g.slot,
-                    g.cmp,
-                    g.rhs_bits,
-                    g.rhs_on_left,
-                    (spec_mask & (1u8 << i)) != 0,
-                )
-            })
-            .collect();
         let mut gvs = graphics::compile_general_shader(Stage::Vertex, &self.sources[0]).ok()?;
         let mut gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1]).ok()?;
         gvs.enable_fast_opt();
         gfs.enable_fast_opt();
-        if !specs.is_empty() {
-            gfs.set_uniform_guard_specs(specs);
+        if !guards.is_empty() {
+            gfs.set_guard_outcomes(guards, spec_mask);
         }
         if let Some(vs_spec) = self.program.vs_spec_uniform() {
             gvs.set_vs_const_specs(vec![(vs_spec.vs_uniform_idx, vs_spec.unsigned, vs_bits)]);
+        }
+        if let Some(fs_spec) = self.program.fs_spec_uniform() {
+            gfs.set_vs_const_specs(vec![(fs_spec.vs_uniform_idx, fs_spec.unsigned, fs_bits)]);
         }
         let mut slots = [("", 0, 0); 8];
         for (dest, (slot, index, name)) in slots.iter_mut().zip(self.program.indexed_targets()) {
@@ -513,9 +580,22 @@ impl Executable {
                 all_locations[2],
                 all_locations[3],
             ];
+            let word_len = word_map.len();
+            let mut word_runs: Vec<(u16, u16)> = Vec::new();
+            for &w in &word_map {
+                if let Some(last) = word_runs.last_mut()
+                    && last.0.checked_add(last.1) == Some(w)
+                    && last.1 < u16::MAX
+                {
+                    last.1 += 1;
+                } else {
+                    word_runs.push((w, 1));
+                }
+            }
             Some(SpecVariant {
                 program: Arc::new(compiled),
-                word_map: Arc::from(word_map),
+                word_len,
+                word_runs: Arc::from(word_runs),
                 sampler_map,
                 locations,
                 all_locations,
@@ -535,6 +615,51 @@ struct Values {
     bindings: [u32; blocks::COMBINED],
     numeric: Vec<f32>,
     samplers: [i32; 8],
+    snapshot: Option<Arc<[f32]>>,
+    draws_since_change: u8,
+}
+#[inline]
+fn f32_slices_bits_eq(a: &[f32], b: &[f32]) -> bool {
+    debug_assert_eq!(a.len(), b.len());
+    if a.is_empty() {
+        return true;
+    }
+    if a[0].to_bits() != b[0].to_bits() {
+        return false;
+    }
+    let bytes = std::mem::size_of_val(a);
+    // SAFETY: `f32` has no padding bytes and `a.len() == b.len()`.
+    unsafe {
+        std::slice::from_raw_parts(a.as_ptr().cast::<u8>(), bytes)
+            == std::slice::from_raw_parts(b.as_ptr().cast::<u8>(), bytes)
+    }
+}
+
+impl Values {
+    #[inline]
+    fn mark_dirty(&mut self) {
+        self.snapshot = None;
+        self.draws_since_change = 0;
+    }
+    #[inline]
+    fn capture_shared(&mut self, needed: usize) -> Result<SmallValues> {
+        let len = self.numeric.len();
+        if needed <= 8 && len <= 8 {
+            return SmallValues::from_slice_cap(&self.numeric, needed);
+        }
+        if needed == len {
+            if let Some(snap) = &self.snapshot {
+                return Ok(SmallValues::Shared(snap.clone()));
+            }
+            if self.draws_since_change >= 1 {
+                let snap: Arc<[f32]> = Arc::from(self.numeric.as_slice());
+                self.snapshot = Some(snap.clone());
+                return Ok(SmallValues::Shared(snap));
+            }
+            self.draws_since_change = 1;
+        }
+        SmallValues::from_slice_cap(&self.numeric, needed)
+    }
 }
 #[derive(Clone)]
 enum Installed {
@@ -716,6 +841,8 @@ impl Drop for FeedbackHold {
         }
     }
 }
+static PROGRAM_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 impl Objects {
     fn name(&mut self) -> Result<u32> {
         if self.sweep_pending.swap(false, Ordering::AcqRel) {
@@ -886,6 +1013,7 @@ impl Objects {
         if p != 0 {
             self.program(p)?;
             self.programs.get_mut(&p).unwrap().deleted = true;
+            PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
             self.collect(p)
         }
         Ok(())
@@ -1069,7 +1197,6 @@ pub struct Binding {
     pub(super) batch_encoder: Option<g31_linux::BatchEncoder>,
     pub(super) batch_pool: Option<g31_linux::BatchPool>,
     pub(super) fbo_worker_pools: [Option<g31_linux::BatchPool>; 4],
-    pub(super) fbo_small_lane: u8,
     pub(super) fbo_large_lane: u8,
     pub(super) clear_pool: bool,
     pub(super) clear_work: bool,
@@ -1108,30 +1235,311 @@ pub struct Binding {
     pub client: Client,
     pub(super) patch_vertices: u32,
     bound: Option<(u32, Installed)>,
+    bound_epoch: u64,
+    pub(super) gl_pinned_non_irq: Option<bool>,
+    spec_mru: std::cell::RefCell<Option<Box<[Option<SpecMruEntry>; SPEC_MRU_SLOTS]>>>,
 }
 static VALUES_POOL: std::sync::LazyLock<Mutex<Vec<Vec<f32>>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn take_values_buf(needed: usize) -> Result<Vec<f32>> {
-    if needed > 0
-        && needed <= 4096
-        && let Ok(mut pool) = VALUES_POOL.try_lock()
-        && let Some(pos) = pool.iter().rposition(|v| v.capacity() >= needed)
-    {
-        let mut v = pool.swap_remove(pos);
-        v.clear();
-        return Ok(v);
+#[derive(Clone, Debug)]
+pub enum SmallValues {
+    Inline { buf: [f32; 8], len: u8 },
+    Heap(Vec<f32>),
+    Shared(Arc<[f32]>),
+}
+
+impl Default for SmallValues {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
     }
+}
+
+impl SmallValues {
+    #[inline]
+    pub fn gather_from_runs(src: &[f32], total_len: usize, runs: &[(u16, u16)]) -> Result<Self> {
+        if total_len <= 8 {
+            let mut buf = [0.0f32; 8];
+            let mut pos = 0usize;
+            for &(start, len) in runs {
+                let s = usize::from(start);
+                let l = usize::from(len);
+                buf[pos..pos + l].copy_from_slice(&src[s..s + l]);
+                pos += l;
+            }
+            return Ok(Self::Inline {
+                buf,
+                len: total_len as u8,
+            });
+        }
+        let mut v = take_values_vec(total_len)?;
+        for &(start, len) in runs {
+            let s = usize::from(start);
+            let l = usize::from(len);
+            v.extend_from_slice(&src[s..s + l]);
+        }
+        Ok(Self::Heap(v))
+    }
+
+    #[inline]
+    pub fn from_slice_cap(src: &[f32], needed: usize) -> Result<Self> {
+        let cap = needed.max(src.len());
+        if cap <= 8 {
+            let mut buf = [0.0f32; 8];
+            buf[..src.len()].copy_from_slice(src);
+            return Ok(Self::Inline {
+                buf,
+                len: src.len() as u8,
+            });
+        }
+        let mut v = take_values_vec(cap)?;
+        v.extend_from_slice(src);
+        Ok(Self::Heap(v))
+    }
+
+    #[inline]
+    pub const fn new() -> Self {
+        Self::Inline {
+            buf: [0.0; 8],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+            Self::Shared(a) => a,
+        }
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [f32] {
+        if let Self::Shared(a) = self {
+            let v = a.to_vec();
+            *self = Self::Heap(v);
+        }
+        match self {
+            Self::Inline { buf, len } => &mut buf[..usize::from(*len)],
+            Self::Heap(v) => v.as_mut_slice(),
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(v) => v.capacity().saturating_mul(std::mem::size_of::<f32>()),
+            Self::Shared(a) => a.len().saturating_mul(std::mem::size_of::<f32>()),
+        }
+    }
+
+    #[inline]
+    pub fn push(&mut self, value: f32) {
+        if let Self::Shared(a) = self {
+            let mut v = Vec::with_capacity(a.len() + 1);
+            v.extend_from_slice(a);
+            v.push(value);
+            *self = Self::Heap(v);
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if n < buf.len() {
+                    buf[n] = value;
+                    *len = (n + 1) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(32);
+                    v.extend_from_slice(buf);
+                    v.push(value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.push(value),
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+
+    #[inline]
+    pub fn extend_from_slice(&mut self, values: &[f32]) {
+        if let Self::Shared(a) = self {
+            let mut v = Vec::with_capacity(a.len() + values.len());
+            v.extend_from_slice(a);
+            v.extend_from_slice(values);
+            *self = Self::Heap(v);
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if n + values.len() <= buf.len() {
+                    buf[n..n + values.len()].copy_from_slice(values);
+                    *len = (n + values.len()) as u8;
+                } else {
+                    let mut v = Vec::with_capacity(n + values.len());
+                    v.extend_from_slice(&buf[..n]);
+                    v.extend_from_slice(values);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.extend_from_slice(values),
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+
+    pub fn resize(&mut self, new_len: usize, value: f32) {
+        if let Self::Shared(a) = self {
+            let mut v = a.to_vec();
+            v.resize(new_len, value);
+            *self = Self::Heap(v);
+            return;
+        }
+        match self {
+            Self::Inline { buf, len } => {
+                let n = usize::from(*len);
+                if new_len <= buf.len() {
+                    if new_len > n {
+                        buf[n..new_len].fill(value);
+                    }
+                    *len = new_len as u8;
+                } else {
+                    let mut v = Vec::with_capacity(new_len);
+                    v.extend_from_slice(&buf[..n]);
+                    v.resize(new_len, value);
+                    *self = Self::Heap(v);
+                }
+            }
+            Self::Heap(v) => v.resize(new_len, value),
+            Self::Shared(_) => unreachable!(),
+        }
+    }
+}
+
+impl std::ops::Deref for SmallValues {
+    type Target = [f32];
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        self.as_slice()
+    }
+}
+
+impl std::ops::DerefMut for SmallValues {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [f32] {
+        self.as_mut_slice()
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallValues {
+    type Item = &'a f32;
+    type IntoIter = std::slice::Iter<'a, f32>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.as_slice().iter()
+    }
+}
+
+impl PartialEq for SmallValues {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl<const N: usize> PartialEq<[f32; N]> for SmallValues {
+    fn eq(&self, other: &[f32; N]) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<&[f32]> for SmallValues {
+    fn eq(&self, other: &&[f32]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<f32>> for SmallValues {
+    fn eq(&self, other: &Vec<f32>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl PartialEq<SmallValues> for [f32] {
+    fn eq(&self, other: &SmallValues) -> bool {
+        self == other.as_slice()
+    }
+}
+
+impl From<Vec<f32>> for SmallValues {
+    fn from(v: Vec<f32>) -> Self {
+        if v.len() <= 8 {
+            let mut s = Self::new();
+            s.extend_from_slice(&v);
+            s
+        } else {
+            Self::Heap(v)
+        }
+    }
+}
+
+std::thread_local! {
+    static TLS_VALUES_POOL: std::cell::RefCell<Vec<Vec<f32>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn take_values_vec(needed: usize) -> Result<Vec<f32>> {
+    if needed <= 4096 {
+        let hit = TLS_VALUES_POOL
+            .try_with(|cell| {
+                let mut tls = cell.borrow_mut();
+                if let Some(pos) = tls.iter().rposition(|v| v.capacity() >= needed) {
+                    let mut v = tls.swap_remove(pos);
+                    v.clear();
+                    return Some(v);
+                }
+                if tls.len() < 128
+                    && let Ok(mut pool) = VALUES_POOL.try_lock()
+                    && !pool.is_empty()
+                {
+                    let take = pool.len().min(128 - tls.len());
+                    let start = pool.len() - take;
+                    tls.extend(pool.drain(start..));
+                    drop(pool);
+                    if let Some(pos) = tls.iter().rposition(|v| v.capacity() >= needed) {
+                        let mut v = tls.swap_remove(pos);
+                        v.clear();
+                        return Some(v);
+                    }
+                }
+                None
+            })
+            .ok()
+            .flatten();
+        if let Some(v) = hit {
+            return Ok(v);
+        }
+    }
+    let alloc_cap = if needed <= 128 { 128 } else { needed };
     let mut v = Vec::new();
-    v.try_reserve_exact(needed).map_err(|_| OUT_OF_MEMORY)?;
+    v.try_reserve_exact(alloc_cap).map_err(|_| OUT_OF_MEMORY)?;
     Ok(v)
+}
+
+fn take_values_buf(needed: usize) -> Result<SmallValues> {
+    if needed <= 8 {
+        return Ok(SmallValues::new());
+    }
+    Ok(SmallValues::Heap(take_values_vec(needed)?))
 }
 
 pub struct Recorded {
     pub program: Arc<Program>,
     pub(super) locations: [u8; 4],
     pub(super) all_locations: [u8; 8],
-    pub values: Vec<f32>,
+    pub values: SmallValues,
     pub(super) texture: Option<super::texture::Sample>,
     pub(super) second_texture: Option<Box<super::texture::Sample>>,
     pub(super) extra_textures: Vec<super::texture::Sample>,
@@ -1141,14 +1549,33 @@ pub struct Recorded {
 
 impl Drop for Recorded {
     fn drop(&mut self) {
-        if self.values.capacity() > 0
-            && self.values.capacity() <= 4096
-            && let Ok(mut pool) = VALUES_POOL.try_lock()
-            && pool.len() < 64
+        if let SmallValues::Heap(v) = &mut self.values
+            && v.capacity() > 0
+            && v.capacity() <= 4096
         {
-            let mut v = std::mem::take(&mut self.values);
-            v.clear();
-            pool.push(v);
+            let mut recycled = std::mem::take(v);
+            recycled.clear();
+            let spilled = TLS_VALUES_POOL
+                .try_with(|cell| {
+                    let mut tls = cell.borrow_mut();
+                    tls.push(recycled);
+                    if tls.len() >= 64
+                        && let Ok(mut pool) = VALUES_POOL.try_lock()
+                    {
+                        let room = 1024usize.saturating_sub(pool.len());
+                        let mv = room.min(48).min(tls.len());
+                        if mv > 0 {
+                            let start = tls.len() - mv;
+                            pool.extend(tls.drain(start..));
+                        } else if tls.len() > 128 {
+                            tls.truncate(128);
+                        }
+                    }
+                })
+                .is_err();
+            if spilled {
+                // Thread exiting: nothing to retain.
+            }
         }
     }
 }
@@ -1160,7 +1587,6 @@ impl Binding {
             batch_encoder: None,
             batch_pool: None,
             fbo_worker_pools: [None, None, None, None],
-            fbo_small_lane: 0,
             fbo_large_lane: 0,
             clear_pool: false,
             clear_work: false,
@@ -1199,6 +1625,9 @@ impl Binding {
             client,
             objects,
             bound: None,
+            bound_epoch: 0,
+            gl_pinned_non_irq: None,
+            spec_mru: std::cell::RefCell::new(None),
         }
     }
     pub fn current(&self) -> u32 {
@@ -1266,6 +1695,7 @@ impl Binding {
             };
             let link = table.programs.get_mut(&name).unwrap();
             link.validated = false;
+            let epoch = PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
             match result {
                 Ok(bin) => {
                     link.feedback_separate = link.feedback.separate;
@@ -1273,7 +1703,8 @@ impl Binding {
                     link.log.clear();
                     link.executable = Some(binary.clone());
                     if self.current() == name {
-                        self.bound = Some((name, binary))
+                        self.bound = Some((name, binary));
+                        self.bound_epoch = epoch;
                     }
                 }
                 Err(message) => {
@@ -1341,7 +1772,20 @@ impl Binding {
                             || (!program.vertex_only()
                                 && compile_stage(Stage::Fragment, &sources[1], false).is_err())));
                 link.feedback_separate = link.feedback.separate;
+                let uniform_fast: Box<[FastUniform]> = program
+                    .uniforms()
+                    .iter()
+                    .map(|u| FastUniform {
+                        word: u.word,
+                        array_len: u.array_len,
+                        components: u.components,
+                        scalar: u.scalar,
+                        builtin: u.name.starts_with("gl_"),
+                    })
+                    .collect();
+                let sampler_count = program.sampler_count();
                 let binary = Installed::Graphics(Arc::new(Executable {
+                    id: NEXT_EXEC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
                     geometry,
                     builtin_mvp,
                     needs_compatibility,
@@ -1353,6 +1797,8 @@ impl Binding {
                     sample_alu: self.sample_alu,
                     trig: self.trig.clone(),
                     program: Arc::new(program),
+                    uniform_fast,
+                    sampler_count,
                     locations: [locations[0], locations[1], locations[2], locations[3]],
                     all_locations: locations,
                     sources,
@@ -1363,17 +1809,22 @@ impl Binding {
                         bindings,
                         numeric: values,
                         samplers: [0; 8],
+                        snapshot: None,
+                        draws_since_change: 0,
                     }),
                 }));
                 link.log.clear();
                 link.executable = Some(binary.clone());
+                let epoch = PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                 if self.current() == name {
-                    self.bound = Some((name, binary))
+                    self.bound = Some((name, binary));
+                    self.bound_epoch = epoch;
                 }
             }
             Err(message) => {
                 link.log = message;
-                link.executable = None
+                link.executable = None;
+                PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
             }
         }
         Ok(())
@@ -1381,6 +1832,13 @@ impl Binding {
     pub fn use_program(&mut self, p: u32) -> Result<()> {
         if self.inputs.feedback_running() {
             return Err(INVALID_OPERATION);
+        }
+        let epoch = PROGRAM_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if p != 0
+            && self.bound_epoch == epoch
+            && self.bound.as_ref().is_some_and(|(old, _)| *old == p)
+        {
+            return Ok(());
         }
         let mut table = lock(&self.objects);
         let new = if p == 0 {
@@ -1404,6 +1862,7 @@ impl Binding {
             table.programs.get_mut(&old).unwrap().installed -= 1;
             table.collect(old);
         }
+        self.bound_epoch = PROGRAM_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         Ok(())
     }
     pub fn uniform(&self, location: i32, values: &[f32]) -> Result<()> {
@@ -1416,6 +1875,7 @@ impl Binding {
     ///
     /// # Safety
     /// When `value` is non-null, it must point to at least `count * width` readable `f32`s.
+    #[inline]
     pub unsafe fn uniform_array_ptr(
         &self,
         location: i32,
@@ -1431,21 +1891,24 @@ impl Binding {
             return Err(INVALID_OPERATION);
         }
         if let Installed::Compute(program) = bin {
-            if width != 1 || count != 1 {
+            if !(1..=4).contains(&width) || count != 1 {
                 return Err(INVALID_OPERATION);
             }
             if value.is_null() {
                 return Err(INVALID_VALUE);
             }
-            // SAFETY: caller guarantees `count * width == 1` readable float.
-            let v = unsafe { *value };
-            return program.set(location, g31_compiler::Type::F32, v.to_bits());
+            let mut data = [0.0; 4];
+            for (index, out) in data[..width].iter_mut().enumerate() {
+                // SAFETY: caller guarantees one vector of `width` floats.
+                *out = unsafe { value.add(index).read_unaligned() };
+            }
+            return program.set_float(location, &data[..width]);
         }
         let bin = bin.graphics()?;
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
-        let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
-        if u.name.starts_with("gl_")
+        let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
+        if u.builtin
             || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
             || width != usize::from(u.components)
             || elem >= usize::from(u.array_len)
@@ -1461,18 +1924,25 @@ impl Binding {
         let n = write_elems * width;
         // SAFETY: caller guarantees `count * width >= n` readable floats.
         let values = unsafe { std::slice::from_raw_parts(value, n) };
-        lock(&bin.values).numeric[start..start + n].copy_from_slice(values);
+        let mut guard = lock(&bin.values);
+        let check_eq = guard.snapshot.is_some() || (guard.draws_since_change != 0 && n <= 16);
+        let dst = &mut guard.numeric[start..start + n];
+        if !check_eq || !f32_slices_bits_eq(dst, values) {
+            dst.copy_from_slice(values);
+            guard.mark_dirty();
+        }
         Ok(())
     }
 
-    /// Direct upload for `glUniformMatrix4fv` (count == 1) avoiding an
+    /// Direct upload for `glUniformMatrix4fv` (`count >= 1`) avoiding an
     /// intermediate stack copy in the common non-transposed case.
     ///
     /// # Safety
-    /// `data` must be non-null and point to 16 readable `f32` values.
+    /// `data` must be non-null and point to `16 * count` readable `f32` values.
     pub unsafe fn uniform_matrix4_ptr(
         &self,
         location: i32,
+        count: usize,
         transpose: bool,
         data: *const f32,
     ) -> Result<()> {
@@ -1486,31 +1956,47 @@ impl Binding {
         let bin = bin.graphics()?;
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
-        let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
-        if u.name.starts_with("gl_")
+        let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
+        if u.builtin
             || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
             || u.components != 16
+            || (count > 1 && u.array_len <= 1)
             || elem >= usize::from(u.array_len)
         {
             return Err(INVALID_OPERATION);
         }
+        let write_elems = count.min(usize::from(u.array_len) - elem);
         let start = usize::from(u.word) + elem * 16;
         let mut guard = lock(&bin.values);
-        let dst = &mut guard.numeric[start..start + 16];
+        let check_eq =
+            guard.snapshot.is_some() || (guard.draws_since_change != 0 && write_elems == 1);
+        let dst = &mut guard.numeric[start..start + write_elems * 16];
         if !transpose {
-            // SAFETY: caller verified `data` has 16 readable `f32`s.
-            unsafe {
-                std::ptr::copy_nonoverlapping(data, dst.as_mut_ptr(), 16);
+            // SAFETY: caller verified `data` has `16 * count` readable `f32`s.
+            let src = unsafe { std::slice::from_raw_parts(data, write_elems * 16) };
+            if !check_eq || !f32_slices_bits_eq(dst, src) {
+                dst.copy_from_slice(src);
+                guard.mark_dirty();
             }
         } else {
-            // SAFETY: caller verified `data` has 16 readable `f32`s.
-            let mut value = unsafe { data.cast::<[f32; 16]>().read_unaligned() };
-            for i in 0..4 {
-                for j in 0..i {
-                    value.swap(i * 4 + j, j * 4 + i);
+            let mut changed = !check_eq;
+            for k in 0..write_elems {
+                // SAFETY: caller verified `data` has `16 * count` readable `f32`s.
+                let mut value = unsafe { data.add(k * 16).cast::<[f32; 16]>().read_unaligned() };
+                for i in 0..4 {
+                    for j in 0..i {
+                        value.swap(i * 4 + j, j * 4 + i);
+                    }
+                }
+                let slot = &mut dst[k * 16..(k + 1) * 16];
+                if changed || !f32_slices_bits_eq(slot, &value) {
+                    slot.copy_from_slice(&value);
+                    changed = true;
                 }
             }
-            dst.copy_from_slice(&value);
+            if changed {
+                guard.mark_dirty();
+            }
         }
         Ok(())
     }
@@ -1540,16 +2026,16 @@ impl Binding {
             return Err(INVALID_OPERATION);
         }
         if let Installed::Compute(program) = bin {
-            if width != 1 || count != 1 || values.len() != 1 {
+            if count != 1 || values.len() != width {
                 return Err(INVALID_OPERATION);
             }
-            return program.set(location, g31_compiler::Type::F32, values[0].to_bits());
+            return program.set_float(location, values);
         }
         let bin = bin.graphics()?;
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
-        let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
-        if u.name.starts_with("gl_")
+        let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
+        if u.builtin
             || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
             || width != usize::from(u.components)
             || elem >= usize::from(u.array_len)
@@ -1560,9 +2046,16 @@ impl Binding {
         let write_elems = count.min(usize::from(u.array_len) - elem);
         let start = usize::from(u.word) + elem * width;
         let n = write_elems * width;
-        lock(&bin.values).numeric[start..start + n].copy_from_slice(&values[..n]);
+        let mut guard = lock(&bin.values);
+        let check_eq = guard.snapshot.is_some() || (guard.draws_since_change != 0 && n <= 16);
+        let dst = &mut guard.numeric[start..start + n];
+        if !check_eq || !f32_slices_bits_eq(dst, &values[..n]) {
+            dst.copy_from_slice(&values[..n]);
+            guard.mark_dirty();
+        }
         Ok(())
     }
+    #[inline]
     pub(super) fn integer_uniform(&self, location: i32, value: i32) -> Result<()> {
         if let Some((_, Installed::Compute(program))) = &self.bound {
             // Never take a signed uniform through the f32 graphics bank.
@@ -1575,8 +2068,8 @@ impl Binding {
         let bin = bin.graphics()?;
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
-        if let Some(u) = bin.program.uniforms().get(idx) {
-            if u.name.starts_with("gl_")
+        if let Some(u) = bin.uniform_fast.get(idx) {
+            if u.builtin
                 || u.scalar != g31_compiler::graphics::blocks::Scalar::Int
                 || u.components != 1
                 || elem >= usize::from(u.array_len)
@@ -1584,10 +2077,17 @@ impl Binding {
                 return Err(INVALID_OPERATION);
             }
             let start = usize::from(u.word) + elem;
-            lock(&bin.values).numeric[start] = f32::from_bits(value as u32);
+            let mut guard = lock(&bin.values);
+            guard.numeric[start] = f32::from_bits(value as u32);
+            guard.mark_dirty();
             return Ok(());
         }
-        self.sampler(location, value)
+        let ordinal = (location as usize)
+            .checked_sub(bin.uniform_fast.len())
+            .filter(|&i| i < bin.sampler_count)
+            .ok_or(INVALID_OPERATION)?;
+        lock(&bin.values).samplers[ordinal] = value;
+        Ok(())
     }
     pub(super) fn uint_uniform(&self, location: i32, value: u32) -> Result<()> {
         if let Some((_, Installed::Compute(program))) = &self.bound {
@@ -1600,8 +2100,8 @@ impl Binding {
         let bin = bin.graphics()?;
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
-        let u = bin.program.uniforms().get(idx).ok_or(INVALID_OPERATION)?;
-        if u.name.starts_with("gl_")
+        let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
+        if u.builtin
             || u.scalar != g31_compiler::graphics::blocks::Scalar::Uint
             || u.components != 1
             || elem >= usize::from(u.array_len)
@@ -1609,9 +2109,12 @@ impl Binding {
             return Err(INVALID_OPERATION);
         }
         let start = usize::from(u.word) + elem;
-        lock(&bin.values).numeric[start] = f32::from_bits(value);
+        let mut guard = lock(&bin.values);
+        guard.numeric[start] = f32::from_bits(value);
+        guard.mark_dirty();
         Ok(())
     }
+    #[cfg(test)]
     pub(super) fn sampler(&self, location: i32, value: i32) -> Result<()> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         if location == -1 {
@@ -1653,25 +2156,120 @@ impl Binding {
         } else {
             None
         };
-        let fp32_blend = !discard
-            && (bin.program.fragment_config().fp16_blend || bin.program.mrt_preserves_regs())
-            && self.raster.needs_fp32_blend();
+        let raster_fp32 = !discard && self.raster.needs_fp32_blend();
+        let fp32_blend = raster_fp32
+            && (bin.program.fragment_config().fp16_blend || bin.program.mrt_preserves_regs());
         let base_guards = bin.program.uniform_guards();
         let base_vs_spec = bin.program.vs_spec_uniform();
-        let can_spec = (!base_guards.is_empty() || base_vs_spec.is_some())
-            && !discard
-            && bin.fast_opt
-            && bin.geometry.is_none()
+        let base_fs_spec = bin.program.fs_spec_uniform();
+        let can_spec =
+            (!base_guards.is_empty() || base_vs_spec.is_some() || base_fs_spec.is_some())
+                && !discard
+                && bin.fast_opt
+                && bin.geometry.is_none()
+                && alpha.is_none()
+                && !raster_fp32
+                && self.clip_mask == 0
+                && !bin.program.broadcast_color()
+                && bin.gather.is_empty()
+                && !bin.program.vertex_only()
+                && bin.builtin_mvp.is_none();
+        // Fast path for ordinary single-RT draws without specialization,
+        // legacy alpha test, UBO/SSBO gathers, or fixed-function MVP.
+        if !discard
+            && !can_spec
             && alpha.is_none()
             && !fp32_blend
             && self.clip_mask == 0
             && !bin.program.broadcast_color()
             && bin.gather.is_empty()
-            && !bin.program.vertex_only()
-            && bin.builtin_mvp.is_none();
+            && bin.builtin_mvp.is_none()
+        {
+            let program = bin.program.clone();
+            let uwords = program.uniform_words();
+            let scount = program.sampler_count();
+            let (values, samplers) = if uwords == 0 && scount == 0 {
+                (SmallValues::new(), [0i32; 8])
+            } else {
+                let mut src = lock(&bin.values);
+                let v = if uwords == 0 {
+                    SmallValues::new()
+                } else {
+                    src.capture_shared(uwords)?
+                };
+                (v, src.samplers)
+            };
+            let capture_unit = |unit: i32,
+                                kind: g31_compiler::graphics::SamplerKind|
+             -> Result<super::texture::Sample> {
+                if kind == g31_compiler::graphics::SamplerKind::Tex2D {
+                    let pend = super::vertex::handoff::pending(self);
+                    if let Some(sample) = self.textures.capture_tex2d_or_sync(unit, pend)? {
+                        return Ok(sample);
+                    }
+                    super::vertex::handoff::wait_mip_sync(self)?;
+                    return self.textures.capture(unit);
+                }
+                if kind == g31_compiler::graphics::SamplerKind::Tex2DShadow {
+                    super::vertex::handoff::before_sample(self, unit)?;
+                }
+                self.textures.capture_kind(unit, kind)
+            };
+            let (texture, texel_extent) = if scount == 0 {
+                (None, None)
+            } else if program.size_only() {
+                let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
+                (
+                    None,
+                    Some(super::texture::texel_extent(self, samplers[0], class)?),
+                )
+            } else if program.needs_sampled_image() {
+                let image = if program.buffer_sampler() {
+                    let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
+                    super::texture::capture_texels(self, samplers[0], class)?
+                } else {
+                    capture_unit(samplers[0], program.sampler_kind(0))?
+                };
+                (Some(image), None)
+            } else {
+                return Err(INVALID_OPERATION);
+            };
+            let second_texture = if scount >= 2 {
+                Some(Box::new(capture_unit(
+                    samplers[1],
+                    program.sampler_kind(1),
+                )?))
+            } else {
+                None
+            };
+            let mut extra_textures = Vec::new();
+            if scount > 2 {
+                extra_textures
+                    .try_reserve_exact(scount - 2)
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                for (offset, &unit) in samplers[2..scount].iter().enumerate() {
+                    extra_textures.push(capture_unit(unit, program.sampler_kind(2 + offset))?);
+                }
+            }
+            return Ok(Recorded {
+                program,
+                locations: bin.locations,
+                all_locations: bin.all_locations,
+                values,
+                texture,
+                second_texture,
+                extra_textures,
+                texel_extent,
+            });
+        }
         let mut program = if can_spec {
             None
-        } else if discard {
+        } else if discard
+            || (self.clip_mask == 0
+                && alpha.is_none()
+                && !fp32_blend
+                && !bin.program.broadcast_color())
+        {
             Some(bin.program.clone())
         } else {
             let slots = if bin.program.broadcast_color() {
@@ -1696,17 +2294,46 @@ impl Binding {
             (take_values_buf(0)?, Default::default(), None)
         } else {
             enum SpecCapture {
-                Ready(Vec<f32>, [i32; 8], Option<[u32; 24]>, SpecVariant),
-                Raw(Vec<f32>, [i32; 8], Option<[u32; 24]>, Option<(u8, u32)>),
+                Ready {
+                    vals: SmallValues,
+                    samplers: [i32; 8],
+                    bindings: Option<[u32; 24]>,
+                    program: Arc<Program>,
+                    locations: [u8; 4],
+                    all_locations: [u8; 8],
+                },
+                Raw(
+                    SmallValues,
+                    [i32; 8],
+                    Option<[u32; 24]>,
+                    Option<(u8, u32, u32)>,
+                ),
             }
             let captured = {
-                let src = lock(&bin.values);
+                let mut src = lock(&bin.values);
                 let spec_key = if can_spec {
+                    // A variant can drop every use of a sampler. The linked
+                    // executable still determines which unit values are legal.
+                    let active = &src.samplers[..bin.program.sampler_count()];
+                    for (i, &unit) in active.iter().enumerate() {
+                        if unit as usize >= super::texture::UNITS
+                            || active[..i].iter().enumerate().any(|(j, &other)| {
+                                unit == other
+                                    && bin.program.sampler_kind(i) != bin.program.sampler_kind(j)
+                            })
+                        {
+                            return Err(INVALID_OPERATION);
+                        }
+                    }
                     let mut m = 0u8;
                     let mut ok = true;
                     for (i, g) in base_guards.iter().enumerate() {
-                        if let Some(&v) = src.numeric.get(usize::from(g.word)) {
-                            if g.eval(v) {
+                        if let Some(taken) = src
+                            .numeric
+                            .get(usize::from(g.word))
+                            .and_then(|&v| g.try_eval(v))
+                        {
+                            if taken {
                                 m |= 1u8 << i;
                             }
                         } else {
@@ -1724,41 +2351,139 @@ impl Binding {
                     } else {
                         0
                     };
-                    ok.then_some((m, vs_bits))
+                    let fs_bits = if let Some(fs_spec) = base_fs_spec {
+                        if let Some(&v) = src.numeric.get(usize::from(fs_spec.word)) {
+                            v.to_bits()
+                        } else {
+                            ok = false;
+                            0
+                        }
+                    } else {
+                        0
+                    };
+                    ok.then_some((m, vs_bits, fs_bits))
                 } else {
                     None
                 };
-                if let Some(key) = spec_key
+                let mut mru_hit: Option<SpecCapture> = None;
+                if let Some(key) = spec_key {
+                    let slot = spec_mru_slot(bin.id, key);
+                    let mru = self.spec_mru.borrow();
+                    if let Some(table) = mru.as_deref()
+                        && let Some((cached_id, cached_key, cached_sv)) = table[slot].as_ref()
+                        && *cached_id == bin.id
+                        && *cached_key == key
+                    {
+                        mru_hit = Some(match cached_sv {
+                            Some(sv) => {
+                                let sv_vals = if sv.word_runs.len() == 1
+                                    && sv.word_runs[0] == (0, sv.word_len as u16)
+                                    && sv.word_len == src.numeric.len()
+                                {
+                                    src.capture_shared(sv.word_len)?
+                                } else {
+                                    SmallValues::gather_from_runs(
+                                        &src.numeric,
+                                        sv.word_len,
+                                        &sv.word_runs,
+                                    )?
+                                };
+                                let mut mapped_samplers = [0i32; 8];
+                                for si in 0..sv.program.sampler_count() {
+                                    mapped_samplers[si] =
+                                        src.samplers[usize::from(sv.sampler_map[si])];
+                                }
+                                SpecCapture::Ready {
+                                    vals: sv_vals,
+                                    samplers: mapped_samplers,
+                                    bindings: (!bin.gather.is_empty()).then(|| src.bindings),
+                                    program: sv.program.clone(),
+                                    locations: sv.locations,
+                                    all_locations: sv.all_locations,
+                                }
+                            }
+                            None => {
+                                let v = if alpha.is_none()
+                                    && bin.gather.is_empty()
+                                    && bin.builtin_mvp.is_none()
+                                {
+                                    src.capture_shared(base_prog.uniform_words())?
+                                } else {
+                                    SmallValues::from_slice_cap(
+                                        &src.numeric,
+                                        base_prog.uniform_words(),
+                                    )?
+                                };
+                                SpecCapture::Raw(
+                                    v,
+                                    src.samplers,
+                                    (!bin.gather.is_empty()).then(|| src.bindings),
+                                    None,
+                                )
+                            }
+                        });
+                    }
+                }
+                if let Some(hit) = mru_hit {
+                    hit
+                } else if let Some(key) = spec_key
                     && let Some(cached) = bin.try_cached_specialize(key)
                 {
-                    if let Some(sv) = cached {
-                        let mut sv_vals = take_values_buf(sv.word_map.len())?;
-                        for &w in sv.word_map.iter() {
-                            sv_vals.push(src.numeric[usize::from(w)]);
+                    let res = match &cached {
+                        Some(sv) => {
+                            let sv_vals = if sv.word_runs.len() == 1
+                                && sv.word_runs[0] == (0, sv.word_len as u16)
+                                && sv.word_len == src.numeric.len()
+                            {
+                                src.capture_shared(sv.word_len)?
+                            } else {
+                                SmallValues::gather_from_runs(
+                                    &src.numeric,
+                                    sv.word_len,
+                                    &sv.word_runs,
+                                )?
+                            };
+                            let mut mapped_samplers = [0i32; 8];
+                            for si in 0..sv.program.sampler_count() {
+                                mapped_samplers[si] = src.samplers[usize::from(sv.sampler_map[si])];
+                            }
+                            SpecCapture::Ready {
+                                vals: sv_vals,
+                                samplers: mapped_samplers,
+                                bindings: (!bin.gather.is_empty()).then(|| src.bindings),
+                                program: sv.program.clone(),
+                                locations: sv.locations,
+                                all_locations: sv.all_locations,
+                            }
                         }
-                        let mut mapped_samplers = [0i32; 8];
-                        for si in 0..sv.program.sampler_count() {
-                            mapped_samplers[si] = src.samplers[usize::from(sv.sampler_map[si])];
+                        None => {
+                            let v = SmallValues::from_slice_cap(
+                                &src.numeric,
+                                base_prog.uniform_words(),
+                            )?;
+                            SpecCapture::Raw(
+                                v,
+                                src.samplers,
+                                (!bin.gather.is_empty()).then(|| src.bindings),
+                                None,
+                            )
                         }
-                        SpecCapture::Ready(
-                            sv_vals,
-                            mapped_samplers,
-                            (!bin.gather.is_empty()).then(|| src.bindings),
-                            sv,
-                        )
-                    } else {
-                        let mut v = take_values_buf(base_prog.uniform_words())?;
-                        v.extend_from_slice(&src.numeric);
-                        SpecCapture::Raw(
-                            v,
-                            src.samplers,
-                            (!bin.gather.is_empty()).then(|| src.bindings),
-                            None,
-                        )
-                    }
+                    };
+                    let slot = spec_mru_slot(bin.id, key);
+                    let mut mru = self.spec_mru.borrow_mut();
+                    let table = mru.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                    table[slot] = Some((bin.id, key, cached));
+                    res
                 } else {
-                    let mut v = take_values_buf(base_prog.uniform_words())?;
-                    v.extend_from_slice(&src.numeric);
+                    let mut v = if alpha.is_none()
+                        && bin.gather.is_empty()
+                        && bin.builtin_mvp.is_none()
+                        && spec_key.is_none()
+                    {
+                        src.capture_shared(base_prog.uniform_words())?
+                    } else {
+                        SmallValues::from_slice_cap(&src.numeric, base_prog.uniform_words())?
+                    };
                     if alpha.is_some() {
                         v.push(self.legacy.alpha.reference);
                     }
@@ -1771,27 +2496,37 @@ impl Binding {
                 }
             };
             match captured {
-                SpecCapture::Ready(sv_vals, mapped_samplers, raw_bindings, sv) => {
-                    locations = sv.locations;
-                    all_locations = sv.all_locations;
-                    program = Some(sv.program);
-                    (sv_vals, mapped_samplers, raw_bindings)
+                SpecCapture::Ready {
+                    vals,
+                    samplers: mapped_samplers,
+                    bindings: raw_bindings,
+                    program: sv_prog,
+                    locations: sv_locs,
+                    all_locations: sv_all_locs,
+                } => {
+                    locations = sv_locs;
+                    all_locations = sv_all_locs;
+                    program = Some(sv_prog);
+                    (vals, mapped_samplers, raw_bindings)
                 }
                 SpecCapture::Raw(raw_values, raw_samplers, raw_bindings, spec_mask) => {
                     if let Some(m) = spec_mask
                         && let Some(sv) = bin.specialize(m)
                     {
-                        let mut sv_vals = take_values_buf(sv.word_map.len())?;
-                        for &w in sv.word_map.iter() {
-                            sv_vals.push(raw_values[usize::from(w)]);
-                        }
+                        let sv_vals =
+                            SmallValues::gather_from_runs(&raw_values, sv.word_len, &sv.word_runs)?;
                         let mut mapped_samplers = [0i32; 8];
                         for si in 0..sv.program.sampler_count() {
                             mapped_samplers[si] = raw_samplers[usize::from(sv.sampler_map[si])];
                         }
                         locations = sv.locations;
                         all_locations = sv.all_locations;
-                        program = Some(sv.program);
+                        program = Some(sv.program.clone());
+                        let slot = spec_mru_slot(bin.id, m);
+                        let mut mru = self.spec_mru.borrow_mut();
+                        let table =
+                            mru.get_or_insert_with(|| Box::new(std::array::from_fn(|_| None)));
+                        table[slot] = Some((bin.id, m, Some(sv)));
                         (sv_vals, mapped_samplers, raw_bindings)
                     } else {
                         (raw_values, raw_samplers, raw_bindings)
@@ -1827,6 +2562,9 @@ impl Binding {
                 }
                 super::vertex::handoff::wait_mip_sync(self)?;
                 return self.textures.capture(unit);
+            }
+            if kind == g31_compiler::graphics::SamplerKind::Tex2DShadow {
+                super::vertex::handoff::before_sample(self, unit)?;
             }
             self.textures.capture_kind(unit, kind)
         };
@@ -2290,5 +3028,119 @@ mod tests {
         t.delete_shader(s).unwrap();
         t.delete_program(p).unwrap();
         assert_eq!(t.shader(s).err(), Some(INVALID_VALUE));
+    }
+
+    #[test]
+    fn fast_uniform_table_and_gather_from_runs_match_expected() {
+        let src: Vec<f32> = (0..16).map(|i| i as f32 + 0.25).collect();
+        let inline = SmallValues::gather_from_runs(&src, 5, &[(1, 2), (10, 3)]).unwrap();
+        assert!(matches!(inline, SmallValues::Inline { len: 5, .. }));
+        assert_eq!(inline.as_slice(), &[1.25, 2.25, 10.25, 11.25, 12.25]);
+        let heap = SmallValues::gather_from_runs(&src, 10, &[(0, 4), (8, 6)]).unwrap();
+        assert!(matches!(heap, SmallValues::Heap(_)));
+        assert_eq!(
+            heap.as_slice(),
+            &[
+                0.25, 1.25, 2.25, 3.25, 8.25, 9.25, 10.25, 11.25, 12.25, 13.25
+            ]
+        );
+
+        let (c, _p, _vs, _fs) = installed();
+        let rec = c.record().unwrap();
+        let scale_loc = rec
+            .program
+            .uniforms()
+            .iter()
+            .position(|u| u.name == "scale")
+            .unwrap() as i32;
+        c.uniform(scale_loc, &[0.5, 0.25]).unwrap();
+        assert_eq!(c.uniform(scale_loc, &[0.5]), Err(INVALID_OPERATION));
+        assert_eq!(
+            c.uniform(scale_loc + 99, &[0.5, 0.25]),
+            Err(INVALID_OPERATION)
+        );
+        assert_eq!(c.uniform(-1, &[0.5, 0.25]), Ok(()));
+        assert_eq!(&c.record().unwrap().values.as_slice()[..2], &[0.5, 0.25]);
+    }
+
+    #[test]
+    fn spec_mru_slot_in_bounds_and_exec_ids_are_monotonic() {
+        for exec_id in [1u64, 2, 7, 1024] {
+            for k0 in [0u8, 1, 3, 255] {
+                let slot = spec_mru_slot(exec_id, (k0, 0x3f80_0000, 0x4000_0000));
+                assert!(slot < SPEC_MRU_SLOTS);
+            }
+        }
+        let (c1, _, _, _) = installed();
+        let (c2, _, _, _) = installed();
+        let id1 = c1.bound.as_ref().unwrap().1.graphics().unwrap().id;
+        let id2 = c2.bound.as_ref().unwrap().1.graphics().unwrap().id;
+        assert_ne!(id1, id2);
+    }
+
+    #[test]
+    fn default_version_header_and_shared_uniform_cow_invalidation() {
+        assert!(!has_leading_version_directive("void main() {}"));
+        assert!(has_leading_version_directive("  /* c */ #version 300 es\n"));
+        assert!(
+            effective_graphics_source(&Arc::from("void main() {}"), Client::Es)
+                .starts_with("#version 100\n")
+        );
+        assert!(
+            effective_graphics_source(&Arc::from("void main() {}"), Client::Desktop)
+                .starts_with("#version 110\n")
+        );
+
+        let mut c = Binding::new(Client::Es, Group::default());
+        let mut t = lock(&c.objects);
+        let p = t.new_program().unwrap();
+        for (stage, src) in [
+            (
+                Stage::Vertex,
+                "attribute vec2 p; uniform vec4 u[4]; void main() { gl_Position = vec4(p, u[0].x, u[3].w); }",
+            ),
+            (
+                Stage::Fragment,
+                "precision mediump float; uniform vec4 u[4]; void main() { gl_FragColor = u[1] + u[2]; }",
+            ),
+        ] {
+            let id = t.new_shader(stage).unwrap();
+            let s = t.shader_mut(id).unwrap();
+            s.source = Arc::from(src);
+            s.compile(Client::Es);
+            assert!(s.compiled(), "{}", s.log);
+            t.attach(p, id, Client::Es).unwrap();
+            t.delete_shader(id).unwrap();
+        }
+        drop(t);
+        c.link(p).unwrap();
+        c.use_program(p).unwrap();
+
+        let r0 = c.record().unwrap();
+        assert!(matches!(r0.values, SmallValues::Heap(_)));
+        let r1 = c.record().unwrap();
+        let SmallValues::Shared(s1) = &r1.values else {
+            panic!("second unchanged draw must share uniform snapshot");
+        };
+        // Bit-identical uniform upload must preserve the shared snapshot.
+        let loc = 0;
+        let zeros = [0.0f32; 16];
+        // SAFETY: `zeros` holds 16 readable floats.
+        unsafe { c.uniform_array_ptr(loc, 4, 4, zeros.as_ptr()).unwrap() };
+        let r2 = c.record().unwrap();
+        let SmallValues::Shared(s2) = &r2.values else {
+            panic!("bit-identical upload must not invalidate shared snapshot");
+        };
+        assert!(Arc::ptr_eq(s1, s2));
+
+        // Signed-zero change (-0.0 vs +0.0) must invalidate the snapshot.
+        let mut neg_zero = zeros;
+        neg_zero[0] = -0.0;
+        // SAFETY: `neg_zero` holds 16 readable floats.
+        unsafe { c.uniform_array_ptr(loc, 4, 4, neg_zero.as_ptr()).unwrap() };
+        let r3 = c.record().unwrap();
+        assert!(matches!(r3.values, SmallValues::Heap(_)));
+        assert_eq!(r3.values.as_slice()[0].to_bits(), (-0.0f32).to_bits());
+        assert_eq!(r1.values.as_slice()[0].to_bits(), 0.0f32.to_bits());
     }
 }

@@ -73,8 +73,10 @@ pub(super) struct Array {
     pub attrs: [Attribute; MAX],
     pub conventional: HashMap<u32, Attribute>,
     mesh_cache: std::cell::RefCell<Option<indexed::CachedMesh>>,
-    general_mesh_cache: std::cell::RefCell<Vec<indexed::CachedGeneralMesh>>,
+    general_mesh_cache: std::cell::RefCell<indexed::GeneralMeshCache>,
+    last_general_hit: std::cell::Cell<usize>,
     index_remap_cache: std::cell::RefCell<Vec<indexed::CachedIndexRemap>>,
+    next_remap: std::cell::Cell<usize>,
     last_dyn_remap: std::cell::Cell<(usize, u64, usize, usize, usize, i32)>,
     quad_ebo_cache: std::cell::RefCell<Option<indexed::CachedQuadEbo>>,
 }
@@ -172,6 +174,7 @@ impl Arrays {
         for attr in array.attrs.iter().chain(array.conventional.values()) {
             if attr.enabled
                 && let Some(store) = &attr.buffer
+                && store.dirty.load(Ordering::Acquire)
                 && lock(store).mapping.is_some()
             {
                 return Err(INVALID_OPERATION);
@@ -219,12 +222,200 @@ impl Arrays {
         let array = self.unmapped_attributes()?;
         if indexed
             && let Some(store) = &array.element
-            && lock(store).mapping.is_some()
+            && lock_raw(store).mapping.is_some()
         {
             return Err(INVALID_OPERATION);
         }
         Ok(())
     }
+    /// Fast path for 4-vertex `GL_TRIANGLE_STRIP` draws with `float2..4`
+    /// position + UV attributes (common in post-fx/bloom/blit passes). Reads
+    /// both attributes in a single VBO lock (or directly from client arrays)
+    /// without constructing `VertexOrder`, returning the 2 strip triangles
+    /// `[[0, 1, 2], [2, 1, 3]]`.
+    ///
+    /// # Safety
+    /// For enabled client arrays, the GL caller keeps vertices `first..first+4`
+    /// readable through this draw.
+    #[allow(clippy::type_complexity)]
+    pub unsafe fn gather_strip4_xyuv(
+        &self,
+        pos_loc: usize,
+        uv_loc: usize,
+        first: usize,
+    ) -> Result<Option<(Vec<[[f32; 2]; 3]>, Vec<[[f32; 2]; 3]>)>> {
+        let array = self.unmapped_attributes()?;
+        let pos = array.attrs.get(pos_loc).ok_or(INVALID_VALUE)?;
+        let uv = array.attrs.get(uv_loc).ok_or(INVALID_VALUE)?;
+        if !pos.enabled
+            || !uv.enabled
+            || pos.integer
+            || uv.integer
+            || pos.divisor != 0
+            || uv.divisor != 0
+            || pos.ty != FLOAT
+            || uv.ty != FLOAT
+            || !matches!(pos.size, 2..=4)
+            || !matches!(uv.size, 2..=4)
+        {
+            return Ok(None);
+        }
+        let pos_eb = pos.size as usize * 4;
+        let uv_eb = uv.size as usize * 4;
+        let pos_stride = if pos.stride == 0 { pos_eb } else { pos.stride };
+        let uv_stride = if uv.stride == 0 { uv_eb } else { uv.stride };
+        let Some(last_v) = first.checked_add(3) else {
+            return Err(INVALID_OPERATION);
+        };
+        let read_vbo_range = |bytes: &mut super::Bytes,
+                              lo: usize,
+                              hi: usize,
+                              attr_off: usize,
+                              stride: usize|
+         -> Result<[[f32; 2]; 4]> {
+            if hi > bytes.data.len() {
+                return Err(INVALID_OPERATION);
+            }
+            let mut gpu_scratch = Vec::new();
+            let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(lo, hi) {
+                Some((oi, base)) => (oi, base, false),
+                None if bytes.read_gpu_range(lo, hi, &mut gpu_scratch) => (None, lo, true),
+                None => {
+                    bytes.flush_overlays();
+                    (None, 0, false)
+                }
+            };
+            let data: &[u8] = if use_scratch {
+                gpu_scratch.as_slice()
+            } else {
+                bytes.slice_for(ov_idx)
+            };
+            let mut pts = [[0.0f32; 2]; 4];
+            for (k, pt) in pts.iter_mut().enumerate() {
+                let o = attr_off + (first + k) * stride - ov_base;
+                *pt = [
+                    f32::from_le_bytes(data[o..o + 4].try_into().unwrap()),
+                    f32::from_le_bytes(data[o + 4..o + 8].try_into().unwrap()),
+                ];
+            }
+            Ok(pts)
+        };
+        let (p, u) = match (&pos.buffer, &uv.buffer) {
+            (Some(pb), Some(ub)) if Arc::ptr_eq(pb, ub) => {
+                let p_lo = pos
+                    .offset
+                    .checked_add(first.checked_mul(pos_stride).ok_or(INVALID_OPERATION)?)
+                    .ok_or(INVALID_OPERATION)?;
+                let p_hi = pos
+                    .offset
+                    .checked_add(last_v.checked_mul(pos_stride).ok_or(INVALID_OPERATION)?)
+                    .and_then(|v| v.checked_add(pos_eb))
+                    .ok_or(INVALID_OPERATION)?;
+                let u_lo = uv
+                    .offset
+                    .checked_add(first.checked_mul(uv_stride).ok_or(INVALID_OPERATION)?)
+                    .ok_or(INVALID_OPERATION)?;
+                let u_hi = uv
+                    .offset
+                    .checked_add(last_v.checked_mul(uv_stride).ok_or(INVALID_OPERATION)?)
+                    .and_then(|v| v.checked_add(uv_eb))
+                    .ok_or(INVALID_OPERATION)?;
+                let lo = p_lo.min(u_lo);
+                let hi = p_hi.max(u_hi);
+                let mut bytes = storage::readable_raw(pb)?;
+                if hi > bytes.data.len() {
+                    return Err(INVALID_OPERATION);
+                }
+                let mut gpu_scratch = Vec::new();
+                let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(lo, hi) {
+                    Some((oi, base)) => (oi, base, false),
+                    None if bytes.read_gpu_range(lo, hi, &mut gpu_scratch) => (None, lo, true),
+                    None => {
+                        bytes.flush_overlays();
+                        (None, 0, false)
+                    }
+                };
+                let data: &[u8] = if use_scratch {
+                    gpu_scratch.as_slice()
+                } else {
+                    bytes.slice_for(ov_idx)
+                };
+                let mut pts = [[0.0f32; 2]; 4];
+                let mut uvs = [[0.0f32; 2]; 4];
+                for k in 0..4 {
+                    let po = pos.offset + (first + k) * pos_stride - ov_base;
+                    pts[k] = [
+                        f32::from_le_bytes(data[po..po + 4].try_into().unwrap()),
+                        f32::from_le_bytes(data[po + 4..po + 8].try_into().unwrap()),
+                    ];
+                    let uo = uv.offset + (first + k) * uv_stride - ov_base;
+                    uvs[k] = [
+                        f32::from_le_bytes(data[uo..uo + 4].try_into().unwrap()),
+                        f32::from_le_bytes(data[uo + 4..uo + 8].try_into().unwrap()),
+                    ];
+                }
+                (pts, uvs)
+            }
+            (Some(pb), Some(ub)) => {
+                let p_lo = pos
+                    .offset
+                    .checked_add(first.checked_mul(pos_stride).ok_or(INVALID_OPERATION)?)
+                    .ok_or(INVALID_OPERATION)?;
+                let p_hi = pos
+                    .offset
+                    .checked_add(last_v.checked_mul(pos_stride).ok_or(INVALID_OPERATION)?)
+                    .and_then(|v| v.checked_add(pos_eb))
+                    .ok_or(INVALID_OPERATION)?;
+                let u_lo = uv
+                    .offset
+                    .checked_add(first.checked_mul(uv_stride).ok_or(INVALID_OPERATION)?)
+                    .ok_or(INVALID_OPERATION)?;
+                let u_hi = uv
+                    .offset
+                    .checked_add(last_v.checked_mul(uv_stride).ok_or(INVALID_OPERATION)?)
+                    .and_then(|v| v.checked_add(uv_eb))
+                    .ok_or(INVALID_OPERATION)?;
+                let pts = {
+                    let mut bytes = storage::readable_raw(pb)?;
+                    read_vbo_range(&mut bytes, p_lo, p_hi, pos.offset, pos_stride)?
+                };
+                let uvs = {
+                    let mut bytes = storage::readable_raw(ub)?;
+                    read_vbo_range(&mut bytes, u_lo, u_hi, uv.offset, uv_stride)?
+                };
+                (pts, uvs)
+            }
+            (None, None) if pos.client && uv.client => {
+                let mut pts = [[0.0f32; 2]; 4];
+                let mut uvs = [[0.0f32; 2]; 4];
+                for k in 0..4 {
+                    // SAFETY: caller guarantees client arrays stay readable through draw.
+                    let ps = unsafe { pos.row(None, first + k, pos_eb)? };
+                    pts[k] = [
+                        f32::from_le_bytes(ps[0..4].try_into().unwrap()),
+                        f32::from_le_bytes(ps[4..8].try_into().unwrap()),
+                    ];
+                    let us = unsafe { uv.row(None, first + k, uv_eb)? };
+                    uvs[k] = [
+                        f32::from_le_bytes(us[0..4].try_into().unwrap()),
+                        f32::from_le_bytes(us[4..8].try_into().unwrap()),
+                    ];
+                }
+                (pts, uvs)
+            }
+            _ => return Ok(None),
+        };
+        let mut verts = Vec::new();
+        verts.try_reserve_exact(2).map_err(|_| OUT_OF_MEMORY)?;
+        verts.push([p[0], p[1], p[2]]);
+        verts.push([p[2], p[1], p[3]]);
+        let mut uvs = Vec::new();
+        uvs.try_reserve_exact(2).map_err(|_| OUT_OF_MEMORY)?;
+        uvs.push([u[0], u[1], u[2]]);
+        uvs.push([u[2], u[1], u[3]]);
+        Ok(Some((verts, uvs)))
+    }
+
     /// # Safety
     /// For enabled client arrays, the GL caller keeps every indexed element
     /// readable through this draw. No client borrow survives capture.
@@ -307,22 +498,30 @@ impl Arrays {
                 order.indices.iter().copied().min().unwrap_or(0)
             };
             let range_lo = attr.offset + min_idx * stride;
-            let (ov_idx, ov_base) = match bytes.resolve_range(range_lo, end) {
-                Some(r) => r,
+            let mut gpu_scratch = Vec::new();
+            let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(range_lo, end) {
+                Some((oi, base)) => (oi, base, false),
+                None if bytes.read_gpu_range(range_lo, end, &mut gpu_scratch) => {
+                    (None, range_lo, true)
+                }
                 None => {
                     bytes.flush_overlays();
-                    (None, 0)
+                    (None, 0, false)
                 }
             };
-            let data = bytes.slice_for(ov_idx);
-            let base = if ov_base == 0 {
+            let data: &[u8] = if use_scratch {
+                gpu_scratch.as_slice()
+            } else {
+                bytes.slice_for(ov_idx)
+            };
+            let base = if ov_base == 0 && !use_scratch {
                 &data[attr.offset..end]
             } else {
                 // `ov_base <= attr.offset + min_idx * stride`, so for each `idx >= min_idx`,
                 // `(attr.offset + idx * stride) - ov_base` is in bounds of `data`.
                 data
             };
-            let base_shift = if ov_base == 0 {
+            let base_shift = if ov_base == 0 && !use_scratch {
                 0usize
             } else {
                 attr.offset.wrapping_sub(ov_base)
@@ -457,10 +656,13 @@ impl Arrays {
         }
         let mut adj_attr: Option<Attribute> = None;
         let mut ov_idx: Option<usize> = None;
+        let mut gpu_scratch = Vec::new();
+        let mut use_scratch = false;
+        let mut el_base = 0usize;
         if let Some(b) = bytes.as_mut()
             && !b.overlays.is_empty()
         {
-            let resolved = (|| -> Option<(Option<usize>, usize)> {
+            let range = (|| -> Option<(usize, usize, usize)> {
                 let word = scalar_bytes(attr.ty).ok()?;
                 let count = if attr.size == BGRA {
                     4
@@ -496,24 +698,42 @@ impl Arrays {
                 if hi > b.data.len() {
                     return None;
                 }
-                let (oi, base) = b.resolve_range(lo, hi)?;
-                if base != 0 && attr.offset < base {
-                    return None;
-                }
-                Some((oi, base))
+                Some((lo, hi, min_el))
             })();
-            match resolved {
-                Some((oi, base)) => {
+            match range.and_then(|(lo, hi, min_el)| {
+                let (oi, base) = b.resolve_range(lo, hi)?;
+                Some((oi, base, lo, min_el))
+            }) {
+                Some((oi, base, lo, min_el)) => {
                     ov_idx = oi;
                     if base != 0 {
-                        adj_attr = Some(attr.with_offset(attr.offset - base));
+                        if attr.offset >= base {
+                            adj_attr = Some(attr.with_offset(attr.offset - base));
+                        } else {
+                            adj_attr = Some(attr.with_offset(lo - base));
+                            el_base = min_el;
+                        }
                     }
                 }
-                None => b.flush_overlays(),
+                None => {
+                    if let Some((lo, hi, min_el)) = range
+                        && b.read_gpu_range(lo, hi, &mut gpu_scratch)
+                    {
+                        adj_attr = Some(attr.with_offset(0));
+                        el_base = min_el;
+                        use_scratch = true;
+                    } else {
+                        b.flush_overlays();
+                    }
+                }
             }
         }
         let use_attr = adj_attr.as_ref().unwrap_or(attr);
-        let data = bytes.as_ref().map(|b| b.slice_for(ov_idx));
+        let data = if use_scratch {
+            Some(gpu_scratch.as_slice())
+        } else {
+            bytes.as_ref().map(|b| b.slice_for(ov_idx))
+        };
         if let Some(data) = data {
             let divisor = use_attr.divisor as usize;
             if divisor != 0 {
@@ -535,7 +755,7 @@ impl Arrays {
                 return cached_rows::<256, _, _>(
                     order,
                     out,
-                    |v| read(use_attr, Some(data), v),
+                    |v| read(use_attr, Some(data), v - el_base),
                     convert,
                 );
             }
@@ -548,7 +768,7 @@ impl Arrays {
                 return cached_rows::<8, _, _>(
                     order,
                     out,
-                    |v| read(use_attr, Some(data), v),
+                    |v| read(use_attr, Some(data), v - el_base),
                     convert,
                 );
             }
@@ -556,7 +776,7 @@ impl Arrays {
         for (instance, indices) in order.rows() {
             let mut tri = [[L::default(); 4]; 3];
             for (dst, &vertex) in tri.iter_mut().zip(indices) {
-                *dst = read(use_attr, data, use_attr.element(vertex, instance))?;
+                *dst = read(use_attr, data, use_attr.element(vertex, instance) - el_base)?;
             }
             out.push(convert(tri));
         }
@@ -889,6 +1109,8 @@ impl VertexOrder {
             {
                 return Err(INVALID_OPERATION);
             }
+            let mut gpu_scratch = Vec::new();
+            let mut use_scratch = false;
             let (ov_idx, adj_at) = if let Some(b) = bytes.as_mut() {
                 let end = at.checked_add(len).ok_or(INVALID_OPERATION)?;
                 if end > b.data.len() {
@@ -896,6 +1118,10 @@ impl VertexOrder {
                 }
                 match b.resolve_range(at, end) {
                     Some((oi, base)) => (oi, at - base),
+                    None if b.read_gpu_range(at, end, &mut gpu_scratch) => {
+                        use_scratch = true;
+                        (None, 0)
+                    }
                     None => {
                         b.flush_overlays();
                         (None, at)
@@ -904,7 +1130,11 @@ impl VertexOrder {
             } else {
                 (None, at)
             };
-            let data = bytes.as_ref().map(|b| b.slice_for(ov_idx));
+            let data = if use_scratch {
+                Some(gpu_scratch.as_slice())
+            } else {
+                bytes.as_ref().map(|b| b.slice_for(ov_idx))
+            };
             // SAFETY: require() rejected a missing Core VAO. Only the
             // default ES/compatibility VAO can reach the client path.
             let stream = unsafe { source(data, adj_at, 0, len)? };
@@ -1033,7 +1263,13 @@ fn location(index: u32) -> Result<usize> {
 pub(super) fn enable(index: u32, value: bool) {
     command(|c| {
         let i = location(index)?;
-        require(c)?;
+        if c.inputs.vaos.bound == 0 {
+            if c.client != Client::Es && !c.compatibility {
+                return Err(INVALID_OPERATION);
+            }
+            c.inputs.vaos.zero.attrs[i].enabled = value;
+            return Ok(());
+        }
         c.inputs.vaos.active_mut()?.attrs[i].enabled = value;
         Ok(())
     })
@@ -1459,7 +1695,9 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glBindVertexArray" | b"glBindVertexArrayOES" => bind as _,
         b"glDeleteVertexArrays" | b"glDeleteVertexArraysOES" => delete_vao as _,
         b"glIsVertexArray" | b"glIsVertexArrayOES" => is_vao as _,
-        b"glVertexAttribDivisor" | b"glVertexAttribDivisorARB" => divisor as _,
+        b"glVertexAttribDivisor" | b"glVertexAttribDivisorARB" | b"glVertexAttribDivisorEXT" => {
+            divisor as _
+        }
         b"glVertexAttribIPointer" => integer_pointer as _,
         b"glGetVertexAttribiv" => query::<i32> as _,
         b"glGetVertexAttribIiv" => query_signed as _,

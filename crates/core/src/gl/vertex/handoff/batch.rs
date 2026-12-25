@@ -52,6 +52,8 @@ impl MeshLane {
         let target = stream::color(&self.color);
         let first = self.frames[0].0;
         let ds = self.depth.as_ref().map(|p| DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
+            offset: 0,
             buffer: &p.buffer,
             stride: p.stride,
             clear_depth: first.depth.unwrap_or(1.0),
@@ -131,13 +133,13 @@ impl MeshLane {
         Ok(Pass {
             token,
             outputs: Some(self.target.outputs),
-            extra_outputs: Vec::new(),
+            extra_outputs: SmallIds::new(),
             fence: Some(pass_fence),
             write_slot: Some(write_slot),
             held_slot: None,
             worker: None,
-            extra_held: Vec::new(),
-            reads: Vec::new(),
+            extra_held: SmallIds::new(),
+            reads: SmallIds::new(),
             leases_transferred: false,
             deferred_write: false,
             held_deferred_steal: false,
@@ -300,7 +302,7 @@ fn eligible_raster(size: [u32; 2], p: &Packet) -> Option<g31_linux::RasterState>
         || p.raster.expands()
         || p.position_z.is_some()
         || p.position_w.is_some()
-        || p.blends[0] != g31_linux::BlendMode::Replace
+        || p.blend0() != g31_linux::BlendMode::Replace
     {
         return None;
     }
@@ -332,7 +334,7 @@ fn packed_quad_packet(p: &Packet) -> bool {
         && !p.raster.expands()
         && p.raster.scissor_box().is_none()
         && !matches!(
-            p.blends[0],
+            p.blend0(),
             g31_linux::BlendMode::Logic(_)
                 | g31_linux::BlendMode::Arithmetic(_)
                 | g31_linux::BlendMode::Advanced(_)
@@ -354,6 +356,7 @@ fn packed_quad_packet(p: &Packet) -> bool {
         && !prog.may_discard()
         && !prog.restores_depth()
         && !prog.writes_depth()
+        && !prog.reads_tile()
         && !prog.reads_instance_id()
         && !prog.reads_primitive_id()
         && prog.flat_integer_attribute().is_none()
@@ -632,6 +635,7 @@ impl Batch {
         let (has_depth, has_stencil) = self.target.aspects;
         stream::Layout {
             multi: false,
+            opaque: false,
             flip_y: false,
             attached: keep_zs && self.depth.is_some(),
             has_depth: keep_zs && has_depth,
@@ -642,6 +646,8 @@ impl Batch {
 
     fn zbuffer(&self) -> Option<DepthStencil<'_>> {
         self.depth.as_ref().map(|p| DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
+            offset: 0,
             buffer: &p.buffer,
             stride: p.stride,
             clear_depth: self.first.depth.unwrap_or(1.0),
@@ -742,7 +748,7 @@ fn try_append_mesh(
         || p.extra.is_some()
         || p.state.texture.is_some()
         || p.state.second_texture.is_some()
-        || p.blends[0] != g31_linux::BlendMode::Replace
+        || p.blend0() != g31_linux::BlendMode::Replace
         || p.flat_integer.is_some()
         || p.position_w.is_some()
         || p.raster.passes() != 1
@@ -773,6 +779,7 @@ fn try_append_mesh(
     let aspects = c.frames.aspects();
     let layout = stream::Layout {
         multi: false,
+        opaque: color.opaque(),
         flip_y: false,
         attached: depth.is_some(),
         has_depth: depth.is_some() && aspects.0,
@@ -871,7 +878,7 @@ fn try_append_mesh(
         let values = std::mem::take(&mut c.inputs.pending[0].state.values);
         let full = {
             let lanes = c.inputs.open_batches.meshes.get_mut();
-            lanes[idx].frames.push((clear, values));
+            lanes[idx].frames.push((clear, values.to_vec()));
             lanes[idx].frames.len() >= lanes[idx].max_frames
         };
         c.inputs.submitted(true);
@@ -931,7 +938,7 @@ fn try_append_mesh(
     };
     let values = std::mem::take(&mut c.inputs.pending[0].state.values);
     let mut frames = Vec::with_capacity(max_frames);
-    frames.push((clear, values));
+    frames.push((clear, values.to_vec()));
     c.inputs.open_batches.meshes.get_mut().push(MeshLane {
         target,
         device: dev,
@@ -975,10 +982,10 @@ pub(super) fn append(
                 // outside the primary shader's instruction budget. In release
                 // mode, multi-layer blended passes also lose CPU/GPU pipelining
                 // when coalesced because non-opaque layers cannot kill each other.
-                || matches!(p.blends[0], g31_linux::BlendMode::Logic(_)
+                || matches!(p.blend0(), g31_linux::BlendMode::Logic(_)
                     | g31_linux::BlendMode::Arithmetic(_) | g31_linux::BlendMode::Advanced(_))
                 || (!cfg!(any(test, debug_assertions))
-                    && p.blends[0] != g31_linux::BlendMode::Replace)
+                    && p.blend0() != g31_linux::BlendMode::Replace)
                 || p.state.program.dual_source()
                 || p.flat_integer.is_some()
                 || p.position_w.is_some()

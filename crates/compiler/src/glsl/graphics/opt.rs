@@ -11,6 +11,11 @@
 //! 4. Commutative canonicalization (non-literal first, literal second) and GVN/CSE.
 //! 5. Reachability-based dead-code elimination and node compaction.
 use super::*;
+mod byte_select;
+pub(super) mod pixel;
+#[cfg(test)]
+mod selector_tests;
+mod shifted;
 use crate::Type;
 use std::collections::HashMap;
 
@@ -87,6 +92,94 @@ impl Builder {
         matches!(self.nodes[id], Expr::Literal(Type::F32, _))
     }
 
+    fn exact_int_float_range(&self, id: usize, depth: u8) -> Option<(f64, f64)> {
+        if depth == 0 {
+            return None;
+        }
+        let d = depth - 1;
+        use Expr::*;
+        match self.nodes[id] {
+            Literal(Type::F32, bits) => {
+                let v = f64::from(f32::from_bits(bits));
+                (v.is_finite() && v.fract() == 0.0).then_some((v, v))
+            }
+            FCompare(..) => Some((0.0, 1.0)),
+            Floor(_) | RoundEven(_) | IntegerToFloat { .. } => {
+                Some(super::buffer::float_bounds(&self.nodes, id, 12))
+            }
+            Fma(a, b, c) => {
+                // Exact modular remainder `u - d * (u >= d - 0.5)` for `u in [0, 2*d - 1]`
+                // lands in `[0, d - 1]` (so `d == 2` is an exact `{0, 1}` boolean!).
+                let check_mod = |q: usize, scale: usize, base: usize| -> Option<(f64, f64)> {
+                    let s = f64::from(self.f32_val(scale)?);
+                    if s >= 0.0 || s.fract() != 0.0 {
+                        return None;
+                    }
+                    let step = -s;
+                    if let FCompare(g31_bifrost::isa::FloatCmp::Ge, u, thresh) = self.nodes[q]
+                        && u == base
+                        && self.f32_val(thresh) == Some((step - 0.5) as f32)
+                        && let Some((lo, hi)) = self.exact_int_float_range(u, d)
+                        && lo >= 0.0
+                        && hi <= 2.0 * step - 1.0
+                    {
+                        return Some((0.0, step - 1.0));
+                    }
+                    None
+                };
+                if let Some(r) = check_mod(a, b, c).or_else(|| check_mod(b, a, c)) {
+                    return Some(r);
+                }
+                let (al, ah) = self.exact_int_float_range(a, d)?;
+                let (bl, bh) = self.exact_int_float_range(b, d)?;
+                let (cl, ch) = self.exact_int_float_range(c, d)?;
+                if al.is_finite()
+                    && ah.is_finite()
+                    && bl.is_finite()
+                    && bh.is_finite()
+                    && cl.is_finite()
+                    && ch.is_finite()
+                {
+                    let p = [al * bl, al * bh, ah * bl, ah * bh];
+                    Some((
+                        p.into_iter().fold(f64::INFINITY, f64::min) + cl,
+                        p.into_iter().fold(f64::NEG_INFINITY, f64::max) + ch,
+                    ))
+                } else {
+                    None
+                }
+            }
+            FMin(a, b) => {
+                let (al, ah) = self.exact_int_float_range(a, d)?;
+                let (bl, bh) = self.exact_int_float_range(b, d)?;
+                Some((al.min(bl), ah.min(bh)))
+            }
+            FMax(a, b) => {
+                let (al, ah) = self.exact_int_float_range(a, d)?;
+                let (bl, bh) = self.exact_int_float_range(b, d)?;
+                Some((al.max(bl), ah.max(bh)))
+            }
+            FSelect { yes, no, .. } => {
+                let (yl, yh) = self.exact_int_float_range(yes, d)?;
+                let (nl, nh) = self.exact_int_float_range(no, d)?;
+                Some((yl.min(nl), yh.max(nh)))
+            }
+            _ => None,
+        }
+    }
+
+    /// Return exact inclusive integer bounds `[lo, hi]` when `nodes[id]` is guaranteed
+    /// to evaluate to an exact FP32 integer within `[-2^23, 2^23]`.
+    fn exact_int_float_bounds(&self, id: usize, depth: u8) -> Option<(i32, i32)> {
+        const LIM: f64 = 8_388_608.0;
+        let (lo, hi) = self.exact_int_float_range(id, depth)?;
+        if lo.is_finite() && hi.is_finite() && lo >= -LIM && hi <= LIM && lo <= hi {
+            Some((lo.ceil() as i32, hi.floor() as i32))
+        } else {
+            None
+        }
+    }
+
     fn is_bool(&self, id: usize, depth: u8) -> bool {
         if depth == 0 {
             return false;
@@ -95,6 +188,7 @@ impl Builder {
         match self.nodes[id] {
             Expr::Literal(Type::F32, bits) => bits == 0 || bits == 1.0f32.to_bits(),
             Expr::FCompare(..) => true,
+            Expr::Fma(..) if self.exact_int_float_bounds(id, 4) == Some((0, 1)) => true,
             Expr::FSub(a, b) => self.f32_val(a) == Some(1.0) && self.is_bool(b, d),
             Expr::FMin(a, b) | Expr::FMax(a, b) | Expr::FMul(a, b) => {
                 self.is_bool(a, d) && self.is_bool(b, d)
@@ -102,6 +196,36 @@ impl Builder {
             Expr::FSelect { yes, no, .. } => self.is_bool(yes, d) && self.is_bool(no, d),
             _ => false,
         }
+    }
+
+    fn equality_test(&self, id: usize) -> Option<(usize, u32)> {
+        let Expr::FCompare(g31_bifrost::isa::FloatCmp::IEq, a, b) = self.nodes[id] else {
+            return None;
+        };
+        match (self.nodes[a], self.nodes[b]) {
+            (_, Expr::Literal(Type::U32 | Type::I32, w)) => Some((a, w)),
+            (Expr::Literal(Type::U32 | Type::I32, w), _) => Some((b, w)),
+            _ => None,
+        }
+    }
+
+    // Collect a contiguous set of raw words for a single integer expression.
+    // Refuse gaps, floating equality, heterogeneous keys and deep branches.
+    fn key_range(&self, id: usize, depth: u8) -> Option<(usize, u32, u32)> {
+        if depth == 0 {
+            return None;
+        }
+        if let Some((key, k)) = self.equality_test(id) {
+            return Some((key, k, k));
+        }
+        if let Expr::FMax(a, b) = self.nodes[id] {
+            let (x, al, ah) = self.key_range(a, depth - 1)?;
+            let (y, bl, bh) = self.key_range(b, depth - 1)?;
+            if x == y && al <= bh.saturating_add(1) && bl <= ah.saturating_add(1) {
+                return Some((x, al.min(bl), ah.max(bh)));
+            }
+        }
+        None
     }
 
     fn order_pair(&self, a: usize, b: usize) -> (usize, usize) {
@@ -363,6 +487,108 @@ impl Builder {
                         let lhs = self.lit(k / s, line)?;
                         return self.simplify(FCompare(cmp, lhs, u), line, uses);
                     }
+                    // Canonicalize comparisons of exact-integer floats (optionally scaled by
+                    // a positive finite constant `s`):
+                    //   `u * s >= k` / `u * s > k` -> `u >= (t - 0.5)` (or constant `0.0`/`1.0`)
+                    //   `k > u * s` / `k >= u * s` -> `1.0 - (u >= (t - 0.5))`
+                    // so distinct thresholds like `cx * 0.25 < 0.4`, `cx < 1.6`, and `cx >= 1.5`
+                    // share a single canonical `FCompare(Ge, cx, 1.5)` node.
+                    if matches!(cmp, FloatCmp::Gt | FloatCmp::Ge) {
+                        let unwrap_scaled_int = |id: usize| -> Option<(usize, f32, i32, i32)> {
+                            if let Some((lo, hi)) = self.exact_int_float_bounds(id, 6) {
+                                return Some((id, 1.0, lo, hi));
+                            }
+                            if let FMul(u, v) = self.nodes[id]
+                                && let Some(s) = self.f32_val(v)
+                                && s.is_finite()
+                                && s > 0.0
+                                && let Some((lo, hi)) = self.exact_int_float_bounds(u, 6)
+                            {
+                                return Some((u, s, lo, hi));
+                            }
+                            None
+                        };
+                        let eval_scaled = |x: i32, s: f32| -> f32 {
+                            if s == 1.0 { x as f32 } else { (x as f32) * s }
+                        };
+                        if let Some(k) = self.f32_val(b)
+                            && k.is_finite()
+                            && let Some((u, s, lo, hi)) = unwrap_scaled_int(a)
+                        {
+                            let pred = |x: i32| -> bool {
+                                let v = eval_scaled(x, s);
+                                if cmp == FloatCmp::Ge { v >= k } else { v > k }
+                            };
+                            if pred(lo) {
+                                return self.lit(1.0, line);
+                            }
+                            if !pred(hi) {
+                                return self.lit(0.0, line);
+                            }
+                            let est = (f64::from(k) / f64::from(s)).floor() as i64;
+                            let mut t = None;
+                            for cand in
+                                (est - 2).max(i64::from(lo) + 1)..=(est + 2).min(i64::from(hi))
+                            {
+                                let ci = cand as i32;
+                                if pred(ci) && !pred(ci - 1) {
+                                    t = Some(ci);
+                                    break;
+                                }
+                            }
+                            if let Some(t) = t {
+                                let thresh = (t as f32) - 0.5;
+                                if a != u || cmp != FloatCmp::Ge || k != thresh {
+                                    let rhs = self.lit(thresh, line)?;
+                                    return self.simplify(
+                                        FCompare(FloatCmp::Ge, u, rhs),
+                                        line,
+                                        uses,
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(k) = self.f32_val(a)
+                            && k.is_finite()
+                            && let Some((u, s, lo, hi)) = unwrap_scaled_int(b)
+                        {
+                            // `k > u * s` / `k >= u * s` is monotonically non-increasing in `u`.
+                            let pred = |x: i32| -> bool {
+                                let v = eval_scaled(x, s);
+                                if cmp == FloatCmp::Ge { k >= v } else { k > v }
+                            };
+                            if !pred(lo) {
+                                return self.lit(0.0, line);
+                            }
+                            if pred(hi) {
+                                return self.lit(1.0, line);
+                            }
+                            let est = (f64::from(k) / f64::from(s)).floor() as i64;
+                            let mut t = None;
+                            for cand in
+                                (est - 2).max(i64::from(lo) + 1)..=(est + 2).min(i64::from(hi))
+                            {
+                                let ci = cand as i32;
+                                if !pred(ci) && pred(ci - 1) {
+                                    t = Some(ci);
+                                    break;
+                                }
+                            }
+                            if let Some(t) = t {
+                                let thresh = (t as f32) - 0.5;
+                                // Only rewrite into `1.0 - (u >= thresh)` when eliminating a scale
+                                // or non-half-integer threshold; leave already-canonical `thresh > u`
+                                // intact so we don't synthesize an extra `FSub(1.0, ...)`.
+                                if b != u || cmp != FloatCmp::Gt || k != thresh {
+                                    let rhs = self.lit(thresh, line)?;
+                                    let ge =
+                                        self.simplify(FCompare(FloatCmp::Ge, u, rhs), line, uses)?;
+                                    let one = self.lit(1.0, line)?;
+                                    return self.simplify(FSub(one, ge), line, uses);
+                                }
+                            }
+                        }
+                    }
                     // Interval-based constant comparison elimination (guarding against
                     // FP32 rounding by using a tiny safety margin when comparing non-literals).
                     let (al, ah) = super::buffer::float_bounds(&self.nodes, a, 16);
@@ -384,6 +610,52 @@ impl Builder {
                         let eps = 1e-4 * (1.0 + ah.abs().max(bl.abs()));
                         if ah + eps < bl {
                             return self.lit(0.0, line);
+                        }
+                    }
+                }
+                // Fold `FCompare(Ge, IntegerToFloat { input: x, signed: true }, t - 0.5)`
+                // into `FCompare(SGe, x, t)` when `x` is within `[-2^23, 2^23]` so integer
+                // comparisons share CSE with `(x & p)` / `x >= t` and eliminate `IntegerToFloat`.
+                if cmp == FloatCmp::Ge
+                    && let IntegerToFloat {
+                        input: xi,
+                        signed: true,
+                    } = self.nodes[a]
+                    && let Some(k) = self.f32_val(b)
+                    && k.is_finite()
+                {
+                    let (il, ih) = super::buffer::int_bounds(&self.nodes, xi, 12);
+                    if il >= -8_388_608 && ih <= 8_388_608 {
+                        let t = f64::from(k).ceil() as i64;
+                        if t <= il {
+                            return self.lit(1.0, line);
+                        }
+                        if t > ih {
+                            return self.lit(0.0, line);
+                        }
+                        let lit_t = self.push(Literal(Type::I32, t as i32 as u32), line)?;
+                        return self.simplify(FCompare(FloatCmp::SGe, xi, lit_t), line, uses);
+                    }
+                }
+                // Fold `(x & p) == 0` -> `1.0 - (x >= p)` when integer `x` has `int_bounds`
+                // in `[0, 2*p - 1]` with `p` a power of two (e.g. `(cx & 2) != 0` for
+                // `cx in [0, 3]` shares `cx >= 2`).
+                if cmp == FloatCmp::IEq {
+                    for (lhs, rhs) in [(a, b), (b, a)] {
+                        if matches!(self.nodes[rhs], Literal(Type::I32 | Type::U32, 0))
+                            && let Bitwise(g31_bifrost::isa::Bitwise::And, x, m) = self.nodes[lhs]
+                            && let Literal(Type::I32 | Type::U32, mask) = self.nodes[m]
+                            && mask.is_power_of_two()
+                            && (2..=(1 << 22)).contains(&mask)
+                        {
+                            let (il, ih) = super::buffer::int_bounds(&self.nodes, x, 12);
+                            if il >= 0 && ih < i64::from(mask) * 2 {
+                                let lit_m = self.push(Literal(Type::I32, mask), line)?;
+                                let ge =
+                                    self.simplify(FCompare(FloatCmp::SGe, x, lit_m), line, uses)?;
+                                let one = self.lit(1.0, line)?;
+                                return self.simplify(FSub(one, ge), line, uses);
+                            }
                         }
                     }
                 }
@@ -477,6 +749,60 @@ impl Builder {
                 }
                 if let Some(c) = self.f32_val(cond) {
                     return Some(if c > 0.0 { yes } else { no });
+                }
+                // For the high unsigned tail all equality tests below the
+                // upper bound fail. Drop the outer check if their fallback
+                // already agrees with the outside value.
+                if let FCompare(g31_bifrost::isa::FloatCmp::UGe, bound, key) = self.nodes[cond]
+                    && let Literal(Type::U32 | Type::I32, limit) = self.nodes[bound]
+                {
+                    let mut tail = yes;
+                    for _ in 0..8 {
+                        let FSelect {
+                            cond: next,
+                            no: next_no,
+                            ..
+                        } = self.nodes[tail]
+                        else {
+                            break;
+                        };
+                        let Some((other, tag)) = self.equality_test(next) else {
+                            break;
+                        };
+                        if key != other || tag > limit {
+                            break;
+                        }
+                        tail = next_no;
+                        if tail == no {
+                            return Some(yes);
+                        }
+                    }
+                }
+                // A distinct integer equality cannot be true on the selected
+                // branch. If falling through that chain already returns the
+                // same value, the outer select is redundant.
+                if let Some((key, tag)) = self.equality_test(cond) {
+                    let mut tail = no;
+                    for _ in 0..8 {
+                        let FSelect {
+                            cond: next,
+                            no: next_no,
+                            ..
+                        } = self.nodes[tail]
+                        else {
+                            break;
+                        };
+                        let Some((other_key, other_tag)) = self.equality_test(next) else {
+                            break;
+                        };
+                        if key != other_key || tag == other_tag {
+                            break;
+                        }
+                        tail = next_no;
+                        if tail == yes {
+                            return Some(no);
+                        }
+                    }
                 }
                 if let FSub(one, p) = self.nodes[cond]
                     && self.f32_val(one) == Some(1.0)
@@ -615,7 +941,60 @@ impl Builder {
                 // Specialize nested `FSelect(cond, ...)` inside each arm (e.g. loop
                 // `continue` path writing `i + 1` before `acc += float(i) * k`).
                 let no_spec = self.assume_select_arm(no, cond, false, line, uses, 5)?;
-                let yes_spec = self.assume_select_arm(yes, cond, true, line, uses, 5)?;
+                let mut yes_spec = self.assume_select_arm(yes, cond, true, line, uses, 5)?;
+                // When `cond` is a boolean conjunction `c1 && c2` (`FMin(c1, c2)`) or
+                // `!c1 && c2` (`FSelect(c1, 0.0, c2)`), both conjuncts hold in `yes`.
+                let conj = match self.nodes[cond] {
+                    FMin(c1, c2) if self.is_bool(c1, 5) && self.is_bool(c2, 5) => {
+                        Some((c1, true, c2, true))
+                    }
+                    FSelect {
+                        cond: c1,
+                        yes: y1,
+                        no: c2,
+                    } if self.f32_val(y1) == Some(0.0)
+                        && self.is_bool(c1, 5)
+                        && self.is_bool(c2, 5) =>
+                    {
+                        Some((c1, false, c2, true))
+                    }
+                    _ => None,
+                };
+                if let Some((c1, v1, c2, v2)) = conj {
+                    yes_spec = self.assume_select_arm(yes_spec, c1, v1, line, uses, 5)?;
+                    yes_spec = self.assume_select_arm(yes_spec, c2, v2, line, uses, 5)?;
+                    // Factor a shared conjunct out of the `no` arm:
+                    // `(c1 && c2) ? yes : (c1 ? ny : nn)` -> `c1 ? (c2 ? yes : ny) : nn`
+                    if v1
+                        && v2
+                        && let FSelect {
+                            cond: nc,
+                            yes: ny,
+                            no: nn,
+                        } = self.nodes[no_spec]
+                        && (nc == c1 || nc == c2)
+                    {
+                        let other = if nc == c1 { c2 } else { c1 };
+                        let inner = self.simplify(
+                            FSelect {
+                                cond: other,
+                                yes: yes_spec,
+                                no: ny,
+                            },
+                            line,
+                            uses,
+                        )?;
+                        return self.simplify(
+                            FSelect {
+                                cond: nc,
+                                yes: inner,
+                                no: nn,
+                            },
+                            line,
+                            uses,
+                        );
+                    }
+                }
                 if no_spec != no || yes_spec != yes {
                     return self.simplify(
                         FSelect {
@@ -712,6 +1091,31 @@ impl Builder {
                     let fh = (ah + eps).floor();
                     if fl == fh {
                         return self.lit(fl as f32, line);
+                    }
+                }
+                // `floor(u * inv_d)` on a small non-negative exact integer `u in [0, hi]`
+                // whose quotient takes only `{0, 1}` is `u >= d - 0.5` (e.g. `floor(cx * 0.5)`
+                // for `cx in [0, 3]` shares `cx >= 1.5` and eliminates `FMul` + `Floor`).
+                if let FMul(u, v) = self.nodes[a]
+                    && let Some(s) = self.f32_val(v)
+                    && s.is_finite()
+                    && s > 0.0
+                    && s < 1.0
+                    && let Some((0, hi)) = self.exact_int_float_bounds(u, 6)
+                    && hi >= 1
+                    && ((hi as f32) * s).floor() == 1.0
+                {
+                    let est = (1.0 / f64::from(s)).round() as i32;
+                    for d in (est - 1).max(1)..=(est + 1).min(hi) {
+                        if (((d - 1) as f32) * s).floor() == 0.0 && ((d as f32) * s).floor() == 1.0
+                        {
+                            let rhs = self.lit((d as f32) - 0.5, line)?;
+                            return self.simplify(
+                                FCompare(g31_bifrost::isa::FloatCmp::Ge, u, rhs),
+                                line,
+                                uses,
+                            );
+                        }
                     }
                 }
                 self.push(Floor(a), line)
@@ -821,6 +1225,18 @@ impl Builder {
                     return Some(b);
                 }
                 let (x, y) = self.order_pair(a, b);
+                // The union of consecutive integer keys starting at zero is
+                // exactly one unsigned comparison, even for signed inputs.
+                for (zero, rest) in [(x, y), (y, x)] {
+                    if let Some((key, 0)) = self.equality_test(zero)
+                        && let Some((other, lo, hi)) = self.key_range(rest, 8)
+                        && other == key
+                        && lo <= 1
+                    {
+                        let limit = self.push(Literal(Type::U32, hi), line)?;
+                        return self.push(FCompare(FloatCmp::UGe, limit, key), line);
+                    }
+                }
                 if self.is_bool(x, 6) {
                     if self.f32_val(y) == Some(0.0) {
                         return Some(x);
@@ -841,6 +1257,12 @@ impl Builder {
                 };
                 if not_of(x) == Some(y) || not_of(y) == Some(x) {
                     return self.lit(1.0, line);
+                }
+                // !a || !b -> !(a && b)
+                if let (Some(px), Some(py)) = (not_of(x), not_of(y)) {
+                    let and_xy = self.simplify(FMin(px, py), line, uses)?;
+                    let one = self.lit(1.0, line)?;
+                    return self.simplify(FSub(one, and_xy), line, uses);
                 }
                 // (u >= v1) || (u >= v2) -> u >= min(v1, v2) for finite v1, v2.
                 if let (FCompare(c1, u1, v1), FCompare(c2, u2, v2)) = (self.nodes[x], self.nodes[y])
@@ -991,6 +1413,23 @@ impl Builder {
                 if matches!(self.nodes[a], Literal(_, 0)) {
                     return Some(b);
                 }
+                // Keep the constant on the outside when that shares an
+                // already available 32-bit sum. All additions wrap identically.
+                for (nested, other) in [(a, b), (b, a)] {
+                    if let IAdd(x, y) = self.nodes[nested] {
+                        for (base, offset) in [(x, y), (y, x)] {
+                            if matches!(self.nodes[offset], Literal(Type::U32 | Type::I32, _))
+                                && !matches!(self.nodes[other], Literal(..))
+                                && let Some(&sum) = self
+                                    .gvn
+                                    .get(&IAdd(base, other))
+                                    .or_else(|| self.gvn.get(&IAdd(other, base)))
+                            {
+                                return self.push(IAdd(sum, offset), line);
+                            }
+                        }
+                    }
+                }
                 self.push(IAdd(a, b), line)
             }
             SAdd(a, b) => {
@@ -1003,6 +1442,19 @@ impl Builder {
                 self.push(SAdd(a, b), line)
             }
             ISub(a, b) => {
+                if let Some(result) = self.shifted_rem(a, b, line, uses) {
+                    return Some(result);
+                }
+                // Subtracting a subset of the set bits never borrows. This
+                // also folds x - (x / d) * d after power-of-two lowering.
+                use g31_bifrost::isa::Bitwise as Bw;
+                if let Bitwise(Bw::And, x, m) = self.nodes[b]
+                    && x == a
+                    && let Literal(_, mask) = self.nodes[m]
+                {
+                    let keep = self.push(Literal(Type::U32, !mask), line)?;
+                    return self.push(Bitwise(Bw::And, a, keep), line);
+                }
                 if matches!(self.nodes[b], Literal(_, 0)) {
                     return Some(a);
                 }
@@ -1054,6 +1506,15 @@ impl Builder {
                     let sh = s & 31;
                     if sh == 0 {
                         return Some(a);
+                    }
+                    // Left shift removes every sign-extension bit from a
+                    // matching right shift, leaving just the high-bit mask.
+                    if s < 32
+                        && let Bitwise(Bw::AShr | Bw::Shr, x, y) = self.nodes[a]
+                        && matches!(self.nodes[y], Literal(_, right) if right == s)
+                    {
+                        let keep = self.push(Literal(Type::U32, u32::MAX << sh), line)?;
+                        return self.push(Bitwise(Bw::And, x, keep), line);
                     }
                     if let Bitwise(Bw::And, x, y) = self.nodes[a] {
                         let keep = u32::MAX.wrapping_shl(sh);
@@ -1366,6 +1827,20 @@ impl Builder {
                     (_, Some((p, q, false))) => return self.simplify(Fma(p, q, x), line, uses),
                     (None, None) => {}
                 }
+                // Fold `other + (bool ? k1 : k2)` -> `Fma(bool, k1 - k2, other + k2)` when
+                // the select is single-use, eliminating the `FAdd` + `CSEL` pair.
+                for (sel_id, other) in [(x, y), (y, x)] {
+                    if uses.get(sel_id).copied().unwrap_or(1) <= 1
+                        && let FSelect { cond, yes, no } = self.nodes[sel_id]
+                        && self.is_bool(cond, 6)
+                        && let (Some(k1), Some(k2)) = (self.f32_val(yes), self.f32_val(no))
+                        && (k1 - k2).is_finite()
+                    {
+                        let diff = self.lit(k1 - k2, line)?;
+                        let base = self.simplify(FAdd(other, no), line, uses)?;
+                        return self.simplify(Fma(cond, diff, base), line, uses);
+                    }
+                }
                 // Push addend into a single-use FMA chain ending in FMul or constant bias:
                 // e.g. Fma(p, c1, Fma(q, c2, k1)) + Fma(u, k2, k3) -> Fma(p, c1, Fma(q, c2, Fma(u, k2, k1+k3)))
                 if let Some(absorbed) = self.try_absorb_add(x, y, line, uses, 4) {
@@ -1448,6 +1923,27 @@ impl Builder {
                 }
                 self.push(FNma(x, y, c), line)
             }
+            Reciprocal(a) => {
+                // `1 / length(v)` lowers as `Reciprocal(Reciprocal(ReciprocalSqrt(dot)))`;
+                // for `ReciprocalSqrt(u)` (`>= 0` or `NaN`), `1 / (1 / rsq) == rsq`.
+                if let Reciprocal(inner) = self.nodes[a]
+                    && matches!(self.nodes[inner], ReciprocalSqrt(..))
+                {
+                    return Some(inner);
+                }
+                self.push(Reciprocal(a), line)
+            }
+            IntegerToFloat { input, signed } => {
+                // `float(int(u))` is the identity when `u` is already an exact integer float
+                // within the signed/unsigned representable range.
+                if let FloatToInt { input: u, .. } = self.nodes[input]
+                    && let Some((lo, _)) = self.exact_int_float_bounds(u, 6)
+                    && (signed || lo >= 0)
+                {
+                    return Some(u);
+                }
+                self.push(IntegerToFloat { input, signed }, line)
+            }
             other => self.push(other, line),
         }
     }
@@ -1462,6 +1958,9 @@ impl Builder {
         depth: u8,
     ) -> Option<usize> {
         use Expr::*;
+        if id == cond && self.is_bool(cond, 6) {
+            return self.lit(if take_yes { 1.0 } else { 0.0 }, line);
+        }
         if let FSelect { cond: c2, yes, no } = self.nodes[id]
             && c2 == cond
         {
@@ -1472,6 +1971,38 @@ impl Builder {
         }
         let d = depth - 1;
         match self.nodes[id] {
+            FMin(a, b) => {
+                let a2 = self.assume_select_arm(a, cond, take_yes, line, uses, d)?;
+                let b2 = self.assume_select_arm(b, cond, take_yes, line, uses, d)?;
+                if a2 != a || b2 != b {
+                    self.simplify(FMin(a2, b2), line, uses)
+                } else {
+                    Some(id)
+                }
+            }
+            FMax(a, b) => {
+                let a2 = self.assume_select_arm(a, cond, take_yes, line, uses, d)?;
+                let b2 = self.assume_select_arm(b, cond, take_yes, line, uses, d)?;
+                if a2 != a || b2 != b {
+                    self.simplify(FMax(a2, b2), line, uses)
+                } else {
+                    Some(id)
+                }
+            }
+            FSelect { cond: c2, yes, no } => {
+                // Only specialize the condition of a single-use nested `FSelect`
+                // (e.g. `(a && b) ? ((b && d) ? x : y) : z` -> `d ? x : y`), never
+                // cloning a shared dynamic-index mux (`arr[idx]`) across every arm.
+                if uses.get(id).copied().unwrap_or(1) > 1 {
+                    return Some(id);
+                }
+                let c3 = self.assume_select_arm(c2, cond, take_yes, line, uses, d)?;
+                if c3 != c2 {
+                    self.simplify(FSelect { cond: c3, yes, no }, line, uses)
+                } else {
+                    Some(id)
+                }
+            }
             FAdd(a, b) => {
                 let a2 = self.assume_select_arm(a, cond, take_yes, line, uses, d)?;
                 let b2 = self.assume_select_arm(b, cond, take_yes, line, uses, d)?;
@@ -1696,6 +2227,425 @@ fn run_pass(
             new_uses.resize(b.nodes.len(), 0);
         }
         new_uses[id] = new_uses[id].saturating_add(old_uses[i]);
+    }
+    for r in roots.iter_mut() {
+        *r = map[*r];
+    }
+    Some((b.nodes, b.lines))
+}
+
+fn is_safe_reassoc_factor(nodes: &[Expr], id: usize) -> bool {
+    match nodes[id] {
+        Expr::Literal(Type::F32, bits) => {
+            let v = f32::from_bits(bits);
+            v.is_finite()
+                && v != 0.0
+                && v != 1.0
+                && v != -1.0
+                && bits != SINCOS_BIAS.to_bits()
+                && (1e-10..=1e10).contains(&v.abs())
+        }
+        Expr::Literal(..) => false,
+        _ => true,
+    }
+}
+
+/// Reassociate one highest-savings pair `(a, b)` of factors across single-use
+/// `FMul` chains (`((x * a) * b)` and `Fma(x * a, b, c)` -> `x * (a * b)` /
+/// `Fma(x, a * b, c)`). Returns `None` once no pair yields positive savings.
+fn reassociate_shared_muls(
+    nodes: &[Expr],
+    lines: &[usize],
+    roots: &mut [usize],
+    max_nodes: usize,
+) -> Option<(Vec<Expr>, Vec<usize>)> {
+    use Expr::*;
+    let uses = count_uses(nodes, roots);
+    let mut existing_mul = std::collections::HashSet::<(usize, usize)>::new();
+    for &e in nodes {
+        if let FMul(a, b) = e {
+            existing_mul.insert((a.min(b), a.max(b)));
+        }
+    }
+    let mut counts = HashMap::<(usize, usize), usize>::new();
+    for &e in nodes {
+        let (lhs, rhs) = match e {
+            FMul(a, b) | Fma(a, b, _) | FNma(a, b, _) => (a, b),
+            _ => continue,
+        };
+        let mut seen = [(usize::MAX, usize::MAX); 4];
+        let mut nseen = 0usize;
+        for (inner, outer) in [(lhs, rhs), (rhs, lhs)] {
+            if uses[inner] != 1 {
+                continue;
+            }
+            let FMul(u, v) = nodes[inner] else {
+                continue;
+            };
+            if !is_safe_reassoc_factor(nodes, outer) {
+                continue;
+            }
+            for f in [u, v] {
+                if !is_safe_reassoc_factor(nodes, f) {
+                    continue;
+                }
+                if matches!(nodes[f], Literal(..)) && matches!(nodes[outer], Literal(..)) {
+                    continue;
+                }
+                let pair = (f.min(outer), f.max(outer));
+                if !seen[..nseen].contains(&pair) {
+                    seen[nseen] = pair;
+                    nseen += 1;
+                    *counts.entry(pair).or_default() += 1;
+                }
+            }
+        }
+    }
+
+    let mut best: Option<((usize, usize), usize, bool, usize)> = None;
+    for (pair, count) in counts {
+        let exists = existing_mul.contains(&pair);
+        let gain = if exists {
+            count
+        } else {
+            count.saturating_sub(1)
+        };
+        if gain == 0 {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((bp, bg, be, bc)) => {
+                (gain, exists, count, std::cmp::Reverse(pair)) > (bg, be, bc, std::cmp::Reverse(bp))
+            }
+        };
+        if better {
+            best = Some((pair, gain, exists, count));
+        }
+    }
+    let ((best_a, best_b), _, _, _) = best?;
+
+    let mut b = Builder::new(nodes.len().min(max_nodes), max_nodes)?;
+    let mut map = vec![0usize; nodes.len()];
+    let mut new_uses = Vec::new();
+    let mut changed = false;
+    for (i, &e) in nodes.iter().enumerate() {
+        let line = lines[i];
+        let mut rewritten = None;
+        let parts = match e {
+            FMul(a, c) => Some((a, c, None, false)),
+            Fma(a, c, acc) => Some((a, c, Some(acc), false)),
+            FNma(a, c, acc) => Some((a, c, Some(acc), true)),
+            _ => None,
+        };
+        if let Some((lhs, rhs, acc_opt, neg)) = parts {
+            for (inner, outer) in [(lhs, rhs), (rhs, lhs)] {
+                if uses[inner] != 1 {
+                    continue;
+                }
+                let FMul(u, v) = nodes[inner] else {
+                    continue;
+                };
+                let rem = if (u.min(outer), u.max(outer)) == (best_a, best_b) {
+                    Some(v)
+                } else if (v.min(outer), v.max(outer)) == (best_a, best_b) {
+                    Some(u)
+                } else {
+                    None
+                };
+                if let Some(rem_id) = rem {
+                    let prod = b.simplify(FMul(map[best_a], map[best_b]), line, &new_uses)?;
+                    let rebuilt = match (acc_opt, neg) {
+                        (None, _) => FMul(map[rem_id], prod),
+                        (Some(acc), false) => Fma(map[rem_id], prod, map[acc]),
+                        (Some(acc), true) => FNma(map[rem_id], prod, map[acc]),
+                    };
+                    rewritten = Some(b.simplify(rebuilt, line, &new_uses)?);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        let id = match rewritten {
+            Some(id) => id,
+            None => b.simplify(e.remap(&map), line, &new_uses)?,
+        };
+        map[i] = id;
+        if new_uses.len() <= b.nodes.len() {
+            new_uses.resize(b.nodes.len(), 0);
+        }
+        new_uses[id] = new_uses[id].saturating_add(uses[i]);
+    }
+    if !changed {
+        return None;
+    }
+    for r in roots.iter_mut() {
+        *r = map[*r];
+    }
+    Some((b.nodes, b.lines))
+}
+
+#[derive(Clone, Copy)]
+struct SumTerm {
+    neg: bool,
+    factors: [usize; 3],
+    len: usize,
+}
+
+fn push_mul_term(
+    nodes: &[Expr],
+    uses: &[u32],
+    neg: bool,
+    a: usize,
+    b: usize,
+    out: &mut Vec<SumTerm>,
+) {
+    if out.len() >= 32 {
+        return;
+    }
+    if uses[a] == 1
+        && let Expr::FMul(a1, a2) = nodes[a]
+    {
+        out.push(SumTerm {
+            neg,
+            factors: [a1, a2, b],
+            len: 3,
+        });
+    } else if uses[b] == 1
+        && let Expr::FMul(b1, b2) = nodes[b]
+    {
+        out.push(SumTerm {
+            neg,
+            factors: [a, b1, b2],
+            len: 3,
+        });
+    } else {
+        out.push(SumTerm {
+            neg,
+            factors: [a, b, 0],
+            len: 2,
+        });
+    }
+}
+
+fn flatten_sum(
+    nodes: &[Expr],
+    uses: &[u32],
+    id: usize,
+    neg: bool,
+    is_root: bool,
+    out: &mut Vec<SumTerm>,
+) -> bool {
+    if out.len() >= 32 {
+        return false;
+    }
+    if !is_root && uses[id] != 1 {
+        out.push(SumTerm {
+            neg,
+            factors: [id, 0, 0],
+            len: 1,
+        });
+        return true;
+    }
+    match nodes[id] {
+        Expr::FAdd(a, b) => {
+            flatten_sum(nodes, uses, a, neg, false, out)
+                && flatten_sum(nodes, uses, b, neg, false, out)
+        }
+        Expr::FSub(a, b) => {
+            flatten_sum(nodes, uses, a, neg, false, out)
+                && flatten_sum(nodes, uses, b, !neg, false, out)
+        }
+        Expr::Fma(a, b, c) => {
+            push_mul_term(nodes, uses, neg, a, b, out);
+            flatten_sum(nodes, uses, c, neg, false, out)
+        }
+        Expr::FNma(a, b, c) => {
+            push_mul_term(nodes, uses, !neg, a, b, out);
+            flatten_sum(nodes, uses, c, neg, false, out)
+        }
+        Expr::FMul(a, b) if uses[id] == 1 => {
+            push_mul_term(nodes, uses, neg, a, b, out);
+            true
+        }
+        _ => {
+            out.push(SumTerm {
+                neg,
+                factors: [id, 0, 0],
+                len: 1,
+            });
+            true
+        }
+    }
+}
+
+fn build_signed_sum(
+    b: &mut Builder,
+    terms: &[(bool, usize)],
+    line: usize,
+    new_uses: &[u32],
+) -> Option<usize> {
+    let mut pos: Vec<usize> = Vec::new();
+    let mut neg: Vec<usize> = Vec::new();
+    for &(is_neg, val) in terms {
+        if is_neg {
+            neg.push(val);
+        } else {
+            pos.push(val);
+        }
+    }
+    if pos.is_empty() {
+        let mut acc = *neg.first()?;
+        for &v in &neg[1..] {
+            acc = b.simplify(Expr::FAdd(acc, v), line, new_uses)?;
+        }
+        let zero = b.lit(0.0, line)?;
+        return b.simplify(Expr::FSub(zero, acc), line, new_uses);
+    }
+    let mut acc = pos[0];
+    for &v in &pos[1..] {
+        acc = b.simplify(Expr::FAdd(acc, v), line, new_uses)?;
+    }
+    for &v in &neg {
+        acc = b.simplify(Expr::FSub(acc, v), line, new_uses)?;
+    }
+    Some(acc)
+}
+
+/// Factor a common non-literal multiplier `f` out of 2+ single-use product terms
+/// inside maximal sum trees (`dot(n, v * inv)` -> `dot(n, v) * inv`,
+/// `base * light + base * lamp + base * em` -> `base * (light + lamp + em)`).
+fn factor_common_sum_mul(
+    nodes: &[Expr],
+    lines: &[usize],
+    roots: &mut [usize],
+    max_nodes: usize,
+) -> Option<(Vec<Expr>, Vec<usize>)> {
+    use Expr::*;
+    let uses = count_uses(nodes, roots);
+    let mut is_root_vec = vec![false; nodes.len()];
+    for &r in roots.iter() {
+        if r < is_root_vec.len() {
+            is_root_vec[r] = true;
+        }
+    }
+    let mut consumed_by_sum = vec![false; nodes.len()];
+    for &e in nodes {
+        match e {
+            FAdd(a, b) | FSub(a, b) => {
+                consumed_by_sum[a] = true;
+                consumed_by_sum[b] = true;
+            }
+            Fma(_, _, c) | FNma(_, _, c) => {
+                consumed_by_sum[c] = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut plans = HashMap::<usize, (usize, Vec<SumTerm>)>::new();
+    for (i, &e) in nodes.iter().enumerate() {
+        if !matches!(e, FAdd(..) | FSub(..) | Fma(..) | FNma(..)) {
+            continue;
+        }
+        let maximal = uses[i] > 1 || is_root_vec[i] || !consumed_by_sum[i];
+        if !maximal {
+            continue;
+        }
+        let mut terms = Vec::new();
+        if !flatten_sum(nodes, &uses, i, false, true, &mut terms) || terms.len() < 2 {
+            continue;
+        }
+        let mut fcounts = HashMap::<usize, usize>::new();
+        for t in &terms {
+            if t.len < 2 {
+                continue;
+            }
+            let mut seen = [usize::MAX; 3];
+            let mut nseen = 0usize;
+            for &f in &t.factors[..t.len] {
+                if matches!(nodes[f], Literal(..)) || seen[..nseen].contains(&f) {
+                    continue;
+                }
+                seen[nseen] = f;
+                nseen += 1;
+                *fcounts.entry(f).or_default() += 1;
+            }
+        }
+        let best_f = fcounts
+            .into_iter()
+            .filter(|&(_, c)| c >= 2)
+            .max_by_key(|&(f, c)| (c, std::cmp::Reverse(f)))
+            .map(|(f, _)| f);
+        if let Some(f) = best_f {
+            plans.insert(i, (f, terms));
+        }
+    }
+
+    if plans.is_empty() {
+        return None;
+    }
+
+    let mut b = Builder::new(nodes.len().min(max_nodes), max_nodes)?;
+    let mut map = vec![0usize; nodes.len()];
+    let mut new_uses = Vec::new();
+    for (i, &e) in nodes.iter().enumerate() {
+        let line = lines[i];
+        let id = if let Some((f, terms)) = plans.get(&i) {
+            let mut with_f: Vec<(bool, usize)> = Vec::new();
+            let mut without_f: Vec<(bool, usize)> = Vec::new();
+            for t in terms {
+                if t.len >= 2
+                    && let Some(pos) = t.factors[..t.len].iter().position(|&x| x == *f)
+                {
+                    let mut rem = [0usize; 2];
+                    let mut rlen = 0usize;
+                    for (k, &x) in t.factors[..t.len].iter().enumerate() {
+                        if k != pos {
+                            rem[rlen] = map[x];
+                            rlen += 1;
+                        }
+                    }
+                    let val = if rlen == 1 {
+                        rem[0]
+                    } else {
+                        b.simplify(FMul(rem[0], rem[1]), line, &new_uses)?
+                    };
+                    with_f.push((t.neg, val));
+                } else {
+                    let val = match t.len {
+                        1 => map[t.factors[0]],
+                        2 => {
+                            b.simplify(FMul(map[t.factors[0]], map[t.factors[1]]), line, &new_uses)?
+                        }
+                        _ => {
+                            let p = b.simplify(
+                                FMul(map[t.factors[0]], map[t.factors[1]]),
+                                line,
+                                &new_uses,
+                            )?;
+                            b.simplify(FMul(p, map[t.factors[2]]), line, &new_uses)?
+                        }
+                    };
+                    without_f.push((t.neg, val));
+                }
+            }
+            let inner_sum = build_signed_sum(&mut b, &with_f, line, &new_uses)?;
+            let factored = b.simplify(FMul(inner_sum, map[*f]), line, &new_uses)?;
+            if without_f.is_empty() {
+                factored
+            } else {
+                without_f.push((false, factored));
+                build_signed_sum(&mut b, &without_f, line, &new_uses)?
+            }
+        } else {
+            b.simplify(e.remap(&map), line, &new_uses)?
+        };
+        map[i] = id;
+        if new_uses.len() <= b.nodes.len() {
+            new_uses.resize(b.nodes.len(), 0);
+        }
+        new_uses[id] = new_uses[id].saturating_add(uses[i]);
     }
     for r in roots.iter_mut() {
         *r = map[*r];
@@ -1948,6 +2898,56 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         if nodes.len() >= prev_len {
             break;
         }
+    }
+
+    // Pass 2b: Reassociate left-chained scalar products shared across vector lanes
+    // (`((v.x * s1) * s2)` -> `v.x * (s1 * s2)`) and factor common non-constant
+    // multipliers out of sum / dot-product trees (`dot(n, v * inv)` -> `dot(n, v) * inv`,
+    // `base * light + base * lamp + base * em` -> `base * (light + lamp + em)`).
+    if shader.general {
+        let mut changed = false;
+        for _ in 0..16 {
+            let Some((next_nodes, next_lines)) =
+                reassociate_shared_muls(&nodes, &lines, &mut roots, max_nodes)
+            else {
+                break;
+            };
+            let (comp_nodes, comp_lines) = compact_live(&next_nodes, &next_lines, &mut roots)?;
+            nodes = comp_nodes;
+            lines = comp_lines;
+            changed = true;
+        }
+        for _ in 0..4 {
+            let Some((next_nodes, next_lines)) =
+                factor_common_sum_mul(&nodes, &lines, &mut roots, max_nodes)
+            else {
+                break;
+            };
+            let (comp_nodes, comp_lines) = compact_live(&next_nodes, &next_lines, &mut roots)?;
+            nodes = comp_nodes;
+            lines = comp_lines;
+            changed = true;
+        }
+        if changed {
+            for _ in 0..3 {
+                let prev_len = nodes.len();
+                let (next_nodes, next_lines) = run_pass(&nodes, &lines, &mut roots, max_nodes)?;
+                let (comp_nodes, comp_lines) = compact_live(&next_nodes, &next_lines, &mut roots)?;
+                nodes = comp_nodes;
+                lines = comp_lines;
+                if nodes.len() >= prev_len {
+                    break;
+                }
+            }
+        }
+    }
+
+    if shader.general
+        && shader.stage == Stage::Fragment
+        && shader.general_loops.is_empty()
+        && let Some(packed) = byte_select::pack(&nodes, &lines, &mut roots, max_nodes)
+    {
+        (nodes, lines) = packed;
     }
 
     let mut out = Shader {
@@ -2707,55 +3707,63 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                 _ => None,
             }
         };
-        let match_guarded = |nodes: &[Expr],
-                             id: usize,
-                             phi: usize,
-                             signed: bool|
-         -> Option<(Option<usize>, usize, bool)> {
-            let try_atom = |n: usize| -> Option<(usize, bool)> {
-                if let Some(bd) = match_ge_atom(nodes, n, phi, signed) {
-                    return Some((bd, false));
+        type GuardedBound = (Option<(usize, bool)>, usize, bool);
+        let match_guarded =
+            |nodes: &[Expr], id: usize, phi: usize, signed: bool| -> Option<GuardedBound> {
+                let try_atom = |n: usize| -> Option<(usize, bool)> {
+                    if let Some(bd) = match_ge_atom(nodes, n, phi, signed) {
+                        return Some((bd, false));
+                    }
+                    if signed && let Some(bd) = match_ge_f32_of_iphi(nodes, n, phi) {
+                        return Some((bd, true));
+                    }
+                    None
+                };
+                if let Some((bd, is_f)) = try_atom(id) {
+                    return Some((None, bd, is_f));
                 }
-                if signed && let Some(bd) = match_ge_f32_of_iphi(nodes, n, phi) {
-                    return Some((bd, true));
+                match *nodes.get(id)? {
+                    Expr::FSelect { cond: g, yes, no }
+                        if is_lit_f32(nodes, no, 0.0) || is_lit_u32(nodes, no, 0) =>
+                    {
+                        if !in_loop[g]
+                            && let Some((bd, is_f)) = try_atom(yes)
+                        {
+                            return Some((Some((g, false)), bd, is_f));
+                        }
+                        if !in_loop[yes]
+                            && let Some((bd, is_f)) = try_atom(g)
+                        {
+                            return Some((Some((yes, false)), bd, is_f));
+                        }
+                        None
+                    }
+                    Expr::FSelect { cond: g, yes, no }
+                        if is_lit_f32(nodes, yes, 0.0) || is_lit_u32(nodes, yes, 0) =>
+                    {
+                        if !in_loop[g]
+                            && let Some((bd, is_f)) = try_atom(no)
+                        {
+                            return Some((Some((g, true)), bd, is_f));
+                        }
+                        None
+                    }
+                    Expr::FMul(x, y) | Expr::FMin(x, y) => {
+                        if !in_loop[x]
+                            && let Some((bd, is_f)) = try_atom(y)
+                        {
+                            return Some((Some((x, false)), bd, is_f));
+                        }
+                        if !in_loop[y]
+                            && let Some((bd, is_f)) = try_atom(x)
+                        {
+                            return Some((Some((y, false)), bd, is_f));
+                        }
+                        None
+                    }
+                    _ => None,
                 }
-                None
             };
-            if let Some((bd, is_f)) = try_atom(id) {
-                return Some((None, bd, is_f));
-            }
-            match *nodes.get(id)? {
-                Expr::FSelect { cond: g, yes, no }
-                    if is_lit_f32(nodes, no, 0.0) || is_lit_u32(nodes, no, 0) =>
-                {
-                    if !in_loop[g]
-                        && let Some((bd, is_f)) = try_atom(yes)
-                    {
-                        return Some((Some(g), bd, is_f));
-                    }
-                    if !in_loop[yes]
-                        && let Some((bd, is_f)) = try_atom(g)
-                    {
-                        return Some((Some(yes), bd, is_f));
-                    }
-                    None
-                }
-                Expr::FMul(x, y) | Expr::FMin(x, y) => {
-                    if !in_loop[x]
-                        && let Some((bd, is_f)) = try_atom(y)
-                    {
-                        return Some((Some(x), bd, is_f));
-                    }
-                    if !in_loop[y]
-                        && let Some((bd, is_f)) = try_atom(x)
-                    {
-                        return Some((Some(y), bd, is_f));
-                    }
-                    None
-                }
-                _ => None,
-            }
-        };
         let push_node = |shader: &mut Shader<'_>, e: Expr| -> usize {
             let id = shader.nodes.len();
             shader.nodes.push(e);
@@ -2804,13 +3812,13 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                             } else {
                                 push_node(shader, Expr::FMin(eff, bd))
                             };
-                            eff = if let Some(g) = g_opt {
+                            eff = if let Some((g, inv)) = g_opt {
                                 push_node(
                                     shader,
                                     Expr::FSelect {
                                         cond: g,
-                                        yes: mn,
-                                        no: eff,
+                                        yes: if inv { eff } else { mn },
+                                        no: if inv { mn } else { eff },
                                     },
                                 )
                             } else {
@@ -2835,13 +3843,13 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                         );
                         for (g_opt, bd, _) in matched {
                             let mn = push_node(shader, Expr::FMin(eff, bd));
-                            eff = if let Some(g) = g_opt {
+                            eff = if let Some((g, inv)) = g_opt {
                                 push_node(
                                     shader,
                                     Expr::FSelect {
                                         cond: g,
-                                        yes: mn,
-                                        no: eff,
+                                        yes: if inv { eff } else { mn },
+                                        no: if inv { mn } else { eff },
                                     },
                                 )
                             } else {

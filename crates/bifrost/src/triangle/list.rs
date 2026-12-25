@@ -85,9 +85,9 @@ impl Layout {
         Self::with_inputs(vertices, Inputs::Four)
     }
 
-    /// General `1..=8` vec4 attribute slots and `0..=3` smooth varying streams.
+    /// General `1..=8` vec4 attribute slots and `0..=6` smooth varying streams.
     pub fn general(vertices: usize, attrs: u8, streams: u8) -> Result<Self, Error> {
-        if !(1..=8).contains(&attrs) || streams > 3 {
+        if !(1..=8).contains(&attrs) || streams > 6 {
             return Err(Error::InvalidTarget);
         }
         Self::with_inputs(vertices, Inputs::General { attrs, streams })
@@ -146,8 +146,8 @@ impl Layout {
     fn varying_table(self) -> usize {
         match self.streams() {
             0 => OUTPUT_BUFFER,
-            3 => CLIP_BUFFERS,
-            _ => VARYING_BUFFERS,
+            1 | 2 => VARYING_BUFFERS,
+            _ => CLIP_BUFFERS,
         }
     }
     fn span(self) -> usize {
@@ -554,6 +554,7 @@ impl Layout {
         }
         let original = self.input_offset();
         double(b, INPUT_BUFFER, arena.unwrap_or(gpu + original as u64) | 1);
+        word(b, INPUT_BUFFER + 8, self.stride() as u32);
         word(b, INPUT_BUFFER + 12, n * self.stride() as u32);
         let vtable = self.varying_table();
         for slot in 0..=self.streams() {
@@ -692,6 +693,24 @@ pub struct CompactAttrs {
     pub offsets: [u16; 8],
 }
 
+/// Client attribute buffers and optional `u16` indices read in place by the
+/// vertex and tiler jobs. When `absolute_va` is false, offsets are relative to
+/// `inputs_gpu`; when true, they are absolute 64-bit GPU virtual addresses so
+/// distinct vertex and index BOs can be bound together. Each buffer is rebased
+/// down to a 64-byte boundary and its attributes absorb the misalignment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DirectInputs {
+    /// `(offset or GPU VA of vertex 0, stride, readable bytes)` per attribute buffer.
+    pub buffers: [(u64, u32, u32); 3],
+    pub count: u8,
+    /// Attribute buffer of each attribute slot.
+    pub buffer_of: [u8; 8],
+    /// Byte offset or GPU VA of the first index.
+    pub index_offset: u64,
+    /// True when `buffers[i].0` and `index_offset` are already absolute GPU VAs.
+    pub absolute_va: bool,
+}
+
 /// outputs (positions + varyings) live in the per-frame geometry BO (`outputs_gpu`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeneralMeshLayout {
@@ -703,6 +722,7 @@ pub struct GeneralMeshLayout {
     pub inst_mask: u8,
     pub streams: u8,
     pub compact: Option<CompactAttrs>,
+    pub direct: Option<DirectInputs>,
 }
 
 impl GeneralMeshLayout {
@@ -720,7 +740,7 @@ impl GeneralMeshLayout {
     ) -> Result<Self, Error> {
         let mask_valid = ((1u16 << attrs) - 1) as u8;
         if !(1..=8).contains(&attrs)
-            || streams > 3
+            || streams > 6
             || instances == 0
             || (inst_mask & !mask_valid) != 0
             || (instances == 1 && inst_mask != 0)
@@ -760,7 +780,42 @@ impl GeneralMeshLayout {
             inst_mask,
             streams,
             compact: None,
+            direct: None,
         })
+    }
+
+    /// Fetch compact attributes from up to three client buffers instead of
+    /// one interleaved stream. Requires a compact layout; supports both
+    /// `u16`-indexed and non-indexed draws.
+    pub fn with_direct(mut self, direct: DirectInputs) -> Result<Self, Error> {
+        let Some(c) = self.compact else {
+            return Err(Error::InvalidTarget);
+        };
+        let count = usize::from(direct.count);
+        if !(1..=3).contains(&count) || (self.indices > 0 && !direct.index_offset.is_multiple_of(2))
+        {
+            return Err(Error::InvalidTarget);
+        }
+        for &(_, stride, bytes) in &direct.buffers[..count] {
+            if stride == 0 || bytes > u32::MAX - 64 {
+                return Err(Error::InvalidExtent);
+            }
+        }
+        for s in 0..usize::from(self.attrs) {
+            let b = usize::from(direct.buffer_of[s]);
+            let (_, stride, bytes) = *direct
+                .buffers
+                .get(b)
+                .filter(|_| b < count)
+                .ok_or(Error::InvalidTarget)?;
+            let end = u64::from(c.offsets[s]) + c.formats[s].bytes() as u64;
+            let need = (self.vertices as u64 - 1) * u64::from(stride) + end;
+            if end > u64::from(stride) || need > u64::from(bytes) || c.offsets[s] > u16::MAX - 64 {
+                return Err(Error::InvalidExtent);
+            }
+        }
+        self.direct = Some(direct);
+        Ok(self)
     }
 
     pub fn with_compact(mut self, compact: CompactAttrs) -> Result<Self, Error> {
@@ -867,8 +922,8 @@ impl GeneralMeshLayout {
     fn varying_table(self) -> usize {
         match self.streams {
             0 => OUTPUT_BUFFER,
-            3 => CLIP_BUFFERS,
-            _ => VARYING_BUFFERS,
+            1 | 2 => VARYING_BUFFERS,
+            _ => CLIP_BUFFERS,
         }
     }
 
@@ -889,18 +944,44 @@ impl GeneralMeshLayout {
                     5 << 26
                 },
             );
+            let base_va = if self.direct.is_some_and(|d| d.absolute_va) {
+                0
+            } else {
+                inputs_gpu
+            };
+            let index_offset = self
+                .direct
+                .map_or(self.index_offset() as u64, |d| d.index_offset);
             if self.indices > 0 {
                 b[233] = (b[233] & !3) | 2; // PRIMITIVE.index_type = UINT16, no restart.
                 word(b, 244, (self.indices - 1) as u32);
-                double(b, 248, inputs_gpu + self.index_offset() as u64);
+                double(b, 248, base_va + index_offset);
             } else {
                 b[233] &= !3;
                 word(b, 244, verts - 1);
                 double(b, 248, 0);
             }
-            double(b, INPUT_BUFFER, inputs_gpu | 1);
-            word(b, INPUT_BUFFER + 8, self.stride() as u32);
-            word(b, INPUT_BUFFER + 12, self.vertex_bytes() as u32);
+            // Attribute buffers must start on 64 bytes. Each client buffer
+            // is rebased down and its attributes absorb the misalignment.
+            let mut misalign = [0u32; 3];
+            if let Some(d) = self.direct {
+                let table = super::VARYING_DATA;
+                b[table..table + 4 * 16].fill(0);
+                for (i, &(offset, stride, bytes)) in
+                    d.buffers[..usize::from(d.count)].iter().enumerate()
+                {
+                    let va = base_va + offset;
+                    misalign[i] = (va & 63) as u32;
+                    double(b, table + 16 * i, (va & !63) | 1);
+                    word(b, table + 16 * i + 8, stride);
+                    word(b, table + 16 * i + 12, bytes + misalign[i]);
+                }
+                double(b, 128, gpu + table as u64);
+            } else {
+                double(b, INPUT_BUFFER, inputs_gpu | 1);
+                word(b, INPUT_BUFFER + 8, self.stride() as u32);
+                word(b, INPUT_BUFFER + 12, self.vertex_bytes() as u32);
+            }
             if let Some(c) = self.compact {
                 let table = if self.attrs > 4 {
                     EXTENDED_VERTICES
@@ -909,8 +990,13 @@ impl GeneralMeshLayout {
                 };
                 double(b, 136, gpu + table as u64);
                 for s in 0..usize::from(self.attrs) {
-                    word(b, table + 8 * s, c.formats[s].word0(0));
-                    word(b, table + 8 * s + 4, u32::from(c.offsets[s]));
+                    let buffer = self.direct.map_or(0, |d| d.buffer_of[s]);
+                    word(b, table + 8 * s, c.formats[s].word0(u32::from(buffer)));
+                    word(
+                        b,
+                        table + 8 * s + 4,
+                        u32::from(c.offsets[s]) + misalign[usize::from(buffer)],
+                    );
                 }
             }
         } else {
@@ -1049,6 +1135,80 @@ impl GeneralMeshLayout {
 #[cfg(test)]
 mod compact_tests {
     use super::*;
+
+    #[test]
+    fn direct_inputs_rebase_buffers_and_keep_client_indices() {
+        let get = |b: &Record, at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let get64 = |b: &Record, at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let compact = CompactAttrs {
+            stride: 28,
+            formats: [
+                AttrFormat::Rgb32F,
+                AttrFormat::Rg32F,
+                AttrFormat::Rgba8Unorm,
+                AttrFormat::Rgba8Unorm,
+                AttrFormat::Rgba8Unorm,
+                AttrFormat::Rgba32F,
+                AttrFormat::Rgba32F,
+                AttrFormat::Rgba32F,
+            ],
+            offsets: [16, 0, 8, 0, 4, 0, 0, 0],
+        };
+        let direct = DirectInputs {
+            buffers: [
+                (0x1004, 28, 99 * 28 + 28),
+                (0x9000 + 8, 8, 99 * 8 + 8),
+                (0, 0, 0),
+            ],
+            count: 2,
+            buffer_of: [0, 0, 0, 1, 1, 0, 0, 0],
+            index_offset: 0xa002,
+            absolute_va: false,
+        };
+        let base = GeneralMeshLayout::new(100, 180, 5, 0)
+            .unwrap()
+            .with_compact(compact)
+            .unwrap();
+        let layout = base.with_direct(direct).unwrap();
+        // The last vertex of every buffer must be readable.
+        let mut short = direct;
+        short.buffers[1].2 -= 1;
+        assert!(base.with_direct(short).is_err());
+        let mut stray = direct;
+        stray.buffer_of[4] = 2;
+        assert!(base.with_direct(stray).is_err());
+        assert!(
+            GeneralMeshLayout::new(100, 180, 5, 0)
+                .unwrap()
+                .with_direct(direct)
+                .is_err()
+        );
+
+        let mut rec = [0u8; GEOMETRY_BYTES];
+        let (gpu, inputs, outputs) = (0x1000_0000u64, 0x2000_0000u64, 0x3000_0000u64);
+        layout.bind_split_fast(&mut rec, gpu, inputs, outputs);
+        let table = super::super::VARYING_DATA;
+        assert_eq!(get64(&rec, 128), gpu + table as u64);
+        assert_eq!(get64(&rec, 248), inputs + 0xa002);
+        assert_eq!(get(&rec, 244), 179);
+        assert_eq!(get64(&rec, table), (inputs + 0x1000) | 1);
+        assert_eq!(
+            (get(&rec, table + 8), get(&rec, table + 12)),
+            (28, 2800 + 4)
+        );
+        assert_eq!(get64(&rec, table + 16), (inputs + 0x9000) | 1);
+        assert_eq!((get(&rec, table + 24), get(&rec, table + 28)), (8, 800 + 8));
+        assert_eq!(rec[table + 32..table + 48], [0; 16]);
+        let attrs = EXTENDED_VERTICES;
+        assert_eq!(get64(&rec, 136), gpu + attrs as u64);
+        for (s, (buffer, offset)) in [(0, 20), (0, 4), (0, 12), (1, 8), (1, 12)]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(get(&rec, attrs + 8 * s), compact.formats[s].word0(buffer));
+            assert_eq!(get(&rec, attrs + 8 * s + 4), offset);
+        }
+    }
 
     #[test]
     fn compact_attr_formats_and_bind_split_fast() {

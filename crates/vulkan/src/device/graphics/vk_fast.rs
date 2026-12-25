@@ -7,7 +7,7 @@ use std::sync::{Weak, atomic::Ordering};
 use vk::StructureType as Ty;
 
 pub(crate) struct Session {
-    _render: Arc<Render>,
+    render: Arc<Render>,
     ops: &'static GraphicsVk,
     raw: Token,
 }
@@ -27,11 +27,7 @@ impl Session {
         if raw.is_null() {
             return None;
         }
-        Some(Arc::new(Self {
-            _render: render,
-            ops,
-            raw,
-        }))
+        Some(Arc::new(Self { render, ops, raw }))
     }
 
     pub(crate) fn wait(&self) -> std::result::Result<(), Error> {
@@ -43,10 +39,77 @@ impl Session {
         }
     }
 
-    pub(crate) fn submit_pass(&self, desc: &abi::PassDesc) -> std::result::Result<(), Error> {
-        let rc = unsafe { (self.ops.submit_vk_pass)(self.raw, desc) };
+    fn submit_pass(
+        &self,
+        desc: &abi::PassDesc,
+        coverage: Option<&[abi::Coverage4]>,
+        resolve: Option<&image::Binding>,
+        depth_clears: &[abi::DepthClear],
+    ) -> std::result::Result<bool, Error> {
+        let rc = if !depth_clears.is_empty() {
+            if coverage.is_some() || resolve.is_some() || depth_clears.len() > abi::MAX_DEPTH_CLEARS
+            {
+                return Err(Error::InvalidRange);
+            }
+            // SAFETY: the gated callback borrows this immutable command list
+            // and all descriptor arrays only for the duration of this call.
+            unsafe {
+                let ops = self
+                    .render
+                    .api
+                    .graphics_vk_depth_clear()
+                    .ok_or(Error::DeviceLost)?;
+                (ops.submit_vk_depth_clears)(
+                    self.raw,
+                    desc,
+                    depth_clears.as_ptr(),
+                    depth_clears.len() as u32,
+                )
+            }
+        } else if let Some(samples) = coverage {
+            if samples.len() != desc.draw_count as usize {
+                return Err(Error::InvalidRange);
+            }
+            // SAFETY: the feature-gated tail borrows the same pass descriptor
+            // and one captured sample mask per draw, including an empty pass.
+            unsafe {
+                if let Some(dst) = resolve
+                    && let Some(ops) = self.render.api.graphics_vk_tile_resolve()
+                {
+                    let output = abi::ColorAttachment {
+                        bo: dst.backing.memory.bo,
+                        offset: dst.backing.offset,
+                        width: dst.size[0],
+                        height: dst.size[1],
+                        stride: dst.stride as u32,
+                        format: dst.format.as_raw() as u32,
+                        load_op: abi::LOAD_OP_DONT_CARE,
+                        clear_rgba: [0; 4],
+                        image_uid: dst.uid,
+                    };
+                    return match (ops.submit_vk_tile_resolve4)(
+                        self.raw,
+                        desc,
+                        samples.as_ptr(),
+                        &output,
+                    ) {
+                        0 => Ok(true),
+                        g31_abi::VK_RESOLVE_LAYERED => Ok(false),
+                        _ => Err(Error::DeviceLost),
+                    };
+                }
+                let ops = self
+                    .render
+                    .api
+                    .graphics_vk_msaa()
+                    .ok_or(Error::DeviceLost)?;
+                (ops.submit_vk_pass_msaa4)(self.raw, desc, samples.as_ptr())
+            }
+        } else {
+            unsafe { (self.ops.submit_vk_pass)(self.raw, desc) }
+        };
         if rc == 0 {
-            Ok(())
+            Ok(false)
         } else {
             Err(Error::DeviceLost)
         }
@@ -107,6 +170,7 @@ pub(super) struct BindingInfo {
 pub(in crate::device) struct VkPipeline {
     pub(in crate::device) device: vk::Device,
     program: Arc<Program>,
+    slot: rendering::Slot,
     layout: Arc<pipeline::PipelineLayout>,
     bindings: Vec<BindingInfo>,
     attrs: Vec<abi::VertexAttr>,
@@ -123,9 +187,11 @@ pub(in crate::device) struct VkPipeline {
     blends: Vec<abi::BlendDesc>,
     blend_constants: [f32; 4],
     static_viewport: Option<([f32; 4], [f32; 2])>,
-    static_scissor: Option<[i32; 4]>,
+    static_scissor: Option<[u32; 4]>,
     color_count: usize,
     has_depth: bool,
+    samples: vk::SampleCountFlags,
+    coverage: abi::Coverage4,
 }
 
 unsafe impl Send for VkPipeline {}
@@ -147,15 +213,20 @@ pub(super) unsafe fn try_compile(
     if info.s_type != Ty::GRAPHICS_PIPELINE_CREATE_INFO || info.stage_count != 2 {
         return Err(UNSUPPORTED);
     }
-    if info.render_pass == vk::RenderPass::null()
-        || info.subpass != 0
-        || request.rendering.is_some()
-    {
+    if info.render_pass == vk::RenderPass::null() || request.rendering.is_some() {
         return Err(UNSUPPORTED);
     }
-    let (color_formats, depth_format, rp_samples) =
-        unsafe { rendering::pass_vk_info(device, info.render_pass)? };
-    if rp_samples != vk::SampleCountFlags::TYPE_1 {
+    let (color_formats, depth_format, rp_samples, slot) =
+        unsafe { rendering::pass_vk_info(device, info.render_pass, info.subpass)? };
+    if color_formats.is_empty() && (depth_format.is_none() || info.p_depth_stencil_state.is_null())
+    {
+        return Err(INVALID);
+    }
+    if rp_samples != vk::SampleCountFlags::TYPE_1
+        && !(rp_samples == vk::SampleCountFlags::TYPE_4
+            && color_formats.len() == 1
+            && msaa_support(render))
+    {
         return Err(UNSUPPORTED);
     }
     let layout = unsafe { info.layout.get()? };
@@ -246,19 +317,36 @@ pub(super) unsafe fn try_compile(
         };
 
         let ms = &items(info.p_multisample_state, 1)?[0];
-        if ms.rasterization_samples != vk::SampleCountFlags::TYPE_1
+        if ms.s_type != Ty::PIPELINE_MULTISAMPLE_STATE_CREATE_INFO
+            || !ms.flags.is_empty()
+            || !ms.p_next.is_null()
+            || ms.rasterization_samples != rp_samples
             || ms.sample_shading_enable != 0
-            || ms.alpha_to_coverage_enable != 0
+            || ms.alpha_to_coverage_enable > 1
+            || (rp_samples == vk::SampleCountFlags::TYPE_1 && ms.alpha_to_coverage_enable != 0)
             || ms.alpha_to_one_enable != 0
+            || (depth_format.is_some() && info.p_depth_stencil_state.is_null())
         {
             return Err(UNSUPPORTED);
         }
+        let mask = if ms.p_sample_mask.is_null() {
+            u32::MAX
+        } else {
+            items(ms.p_sample_mask, 1)?[0]
+        };
+        let coverage = abi::Coverage4 {
+            mask: (mask & ((1 << rp_samples.as_raw()) - 1)) as u8,
+            alpha_to_coverage: ms.alpha_to_coverage_enable as u8,
+        };
 
         let (depth_test, depth_write, depth_compare, stencil_test, stencil, stencil_back) =
             if depth_format.is_some() && !info.p_depth_stencil_state.is_null() {
                 let ds = &items(info.p_depth_stencil_state, 1)?[0];
                 if ds.s_type != Ty::PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO
+                    || !ds.flags.is_empty()
+                    || !ds.p_next.is_null()
                     || ds.depth_bounds_test_enable != 0
+                    || (depth_format == Some(vk::Format::D16_UNORM) && ds.stencil_test_enable != 0)
                 {
                     return Err(UNSUPPORTED);
                 }
@@ -291,7 +379,12 @@ pub(super) unsafe fn try_compile(
                 )
             };
 
-        let cb = &items(info.p_color_blend_state, 1)?[0];
+        let empty_blend = vk::PipelineColorBlendStateCreateInfo::default();
+        let cb = if color_formats.is_empty() && info.p_color_blend_state.is_null() {
+            &empty_blend
+        } else {
+            &items(info.p_color_blend_state, 1)?[0]
+        };
         if cb.s_type != Ty::PIPELINE_COLOR_BLEND_STATE_CREATE_INFO
             || cb.logic_op_enable != 0
             || cb.attachment_count as usize != color_formats.len()
@@ -300,6 +393,27 @@ pub(super) unsafe fn try_compile(
         }
         let mut blends = Vec::with_capacity(color_formats.len());
         for a in items(cb.p_attachments, cb.attachment_count)? {
+            if a.blend_enable != 0
+                && [
+                    a.src_color_blend_factor,
+                    a.dst_color_blend_factor,
+                    a.src_alpha_blend_factor,
+                    a.dst_alpha_blend_factor,
+                ]
+                .iter()
+                .any(|&factor| {
+                    matches!(
+                        factor,
+                        vk::BlendFactor::SRC1_COLOR
+                            | vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+                            | vk::BlendFactor::SRC1_ALPHA
+                            | vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+                    )
+                })
+                && (!request.logical.dual_src_blend || cb.attachment_count != 1)
+            {
+                return Err(UNSUPPORTED);
+            }
             blends.push(abi::BlendDesc {
                 enable: u8::from(a.blend_enable != 0),
                 src_rgb: a.src_color_blend_factor.as_raw() as u8,
@@ -336,13 +450,7 @@ pub(super) unsafe fn try_compile(
         let static_scissor = if dyn_sc {
             None
         } else {
-            let r = &items(vs_state.p_scissors, 1)?[0];
-            Some([
-                r.offset.x,
-                r.offset.y,
-                r.extent.width as i32,
-                r.extent.height as i32,
-            ])
+            Some(scissor(&items(vs_state.p_scissors, 1)?[0])?)
         };
 
         let mut stages = [None; 2];
@@ -378,9 +486,37 @@ pub(super) unsafe fn try_compile(
             raw,
             info: pinfo,
         });
+        for binding in pinfo
+            .samplers
+            .get(..pinfo.sampler_count as usize)
+            .ok_or(INVALID)?
+        {
+            let descriptor = layout
+                .sets
+                .get(binding.img_set as usize)
+                .and_then(|s| s.descriptor(binding.img_binding));
+            if binding.kind == abi::KIND_INPUT_ATTACHMENT {
+                if !request.logical.input_attachments
+                    || binding.has_sampler != 0
+                    || !slot.accepts(binding.smp_binding)
+                    || descriptor
+                        != Some((
+                            vk::DescriptorType::INPUT_ATTACHMENT,
+                            1,
+                            vk::ShaderStageFlags::FRAGMENT,
+                        ))
+                {
+                    return Err(INVALID);
+                }
+            } else if descriptor.is_some_and(|(ty, ..)| ty == vk::DescriptorType::INPUT_ATTACHMENT)
+            {
+                return Err(INVALID);
+            }
+        }
         Ok(pipeline::Pipeline::VkGraphics(Arc::new(VkPipeline {
             device,
             program,
+            slot,
             layout: layout.clone(),
             bindings,
             attrs,
@@ -400,12 +536,15 @@ pub(super) unsafe fn try_compile(
             static_scissor,
             color_count: color_formats.len(),
             has_depth: depth_format.is_some(),
+            samples: rp_samples,
+            coverage,
         })))
     }
 }
 
 pub(in crate::device) struct ColorTarget {
     pub target: rendering::Target,
+    pub tile_resolve: Option<u64>,
     pub load_op: u32,
     pub clear_rgba: [u8; 4],
 }
@@ -438,10 +577,16 @@ pub(super) struct RecordedDraw {
     first_instance: u32,
 }
 
+type Inputs = Vec<Option<(rendering::Target, vk::ImageLayout)>>;
+
 pub(in crate::device) struct ScopeData {
+    pub(in crate::device) slot: rendering::Slot,
+    inputs: Inputs,
     size: [u32; 2],
+    samples: vk::SampleCountFlags,
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
+    depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedDraw>,
     pub required: bool,
     pub used: bool,
@@ -450,18 +595,83 @@ pub(in crate::device) struct ScopeData {
 impl ScopeData {
     pub(in crate::device) fn new(
         size: [u32; 2],
+        samples: vk::SampleCountFlags,
         colors: Vec<ColorTarget>,
         depth: Option<DepthTarget>,
         required: bool,
+        slot: rendering::Slot,
+        inputs: Inputs,
     ) -> Self {
         Self {
+            slot,
+            inputs,
             size,
+            samples,
             colors,
             depth,
+            depth_clears: Vec::new(),
             draws: Vec::new(),
             required,
             used: false,
         }
+    }
+
+    /// A native load op covers the whole framebuffer. A partial pass must
+    /// keep untouched pixels, even when the application discards the area.
+    /// Only the legacy single-UNORM path can issue a separate rectangle clear.
+    pub(in crate::device) fn partial_load(&mut self) -> Result {
+        if self.required && self.colors.iter().any(|c| c.load_op == abi::LOAD_OP_CLEAR)
+            || self.depth.as_ref().is_some_and(|d| {
+                d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR
+            })
+        {
+            return Err(UNSUPPORTED);
+        }
+        for c in &mut self.colors {
+            c.load_op = abi::LOAD_OP_LOAD;
+        }
+        if let Some(d) = &mut self.depth {
+            d.load_op = abi::LOAD_OP_LOAD;
+            d.stencil_load_op = abi::LOAD_OP_LOAD;
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(in crate::device) fn color_load(&self) -> u32 {
+        self.colors[0].load_op
+    }
+
+    pub(in crate::device) fn clear_depth(&mut self, rects: &[[u32; 4]], depth: f32) -> Result {
+        let target = self
+            .depth
+            .as_ref()
+            .ok_or(UNSUPPORTED)?
+            .target
+            .resolve_depth()
+            .map_err(error)?;
+        if target.format != vk::Format::D16_UNORM || self.samples != vk::SampleCountFlags::TYPE_1 {
+            return Err(UNSUPPORTED);
+        }
+        if rects.is_empty()
+            || !(0.0..=1.0).contains(&depth)
+            || rects.len() > abi::MAX_DEPTH_CLEARS - self.depth_clears.len()
+            || !rects.iter().all(|r| g31_abi::rect_fits(*r, self.size))
+        {
+            return Err(INVALID);
+        }
+        let before_draw = u32::try_from(self.draws.len()).map_err(|_| INVALID)?;
+        self.depth_clears
+            .try_reserve(rects.len())
+            .map_err(|_| OOM)?;
+        self.depth_clears
+            .extend(rects.iter().map(|&rect| abi::DepthClear {
+                before_draw,
+                rect,
+                depth,
+            }));
+        self.used = true;
+        Ok(())
     }
 
     pub(super) fn push_draw(&mut self, draw: RecordedDraw) {
@@ -475,9 +685,13 @@ impl ScopeData {
 
     pub(in crate::device) fn finish(self) -> RecordedPass {
         RecordedPass {
+            slot: self.slot,
+            inputs: self.inputs,
             size: self.size,
+            samples: self.samples,
             colors: self.colors,
             depth: self.depth,
+            depth_clears: self.depth_clears,
             draws: self.draws,
         }
     }
@@ -495,16 +709,24 @@ pub(super) fn record_draw(
     first_instance: u32,
 ) -> Result {
     let vk_scope = scope.vk.as_mut().ok_or(UNSUPPORTED)?;
-    if vk_scope.colors.len() != p.color_count || vk_scope.depth.is_some() != p.has_depth {
+    if vk_scope.slot != p.slot
+        || vk_scope.samples != p.samples
+        || vk_scope.colors.len() != p.color_count
+        || vk_scope.depth.is_some() != p.has_depth
+    {
         return Err(INVALID);
     }
     let viewport = p.static_viewport.or(state.vk_viewport).ok_or(INVALID)?;
-    let scissor = p
-        .static_scissor
-        .or(state
-            .scissor
-            .map(|r| [r[0] as i32, r[1] as i32, r[2] as i32, r[3] as i32]))
-        .ok_or(INVALID)?;
+    // Keep the application viewport and therefore the interpolation domain.
+    // Only the effective scissor limits rasterization to the active region.
+    let rect = draw::intersection(
+        p.static_scissor.or(state.scissor).ok_or(INVALID)?,
+        scope.area,
+    );
+    if rect[2] == 0 || rect[3] == 0 {
+        return Ok(());
+    }
+    let scissor = rect.map(|v| v as i32);
     let index = if let Some(b) = base {
         let (inp, width) = state.index.as_ref().ok_or(INVALID)?;
         Some((inp.binding.clone(), inp.offset, inp.end, *width, b))
@@ -528,9 +750,35 @@ pub(super) fn record_draw(
         Some((bk, off, end, w, b)) => (Some((bk, off, end, w)), b),
         None => (None, 0),
     };
+    if p.coverage.mask == 0 {
+        // The attachment load and resolve still run for an empty pass.
+        return Ok(());
+    }
+    let pinfo = &p.program.info;
+    let mut set_mask = 0u32;
+    for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
+        if (u.set as usize) < state.sets.len() {
+            set_mask |= 1u32 << u.set;
+        }
+    }
+    for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
+        if (s.img_set as usize) < state.sets.len() {
+            set_mask |= 1u32 << s.img_set;
+        }
+        if s.has_sampler != 0 && (s.smp_set as usize) < state.sets.len() {
+            set_mask |= 1u32 << s.smp_set;
+        }
+    }
+    let sets = std::array::from_fn(|si| {
+        if set_mask & (1u32 << si) != 0 {
+            state.sets[si].clone()
+        } else {
+            None
+        }
+    });
     vk_scope.push_draw(RecordedDraw {
         pipeline: Arc::downgrade(p),
-        sets: state.sets.clone(),
+        sets,
         vbs,
         index: idx_pair,
         viewport,
@@ -545,9 +793,13 @@ pub(super) fn record_draw(
 }
 
 pub(crate) struct RecordedPass {
+    slot: rendering::Slot,
+    inputs: Inputs,
     size: [u32; 2],
+    samples: vk::SampleCountFlags,
     colors: Vec<ColorTarget>,
     depth: Option<DepthTarget>,
+    depth_clears: Vec<abi::DepthClear>,
     draws: Vec<RecordedDraw>,
 }
 
@@ -566,11 +818,99 @@ struct ResolvedTex {
     sampler: Option<sampling::Settings>,
 }
 
+/// Inline-first small list storing up to `N` non-`Copy` values without heap
+/// allocation, spilling transparently to `Vec<T>` when capacity exceeds `N`.
+pub(crate) enum SmallList<T, const N: usize> {
+    Inline([Option<T>; N], usize),
+    Heap(Vec<T>),
+}
+
+impl<T, const N: usize> SmallList<T, N> {
+    fn with_capacity(cap: usize) -> Self {
+        if cap <= N {
+            Self::Inline(std::array::from_fn(|_| None), 0)
+        } else {
+            Self::Heap(Vec::with_capacity(cap))
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline(_, n) => *n,
+            Self::Heap(v) => v.len(),
+        }
+    }
+    #[inline]
+    fn push(&mut self, val: T) {
+        match self {
+            Self::Inline(arr, n) if *n < N => {
+                arr[*n] = Some(val);
+                *n += 1;
+            }
+            Self::Inline(arr, n) => {
+                let mut v = Vec::with_capacity(*n + 1);
+                for slot in arr.iter_mut().take(*n) {
+                    if let Some(x) = slot.take() {
+                        v.push(x);
+                    }
+                }
+                v.push(val);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push(val),
+        }
+    }
+    #[inline]
+    fn first(&self) -> Option<&T> {
+        match self {
+            Self::Inline(arr, n) => (*n > 0).then(|| arr[0].as_ref()).flatten(),
+            Self::Heap(v) => v.first(),
+        }
+    }
+    #[inline]
+    fn iter(&self) -> SmallListIter<'_, T, N> {
+        SmallListIter { list: self, idx: 0 }
+    }
+}
+
+pub(crate) struct SmallListIter<'a, T, const N: usize> {
+    list: &'a SmallList<T, N>,
+    idx: usize,
+}
+
+impl<'a, T, const N: usize> Iterator for SmallListIter<'a, T, N> {
+    type Item = &'a T;
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        let i = self.idx;
+        match self.list {
+            SmallList::Inline(arr, n) if i < *n => {
+                self.idx = i + 1;
+                arr[i].as_ref()
+            }
+            SmallList::Heap(v) if i < v.len() => {
+                self.idx = i + 1;
+                Some(&v[i])
+            }
+            _ => None,
+        }
+    }
+}
+
+impl<'a, T, const N: usize> IntoIterator for &'a SmallList<T, N> {
+    type Item = &'a T;
+    type IntoIter = SmallListIter<'a, T, N>;
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
 struct ResolvedDraw {
     pipeline: Arc<VkPipeline>,
-    ubos: Vec<ResolvedUbo>,
-    textures: Vec<ResolvedTex>,
-    vbs: Vec<(BindingInfo, Arc<memory::Allocation>, u64, u64)>,
+    ubos: SmallList<ResolvedUbo, 2>,
+    textures: SmallList<ResolvedTex, 2>,
+    vbs: SmallList<(BindingInfo, Arc<memory::Allocation>, u64, u64), 2>,
     index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
@@ -582,15 +922,55 @@ struct ResolvedDraw {
 }
 
 pub(crate) struct ResolvedPass {
+    waits: (bool, bool),
+    tile_resolve: Option<u64>,
     size: [u32; 2],
-    colors: Vec<(Arc<image::Binding>, u32, [u8; 4])>,
+    samples: vk::SampleCountFlags,
+    colors: SmallList<(Arc<image::Binding>, u32, [u8; 4]), 1>,
     depth: Option<(Arc<image::Binding>, u32, u32, f32, u8)>,
+    depth_clears: Vec<abi::DepthClear>,
     draws: Vec<ResolvedDraw>,
 }
 
 impl RecordedPass {
+    pub(crate) fn clear_count(&self) -> usize {
+        self.depth_clears.len()
+    }
+
+    pub(crate) fn attachment_accesses(&self) -> std::result::Result<Vec<Access>, Error> {
+        let mut accesses =
+            Vec::with_capacity(self.colors.len() + usize::from(self.depth.is_some()));
+        let mut add = |image: Arc<image::Binding>, stage, load| {
+            let id = Arc::as_ptr(&image.backing.memory) as u64;
+            accesses.push(Access {
+                allocation: id,
+                reservation: id,
+                bytes: image.range(),
+                image: None,
+                stage,
+                mode: if load { Mode::ReadWrite } else { Mode::Write },
+                owner: Some(0),
+            });
+        };
+        for c in &self.colors {
+            add(
+                c.target.resolve()?,
+                Stage::ColorOutput,
+                c.load_op == abi::LOAD_OP_LOAD,
+            );
+        }
+        if let Some(d) = &self.depth {
+            add(
+                d.target.resolve_depth()?,
+                Stage::DepthStencil,
+                d.load_op == abi::LOAD_OP_LOAD || d.stencil_load_op == abi::LOAD_OP_LOAD,
+            );
+        }
+        Ok(accesses)
+    }
+
     pub(crate) fn resolve(&self) -> std::result::Result<ResolvedPass, Error> {
-        let mut colors = Vec::with_capacity(self.colors.len());
+        let mut colors = SmallList::with_capacity(self.colors.len());
         for c in &self.colors {
             colors.push((c.target.resolve()?, c.load_op, c.clear_rgba));
         }
@@ -605,9 +985,38 @@ impl RecordedPass {
         } else {
             None
         };
+        if colors
+            .iter()
+            .any(|(c, ..)| c.samples != self.samples || c.size != self.size)
+            || depth
+                .as_ref()
+                .is_some_and(|(z, ..)| z.samples != self.samples || z.size != self.size)
+        {
+            return Err(Error::InvalidRange);
+        }
+        let inputs: Vec<Option<(Arc<image::Binding>, vk::ImageLayout)>> = if self.inputs.is_empty()
+        {
+            Vec::new()
+        } else {
+            self.inputs
+                .iter()
+                .map(|entry| {
+                    entry
+                        .as_ref()
+                        .map(|(target, layout)| {
+                            target.resolve_input().map(|image| (image, *layout))
+                        })
+                        .transpose()
+                })
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+        let mut read_mask = 0;
         let mut draws = Vec::with_capacity(self.draws.len());
         for d in &self.draws {
             let p = d.pipeline.upgrade().ok_or(Error::StaleObject)?;
+            if p.samples != self.samples {
+                return Err(Error::InvalidRange);
+            }
             let pinfo = &p.program.info;
             let mut set_mask = 0u32;
             for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
@@ -640,7 +1049,7 @@ impl RecordedPass {
                     );
                 }
             }
-            let mut ubos = Vec::with_capacity(pinfo.ubo_count as usize);
+            let mut ubos = SmallList::with_capacity(pinfo.ubo_count as usize);
             for u in &pinfo.ubos[..pinfo.ubo_count as usize] {
                 let view = locked[u.set as usize]
                     .as_ref()
@@ -655,7 +1064,7 @@ impl RecordedPass {
                     range: view.range,
                 });
             }
-            let mut textures = Vec::with_capacity(pinfo.sampler_count as usize);
+            let mut textures = SmallList::with_capacity(pinfo.sampler_count as usize);
             let mut last_smp: Option<(u32, u32, super::super::sampling::Settings)> = None;
             for s in &pinfo.samplers[..pinfo.sampler_count as usize] {
                 let (view, layout) = locked[s.img_set as usize]
@@ -663,7 +1072,24 @@ impl RecordedPass {
                     .unwrap()
                     .image_view(s.img_binding)
                     .map_err(|_| Error::StaleObject)?;
-                let image = view.sample_vk(p.device).map_err(|_| Error::StaleObject)?;
+                let image = if s.kind == abi::KIND_INPUT_ATTACHMENT {
+                    let (target, active) = inputs
+                        .get(s.smp_binding as usize)
+                        .and_then(Option::as_ref)
+                        .ok_or(Error::StaleObject)?;
+                    let image = view
+                        .input_attachment(p.device)
+                        .map_err(|_| Error::StaleObject)?;
+                    if !Arc::ptr_eq(&image, target) || layout != *active {
+                        return Err(Error::InvalidSync);
+                    }
+                    if d.instances != 0 && d.count >= 3 {
+                        read_mask |= 1 << s.smp_binding;
+                    }
+                    image
+                } else {
+                    view.sample_vk(p.device).map_err(|_| Error::StaleObject)?
+                };
                 let sampler = if s.has_sampler != 0 {
                     if let Some((ps, pb, settings)) = last_smp
                         && ps == s.smp_set
@@ -682,6 +1108,19 @@ impl RecordedPass {
                 } else {
                     None
                 };
+                let expected = match s.kind {
+                    0 | 4 | abi::KIND_INPUT_ATTACHMENT => vk::ImageViewType::TYPE_2D,
+                    1 => vk::ImageViewType::TYPE_2D_ARRAY,
+                    2 => vk::ImageViewType::CUBE,
+                    3 => vk::ImageViewType::TYPE_3D,
+                    _ => return Err(Error::InvalidRange),
+                };
+                if view.view_type != expected
+                    || (s.kind == 4 && !view.is_depth)
+                    || (s.kind == 4) != sampler.is_some_and(|s| s.compare.is_some())
+                {
+                    return Err(Error::InvalidRange);
+                }
                 textures.push(ResolvedTex {
                     image,
                     view,
@@ -690,7 +1129,7 @@ impl RecordedPass {
                 });
             }
             drop(locked);
-            let mut vbs = Vec::with_capacity(p.bindings.len());
+            let mut vbs = SmallList::with_capacity(p.bindings.len());
             for &bi in &p.bindings {
                 let rv = d
                     .vbs
@@ -729,15 +1168,32 @@ impl RecordedPass {
             });
         }
         Ok(ResolvedPass {
+            waits: self.slot.waits(read_mask),
+            tile_resolve: self.colors.first().and_then(|c| c.tile_resolve),
             size: self.size,
+            samples: self.samples,
             colors,
             depth,
+            depth_clears: self.depth_clears.clone(),
             draws,
         })
     }
 }
 
 impl ResolvedPass {
+    #[cfg(test)]
+    pub(in crate::device) fn depth_clears(&self) -> &[abi::DepthClear] {
+        &self.depth_clears
+    }
+
+    #[cfg(test)]
+    pub(in crate::device) fn draw_rectangles(&self) -> Vec<([f32; 4], [i32; 4])> {
+        self.draws
+            .iter()
+            .map(|d| (d.viewport.0, d.scissor))
+            .collect()
+    }
+
     pub(crate) fn sampled_levels(
         &self,
     ) -> impl Iterator<Item = (&Arc<image::Binding>, std::ops::Range<u32>, vk::ImageLayout)> {
@@ -768,15 +1224,122 @@ impl ResolvedPass {
             })
     }
 
+    pub(in crate::device) fn tile_destination<'a>(
+        &self,
+        next: &'a Invocation,
+    ) -> Option<&'a image::Binding> {
+        let uid = self.tile_resolve?;
+        if self.colors.len() != 1 {
+            return None;
+        }
+        let (src, ..) = self.colors.first()?;
+        let dst = &next.target;
+        let aliases = |memory: &Arc<memory::Allocation>| Arc::ptr_eq(memory, &dst.backing.memory);
+        if self.draws.is_empty()
+            || next.region.is_some()
+            || dst.uid != uid
+            || !Arc::ptr_eq(next.resolve_src.as_ref()?, src)
+            || !resolve_fits(src, dst, None)
+            || aliases(&src.backing.memory)
+            || self
+                .depth
+                .as_ref()
+                .is_some_and(|(z, ..)| aliases(&z.backing.memory))
+            || self.draws.iter().any(|d| {
+                d.textures.iter().any(|t| aliases(&t.image.backing.memory))
+                    || d.ubos.iter().any(|u| aliases(&u.memory))
+                    || d.vbs.iter().any(|(_, m, ..)| aliases(m))
+                    || d.index.as_ref().is_some_and(|(m, ..)| aliases(m))
+            })
+        {
+            return None;
+        }
+        Some(dst)
+    }
+
+    /// True only on an acknowledged single-job write to the adjacent resolve.
     pub(crate) fn execute(
         &self,
         session: &Session,
         submit_id: u64,
-    ) -> std::result::Result<(), Error> {
-        let color_descs: Vec<abi::ColorAttachment> = self
-            .colors
-            .iter()
-            .map(|(img, load_op, clear_rgba)| abi::ColorAttachment {
+        next: Option<&Invocation>,
+    ) -> std::result::Result<bool, Error> {
+        let dst = next.and_then(|r| self.tile_destination(r));
+        if self.waits.0 {
+            session.wait()?;
+        }
+        let resolved = self.with_pass_desc(submit_id, |desc, coverage| {
+            session.submit_pass(desc, coverage, dst, &self.depth_clears)
+        })?;
+        if self.waits.1 {
+            session.wait()?;
+        }
+        if let Some((img, ..)) = &self.depth {
+            img.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        for (img, _, _) in &self.colors {
+            img.generation.fetch_add(1, Ordering::AcqRel);
+        }
+        if resolved {
+            dst.ok_or(Error::DeviceLost)?
+                .generation
+                .fetch_add(1, Ordering::AcqRel);
+        }
+        Ok(resolved)
+    }
+
+    /// All referenced arrays live until the synchronous ABI callback returns.
+    pub(in crate::device) fn with_pass_desc<T>(
+        &self,
+        submit_id: u64,
+        submit: impl FnOnce(&abi::PassDesc, Option<&[abi::Coverage4]>) -> std::result::Result<T, Error>,
+    ) -> std::result::Result<T, Error> {
+        use std::mem::MaybeUninit;
+        enum InlineVec<E: Copy, const N: usize> {
+            Stack([MaybeUninit<E>; N], usize),
+            Heap(Vec<E>),
+        }
+        impl<E: Copy, const N: usize> InlineVec<E, N> {
+            fn with_cap(cap: usize) -> Self {
+                if cap <= N {
+                    Self::Stack([MaybeUninit::uninit(); N], 0)
+                } else {
+                    Self::Heap(Vec::with_capacity(cap))
+                }
+            }
+            #[inline]
+            fn len(&self) -> usize {
+                match self {
+                    Self::Stack(_, n) => *n,
+                    Self::Heap(v) => v.len(),
+                }
+            }
+            #[inline]
+            fn push(&mut self, val: E) {
+                match self {
+                    Self::Stack(buf, n) => {
+                        buf[*n].write(val);
+                        *n += 1;
+                    }
+                    Self::Heap(v) => v.push(val),
+                }
+            }
+            #[inline]
+            fn as_slice(&self) -> &[E] {
+                match self {
+                    Self::Stack(buf, n) => {
+                        // SAFETY: `0..*n` elements were initialized via `push`.
+                        unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<E>(), *n) }
+                    }
+                    Self::Heap(v) => v.as_slice(),
+                }
+            }
+        }
+
+        let mut color_descs: InlineVec<abi::ColorAttachment, 2> =
+            InlineVec::with_cap(self.colors.len());
+        for (img, load_op, clear_rgba) in self.colors.iter() {
+            color_descs.push(abi::ColorAttachment {
                 bo: img.backing.memory.bo,
                 offset: img.backing.offset,
                 width: img.size[0],
@@ -786,26 +1349,43 @@ impl ResolvedPass {
                 load_op: *load_op,
                 clear_rgba: *clear_rgba,
                 image_uid: img.uid,
-            })
-            .collect();
-        let depth_desc = self.depth.as_ref().map(
-            |(img, load_op, stencil_load_op, clear_depth, clear_stencil)| abi::DepthAttachment {
+            });
+        }
+        let depth_desc = if let Some((img, load, stencil_load, clear, stencil)) = &self.depth {
+            // Partial passes request LOAD on every bound aspect. D16 has
+            // no stencil aspect, including when a later subpass resumes it.
+            let (format, stencil_load_op, clear_stencil) = match img.format {
+                vk::Format::D16_UNORM
+                    if img.samples == vk::SampleCountFlags::TYPE_1 && !img.afbc =>
+                {
+                    (abi::DEPTH_D16, abi::LOAD_OP_DONT_CARE, 0)
+                }
+                vk::Format::D24_UNORM_S8_UINT => (abi::DEPTH_D24S8, *stencil_load, *stencil),
+                _ => return Err(Error::InvalidRange),
+            };
+            Some(abi::DepthAttachment {
                 bo: img.backing.memory.bo,
                 offset: img.backing.offset,
                 stride: img.stride as u32,
-                load_op: *load_op,
-                stencil_load_op: *stencil_load_op,
-                clear_depth: *clear_depth,
-                clear_stencil: *clear_stencil,
-                reserved: [0; 3],
-            },
-        );
-        let mut all_ubos: Vec<abi::BoundUbo> = Vec::new();
-        let mut all_texs: Vec<abi::BoundTexture> = Vec::new();
-        let mut ranges: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(self.draws.len());
-        for d in &self.draws {
+                load_op: *load,
+                stencil_load_op,
+                clear_depth: *clear,
+                clear_stencil,
+                format,
+                reserved: [0; 2],
+            })
+        } else {
+            None
+        };
+        let total_ubos: usize = self.draws.iter().map(|d| d.ubos.len()).sum();
+        let total_texs: usize = self.draws.iter().map(|d| d.textures.len()).sum();
+        let mut all_ubos: InlineVec<abi::BoundUbo, 8> = InlineVec::with_cap(total_ubos);
+        let mut all_texs: InlineVec<abi::BoundTexture, 8> = InlineVec::with_cap(total_texs);
+        let mut ranges: InlineVec<(usize, usize, usize, usize), 4> =
+            InlineVec::with_cap(self.draws.len());
+        for d in self.draws.iter() {
             let u0 = all_ubos.len();
-            for u in &d.ubos {
+            for u in d.ubos.iter() {
                 all_ubos.push(abi::BoundUbo {
                     set: u.set,
                     binding: u.binding,
@@ -816,11 +1396,20 @@ impl ResolvedPass {
             }
             let u1 = all_ubos.len();
             let t0 = all_texs.len();
-            for t in &d.textures {
+            for t in d.textures.iter() {
                 let mut mip_offsets = [0u64; abi::MAX_MIPS];
                 let mut mip_pitches = [0u32; abi::MAX_MIPS];
                 let cnt = (t.view.count as usize).min(abi::MAX_MIPS);
-                for i in 0..cnt {
+                let base_lvl = t
+                    .image
+                    .level(t.view.first)
+                    .map_err(|_| Error::InvalidRange)?;
+                let base_size = base_lvl.size;
+                if cnt > 0 {
+                    mip_offsets[0] = t.image.backing.offset + base_lvl.offset;
+                    mip_pitches[0] = base_lvl.stride as u32;
+                }
+                for i in 1..cnt {
                     let lvl = t
                         .image
                         .level(t.view.first + i as u32)
@@ -828,11 +1417,6 @@ impl ResolvedPass {
                     mip_offsets[i] = t.image.backing.offset + lvl.offset;
                     mip_pitches[i] = lvl.stride as u32;
                 }
-                let base_size = t
-                    .image
-                    .level(t.view.first)
-                    .map_err(|_| Error::InvalidRange)?
-                    .size;
                 let (has_sampler, sampler) = match t.sampler {
                     Some(s) => (
                         1u32,
@@ -840,8 +1424,15 @@ impl ResolvedPass {
                             min_filter: s.min.as_raw() as u32,
                             mag_filter: s.mag.as_raw() as u32,
                             mipmap_mode: s.mip.as_raw() as u32,
-                            address_u: s.wrap[0].as_raw() as u32,
-                            address_v: s.wrap[1].as_raw() as u32,
+                            address_u: u32::from(s.wrap[0]),
+                            address_v: s.wrap[1],
+                            address_w: if t.image.volume_depth.is_some() {
+                                s.wrap[2]
+                            } else {
+                                0
+                            },
+                            compare_enable: u8::from(s.compare.is_some()),
+                            compare_op: s.compare.unwrap_or(0),
                             border_color: s.border.as_raw() as u32,
                             min_lod: f32::from_bits(s.min_lod),
                             max_lod: f32::from_bits(s.max_lod),
@@ -859,14 +1450,10 @@ impl ResolvedPass {
                     height: base_size[1],
                     mip_count: cnt as u32,
                     base_layer: t.view.base_layer,
-                    layer_count: t.view.layer_count,
+                    layer_count: t.image.volume_depth.unwrap_or(t.view.layer_count),
                     format: t.image.format.as_raw() as u32,
                     view_type: t.view.view_type.as_raw() as u32,
-                    is_render_target: u32::from(
-                        t.image
-                            .usage
-                            .contains(vk::ImageUsageFlags::COLOR_ATTACHMENT),
-                    ),
+                    is_render_target: u32::from(t.image.sample_in_place()),
                     swizzle: t.view.swizzle,
                     has_sampler,
                     layer_stride: t.image.layer_stride,
@@ -878,8 +1465,10 @@ impl ResolvedPass {
             let t1 = all_texs.len();
             ranges.push((u0, u1 - u0, t0, t1 - t0));
         }
-        let mut draw_descs: Vec<abi::DrawDesc> = Vec::with_capacity(self.draws.len());
-        for (d, &(u0, un, t0, tn)) in self.draws.iter().zip(&ranges) {
+        let ubos_slice = all_ubos.as_slice();
+        let texs_slice = all_texs.as_slice();
+        let mut draw_descs: InlineVec<abi::DrawDesc, 4> = InlineVec::with_cap(self.draws.len());
+        for (d, &(u0, un, t0, tn)) in self.draws.iter().zip(ranges.as_slice()) {
             let p = &d.pipeline;
             let mut vbs = [abi::BoundVb::default(); abi::MAX_VERTEX_BINDINGS];
             for (i, (bi, mem, off, end)) in d.vbs.iter().enumerate() {
@@ -910,14 +1499,14 @@ impl ResolvedPass {
                 ubos: if un == 0 {
                     ptr::null()
                 } else {
-                    unsafe { all_ubos.as_ptr().add(u0) }
+                    unsafe { ubos_slice.as_ptr().add(u0) }
                 },
                 ubo_count: un as u32,
                 texture_count: tn as u32,
                 textures: if tn == 0 {
                     ptr::null()
                 } else {
-                    unsafe { all_texs.as_ptr().add(t0) }
+                    unsafe { texs_slice.as_ptr().add(t0) }
                 },
                 vb_count: d.vbs.len() as u32,
                 attr_count: p.attrs.len() as u32,
@@ -950,48 +1539,58 @@ impl ResolvedPass {
                 blend_constants: p.blend_constants,
             });
         }
+        let colors_slice = color_descs.as_slice();
+        let draws_slice = draw_descs.as_slice();
         let pass_desc = abi::PassDesc {
             submit_id,
             width: self.size[0],
             height: self.size[1],
-            color_count: color_descs.len() as u32,
-            draw_count: draw_descs.len() as u32,
-            colors: color_descs.as_ptr(),
-            depth: depth_desc.as_ref().map_or(ptr::null(), ptr::from_ref),
-            draws: if draw_descs.is_empty() {
+            color_count: colors_slice.len() as u32,
+            draw_count: draws_slice.len() as u32,
+            colors: if colors_slice.is_empty() {
                 ptr::null()
             } else {
-                draw_descs.as_ptr()
+                colors_slice.as_ptr()
+            },
+            depth: depth_desc.as_ref().map_or(ptr::null(), ptr::from_ref),
+            draws: if draws_slice.is_empty() {
+                ptr::null()
+            } else {
+                draws_slice.as_ptr()
             },
         };
-        session.submit_pass(&pass_desc)?;
-        for (img, _, _) in &self.colors {
-            img.generation.fetch_add(1, Ordering::AcqRel);
-        }
-        Ok(())
+        let coverage = (self.samples == vk::SampleCountFlags::TYPE_4).then(|| {
+            self.draws
+                .iter()
+                .map(|d| d.pipeline.coverage)
+                .collect::<Vec<_>>()
+        });
+        submit(&pass_desc, coverage.as_deref())
     }
 }
 
 pub(crate) struct RecordedBlit {
-    pub(super) src: Weak<image::Binding>,
-    pub(super) src_mip: u32,
-    pub(super) src_layout: vk::ImageLayout,
-    pub(super) dst: Weak<image::Binding>,
-    pub(super) dst_mip: u32,
-    pub(super) src_rect: [i32; 4],
-    pub(super) dst_rect: [i32; 4],
-    pub(super) filter: u32,
+    pub(crate) src: Weak<image::Binding>,
+    pub(crate) src_mip: u32,
+    pub(crate) src_layout: vk::ImageLayout,
+    pub(crate) dst: Weak<image::Binding>,
+    pub(crate) dst_mip: u32,
+    pub(crate) src_rect: [i32; 4],
+    pub(crate) dst_rect: [i32; 4],
+    pub(crate) extra_rects: Vec<abi::BlitRect>,
+    pub(crate) filter: u32,
 }
 
 pub(crate) struct ResolvedBlit {
     pub(crate) src: Arc<image::Binding>,
     pub(crate) src_mip: u32,
     pub(crate) src_layout: vk::ImageLayout,
-    dst: Arc<image::Binding>,
-    dst_mip: u32,
-    src_rect: [i32; 4],
-    dst_rect: [i32; 4],
-    filter: u32,
+    pub(crate) dst: Arc<image::Binding>,
+    pub(crate) dst_mip: u32,
+    pub(crate) src_rect: [i32; 4],
+    pub(crate) dst_rect: [i32; 4],
+    pub(crate) extra_rects: Vec<abi::BlitRect>,
+    pub(crate) filter: u32,
 }
 
 impl RecordedBlit {
@@ -1014,12 +1613,32 @@ impl RecordedBlit {
             dst_mip: self.dst_mip,
             src_rect: self.src_rect,
             dst_rect: self.dst_rect,
+            extra_rects: self.extra_rects.clone(),
             filter: self.filter,
         })
     }
 }
 
 impl ResolvedBlit {
+    pub(crate) fn try_merge(&mut self, next: &ResolvedBlit) -> bool {
+        if !Arc::ptr_eq(&self.src, &next.src)
+            || self.src_mip != next.src_mip
+            || !Arc::ptr_eq(&self.dst, &next.dst)
+            || self.dst_mip != next.dst_mip
+            || self.filter != next.filter
+            || (Arc::ptr_eq(&self.src, &self.dst) && self.src_mip == self.dst_mip)
+            || self.extra_rects.len() + 1 + next.extra_rects.len() > 256
+        {
+            return false;
+        }
+        self.extra_rects.push(abi::BlitRect {
+            src_rect: next.src_rect,
+            dst_rect: next.dst_rect,
+        });
+        self.extra_rects.extend_from_slice(&next.extra_rects);
+        true
+    }
+
     pub(crate) fn belongs_to(&self, render: &Arc<Render>) -> bool {
         self.src
             .backing
@@ -1061,10 +1680,15 @@ impl ResolvedBlit {
             src_rect: self.src_rect,
             dst_rect: self.dst_rect,
             filter: self.filter,
-            reserved: 0,
+            extra_count: self.extra_rects.len() as u32,
+            extra_rects: if self.extra_rects.is_empty() {
+                std::ptr::null()
+            } else {
+                self.extra_rects.as_ptr()
+            },
         };
         session.blit(&desc)?;
-        self.dst.generation.fetch_add(1, Ordering::AcqRel);
+        self.dst.blit_submitted();
         Ok(())
     }
 }
@@ -1149,8 +1773,8 @@ impl ResolvedCopy {
                 .is_some_and(|r| Arc::ptr_eq(r, render))
     }
 
-    pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
-        let desc = abi::ImageBufferCopy {
+    pub(in crate::device) fn descriptor(&self) -> abi::ImageBufferCopy {
+        abi::ImageBufferCopy {
             upload: u32::from(self.upload),
             bpp: self.bpp,
             buffer_bo: self.buffer.bo,
@@ -1167,8 +1791,11 @@ impl ResolvedCopy {
             height: self.height,
             format: self.format,
             reserved: 0,
-        };
-        session.copy_image_buffer(&desc)?;
+        }
+    }
+
+    pub(crate) fn execute(&self, session: &Session) -> std::result::Result<(), Error> {
+        session.copy_image_buffer(&self.descriptor())?;
         if self.upload {
             self.image.generation.fetch_add(1, Ordering::AcqRel);
         }

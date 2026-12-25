@@ -48,9 +48,9 @@ unsafe fn issue(buffer: u32, index: i32, values: Values) {
         }
 
         let mut state = if buffer == COLOR {
-            c.raster.routed(1 << index)
+            c.raster.clone().routed(1 << index)
         } else {
-            c.raster
+            c.raster.clone()
         };
         // SAFETY: the checked selector determines the required element
         // count. Read unaligned client values immediately into this packet.

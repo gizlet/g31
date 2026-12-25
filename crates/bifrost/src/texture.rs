@@ -1,9 +1,9 @@
-//! Bifrost texture + sampler descriptors for normalized 2D sampling.
+//! Bifrost texture + sampler descriptors for normalized 2D and 3D sampling.
 //! The surface array follows the two 32-byte descriptors, with one
 //! 16-byte pointer/stride entry for each mip. Keep each mip BO resident.
 mod format;
 pub mod pair;
-use crate::{Error, Layout, Surface, double, end, word};
+use crate::{Error, Layout, Surface, double, end, raster::Compare, word};
 pub use format::{BlockFormat, Format};
 
 pub const MAX_MIPS: usize = 15;
@@ -44,6 +44,12 @@ pub struct SamplerParams {
     pub border: [f32; 4],
     /// Post-sample RGBA channel swizzle (`0=R, 1=G, 2=B, 3=A, 4=0.0, 5=1.0`).
     pub swizzle: [u8; 4],
+    /// Maximum hardware anisotropic filtering ratio (`1..=16`; `0` and `1` = isotropic).
+    pub max_anisotropy: u8,
+    /// Wrap the continuous Z coordinate of a 3D lookup.
+    pub wrap_r: Wrap,
+    /// API comparison, with the shader reference on the left.
+    pub compare: Option<Compare>,
 }
 
 impl Default for SamplerParams {
@@ -54,6 +60,9 @@ impl Default for SamplerParams {
             bias: 0.0,
             border: [0.0; 4],
             swizzle: [0, 1, 2, 3],
+            max_anisotropy: 1,
+            wrap_r: Wrap::Clamp,
+            compare: None,
         }
     }
 }
@@ -101,7 +110,7 @@ impl Sampler {
             Some(Filter::Linear) => 3,
         };
         // For NEAREST disable round-to-even, giving floor(s*extent).
-        1 | (9 << 8)
+        1 | ((params.wrap_r as u32) << 8)
             | ((self.wrap[1] as u32) << 12)
             | ((self.wrap[0] as u32) << 16)
             | (u32::from(!min_nearest || !mag_nearest) << 21)
@@ -119,6 +128,12 @@ pub struct Texture2D<'a> {
     pub format: Format,
     pub srgb: bool,
     pub mips: &'a [Surface],
+}
+
+#[derive(Clone, Copy)]
+enum Shape {
+    Array(u16),
+    Volume(u16),
 }
 
 impl Texture2D<'_> {
@@ -210,10 +225,69 @@ impl Texture2D<'_> {
         swizzle: [u8; 4],
         array_size: u16,
     ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        self.encode_shape(
+            gpu,
+            sampler,
+            params,
+            features,
+            swizzle,
+            Shape::Array(array_size),
+        )
+    }
+
+    /// A v7 volume uses one linear surface per mip, including every Z slice.
+    /// Surface stride is the padded byte size of a single slice.
+    pub fn encode_volume_with_features(
+        &self,
+        gpu: u64,
+        sampler: Sampler,
+        params: SamplerParams,
+        features: [u64; 4],
+        depth: u16,
+    ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        self.encode_shape(
+            gpu,
+            sampler,
+            params,
+            features,
+            params.swizzle,
+            Shape::Volume(depth),
+        )
+    }
+
+    fn encode_shape(
+        &self,
+        gpu: u64,
+        sampler: Sampler,
+        params: SamplerParams,
+        features: [u64; 4],
+        swizzle: [u8; 4],
+        shape: Shape,
+    ) -> Result<[u8; TEXTURE_BYTES], Error> {
+        let (dim, array_size, depth) = match shape {
+            Shape::Array(n) => (2, n, 1),
+            Shape::Volume(d) => {
+                if !(1..=2048).contains(&d) {
+                    return Err(Error::InvalidExtent);
+                }
+                if matches!(self.format, Format::Block(_) | Format::Z16 | Format::Z24X8)
+                    || self
+                        .mips
+                        .iter()
+                        .any(|s| !matches!(s.layout, Layout::Linear { .. }))
+                {
+                    return Err(Error::InvalidTarget);
+                }
+                (3, 1, u32::from(d))
+            }
+        };
         if swizzle.iter().any(|&c| c > 5) {
             return Err(Error::InvalidSampler);
         }
         params.validate()?;
+        if params.compare.is_some() && !matches!(self.format, Format::Z16 | Format::Z24X8) {
+            return Err(Error::InvalidSampler);
+        }
         let last = end(gpu, TEXTURE_BYTES as u64, 32)?;
         let [w, h] = self.size;
         if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
@@ -228,14 +302,14 @@ impl Texture2D<'_> {
             return Err(Error::InvalidTarget);
         }
         let level_count = self.mips.len() / layers;
-        if level_count > w.max(h).ilog2() as usize + 1 {
+        if level_count > w.max(h).max(depth).ilog2() as usize + 1 {
             return Err(Error::InvalidTarget);
         }
         let mut image = [0; TEXTURE_BYTES];
         let format = self.format.pixel_format(self.srgb, features)?;
         let [bw, bh] = self.format.dimensions();
         let tag = self.format.surface_tag();
-        word(&mut image, 0, 2 | (2 << 4) | (format << 10));
+        word(&mut image, 0, 2 | (dim << 4) | (format << 10));
         word(&mut image, 4, (w - 1) | ((h - 1) << 16));
         let max_level = level_count as u32 - 1;
         let mut layout = 0;
@@ -287,10 +361,11 @@ impl Texture2D<'_> {
             if row > i32::MAX as u32 || step > i32::MAX as u32 {
                 return Err(Error::InvalidStride);
             }
-            if u64::from(step) > level.bytes {
+            let span = u64::from(step) * u64::from((depth >> mip).max(1));
+            if span > level.bytes {
                 return Err(Error::InvalidAddress);
             }
-            let stop = end(level.gpu, u64::from(step), 64)?;
+            let stop = end(level.gpu, span, 64)?;
             if level.gpu < last && gpu < stop {
                 return Err(Error::Overlap);
             }
@@ -311,20 +386,34 @@ impl Texture2D<'_> {
         word(&mut image, 12, max_level << 24);
         double(&mut image, 16, gpu + 64);
         word(&mut image, 24, u32::from(array_size - 1));
+        word(&mut image, 28, depth - 1);
         word(&mut image, 32, sampler.first_word(params));
         // V7 Sampler: two unsigned 5.8 values, separated by the compare
         // function, followed by signed 8.8 bias. Round ties away from zero.
+        // The texture unit tests depth against the reference. Both GL and
+        // Vulkan specify the reverse operand order (Mesa pan_flip_compare_func).
+        let compare = match params.compare.unwrap_or(Compare::Never) {
+            Compare::Less => Compare::Greater,
+            Compare::Greater => Compare::Less,
+            Compare::LessEqual => Compare::GreaterEqual,
+            Compare::GreaterEqual => Compare::LessEqual,
+            other => other,
+        };
+        let mut lod_word = (compare as u32) << 13;
         if sampler.mip.is_some() {
             let lod = |v: f32| (v.clamp(0.0, max_level as f32) * 256.0).round() as u32;
-            word(
-                &mut image,
-                36,
-                lod(params.min_lod) | lod(params.max_lod) << 16,
-            );
+            lod_word |= lod(params.min_lod) | lod(params.max_lod) << 16;
         }
+        word(&mut image, 36, lod_word);
         let bias = (params.bias.clamp(-MAX_LOD_BIAS, MAX_LOD_BIAS) * 256.0).round() as i16;
-        word(&mut image, 40, u32::from(bias as u16));
-        if sampler.wrap.contains(&Wrap::Border) {
+        let aniso = params.max_anisotropy.clamp(1, 16);
+        let aniso_bits = if aniso > 1 {
+            (u32::from(aniso - 1) << 16) | (3 << 24)
+        } else {
+            0
+        };
+        word(&mut image, 40, u32::from(bias as u16) | aniso_bits);
+        if sampler.wrap.contains(&Wrap::Border) || params.wrap_r == Wrap::Border {
             // Linear and U-tiled textures use the hardware component order
             // in the format and an identity post-swizzle. The sampler takes
             // logical channels, even when the pixel bytes are stored BGRA.
@@ -340,7 +429,11 @@ impl Texture2D<'_> {
     }
 }
 
-/// Two 2D texture headers, one sampler and a single shared surface entry.
+/// Offset of the shared surface after two texture and two sampler descriptors.
+pub const ZS_SURFACE: usize = 128;
+
+/// Each VAR_TEX preload indexes texture and sampler together. The explicit
+/// sample path can still use sampler zero for both texture headers.
 /// The shader reads stencil as RGBA8.a and depth as Z24X8.r. These paired
 /// descriptors must point to a different allocation than the ZS target.
 pub fn depth_stencil_views(
@@ -355,8 +448,10 @@ pub fn depth_stencil_views(
         mips: &[snapshot],
     }
     .encode(gpu, Sampler::NEAREST)?;
-    out.copy_within(32..80, 64);
-    double(&mut out, 16, gpu + 96);
+    out.copy_within(64..80, ZS_SURFACE);
+    out.copy_within(32..64, 64);
+    out.copy_within(32..64, 96);
+    double(&mut out, 16, gpu + ZS_SURFACE as u64);
     out.copy_within(0..32, 32);
     // Z24X8_UNORM, default channel order, 2D. Only R is consumed.
     word(&mut out, 32, 0x22 | (77 << 22));

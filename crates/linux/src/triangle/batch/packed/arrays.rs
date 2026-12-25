@@ -20,14 +20,14 @@ pub struct TriangleArrays<'a> {
 }
 
 impl<'a> TriangleArrays<'a> {
-    pub(super) fn valid_shape(&self) -> bool {
+    pub(in crate::triangle::batch) fn valid_shape(&self) -> bool {
         let n = self.points.len();
         let min_tris = if super::super::strict_audit() { 2 } else { 1 };
         (min_tris..=MAX_MESH_PASS_TRIANGLES).contains(&n)
             && self.per_instance != 0
             && n.is_multiple_of(self.per_instance)
             && (self.extra.is_some() || self.per_instance == n)
-            && self.state == fixed(self.state)
+            && is_fixed(&self.state)
             && self.z.is_none_or(|z| z.len() == n)
             && self.uv.is_none_or(|uv| uv.len() == n)
             && self.colors.is_none_or(|c| c.len() == n)
@@ -87,6 +87,7 @@ impl<'a> Group<'_, 'a> {
             n.div_ceil(LIST_LIMIT)
         }
     }
+    #[inline]
     pub(super) fn head(self, index: usize, size: [u32; 2], stride: u32) -> Option<RasterDraw<'a>> {
         match self {
             Self::Rows(rows) => match rows.get(index)? {
@@ -267,6 +268,11 @@ pub struct PreparedLists<'a> {
 }
 
 impl<'a> PreparedLists<'a> {
+    #[cfg(test)]
+    pub(in crate::triangle::batch) fn into_parts(self) -> (Vec<RasterDraw<'a>>, Lists) {
+        (self.draws, self.lists)
+    }
+
     /// Prepare a cleared, single-sample RGBA8 pass. Only an admission
     /// decline returns None. A malformed array never submits a prefix.
     pub fn prepare(

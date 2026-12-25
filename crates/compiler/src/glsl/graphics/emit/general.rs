@@ -7,17 +7,21 @@
 //! `FloatToInt`, and direct encoding through `general::encode`.
 use super::*;
 use crate::Type;
+mod offset;
+mod spill;
+mod tiles;
 use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
         GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE,
-        GENERAL_LOOKUP_END, GENERAL_LOOP_OUT_BASE, GENERAL_UBO_TAG, GENERAL_VARYING_BASE,
-        GENERAL_VERTEX_ID, GeneralUniform, MAX_GENERAL_FS_VARYINGS, MAX_GENERAL_LOOKUPS,
-        MAX_GENERAL_LOOPS, MAX_LOOP_LANES,
+        GENERAL_LOOKUP_END, GENERAL_LOOP_OUT_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
+        GENERAL_VARYING_BASE, GENERAL_VERTEX_ID, GeneralUniform, MAX_GENERAL_FS_VARYINGS,
+        MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_LOOP_LANES,
     },
     lookups,
 };
 use g31_bifrost::isa::schedule::general as sched;
+pub use tiles::TilePosition;
 
 /// 28 work registers (`r0..r15`, `r48..r59`); `r60` is reserved for `ATEST`.
 const POOL: [u8; 28] = [
@@ -30,6 +34,14 @@ const POOL_60: [u8; 60] = [
     0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
     26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
     50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+];
+
+/// 63 work registers (`r0..r59`, `r61..r63`) for Bifrost v7 64-register fragment shaders
+/// (`r60` stays reserved for `ATEST`/`BLEND` coverage).
+const POOL_63: [u8; 63] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 61, 62, 63,
 ];
 
 /// Valid `dst_base` starting registers for 4-register async loads (`AttributeInto`,
@@ -141,18 +153,19 @@ struct GenEmitter<'a> {
     /// For FS: declared varying index -> (hardware varying slot 0..3, lane offset 0..4).
     var_loc: Vec<Option<(u8, u8)>>,
     /// For FS: whether hardware varying slot `s` is flat-interpolated.
-    var_slot_flat: [bool; 3],
+    var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
     /// For FS: lookup index -> compacted sampler unit (0..4).
     lookup_unit: Vec<Option<u8>>,
     live_nodes: Vec<bool>,
     rem_uses: Vec<u32>,
     node_reg: Vec<Option<u8>>,
     owner: [Option<usize>; 64],
+    spills: Option<spill::Spills>,
     reserved_mask: u64,
     /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
     frag_coord_y_slot: Option<u8>,
     attr_done: [bool; 8],
-    var_done: [bool; 3],
+    var_done: [bool; MAX_GENERAL_FS_VARYINGS],
     lookup_done: [bool; MAX_GENERAL_LOOKUPS],
     /// Dead-lane register bits for in-flight texture lookups (cleared when any
     /// live lane of lookup `k` is materialized, avoiding WAW scoreboard stalls).
@@ -161,11 +174,29 @@ struct GenEmitter<'a> {
     next_label: u16,
     in_loop: bool,
     point_coord_loaded: bool,
+    tile_loaded: bool,
+    any_tile_load: bool,
     tex_skip_mask: u32,
     quad_hint: Option<u8>,
     wide_regs: bool,
+    compact_alu: bool,
     r03_lits: [Option<u32>; 4],
     mrt_reused_lit: bool,
+    /// Single-register cached `mat4` (`stride_words == 16`) base addresses
+    /// `((u_idx, idx_node, array_len), base_reg, remaining_cols, remaining_lanes)`
+    /// so narrow skinning shaders share `ClampIndex + Shl + ubuf_lo` across columns
+    /// without needing to hold all 12–16 matrix lanes simultaneously.
+    mat_base_cache: Vec<MatBaseEntry>,
+}
+
+#[derive(Clone, Copy)]
+struct MatBaseEntry {
+    u_idx: u16,
+    idx_node: usize,
+    array_len: u16,
+    reg: u8,
+    rem_cols: u8,
+    rem_lanes: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -177,7 +208,15 @@ struct PackedVarying {
 impl<'a> GenEmitter<'a> {
     #[inline]
     fn pool(&self) -> &'static [u8] {
-        if self.wide_regs { &POOL_60 } else { &POOL }
+        if self.wide_regs {
+            if self.shader.stage == Stage::Fragment {
+                &POOL_63
+            } else {
+                &POOL_60
+            }
+        } else {
+            &POOL
+        }
     }
 
     #[inline]
@@ -211,7 +250,7 @@ impl<'a> GenEmitter<'a> {
             Op::Literal { dst, bits } if dst < 4 => {
                 self.r03_lits[usize::from(dst)] = Some(bits);
             }
-            Op::Blend | Op::BlendTarget(_) | Op::BlendTargetF16(_) => {
+            Op::Blend | Op::BlendTarget(_) | Op::BlendTargetDual(_) | Op::BlendTargetF16(_) => {
                 if !self.shader.fixed_function_mrt {
                     self.r03_lits = [None; 4];
                 }
@@ -239,6 +278,9 @@ impl<'a> GenEmitter<'a> {
             | Op::NegativeProduct { dst, .. }
             | Op::FmaPair { dst, .. }
             | Op::FMulV2F16Push { dst, .. }
+            | Op::FMulV2F16PushSwz { dst, .. }
+            | Op::FmaV2F16Push { dst, .. }
+            | Op::FMulV2F16 { dst, .. }
             | Op::FAddV2F16 { dst, .. }
             | Op::FmaV2F16Literals { dst, .. } => {
                 if dst < 4 {
@@ -248,7 +290,8 @@ impl<'a> GenEmitter<'a> {
             Op::AttributeInto { dst_base, .. }
             | Op::InterpolateInto { dst_base, .. }
             | Op::Sample2DInto { dst_base, .. }
-            | Op::Texc { dst_base, .. } => {
+            | Op::Texc { dst_base, .. }
+            | Op::LoadTile { dst_base, .. } => {
                 for k in 0..4u8 {
                     let r = dst_base.saturating_add(k);
                     if r < 4 {
@@ -306,9 +349,11 @@ impl<'a> GenEmitter<'a> {
         }
         let mut vals = Vec::with_capacity(nodes.len());
         for &n in nodes {
-            let v = match self.shader.nodes[n] {
+            let expr = self.shader.nodes[n];
+            let v = match expr {
                 Expr::Literal(_, bits) => SrcVal::Lit(bits),
                 Expr::Input(_, slot @ 4..=59) => SrcVal::Push(self.push_map[usize::from(slot - 4)]),
+                _ if let Some(slot) = self.promoted_push_slot(expr) => SrcVal::Push(slot),
                 _ => {
                     let r = self.node_reg[n]
                         .ok_or(error(line, "branch/loop value missing register"))?;
@@ -364,7 +409,16 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
+    fn flush_mat_base_cache(&mut self) {
+        while let Some(ent) = self.mat_base_cache.pop() {
+            self.free_temp(ent.reg);
+            self.rem_uses[ent.idx_node] =
+                self.rem_uses[ent.idx_node].saturating_add(u32::from(ent.rem_lanes));
+        }
+    }
+
     fn emit_loop(&mut self, lid: usize) -> Result<()> {
+        self.flush_mat_base_cache();
         self.loop_done[lid] = true;
         let lp = &self.shader.general_loops[lid];
         let line = lp.line;
@@ -711,7 +765,9 @@ impl<'a> GenEmitter<'a> {
                     let snap_rem_uses = self.rem_uses.clone();
                     let snap_lookup_done = self.lookup_done;
                     let snap_var_done = self.var_done;
+                    let snap_attr_done = self.attr_done;
                     let snap_point_coord = self.point_coord_loaded;
+                    let snap_tile_loaded = self.tile_loaded;
                     let snap_reserved = self.reserved_mask;
 
                     self.reserved_mask |= live_after_mask;
@@ -730,7 +786,9 @@ impl<'a> GenEmitter<'a> {
                     self.rem_uses = snap_rem_uses;
                     self.lookup_done = snap_lookup_done;
                     self.var_done = snap_var_done;
+                    self.attr_done = snap_attr_done;
                     self.point_coord_loaded = snap_point_coord;
+                    self.tile_loaded = snap_tile_loaded;
                     self.reserved_mask = snap_reserved | live_after_mask;
                     self.emit(Op::Label(l_else))?;
                     self.emit_branch_target(
@@ -927,6 +985,110 @@ impl<'a> GenEmitter<'a> {
                 }
             }
         }
+        // In vertex shaders (outside loops), lower heavy single-sided `FSelect`
+        // groups (one arm <= 3 exclusive ops, the other >= 18 exclusive ALU ops,
+        // e.g. optional grass sway or per-vertex lamp lighting) to `BRANCHZ` so
+        // untaken warps skip the heavy body completely in both IDVS stages.
+        if pivot.is_none()
+            && self.shader.stage == Stage::Vertex
+            && !self.in_loop
+            && !self.wide_regs
+            && self.shader.fast_opt
+        {
+            let mut seen_vs_conds: Vec<usize> = Vec::new();
+            for i in 0..n {
+                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    continue;
+                }
+                let Expr::FSelect { cond, .. } = self.shader.nodes[i] else {
+                    continue;
+                };
+                if seen_vs_conds.contains(&cond) {
+                    continue;
+                }
+                seen_vs_conds.push(cond);
+                let mut g = Vec::new();
+                let mut total_stage_selects = 0usize;
+                for j in 0..n {
+                    if self.live_nodes[j]
+                        && self.node_reg[j].is_none()
+                        && self.rem_uses[j] > 0
+                        && matches!(self.shader.nodes[j], Expr::FSelect { cond: c, .. } if c == cond)
+                    {
+                        total_stage_selects += 1;
+                        if need[j] {
+                            g.push(j);
+                        }
+                    }
+                }
+                // Only split when the current phase covers every live select on `cond`
+                // (avoiding duplicating a shared heavy arm across separate VS output phases).
+                if g.is_empty() || g.len() > 4 || g.len() != total_stage_selects {
+                    continue;
+                }
+                let mut in_g = vec![false; n];
+                for &id in &g {
+                    in_g[id] = true;
+                }
+                let mut ry = vec![false; n];
+                let mut rn = vec![false; n];
+                for &id in &g {
+                    if let Expr::FSelect { yes, no, .. } = self.shader.nodes[id] {
+                        ry[yes] = true;
+                        rn[no] = true;
+                    }
+                }
+                for r in [&mut ry, &mut rn] {
+                    for k in (0..n).rev() {
+                        if r[k] && self.node_reg[k].is_none() {
+                            for s in self.shader.nodes[k].sources() {
+                                if self.node_reg[s].is_none() {
+                                    r[s] = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                // Do not split if `cond` itself depends on an arm (impossible in SSA)
+                // or if another unmaterialized `FSelect` sits inside the heavy arm
+                // before it has had a chance to split? No, forward order handles inner first.
+                let mut out_need = vec![false; n];
+                if cond < n && self.node_reg[cond].is_none() {
+                    out_need[cond] = true;
+                }
+                for &t in targets {
+                    if t < n && !in_g[t] && self.node_reg[t].is_none() {
+                        out_need[t] = true;
+                    }
+                }
+                for k in (0..n).rev() {
+                    if out_need[k] && self.node_reg[k].is_none() {
+                        for s in self.shader.nodes[k].sources() {
+                            if !in_g[s] && self.node_reg[s].is_none() {
+                                out_need[s] = true;
+                            }
+                        }
+                    }
+                }
+                let count_excl = |a: &[bool], b: &[bool]| -> usize {
+                    (0..n)
+                        .filter(|&k| {
+                            a[k] && !b[k]
+                                && !out_need[k]
+                                && self.node_reg[k].is_none()
+                                && !self.is_remat(self.shader.nodes[k])
+                                && !matches!(self.shader.nodes[k], Expr::Input(..))
+                        })
+                        .count()
+                };
+                let cy = count_excl(&ry, &rn);
+                let cn = count_excl(&rn, &ry);
+                if (cy >= 18 && cn <= 3) || (cn >= 18 && cy <= 3) {
+                    pivot = Some((g[0], cond, false));
+                    break;
+                }
+            }
+        }
         // Inside loops, also short-circuit `FSelect` with one cheap side (<= 2 ops)
         // and one heavy exclusive ALU side (>= 6 ops, e.g. `c_mid && (i % 3 == cell_mod3)`).
         if pivot.is_none() && self.in_loop {
@@ -994,6 +1156,7 @@ impl<'a> GenEmitter<'a> {
         let Some((_, cond, is_tex_pivot)) = pivot else {
             return Ok(false);
         };
+        self.flush_mat_base_cache();
 
         let mut group = Vec::new();
         for i in 0..n {
@@ -1108,8 +1271,10 @@ impl<'a> GenEmitter<'a> {
         }
         let mut hoist = Vec::new();
         for i in 0..n {
-            if reach_y[i]
-                && reach_n[i]
+            let shared_arms = reach_y[i] && reach_n[i];
+            let shared_vs_out =
+                self.shader.stage == Stage::Vertex && (reach_y[i] || reach_n[i]) && outside_need[i];
+            if (shared_arms || shared_vs_out)
                 && lks[i] == 0
                 && self.node_reg[i].is_none()
                 && !self.is_remat(self.shader.nodes[i])
@@ -1143,6 +1308,7 @@ impl<'a> GenEmitter<'a> {
             if let Some(u) = self.owner[usize::from(r)]
                 && (u == TEMP_SENTINEL
                     || outside_need[u]
+                    || (self.shader.stage == Stage::Vertex && self.rem_uses[u] > 0)
                     || (self.reserved_mask & (1u64 << r)) != 0)
             {
                 live_after_mask |= 1u64 << r;
@@ -1164,10 +1330,12 @@ impl<'a> GenEmitter<'a> {
 
         let pre_owner = self.owner;
         let pre_node_reg = self.node_reg.clone();
+        let pre_rem_uses = (self.shader.stage == Stage::Vertex).then(|| self.rem_uses.clone());
         let pre_reserved = self.reserved_mask;
         let pre_var_done = self.var_done;
         let pre_attr_done = self.attr_done;
         let pre_point_coord = self.point_coord_loaded;
+        let pre_tile_loaded = self.tile_loaded;
         let pre_lookup_done = self.lookup_done;
         let pre_pending_dead = self.pending_tex_dead;
         let l_join = self.alloc_label();
@@ -1176,9 +1344,13 @@ impl<'a> GenEmitter<'a> {
         self.emit(Op::Label(l_join))?;
 
         self.reserved_mask = pre_reserved;
+        if let Some(rem) = pre_rem_uses {
+            self.rem_uses = rem;
+        }
         self.var_done = pre_var_done;
         self.attr_done = pre_attr_done;
         self.point_coord_loaded = pre_point_coord;
+        self.tile_loaded = pre_tile_loaded;
         self.lookup_done = pre_lookup_done;
         self.pending_tex_dead = pre_pending_dead;
         self.owner = [None; 64];
@@ -1190,6 +1362,20 @@ impl<'a> GenEmitter<'a> {
                 self.owner[usize::from(r)] = Some(u);
                 if u != TEMP_SENTINEL {
                     self.node_reg[u] = pre_node_reg[u];
+                }
+            }
+        }
+        if self.shader.stage == Stage::Vertex {
+            for (idx, &node) in self.shader.nodes.iter().enumerate() {
+                if self.rem_uses[idx] > 0
+                    && self.node_reg[idx].is_none()
+                    && let Expr::Input(_, slot) = node
+                    && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+                {
+                    let a = usize::from(slot - ATTRIBUTE_BASE) / 4;
+                    if a < self.attr_done.len() {
+                        self.attr_done[a] = false;
+                    }
                 }
             }
         }
@@ -1205,6 +1391,13 @@ impl<'a> GenEmitter<'a> {
     }
 
     fn alloc_reg(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
+        if let Some(r) = self.free_reg(avoid_mask) {
+            return Ok(r);
+        }
+        self.spill_reg(avoid_mask, line)
+    }
+
+    fn free_reg(&self, avoid_mask: u64) -> Option<u8> {
         let avoid = avoid_mask | self.reserved_mask;
         let dead = self.pending_dead_mask();
         // Prefer high registers (r48..r59) then r7..r15 then r0..r6 so r0..r6 stay
@@ -1225,34 +1418,26 @@ impl<'a> GenEmitter<'a> {
                     && (strict & (1u64 << r)) == 0
                     && quad_partial(r)
                 {
-                    return Ok(r);
+                    return Some(r);
                 }
             }
             for &r in self.pool().iter().rev() {
                 if self.owner[usize::from(r)].is_none() && (strict & (1u64 << r)) == 0 {
-                    return Ok(r);
+                    return Some(r);
                 }
             }
         }
         for &r in self.pool().iter().rev() {
             if self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0 && quad_partial(r)
             {
-                return Ok(r);
+                return Some(r);
             }
         }
-        for &r in self.pool().iter().rev() {
-            if self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0 {
-                return Ok(r);
-            }
-        }
-        Err(error(
-            line,
-            if self.wide_regs {
-                "register pressure exceeds 60-register general limit"
-            } else {
-                "register pressure exceeds 28-register general limit"
-            },
-        ))
+        self.pool()
+            .iter()
+            .rev()
+            .copied()
+            .find(|&r| self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0)
     }
 
     fn alloc_temp(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
@@ -1286,6 +1471,9 @@ impl<'a> GenEmitter<'a> {
             self.rem_uses[node] -= 1;
             if self.rem_uses[node] == 0 {
                 self.free_node(node);
+                if let Some(spills) = &mut self.spills {
+                    spills.release(node);
+                }
             }
         }
     }
@@ -1400,9 +1588,9 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
-    fn emit_varying_slot(&mut self, hw_slot: u8, pinned: u64, line: usize) -> Result<()> {
+    // Map the same active lanes for an explicit LD_VAR or a renderer preload.
+    fn bind_varying_slot(&mut self, hw_slot: u8, dst_base: u8) -> u8 {
         self.var_done[usize::from(hw_slot)] = true;
-        let flat = self.var_slot_flat[usize::from(hw_slot)];
         let mut lanes = [None; 4];
         for (i, &expr) in self.shader.nodes.iter().enumerate() {
             if self.live_nodes[i]
@@ -1422,6 +1610,78 @@ impl<'a> GenEmitter<'a> {
                 }
             }
         }
+        let mut components = 0;
+        for (lane, node) in lanes.into_iter().enumerate() {
+            if let Some(n) = node {
+                self.bind_node(n, dst_base + lane as u8);
+                components = lane as u8 + 1;
+            }
+        }
+        components
+    }
+
+    // On v7 the second RSD message supplies r4..r7 independently of the
+    // first varying in r0..r3. VAR_TEX consumes the first two smooth lanes
+    // of its hardware slot, with the same implicit LOD and FP32 result as
+    // TEXS_2D. Otherwise preload the next smooth varying directly.
+    fn preload_second(&mut self) -> Result<u16> {
+        use g31_bifrost::raster::FragmentConfig;
+        if self.wide_regs || !self.shader.fast_opt {
+            return Ok(0);
+        }
+        if let [lk] = self.shader.lookups.as_slice() {
+            if self.tex_skip_mask != 1
+                || self.lookup_unit[0] != Some(0)
+                || !matches!(
+                    lk.kind,
+                    lookups::LookupKind::Sample2D | lookups::LookupKind::Bias { .. }
+                )
+            {
+                return Ok(0);
+            }
+            let [u, v] = lk.uv;
+            if lk.kind == lookups::LookupKind::Sample2D
+                && let Expr::Input(Type::F32, x) = self.shader.nodes[u]
+                && (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&x)
+                && (x - GENERAL_VARYING_BASE).is_multiple_of(4)
+                && self.shader.nodes[v] == Expr::Input(Type::F32, x + 1)
+                && self.rem_uses[u] == 1
+                && self.rem_uses[v] == 1
+                && let Some((slot, 0)) = self.var_loc[usize::from(x - GENERAL_VARYING_BASE) / 4]
+                && slot != 0
+                && !self.var_slot_flat[usize::from(slot)]
+            {
+                self.lookup_done[0] = true;
+                self.dec_use(u);
+                self.dec_use(v);
+                self.bind_lookup_lanes(0, 4);
+                self.pending_tex_dead[0] = 0;
+                // Start a remaining color interpolation before the first ALU
+                // operation that reads one of the preloaded results.
+                if slot > 1 && !self.var_slot_flat[1] {
+                    self.emit_varying_slot(1, 0, 1)?;
+                }
+                return Ok(FragmentConfig::var_tex(slot, 0, false, true, false));
+            }
+            // When slot 0 already supplies both coordinates, TEX can issue in
+            // the first clause and the other LD_VAR can run while it is pending.
+            if self.node_reg[u].is_some() && self.node_reg[v].is_some() {
+                return Ok(0);
+            }
+        } else if !self.shader.lookups.is_empty() {
+            return Ok(0);
+        }
+        if !self.var_slot_flat[1] && self.var_loc.iter().flatten().any(|&(s, _)| s == 1) {
+            let components = self.bind_varying_slot(1, 4);
+            if components > 0 {
+                return Ok(FragmentConfig::ld_var(1, false, components));
+            }
+        }
+        Ok(0)
+    }
+
+    fn emit_varying_slot(&mut self, hw_slot: u8, pinned: u64, line: usize) -> Result<()> {
+        let flat = self.var_slot_flat[usize::from(hw_slot)];
         let dst_base = if hw_slot == 0
             && !flat
             && self.ops.is_empty()
@@ -1437,11 +1697,7 @@ impl<'a> GenEmitter<'a> {
             dst_base,
             flat,
         })?;
-        for (l, node_opt) in lanes.into_iter().enumerate() {
-            if let Some(n) = node_opt {
-                self.bind_node(n, dst_base + l as u8);
-            }
-        }
+        self.bind_varying_slot(hw_slot, dst_base);
         Ok(())
     }
 
@@ -1467,8 +1723,124 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
-    /// Evaluate all not-yet-computed SSA nodes reachable from `targets` in
-    /// ascending SSA order to minimize register live-range overlap.
+    fn emit_tile_load(&mut self, pinned: u64, line: usize) -> Result<()> {
+        self.tile_loaded = true;
+        self.any_tile_load = true;
+        let mut lanes = [None; 4];
+        for (i, &expr) in self.shader.nodes.iter().enumerate() {
+            if self.live_nodes[i]
+                && self.rem_uses[i] > 0
+                && let Expr::Input(_, slot) = expr
+                && (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot)
+            {
+                lanes[usize::from(slot - GENERAL_TILE_BASE)] = Some(i);
+            }
+        }
+        let dst_base = self.alloc_quad(pinned, line)?;
+        let qmask = 0xfu64 << dst_base;
+        let pixel = self.alloc_temp(pinned | qmask, line)?;
+        let mask = self.alloc_temp(pinned | qmask | (1u64 << pixel), line)?;
+        let cov = self.alloc_temp(pinned | qmask | (1u64 << pixel) | (1u64 << mask), line)?;
+        self.emit(Op::Literal {
+            dst: pixel,
+            bits: 0xff00_0000,
+        })?;
+        self.emit(Op::Literal {
+            dst: mask,
+            bits: 31,
+        })?;
+        self.emit(Op::Arithmetic {
+            dst: cov,
+            op: Alu::Bitwise {
+                left: 60,
+                right: mask,
+                op: g31_bifrost::isa::Bitwise::And,
+            },
+        })?;
+        self.free_temp(mask);
+        self.emit(Op::LoadTile {
+            dst_base,
+            pixel,
+            cov,
+        })?;
+        self.free_temp(cov);
+        self.free_temp(pixel);
+        for (l, node_opt) in lanes.into_iter().enumerate() {
+            if let Some(n) = node_opt {
+                self.bind_node(n, dst_base + l as u8);
+            }
+        }
+        Ok(())
+    }
+
+    /// Build a second topological order for straight-line fragment arithmetic
+    /// when source order exhausted the narrow registers. Finish independent
+    /// expression chains before starting more of them. Inputs stay lazy and
+    /// repeated operands (e.g. x*x) contribute a single dependency.
+    fn compact_alu_order(&self, need: &[bool]) -> Vec<usize> {
+        let nodes = &self.shader.nodes;
+        let pending = |i: usize| {
+            need[i]
+                && self.node_reg[i].is_none()
+                && self.rem_uses[i] != 0
+                && !matches!(
+                    nodes[i],
+                    Expr::Input(..) | Expr::Literal(..) | Expr::UniformLoad { .. }
+                )
+        };
+        let mut users = vec![Vec::new(); nodes.len()];
+        let mut waiting = vec![0u8; nodes.len()];
+        let mut operands = vec![0u8; nodes.len()];
+        let mut ready = Vec::new();
+        for (i, &expr) in nodes.iter().enumerate() {
+            if !pending(i) {
+                continue;
+            }
+            let mut seen = [usize::MAX; 3];
+            for s in expr.sources() {
+                if seen.contains(&s) || self.is_remat(nodes[s]) {
+                    continue;
+                }
+                seen[usize::from(operands[i])] = s;
+                operands[i] += 1;
+                if pending(s) {
+                    users[s].push(i);
+                    waiting[i] += 1;
+                }
+            }
+            if waiting[i] == 0 {
+                ready.push(i);
+            }
+        }
+        let mut order = Vec::with_capacity(nodes.len());
+        // Prefer instructions that immediately unblock a consumer, breaking
+        // ties by the number of register inputs they can retire and then by
+        // later SSA position (closer to the outputs). Keep the search bounded.
+        const SEARCH_LIMIT: usize = 64;
+        while !ready.is_empty() {
+            let candidates = ready.iter().enumerate().rev().take(SEARCH_LIMIT);
+            let priority = |&(_, &id): &(usize, &usize)| {
+                let unblocks = users[id]
+                    .iter()
+                    .take(SEARCH_LIMIT)
+                    .filter(|&&u| waiting[u] == 1)
+                    .count();
+                (unblocks, operands[id], id)
+            };
+            let (pick, _) = candidates.max_by_key(priority).unwrap();
+            let i = ready.swap_remove(pick);
+            order.push(i);
+            for &u in &users[i] {
+                waiting[u] -= 1;
+                if waiting[u] == 0 {
+                    ready.push(u);
+                }
+            }
+        }
+        order
+    }
+
+    /// Evaluate all not-yet-computed SSA nodes reachable from `targets`.
     fn eval_phase(&mut self, targets: &[usize]) -> Result<()> {
         let n = self.shader.nodes.len();
         'restart: loop {
@@ -1554,6 +1926,7 @@ impl<'a> GenEmitter<'a> {
                 });
             if ((self.shader.stage == Stage::Fragment
                 && (need_lookup.iter().any(|&b| b) || has_dyn_uload))
+                || (self.shader.stage == Stage::Vertex && self.shader.fast_opt)
                 || self.in_loop)
                 && self.try_emit_branching_selects(targets, &need)?
             {
@@ -1597,10 +1970,10 @@ impl<'a> GenEmitter<'a> {
                                      dep_lookup: &[bool],
                                      start_k: usize|
              -> Result<()> {
-                // When a phase has >= 4 independent `Sample2D` lookups spanning >= 2
-                // distinct sampler units, issue them in same-unit waves of at most 2
-                // (reducing the first pair before issuing the second) to avoid L1
-                // texture cache thrashing across units on Mali-G31.
+                // Keep independent lookups together by sampler to preserve texture
+                // cache locality. In narrow mode allow up to four same-unit
+                // results in flight. Keep the smaller wave for the wide-register
+                // fallback to limit pressure on hard-to-allocate shaders.
                 let mut total_indep = 0usize;
                 let mut unit_mask = 0u32;
                 for (k, &want) in need_lookup.iter().enumerate() {
@@ -1617,8 +1990,34 @@ impl<'a> GenEmitter<'a> {
                         }
                     }
                 }
+                // TEXC also carries a Z coordinate, layer or reference value.
+                // Issue a wave only if every source is independent. Keep the
+                // wide-register fallback lazy if the extra results do not fit.
+                let staged = !this.in_loop
+                    && !this.wide_regs
+                    && total_indep == 0
+                    && need_lookup.iter().enumerate().all(|(k, &want)| {
+                        if !want {
+                            return true;
+                        }
+                        let lk = this.shader.lookups[k];
+                        let mut independent = matches!(
+                            lk.kind,
+                            lookups::LookupKind::Volume { .. }
+                                | lookups::LookupKind::Shadow { .. }
+                                | lookups::LookupKind::Array { .. }
+                        );
+                        lk.for_each_source(|s| independent &= !dep_lookup[s]);
+                        independent
+                    });
                 let split_by_unit = total_indep >= 4 && unit_mask.count_ones() >= 2;
-                let wave_cap = if split_by_unit { 2 } else { 5 };
+                let wave_cap = if (split_by_unit && !this.wide_regs) || staged {
+                    4
+                } else if split_by_unit {
+                    2
+                } else {
+                    5
+                };
                 let mut batch = [0usize; 5];
                 let mut batch_len = 0usize;
                 let mut first_unit: Option<u8> = None;
@@ -1626,7 +2025,8 @@ impl<'a> GenEmitter<'a> {
                     if want
                         && !this.lookup_done[k]
                         && batch_len < wave_cap
-                        && matches!(this.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
+                        && (staged
+                            || matches!(this.shader.lookups[k].kind, lookups::LookupKind::Sample2D))
                         && !dep_lookup[this.shader.lookups[k].uv[0]]
                         && !dep_lookup[this.shader.lookups[k].uv[1]]
                     {
@@ -1642,24 +2042,21 @@ impl<'a> GenEmitter<'a> {
                         batch_len += 1;
                     }
                 }
-                if batch_len < 2 {
+                // On 2-tap-per-unit multi-unit waves (e.g. 2+2 trilinear sampling
+                // across two large textures), serialize one lookup per wave so only
+                // one texture's 16x16 tile footprint occupies Mali-G31's 16 KB L1
+                // texture cache at a time across concurrent warps.
+                if batch_len < 2 || (split_by_unit && batch_len == 2) {
                     return Ok(());
                 }
-                // Evaluate each lookup's UV subexpressions and issue it immediately
-                // so each UV calculation fuses into its own TEXS_2D clause.
                 let n = this.shader.nodes.len();
-                for &k in &batch[..batch_len] {
-                    if this.lookup_done[k] {
-                        continue;
-                    }
-                    let [u, v] = this.shader.lookups[k].uv;
+                let materialize_sources = |this: &mut Self, k: usize| -> Result<()> {
                     let mut one_need = vec![false; n];
-                    if this.node_reg[u].is_none() && this.rem_uses[u] > 0 {
-                        one_need[u] = true;
-                    }
-                    if this.node_reg[v].is_none() && this.rem_uses[v] > 0 {
-                        one_need[v] = true;
-                    }
+                    this.shader.lookups[k].for_each_source(|src| {
+                        if this.node_reg[src].is_none() && this.rem_uses[src] > 0 {
+                            one_need[src] = true;
+                        }
+                    });
                     for i in (0..n).rev() {
                         if one_need[i] && this.node_reg[i].is_none() {
                             for s in this.shader.nodes[i].sources() {
@@ -1684,7 +2081,24 @@ impl<'a> GenEmitter<'a> {
                             this.free_temp(r);
                         }
                     }
-                    this.emit_lookup(k, 0)?;
+                    Ok(())
+                };
+                // For 4-tap-per-unit waves (e.g. 4+4 `tex_compressed`), keep
+                // paired coordinate materialization (`chunks(2)`) so integer/UV
+                // arithmetic dual-issues.
+                let paired = split_by_unit && !this.wide_regs && batch_len > 2;
+                for group in batch[..batch_len].chunks(if paired { 2 } else { 1 }) {
+                    for &k in group {
+                        if this.lookup_done[k] {
+                            continue;
+                        }
+                        materialize_sources(this, k)?;
+                    }
+                    for &k in group {
+                        if !this.lookup_done[k] {
+                            this.emit_lookup(k, 0)?;
+                        }
+                    }
                 }
                 Ok(())
             };
@@ -1702,6 +2116,20 @@ impl<'a> GenEmitter<'a> {
                     }
                 }
                 preissue_tex_wave(self, &need_lookup, &dep_lookup, 0)?;
+            } else if self.shader.stage == Stage::Fragment
+                && !self.in_loop
+                && !self.wide_regs
+                && let Some(k) = need_lookup.iter().position(|&want| want)
+                && matches!(self.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
+                && self.shader.lookups[k].uv.iter().all(|&id| {
+                    matches!(self.shader.nodes[id], Expr::Input(_, slot)
+                        if (GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&slot))
+                })
+            {
+                // A lone sample with direct varying coordinates can run alongside
+                // independent shading math. Leave computed UVs and the high-pressure
+                // fallback on the original lazy path.
+                self.emit_lookup(k, 0)?;
             }
             // Mark pure condition nodes used solely as `FSelect.cond` so long
             // `if/else if` ladders materialize each condition right before its
@@ -1837,92 +2265,132 @@ impl<'a> GenEmitter<'a> {
                     });
                 }
             }
-            for i in 0..n {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
-                    continue;
-                }
-                let e = self.shader.nodes[i];
-                if self.is_remat(e)
-                    || matches!(
-                        e,
-                        Expr::Input(..) | Expr::UniformLoad { .. } | Expr::FCompare(..)
-                    )
-                    || (has_select_cond_use[i] && only_select_cond[i])
-                    || uload_only[i]
-                    || uv_only[i]
-                {
-                    // Keep inputs, uniform-buffer loads, and select conditions lazy
-                    // until their first consumer so they do not pin registers across
-                    // the entire shader.
-                    continue;
-                }
-                if !dep_lookup.is_empty() {
-                    let mut next_k = None;
-                    for s in e.sources() {
-                        if let Expr::Input(_, slot) = self.shader.nodes[s]
-                            && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                        {
-                            let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                            if !self.lookup_done[k] && next_k.is_none_or(|cur| k < cur) {
-                                next_k = Some(k);
-                            }
-                        }
+            // Defer `LD_TILE`-dependent nodes until after all independent ALU and
+            // texture work so the Bifrost `slot 7` (`ELDEST_COLOUR`) color-lock
+            // critical section only spans the final blend math.
+            let mut dep_tile = vec![false; n];
+            let mut any_tile = false;
+            if self.shader.stage == Stage::Fragment && !self.tile_loaded {
+                for (i, &e) in self.shader.nodes.iter().enumerate() {
+                    if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                        continue;
                     }
-                    if let Some(k) = next_k {
-                        preissue_tex_wave(self, &need_lookup, &dep_lookup, k)?;
+                    if matches!(e, Expr::Input(_, slot) if (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot))
+                        || e.sources().any(|s| dep_tile[s])
+                    {
+                        dep_tile[i] = true;
+                        any_tile = true;
                     }
                 }
-                let (r, is_temp) = self.materialize(i, 0)?;
-                if is_temp {
-                    self.free_temp(r);
+            }
+            let passes: &[bool] = if any_tile { &[false, true] } else { &[false] };
+            let order = (self.compact_alu
+                && !any_tile
+                && self.next_label == 0
+                && need_lookup
+                    .iter()
+                    .enumerate()
+                    .all(|(k, &want)| !want || self.lookup_done[k]))
+            .then(|| {
+                if self.wide_regs {
+                    self.spill_order(&need)
+                } else {
+                    self.compact_alu_order(&need)
                 }
-                if !dep_lookup.is_empty() {
-                    let dead = self.pending_dead_mask();
-                    let has_free_quad = self
-                        .quad_bases()
-                        .iter()
-                        .take(self.aligned_quad_count())
-                        .any(|&b| {
-                            let qm = 0xfu64 << b;
-                            (qm & (self.reserved_mask | dead)) == 0
-                                && (0..4).all(|off| self.owner[usize::from(b + off)].is_none())
-                        });
-                    let multi_unit_4 = {
-                        let mut cnt = 0usize;
-                        let mut um = 0u32;
-                        for (k, &want) in need_lookup.iter().enumerate() {
-                            if want
-                                && matches!(
-                                    self.shader.lookups[k].kind,
-                                    lookups::LookupKind::Sample2D
-                                )
-                                && !dep_lookup[self.shader.lookups[k].uv[0]]
-                                && !dep_lookup[self.shader.lookups[k].uv[1]]
+            });
+            for &tile_pass in passes {
+                for pos in 0..order.as_ref().map_or(n, Vec::len) {
+                    let i = order.as_ref().map_or(pos, |ids| ids[pos]);
+                    if !need[i]
+                        || self.node_reg[i].is_some()
+                        || self.rem_uses[i] == 0
+                        || dep_tile[i] != tile_pass
+                    {
+                        continue;
+                    }
+                    let e = self.shader.nodes[i];
+                    if self.is_remat(e)
+                        || matches!(
+                            e,
+                            Expr::Input(..) | Expr::UniformLoad { .. } | Expr::FCompare(..)
+                        )
+                        || (has_select_cond_use[i] && only_select_cond[i])
+                        || uload_only[i]
+                        || uv_only[i]
+                    {
+                        // Keep inputs, uniform-buffer loads, and select conditions lazy
+                        // until their first consumer so they do not pin registers across
+                        // the entire shader.
+                        continue;
+                    }
+                    if !dep_lookup.is_empty() {
+                        let mut next_k = None;
+                        for s in e.sources() {
+                            if let Expr::Input(_, slot) = self.shader.nodes[s]
+                                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
                             {
-                                cnt += 1;
-                                if let Some(u) = self.lookup_unit[k]
-                                    && u < 32
-                                {
-                                    um |= 1u32 << u;
+                                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                                if !self.lookup_done[k] && next_k.is_none_or(|cur| k < cur) {
+                                    next_k = Some(k);
                                 }
                             }
                         }
-                        cnt >= 4 && um.count_ones() >= 2
-                    };
-                    if has_free_quad
-                        && !multi_unit_4
-                        && let Some((next_u, _)) =
-                            need_lookup.iter().enumerate().find(|&(k, &want)| {
-                                want && !self.lookup_done[k]
+                        if let Some(k) = next_k {
+                            preissue_tex_wave(self, &need_lookup, &dep_lookup, k)?;
+                        }
+                    }
+                    let (r, is_temp) = self.materialize(i, 0)?;
+                    if is_temp {
+                        self.free_temp(r);
+                    }
+                    if !dep_lookup.is_empty() {
+                        let dead = self.pending_dead_mask();
+                        let has_free_quad = self
+                            .quad_bases()
+                            .iter()
+                            .take(self.aligned_quad_count())
+                            .any(|&b| {
+                                let qm = 0xfu64 << b;
+                                (qm & (self.reserved_mask | dead)) == 0
+                                    && (0..4).all(|off| self.owner[usize::from(b + off)].is_none())
+                            });
+                        let multi_unit_4 = {
+                            let mut cnt = 0usize;
+                            let mut um = 0u32;
+                            for (k, &want) in need_lookup.iter().enumerate() {
+                                if want
                                     && matches!(
                                         self.shader.lookups[k].kind,
                                         lookups::LookupKind::Sample2D
                                     )
                                     && !dep_lookup[self.shader.lookups[k].uv[0]]
                                     && !dep_lookup[self.shader.lookups[k].uv[1]]
-                            })
-                    {
-                        self.emit_lookup(next_u, 0)?;
+                                {
+                                    cnt += 1;
+                                    if let Some(u) = self.lookup_unit[k]
+                                        && u < 32
+                                    {
+                                        um |= 1u32 << u;
+                                    }
+                                }
+                            }
+                            cnt >= 4 && um.count_ones() >= 2
+                        };
+                        if has_free_quad
+                            && !multi_unit_4
+                            && let Some((next_u, _)) =
+                                need_lookup.iter().enumerate().find(|&(k, &want)| {
+                                    want && !self.lookup_done[k]
+                                        && matches!(
+                                            self.shader.lookups[k].kind,
+                                            lookups::LookupKind::Sample2D
+                                        )
+                                        && !dep_lookup[self.shader.lookups[k].uv[0]]
+                                        && !dep_lookup[self.shader.lookups[k].uv[1]]
+                                })
+                        {
+                            self.emit_lookup(next_u, 0)?;
+                        }
                     }
                 }
             }
@@ -1988,6 +2456,16 @@ impl<'a> GenEmitter<'a> {
         }
         let expr = self.shader.nodes[node];
         let line = self.shader.lines[node];
+        if let Some(offset) = self.spills.as_ref().and_then(|s| s.offset(node)) {
+            let reg = self.alloc_reg(pinned, line)?;
+            self.emit(Op::ThreadLocal {
+                reg,
+                offset,
+                store: false,
+            })?;
+            self.bind_node(node, reg);
+            return Ok((reg, false));
+        }
         match expr {
             Expr::Literal(_, bits) => {
                 let r = self.alloc_temp(pinned, line)?;
@@ -2082,7 +2560,7 @@ impl<'a> GenEmitter<'a> {
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
-            Expr::Floor(inner)
+            Expr::Floor(inner) | Expr::FloatToInt { input: inner, .. }
                 if self.shader.stage == Stage::Fragment
                     && self.node_reg[inner].is_none()
                     && matches!(
@@ -2105,13 +2583,17 @@ impl<'a> GenEmitter<'a> {
                     },
                 })?;
                 self.free_temp(mask);
-                self.emit(Op::Arithmetic {
-                    dst,
-                    op: Alu::IntegerToFloat {
-                        src: dst,
-                        signed: false,
-                    },
-                })?;
+                // Truncating the nonnegative half-pixel center is exactly the
+                // raw x index. Only floor() needs a floating-point result.
+                if matches!(expr, Expr::Floor(_)) {
+                    self.emit(Op::Arithmetic {
+                        dst,
+                        op: Alu::IntegerToFloat {
+                            src: dst,
+                            signed: false,
+                        },
+                    })?;
+                }
                 self.dec_use(inner);
                 self.bind_node(node, dst);
                 Ok((dst, false))
@@ -2185,6 +2667,17 @@ impl<'a> GenEmitter<'a> {
                 }
                 let r = self.node_reg[node]
                     .ok_or(error(line, "texture lookup lane missing after sample"))?;
+                Ok((r, false))
+            }
+            Expr::Input(_, slot)
+                if self.shader.stage == Stage::Fragment
+                    && (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot) =>
+            {
+                if !self.tile_loaded {
+                    self.emit_tile_load(pinned, line)?;
+                }
+                let r = self.node_reg[node]
+                    .ok_or(error(line, "tilebuffer lane missing after LD_TILE"))?;
                 Ok((r, false))
             }
             Expr::UniformLoad {
@@ -2474,6 +2967,38 @@ impl<'a> GenEmitter<'a> {
                     dst_base
                 }
             }
+            lookups::LookupKind::Volume { z } | lookups::LookupKind::Shadow { reference: z } => {
+                // Mesa pan_nir_lower_tex.c, BI_TEX_SR_Z_COORD / BI_TEX_SR_SHADOW.
+                // Each uses one FP32 staging register with implicit LOD. The
+                // shadow operation writes only the scalar comparison result.
+                let desc = match lookup.kind {
+                    lookups::LookupKind::Volume { .. } => 0xf47c_7800,
+                    _ => 0x1479_7800,
+                } | u_bits;
+                let (rz, tz) = self.materialize(z, pin_uv | reserved_quad_mask)?;
+                let dst_base = self.alloc_quad(pin_uv | (1u64 << rz), lookup.line)?;
+                self.emit(Op::Move {
+                    dst: dst_base,
+                    src: rz,
+                })?;
+                self.emit(Op::Literal {
+                    dst: dst_base + 1,
+                    bits: desc,
+                })?;
+                self.emit(Op::Texc {
+                    dst_base,
+                    uv: [ru, rv],
+                    desc_reg: dst_base + 1,
+                    sr_count: 1,
+                    implicit_lod: true,
+                })?;
+                if tz {
+                    self.free_temp(rz);
+                } else {
+                    self.dec_use(z);
+                }
+                dst_base
+            }
             lookups::LookupKind::Array { layer, zero_lod } => {
                 let desc = (if zero_lod { 0xf46a_7800 } else { 0xf47a_7800 }) | u_bits;
                 if let Expr::Literal(Type::F32, bits) = self.shader.nodes[layer] {
@@ -2553,6 +3078,11 @@ impl<'a> GenEmitter<'a> {
         } else {
             self.dec_use(lookup.uv[1]);
         }
+        self.bind_lookup_lanes(k, dst_base);
+        Ok(())
+    }
+
+    fn bind_lookup_lanes(&mut self, k: usize, dst_base: u8) {
         // Bind all live lanes of lookup `k` and record dead lanes to avoid WAW stalls.
         let base_slot = GENERAL_LOOKUP_BASE + 4 * k as u8;
         let mut live_lanes_mask = 0u8;
@@ -2575,7 +3105,6 @@ impl<'a> GenEmitter<'a> {
             }
         }
         self.pending_tex_dead[k] = dead_bits;
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2615,9 +3144,11 @@ impl<'a> GenEmitter<'a> {
 
         if let Some(idx_node) = dynamic_index {
             // For mat4 arrays (`stride_words == 16`), share the base address
-            // `(clamped << 6) + ubuf_lo + base0` across all live columns when
-            // enough free registers exist to hold the loaded lanes without spilling.
-            if stride_words == 16 {
+            // `(clamped << 6) + ubuf_lo + base0` across all live columns — either
+            // loading all columns in a concurrent wave when ample free regs remain,
+            // or caching the single `mat_base` register across per-column loads
+            // when register pressure is tight (e.g. 32-reg IDVS skinning VS).
+            if stride_words == 16 && lane < 16 {
                 let mut cols = [[None::<usize>; 4]; 4];
                 let mut col_counts = [0usize; 4];
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
@@ -2641,8 +3172,100 @@ impl<'a> GenEmitter<'a> {
                         col_counts[usize::from(l / 4)] += 1;
                     }
                 }
+                let cur_col = usize::from(lane / 4);
                 let live_cols = col_counts.iter().filter(|&&c| c > 0).count();
                 let total_lanes: usize = col_counts.iter().sum();
+                // Fast hit: reuse already-computed `mat_base` register for this column.
+                if let Some(pos) = self.mat_base_cache.iter().position(|e| {
+                    e.u_idx == u_idx && e.idx_node == idx_node && e.array_len == array_len
+                }) {
+                    let mat_base = self.mat_base_cache[pos].reg;
+                    let pin_base = pinned | (1u64 << mat_base);
+                    let col_lanes = cols[cur_col];
+                    let cnt = col_counts[cur_col];
+                    let (addr_c, addr_is_temp) = if cur_col == 0 {
+                        (mat_base, false)
+                    } else {
+                        let off = self.alloc_temp(pin_base, line)?;
+                        self.emit(Op::Literal {
+                            dst: off,
+                            bits: (cur_col as u32) * 16,
+                        })?;
+                        let ac = self.alloc_temp(pin_base | (1u64 << off), line)?;
+                        self.emit(Op::Arithmetic {
+                            dst: ac,
+                            op: Alu::Add(mat_base, off),
+                        })?;
+                        self.free_temp(off);
+                        (ac, true)
+                    };
+                    if cnt > 1 {
+                        let dst_base = self.alloc_quad(pin_base | (1u64 << addr_c), line)?;
+                        self.emit(Op::LoadUniform {
+                            quad: true,
+                            dst_base,
+                            addr_lo: addr_c,
+                            hi_word: ubuf_hi_slot,
+                        })?;
+                        for (l, n_opt) in col_lanes.into_iter().enumerate() {
+                            if let Some(n) = n_opt {
+                                self.bind_node(n, dst_base + l as u8);
+                            }
+                        }
+                        if addr_is_temp {
+                            self.free_temp(addr_c);
+                        }
+                    } else {
+                        let (l, n) = col_lanes
+                            .into_iter()
+                            .enumerate()
+                            .find_map(|(l, o)| o.map(|n| (l, n)))
+                            .unwrap();
+                        let addr_lane = if l == 0 {
+                            addr_c
+                        } else {
+                            let loff = self.alloc_temp(pin_base | (1u64 << addr_c), line)?;
+                            self.emit(Op::Literal {
+                                dst: loff,
+                                bits: (l as u32) * 4,
+                            })?;
+                            let al = self
+                                .alloc_temp(pin_base | (1u64 << addr_c) | (1u64 << loff), line)?;
+                            self.emit(Op::Arithmetic {
+                                dst: al,
+                                op: Alu::Add(addr_c, loff),
+                            })?;
+                            self.free_temp(loff);
+                            if addr_is_temp {
+                                self.free_temp(addr_c);
+                            }
+                            al
+                        };
+                        let dst = self.alloc_reg(pin_base | (1u64 << addr_lane), line)?;
+                        self.emit(Op::LoadUniform {
+                            quad: false,
+                            dst_base: dst,
+                            addr_lo: addr_lane,
+                            hi_word: ubuf_hi_slot,
+                        })?;
+                        if l != 0 {
+                            self.free_temp(addr_lane);
+                        } else if addr_is_temp {
+                            self.free_temp(addr_c);
+                        }
+                        self.bind_node(n, dst);
+                    }
+                    self.mat_base_cache[pos].rem_cols =
+                        self.mat_base_cache[pos].rem_cols.saturating_sub(1);
+                    self.mat_base_cache[pos].rem_lanes =
+                        self.mat_base_cache[pos].rem_lanes.saturating_sub(cnt as u8);
+                    if self.mat_base_cache[pos].rem_cols == 0 {
+                        let ent = self.mat_base_cache.swap_remove(pos);
+                        self.free_temp(ent.reg);
+                    }
+                    return Ok(());
+                }
+
                 let free_regs = self
                     .pool()
                     .iter()
@@ -2651,7 +3274,13 @@ impl<'a> GenEmitter<'a> {
                             && self.owner[usize::from(r)].is_none()
                     })
                     .count();
-                if live_cols > 1 && free_regs >= total_lanes + 6 {
+                let load_all = live_cols > 1 && free_regs >= total_lanes + 6;
+                let cache_one = !load_all
+                    && live_cols > 1
+                    && !self.in_loop
+                    && self.mat_base_cache.len() < 4
+                    && free_regs >= col_counts[cur_col] + 2;
+                if load_all || cache_one {
                     let (idx_reg, idx_temp) = self.materialize(idx_node, pinned)?;
                     let pin_idx = pinned | (1u64 << idx_reg);
                     let provably_in_bounds = matches!(
@@ -2714,12 +3343,138 @@ impl<'a> GenEmitter<'a> {
                     })?;
                     self.free_temp(lo_reg);
 
+                    if cache_one {
+                        let pin_base = pinned | (1u64 << mat_base);
+                        let col_lanes = cols[cur_col];
+                        let cnt = col_counts[cur_col];
+                        let (addr_c, addr_is_temp) = if cur_col == 0 {
+                            (mat_base, false)
+                        } else {
+                            let off = self.alloc_temp(pin_base, line)?;
+                            self.emit(Op::Literal {
+                                dst: off,
+                                bits: (cur_col as u32) * 16,
+                            })?;
+                            let ac = self.alloc_temp(pin_base | (1u64 << off), line)?;
+                            self.emit(Op::Arithmetic {
+                                dst: ac,
+                                op: Alu::Add(mat_base, off),
+                            })?;
+                            self.free_temp(off);
+                            (ac, true)
+                        };
+                        if cnt > 1 {
+                            let dst_base = self.alloc_quad(pin_base | (1u64 << addr_c), line)?;
+                            self.emit(Op::LoadUniform {
+                                quad: true,
+                                dst_base,
+                                addr_lo: addr_c,
+                                hi_word: ubuf_hi_slot,
+                            })?;
+                            for (l, n_opt) in col_lanes.into_iter().enumerate() {
+                                if let Some(n) = n_opt {
+                                    self.bind_node(n, dst_base + l as u8);
+                                }
+                            }
+                            if addr_is_temp {
+                                self.free_temp(addr_c);
+                            }
+                        } else {
+                            let (l, n) = col_lanes
+                                .into_iter()
+                                .enumerate()
+                                .find_map(|(l, o)| o.map(|n| (l, n)))
+                                .unwrap();
+                            let addr_lane = if l == 0 {
+                                addr_c
+                            } else {
+                                let loff = self.alloc_temp(pin_base | (1u64 << addr_c), line)?;
+                                self.emit(Op::Literal {
+                                    dst: loff,
+                                    bits: (l as u32) * 4,
+                                })?;
+                                let al = self.alloc_temp(
+                                    pin_base | (1u64 << addr_c) | (1u64 << loff),
+                                    line,
+                                )?;
+                                self.emit(Op::Arithmetic {
+                                    dst: al,
+                                    op: Alu::Add(addr_c, loff),
+                                })?;
+                                self.free_temp(loff);
+                                if addr_is_temp {
+                                    self.free_temp(addr_c);
+                                }
+                                al
+                            };
+                            let dst = self.alloc_reg(pin_base | (1u64 << addr_lane), line)?;
+                            self.emit(Op::LoadUniform {
+                                quad: false,
+                                dst_base: dst,
+                                addr_lo: addr_lane,
+                                hi_word: ubuf_hi_slot,
+                            })?;
+                            if l != 0 {
+                                self.free_temp(addr_lane);
+                            } else if addr_is_temp {
+                                self.free_temp(addr_c);
+                            }
+                            self.bind_node(n, dst);
+                        }
+                        self.mat_base_cache.push(MatBaseEntry {
+                            u_idx,
+                            idx_node,
+                            array_len,
+                            reg: mat_base,
+                            rem_cols: (live_cols - 1) as u8,
+                            rem_lanes: (total_lanes - cnt) as u8,
+                        });
+                        if idx_temp {
+                            self.free_temp(idx_reg);
+                        } else {
+                            for _ in 0..total_lanes {
+                                self.dec_use(idx_node);
+                            }
+                        }
+                        return Ok(());
+                    }
+
+                    // Pre-compute column addresses before the LoadUniform wave so `IADD`
+                    // runs in idle ADD slots and packs constants into one clause.
+                    let mut col_addrs = [None::<(u8, bool)>; 4];
                     let mut pin_loaded = pinned | (1u64 << mat_base);
+                    let precompute_addrs = free_regs >= total_lanes + live_cols + 4;
+                    if precompute_addrs {
+                        for col in 0..4 {
+                            if col_counts[col] == 0 {
+                                continue;
+                            }
+                            if col == 0 {
+                                col_addrs[col] = Some((mat_base, false));
+                            } else {
+                                let off = self.alloc_temp(pin_loaded, line)?;
+                                self.emit(Op::Literal {
+                                    dst: off,
+                                    bits: (col as u32) * 16,
+                                })?;
+                                let ac = self.alloc_temp(pin_loaded | (1u64 << off), line)?;
+                                self.emit(Op::Arithmetic {
+                                    dst: ac,
+                                    op: Alu::Add(mat_base, off),
+                                })?;
+                                self.free_temp(off);
+                                pin_loaded |= 1u64 << ac;
+                                col_addrs[col] = Some((ac, true));
+                            }
+                        }
+                    }
                     for (col, lanes) in cols.into_iter().enumerate() {
                         if col_counts[col] == 0 {
                             continue;
                         }
-                        let (addr_c, addr_is_temp) = if col == 0 {
+                        let (addr_c, addr_is_temp) = if let Some(pair) = col_addrs[col] {
+                            pair
+                        } else if col == 0 {
                             (mat_base, false)
                         } else {
                             let off = self.alloc_temp(pin_loaded, line)?;
@@ -2796,6 +3551,7 @@ impl<'a> GenEmitter<'a> {
                             continue;
                         }
                         if addr_is_temp {
+                            pin_loaded &= !(1u64 << addr_c);
                             self.free_temp(addr_c);
                         }
                     }
@@ -2989,25 +3745,55 @@ impl<'a> GenEmitter<'a> {
                     self.free_temp(lo_reg);
 
                     let mut pin_loaded = pinned | (1u64 << mat_base);
+                    let mut row_addrs = [None::<(u8, bool)>; 4];
+                    let precompute_rows = free_regs >= total_lanes + 2;
+                    if precompute_rows {
+                        for row in 0..4 {
+                            if row_counts[row] == 0 {
+                                continue;
+                            }
+                            if row == 0 {
+                                row_addrs[row] = Some((mat_base, false));
+                            } else {
+                                let off = self.alloc_temp(pin_loaded, line)?;
+                                self.emit(Op::Literal {
+                                    dst: off,
+                                    bits: (row as u32) * 16,
+                                })?;
+                                let ar = self.alloc_temp(pin_loaded | (1u64 << off), line)?;
+                                self.emit(Op::Arithmetic {
+                                    dst: ar,
+                                    op: Alu::Add(mat_base, off),
+                                })?;
+                                self.free_temp(off);
+                                pin_loaded |= 1u64 << ar;
+                                row_addrs[row] = Some((ar, true));
+                            }
+                        }
+                    }
                     let mut cur_row: usize = 0;
                     for (row, lanes) in rows.into_iter().enumerate() {
                         if row_counts[row] == 0 {
                             continue;
                         }
-                        if row != cur_row {
-                            let off = self.alloc_temp(pin_loaded, line)?;
-                            self.emit(Op::Literal {
-                                dst: off,
-                                bits: ((row - cur_row) as u32) * 16,
-                            })?;
-                            self.emit(Op::Arithmetic {
-                                dst: mat_base,
-                                op: Alu::Add(mat_base, off),
-                            })?;
-                            self.free_temp(off);
-                            cur_row = row;
-                        }
-                        let (addr_r, addr_is_temp) = (mat_base, false);
+                        let (addr_r, addr_is_temp) = if let Some(pair) = row_addrs[row] {
+                            pair
+                        } else {
+                            if row != cur_row {
+                                let off = self.alloc_temp(pin_loaded, line)?;
+                                self.emit(Op::Literal {
+                                    dst: off,
+                                    bits: ((row - cur_row) as u32) * 16,
+                                })?;
+                                self.emit(Op::Arithmetic {
+                                    dst: mat_base,
+                                    op: Alu::Add(mat_base, off),
+                                })?;
+                                self.free_temp(off);
+                                cur_row = row;
+                            }
+                            (mat_base, false)
+                        };
                         if row_counts[row] > 1 {
                             let dst_base = self.alloc_quad(pin_loaded | (1u64 << addr_r), line)?;
                             self.emit(Op::LoadUniform {
@@ -3068,6 +3854,7 @@ impl<'a> GenEmitter<'a> {
                             continue;
                         }
                         if addr_is_temp {
+                            pin_loaded &= !(1u64 << addr_r);
                             self.free_temp(addr_r);
                         }
                     }
@@ -3516,16 +4303,106 @@ impl<'a> GenEmitter<'a> {
     fn eval_alu_node(&mut self, node: usize, pinned: u64) -> Result<()> {
         let expr = self.shader.nodes[node];
         let line = self.shader.lines[node];
+
+        // Fast path under wide-register pressure: `Fma(reg, lit, lit)` / `Fma(lit, reg, lit)`
+        // uses `Op::FmaLiterals` directly without allocating temporary registers for either
+        // literal. Narrow shaders stay on `Op::Literal` so `peephole_block` can trade
+        // literal vs push-uniform FAU folding freely.
+        if self.wide_regs
+            && let Expr::Fma(a, b, c) = expr
+            && let Expr::Literal(_, add) = self.shader.nodes[c]
+            && let Some((src_node, mul)) = match (self.shader.nodes[a], self.shader.nodes[b]) {
+                (Expr::Literal(..), Expr::Literal(..)) => None,
+                (Expr::Literal(_, mul), _) => Some((b, mul)),
+                (_, Expr::Literal(_, mul)) => Some((a, mul)),
+                _ => None,
+            }
+        {
+            let (r, mut is_t) = self.materialize(src_node, pinned)?;
+            let cur_pin = pinned | (1u64 << r);
+            let dst = match self.free_reg(cur_pin) {
+                Some(d) => d,
+                None if is_t && ((pinned | self.reserved_mask) & (1u64 << r)) == 0 => {
+                    self.owner[usize::from(r)] = None;
+                    is_t = false;
+                    r
+                }
+                None if !is_t
+                    && !self.is_remat(self.shader.nodes[src_node])
+                    && self.rem_uses[src_node] == 1
+                    && ((pinned | self.reserved_mask) & (1u64 << r)) == 0 =>
+                {
+                    self.owner[usize::from(r)] = None;
+                    self.node_reg[src_node] = None;
+                    r
+                }
+                None => self.spill_reg(cur_pin, line)?,
+            };
+            self.emit(Op::FmaLiterals {
+                dst,
+                src: r,
+                mul,
+                add,
+            })?;
+            if is_t {
+                self.free_temp(r);
+            }
+            if !self.is_remat(self.shader.nodes[src_node]) {
+                self.dec_use(src_node);
+            }
+            self.bind_node(node, dst);
+            return Ok(());
+        }
+
         let mut srcs = [0usize; 3];
         let mut nsrcs = 0usize;
         for s in expr.sources() {
             srcs[nsrcs] = s;
             nsrcs += 1;
         }
+        // Ops whose Bifrost lowering accepts one FAU literal operand directly
+        // without allocating a temporary register (`src = 60` sentinel, never
+        // allocated by `POOL` or `POOL_60`).
+        const LIT_SENTINEL: u8 = 60;
+        let accepts_lit = matches!(
+            expr,
+            Expr::Fma(..)
+                | Expr::FMul(..)
+                | Expr::FAdd(..)
+                | Expr::FSub(..)
+                | Expr::FMin(..)
+                | Expr::FMax(..)
+                | Expr::IAdd(..)
+                | Expr::SAdd(..)
+                | Expr::ISub(..)
+                | Expr::SSub(..)
+                | Expr::IMul(..)
+                | Expr::SMul(..)
+                | Expr::Bitwise(..)
+                | Expr::FSelect { .. }
+        );
+        let embed_lit = if self.wide_regs && accepts_lit {
+            srcs[..nsrcs]
+                .iter()
+                .find_map(|&s| match self.shader.nodes[s] {
+                    Expr::Literal(_, bits) => Some(bits),
+                    _ => None,
+                })
+        } else {
+            None
+        };
+
         let mut regs = [0u8; 3];
         let mut temps = [false; 3];
         let mut cur_pin = pinned;
         for k in 0..nsrcs {
+            if let Some(bits) = embed_lit
+                && matches!(self.shader.nodes[srcs[k]], Expr::Literal(_, b) if b == bits)
+            {
+                regs[k] = LIT_SENTINEL;
+                temps[k] = false;
+                continue;
+            }
             // Reuse already-materialized reg if same source appears twice in this op.
             if let Some(prev) = (0..k).find(|&p| srcs[p] == srcs[k]) {
                 regs[k] = regs[prev];
@@ -3538,36 +4415,47 @@ impl<'a> GenEmitter<'a> {
             }
         }
 
-        // Release temp regs after emit; pick `dst` outside `cur_pin` (or reuse a dying non-temp src).
-        let dst = match self.alloc_reg(cur_pin, line) {
-            Ok(r) => r,
-            Err(_) => {
-                // If all 28 regs are occupied, reuse a source register whose last use is here.
-                let mut reuse = None;
+        // Release temp regs after emit; pick `dst` outside `cur_pin` (or reuse a temp or dying src).
+        let dst = match self.free_reg(cur_pin) {
+            Some(r) => r,
+            None => {
+                // First try reusing a temporary operand register (freed right after this op).
+                let mut reuse_temp = None;
                 for k in 0..nsrcs {
-                    let s = srcs[k];
-                    let occ = srcs[..nsrcs].iter().filter(|&&x| x == s).count() as u32;
-                    if !temps[k]
-                        && !self.is_remat(self.shader.nodes[s])
-                        && self.rem_uses[s] == occ
-                        && ((pinned | self.reserved_mask) & (1u64 << regs[k])) == 0
-                    {
-                        reuse = Some((regs[k], s));
+                    if temps[k] && ((pinned | self.reserved_mask) & (1u64 << regs[k])) == 0 {
+                        reuse_temp = Some((k, regs[k]));
                         break;
                     }
                 }
-                let (r, dying) = reuse.ok_or(error(
-                    line,
-                    if self.wide_regs {
-                        "register pressure exceeds 60-register limit"
+                if let Some((k, r)) = reuse_temp {
+                    self.owner[usize::from(r)] = None;
+                    temps[k] = false;
+                    r
+                } else {
+                    // Prefer a dying source over evicting a live register.
+                    let mut reuse = None;
+                    for k in 0..nsrcs {
+                        let s = srcs[k];
+                        let occ = srcs[..nsrcs].iter().filter(|&&x| x == s).count() as u32;
+                        if !temps[k]
+                            && regs[k] != LIT_SENTINEL
+                            && !self.is_remat(self.shader.nodes[s])
+                            && self.rem_uses[s] == occ
+                            && ((pinned | self.reserved_mask) & (1u64 << regs[k])) == 0
+                        {
+                            reuse = Some((regs[k], s));
+                            break;
+                        }
+                    }
+                    if let Some((r, dying)) = reuse {
+                        // Pre-free dying source so `bind_node` owns `r` cleanly.
+                        self.owner[usize::from(r)] = None;
+                        self.node_reg[dying] = None;
+                        r
                     } else {
-                        "register pressure exceeds 28-register limit"
-                    },
-                ))?;
-                // Pre-free dying source so `bind_node` owns `r` cleanly.
-                self.owner[usize::from(r)] = None;
-                self.node_reg[dying] = None;
-                r
+                        self.spill_reg(cur_pin, line)?
+                    }
+                }
             }
         };
 
@@ -3595,7 +4483,16 @@ impl<'a> GenEmitter<'a> {
             }
             _ => {
                 let op = joint::arithmetic(expr, lookup_reg, line)?;
-                self.emit(Op::Arithmetic { dst, op })?;
+                if let Some(bits) = embed_lit {
+                    self.emit(Op::ArithmeticLiteral {
+                        dst,
+                        op,
+                        src: LIT_SENTINEL,
+                        bits,
+                    })?;
+                } else {
+                    self.emit(Op::Arithmetic { dst, op })?;
+                }
             }
         }
 
@@ -3633,7 +4530,7 @@ impl<'a> GenEmitter<'a> {
         reuse_r03_lits: bool,
         line: usize,
     ) -> Result<()> {
-        // Evaluate all needed nodes in ascending SSA order before relocating outputs.
+        // Evaluate all needed nodes before relocating outputs.
         self.eval_phase(values)?;
         // Only vacate `vacate_regs` lanes that lie outside `0..out_len` or hold an
         // SSA value that remains live *after* this export; dead/in-place lanes are
@@ -3955,6 +4852,342 @@ struct StageBuilt {
     mrt_reused_lit: bool,
 }
 
+/// Fast hardware `VAR_TEX` + `v2f16` path for general fragment shaders (including
+/// specialized post-process variants) whose output is a non-negative constant-weighted
+/// linear combination of 1 or 2 raw `vUv` (`slot 0`) `texture(uT, vUv)` samples
+/// with optional `[0, 1]` clamping. Uses `Message Preload 1` (`r0:r1`) and optional
+/// `Message Preload 2` (`r4:r5`) to eliminate explicit `LD_VAR`/`TEXS_2D.f32` clauses.
+#[allow(clippy::too_many_arguments)]
+fn try_build_general_var_tex_fp16(
+    shader: &Shader<'_>,
+    fs_var_loc: &[Option<(u8, u8)>],
+    fs_var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
+    lookup_unit: &[Option<u8>],
+    colors: Slots,
+    code: &mut Vec<u8>,
+) -> Option<StageBuilt> {
+    use g31_bifrost::raster::FragmentConfig;
+
+    if shader.stage != Stage::Fragment
+        || !shader.fast_opt
+        || shader.disable_fp16_blend
+        || shader.language == Language::Spirv
+        || !shader.discards.is_empty()
+        || shader.frag_depth.is_some()
+        || !shader.general_loops.is_empty()
+        || colors.mask() != 1
+        || colors.secondary.is_some()
+        || fs_var_slot_flat[0]
+    {
+        return None;
+    }
+    let root = colors.primary[0]
+        .and_then(|id| shader.outputs.entries[id].value)
+        .filter(|v| v.len == 4)?;
+
+    let nodes = &shader.nodes;
+
+    // Collect every lookup referenced by the 4 output lanes.
+    let mut live_lks: Vec<usize> = Vec::new();
+    let mut stack = root.idx[..4].to_vec();
+    let mut visited = vec![false; nodes.len()];
+    while let Some(id) = stack.pop() {
+        if id >= nodes.len() || visited[id] {
+            continue;
+        }
+        visited[id] = true;
+        if let Expr::Input(_, slot) = nodes[id] {
+            if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                if !live_lks.contains(&k) {
+                    live_lks.push(k);
+                }
+            } else {
+                // Any non-lookup input (uniform, varying, fragcoord, tile) declines.
+                return None;
+            }
+        }
+        for s in nodes[id].sources() {
+            stack.push(s);
+        }
+    }
+    if !(1..=2).contains(&live_lks.len()) {
+        return None;
+    }
+    live_lks.sort_unstable();
+
+    let mut units = [0u8; 2];
+    for (idx, &k) in live_lks.iter().enumerate() {
+        let lk = shader.lookups.get(k)?;
+        let unit = lookup_unit.get(k).copied().flatten()?;
+        if lk.kind != lookups::LookupKind::Sample2D || unit > 3 {
+            return None;
+        }
+        let [u, v] = lk.uv;
+        let Expr::Input(Type::F32, ux) = *nodes.get(u)? else {
+            return None;
+        };
+        let Expr::Input(Type::F32, vy) = *nodes.get(v)? else {
+            return None;
+        };
+        if !(GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&ux)
+            || !(GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE).contains(&vy)
+            || !(ux - GENERAL_VARYING_BASE).is_multiple_of(4)
+            || vy != ux + 1
+        {
+            return None;
+        }
+        let decl = usize::from(ux - GENERAL_VARYING_BASE) / 4;
+        if fs_var_loc.get(decl).copied().flatten() != Some((0, 0)) {
+            return None;
+        }
+        units[idx] = unit;
+    }
+    if live_lks.len() == 2 && units[0] == units[1] {
+        return None;
+    }
+    // Canonicalize order so unit 0 always occupies preload 1 (r0:r1) when present.
+    if live_lks.len() == 2 && units[1] < units[0] {
+        live_lks.swap(0, 1);
+        units.swap(0, 1);
+    }
+
+    let is_lit = |id: usize, val: f32| -> bool {
+        matches!(nodes.get(id), Some(&Expr::Literal(Type::F32, b)) if f32::from_bits(b) == val)
+    };
+    let strip_unit_clamp = |mut id: usize| -> (usize, bool) {
+        if let Some(&Expr::FMin(a, b)) = nodes.get(id) {
+            let inner = if is_lit(b, 1.0) {
+                Some(a)
+            } else if is_lit(a, 1.0) {
+                Some(b)
+            } else {
+                None
+            };
+            if let Some(m) = inner
+                && let Some(&Expr::FMax(x, y)) = nodes.get(m)
+            {
+                if is_lit(y, 0.0) {
+                    id = x;
+                    return (id, true);
+                } else if is_lit(x, 0.0) {
+                    id = y;
+                    return (id, true);
+                }
+            }
+        }
+        (id, false)
+    };
+
+    fn parse_linear(
+        nodes: &[Expr],
+        live_lks: &[usize],
+        lane: usize,
+        id: usize,
+        depth: u8,
+    ) -> Option<(f32, f32, f32)> {
+        if depth > 16 {
+            return None;
+        }
+        match *nodes.get(id)? {
+            Expr::Literal(Type::F32, bits) => {
+                let v = f32::from_bits(bits);
+                v.is_finite().then_some((0.0, 0.0, v))
+            }
+            Expr::Input(Type::F32, slot)
+                if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) =>
+            {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                let ch = usize::from(slot - GENERAL_LOOKUP_BASE) % 4;
+                if ch != lane {
+                    return None;
+                }
+                if k == live_lks[0] {
+                    Some((1.0, 0.0, 0.0))
+                } else if live_lks.len() == 2 && k == live_lks[1] {
+                    Some((0.0, 1.0, 0.0))
+                } else {
+                    None
+                }
+            }
+            Expr::FAdd(a, b) => {
+                let (a0, a1, ab) = parse_linear(nodes, live_lks, lane, a, depth + 1)?;
+                let (b0, b1, bb) = parse_linear(nodes, live_lks, lane, b, depth + 1)?;
+                Some((a0 + b0, a1 + b1, ab + bb))
+            }
+            Expr::FMul(a, b) => {
+                if let Some(&Expr::Literal(Type::F32, bits)) = nodes.get(b) {
+                    let s = f32::from_bits(bits);
+                    let (x0, x1, xb) = parse_linear(nodes, live_lks, lane, a, depth + 1)?;
+                    Some((x0 * s, x1 * s, xb * s))
+                } else if let Some(&Expr::Literal(Type::F32, bits)) = nodes.get(a) {
+                    let s = f32::from_bits(bits);
+                    let (x0, x1, xb) = parse_linear(nodes, live_lks, lane, b, depth + 1)?;
+                    Some((x0 * s, x1 * s, xb * s))
+                } else {
+                    None
+                }
+            }
+            Expr::Fma(a, b, c) => {
+                let (m0, m1, mb) = if let Some(&Expr::Literal(Type::F32, bits)) = nodes.get(b) {
+                    let s = f32::from_bits(bits);
+                    let (x0, x1, xb) = parse_linear(nodes, live_lks, lane, a, depth + 1)?;
+                    (x0 * s, x1 * s, xb * s)
+                } else if let Some(&Expr::Literal(Type::F32, bits)) = nodes.get(a) {
+                    let s = f32::from_bits(bits);
+                    let (x0, x1, xb) = parse_linear(nodes, live_lks, lane, b, depth + 1)?;
+                    (x0 * s, x1 * s, xb * s)
+                } else {
+                    return None;
+                };
+                let (c0, c1, cb) = parse_linear(nodes, live_lks, lane, c, depth + 1)?;
+                Some((m0 + c0, m1 + c1, mb + cb))
+            }
+            _ => None,
+        }
+    }
+
+    let fp16_ok = |v: f32| -> bool {
+        if !v.is_finite() || v < 0.0 || v > 64.0 {
+            return false;
+        }
+        let h = super::f32_to_f16(v);
+        // Decode IEEE-754 binary16 back to f32 to verify accuracy <= 0.001 (~0.25/255).
+        let sign = u32::from(h >> 15) << 31;
+        let exp = u32::from((h >> 10) & 0x1f);
+        let mant = u32::from(h & 0x3ff);
+        let bits = if exp == 0 {
+            if mant == 0 {
+                sign
+            } else {
+                let mut m = mant;
+                let mut e = 127 - 14;
+                while m & 0x400 == 0 {
+                    m <<= 1;
+                    e -= 1;
+                }
+                sign | (e << 23) | ((m & 0x3ff) << 13)
+            }
+        } else if exp == 31 {
+            return false;
+        } else {
+            sign | ((exp + 112) << 23) | (mant << 13)
+        };
+        (f32::from_bits(bits) - v).abs() <= 0.001
+    };
+
+    let mut coeffs = [(0.0f32, 0.0f32, 0.0f32); 4];
+    for lane in 0..4 {
+        let (inner, clamped) = strip_unit_clamp(root.idx[lane]);
+        let (w0, w1, b) = parse_linear(nodes, &live_lks, lane, inner, 0)?;
+        if !fp16_ok(w0) || !fp16_ok(w1) || !fp16_ok(b) {
+            return None;
+        }
+        if clamped && (w0 < 0.0 || w1 < 0.0 || b < 0.0) {
+            return None;
+        }
+        coeffs[lane] = (w0, w1, b);
+    }
+
+    let mut ops: Vec<Op> = Vec::with_capacity(10);
+    if live_lks.len() == 1 {
+        for pair in 0..2u8 {
+            let (w_lo, _, b_lo) = coeffs[usize::from(2 * pair)];
+            let (w_hi, _, b_hi) = coeffs[usize::from(2 * pair + 1)];
+            if (w_lo, b_lo, w_hi, b_hi) == (1.0, 0.0, 1.0, 0.0) {
+                continue;
+            }
+            let mul = super::pack_v2f16(w_lo, w_hi);
+            let add = if b_lo == 0.0 && b_hi == 0.0 {
+                0x8000_8000
+            } else {
+                super::pack_v2f16(b_lo, b_hi)
+            };
+            ops.push(Op::FmaV2F16Literals {
+                dst: pair,
+                src: pair,
+                mul,
+                add,
+            });
+        }
+    } else {
+        for pair in 0..2u8 {
+            let (w0_lo, w1_lo, b_lo) = coeffs[usize::from(2 * pair)];
+            let (w0_hi, w1_hi, b_hi) = coeffs[usize::from(2 * pair + 1)];
+            if (w0_lo, b_lo, w0_hi, b_hi) != (1.0, 0.0, 1.0, 0.0) {
+                let mul = super::pack_v2f16(w0_lo, w0_hi);
+                let add = if b_lo == 0.0 && b_hi == 0.0 {
+                    0x8000_8000
+                } else {
+                    super::pack_v2f16(b_lo, b_hi)
+                };
+                ops.push(Op::FmaV2F16Literals {
+                    dst: pair,
+                    src: pair,
+                    mul,
+                    add,
+                });
+            }
+            if w1_lo != 0.0 || w1_hi != 0.0 {
+                let rhs = if w1_lo == 1.0 && w1_hi == 1.0 {
+                    4 + pair
+                } else {
+                    ops.push(Op::FmaV2F16Literals {
+                        dst: 2 + pair,
+                        src: 4 + pair,
+                        mul: super::pack_v2f16(w1_lo, w1_hi),
+                        add: 0x8000_8000,
+                    });
+                    2 + pair
+                };
+                ops.push(Op::FAddV2F16 {
+                    dst: pair,
+                    a: pair,
+                    b: rhs,
+                });
+            }
+        }
+    }
+    ops.push(Op::AlphaTestF16 { src: 1, hi: true });
+    ops.push(Op::BlendTargetF16(0));
+
+    let code_start = code.len();
+    let Ok(Some(enc)) = sched::encode(&ops, true, code) else {
+        code.truncate(code_start);
+        return None;
+    };
+    let message_preload = FragmentConfig::var_tex(0, units[0], true, true, false);
+    let message_preload_2 = if live_lks.len() == 2 {
+        FragmentConfig::var_tex(0, units[1], true, true, false)
+    } else {
+        0
+    };
+    Some(StageBuilt {
+        push: Vec::new(),
+        push_map: [0; 56],
+        promoted_push: Vec::new(),
+        tuples: enc.tuples,
+        fragment_config: FragmentConfig {
+            message_preload,
+            message_preload_2,
+            wait_6: enc.wait_6,
+            wait_7: enc.wait_7,
+            fp16_blend: true,
+            preload_frag_pos: false,
+            frag_coord_y_slot: None,
+            vs_wide_regs: false,
+            fs_wide_regs: enc.wide_regs,
+            tls_per_thread: 0,
+            writes_depth: false,
+            reads_tile: false,
+        },
+        returns: enc.returns,
+        quad_helpers: true,
+        wide_regs: enc.wide_regs,
+        mrt_reused_lit: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_general_stage(
     shader: &Shader<'_>,
@@ -3962,7 +5195,7 @@ fn build_general_stage(
     ubo_linked_word: Vec<u16>,
     packed_vs_varyings: &[PackedVarying],
     fs_var_loc: &[Option<(u8, u8)>],
-    fs_var_slot_flat: [bool; 3],
+    fs_var_slot_flat: [bool; MAX_GENERAL_FS_VARYINGS],
     vs_attr_hw_slot: &[Option<u8>],
     lookup_unit: &[Option<u8>],
     live_nodes: Vec<bool>,
@@ -3970,6 +5203,21 @@ fn build_general_stage(
     colors: Slots,
     code: &mut Vec<u8>,
 ) -> Result<StageBuilt> {
+    if shader.stage == Stage::Fragment
+        && !plan.needs_ubuf
+        && !plan.needs_frag_pos
+        && !plan.live_push_slots.iter().any(|&b| b)
+        && let Some(built) = try_build_general_var_tex_fp16(
+            shader,
+            fs_var_loc,
+            fs_var_slot_flat,
+            lookup_unit,
+            colors,
+            code,
+        )
+    {
+        return Ok(built);
+    }
     let mut slots = Vec::with_capacity(64);
     if shader.stage == Stage::Vertex {
         for axis in 0..2 {
@@ -4158,8 +5406,13 @@ fn build_general_stage(
         }
         let mut dep_uv = 0u32;
         for lk in &shader.lookups {
-            if matches!(lk.kind, lookups::LookupKind::Sample2D) {
-                dep_uv |= lks[lk.uv[0]] | lks[lk.uv[1]];
+            if matches!(
+                lk.kind,
+                lookups::LookupKind::Sample2D
+                    | lookups::LookupKind::Volume { .. }
+                    | lookups::LookupKind::Shadow { .. }
+            ) {
+                lk.for_each_source(|src| dep_uv |= lks[src]);
             }
         }
         let all = if shader.lookups.len() >= 32 {
@@ -4173,7 +5426,26 @@ fn build_general_stage(
     };
     let mut last_reg_err = None;
     let code_start = code.len();
-    for (wide_regs, joint_varyings) in [(false, false), (true, false), (true, true)] {
+    let mut fallback: Option<(StageBuilt, Vec<u8>, usize)> = None;
+    let can_reorder = shader.stage == Stage::Fragment
+        && shader.general_loops.is_empty()
+        && ubuf_slots.is_none()
+        && shader.discards.is_empty()
+        && shader.frag_depth.is_none()
+        && colors.iter().count() == 1
+        && colors.secondary.is_none();
+    // Retry narrow allocation on register exhaustion. The wide retry targets
+    // spill traffic and only runs after saving a working wide program.
+    for (wide_regs, joint_varyings, compact_alu) in [
+        (false, false, false),
+        (false, false, true),
+        (true, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        if compact_alu && (!can_reorder || (wide_regs && fallback.is_none())) {
+            continue;
+        }
         if joint_varyings && (shader.stage != Stage::Vertex || packed_vs_varyings.len() <= 1) {
             continue;
         }
@@ -4195,23 +5467,29 @@ fn build_general_stage(
             rem_uses: rem_uses.clone(),
             node_reg: vec![None; n],
             owner: [None; 64],
+            spills: None,
             reserved_mask: if plan.needs_frag_pos { 1u64 << 59 } else { 0 },
             frag_coord_y_slot,
             attr_done: [false; 8],
-            var_done: [false; 3],
+            var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
+            tile_loaded: false,
+            any_tile_load: false,
             tex_skip_mask,
             quad_hint: None,
             wide_regs,
+            compact_alu,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
+            mat_base_cache: Vec::new(),
         };
 
+        let mut message_preload_2 = 0;
         let emit_res: Result<()> = (|| {
             if shader.stage == Stage::Vertex {
                 if joint_varyings {
@@ -4285,6 +5563,7 @@ fn build_general_stage(
                     });
                     if has_slot0 {
                         emitter.emit_varying_slot(0, 0, 1)?;
+                        message_preload_2 = emitter.preload_second()?;
                     }
                 }
                 // Hoist up to one hot scalar push uniform paired repeatedly with literals
@@ -4367,13 +5646,18 @@ fn build_general_stage(
                     }
                 }
                 let targets: Vec<(u8, usize)> = colors.iter().collect();
-                if targets.is_empty() && shader.discards.is_empty() && shader.frag_depth.is_none() {
+                if targets.is_empty()
+                    && colors.secondary.is_none()
+                    && shader.discards.is_empty()
+                    && shader.frag_depth.is_none()
+                {
                     return Err(error(1, "missing fragment color export"));
                 }
                 if let Some(z) = shader.frag_depth {
                     emitter.eval_phase(&[z])?;
                 }
                 if targets.is_empty()
+                    && colors.secondary.is_none()
                     && let Some(z) = shader.frag_depth
                 {
                     let (rz, tz) = emitter.materialize(z, 1u64 << 3)?;
@@ -4389,35 +5673,94 @@ fn build_general_stage(
                         emitter.dec_use(z);
                     }
                 }
-                for (idx, (slot, entry_i)) in targets.iter().enumerate() {
-                    let val = shader.outputs.entries[*entry_i]
+                if let Some(sec_i) = colors.secondary {
+                    let sec_val = shader.outputs.entries[sec_i]
                         .value
-                        .ok_or(error(1, "unassigned fragment output"))?;
-                    emitter.place_outputs_opts(
-                        &val.idx[..val.len],
-                        true,
-                        0x0f,
-                        idx > 0 && shader.fixed_function_mrt,
-                        1,
-                    )?;
-                    if idx == 0 {
-                        emitter.emit(Op::AlphaTest)?;
-                        if let Some(z) = shader.frag_depth {
-                            let (rz, tz) = emitter.materialize(z, 0x0f)?;
-                            emitter.emit(Op::EmitDepth(rz))?;
-                            if tz {
-                                emitter.free_temp(rz);
-                            } else if !emitter.is_remat(shader.nodes[z]) {
-                                emitter.dec_use(z);
-                            }
+                        .ok_or(error(1, "unassigned secondary fragment output"))?;
+                    let prim_val = colors.primary[0]
+                        .map(|ei| {
+                            shader.outputs.entries[ei]
+                                .value
+                                .ok_or(error(1, "unassigned fragment output"))
+                        })
+                        .transpose()?;
+                    let mut src_nodes = Vec::with_capacity(8);
+                    let mut dst_regs = Vec::with_capacity(8);
+                    if let Some(pv) = prim_val {
+                        for (lane, &node) in pv.idx[..pv.len.min(4)].iter().enumerate() {
+                            src_nodes.push(node);
+                            dst_regs.push(lane as u8);
                         }
                     }
-                    emitter.emit(Op::BlendTarget(*slot))?;
+                    for (lane, &node) in sec_val.idx[..sec_val.len.min(4)].iter().enumerate() {
+                        src_nodes.push(node);
+                        dst_regs.push(4 + lane as u8);
+                    }
+                    emitter.eval_phase(&src_nodes)?;
+                    emitter.move_nodes_to_regs(&src_nodes, &dst_regs, 1)?;
+                    let prim_len = prim_val.map_or(0, |pv| pv.len.min(4));
+                    for lane in prim_len..4 {
+                        emitter.emit(Op::Literal {
+                            dst: lane as u8,
+                            bits: 0,
+                        })?;
+                    }
+                    for lane in sec_val.len.min(4)..4 {
+                        emitter.emit(Op::Literal {
+                            dst: 4 + lane as u8,
+                            bits: 0,
+                        })?;
+                    }
+                    for &n in &src_nodes {
+                        if !emitter.is_remat(shader.nodes[n]) {
+                            emitter.dec_use(n);
+                        }
+                    }
+                    emitter.emit(Op::AlphaTest)?;
+                    if let Some(z) = shader.frag_depth {
+                        let (rz, tz) = emitter.materialize(z, 0xff)?;
+                        emitter.emit(Op::EmitDepth(rz))?;
+                        if tz {
+                            emitter.free_temp(rz);
+                        } else if !emitter.is_remat(shader.nodes[z]) {
+                            emitter.dec_use(z);
+                        }
+                    }
+                    emitter.emit(Op::BlendTargetDual(0))?;
+                } else {
+                    for (idx, (slot, entry_i)) in targets.iter().enumerate() {
+                        let val = shader.outputs.entries[*entry_i]
+                            .value
+                            .ok_or(error(1, "unassigned fragment output"))?;
+                        emitter.place_outputs_opts(
+                            &val.idx[..val.len],
+                            true,
+                            0x0f,
+                            idx > 0 && shader.fixed_function_mrt,
+                            1,
+                        )?;
+                        if idx == 0 {
+                            emitter.emit(Op::AlphaTest)?;
+                            if let Some(z) = shader.frag_depth {
+                                let (rz, tz) = emitter.materialize(z, 0x0f)?;
+                                emitter.emit(Op::EmitDepth(rz))?;
+                                if tz {
+                                    emitter.free_temp(rz);
+                                } else if !emitter.is_remat(shader.nodes[z]) {
+                                    emitter.dec_use(z);
+                                }
+                            }
+                        }
+                        emitter.emit(Op::BlendTarget(*slot))?;
+                    }
                 }
             }
             Ok(())
         })();
         if let Err(err) = emit_res {
+            if compact_alu {
+                continue;
+            }
             if err.reason.contains("register") {
                 last_reg_err = Some(err);
                 continue;
@@ -4425,19 +5768,29 @@ fn build_general_stage(
             return Err(err);
         }
 
-        let enc = sched::encode(&emitter.ops, shader.stage == Stage::Fragment, code)
+        let encoded = sched::encode(&emitter.ops, shader.stage == Stage::Fragment, code);
+        if compact_alu && !matches!(encoded, Ok(Some(_))) {
+            continue;
+        }
+        let enc = encoded
             .map_err(|_| error(1, "general Bifrost encoding failed"))?
             .ok_or(error(
                 1,
                 "general Bifrost scheduling rejected instruction sequence",
             ))?;
 
+        // Preload 2 requires a valid preload 1. The wide fallback keeps
+        // the original instruction stream if the scheduler declined it.
+        if message_preload_2 != 0 && enc.ld_var_preload.is_none() {
+            continue;
+        }
         let frag_cfg = if shader.stage == Stage::Fragment {
             let message_preload = enc.ld_var_preload.map_or(0, |comps| {
                 g31_bifrost::raster::FragmentConfig::ld_var(0, false, comps)
             });
             g31_bifrost::raster::FragmentConfig {
                 message_preload,
+                message_preload_2,
                 wait_6: enc.wait_6,
                 wait_7: enc.wait_7,
                 fp16_blend: false,
@@ -4445,13 +5798,15 @@ fn build_general_stage(
                 frag_coord_y_slot,
                 vs_wide_regs: false,
                 fs_wide_regs: enc.wide_regs,
+                tls_per_thread: enc.tls_per_thread,
                 writes_depth: shader.frag_depth.is_some(),
+                reads_tile: emitter.any_tile_load,
             }
         } else {
             Default::default()
         };
 
-        return Ok(StageBuilt {
+        let built = StageBuilt {
             push: emitter.slots,
             push_map: emitter.push_map,
             promoted_push: emitter.promoted_push,
@@ -4461,7 +5816,38 @@ fn build_general_stage(
             quad_helpers: enc.has_quad_helpers,
             wide_regs: enc.wide_regs,
             mrt_reused_lit: emitter.mrt_reused_lit,
-        });
+        };
+        if enc.tls_per_thread != 0 || fallback.is_some() {
+            let traffic = emitter
+                .ops
+                .iter()
+                .filter(|op| matches!(op, Op::ThreadLocal { .. }))
+                .count();
+            if let Some((original, bytes, accesses)) = &fallback {
+                if traffic >= *accesses
+                    || enc.tls_per_thread > original.fragment_config.tls_per_thread
+                    || enc.tuples > original.tuples
+                    || code.len() - code_start > bytes.len()
+                {
+                    break;
+                }
+            } else if can_reorder
+                && traffic >= 16
+                && shader.lookups.is_empty()
+                && !emitter.any_tile_load
+            {
+                // Keep the successfully encoded stage until a second schedule
+                // proves it reduces TL traffic without raising other costs.
+                fallback = Some((built, code.split_off(code_start), traffic));
+                continue;
+            }
+        }
+        return Ok(built);
+    }
+    if let Some((original, bytes, _)) = fallback {
+        code.truncate(code_start);
+        code.extend_from_slice(&bytes);
+        return Ok(original);
     }
     Err(last_reg_err.unwrap_or_else(|| error(1, "register pressure exceeds 60-register limit")))
 }
@@ -4500,27 +5886,32 @@ fn build_general_idvs(
             ubuf_slots,
             attr_hw_slot: vs_attr_hw_slot.to_vec(),
             var_loc: Vec::new(),
-            var_slot_flat: [false; 3],
+            var_slot_flat: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_unit: Vec::new(),
             live_nodes: pos_live_base.clone(),
             rem_uses: pos_rem_base.clone(),
             node_reg: vec![None; n],
             owner: [None; 64],
+            spills: None,
             reserved_mask: (1u64 << 58) | (1u64 << 59),
             frag_coord_y_slot: None,
             attr_done: [false; 8],
-            var_done: [false; 3],
+            var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
+            tile_loaded: false,
+            any_tile_load: false,
             tex_skip_mask: 0,
             quad_hint: None,
             wide_regs: try_wide,
+            compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
+            mat_base_cache: Vec::new(),
         };
         let pos = vertex.main;
         if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
@@ -4620,27 +6011,32 @@ fn build_general_idvs(
             ubuf_slots,
             attr_hw_slot: vs_attr_hw_slot.to_vec(),
             var_loc: Vec::new(),
-            var_slot_flat: [false; 3],
+            var_slot_flat: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_unit: Vec::new(),
             live_nodes: var_live_base.clone(),
             rem_uses: var_rem_base.clone(),
             node_reg: vec![None; n],
             owner: [None; 64],
+            spills: None,
             reserved_mask: 0,
             frag_coord_y_slot: None,
             attr_done: [false; 8],
-            var_done: [false; 3],
+            var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
             pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
             loop_done: [false; MAX_GENERAL_LOOPS],
             next_label: 0,
             in_loop: false,
             point_coord_loaded: false,
+            tile_loaded: false,
+            any_tile_load: false,
             tex_skip_mask: 0,
             quad_hint: None,
             wide_regs: try_wide,
+            compact_alu: false,
             r03_lits: [None; 4],
             mrt_reused_lit: false,
+            mat_base_cache: Vec::new(),
         };
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {
@@ -4668,11 +6064,12 @@ fn build_general_idvs(
     Some((pos_entry, var_entry, pos_wide, var_wide))
 }
 
-fn detect_linear_pos3d(
+fn detect_position_bounds(
     vertex: &Shader<'_>,
     vs_plan: &StageUniformPlan,
     vs_attr_hw_slot: &[Option<u8>],
-) -> Option<super::LinearPos3D> {
+    has_affine: bool,
+) -> (Option<super::LinearPos3D>, Option<Box<TilePosition>>) {
     use super::AffineTerm;
     let term_of = |idx: usize| match *vertex.nodes.get(idx)? {
         Expr::Literal(crate::Type::F32, bits) => {
@@ -4719,7 +6116,13 @@ fn detect_linear_pos3d(
         }
         None
     };
-    super::detect_linear_pos3d_with(vertex, &term_of, &attr_of)
+    let linear = super::detect_linear_pos3d_with(vertex, &term_of, &attr_of);
+    let tiles = if has_affine || linear.is_some() || vertex.language == Language::Spirv {
+        None
+    } else {
+        tiles::detect(vertex, &term_of, &attr_of).map(Box::new)
+    };
+    (linear, tiles)
 }
 
 fn detect_affine_pos2d(
@@ -4762,6 +6165,75 @@ fn detect_affine_pos2d(
             None
         },
     )
+}
+
+/// Recognize only a single, draw-uniform lane compared with a literal.
+/// The same matcher runs when discovering and applying a specialization,
+/// so distinct conversions and offsets on the same lane cannot alias.
+fn guard_expression(nodes: &[Expr], a: usize, b: usize) -> Option<(u8, GuardInput, u32, bool)> {
+    let (value, literal, left) = match (nodes.get(a)?, nodes.get(b)?) {
+        (expr, Expr::Literal(_, bits)) => (*expr, *bits, false),
+        (Expr::Literal(_, bits), expr) => (*expr, *bits, true),
+        _ => return None,
+    };
+    let (slot, input) = match value {
+        Expr::Input(_, slot @ 4..=59) => (slot, GuardInput::Raw),
+        Expr::FloatToInt { input, signed } => {
+            let (slot, bias_bits) = match nodes[input] {
+                Expr::Input(Type::F32, slot @ 4..=59) => (slot, 0),
+                Expr::FAdd(l, r) => match (nodes[l], nodes[r]) {
+                    (Expr::Input(Type::F32, slot @ 4..=59), Expr::Literal(Type::F32, bits))
+                    | (Expr::Literal(Type::F32, bits), Expr::Input(Type::F32, slot @ 4..=59)) => {
+                        (slot, bits)
+                    }
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            (slot, GuardInput::Truncate { signed, bias_bits })
+        }
+        _ => return None,
+    };
+    Some((slot, input, literal, left))
+}
+
+fn zero_bias_guard(slot: u8, word: u16) -> UniformGuard {
+    UniformGuard {
+        word,
+        slot,
+        input: GuardInput::Raw,
+        cmp: g31_bifrost::isa::FloatCmp::Eq as u8,
+        rhs_bits: 0,
+        rhs_on_left: false,
+    }
+}
+
+// A shared scale used for both division and multiple products is worth
+// one variant bit. Keep the general program for every other value.
+fn unit_scale(nodes: &[Expr], live: &[bool]) -> Option<u8> {
+    let mut divisors = 0u64;
+    let mut products = 0u64;
+    let mut repeated = 0u64;
+    let bit = |i: usize| match nodes[i] {
+        Expr::Input(Type::F32, slot @ 4..=59) => 1u64 << slot,
+        _ => 0,
+    };
+    for (&e, &used) in nodes.iter().zip(live) {
+        if !used {
+            continue;
+        }
+        match e {
+            Expr::Reciprocal(a) => divisors |= bit(a),
+            Expr::FMul(a, b) | Expr::Fma(a, b, _) | Expr::FNma(a, b, _) => {
+                let mask = bit(a) | bit(b);
+                repeated |= products & mask;
+                products |= mask;
+            }
+            _ => (),
+        }
+    }
+    let eligible = divisors & repeated;
+    (eligible != 0).then(|| eligible.trailing_zeros() as u8)
 }
 
 fn detect_uniform_guards(
@@ -4819,23 +6291,13 @@ fn detect_uniform_guards(
             steps += 1;
             match fragment.nodes[id] {
                 Expr::FCompare(cmp, a, b) => {
-                    let matched = match (
-                        fragment.nodes.get(a).copied(),
-                        fragment.nodes.get(b).copied(),
-                    ) {
-                        (Some(Expr::Input(_, slot @ 4..=59)), Some(Expr::Literal(_, bits))) => {
-                            Some((slot, bits, false))
-                        }
-                        (Some(Expr::Literal(_, bits)), Some(Expr::Input(_, slot @ 4..=59))) => {
-                            Some((slot, bits, true))
-                        }
-                        _ => None,
-                    };
-                    if let Some((slot, rhs_bits, rhs_on_left)) = matched
+                    if let Some((slot, input, rhs_bits, rhs_on_left)) =
+                        guard_expression(&fragment.nodes, a, b)
                         && let Some(word) = word_of_slot(slot)
                     {
                         let g = super::UniformGuard {
                             word,
+                            input,
                             slot,
                             cmp: cmp as u8,
                             rhs_bits,
@@ -4863,6 +6325,51 @@ fn detect_uniform_guards(
             }
         }
     };
+    // Each lane of a vector conditional is a separate FSelect. Specializing
+    // their shared condition affects all lanes, so accumulate distinct ALU
+    // nodes per arm while visiting selects with the same condition.
+    let mut last_cond = None;
+    let mut seen = [[usize::MAX; 16]; 2];
+    let mut counts = [0usize; 2];
+    let mut heavy_alu_branch = |cond: usize, yes: usize, no: usize| -> bool {
+        if yes == no {
+            return false;
+        }
+        if last_cond != Some(cond) {
+            last_cond = Some(cond);
+            counts = [0; 2];
+        }
+        let mut count_excl = |root: usize, other: usize, arm: usize| {
+            let mut st = [0usize; 32];
+            let visited = &mut seen[arm];
+            let mut vlen = counts[arm];
+            let mut sp = 1usize;
+            st[0] = root;
+            while sp > 0 && vlen < visited.len() {
+                sp -= 1;
+                let id = st[sp];
+                if id >= n || id == other || visited[..vlen].contains(&id) {
+                    continue;
+                }
+                if matches!(fragment.nodes[id], Expr::Literal(..) | Expr::Input(..)) {
+                    continue;
+                }
+                visited[vlen] = id;
+                vlen += 1;
+                for s in fragment.nodes[id].sources() {
+                    if s < n && sp < st.len() {
+                        st[sp] = s;
+                        sp += 1;
+                    }
+                }
+            }
+            counts[arm] = vlen;
+            vlen
+        };
+        let cy = count_excl(yes, no, 0);
+        let cn = count_excl(no, yes, 1);
+        cy.max(cn) >= 12
+    };
     for (i, &e) in fragment.nodes.iter().enumerate() {
         if !fs_live[i] {
             continue;
@@ -4870,7 +6377,9 @@ fn detect_uniform_guards(
         if let Expr::FSelect { cond, yes, no } = e
             && lks[cond] == 0
             && !has_dyn[cond]
-            && ((lks[yes] ^ lks[no]) != 0 || (has_dyn[yes] ^ has_dyn[no]))
+            && ((lks[yes] ^ lks[no]) != 0
+                || (has_dyn[yes] ^ has_dyn[no])
+                || (n >= 64 && heavy_alu_branch(cond, yes, no)))
         {
             visit_cond(cond, &mut guards);
             if guards.len() >= 6 {
@@ -4878,24 +6387,63 @@ fn detect_uniform_guards(
             }
         }
     }
+    if guards.len() < 6
+        && fragment.lookups.len() >= 4
+        && let Some(g) = offset::detect(&fragment.nodes, fs_live, word_of_slot)
+        && !guards.contains(&g)
+    {
+        guards.push(g);
+    }
+    // One bit covers both signed zeros. No per-value cache key is needed.
+    if guards.len() < 6
+        && let [lk] = fragment.lookups.as_slice()
+        && let lookups::LookupKind::Bias { bias } = lk.kind
+        && let Expr::Input(Type::F32, slot @ 4..=59) = fragment.nodes[bias]
+        && fs_live[bias]
+        && let Some(word) = word_of_slot(slot)
+    {
+        let guard = zero_bias_guard(slot, word);
+        if !guards.contains(&guard) {
+            guards.push(guard);
+        }
+    }
+    if guards.is_empty()
+        && !fragment.lookups.is_empty()
+        && let Some(slot) = unit_scale(&fragment.nodes, fs_live)
+        && let Some(word) = word_of_slot(slot)
+    {
+        guards.push(UniformGuard {
+            word,
+            slot,
+            input: GuardInput::UnitScale,
+            cmp: g31_bifrost::isa::FloatCmp::Eq as u8,
+            rhs_bits: 1.0f32.to_bits(),
+            rhs_on_left: false,
+        });
+    }
+    // Existing texture variants take priority, including the dedicated
+    // single-guard unit-scale path.
+    if guards.len() < 6 && !matches!(guards.as_slice(),[g] if g.input == GuardInput::UnitScale) {
+        crate::glsl::graphics::opt::pixel::detect(fragment, fs_live, word_of_slot, &mut guards);
+    }
     guards
 }
 
-/// Detect a scalar `uint`/`int` vertex-stage control uniform (e.g. an
-/// ubershader feature/light bitmask) that gates multiple live `FSelect` nodes
-/// solely through integer/bitwise/compare/boolean expressions.
-fn detect_vs_spec_uniform(
-    vertex: &Shader<'_>,
-    vs_live: &[bool],
-    vs_plan: &StageUniformPlan,
+/// Detect a scalar `uint`/`int` stage control uniform (e.g. an ubershader
+/// feature/light bitmask) that gates multiple live `FSelect` nodes solely
+/// through integer/bitwise/compare/boolean expressions.
+fn detect_spec_uniform(
+    stage: &Shader<'_>,
+    live: &[bool],
+    plan: &StageUniformPlan,
 ) -> Option<super::VsSpecUniform> {
     use super::super::Class;
-    let n = vertex.nodes.len();
+    let n = stage.nodes.len();
     if n < 64 {
         return None;
     }
     let mut cands: Vec<(usize, Option<u8>, bool)> = Vec::new();
-    for (u_idx, &u) in vertex.general_uniforms.iter().enumerate() {
+    for (u_idx, &u) in stage.general_uniforms.iter().enumerate() {
         if u.width == 1
             && u.array_len == 1
             && matches!(u.class, Class::Uint | Class::Sint)
@@ -4909,7 +6457,7 @@ fn detect_vs_spec_uniform(
     }
     let mut pure = vec![0u16; n];
     let mut tainted = vec![false; n];
-    for (i, &e) in vertex.nodes.iter().enumerate() {
+    for (i, &e) in stage.nodes.iter().enumerate() {
         match e {
             Expr::Literal(..) => {}
             Expr::Input(_, slot @ 4..=59) => {
@@ -4960,8 +6508,8 @@ fn detect_vs_spec_uniform(
         }
     }
     let mut hits = [0u32; 16];
-    for (i, &e) in vertex.nodes.iter().enumerate() {
-        if !vs_live[i] {
+    for (i, &e) in stage.nodes.iter().enumerate() {
+        if !live[i] {
             continue;
         }
         if let Expr::FSelect { cond, yes, no } = e
@@ -4982,7 +6530,7 @@ fn detect_vs_spec_uniform(
     }
     let (u_idx, _, unsigned) = cands[best_k];
     Some(super::VsSpecUniform {
-        word: vs_plan.uniform_linked_word[u_idx],
+        word: plan.uniform_linked_word[u_idx],
         vs_uniform_idx: u_idx as u16,
         unsigned,
     })
@@ -5048,40 +6596,91 @@ pub(super) fn link_general(
     };
     let mut opt_fs = crate::glsl::graphics::opt::optimize(fragment);
     let guard_specs = &fragment.uniform_guard_specs;
-    let is_specialized = !guard_specs.is_empty();
+    let fs_const_specs = &fragment.vs_const_specs;
+    let is_specialized = !guard_specs.is_empty() || !fs_const_specs.is_empty();
     let opt_fs2;
     let fragment = if is_specialized && let Some(ref mut fs_mut) = opt_fs {
         let mut sub_any = false;
+        for &(u_idx, unsigned, bits) in fs_const_specs {
+            if let Some(u) = fs_mut.general_uniforms.get(usize::from(u_idx)).copied() {
+                let lit = Expr::Literal(
+                    if unsigned {
+                        crate::Type::U32
+                    } else {
+                        crate::Type::I32
+                    },
+                    bits,
+                );
+                for node in &mut fs_mut.nodes {
+                    match *node {
+                        Expr::Input(_, slot) if u.push_slot == Some(slot) => {
+                            *node = lit;
+                            sub_any = true;
+                        }
+                        Expr::UniformLoad {
+                            base_word,
+                            dynamic_index: None,
+                            lane: 0,
+                            ..
+                        } if base_word == u_idx => {
+                            *node = lit;
+                            sub_any = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         let len = fs_mut.nodes.len();
         for i in 0..len {
-            if let Expr::FCompare(cmp, a, b) = fs_mut.nodes[i] {
-                let matched = match (fs_mut.nodes.get(a).copied(), fs_mut.nodes.get(b).copied()) {
-                    (Some(Expr::Input(_, slot @ 4..=59)), Some(Expr::Literal(_, bits))) => {
-                        Some((slot, bits, false))
-                    }
-                    (Some(Expr::Literal(_, bits)), Some(Expr::Input(_, slot @ 4..=59))) => {
-                        Some((slot, bits, true))
-                    }
-                    _ => None,
-                };
-                if let Some((slot, rhs_bits, rhs_on_left)) = matched
-                    && let Some(&(_, _, _, _, taken)) =
-                        guard_specs.iter().find(|&&(s, c, r, rol, _)| {
-                            s == slot && c == cmp as u8 && r == rhs_bits && rol == rhs_on_left
-                        })
-                {
-                    fs_mut.nodes[i] = Expr::Literal(
-                        crate::Type::F32,
-                        if taken {
-                            1.0f32.to_bits()
-                        } else {
-                            0.0f32.to_bits()
-                        },
-                    );
+            if let Expr::FCompare(cmp, a, b) = fs_mut.nodes[i]
+                && let Some((slot, input, rhs_bits, rhs_on_left)) =
+                    guard_expression(&fs_mut.nodes, a, b)
+                && let Some(&(_, taken)) = guard_specs.iter().find(|(g, _)| {
+                    g.slot == slot
+                        && g.input == input
+                        && g.cmp == cmp as u8
+                        && g.rhs_bits == rhs_bits
+                        && g.rhs_on_left == rhs_on_left
+                })
+            {
+                fs_mut.nodes[i] = Expr::Literal(
+                    crate::Type::F32,
+                    if taken {
+                        1.0f32.to_bits()
+                    } else {
+                        0.0f32.to_bits()
+                    },
+                );
+                sub_any = true;
+            }
+        }
+        // A zero bias preserves implicit derivatives and sampler LOD state.
+        // Keep the original uniform live for its other uses and never fold
+        // explicit-LOD, transformed bias or nonzero bias into this opcode.
+        for lk in &mut fs_mut.lookups {
+            if let lookups::LookupKind::Bias { bias } = lk.kind
+                && let Expr::Input(Type::F32, slot @ 4..=59) = fs_mut.nodes[bias]
+                && guard_specs
+                    .iter()
+                    .any(|&(g, taken)| taken && g == zero_bias_guard(slot, g.word))
+            {
+                lk.kind = lookups::LookupKind::Sample2D;
+                sub_any = true;
+            }
+        }
+        if let [(g, true)] = guard_specs.as_slice()
+            && g.input == GuardInput::UnitScale
+        {
+            for e in &mut fs_mut.nodes {
+                if *e == Expr::Input(Type::F32, g.slot) {
+                    *e = Expr::Literal(Type::F32, 1.0f32.to_bits());
                     sub_any = true;
                 }
             }
         }
+        sub_any |= offset::fold(&mut fs_mut.nodes, guard_specs);
+        sub_any |= crate::glsl::graphics::opt::pixel::fold(fs_mut, guard_specs);
         if sub_any {
             opt_fs2 = crate::glsl::graphics::opt::optimize(fs_mut);
             opt_fs2.as_ref().unwrap_or(fs_mut)
@@ -5120,6 +6719,11 @@ pub(super) fn link_general(
             targets.push((location, 0, owned(name)?));
         }
     }
+    if let Some(sec_i) = colors.secondary
+        && let Some(name) = fragment.outputs.entries[sec_i].name
+    {
+        targets.push((0, 1, owned(name)?));
+    }
 
     // 3. Fragment liveness -> active varyings & active samplers.
     let (fs_live, fs_live_lookups, fs_rem_uses) =
@@ -5148,7 +6752,7 @@ pub(super) fn link_general(
     // interpolation into shared 4-lane hardware slots (e.g. vec3 + float -> 1 vec4).
     let mut fs_var_loc: Vec<Option<(u8, u8)>> = vec![None; fragment.general_varyings_in.len()];
     let mut packed_vs_varyings: Vec<PackedVarying> = Vec::new();
-    let mut fs_var_slot_flat = [false; 3];
+    let mut fs_var_slot_flat = [false; MAX_GENERAL_FS_VARYINGS];
     let mut first_varying_name: Option<String> = None;
     let mut flat_mask: u8 = 0;
     for (k, &(decl, cls)) in fragment.general_varyings_in.iter().enumerate() {
@@ -5184,8 +6788,8 @@ pub(super) fn link_general(
             fs_var_loc[k] = Some((slot_idx as u8, lane_off));
         } else {
             let hw_slot = packed_vs_varyings.len() as u8;
-            if hw_slot >= 3 {
-                return Err(error(decl.line, "more than 3 active varyings unsupported"));
+            if usize::from(hw_slot) >= MAX_GENERAL_FS_VARYINGS {
+                return Err(error(decl.line, "more than 5 active varyings unsupported"));
             }
             if decl.interpolation == Interpolation::Flat {
                 flat_mask |= 1 << hw_slot;
@@ -5361,12 +6965,23 @@ pub(super) fn link_general(
         && vertex.language != Language::Spirv
         && blocks.blocks.is_empty()
     {
-        detect_vs_spec_uniform(vertex, &vs_live, &vs_plan)
+        detect_spec_uniform(vertex, &vs_live, &vs_plan)
+    } else {
+        None
+    };
+    let fs_spec_cand = if fragment.fast_opt
+        && !is_specialized
+        && fragment.general_loops.is_empty()
+        && fragment.language != Language::Spirv
+        && blocks.blocks.is_empty()
+    {
+        detect_spec_uniform(fragment, &fs_live, &fs_plan)
     } else {
         None
     };
     let affine_pos2d = detect_affine_pos2d(vertex, &vs_plan, &vs_attr_hw_slot);
-    let linear_pos3d = detect_linear_pos3d(vertex, &vs_plan, &vs_attr_hw_slot);
+    let (linear_pos3d, tile_position) =
+        detect_position_bounds(vertex, &vs_plan, &vs_attr_hw_slot, affine_pos2d.is_some());
     // 6. Emit VS and FS machine code.
     let want_idvs_meta =
         vertex.fast_opt && !packed_vs_varyings.is_empty() && vertex.point_size.is_none();
@@ -5386,7 +7001,7 @@ pub(super) fn link_general(
         vs_ubo_linked_word,
         &packed_vs_varyings,
         &[],
-        [false; 3],
+        [false; MAX_GENERAL_FS_VARYINGS],
         &vs_attr_hw_slot,
         &[],
         vs_live,
@@ -5450,7 +7065,8 @@ pub(super) fn link_general(
     let sampler1 = samplers.get(1).cloned();
     let general_streams = packed_vs_varyings.len() as u8;
 
-    let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push);
+    let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push, words);
+    let fs_code_len = code.len().saturating_sub(fragment_entry);
     Ok(Program {
         code,
         fragment_entry,
@@ -5478,11 +7094,13 @@ pub(super) fn link_general(
         direct_clip_xy: false,
         affine_pos2d,
         linear_pos3d,
+        tile_position,
         locations: [None; 3],
         color: None,
         targets,
         blend_returns: fs_built.returns,
         output_mask: colors.mask(),
+        dual_source: colors.secondary.is_some(),
         broadcast,
         advanced: fragment.outputs.advanced,
         varying: first_varying_name,
@@ -5508,6 +7126,7 @@ pub(super) fn link_general(
         raster_validated: std::sync::atomic::AtomicBool::new(false),
         uniform_guards,
         vs_spec_uniform: vs_spec_cand.filter(|_| vs_built.wide_regs || fragment_entry >= 2048),
+        fs_spec_uniform: fs_spec_cand.filter(|_| fs_built.wide_regs || fs_code_len >= 768),
         mrt_preserves_regs: fs_built.mrt_reused_lit,
         push_flags,
         id: next_program_id(),

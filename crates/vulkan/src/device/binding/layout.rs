@@ -31,7 +31,10 @@ impl Slot {
         self.ty == Ty::INLINE_UNIFORM_BLOCK
     }
     pub fn separate_tex(self) -> bool {
-        matches!(self.ty, Ty::SAMPLED_IMAGE | Ty::SAMPLER)
+        matches!(
+            self.ty,
+            Ty::SAMPLED_IMAGE | Ty::SAMPLER | Ty::INPUT_ATTACHMENT
+        )
     }
     pub fn range(self) -> std::ops::Range<usize> {
         let first = usize::from(self.first);
@@ -191,11 +194,23 @@ impl Layout {
 pub(in crate::device) fn validate_layouts(sets: &[Layout]) -> Result {
     let (mut fixed, mut dynamic, mut inline) = (0, 0, 0);
     let mut per_stage = [0usize; 32];
+    let mut inputs = 0;
+    let mut storage_images = 0;
     for &s in sets.iter().flat_map(Layout::slots) {
         if s.count == 0 {
             continue;
         }
-        if s.inline() {
+        if s.ty == Ty::INPUT_ATTACHMENT {
+            inputs += u32::from(s.count);
+            if inputs > g31_abi::vk::MAX_INPUT_ATTACHMENTS {
+                return Err(UNSUPPORTED);
+            }
+        } else if s.ty == Ty::STORAGE_IMAGE {
+            storage_images += usize::from(s.count);
+            if storage_images > 1 {
+                return Err(UNSUPPORTED);
+            }
+        } else if s.inline() {
             inline += 1;
         } else if s.uniform() {
             let n = usize::from(s.count);
@@ -278,7 +293,9 @@ pub(super) unsafe fn parse_layout(
             let late = match s.ty {
                 Ty::STORAGE_BUFFER | Ty::STORAGE_BUFFER_DYNAMIC => d.update_after_bind,
                 Ty::COMBINED_IMAGE_SAMPLER if d.sampled => d.sampled_update,
+                Ty::STORAGE_IMAGE if d.vector_ops().is_some() => false,
                 Ty::SAMPLED_IMAGE | Ty::SAMPLER if d.vk_fast => false,
+                Ty::INPUT_ATTACHMENT if d.input_attachments && s.stages == Stage::FRAGMENT => false,
                 Ty::UNIFORM_BUFFER | Ty::UNIFORM_BUFFER_DYNAMIC => d.uniform_update,
                 Ty::INLINE_UNIFORM_BLOCK if d.inline => d.inline_update,
                 _ => return Err(UNSUPPORTED),
@@ -291,6 +308,10 @@ pub(super) unsafe fn parse_layout(
             }
             if s.inline() {
                 if s.count > 256 || !s.count.is_multiple_of(4) {
+                    return Err(UNSUPPORTED);
+                }
+            } else if s.ty == Ty::STORAGE_IMAGE {
+                if s.count != 1 || s.stages != Stage::COMPUTE {
                     return Err(UNSUPPORTED);
                 }
             } else if s.separate_tex() {

@@ -148,6 +148,7 @@ fn empty_command_reserves_one_private_page_and_rolls_back_on_failure() {
         texels: Default::default(),
         mapping: None,
         writes: VecDeque::new(),
+        vector_spare: None,
         gpu_budget: Arc::default(),
         name: 1,
         usage: 0x88e4,
@@ -155,6 +156,10 @@ fn empty_command_reserves_one_private_page_and_rolls_back_on_failure() {
         data: Vec::new(),
         overlays: Vec::new(),
         overlay_bytes: 0,
+        direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
+        wc_gpu_readbacks: 0,
+        avoid_gpu_overlay: false,
+        gpu_cache: None,
         cached_staging: Vec::new(),
         budget: Arc::default(),
     };
@@ -205,6 +210,7 @@ fn word_stream_index_zero_is_a_result_not_a_counter() {
         texels: Default::default(),
         mapping: None,
         writes: VecDeque::new(),
+        vector_spare: None,
         gpu_budget: Arc::default(),
         name: 1,
         usage: 0x88e4,
@@ -212,6 +218,10 @@ fn word_stream_index_zero_is_a_result_not_a_counter() {
         data: Vec::new(),
         overlays: Vec::new(),
         overlay_bytes: 0,
+        direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
+        wc_gpu_readbacks: 0,
+        avoid_gpu_overlay: false,
+        gpu_cache: None,
         cached_staging: Vec::new(),
         budget: Arc::default(),
     };
@@ -312,4 +322,31 @@ fn pruned_intervals_have_the_same_last_writer_per_byte() {
         }
     }
     assert!(skipped > 0);
+}
+
+#[test]
+fn only_the_newest_exactly_superseded_write_becomes_the_spare() {
+    let mut writes: VecDeque<Arc<Range<usize>>> = VecDeque::new();
+    let id = |r: &Range<usize>| r.clone();
+    let push = |w: &mut VecDeque<Arc<Range<usize>>>, r: Range<usize>| {
+        supersede_in(w, Arc::new(r), |r| r, |_| true)
+    };
+    assert!(push(&mut writes, 0..64).is_none());
+    // A partial overlap is retained in history and never reusable.
+    assert!(push(&mut writes, 32..96).is_none());
+    assert_eq!(
+        writes.iter().map(|w| id(w)).collect::<Vec<_>>(),
+        [0..64, 32..96]
+    );
+    // A wider write covers both; only an exact span may be reused later.
+    let wide = push(&mut writes, 0..128);
+    assert!(wide.is_none());
+    assert_eq!(writes.len(), 1);
+    let first = writes[0].clone();
+    let spare = push(&mut writes, 0..128).unwrap();
+    assert!(Arc::ptr_eq(&spare, &first));
+    assert_eq!(writes.len(), 1);
+    assert!(!Arc::ptr_eq(&writes[0], &spare));
+    // An ineligible (projected) write is dropped, never kept as a spare.
+    assert!(supersede_in(&mut writes, Arc::new(0..128), |r| r, |_| false).is_none());
 }

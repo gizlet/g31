@@ -7,13 +7,22 @@ pub const MAX_UBOS: usize = 8;
 pub const MAX_VERTEX_BINDINGS: usize = 8;
 pub const MAX_VERTEX_ATTRS: usize = 8;
 pub const MAX_COLOR_ATTACHMENTS: usize = 8;
+pub const MAX_INPUT_ATTACHMENTS: u32 = 8;
+/// GRAPHICS_VK_INPUT. No sampler, `smp_binding` holds InputAttachmentIndex.
+pub const KIND_INPUT_ATTACHMENT: u32 = 5;
 pub const MAX_MIPS: usize = 15;
 
 pub const LOAD_OP_LOAD: u32 = 0;
 pub const LOAD_OP_CLEAR: u32 = 1;
 pub const LOAD_OP_DONT_CARE: u32 = 2;
 
+/// Zero preserves the D24S8 ABI of callers that clear the old reserved bytes.
+pub const DEPTH_D24S8: u8 = 0;
+/// Requires GRAPHICS_VK_D16, one sample and no stencil operations.
+pub const DEPTH_D16: u8 = 1;
+
 pub const VIEW_TYPE_2D: u32 = 1;
+pub const VIEW_TYPE_3D: u32 = 2;
 pub const VIEW_TYPE_CUBE: u32 = 3;
 pub const VIEW_TYPE_2D_ARRAY: u32 = 5;
 
@@ -25,7 +34,7 @@ pub struct SamplerBinding {
     pub smp_set: u32,
     pub smp_binding: u32,
     pub has_sampler: u32,
-    /// `0 = 2D, 1 = 2DArray, 2 = Cube`.
+    /// `0 = 2D, 1 = 2DArray, 2 = Cube, 3 = 3D, 4 = 2DShadow, 5 = input attachment`.
     pub kind: u32,
 }
 
@@ -57,13 +66,24 @@ pub struct SamplerDesc {
     pub mipmap_mode: u32,
     /// Vulkan `VkSamplerAddressMode`.
     pub address_u: u32,
-    pub address_v: u32,
+    /// The legacy little-endian `address_v` word held values 0..=3. Its
+    /// upper bytes are zero unless GRAPHICS_VK_VOLUME has been negotiated.
+    pub address_v: u8,
+    pub address_w: u8,
+    pub compare_enable: u8,
+    pub compare_op: u8,
     /// Vulkan `VkBorderColor`.
     pub border_color: u32,
     pub min_lod: f32,
     pub max_lod: f32,
     pub mip_lod_bias: f32,
 }
+
+// `BoundTexture` is passed by array across the core/ICD boundary. Keep
+// both its stride and the offsets of fields following `address_v` stable.
+const _: () = assert!(
+    size_of::<SamplerDesc>() == 36 && std::mem::offset_of!(SamplerDesc, border_color) == 20
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -78,11 +98,12 @@ pub struct BoundTexture {
     pub height: u32,
     pub mip_count: u32,
     pub base_layer: u32,
+    /// Slice count for a 3D view. `layer_stride` is the byte stride in Z.
     pub layer_count: u32,
     pub format: u32,
-    /// `VIEW_TYPE_2D`, `VIEW_TYPE_CUBE`, or `VIEW_TYPE_2D_ARRAY`.
+    /// `VIEW_TYPE_2D`, `VIEW_TYPE_3D`, `VIEW_TYPE_CUBE`, or `VIEW_TYPE_2D_ARRAY`.
     pub view_type: u32,
-    /// Non-zero when the source image may be written as a color attachment.
+    /// GPU-written attachment or storage plane. Sample the live BO when eligible.
     pub is_render_target: u32,
     /// Post-sample swizzle (`0=R, 1=G, 2=B, 3=A, 4=ZERO, 5=ONE`).
     pub swizzle: [u8; 4],
@@ -219,8 +240,16 @@ pub struct DepthAttachment {
     pub stencil_load_op: u32,
     pub clear_depth: f32,
     pub clear_stencil: u8,
-    pub reserved: [u8; 3],
+    pub format: u8,
+    pub reserved: [u8; 2],
 }
+
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(
+    size_of::<DepthAttachment>() == 40
+        && std::mem::offset_of!(DepthAttachment, clear_stencil) == 32
+        && std::mem::offset_of!(DepthAttachment, format) == 33
+);
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -265,6 +294,28 @@ pub struct DrawDesc {
     pub blend_constants: [f32; 4],
 }
 
+/// Ordered depth-only rectangles in framebuffer coordinates. A clear at
+/// `draw_count` runs after the final draw. Equal positions keep array order.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DepthClear {
+    pub before_draw: u32,
+    pub rect: [u32; 4],
+    pub depth: f32,
+}
+
+pub const MAX_DEPTH_CLEARS: usize = 65_536;
+
+/// Per-draw coverage for `GraphicsVkMsaa::submit_vk_pass_msaa4`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Coverage4 {
+    /// Low four bits, one per sample.
+    pub mask: u8,
+    /// 0 or 1.
+    pub alpha_to_coverage: u8,
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
 pub struct PassDesc {
@@ -272,12 +323,22 @@ pub struct PassDesc {
     pub submit_id: u64,
     pub width: u32,
     pub height: u32,
+    /// Zero only for a negotiated GRAPHICS_VK_DEPTH_ONLY pass.
     pub color_count: u32,
     pub draw_count: u32,
+    /// May be null when `color_count` is zero.
     pub colors: *const ColorAttachment,
     /// Null when the pass has no depth/stencil attachment.
     pub depth: *const DepthAttachment,
     pub draws: *const DrawDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlitRect {
+    /// `[x0, y0, x1, y1]`.
+    pub src_rect: [i32; 4],
+    pub dst_rect: [i32; 4],
 }
 
 #[repr(C)]
@@ -300,7 +361,9 @@ pub struct BlitDesc {
     pub dst_rect: [i32; 4],
     /// `0 = NEAREST, 1 = LINEAR`.
     pub filter: u32,
-    pub reserved: u32,
+    /// Additional batched rectangles sharing the same src/dst image, mip, and filter.
+    pub extra_count: u32,
+    pub extra_rects: *const BlitRect,
 }
 
 #[repr(C)]

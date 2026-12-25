@@ -16,6 +16,7 @@ use super::super::{
     ADD_NOP, Alu, Bitwise, DiscardComparison, FMA_NOP, FloatCmp, GraphicsOp, PREFETCH_PADDING,
 };
 use crate::Error;
+pub(crate) mod compute;
 
 /// Result of scheduling and encoding one shader stage.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -34,6 +35,8 @@ pub struct Encoded {
     /// True when the scheduled stage touches `r16..=r47` and requires Bifrost
     /// 64-register-per-thread mode (`0 << 12` in RSD Properties).
     pub wide_regs: bool,
+    /// End of the highest scalar TL access, before per-thread rounding.
+    pub tls_per_thread: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,8 +65,8 @@ enum AluKind {
     Fma,
     FNma,
     FMul,
-    FmaV2F16,
-    FMulV2F16,
+    FmaV2F16 { swz2: u8 },
+    FMulV2F16 { swz0: u8 },
     IMul,
     Bitwise(Bitwise),
     BitwiseEquiv,
@@ -73,6 +76,7 @@ enum AluKind {
     FSelect,
     FCondSelect(FloatCmp),
     ClampIndex,
+    USelectLt,
     FAdd,
     FSub,
     FAddV2F16,
@@ -106,8 +110,8 @@ impl AluKind {
             Fma
             | FNma
             | FMul
-            | FmaV2F16
-            | FMulV2F16
+            | FmaV2F16 { .. }
+            | FMulV2F16 { .. }
             | IMul
             | Bitwise(_)
             | BitwiseEquiv
@@ -116,12 +120,14 @@ impl AluKind {
             | FSelect
             | FCondSelect(_)
             | ClampIndex
+            | USelectLt
             | FAddLScale
             | LaneId => Pipe::FmaOnly,
-            FAdd | FSub | FAddV2F16 | FAbs | Move | Floor | RoundEven | FrexpeLog => Pipe::Either,
+            FAdd | FSub | FAddV2F16 | FAbs | Move | Floor | RoundEven | FrexpeLog | IAdd => {
+                Pipe::Either
+            }
             FMin
             | FMax
-            | IAdd
             | ISub
             | Reciprocal
             | ReciprocalSqrt
@@ -181,6 +187,7 @@ impl AluKind {
                 | FSelect
                 | FCondSelect(_)
                 | ClampIndex
+                | USelectLt
         )
     }
 
@@ -190,8 +197,8 @@ impl AluKind {
             self,
             Fma | FNma
                 | FMul
-                | FmaV2F16
-                | FMulV2F16
+                | FmaV2F16 { .. }
+                | FMulV2F16 { .. }
                 | FAdd
                 | FSub
                 | FAddV2F16
@@ -209,6 +216,7 @@ impl AluKind {
                 | FSelect
                 | FCondSelect(_)
                 | ClampIndex
+                | USelectLt
                 | FAddLScale
         )
     }
@@ -228,7 +236,7 @@ struct AluInst {
 
 #[inline]
 const fn is_work_reg(r: u8) -> bool {
-    r <= 60
+    r <= 63
 }
 
 impl AluInst {
@@ -292,11 +300,21 @@ enum MsgKind {
         uv: [u8; 2],
         skip: bool,
     },
+    ThreadLocal {
+        reg: u8,
+        offset: u16,
+        store: bool,
+    },
     LoadUniform {
         quad: bool,
         dst_base: u8,
         addr_lo: u8,
         hi_word: u8,
+    },
+    LoadTile {
+        dst_base: u8,
+        pixel: u8,
+        cov: u8,
     },
     SampleDepth,
     Discard {
@@ -311,6 +329,7 @@ enum MsgKind {
     },
     EmitDepth(u8),
     Blend(u8),
+    BlendDual(u8),
     BlendF16(u8),
     BranchZ {
         cond: u8,
@@ -333,11 +352,13 @@ impl MsgKind {
             | InterpolateInto { .. }
             | PointCoord => 1,
             Sample2D(_) | Sample2DInto { .. } | Sample2DF16 { .. } | Texc { .. } | SampleDepth => 3,
-            LoadUniform { .. } => 5,
+            ThreadLocal { store: false, .. } | LoadUniform { .. } => 5,
+            ThreadLocal { store: true, .. } => 6,
+            LoadTile { .. } => 10,
             StoreVarying(_) | StoreIdvsPosition => 6,
             AlphaTest | AlphaTestF16 { .. } => 13,
             EmitDepth(_) => 12,
-            Blend(_) | BlendF16(_) => 9,
+            Blend(_) | BlendDual(_) | BlendF16(_) => 9,
             Discard { .. } | BranchZ { .. } | Jump { .. } => 0,
         }
     }
@@ -350,13 +371,16 @@ impl MsgKind {
             | InterpolateInto { dst_base, .. }
             | Sample2DInto { dst_base, .. }
             | Texc { dst_base, .. }
-            | LoadUniform { dst_base, .. } => u64::from(dst_base),
+            | LoadUniform { dst_base, .. }
+            | LoadTile { dst_base, .. } => u64::from(dst_base),
+            ThreadLocal { reg, .. } => u64::from(reg),
             VaryingAddress(_) | SampleDepth => 4,
             Sample2D(_)
             | StoreVarying(_)
             | StoreIdvsPosition
             | Discard { .. }
             | Blend(_)
+            | BlendDual(_)
             | BlendF16(_)
             | BranchZ { .. }
             | Jump { .. } => 0,
@@ -385,7 +409,11 @@ impl MsgKind {
                 };
                 (1u64 << uv[0]) | (1u64 << uv[1]) | (1u64 << desc_reg) | sr
             }
+            ThreadLocal {
+                store: true, reg, ..
+            } => 1u64 << reg,
             LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
+            LoadTile { pixel, cov, .. } => (1u64 << pixel) | (1u64 << cov),
             StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
             StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
             Discard { left, right, .. } => (1u64 << left) | (1u64 << right),
@@ -395,6 +423,7 @@ impl MsgKind {
             AlphaTestF16 { src, .. } => 1u64 << src,
             EmitDepth(z) => 1u64 << z,
             Blend(_) => 0x000f,
+            BlendDual(_) => 0x00ff,
             BlendF16(_) => 0x0003,
             _ => 0,
         }
@@ -408,7 +437,11 @@ impl MsgKind {
             AttributeInto { dst_base, .. }
             | InterpolateInto { dst_base, .. }
             | Sample2DInto { dst_base, .. }
-            | Texc { dst_base, .. } => 0xfu64 << dst_base,
+            | Texc { dst_base, .. }
+            | LoadTile { dst_base, .. } => 0xfu64 << dst_base,
+            ThreadLocal {
+                store: false, reg, ..
+            } => 1u64 << reg,
             LoadUniform { quad, dst_base, .. } => {
                 if quad {
                     0xfu64 << dst_base
@@ -429,9 +462,13 @@ impl MsgKind {
     fn async_read_mask(self) -> u64 {
         use MsgKind::*;
         match self {
+            ThreadLocal {
+                store: true, reg, ..
+            } => 1u64 << reg,
             StoreVarying(n) => (1u64 << n) - 1,
             StoreIdvsPosition => 0x000f,
             Blend(_) => 0x000f,
+            BlendDual(_) => 0x00ff,
             BlendF16(_) => 0x0003,
             Texc {
                 dst_base, sr_count, ..
@@ -444,7 +481,7 @@ impl MsgKind {
     fn reg_write(self) -> Option<u8> {
         match self {
             MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } => Some(60),
-            MsgKind::Blend(_) | MsgKind::BlendF16(_) => Some(48),
+            MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => Some(48),
             _ => None,
         }
     }
@@ -455,9 +492,12 @@ impl MsgKind {
             self,
             MsgKind::StoreVarying(_)
                 | MsgKind::StoreIdvsPosition
+                | MsgKind::ThreadLocal { .. }
+                | MsgKind::LoadTile { .. }
                 | MsgKind::Discard { .. }
                 | MsgKind::EmitDepth(_)
                 | MsgKind::Blend(_)
+                | MsgKind::BlendDual(_)
                 | MsgKind::BlendF16(_)
                 | MsgKind::BranchZ { .. }
                 | MsgKind::Jump { .. }
@@ -678,13 +718,13 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         StoreVaryingN(n) if (1..=4).contains(&n) => Lowered::Msg(MsgKind::StoreVarying(n)),
         StoreIdvsPosition => Lowered::Msg(MsgKind::StoreIdvsPosition),
         Interpolate => Lowered::Msg(MsgKind::Interpolate),
-        InterpolateClip(s) if s < 3 => Lowered::Msg(MsgKind::InterpolateClip(s)),
-        InterpolateFlat(s) if s < 3 => Lowered::Msg(MsgKind::InterpolateFlat(s)),
+        InterpolateClip(s) if s < 6 => Lowered::Msg(MsgKind::InterpolateClip(s)),
+        InterpolateFlat(s) if s < 6 => Lowered::Msg(MsgKind::InterpolateFlat(s)),
         InterpolateInto {
             slot,
             dst_base,
             flat,
-        } if slot < 3 && dst_base <= 56 => Lowered::Msg(MsgKind::InterpolateInto {
+        } if slot < 6 && dst_base <= 56 => Lowered::Msg(MsgKind::InterpolateInto {
             slot,
             dst_base,
             flat,
@@ -738,6 +778,9 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
                 skip,
             })
         }
+        ThreadLocal { reg, offset, store } if reg < 64 && reg != 60 && offset.is_multiple_of(4) => {
+            Lowered::Msg(MsgKind::ThreadLocal { reg, offset, store })
+        }
         LoadUniform {
             quad,
             dst_base,
@@ -758,16 +801,62 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
                 hi_word,
             })
         }
+        LoadTile {
+            dst_base,
+            pixel,
+            cov,
+        } if dst_base <= 56 && is_work_reg(pixel) && is_work_reg(cov) => {
+            Lowered::Msg(MsgKind::LoadTile {
+                dst_base,
+                pixel,
+                cov,
+            })
+        }
         FMulV2F16Push { dst, src, word } if dst < 16 && src < 16 && word < 64 => {
             Lowered::Alu(AluInst {
                 dst,
-                kind: AluKind::FMulV2F16,
+                kind: AluKind::FMulV2F16 { swz0: 2 },
                 srcs: [Src::Reg(src), Src::Push(word), z, z],
                 nsrcs: 2,
                 clamp: 0,
                 abs: 0,
             })
         }
+        FMulV2F16PushSwz {
+            dst,
+            src,
+            swz0,
+            word,
+        } if dst < 16 && src < 16 && swz0 < 4 && word < 64 => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::FMulV2F16 { swz0 },
+            srcs: [Src::Reg(src), Src::Push(word), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        }),
+        FmaV2F16Push {
+            dst,
+            src0,
+            word,
+            src2,
+            swz2,
+        } if dst < 16 && src0 < 16 && src2 < 16 && swz2 < 4 && word < 64 => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::FmaV2F16 { swz2 },
+            srcs: [Src::Reg(src0), Src::Push(word), Src::Reg(src2), z],
+            nsrcs: 3,
+            clamp: 0,
+            abs: 0,
+        }),
+        FMulV2F16 { dst, a, b } if dst < 16 && a < 16 && b < 16 => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::FMulV2F16 { swz0: 2 },
+            srcs: [Src::Reg(a), Src::Reg(b), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        }),
         FAddV2F16 { dst, a, b } if dst < 16 && a < 16 && b < 16 => Lowered::Alu(AluInst {
             dst,
             kind: AluKind::FAddV2F16,
@@ -780,7 +869,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             if add == 0x8000_8000 {
                 Lowered::Alu(AluInst {
                     dst,
-                    kind: AluKind::FMulV2F16,
+                    kind: AluKind::FMulV2F16 { swz0: 2 },
                     srcs: [Src::Reg(src), Src::Lit(mul), z, z],
                     nsrcs: 2,
                     clamp: 0,
@@ -789,7 +878,7 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             } else {
                 Lowered::Alu(AluInst {
                     dst,
-                    kind: AluKind::FmaV2F16,
+                    kind: AluKind::FmaV2F16 { swz2: 2 },
                     srcs: [Src::Reg(src), Src::Lit(mul), Src::Lit(add), z],
                     nsrcs: 3,
                     clamp: 0,
@@ -803,9 +892,10 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
         }
         AlphaTest => Lowered::Msg(MsgKind::AlphaTest),
         AlphaTestF16 { src, hi } if src < 16 => Lowered::Msg(MsgKind::AlphaTestF16 { src, hi }),
-        EmitDepth(z) if z < 60 => Lowered::Msg(MsgKind::EmitDepth(z)),
+        EmitDepth(z) if z < 64 && z != 60 => Lowered::Msg(MsgKind::EmitDepth(z)),
         Blend => Lowered::Msg(MsgKind::Blend(0)),
         BlendTarget(s) if s < 8 => Lowered::Msg(MsgKind::Blend(s)),
+        BlendTargetDual(s) if s < 8 => Lowered::Msg(MsgKind::BlendDual(s)),
         BlendTargetF16(s) if s < 8 => Lowered::Msg(MsgKind::BlendF16(s)),
         Label(id) => Lowered::Label(id),
         BranchIfZero {
@@ -914,14 +1004,36 @@ fn can_fuse_cond_select(srcs: [Src; 4]) -> bool {
     true
 }
 
-/// Peephole-optimize a single basic block of ALU instructions without altering
-/// any live-out register values.
-fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
-    // 1. Remove trivial self-moves.
-    ops.retain(|inst| !(inst.kind == AluKind::Move && inst.srcs[0] == Src::Reg(inst.dst)));
+// Two nonzero immediates share one 64-bit FAU constant pair. Folding the
+// uniform first would leave two literal MOVs, versus one uniform MOV.
+fn has_literal_pair(ops: &[AluInst], i: usize) -> bool {
+    let fma = &ops[i];
+    matches!(fma.kind, AluKind::Fma | AluKind::FNma)
+        && fma
+            .srcs()
+            .iter()
+            .filter(|&&s| {
+                let Src::Reg(r) = s else {
+                    return false;
+                };
+                ops[..i]
+                    .iter()
+                    .rev()
+                    .take(3)
+                    .find(|def| def.dst == r)
+                    .is_some_and(|def| {
+                        def.kind == AluKind::Move
+                            && matches!(def.srcs[0], Src::Lit(bits) if bits != 0)
+                    })
+            })
+            .count()
+            == 2
+}
 
-    // 2. Fold Push/Lit moves directly into consumer ALU instructions (single-use
-    // or multi-use when every consumer accepts the FAU source).
+/// Fold moves whose consumers can all encode the FAU source. Report whether
+/// any uniform was deferred for a second pass.
+fn fold_fau_moves(ops: &mut Vec<AluInst>, live_out: u64, defer_shared: bool) -> bool {
+    let mut deferred = false;
     let mut i = 0;
     while i < ops.len() {
         if ops[i].kind == AluKind::Move && !matches!(ops[i].srcs[0], Src::Reg(_)) {
@@ -944,6 +1056,14 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 }
             }
             if all_ok && !consumers.is_empty() && (overwritten || (live_out & (1 << reg)) == 0) {
+                if defer_shared
+                    && matches!(val, Src::Push(_))
+                    && (consumers.len() > 1 || has_literal_pair(ops, consumers[0]))
+                {
+                    deferred = true;
+                    i += 1;
+                    continue;
+                }
                 for j in consumers {
                     for s in ops[j].srcs_mut() {
                         if *s == Src::Reg(reg) {
@@ -956,6 +1076,21 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
             }
         }
         i += 1;
+    }
+    deferred
+}
+
+/// Peephole-optimize a single basic block of ALU instructions without altering
+/// any live-out register values.
+fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
+    // 1. Remove trivial self-moves.
+    ops.retain(|inst| !(inst.kind == AluKind::Move && inst.srcs[0] == Src::Reg(inst.dst)));
+
+    // 2. A tuple can read either a uniform pair or embedded constants. Folding
+    // a hoisted uniform first can force a separate literal move at every use.
+    // Give private moves priority, then fold shared uniforms that still fit.
+    if fold_fau_moves(ops, live_out, true) {
+        fold_fau_moves(ops, live_out, false);
     }
 
     // 2a. Forward copy-propagate `Move(d <- s)` so `FCompare -> FSelect` fusion
@@ -1167,8 +1302,8 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         }
     }
 
-    // 2b2b. Fuse `Bitwise(And, x, 0xFF)` -> consumer `IntegerToFloat { signed: false }(r)`
-    // into `U8ToF32(x)` (`0x3cb88 | s0` on the ADD pipe).
+    // 2b2b. Both signed and unsigned 32-bit conversions of (x & 255)
+    // equal U8ToF32(x), since the mask clears the sign bit.
     for i in 0..ops.len() {
         if ops[i].kind != AluKind::Bitwise(Bitwise::And) {
             continue;
@@ -1185,9 +1320,7 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
         };
         let r = ops[i].dst;
         for next in ops.iter_mut().skip(i + 1) {
-            if next.kind == (AluKind::IntegerToFloat { signed: false })
-                && next.srcs[0] == Src::Reg(r)
-            {
+            if matches!(next.kind, AluKind::IntegerToFloat { .. }) && next.srcs[0] == Src::Reg(r) {
                 next.kind = AluKind::U8ToF32;
                 next.srcs[0] = x;
             }
@@ -1952,11 +2085,13 @@ fn pack_tuple_bits(
                 | MsgKind::Sample2DInto { .. }
                 | MsgKind::Sample2DF16 { .. }
                 | MsgKind::LoadUniform { .. }
+                | MsgKind::ThreadLocal { .. }
+                | MsgKind::LoadTile { .. }
                 | MsgKind::SampleDepth
                 | MsgKind::Discard { .. }
                 | MsgKind::AlphaTest
                 | MsgKind::AlphaTestF16 { .. } => &srcs[..2],
-                MsgKind::Blend(_) | MsgKind::BlendF16(_) => &srcs[..1],
+                MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => &srcs[..1],
                 MsgKind::BranchZ { .. } => &srcs[..1],
                 MsgKind::Jump { .. } => &srcs[..0],
                 MsgKind::Interpolate
@@ -2106,12 +2241,18 @@ fn pack_tuple_bits(
                 AluKind::FMul => {
                     cbits | (abs0 << 12) | (abs1 << 19) | 0x040000 | (3 << 6) | s0 | (s1 << 3)
                 }
-                AluKind::FmaV2F16 => {
-                    0x400000 | (2 << 9) | (2 << 11) | (2 << 19) | s0 | (s1 << 3) | (s2 << 6)
-                }
-                AluKind::FMulV2F16 => {
+                AluKind::FmaV2F16 { swz2 } => {
                     0x400000
                         | (2 << 9)
+                        | (2 << 11)
+                        | (u32::from(swz2 & 3) << 19)
+                        | s0
+                        | (s1 << 3)
+                        | (s2 << 6)
+                }
+                AluKind::FMulV2F16 { swz0 } => {
+                    0x400000
+                        | (u32::from(swz0 & 3) << 9)
                         | (2 << 11)
                         | (2 << 19)
                         | (1 << 18)
@@ -2127,6 +2268,9 @@ fn pack_tuple_bits(
                 AluKind::RoundEven => 0x70c028 | s0,
                 AluKind::FrexpeLog => 0x701e28 | s0,
                 AluKind::FAddLScale => 0x70f400 | s0 | (s1 << 3),
+                // Bifrost v7 IADDC.i32 with a zero carry-in (FMA selector 3)
+                // is the wrapping 32-bit sum on either signedness.
+                AluKind::IAdd => 0x27fc00 | s0 | (s1 << 3) | (3 << 6),
                 AluKind::IMul => 0x73c0c0 | s0 | (s1 << 3),
                 AluKind::Bitwise(bw) => match bw {
                     Bitwise::AShr => 0x335018 | s0 | (s1 << 6),
@@ -2157,6 +2301,7 @@ fn pack_tuple_bits(
                     0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (s3 << 9)
                 }
                 AluKind::ClampIndex => 0x2e7000 | s0 | (s1 << 3) | (3 << 6) | (s0 << 9),
+                AluKind::USelectLt => 0x2e7000 | s0 | (s1 << 3) | (s2 << 6) | (s0 << 9),
                 AluKind::LaneId => 0x70196c,
                 _ => return None,
             }
@@ -2261,10 +2406,22 @@ fn pack_tuple_bits(
                 let s2 = sel_of(srcs[2]);
                 0xd7000 | s0 | (s1 << 3) | (s2 << 6)
             }
+            MsgKind::ThreadLocal { store, .. } => {
+                // v7 ISA.xml LOAD.i32 / STORE.i32, seg=TL (7). EC0 is the
+                // complete 64-bit byte offset, as in polygon::emit::memory.
+                let opcode = if store { 0x62c00 } else { 0x60c00 };
+                opcode | (7 << 6) | sel_of(srcs[0]) | (sel_of(srcs[1]) << 3)
+            }
             MsgKind::LoadUniform { quad, .. } => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
                 (if quad { 0x61040 } else { 0x60c40 }) | s0 | (s1 << 3)
+            }
+            MsgKind::LoadTile { .. } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                let s2 = sel_of(srcs[2]);
+                0xcb000 | (3 << 9) | s0 | (s1 << 3) | (s2 << 6)
             }
             MsgKind::Sample2DF16 { unit, skip, .. } => {
                 let s0 = sel_of(srcs[0]);
@@ -2309,7 +2466,7 @@ fn pack_tuple_bits(
                 let s2 = sel_of(srcs[2]); // r60 coverage
                 0xd7c00 | s0 | (s1 << 3) | (s2 << 6)
             }
-            MsgKind::Blend(_) | MsgKind::BlendF16(_) => {
+            MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => {
                 let s0 = sel_of(srcs[0]); // r60 coverage
                 0xca960 | s0
             }
@@ -2643,6 +2800,205 @@ impl Clause {
     }
 }
 
+// TL fills always occupy a standalone clause. Start a fill before independent
+// arithmetic, preserving all message order and all accesses to its register.
+// A bounded scan keeps the pass linear even for very long shaders.
+fn hoist_private_loads(clauses: &mut [Clause]) {
+    for i in 1..clauses.len() {
+        let Some(MsgKind::ThreadLocal {
+            reg, store: false, ..
+        }) = clauses[i].msg
+        else {
+            continue;
+        };
+        let mut start = i;
+        while start > i.saturating_sub(4) {
+            let prev = &clauses[start - 1];
+            if prev.msg.is_some() || (prev.sync_reads | prev.sync_writes) & (1 << reg) != 0 {
+                break;
+            }
+            start -= 1;
+        }
+        clauses[start..=i].rotate_right(1);
+    }
+}
+
+/// Standalone TL clause: `(reg, offset, store)`.
+fn standalone_private(c: &Clause) -> Option<(u8, u16, bool)> {
+    match c.msg {
+        Some(MsgKind::ThreadLocal { reg, offset, store })
+            if c.tuples.len() == 1 && c.labels.is_empty() =>
+        {
+            Some((reg, offset, store))
+        }
+        _ => None,
+    }
+}
+
+/// Registers the last two tuples of `c` commit to the register file. Their
+/// writes may still be in flight when a message at the clause end issues.
+fn tail_writes(c: &Clause) -> u64 {
+    c.tuples
+        .iter()
+        .rev()
+        .take(2)
+        .flat_map(|t| t.phys_wr)
+        .flatten()
+        .fold(0, |m, r| m | (1u64 << r))
+}
+
+/// Fold standalone TL clauses into neighbouring ALU clauses as the message
+/// tuple at their end (or in the free ADD slot of their last tuple). A host
+/// issues no message of its own and never commits the TL register in its last
+/// two tuples, so the message sees settled registers.
+///
+/// A fill moves to the end of an earlier host when every clause it passes
+/// leaves its register alone and issues at most TL messages to other words
+/// through other registers. A store attaches to the clause that precedes it,
+/// else to the clause that follows it when that clause does not write the
+/// stored register (the store then issues one clause later, before any other
+/// message).
+fn attach_private_messages(clauses: &mut Vec<Clause>) {
+    let mut out: Vec<Clause> = Vec::with_capacity(clauses.len());
+    for c in clauses.drain(..) {
+        if let Some((reg, offset, store)) = standalone_private(&c) {
+            let msg = c.msg.unwrap();
+            let bit = 1u64 << reg;
+            let mut lo = out.len();
+            if !store {
+                // Earliest host whose successors the fill may pass.
+                while lo > 0 && out.len() - lo < 4 {
+                    let x = &out[lo - 1];
+                    let passable = x.labels.is_empty()
+                        && (x.sync_reads | x.sync_writes) & bit == 0
+                        && match x.msg {
+                            None => true,
+                            Some(MsgKind::ThreadLocal {
+                                reg: r, offset: o, ..
+                            }) => r != reg && o != offset,
+                            Some(_) => false,
+                        };
+                    if !passable {
+                        break;
+                    }
+                    lo -= 1;
+                }
+                lo = lo.saturating_sub(1);
+            } else {
+                lo = lo.saturating_sub(1);
+            }
+            let attached = (lo..out.len()).any(|h| {
+                let host = &mut out[h];
+                host.msg.is_none()
+                    && !host.tuples.is_empty()
+                    && tail_writes(host) & bit == 0
+                    && attach_private_message(host, msg, reg, offset)
+            });
+            if attached {
+                continue;
+            }
+        }
+        out.push(c);
+    }
+    // A store left alone may still ride at the end of the following clause.
+    let mut i = 0;
+    while i + 1 < out.len() {
+        if let Some((reg, offset, true)) = standalone_private(&out[i])
+            && let next = &out[i + 1]
+            && next.labels.is_empty()
+            && next.msg.is_none()
+            && !next.tuples.is_empty()
+            && (next.sync_writes | tail_writes(next)) & (1u64 << reg) == 0
+        {
+            let msg = out[i].msg.unwrap();
+            if attach_private_message(&mut out[i + 1], msg, reg, offset) {
+                out.remove(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+    *clauses = out;
+}
+
+fn attach_private_message(host: &mut Clause, msg: MsgKind, reg: u8, offset: u16) -> bool {
+    let fau_of = |f: FauUse| match f {
+        FauUse::None | FauUse::Zero => 0,
+        FauUse::Uniform(p) => 0x80 + p,
+        FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+        FauUse::Special(v) => v,
+    };
+    let n = host.tuples.len();
+    let last = host.tuples[n - 1];
+    // Merge into the last tuple's idle ADD slot, else append a message tuple.
+    let merge = last.add.is_none()
+        && last.phys_wr[0] != Some(reg)
+        && last.logical_wr[0] != Some(reg)
+        && matches!(last.fau, FauUse::None | FauUse::ConstSlot(_));
+    for merge in [merge, false] {
+        let len = if merge { n } else { n + 1 };
+        if len > 8 {
+            continue;
+        }
+        let mut consts = host.consts.clone();
+        let want = (u32::from(offset), Some(0));
+        let k = if let Some(k) = consts.slots.iter().position(|&s| s == want) {
+            k
+        } else if consts.slots.len() < max_const_slots(len) {
+            consts.slots.push(want);
+            consts.slots.len() - 1
+        } else {
+            continue;
+        };
+        if merge && last.fau != FauUse::None && last.fau != FauUse::ConstSlot(k) {
+            continue;
+        }
+        let Some(mut mt) = build_msg_tuple(msg, last.logical_wr) else {
+            return false;
+        };
+        mt.fau = FauUse::ConstSlot(k);
+        let fau_b = CONST_FAU_BASE[k];
+        let t0_fau = fau_of(host.tuples[0].fau);
+        let tuple = if merge {
+            ScheduledTuple {
+                fma: last.fma,
+                add: mt.add,
+                fau: mt.fau,
+                logical_wr: [last.logical_wr[0], None],
+                phys_wr: [last.phys_wr[0], None],
+                alu_ids: [last.alu_ids[0], None],
+            }
+        } else {
+            mt
+        };
+        let ok = if merge && n == 1 {
+            pack_tuple_bits(&tuple, tuple.phys_wr, true, fau_b).is_some()
+        } else {
+            let prev = if merge {
+                host.tuples[n - 2].phys_wr
+            } else {
+                last.phys_wr
+            };
+            let t0 = &host.tuples[0];
+            pack_tuple_bits(&tuple, prev, false, fau_b).is_some()
+                && pack_tuple_bits(t0, tuple.phys_wr, true, t0_fau).is_some()
+        };
+        if !ok {
+            continue;
+        }
+        if merge {
+            host.tuples[n - 1] = tuple;
+        } else {
+            host.tuples.push(tuple);
+        }
+        host.consts = consts;
+        host.msg = Some(msg);
+        host.sync_reads |= msg.read_mask();
+        return true;
+    }
+    false
+}
+
 fn clause_quadwords(n_tuples: usize, const_count: usize) -> usize {
     let instr_quads = n_tuples
         - if n_tuples >= 7 {
@@ -2725,6 +3081,14 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::None,
         ),
+        MsgKind::ThreadLocal { .. } => (
+            [
+                ResolvedSrc::Sel(4),
+                ResolvedSrc::Sel(5),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::ConstSlot(0),
+        ),
         MsgKind::LoadUniform {
             addr_lo, hi_word, ..
         } => (
@@ -2734,6 +3098,14 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
                 ResolvedSrc::Reg(0),
             ],
             FauUse::Uniform(hi_word / 2),
+        ),
+        MsgKind::LoadTile { pixel, cov, .. } => (
+            [
+                ResolvedSrc::Reg(pixel),
+                ResolvedSrc::Reg(cov),
+                ResolvedSrc::Sel(4),
+            ],
+            FauUse::ConstSlot(0),
         ),
         MsgKind::AlphaTest => (
             [
@@ -2759,7 +3131,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
             ],
             FauUse::None,
         ),
-        MsgKind::Blend(slot) | MsgKind::BlendF16(slot) => (
+        MsgKind::Blend(slot) | MsgKind::BlendDual(slot) | MsgKind::BlendF16(slot) => (
             [
                 ResolvedSrc::Reg(60),
                 ResolvedSrc::Reg(0),
@@ -2820,6 +3192,10 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
             let t = build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?;
             if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
                 c.consts.slots.push((0, Some(0)));
+            } else if matches!(msg, MsgKind::LoadTile { .. }) {
+                c.consts.slots.push((0x010e_d000, None));
+            } else if let MsgKind::ThreadLocal { offset, .. } = msg {
+                c.consts.slots.push((u32::from(offset), Some(0)));
             }
             c.tuples.push(t);
             c.msg = Some(msg);
@@ -3516,6 +3892,10 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                 let mt = build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?;
                 if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
                     mc.consts.slots.push((0, Some(0)));
+                } else if matches!(msg, MsgKind::LoadTile { .. }) {
+                    mc.consts.slots.push((0x010e_d000, None));
+                } else if let MsgKind::ThreadLocal { offset, .. } = msg {
+                    mc.consts.slots.push((u32::from(offset), Some(0)));
                 }
                 mc.tuples.push(mt);
                 mc.msg = Some(msg);
@@ -3694,7 +4074,7 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         let is_f16 = |k: AluKind| {
             matches!(
                 k,
-                AluKind::FmaV2F16 | AluKind::FMulV2F16 | AluKind::FAddV2F16
+                AluKind::FmaV2F16 { .. } | AluKind::FMulV2F16 { .. } | AluKind::FAddV2F16
             )
         };
         let needs_low = is_f16(b.alu[i].kind)
@@ -4159,12 +4539,12 @@ pub fn encode(
     if ops.is_empty() {
         return Ok(None);
     }
-
     // 1. Lower every GraphicsOp; bail out cleanly on rare ops.
     let mut blocks: Vec<Block> = Vec::new();
     let mut cur_labels: Vec<u16> = Vec::new();
     let mut cur_alu: Vec<AluInst> = Vec::new();
     let mut has_cfg = false;
+    let mut initialized = Vec::new();
     for &op in ops {
         let Some(lowered) = lower_op(op) else {
             return Ok(None);
@@ -4182,10 +4562,45 @@ pub fn encode(
                 }
                 cur_labels.push(id);
             }
-            Lowered::Alu(inst) => cur_alu.push(inst),
+            Lowered::Alu(inst) => {
+                // Vertex shaders reserve r61..r63 for hardware inputs (vertex/instance ID).
+                if !is_fragment && inst.dst > 60 {
+                    return Ok(None);
+                }
+                cur_alu.push(inst);
+            }
             Lowered::Msg(msg) => {
+                if let MsgKind::ThreadLocal { offset, store, .. } = msg {
+                    let slot = usize::from(offset / 4);
+                    if store {
+                        if slot >= initialized.len() {
+                            initialized.resize(slot + 1, false);
+                        }
+                        initialized[slot] = true;
+                    } else if initialized.get(slot) != Some(&true) {
+                        return Err(Error::InvalidScratch);
+                    }
+                }
                 if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
                     has_cfg = true;
+                }
+                // Literal moves right before a TL access feed the instruction
+                // after it. Defer them past the access so the next block can
+                // fold them into its constants instead of committing registers.
+                let mut deferred = Vec::new();
+                if let MsgKind::ThreadLocal { reg, .. } = msg {
+                    while let Some(&last) = cur_alu.last()
+                        && last.kind == AluKind::Move
+                        && last.nsrcs == 1
+                        && matches!(last.srcs[0], Src::Lit(_))
+                        && last.clamp == 0
+                        && last.abs == 0
+                        && last.dst != reg
+                    {
+                        deferred.push(last);
+                        cur_alu.pop();
+                    }
+                    deferred.reverse();
                 }
                 blocks.push(Block {
                     labels: std::mem::take(&mut cur_labels),
@@ -4193,6 +4608,7 @@ pub fn encode(
                     tail: Some(msg),
                     live_out: 0,
                 });
+                cur_alu = deferred;
             }
         }
     }
@@ -4204,6 +4620,13 @@ pub fn encode(
             live_out: 0,
         });
     }
+
+    // Store-before-fill is a straight-line property here. Do not accept a
+    // conditional definition without dominance and per-path slot tracking.
+    if !initialized.is_empty() && (!is_fragment || has_cfg) {
+        return Err(Error::InvalidScratch);
+    }
+    let tls_per_thread = initialized.len() as u32 * 4;
 
     // 1b. Promote an entry smooth `Interpolate` (varying 0 -> r8..r11) or
     // `InterpolateInto { slot: 0, flat: false }` (varying 0 -> dst_base..+4) into
@@ -4408,6 +4831,11 @@ pub fn encode(
         return Ok(None);
     }
 
+    if tls_per_thread != 0 {
+        hoist_private_loads(&mut clauses);
+        attach_private_messages(&mut clauses);
+    }
+
     let mut label_to_clause = std::collections::HashMap::<u16, usize>::new();
     for (ci, c) in clauses.iter().enumerate() {
         for &lbl in &c.labels {
@@ -4463,6 +4891,7 @@ pub fn encode(
     let mut drain_after = vec![0u8; n_clauses];
     let mut pending_w = [0u64; 6];
     let mut pending_r = [0u64; 6];
+    let mut pending_tl = [None; 6];
     let mut next_slot = 0usize;
 
     for (ci, c) in clauses.iter().enumerate() {
@@ -4470,10 +4899,25 @@ pub fn encode(
         let reads = c.sync_reads;
         let writes = c.sync_writes | c.msg.map_or(0, MsgKind::async_write_mask);
         for s in 0..6 {
-            if (pending_w[s] & (reads | writes)) != 0 || (pending_r[s] & writes) != 0 {
+            // A standalone TL store always carries a staging barrier on the
+            // edge to its successor, so its payload register may be reused.
+            // Keep the memory operation outstanding until another access to
+            // that aligned word, slot reuse or a non-TL message. TL fills
+            // also participate in the ordinary register RAW/WAW checks.
+            let hazard = if let Some(offset) = pending_tl[s] {
+                match c.msg {
+                    None => false,
+                    Some(MsgKind::ThreadLocal { offset: next, .. }) => offset == next,
+                    Some(_) => true,
+                }
+            } else {
+                pending_r[s] & writes != 0
+            };
+            if (pending_w[s] & (reads | writes)) != 0 || hazard {
                 wmask |= 1 << s;
                 pending_w[s] = 0;
                 pending_r[s] = 0;
+                pending_tl[s] = None;
             }
         }
         if let Some(msg) = c.msg {
@@ -4492,7 +4936,7 @@ pub fn encode(
                     slot_of[ci] = 0;
                     pending_w[0] = u64::MAX; // force BLEND (or next op) to wait on ATEST slot 0
                 }
-                MsgKind::Blend(_) | MsgKind::BlendF16(_) => {
+                MsgKind::Blend(_) | MsgKind::BlendDual(_) | MsgKind::BlendF16(_) => {
                     // BLEND waits on all pending slots plus ZS (6) & Color (7).
                     for s in 0..6 {
                         if pending_w[s] != 0 || pending_r[s] != 0 {
@@ -4503,6 +4947,24 @@ pub fn encode(
                     }
                     wmask |= (1 << 6) | (1 << 7);
                     slot_of[ci] = 0;
+                }
+                MsgKind::LoadTile { .. } => {
+                    // LD_TILE waits on Color (7) for draw-order tilebuffer coherence,
+                    // then stages 4 f32 lanes asynchronously on an idle slot in 0..=5.
+                    wmask |= 1 << 7;
+                    let slot = (0..6)
+                        .find(|&s| pending_w[s] == 0 && pending_r[s] == 0)
+                        .unwrap_or_else(|| {
+                            let s = next_slot % 6;
+                            wmask |= 1 << s;
+                            pending_w[s] = 0;
+                            pending_r[s] = 0;
+                            s
+                        });
+                    next_slot = (slot + 1) % 6;
+                    slot_of[ci] = slot as u64;
+                    pending_w[slot] = msg.async_write_mask();
+                    pending_r[slot] = 0;
                 }
                 _ => {
                     // Pick an idle slot in 0..=5 (or recycle `next_slot` with a wait).
@@ -4518,6 +4980,9 @@ pub fn encode(
                     next_slot = (slot + 1) % 6;
                     slot_of[ci] = slot as u64;
                     pending_w[slot] = msg.async_write_mask();
+                    if let MsgKind::ThreadLocal { offset, .. } = msg {
+                        pending_tl[slot] = Some(offset);
+                    }
                     pending_r[slot] = msg.async_read_mask();
                 }
             }
@@ -4633,8 +5098,10 @@ pub fn encode(
                 c.msg,
                 Some(
                     MsgKind::StoreVarying(_)
+                        | MsgKind::ThreadLocal { store: true, .. }
                         | MsgKind::StoreIdvsPosition
                         | MsgKind::Blend(_)
+                        | MsgKind::BlendDual(_)
                         | MsgKind::BlendF16(_)
                 )
             ) || succ1.is_some_and(next_needs_sb)
@@ -4686,7 +5153,8 @@ pub fn encode(
         debug_assert_eq!(code.len() - base_code_len, clause_byte_off[ci + 1]);
         total_tuples += n;
 
-        if let Some(MsgKind::Blend(slot) | MsgKind::BlendF16(slot)) = c.msg
+        if let Some(MsgKind::Blend(slot) | MsgKind::BlendDual(slot) | MsgKind::BlendF16(slot)) =
+            c.msg
             && succ1.is_some()
         {
             returns[usize::from(slot)] = code.len();
@@ -4703,5 +5171,321 @@ pub fn encode(
         ld_var_preload,
         has_quad_helpers,
         wide_regs,
+        tls_per_thread,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn alu(op: GraphicsOp) -> AluInst {
+        let Some(Lowered::Alu(inst)) = lower_op(op) else {
+            panic!("expected an ALU instruction");
+        };
+        inst
+    }
+
+    #[test]
+    fn signed_conversion_of_a_masked_byte_uses_the_unsigned_byte_lane() {
+        for mask in [255, 511] {
+            let mut ops = vec![
+                lower_alu(
+                    5,
+                    Alu::Bitwise {
+                        left: 4,
+                        right: 8,
+                        op: Bitwise::And,
+                    },
+                    Some((8, Src::Lit(mask))),
+                )
+                .unwrap(),
+                lower_alu(
+                    0,
+                    Alu::IntegerToFloat {
+                        src: 5,
+                        signed: true,
+                    },
+                    None,
+                )
+                .unwrap(),
+            ];
+            peephole_block(&mut ops, 1);
+            if mask == 255 {
+                assert_eq!(ops.len(), 1);
+                assert_eq!(ops[0].kind, AluKind::U8ToF32);
+                assert_eq!(ops[0].srcs(), &[Src::Reg(4)]);
+            } else {
+                assert_eq!(ops.len(), 2);
+                assert_eq!(ops[1].kind, AluKind::IntegerToFloat { signed: true });
+            }
+        }
+    }
+
+    #[test]
+    fn scalar_spills_match_v7_private_memory_clauses() {
+        use GraphicsOp::*;
+        let scratch = |reg, store| ThreadLocal {
+            reg,
+            offset: 0x1234,
+            store,
+        };
+        let ops = [scratch(53, true), scratch(0, false), AlphaTest, Blend];
+        let mut code = Vec::new();
+        let enc = encode(&ops, true, &mut code).unwrap().unwrap();
+        assert_eq!(enc.tls_per_thread, 0x1238);
+        for (i, reg, msg, next, opcode) in [
+            (0usize, 53u128, 6u128, 5u128, 0x62dec),
+            (32, 0, 5, 13, 0x60dec),
+        ] {
+            let bits = u128::from_le_bytes(code[i..i + 16].try_into().unwrap());
+            let header = bits >> 83;
+            assert_eq!(header >> 18 & 63, reg);
+            assert_eq!(header >> 35 & 31, msg);
+            assert_eq!(header >> 40, next);
+            assert_eq!(header >> 32 & 7, 0);
+            assert_ne!(header & (1 << 24), 0);
+            assert_eq!((header >> 17) & 1, u128::from(msg == 6));
+            let expected = crate::isa::extended(34 << 25, FMA_NOP, opcode, header, 0x1234);
+            assert_eq!(code[i..i + 32], expected);
+        }
+    }
+
+    #[test]
+    fn private_messages_wait_for_word_and_staging_hazards() {
+        use GraphicsOp::*;
+        let st = |reg, offset| ThreadLocal {
+            reg,
+            offset,
+            store: true,
+        };
+        let ld = |reg, offset| ThreadLocal {
+            reg,
+            offset,
+            store: false,
+        };
+        let ops = [
+            st(3, 0),
+            st(4, 4),
+            ld(7, 0),
+            ld(8, 4),
+            st(7, 8),
+            st(9, 8),
+            ld(10, 8),
+            ld(10, 0),
+            AlphaTest,
+            Blend,
+        ];
+        let mut code = Vec::new();
+        let enc = encode(&ops, true, &mut code).unwrap().unwrap();
+        assert_eq!(enc.tls_per_thread, 12);
+        let header = |i: usize| {
+            let bytes = &code[32 * i..32 * i + 16];
+            u128::from_le_bytes(bytes.try_into().unwrap()) >> 83
+        };
+        let slot = |i| (header(i) >> 32) & 7;
+        let wait = |i| (header(i) >> 24) & 63;
+        // Independent stores can overlap. Each following fill must wait
+        // for its own address even when its register differs from the store.
+        assert_eq!(wait(0), 0);
+        assert_ne!(slot(0), slot(1));
+        assert_eq!(wait(1), 1 << slot(0));
+        assert_eq!(wait(2), 1 << slot(1));
+        assert_eq!(wait(3), 1 << slot(2)); // store consumes the first fill
+        assert_eq!(wait(4), 1 << slot(4)); // two stores to the same word
+        assert_eq!(wait(5), 1 << slot(5)); // fill reads the latest store
+        assert_eq!(wait(6), 1 << slot(6)); // both fills target r10
+        assert_eq!(wait(7), (1 << slot(3)) | (1 << slot(7))); // drain at ATEST
+    }
+
+    #[test]
+    fn early_fill_preserves_all_register_and_message_order() {
+        let mut load = Clause::new();
+        load.msg = Some(MsgKind::ThreadLocal {
+            reg: 7,
+            offset: 0,
+            store: false,
+        });
+        let mut independent = Clause::new();
+        independent.sync_writes = 1 << 8;
+        let mut stop = Clause::new();
+        stop.sync_reads = 1 << 7;
+        let mut clauses = [stop, independent, load];
+        hoist_private_loads(&mut clauses);
+        assert_eq!(clauses[0].sync_reads, 1 << 7);
+        assert!(matches!(clauses[1].msg, Some(MsgKind::ThreadLocal { .. })));
+        assert_eq!(clauses[2].sync_writes, 1 << 8);
+        clauses[0].sync_reads = 0;
+        clauses[0].sync_writes = 1 << 7;
+        hoist_private_loads(&mut clauses);
+        assert_eq!(clauses[0].sync_writes, 1 << 7);
+        clauses[0].sync_writes = 0;
+        clauses[0].msg = Some(MsgKind::ThreadLocal {
+            reg: 5,
+            offset: 0,
+            store: true,
+        });
+        hoist_private_loads(&mut clauses);
+        assert!(matches!(
+            clauses[0].msg,
+            Some(MsgKind::ThreadLocal { store: true, .. })
+        ));
+    }
+
+    #[test]
+    fn reject_cross_path_uninitialized_and_invalid_tls_accesses() {
+        use GraphicsOp::*;
+        let store = ThreadLocal {
+            reg: 5,
+            offset: 4,
+            store: true,
+        };
+        let load = ThreadLocal {
+            reg: 6,
+            offset: 4,
+            store: false,
+        };
+        let mut code = Vec::new();
+        for ops in [
+            vec![load, store],
+            vec![store, Label(2), load],
+            vec![
+                store,
+                ThreadLocal {
+                    reg: 6,
+                    offset: 0,
+                    store: false,
+                },
+            ],
+        ] {
+            assert!(matches!(
+                encode(&ops, true, &mut code),
+                Err(Error::InvalidScratch)
+            ));
+        }
+        assert!(matches!(
+            encode(&[store, load], false, &mut code),
+            Err(Error::InvalidScratch)
+        ));
+        assert!(
+            lower_op(ThreadLocal {
+                reg: 60,
+                offset: 0,
+                store: true
+            })
+            .is_none()
+        );
+        // Fragment shaders may use r61..r63 for both ALU and TL spills;
+        // vertex shaders reserve r61..r63 for hardware inputs and reject writes.
+        let mut frag_code = Vec::new();
+        let frag_ops = [
+            Literal {
+                dst: 61,
+                bits: 1.0f32.to_bits(),
+            },
+            ArithmeticLiteral {
+                dst: 62,
+                op: Alu::FMul(61, 60),
+                src: 60,
+                bits: 2.0f32.to_bits(),
+            },
+            ThreadLocal {
+                reg: 62,
+                offset: 0,
+                store: true,
+            },
+            ThreadLocal {
+                reg: 63,
+                offset: 0,
+                store: false,
+            },
+            Arithmetic {
+                dst: 0,
+                op: Alu::FAdd(63, 61),
+            },
+            AlphaTest,
+            Blend,
+        ];
+        let enc = encode(&frag_ops, true, &mut frag_code).unwrap().unwrap();
+        assert_eq!(enc.tls_per_thread, 4);
+        let mut vert_code = Vec::new();
+        assert!(
+            encode(
+                &[Literal {
+                    dst: 61,
+                    bits: 1.0f32.to_bits()
+                }],
+                false,
+                &mut vert_code
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            lower_op(ThreadLocal {
+                reg: 5,
+                offset: 2,
+                store: false
+            })
+            .is_none()
+        );
+        assert!(code.is_empty());
+    }
+
+    #[test]
+    fn a_single_push_yields_to_two_constants_in_one_fma() {
+        let mut ops = vec![
+            alu(GraphicsOp::Push { dst: 8, word: 3 }),
+            alu(GraphicsOp::Literal {
+                dst: 9,
+                bits: 2.75f32.to_bits(),
+            }),
+            alu(GraphicsOp::Literal {
+                dst: 10,
+                bits: (-1.5f32).to_bits(),
+            }),
+            lower_alu(0, Alu::Fma(8, 9, 10), None).unwrap(),
+        ];
+        peephole_block(&mut ops, 1);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].srcs(), &[Src::Push(3)]);
+        assert_eq!(
+            ops[1].srcs(),
+            &[
+                Src::Reg(8),
+                Src::Lit(2.75f32.to_bits()),
+                Src::Lit((-1.5f32).to_bits())
+            ]
+        );
+    }
+
+    #[test]
+    fn shared_uniform_leaves_fau_available_for_private_literals() {
+        let mut ops = vec![alu(GraphicsOp::Push { dst: 8, word: 3 })];
+        let factors = [0.25f32, -0.5, 1.25].map(f32::to_bits);
+        for (i, bits) in factors.into_iter().enumerate() {
+            ops.push(alu(GraphicsOp::Literal { dst: 9, bits }));
+            ops.push(lower_alu(i as u8, Alu::FMul(8, 9), None).unwrap());
+        }
+        peephole_block(&mut ops, 0b111);
+        assert_eq!(ops.len(), 4);
+        assert_eq!(ops[0].srcs(), &[Src::Push(3)]);
+        for (inst, bits) in ops[1..].iter().zip(factors) {
+            assert_eq!(inst.kind, AluKind::FMul);
+            assert_eq!(inst.srcs(), &[Src::Reg(8), Src::Lit(bits)]);
+        }
+    }
+
+    #[test]
+    fn shared_uniform_still_folds_when_all_consumers_can_read_it() {
+        let mut ops = vec![
+            alu(GraphicsOp::Push { dst: 8, word: 3 }),
+            lower_alu(0, Alu::FMul(8, 4), None).unwrap(),
+            lower_alu(1, Alu::FSub(5, 8), None).unwrap(),
+        ];
+        peephole_block(&mut ops, 0b11);
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].srcs(), &[Src::Push(3), Src::Reg(4)]);
+        assert_eq!(ops[1].srcs(), &[Src::Reg(5), Src::Push(3)]);
+    }
 }

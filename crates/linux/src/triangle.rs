@@ -43,6 +43,59 @@ fn ptr(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
+/// One image can have two view headers for reading D24S8. The single
+/// depth preload addresses the second header as texture zero. Two VAR_TEX
+/// preloads require a sampler at each texture index. Explicit instructions
+/// for the same pair use sampler zero for both accesses.
+struct TextureTable {
+    texture: u64,
+    sampler: u64,
+    surface: u64,
+    textures: u32,
+    samplers: u32,
+}
+
+impl TextureTable {
+    fn new(paired: bool, program: Option<&Program>) -> Self {
+        if !paired {
+            return Self {
+                texture: 0,
+                sampler: 32,
+                surface: 64,
+                textures: 1,
+                samplers: 1,
+            };
+        }
+        let cfg = program.map(Program::fragment_config).unwrap_or_default();
+        let dual = cfg.message_preload_2 != 0;
+        let depth_only = cfg.message_preload != 0 && !dual;
+        Self {
+            texture: if depth_only { 32 } else { 0 },
+            sampler: 64,
+            surface: g31_bifrost::texture::ZS_SURFACE as u64,
+            textures: if depth_only { 1 } else { 2 },
+            samplers: if dual { 2 } else { 1 },
+        }
+    }
+
+    fn counts(&self) -> u32 {
+        (self.textures << 16) | self.samplers
+    }
+
+    fn bind(&self, geom: &mut [u8], va: u64) -> io::Result<()> {
+        let texture = va
+            .checked_add(self.texture)
+            .ok_or_else(|| invalid("texture pointer overflow"))?;
+        let sampler = va
+            .checked_add(self.sampler)
+            .ok_or_else(|| invalid("sampler pointer overflow"))?;
+        geom[352..360].copy_from_slice(&texture.to_le_bytes());
+        geom[360..368].copy_from_slice(&sampler.to_le_bytes());
+        geom[520..524].copy_from_slice(&self.counts().to_le_bytes());
+        Ok(())
+    }
+}
+
 fn graph(
     mappings: [Mapping; 5],
     image: &triangle::Jobs<impl AsRef<[u8]>>,
@@ -85,6 +138,7 @@ fn graph(
         output_bytes,
         crate::StorageLayout::Linear,
         None,
+        true,
         SampleMode::Single,
         None,
         [0; 4],
@@ -185,6 +239,7 @@ fn batch_graph(
     output_bytes: u64,
     color_layout: crate::StorageLayout,
     depth: Option<raster::DepthInfo>,
+    store_zs: bool,
     mode: SampleMode,
     mrt: Option<&mrt::Frame>,
     texture_features: [u64; 4],
@@ -210,7 +265,8 @@ fn batch_graph(
     if !(1..=8).contains(&count) {
         return Err(invalid("invalid MRT slot count"));
     }
-    let extra = 64 * (usize::from(depth.is_some()) + count - 1);
+    let emit_zs = depth.is_some() && store_zs;
+    let extra = 64 * (usize::from(emit_zs) + count - 1);
     if f.len() != CLEAR_BYTES + extra {
         return Err(invalid("unexpected attachment image length"));
     }
@@ -262,7 +318,7 @@ fn batch_graph(
     } else {
         (Chain::new(vertex), Chain::new(fragment))
     };
-    let tag = 1 | (u64::from(depth.is_some()) << 1) | (((count - 1) as u64) << 2);
+    let tag = 1 | (u64::from(emit_zs) << 1) | (((count - 1) as u64) << 2);
     if ptr(f, 40) & 63 != tag {
         return Err(invalid("invalid FBD tag"));
     }
@@ -361,15 +417,51 @@ fn batch_graph(
         if [a, b, c, d].contains(&z.mapping.bo()) || writes(z.mapping.bo()) {
             return Err(invalid("aliased depth attachment"));
         }
-        let bo = space.insert(z.mapping).map_err(io::Error::other)?;
+        let offset = u64::from(z.offset);
+        if !offset.is_multiple_of(64) || (offset != 0 && z.layout != crate::StorageLayout::Linear) {
+            return Err(invalid("invalid depth attachment offset"));
+        }
+        if z.format == crate::DepthFormat::D16
+            && (z.layout != crate::StorageLayout::Linear
+                || mode != SampleMode::Single
+                || !store_zs
+                || z.stencil != 0
+                || word(112) != ((1 << 21) | (1 << 18))
+                || word(116) != z.depth.to_bits())
+        {
+            return Err(invalid("invalid D16 depth descriptor"));
+        }
+        space.insert(z.mapping).map_err(io::Error::other)?;
+        if !store_zs {
+            // In-tile depth has no external writeback pointer. Check its
+            // exact control word and clear values, and still validate the
+            // full four-plane allocation and the attachment's alias roles.
+            let bytes = u64::from(pass::footprint([width as u32, height as u32], z.stride)?) * 4;
+            if mode != SampleMode::Resolve4
+                || z.layout != crate::StorageLayout::Linear
+                || offset + bytes > z.mapping.size
+                || word(112) != ((1 << 16) | u32::from(z.stencil))
+                || word(116) != z.depth.to_bits()
+            {
+                return Err(invalid("invalid transient four-sample D24S8"));
+            }
+        }
+    }
+    if let Some(z) = depth.filter(|_| store_zs) {
+        let offset = u64::from(z.offset);
+        let bo = z.mapping.bo();
         let depth_block = match z.layout {
             crate::StorageLayout::Linear => 2u32,
             crate::StorageLayout::UTiled => 1u32,
             crate::StorageLayout::AfbcColor | crate::StorageLayout::AfbcDepth => 13u32,
         };
         let layers = if samples == crate::Samples::One { 0 } else { 3 };
-        if word(204) != (1 << 10) | (layers << 8) | (depth_block << 4) | 5 {
-            return Err(invalid("D24S8 descriptor format mismatch"));
+        let format = match z.format {
+            crate::DepthFormat::D16 => 1,
+            crate::DepthFormat::D24S8 => 5,
+        };
+        if word(204) != (1 << 10) | (layers << 8) | (depth_block << 4) | format {
+            return Err(invalid("depth descriptor format mismatch"));
         }
         if z.layout.is_afbc() {
             let afbc = g31_bifrost::afbc_tiled_layout([width as u32, height as u32], 4)
@@ -390,13 +482,17 @@ fn batch_graph(
                 (u64::from(z.stride), height * u64::from(z.stride))
             };
             if !z.stride.is_multiple_of(64)
-                || u64::from(z.stride) < width * 4
+                || u64::from(z.stride) < width * u64::from(z.format.bytes())
                 || ptr(f, 216) != ((size << 32) | row)
                 || size > u64::from(u32::MAX)
             {
-                return Err(invalid("D24S8 descriptor stride mismatch"));
+                return Err(invalid("depth descriptor stride mismatch"));
             }
-            second.reference(fb, Address::new(bo, 0, size * samples as u64), ptr(f, 208));
+            second.reference(
+                fb,
+                Address::new(bo, offset, size * samples as u64),
+                ptr(f, 208),
+            );
         }
     }
     let base = records[0].geometry;
@@ -421,10 +517,28 @@ fn batch_graph(
     for (i, record) in records.iter().enumerate() {
         let g = record.geometry;
         let program = record.program;
-        if program.map_or(record.secondary.is_some(), |p| {
-            !raster::pair::matches(p, record.secondary.is_some())
-        }) || record.secondary.is_some()
-            && (record.fetch.is_some() || record.texture.is_none_or(|t| !raster::pair::ordinary(t)))
+        if let Some(views) = record.multi_textures {
+            // General shaders use a contiguous table even for more than two
+            // samplers. The legacy secondary slot is not part of this table.
+            if program
+                .is_none_or(|p| !p.is_general() || !raster::pair::matches_views(p, views.len()))
+                || record.secondary.is_some()
+                || record.fetch.is_some()
+                || record.multi_table_off.is_none()
+                || record.texture.is_none_or(|t| {
+                    !raster::pair::ordinary(t)
+                        || views.first().is_none_or(|v| v.mapping != t.mapping)
+                })
+            {
+                return Err(invalid("mismatched general texture tables"));
+            }
+        } else if record.multi_table_off.is_some()
+            || program.map_or(record.secondary.is_some(), |p| {
+                !raster::pair::matches(p, record.secondary.is_some())
+            })
+            || record.secondary.is_some()
+                && (record.fetch.is_some()
+                    || record.texture.is_none_or(|t| !raster::pair::ordinary(t)))
         {
             return Err(invalid("mismatched linked texture tables"));
         }
@@ -461,7 +575,11 @@ fn batch_graph(
         let size_output = program.is_some_and(Program::writes_point_size);
         let outputs = streams + 1 + usize::from(size_output);
         let arrays = if let Some(block) = record.packed {
-            if mode != SampleMode::Single
+            // Packed vertex ranges are identical for one and four samples.
+            // Attachment bounds and sample state are checked separately.
+            // Packed Resolve4 is valid only for the checked transient path,
+            // which has no external depth writeback or query reports.
+            if (mode == SampleMode::Resolve4 && (store_zs || record.counter.is_some()))
                 || mrt.is_some()
                 || suballocated
                 || records.len() > batch::MAX_PACKED_DRAWS
@@ -503,7 +621,7 @@ fn batch_graph(
             return Err(invalid("invalid primitive invocation or vertex range"));
         }
         let smooth = streams > 0;
-        if streams > 3
+        if streams > 6
             || (ptr(g, 456) >> 48) as usize != outputs
             || (ptr(g, 520) >> 48) as usize != streams
         {
@@ -511,7 +629,7 @@ fn batch_graph(
         }
         let table = if size_output
             || program.is_some_and(|p| p.clip_distance_mask() != 0)
-            || streams == 3
+            || streams >= 3
         {
             triangle::CLIP_BUFFERS
         } else if smooth {
@@ -785,37 +903,31 @@ fn batch_graph(
                 }
                 let bo = space.insert(m).map_err(io::Error::other)?;
                 let paired = info.plane().is_some_and(|p| p.depth_pair);
-                let depth_only_preload =
-                    paired && program.is_some_and(|p| p.fragment_config().message_preload != 0);
+                let table = TextureTable::new(paired, program);
                 if program.is_some_and(Program::restores_depth) != paired
                     || paired && depth.is_none()
                     || ptr(g, 520) as u32
                         != if views.is_some() {
                             0x20002
-                        } else if paired && !depth_only_preload {
-                            0x20001
                         } else {
-                            0x10001
+                            table.counts()
                         }
                 {
                     return Err(invalid("missing texture and sampler counts"));
                 }
-                let table_size = if paired { 64 } else { 32 };
                 let (texture, sampler) = if views.is_some() {
                     (
                         geo(pair::TEXTURES as u64, 64),
                         geo(pair::SAMPLERS as u64, 64),
                     )
-                } else if depth_only_preload {
-                    (Address::new(bo, 32, 32), Address::new(bo, 64, 32))
                 } else {
                     (
-                        Address::new(bo, 0, table_size),
-                        Address::new(bo, table_size, 32),
+                        Address::new(bo, table.texture, 32 * u64::from(table.textures)),
+                        Address::new(bo, table.sampler, 32 * u64::from(table.samplers)),
                     )
                 };
                 let surface_count = usize::from(info.levels) * usize::from(info.layers());
-                let level = Address::new(bo, table_size + 32, 16 * surface_count as u64);
+                let level = Address::new(bo, table.surface, 16 * surface_count as u64);
                 let one;
                 let bytes = if let Some(tables) = &views {
                     &tables[unit]
@@ -867,7 +979,7 @@ fn batch_graph(
                     if let Some(external) = info.external(surf) {
                         base = external.offset.into();
                     }
-                    let at = table_size as usize + 32 + 16 * surf;
+                    let at = table.surface as usize + 16 * surf;
                     let (va, size) = info.mip_span(surf, ptr(bytes, at), ptr(bytes, at + 8))?;
                     let pixels = Address::new(source, base, size);
                     first.reference(level, pixels, va);
@@ -1250,6 +1362,17 @@ impl Device {
         dst: &Buffer,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        if program.fragment_config().tls_per_thread != 0 {
+            return self.draw_program_batch(
+                &[batch::BatchDraw {
+                    program,
+                    uniforms,
+                    triangle: draw,
+                }],
+                dst,
+                inputs,
+            );
+        }
         self.submit_triangle(Some((program, uniforms)), None, draw, dst, inputs)
             .map(|s| s.finish)
     }

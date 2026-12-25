@@ -158,7 +158,16 @@ pub(super) fn uniforms(p: &Program) -> impl Iterator<Item = Variable<'_>> {
         .chain((0..p.sampler_count()).filter_map(|i| {
             p.sampler_at(i).map(|name| Variable {
                 name,
-                ty: p.buffer_sampler_type().unwrap_or(0x8b5e),
+                ty: p.buffer_sampler_type().unwrap_or_else(|| {
+                    use g31_compiler::graphics::SamplerKind;
+                    match p.sampler_kind(i) {
+                        SamplerKind::Tex2D => 0x8b5e,
+                        SamplerKind::Tex3D => 0x8b5f,
+                        SamplerKind::Cube => 0x8b60,
+                        SamplerKind::Tex2DShadow => 0x8b62,
+                        SamplerKind::Tex2DArray => 0x8dc1,
+                    }
+                }),
                 index: p.uniforms().len() + i,
             })
         }))

@@ -35,6 +35,8 @@ const TEXTURE_CUBE_MAP: u32 = 0x8513;
 const TEXTURE_CUBE_MAP_POSITIVE_X: u32 = 0x8515;
 const TEXTURE_CUBE_MAP_NEGATIVE_Z: u32 = 0x851a;
 const TEXTURE_2D_ARRAY: u32 = 0x8c1a;
+const TEXTURE_3D: u32 = 0x806f;
+const MAX_3D: i32 = 2048;
 pub(super) const UNIT0: u32 = 0x84c0;
 pub(super) const UNITS: usize = 32;
 const RGBA: u32 = 0x1908;
@@ -61,6 +63,12 @@ const BGRA: u32 = 0x80e1;
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
 const U8: u32 = 0x1401;
+const UNSIGNED_SHORT_4_4_4_4: u32 = 0x8033;
+const UNSIGNED_SHORT_5_5_5_1: u32 = 0x8034;
+const UNSIGNED_SHORT_5_6_5: u32 = 0x8363;
+const RGBA4: u32 = 0x8056;
+const RGB5_A1: u32 = 0x8057;
+const RGB565: u32 = 0x8d62;
 const U16: u32 = 0x1403;
 const FLOAT: u32 = 0x1406;
 const UNSIGNED_INT_24_8: u32 = 0x84fa;
@@ -72,7 +80,7 @@ const DEPTH24: u32 = 0x81a6;
 const DEPTH32F: u32 = 0x8cac;
 const D24S8: u32 = 0x88f0;
 const D32FS8: u32 = 0x8cad;
-pub(super) const MAX_STORAGE: usize = 96 << 20;
+pub(super) const MAX_STORAGE: usize = 256 << 20;
 const NEAREST: i32 = 0x2600;
 const LINEAR: i32 = 0x2601;
 const REPEAT: i32 = 0x2901;
@@ -88,6 +96,10 @@ const BASE_LEVEL: u32 = 0x813c;
 struct Pixels {
     budget: Arc<AtomicUsize>,
     bytes: Vec<u8>,
+    /// False only for storage `blank` defined without contents (TexImage
+    /// with a null pointer, TexStorage) that nothing has written since.
+    /// Any other storage counts as application data, whatever its values.
+    written: bool,
 }
 impl Pixels {
     fn new(budget: &Arc<AtomicUsize>, size: [u32; 2]) -> Result<Self> {
@@ -98,11 +110,15 @@ impl Pixels {
         Self::allocate(budget, len)
     }
     fn allocate(budget: &Arc<AtomicUsize>, len: usize) -> Result<Self> {
-        budget
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+        let reserve = || {
+            budget.try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 n.checked_add(len).filter(|n| *n <= MAX_STORAGE)
             })
-            .map_err(|_| OUT_OF_MEMORY)?;
+        };
+        if reserve().is_err() {
+            drain_retired();
+            reserve().map_err(|_| OUT_OF_MEMORY)?;
+        }
         let mut bytes = Vec::new();
         if bytes.try_reserve_exact(len).is_err() {
             budget.fetch_sub(len, Ordering::AcqRel);
@@ -112,6 +128,7 @@ impl Pixels {
         Ok(Self {
             budget: budget.clone(),
             bytes,
+            written: true,
         })
     }
 }
@@ -181,7 +198,7 @@ impl Level {
         self.block().is_none()
             && !self.srgb()
             && ((self.channels() == 4 && self.internal != RGBA16F)
-                || self.internal == RG16F
+                || matches!(self.internal, RGB | RGB565 | RG16F)
                 || matches!(self.source, Source::External(_)))
     }
 }
@@ -224,7 +241,7 @@ fn components(format: u32) -> u32 {
     match format {
         ALPHA | LUMINANCE | RED | R8 | R32I | R32UI => 1,
         LUMINANCE_ALPHA | RG | RG8 | RG16F => 2,
-        RGB | RGB8 | SRGB8 => 3,
+        RGB | RGB8 | SRGB8 | RGB565 => 3,
         _ if is_depth_format(format) => 1,
         _ => 4,
     }
@@ -235,9 +252,12 @@ fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pix
             .checked_mul(size[1] as usize)
             .and_then(|v| v.checked_mul(bpp))
             .ok_or(OUT_OF_MEMORY)?;
-        return Pixels::allocate(budget, len);
+        let mut pixels = Pixels::allocate(budget, len)?;
+        pixels.written = false;
+        return Ok(pixels);
     }
     let mut pixels = Pixels::new(budget, size)?;
+    pixels.written = false;
     if word_type(internal).is_none()
         && !is_depth_format(internal)
         && components(internal) < 4
@@ -250,7 +270,8 @@ fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pix
     Ok(pixels)
 }
 #[derive(Clone)]
-pub(super) struct Sample {
+pub(super) struct Sample(Arc<SampleInner>);
+pub(super) struct SampleInner {
     utiled: bool,
     texels: Option<g31_linux::TexelFormat>,
     level: Arc<Level>,
@@ -258,8 +279,17 @@ pub(super) struct Sample {
     array: Option<Arc<ArrayLayers>>,
     sampler: Sampler,
     params: SamplerParams,
+    cached_host: Option<std::sync::OnceLock<(u64, blocks::gpu::View<SampledImage>)>>,
+}
+impl std::ops::Deref for Sample {
+    type Target = SampleInner;
+    #[inline]
+    fn deref(&self) -> &SampleInner {
+        &self.0
+    }
 }
 struct ArrayLayers {
+    volume: bool,
     size: [u32; 2],
     internal: u32,
     layers: Vec<Arc<Level>>,
@@ -288,20 +318,18 @@ impl Prepared {
             _charge: self._charge.clone(),
         })
     }
-}
-impl Sample {
-    pub(super) fn same_host_key(&self, other: &Self) -> bool {
-        self.utiled == other.utiled
-            && self.texels == other.texels
-            && self.sampler == other.sampler
-            && self.params == other.params
-            && self.chain.is_none()
-            && other.chain.is_none()
-            && self.array.is_none()
-            && other.array.is_none()
-            && Arc::ptr_eq(&self.level, &other.level)
-            && self.level.source.buffer().is_none()
+
+    /// Share the prepared GPU descriptor with a second draw in the same pass.
+    /// The original `Prepared` entry retains all `ImageRead` pins for the pass.
+    pub(super) fn clone_in_pass(&self) -> Self {
+        Self {
+            image: self.image.clone(),
+            _read: std::array::from_fn(|_| None),
+            _charge: self._charge.clone(),
+        }
     }
+}
+impl SampleInner {
     // A materialized external image can also look like an owned level.
     // Compare each Arc with the original texture while still holding its
     // lock. Only a complete, private RGBA8 pyramid starting at zero fits.
@@ -339,7 +367,33 @@ impl Sample {
                 .at(0)
                 .is_some_and(|original| Arc::ptr_eq(&self.level, original))
     }
-
+}
+impl Sample {
+    #[inline]
+    fn from_inner(inner: SampleInner) -> Self {
+        Self(Arc::new(inner))
+    }
+    #[inline]
+    pub(super) fn same_single_key(&self, other: &Self) -> bool {
+        if Arc::ptr_eq(&self.0, &other.0) {
+            return self.array.is_none();
+        }
+        self.utiled == other.utiled
+            && self.texels == other.texels
+            && self.sampler == other.sampler
+            && self.params == other.params
+            && self.array.is_none()
+            && other.array.is_none()
+            && Arc::ptr_eq(&self.level, &other.level)
+            && match (&self.chain, &other.chain) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+    pub(super) fn same_host_key(&self, other: &Self) -> bool {
+        self.same_single_key(other) && self.host_snapshot()
+    }
     fn tiled_upload(
         &self,
         device: &Device,
@@ -367,12 +421,24 @@ impl Sample {
             sources[i] = &p.bytes;
         }
         let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len())?;
-        let charge = g31_linux::TextureCharge::reserve(
+        let charge = match g31_linux::TextureCharge::reserve(
             &base.budget,
             MAX_STORAGE,
             bytes,
             device.info().page_size,
-        )?;
+        ) {
+            Ok(c) => c,
+            Err(e) if e.kind() == std::io::ErrorKind::OutOfMemory => {
+                drain_retired();
+                g31_linux::TextureCharge::reserve(
+                    &base.budget,
+                    MAX_STORAGE,
+                    bytes,
+                    device.info().page_size,
+                )?
+            }
+            Err(e) => return Err(e),
+        };
         let image = device.upload_utiled_rgba8_srgb(
             self.level.size,
             &sources[..levels.len()],
@@ -407,6 +473,14 @@ impl Sample {
 
     pub(super) fn is_texel_buffer(&self) -> bool {
         self.texels.is_some()
+    }
+    #[inline]
+    pub(super) fn single_cache_slot(&self) -> usize {
+        let ptr = match &self.chain {
+            Some(c) => Arc::as_ptr(c) as usize,
+            None => Arc::as_ptr(&self.level) as usize,
+        };
+        (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) & 511
     }
 
     pub(super) fn prepare_except_skip(
@@ -498,6 +572,26 @@ impl Sample {
     }
 
     fn descriptor(&self, device: &Device) -> std::io::Result<blocks::gpu::View<SampledImage>> {
+        if let Some(cell) = &self.cached_host
+            && let Some((dev_id, view)) = cell.get()
+            && *dev_id == device.id()
+            && !device.is_lost()
+        {
+            return Ok(view.clone());
+        }
+        let view = self.descriptor_uncached(device)?;
+        if let Some(cell) = &self.cached_host
+            && !device.is_lost()
+        {
+            let _ = cell.set((device.id(), view.clone()));
+        }
+        Ok(view)
+    }
+
+    fn descriptor_uncached(
+        &self,
+        device: &Device,
+    ) -> std::io::Result<blocks::gpu::View<SampledImage>> {
         if let Some(arr) = &self.array {
             let page = device.info().page_size;
             let fmt = match arr.internal {
@@ -512,20 +606,23 @@ impl Sample {
                 self.sampler,
                 self.params,
                 || {
-                    let mut slices: [&[u8]; 15] = [&[]; 15];
-                    if arr.layers.is_empty() || arr.layers.len() > slices.len() {
-                        return Err(std::io::ErrorKind::InvalidInput.into());
-                    }
-                    for (dst, layer) in slices.iter_mut().zip(&arr.layers) {
+                    let mut slices = Vec::with_capacity(arr.layers.len());
+                    for layer in &arr.layers {
                         let Source::Owned(p) = &layer.source else {
                             return Err(std::io::ErrorKind::Unsupported.into());
                         };
-                        *dst = &p.bytes;
+                        slices.push(p.bytes.as_slice());
                     }
+                    let upload = if arr.volume {
+                        Device::upload_volume_with_format
+                    } else {
+                        Device::upload_array_with_format
+                    };
                     Ok(blocks::gpu::View {
-                        image: device.upload_array_with_format(
+                        image: upload(
+                            device,
                             arr.size,
-                            &slices[..arr.layers.len()],
+                            &slices,
                             self.sampler,
                             self.params,
                             fmt,
@@ -779,11 +876,14 @@ impl<T: Clone, P> Cache<T, P> {
 #[derive(Default)]
 pub(super) struct Texture {
     name: u32,
-    // Non-zero once bound to TEXTURE_CUBE_MAP or TEXTURE_2D_ARRAY.
+    // Binding a texture name fixes its target.
     target: u32,
     // The outer option fixes the target. Detaching only resets the view.
     buffer: Option<buffer::State>,
     plane_budget: Option<Arc<AtomicUsize>>,
+    // At most one texture in the share group owns a superseded compute
+    // level. Dropping this texture also returns its spare's page charge.
+    retired_store: Option<Arc<Level>>,
     params: Params,
     level: Option<Arc<Level>>,
     higher: [Option<Arc<Level>>; 14],
@@ -805,6 +905,17 @@ fn levels_for(size: [u32; 2]) -> usize {
 }
 impl Texture {
     fn at_mut(&mut self, index: i32) -> Result<&mut Option<Arc<Level>>> {
+        bump_storage_epoch();
+        if index == 0 {
+            return Ok(&mut self.level);
+        }
+        self.higher
+            .get_mut(index.wrapping_sub(1) as usize)
+            .ok_or(INVALID_VALUE)
+    }
+    fn at_mut_for_slot(&mut self, index: i32, slot_ptr: usize) -> Result<&mut Option<Arc<Level>>> {
+        TEX_STORAGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+        bump_slot_mutation(slot_ptr);
         if index == 0 {
             return Ok(&mut self.level);
         }
@@ -942,11 +1053,15 @@ impl Texture {
                     *level = self.materialize(level)?;
                 }
             }
+            let replaced = self.chain.is_some();
             self.chain = Some(Arc::new(Mips {
                 first,
                 levels,
                 gpu: Mutex::default(),
             }));
+            if replaced {
+                bump_mutation_epoch();
+            }
         }
         let chain = if mip { self.chain.clone() } else { None };
         // Uploaded normalized formats share an RGBA8 backing. Apply the
@@ -971,7 +1086,7 @@ impl Texture {
             .as_ref()
             .map_or_else(|| base.clone(), |m| m.levels[0].clone());
         let same_base = Arc::ptr_eq(&level, &base);
-        let mut sample = Sample {
+        let mut inner = SampleInner {
             utiled: false,
             texels: None,
             level,
@@ -979,19 +1094,32 @@ impl Texture {
             array: None,
             sampler: sampling.sampler(mip),
             params,
+            cached_host: None,
         };
         if allow_utiled {
-            sample.utiled = sample.owned_utiled(self);
+            inner.utiled = inner.owned_utiled(self);
         }
-        if !external && same_base {
-            self.cached_sample = Some((
+        let host_snap = inner.level.source.buffer().is_none()
+            && inner
+                .chain
+                .as_ref()
+                .is_none_or(|mips| mips.levels.iter().all(|l| l.source.buffer().is_none()));
+        if !external && same_base && host_snap {
+            inner.cached_host = Some(std::sync::OnceLock::new());
+        }
+        let sample = Sample::from_inner(inner);
+        if !external
+            && same_base
+            && let Some((_, _, _, _, _, old)) = self.cached_sample.replace((
                 sampling,
                 self.params.swizzle,
                 first,
                 last,
                 allow_utiled,
                 sample.clone(),
-            ));
+            ))
+        {
+            retire_sample(old);
         }
         Ok(Some(sample))
     }
@@ -1021,6 +1149,7 @@ impl Texture {
                 layers.push(face.clone().unwrap());
             }
             self.cube_cache = Some(Arc::new(ArrayLayers {
+                volume: false,
                 size: first.size,
                 internal: first.internal,
                 layers,
@@ -1032,7 +1161,7 @@ impl Texture {
         params.swizzle = self.params.swizzle;
         let mut sampler = sampling.sampler(false);
         sampler.wrap = [Wrap::Clamp, Wrap::Clamp];
-        Ok(Some(Sample {
+        Ok(Some(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: arr.layers[0].clone(),
@@ -1040,7 +1169,8 @@ impl Texture {
             array: Some(arr),
             sampler,
             params,
-        }))
+            cached_host: None,
+        })))
     }
 
     fn snapshot_array(
@@ -1055,8 +1185,19 @@ impl Texture {
             return Ok(None);
         }
         let mut params = sampling.params()?;
+        if arr.volume {
+            let (first, last) = self.window();
+            if first != 0
+                || (sampling.min >= 0x2700
+                    && last > 0
+                    && (arr.size != [1, 1] || arr.layers.len() > 1))
+            {
+                return Ok(None);
+            }
+            params.wrap_r = sampling.wrap_r();
+        }
         params.swizzle = self.params.swizzle;
-        Ok(Some(Sample {
+        Ok(Some(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: arr.layers[0].clone(),
@@ -1064,7 +1205,8 @@ impl Texture {
             array: Some(arr),
             sampler: sampling.sampler(false),
             params,
-        }))
+            cached_host: None,
+        })))
     }
 }
 pub(super) type Slot = Arc<Mutex<Texture>>;
@@ -1133,6 +1275,59 @@ pub(super) fn has_gpu_storage(slot: &Slot) -> bool {
         .chain(t.higher.iter().flatten())
         .any(|v| v.source.buffer().is_some())
 }
+/// Single-lock inspection for the RGBA8 `glCopyTexSubImage2D` fast path:
+/// validates format and returns `(size, ready_nearest_sample)`.
+pub(super) fn copy_src_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], Option<Sample>)> {
+    let tex = lock(slot);
+    let image = tex.at(level as usize)?;
+    if !matches!(image.internal, RGBA | RGBA8) {
+        return None;
+    }
+    let size = image.size;
+    let sample = if !image.srgb()
+        && let Source::Rendered(plane) = &image.source
+        && plane.samples == 0
+        && !plane.opaque()
+        && !plane.bgra()
+        && !plane.rg16f()
+    {
+        Some(Sample::from_inner(SampleInner {
+            utiled: false,
+            texels: None,
+            level: image.clone(),
+            chain: None,
+            array: None,
+            sampler: Sampler {
+                min: g31_linux::Filter::Nearest,
+                mag: g31_linux::Filter::Nearest,
+                wrap: [Wrap::Clamp, Wrap::Clamp],
+                ..Sampler::NEAREST
+            },
+            params: SamplerParams::default(),
+            cached_host: None,
+        }))
+    } else {
+        None
+    };
+    Some((size, sample))
+}
+/// Single-lock inspection for the RGBA8 `glCopyTexSubImage2D` destination:
+/// validates format and returns `(size, is_local_target, has_gpu_storage)`.
+pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool, bool)> {
+    let tex = lock(slot);
+    let image = tex.at(level as usize)?;
+    if !matches!(image.internal, RGBA | RGBA8) {
+        return None;
+    }
+    let local = matches!(image.source, Source::Owned(_) | Source::Rendered(_));
+    let has_gpu = image.source.buffer().is_some()
+        || tex
+            .level
+            .iter()
+            .chain(tex.higher.iter().flatten())
+            .any(|v| v.source.buffer().is_some());
+    Some((image.size, local, has_gpu))
+}
 pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?;
@@ -1143,6 +1338,72 @@ pub(super) fn blit_source(slot: &Slot, level: i32, device: &Device) -> Result<Pl
     let image = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
     drop(tex);
     image_plane(&image, device)
+}
+
+pub(super) fn cpu_copy_subrect(
+    src_slot: &Slot,
+    src_level: i32,
+    src_xy: [u32; 2],
+    dst_slot: &Slot,
+    dst_level: i32,
+    dst_xy: [u32; 2],
+    extent: [u32; 2],
+) -> Result<bool> {
+    let src_img = {
+        let tex = lock(src_slot);
+        tex.at(src_level as usize).cloned().ok_or(INVALID_VALUE)?
+    };
+    let Source::Owned(src_px) = &src_img.source else {
+        return Ok(false);
+    };
+    let mut dst_tex = lock(dst_slot);
+    let dst_img = dst_tex
+        .at(dst_level as usize)
+        .cloned()
+        .ok_or(INVALID_VALUE)?;
+    let Source::Owned(dst_px) = &dst_img.source else {
+        return Ok(false);
+    };
+    if src_px.bytes.len() != (src_img.size[0] as usize) * (src_img.size[1] as usize) * 4
+        || dst_px.bytes.len() != (dst_img.size[0] as usize) * (dst_img.size[1] as usize) * 4
+    {
+        return Ok(false);
+    }
+    let mut next = Pixels::allocate(&dst_px.budget, dst_px.bytes.len())?;
+    next.bytes.copy_from_slice(&dst_px.bytes);
+    let sw = src_img.size[0] as usize;
+    let dw = dst_img.size[0] as usize;
+    let copy_w = extent[0] as usize;
+    for row in 0..extent[1] as usize {
+        let s_off = ((src_xy[1] as usize + row) * sw + src_xy[0] as usize) * 4;
+        let d_off = ((dst_xy[1] as usize + row) * dw + dst_xy[0] as usize) * 4;
+        next.bytes[d_off..d_off + copy_w * 4]
+            .copy_from_slice(&src_px.bytes[s_off..s_off + copy_w * 4]);
+    }
+    dst_tex.chain = None;
+    *dst_tex.at_mut(dst_level)? = Some(Arc::new(Level::new(
+        dst_img.size,
+        dst_img.internal,
+        Source::Owned(next),
+    )));
+    Ok(true)
+}
+
+/// A captured layer owns a reference to the materialized renderbuffer.
+/// Sampling uses the regular per-submission read lease, never a CPU copy.
+pub(super) fn color_layer(mut plane: Plane, offset: u32) -> Sample {
+    plane.samples = 0;
+    plane.offset = offset;
+    Sample::from_inner(SampleInner {
+        utiled: false,
+        texels: None,
+        level: Arc::new(Level::new(plane.size, RGBA8, Source::Rendered(plane))),
+        chain: None,
+        array: None,
+        sampler: Sampler::NEAREST,
+        params: SamplerParams::default(),
+        cached_host: None,
+    })
 }
 
 pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sample> {
@@ -1163,7 +1424,7 @@ pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sampl
     } else {
         g31_linux::Filter::Nearest
     };
-    Some(Sample {
+    Some(Sample::from_inner(SampleInner {
         utiled: false,
         texels: None,
         level: image,
@@ -1176,7 +1437,8 @@ pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sampl
             ..Sampler::NEAREST
         },
         params: SamplerParams::default(),
-    })
+        cached_host: None,
+    }))
 }
 
 fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
@@ -1194,6 +1456,8 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
                 Plane::texture_with_layout(device, old.size, &store.budget, allow_tiled)?;
             if is_rg16f {
                 plane.format = super::framebuffer::RG16F_FOURCC;
+            } else if old.channels() == 3 {
+                plane.format = u32::from_le_bytes(*b"XB24");
             }
             copy::seed(device, old, &plane)?;
             Ok(plane)
@@ -1218,9 +1482,18 @@ pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<P
     let plane = match &old.source {
         Source::Rendered(plane) => return plane.local(device),
         Source::Owned(store) => {
-            let mut plane = Plane::storage_for_format(device, old.size, 0, false)?;
+            // CPU-initialised depth contents must survive becoming an
+            // attachment. They can only be uploaded into a linear plane, so
+            // only such textures give up AFBC; empty ones keep it.
+            let seeded = store.written;
+            let mut plane = if seeded {
+                Plane::storage_linear(device, old.size)?
+            } else {
+                Plane::storage_for_format(device, old.size, 0, false)?
+            };
             plane.format = super::framebuffer::Z24X8_FOURCC;
-            if store.bytes.iter().any(|&b| b != 0) && !plane.buffer.is_afbc() {
+            if seeded {
+                debug_assert!(!plane.buffer.is_afbc());
                 plane.write_linear_rect([0, 0], old.size, &store.bytes)?;
                 plane.initialized.set_materialized();
             }
@@ -1238,27 +1511,103 @@ pub(super) fn depth_target(slot: &Slot, level: i32, device: &Device) -> Result<P
     super::framebuffer::invalidate_completeness();
     Ok(plane)
 }
+/// Single-lock check + resolve for a local, single-sample color texture FBO
+/// attachment: replaces three sequential mutex locks (`samples`, `local_target`,
+/// `render_target`) on every FBO handoff switch.
+pub(super) fn local_render_target(
+    slot: &Slot,
+    level: i32,
+    device: &Device,
+) -> Result<Option<Plane>> {
+    let mut tex = lock(slot);
+    let Some(old_ref) = tex.at(level as usize) else {
+        return Ok(None);
+    };
+    if !matches!(old_ref.source, Source::Owned(_) | Source::Rendered(_)) {
+        return Ok(None);
+    }
+    if let Source::Rendered(plane) = &old_ref.source {
+        if plane.samples != 0 {
+            return Ok(None);
+        }
+        if !old_ref.renderable() || old_ref.size.contains(&0) {
+            return Err(INVALID_OPERATION);
+        }
+        let plane = if plane.buffer.file_id() == device.id() {
+            plane.clone()
+        } else {
+            plane.local(device)?
+        };
+        if tex.chain.take().is_some() {
+            bump_slot_mutation(Arc::as_ptr(slot) as usize);
+        }
+        return Ok(Some(plane));
+    }
+    if matches!(old_ref.source, Source::Owned(_)) {
+        let old = old_ref.clone();
+        let plane = image_plane(&old, device)?;
+        tex.chain = None;
+        if let Source::Owned(store) = &old.source {
+            tex.plane_budget = Some(store.budget.clone());
+            *tex.at_mut_for_slot(level, Arc::as_ptr(slot) as usize)? = Some(Arc::new(Level::new(
+                old.size,
+                old.internal,
+                Source::Rendered(plane.clone()),
+            )));
+            super::framebuffer::invalidate_completeness();
+        }
+        return Ok(Some(plane));
+    }
+    let plane = image_plane(old_ref, device)?;
+    if tex.chain.take().is_some() {
+        bump_slot_mutation(Arc::as_ptr(slot) as usize);
+    }
+    Ok(Some(plane))
+}
 pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<Plane> {
     let mut tex = lock(slot);
     // Invalidate the sampled chain but only replace this attachment.
     // Earlier draws retain their snapshots of the previous generation.
-    let old = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
-    let plane = image_plane(&old, device)?;
-    tex.chain = None;
-    if let Source::Owned(store) = &old.source {
-        tex.plane_budget = Some(store.budget.clone());
-        *tex.at_mut(level)? = Some(Arc::new(Level::new(
-            old.size,
-            old.internal,
-            Source::Rendered(plane.clone()),
-        )));
-        super::framebuffer::invalidate_completeness();
+    let old_ref = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
+    if let Source::Rendered(plane) = &old_ref.source {
+        if !old_ref.renderable() || old_ref.size.contains(&0) {
+            return Err(INVALID_OPERATION);
+        }
+        let plane = if plane.buffer.file_id() == device.id() {
+            plane.clone()
+        } else {
+            plane.local(device)?
+        };
+        if tex.chain.take().is_some() {
+            bump_slot_mutation(Arc::as_ptr(slot) as usize);
+        }
+        return Ok(plane);
+    }
+    if matches!(old_ref.source, Source::Owned(_)) {
+        let old = old_ref.clone();
+        let plane = image_plane(&old, device)?;
+        tex.chain = None;
+        if let Source::Owned(store) = &old.source {
+            tex.plane_budget = Some(store.budget.clone());
+            *tex.at_mut_for_slot(level, Arc::as_ptr(slot) as usize)? = Some(Arc::new(Level::new(
+                old.size,
+                old.internal,
+                Source::Rendered(plane.clone()),
+            )));
+            super::framebuffer::invalidate_completeness();
+        }
+        return Ok(plane);
+    }
+    let plane = image_plane(old_ref, device)?;
+    if tex.chain.take().is_some() {
+        bump_slot_mutation(Arc::as_ptr(slot) as usize);
     }
     Ok(plane)
 }
 #[derive(Default)]
 pub(super) struct Names {
     names: super::FastMap<Option<Slot>>,
+    retired_store: Arc<Mutex<std::sync::Weak<Level>>>,
     samplers: sampler::Names,
     last: u32,
     budget: Arc<AtomicUsize>,
@@ -1324,6 +1673,8 @@ struct Unpack {
     row_length: usize,
     skip_pixels: usize,
     skip_rows: usize,
+    image_height: usize,
+    skip_images: usize,
 }
 impl Default for Unpack {
     fn default() -> Self {
@@ -1332,6 +1683,8 @@ impl Default for Unpack {
             row_length: 0,
             skip_pixels: 0,
             skip_rows: 0,
+            image_height: 0,
+            skip_images: 0,
         }
     }
 }
@@ -1343,32 +1696,84 @@ struct Rows {
     format: u32,
     integer: Option<u32>,
     half_float: bool,
+    packed16: Option<u32>,
 }
-impl Unpack {
-    fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
-        let half_float = ty == HALF_FLOAT;
-        if (format == RED_INTEGER && !matches!(ty, INT | UINT))
-            || (format != RED_INTEGER && ty != U8 && !half_float)
-        {
-            return Err(INVALID_ENUM);
+/// Client depth/depth-stencil formats accepted for a sized or unsized depth
+/// image, as for TexImage. Both TexImage and TexSubImage use this table.
+pub(super) fn depth_type_matches(internal: u32, format: u32, ty: u32) -> bool {
+    matches!(
+        (internal, format, ty),
+        (DEPTH_COMPONENT | DEPTH16, DEPTH_COMPONENT, U16 | UINT)
+            | (DEPTH24, DEPTH_COMPONENT, UINT)
+            | (DEPTH32F, DEPTH_COMPONENT, FLOAT)
+            | (DEPTH_STENCIL | D24S8, DEPTH_STENCIL, UNSIGNED_INT_24_8)
+            | (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV)
+    )
+}
+
+/// Bytes per client texel of a depth/depth-stencil upload type.
+pub(super) fn depth_src_bpp(ty: u32) -> Option<usize> {
+    match ty {
+        U16 => Some(2),
+        UINT | FLOAT | UNSIGNED_INT_24_8 => Some(4),
+        FLOAT_32_UNSIGNED_INT_24_8_REV => Some(8),
+        _ => None,
+    }
+}
+
+/// One client texel to the host Z24X8 word: Z24 in the low 24 bits and
+/// stencil (0 without one) in the top byte. `s` holds `depth_src_bpp(ty)`
+/// bytes.
+pub(super) fn pack_depth(ty: u32, s: &[u8]) -> u32 {
+    match ty {
+        U16 => {
+            let v = u32::from(u16::from_le_bytes([s[0], s[1]]));
+            (v << 8) | (v >> 8)
         }
-        let bpp = if half_float {
-            match format {
-                RED => 2,
-                RG => 4,
-                RGB => 6,
-                RGBA => 8,
-                _ => return Err(INVALID_ENUM),
-            }
-        } else {
-            match format {
-                RED_INTEGER | RGBA | BGRA => 4,
-                RGB => 3,
-                ALPHA | LUMINANCE | RED => 1,
-                LUMINANCE_ALPHA | RG => 2,
-                _ => return Err(INVALID_ENUM),
-            }
-        };
+        UINT => u32::from_le_bytes([s[0], s[1], s[2], s[3]]) >> 8,
+        UNSIGNED_INT_24_8 => {
+            let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+            (v >> 8) | ((v & 0xff) << 24)
+        }
+        FLOAT | FLOAT_32_UNSIGNED_INT_24_8_REV => {
+            let f = f32::from_le_bytes([s[0], s[1], s[2], s[3]]).clamp(0.0, 1.0);
+            let z24 = (f * 16_777_215.0).round() as u32;
+            let st = if ty == FLOAT_32_UNSIGNED_INT_24_8_REV {
+                u32::from(s[4])
+            } else {
+                0
+            };
+            (z24 & 0x00ff_ffff) | (st << 24)
+        }
+        _ => 0,
+    }
+}
+
+/// The Z24X8 word a uniform depth/stencil clear leaves in every texel.
+pub(super) fn packed_depth_clear(depth: f32, stencil: u8) -> u32 {
+    ((depth.clamp(0.0, 1.0) * 16_777_215.0).round() as u32 & 0x00ff_ffff)
+        | (u32::from(stencil) << 24)
+}
+
+impl Unpack {
+    /// Rows of a depth/depth-stencil client image with the full unpack
+    /// state (alignment, row length, skips). Texels are not converted.
+    fn depth_rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
+        let bpp = depth_src_bpp(ty).ok_or(INVALID_ENUM)?;
+        let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
+        Ok(Rows {
+            span,
+            start,
+            pitch,
+            row_bytes,
+            format,
+            integer: None,
+            half_float: false,
+            packed16: None,
+        })
+    }
+
+    fn layout(self, size: [u32; 2], bpp: usize) -> Result<(usize, usize, usize, usize)> {
         let [w, h] = size.map(|n| n as usize);
         let width = if self.row_length == 0 {
             w
@@ -1394,18 +1799,92 @@ impl Unpack {
             .and_then(|v| v.checked_add(row_bytes))
             .filter(|v| *v <= isize::MAX as usize)
             .ok_or(INVALID_VALUE)?;
+        Ok((
+            if size.contains(&0) { 0 } else { end },
+            start,
+            pitch,
+            row_bytes,
+        ))
+    }
+
+    fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
+        let half_float = ty == HALF_FLOAT;
+        let packed16 = match (format, ty) {
+            (RGB, UNSIGNED_SHORT_5_6_5) => Some(UNSIGNED_SHORT_5_6_5),
+            (RGBA, UNSIGNED_SHORT_4_4_4_4) => Some(UNSIGNED_SHORT_4_4_4_4),
+            (RGBA, UNSIGNED_SHORT_5_5_5_1) => Some(UNSIGNED_SHORT_5_5_5_1),
+            _ => None,
+        };
+        if (format == RED_INTEGER && !matches!(ty, INT | UINT))
+            || (format != RED_INTEGER && ty != U8 && !half_float && packed16.is_none())
+        {
+            return Err(INVALID_ENUM);
+        }
+        let bpp = if packed16.is_some() {
+            2
+        } else if half_float {
+            match format {
+                RED => 2,
+                RG => 4,
+                RGB => 6,
+                RGBA => 8,
+                _ => return Err(INVALID_ENUM),
+            }
+        } else {
+            match format {
+                RED_INTEGER | RGBA | BGRA => 4,
+                RGB => 3,
+                ALPHA | LUMINANCE | RED => 1,
+                LUMINANCE_ALPHA | RG => 2,
+                _ => return Err(INVALID_ENUM),
+            }
+        };
+        let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
         Ok(Rows {
-            span: if size.contains(&0) { 0 } else { end },
+            span,
             start,
             pitch,
             row_bytes,
             format,
             integer: (format == RED_INTEGER).then_some(ty),
             half_float,
+            packed16,
         })
     }
 }
 impl Rows {
+    /// Convert depth rows from `depth_rows` into Z24X8 words at `at` in a
+    /// destination `dst_width` texels wide.
+    /// SAFETY: as `copy`.
+    unsafe fn copy_depth(
+        &self,
+        base: *const c_void,
+        size: [u32; 2],
+        ty: u32,
+        dst: &mut [u8],
+        at: [u32; 2],
+        dst_width: u32,
+    ) {
+        if size.contains(&0) {
+            return;
+        }
+        let w = size[0] as usize;
+        let bpp = self.row_bytes / w;
+        for y in 0..size[1] as usize {
+            let from = self.start + y * self.pitch;
+            // SAFETY: checked end arithmetic, caller guarantees active rows.
+            let row =
+                unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
+            let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
+            for (s, out) in row
+                .chunks_exact(bpp)
+                .zip(dst[offset..offset + 4 * w].as_chunks_mut::<4>().0)
+            {
+                *out = pack_depth(ty, s).to_le_bytes();
+            }
+        }
+    }
+
     /// SAFETY: the caller provides the required source bytes in the unpack
     /// layout, excluding padding beyond the last active row.
     unsafe fn copy(
@@ -1451,6 +1930,77 @@ impl Rows {
             }
             return;
         }
+        if let Some(p16) = self.packed16 {
+            let mask_rgb = channels < 3;
+            let keep = channels as usize;
+            for y in 0..size[1] as usize {
+                let from = self.start + y * self.pitch;
+                let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
+                let output = &mut dst[offset..offset + 4 * w];
+                // SAFETY: checked end arithmetic, caller guarantees active rows.
+                let row = unsafe {
+                    std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes)
+                };
+                let pairs = row
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(output.as_chunks_mut::<4>().0);
+                match p16 {
+                    UNSIGNED_SHORT_5_6_5 => {
+                        for (&p, rgba) in pairs {
+                            let v = u16::from_le_bytes(p);
+                            let r = ((v >> 11) & 0x1f) as u8;
+                            let g = ((v >> 5) & 0x3f) as u8;
+                            let b = (v & 0x1f) as u8;
+                            *rgba = [
+                                (r << 3) | (r >> 2),
+                                (g << 2) | (g >> 4),
+                                (b << 3) | (b >> 2),
+                                255,
+                            ];
+                            if mask_rgb {
+                                rgba[keep..3].fill(0);
+                            }
+                        }
+                    }
+                    UNSIGNED_SHORT_4_4_4_4 => {
+                        for (&p, rgba) in pairs {
+                            let v = u16::from_le_bytes(p);
+                            let r = ((v >> 12) & 0xf) as u8;
+                            let g = ((v >> 8) & 0xf) as u8;
+                            let b = ((v >> 4) & 0xf) as u8;
+                            let a = (v & 0xf) as u8;
+                            *rgba = [r * 17, g * 17, b * 17, a * 17];
+                            if channels < 4 {
+                                rgba[keep..3].fill(0);
+                                rgba[3] = 255;
+                            }
+                        }
+                    }
+                    _ => {
+                        for (&p, rgba) in pairs {
+                            let v = u16::from_le_bytes(p);
+                            let r = ((v >> 11) & 0x1f) as u8;
+                            let g = ((v >> 6) & 0x1f) as u8;
+                            let b = ((v >> 1) & 0x1f) as u8;
+                            let a = if (v & 1) != 0 { 255 } else { 0 };
+                            *rgba = [
+                                (r << 3) | (r >> 2),
+                                (g << 3) | (g >> 2),
+                                (b << 3) | (b >> 2),
+                                a,
+                            ];
+                            if channels < 4 {
+                                rgba[keep..3].fill(0);
+                                rgba[3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+            return;
+        }
         for y in 0..size[1] as usize {
             let from = self.start + y * self.pitch;
             let offset = 4 * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
@@ -1487,6 +2037,129 @@ impl Rows {
     }
 }
 
+static TEX_DELETE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static TEX_MUTATION_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static TEX_STORAGE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+const MUT_EPOCH_BUCKETS: usize = 64;
+static TEX_MUT_BUCKETS: [std::sync::atomic::AtomicU64; MUT_EPOCH_BUCKETS] =
+    [const { std::sync::atomic::AtomicU64::new(1) }; MUT_EPOCH_BUCKETS];
+
+#[inline]
+fn slot_mut_bucket(slot_ptr: usize) -> usize {
+    ((slot_ptr >> 6).wrapping_mul(0x9e37_79b9)) & (MUT_EPOCH_BUCKETS - 1)
+}
+
+#[inline]
+pub(super) fn bump_slot_mutation(slot_ptr: usize) {
+    TEX_MUT_BUCKETS[slot_mut_bucket(slot_ptr)].fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+fn combined_mut_epoch(slot_ptr: usize) -> u64 {
+    let global = TEX_MUTATION_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+    let local =
+        TEX_MUT_BUCKETS[slot_mut_bucket(slot_ptr)].load(std::sync::atomic::Ordering::Acquire);
+    (global << 32) | (local & 0xffff_ffff)
+}
+
+#[inline]
+pub(super) fn bump_mutation_epoch() {
+    TEX_MUTATION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(super) fn bump_storage_epoch() {
+    TEX_STORAGE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+    TEX_MUTATION_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+#[inline]
+pub(super) fn storage_epoch() -> u64 {
+    TEX_STORAGE_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
+struct SampleMruEntry {
+    epoch: u64,
+    slot_ptr: usize,
+    sampler_ptr: usize,
+    utiled: bool,
+    no_mip_sync: bool,
+    sample: Sample,
+}
+
+enum RetiredTex {
+    Sample(Sample),
+    Level(Arc<Level>),
+    Drain(std::sync::mpsc::SyncSender<()>),
+}
+
+static TEX_RETIRE_TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<RetiredTex>> =
+    std::sync::OnceLock::new();
+
+fn retire_sender() -> Option<&'static std::sync::mpsc::SyncSender<RetiredTex>> {
+    if cfg!(any(test, debug_assertions)) || super::vertex::strict_audit() {
+        return None;
+    }
+    Some(TEX_RETIRE_TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<RetiredTex>(64);
+        let _ = std::thread::Builder::new()
+            .name("g31-tex-retire".into())
+            .spawn(move || {
+                while let Ok(item) = rx.recv() {
+                    match item {
+                        RetiredTex::Sample(s) => drop(s),
+                        RetiredTex::Level(l) => drop(l),
+                        RetiredTex::Drain(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            });
+        tx
+    }))
+}
+
+fn retire_sample(sample: Sample) {
+    if Arc::strong_count(&sample.0) == 1
+        && let Some(tx) = retire_sender()
+    {
+        let _ = tx.try_send(RetiredTex::Sample(sample));
+    }
+}
+
+fn retire_level(level: Arc<Level>) {
+    if Arc::strong_count(&level) == 1
+        && let Some(tx) = retire_sender()
+    {
+        let _ = tx.try_send(RetiredTex::Level(level));
+    }
+}
+
+fn drain_retired() {
+    if let Some(tx) = TEX_RETIRE_TX.get() {
+        let (ack_tx, ack_rx) = std::sync::mpsc::sync_channel(1);
+        if tx.send(RetiredTex::Drain(ack_tx)).is_ok() {
+            let _ = ack_rx.recv();
+        }
+    }
+}
+
+const SAMPLE_MRU_SETS: usize = 128;
+const SAMPLE_MRU_SLOTS: usize = SAMPLE_MRU_SETS * 2;
+const TEX2D_CACHE_SLOTS: usize = 1024;
+
+#[inline]
+fn sample_mru_base(slot_ptr: usize, sampler_ptr: usize) -> usize {
+    ((((slot_ptr >> 6).wrapping_mul(0x9e37_79b9)) ^ (sampler_ptr >> 4)) & (SAMPLE_MRU_SETS - 1))
+        << 1
+}
+
+#[derive(Default)]
+struct SampleMruCache {
+    delete_epoch: u64,
+    entries: Vec<Option<SampleMruEntry>>,
+}
+
 #[derive(Default)]
 pub(super) struct Units {
     pub(super) utiled: bool,
@@ -1500,12 +2173,17 @@ pub(super) struct Units {
     default_texture: Slot,
     default_cube: Slot,
     default_array: Slot,
+    default_volume: Slot,
+    volumes: [Option<Slot>; UNITS],
     textures: [Option<Slot>; UNITS],
     cubes: [Option<Slot>; UNITS],
     arrays: [Option<Slot>; UNITS],
     buffers: [Option<Slot>; UNITS],
     default_buffer: std::sync::OnceLock<Slot>,
     unpack: Unpack,
+    tex2d_cache: Vec<(u32, Option<Slot>)>,
+    tex2d_cache_epoch: u64,
+    sample_mru: std::cell::RefCell<SampleMruCache>,
 }
 impl Units {
     fn unit(&self, i: usize) -> &Slot {
@@ -1517,7 +2195,17 @@ impl Units {
     fn array_unit(&self, i: usize) -> &Slot {
         self.arrays[i].as_ref().unwrap_or(&self.default_array)
     }
-    fn active(&self, target: u32) -> Result<&Slot> {
+    fn volume_unit(&self, i: usize) -> &Slot {
+        self.volumes[i].as_ref().unwrap_or(&self.default_volume)
+    }
+    fn sampling_target(&self, target: u32) -> Result<&Slot> {
+        if target == TEXTURE_3D {
+            Ok(self.volume_unit(self.active))
+        } else {
+            self.active(target)
+        }
+    }
+    pub(in crate::gl) fn active(&self, target: u32) -> Result<&Slot> {
         match target {
             TARGET => Ok(self.unit(self.active)),
             TEXTURE_CUBE_MAP | TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z => {
@@ -1584,32 +2272,73 @@ impl Units {
         if !(0..UNITS as i32).contains(&index) {
             return Err(INVALID_OPERATION);
         }
-        let state = self.samplers[index as usize]
+        let idx = index as usize;
+        let slot = self.unit(idx);
+        let slot_ptr = Arc::as_ptr(slot) as usize;
+        let sampler_ptr = self.samplers[idx]
             .as_ref()
-            .map(|s| *lock(&s.state));
-        let mut texture = lock(self.unit(index as usize));
-        if check_mip_sync {
-            let sampling = state.unwrap_or(texture.params.sampling);
-            if sampling.min >= 0x2700 {
-                let (first, last) = texture.window();
-                if let Some(base) = texture.at(first)
-                    && !base.size.contains(&0)
-                    && first <= last
-                {
-                    let n = levels_for(base.size).min(last - first + 1);
-                    if n > 1 {
+            .map_or(0usize, |s| Arc::as_ptr(s) as usize);
+        let mut_epoch = combined_mut_epoch(slot_ptr);
+        let del_epoch = TEX_DELETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let mru_base = sample_mru_base(slot_ptr, sampler_ptr);
+        {
+            let mru = self.sample_mru.borrow();
+            if mru.delete_epoch == del_epoch && mru.entries.len() == SAMPLE_MRU_SLOTS {
+                for off in 0..2 {
+                    if let Some(entry) = mru.entries[mru_base + off].as_ref()
+                        && entry.epoch == mut_epoch
+                        && entry.slot_ptr == slot_ptr
+                        && entry.sampler_ptr == sampler_ptr
+                        && entry.utiled == self.utiled
+                        && (!check_mip_sync || entry.no_mip_sync)
+                    {
+                        if entry
+                            .sample
+                            .level
+                            .source
+                            .buffer()
+                            .is_some_and(|b| b.image_failed())
+                        {
+                            return Err(INVALID_OPERATION);
+                        }
+                        return Ok(Some(entry.sample.clone()));
+                    }
+                }
+            }
+        }
+        let pre_epoch = if sampler_ptr != 0 {
+            combined_mut_epoch(slot_ptr)
+        } else {
+            0
+        };
+        let state = self.samplers[idx].as_ref().map(|s| *lock(&s.state));
+        let mut texture = lock(slot);
+        let sampling = state.unwrap_or(texture.params.sampling);
+        let mut no_mip_sync = sampling.min < 0x2700;
+        if !no_mip_sync {
+            let (first, last) = texture.window();
+            if let Some(base) = texture.at(first)
+                && !base.size.contains(&0)
+                && first <= last
+            {
+                let n = levels_for(base.size).min(last - first + 1);
+                if n <= 1 {
+                    no_mip_sync = true;
+                } else {
+                    let any_gpu = (0..n).any(|i| {
+                        texture
+                            .at(first + i)
+                            .is_some_and(|v| v.source.buffer().is_some())
+                    });
+                    if !any_gpu {
+                        no_mip_sync = true;
+                    } else if check_mip_sync {
                         let needs_chain = texture.chain.as_ref().is_none_or(|chain| {
                             chain.levels.len() != n
                                 || chain.first != first
                                 || matches!(base.source, Source::External(_))
                         });
-                        if needs_chain
-                            && (0..n).any(|i| {
-                                texture
-                                    .at(first + i)
-                                    .is_some_and(|v| v.source.buffer().is_some())
-                            })
-                        {
+                        if needs_chain {
                             return Ok(None);
                         }
                     }
@@ -1617,8 +2346,63 @@ impl Units {
             }
         }
         let snapshot = texture.snapshot(state, self.utiled)?;
+        let cur_epoch = if sampler_ptr != 0 {
+            pre_epoch
+        } else {
+            combined_mut_epoch(slot_ptr)
+        };
+        let cur_del = TEX_DELETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         drop(texture);
         if let Some(sample) = snapshot {
+            if sample.array.is_none()
+                && !matches!(sample.level.source, Source::External(_))
+                && (sample.chain.is_none() || no_mip_sync)
+            {
+                let mut mru = self.sample_mru.borrow_mut();
+                if mru.delete_epoch != cur_del || mru.entries.len() != SAMPLE_MRU_SLOTS {
+                    for slot_entry in &mut mru.entries {
+                        if let Some(old) = slot_entry.take() {
+                            retire_sample(old.sample);
+                        }
+                    }
+                    if mru.entries.len() != SAMPLE_MRU_SLOTS {
+                        mru.entries.resize_with(SAMPLE_MRU_SLOTS, || None);
+                    }
+                    mru.delete_epoch = cur_del;
+                }
+                let new_entry = SampleMruEntry {
+                    epoch: cur_epoch,
+                    slot_ptr,
+                    sampler_ptr,
+                    utiled: self.utiled,
+                    no_mip_sync,
+                    sample: sample.clone(),
+                };
+                let replace_way0 = mru.entries[mru_base].as_ref().is_none_or(|e| {
+                    (e.slot_ptr == slot_ptr && e.sampler_ptr == sampler_ptr)
+                        || e.epoch != combined_mut_epoch(e.slot_ptr)
+                });
+                if replace_way0 {
+                    if let Some(old) = mru.entries[mru_base].replace(new_entry) {
+                        retire_sample(old.sample);
+                    }
+                    if mru.entries[mru_base + 1]
+                        .as_ref()
+                        .is_some_and(|e| e.slot_ptr == slot_ptr && e.sampler_ptr == sampler_ptr)
+                        && let Some(old) = mru.entries[mru_base + 1].take()
+                    {
+                        retire_sample(old.sample);
+                    }
+                } else {
+                    // Promote new entry into way 0, demoting previous way 0 to way 1 (2-way LRU).
+                    let old0 = mru.entries[mru_base].replace(new_entry);
+                    if let Some(prev0) = old0
+                        && let Some(evicted) = mru.entries[mru_base + 1].replace(prev0)
+                    {
+                        retire_sample(evicted.sample);
+                    }
+                }
+            }
             return Ok(Some(sample));
         }
         if self.black.get().is_none() {
@@ -1628,7 +2412,7 @@ impl Units {
                 .black
                 .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
         }
-        Ok(Some(Sample {
+        Ok(Some(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
@@ -1636,7 +2420,8 @@ impl Units {
             array: None,
             sampler: Sampler::NEAREST,
             params: SamplerParams::default(),
-        }))
+            cached_host: None,
+        })))
     }
     pub(super) fn capture(&self, index: i32) -> Result<Sample> {
         if let Some(sample) = self.selected(index)? {
@@ -1652,7 +2437,7 @@ impl Units {
                 .black
                 .set(Arc::new(Level::new([1, 1], RGBA8, Source::Owned(data))));
         }
-        Ok(Sample {
+        Ok(Sample::from_inner(SampleInner {
             utiled: false,
             texels: None,
             level: self.black.get().ok_or(OUT_OF_MEMORY)?.clone(),
@@ -1660,7 +2445,8 @@ impl Units {
             array: None,
             sampler: Sampler::NEAREST,
             params: SamplerParams::default(),
-        })
+            cached_host: None,
+        }))
     }
     pub(super) fn capture_kind(
         &self,
@@ -1670,7 +2456,35 @@ impl Units {
         use g31_compiler::graphics::SamplerKind;
         match kind {
             SamplerKind::Tex2D => self.capture(index),
-            SamplerKind::Cube | SamplerKind::Tex2DArray => {
+            SamplerKind::Tex2DShadow => {
+                if !(0..UNITS as i32).contains(&index) {
+                    return Err(INVALID_OPERATION);
+                }
+                let state = self.samplers[index as usize]
+                    .as_ref()
+                    .map(|s| *lock(&s.state));
+                let mut texture = lock(self.unit(index as usize));
+                let (sampling, compare) = state.unwrap_or(texture.params.sampling).shadow()?;
+                let sample = texture
+                    .snapshot(Some(sampling), false)?
+                    .ok_or(INVALID_OPERATION)?;
+                if !is_depth_format(sample.level.internal) {
+                    return Err(INVALID_OPERATION);
+                }
+                let mut params = sample.params;
+                params.compare = Some(compare);
+                Ok(Sample::from_inner(SampleInner {
+                    utiled: sample.utiled,
+                    texels: sample.texels,
+                    level: sample.level.clone(),
+                    chain: sample.chain.clone(),
+                    array: sample.array.clone(),
+                    sampler: sample.sampler,
+                    params,
+                    cached_host: None,
+                }))
+            }
+            SamplerKind::Cube | SamplerKind::Tex2DArray | SamplerKind::Tex3D => {
                 if !(0..UNITS as i32).contains(&index) {
                     return Err(INVALID_OPERATION);
                 }
@@ -1679,6 +2493,8 @@ impl Units {
                     .map(|s| *lock(&s.state));
                 let slot = if kind == SamplerKind::Cube {
                     self.cube_unit(index as usize)
+                } else if kind == SamplerKind::Tex3D {
+                    self.volume_unit(index as usize)
                 } else {
                     self.array_unit(index as usize)
                 };
@@ -1702,12 +2518,13 @@ impl Units {
                 }
                 let lvl = self.black.get().ok_or(OUT_OF_MEMORY)?.clone();
                 let arr = Arc::new(ArrayLayers {
+                    volume: kind == SamplerKind::Tex3D,
                     size: [1, 1],
                     internal: RGBA8,
                     layers: vec![lvl.clone(); fallback_layers],
                     gpu: Mutex::default(),
                 });
-                Ok(Sample {
+                Ok(Sample::from_inner(SampleInner {
                     utiled: false,
                     texels: None,
                     level: lvl,
@@ -1715,7 +2532,8 @@ impl Units {
                     array: Some(arr),
                     sampler: Sampler::NEAREST,
                     params: SamplerParams::default(),
-                })
+                    cached_host: None,
+                }))
             }
         }
     }
@@ -1748,10 +2566,12 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
             return Err(INVALID_VALUE);
         }
         let mut objects = lock(&c.objects);
+        let mut deleted_any = false;
         for i in 0..n as usize {
             // SAFETY: caller supplies n readable names.
             let key = unsafe { ptr.add(i).read() };
             if let Some(Some(tex)) = objects.textures.names.remove(&key) {
+                deleted_any = true;
                 c.frames.forget_texture(&tex);
                 c.textures.forget_image(&tex);
                 for slot in &mut c.textures.buffers {
@@ -1774,6 +2594,11 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                         c.textures.cube_ids[unit] = 0;
                     }
                 }
+                for slot in &mut c.textures.volumes {
+                    if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
+                        *slot = None;
+                    }
+                }
                 for (unit, slot) in c.textures.arrays.iter_mut().enumerate() {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
@@ -1781,6 +2606,14 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                     }
                 }
             }
+        }
+        if deleted_any {
+            TEX_DELETE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+            bump_storage_epoch();
+            c.textures.tex2d_cache = Default::default();
+            c.textures.tex2d_cache_epoch = 0;
+            c.textures.sample_mru.get_mut().entries = Default::default();
+            c.textures.sample_mru.get_mut().delete_epoch = 0;
         }
         Ok(())
     })
@@ -1801,7 +2634,7 @@ extern "C" fn bind(target: u32, id: u32) {
     current(|c| {
         if !matches!(
             target,
-            TARGET | buffer::TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY
+            TARGET | buffer::TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D
         ) {
             return Err(INVALID_ENUM);
         }
@@ -1812,6 +2645,75 @@ extern "C" fn bind(target: u32, id: u32) {
     })
 }
 pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
+    if target == TARGET {
+        let active = c.textures.active;
+        if id == 0 {
+            if c.textures.ids[active] == 0 && c.textures.textures[active].is_none() {
+                if c.compatibility {
+                    c.legacy.bound_texture(active, 0);
+                }
+                return Ok(());
+            }
+            c.textures.textures[active] = None;
+            c.textures.ids[active] = 0;
+            if c.compatibility {
+                c.legacy.bound_texture(active, 0);
+            }
+            return Ok(());
+        }
+        let epoch = TEX_DELETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let cache_idx = (id as usize) & (TEX2D_CACHE_SLOTS - 1);
+        if c.textures.tex2d_cache_epoch == epoch {
+            if c.textures.ids[active] == id && c.textures.textures[active].is_some() {
+                if c.compatibility {
+                    c.legacy.bound_texture(active, id);
+                }
+                return Ok(());
+            }
+            if let Some((cid, Some(tex))) = c.textures.tex2d_cache.get(cache_idx)
+                && *cid == id
+            {
+                c.textures.textures[active] = Some(tex.clone());
+                c.textures.ids[active] = id;
+                if c.compatibility {
+                    c.legacy.bound_texture(active, id);
+                }
+                return Ok(());
+            }
+        }
+        let tex = lock(&c.objects).textures.acquire(
+            id,
+            c.compatibility || c.client == Client::Es,
+            false,
+        )?;
+        {
+            let mut locked = lock(&tex);
+            if locked.buffer.is_some() {
+                return Err(INVALID_OPERATION);
+            }
+            if locked.target == 0 {
+                locked.target = TARGET;
+            } else if locked.target != TARGET {
+                return Err(INVALID_OPERATION);
+            }
+        }
+        if c.textures.tex2d_cache_epoch != epoch
+            || c.textures.tex2d_cache.len() != TEX2D_CACHE_SLOTS
+        {
+            c.textures.tex2d_cache.clear();
+            c.textures
+                .tex2d_cache
+                .resize_with(TEX2D_CACHE_SLOTS, || (0, None));
+            c.textures.tex2d_cache_epoch = epoch;
+        }
+        c.textures.tex2d_cache[cache_idx] = (id, Some(tex.clone()));
+        c.textures.textures[active] = Some(tex);
+        c.textures.ids[active] = id;
+        if c.compatibility {
+            c.legacy.bound_texture(active, id);
+        }
+        return Ok(());
+    }
     let tex = if id == 0 {
         None
     } else {
@@ -1842,6 +2744,10 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
     if target == TEXTURE_CUBE_MAP {
         c.textures.cubes[c.textures.active] = tex;
         c.textures.cube_ids[c.textures.active] = id;
+        return Ok(());
+    }
+    if target == TEXTURE_3D {
+        c.textures.volumes[c.textures.active] = tex;
         return Ok(());
     }
     if target == TEXTURE_2D_ARRAY {
@@ -1892,15 +2798,21 @@ extern "C" fn pixel_store(name: u32, value: i32) {
             0x0cf2 => unpack.row_length = n,
             0x0cf3 => unpack.skip_rows = n,
             0x0cf4 => unpack.skip_pixels = n,
+            0x806d => unpack.skip_images = n,
+            0x806e => unpack.image_height = n,
             _ => return Err(INVALID_ENUM),
         }
         Ok(())
     })
 }
 pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: Value) -> Result<()> {
-    lock(c.textures.active(target)?)
-        .params
-        .set(c.client, p, v)?;
+    let slot = c.textures.sampling_target(target)?;
+    {
+        let mut tex = lock(slot);
+        if tex.params.set(c.client, p, v)? {
+            bump_slot_mutation(Arc::as_ptr(slot) as usize);
+        }
+    }
     if matches!(p, BASE_LEVEL | MAX_LEVEL) {
         super::framebuffer::invalidate_completeness();
     }
@@ -1918,10 +2830,16 @@ pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
         0x0cf3 => units.unpack.skip_rows as i32,
         0x0cf4 => units.unpack.skip_pixels as i32,
         0x0cf5 => units.unpack.alignment as i32,
+        0x806d => units.unpack.skip_images as i32,
+        0x806e => units.unpack.image_height as i32,
         0x0d33 => 16384,
         0x8b4d => UNITS as i32,
         0x84e0 => (UNIT0 + active as u32) as i32,
         0x8069 => units.ids[active] as i32,
+        0x806a => name(units.volume_unit(active)) as i32,
+        0x8073 => MAX_3D,
+        0x8514 => units.cube_ids[active] as i32,
+        0x8c1d => units.array_ids[active] as i32,
         0x8c2c => units.buffers[active]
             .as_ref()
             .map_or(0, |v| lock(v).name as i32),
@@ -1929,6 +2847,7 @@ pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
         0x919f if c.client == Client::Es => buffer::ALIGNMENT as i32,
         0x8919 if !c.compatibility => units.samplers[active].as_ref().map_or(0, |s| s.name as i32),
         0x84fd => g31_linux::MAX_LOD_BIAS as i32,
+        0x84ff => 16,
         _ => return Err(INVALID_ENUM),
     })
 }
@@ -2041,6 +2960,7 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
             },
             Source::External(img),
         )));
+        bump_storage_epoch();
         super::framebuffer::invalidate_completeness();
         Ok(())
     })
@@ -2132,6 +3052,8 @@ extern "C" fn generate_mipmap(target: u32) {
         }
         tex.higher = levels;
         tex.chain = None;
+        tex.cached_sample = None;
+        bump_slot_mutation(Arc::as_ptr(&texture) as usize);
         super::framebuffer::invalidate_completeness();
         Ok(())
     })
@@ -2156,6 +3078,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glTexImage3D" => image_3d as _,
         b"glTexSubImage3D" => sub_3d as _,
         b"glTexStorage2D" => storage as _,
+        b"glTexStorage3D" => upload::storage_3d as _,
         b"glGenerateMipmap" | b"glGenerateMipmapEXT" => generate_mipmap as _,
         b"glEGLImageTargetTexture2DOES" => image_target as _,
         _ => sampler::lookup(name),
@@ -2169,9 +3092,372 @@ mod tests {
     mod samplers;
     mod uploads;
     mod utiled;
+    mod volume;
     use super::super::dispatch::table;
     use super::*;
     use std::ptr::null_mut;
+    /// Host words and the `written` flag of level 0 of the bound texture.
+    fn depth_level() -> (Vec<u32>, bool) {
+        let mut out = None;
+        current(|c| {
+            let slot = c.textures.active(TARGET)?.clone();
+            let tex = lock(&slot);
+            let Some(Source::Owned(p)) = tex.at(0).map(|l| &l.source) else {
+                panic!("expected host storage");
+            };
+            let words = p
+                .bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|w| u32::from_le_bytes(*w))
+                .collect();
+            out = Some((words, p.written));
+            Ok(())
+        });
+        out.unwrap()
+    }
+    fn gl_error() -> u32 {
+        // SAFETY: glGetError takes no arguments.
+        unsafe {
+            let p = ((*table()).get_proc)(c"glGetError".as_ptr());
+            assert!(!p.is_null());
+            std::mem::transmute::<*const c_void, extern "C" fn() -> u32>(p)()
+        }
+    }
+    #[test]
+    fn depth_sub_image_packs_like_tex_image_for_every_depth_format() {
+        let _ctx = Session::open();
+        // (internal, format, type, bytes per client texel)
+        let cases = [
+            (DEPTH16, DEPTH_COMPONENT, U16, 2usize),
+            (DEPTH16, DEPTH_COMPONENT, UINT, 4),
+            (DEPTH_COMPONENT, DEPTH_COMPONENT, U16, 2),
+            (DEPTH24, DEPTH_COMPONENT, UINT, 4),
+            (DEPTH32F, DEPTH_COMPONENT, FLOAT, 4),
+            (D24S8, DEPTH_STENCIL, UNSIGNED_INT_24_8, 4),
+            (DEPTH_STENCIL, DEPTH_STENCIL, UNSIGNED_INT_24_8, 4),
+            (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV, 8),
+        ];
+        let (w, h) = (5usize, 3usize);
+        for (internal, format, ty, bpp) in cases {
+            // Distinct, non-trivial client texels, including 0.0 and 1.0.
+            let texel = |i: usize| -> Vec<u8> {
+                let t = i as f32 / (w * h - 1) as f32;
+                match ty {
+                    U16 => ((t * 65535.0) as u16 ^ 0x0101).to_le_bytes().to_vec(),
+                    UINT => ((t * 4_294_967_295.0) as u32 ^ 0x0102_0304)
+                        .to_le_bytes()
+                        .to_vec(),
+                    UNSIGNED_INT_24_8 => (((t * 16_777_215.0) as u32) << 8
+                        | ((i as u32 * 17) & 0xff))
+                        .to_le_bytes()
+                        .to_vec(),
+                    FLOAT => t.to_le_bytes().to_vec(),
+                    _ => {
+                        let mut v = t.to_le_bytes().to_vec();
+                        v.extend_from_slice(&[(i * 13) as u8, 0xee, 0xdd, 0xcc]);
+                        v
+                    }
+                }
+            };
+            let full: Vec<u8> = (0..w * h).flat_map(texel).collect();
+            assert_eq!(full.len(), w * h * bpp);
+            // Reference: TexImage of the whole image.
+            named_texture();
+            // Rows padded to the default 4-byte unpack alignment.
+            let padded = |src: &[u8], cols: usize| -> Vec<u8> {
+                let row = cols * bpp;
+                let pitch = row.next_multiple_of(4);
+                let mut out = vec![0u8; pitch * (src.len() / row)];
+                for (y, r) in src.chunks_exact(row).enumerate() {
+                    out[y * pitch..y * pitch + row].copy_from_slice(r);
+                }
+                out
+            };
+            let full_padded = padded(&full, w);
+            unsafe {
+                image(
+                    TARGET,
+                    0,
+                    internal as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    format,
+                    ty,
+                    full_padded.as_ptr().cast(),
+                )
+            };
+            assert_eq!(gl_error(), 0, "teximage {internal:#x}/{ty:#x}");
+            let (reference, _) = depth_level();
+            // Same data through NULL TexImage + two TexSubImage halves.
+            named_texture();
+            unsafe {
+                image(
+                    TARGET,
+                    0,
+                    internal as i32,
+                    w as i32,
+                    h as i32,
+                    0,
+                    format,
+                    ty,
+                    null(),
+                )
+            };
+            assert!(!depth_level().1);
+            let left = 2usize;
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for y in 0..h {
+                let row = &full[y * w * bpp..(y + 1) * w * bpp];
+                a.extend_from_slice(&row[..left * bpp]);
+                b.extend_from_slice(&row[left * bpp..]);
+            }
+            let (a, b) = (padded(&a, left), padded(&b, w - left));
+            unsafe {
+                sub(
+                    TARGET,
+                    0,
+                    0,
+                    0,
+                    left as i32,
+                    h as i32,
+                    format,
+                    ty,
+                    a.as_ptr().cast(),
+                );
+            }
+            assert_eq!(gl_error(), 0, "sub {internal:#x}/{ty:#x}");
+            let (after_left, written) = depth_level();
+            assert!(written);
+            for y in 0..h {
+                for x in 0..w {
+                    let want = if x < left { reference[y * w + x] } else { 0 };
+                    assert_eq!(after_left[y * w + x], want, "{internal:#x} ({x},{y})");
+                }
+            }
+            unsafe {
+                sub(
+                    TARGET,
+                    0,
+                    left as i32,
+                    0,
+                    (w - left) as i32,
+                    h as i32,
+                    format,
+                    ty,
+                    b.as_ptr().cast(),
+                );
+            }
+            assert_eq!(gl_error(), 0);
+            assert_eq!(depth_level().0, reference, "{internal:#x}/{ty:#x}");
+        }
+    }
+    #[test]
+    fn depth_sub_image_validates_type_range_and_leaves_storage_untouched() {
+        let _ctx = Session::open();
+        named_texture();
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH16 as i32,
+                4,
+                4,
+                0,
+                DEPTH_COMPONENT,
+                U16,
+                null(),
+            );
+        }
+        let one = [0xffu8; 8];
+        // A depth type not accepted for this internal format.
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                1,
+                1,
+                DEPTH_COMPONENT,
+                FLOAT,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_OPERATION);
+        // Depth-stencil data on a depth-only level, then an invalid type.
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                1,
+                1,
+                DEPTH_STENCIL,
+                UNSIGNED_INT_24_8,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_OPERATION);
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                1,
+                1,
+                DEPTH_COMPONENT,
+                U8,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_ENUM);
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                3,
+                3,
+                2,
+                1,
+                DEPTH_COMPONENT,
+                U16,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_VALUE);
+        let (words, written) = depth_level();
+        assert!(!written && words.iter().all(|&w| w == 0));
+        // A colour level rejects depth data.
+        named_texture();
+        unsafe { image(TARGET, 0, RGBA8 as i32, 2, 2, 0, RGBA, U8, null()) };
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                1,
+                1,
+                DEPTH_COMPONENT,
+                U16,
+                one.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), INVALID_OPERATION);
+        // Unpack row length and skips select the same texels as for colour.
+        named_texture();
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH24 as i32,
+                2,
+                2,
+                0,
+                DEPTH_COMPONENT,
+                UINT,
+                null(),
+            )
+        };
+        let src: Vec<u8> = (0u32..12).flat_map(|i| (i << 24).to_le_bytes()).collect();
+        current(|c| {
+            c.textures.unpack.row_length = 4;
+            c.textures.unpack.skip_rows = 1;
+            c.textures.unpack.skip_pixels = 1;
+            Ok(())
+        });
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                0,
+                0,
+                2,
+                2,
+                DEPTH_COMPONENT,
+                UINT,
+                src.as_ptr().cast(),
+            )
+        };
+        assert_eq!(gl_error(), 0);
+        current(|c| {
+            c.textures.unpack = Unpack::default();
+            Ok(())
+        });
+        // Texels 5, 6, 9, 10 of the 4-wide source, each `i << 24 >> 8`.
+        assert_eq!(depth_level().0, [5 << 16, 6 << 16, 9 << 16, 10 << 16]);
+    }
+    #[test]
+    fn depth_levels_record_cpu_writes_independent_of_values() {
+        fn written() -> bool {
+            let mut out = None;
+            current(|c| {
+                let slot = c.textures.active(TARGET)?.clone();
+                let tex = lock(&slot);
+                let Some(Source::Owned(p)) = tex.at(0).map(|l| &l.source) else {
+                    panic!("expected host storage");
+                };
+                out = Some(p.written);
+                Ok(())
+            });
+            out.unwrap()
+        }
+        let _ctx = Session::open();
+        named_texture();
+        // SAFETY: a null pointer defines the level without contents.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH16 as i32,
+                2,
+                2,
+                0,
+                DEPTH_COMPONENT,
+                U16,
+                null(),
+            )
+        };
+        assert!(!written());
+        // All-zero depth (0.0) is still application data.
+        let zeros = [0u16; 4];
+        // SAFETY: two 4-byte rows of two depth components.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH16 as i32,
+                2,
+                2,
+                0,
+                DEPTH_COMPONENT,
+                U16,
+                zeros.as_ptr().cast(),
+            );
+        }
+        assert!(written());
+        // SAFETY: as above.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                DEPTH16 as i32,
+                2,
+                2,
+                0,
+                DEPTH_COMPONENT,
+                U16,
+                null(),
+            )
+        };
+        assert!(!written());
+    }
     #[test]
     fn odd_pyramid_and_mutation_keep_exact_per_draw_levels() {
         let _ctx = Session::open();
@@ -2220,7 +3506,7 @@ mod tests {
         assert!(!Arc::ptr_eq(&pyramid[2], &next[2]));
         assert_eq!(last.bytes, [51, 85, 0, 255]);
         param(TARGET, MAX_LEVEL, 1);
-        assert_eq!(checked_capture().chain.unwrap().levels.len(), 2);
+        assert_eq!(checked_capture().chain.as_ref().unwrap().levels.len(), 2);
         param(TARGET, MAX_LEVEL, 0);
         assert!(checked_capture().chain.is_none());
     }
@@ -2230,15 +3516,15 @@ mod tests {
         named_texture();
         storage(TARGET, 3, RGBA8, 32, 16);
         let sample = checked_capture();
-        assert_eq!(sample.chain.unwrap().levels.len(), 3);
+        assert_eq!(sample.chain.as_ref().unwrap().levels.len(), 3);
         assert_eq!(sample.sampler.mip, Some(Filter::Linear));
         let fresh = checked_capture();
-        let before = fresh.chain.unwrap();
+        let before = fresh.chain.as_ref().unwrap().clone();
         // SAFETY: level three is unallocated and must not consume the pointer.
         unsafe { sub(TARGET, 3, 0, 0, 1, 1, RGBA, U8, null()) };
         assert!(Arc::ptr_eq(
             &before.levels[2],
-            &checked_capture().chain.unwrap().levels[2]
+            &checked_capture().chain.as_ref().unwrap().levels[2]
         ));
     }
     struct Session(g31_abi::Handle);
@@ -2373,7 +3659,7 @@ mod tests {
             alignment: 8,
             row_length: i32::MAX as usize,
             skip_rows: i32::MAX as usize,
-            skip_pixels: 0,
+            ..Default::default()
         };
         assert!(huge.rows([3, 2], RGBA, U8).is_err());
         assert!(Pixels::new(&Arc::default(), [16384, 16384]).is_err());
@@ -2415,6 +3701,173 @@ mod tests {
             assert_eq!(b.sampler.mag, Filter::Nearest);
             assert!(c.textures.capture(-1).is_err());
             assert!(c.textures.capture(32).is_err());
+            Ok(())
+        });
+    }
+
+    #[test]
+    fn small_packed16_upload_dedups_identical_and_updates_on_change() {
+        let _session = Session::open();
+        let id = named_texture();
+        bind(TARGET, id);
+        param(TARGET, MIN_FILTER, NEAREST);
+        // RGB565: pure red = 0xf800, pure green = 0x07e0, pure blue = 0x001f.
+        let mut clut: [u16; 4] = [0xf800, 0x07e0, 0x001f, 0xffff];
+        // SAFETY: valid 4x1 RGB565 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGB as i32,
+                4,
+                1,
+                0,
+                RGB,
+                UNSIGNED_SHORT_5_6_5,
+                clut.as_ptr().cast(),
+            );
+        }
+        let first = checked_capture();
+        assert_eq!(
+            rgba(&first),
+            [
+                255, 0, 0, 255, // red
+                0, 255, 0, 255, // green
+                0, 0, 255, 255, // blue
+                255, 255, 255, 255, // white
+            ]
+        );
+        // Byte-identical re-upload must preserve the existing Level Arc.
+        // SAFETY: valid 4x1 RGB565 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGB as i32,
+                4,
+                1,
+                0,
+                RGB,
+                UNSIGNED_SHORT_5_6_5,
+                clut.as_ptr().cast(),
+            );
+        }
+        let same = checked_capture();
+        assert!(Arc::ptr_eq(&first.level, &same.level));
+        // Mutating one pixel must allocate a new Level with updated RGBA8 values.
+        clut[1] = 0x0000;
+        // SAFETY: valid 4x1 RGB565 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGB as i32,
+                4,
+                1,
+                0,
+                RGB,
+                UNSIGNED_SHORT_5_6_5,
+                clut.as_ptr().cast(),
+            );
+        }
+        let changed = checked_capture();
+        assert!(!Arc::ptr_eq(&first.level, &changed.level));
+        assert_eq!(&rgba(&changed)[4..8], [0, 0, 0, 255]);
+        assert_eq!(&rgba(&changed)[0..4], [255, 0, 0, 255]);
+        // Also verify RGBA4444 and RGBA5551 unpacking with hoisted loop.
+        let p4444: [u16; 2] = [0xf008, 0x0f0f];
+        // SAFETY: valid 2x1 RGBA4444 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGBA as i32,
+                2,
+                1,
+                0,
+                RGBA,
+                UNSIGNED_SHORT_4_4_4_4,
+                p4444.as_ptr().cast(),
+            );
+        }
+        let s4444 = checked_capture();
+        assert_eq!(rgba(&s4444), [255, 0, 0, 0x88, 0, 255, 0, 255]);
+        let p5551: [u16; 2] = [0xf801, 0x07c0];
+        // SAFETY: valid 2x1 RGBA5551 buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                RGBA as i32,
+                2,
+                1,
+                0,
+                RGBA,
+                UNSIGNED_SHORT_5_5_5_1,
+                p5551.as_ptr().cast(),
+            );
+        }
+        let s5551 = checked_capture();
+        assert_eq!(rgba(&s5551), [255, 0, 0, 255, 0, 255, 0, 0]);
+    }
+
+    #[test]
+    fn per_slot_mru_epoch_invalidates_mutated_texture_without_evicting_other() {
+        let _session = Session::open();
+        let mut ids = [0u32; 2];
+        // SAFETY: two writable texture names.
+        unsafe { generate(2, ids.as_mut_ptr()) }
+        for (i, id) in ids.iter().enumerate() {
+            active(UNIT0 + i as u32);
+            bind(TARGET, *id);
+            let px = [i as u8 * 50 + 10, 20, 30, 255];
+            // SAFETY: valid 1x1 RGBA8 input.
+            unsafe {
+                image(
+                    TARGET,
+                    0,
+                    RGBA as i32,
+                    1,
+                    1,
+                    0,
+                    RGBA,
+                    U8,
+                    px.as_ptr().cast(),
+                );
+            }
+        }
+        let (slot_a, slot_b, snap_a1, snap_b1) = current(|c| {
+            let sa = Arc::as_ptr(c.textures.unit(0)) as usize;
+            let sb = Arc::as_ptr(c.textures.unit(1)) as usize;
+            let a = c.textures.capture_tex2d_or_sync(0, false)?.unwrap();
+            let b = c.textures.capture_tex2d_or_sync(1, false)?.unwrap();
+            Ok(Some((sa, sb, a, b)))
+        })
+        .unwrap();
+        assert_eq!(snap_a1.sampler.mag, Filter::Linear);
+        assert_eq!(snap_b1.sampler.mag, Filter::Linear);
+        let bucket_a_before = TEX_MUT_BUCKETS[slot_mut_bucket(slot_a)].load(Ordering::Acquire);
+        // Mutate texture A's filter on unit 0.
+        active(UNIT0);
+        param(TARGET, MAG_FILTER, NEAREST);
+        let bucket_a_after = TEX_MUT_BUCKETS[slot_mut_bucket(slot_a)].load(Ordering::Acquire);
+        assert!(bucket_a_after > bucket_a_before);
+        current(|c| {
+            let a2 = c.textures.capture_tex2d_or_sync(0, false)?.unwrap();
+            let b2 = c.textures.capture_tex2d_or_sync(1, false)?.unwrap();
+            assert_eq!(a2.sampler.mag, Filter::Nearest);
+            assert_eq!(b2.sampler.mag, Filter::Linear);
+            assert!(Arc::ptr_eq(&b2.0, &snap_b1.0));
+            let mru = c.textures.sample_mru.borrow();
+            let base_b = sample_mru_base(slot_b, 0);
+            assert!(
+                (0..2).any(|off| {
+                    mru.entries[base_b + off]
+                        .as_ref()
+                        .is_some_and(|e| e.slot_ptr == slot_b && Arc::ptr_eq(&e.sample.0, &b2.0))
+                }),
+                "texture B should remain present in sample_mru"
+            );
             Ok(())
         });
     }

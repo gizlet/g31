@@ -42,6 +42,7 @@ pub(super) fn validate_shader(p: &Program) -> io::Result<()> {
         || p.reads_point_coord()
         || p.restores_depth()
         || p.writes_depth()
+        || p.reads_tile()
         || p.interpolator_count() > 1
         || p.color_attribute().is_some()
         || p.uv_attribute().is_some()
@@ -713,6 +714,7 @@ impl Device {
                 false,
                 inputs,
                 Some(pass),
+                &[],
             );
         }
         if matches!(load, ColorLoad::Keep) {

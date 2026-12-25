@@ -289,6 +289,8 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
         plan.forward = policy;
         plan.output_offset = 64;
         plan.depth = depth.then_some(DepthInfo {
+            format: crate::DepthFormat::D24S8,
+            offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: mapping(6),
             stride: 2560,

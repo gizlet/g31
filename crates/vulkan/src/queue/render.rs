@@ -203,6 +203,7 @@ unsafe impl Send for Active {}
 impl Active {
     fn begin(
         mut work: Work,
+        rest: &mut std::vec::IntoIter<Work>,
         submit_id: u64,
         vk_session: Option<&Arc<vk_fast::Session>>,
         vk_dirty: &mut bool,
@@ -210,7 +211,15 @@ impl Active {
         match &work {
             Work::VkPass(pass) => {
                 let s = vk_session.ok_or(Error::DeviceLost)?;
-                pass.execute(s, submit_id)?;
+                // Both operations have already passed normal queue admission.
+                // Do not search past a barrier or consume a declined resolve.
+                let next = match rest.as_slice().first() {
+                    Some(Work::Graphics(resolve)) => Some(resolve),
+                    _ => None,
+                };
+                if pass.execute(s, submit_id, next)? {
+                    rest.next();
+                }
                 *vk_dirty = true;
                 return Ok(None);
             }
@@ -289,6 +298,15 @@ impl Active {
         match unsafe { (self.api.fence_status)(self.fence) } {
             0 => Ok(false),
             1 => {
+                if let Work::Compute(invocation) = &self.work
+                    && let Some(image) = &invocation.storage_image
+                {
+                    // Publish a new generation only after the writer's fence.
+                    // A following sampled use must drop its old texture view.
+                    image
+                        .generation
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
                 if let Work::Query(q) = &mut self.work {
                     cancel.check()?;
                     q.complete(cancel)?;
@@ -308,6 +326,37 @@ impl Drop for Active {
     }
 }
 
+pub(super) fn execute_vk_inline(
+    work: Vec<Work>,
+    cancel: &g31_execution::Cancellation,
+    submit_id: u64,
+    vk_session: &Arc<vk_fast::Session>,
+) -> Result<()> {
+    let mut vk_dirty = false;
+    for item in work {
+        cancel.check()?;
+        match item {
+            Work::VkPass(pass) => {
+                pass.execute(vk_session, submit_id, None)?;
+                vk_dirty = true;
+            }
+            Work::VkBlit(blit) => {
+                blit.execute(vk_session)?;
+                vk_dirty = true;
+            }
+            Work::VkCopy(copy) => {
+                copy.execute(vk_session)?;
+                vk_dirty = false;
+            }
+            _ => unreachable!(),
+        }
+    }
+    if vk_dirty {
+        vk_session.wait()?;
+    }
+    Ok(())
+}
+
 pub(super) fn execute(
     work: Vec<Work>,
     cancel: g31_execution::Cancellation,
@@ -319,7 +368,13 @@ pub(super) fn execute(
     let mut vk_dirty = false;
     cancel.check()?;
     let mut active = match rest.next() {
-        Some(first) => Active::begin(first, submit_id, vk_session.as_ref(), &mut vk_dirty)?,
+        Some(first) => Active::begin(
+            first,
+            &mut rest,
+            submit_id,
+            vk_session.as_ref(),
+            &mut vk_dirty,
+        )?,
         None if layouts.is_some() => None,
         None => return Err(Error::InvalidRange),
     };
@@ -344,14 +399,24 @@ pub(super) fn execute(
                     }
                     vk_dirty = false;
                 }
-                return match &mut layouts {
-                    Some(commit) => commit.try_finish(),
-                    None => Ok(true),
+                let done = match &mut layouts {
+                    Some(commit) => commit.try_finish()?,
+                    None => true,
                 };
+                if done {
+                    layouts = None;
+                }
+                return Ok(done);
             };
             let is_vk = next.is_vk_fast();
             cancel.check()?;
-            active = Active::begin(next, submit_id, vk_session.as_ref(), &mut vk_dirty)?;
+            active = Active::begin(
+                next,
+                &mut rest,
+                submit_id,
+                vk_session.as_ref(),
+                &mut vk_dirty,
+            )?;
             if !is_vk {
                 non_vk += 1;
             }

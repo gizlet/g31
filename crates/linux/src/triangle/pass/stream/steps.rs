@@ -25,6 +25,8 @@ fn target<'a>(
         },
         offset: 0,
         depth: Some(DepthStencil {
+            format: crate::DepthFormat::D24S8,
+            offset: 0,
             buffer: depth,
             stride: 64,
             clear_depth: 1.,
@@ -51,8 +53,13 @@ fn step_returns_each_fence_once_and_preserves_full_color_and_zs_layers() {
     let d = fixture();
     let color = Buffer::retirement_fixture_at(&d, 1);
     let depth = Buffer::retirement_fixture_at(&d, 2);
-    for mode in [SampleMode::Single, SampleMode::Layered4] {
-        let pass = target(&d, &color, &depth, mode);
+    for (mode, format) in [
+        (SampleMode::Single, crate::DepthFormat::D16),
+        (SampleMode::Single, crate::DepthFormat::D24S8),
+        (SampleMode::Layered4, crate::DepthFormat::D24S8),
+    ] {
+        let mut pass = target(&d, &color, &depth, mode);
+        pass.depth.as_mut().unwrap().format = format;
         for n in [0, 1, 512, 513, 1567] {
             let mut cursor = StreamCursor::new();
             let mut prior: Option<Fence> = None;
@@ -200,4 +207,36 @@ fn invalid_tail_failed_previous_and_rejected_continuation_are_terminal() {
             .is_err()
         );
     }
+}
+
+#[test]
+fn d16_rejects_stencil_tail_and_cross_format_continuation_before_submission() {
+    let d = fixture();
+    let color = Buffer::retirement_fixture_at(&d, 1);
+    let depth = Buffer::retirement_fixture_at(&d, 2);
+    let mut pass = target(&d, &color, &depth, SampleMode::Single);
+    pass.depth.as_mut().unwrap().format = crate::DepthFormat::D16;
+    let mut ops = vec![CLEAR; 513];
+    ops[512] = RenderOp::Clear(RectClear {
+        stencil: Some((1, 255)),
+        ..Default::default()
+    });
+    assert!(pass.check(LOAD, &ops).is_err());
+    ops[512] = CLEAR;
+    let mut cursor = StreamCursor::new();
+    let first = pass
+        .step_with(LOAD, &ops, &mut cursor, None, |_, _, batch, restore, _| {
+            assert!(!restore);
+            assert_eq!(batch.len(), 512);
+            Ok(test_fence(&d, Status::Success))
+        })
+        .unwrap()
+        .unwrap();
+    pass.depth.as_mut().unwrap().format = crate::DepthFormat::D24S8;
+    assert!(
+        pass.step_with(LOAD, &ops, &mut cursor, Some(&first), |_, _, _, _, _| {
+            panic!("wrong-format continuation was submitted")
+        })
+        .is_err()
+    );
 }

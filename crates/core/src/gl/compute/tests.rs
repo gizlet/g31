@@ -99,6 +99,7 @@ commands! {
     f: extern "C" fn(i32, f32) = c"glUniform1f";
     fv: unsafe extern "C" fn(i32, i32, *const f32) = c"glUniform1fv";
     vec2: extern "C" fn(i32, f32, f32) = c"glUniform2f";
+    vec4: unsafe extern "C" fn(i32, i32, *const f32) = c"glUniform4fv";
     get_ui: unsafe extern "C" fn(u32, i32, *mut u32) = c"glGetUniformuiv";
     get_f: unsafe extern "C" fn(u32, i32, *mut c_void) = c"glGetUniformfv";
     direct: extern "C" fn(u32, u32, u32) = c"glDispatchCompute";
@@ -347,6 +348,10 @@ fn direct_counts_are_checked_before_zero_and_never_emulated_on_host() {
     // SAFETY: GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS is one integer.
     unsafe { (gl.integer)(0x90eb, &mut invocations) };
     assert_eq!(invocations, 64);
+    // A headless context has no device on which to establish residency.
+    unsafe { (gl.integer)(0x8262, &mut invocations) };
+    gl.expect(0);
+    assert_eq!(invocations, 0);
     for limit in [0x8263, 0x8266] {
         // SAFETY: each component limit writes a single GLint.
         unsafe { (gl.integer)(limit, &mut invocations) };
@@ -961,4 +966,57 @@ fn signed_image_units_are_immutable_and_indirect_counts_remain_unsigned() {
         (gl.delete)(1, &args);
     }
     gl.expect(0);
+}
+
+#[test]
+fn vector_compute_links_2d_geometry_and_snapshots_uniform_words() {
+    let _ctx = Context::open(ES, None);
+    let gl = Gl::load();
+    let (p, _) = gl.install(
+        "#version 310 es
+        layout(local_size_x=4,local_size_y=3) in;
+        layout(std430,binding=2) buffer Output { vec4 p[]; };
+        uniform vec4 v;
+        void main() {p[gl_GlobalInvocationID.y*12u+gl_GlobalInvocationID.x]=v;}",
+    );
+    gl.uniforms(p, 0x8b52, &[(c"v", 0)]);
+    let mut size = [0; 3];
+    let mut out = [0.; 4];
+    let values = [0.25, -2., 3.0, 1.5];
+    // SAFETY: all arrays have the full queried or supplied width.
+    unsafe {
+        (gl.program_iv)(p, LOCAL, size.as_mut_ptr());
+        (gl.vec4)(0, 1, values.as_ptr());
+        (gl.get_f)(p, 0, out.as_mut_ptr().cast());
+    }
+    gl.expect(0);
+    assert_eq!(size, [4, 3, 1]);
+    assert_eq!(values, out);
+    (gl.f)(0, 1.0);
+    gl.expect(INVALID_OPERATION);
+    (gl.direct)(0, 2, 1);
+    gl.expect(0);
+    (gl.direct)(3, 2, 1);
+    gl.expect(INVALID_OPERATION); // A headless context cannot execute.
+    let (p, _) = gl.install(
+        "#version 310 es
+        precision highp image2D;
+        layout(local_size_x=4,local_size_y=3) in;
+        layout(std430,binding=2) readonly buffer Input { vec4 p[]; };
+        layout(rgba8,binding=3) writeonly uniform image2D dst;
+        shared vec4 line[12];
+        void main(){
+            uint index=4u*gl_LocalInvocationID.y+gl_LocalInvocationID.x;
+            line[index]=p[gl_GlobalInvocationID.y*12u+gl_GlobalInvocationID.x];
+            barrier();
+            imageStore(dst,ivec2(gl_GlobalInvocationID.xy),line[(index+1u)%12u]);
+        }",
+    );
+    let mut unit = -1;
+    // SAFETY: a linked image unit is one signed integer.
+    unsafe {
+        (gl.get_i)(p, (gl.location)(p, c"dst".as_ptr()), &mut unit);
+    }
+    gl.expect(0);
+    assert_eq!(unit, 3);
 }

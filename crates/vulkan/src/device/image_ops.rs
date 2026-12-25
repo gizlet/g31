@@ -18,7 +18,9 @@ fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<u32> {
         count => r.base_mip_level.checked_add(count).ok_or(INVALID)?,
     };
     let is_depth = image.format == vk::Format::D24_UNORM_S8_UINT;
-    let aspect_ok = if is_depth && image.vk_fast {
+    let aspect_ok = if image.vk_fast && image.format == vk::Format::D16_UNORM {
+        r.aspect_mask == vk::ImageAspectFlags::DEPTH
+    } else if is_depth && image.vk_fast {
         let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
         !r.aspect_mask.is_empty() && ds.contains(r.aspect_mask)
     } else {
@@ -97,15 +99,37 @@ pub(super) unsafe fn validate_transition(
     }
     // With synchronization2, equal layout values express a pure memory
     // dependency. In particular, UNDEFINED -> UNDEFINED discards nothing.
-    let (flags, before, after) = if sync2 && old == new {
+    let (mut flags, before, after) = if sync2 && old == new {
         (U::empty(), None, None)
     } else {
-        let mut flags = usage(new, vk_fast)?;
+        // Synchronization2's generic attachment layout follows the selected
+        // aspect. The binding and range checks below still verify its format.
+        let required = |layout| {
+            if vk_fast
+                && layout == L::ATTACHMENT_OPTIMAL
+                && r.aspect_mask
+                    .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL)
+            {
+                Ok(U::DEPTH_STENCIL_ATTACHMENT)
+            } else {
+                usage(layout, vk_fast)
+            }
+        };
+        let mut flags = required(new)?;
         if !matches!(old, L::UNDEFINED | L::PREINITIALIZED) {
-            flags |= usage(old, vk_fast)?;
+            flags |= required(old)?;
         }
         (flags, (old != L::UNDEFINED).then_some(old), Some(new))
     };
+    // Shader-read layouts permit either sampled images or input attachments.
+    if flags.contains(U::SAMPLED)
+        && image
+            .binding(device, U::empty())?
+            .usage
+            .contains(U::INPUT_ATTACHMENT)
+    {
+        flags &= !U::SAMPLED;
+    }
     let image = image.binding(device, flags)?;
     Ok(Transition {
         mips: range(image, r)?,
@@ -189,7 +213,9 @@ unsafe extern "system" fn clear(
             for mip in selected(mask) {
                 let level = dst.level(mip)?;
                 let bytes = 4 * u64::from(level.size[0]);
-                let rows = u64::from(level.size[1]) * u64::from(dst.samples.as_raw());
+                let rows = u64::from(level.size[1])
+                    * u64::from(dst.samples.as_raw())
+                    * u64::from(dst.volume_depth.unwrap_or(1));
                 let offset = dst.backing.offset + level.offset;
                 if bytes == level.stride {
                     transfer::fill_span(stream, &dst.backing, offset, bytes * rows, word)?;
@@ -288,8 +314,17 @@ impl Plane {
         if pitch > i32::MAX as u64 {
             return Err(INVALID);
         }
-        let last = u64::from(e.height.div_ceil(block.height) - 1)
-            .checked_mul(pitch)
+        // Include all layers or Z slices. Only the last active row is
+        // required in the final slice. The padding may be absent there.
+        let slices = u64::from(r.image_subresource.layer_count)
+            .checked_mul(u64::from(e.depth))
+            .and_then(|v| v.checked_sub(1))
+            .ok_or(INVALID)?;
+        let image_rows = r.buffer_image_height.max(e.height).div_ceil(block.height);
+        let last = slices
+            .checked_mul(u64::from(image_rows))
+            .and_then(|n| n.checked_add(u64::from(e.height.div_ceil(block.height) - 1)))
+            .and_then(|n| n.checked_mul(pitch))
             .and_then(|n| n.checked_add(block.row_bytes(e.width)))
             .and_then(|n| n.checked_add(r.buffer_offset))
             .ok_or(INVALID)?;
@@ -366,14 +401,25 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 for r in regions {
                     let r = r?;
                     let sub = r.image_subresource;
-                    if sub.aspect_mask != vk::ImageAspectFlags::COLOR
+                    let aspect = if i.format == vk::Format::D16_UNORM {
+                        vk::ImageAspectFlags::DEPTH
+                    } else if i.format == vk::Format::D24_UNORM_S8_UINT {
+                        // Packed D24S8 copies need an aspect-preserving read-modify-write.
+                        return Err(UNSUPPORTED);
+                    } else {
+                        vk::ImageAspectFlags::COLOR
+                    };
+                    if sub.aspect_mask != aspect
                         || sub.layer_count == 0
                         || sub
                             .base_array_layer
                             .checked_add(sub.layer_count)
                             .is_none_or(|e| e > i.array_layers)
-                        || r.image_offset.z != 0
-                        || r.image_extent.depth != 1
+                        || r.image_extent.depth == 0
+                        || u32::try_from(r.image_offset.z)
+                            .ok()
+                            .and_then(|z| z.checked_add(r.image_extent.depth))
+                            .is_none_or(|end| end > i.volume_depth.unwrap_or(1))
                         || r.image_extent.width == 0
                         || r.image_extent.height == 0
                     {
@@ -396,8 +442,16 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                         r.buffer_image_height
                     };
                     let buf_layer_bytes = buf.pitch * u64::from(img_h);
+                    let (first, count) = if i.volume_depth.is_some() {
+                        (r.image_offset.z as u32, r.image_extent.depth)
+                    } else {
+                        (sub.base_array_layer, sub.layer_count)
+                    };
+                    if ops.len().saturating_add(count as usize) > queue::MAX_OPS {
+                        return Err(INVALID);
+                    }
                     mask |= 1 << sub.mip_level;
-                    for li in 0..sub.layer_count {
+                    for li in 0..count {
                         ops.push(graphics::vk_fast::RecordedCopy {
                             upload: UPLOAD,
                             bpp: block.bytes as u32,
@@ -407,7 +461,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                             image: Arc::downgrade(i),
                             image_offset: i.backing.offset
                                 + level.offset
-                                + u64::from(sub.base_array_layer + li) * i.layer_stride,
+                                + u64::from(first + li) * i.layer_stride,
                             image_row_pitch: level.stride as u32,
                             image_size: level.size,
                             x,
@@ -510,18 +564,72 @@ unsafe fn image_copy<const RESOLVE: bool>(
             if from != to {
                 return Err(INVALID);
             }
+            let use_afbc_blit = !RESOLVE
+                && (a.afbc || b.afbc)
+                && a.samples == Samples::TYPE_1
+                && !Arc::ptr_eq(a, b)
+                && matches!(
+                    a.format,
+                    vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+                )
+                && matches!(
+                    b.format,
+                    vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+                );
+            if !RESOLVE && use_afbc_blit && regions.len() == 1 {
+                let r = regions.into_iter().next().unwrap()?;
+                let _src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
+                let src_mip = r.src_subresource.mip_level;
+                let dst_mip = r.dst_subresource.mip_level;
+                let extent = r.extent;
+                let _dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
+                let src_mask = 1u32 << src_mip;
+                let dst_mask = 1u32 << dst_mip;
+                expect_layout(stream, a, src_mask, old)?;
+                expect_layout(stream, b, dst_mask, new)?;
+                let srect = [
+                    r.src_offset.x,
+                    r.src_offset.y,
+                    r.src_offset.x + extent.width as i32,
+                    r.src_offset.y + extent.height as i32,
+                ];
+                let drect = [
+                    r.dst_offset.x,
+                    r.dst_offset.y,
+                    r.dst_offset.x + extent.width as i32,
+                    r.dst_offset.y + extent.height as i32,
+                ];
+                return stream
+                    .vk_blit(graphics::vk_fast::RecordedBlit {
+                        src: Arc::downgrade(a),
+                        src_mip,
+                        src_layout: old,
+                        dst: Arc::downgrade(b),
+                        dst_mip,
+                        src_rect: srect,
+                        dst_rect: drect,
+                        extra_rects: Vec::new(),
+                        filter: 0,
+                    })
+                    .map_err(error);
+            }
             let mut source_mask = 0;
             let mut target_mask = 0;
             let mut list = Vec::new();
             let mut rects = Vec::new();
+            let mut copy_mips = Vec::new();
             rects.try_reserve_exact(regions.len()).map_err(|_| OOM)?;
+            copy_mips
+                .try_reserve_exact(regions.len())
+                .map_err(|_| OOM)?;
             for region in regions {
                 let r = region?;
                 let src = Plane::image(a, r.src_subresource, r.src_offset, r.extent)?;
+                let src_mip = r.src_subresource.mip_level;
                 let mip = r.dst_subresource.mip_level;
                 let extent = r.extent;
                 let dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
-                source_mask |= 1 << r.src_subresource.mip_level;
+                source_mask |= 1 << src_mip;
                 target_mask |= 1 << mip;
                 let region = GraphicsRegion {
                     src: [r.src_offset.x as u32, r.src_offset.y as u32],
@@ -532,7 +640,8 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     return Err(INVALID);
                 }
                 rects.push((mip, region));
-                if !RESOLVE {
+                copy_mips.push(src_mip);
+                if !RESOLVE && !use_afbc_blit {
                     for sample in 0..a.samples.as_raw() {
                         src.sample(a, sample).rows(
                             dst.sample(b, sample),
@@ -557,6 +666,50 @@ unsafe fn image_copy<const RESOLVE: bool>(
                     stream
                         .graphics(graphics::Recorded::explicit_resolve_mip(a, b, r, mip))
                         .map_err(error)?;
+                }
+                Ok(())
+            } else if use_afbc_blit {
+                let mut batch: Option<graphics::vk_fast::RecordedBlit> = None;
+                for ((dst_mip, r), src_mip) in rects.into_iter().zip(copy_mips) {
+                    let srect = [
+                        r.src[0] as i32,
+                        r.src[1] as i32,
+                        (r.src[0] + r.extent[0]) as i32,
+                        (r.src[1] + r.extent[1]) as i32,
+                    ];
+                    let drect = [
+                        r.dst[0] as i32,
+                        r.dst[1] as i32,
+                        (r.dst[0] + r.extent[0]) as i32,
+                        (r.dst[1] + r.extent[1]) as i32,
+                    ];
+                    if let Some(cur) = batch.as_mut()
+                        && cur.src_mip == src_mip
+                        && cur.dst_mip == dst_mip
+                    {
+                        cur.extra_rects.push(g31_abi::vk::BlitRect {
+                            src_rect: srect,
+                            dst_rect: drect,
+                        });
+                        continue;
+                    }
+                    if let Some(prev) = batch.take() {
+                        stream.vk_blit(prev).map_err(error)?;
+                    }
+                    batch = Some(graphics::vk_fast::RecordedBlit {
+                        src: Arc::downgrade(a),
+                        src_mip,
+                        src_layout: old,
+                        dst: Arc::downgrade(b),
+                        dst_mip,
+                        src_rect: srect,
+                        dst_rect: drect,
+                        extra_rects: Vec::new(),
+                        filter: 0,
+                    });
+                }
+                if let Some(prev) = batch {
+                    stream.vk_blit(prev).map_err(error)?;
                 }
                 Ok(())
             } else {

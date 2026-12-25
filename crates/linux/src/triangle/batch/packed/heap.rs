@@ -27,11 +27,11 @@ impl super::Block {
                 },
             );
         }
-        let n = if self.vertices.is_multiple_of(3) && self.vertices / 3 <= input::MAX_BATCH_DRAWS {
-            self.vertices / 3
-        } else {
-            0
-        };
+        let n = self
+            .primitive_count()
+            .ok()
+            .filter(|&n| n <= input::MAX_BATCH_DRAWS)
+            .unwrap_or(0);
         (mesh, n)
     }
 }
@@ -53,7 +53,7 @@ pub(in crate::triangle) fn heap_bytes(
         any_mesh |= mesh;
         total = total
             .checked_add(triangles)
-            .ok_or(invalid("tiler triangle count overflow"))?;
+            .ok_or_else(|| invalid("tiler triangle count overflow"))?;
     }
     if total == 0 {
         return Err(invalid("empty tiler batch"));
@@ -65,7 +65,7 @@ pub(in crate::triangle) fn heap_bytes(
         .ok()
         .and_then(|groups| groups.checked_mul(HEAP_BYTES))
         .filter(|&n| n <= triangle::MAX_HEAP_BYTES)
-        .ok_or(invalid("tiler heap budget exceeded"))
+        .ok_or_else(|| invalid("tiler heap budget exceeded"))
 }
 
 #[cfg(test)]

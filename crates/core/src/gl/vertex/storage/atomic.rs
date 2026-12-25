@@ -13,6 +13,7 @@ mod tests;
 #[derive(Clone, Copy)]
 pub(super) enum Operand<'a> {
     Counter(AtomicProgram),
+    Vector(&'a g31_linux::VectorKernel, &'a [u32]),
     Image {
         program: g31_linux::ImageWord,
         image: Option<g31_linux::ImageStoreSource<'a>>,
@@ -27,7 +28,7 @@ impl<'a> From<AtomicProgram> for Operand<'a> {
 impl Operand<'_> {
     fn needs_buffer(self) -> bool {
         match self {
-            Self::Counter(_) => true,
+            Self::Counter(_) | Self::Vector(..) => true,
             Self::Image { program, .. } => program.return_values(),
         }
     }
@@ -40,6 +41,16 @@ impl Operand<'_> {
         deps: &[&Fence],
     ) -> Result<(Fence, Option<g31_linux::IndirectImageResult>)> {
         match (self, launch, args) {
+            (Self::Vector(kernel, words), Launch::Vector(grid), None) => device
+                .dispatch_vector(
+                    kernel,
+                    grid,
+                    words,
+                    out.ok_or(INVALID_OPERATION)?,
+                    None,
+                    deps,
+                )
+                .map(|f| (f, None)),
             (Self::Counter(p), Launch::Direct(grid), None) => {
                 let (buffer, off, len) = out.ok_or(INVALID_OPERATION)?;
                 device
@@ -85,6 +96,7 @@ impl Operand<'_> {
 #[derive(Clone, Copy)]
 enum Launch {
     Direct(Dispatch1D),
+    Vector(g31_linux::ImageStoreGrid),
     Indirect(u32),
 }
 
@@ -111,12 +123,26 @@ impl Launch {
             // still retire a legal NULL without reading the command here.
             return match self {
                 Self::Indirect(_) => Ok(0..0),
-                Self::Direct(_) => Err(INVALID_OPERATION),
+                Self::Direct(_) | Self::Vector(_) => Err(INVALID_OPERATION),
             };
         }
         let program = match program {
+            Operand::Vector(kernel, _) => {
+                let Self::Vector(grid) = self else {
+                    return Err(INVALID_OPERATION);
+                };
+                let len =
+                    usize::try_from(kernel.storage_bytes(grid).map_err(|_| INVALID_OPERATION)?)
+                        .map_err(|_| OUT_OF_MEMORY)?;
+                return if len <= n {
+                    Ok(start..start + len)
+                } else {
+                    Err(INVALID_OPERATION)
+                };
+            }
             Operand::Image { program, .. } => {
                 let len = match self {
+                    Self::Vector(_) => return Err(INVALID_OPERATION),
                     Self::Direct(grid) => {
                         usize::try_from(program.output_bytes(grid)).map_err(|_| OUT_OF_MEMORY)?
                     }
@@ -134,6 +160,7 @@ impl Launch {
             Operand::Counter(p) => p,
         };
         let len = match self {
+            Self::Vector(_) => return Err(INVALID_OPERATION),
             Self::Direct(grid) => {
                 usize::try_from(program.output_bytes(grid)).map_err(|_| OUT_OF_MEMORY)?
             }
@@ -165,11 +192,14 @@ impl Launch {
         }
         let bound = self.range(program, span, bytes.data.len())?;
         let mut layout = self.windows(bound, bytes.writes.iter().map(|w| &w.target));
-        if matches!(program, Operand::Image { .. })
-            && matches!(self, Self::Direct(_))
-            && layout.bound == layout.target
-        {
-            // Direct image results replace every word of this window.
+        let overwrite = match (self, program) {
+            (Self::Direct(_), Operand::Image { .. }) => true,
+            (Self::Vector(grid), Operand::Vector(kernel, _)) => kernel.overwrites_storage(grid),
+            _ => false,
+        };
+        if overwrite && layout.bound == layout.target {
+            // Only discard the previous contents when every byte of this
+            // exact snapshot is unconditionally replaced on the GPU.
             layout.seed = layout.bound.start..layout.bound.start;
         }
         Ok(layout)
@@ -323,17 +353,25 @@ pub(super) fn issue(
     local: u32,
     request: Dispatch,
 ) -> Result<(Fence, Option<image::Indirect>)> {
-    let (launch, command) = match request {
-        Dispatch::Direct([x, 1, 1]) => (
+    let (launch, command) = match (program, request) {
+        (Operand::Vector(kernel, _), Dispatch::Direct([x, y, 1])) => (
+            Launch::Vector(
+                g31_linux::ImageStoreGrid::new([x, y], kernel.local())
+                    .map_err(|_| INVALID_OPERATION)?,
+            ),
+            None,
+        ),
+        (Operand::Vector(..), _) => return Err(INVALID_OPERATION),
+        (_, Dispatch::Direct([x, 1, 1])) => (
             Launch::Direct(Dispatch1D::new(x, local).map_err(|_| INVALID_OPERATION)?),
             None,
         ),
-        Dispatch::Indirect(offset) if (1..=LOCAL[0]).contains(&local) => {
+        (_, Dispatch::Indirect(offset)) if (1..=LOCAL[0]).contains(&local) => {
             (Launch::Indirect(local), Some(arguments(c, offset)?))
         }
         _ => return Err(INVALID_OPERATION),
     };
-    if matches!(program, Operand::Counter(_)) {
+    if matches!(program, Operand::Counter(_) | Operand::Vector(..)) {
         progress(c, false)?;
     }
     let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
@@ -366,6 +404,77 @@ pub(super) fn issue(
     let args = command
         .map(|(s, r)| draw::freeze_command(device, &s, r))
         .transpose()?;
+    // A full overwrite need not allocate a new SSBO when the last private
+    // generation is idle. Keep the store locked through submission so a
+    // peer cannot capture the old data after the exclusivity check.
+    if let (Launch::Vector(grid), Operand::Vector(kernel, words)) = (launch, program)
+        && kernel.overwrites_storage(grid)
+    {
+        let mut b = lock(&store);
+        let layout = launch.layout(program, &span, &b)?;
+        if layout.seed.is_empty()
+            && let Some(last) = b.writes.back_mut()
+            && let Some(w) = Arc::get_mut(last)
+            && w.target == layout.bound
+            && w.projection.is_none()
+            && Arc::ptr_eq(&w.failed, &buffers.failed)
+            && Arc::strong_count(&w._charge) == 1
+            && w.buffer
+                .reusable_vector_output(device, layout.bound.len() as u32, &w.fence)
+        {
+            let fence = device
+                .dispatch_vector(
+                    kernel,
+                    grid,
+                    words,
+                    (&w.buffer, 0, layout.bound.len() as u64),
+                    None,
+                    &[],
+                )
+                .map_err(|e| classify(device, e))?;
+            w.fence = fence.clone();
+            buffers.track(last.clone(), None);
+            buffers.issued = next;
+            return Ok((fence, None));
+        }
+        // At most one spare per store. Drop it on a span change, a failed
+        // producer or a lost device rather than keeping its memory.
+        if b.vector_spare.as_ref().is_some_and(|w| {
+            w.target != layout.bound || w.failed.load(Ordering::Acquire) || device.is_lost()
+        }) {
+            b.vector_spare = None;
+        }
+        // The newest output can still be read by a GPU consumer (a
+        // dispatch chained on it). Ping-pong to the superseded one whose
+        // readers have all retired; the same exclusivity checks apply.
+        if layout.seed.is_empty()
+            && let Some(spare) = b.vector_spare.as_mut()
+            && let Some(w) = Arc::get_mut(spare)
+            && w.target == layout.bound
+            && w.projection.is_none()
+            && Arc::ptr_eq(&w.failed, &buffers.failed)
+            && Arc::strong_count(&w._charge) == 1
+            && w.buffer
+                .reusable_vector_output(device, layout.bound.len() as u32, &w.fence)
+        {
+            let fence = device
+                .dispatch_vector(
+                    kernel,
+                    grid,
+                    words,
+                    (&w.buffer, 0, layout.bound.len() as u64),
+                    None,
+                    &[],
+                )
+                .map_err(|e| classify(device, e))?;
+            w.fence = fence.clone();
+            let write = b.vector_spare.take().ok_or(INVALID_OPERATION)?;
+            supersede(&mut b, write.clone());
+            buffers.track(write, None);
+            buffers.issued = next;
+            return Ok((fence, None));
+        }
+    }
     let page = device.info().page_size as usize;
     let start = Instant::now();
     let mut drained = false;
@@ -442,8 +551,7 @@ pub(super) fn issue(
             _charge: prepared.charge,
         });
         if !write.target.is_empty() {
-            b.writes.retain(|old| !covered(&old.target, &write.target));
-            b.writes.push_back(write.clone());
+            supersede(&mut b, write.clone());
         }
         let indirect = if matches!(program, Operand::Image { .. }) {
             buffers.track(write, None);
@@ -455,4 +563,38 @@ pub(super) fn issue(
         buffers.issued = next;
         return Ok((fence, indirect));
     }
+}
+
+// Append `write`, dropping every older write it fully covers. Keep the
+// newest dropped private write of the same span as the store's spare.
+fn supersede(b: &mut Bytes, write: Arc<Write>) {
+    if let Some(old) = supersede_in(
+        &mut b.writes,
+        write,
+        |w| &w.target,
+        |w| w.projection.is_none(),
+    ) {
+        b.vector_spare = Some(old);
+    }
+}
+
+fn supersede_in<T>(
+    writes: &mut VecDeque<Arc<T>>,
+    write: Arc<T>,
+    target: impl Fn(&T) -> &Range<usize>,
+    eligible: impl Fn(&T) -> bool,
+) -> Option<Arc<T>> {
+    let mut newest = None;
+    writes.retain(|old| {
+        if covered(target(old), target(&write)) {
+            newest = Some(old.clone());
+            false
+        } else {
+            true
+        }
+    });
+    let spare = newest
+        .filter(|old| eligible(old) && target(old) == target(&write) && !Arc::ptr_eq(old, &write));
+    writes.push_back(write);
+    spare
 }

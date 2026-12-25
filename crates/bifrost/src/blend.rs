@@ -113,6 +113,26 @@ impl Factor {
             Self::Src1Color | Self::OneMinusSrc1Color | Self::Src1Alpha | Self::OneMinusSrc1Alpha
         )
     }
+    pub fn reads_dst_alpha(self) -> bool {
+        matches!(
+            self,
+            Self::DstAlpha | Self::OneMinusDstAlpha | Self::SrcAlphaSaturate
+        )
+    }
+    pub fn for_opaque_target(self, is_alpha: bool) -> Self {
+        match self {
+            Self::DstAlpha => Self::One,
+            Self::OneMinusDstAlpha => Self::Zero,
+            Self::SrcAlphaSaturate => {
+                if is_alpha {
+                    Self::One
+                } else {
+                    Self::Zero
+                }
+            }
+            other => other,
+        }
+    }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -144,6 +164,17 @@ impl Channel {
         !matches!(self.equation, Equation::Min | Equation::Max)
             && (self.src.uses_src1() || self.dst.uses_src1())
     }
+    pub fn reads_dst_alpha(self) -> bool {
+        !matches!(self.equation, Equation::Min | Equation::Max)
+            && (self.src.reads_dst_alpha() || self.dst.reads_dst_alpha())
+    }
+    pub fn for_opaque_target(self, is_alpha: bool) -> Self {
+        Self {
+            src: self.src.for_opaque_target(is_alpha),
+            dst: self.dst.for_opaque_target(is_alpha),
+            equation: self.equation,
+        }
+    }
 }
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Arithmetic {
@@ -155,6 +186,16 @@ pub struct Arithmetic {
 impl Arithmetic {
     pub fn uses_src1(self) -> bool {
         self.rgb.uses_src1() || self.alpha.uses_src1()
+    }
+    pub fn reads_dst_alpha(self) -> bool {
+        self.rgb.reads_dst_alpha() || self.alpha.reads_dst_alpha()
+    }
+    pub fn for_opaque_target(self) -> Self {
+        Self {
+            rgb: self.rgb.for_opaque_target(false),
+            alpha: self.alpha.for_opaque_target(true),
+            constant: self.constant,
+        }
     }
     pub fn validate(self) -> Result<(), Error> {
         if self
@@ -194,5 +235,70 @@ impl BlendLink {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod opaque_target_tests {
+    use super::*;
+    use crate::raster::BlendMode;
+
+    #[test]
+    fn opaque_target_folds_dst_alpha_blend_factors_to_fixed_function() {
+        assert!(!Factor::SrcAlpha.reads_dst_alpha());
+        assert!(Factor::DstAlpha.reads_dst_alpha());
+        assert!(Factor::OneMinusDstAlpha.reads_dst_alpha());
+        assert!(Factor::SrcAlphaSaturate.reads_dst_alpha());
+
+        assert_eq!(Factor::DstAlpha.for_opaque_target(false), Factor::One);
+        assert_eq!(
+            Factor::OneMinusDstAlpha.for_opaque_target(false),
+            Factor::Zero
+        );
+        assert_eq!(
+            Factor::SrcAlphaSaturate.for_opaque_target(false),
+            Factor::Zero
+        );
+        assert_eq!(
+            Factor::SrcAlphaSaturate.for_opaque_target(true),
+            Factor::One
+        );
+
+        let arith = Arithmetic {
+            rgb: Channel {
+                equation: Equation::Add,
+                src: Factor::DstAlpha,
+                dst: Factor::OneMinusDstAlpha,
+            },
+            alpha: Channel {
+                equation: Equation::Add,
+                src: Factor::One,
+                dst: Factor::Zero,
+            },
+            constant: [0; 4],
+        };
+        assert!(arith.reads_dst_alpha());
+        assert_eq!(
+            BlendMode::Arithmetic(arith).for_opaque_target(),
+            BlendMode::Replace
+        );
+
+        let src_over_dst_a = Arithmetic {
+            rgb: Channel {
+                equation: Equation::Add,
+                src: Factor::SrcAlpha,
+                dst: Factor::OneMinusSrcAlpha,
+            },
+            alpha: Channel {
+                equation: Equation::Add,
+                src: Factor::DstAlpha,
+                dst: Factor::OneMinusDstAlpha,
+            },
+            constant: [0; 4],
+        };
+        assert_eq!(
+            BlendMode::Arithmetic(src_over_dst_a).for_opaque_target(),
+            BlendMode::SrcAlphaOpaque
+        );
     }
 }

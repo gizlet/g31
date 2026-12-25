@@ -11,7 +11,10 @@ pub(super) struct Settings {
     pub min: Filter,
     pub mag: Filter,
     pub mip: Mip,
-    pub wrap: [Wrap; 2],
+    // Validated VkSamplerAddressMode (0..=3) and VkCompareOp (0..=7).
+    // These bytes also live in every queued graphics invocation.
+    pub wrap: [u8; 3],
+    pub compare: Option<u8>,
     pub border: vk::BorderColor,
     // Finite floats, stored as bits for layout-compatibility comparisons.
     pub bias: u32,
@@ -24,21 +27,25 @@ impl Settings {
             min: filter,
             mag: filter,
             mip: Mip::NEAREST,
-            wrap: [Wrap::CLAMP_TO_EDGE; 2],
+            wrap: [Wrap::CLAMP_TO_EDGE.as_raw() as u8; 3],
+            compare: None,
             border: vk::BorderColor::FLOAT_TRANSPARENT_BLACK,
             bias: 0,
             min_lod: 0,
             max_lod: 0,
         }
     }
-    fn from_info(s: &vk::SamplerCreateInfo<'_>) -> Result<Self> {
+    fn from_info(s: &vk::SamplerCreateInfo<'_>, volume: bool) -> Result<Self> {
         if s.s_type != vk::StructureType::SAMPLER_CREATE_INFO {
             return Err(INVALID);
         }
         if !s.p_next.is_null()
             || !s.flags.is_empty()
             || s.anisotropy_enable != 0
-            || s.compare_enable != 0
+            || (s.compare_enable != 0
+                && (!volume
+                    || s.compare_enable != vk::TRUE
+                    || !(0..=7).contains(&s.compare_op.as_raw())))
             || s.unnormalized_coordinates != 0
             || ![s.mag_filter, s.min_filter]
                 .into_iter()
@@ -63,7 +70,15 @@ impl Settings {
         {
             return Err(UNSUPPORTED);
         }
-        let wrap = [s.address_mode_u, s.address_mode_v];
+        let wrap = [
+            s.address_mode_u,
+            s.address_mode_v,
+            if volume {
+                s.address_mode_w
+            } else {
+                Wrap::CLAMP_TO_EDGE
+            },
+        ];
         let border = if wrap.contains(&Wrap::CLAMP_TO_BORDER) {
             match s.border_color {
                 vk::BorderColor::FLOAT_TRANSPARENT_BLACK
@@ -78,7 +93,8 @@ impl Settings {
             min: s.min_filter,
             mag: s.mag_filter,
             mip: s.mipmap_mode,
-            wrap,
+            wrap: wrap.map(|mode| mode.as_raw() as u8),
+            compare: (s.compare_enable != 0).then_some(s.compare_op.as_raw() as u8),
             border,
             bias: s.mip_lod_bias.to_bits(),
             min_lod: s.min_lod.to_bits(),
@@ -119,7 +135,7 @@ unsafe extern "system" fn create_sampler(
         if !d.get()?.sampled {
             return Err(UNSUPPORTED);
         }
-        let settings = Settings::from_info(&items(info, 1)?[0])?;
+        let settings = Settings::from_info(&items(info, 1)?[0], d.get()?.volume_support())?;
         create(
             out,
             alloc,
@@ -262,8 +278,8 @@ impl Resolved {
             min_filter: s.min.as_raw() as u32,
             mag_filter: s.mag.as_raw() as u32,
             mipmap_mode: s.mip.as_raw() as u32,
-            address_mode_u: s.wrap[0].as_raw() as u32,
-            address_mode_v: s.wrap[1].as_raw() as u32,
+            address_mode_u: u32::from(s.wrap[0]),
+            address_mode_v: u32::from(s.wrap[1]),
             border_color: s.border.as_raw() as u32,
             min_lod: f32::from_bits(s.min_lod),
             max_lod: f32::from_bits(s.max_lod),

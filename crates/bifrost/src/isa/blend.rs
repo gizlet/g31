@@ -207,41 +207,72 @@ impl Shader {
         dst: u8,
         factor: Factor,
         constant: [u32; 4],
-    ) -> Result<(), Error> {
+    ) -> Result<u8, Error> {
         use Factor::*;
-        match factor {
-            Zero => return self.literal(dst, 0),
-            One => return self.mov(dst, source),
-            SrcColor => self.mov(dst, lane)?,
-            OneMinusSrcColor => self.complement(dst, lane)?,
-            DstColor => self.mov(dst, 8 + lane)?,
-            OneMinusDstColor => self.complement(dst, 8 + lane)?,
-            SrcAlpha => self.mov(dst, 3)?,
-            OneMinusSrcAlpha => self.complement(dst, 3)?,
-            DstAlpha => self.mov(dst, 11)?,
-            OneMinusDstAlpha => self.complement(dst, 11)?,
-            SrcAlphaSaturate if lane == 3 => return self.mov(dst, source),
+        // Keep the two products and the final saturated add separately
+        // rounded. Inputs remain live until the final write to this lane.
+        let reg = match factor {
+            Zero => {
+                self.literal(dst, 0)?;
+                return Ok(dst);
+            }
+            One => return Ok(source),
+            SrcColor => lane,
+            DstColor => 8 + lane,
+            SrcAlpha => 3,
+            DstAlpha => 11,
+            Src1Color => 4 + lane,
+            Src1Alpha => 7,
+            SrcAlphaSaturate if lane == 3 => return Ok(source),
             SrcAlphaSaturate => {
                 self.complement(dst, 11)?;
                 self.add(dst, &[3, dst], 0x10000)?;
+                dst
             }
-            Src1Color => self.mov(dst, 4 + lane)?,
-            OneMinusSrc1Color => self.complement(dst, 4 + lane)?,
-            Src1Alpha => self.mov(dst, 7)?,
-            OneMinusSrc1Alpha => self.complement(dst, 7)?,
             ConstantColor | OneMinusConstantColor | ConstantAlpha | OneMinusConstantAlpha => {
                 let i = if matches!(factor, ConstantAlpha | OneMinusConstantAlpha) {
                     3
                 } else {
                     lane as usize
                 };
-                self.literal(dst, constant[i])?;
+                // The shader cache key contains the exact f32 constant.
+                // Feed it to MUL directly through EC0.lo.
+                let mut bits = constant[i];
                 if matches!(factor, OneMinusConstantAlpha | OneMinusConstantColor) {
-                    self.complement(dst, dst)?;
+                    bits = (1.0_f32 - f32::from_bits(bits)).to_bits();
                 }
+                self.fma(dst, &[source], MUL | (4 << 3), Some(bits))?;
+                return Ok(dst);
             }
-        }
-        self.fma(dst, &[source, dst], MUL, None)
+            inverse => {
+                let input = match inverse {
+                    OneMinusSrcColor => lane,
+                    OneMinusDstColor => 8 + lane,
+                    OneMinusSrcAlpha => 3,
+                    OneMinusDstAlpha => 11,
+                    OneMinusSrc1Color => 4 + lane,
+                    OneMinusSrc1Alpha => 7,
+                    _ => unreachable!(),
+                };
+                self.complement(dst, input)?;
+                dst
+            }
+        };
+        self.fma(dst, &[source, reg], MUL, None)?;
+        Ok(dst)
+    }
+
+    fn fma_sat_const(&mut self, dst: u8, mul_src: u8, add_src: u8, bits: u32) -> Result<(), Error> {
+        let (regs, select) = ports(dst, &[mul_src, add_src], false)?;
+        let s0 = select & 7;
+        let s2 = (select >> 3) & 7;
+        self.emit(
+            regs,
+            SAT | s0 | (4 << 3) | (s2 << 6),
+            ADD_NOP,
+            NEXT,
+            Some(u64::from(bits)),
+        )
     }
 
     fn arithmetic(&mut self, lane: u8, a: Arithmetic) -> Result<(), Error> {
@@ -255,16 +286,76 @@ impl Shader {
                 if equation == Min { 0x10000 } else { 0 },
             );
         }
-        self.term(lane, lane, 12, src, a.constant)?;
-        self.term(lane, prev, 13, dst, a.constant)?;
+        // The source is already normalized and the tile load is UNORM.
+        if equation == Add {
+            let const_bits = |f: Factor| -> Option<u32> {
+                use Factor::*;
+                let i = match f {
+                    ConstantAlpha | OneMinusConstantAlpha => 3,
+                    ConstantColor | OneMinusConstantColor => lane as usize,
+                    _ => return None,
+                };
+                let mut bits = a.constant[i];
+                if matches!(f, OneMinusConstantAlpha | OneMinusConstantColor) {
+                    bits = (1.0_f32 - f32::from_bits(bits)).to_bits();
+                }
+                Some(bits)
+            };
+            match (src, dst) {
+                (Factor::One, Factor::Zero) => return Ok(()),
+                (Factor::Zero, Factor::One) => return self.mov(lane, prev),
+                (Factor::One, d) if let Some(bits) = const_bits(d) => {
+                    return self.fma_sat_const(lane, prev, lane, bits);
+                }
+                (s, Factor::One) if let Some(bits) = const_bits(s) => {
+                    return self.fma_sat_const(lane, lane, prev, bits);
+                }
+                _ => (),
+            }
+        }
+        let x = self.term(lane, lane, 12, src, a.constant)?;
+        let y = self.term(lane, prev, 13, dst, a.constant)?;
         let sign = match equation {
             Add => 0,
             Subtract => 1 << 8,
             ReverseSubtract => 1 << 7,
             _ => unreachable!(),
         };
-        self.fma(lane, &[12, 13], ADD | SAT | sign, None)
+        self.fma(lane, &[x, y], ADD | SAT | sign, None)
     }
+}
+
+fn used_source_mask(state: ColorState) -> u8 {
+    let BlendMode::Arithmetic(a) = state.blend else {
+        return 0xff;
+    };
+    let mut used = 0u8;
+    let mark_factor = |lane: u8, f: Factor, used: &mut u8| {
+        use Factor::*;
+        match f {
+            SrcColor | OneMinusSrcColor => *used |= 1 << lane,
+            SrcAlpha | OneMinusSrcAlpha | SrcAlphaSaturate => *used |= 1 << 3,
+            Src1Color | OneMinusSrc1Color => *used |= 1 << (4 + lane),
+            Src1Alpha | OneMinusSrc1Alpha => *used |= 1 << 7,
+            _ => (),
+        }
+    };
+    for lane in 0..4u8 {
+        if state.mask & (1 << lane) == 0 {
+            continue;
+        }
+        let ch = if lane == 3 { a.alpha } else { a.rgb };
+        if matches!(ch.equation, Equation::Min | Equation::Max) {
+            used |= 1 << lane;
+            continue;
+        }
+        if ch.src != Factor::Zero {
+            used |= 1 << lane;
+        }
+        mark_factor(lane, ch.src, &mut used);
+        mark_factor(lane, ch.dst, &mut used);
+    }
+    used
 }
 
 /// Emit a complete, position-independent blend shader for one color slot.
@@ -296,7 +387,11 @@ pub fn compile(
         .map_err(|_| Error::InvalidJob)?;
     shader.load(target, multisample)?;
     let inputs = if state.blend.uses_src1() { 8 } else { 4 };
+    let used = used_source_mask(state);
     for reg in 0..inputs {
+        if used & (1 << reg) == 0 {
+            continue;
+        }
         if alpha_to_one && multisample && reg % 4 == 3 {
             shader.literal(reg, ONE)?;
         } else {

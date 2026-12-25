@@ -131,9 +131,18 @@ extern "C" fn finish() {
 // is discarded. Do not wait with the EGL context mutex held, and do not
 // split ordinary tiler batches merely to check for an EGL server wait.
 fn before_draw() -> bool {
+    if !cfg!(any(test, debug_assertions)) && state::fast_draw_ready() {
+        return true;
+    }
     let Some((wait, retry)) = current(false, None, |c, _| {
-        c.gl()
-            .map(|_| (c.lost || !c.dependencies.is_empty(), c.indirect_pending))
+        c.gl().map(|_| {
+            let wait = c.lost || !c.dependencies.is_empty();
+            let retry = c.indirect_pending;
+            if !cfg!(any(test, debug_assertions)) && !wait && !retry {
+                c.arm_fast_draw();
+            }
+            (wait, retry)
+        })
     }) else {
         return false;
     };
@@ -258,30 +267,31 @@ draw_wrappers! {
     arrays(mode: u32, first: i32, count: i32) => b"glDrawArrays";
     elements(mode: u32, count: i32, ty: u32, indices: Proc) => b"glDrawElements";
     base(mode: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
-        => b"glDrawElementsBaseVertex";
+        => b"glDrawElementsBaseVertex" | b"glDrawElementsBaseVertexEXT" | b"glDrawElementsBaseVertexOES";
     ranged(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc)
         => b"glDrawRangeElements";
     ranged_base(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
-        => b"glDrawRangeElementsBaseVertex";
+        => b"glDrawRangeElementsBaseVertex" | b"glDrawRangeElementsBaseVertexEXT" | b"glDrawRangeElementsBaseVertexOES";
     multi_arrays(mode: u32, first: *const i32, count: *const i32, draws: i32)
         => b"glMultiDrawArrays";
-    multi_elements(mode: u32, count: *const i32, ty: u32, indices: *const Proc, draws: i32)
+    multi_elements(mode: u32, count: i32, ty: u32, indices: *const Proc, draws: i32)
         => b"glMultiDrawElements";
     multi_base(mode: u32, count: *const i32, ty: u32, indices: *const Proc, draws: i32, bases: *const i32)
         => b"glMultiDrawElementsBaseVertex";
     arrays_instanced(mode: u32, first: i32, count: i32, instances: i32)
-        => b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB";
+        => b"glDrawArraysInstanced" | b"glDrawArraysInstancedARB" | b"glDrawArraysInstancedEXT";
     elements_instanced(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32)
-        => b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB";
+        => b"glDrawElementsInstanced" | b"glDrawElementsInstancedARB" | b"glDrawElementsInstancedEXT";
     elements_instanced_base(mode: u32, count: i32, ty: u32, indices: Proc, instances: i32, vertex: i32)
-        => b"glDrawElementsInstancedBaseVertex";
+        => b"glDrawElementsInstancedBaseVertex" | b"glDrawElementsInstancedBaseVertexEXT" | b"glDrawElementsInstancedBaseVertexOES";
 }
 
-// Drain a recorded graphics pass and imported wait dependencies before
-// submitting compute. Back-to-back dispatches retain the core's GPU fences.
+// Queue a recorded graphics pass and resolve imported wait dependencies
+// before submitting compute. Detached passes keep running on the GPU:
+// image dispatches join them in the core, buffers carry their own fences.
 fn compute(name: &CStr) -> Option<Proc> {
     let api = current(false, None, |c, _| c.gl())?;
-    if !submitted(state::flush_current()) {
+    if !submitted(state::compute_current()) {
         return None;
     }
     // SAFETY: both names below are static C strings.
@@ -328,6 +338,13 @@ extern "C" fn blit_framebuffer(
 }
 extern "C" fn bind_framebuffer(target: u32, name: u32) {
     if let Some(result) = current(false, None, |c, _| c.switch_fbo(target, name)) {
+        submitted(result);
+        return;
+    }
+    if !cfg!(any(test, debug_assertions))
+        && submitted(state::async_flush_current())
+        && let Some(result) = current(false, None, |c, _| c.switch_fbo(target, name))
+    {
         submitted(result);
         return;
     }

@@ -137,6 +137,8 @@ fn check(program: &Program, layout: Layout, mode: SampleMode) {
     plan.textures[0] = tex;
     plan.textures[total - 1] = tex;
     plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D24S8,
+        offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(8, maps[4].size),
         stride: 256,
@@ -386,6 +388,8 @@ fn geometry_list_fetch_preserves_native_depth_and_one_primitive_per_slot() {
         plan.mode = SampleMode::Layered4;
         plan.states.fill(state);
         plan.depth = Some(DepthInfo {
+            format: crate::DepthFormat::D24S8,
+            offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: Mapping {
                 file: d.id(),

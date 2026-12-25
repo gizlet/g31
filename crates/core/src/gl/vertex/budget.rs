@@ -14,6 +14,9 @@ pub(super) struct Usage {
 }
 
 impl Usage {
+    pub(super) fn set_triangles(&mut self, triangles: usize) {
+        self.triangles = triangles;
+    }
     pub fn check_count(self, n: usize) -> Result<()> {
         if n > MAX_TRIANGLES - self.triangles {
             return Err(OUT_OF_MEMORY);
@@ -117,7 +120,7 @@ impl Inputs {
             + 4 * usize::from(state.program.color_attribute().is_some())
             + usize::from(state.program.flat_integer_attribute().is_some())
             + extra_lanes;
-        let streams = allocation(&state.values)
+        let streams = state.values.heap_bytes()
             + n * 3 * lanes * size_of::<f32>()
             + state
                 .second_texture
@@ -142,7 +145,7 @@ impl Inputs {
     pub(super) fn indexed_fits(&self, state: &Recorded, capture: &indexed::Capture) -> bool {
         self.projected(
             capture.mesh.triangles(),
-            allocation(&state.values) + capture.reserved_bytes(),
+            state.values.heap_bytes() + capture.reserved_bytes(),
             Entry::Draw,
             0,
             self.budget.expansion,
@@ -153,21 +156,47 @@ impl Inputs {
         &self,
         state: &Recorded,
         capture: &indexed::GeneralCapture,
-    ) -> bool {
+    ) -> Option<Usage> {
+        let streams = state.values.heap_bytes()
+            + state
+                .second_texture
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
+            + allocation(&state.extra_textures)
+            + capture.reserved_bytes();
         self.projected(
             capture.mesh.triangles(),
-            allocation(&state.values) + capture.reserved_bytes(),
+            streams,
             Entry::Draw,
             0,
             self.budget.expansion,
         )
-        .is_ok()
+        .ok()
+    }
+    #[inline]
+    pub(super) fn push_general_packet(&mut self, packet: Packet, next: Usage) -> Result<()> {
+        let wide = packet.state.program.is_general()
+            && packet.state.program.general_attributes().len() > 4;
+        let written = packet.raster.written();
+        let logic_or_adv = matches!(
+            packet.blend0(),
+            g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
+        );
+        let occ = packet.occlusion.is_some();
+        push(&mut self.pending, packet)?;
+        self.has_wide_general |= wide;
+        self.pending_written_slots |= written;
+        self.has_logic_or_advanced_blend |= logic_or_adv;
+        self.has_occlusion |= occ;
+        self.has_mesh = true;
+        self.budget = next;
+        Ok(())
     }
     pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
         let streams = packet.generated.as_ref().map_or(0, |g| {
             size_of::<geometry::Generated>() + allocation(&g.outputs)
         }) + packet.edges.bytes()
-            + allocation(&packet.state.values)
+            + packet.state.values.heap_bytes()
             + packet
                 .state
                 .second_texture
@@ -196,9 +225,42 @@ impl Inputs {
             0,
             self.budget.expansion.with_packet(&packet, page)?,
         )?;
+        let wide = packet.state.program.is_general()
+            && packet.state.program.general_attributes().len() > 4;
+        let written = packet.raster.written();
+        let logic_or_adv = matches!(
+            packet.blend0(),
+            g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
+        );
+        let occ = packet.occlusion.is_some();
+        let mesh = packet.mesh();
         push(&mut self.pending, packet)?;
+        self.has_wide_general |= wide;
+        self.pending_written_slots |= written;
+        self.has_logic_or_advanced_blend |= logic_or_adv;
+        self.has_occlusion |= occ;
+        self.has_mesh |= mesh;
         self.budget = next;
         Ok(())
+    }
+
+    pub(super) fn recompute_pending_flags(&mut self) {
+        self.has_wide_general = false;
+        self.pending_written_slots = 0;
+        self.has_logic_or_advanced_blend = false;
+        self.has_occlusion = false;
+        self.has_mesh = false;
+        for p in &self.pending {
+            self.has_wide_general |=
+                p.state.program.is_general() && p.state.program.general_attributes().len() > 4;
+            self.pending_written_slots |= p.raster.written();
+            self.has_logic_or_advanced_blend |= matches!(
+                p.blend0(),
+                g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
+            );
+            self.has_occlusion |= p.occlusion.is_some();
+            self.has_mesh |= p.mesh();
+        }
     }
 
     pub(super) fn push_clear(
@@ -240,6 +302,11 @@ impl Inputs {
         discard(&mut self.pending);
         discard(&mut self.clears);
         discard(&mut self.barriers);
+        self.has_wide_general = false;
+        self.pending_written_slots = 0;
+        self.has_logic_or_advanced_blend = false;
+        self.has_occlusion = false;
+        self.has_mesh = false;
         self.budget = Usage::default();
     }
 }

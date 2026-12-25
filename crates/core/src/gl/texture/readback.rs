@@ -119,6 +119,11 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
             g31_abi::pixel::read_word_locked(c.pack, request, layout, dst, fetch)
         });
     }
+    if let Some(bytes) = view.as_ref().and_then(|v| v.contiguous_bytes())
+        && unsafe { super::super::pack::read_contiguous_rgba8(c, request, layout, bytes)? }
+    {
+        return Ok(());
+    }
     unsafe { super::super::pack::read(c, request, layout, fetch) }
 }
 

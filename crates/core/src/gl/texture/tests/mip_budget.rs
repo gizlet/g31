@@ -15,7 +15,7 @@ fn a_retained_plane_cannot_evict_an_old_mip_or_its_chain_on_upload_failure() {
     let ctx = Session::open();
     named_texture();
     storage(TARGET, 3, RGBA8, 4, 4);
-    let before = checked_capture().chain.unwrap();
+    let before = checked_capture().chain.clone().unwrap();
     let Source::Owned(base) = &before.levels[0].source else {
         panic!("expected base pixels")
     };
@@ -49,13 +49,16 @@ fn a_retained_plane_cannot_evict_an_old_mip_or_its_chain_on_upload_failure() {
     upload();
     assert_eq!(error(), OUT_OF_MEMORY);
     assert_eq!(budget.load(Ordering::Acquire), MAX_STORAGE);
-    assert!(Arc::ptr_eq(&before, &checked_capture().chain.unwrap()));
+    assert!(Arc::ptr_eq(
+        &before,
+        checked_capture().chain.as_ref().unwrap()
+    ));
     assert_eq!(data(&before.levels[1]), [0; 16]);
     drop(filler);
     drop(retain);
     upload();
     assert_eq!(error(), 0);
-    let after = checked_capture().chain.unwrap();
+    let after = checked_capture().chain.clone().unwrap();
     assert!(Arc::ptr_eq(&before.levels[0], &after.levels[0]));
     assert!(Arc::ptr_eq(&before.levels[2], &after.levels[2]));
     assert_ne!(

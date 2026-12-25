@@ -7,7 +7,7 @@ pub(in crate::gl) use atomic::dispatch_atomic;
 mod draw;
 mod geometry;
 mod image;
-pub(in crate::gl) use image::{dispatch_image, dispatch_word};
+pub(in crate::gl) use image::{dispatch_image, dispatch_vector, dispatch_word};
 mod indirect;
 mod texels;
 pub(super) mod uniform;
@@ -124,6 +124,9 @@ impl Bindings {
         Ok(true)
     }
     fn poll(&mut self, drain: bool) -> Result<()> {
+        if self.pending.is_empty() && self.generated.is_empty() {
+            return Ok(());
+        }
         let start = Instant::now();
         retire_generated(
             &mut self.generated,
@@ -304,6 +307,33 @@ pub(super) fn raster_ready(c: &mut Binding) -> Result<bool> {
             .pending
             .iter()
             .any(|s| s.write.fence.status() == Status::Active)
+    {
+        return Ok(false);
+    }
+    progress(c, false)?;
+    Ok(c.inputs.storage.images.is_empty() && c.inputs.queries.poll_timers()?)
+}
+
+/// Like `raster_ready`, for flushing an ordinary offscreen FBO pass (`flush_to`).
+/// An active SSBO write (`storage.pending`) never alters FBO attachments or
+/// texture planes, and every VBO/EBO/UBO/TBO read already synced overlapping
+/// writes during draw recording. Still check failure latches, generated
+/// geometry, pending image publications, and timer queries.
+pub(super) fn fbo_ready(c: &mut Binding) -> Result<bool> {
+    let storage = &c.inputs.storage;
+    if storage.failed.load(Ordering::Acquire)
+        || c.frames.device.as_ref().is_some_and(Device::is_lost)
+        || storage.pending.iter().any(|s| {
+            s.write.failed.load(Ordering::Acquire)
+                || !matches!(s.write.fence.status(), Status::Active | Status::Success)
+        })
+    {
+        return Err(CONTEXT_LOST);
+    }
+    if storage
+        .generated
+        .iter()
+        .any(|f| f.status() == Status::Active)
     {
         return Ok(false);
     }

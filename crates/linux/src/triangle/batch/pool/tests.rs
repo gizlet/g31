@@ -498,3 +498,274 @@ fn ordered_tile_hits_require_the_exact_job_count_and_no_interrupted_checkout() {
     assert!(pool.take(&device, sizes, &plan.code).is_none());
     assert!(device.0.buffers.lock().unwrap().is_empty());
 }
+
+#[test]
+fn multisample_fast_pool_only_reuses_private_storage_after_success() {
+    let d = fixture().with_batch_pool(&BatchPool::new().with_fast_cache());
+    let program = crate::triangle::sampled::program().unwrap();
+    let draws = crate::triangle::sampled::quad(&program);
+    let mut plan = Plan::new(&draws).unwrap();
+    plan.mode = SampleMode::Layered4;
+    assert!(!eligible_fast(&plan, true, &[]));
+    let mut id = 16;
+    let mut alloc = |bytes, kind| {
+        id += 1;
+        Ok(Buffer::batch_fixture(&d, id, kind, bytes))
+    };
+    let a = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let first = ids(&a);
+    let (f, complete) = batch_retirement(&d, &pins(&a), vec![]);
+    store(a, &f);
+    plan.mode = SampleMode::Resolve4;
+    let b = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    for i in [0, 1, 3] {
+        assert_ne!(ids(&b)[i], first[i]);
+    }
+    complete(Status::Success);
+    let c = acquire(&d, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert_eq!(ids(&c)[3], first[3]);
+    assert!(c.cache.hit());
+}
+
+#[test]
+fn fast_pool_keeps_alternating_programs_cached_without_thrashing() {
+    use crate::triangle::{INPUT, gradient};
+    let pool = BatchPool::new().with_fast_cache();
+    let d = fixture().with_batch_pool(&pool);
+    let p_a = crate::triangle::sampled::program().unwrap();
+    let p_b = gradient().unwrap();
+    assert_ne!(p_a.id(), p_b.id());
+    let draws_a = crate::triangle::sampled::quad(&p_a);
+    let draws_b = [BatchDraw {
+        program: &p_b,
+        uniforms: &[1.; 6],
+        triangle: INPUT,
+    }; 4];
+    let plan_a = Plan::new(&draws_a).unwrap();
+    let plan_b = Plan::new(&draws_b).unwrap();
+    let mut id = 100;
+    let mut alloc = |bytes, kind| {
+        id += 1;
+        Ok(Buffer::batch_fixture(&d, id, kind, bytes))
+    };
+    // Warm both programs and retire each before acquiring the next.
+    let s1 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(!s1.cache.code_hit());
+    let code_a = s1.code.handle();
+    let (f1, done1) = batch_retirement(&d, &pins(&s1), vec![]);
+    store(s1, &f1);
+    done1(Status::Success);
+
+    let s2 = acquire(&d, &plan_b, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(!s2.cache.code_hit());
+    let code_b = s2.code.handle();
+    assert_ne!(
+        code_a, code_b,
+        "second program must not steal first code BO"
+    );
+    let (f2, done2) = batch_retirement(&d, &pins(&s2), vec![]);
+    store(s2, &f2);
+    done2(Status::Success);
+
+    // Alternating passes must hit both cached code BOs every time.
+    for _ in 0..4 {
+        let sa = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+        assert!(sa.cache.code_hit());
+        assert_eq!(sa.code.handle(), code_a);
+        let (fa, da) = batch_retirement(&d, &pins(&sa), vec![]);
+        store(sa, &fa);
+        da(Status::Success);
+
+        let sb = acquire(&d, &plan_b, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+        assert!(sb.cache.code_hit());
+        assert_eq!(sb.code.handle(), code_b);
+        let (fb, db) = batch_retirement(&d, &pins(&sb), vec![]);
+        store(sb, &fb);
+        db(Status::Success);
+    }
+    let fast = pool.fast.as_ref().unwrap().lock().unwrap();
+    assert_eq!(
+        fast.data_bytes,
+        fast.data.iter().map(|e| e.bo.size()).sum::<u64>()
+    );
+    assert_eq!(
+        fast.code_bytes,
+        fast.code.iter().map(|e| e.bo.size()).sum::<u64>()
+    );
+    drop(fast);
+    let sh = pool.shared_heaps.as_ref().unwrap().lock().unwrap();
+    assert_eq!(sh.bytes, sh.heaps.iter().map(|e| e.bo.size()).sum::<u64>());
+    drop(sh);
+    assert!(pool.purge());
+    let fast = pool.fast.as_ref().unwrap().lock().unwrap();
+    assert_eq!(
+        (fast.data_bytes, fast.heap_bytes, fast.code_bytes),
+        (0, 0, 0)
+    );
+    drop(fast);
+    let sh = pool.shared_heaps.as_ref().unwrap().lock().unwrap();
+    assert_eq!((sh.bytes, sh.heaps.len()), (0, 0));
+}
+
+#[test]
+fn sibling_pools_share_warm_heaps() {
+    let root = BatchPool::new().with_fast_cache();
+    let lane_a = root.fork_sibling();
+    let lane_b = root.fork_sibling();
+    let d_base = fixture();
+    let d_a = d_base.with_batch_pool(&lane_a);
+    let d_b = d_base.with_batch_pool(&lane_b);
+    let program = crate::triangle::sampled::program().unwrap();
+    let draws = crate::triangle::sampled::quad(&program);
+    let plan = Plan::new(&draws).unwrap();
+    let mut id = 200;
+    let mut alloc = |bytes, kind| {
+        id += 1;
+        Ok(Buffer::batch_fixture(&d_a, id, kind, bytes))
+    };
+    let s1 = acquire(&d_a, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let heap_a = s1.heap.handle();
+    let (f1, done1) = batch_retirement(&d_a, &pins(&s1), vec![]);
+    store(s1, &f1);
+    done1(Status::Success);
+
+    // Sibling lane B must immediately reuse lane A's retired heap BO.
+    let s2 = acquire(&d_b, &plan, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert_eq!(s2.heap.handle(), heap_a);
+}
+
+#[test]
+fn shared_heaps_waits_for_oldest_fence_after_swap_remove() {
+    let d = fixture();
+    let shared = Mutex::new(SharedHeaps::default());
+    let mut dones = Vec::new();
+    let mut handles = Vec::new();
+    for i in 0..=MAX_SHARED_WARM_HEAPS {
+        let bo = Buffer::batch_fixture(&d, 400 + i as u32, MemoryKind::TilerHeap, HEAP_BYTES);
+        bo.mark_heap_warm();
+        handles.push(bo.handle());
+        let (f, done) = batch_retirement(&d, &[&bo], vec![]);
+        SharedHeaps::insert(&shared, bo, f);
+        dones.push(Some(done));
+    }
+    // Complete and pop slot 0 so `FastCache::pop_bo`'s `swap_remove(0)` moves
+    // the newest active heap (`MAX_SHARED_WARM_HEAPS`) into index 0, leaving
+    // `MAX_SHARED_WARM_HEAPS` active warm heaps with true oldest at index 1.
+    dones[0].take().unwrap()(Status::Success);
+    let popped0 = SharedHeaps::pop_or_wait(&shared, &d, HEAP_BYTES, HEAP_BYTES * 2, HEAP_BYTES)
+        .expect("completed heap 0 must pop");
+    assert_eq!(popped0.bo.handle(), handles[0]);
+    drop(popped0);
+
+    // Complete ONLY the true oldest active heap (index 1) while keeping index 0
+    // (the newest heap) active; `pop_or_wait` must wait on index 1 and return it
+    // without blocking on index 0.
+    let done_oldest = dones[1].take().unwrap();
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        done_oldest(Status::Success);
+    });
+    let popped1 = SharedHeaps::pop_or_wait(&shared, &d, HEAP_BYTES, HEAP_BYTES * 2, HEAP_BYTES)
+        .expect("pop_or_wait must wake on true oldest active fence");
+    assert_eq!(popped1.bo.handle(), handles[1]);
+    releaser.join().unwrap();
+    for done in dones.into_iter().flatten() {
+        done(Status::Success);
+    }
+}
+
+#[test]
+fn fast_pool_uses_distinct_code_bos_across_overlapping_passes() {
+    use crate::triangle::{INPUT, gradient};
+    let pool = BatchPool::new().with_fast_cache();
+    let d = fixture().with_batch_pool(&pool);
+    let prog_a = crate::triangle::sampled::program().unwrap();
+    let prog_b = gradient().unwrap();
+    let draws_a = crate::triangle::sampled::quad(&prog_a);
+    let draws_b = [BatchDraw {
+        program: &prog_b,
+        uniforms: &[1.; 6],
+        triangle: INPUT,
+    }; 4];
+    let plan_a = Plan::new(&draws_a).unwrap();
+    let plan_b = Plan::new(&draws_b).unwrap();
+    let mut id = 300;
+    let mut alloc = |bytes, kind| {
+        id += 1;
+        Ok(Buffer::batch_fixture(&d, id, kind, bytes))
+    };
+
+    // Consecutive overlapping passes of the same program ping-pong across 2
+    // distinct code BOs (c1 <-> c2) so Panfrost's DMA_RESV_USAGE_WRITE never
+    // serializes VT(i+1) on JS1 behind FS(i) on JS0.
+    let s1 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let c1 = s1.code.handle();
+    let (f1, done1) = batch_retirement(&d, &pins(&s1), vec![]);
+    store(s1, &f1);
+
+    let s2 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let c2 = s2.code.handle();
+    assert_ne!(c2, c1);
+    let (f2, done2) = batch_retirement(&d, &pins(&s2), vec![]);
+    store(s2, &f2);
+
+    // A 3rd consecutive overlapping pass reuses c1 (distinct from previous c2)
+    // without allocating a 3rd copy.
+    let s3 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(s3.cache.code_hit());
+    assert_eq!(s3.code.handle(), c1);
+    let (f3, done3) = batch_retirement(&d, &pins(&s3), vec![]);
+    store(s3, &f3);
+
+    // Alternating overlapping shaders (B then A then B) reuse 1 L1I-hot BO for B
+    // without duplicating it, because the preceding pass used a different handle.
+    let sb1 = acquire(&d, &plan_b, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    let cb1 = sb1.code.handle();
+    let (fb1, doneb1) = batch_retirement(&d, &pins(&sb1), vec![]);
+    store(sb1, &fb1);
+
+    let sa4 = acquire(&d, &plan_a, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(sa4.cache.code_hit());
+    let (fa4, donea4) = batch_retirement(&d, &pins(&sa4), vec![]);
+    store(sa4, &fa4);
+
+    let sb2 = acquire(&d, &plan_b, NORMAL.geometry, false, &[], &mut alloc).unwrap();
+    assert!(sb2.cache.code_hit());
+    assert_eq!(sb2.code.handle(), cb1);
+    let (fb2, doneb2) = batch_retirement(&d, &pins(&sb2), vec![]);
+    store(sb2, &fb2);
+
+    done1(Status::Success);
+    done2(Status::Success);
+    done3(Status::Success);
+    doneb1(Status::Success);
+    donea4(Status::Success);
+    doneb2(Status::Success);
+}
+
+#[test]
+fn fork_sibling_isolates_fast_cache_while_fork_sibling_shared_shares_it() {
+    let base = BatchPool::new().with_fast_cache();
+    let iso = base.fork_sibling();
+    let shared = base.fork_sibling_shared();
+    assert!(!Arc::ptr_eq(&base.slots, &iso.slots));
+    assert!(!Arc::ptr_eq(&base.slots, &shared.slots));
+    assert!(!Arc::ptr_eq(
+        base.fast.as_ref().unwrap(),
+        iso.fast.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        base.fast.as_ref().unwrap(),
+        shared.fast.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(&base.tls_ring, &iso.tls_ring));
+    assert!(Arc::ptr_eq(&base.tls_ring, &shared.tls_ring));
+    assert!(Arc::ptr_eq(
+        base.shared_heaps.as_ref().unwrap(),
+        iso.shared_heaps.as_ref().unwrap()
+    ));
+    assert!(Arc::ptr_eq(
+        base.shared_heaps.as_ref().unwrap(),
+        shared.shared_heaps.as_ref().unwrap()
+    ));
+}

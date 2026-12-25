@@ -9,7 +9,7 @@ type Separate = extern "C" fn(u32, u32, u32, u32);
 type ColorFn = extern "C" fn(f32, f32, f32, f32);
 type Mask = extern "C" fn(u32, u8, u8, u8, u8);
 fn active(i: usize) -> BlendMode {
-    current(|c| Ok(Some(c.inputs.pending[i].blends[0]))).unwrap()
+    current(|c| Ok(Some(c.inputs.pending[i].blend0()))).unwrap()
 }
 fn get_color() -> [f32; 4] {
     let get = gl!(c"glGetFloatv", unsafe extern "C" fn(u32, *mut f32));
@@ -37,7 +37,7 @@ fn packaged_shader_pairs_link_and_capture_each_tile_route() {
             let packet = &c.inputs.pending[0];
             assert_eq!(packet.state.program.output_mask(), 255);
             assert_eq!(packet.raster.written(), 255);
-            for (i, blend) in packet.blends.iter().enumerate() {
+            for (i, blend) in packet.blends().iter().enumerate() {
                 let BlendMode::Arithmetic(eq) = blend else {
                     panic!("slot {i}")
                 };
@@ -73,7 +73,7 @@ fn packaged_shader_pairs_link_and_capture_each_tile_route() {
             draw(6);
             current(|c| {
                 let packet = &c.inputs.pending[i + 1];
-                assert!(packet.blends[0].uses_src1());
+                assert!(packet.blend0().uses_src1());
                 assert!(packet.state.program.dual_source());
                 assert_eq!(packet.raster.written(), 1);
                 assert_eq!(packet.state.program.blend_return(0), 0);
@@ -114,7 +114,7 @@ fn all_logic_ops_override_blending_without_altering_blend_state() {
             } else {
                 BlendMode::Logic(LogicOp::ALL[i])
             };
-            assert_eq!(p.blends[0], expected);
+            assert_eq!(p.blend0(), expected);
             assert_eq!(p.raster.resolve(SIDE as u32, false, true)?.blend, expected);
             assert_eq!(p.raster.masks(), [5, 0, 0, 0, 0, 0, 0, 0]);
         }
@@ -174,7 +174,8 @@ fn separate_equations_and_constant_bits_are_frozen_at_draw_time() {
             gl!(c"glEnable", Cap)(LOGIC);
             expect(INVALID_ENUM);
             functions(SRC1, 0, 1, 0);
-            expect(INVALID_ENUM);
+            expect(0);
+            assert_eq!(query(0x88fc), 1);
             gl!(c"glBlendEquationSeparatei", extern "C" fn(u32, u32, u32))(7, 0x800b, 0x8006);
             let get = gl!(c"glGetIntegeri_v", unsafe extern "C" fn(u32, u32, *mut i32));
             let mut value = [-1; 2];

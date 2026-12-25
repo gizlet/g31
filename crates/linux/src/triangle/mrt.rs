@@ -8,7 +8,7 @@ use super::{
     Program, SampleMode,
     batch::vertex_bindings,
     invalid,
-    pass::{footprint, quad, restore_shader},
+    pass::{d16, footprint, quad, restore_shader},
 };
 use crate::{
     BlendMode, Buffer, ColorAttachment, ColorLoad, DepthStencil, Device, Fence, MAX_BATCH_DRAWS,

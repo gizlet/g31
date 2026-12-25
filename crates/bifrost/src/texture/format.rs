@@ -139,6 +139,7 @@ pub enum Format {
     Rg16Snorm,
     Rg16Float,
     Rgba16Float,
+    Z16,
     Z24X8,
     Block(BlockFormat),
 }
@@ -153,7 +154,7 @@ impl Format {
     pub const fn block_bytes(self) -> u32 {
         match self {
             Self::Block(b) => b.block_bytes(),
-            Self::R16Unorm | Self::R16Snorm => 2,
+            Self::R16Unorm | Self::R16Snorm | Self::Z16 => 2,
             Self::Rgba16Float => 8,
             _ => 4,
         }
@@ -198,6 +199,7 @@ impl Format {
             Self::Rg16Snorm => (108, 16),
             Self::Rg16Float => (207, 16),
             Self::Rgba16Float => (223, 0),
+            Self::Z16 => (75, 0),
             Self::Z24X8 => (77, 16),
             Self::Block(b) if b.supported(features) => (u32::from(b.feature_bit()), b.order()),
             Self::Block(_) => return Err(Error::InvalidTarget),

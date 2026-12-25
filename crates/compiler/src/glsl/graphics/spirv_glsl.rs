@@ -1,12 +1,13 @@
 //! Structured SPIR-V 1.0+ graphics frontend lowering to canonical GLSL ES 3.00
-//! for `compile_general_shader` + `opt::optimize` + `emit::general::link_general`.
+//! for `compile_translated` + `opt::optimize` + `emit::general::link_general`.
 //!
 //! Keeps zero external dependencies and reuses the entire general Bifrost v7
 //! compiler backend (fast-opt, `GeneralLoop`, dual-issue scheduler, IDVS, `LD_VAR`
 //! preload, and affine fullscreen-clear detection).
-use super::{Program, Result, SamplerKind, Stage, compile_general_shader, emit, error};
+use super::{Program, Result, SamplerKind, Stage, emit, error};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
+mod variants;
 
 /// One combined `(image, sampler)` pair referenced by a linked Vulkan program.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +17,8 @@ pub struct SpirvSampler {
     pub smp_set: u32,
     pub smp_binding: u32,
     pub has_sampler: bool,
+    /// Fragment input slot from the InputAttachmentIndex decoration.
+    pub input_attachment: Option<u32>,
     pub kind: SamplerKind,
     pub name: String,
 }
@@ -41,9 +44,10 @@ pub struct SpirvProgram {
     pub uniform_copies: Vec<SpirvUniformCopy>,
     /// Vertex attribute `(location, hw_stream_index, components, is_int)` list.
     pub inputs: Vec<(u32, u8, u8, bool)>,
-    /// Optional generated GLSL (empty in release builds; populated by `link_spirv_general_debug`).
+    /// Retain translated source for eligible guard variants and debug builds.
     pub vertex_glsl: String,
     pub fragment_glsl: String,
+    variants: variants::Variants,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -59,7 +63,8 @@ enum Ty {
     Scalar(ScalarTy),
     Vec(u32, u32), // (elem_ty_id, count)
     Mat(u32, u32), // (col_ty_id, cols)
-    Image { dim: u32, arrayed: bool },
+    Image { dim: u32, arrayed: bool, ms: bool },
+    Subpass,
     Sampler,
     SampledImage,
     Array { elem: u32, len: u32 },
@@ -124,6 +129,8 @@ struct Function {
 struct Decs {
     builtin: Option<u32>,
     location: Option<u32>,
+    index: Option<u32>,
+    input_attachment: Option<u32>,
     binding: Option<u32>,
     set: Option<u32>,
     flat: bool,
@@ -247,8 +254,10 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
                     11 if a.len() >= 3 => d.builtin = Some(a[2]),
                     14 => d.flat = true,
                     30 if a.len() >= 3 => d.location = Some(a[2]),
+                    32 if a.len() >= 3 => d.index = Some(a[2]),
                     33 if a.len() >= 3 => d.binding = Some(a[2]),
                     34 if a.len() >= 3 => d.set = Some(a[2]),
+                    43 if a.len() == 3 => d.input_attachment = Some(a[2]),
                     _ => {}
                 }
             }
@@ -287,12 +296,23 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
             24 if a.len() == 3 => {
                 m.types.insert(a[0], Ty::Mat(a[1], a[2]));
             }
+            // SubpassData is an opaque input attachment, never a general sampled image.
+            25 if a.len() >= 8 && a[2] == 6 => {
+                if m.stage != Stage::Fragment
+                    || !matches!(m.types.get(&a[1]), Some(Ty::Scalar(ScalarTy::Float(32))))
+                    || a[3..] != [0, 0, 0, 2, 0]
+                {
+                    return Err(error(i, "unsupported SPIR-V input attachment type"));
+                }
+                m.types.insert(a[0], Ty::Subpass);
+            }
             25 if a.len() >= 8 => {
                 m.types.insert(
                     a[0],
                     Ty::Image {
                         dim: a[2],
                         arrayed: a[4] != 0,
+                        ms: a[5] != 0,
                     },
                 );
             }
@@ -661,19 +681,48 @@ impl SpvModule {
         }
     }
 
+    fn subpass_coord(&self, id: u32) -> bool {
+        let Some((ty, value)) = self.consts.get(&id) else {
+            return false;
+        };
+        self.is_int_or_ivec(*ty).is_some()
+            && self.vec_len(*ty) == 2
+            && match value {
+                ConstVal::Null => true,
+                ConstVal::Composite(parts) => {
+                    parts.len() == 2
+                        && parts.iter().all(|part| {
+                            matches!(
+                                self.consts.get(part),
+                                Some((_, ConstVal::Null | ConstVal::Bits(0)))
+                            )
+                        })
+                }
+                _ => false,
+            }
+    }
+
     fn image_kind(&self, ty_id: u32) -> Result<SamplerKind> {
         match self.types.get(&ty_id) {
             Some(Ty::Image {
                 dim: 1,
                 arrayed: false,
+                ms: false,
             }) => Ok(SamplerKind::Tex2D),
             Some(Ty::Image {
                 dim: 1,
                 arrayed: true,
+                ms: false,
             }) => Ok(SamplerKind::Tex2DArray),
+            Some(Ty::Image {
+                dim: 2,
+                arrayed: false,
+                ms: false,
+            }) => Ok(SamplerKind::Tex3D),
             Some(Ty::Image {
                 dim: 3,
                 arrayed: false,
+                ms: false,
             }) => Ok(SamplerKind::Cube),
             _ => Err(error(1, "unsupported SPIR-V image dimension")),
         }
@@ -693,8 +742,23 @@ struct UboPlan {
     push_slots: BTreeSet<u32>,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct InputAttachment {
+    set: u32,
+    binding: u32,
+    index: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SampleSource {
+    Sampler(u32, u32),
+    Fetch,
+    Input(u32),
+}
+
 #[derive(Clone, Debug)]
 enum Addr {
+    Input(InputAttachment),
     Expr(String, u32), // (lvalue expr, pointee_ty_id)
     Ubo {
         var_id: u32,
@@ -717,6 +781,7 @@ enum Addr {
 #[derive(Clone, Debug)]
 #[allow(clippy::enum_variant_names)]
 enum Val {
+    Input(InputAttachment),
     Expr(String, u32), // (rvalue expr, ty_id)
     UboVal {
         var_id: u32,
@@ -748,7 +813,7 @@ struct Emitter<'a> {
     structs: BTreeMap<u32, String>,
     ubo_plans: BTreeMap<u32, UboPlan>, // global var_id -> plan
     samplers: Vec<SpirvSampler>,
-    sampler_map: HashMap<(u32, u32, u32, u32, bool, u8), usize>,
+    sampler_map: HashMap<(u32, u32, SampleSource, u8), usize>,
     next_call_id: u32,
     next_tmp: u32,
     body: String,
@@ -760,6 +825,8 @@ fn kind_tag(k: SamplerKind) -> u8 {
         SamplerKind::Tex2D => 0,
         SamplerKind::Tex2DArray => 1,
         SamplerKind::Cube => 2,
+        SamplerKind::Tex3D => 3,
+        SamplerKind::Tex2DShadow => 4,
     }
 }
 
@@ -768,6 +835,8 @@ fn kind_glsl(k: SamplerKind) -> &'static str {
         SamplerKind::Tex2D => "sampler2D",
         SamplerKind::Tex2DArray => "sampler2DArray",
         SamplerKind::Cube => "samplerCube",
+        SamplerKind::Tex3D => "sampler3D",
+        SamplerKind::Tex2DShadow => "sampler2DShadow",
     }
 }
 
@@ -860,19 +929,15 @@ impl<'a> Emitter<'a> {
         &mut self,
         img_set: u32,
         img_binding: u32,
-        smp_set: u32,
-        smp_binding: u32,
-        has_sampler: bool,
+        source: SampleSource,
         kind: SamplerKind,
     ) -> String {
-        let key = (
-            img_set,
-            img_binding,
-            smp_set,
-            smp_binding,
-            has_sampler,
-            kind_tag(kind),
-        );
+        let key = (img_set, img_binding, source, kind_tag(kind));
+        let (smp_set, smp_binding, has_sampler, input_attachment) = match source {
+            SampleSource::Sampler(set, binding) => (set, binding, true, None),
+            SampleSource::Fetch => (0, 0, false, None),
+            SampleSource::Input(index) => (0, 0, false, Some(index)),
+        };
         if let Some(&idx) = self.sampler_map.get(&key) {
             return self.samplers[idx].name.clone();
         }
@@ -884,6 +949,7 @@ impl<'a> Emitter<'a> {
             smp_set,
             smp_binding,
             has_sampler,
+            input_attachment,
             kind,
             name: name.clone(),
         });
@@ -1045,6 +1111,15 @@ impl<'a> Emitter<'a> {
             let d = self.m.dec(g.id).cloned().unwrap_or_default();
             return Ok(Val::Addr(match g.sc {
                 0 => match self.m.types.get(&g.pointee) {
+                    Some(Ty::Subpass) => Addr::Input(InputAttachment {
+                        set: d.set.ok_or(error(1, "missing input attachment set"))?,
+                        binding: d
+                            .binding
+                            .ok_or(error(1, "missing input attachment binding"))?,
+                        index: d
+                            .input_attachment
+                            .ok_or(error(1, "missing InputAttachmentIndex"))?,
+                    }),
                     Some(Ty::Image { .. }) => Addr::ImageVar {
                         set: d.set.unwrap_or(0),
                         binding: d.binding.unwrap_or(0),
@@ -1094,7 +1169,10 @@ impl<'a> Emitter<'a> {
                         let loc = d.location.unwrap_or(0);
                         let name = match self.m.stage {
                             Stage::Vertex => format!("_v{loc}"),
-                            _ => format!("_o{loc}"),
+                            _ => match d.index.unwrap_or(0) {
+                                0 => format!("_o{loc}"),
+                                idx => format!("_o{loc}_{idx}"),
+                            },
                         };
                         Addr::Expr(name, g.pointee)
                     }
@@ -1272,7 +1350,7 @@ impl<'a> Emitter<'a> {
                 if let Some(&bi) = ctx.f.block_idx.get(&body_lbl) {
                     let bblk = &ctx.f.blocks[bi];
                     let pure = bblk.insns.iter().all(|ins| {
-                        !matches!(ins.op, 57 | 62 | 87 | 88 | 95 | 207 | 208 | 209 | 252)
+                        !matches!(ins.op, 57 | 62 | 87 | 88 | 89 | 95 | 207 | 208 | 209 | 252)
                     });
                     if pure
                         && let Some(after) = bblk.merge_sel
@@ -1663,6 +1741,7 @@ impl<'a> Emitter<'a> {
                                 Val::Expr(t, ty_id)
                             }
                         }
+                        Val::Addr(Addr::Input(input)) => Val::Input(input),
                         Val::Addr(Addr::ImageVar { set, binding, kind }) => {
                             Val::Image { set, binding, kind }
                         }
@@ -1877,8 +1956,8 @@ impl<'a> Emitter<'a> {
                         _ => return Err(error(1, "invalid OpSampledImage operands")),
                     }
                 }
-                87 | 88 if w.len() >= 4 => {
-                    // OpImageSampleImplicitLod / OpImageSampleExplicitLod
+                87..=89 if w.len() >= 4 => {
+                    // OpImageSampleImplicitLod, ExplicitLod and DrefImplicitLod.
                     let (ty_id, res, si_id, coord_id) = (w[0], w[1], w[2], w[3]);
                     let sname = match self.resolve_val(si_id, &ctx.env)? {
                         Val::Sampled {
@@ -1888,12 +1967,39 @@ impl<'a> Emitter<'a> {
                             smp_binding,
                             kind,
                         } => {
-                            self.get_sampler(img_set, img_binding, smp_set, smp_binding, true, kind)
+                            // Vulkan image types may have an unknown Depth operand.
+                            // The consuming Dref instruction selects comparison sampling.
+                            let kind = if ins.op == 89 {
+                                if kind != SamplerKind::Tex2D
+                                    || !(w.len() == 5 || (w.len() == 6 && w[5] == 0))
+                                {
+                                    return Err(error(1, "unsupported SPIR-V depth comparison"));
+                                }
+                                SamplerKind::Tex2DShadow
+                            } else {
+                                if kind == SamplerKind::Tex3D
+                                    && (ins.op != 87
+                                        || w.len() > 5
+                                        || w.get(4).is_some_and(|&m| m != 0))
+                                {
+                                    return Err(error(1, "unsupported SPIR-V 3D image operands"));
+                                }
+                                kind
+                            };
+                            self.get_sampler(
+                                img_set,
+                                img_binding,
+                                SampleSource::Sampler(smp_set, smp_binding),
+                                kind,
+                            )
                         }
                         _ => return Err(error(1, "expected OpSampledImage")),
                     };
                     let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
-                    let call = if ins.op == 87 {
+                    let call = if ins.op == 89 {
+                        let (reference, _) = self.val_expr(w[4], &ctx.env)?;
+                        format!("texture({sname}, vec3(({coord}).xy, {reference}))")
+                    } else if ins.op == 87 {
                         format!("texture({sname}, {coord})")
                     } else {
                         let mask = *w.get(4).unwrap_or(&0);
@@ -1928,12 +2034,36 @@ impl<'a> Emitter<'a> {
                     let _ = writeln!(self.body, "{indent}{dt} {t} = {call};");
                     ctx.env.insert(res, Val::Expr(t, ty_id));
                 }
+                98 if w.len() == 4 || (w.len() == 5 && w[4] == 0) => {
+                    // OpImageRead on a single-sample SubpassData image uses the
+                    // current framebuffer pixel plus a mandatory zero coordinate.
+                    let Val::Input(input) = self.resolve_val(w[2], &ctx.env)? else {
+                        return Err(error(1, "unsupported OpImageRead source"));
+                    };
+                    if !self.m.subpass_coord(w[3])
+                        || self.m.glsl_type(w[0], &mut self.structs)? != "vec4"
+                    {
+                        return Err(error(1, "unsupported subpass read operands"));
+                    }
+                    let sampler = self.get_sampler(
+                        input.set,
+                        input.binding,
+                        SampleSource::Input(input.index),
+                        SamplerKind::Tex2D,
+                    );
+                    let t = self.fresh_tmp("tx");
+                    let _ = writeln!(
+                        self.body,
+                        "{indent}vec4 {t} = texelFetch({sampler}, ivec2(gl_FragCoord.xy), 0);"
+                    );
+                    ctx.env.insert(w[1], Val::Expr(t, w[0]));
+                }
                 95 if w.len() >= 4 => {
                     // OpImageFetch
                     let (ty_id, res, img_id, coord_id) = (w[0], w[1], w[2], w[3]);
                     let sname = match self.resolve_val(img_id, &ctx.env)? {
                         Val::Image { set, binding, kind } => {
-                            self.get_sampler(set, binding, 0, 0, false, kind)
+                            self.get_sampler(set, binding, SampleSource::Fetch, kind)
                         }
                         Val::Sampled {
                             img_set,
@@ -1941,9 +2071,12 @@ impl<'a> Emitter<'a> {
                             smp_set,
                             smp_binding,
                             kind,
-                        } => {
-                            self.get_sampler(img_set, img_binding, smp_set, smp_binding, true, kind)
-                        }
+                        } => self.get_sampler(
+                            img_set,
+                            img_binding,
+                            SampleSource::Sampler(smp_set, smp_binding),
+                            kind,
+                        ),
                         _ => return Err(error(1, "expected image in OpImageFetch")),
                     };
                     let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
@@ -2247,6 +2380,30 @@ impl<'a> Emitter<'a> {
                     format!("({a} {sym} {b})")
                 }
             }
+            // SPIR-V logical operations on vectors are component-wise.
+            // GLSL && and || take scalars, including in division guards.
+            166 | 167 if self.m.vec_len(ty_id) > 1 => {
+                let [_, _, lhs, rhs] = w.as_slice() else {
+                    return Err(error(1, "invalid vector logical operands"));
+                };
+                let (a, at) = self.val_expr(*lhs, env)?;
+                let (b, bt) = self.val_expr(*rhs, env)?;
+                let n = self.m.vec_len(ty_id) as usize;
+                if at != ty_id
+                    || bt != ty_id
+                    || n > COMP_CHARS.len()
+                    || !matches!(self.m.types.get(&ty_id), Some(Ty::Vec(t, _))
+                        if matches!(self.m.types.get(t), Some(Ty::Scalar(ScalarTy::Bool))))
+                {
+                    return Err(error(1, "invalid vector logical type"));
+                }
+                let op = if ins.op == 166 { "||" } else { "&&" };
+                let lanes = COMP_CHARS[..n]
+                    .iter()
+                    .map(|ch| format!("(({a}).{ch} {op} ({b}).{ch})"))
+                    .collect::<Vec<_>>();
+                format!("bvec{n}({})", lanes.join(", "))
+            }
             166 => {
                 let (a, _) = self.val_expr(w[2], env)?;
                 let (b, _) = self.val_expr(w[3], env)?;
@@ -2424,9 +2581,19 @@ impl<'a> Emitter<'a> {
         self.emit_call(self.m.entry_id, &[], &empty, None, "    ", false)?;
 
         let mut out = String::new();
-        out.push_str("#version 300 es\nprecision highp float;\nprecision highp int;\n");
+        out.push_str("#version 300 es\n");
+        if self.m.stage == Stage::Fragment
+            && self
+                .m
+                .globals
+                .iter()
+                .any(|g| g.sc == 3 && self.m.dec(g.id).is_some_and(|d| d.index.is_some()))
+        {
+            out.push_str("#extension GL_EXT_blend_func_extended : require\n");
+        }
+        out.push_str("precision highp float;\nprecision highp int;\n");
         if self.m.stage == Stage::Fragment {
-            out.push_str("precision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp samplerCube;\n");
+            out.push_str("precision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp samplerCube;\nprecision highp sampler3D;\nprecision highp sampler2DShadow;\n");
         }
         for s in self.structs.values() {
             out.push_str(s);
@@ -2484,11 +2651,20 @@ impl<'a> Emitter<'a> {
                 let loc = d.location.unwrap_or(0);
                 let flat = if d.flat { "flat " } else { "" };
                 let t = self.m.glsl_type(g.pointee, &mut self.structs)?;
+                let idx = d.index.unwrap_or(0);
                 let name = match self.m.stage {
                     Stage::Vertex => format!("_v{loc}"),
-                    _ => format!("_o{loc}"),
+                    _ if idx == 0 => format!("_o{loc}"),
+                    _ => format!("_o{loc}_{idx}"),
                 };
-                let _ = writeln!(out, "layout(location = {loc}) {flat}out {t} {name};");
+                if self.m.stage == Stage::Fragment && d.index.is_some() {
+                    let _ = writeln!(
+                        out,
+                        "layout(location = {loc}, index = {idx}) {flat}out {t} {name};"
+                    );
+                } else {
+                    let _ = writeln!(out, "layout(location = {loc}) {flat}out {t} {name};");
+                }
             }
         }
         out.push_str("void main() {\n");
@@ -2581,8 +2757,8 @@ pub fn link_spirv_general(
     let (vs_glsl, _, _vs_ubos, raw_inputs) = Emitter::new(&vm)?.finish()?;
     let (fs_glsl, fs_samplers, _fs_ubos, _) = Emitter::new(&fm)?.finish()?;
 
-    let mut vs = compile_general_shader(Stage::Vertex, &vs_glsl)?;
-    let mut fs = compile_general_shader(Stage::Fragment, &fs_glsl)?;
+    let mut vs = super::general::compile_translated(Stage::Vertex, &vs_glsl)?;
+    let mut fs = super::general::compile_translated(Stage::Fragment, &fs_glsl)?;
     vs.enable_fast_opt();
     fs.enable_fast_opt();
 
@@ -2682,20 +2858,55 @@ pub fn link_spirv_general(
         inputs.push((loc, hw_idx as u8, comps, is_int));
     }
 
+    let variants = variants::Variants::new(&program);
+    let retain = cfg!(debug_assertions) || variants.enabled();
     Ok(SpirvProgram {
+        variants,
         program,
         samplers: ordered_samplers,
         uniform_copies: coalesced,
         inputs,
-        vertex_glsl: if cfg!(debug_assertions) {
-            vs_glsl
-        } else {
-            String::new()
-        },
-        fragment_glsl: if cfg!(debug_assertions) {
-            fs_glsl
-        } else {
-            String::new()
-        },
+        vertex_glsl: if retain { vs_glsl } else { String::new() },
+        fragment_glsl: if retain { fs_glsl } else { String::new() },
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn logical_vector_guards_lower_per_component() {
+        let module = SpvModule {
+            stage: Stage::Fragment,
+            glsl450: None,
+            entry_id: 0,
+            types: HashMap::from([(1, Ty::Scalar(ScalarTy::Bool)), (2, Ty::Vec(1, 2))]),
+            globals: Vec::new(),
+            global_by_id: HashMap::new(),
+            decs: HashMap::new(),
+            funcs: HashMap::new(),
+            consts: HashMap::new(),
+        };
+        let env = HashMap::from([
+            (3, Val::Expr("left".into(), 2)),
+            (4, Val::Expr("right".into(), 2)),
+        ]);
+        let mut emitter = Emitter::new(&module).unwrap();
+        for (op, sym) in [(166, "||"), (167, "&&")] {
+            let ins = Insn {
+                op,
+                words: vec![2, 5, 3, 4],
+            };
+            let (_, _, expr) = emitter.emit_value_insn(&ins, &env).unwrap();
+            assert_eq!(
+                expr,
+                format!("bvec2(((left).x {sym} (right).x), ((left).y {sym} (right).y))")
+            );
+            let src = format!(
+                "#version 300 es\nprecision highp float; out vec4 c; void main(){{bvec2 left = bvec2(true,false); bvec2 right = bvec2(false,true); bvec2 result = {expr}; c=vec4(result.x ? 1.0 : 0.0);}}"
+            );
+            super::super::compile_general_shader(Stage::Fragment, &src).unwrap();
+        }
+    }
 }

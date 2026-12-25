@@ -37,6 +37,90 @@ pub(super) fn get(c: &Binding, name: u32) -> Result<i32> {
     }
 }
 
+/// Direct zero-staging fast path for default-pack client-memory `RGBA8`
+/// readbacks from an already-materialized contiguous byte buffer (e.g. CPU
+/// AFBC decode or `linearize_rect`). Falls back (`Ok(false)`) whenever PBOs,
+/// custom pack skips/strides, clipping, BGRA swizzle, opaque alpha fill, or
+/// format conversion apply so `g31_abi::pixel::read_locked` owns all edge cases.
+///
+/// # Safety
+/// Same client destination span contract as `read`.
+pub(super) unsafe fn read_contiguous_rgba8(
+    c: &Binding,
+    request: Request,
+    src: Source,
+    bytes: &[u8],
+) -> Result<bool> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    if super::vertex::has_pack_buffer(c)
+        || request.format != 0x1908
+        || request.ty != 0x1401
+        || c.pack.row_length != 0
+        || c.pack.skip_rows != 0
+        || c.pack.skip_pixels != 0
+        || src.top_down
+        || src.bgra
+        || src.opaque
+        || src.offset != 0
+    {
+        return Ok(false);
+    }
+    let [x, y, w, h] = request.rect;
+    if x != 0 || y != 0 || w <= 0 || h <= 0 {
+        return Ok(false);
+    }
+    let (w, h) = (w as usize, h as usize);
+    if w != src.size[0] as usize || h != src.size[1] as usize {
+        return Ok(false);
+    }
+    let Some(row_bytes) = w.checked_mul(4) else {
+        return Ok(false);
+    };
+    let align = c.pack.alignment as usize;
+    if align == 0 || !row_bytes.is_multiple_of(align) {
+        return Ok(false);
+    }
+    let src_stride = src.stride as usize;
+    if src_stride < row_bytes {
+        return Ok(false);
+    }
+    let Some(dst_bytes) = row_bytes.checked_mul(h) else {
+        return Ok(false);
+    };
+    let Some(src_end) = (h - 1)
+        .checked_mul(src_stride)
+        .and_then(|o| o.checked_add(row_bytes))
+    else {
+        return Ok(false);
+    };
+    if bytes.len() < src_end {
+        return Ok(false);
+    }
+    let base = request.data.addr();
+    if base < 65536 || base.checked_add(dst_bytes).is_none() {
+        return Err(INVALID_OPERATION);
+    }
+    let dst = request.data.cast::<u8>();
+    if src_stride == row_bytes {
+        // SAFETY: validated non-null client span of at least `dst_bytes` writable bytes.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst, dst_bytes) };
+    } else {
+        for j in 0..h {
+            // SAFETY: each row lies within `bytes[..src_end]` and `dst[..dst_bytes]`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr().add(j * src_stride),
+                    dst.add(j * row_bytes),
+                    row_bytes,
+                );
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// # Safety
 /// When no pack buffer is bound, request.data must be writable through
 /// the end of the requested last row, including all configured skips.
@@ -338,6 +422,69 @@ mod tests {
             assert_eq!(error(), 0);
             assert!((gl.unbind)(c));
             (gl.destroy)(c);
+        }
+    }
+
+    #[test]
+    fn read_contiguous_rgba8_copies_tight_and_padded_and_declines_non_default() {
+        unsafe {
+            let gl = &*table();
+            let ctx = (gl.create)(0x30a0, ptr::null_mut());
+            assert!((gl.bind)(ctx));
+            let tight = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+            let mut out = [0u8; 16];
+            let req = Request {
+                rect: [0, 0, 2, 2],
+                format: 0x1908,
+                ty: 0x1401,
+                data: out.as_mut_ptr().cast(),
+            };
+            let src_tight = Source {
+                size: [2, 2],
+                stride: 8,
+                offset: 0,
+                top_down: false,
+                bgra: false,
+                opaque: false,
+            };
+            assert!(current(|c| read_contiguous_rgba8(
+                c, req, src_tight, &tight
+            )));
+            assert_eq!(out, tight);
+
+            let mut padded = [0xeeu8; 32];
+            padded[0..8].copy_from_slice(&tight[0..8]);
+            padded[16..24].copy_from_slice(&tight[8..16]);
+            out.fill(0);
+            let src_padded = Source {
+                stride: 16,
+                ..src_tight
+            };
+            assert!(current(|c| read_contiguous_rgba8(
+                c, req, src_padded, &padded
+            )));
+            assert_eq!(out, tight);
+
+            let src_bgra = Source {
+                bgra: true,
+                ..src_tight
+            };
+            assert!(!current(|c| read_contiguous_rgba8(
+                c, req, src_bgra, &tight
+            )));
+            let req_partial = Request {
+                rect: [0, 0, 1, 2],
+                ..req
+            };
+            assert!(!current(|c| read_contiguous_rgba8(
+                c,
+                req_partial,
+                src_tight,
+                &tight
+            )));
+
+            assert!((gl.unbind)(ctx));
+            (gl.destroy)(ctx);
         }
     }
 }

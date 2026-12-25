@@ -16,6 +16,7 @@ pub(super) const SWIZZLE_G: u32 = 0x8e43;
 pub(super) const SWIZZLE_B: u32 = 0x8e44;
 pub(super) const SWIZZLE_A: u32 = 0x8e45;
 pub(super) const SWIZZLE_RGBA: u32 = 0x8e46;
+pub(super) const MAX_ANISOTROPY: u32 = 0x84fe;
 
 fn gl_to_swizzle(v: i32) -> Result<u8> {
     Ok(match v {
@@ -123,8 +124,9 @@ impl Default for Params {
     }
 }
 impl Params {
-    pub fn set(&mut self, client: Client, p: u32, value: Value) -> Result<()> {
-        if matches!(p, BASE_LEVEL | MAX_LEVEL) {
+    pub fn set(&mut self, client: Client, p: u32, value: Value) -> Result<bool> {
+        let prev = *self;
+        let res = if matches!(p, BASE_LEVEL | MAX_LEVEL) {
             let v = value.integer()?;
             if v < 0 {
                 return Err(INVALID_VALUE);
@@ -151,7 +153,13 @@ impl Params {
             Ok(())
         } else {
             self.sampling.set(client, p, value)
-        }
+        };
+        res.map(|()| {
+            self.base_level != prev.base_level
+                || self.max_level != prev.max_level
+                || self.swizzle != prev.swizzle
+                || !self.sampling.same_key(&prev.sampling)
+        })
     }
 }
 fn sampler_object(c: &Binding, name: u32) -> Result<Arc<sampler::Object>> {
@@ -170,9 +178,18 @@ fn sampler_object(c: &Binding, name: u32) -> Result<Arc<sampler::Object>> {
 fn apply<const OBJECT: bool>(c: &mut Binding, name: u32, p: u32, value: Value) -> Result<()> {
     if OBJECT {
         let object = sampler_object(c, name)?;
-        return lock(&object.state).set(c.client, p, value);
+        let mut state = lock(&object.state);
+        let prev = *state;
+        let res = state.set(c.client, p, value);
+        if res.is_ok() && !state.same_key(&prev) {
+            super::bump_mutation_epoch();
+        }
+        return res;
     }
-    if !matches!(name, TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY) {
+    if !matches!(
+        name,
+        TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D
+    ) {
         return Err(INVALID_ENUM);
     }
     if c.compatibility {
@@ -189,7 +206,7 @@ fn query<const OBJECT: bool>(c: &Binding, name: u32, p: u32) -> Result<Value> {
         let object = sampler_object(c, name)?;
         return lock(&object.state).get(c.client, p);
     }
-    let texture = lock(c.textures.active(name)?);
+    let texture = lock(c.textures.sampling_target(name)?);
     Ok(match p {
         BASE_LEVEL => Value::Integer(texture.params.base_level),
         MAX_LEVEL => Value::Integer(texture.params.max_level),

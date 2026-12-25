@@ -291,6 +291,49 @@ fn indexed_rgb_and_alpha_equations_with_secondary_sources_and_constants() {
 }
 
 #[test]
+fn immediate_blend_constants_preserve_f32_rounding_and_normalized_alpha() {
+    for channel in [
+        Channel::default(),
+        Channel {
+            src: Factor::Zero,
+            dst: Factor::One,
+            equation: Equation::Add,
+        },
+    ] {
+        for values in [[0., 1., 0.5, 0.25], [0.1234567, 0.99999994, 0.000001, 0.3]] {
+            let a = Arithmetic {
+                rgb: Channel {
+                    src: Factor::ConstantColor,
+                    dst: Factor::OneMinusConstantColor,
+                    equation: Equation::Add,
+                },
+                alpha: channel,
+                constant: values.map(f32::to_bits),
+            };
+            let data = Inputs {
+                src: [-0.5, 1.2, 0.15, 1.4],
+                sample: None,
+                ..DATA
+            };
+            let code = compile(
+                0,
+                ColorState {
+                    blend: BlendMode::Arithmetic(a),
+                    mask: 15,
+                },
+                false,
+                false,
+            )
+            .unwrap();
+            assert_eq!(data.run(&code), expected(a, data, false, 15));
+            // Three pairs of immediate multiplies and three saturated adds,
+            // with at most one MOV for alpha. Includes load, return and padding.
+            assert!(code.len() <= 576);
+        }
+    }
+}
+
+#[test]
 fn invalid_shader_requests_fail_before_code_is_published() {
     let state = ColorState {
         blend: BlendMode::Logic(LogicOp::Or),

@@ -93,6 +93,53 @@ impl Reader<'_> {
         Ok(v)
     }
 
+    /// Divide a full-width integer by a nontrivial literal with one exact
+    /// residual correction. Truncation toward zero is symmetric, so neither
+    /// dividend nor remainder needs a branchless absolute value/sign fixup.
+    fn corrected_const_divmod(
+        &mut self,
+        a: usize,
+        d: usize,
+        signed: bool,
+        line: usize,
+    ) -> Result<Option<(usize, usize)>> {
+        let Expr::Literal(Type::U32 | Type::I32, bits) = self.p.nodes[d] else {
+            return Ok(None);
+        };
+        let magnitude = if signed {
+            (bits as i32).unsigned_abs()
+        } else {
+            bits
+        };
+        let Some([estimate, correction]) = corrected_const_scales(magnitude) else {
+            return Ok(None);
+        };
+        let mut step = |input, inv: f32| {
+            let inv = if signed && (bits as i32) < 0 {
+                -inv
+            } else {
+                inv
+            };
+            let scale = self.p.push(Expr::Literal(Type::F32, inv.to_bits()), line)?;
+            let x = self.p.push(Expr::IntegerToFloat { input, signed }, line)?;
+            let product = self.p.push(Expr::FMul(x, scale), line)?;
+            let q = self.p.push(
+                Expr::FloatToInt {
+                    input: product,
+                    signed,
+                },
+                line,
+            )?;
+            let multiple = self.p.push(Expr::IMul(q, d), line)?;
+            let r = self.p.push(Expr::ISub(input, multiple), line)?;
+            Ok((q, r))
+        };
+        let (q0, r0) = step(a, estimate)?;
+        let (q1, r) = step(r0, correction)?;
+        let q = self.p.push(Expr::IAdd(q0, q1), line)?;
+        Ok(Some((q, r)))
+    }
+
     /// Exact 32-bit unsigned `(u / d, u % d)` using two-step FP32 reciprocal
     /// refinement + exact unsigned `CSEL.u32.ge` remainder correction.
     /// Exact for all `u in 0..=u32::MAX` and `d in 1..=u32::MAX`.
@@ -147,6 +194,12 @@ impl Reader<'_> {
         } else {
             None
         };
+        if exact_inv.is_none()
+            && const_d
+            && let Some(result) = self.corrected_const_divmod(u, d, false, line)?
+        {
+            return Ok(result);
+        }
         let inv_d = if let Some(inv) = exact_inv {
             self.p.push(Expr::Literal(Type::F32, inv.to_bits()), line)?
         } else if let Expr::Literal(_, db) = self.p.nodes[d] {
@@ -315,6 +368,62 @@ impl Reader<'_> {
             return Ok((q, r));
         }
         let (a_lo, a_hi) = int_bounds_with(&self.p.nodes, a, 16, &self.loop_tmp_bounds);
+        if let Expr::Literal(Type::U32 | Type::I32, bits) = self.p.nodes[b]
+            && (bits as i32).unsigned_abs().is_power_of_two()
+        {
+            use g31_bifrost::isa::FloatCmp;
+            // Arithmetic shift rounds down. Bias negative dividends by |b|-1
+            // to truncate toward zero, then remove the same bias from the
+            // low bits to recover the signed remainder, including at i32::MIN.
+            let divisor = bits as i32;
+            let d = divisor.unsigned_abs();
+            let zero = self.p.push(Expr::Literal(Type::U32, 0), line)?;
+            if d == 1 {
+                let q = if divisor < 0 {
+                    self.p.push(Expr::ISub(zero, a), line)?
+                } else {
+                    a
+                };
+                return Ok((q, zero));
+            }
+            let mask = self.p.push(Expr::Literal(Type::U32, d - 1), line)?;
+            let shift = self
+                .p
+                .push(Expr::Literal(Type::U32, d.trailing_zeros()), line)?;
+            let bias = if a_lo >= 0 {
+                zero
+            } else if a_hi < 0 {
+                mask
+            } else {
+                let negative = self.p.push(Expr::FCompare(FloatCmp::SGt, zero, a), line)?;
+                self.p.push(
+                    Expr::FSelect {
+                        cond: negative,
+                        yes: mask,
+                        no: zero,
+                    },
+                    line,
+                )?
+            };
+            let n = if bias == zero {
+                a
+            } else {
+                self.p.push(Expr::IAdd(a, bias), line)?
+            };
+            let q = self.p.push(Expr::Bitwise(Bitwise::AShr, n, shift), line)?;
+            let q = if divisor < 0 {
+                self.p.push(Expr::ISub(zero, q), line)?
+            } else {
+                q
+            };
+            let low = self.p.push(Expr::Bitwise(Bitwise::And, n, mask), line)?;
+            let r = if bias == zero {
+                low
+            } else {
+                self.p.push(Expr::ISub(low, bias), line)?
+            };
+            return Ok((q, r));
+        }
         let (b_lo, _) = int_bounds_with(&self.p.nodes, b, 16, &self.loop_tmp_bounds);
         if 0 <= a_lo
             && let Expr::Literal(_, bw) = self.p.nodes[b]
@@ -354,6 +463,9 @@ impl Reader<'_> {
         }
         if 0 <= a_lo && 0 < b_lo {
             return self.udivmod32(a, b, line);
+        }
+        if let Some(result) = self.corrected_const_divmod(a, b, true, line)? {
+            return Ok(result);
         }
         let s31 = self.p.push(Expr::Literal(Type::U32, 31), line)?;
         let (sa, ua) = if 0 <= a_lo {
@@ -508,6 +620,19 @@ impl Reader<'_> {
     }
 }
 
+// The initial reciprocal has a downward bias of 5e-7. Even allowing
+// one f32 epsilon each for rounding the constant, converting a and
+// multiplying, the magnitude of the product lies strictly between
+// (1 - 2^-20) * |a/d| and |a/d| for a != 0. Thus q0 cannot overshoot
+// and the exact integer residual has the sign of a and magnitude
+// < |d| + 2^32 * 2^-20. Only use this path if the existing exact
+// reciprocal proof covers that entire interval, including multiples.
+pub(super) fn corrected_const_scales(magnitude: u32) -> Option<[f32; 2]> {
+    let correction = exact_const_rcp_f32(magnitude, u64::from(magnitude) + 4096)?;
+    let estimate = (0.9999995f64 / f64::from(magnitude)) as f32;
+    Some([estimate, correction])
+}
+
 /// Returns a rounded-up `f32` reciprocal `inv` of integer `d >= 3` such that
 /// `floor(RN_f32(u * inv)) == u / d` (exact, zero correction) for every integer
 /// `0 <= u <= max_u`.
@@ -591,6 +716,11 @@ pub(super) fn float_bounds_with(
             let v = f64::from(f32::from_bits(bits));
             if v.is_nan() { ANY } else { (v, v) }
         }
+        // v7 r59 carries two unsigned 16-bit pixel indices. The window
+        // transform adds 0.5 or reflects Y as height - 0.5 - index. An
+        // odd-height target may have a helper lane one row past its edge.
+        Expr::Input(Type::F32, super::general::GENERAL_FRAG_COORD_X) => (0.5, 65535.5),
+        Expr::Input(Type::F32, super::general::GENERAL_FRAG_COORD_Y) => (-0.5, 65535.5),
         Expr::FCompare(..) => (0.0, 1.0),
         Expr::IntegerToFloat { input, signed } => {
             let (il, ih) = int_bounds_with(nodes, input, d, hints);
@@ -671,6 +801,33 @@ pub(super) fn float_bounds_with(
             }
         }
         Expr::Fma(a, b, c) => {
+            // Exact modular remainder `u - d * (u >= d - 0.5)` for `u in [0, 2*d - 1]`
+            // lands in `[0, d - 1]`.
+            let check_mod = |q: usize, scale: usize, base: usize| -> Option<(f64, f64)> {
+                let Expr::Literal(Type::F32, sbits) = *nodes.get(scale)? else {
+                    return None;
+                };
+                let s = f64::from(f32::from_bits(sbits));
+                if !s.is_finite() || s >= 0.0 || s.fract() != 0.0 {
+                    return None;
+                }
+                let step = -s;
+                if let Some(&Expr::FCompare(g31_bifrost::isa::FloatCmp::Ge, u, thresh)) =
+                    nodes.get(q)
+                    && u == base
+                    && let Some(&Expr::Literal(Type::F32, tbits)) = nodes.get(thresh)
+                    && f32::from_bits(tbits) == (step - 0.5) as f32
+                {
+                    let (ul, uh) = float_bounds_with(nodes, u, d, hints);
+                    if ul >= 0.0 && uh <= 2.0 * step - 1.0 {
+                        return Some((0.0, step - 1.0));
+                    }
+                }
+                None
+            };
+            if let Some(r) = check_mod(a, b, c).or_else(|| check_mod(b, a, c)) {
+                return r;
+            }
             let (al, ah) = float_bounds_with(nodes, a, d, hints);
             let (bl, bh) = float_bounds_with(nodes, b, d, hints);
             let (cl, ch) = float_bounds_with(nodes, c, d, hints);
@@ -842,5 +999,91 @@ pub(super) fn int_bounds_with(
             (yl.min(nl), yh.max(nh))
         }
         _ => (MIN, MAX),
+    }
+}
+
+#[cfg(test)]
+mod constant;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::graphics::{Stage, compile_general_shader};
+    use g31_bifrost::isa::FloatCmp;
+
+    #[test]
+    fn signed_power_of_two_divmod_preserves_bits_after_optimization() {
+        // Read raw integer inputs immediately before conversion to float. This
+        // catches low-bit errors at magnitudes that f32 cannot distinguish.
+        for shift in 0..32 {
+            for d in [1i32.wrapping_shl(shift), (-1i32).wrapping_shl(shift)] {
+                let lit = if d == i32::MIN {
+                    "(-2147483647 - 1)".to_string()
+                } else {
+                    format!("({d})")
+                };
+                let src = format!(
+                    "#version 300 es\nprecision highp float; precision highp int; uniform int x; out vec4 c; void main(){{ int q = x / {lit}; c=vec4(float(q),float(x % {lit}),float(x - q * {lit}),1.0); }}"
+                );
+                let mut shader = compile_general_shader(Stage::Fragment, &src).unwrap();
+                shader.enable_fast_opt();
+                let shader = super::super::opt::optimize(&shader).unwrap();
+                let roots = shader.outputs.entries[0].value.unwrap().idx;
+                for a in [
+                    i32::MIN,
+                    i32::MIN + 1,
+                    -257,
+                    -256,
+                    -255,
+                    -1,
+                    0,
+                    1,
+                    255,
+                    256,
+                    257,
+                    d.wrapping_sub(1),
+                    d,
+                    d.wrapping_add(1),
+                    i32::MAX,
+                ] {
+                    let mut values = Vec::new();
+                    for &e in &shader.nodes {
+                        let raw = |i: usize| match values[i] {
+                            Expr::Literal(_, w) => w,
+                            _ => panic!("unfolded operation"),
+                        };
+                        let v = match e.fold(&values) {
+                            Expr::Input(t, _) => Expr::Literal(t, a as u32),
+                            Expr::FCompare(FloatCmp::SGt, x, y) => Expr::Literal(
+                                Type::F32,
+                                if (raw(x) as i32) > (raw(y) as i32) {
+                                    1f32.to_bits()
+                                } else {
+                                    0
+                                },
+                            ),
+                            Expr::FSelect { cond, yes, no } => {
+                                values[if raw(cond) != 0 { yes } else { no }]
+                            }
+                            Expr::IntegerToFloat {
+                                input,
+                                signed: true,
+                            } => values[input],
+                            Expr::ToSigned(i) | Expr::ToUnsigned(i) => values[i],
+                            lit @ Expr::Literal(..) => lit,
+                            other => panic!("unexpected {other:?} for divisor {d}"),
+                        };
+                        values.push(v);
+                    }
+                    let rem = a.wrapping_rem(d);
+                    for (i, want) in [a.wrapping_div(d), rem, rem].into_iter().enumerate() {
+                        let Expr::Literal(_, got) = values[roots[i]] else {
+                            unreachable!()
+                        };
+                        assert_eq!(got as i32, want, "{a} / {d} lane {i}");
+                    }
+                }
+            }
+        }
     }
 }

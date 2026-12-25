@@ -42,17 +42,23 @@ pub use g31_bifrost::texture::{
 pub use g31_bifrost::triangle::Triangle;
 pub use g31_bifrost::word::Program as ImageWord;
 pub use gather::VertexGather;
+pub use image::VectorKernel;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
-pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge};
+pub use memory::{
+    Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge, UploadRing,
+};
 pub use records::robust::RobustProgram;
-pub use submit::{Fence, Stage, Status, StreamPermit};
+pub use submit::{
+    Fence, RetireWaitGuard, Stage, Status, StreamPermit, SubmittedHook, set_submitted_hook,
+};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
-    BatchDraw, BatchPool, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,
+    BatchDraw, BatchPool, DirectBuf, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,
     ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
-    MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedLists, RawAttrFmt,
-    RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
-    color_preload_program, depth_only_restore_program, depth_restore_program, is_packable_draw,
+    MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedFastSubmit,
+    PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
+    clear_quad_program, color_preload_program, depth_only_restore_program, depth_restore_program,
+    is_packable_draw, is_packable_draw_state, is_packable_program,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{
@@ -65,8 +71,8 @@ pub use triangle::pass::{
 };
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
-    BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, afbc_texture_bytes,
-    texture_bytes, utiled_texture_bytes, validate_mips,
+    BlockSupport, DepthFormat, DepthStencil, LinearMip, RasterDraw, SampledImage,
+    afbc_texture_bytes, texture_bytes, utiled_texture_bytes, validate_mips,
 };
 pub use triangle::vertices::{PreparedIndirectGroup, VertexBatch, validate_gles_indirect};
 pub use triangle::{MarkedTriangle, TriangleCode, TriangleTiming};
@@ -160,14 +166,26 @@ struct Render {
     image_scratch: Arc<std::sync::atomic::AtomicUsize>,
     progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
     syncobj_pool: std::sync::Mutex<Vec<u32>>,
+    /// Small already-mapped `MemoryKind::Data` BOs recycled across short-lived
+    /// texture uploads and sampler view rebinds (`<= 64 KiB`, release non-strict).
+    tex_bo_pool: std::sync::Mutex<Vec<memory::PooledBo>>,
     /// Up to 3 active fragment-chain tips used to gate JS1 submissions onto an
     /// earlier JS0 completion so Panfrost `mmu->as_count` stays `<= 3` (avoiding
     /// `panfrost_mmu_as_get` `WARN_ON` while keeping JS0 and JS1 overlapped).
     slot_gate: submit::SlotGate,
+    /// Serializes a brand-new unfaulted `PANFROST_BO_HEAP`'s one-time initial
+    /// 2 MiB MMU page fault against concurrent submits, BO maps, and worker
+    /// unmaps (avoids Panfrost 7.x `panfrost_mmu_map_fault_addr` vs
+    /// `AS_COMMAND_FLUSH_PT` races that wedge `JS1` with `Soft-stop failed`).
+    heap_fault_gate: std::sync::RwLock<()>,
     mesh_arena: std::sync::Mutex<Vec<MeshSlab>>,
     linear_scratch: std::sync::Mutex<Option<Buffer>>,
     linear_pool: std::sync::OnceLock<BatchPool>,
     view_cache: std::sync::Mutex<Vec<(ViewKey, Buffer)>>,
+    /// Number of threads currently blocked inside `Fence::wait()` on this
+    /// render file; disables `g31-retire` batching so callers wake immediately.
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    waiters: std::sync::atomic::AtomicUsize,
     lost: std::sync::atomic::AtomicBool,
 }
 
@@ -220,11 +238,14 @@ impl Device {
                         image_scratch: Default::default(),
                         progress: Default::default(),
                         syncobj_pool: Default::default(),
+                        tex_bo_pool: Default::default(),
                         slot_gate: Default::default(),
+                        heap_fault_gate: std::sync::RwLock::new(()),
                         mesh_arena: Default::default(),
                         linear_scratch: Default::default(),
                         linear_pool: std::sync::OnceLock::new(),
                         view_cache: Default::default(),
+                        waiters: std::sync::atomic::AtomicUsize::new(0),
                         lost: Default::default(),
                     })
                 },

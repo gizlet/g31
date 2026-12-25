@@ -16,6 +16,15 @@ unsafe fn target(
         if info.subpass != 0 || request.rendering.is_some() {
             return Err(UNSUPPORTED);
         }
+        // This fallback has no depth/stencil state. A failed general
+        // pipeline must never lose its attachment tests on this path.
+        if request.logical.vk_fast
+            && unsafe { rendering::pass_vk_info(request.device, info.render_pass, info.subpass)? }
+                .1
+                .is_some()
+        {
+            return Err(UNSUPPORTED);
+        }
         return Ok((
             unsafe { rendering::pass_format(request.device, info.render_pass)? },
             false,
@@ -48,10 +57,24 @@ impl Description for vk::GraphicsPipelineCreateInfo<'_> {
         (self.flags, self.p_next)
     }
     unsafe fn build(&self, request: &mut Request<'_>) -> Result<pipeline::Pipeline> {
-        if request.logical.vk_fast
-            && let Ok(p) = unsafe { vk_fast::try_compile(self, request) }
-        {
-            return Ok(p);
+        if request.logical.vk_fast {
+            // Keep existing four-sample color pipelines on the direct vertex
+            // path, which also supports indirect draws, partial render areas
+            // and standalone clears between draws. Depth and blend require
+            // the general streamed pass.
+            if !self.render_pass.is_null()
+                && self.subpass == 0
+                && unsafe { rendering::pass_samples(request.device, self.render_pass) }
+                    .is_ok_and(|s| s == vk::SampleCountFlags::TYPE_4)
+            {
+                return match unsafe { compile(self, request) } {
+                    Err(UNSUPPORTED) => unsafe { vk_fast::try_compile(self, request) },
+                    result => result,
+                };
+            }
+            if let Ok(p) = unsafe { vk_fast::try_compile(self, request) } {
+                return Ok(p);
+            }
         }
         unsafe { compile(self, request) }
     }

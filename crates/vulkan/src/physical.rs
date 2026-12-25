@@ -42,6 +42,18 @@ impl Physical {
         // SAFETY: the render file pins the core's complete negotiated table.
         unsafe { self.render.api.graphics_parameters().is_some() }
     }
+    fn vector(&self) -> bool {
+        // Require the complete negotiated compute tail, single-sample view
+        // support and enough registers for a full 64-lane barrier group.
+        self.vk_fast()
+            && self.transfers()
+            && unsafe {
+                self.render
+                    .api
+                    .compute_vector()
+                    .is_some_and(|ops| (ops.vector_limit)(self.render.device) >= 64)
+            }
+    }
     pub(super) fn workgroup(&self) -> bool {
         // SAFETY: the optional table and open device share the lifetime of Render.
         unsafe {
@@ -55,6 +67,9 @@ impl Physical {
     }
     pub(super) fn vk_fast(&self) -> bool {
         crate::device::graphics::vk_table(&self.render).is_some()
+    }
+    pub(super) fn dual_src_blend(&self) -> bool {
+        self.graphics() && self.transfers() && self.vk_fast()
     }
     fn transfers(&self) -> bool {
         self.render.api.header.supports(
@@ -219,6 +234,7 @@ fn base_features(physical: Option<&Physical>) -> vk::PhysicalDeviceFeatures {
     let indirect = physical.is_some_and(Physical::indirect_draw);
     vk::PhysicalDeviceFeatures::default()
         .robust_buffer_access(physical.is_some())
+        .dual_src_blend(physical.is_some_and(Physical::dual_src_blend))
         .multi_draw_indirect(indirect)
         .draw_indirect_first_instance(indirect)
         .shader_int16(physical.is_some())
@@ -299,7 +315,7 @@ unsafe extern "system" fn properties(
         l.timestamp_compute_and_graphics = vk::TRUE;
         l.timestamp_period = (1_000_000_000_f64 / clock.frequency_hz as f64) as f32;
     }
-    // Only one shared u32 per invocation is currently lowered.
+    // The original one-dimensional program has one shared u32 per lane.
     if device.workgroup() {
         l.max_compute_shared_memory_size = crate::device::subgroup::MAX_LOCAL * 4;
     }
@@ -313,6 +329,16 @@ unsafe extern "system" fn properties(
     l.max_uniform_buffer_range = 16384;
     l.min_uniform_buffer_offset_alignment = 4;
     l.max_per_stage_resources = 17;
+    if device.vector() {
+        // V7 packs six dimensions into one word. Reserve up to seven
+        // local bits and sixteen X group bits, leaving nine for group Y.
+        l.max_compute_work_group_count = [65535, 512, 1];
+        l.max_compute_work_group_size = [64, 64, 1];
+        l.max_compute_shared_memory_size = 1024;
+        l.max_per_stage_descriptor_storage_images = 1;
+        l.max_descriptor_set_storage_images = 1;
+        l.storage_image_sample_counts = vk::SampleCountFlags::TYPE_1;
+    }
     l.max_per_stage_descriptor_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers = 1;
     l.max_descriptor_set_storage_buffers_dynamic = 1;
@@ -344,6 +370,7 @@ unsafe extern "system" fn properties(
         l.max_vertex_input_binding_stride = 2048;
         l.max_vertex_output_components = 4;
         l.max_fragment_input_components = 4;
+        l.max_fragment_dual_src_attachments = u32::from(device.dual_src_blend());
         l.max_fragment_output_attachments = 1;
         l.max_color_attachments = 1;
         l.max_framebuffer_width = l.max_image_dimension2_d;
@@ -357,20 +384,33 @@ unsafe extern "system" fn properties(
         l.standard_sample_locations = vk::TRUE;
         l.max_sample_mask_words = 1;
         if device.vk_fast() {
+            if crate::device::graphics::input_attachments(&device.render) {
+                l.max_per_stage_descriptor_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
+                l.max_descriptor_set_input_attachments = g31_abi::vk::MAX_INPUT_ATTACHMENTS;
+            }
             l.max_per_stage_descriptor_samplers = 16;
             l.max_per_stage_descriptor_sampled_images = 16;
             l.max_descriptor_set_samplers = 16;
             l.max_descriptor_set_sampled_images = 16;
             l.max_per_stage_resources = 48;
             l.max_image_array_layers = 15;
+            if crate::device::graphics::volume_support(&device.render) {
+                l.max_image_dimension3_d = 2048;
+                l.sampled_image_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
+            }
             l.max_vertex_input_attributes = 8;
             l.max_vertex_input_bindings = 8;
             l.max_vertex_output_components = 32;
             l.max_fragment_input_components = 32;
             l.max_fragment_output_attachments = 8;
             l.max_color_attachments = 8;
-            l.framebuffer_depth_sample_counts = vk::SampleCountFlags::TYPE_1;
-            l.framebuffer_stencil_sample_counts = vk::SampleCountFlags::TYPE_1;
+            let zs_samples = if crate::device::graphics::msaa_support(&device.render) {
+                vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4
+            } else {
+                vk::SampleCountFlags::TYPE_1
+            };
+            l.framebuffer_depth_sample_counts = zs_samples;
+            l.framebuffer_stencil_sample_counts = zs_samples;
         }
     }
     l.max_push_constants_size = 248;
@@ -387,10 +427,17 @@ unsafe extern "system" fn format_properties(
     if !out.is_null() {
         let props = if let Some(dev) = unsafe { get(device) }.filter(|d| d.transfers()) {
             let mut v = if dev.vk_fast() {
-                super::device::image::formats_vk(format)
+                super::device::image::formats_vk(
+                    format,
+                    crate::device::graphics::volume_support(&dev.render),
+                    crate::device::graphics::d16_support(&dev.render),
+                )
             } else {
                 super::device::image::formats(format)
             };
+            if format == vk::Format::R8G8B8A8_UNORM && dev.vector() {
+                v.optimal_tiling_features |= vk::FormatFeatureFlags::STORAGE_IMAGE;
+            }
             if !dev.graphics() {
                 v.linear_tiling_features &=
                     vk::FormatFeatureFlags::TRANSFER_SRC | vk::FormatFeatureFlags::TRANSFER_DST;
@@ -448,8 +495,26 @@ unsafe extern "system" fn image_properties(
     {
         return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
     }
+    if usage.contains(vk::ImageUsageFlags::INPUT_ATTACHMENT)
+        && !crate::device::graphics::input_attachments(&device.render)
+    {
+        return vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
+    }
     let res = if device.vk_fast() {
-        super::device::image::properties_vk(format, ty, tiling, usage, flags, device.buffer_limit())
+        super::device::image::properties_vk(
+            format,
+            ty,
+            tiling,
+            usage,
+            flags,
+            device.buffer_limit(),
+            super::device::image::ImageCaps {
+                volume: crate::device::graphics::volume_support(&device.render),
+                d16: crate::device::graphics::d16_support(&device.render),
+                vector: device.vector(),
+                msaa: crate::device::graphics::msaa_support(&device.render),
+            },
+        )
     } else {
         super::device::image::properties(format, ty, tiling, usage, flags, device.buffer_limit())
     };
@@ -550,6 +615,8 @@ mod tests {
             features(p, &mut f);
         }
         assert_eq!(out.limits.max_draw_indirect_count, 1);
+        assert_eq!(out.limits.max_fragment_dual_src_attachments, 0);
+        assert_eq!(f.dual_src_blend, vk::FALSE);
         assert_eq!(f.multi_draw_indirect, 0);
         assert_eq!(f.draw_indirect_first_instance, 0);
         assert_eq!(out.api_version, 0);

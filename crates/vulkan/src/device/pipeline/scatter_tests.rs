@@ -30,6 +30,8 @@ fn scatter_requires_one_invocation_and_the_entire_output_even_in_robust_mode() {
                     range: 291,
                 },
                 groups_x: 1,
+                groups_y: 1,
+                storage_image: None,
                 indirect: None,
             };
             assert!(matches!(invoke.start(), Err(Error::InvalidRange)));

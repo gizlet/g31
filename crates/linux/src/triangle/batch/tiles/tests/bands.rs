@@ -48,6 +48,8 @@ fn every_ordered_root_pins_both_sampler_views_and_their_actual_storage() {
         let mut plan = Plan::new(&draws).unwrap();
         plan.output_offset = 64;
         plan.depth = depth.map(|bo| DepthInfo {
+            format: crate::DepthFormat::D24S8,
+            offset: 0,
             layout: crate::StorageLayout::Linear,
             mapping: bo.mapping(),
             stride: 2560,

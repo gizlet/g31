@@ -4,6 +4,8 @@ use super::*;
 use g31_execution::{Mode, Submit};
 use vk::ResolveModeFlags as ResolveMode;
 
+mod depth;
+
 const FOUR: Samples = Samples::TYPE_4;
 const ONE: Samples = Samples::TYPE_1;
 const ACTIVE: L = L::COLOR_ATTACHMENT_OPTIMAL;

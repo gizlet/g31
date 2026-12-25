@@ -1,10 +1,12 @@
 //! Single owner of DRM objects. All pointers crossing this boundary are opaque.
 //! Callers must keep a handle alive until the last invocation using it returns.
+mod afbc;
 mod compute;
 mod fence;
 pub mod gl;
 mod graphics;
 pub mod interop;
+mod preload;
 pub mod surface;
 use g31_abi::{Api, Handle, Header, LINEAR, PRIME, allocate, release};
 use g31_linux::{Buffer, Device, MemoryKind};
@@ -41,6 +43,7 @@ static TABLE: Api = Api {
             | g31_abi::COMPUTE_INDIRECT
             | g31_abi::COMPUTE_ATOMIC
             | g31_abi::COMPUTE_SCATTER
+            | g31_abi::COMPUTE_VECTOR
             | g31_abi::FRAMEBUFFER
             | g31_abi::SURFACE_DEPTH
             | g31_abi::LEGACY_STATE
@@ -52,7 +55,14 @@ static TABLE: Api = Api {
             | g31_abi::GL_FRAME_HANDOFF
             | g31_abi::GL_OCCLUSION
             | g31_abi::BUFFER_TRANSFER
-            | g31_abi::GRAPHICS_VK_FEATURES,
+            | g31_abi::GRAPHICS_VK_FEATURES
+            | g31_abi::GRAPHICS_VK_MSAA
+            | g31_abi::GRAPHICS_VK_TILE_RESOLVE
+            | g31_abi::GRAPHICS_VK_VOLUME
+            | g31_abi::GRAPHICS_VK_INPUT
+            | g31_abi::GRAPHICS_VK_DEPTH_ONLY
+            | g31_abi::GRAPHICS_VK_D16
+            | g31_abi::GRAPHICS_VK_DEPTH_CLEAR,
     ),
     open,
     close,

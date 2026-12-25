@@ -292,49 +292,65 @@ impl Emitter<'_> {
         }
 
         let emit_body = (|| -> Result<()> {
-            for (p, tex) in s.lookups.iter().enumerate() {
-                // Lazily emit any hoisted `vUv * scale` needed by this lookup.
-                for aff in affine[p].iter().flatten() {
-                    let (u, sc, _) = *aff;
-                    if let Some((_, _, reg, emitted)) =
-                        hoisted.iter_mut().find(|e| e.0 == u && e.1 == sc)
-                        && !*emitted
-                    {
-                        let r = *reg;
-                        *emitted = true;
-                        match sc {
-                            Expr::Input(Type::F32, slot @ 4..=59) => {
-                                let word = self.uniform_map[usize::from(slot - 4)];
-                                self.emit(Op::ArithmeticPush {
-                                    dst: r,
-                                    op: Alu::FMul(u, 15),
-                                    src: 15,
-                                    word,
-                                })?;
+            // For k == 4 (2+2 texture wave), r6:r7 are completely free (results use
+            // r2:r3, r4:r5, r4:r5, r0:r1). Pre-compute lookup 2's affine UVs into
+            // r6:r7 inside clause 1 (before TEX1) so its ALU overlaps with TEX0
+            // instead of stalling after the wave-0 wait.
+            let precompute_uv2 = k == 4
+                && (0..2).all(|lane| {
+                    affine[2][lane]
+                        .is_some_and(|(u, sc, _)| hoisted.iter().any(|e| e.0 == u && e.1 == sc))
+                });
+            let emit_hoisted_for =
+                |this: &mut Self, hoisted: &mut [(u8, Expr, u8, bool)], p: usize| -> Result<()> {
+                    for aff in affine[p].iter().flatten() {
+                        let (u, sc, _) = *aff;
+                        if let Some((_, _, reg, emitted)) =
+                            hoisted.iter_mut().find(|e| e.0 == u && e.1 == sc)
+                            && !*emitted
+                        {
+                            let r = *reg;
+                            *emitted = true;
+                            match sc {
+                                Expr::Input(Type::F32, slot @ 4..=59) => {
+                                    let word = this.uniform_map[usize::from(slot - 4)];
+                                    this.emit(Op::ArithmeticPush {
+                                        dst: r,
+                                        op: Alu::FMul(u, 15),
+                                        src: 15,
+                                        word,
+                                    })?;
+                                }
+                                Expr::Literal(Type::F32, bits) => {
+                                    this.emit(Op::ArithmeticLiteral {
+                                        dst: r,
+                                        op: Alu::FMul(u, 15),
+                                        src: 15,
+                                        bits,
+                                    })?;
+                                }
+                                _ => unreachable!(),
                             }
-                            Expr::Literal(Type::F32, bits) => {
-                                self.emit(Op::ArithmeticLiteral {
-                                    dst: r,
-                                    op: Alu::FMul(u, 15),
-                                    src: 15,
-                                    bits,
-                                })?;
-                            }
-                            _ => unreachable!(),
                         }
                     }
-                }
-                // Compute uv.x -> r12, uv.y -> r13.
+                    Ok(())
+                };
+            let emit_affine_uv = |this: &mut Self,
+                                  hoisted: &[(u8, Expr, u8, bool)],
+                                  p: usize,
+                                  base: u8|
+             -> Result<()> {
+                let tex = &s.lookups[p];
                 for lane in 0..2 {
-                    let dst = 12 + lane as u8;
+                    let dst = base + lane as u8;
                     if let Some((u, sc, off)) = affine[p][lane]
                         && let Some(&(_, _, hreg, _)) =
                             hoisted.iter().find(|e| e.0 == u && e.1 == sc)
                     {
                         match off {
                             Expr::Input(Type::F32, slot @ 4..=59) => {
-                                let word = self.uniform_map[usize::from(slot - 4)];
-                                self.emit(Op::ArithmeticPush {
+                                let word = this.uniform_map[usize::from(slot - 4)];
+                                this.emit(Op::ArithmeticPush {
                                     dst,
                                     op: Alu::FAdd(hreg, 15),
                                     src: 15,
@@ -342,7 +358,7 @@ impl Emitter<'_> {
                                 })?;
                             }
                             Expr::Literal(Type::F32, bits) => {
-                                self.emit(Op::ArithmeticLiteral {
+                                this.emit(Op::ArithmeticLiteral {
                                     dst,
                                     op: Alu::FAdd(hreg, 15),
                                     src: 15,
@@ -352,9 +368,24 @@ impl Emitter<'_> {
                             _ => unreachable!(),
                         }
                     } else {
-                        self.scalar_bound(tex.uv[lane], dst, 0xc000, &binding)?;
+                        this.scalar_bound(tex.uv[lane], dst, 0xc000, &binding)?;
                     }
                 }
+                Ok(())
+            };
+
+            for (p, tex) in s.lookups.iter().enumerate() {
+                let uv = if precompute_uv2 && p == 2 {
+                    [6, 7]
+                } else {
+                    emit_hoisted_for(self, &mut hoisted, p)?;
+                    emit_affine_uv(self, &hoisted, p, 12)?;
+                    if precompute_uv2 && p == 1 {
+                        emit_hoisted_for(self, &mut hoisted, 2)?;
+                        emit_affine_uv(self, &hoisted, 2, 6)?;
+                    }
+                    [12, 13]
+                };
                 let dst_pair = if k == 4 {
                     match p {
                         0 => 2,
@@ -371,7 +402,7 @@ impl Emitter<'_> {
                 self.emit(Op::Sample2DF16 {
                     unit: tex.unit,
                     dst_pair,
-                    uv: [12, 13],
+                    uv,
                     skip: true,
                 })?;
                 if k == 4 && p == 1 {

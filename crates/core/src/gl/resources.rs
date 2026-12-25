@@ -4,7 +4,6 @@
 //! block, never the instance name (ES 3.2 §7.3).
 mod uniform;
 use super::{
-    compute::gl_type,
     dispatch::{current, string_output},
     interface::{self, Variable},
     objects::*,
@@ -75,7 +74,7 @@ impl<'a> Interface<'a> {
             });
         let storage = compute
             .and_then(|p| p.storage())
-            .map(|p| (&p.block, &p.member, gl_type(p.member_type)))
+            .map(|p| (&p.block, &p.member, p.member_type))
             .or_else(|| {
                 self.counter()
                     .map(|counter| (&counter.block, &counter.name, 0x1405))
@@ -162,6 +161,14 @@ impl<'a> Interface<'a> {
     fn property(&self, var: &Variable<'_>, key: u32) -> Result<i32> {
         let kind = self.kind;
         let compute = self.link.compute();
+        let element_bytes = if compute
+            .and_then(|p| p.storage())
+            .is_some_and(|s| s.member_type == 0x8b52)
+        {
+            16
+        } else {
+            4
+        };
         let array = kind == MEMBER && compute.and_then(|p| p.storage()).is_some_and(|p| p.indexed);
         let value = match key {
             0x92f9 => var.name.len() as i32 + 1,
@@ -180,7 +187,7 @@ impl<'a> Interface<'a> {
             0x92fc | 0x92fd | 0x92ff if kind == MEMBER => 0,
             0x92fe if kind == MEMBER => {
                 if array {
-                    4
+                    element_bytes
                 } else {
                     0
                 }
@@ -194,8 +201,8 @@ impl<'a> Interface<'a> {
                 .or_else(|| self.counter().map(|c| c.binding))
                 .ok_or(INVALID_OPERATION)? as i32,
             // Minimum std430 storage reserves one element of a trailing
-            // runtime-sized array. Both supported scalar types are 4 bytes.
-            0x9303 if kind == BLOCK => 4,
+            // runtime-sized array.
+            0x9303 if kind == BLOCK => element_bytes,
             0x9304 if kind == BLOCK => 1,
             0x9305 if kind == BLOCK => 0,
             0x9306..=0x930b if kind != FEEDBACK => match (key, kind) {
@@ -470,6 +477,30 @@ mod tests {
                 assert_eq!(resource_location(p, OUTPUT, c"inactive".as_ptr()), -1);
             }
         })
+    }
+
+    #[test]
+    fn vector_storage_reports_vec4_stride_and_minimum_binding_size() {
+        bound(|| {
+            let shader = "#version 310 es
+            layout(local_size_x=2,local_size_y=4) in;
+            layout(binding=5,std430) buffer Out { vec4 values[]; } dst;
+            uniform vec4 inputColor;
+            void main(){ dst.values[gl_GlobalInvocationID.x]=inputColor; }";
+            let p = program(&[(ShaderKind::Compute, shader)]);
+            assert_eq!(
+                values(p, MEMBER, 0, [0x92fa, 0x92fc, 0x92fe, 0x930b]),
+                [0x8b52, 0, 16, 1]
+            );
+            assert_eq!(
+                values(p, BLOCK, 0, [0x9302, 0x9303, 0x9304, 0x930b]),
+                [5, 16, 1, 1]
+            );
+            assert_eq!(
+                values(p, UNIFORM, 0, [0x92fa, 0x930e, 0x930b]),
+                [0x8b52, 0, 1]
+            );
+        });
     }
 
     #[test]

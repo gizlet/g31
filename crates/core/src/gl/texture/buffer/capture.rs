@@ -116,7 +116,7 @@ pub(in crate::gl) fn capture_texels(c: &Binding, unit: i32, class: TexelClass) -
         };
         pending.resolve(c, &mut pixels.bytes)?;
     }
-    Ok(Sample {
+    Ok(Sample::from_inner(SampleInner {
         level,
         utiled: false,
         texels: Some(texels),
@@ -124,5 +124,6 @@ pub(in crate::gl) fn capture_texels(c: &Binding, unit: i32, class: TexelClass) -
         array: None,
         sampler: Sampler::NEAREST,
         params: SamplerParams::default(),
-    })
+        cached_host: None,
+    }))
 }

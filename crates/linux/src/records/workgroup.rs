@@ -16,6 +16,7 @@ pub(crate) struct Limits {
     threads: u32,
     tasks: u32,
     local: u32,
+    registers: u32,
 }
 
 impl Limits {
@@ -50,10 +51,20 @@ impl Limits {
             threads,
             tasks,
             local,
+            registers,
         };
         // Ensure even the maximum instance count is encodable.
         limits.resident(1).ok()?.checked_next_power_of_two()?;
         Some(limits)
+    }
+
+    // The general vector path uses all 64 registers per invocation. Its
+    // cooperative barriers require room for the entire group at once.
+    pub(crate) fn vector_residency(self, local: u32) -> io::Result<u32> {
+        if local > self.registers / 64 {
+            return Err(unsupported("workgroup exceeds full-register limit"));
+        }
+        self.resident(local)
     }
 
     fn resident(self, local: u32) -> io::Result<u32> {
@@ -244,6 +255,16 @@ impl Dispatch {
 }
 
 impl Device {
+    /// Maximum full-register group supported by the queried hardware.
+    pub fn vector_limit(&self) -> u32 {
+        if self.is_lost() {
+            return 0;
+        }
+        self.0
+            .workgroup
+            .map_or(0, |limits| limits.local.min(limits.registers / 64))
+    }
+
     /// Maximum local X handled by this device's barrier-using WLS path.
     /// An unavailable capability query disables only this path.
     pub fn workgroup_limit(&self) -> u32 {

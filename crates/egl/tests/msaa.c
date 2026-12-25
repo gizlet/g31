@@ -306,6 +306,54 @@ static Color average(Color a, Color b, int n)
     return result;
 }
 
+/* A full clear with no intermediate clear allows the packed draw path.
+ * Change coverage again before resolving so a late lookup of GL state fails. */
+static bool coverage_passes(const struct scene *s, bool es)
+{
+    const Color red = {{255, 0, 0, 255}}, green = {{0, 255, 0, 255}};
+    const Color blue = {{0, 0, 255, 255}}, transparent = {{255, 0, 0, 0}};
+    Color out[PIXELS];
+    for (unsigned k = 0; k < 22; ++k) {
+        glBindFramebuffer(GL_FRAMEBUFFER, s->fb[MS]);
+        clear_all(blue, es, 1.f, 0);
+        Color expected;
+        if (k < 16) {
+            glEnable(GL_SAMPLE_MASK);
+            glSampleMaski(0, k);
+            paint(s, red, 6);
+            glSampleMaski(0, 15u ^ k);
+            paint(s, green, 6);
+            glSampleMaski(0, ~0u);
+            glDisable(GL_SAMPLE_MASK);
+            int covered = 0;
+            for (unsigned bits = k; bits; bits >>= 1)
+                covered += bits & 1u;
+            expected = average(red, green, covered);
+        } else if (k < 20) {
+            bool full = k >= 18, invert = (k & 1u) != 0;
+            glEnable(GL_SAMPLE_COVERAGE);
+            glSampleCoverage(full ? 1.f : 0.f, invert ? GL_TRUE : GL_FALSE);
+            paint(s, red, 6);
+            glSampleCoverage(1.f, GL_FALSE);
+            glDisable(GL_SAMPLE_COVERAGE);
+            expected = full != invert ? red : blue;
+        } else {
+            glEnable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+            paint(s, k == 20 ? transparent : red, 6);
+            glDisable(GL_SAMPLE_ALPHA_TO_COVERAGE);
+            expected = k == 20 ? blue : red;
+        }
+        TEST(resolve(s, A, out));
+        for (int i = 0; i < PIXELS; ++i) {
+            if (!check_pixel("packed coverage", i % SIDE, i / SIDE, out[i], expected, 1)) {
+                fprintf(stderr, "Coverage case %u failed\n", k);
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
 static bool verify(const Color a[PIXELS], const Color b[PIXELS])
 {
     int partial = 0;
@@ -390,6 +438,7 @@ static bool composite(const struct scene *s, const Color a[PIXELS], const Color 
 static bool passes(const struct scene *s, bool es)
 {
     Color a[PIXELS] = {0}, b[PIXELS] = {0}, unchanged[PIXELS] = {0};
+    TEST(coverage_passes(s, es));
     TEST(first_pass(s, es) && resolve(s, A, a));
     TEST(second_pass(s) && resolve(s, B, b));
     TEST(verify(a, b));

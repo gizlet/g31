@@ -664,3 +664,59 @@ fn resolve_uses_per_level_range_pitch_and_destination_overlap_checks() {
         }
     }
 }
+
+#[test]
+fn volume_copy_span_includes_z_pitch_without_padding_the_final_row() {
+    let mut r = vk::BufferImageCopy::default()
+        .image_subresource(layers())
+        .image_extent(vk::Extent3D {
+            width: 5,
+            height: 2,
+            depth: 16,
+        })
+        .buffer_offset(8)
+        .buffer_row_length(8)
+        .buffer_image_height(3);
+    let block = Block::of_vk(RGBA).unwrap();
+    let exact = 8 + (15 * 3 + 1) * 32 + 20;
+    let good = Plane::buffer(64, exact, &r, block).unwrap();
+    assert_eq!((good.start, good.pitch), (72, 32));
+    assert!(Plane::buffer(64, exact - 1, &r, block).is_err());
+    r.image_extent.depth = 1;
+    r.image_subresource.layer_count = 16;
+    assert!(Plane::buffer(64, exact, &r, block).is_ok());
+    assert!(Plane::buffer(64, exact - 1, &r, block).is_err());
+    r.image_extent.depth = u32::MAX;
+    r.buffer_image_height = u32::MAX;
+    assert!(Plane::buffer(64, u64::MAX, &r, block).is_err());
+}
+
+#[test]
+fn gpu_blit_destinations_bypass_staging_without_reclassifying_static_uploads() {
+    let mut client = Client::new();
+    let usage = U::TRANSFER_DST | U::SAMPLED;
+    let images = [64, 1024].map(|at| client.image(ONE, RGBA, [17, 5], usage, Some(at)));
+    // Two identical descriptions share a BO but live at different offsets.
+    // Only the image actually written by a GPU blit changes its sample path.
+    let [copy, upload] = images.map(|im| unsafe {
+        im.get()
+            .unwrap()
+            .binding(client.api.handle(), usage)
+            .unwrap()
+            .clone()
+    });
+    assert!(!copy.sample_in_place() && !upload.sample_in_place());
+    for generation in 1..=3 {
+        copy.blit_submitted();
+        assert_eq!(
+            copy.generation.load(std::sync::atomic::Ordering::Acquire),
+            generation
+        );
+        assert!(copy.sample_in_place());
+        assert!(!upload.sample_in_place());
+        assert_eq!(
+            (copy.backing.offset, copy.level(0).unwrap().stride),
+            (64, 128)
+        );
+    }
+}

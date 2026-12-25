@@ -10,6 +10,8 @@ const LIMIT: usize = 4;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LookupKind {
     Sample2D,
+    Volume { z: usize },
+    Shadow { reference: usize },
     Bias { bias: usize },
     Lod { lod: usize },
     Grad { ddx: [usize; 2], ddy: [usize; 2] },
@@ -31,6 +33,8 @@ impl Lookup {
         f(self.uv[1]);
         match self.kind {
             LookupKind::Sample2D => {}
+            LookupKind::Volume { z } => f(z),
+            LookupKind::Shadow { reference } => f(reference),
             LookupKind::Bias { bias } => f(bias),
             LookupKind::Lod { lod } | LookupKind::Fetch { lod } => f(lod),
             LookupKind::Grad { ddx, ddy } => {
@@ -47,6 +51,8 @@ impl Lookup {
         self.uv[1] = f(self.uv[1]);
         match &mut self.kind {
             LookupKind::Sample2D => {}
+            LookupKind::Volume { z } => *z = f(*z),
+            LookupKind::Shadow { reference } => *reference = f(*reference),
             LookupKind::Bias { bias } => *bias = f(*bias),
             LookupKind::Lod { lod } | LookupKind::Fetch { lod } => *lod = f(*lod),
             LookupKind::Grad { ddx, ddy } => {

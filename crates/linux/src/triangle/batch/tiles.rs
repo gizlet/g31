@@ -22,6 +22,27 @@ fn fragment_cost(p: &Program) -> usize {
         .max(p.fragment_tuples())
 }
 
+fn scissor_tiles([width, height]: [u32; 2], flip_y: bool, scissor: Option<[i32; 4]>) -> u64 {
+    let Some([x, y, w, h]) = scissor else {
+        return u64::from(width.div_ceil(16)) * u64::from(height.div_ceil(16));
+    };
+    let span = |start: i64, len: i32, extent: u32| {
+        let lo = start.clamp(0, i64::from(extent)) as u32;
+        let hi = (start + i64::from(len)).clamp(0, i64::from(extent)) as u32;
+        if hi <= lo {
+            0
+        } else {
+            u64::from(hi.div_ceil(16) - lo / 16)
+        }
+    };
+    let y = if flip_y {
+        i64::from(height) - i64::from(y) - i64::from(h)
+    } else {
+        i64::from(y)
+    };
+    span(i64::from(x), w, width) * span(y, h, height)
+}
+
 fn clear_batch_budget() -> u64 {
     if strict_audit() {
         ROW_BUDGET
@@ -83,22 +104,48 @@ impl Device {
         size: [u32; 2],
         draws: impl Iterator<Item = (&'a Program, usize)>,
     ) -> bool {
+        Self::needs_scissored_fragment_bands(size, false, draws.map(|(p, n)| (p, n, None)))
+    }
+
+    /// Compute `(max_fragment_cost, total_tile_weighted_cost)` for a slice of
+    /// scissored draws so incremental continuation appends do not rescan prior
+    /// segments in O(N^2).
+    pub fn scissored_fragment_band_stats<'a>(
+        size: [u32; 2],
+        flip_y: bool,
+        draws: impl Iterator<Item = (&'a Program, usize, Option<[i32; 4]>)>,
+    ) -> (u64, u64) {
         let mut total = 0u64;
-        let mut longest = 0;
-        for (p, count) in draws {
+        let mut longest = 0u64;
+        for (p, count, scissor) in draws {
             let n = fragment_cost(p) as u64;
             longest = longest.max(n);
-            total = total.saturating_add(n.saturating_mul(count as u64));
+            let tiles = scissor_tiles(size, flip_y, scissor);
+            total = total.saturating_add(n.saturating_mul(count as u64).saturating_mul(tiles));
         }
+        (longest, total)
+    }
+
+    pub fn exceeds_scissored_fragment_bands(longest: u64, total: u64) -> bool {
         let (min_longest, budget) = if strict_audit() {
             (1024, ROW_BUDGET)
         } else {
             (4096, 1 << 22)
         };
-        longest >= min_longest
-            && size.into_iter().fold(total, |n, extent| {
-                n.saturating_mul(u64::from(extent.div_ceil(16)))
-            }) > budget
+        longest >= min_longest && total > budget
+    }
+
+    /// Charge every tile intersecting each draw's scissor, including partial
+    /// edge tiles. A pass already restricted by the caller can then retain
+    /// normal Keep/clear semantics without repartitioning the whole target.
+    /// This is admission only. The full viewport and draw state are unchanged.
+    pub fn needs_scissored_fragment_bands<'a>(
+        size: [u32; 2],
+        flip_y: bool,
+        draws: impl Iterator<Item = (&'a Program, usize, Option<[i32; 4]>)>,
+    ) -> bool {
+        let (longest, total) = Self::scissored_fragment_band_stats(size, flip_y, draws);
+        Self::exceeds_scissored_fragment_bands(longest, total)
     }
 
     /// Try one complete pass. Only a pre-submit decline returns Ok(None).
@@ -158,10 +205,9 @@ impl Device {
                 || d.buffer.is_heap()
                 || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || d.buffer.size()
-                    < u64::from(crate::triangle::pass::footprint(dst.size, d.stride)?))
+                || !d.fits(dst.size)?)
         {
-            return Err(invalid("invalid tiled D24S8 attachment"));
+            return Err(invalid("invalid tiled depth attachment"));
         }
         let mut commands = Vec::new();
         commands
@@ -189,16 +235,27 @@ impl Device {
         }
         plan.depth = depth.map(DepthInfo::from);
         plan.output_offset = offset;
-        for (state, op) in plan.states.iter_mut().zip(ops) {
+        for (i, (state, op)) in plan.states.iter_mut().zip(ops).enumerate() {
             let RenderOp::Draw(draw) = op else {
                 return Err(invalid("missing tiled state"));
             };
+            draw.validate_extra()?;
+            if let Some(rows) = draw.extra {
+                if plan.extra.is_empty() {
+                    plan.extra
+                        .try_reserve_exact(ops.len())
+                        .map_err(io::Error::other)?;
+                    plan.extra.resize(ops.len(), None);
+                }
+                plan.extra[i] = Some(rows);
+            }
             draw.state
                 .validate_raster(dst.size, depth.is_some())
                 .map_err(io::Error::other)?;
             *state = draw.state;
         }
         plan.link_blends()?;
+        plan.prepare_tls(self.info())?;
         self.submit_tiled(&plan, regions, dst.buffer, depth.map(|d| d.buffer))
             .map(Some)
     }
@@ -233,7 +290,7 @@ fn schedule(size: [u32; 2], ops: &[RenderOp<'_>], force: bool) -> io::Result<Opt
         };
         let p = d.draw.program;
         if d.texture.is_some()
-            || d.extra.is_some()
+            || (d.extra.is_some() && (!p.is_general() || p.general_attributes().len() > 4))
             || d.occlusion.is_some()
             || d.state.primitive != crate::Primitive::Triangles
             || p.sampler().is_some()
@@ -244,6 +301,7 @@ fn schedule(size: [u32; 2], ops: &[RenderOp<'_>], force: bool) -> io::Result<Opt
             || p.clip_distance_mask() != 0
             || p.restores_depth()
             || p.writes_depth()
+            || p.reads_tile()
             || p.vertex_only()
             || p.may_discard()
             || blends::single(&d.state)[0].is_some_and(|c| c.needs_shader())
@@ -287,6 +345,7 @@ fn divide(size: [u32; 2], weight: u64) -> io::Result<Option<Rows>> {
 
 struct Partition {
     draws: Vec<[u8; GEOMETRY_BYTES]>,
+    aux: Vec<u8>,
     fragments: Vec<u8>,
     vertex: CheckedChain<'static>,
     jobs: Vec<CheckedChain<'static>>,
@@ -312,6 +371,7 @@ fn partition(
         },
         features,
     )?;
+    plan.bind_tls(&mut packet, geometry)?;
     let stride = plan.fragment_bytes();
     let len = stride * bands.jobs() as usize;
     if len as u64 > fragment.size {
@@ -344,6 +404,7 @@ fn partition(
     }
     Ok(Partition {
         draws: std::mem::take(&mut packet.draws),
+        aux: std::mem::take(&mut packet.aux),
         fragments,
         vertex: vertex.ok_or(invalid("empty fragment schedule"))?,
         jobs,
@@ -351,6 +412,15 @@ fn partition(
 }
 
 impl Partition {
+    fn upload_geometry(&self, geometry: &Buffer) -> io::Result<()> {
+        let bytes = self.draws.as_flattened();
+        geometry.write(0, bytes)?;
+        if !self.aux.is_empty() {
+            geometry.write(bytes.len() as u64, &self.aux)?;
+        }
+        Ok(())
+    }
+
     // Fail before JS1 if any later root would consume a different BO,
     // generation, address, extent or synchronization domain. The submit
     // path independently repeats the same check at each ioctl boundary.
@@ -452,10 +522,11 @@ impl Device {
             && (!local(bo)
                 || bo.shares_image(dst)
                 || !(0.0..=1.0).contains(&z.depth)
-                || bo.size()
-                    < u64::from(crate::triangle::pass::footprint(
+                || z.surface()?.bytes
+                    < u64::from(crate::triangle::pass::plane_bytes(
                         plan.draws[0].triangle.size,
                         z.stride,
+                        z.format.bytes(),
                     )?))
         {
             return Err(invalid("invalid ordered tile depth"));
@@ -501,6 +572,7 @@ impl Device {
                 },
                 self.info().tiler_features,
             )?;
+            plan.bind_tls(&mut packet, geometry.mapping())?;
             let stride = plan.fragment_bytes();
             let len = stride * bands.jobs() as usize;
             if len as u64 > fragment.size() {
@@ -545,6 +617,7 @@ impl Device {
             }
             let sealed = Partition {
                 draws: std::mem::take(&mut packet.draws),
+                aux: std::mem::take(&mut packet.aux),
                 fragments,
                 vertex,
                 jobs,
@@ -552,7 +625,7 @@ impl Device {
             let finish = sealed.issue(
                 || self.reserve_job(),
                 || {
-                    geometry.write(0, sealed.draws.as_flattened())?;
+                    sealed.upload_geometry(&geometry)?;
                     fragment.write(0, &sealed.fragments)?;
                     if !cache.code_hit() {
                         plan.write_code(&code)?;
@@ -622,7 +695,7 @@ impl Device {
         let finish = sealed.issue(
             || self.reserve_job(),
             || {
-                geometry.write(0, sealed.draws.as_flattened())?;
+                sealed.upload_geometry(&geometry)?;
                 fragment.write(0, &sealed.fragments)?;
                 if !cache.code_hit() {
                     plan.write_code(&code)?;

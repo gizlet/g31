@@ -37,7 +37,18 @@ const STENCIL: u32 = 0x8d20;
 const DEPTH_STENCIL: u32 = 0x821a;
 const TEXTURE_2D: u32 = 0xde1;
 const RGBA8: u32 = 0x8058;
+const RGB8: u32 = 0x8051;
+const RGBA4: u32 = 0x8056;
+const RGB5_A1: u32 = 0x8057;
+const RGB565: u32 = 0x8d62;
 const D24S8: u32 = 0x88f0;
+
+fn is_color_renderbuffer(format: u32) -> bool {
+    matches!(format, RGBA8 | RGB8 | RGB565 | RGBA4 | RGB5_A1)
+}
+fn is_opaque_renderbuffer(format: u32) -> bool {
+    matches!(format, RGB8 | RGB565)
+}
 const DEPTH16: u32 = 0x81a5;
 const DEPTH24: u32 = 0x81a6;
 const DEPTH32F: u32 = 0x8cac;
@@ -112,6 +123,9 @@ impl DepthState {
         self.stencil_dirty
             .load(std::sync::atomic::Ordering::Acquire)
     }
+    fn stencil_known_zero(&self) -> bool {
+        !self.is_stencil_dirty() && self.uniform_clear().is_none_or(|(_, s)| s == 0)
+    }
     pub(super) fn set_stencil_dirty(&self, dirty: bool) {
         self.stencil_dirty
             .store(dirty, std::sync::atomic::Ordering::Release);
@@ -152,11 +166,7 @@ pub(super) struct Plane {
     pub initialized: Arc<DepthState>,
 }
 fn afbc_eligible(size: [u32; 2], samples: u32) -> bool {
-    samples == 0
-        && size[0] >= 64
-        && size[1] >= 64
-        && size[0].is_multiple_of(16)
-        && size[1].is_multiple_of(16)
+    samples == 0 && size[0] >= 64 && size[1] >= 64
 }
 
 pub(super) fn pooled_device(c: &Binding) -> Option<Device> {
@@ -208,6 +218,12 @@ impl ReadView {
         match self {
             Self::Plane(p) => p.opaque(),
             Self::Bytes { opaque, .. } => *opaque,
+        }
+    }
+    pub fn contiguous_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Self::Bytes { bytes, .. } => Some(bytes.as_slice()),
+            Self::Plane(_) => None,
         }
     }
     pub fn read_linear(&self, at: u64, row: &mut [u8]) -> Result<()> {
@@ -270,6 +286,12 @@ impl Plane {
         }
         .map_err(|_| OUT_OF_MEMORY)?;
         Ok(Self::owned(size, samples, buffer, stride))
+    }
+    /// Single-sample render storage that is never AFBC, for planes whose
+    /// initial contents are uploaded by the CPU.
+    pub(super) fn storage_linear(device: &Device, size: [u32; 2]) -> Result<Self> {
+        let (buffer, stride) = device.allocate_color(size).map_err(|_| OUT_OF_MEMORY)?;
+        Ok(Self::owned(size, 0, buffer, stride))
     }
     fn owned(size: [u32; 2], samples: u32, buffer: Buffer, stride: u32) -> Self {
         Self {
@@ -386,6 +408,25 @@ impl Plane {
         let ry = y0 as u32;
         let rw = (x1 - x0) as u32;
         let rh = (y1 - y0) as u32;
+        let shifted = [rect[0] - rx as i32, rect[1] - ry as i32, rect[2], rect[3]];
+        if self.samples == 0
+            && !self.bgra()
+            && !self.rg16f()
+            && let Some((bytes, stride)) =
+                crate::afbc::try_read_rect(&self.buffer, self.offset, self.size, [rx, ry, rw, rh])
+                    .map_err(|_| INVALID_OPERATION)?
+        {
+            return Ok((
+                ReadView::Bytes {
+                    bytes,
+                    size: [rw, rh],
+                    stride,
+                    bgra: false,
+                    opaque: self.opaque(),
+                },
+                shifted,
+            ));
+        }
         let owner;
         let dev = match device {
             Some(d) if d.id() == self.buffer.file_id() => d,
@@ -403,7 +444,6 @@ impl Plane {
         let (bytes, stride) = dev
             .linearize_rect(src, self.offset, [rx, ry, rw, rh])
             .map_err(|_| INVALID_OPERATION)?;
-        let shifted = [rect[0] - rx as i32, rect[1] - ry as i32, rect[2], rect[3]];
         Ok((
             ReadView::Bytes {
                 bytes,
@@ -599,7 +639,7 @@ impl Attachment {
             Self::Texture(tex, level) => (texture::dimensions(tex, *level)?, 0),
             Self::Buffer(buf) => {
                 let b = lock(buf);
-                (b.format == RGBA8).then_some((b.size, b.samples))?
+                is_color_renderbuffer(b.format).then_some((b.size, b.samples))?
             }
         };
         (!size.contains(&0)).then_some((size, samples))
@@ -610,12 +650,16 @@ impl Attachment {
             Self::Buffer(buf) => {
                 let mut b = lock(buf);
                 if b.plane.is_none() {
-                    b.plane = Some(Plane::storage_for_format(
+                    let mut plane = Plane::storage_for_format(
                         device,
                         b.size,
                         b.samples,
-                        b.format == RGBA8,
-                    )?)
+                        is_color_renderbuffer(b.format),
+                    )?;
+                    if is_opaque_renderbuffer(b.format) {
+                        plane.format = u32::from_le_bytes(*b"XB24");
+                    }
+                    b.plane = Some(plane);
                 }
                 b.plane.as_ref().ok_or(INVALID_FRAMEBUFFER)?.local(device)
             }
@@ -655,6 +699,14 @@ pub(super) fn invalidate_completeness() {
     COMPLETE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+struct ResolvedSingle {
+    device_id: u64,
+    complete_epoch: u64,
+    tex_epoch: u64,
+    color: Plane,
+    depth: Option<Plane>,
+}
+
 #[derive(Default)]
 struct Frame {
     desktop: bool,
@@ -664,6 +716,8 @@ struct Frame {
     depth: Option<Attachment>,
     stencil: Option<Attachment>,
     complete_epoch: std::cell::Cell<u64>,
+    storage_complete_epoch: std::cell::Cell<u64>,
+    resolved_single: std::cell::RefCell<Option<ResolvedSingle>>,
 }
 impl Frame {
     fn extent(&self) -> Option<([u32; 2], u32)> {
@@ -674,7 +728,19 @@ impl Frame {
         Some((size, samples))
     }
     fn samples(&self) -> u32 {
-        self.extent().map_or(0, |(_, n)| n)
+        // Texture attachments in this binding are always single-sample.
+        // Only renderbuffers can carry a multisample count.
+        match self
+            .colors
+            .iter()
+            .flatten()
+            .next()
+            .or(self.depth.as_ref())
+            .or(self.stencil.as_ref())
+        {
+            Some(Attachment::Buffer(b)) => lock(b).samples,
+            _ => 0,
+        }
     }
     // Each FBD writeback needs exclusive ownership of its plane. Never
     // mistake two references to our own destination for external contention.
@@ -800,30 +866,144 @@ impl Frame {
         }
         COMPLETE
     }
-    fn resolve(&self, d: &Device, writes: u8) -> Result<Output> {
-        // Commands passed completeness checks when recorded. New selectors
-        // can invalidate subsequent draws without invalidating this prefix.
-        if self.storage_status() != COMPLETE || self.aliases(writes) {
+    /// Single-lock fast resolve for a single-color local texture FBO (`writes == 1`).
+    fn storage_complete(&self) -> bool {
+        let current = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if self.complete_epoch.get() == current || self.storage_complete_epoch.get() == current {
+            return true;
+        }
+        if self.storage_status() == COMPLETE {
+            if COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == current {
+                self.storage_complete_epoch.set(current);
+            }
+            true
+        } else {
+            self.storage_complete_epoch.set(0);
+            false
+        }
+    }
+    fn resolve_local_single(&self, d: &Device) -> Result<Option<Output>> {
+        if self.routes.map[0] != 0 {
+            return Ok(None);
+        }
+        let Some(Attachment::Texture(tex, level)) = &self.colors[0] else {
+            return Ok(None);
+        };
+        let dev_id = d.id();
+        let comp_ep = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        let tex_ep = texture::storage_epoch();
+        if let Some(hit) = self.resolved_single.borrow().as_ref()
+            && hit.device_id == dev_id
+            && hit.complete_epoch == comp_ep
+            && hit.tex_epoch == tex_ep
+            && !hit.color.buffer.image_failed()
+            && hit.depth.as_ref().is_none_or(|z| !z.buffer.image_failed())
+        {
+            let mut colors: Colors = Default::default();
+            colors[0] = Some(hit.color.clone());
+            return Ok(Some(Output {
+                colors,
+                depth: hit.depth.clone(),
+            }));
+        }
+        if !self.storage_complete() || self.aliases(1) {
             return Err(INVALID_FRAMEBUFFER);
         }
-        let extent = self.extent().ok_or(INVALID_FRAMEBUFFER)?;
-        let mut colors: Colors = Default::default();
-        for (i, slot) in colors.iter_mut().enumerate() {
-            if writes & (1 << i) != 0 {
-                let p = self
-                    .draw_attachment(i)
-                    .ok_or(INVALID_FRAMEBUFFER)?
-                    .resolve(d)?;
-                if (p.size, p.samples) != extent {
-                    return Err(INVALID_FRAMEBUFFER);
-                }
-                *slot = Some(p);
-            }
+        let Some(plane) = texture::local_render_target(tex, *level, d)? else {
+            return Ok(None);
+        };
+        let extent = (plane.size, plane.samples);
+        let depth = self
+            .depth
+            .as_ref()
+            .or(self.stencil.as_ref())
+            .map(|a| a.resolve_depth(d))
+            .transpose()?;
+        if depth
+            .as_ref()
+            .is_some_and(|p| (p.size, p.samples) != extent)
+        {
+            return Err(INVALID_FRAMEBUFFER);
         }
+        if COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == comp_ep
+            && texture::storage_epoch() == tex_ep
+        {
+            *self.resolved_single.borrow_mut() = Some(ResolvedSingle {
+                device_id: dev_id,
+                complete_epoch: comp_ep,
+                tex_epoch: tex_ep,
+                color: plane.clone(),
+                depth: depth.clone(),
+            });
+        }
+        let mut colors: Colors = Default::default();
+        colors[0] = Some(plane);
+        Ok(Some(Output { colors, depth }))
+    }
+    fn resolve(
+        &self,
+        d: &Device,
+        writes: u8,
+        private: Option<&std::cell::RefCell<Option<Plane>>>,
+    ) -> Result<Output> {
+        // Commands passed completeness checks when recorded. New selectors
+        // can invalidate subsequent draws without invalidating this prefix.
+        // A successful recording-time completeness check already covered
+        // every attachment. Revalidate storage if any definition changed,
+        // and still compare the resolved extents and actual write routes.
+        if !self.storage_complete() || self.aliases(writes) {
+            return Err(INVALID_FRAMEBUFFER);
+        }
+        let mut colors: Colors = Default::default();
+        let extent = if writes == 1
+            && self.routes.map[0] == 0
+            && let Some(Attachment::Texture(tex, level)) = &self.colors[0]
+            && let Ok(p) = texture::render_target(tex, *level, d)
+        {
+            let extent = (p.size, p.samples);
+            colors[0] = Some(p);
+            extent
+        } else {
+            let extent = self.extent().ok_or(INVALID_FRAMEBUFFER)?;
+            for (i, slot) in colors.iter_mut().enumerate() {
+                if writes & (1 << i) != 0 {
+                    let p = self
+                        .draw_attachment(i)
+                        .ok_or(INVALID_FRAMEBUFFER)?
+                        .resolve(d)?;
+                    if (p.size, p.samples) != extent {
+                        return Err(INVALID_FRAMEBUFFER);
+                    }
+                    *slot = Some(p);
+                }
+            }
+            extent
+        };
         // A Z/S-only pass must never acquire or rewrite an unselected
         // attachment. The tiler still needs a valid color descriptor.
         if writes == 0 {
-            colors[0] = Some(Plane::storage(d, extent.0, extent.1)?)
+            let private = private.filter(|_| self.local_depth_extent().is_some());
+            colors[0] = Some(if let Some(cache) = private {
+                // This plane never has a client-visible name. The handoff
+                // tracks both reservations as normal outputs, including on
+                // reuse after a shader has sampled the associated depth.
+                let mut cached = cache.borrow_mut();
+                if let Some(p) = &*cached
+                    && p.size == extent.0
+                    && p.samples == extent.1
+                    && p.buffer.file_id() == d.id()
+                    && !p.buffer.is_imported()
+                    && !p.buffer.image_failed()
+                {
+                    p.clone()
+                } else {
+                    let plane = Plane::storage(d, extent.0, extent.1)?;
+                    *cached = Some(plane.clone());
+                    plane
+                }
+            } else {
+                Plane::storage(d, extent.0, extent.1)?
+            });
         }
 
         let depth = self
@@ -837,6 +1017,14 @@ impl Frame {
             .is_some_and(|p| (p.size, p.samples) != extent)
         {
             return Err(INVALID_FRAMEBUFFER);
+        }
+        // Stencil can be written by indirect and geometry draws too. Never
+        // infer its contents from a later depth-only view of this storage.
+        if extent.1 != 0
+            && self.stencil.is_some()
+            && let Some(z) = &depth
+        {
+            z.initialized.set_stencil_dirty(true);
         }
         Ok(Output { colors, depth })
     }
@@ -878,6 +1066,8 @@ pub(super) struct Bindings {
     default_read: Option<u32>,
     pub device: Option<Device>,
     names: Names<Frame>,
+    // One resident private target per context, independent of FBO count.
+    depth_only_color: std::cell::RefCell<Option<Plane>>,
     draw: u32,
     read: u32,
     buffer: Option<(u32, Shared)>,
@@ -888,6 +1078,49 @@ pub(super) struct Bindings {
 impl Bindings {
     pub(super) fn default_bound(&self) -> bool {
         self.draw == 0
+    }
+    /// A depth-only attachment may hide the stencil bytes of a shared
+    /// D24S8 renderbuffer. A full depth clear can also write zero there
+    /// only while this exact storage generation is known to contain zero.
+    pub(super) fn hidden_msaa_stencil_clean(&self) -> bool {
+        let Ok(frame) = self.frame(DRAW) else {
+            return false;
+        };
+        let (Some(Attachment::Buffer(rbo)), None) = (&frame.depth, &frame.stencil) else {
+            return false;
+        };
+        let rb = lock(rbo);
+        rb.format == D24S8
+            && rb.samples == 4
+            && rb
+                .plane
+                .as_ref()
+                .is_some_and(|z| !z.buffer.is_imported() && z.initialized.stencil_known_zero())
+    }
+    pub(super) fn draw_depth_state(&self) -> Option<Arc<DepthState>> {
+        if self.draw == 0 {
+            None
+        } else {
+            self.frame(DRAW)
+                .ok()?
+                .depth
+                .as_ref()
+                .or_else(|| self.frame(DRAW).ok()?.stencil.as_ref())
+                .and_then(Attachment::depth_state)
+        }
+    }
+    pub(super) fn draw_color_size(&self) -> Option<[u32; 2]> {
+        if self.draw == 0 {
+            None
+        } else {
+            self.frame(DRAW)
+                .ok()?
+                .colors
+                .first()
+                .and_then(|c| c.as_ref())
+                .and_then(Attachment::color_extent)
+                .map(|(size, _)| size)
+        }
     }
     pub(super) fn stencil_clean(&self) -> bool {
         if self.draw == 0 {
@@ -954,6 +1187,8 @@ impl Bindings {
             .and_then(Option::as_mut)
             .ok_or(INVALID_OPERATION)?;
         f.complete_epoch.set(0);
+        f.storage_complete_epoch.set(0);
+        f.resolved_single.borrow_mut().take();
         Ok(f)
     }
     pub fn aspects(&self) -> (bool, bool) {
@@ -1009,6 +1244,8 @@ impl Bindings {
                     if matches!(slot, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, tex)) {
                         *slot = None;
                         f.complete_epoch.set(0);
+                        f.storage_complete_epoch.set(0);
+                        f.resolved_single.borrow_mut().take();
                     }
                 }
                 f.refresh_attached();
@@ -1027,6 +1264,8 @@ impl Bindings {
                 if matches!(slot,Some(Attachment::Buffer(b)) if Arc::ptr_eq(b,buf)) {
                     *slot = None;
                     f.complete_epoch.set(0);
+                    f.storage_complete_epoch.set(0);
+                    f.resolved_single.borrow_mut().take();
                 }
             }
             f.refresh_attached();
@@ -1034,7 +1273,7 @@ impl Bindings {
     }
     fn resolve(&self, writes: u8) -> Result<(Device, Output)> {
         let d = self.device.as_ref().ok_or(INVALID_OPERATION)?;
-        Ok((d.clone(), self.frame(DRAW)?.resolve(d, writes)?))
+        Ok((d.clone(), self.frame(DRAW)?.resolve(d, writes, None)?))
     }
 }
 pub(super) extern "C" fn bound(read: bool) -> bool {
@@ -1046,6 +1285,36 @@ extern "C" fn flush() -> i32 {
 pub(super) fn flush_with(wait: bool) -> i32 {
     if !bound(false) {
         return 0;
+    }
+    if wait && !cfg!(any(test, debug_assertions)) {
+        let chained = current(|c| {
+            if c.fbo_handoff == vertex::handoff::Mode::Off
+                || c.legacy.in_begin()
+                || vertex::lost(c)
+                || vertex::has_flight_or_server_waits(c)
+                || (!vertex::has_work(c) && c.inputs.copy_target.is_none())
+                || !vertex::handoff::pending(c)
+            {
+                return Ok(None);
+            }
+            match handoff::flush_draw_async(c) {
+                Ok(0 | g31_abi::FRAME_DECLINED) => Ok(None),
+                Ok(code) => Ok(Some(Ok(code))),
+                Err(error) => Ok(Some(Err(error))),
+            }
+        });
+        match chained {
+            Some(Ok(code)) => return code,
+            Some(Err(error)) => {
+                super::dispatch::record_error(error);
+                return match error {
+                    0x507 => -1,
+                    OUT_OF_MEMORY => g31_abi::NO_MEMORY,
+                    _ => g31_abi::INVALID_LAYOUT,
+                };
+            }
+            None => (),
+        }
     }
     if let Some(code) = vertex::before_flush(wait) {
         return code;
@@ -1084,6 +1353,9 @@ fn flush_result(status: i32) -> Result<()> {
 pub(super) fn synchronize() -> bool {
     if !bound(false) {
         return current(|c| {
+            if c.inputs.copy_target.is_some() {
+                vertex::flush_copy_target(c, false)?;
+            }
             vertex::handoff::join(c)?;
             Ok(true)
         });
@@ -1099,14 +1371,32 @@ pub(super) fn synchronize() -> bool {
 /// earlier draws were recorded. Flush only that case, without recursively
 /// borrowing the current GL context or keeping any texture locks held.
 pub(super) fn before_update(c: &mut Binding, slot: &Slot, level: i32) -> Result<()> {
-    before_change(c, slot, Some(level))
+    before_change(c, slot, Some(level), false)
+}
+/// A compute image store that publishes a fresh (or provably idle) plane
+/// for `level`. A detached pass that only samples or renders the current
+/// planes keeps running: the store never touches them. Passes that need
+/// full serialization, and this FBO's own unflushed draws, still come first.
+pub(super) fn before_overwrite(c: &mut Binding, slot: &Slot, level: i32) -> Result<()> {
+    before_change(c, slot, Some(level), true)
 }
 pub(super) fn before_replace(c: &mut Binding, slot: &Slot) -> Result<()> {
-    before_change(c, slot, None)
+    before_change(c, slot, None, false)
 }
-fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()> {
+fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, overwrite: bool) -> Result<()> {
+    if c.inputs
+        .copy_target
+        .as_ref()
+        .is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i))
+    {
+        vertex::flush_copy_target(c, false)?;
+    }
     if texture::has_gpu_storage(slot) {
-        vertex::handoff::join(c)?;
+        if overwrite {
+            vertex::handoff::join_unknown(c)?;
+        } else {
+            vertex::handoff::join(c)?;
+        }
     }
     if !vertex::has_work(c) || c.frames.draw == 0 {
         return Ok(());
@@ -1122,6 +1412,32 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()>
     }
     flush_current(c)
 }
+/// Split only a private offscreen pass admitted by the existing transition
+/// path. Wait for publication of the stored depth/stencil before the next
+/// draw can decide which planes to reload. A decline preserves the queue.
+pub(super) fn finish_mesh_prefix(c: &mut Binding) -> Result<()> {
+    let (touched_zs, reset_zs, clear_depth, clear_stencil, discard_zs, strict) =
+        vertex::prefix_zs_info(c);
+    match handoff::flush_draw_async(c)? {
+        g31_abi::FRAME_DECLINED => Ok(()),
+        0 => {
+            if !cfg!(any(test, debug_assertions)) && !strict && !discard_zs {
+                if let Some(z) = c.frames.draw_depth_state() {
+                    if touched_zs {
+                        z.set_materialized();
+                    } else if reset_zs {
+                        z.set_uniform_clear(clear_depth, clear_stencil);
+                    }
+                }
+                Ok(())
+            } else {
+                vertex::handoff::join(c)
+            }
+        }
+        status => flush_result(status),
+    }
+}
+
 fn flush_current(c: &mut Binding) -> Result<()> {
     if vertex::lost(c) {
         return Err(0x507);
@@ -1203,6 +1519,11 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
             bgra: view.bgra(),
             opaque: view.opaque(),
         };
+        if let Some(bytes) = view.contiguous_bytes()
+            && unsafe { super::pack::read_contiguous_rgba8(c, request, source, bytes)? }
+        {
+            return Ok(());
+        }
         unsafe { super::pack::read(c, request, source, |at, row| view.read_linear(at, row)) }
     })
 }
@@ -1301,7 +1622,10 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
         return;
     }
     current(|c| {
-        if target != RBO || !matches!(format, RGBA8 | D24S8 | DEPTH24 | DEPTH16 | STENCIL8) {
+        if target != RBO
+            || !(is_color_renderbuffer(format)
+                || matches!(format, D24S8 | DEPTH24 | DEPTH16 | STENCIL8))
+        {
             return Err(INVALID_ENUM);
         }
         if c.legacy.in_begin() {
@@ -1328,12 +1652,14 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
             .and_then(|n| n.checked_mul(samples.max(1)))
             .ok_or(OUT_OF_MEMORY)?;
         let plane = match &c.frames.device {
-            Some(d) if !size.contains(&0) => Some(Plane::storage_for_format(
-                d,
-                size,
-                samples,
-                format == RGBA8,
-            )?),
+            Some(d) if !size.contains(&0) => {
+                let mut plane =
+                    Plane::storage_for_format(d, size, samples, is_color_renderbuffer(format))?;
+                if is_opaque_renderbuffer(format) {
+                    plane.format = u32::from_le_bytes(*b"XB24");
+                }
+                Some(plane)
+            }
             _ => None,
         };
         *lock(buf) = Renderbuffer {
@@ -1460,11 +1786,88 @@ extern "C" fn check(target: u32) -> u32 {
         }
     })
 }
+unsafe fn invalidate_inner(
+    target: u32,
+    count: i32,
+    attachments: *const u32,
+    sub: Option<[i32; 4]>,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        let id = c.frames.id(target)?;
+        if count < 0 || (count > 0 && attachments.is_null()) {
+            return Err(INVALID_VALUE);
+        }
+        if let Some([_, _, w, h]) = sub
+            && (w < 0 || h < 0)
+        {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: caller supplies `count` readable GLenum attachment names.
+        let list = if count == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(attachments, count as usize) }
+        };
+        let mut discard_depth = false;
+        let mut discard_stencil = false;
+        for &att in list {
+            if id == 0 {
+                match att {
+                    0x1800 => {}
+                    0x1801 => discard_depth = true,
+                    0x1802 => discard_stencil = true,
+                    _ => return Err(INVALID_ENUM),
+                }
+            } else {
+                match att {
+                    COLOR0..=COLOR7 => {}
+                    DEPTH => discard_depth = true,
+                    STENCIL => discard_stencil = true,
+                    DEPTH_STENCIL => {
+                        discard_depth = true;
+                        discard_stencil = true;
+                    }
+                    _ => return Err(INVALID_ENUM),
+                }
+            }
+        }
+        if sub.is_none() && target != READ {
+            let (has_d, has_s) = c.frames.aspects();
+            if has_s && discard_stencil {
+                c.frames.set_stencil_dirty(false);
+            }
+            if (has_d || has_s) && (!has_d || discard_depth) && (!has_s || discard_stencil) {
+                c.inputs.discard_zs = true;
+            }
+        }
+        Ok(())
+    });
+}
+unsafe extern "C" fn invalidate_framebuffer(target: u32, count: i32, attachments: *const u32) {
+    unsafe { invalidate_inner(target, count, attachments, None) }
+}
+unsafe extern "C" fn invalidate_sub_framebuffer(
+    target: u32,
+    count: i32,
+    attachments: *const u32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) {
+    unsafe { invalidate_inner(target, count, attachments, Some([x, y, width, height])) }
+}
 pub(super) fn lookup(n: &[u8]) -> *const c_void {
     let n = n.strip_suffix(b"EXT").unwrap_or(n);
     match n {
+        b"glDiscardFramebuffer" | b"glInvalidateFramebuffer" => invalidate_framebuffer as _,
+        b"glInvalidateSubFramebuffer" => invalidate_sub_framebuffer as _,
         b"glCopyTexImage2D" => blit::copy::image as _,
         b"glCopyTexSubImage2D" => blit::copy::sub as _,
+        b"glCopyImageSubData" | b"glCopyImageSubDataOES" => blit::copy_image as _,
         b"glReadBuffer" => routing::read as _,
         b"glDrawBuffer" => routing::draw as _,
         b"glDrawBuffers" | b"glDrawBuffersARB" => routing::draw_many as _,
@@ -1518,6 +1921,20 @@ mod tests {
                 (t.destroy)(self.0)
             }
         }
+    }
+    #[test]
+    fn hidden_stencil_reset_needs_a_known_zero_value() {
+        let z = DepthState::new(false);
+        assert!(z.stencil_known_zero());
+        z.set_uniform_clear(0.25, 3);
+        assert!(!z.stencil_known_zero());
+        z.set_uniform_clear(0.75, 0);
+        z.set_stencil_dirty(true);
+        z.set_materialized();
+        assert!(!z.stencil_known_zero());
+        z.set_stencil_dirty(false);
+        assert!(z.stencil_known_zero());
+        assert!(!DepthState::new(true).stencil_known_zero());
     }
     #[test]
     fn packed_storage_does_not_enable_the_missing_aspect() {
@@ -1625,5 +2042,29 @@ mod tests {
         assert_eq!(check(FBO), MISSING);
         assert_eq!(vertex::clear_mask(0x4000, u32::MAX), INVALID_FRAMEBUFFER);
         assert!(!vertex::pending());
+    }
+
+    #[test]
+    fn rgb_and_rgb565_attachments_are_complete() {
+        let _c = Context::create(std::ptr::null_mut());
+        let mut fb = 0;
+        let mut rb = 0;
+        // SAFETY: both outputs are stack-owned GLuints.
+        unsafe {
+            generate::<true>(1, &mut fb);
+            generate::<false>(1, &mut rb);
+        }
+        bind(FBO, fb);
+        bind_renderbuffer(RBO, rb);
+        for fmt in [RGB8, RGB565] {
+            renderbuffer_storage(RBO, fmt, 32, 32);
+            attach_buffer(FBO, COLOR0, RBO, rb);
+            assert_eq!(check(FBO), COMPLETE);
+        }
+        // SAFETY: valid owned names in this context.
+        unsafe {
+            delete::<true>(1, &fb);
+            delete::<false>(1, &rb);
+        }
     }
 }

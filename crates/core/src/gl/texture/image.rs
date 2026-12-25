@@ -132,8 +132,14 @@ pub(in crate::gl) struct StorePlan {
     level: i32,
     previous: Arc<Level>,
     budget: Arc<AtomicUsize>,
-    prepared: OnceLock<(u64, u32, u64, u32)>,
+    prepared: OnceLock<PreparedStore>,
+    retired: Arc<Mutex<std::sync::Weak<Level>>>,
     word: bool,
+}
+
+struct PreparedStore {
+    identity: (u64, u32, u64, u32),
+    full: bool,
 }
 
 pub(in crate::gl) struct LoadPlan(BoundLevel);
@@ -158,6 +164,14 @@ struct BoundLevel {
 }
 impl BoundLevel {
     fn capture(c: &mut Binding, unit: u32, op: Operation) -> Result<Option<Self>> {
+        Self::capture_mode(c, unit, op, false)
+    }
+    fn capture_mode(
+        c: &mut Binding,
+        unit: u32,
+        op: Operation,
+        overwrite: bool,
+    ) -> Result<Option<Self>> {
         if c.client != Client::Es {
             return Err(INVALID_OPERATION);
         }
@@ -184,7 +198,11 @@ impl BoundLevel {
         }
         // Flush a preceding draw of this exact attachment before capturing
         // its identity. The flush may replace a CPU image with a Plane.
-        framebuffer::before_update(c, &slot, level)?;
+        if overwrite {
+            framebuffer::before_overwrite(c, &slot, level)?;
+        } else {
+            framebuffer::before_update(c, &slot, level)?;
+        }
         let previous = {
             let texture = lock(&slot);
             if !texture.immutable || texture.buffer.is_some() {
@@ -234,20 +252,38 @@ impl StorePlan {
         Ok(BoundLevel::capture(c, unit, Operation::Store)?
             .map(|level| Self::from_level(c, level, false)))
     }
+    /// As `new`, for a caller that orders itself against detached passes
+    /// using this level (`handoff::join_writers`) before preparing a plane.
+    pub(in crate::gl) fn new_overwrite(c: &mut Binding, unit: u32) -> Result<Option<Self>> {
+        Ok(BoundLevel::capture_mode(c, unit, Operation::Store, true)?
+            .map(|level| Self::from_level(c, level, false)))
+    }
     fn from_level(c: &Binding, level: BoundLevel, word: bool) -> Self {
         let BoundLevel {
             slot,
             level,
             previous,
         } = level;
-        let budget = lock(&c.objects).textures.budget.clone();
+        let objects = lock(&c.objects);
+        let budget = objects.textures.budget.clone();
+        let retired = objects.textures.retired_store.clone();
         Self {
+            retired,
             slot,
             level,
             previous,
             budget,
             prepared: OnceLock::new(),
             word,
+        }
+    }
+
+    /// Reservation of the level's current GPU plane. None for any other
+    /// source, which callers must treat as possibly written by a pass.
+    pub(in crate::gl) fn current_reservation(&self) -> Option<u64> {
+        match &self.previous.source {
+            Source::Rendered(plane) => Some(plane.buffer.mapping().reservation),
+            _ => None,
         }
     }
 
@@ -268,11 +304,49 @@ impl StorePlan {
             plane.stride,
         )
     }
+    fn take_retired(&self, device: &Device, full: bool) -> Option<Plane> {
+        // Keep the current level immutable while the new job is pending.
+        // A prior draw may still hold the older generation as an Arc or
+        // keep just the physical buffer alive in a prepared descriptor.
+        let retired = lock(&self.slot).retired_store.take()?;
+        if !full
+            || self.word
+            || self.previous.internal != RGBA8
+            || retired.size != self.size()
+            || retired.internal != RGBA8
+        {
+            return None;
+        }
+        let Level { source, gpu, .. } = Arc::try_unwrap(retired).ok()?;
+        drop(gpu);
+        let Source::Rendered(mut plane) = source else {
+            return None;
+        };
+        let [width, height] = self.size();
+        let pitch = width.checked_mul(4)?.checked_next_multiple_of(64)?;
+        if plane.offset != 0
+            || plane.samples != 0
+            || plane.size != self.size()
+            || plane.stride != pitch
+            || plane.format.to_le_bytes() != *b"AB24"
+            || Arc::get_mut(&mut plane.initialized).is_none()
+            || !plane
+                .buffer
+                .reusable_image_store(device, pitch.checked_mul(height)?, &self.budget)
+        {
+            return None;
+        }
+        plane.initialized = Arc::default();
+        Some(plane)
+    }
     pub(in crate::gl) fn prepare(&self, device: &Device, full: bool) -> Result<Plane> {
         if self.prepared.get().is_some() {
             return Err(INVALID_OPERATION);
         }
-        let plane = Plane::texture_linear(device, self.size(), &self.budget)?;
+        let plane = match self.take_retired(device, full) {
+            Some(plane) => plane,
+            None => Plane::texture_linear(device, self.size(), &self.budget)?,
+        };
         if self.word {
             // Every invocation can touch only one shared word. Even
             // full-sized grids must preserve the counter and its neighbors.
@@ -285,13 +359,19 @@ impl StorePlan {
             }
         }
         self.prepared
-            .set(Self::identity(&plane))
+            .set(PreparedStore {
+                identity: Self::identity(&plane),
+                full,
+            })
             .map_err(|_| INVALID_OPERATION)?;
         Ok(plane)
     }
     /// Called after fence success. No texture lock crosses a GPU operation.
     pub(in crate::gl) fn publish(self, plane: Plane) -> Result<()> {
-        if self.prepared.get() != Some(&Self::identity(&plane))
+        if self
+            .prepared
+            .get()
+            .is_none_or(|p| p.identity != Self::identity(&plane))
             || plane.size != self.size()
             || plane.offset != 0
             || plane.samples != 0
@@ -319,8 +399,39 @@ impl StorePlan {
         )));
         texture.plane_budget = Some(self.budget);
         texture.chain = None;
+        // Drop only the name's cached snapshot. In-flight draws, shared
+        // readers and publication plans retain their own exact generation.
+        if texture
+            .cached_sample
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(&cached.5.level, &self.previous))
+        {
+            texture.cached_sample = None;
+        }
+        super::bump_storage_epoch();
+        if self.prepared.get().is_some_and(|p| p.full)
+            && !self.word
+            && self.previous.internal == RGBA8
+            && let Source::Rendered(p) = &self.previous.source
+            && p.buffer.size() <= (MAX_STORAGE / 8) as u64
+            && !p.buffer.is_imported()
+            && !p.buffer.is_afbc()
+        {
+            // One weak reservation per share group bounds additional
+            // retained storage. The texture remains the sole cache owner.
+            texture.retired_store = reserve_retired(&self.retired, self.previous);
+        }
         Ok(())
     }
+}
+
+fn reserve_retired<T>(reservation: &Mutex<std::sync::Weak<T>>, prior: Arc<T>) -> Option<Arc<T>> {
+    let mut owner = lock(reservation);
+    if owner.strong_count() != 0 {
+        return None;
+    }
+    *owner = Arc::downgrade(&prior);
+    Some(prior)
 }
 
 pub(in crate::gl) enum WordPlan {

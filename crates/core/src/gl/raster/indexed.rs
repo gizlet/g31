@@ -53,6 +53,42 @@ const EQUATIONS: [(u32, Equation); 5] = {
         (0x8008, Max),
     ]
 };
+fn factor_from_gl(key: u32) -> Result<Factor> {
+    use Factor::*;
+    Ok(match key {
+        0 => Zero,
+        1 => One,
+        0x300 => SrcColor,
+        0x301 => OneMinusSrcColor,
+        0x302 => SrcAlpha,
+        0x303 => OneMinusSrcAlpha,
+        0x304 => DstAlpha,
+        0x305 => OneMinusDstAlpha,
+        0x306 => DstColor,
+        0x307 => OneMinusDstColor,
+        0x308 => SrcAlphaSaturate,
+        0x8001 => ConstantColor,
+        0x8002 => OneMinusConstantColor,
+        0x8003 => ConstantAlpha,
+        0x8004 => OneMinusConstantAlpha,
+        0x88f9 => Src1Color,
+        0x88fa => OneMinusSrc1Color,
+        0x8589 => Src1Alpha,
+        0x88fb => OneMinusSrc1Alpha,
+        _ => return Err(INVALID_ENUM),
+    })
+}
+fn equation_from_gl(key: u32) -> Result<Equation> {
+    use Equation::*;
+    Ok(match key {
+        0x8006 => Add,
+        0x800a => Subtract,
+        0x800b => ReverseSubtract,
+        0x8007 => Min,
+        0x8008 => Max,
+        _ => return Err(INVALID_ENUM),
+    })
+}
 fn value<T: Copy>(table: &[(u32, T)], key: u32) -> Result<T> {
     table
         .iter()
@@ -67,7 +103,10 @@ fn key<T: Copy + Eq>(table: &[(u32, T)], value: T) -> Result<u32> {
 }
 impl State {
     fn slot(&self, i: u32) -> Result<Color> {
-        self.colors.get(i as usize).copied().ok_or(INVALID_VALUE)
+        if i >= 8 {
+            return Err(INVALID_VALUE);
+        }
+        Ok(self.color_at(i as usize))
     }
     pub(in crate::gl) fn components(&self, i: u32) -> Result<[u8; 4]> {
         let mask = self.slot(i)?.mask;
@@ -121,32 +160,52 @@ impl ColorUpdate {
         }
     }
     pub(in crate::gl) fn apply(self, c: &mut Binding, index: Option<u32>) -> Result<()> {
-        if index.is_some() {
-            c.raster.uniform_color_slots = false;
+        if let Some(i) = index {
+            if i >= 8 {
+                return Err(INVALID_VALUE);
+            }
+            c.raster.split_color_slots();
         }
         let uniform_all = index.is_none() && c.raster.uniform_color_slots;
-        let slots = &mut c.raster.colors;
-        let selected = if let Some(i) = index {
-            std::slice::from_mut(slots.get_mut(i as usize).ok_or(INVALID_VALUE)?)
-        } else {
-            slots.as_mut_slice()
-        };
+        fn apply_slots(
+            r: &mut State,
+            index: Option<u32>,
+            uniform_all: bool,
+            mut f: impl FnMut(&mut Color),
+        ) {
+            if let Some(i) = index {
+                if i == 0 {
+                    f(&mut r.color0);
+                } else {
+                    f(&mut r.colors_rest.as_deref_mut().unwrap()[(i - 1) as usize]);
+                }
+            } else if uniform_all {
+                f(&mut r.color0);
+            } else {
+                r.for_each_color_mut(f);
+            }
+        }
         match self {
             Self::Enable(BLEND, value) => {
-                if uniform_all && selected[0].blend == value {
+                if uniform_all && c.raster.color0.blend == value {
                     return Ok(());
                 }
-                selected.iter_mut().for_each(|slot| slot.blend = value);
-                c.raster.refresh_blend_cache();
+                apply_slots(&mut c.raster, index, uniform_all, |slot| slot.blend = value);
+                c.raster.blend_dirty = true;
             }
-            Self::Mask(value) => selected.iter_mut().for_each(|slot| slot.mask = value),
+            Self::Mask(value) => {
+                if uniform_all && c.raster.color0.mask == value {
+                    return Ok(());
+                }
+                apply_slots(&mut c.raster, index, uniform_all, |slot| slot.mask = value);
+            }
             Self::Enable(DITHER, on) if index.is_none() => c.raster.dither = on,
             Self::Enable(LOGIC, on) if index.is_none() && c.client == Client::Desktop => {
                 if c.raster.logic_enabled == on {
                     return Ok(());
                 }
                 c.raster.logic_enabled = on;
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Logic(code) if c.client == Client::Desktop => {
                 let op = *LogicOp::ALL
@@ -156,7 +215,7 @@ impl ColorUpdate {
                     return Ok(());
                 }
                 c.raster.logic = op;
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Constant(rgba) => {
                 let clamped = rgba.map(|v| if v.is_nan() { 0. } else { v.clamp(0., 1.) });
@@ -164,47 +223,47 @@ impl ColorUpdate {
                     return Ok(());
                 }
                 c.raster.blend_color = clamped;
-                c.raster.refresh_blend_cache();
+                c.raster.blend_dirty = true;
             }
             Self::Factors([s, d, a, b]) => {
                 let factor = |f| {
-                    let v = value(&FACTORS, f)?;
-                    if v.uses_src1() && (c.client == Client::Es || c.compatibility) {
+                    let v = factor_from_gl(f)?;
+                    if v.uses_src1() && c.compatibility {
                         return Err(INVALID_ENUM);
                     }
                     Ok(v)
                 };
                 let args = [factor(s)?, factor(d)?, factor(a)?, factor(b)?];
                 if uniform_all {
-                    let cur = selected[0];
+                    let cur = c.raster.color0;
                     if [cur.rgb.src, cur.rgb.dst, cur.alpha.src, cur.alpha.dst] == args {
                         return Ok(());
                     }
                 }
-                for slot in selected {
+                apply_slots(&mut c.raster, index, uniform_all, |slot| {
                     [slot.rgb.src, slot.rgb.dst, slot.alpha.src, slot.alpha.dst] = args;
-                }
-                c.raster.refresh_blend_cache();
+                });
+                c.raster.blend_dirty = true;
             }
             Self::Advanced(mode) if c.client == Client::Es => {
-                for slot in selected {
-                    slot.advanced = Some(mode)
-                }
-                c.raster.refresh_blend_cache();
+                apply_slots(&mut c.raster, index, uniform_all, |slot| {
+                    slot.advanced = Some(mode);
+                });
+                c.raster.blend_dirty = true;
             }
             Self::Equation(rgb, alpha) => {
-                let pair = [value(&EQUATIONS, rgb)?, value(&EQUATIONS, alpha)?];
+                let pair = [equation_from_gl(rgb)?, equation_from_gl(alpha)?];
                 if uniform_all {
-                    let cur = selected[0];
+                    let cur = c.raster.color0;
                     if cur.advanced.is_none() && [cur.rgb.equation, cur.alpha.equation] == pair {
                         return Ok(());
                     }
                 }
-                for slot in selected {
+                apply_slots(&mut c.raster, index, uniform_all, |slot| {
                     slot.advanced = None;
-                    [slot.rgb.equation, slot.alpha.equation] = pair
-                }
-                c.raster.refresh_blend_cache();
+                    [slot.rgb.equation, slot.alpha.equation] = pair;
+                });
+                c.raster.blend_dirty = true;
             }
             _ => return Err(INVALID_ENUM),
         }
@@ -225,11 +284,12 @@ extern "C" fn enabled(cap: u32, i: u32) -> u8 {
         Ok(c.raster.slot(i)?.blend.into())
     })
 }
+#[inline]
 fn components(index: Option<u32>, v: [u8; 4]) {
-    let mask = v
-        .iter()
-        .enumerate()
-        .fold(0, |m, (i, &v)| m | (u8::from(v != 0) << i));
+    let mask = u8::from(v[0] != 0)
+        | (u8::from(v[1] != 0) << 1)
+        | (u8::from(v[2] != 0) << 2)
+        | (u8::from(v[3] != 0) << 3);
     current(|c| ColorUpdate::Mask(mask).issue(c, index))
 }
 extern "C" fn mask(r: u8, g: u8, b: u8, a: u8) {

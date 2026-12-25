@@ -108,6 +108,58 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
     if vertex::lost(c) {
         return Err(LOST);
     }
+    // Fast zero-wait coalescing GPU blit quad path for offscreen RGBA8
+    // `glCopyTexSubImage2D` (e.g. PPSSPP bloom / framebuffer-to-texture copies).
+    // Check before building `Plan` so steady-state copies avoid constructing
+    // and immediately dropping an unused plan and relocking both textures.
+    if !cfg!(any(test, debug_assertions))
+        && req.sub
+        && req.target == TEXTURE_2D
+        && c.frames.read != 0
+        && c.frames.read_color()
+        && req.rect[0] >= 0
+        && req.rect[1] >= 0
+        && req.rect[2] > 0
+        && req.rect[3] > 0
+        && req.dst[0] >= 0
+        && req.dst[1] >= 0
+        && let Ok(f) = c.frames.frame(READ)
+        && f.status() == COMPLETE
+        && let Some(Attachment::Texture(src_slot, sl)) = f.read_attachment()
+        && let Some((src_size, pre_sample)) = texture::copy_src_rgba8(src_slot, *sl)
+        && i64::from(req.rect[0]) + i64::from(req.rect[2]) <= i64::from(src_size[0])
+        && i64::from(req.rect[1]) + i64::from(req.rect[3]) <= i64::from(src_size[1])
+        && let Ok(dst_slot) = c.textures.active(TEXTURE_2D)
+        && let Some((dst_size, dst_local, dst_has_gpu)) =
+            texture::copy_dst_rgba8(dst_slot, req.level)
+        && dst_local
+        && i64::from(req.dst[0]) + i64::from(req.rect[2]) <= i64::from(dst_size[0])
+        && i64::from(req.dst[1]) + i64::from(req.rect[3]) <= i64::from(dst_size[1])
+    {
+        let src_slot = src_slot.clone();
+        let sl = *sl;
+        let dst_slot = dst_slot.clone();
+        let area = Region::unit_copy(
+            [req.rect[0], req.rect[1]],
+            [req.dst[0], req.dst[1]],
+            [req.rect[2], req.rect[3]],
+            src_size,
+        );
+        if try_enqueue_tex_copy_pre(
+            c,
+            &src_slot,
+            sl,
+            dst_slot,
+            req.level,
+            dst_size,
+            area,
+            pre_sample,
+            Some(dst_has_gpu),
+            true,
+        )? {
+            return Ok(());
+        }
+    }
     let select = |c: &Binding| {
         // SAFETY: the vendor pins the current read image across this call.
         let side = unsafe { Side::select(&c.frames, READ, target) }?;
@@ -119,6 +171,10 @@ unsafe fn run(c: &mut Binding, req: TexCopy, target: *const Target) -> Result<()
     }
     // Direct core callers can still have a prior render-to-texture
     // writer even when the current draw framebuffer is clean.
+    if c.inputs.copy_target.is_some() {
+        vertex::flush_copy_target(c, false)?;
+    }
+    vertex::settle_producers(c)?;
     vertex::handoff::join(c)?;
     if vertex::has_work(c) {
         // The owner of a default draw surface must flush it first.

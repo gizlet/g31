@@ -45,6 +45,8 @@ pub(crate) fn late_fragment(b: &mut [u8; GEOMETRY_BYTES], discard: bool) {
 pub struct FragmentConfig {
     /// Raw 16-bit `Message Preload 1` word at `FS + 60..62` (0 = disabled).
     pub message_preload: u16,
+    /// Second FP32 preload at `FS + 62..64`, delivered in `r4..r7`.
+    pub message_preload_2: u16,
     /// Set `FS + 16` bit 30 (`Shader wait dependency 6`) when clause 0 runs `ATEST`/`BLEND`.
     pub wait_6: bool,
     /// Set `FS + 16` bit 31 (`Shader wait dependency 7`) when clause 0 runs `BLEND`.
@@ -59,8 +61,13 @@ pub struct FragmentConfig {
     pub vs_wide_regs: bool,
     /// Use Bifrost v7 64-register-per-thread mode (`0 << 12`) for the fragment stage.
     pub fs_wide_regs: bool,
+    /// Per-invocation TL byte extent computed from the fragment binary.
+    /// Linux rounds and allocates this separately from the renderer state.
+    pub tls_per_thread: u32,
     /// Fragment shader writes `gl_FragDepth` via `ZS_EMIT` (depth source = Shader, force late).
     pub writes_depth: bool,
+    /// Fragment shader reads the tilebuffer via `LD_TILE` (`GL_EXT_shader_framebuffer_fetch`).
+    pub reads_tile: bool,
 }
 
 impl FragmentConfig {
@@ -86,6 +93,7 @@ impl FragmentConfig {
 
     pub const fn is_default(self) -> bool {
         self.message_preload == 0
+            && self.message_preload_2 == 0
             && !self.wait_6
             && !self.wait_7
             && !self.fp16_blend
@@ -93,7 +101,9 @@ impl FragmentConfig {
             && self.frag_coord_y_slot.is_none()
             && !self.vs_wide_regs
             && !self.fs_wide_regs
+            && self.tls_per_thread == 0
             && !self.writes_depth
+            && !self.reads_tile
     }
 
     /// Apply fragment RSD configuration after `apply_linked` and `forward_pixels.apply_shader`.
@@ -101,20 +111,39 @@ impl FragmentConfig {
         if self.message_preload != 0 {
             b[FS + 60..FS + 62].copy_from_slice(&self.message_preload.to_le_bytes());
         }
+        if self.message_preload_2 != 0 {
+            b[FS + 62..FS + 64].copy_from_slice(&self.message_preload_2.to_le_bytes());
+        }
         if self.preload_frag_pos {
             let p = u32::from_le_bytes(b[FS + 48..FS + 52].try_into().unwrap());
             word(b, FS + 48, p | (1 << 11));
         }
         let waits = (u32::from(self.wait_6) << 30) | (u32::from(self.wait_7) << 31);
-        if waits != 0 || self.fs_wide_regs || self.writes_depth {
+        if waits != 0 || self.fs_wide_regs || self.writes_depth || self.reads_tile {
             let mut p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap()) | waits;
             if self.writes_depth {
                 p = (p & !((3 << 8) | (0x3f << 19))) | (3 << 8) | FORCE_LATE;
+            }
+            if self.reads_tile {
+                p &= !((1 << 19) | (1 << 20));
             }
             if self.fs_wide_regs {
                 p &= !(3 << 12);
             }
             word(b, FS + 16, p);
+        }
+        if self.reads_tile {
+            let ms = u32::from_le_bytes(b[FS + 32..FS + 36].try_into().unwrap());
+            word(b, FS + 32, ms & !(3 << 22));
+            let internal0 = u32::from_le_bytes(b[BLENDS + 8..BLENDS + 12].try_into().unwrap());
+            let mode = internal0 & 3;
+            if mode == 1 || mode == 2 {
+                let b0 = u32::from_le_bytes(b[BLENDS..BLENDS + 4].try_into().unwrap());
+                word(b, BLENDS, b0 | 1);
+                if mode == 1 {
+                    word(b, BLENDS + 8, (internal0 & !3) | 2);
+                }
+            }
         }
         if self.vs_wide_regs {
             let p = u32::from_le_bytes(b[VS + 16..VS + 20].try_into().unwrap());
@@ -213,6 +242,10 @@ pub enum BlendMode {
     ReplaceAdditiveAlpha,
     /// General Bifrost v7 fixed-function `A + B*C` 12-bit channel encodings `(rgb, alpha)`.
     Fixed(u16, u16),
+    /// Fixed-function `A + B*C` equation with a scalar 16-bit UNORM blend
+    /// constant in Bifrost v7 `Blend` Word 0 bits `16..31` (RGBA8 tilebuffer:
+    /// `(c * 65280.0).round() as u16`).
+    FixedConst(u16, u16, u16),
     Logic(LogicOp),
     Arithmetic(Arithmetic),
     Advanced(Advanced),
@@ -243,7 +276,13 @@ impl BlendMode {
         const C_DST: u16 = 3;
         const C_SA: u16 = 5;
         const C_DA: u16 = 6;
-        let bits = match (ch.equation, ch.src, ch.dst) {
+        const C_CONST: u16 = 7;
+        let norm = |f: crate::blend::Factor| match f {
+            ConstantAlpha => ConstantColor,
+            OneMinusConstantAlpha => OneMinusConstantColor,
+            other => other,
+        };
+        let bits = match (ch.equation, norm(ch.src), norm(ch.dst)) {
             (Add | Subtract | ReverseSubtract, Zero, Zero) => {
                 pack(A_ZERO, false, B_SRC, false, C_ZERO, false)
             }
@@ -312,16 +351,157 @@ impl BlendMode {
             (ReverseSubtract, SrcAlpha, One) => pack(A_DST, false, B_SRC, true, C_SA, false), // D - S*As
             (Subtract, One, SrcAlpha) => pack(A_SRC, false, B_DST, true, C_SA, false), // S - D*As
             (ReverseSubtract, One, SrcAlpha) => pack(A_SRC, true, B_DST, false, C_SA, false), // -S + D*As
+            (Add | Subtract, ConstantColor, Zero) => {
+                pack(A_ZERO, false, B_SRC, false, C_CONST, false)
+            }
+            (Add | Subtract, OneMinusConstantColor, Zero) => {
+                pack(A_ZERO, false, B_SRC, false, C_CONST, true)
+            }
+            (Add | ReverseSubtract, Zero, ConstantColor) => {
+                pack(A_ZERO, false, B_DST, false, C_CONST, false)
+            }
+            (Add | ReverseSubtract, Zero, OneMinusConstantColor) => {
+                pack(A_ZERO, false, B_DST, false, C_CONST, true)
+            }
+            (Add, ConstantColor, One) => pack(A_DST, false, B_SRC, false, C_CONST, false),
+            (Add, OneMinusConstantColor, One) => pack(A_DST, false, B_SRC, false, C_CONST, true),
+            (Add, One, ConstantColor) => pack(A_SRC, false, B_DST, false, C_CONST, false),
+            (Add, One, OneMinusConstantColor) => pack(A_SRC, false, B_DST, false, C_CONST, true),
+            (Add, ConstantColor, OneMinusConstantColor) => {
+                pack(A_DST, false, B_SUB, false, C_CONST, false)
+            }
+            (Add, OneMinusConstantColor, ConstantColor) => {
+                pack(A_SRC, false, B_SUB, true, C_CONST, false)
+            }
+            (Subtract, ConstantColor, One) => pack(A_DST, true, B_SRC, false, C_CONST, false),
+            (ReverseSubtract, ConstantColor, One) => {
+                pack(A_DST, false, B_SRC, true, C_CONST, false)
+            }
+            (Subtract, One, ConstantColor) => pack(A_SRC, false, B_DST, true, C_CONST, false),
+            (ReverseSubtract, One, ConstantColor) => {
+                pack(A_SRC, true, B_DST, false, C_CONST, false)
+            }
+            (Subtract, OneMinusConstantColor, One) => {
+                pack(A_DST, true, B_SRC, false, C_CONST, true)
+            }
+            (ReverseSubtract, OneMinusConstantColor, One) => {
+                pack(A_DST, false, B_SRC, true, C_CONST, true)
+            }
+            (Subtract, One, OneMinusConstantColor) => {
+                pack(A_SRC, false, B_DST, true, C_CONST, true)
+            }
+            (ReverseSubtract, One, OneMinusConstantColor) => {
+                pack(A_SRC, true, B_DST, false, C_CONST, true)
+            }
             _ => return None,
         };
         Some(bits)
     }
 
     /// Resolve a separate RGB/alpha blend equation to a canonical fixed-function
-    /// `BlendMode` when expressible in Bifrost v7's `A + B*C` unit.
+    /// `BlendMode` when expressible in Bifrost v7's `A + B*C` unit without a
+    /// blend constant.
     pub fn from_channels(rgb: crate::blend::Channel, alpha: crate::blend::Channel) -> Option<Self> {
+        let uses_const = |ch: crate::blend::Channel| {
+            use crate::blend::Factor::*;
+            matches!(
+                ch.src,
+                ConstantColor | OneMinusConstantColor | ConstantAlpha | OneMinusConstantAlpha
+            ) || matches!(
+                ch.dst,
+                ConstantColor | OneMinusConstantColor | ConstantAlpha | OneMinusConstantAlpha
+            )
+        };
+        if uses_const(rgb) || uses_const(alpha) {
+            return None;
+        }
+        Self::pack_fixed(rgb, alpha, None)
+    }
+
+    /// Resolve a separate RGB/alpha blend equation (including scalar
+    /// `ConstantColor`/`ConstantAlpha`) to a fixed-function `BlendMode`.
+    /// Folds exact `0.0`/`1.0` constant lanes and packs a single homogeneous
+    /// scalar constant into Bifrost v7's 16-bit hardware `Blend Constant`.
+    pub fn from_channels_const(
+        mut rgb: crate::blend::Channel,
+        mut alpha: crate::blend::Channel,
+        constant_bits: [u32; 4],
+    ) -> Option<Self> {
+        use crate::blend::Factor::*;
+        let c = constant_bits.map(f32::from_bits);
+        let mut scalar: Option<f32> = None;
+        let mut record = |v: f32| -> Option<()> {
+            if !v.is_finite() {
+                return None;
+            }
+            let vc = v.clamp(0.0, 1.0);
+            match scalar {
+                Some(prev) if prev.to_bits() != vc.to_bits() => None,
+                Some(_) => Some(()),
+                None => {
+                    scalar = Some(vc);
+                    Some(())
+                }
+            }
+        };
+        let mut fold = |f: &mut crate::blend::Factor, is_alpha: bool| -> Option<()> {
+            match *f {
+                ConstantColor | OneMinusConstantColor if !is_alpha => {
+                    if !c[0].is_finite() || !c[1].is_finite() || !c[2].is_finite() {
+                        return None;
+                    }
+                    let c0 = c[0].clamp(0.0, 1.0);
+                    let c1 = c[1].clamp(0.0, 1.0);
+                    let c2 = c[2].clamp(0.0, 1.0);
+                    if c0.to_bits() != c1.to_bits() || c1.to_bits() != c2.to_bits() {
+                        return None;
+                    }
+                    let inv = *f == OneMinusConstantColor;
+                    if c0 == 0.0 {
+                        *f = if inv { One } else { Zero };
+                    } else if c0 == 1.0 {
+                        *f = if inv { Zero } else { One };
+                    } else {
+                        record(c0)?;
+                    }
+                }
+                ConstantColor | OneMinusConstantColor | ConstantAlpha | OneMinusConstantAlpha => {
+                    if !c[3].is_finite() {
+                        return None;
+                    }
+                    let ca = c[3].clamp(0.0, 1.0);
+                    let inv = matches!(*f, OneMinusConstantColor | OneMinusConstantAlpha);
+                    if ca == 0.0 {
+                        *f = if inv { One } else { Zero };
+                    } else if ca == 1.0 {
+                        *f = if inv { Zero } else { One };
+                    } else {
+                        record(ca)?;
+                    }
+                }
+                _ => {}
+            }
+            Some(())
+        };
+        fold(&mut rgb.src, false)?;
+        fold(&mut rgb.dst, false)?;
+        fold(&mut alpha.src, true)?;
+        fold(&mut alpha.dst, true)?;
+        let const_u16 = scalar.map(|v| (v * 65280.0).round() as u16);
+        Self::pack_fixed(rgb, alpha, const_u16)
+    }
+
+    fn pack_fixed(
+        rgb: crate::blend::Channel,
+        alpha: crate::blend::Channel,
+        const_u16: Option<u16>,
+    ) -> Option<Self> {
         let r = Self::fixed_channel(rgb)?;
         let a = Self::fixed_channel(alpha)?;
+        let uses_c = ((r >> 8) & 7) == 7 || ((a >> 8) & 7) == 7;
+        if uses_c {
+            return Some(Self::FixedConst(r, a, const_u16?));
+        }
         Some(match (r, a) {
             (0x122, 0x122) => Self::Replace,
             (0x503, 0x503) => Self::SrcAlpha,
@@ -340,10 +520,41 @@ impl BlendMode {
     pub fn uses_src1(self) -> bool {
         matches!(self,Self::Arithmetic(a) if a.uses_src1())
     }
-    /// True if a fixed-function `BlendMode` samples destination alpha (C = 6),
-    /// which requires implicit alpha = 1.0 on opaque XRGB/XBGR surfaces.
+    /// True if a `BlendMode` samples destination alpha (fixed-function C = 6 or
+    /// arithmetic `DstAlpha`/`OneMinusDstAlpha`/`SrcAlphaSaturate`), which
+    /// requires implicit alpha = 1.0 on opaque XRGB/XBGR surfaces.
     pub fn reads_dst_alpha(self) -> bool {
-        matches!(self, Self::Fixed(r, a) if ((r >> 8) & 7) == 6 || ((a >> 8) & 7) == 6)
+        match self {
+            Self::Fixed(r, a) | Self::FixedConst(r, a, _) => {
+                ((r >> 8) & 7) == 6 || ((a >> 8) & 7) == 6
+            }
+            Self::Arithmetic(a) => a.reads_dst_alpha(),
+            _ => false,
+        }
+    }
+    /// Fold destination-alpha blend factors assuming an opaque target where
+    /// destination alpha is identically `1.0` (`DstAlpha -> 1`,
+    /// `OneMinusDstAlpha -> 0`, `SrcAlphaSaturate -> 0/1`).
+    pub fn for_opaque_target(self) -> Self {
+        let fold_fixed = |w: u16| -> u16 {
+            if ((w >> 8) & 7) == 6 {
+                // Replace C_DA (6) with C_ZERO (1) and toggle invert_c (bit 11):
+                // Ad=1 -> 1-0=1, 1-Ad=0 -> 0.
+                ((w & !0x0700) | 0x0100) ^ 0x0800
+            } else {
+                w
+            }
+        };
+        match self {
+            Self::Fixed(r, a) => Self::Fixed(fold_fixed(r), fold_fixed(a)),
+            Self::FixedConst(r, a, c) => Self::FixedConst(fold_fixed(r), fold_fixed(a), c),
+            Self::Arithmetic(a) if a.reads_dst_alpha() => {
+                let folded = a.for_opaque_target();
+                Self::from_channels_const(folded.rgb, folded.alpha, folded.constant)
+                    .unwrap_or(Self::Arithmetic(folded))
+            }
+            other => other,
+        }
     }
     fn equation(self, mask: u8) -> u32 {
         // A + B*C. The low 12 bits apply to RGB and the next 12 to A.
@@ -359,7 +570,9 @@ impl BlendMode {
             Self::SrcAlphaOpaque => (0x503, 0x122),
             Self::AdditiveOpaque => (0x932, 0x122),
             Self::ReplaceAdditiveAlpha => (0x122, 0x932),
-            Self::Fixed(rgb, alpha) => (u32::from(rgb & 0x0fff), u32::from(alpha & 0x0fff)),
+            Self::Fixed(rgb, alpha) | Self::FixedConst(rgb, alpha, _) => {
+                (u32::from(rgb & 0x0fff), u32::from(alpha & 0x0fff))
+            }
             Self::Logic(_) | Self::Arithmetic(_) | Self::Advanced(_) => return 0,
         };
         rgb | alpha << 12 | u32::from(mask) << 28
@@ -444,8 +657,12 @@ impl ColorState {
         // only by the corresponding JS0 writeback descriptor.
         let load = self.blend != BlendMode::Replace || self.mask != 15;
         let mem_fmt = if rg16f { 207 << 12 } else { 237 << 12 };
+        let const_bits = match self.blend {
+            BlendMode::FixedConst(_, _, c) => u32::from(c) << 16,
+            _ => 0,
+        };
         Ok([
-            (1 << 9) | (1 << 11) | (u32::from(alpha_to_one) << 8) | u32::from(load),
+            const_bits | (1 << 9) | (1 << 11) | (u32::from(alpha_to_one) << 8) | u32::from(load),
             self.blend.equation(self.mask),
             (u32::from(target) << 16) | (3 << 3) | if load { 2 } else { 1 },
             mem_fmt | (1 << 24),
@@ -482,7 +699,11 @@ fn blends(
 
 // A linked draw uses the separate push banks. Do not repurpose a fixed
 // shader's live color pointer or accept an already patched stale record.
-fn linked_base(b: &[u8; GEOMETRY_BYTES], tls: usize) -> Result<u64, Error> {
+fn linked_base(
+    b: &[u8; GEOMETRY_BYTES],
+    tls: usize,
+    scratch: Option<(crate::Scratch, u64)>,
+) -> Result<u64, Error> {
     let field = |at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let base = field(120)
         .checked_sub(VS as u64)
@@ -505,9 +726,14 @@ fn linked_base(b: &[u8; GEOMETRY_BYTES], tls: usize) -> Result<u64, Error> {
     {
         return Err(Error::InvalidAddress);
     }
-    let mut no_scratch = [0u8; 32];
-    word(&mut no_scratch, 4, 31);
-    if b[tls..tls + 32] != no_scratch {
+    let expected = if let Some((scratch, base)) = scratch {
+        scratch.encode(base, 0)?
+    } else {
+        let mut empty = [0u8; 32];
+        word(&mut empty, 4, 31);
+        empty
+    };
+    if b[tls..tls + 32] != expected {
         return Err(Error::InvalidScratch);
     }
     Ok(base)
@@ -690,7 +916,7 @@ impl RasterState {
         links: &Links,
         rg16f_mask: u8,
     ) -> Result<(), Error> {
-        let base = linked_base(b, TLS)?;
+        let base = linked_base(b, TLS, None)?;
         let descriptors = blends(
             colors,
             self.alpha_to_one && self.multisample && sample_pattern(b) == 2,
@@ -760,7 +986,27 @@ impl RasterState {
         links: &Links,
         rg16f_mask: u8,
     ) -> Result<(), Error> {
-        linked_base(b, MRT_TLS)?;
+        self.validate_mrt_storage(b, colors, links, rg16f_mask, None, None)
+    }
+    /// Validate both the optional external VS push and the exact fragment
+    /// scratch descriptor against independently planned resources.
+    pub fn validate_mrt_storage(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        colors: &[Option<ColorState>],
+        links: &Links,
+        rg16f_mask: u8,
+        vs_push: Option<u64>,
+        scratch: Option<(crate::Scratch, u64)>,
+    ) -> Result<(), Error> {
+        let original;
+        let b = if let Some(push) = vs_push {
+            original = primitive::original_push(b, push)?;
+            &original
+        } else {
+            b
+        };
+        linked_base(b, MRT_TLS, scratch)?;
         let descriptors = blends(
             colors,
             self.alpha_to_one && self.multisample && b[546] & 1 != 0,
@@ -1001,7 +1247,24 @@ impl RasterState {
         links: &Links,
     ) -> Result<(), Error> {
         let descriptor = self.single(b, sample_pattern(b) == 2, links)?;
-        self.apply_common(b, size, has_zs, links[0].is_some())?;
+        self.apply_common_opt(b, size, has_zs, links[0].is_some(), false)?;
+        for (i, v) in descriptor.into_iter().enumerate() {
+            word(b, BLENDS + 4 * i, v)
+        }
+        Ok(())
+    }
+
+    /// Variant of `apply_linked` for pre-validated packed draws that skips
+    /// repeating `validate_raster` and `validate_vertex_inputs`.
+    pub fn apply_linked_trusted(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        links: &Links,
+    ) -> Result<(), Error> {
+        let descriptor = self.single(b, sample_pattern(b) == 2, links)?;
+        self.apply_common_opt(b, size, has_zs, links[0].is_some(), true)?;
         for (i, v) in descriptor.into_iter().enumerate() {
             word(b, BLENDS + 4 * i, v)
         }
@@ -1009,8 +1272,8 @@ impl RasterState {
     }
 
     /// Repoint a cloned single-target draw record to its own FS RSD at
-    /// `dst_gpu + FS` and update only the fragment depth/blend/FPK words when
-    /// cloning across depth, blend, color_mask, or FPK state changes.
+    /// `dst_gpu + FS` and update only the fragment depth/stencil/blend/FPK words
+    /// when cloning across depth, stencil, blend, color_mask, or FPK state changes.
     #[allow(clippy::too_many_arguments)]
     pub fn reapply_cloned_fs(
         self,
@@ -1035,6 +1298,17 @@ impl RasterState {
             FS + 32,
             CLIP_DEPTH | 0xffff | ((test.compare as u32) << 24) | (u32::from(test.write) << 27),
         );
+        let mut stencil = 0u32;
+        if let Some(s) = self.stencil {
+            let back = self.stencil_back.unwrap_or(s);
+            stencil |= u32::from(s.write_mask) | (u32::from(back.write_mask) << 8) | (1 << 16);
+            word(b, FS + 40, s.descriptor());
+            word(b, FS + 44, back.descriptor());
+        } else {
+            word(b, FS + 40, 0);
+            word(b, FS + 44, 0);
+        }
+        word(b, FS + 36, stencil);
         let base_props = if discard {
             FIXED_FRAGMENT | COVERAGE | FORCE_LATE
         } else {
@@ -1082,6 +1356,12 @@ impl RasterState {
         cfg: FragmentConfig,
     ) -> Result<(), Error> {
         let mut expected = self.single(b, b[546] & 1 != 0, links)?;
+        if cfg.reads_tile && matches!(expected[2] & 3, 1 | 2) {
+            expected[0] |= 1;
+            if (expected[2] & 3) == 1 {
+                expected[2] = (expected[2] & !3) | 2;
+            }
+        }
         if cfg.fp16_blend && matches!(expected[2] & 3, 1 | 2) {
             expected[3] &= !(7 << 24);
         }
@@ -1100,8 +1380,21 @@ impl RasterState {
         has_zs: bool,
         shader: bool,
     ) -> Result<(), Error> {
-        self.validate_raster(size, has_zs)?;
-        self.validate_vertex_inputs()?;
+        self.apply_common_opt(b, size, has_zs, shader, false)
+    }
+
+    fn apply_common_opt(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        shader: bool,
+        trusted: bool,
+    ) -> Result<(), Error> {
+        if !trusted {
+            self.validate_raster(size, has_zs)?;
+            self.validate_vertex_inputs()?;
+        }
         let four = match sample_pattern(b) {
             0 => false,
             2 => true,
@@ -1152,5 +1445,197 @@ impl RasterState {
             late_fragment(b, false);
         }
         self.patch_primitive(b, size, four && self.multisample)
+    }
+}
+
+#[cfg(test)]
+mod trusted_tests {
+    use super::*;
+    use crate::triangle::{Addresses, HEAP_BYTES, SampleMode, Stages, Triangle};
+
+    #[test]
+    fn apply_linked_trusted_matches_apply_linked_bit_for_bit() {
+        let tri = Triangle {
+            size: [128, 96],
+            stride: 512,
+            points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+            color: [10, 20, 30, 255],
+            clear: [0; 4],
+        };
+        let addrs = Addresses {
+            geometry: 0x0200_0000,
+            fragment: 0x0300_0000,
+            code: 0x0400_0000,
+            heap: 0x0500_0000,
+            target: 0x0600_0000,
+        };
+        let code = [0u8; 256];
+        let vpush = [1u32, 2, 3, 4, 5, 6];
+        let fpush = [7u32, 8];
+        let mut a = [0u8; GEOMETRY_BYTES];
+        let mut b = [0u8; GEOMETRY_BYTES];
+        for dst in [&mut a, &mut b] {
+            tri.encode_linked_geometry_into(
+                dst,
+                addrs,
+                0x209,
+                Stages {
+                    code: &code,
+                    fragment_entry: 128,
+                    vertex_push: &vpush,
+                    fragment_push: &fpush,
+                    varying: true,
+                },
+                SampleMode::Single,
+                HEAP_BYTES,
+                true,
+            )
+            .unwrap();
+        }
+        let state = RasterState {
+            scissor: Some([8, 8, 64, 48]),
+            blend: BlendMode::SrcAlpha,
+            depth: Some(DepthTest {
+                compare: Compare::LessEqual,
+                write: true,
+            }),
+            ..Default::default()
+        };
+        state
+            .apply_linked(&mut a, [128, 96], true, &[None; 8])
+            .unwrap();
+        state
+            .apply_linked_trusted(&mut b, [128, 96], true, &[None; 8])
+            .unwrap();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn reapply_cloned_fs_with_stencil_matches_apply_linked_bit_for_bit() {
+        let tri = Triangle {
+            size: [128, 96],
+            stride: 512,
+            points: [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+            color: [10, 20, 30, 255],
+            clear: [0; 4],
+        };
+        let addrs = Addresses {
+            geometry: 0x0200_0000,
+            fragment: 0x0300_0000,
+            code: 0x0400_0000,
+            heap: 0x0500_0000,
+            target: 0x0600_0000,
+        };
+        let code = [0u8; 256];
+        let vpush = [1u32, 2, 3, 4, 5, 6];
+        let fpush = [7u32, 8];
+        let st_a = StencilTest {
+            compare: Compare::Equal,
+            reference: 1,
+            compare_mask: 0xff,
+            write_mask: 0x0f,
+            fail: StencilOp::Keep,
+            depth_fail: StencilOp::Keep,
+            pass: StencilOp::Replace,
+        };
+        let st_b = StencilTest {
+            compare: Compare::Always,
+            reference: 2,
+            compare_mask: 0x7f,
+            write_mask: 0xff,
+            fail: StencilOp::Zero,
+            depth_fail: StencilOp::IncrementWrap,
+            pass: StencilOp::Invert,
+        };
+        let states = [
+            RasterState {
+                blend: BlendMode::Replace,
+                depth: Some(DepthTest {
+                    compare: Compare::LessEqual,
+                    write: true,
+                }),
+                stencil: None,
+                ..Default::default()
+            },
+            RasterState {
+                blend: BlendMode::SrcAlpha,
+                depth: Some(DepthTest {
+                    compare: Compare::Less,
+                    write: false,
+                }),
+                stencil: Some(st_a),
+                ..Default::default()
+            },
+            RasterState {
+                blend: BlendMode::Replace,
+                color_mask: 0b0111,
+                depth: None,
+                stencil: Some(st_b),
+                ..Default::default()
+            },
+        ];
+        for src in states {
+            for dst in states {
+                let mut ref_buf = [0u8; GEOMETRY_BYTES];
+                let mut cloned = [0u8; GEOMETRY_BYTES];
+                for buf in [&mut ref_buf, &mut cloned] {
+                    tri.encode_linked_geometry_into(
+                        buf,
+                        addrs,
+                        0x209,
+                        Stages {
+                            code: &code,
+                            fragment_entry: 128,
+                            vertex_push: &vpush,
+                            fragment_push: &fpush,
+                            varying: true,
+                        },
+                        SampleMode::Single,
+                        HEAP_BYTES,
+                        true,
+                    )
+                    .unwrap();
+                }
+                let src_fpk = ForwardPixels::for_state(&src, false);
+                src.apply_linked_trusted(&mut cloned, [128, 96], true, &[None; 8])
+                    .unwrap();
+                src_fpk.apply_shader(&src, &mut cloned, false).unwrap();
+
+                let dst_fpk = ForwardPixels::for_state(&dst, false);
+                dst.apply_linked_trusted(&mut ref_buf, [128, 96], true, &[None; 8])
+                    .unwrap();
+                dst_fpk.apply_shader(&dst, &mut ref_buf, false).unwrap();
+                if dst_fpk != ForwardPixels::Disabled {
+                    let p = u32::from_le_bytes(ref_buf[FS + 16..FS + 20].try_into().unwrap());
+                    let patched = match dst_fpk {
+                        ForwardPixels::Replace | ForwardPixels::BeKilled
+                            if dst.depth.is_none() && dst.stencil.is_none() =>
+                        {
+                            (p & !(0xf << 21)) | (2 << 21) | (2 << 23)
+                        }
+                        _ => p,
+                    };
+                    if patched != p {
+                        word(&mut ref_buf, FS + 16, patched);
+                    }
+                    if matches!(dst.blend, BlendMode::Replace | BlendMode::SrcAlpha) {
+                        let ms = u32::from_le_bytes(ref_buf[FS + 32..FS + 36].try_into().unwrap());
+                        word(&mut ref_buf, FS + 32, ms | (3 << 22));
+                    }
+                }
+
+                dst.reapply_cloned_fs(
+                    &mut cloned,
+                    addrs.geometry,
+                    false,
+                    dst_fpk,
+                    false,
+                    FragmentConfig::default(),
+                )
+                .unwrap();
+                assert_eq!(cloned, ref_buf);
+                dst.validate_samples(&cloned, SampleMode::Single).unwrap();
+            }
+        }
     }
 }

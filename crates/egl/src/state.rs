@@ -285,9 +285,16 @@ impl Context {
     }
 
     pub(super) fn lose(&mut self) {
+        invalidate_fast_draw();
         self.lost = true;
         self.markers.settle(Err(CONTEXT_LOST));
         self.dependencies.clear();
+    }
+    #[inline]
+    pub(super) fn arm_fast_draw(&self) {
+        if let Some(shader) = &self.shader {
+            FAST_DRAW.set(Some((shader.table.is_current, shader.handle)));
+        }
     }
     // Unlike submit(), this path never drains compute or waits on an
     // imported dependency. Polling a raster generation is not a release
@@ -407,6 +414,25 @@ pub(super) fn draw_owner() -> Option<Weak<Mutex<Context>>> {
 }
 thread_local! {
     static CURRENT:RefCell<Option<Current>>=const{RefCell::new(None)};
+    static FAST_DRAW: std::cell::Cell<Option<(unsafe extern "C" fn(P) -> bool, P)>> =
+        const { std::cell::Cell::new(None) };
+}
+#[inline]
+pub(super) fn invalidate_fast_draw() {
+    FAST_DRAW.set(None);
+}
+#[inline(always)]
+pub(super) fn fast_draw_ready() -> bool {
+    if let Some((is_curr, handle)) = FAST_DRAW.get() {
+        // SAFETY: `FAST_DRAW` is armed only while `CURRENT` pins the context
+        // owning `handle` and resident `table`, and cleared on every context
+        // switch, unbind, loss, sync dependency, or indirect pending mark.
+        if unsafe { is_curr(handle) } {
+            return true;
+        }
+        FAST_DRAW.set(None);
+    }
+    false
 }
 fn busy<T>(target: &Arc<T>, ours: Option<&Arc<T>>) -> bool {
     Arc::strong_count(target) > 1 && !ours.is_some_and(|o| Arc::ptr_eq(o, target))
@@ -570,6 +596,10 @@ enum SubmitMode {
     AsyncFlush,
     Finish,
     AsyncSwap,
+    // Order a recorded user FBO pass before a dispatch. Its completion is
+    // not a precondition: every core dispatch that reads an image joins
+    // detached passes itself, and buffer producers carry their own fences.
+    Compute,
 }
 
 pub fn flush_current() -> Result<()> {
@@ -580,6 +610,9 @@ pub fn async_flush_current() -> Result<()> {
 }
 pub fn finish_current() -> Result<()> {
     submit(SubmitMode::Finish, false)
+}
+pub fn compute_current() -> Result<()> {
+    submit(SubmitMode::Compute, false)
 }
 fn swap_current() -> Result<()> {
     submit(SubmitMode::AsyncSwap, false)
@@ -601,6 +634,7 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
         let pending = (table.pending)();
         if indirect && pending {
             context.indirect_pending = true;
+            invalidate_fast_draw();
         }
         let fbo = frames(table);
         let fbo_bound = (fbo.bound)(false);
@@ -623,6 +657,29 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
                     context.markers.settle(Err(CONTEXT_LOST));
                 }
                 return result;
+            }
+        }
+        // Queue the last user FBO before waiting for earlier passes. A
+        // synchronous flush/finish still drains compute, all detached jobs
+        // and the framebuffer below. An unavailable handoff or a decline
+        // leaves the original synchronous path in charge of this pass.
+        if !cfg!(any(test, debug_assertions))
+            && matches!(
+                mode,
+                SubmitMode::Flush | SubmitMode::Finish | SubmitMode::Compute
+            )
+            && fbo_bound
+            && pending
+            && !indirect
+            && let Some(result) = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, 0)
+        {
+            result?;
+            // The switch admitted no markers, indirect state or imported
+            // dependencies, and left no recorded work on the bound FBO.
+            // A dispatch is submitted after the queued pass; it need not
+            // wait for that pass on the CPU.
+            if mode == SubmitMode::Compute {
+                return Ok(());
             }
         }
         let has_blocking_markers = context.markers.has_blocking();
@@ -671,6 +728,7 @@ fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
     })
 }
 pub fn unbind() {
+    invalidate_fast_draw();
     CURRENT.with_borrow_mut(|b| {
         if let Some(prev) = b.as_ref()
             && let Some(shader) = &lock(&prev.context).shader
@@ -774,6 +832,7 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
                     (shader.table.configure)(w, h, zs);
                 }
             }
+            invalidate_fast_draw();
             *prev = Some(Current {
                 display: handle as usize,
                 context: c.clone(),

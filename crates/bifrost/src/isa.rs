@@ -599,6 +599,21 @@ pub enum GraphicsOp {
         addr_lo: u8,
         hi_word: u8,
     },
+    /// A scalar spill or fill at an aligned byte offset in the current
+    /// invocation's TL segment. Only encoded by `schedule::general`.
+    ThreadLocal {
+        reg: u8,
+        offset: u16,
+        store: bool,
+    },
+    /// Load RGBA8 tilebuffer color (`LD_TILE.v4.f32`) for the current pixel into
+    /// `r[dst_base..dst_base+4]` using packed pixel word `pixel` and coverage `cov`.
+    /// Waits on slot 7 (`BIFROST_SLOT_ELDEST_COLOUR`). Only encoded by `general::encode`.
+    LoadTile {
+        dst_base: u8,
+        pixel: u8,
+        cov: u8,
+    },
     /// Multiply a sampled component in r0..3 by one FP32 push word.
     Tint {
         lane: u8,
@@ -708,6 +723,9 @@ pub enum GraphicsOp {
     /// r60, but assume r0..15 and the blend link register r48 are dead
     /// after the message. Rebuild each subsequent output independently.
     BlendTarget(u8),
+    /// Dual-source `BLEND` staging primary color in `r0..3` and secondary color in `r4..7`.
+    /// Only encoded by `general::encode`.
+    BlendTargetDual(u8),
     /// Sample unit 0 or 1 into a 2-register FP16 pair `r[dst_pair..dst_pair+2]`
     /// using normalized FP32 coordinates from `uv`. Only encoded by `general::encode`.
     Sample2DF16 {
@@ -721,6 +739,29 @@ pub enum GraphicsOp {
         dst: u8,
         src: u8,
         word: u8,
+    },
+    /// Packed `FMA.v2f16(src.<swz0>, FAU[word].h01, -0.0)` where `swz0` in `0..=3`
+    /// selects `(h00, h10, h01, h11)`.
+    FMulV2F16PushSwz {
+        dst: u8,
+        src: u8,
+        swz0: u8,
+        word: u8,
+    },
+    /// Packed `FMA.v2f16(src0.h01, FAU[word].h01, src2.<swz2>)` where `swz2` in `0..=3`
+    /// selects `(h00, h10, h01, h11)`.
+    FmaV2F16Push {
+        dst: u8,
+        src0: u8,
+        word: u8,
+        src2: u8,
+        swz2: u8,
+    },
+    /// Packed `FMA.v2f16(a, b, -0.0)` register multiply.
+    FMulV2F16 {
+        dst: u8,
+        a: u8,
+        b: u8,
     },
     /// Packed `FADD.v2f16(a, b)`.
     FAddV2F16 {
@@ -767,6 +808,7 @@ impl GraphicsOp {
             | Self::VaryingAddress(_) => 2,
             Self::TexelAddress => 2,
             Self::TexelLoad | Self::LoadUniform { .. } => 5,
+            Self::LoadTile { .. } => 10,
             Self::Interpolate
             | Self::InterpolateClip(_)
             | Self::InterpolateFlat(_)
@@ -780,7 +822,7 @@ impl GraphicsOp {
             Self::EmitDepthStencil | Self::EmitDepthOnly | Self::EmitDepth(_) => 12,
             Self::StoreVarying | Self::StoreVaryingN(_) | Self::StoreIdvsPosition => 6,
             Self::AlphaTest => 13,
-            Self::Blend | Self::BlendTarget(_) => 9,
+            Self::Blend | Self::BlendTarget(_) | Self::BlendTargetDual(_) => 9,
             _ => 0,
         }
     }
@@ -867,12 +909,16 @@ impl GraphicsOp {
             | Sample2DInto { .. }
             | Texc { .. }
             | LoadUniform { .. }
+            | ThreadLocal { .. }
+            | LoadTile { .. }
             | Sample2DF16 { .. }
             | FMulV2F16Push { .. }
+            | FMulV2F16 { .. }
             | FAddV2F16 { .. }
             | FmaV2F16Literals { .. }
             | AlphaTestF16 { .. }
             | BlendTargetF16(_)
+            | BlendTargetDual(_)
             | Label(_)
             | BranchIfZero { .. }
             | Jump { .. } => {
@@ -898,7 +944,7 @@ impl GraphicsOp {
             // Special varying zero, f32 vec2, center with clobber update.
             PointCoord => clause(34 << 25, FMA_NOP, 0x528a4, header | (8 << 18)),
             InterpolateFlat(slot) => {
-                if slot >= 3 {
+                if slot >= 6 {
                     return Err(Error::InvalidTarget);
                 }
                 // LD_VAR_FLAT_IMM has no offset operand. Function NONE
@@ -911,7 +957,7 @@ impl GraphicsOp {
                 )
             }
             InterpolateClip(slot) => {
-                if slot >= 3 {
+                if slot >= 6 {
                     return Err(Error::InvalidTarget);
                 }
                 clause(
@@ -1193,7 +1239,9 @@ impl GraphicsOp {
                     header | (60 << 18),
                 )
             }
-            EmitDepth(_) | StoreIdvsPosition => return Err(Error::InvalidJob),
+            EmitDepth(_) | StoreIdvsPosition | FMulV2F16PushSwz { .. } | FmaV2F16Push { .. } => {
+                return Err(Error::InvalidJob);
+            }
         })
     }
 }

@@ -1,5 +1,6 @@
 use super::*;
 mod outputs;
+mod xyuv;
 use crate::{
     BlendMode, SampledImage,
     submit::faults,
@@ -127,6 +128,8 @@ fn both_layouts_cover_exact_ranges_and_both_job_slots() {
         plan.bind_texture(i, item.texture.unwrap()).unwrap();
     }
     plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D24S8,
+        offset: 0,
         layout: crate::StorageLayout::Linear,
         mapping: mapping(8, 16384),
         stride: 256,
@@ -642,6 +645,14 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
             general_mesh: Some(gm_layout),
             general_inline: true,
         };
+        assert_eq!(block.primitive_count().unwrap(), m.triangles());
+        for width in [1, 2] {
+            let malformed = Block {
+                verts_per_prim: width,
+                ..block
+            };
+            assert!(malformed.primitive_count().is_err());
+        }
         end += block.bytes().unwrap();
         blocks.push(block);
         draws.push(
@@ -748,5 +759,516 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
             (s * 16) as u32,
             "draw 1 attr {s} offset mismatch"
         );
+    }
+}
+
+#[test]
+fn four_sample_lists_preserve_masks_and_require_the_last_color_and_depth_planes() {
+    let program = shader(true);
+    let tex = image(6);
+    let values = [1.; 20];
+    let mut ops = group(&program, &tex, &values, 4);
+    for (i, op) in ops.iter_mut().enumerate() {
+        let state = &mut item(op).state;
+        state.primitive_id = (i % 2) as u32;
+        state.sample_mask = if i < 2 { 0b1010 } else { 0b0101 };
+        state.depth = Some(crate::DepthTest {
+            compare: crate::Compare::Less,
+            write: i < 2,
+        });
+    }
+    let (draws, lists) = capture(INPUT.size, INPUT.stride, INPUT.clear, &ops, &[2, 2], true)
+        .unwrap()
+        .unwrap();
+    let heads: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&heads).unwrap();
+    plan.mode = SampleMode::Layered4;
+    plan.packed = Some(&lists);
+    plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D24S8,
+        mapping: mapping(7, 4 * 16384),
+        offset: 0,
+        stride: 256,
+        depth: 1.,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    });
+    for (i, d) in draws.iter().enumerate() {
+        plan.states[i] = d.state;
+        plan.bind_texture(i, d.texture.unwrap()).unwrap();
+    }
+    plan.link_blends().unwrap();
+    let image = plan.encode(VA, 0x809).unwrap();
+    let mut maps = [
+        mapping(1, 65536),
+        mapping(2, 4096),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 4 * 16384),
+    ];
+    let pins = check(&plan, &image, maps).unwrap();
+    assert!(pins[1].contains(&5) && pins[1].contains(&7));
+    let bytes = lists.validate(draws.len()).unwrap();
+    let mut buf = vec![0u8; bytes];
+    let mut fs = [0; g31_bifrost::MAX_CLEAR_BYTES];
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut fs,
+        VA,
+        0x809,
+        &[None, None],
+        &lists,
+        bytes,
+        false,
+    )
+    .unwrap();
+    for (i, state) in plan.states.iter().enumerate() {
+        let start = i * GEOMETRY_BYTES;
+        let d = &buf[start..start + GEOMETRY_BYTES];
+        state
+            .validate_samples(d.try_into().unwrap(), SampleMode::Layered4)
+            .unwrap();
+        assert_eq!(&d[544..552], &image.draws[i][544..552]);
+    }
+    assert_eq!(
+        &fs[..plan.fragment_bytes()],
+        &image.fragment[..plan.fragment_bytes()]
+    );
+    maps[4].size -= 1;
+    assert!(check(&plan, &image, maps).is_err());
+    maps[4].size += 1;
+    plan.depth.as_mut().unwrap().mapping.size -= 1;
+    assert!(check(&plan, &image, maps).is_err());
+
+    plan.depth.as_mut().unwrap().mapping.size += 1;
+    maps[4].size = 16384;
+    plan.mode = SampleMode::Resolve4;
+    let with_store = plan.encode(VA, 0x809).unwrap();
+    assert!(check(&plan, &with_store, maps).is_err());
+    plan.store_zs = false;
+    let tile = plan.encode(VA, 0x809).unwrap();
+    let pins = check(&plan, &tile, maps).unwrap();
+    assert!(pins[1].contains(&5) && pins[1].contains(&6));
+    assert!(!pins[1].contains(&7));
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut fs,
+        VA,
+        0x809,
+        &[None, None],
+        &lists,
+        bytes,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        &fs[..plan.fragment_bytes()],
+        &tile.fragment[..plan.fragment_bytes()]
+    );
+    assert_eq!(ptr(&fs, 40) & 63, 1);
+    assert_eq!(ptr(&fs, 224), VA.target);
+    for (i, state) in plan.states.iter().enumerate() {
+        let at = i * GEOMETRY_BYTES;
+        state
+            .validate_samples(
+                buf[at..at + GEOMETRY_BYTES].try_into().unwrap(),
+                SampleMode::Resolve4,
+            )
+            .unwrap();
+    }
+}
+
+#[test]
+fn packed_d16_depth_tests_write_one_plane_in_both_encoders() {
+    let first = shader(true);
+    let second = shader(false);
+    let texture = image(6);
+    let mut ops = group(&first, &texture, &[1.; 20], 2);
+    ops.extend(group(&second, &texture, &[1.; 20], 2));
+    for (i, op) in ops.iter_mut().enumerate() {
+        let state = &mut item(op).state;
+        state.primitive_id = (i % 2) as u32;
+        state.depth = Some(crate::DepthTest {
+            compare: crate::Compare::Less,
+            write: i < 2,
+        });
+        state.color_mask = 0;
+    }
+    let (draws, lists) = capture(INPUT.size, INPUT.stride, INPUT.clear, &ops, &[2, 2], true)
+        .unwrap()
+        .unwrap();
+    let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.packed = Some(&lists);
+    plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D16,
+        mapping: mapping(7, 128 + 8192),
+        offset: 128,
+        stride: 128,
+        depth: 0.75,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    });
+    for (i, d) in draws.iter().enumerate() {
+        plan.states[i] = d.state;
+        plan.bind_texture(i, d.texture.unwrap()).unwrap();
+    }
+    plan.link_blends().unwrap();
+    let packet = plan.encode(VA, 0x809).unwrap();
+    let maps = [
+        mapping(1, 65536),
+        mapping(2, 4096),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 16384),
+    ];
+    let pins = check(&plan, &packet, maps).unwrap();
+    assert!(pins[1].contains(&7));
+    let bytes = lists.validate(draws.len()).unwrap();
+    let mut buf = vec![0u8; bytes];
+    let mut fs = [0; g31_bifrost::MAX_CLEAR_BYTES];
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut fs,
+        VA,
+        0x809,
+        &[None, None],
+        &lists,
+        bytes,
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        &fs[..plan.fragment_bytes()],
+        &packet.fragment[..plan.fragment_bytes()]
+    );
+    assert_eq!(ptr(&fs, 208), mapping(7, 0).gpu_va + 128);
+    assert_eq!(ptr(&fs, 216), (8192 << 32) | 128);
+    plan.store_zs = false;
+    assert!(plan.encode(VA, 0x809).is_err());
+    plan.store_zs = true;
+    plan.depth.as_mut().unwrap().mapping.size -= 1;
+    assert!(check(&plan, &packet, maps).is_err());
+}
+
+// Draws after the first clone a template and copy only selected record
+// ranges. Direct client meshes need their attribute buffer table at
+// VARYING_DATA in every encoded record, not only in the cold one.
+#[test]
+fn direct_client_meshes_keep_buffer_tables_in_cloned_records() {
+    let words = |b: &[u8]| {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.vert.spv"
+    ));
+    let fs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.frag.spv"
+    ));
+    let shader = g31_compiler::graphics::link_spirv_general(&vs, "main", &fs, "main")
+        .unwrap()
+        .program;
+    let inputs = Inputs::for_program(&shader).unwrap();
+    let n = shader.general_attributes().len();
+    assert!((1..=8).contains(&n));
+    let device = faults::fixture();
+    let bo = Buffer::batch_fixture(&device, 9, crate::MemoryKind::Data, 1 << 16);
+    let mut first = [[[0.0f32; 4]; 3]; 8];
+    first[0] = INPUT.points.map(|[x, y]| [x, y, 0., 1.]);
+    // Two client streams: odd attributes come from a second buffer at an
+    // offset that is not 64-byte aligned.
+    let buffers = [
+        DirectBuf {
+            offset: 0x104,
+            stride: 32,
+            bytes: 99 * 32 + 16,
+        },
+        DirectBuf {
+            offset: 0x2008,
+            stride: 16,
+            bytes: 99 * 16 + 16,
+        },
+    ];
+    let attrs: Vec<_> = (0..n)
+        .map(|s| RawAttrSpec {
+            fmt: RawAttrFmt::F32_4,
+            buf_idx: (s % 2) as u8,
+            offset: 0,
+            stride: 0,
+        })
+        .collect();
+    let used = if n > 1 { 2 } else { 1 };
+    let mesh = |indices| {
+        std::sync::Arc::new(
+            GeneralMesh::new_direct(
+                &device,
+                &bo,
+                &buffers[..used],
+                &attrs,
+                100,
+                0x8002,
+                indices,
+                first,
+            )
+            .unwrap(),
+        )
+    };
+    let meshes = [mesh(6), mesh(9), mesh(12)];
+    assert!(meshes.iter().all(|m| m.is_direct() && !m.is_inline()));
+    let uniforms = vec![0.; shader.uniform_words()];
+    let state = RasterState::default();
+    let mut end = GEOMETRY_BYTES * meshes.len();
+    let mut blocks = Vec::new();
+    let mut draws = Vec::new();
+    for m in &meshes {
+        let block = Block {
+            start: end,
+            source: 0,
+            inputs,
+            vertices: m.triangles() * 3,
+            verts_per_prim: 3,
+            native: None,
+            general_mesh: Some(m.draw_layout(inputs).unwrap()),
+            general_inline: false,
+        };
+        end += block.bytes().unwrap();
+        blocks.push(block);
+        draws.push(
+            general::GeneralDraw {
+                mesh: m,
+                program: &shader,
+                uniforms: &uniforms,
+                texture: None,
+                state: &state,
+            }
+            .head(INPUT.size, INPUT.stride),
+        );
+    }
+    let lists = Lists {
+        trace: false,
+        scissored: false,
+        blocks,
+        data: vec![],
+        shared: None,
+        external_meshes: meshes.iter().cloned().map(Some).collect(),
+        inline_meshes: vec![],
+    };
+    let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.states = draws.iter().map(|d| d.state).collect();
+    plan.packed = Some(&lists);
+    plan.link_blends().unwrap();
+    plan.materialize_code().unwrap();
+    let aux = plan.aux_bytes(end);
+    let mut buf = vec![0; end + aux];
+    let mut frame = [0; g31_bifrost::MAX_CLEAR_BYTES];
+    let slices: Vec<_> = meshes
+        .iter()
+        .map(|m| Some(m.gpu_slice(&device).unwrap()))
+        .collect();
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut frame,
+        VA,
+        0x809,
+        &slices,
+        &lists,
+        end,
+        aux > 0,
+    )
+    .unwrap();
+    let word = |at: usize| u32::from_le_bytes(buf[at..at + 4].try_into().unwrap());
+    let base = bo.gpu_va();
+    for (i, m) in meshes.iter().enumerate() {
+        let at = i * GEOMETRY_BYTES;
+        // IDVS moves the vertex draw descriptor from 64 to 256.
+        let table = [at + 128, at + 320]
+            .into_iter()
+            .map(|p| ptr(&buf, p))
+            .find(|&p| p == VA.geometry + (at + g31_bifrost::triangle::VARYING_DATA) as u64)
+            .unwrap_or_else(|| panic!("draw {i} attribute buffer pointer"));
+        let table = (table - VA.geometry) as usize;
+        assert_eq!(ptr(&buf, table), (base + 0x100) | 1, "draw {i} buffer 0");
+        assert_eq!((word(table + 8), word(table + 12)), (32, 99 * 32 + 16 + 4));
+        if used == 2 {
+            assert_eq!(
+                ptr(&buf, table + 16),
+                (base + 0x2000) | 1,
+                "draw {i} buffer 1"
+            );
+            assert_eq!((word(table + 24), word(table + 28)), (16, 99 * 16 + 16 + 8));
+        }
+        assert_eq!(buf[table + 16 * used..table + 16 * used + 16], [0; 16]);
+        let indices = m.indices_len();
+        assert!(
+            [at + 248, at + 56]
+                .into_iter()
+                .any(|p| ptr(&buf, p) == base + 0x8002 && word(p - 4) == indices as u32 - 1),
+            "draw {i} client index pointer"
+        );
+    }
+}
+
+#[test]
+fn d16_vulkan_general_mesh_reuses_the_shader_with_independent_depth_state() {
+    let words = |b: &[u8]| {
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .collect::<Vec<_>>()
+    };
+    let vs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.vert.spv"
+    ));
+    let fs = words(include_bytes!(
+        "../../../../../compiler/tests/shaders/vulkan.frag.spv"
+    ));
+    let shader = g31_compiler::graphics::link_spirv_general(&vs, "main", &fs, "main")
+        .unwrap()
+        .program;
+    assert!(shader.is_general());
+    let inputs = Inputs::for_program(&shader).unwrap();
+    let mut first = [[[0.0f32; 4]; 3]; 8];
+    first[0] = INPUT.points.map(|[x, y]| [x, y, 0., 1.]);
+    let (_, _, bytes) = GeneralMesh::staged_layout(3, 0, 1).unwrap();
+    let mut payload = vec![0; bytes];
+    for (dst, val) in payload
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(first[0].into_iter().flatten())
+    {
+        dst.copy_from_slice(&val.to_le_bytes());
+    }
+    let mesh = std::sync::Arc::new(GeneralMesh::new(3, 1, 0, payload, first, true).unwrap());
+    let uniforms = vec![0.; shader.uniform_words()];
+    let states = [true, false, false].map(|write| RasterState {
+        depth: Some(crate::DepthTest {
+            compare: crate::Compare::Less,
+            write,
+        }),
+        color_mask: 0,
+        ..Default::default()
+    });
+    // Build the inline GeneralMesh blocks that the fast Vulkan packer emits.
+    // Unit builds otherwise select the strict streamed path at admission.
+    let mut end = GEOMETRY_BYTES * states.len();
+    let mut blocks = Vec::new();
+    let mut draws = Vec::new();
+    for state in &states {
+        let block = Block {
+            start: end,
+            source: 0,
+            inputs,
+            vertices: 3,
+            verts_per_prim: 3,
+            native: None,
+            general_mesh: Some(mesh.draw_layout(inputs).unwrap()),
+            general_inline: true,
+        };
+        end += block.bytes().unwrap();
+        blocks.push(block);
+        draws.push(
+            general::GeneralDraw {
+                mesh: &mesh,
+                program: &shader,
+                uniforms: &uniforms,
+                texture: None,
+                state,
+            }
+            .head(INPUT.size, INPUT.stride),
+        );
+    }
+    let lists = Lists {
+        trace: false,
+        scissored: false,
+        blocks,
+        data: vec![],
+        shared: None,
+        external_meshes: vec![],
+        inline_meshes: vec![Some(mesh.clone()); states.len()],
+    };
+    let commands: Vec<_> = draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.states = draws.iter().map(|d| d.state).collect();
+    plan.packed = Some(&lists);
+    plan.depth = Some(DepthInfo {
+        format: crate::DepthFormat::D16,
+        mapping: mapping(7, 8192),
+        offset: 0,
+        stride: 128,
+        depth: 1.,
+        stencil: 0,
+        layout: crate::StorageLayout::Linear,
+    });
+    plan.link_blends().unwrap();
+    plan.materialize_code().unwrap();
+    let aux = plan.aux_bytes(end);
+    let mut buf = vec![0; end + aux];
+    let mut frame = [0; g31_bifrost::MAX_CLEAR_BYTES];
+    plan.encode_packed_into_slice(
+        &mut buf,
+        &mut frame,
+        VA,
+        0x809,
+        &[None, None, None],
+        &lists,
+        end,
+        aux > 0,
+    )
+    .unwrap();
+    assert_eq!(ptr(&frame, 208), mapping(7, 0).gpu_va);
+    assert_eq!(ptr(&frame, 216), (8192 << 32) | 128);
+    for (i, state) in states.iter().enumerate() {
+        let at = i * GEOMETRY_BYTES;
+        let rsd = (ptr(&buf, at + 376) - VA.geometry) as usize;
+        let word = u32::from_le_bytes(buf[rsd + 32..rsd + 36].try_into().unwrap());
+        assert_eq!(word >> 27 & 1, u32::from(state.depth.unwrap().write));
+        assert_eq!(word >> 24 & 7, crate::Compare::Less as u32);
+    }
+}
+
+#[test]
+fn primitive_budget_counts_point_line_and_triangle_vertices_by_width() {
+    let block = |vertices, verts_per_prim| Block {
+        start: GEOMETRY_BYTES,
+        source: 0,
+        inputs: Inputs::Position,
+        vertices,
+        verts_per_prim,
+        native: None,
+        general_mesh: None,
+        general_inline: false,
+    };
+    for width in [1u8, 2, 3] {
+        for n in [1, 2, 3, 6, 7, 8, 9, 29, 1024] {
+            let b = block(n * usize::from(width), width);
+            assert_eq!(b.primitive_count().unwrap(), n);
+            assert_eq!(b.heap_load(false), (false, n));
+            let load = [(true, 1025 - n), b.heap_load(false)];
+            assert_eq!(heap_bytes(load.into_iter()).unwrap(), 2 * HEAP_BYTES);
+            assert!(
+                heap_bytes(
+                    [(true, MAX_MESH_PASS_TRIANGLES + 1 - n), b.heap_load(false)].into_iter()
+                )
+                .is_err()
+            );
+        }
+        assert_eq!(
+            block(1025 * usize::from(width), width).heap_load(false),
+            (false, 0)
+        );
+    }
+    for (vertices, width) in [(0, 1), (4, 0), (4, 3), (7, 2), (16, 4)] {
+        let b = block(vertices, width);
+        assert!(b.primitive_count().is_err());
+        assert_eq!(b.heap_load(false), (false, 0));
     }
 }

@@ -52,7 +52,7 @@ pub(in crate::triangle) struct Identity {
     kind: Kind,
     slots: usize,
     colors: [Option<Plane>; 8],
-    depth: Option<(u64, u32)>,
+    depth: Option<(u64, u32, u32, crate::DepthFormat)>,
     restore: bool,
     len: usize,
 }
@@ -82,7 +82,7 @@ impl Identity {
                     rg16f: c.rg16f,
                 })
             }),
-            depth: depth.map(|z| (z.buffer.generation(), z.stride)),
+            depth: depth.map(|z| (z.buffer.generation(), z.stride, z.offset, z.format)),
             restore,
             len,
         }
@@ -217,7 +217,7 @@ impl Pass {
             let done = match previous.as_ref() {
                 None => submit(load, batch, restore, inputs)?,
                 Some(fence) => {
-                    // Backpressure at a complete color + D24S8 boundary.
+                    // Backpressure at a complete color + depth boundary.
                     // Even after the wait, explicitly order the next copy
                     // after the preceding JS0 writer on the DRM timeline.
                     wait(fence)?;
@@ -276,6 +276,18 @@ impl Target<'_> {
         let offset = attachment_offset(self.offset)?;
         if self.mode == SampleMode::Single {
             self.dst.validate(self.device, offset)?;
+            if let Some(z) = self.depth.filter(|z| z.format == crate::DepthFormat::D16) {
+                super::d16::validate(self.device, z, self.dst.size, self.mode)?;
+                if z.buffer.shares_image(self.dst.buffer)
+                    || z.buffer.handle() == self.dst.buffer.handle()
+                    || ops.iter().any(|op| match op {
+                        RenderOp::Draw(draw) => !super::d16::valid_draw(draw),
+                        RenderOp::Clear(clear) => clear.stencil.is_some(),
+                    })
+                {
+                    return Err(invalid("invalid streamed D16 depth or stencil operation"));
+                }
+            }
         } else {
             super::msaa::validate(self.device, self.dst, offset, load, ops, self.depth)?;
         }
@@ -301,6 +313,7 @@ impl Target<'_> {
                 restore,
                 deps,
                 None,
+                self.owned_writes,
             )
         } else if restore {
             let zs = self
@@ -412,7 +425,7 @@ impl Target<'_> {
     }
 }
 impl Device {
-    /// Submit in original order, keeping the previous color and D24S8
+    /// Submit in original order, keeping the previous color and depth
     /// results across batch boundaries. Only the last batch remains
     /// asynchronous. The input fences are dependencies of the first batch.
     ///
@@ -465,7 +478,7 @@ impl Device {
     /// Render into four consecutive linear color and optional D24S8 planes.
     /// One plane occupies stride × height bytes. Keep and restore preserve
     /// the four individual samples. From/FromAt seed all samples from one
-    /// single-sample image. Depth storage starts at offset zero.
+    /// single-sample image. Both attachments can have aligned offsets.
     ///
     /// As with render_pass_streamed, retain exclusive access to the outputs
     /// through the final fence. A partial submission cannot be replayed.
@@ -483,6 +496,24 @@ impl Device {
         restore: bool,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.render_pass_streamed_msaa4_chained(dst, offset, load, ops, depth, restore, inputs, &[])
+    }
+
+    /// As for `render_pass_streamed_msaa4`, with render-to-texture leases
+    /// held through retirement. Wait before the first job, since a LOAD may
+    /// read a previous writer from a JS1 snapshot before the fragment job.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_pass_streamed_msaa4_chained(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u64,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        restore: bool,
+        inputs: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
         Target {
             device: self,
             dst,
@@ -491,7 +522,7 @@ impl Device {
             restore,
             mode: SampleMode::Layered4,
             fs_waits: &[],
-            owned_writes: &[],
+            owned_writes,
         }
         .run(load, ops, inputs)
     }

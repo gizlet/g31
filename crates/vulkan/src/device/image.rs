@@ -1,7 +1,7 @@
 //! Linear transfer images use the same BO allocations as buffers. Row pitch
 //! and binding alignment are explicit. A subresource offset is relative to
 //! the start of the image, never the start of its DeviceMemory.
-//! Optimal color attachments are opaque to the application. Each 4x
+//! Optimal color and depth attachments are opaque to the application. Each 4x
 //! image reserves four full, independently padded G31 sample planes.
 //! Single-sample optimal images are stored in mip order with a 64-byte
 //! pitch per block row, including at least one block in the final levels.
@@ -28,7 +28,9 @@ const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
 mod format;
 pub(super) use format::Block;
-pub(crate) use format::{formats, formats_vk, properties, properties_vk, sampled, sampled_vk};
+pub(crate) use format::{
+    ImageCaps, formats, formats_vk, properties, properties_vk, sampled, sampled_vk,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Level {
@@ -81,7 +83,10 @@ pub(crate) struct Binding {
     pub(super) view_format: Option<F>,
     pub(crate) uid: u64,
     pub(crate) generation: AtomicU64,
+    blit_destination: AtomicBool,
     pub(crate) array_layers: u32,
+    /// Some(1) remains a 3D image and cannot acquire a 2D view.
+    pub(crate) volume_depth: Option<u32>,
     pub(crate) layer_stride: u64,
     pub(crate) cube_compatible: bool,
     pub(crate) vk_fast: bool,
@@ -89,6 +94,25 @@ pub(crate) struct Binding {
     pub(crate) total_bytes: u64,
 }
 impl Binding {
+    /// Mark actual GPU writes at execution, after the submission callback
+    /// succeeded. TRANSFER_DST also covers one-time buffer uploads which
+    /// benefit from the static tiled texture cache. Keep these distinct.
+    pub(super) fn blit_submitted(&self) {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.blit_destination.store(true, Ordering::Release);
+    }
+
+    /// Let the core sample compatible live planes and include their reservation
+    /// in both the fragment wait set and the resulting fence. It still checks
+    /// view type, format, offset and mip/layer counts before using this path.
+    pub(super) fn sample_in_place(&self) -> bool {
+        self.usage.intersects(
+            Usage::STORAGE
+                | Usage::COLOR_ATTACHMENT
+                | Usage::DEPTH_STENCIL_ATTACHMENT
+                | Usage::INPUT_ATTACHMENT,
+        ) || self.blit_destination.load(Ordering::Acquire)
+    }
     pub(crate) fn live(&self) -> bool {
         self.live.load(Ordering::Acquire) && self.backing.memory.live()
     }
@@ -135,6 +159,7 @@ pub(super) struct Image {
     bytes: u64,
     mip_levels: u32,
     array_layers: u32,
+    volume_depth: Option<u32>,
     layer_stride: u64,
     cube_compatible: bool,
     vk_fast: bool,
@@ -173,6 +198,7 @@ impl Image {
             stride: u64::from(stride),
             mip_levels: 1,
             array_layers: 1,
+            volume_depth: None,
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: false,
@@ -189,7 +215,9 @@ impl Image {
             view_format: image.view_format,
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
+            blit_destination: AtomicBool::new(false),
             array_layers: 1,
+            volume_depth: None,
             layer_stride: 0,
             cube_compatible: false,
             vk_fast: false,
@@ -276,7 +304,9 @@ impl Image {
             view_format: self.view_format,
             uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
             generation: AtomicU64::new(0),
+            blit_destination: AtomicBool::new(false),
             array_layers: self.array_layers,
+            volume_depth: self.volume_depth,
             layer_stride: self.layer_stride,
             cube_compatible: self.cube_compatible,
             vk_fast: self.vk_fast,
@@ -383,6 +413,9 @@ impl Image {
         {
             return Err(BAD_FORMAT);
         }
+        if info.usage.contains(Usage::INPUT_ATTACHMENT) && !d.input_attachments {
+            return Err(BAD_FORMAT);
+        }
         let limits = if vk_fast {
             properties_vk(
                 info.format,
@@ -391,6 +424,12 @@ impl Image {
                 info.usage,
                 info.flags,
                 d.max_buffer_size,
+                ImageCaps {
+                    volume: d.volume_support(),
+                    d16: d.d16_support(),
+                    vector: d.vector_ops().is_some(),
+                    msaa: d.msaa_support(),
+                },
             )?
         } else {
             properties(
@@ -411,7 +450,7 @@ impl Image {
         if !limits.sample_counts.contains(info.samples)
             || info.mip_levels > limits.max_mip_levels
             || info.array_layers > limits.max_array_layers
-            || depth != 1
+            || !(1..=limits.max_extent.depth).contains(&depth)
             || !(1..=limits.max_extent.width).contains(&width)
             || !(1..=limits.max_extent.height).contains(&height)
             || (cube_compatible && (width != height || info.array_layers < 6))
@@ -429,14 +468,17 @@ impl Image {
         let base = Level::new([width, height], 0, block, info.samples);
         let last = (1..info.mip_levels).fold(base, |level, _| level.next(block));
         let single_layer = last.offset + last.bytes;
-        let layer_stride = if info.array_layers > 1 {
+        let volume_depth = (info.image_type == vk::ImageType::TYPE_3D).then_some(depth);
+        let layer_stride = if info.array_layers > 1 || volume_depth.is_some() {
             single_layer
         } else {
             0
         };
         let mut bytes = single_layer
-            .checked_mul(u64::from(info.array_layers))
+            .checked_mul(u64::from(volume_depth.unwrap_or(info.array_layers)))
             .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+        // The native AFBC layout below uses four bytes per pixel. Z16 stays
+        // linear in its BO, including optimal images with attachment usage.
         let mut afbc = false;
         if vk_fast
             && info.tiling == vk::ImageTiling::OPTIMAL
@@ -475,6 +517,7 @@ impl Image {
             stride: base.stride,
             mip_levels: info.mip_levels,
             array_layers: info.array_layers,
+            volume_depth,
             layer_stride,
             cube_compatible,
             vk_fast,

@@ -57,6 +57,11 @@ impl Default for Shape {
     }
 }
 impl Shape {
+    #[inline]
+    pub(super) fn set_triangles(&mut self) {
+        self.class = Primitive::Triangles;
+        self.use_array = false;
+    }
     pub(super) fn restore_enable(&mut self, saved: Self) {
         self.program = saved.program;
         self.fill_offset = saved.fill_offset;
@@ -94,19 +99,20 @@ impl Shape {
 }
 impl State {
     pub(in crate::gl) fn for_primitive(
-        mut self,
+        &self,
         client: Client,
         class: u32,
         writes_size: bool,
     ) -> Result<Self> {
-        self.shape.class = match class {
+        let mut s = self.clone();
+        s.shape.class = match class {
             0 => Primitive::Points,
             1 => Primitive::Lines,
             4 => Primitive::Triangles,
             _ => return Err(INVALID_ENUM),
         };
-        self.shape.use_array = writes_size && (client == Client::Es || self.shape.program);
-        Ok(self)
+        s.shape.use_array = writes_size && (client == Client::Es || s.shape.program);
+        Ok(s)
     }
     pub(in crate::gl) fn polygon_mode(&self) -> bool {
         self.shape.modes != [FILL; 2]

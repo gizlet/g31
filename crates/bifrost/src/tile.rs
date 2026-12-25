@@ -1,6 +1,6 @@
 //! G31 v7 tile and sample layout. These calculations concern tile memory
 //! only; they do not establish support for any particular API format.
-use crate::{Error, word};
+use crate::Error;
 
 pub const MAX_COLORS: usize = 8;
 pub const TILE_PLANE_BYTES: u32 = 8192;
@@ -39,7 +39,7 @@ impl Samples {
         }
     }
 
-    fn positions(self) -> &'static [(u32, u32)] {
+    const fn positions(self) -> &'static [(u32, u32)] {
         // Standard locations in 1/16 px units, measured from the corner.
         match self {
             Self::One => &[(8, 8)],
@@ -74,6 +74,28 @@ impl Samples {
             ],
         }
     }
+
+    const fn build_locations(positions: &[(u32, u32)]) -> [u8; 256] {
+        let mut lut = [0u8; 256];
+        let mut i = 0;
+        while i < positions.len() {
+            let (x, y) = positions[i];
+            let v = ((x << 4) | (y << 20)).to_le_bytes();
+            let off = i * 4;
+            lut[off] = v[0];
+            lut[off + 1] = v[1];
+            lut[off + 2] = v[2];
+            lut[off + 3] = v[3];
+            i += 1;
+        }
+        let c = 0x0080_0080u32.to_le_bytes();
+        lut[128] = c[0];
+        lut[129] = c[1];
+        lut[130] = c[2];
+        lut[131] = c[3];
+        lut
+    }
+
     /// Physical sample location in the pixel, measured from the storage
     /// origin. A top-down window system must invert Y for GL queries.
     pub fn position(self, index: u32) -> Option<[f32; 2]> {
@@ -81,16 +103,26 @@ impl Samples {
             .get(index as usize)
             .map(|&(x, y)| [x as f32 / 16., y as f32 / 16.])
     }
+
+    /// Precomputed 8.8 fixed-point sample location table.
+    pub const fn locations_ref(self) -> &'static [u8; 256] {
+        const ONE: [u8; 256] = Samples::build_locations(Samples::One.positions());
+        const FOUR: [u8; 256] = Samples::build_locations(Samples::Four.positions());
+        const EIGHT: [u8; 256] = Samples::build_locations(Samples::Eight.positions());
+        const SIXTEEN: [u8; 256] = Samples::build_locations(Samples::Sixteen.positions());
+        match self {
+            Self::One => &ONE,
+            Self::Four => &FOUR,
+            Self::Eight => &EIGHT,
+            Self::Sixteen => &SIXTEEN,
+        }
+    }
+
     /// 8.8 fixed-point coordinates in pixel space. Index 32 stores the
     /// origin used for centroid/offset calculations. The same table can
     /// be bound by a shader implementing gl_SamplePosition.
     pub fn locations(self) -> [u8; 256] {
-        let mut lut = [0; 256];
-        for (i, &(x, y)) in self.positions().iter().enumerate() {
-            word(&mut lut, i * 4, (x << 4) | (y << 20));
-        }
-        word(&mut lut, 128, 0x0080_0080);
-        lut
+        *self.locations_ref()
     }
 }
 
@@ -163,5 +195,28 @@ impl TileLayout {
             | (self.width * self.height).ilog2() << 9
             | (rt_count - 1) << 19
             | (self.color_bytes / 1024) << 24
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn const_locations_ref_matches_sample_positions() {
+        for samples in [
+            Samples::One,
+            Samples::Four,
+            Samples::Eight,
+            Samples::Sixteen,
+        ] {
+            let mut expected = [0u8; 256];
+            for (i, &(x, y)) in samples.positions().iter().enumerate() {
+                crate::word(&mut expected, i * 4, (x << 4) | (y << 20));
+            }
+            crate::word(&mut expected, 128, 0x0080_0080);
+            assert_eq!(samples.locations_ref(), &expected);
+            assert_eq!(samples.locations(), expected);
+        }
     }
 }

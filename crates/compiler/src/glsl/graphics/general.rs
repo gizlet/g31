@@ -15,22 +15,30 @@ use g31_bifrost::isa::{Bitwise, DiscardComparison, FloatCmp};
 pub(super) const MAX_GENERAL_NODES: usize = 16384;
 
 /// Disjoint Fragment/Vertex `Expr::Input` slot ranges in `Profile::General`.
-pub(super) const GENERAL_VARYING_BASE: u8 = 72; // 72..92 (5 varyings * 4 lanes, packed into <=3 hw slots)
-pub(super) const GENERAL_LOOKUP_BASE: u8 = 92; // 92..156 (16 lookups * 4 lanes)
-pub(super) const MAX_GENERAL_LOOKUPS: usize = 16;
+// Fragment inputs begin immediately after push uniforms. Vertex attributes
+// live in a distinct stage and do not consume fragment lookup slots.
+pub(super) const GENERAL_VARYING_BASE: u8 = 4 + MAX_GENERAL_FS_PUSH_WORDS as u8;
+pub(super) const GENERAL_LOOKUP_BASE: u8 = GENERAL_VARYING_BASE + MAX_GENERAL_FS_VARYINGS as u8 * 4;
+pub(super) const MAX_GENERAL_LOOKUPS: usize = 22;
 pub(super) const GENERAL_LOOKUP_END: u8 = GENERAL_LOOKUP_BASE + (MAX_GENERAL_LOOKUPS as u8) * 4;
 pub(super) const GENERAL_FRAG_COORD_X: u8 = GENERAL_LOOKUP_END;
 pub(super) const GENERAL_FRAG_COORD_Y: u8 = GENERAL_LOOKUP_END + 1;
 pub(super) const GENERAL_VERTEX_ID: u8 = GENERAL_LOOKUP_END + 2;
 pub(super) const GENERAL_INSTANCE_ID: u8 = GENERAL_LOOKUP_END + 3;
+pub(super) const GENERAL_TILE_BASE: u8 = GENERAL_LOOKUP_END + 4;
 pub(super) const MAX_GENERAL_LOOPS: usize = 3;
 pub(super) const MAX_LOOP_LANES: usize = 12;
-pub(super) const GENERAL_LOOP_VAR_BASE: u8 = 160; // 160..196 (3 loops * 12 lanes)
+pub(super) const GENERAL_LOOP_VAR_BASE: u8 = GENERAL_TILE_BASE + 4;
 pub(super) const GENERAL_LOOP_OUT_BASE: u8 =
-    GENERAL_LOOP_VAR_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8; // 196..232
+    GENERAL_LOOP_VAR_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8;
+// Speculative parsing is non-nested. The final loop's outputs do not
+// exist until all its temporary phis have been remapped to permanent
+// inputs or original SSA nodes. Reuse those slots during parsing only.
 const GENERAL_LOOP_TMP_BASE: u8 =
-    GENERAL_LOOP_OUT_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8; // 232..256
+    GENERAL_LOOP_OUT_BASE + ((MAX_GENERAL_LOOPS - 1) * MAX_LOOP_LANES) as u8;
 const MAX_LOOP_TMP_LANES: usize = 256usize - GENERAL_LOOP_TMP_BASE as usize;
+const _: () =
+    assert!(MAX_LOOP_TMP_LANES >= MAX_LOOP_LANES && MAX_GENERAL_LOOKUPS <= u32::BITS as usize);
 
 #[derive(Clone, Debug)]
 pub(super) struct GeneralLoop {
@@ -143,7 +151,23 @@ enum CallLValue {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    let (p, language) = preamble(stage, source, true)?;
+    compile_tokens(stage, lex(source)?, 1024)
+}
+
+/// The SPIR-V translator names individual SSA values and snapshots loads.
+/// Keep public source and macro budgets unchanged while admitting this
+/// larger internal representation under the same general SSA node bound.
+pub(super) fn compile_translated(stage: Stage, source: &str) -> Result<Shader<'_>> {
+    let tokens = super::super::lex_bounded(source, 512 * 1024, 128 * 1024)?;
+    compile_tokens(stage, tokens, 8192)
+}
+
+fn compile_tokens<'a>(
+    stage: Stage,
+    tokens: Vec<super::super::Token<'a>>,
+    max_names: usize,
+) -> Result<Shader<'a>> {
+    let (p, language, ext_blend_func_extended) = preamble_tokens(stage, tokens, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
     Reader {
         p,
@@ -189,11 +213,12 @@ pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> 
         helpers: Vec::new(),
         structs: Vec::new(),
         local_arrays: Vec::new(),
-        general_locals: [false; MAX_NAMES],
+        general_locals: vec![false; max_names],
         cf: CtrlFlow::default(),
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),
         globals_len: 0,
+        ext_blend_func_extended,
     }
     .parse_general()
 }
@@ -390,7 +415,7 @@ impl<'a> Reader<'a> {
         self.p.push(Expr::FSub(one, p), line)
     }
 
-    fn and_pred(
+    pub(super) fn and_pred(
         &mut self,
         a: Option<usize>,
         b: Option<usize>,
@@ -583,7 +608,7 @@ impl<'a> Reader<'a> {
         }
 
         if !vertex && matches!(self.language, Language::Es(_)) {
-            self.outputs.validate_es()?;
+            self.outputs.validate_es(self.ext_blend_func_extended)?;
         }
         self.globals_len = self.names.len();
 
@@ -699,8 +724,8 @@ impl<'a> Reader<'a> {
             };
             let fname = self.language.identifier(&mut self.p)?;
             self.p.expect(";")?;
-            if offset + width > 16 {
-                return Err(error(fty.line, "struct exceeds 16 scalar components"));
+            if offset + width > 32 {
+                return Err(error(fty.line, "struct exceeds 32 scalar components"));
             }
             fields.push(StructField {
                 name: fname,
@@ -727,7 +752,15 @@ impl<'a> Reader<'a> {
         let t = self.p.current().text;
         matches!(
             t,
-            "layout" | "flat" | "smooth" | "in" | "out" | "attribute" | "varying" | "uniform"
+            "layout"
+                | "flat"
+                | "smooth"
+                | "in"
+                | "out"
+                | "inout"
+                | "attribute"
+                | "varying"
+                | "uniform"
         )
     }
 
@@ -787,12 +820,13 @@ impl<'a> Reader<'a> {
             interpolation = Interpolation::parse(&mut self.p);
         }
         let line = storage.line;
-        let (is_in, is_out) = match storage.text {
-            "attribute" if vertex && !modern => (true, false),
-            "varying" if !modern => (!vertex, vertex),
-            "in" if modern => (true, false),
-            "out" if modern => (false, true),
-            "uniform" => (false, false),
+        let (is_in, is_out, is_inout) = match storage.text {
+            "attribute" if vertex && !modern => (true, false, false),
+            "varying" if !modern => (!vertex, vertex, false),
+            "in" if modern => (true, false, false),
+            "out" if modern => (false, true, false),
+            "inout" if !vertex && modern => (false, true, true),
+            "uniform" => (false, false, false),
             _ => return Err(error(line, "invalid storage qualifier for this language")),
         };
         let prec = self.eat_precision();
@@ -800,6 +834,8 @@ impl<'a> Reader<'a> {
         if let Some(kind) = match ty.text {
             "sampler2D" => Some(SamplerKind::Tex2D),
             "sampler2DArray" => Some(SamplerKind::Tex2DArray),
+            "sampler3D" if modern => Some(SamplerKind::Tex3D),
+            "sampler2DShadow" if modern => Some(SamplerKind::Tex2DShadow),
             "samplerCube" => Some(SamplerKind::Cube),
             _ => None,
         } {
@@ -945,7 +981,25 @@ impl<'a> Reader<'a> {
         if class != Class::Float {
             return Err(error(line, "integer fragment outputs unsupported"));
         }
-        self.outputs.declare(decl, location, index)
+        self.outputs.declare(decl, location, index)?;
+        if is_inout {
+            if location.unwrap_or(0) != 0 || index != 0 {
+                return Err(error(line, "framebuffer fetch requires location 0"));
+            }
+            if width != 4 {
+                return Err(error(line, "framebuffer fetch inout requires vec4"));
+            }
+            let tile = self.leaf(decl, usize::from(GENERAL_TILE_BASE))?;
+            if let Some(entry) = self
+                .outputs
+                .entries
+                .iter_mut()
+                .find(|e| e.name == Some(name))
+            {
+                entry.value = Some(tile);
+            }
+        }
+        Ok(())
     }
 
     fn parse_general_helper(&mut self) -> Result<()> {
@@ -1245,8 +1299,7 @@ impl<'a> Reader<'a> {
             self.p.expect(";")?;
             return Ok(());
         }
-        let locals_copy = self.general_locals;
-        if self.assign_local(&locals_copy)? {
+        if self.assign_local(None)? {
             self.p.expect(";")?;
             return Ok(());
         }
@@ -1291,10 +1344,12 @@ impl<'a> Reader<'a> {
 
         if self.stage == Stage::Fragment {
             let rhs = self.float_operand(rhs, target.line)?;
-            if swizzle_len > 0 || op.text != "=" {
-                return Err(error(target.line, "fragment output requires plain ="));
-            }
-            if target.text == "gl_FragDepth" {
+            if target.text == "gl_FragDepth"
+                || (target.text == "gl_FragDepthEXT" && !self.language.modern())
+            {
+                if swizzle_len > 0 || op.text != "=" {
+                    return Err(error(target.line, "fragment output requires plain ="));
+                }
                 if rhs.len != 1 || rhs.columns != 1 {
                     return Err(error(target.line, "gl_FragDepth must be float"));
                 }
@@ -1304,7 +1359,53 @@ impl<'a> Reader<'a> {
                 });
                 return Ok(());
             }
-            self.assign_general_fragment_output(target.text, rhs, target.line)?;
+            let new_val = if swizzle_len == 0 && op.text == "=" {
+                rhs
+            } else {
+                let existing = self
+                    .outputs
+                    .entries
+                    .iter()
+                    .find(|e| {
+                        e.name == Some(target.text)
+                            || (target.text == "gl_FragColor"
+                                && !self.language.modern()
+                                && e.name.is_none()
+                                && e.index == 0)
+                            || (target.text == "gl_SecondaryFragColorEXT"
+                                && !self.language.modern()
+                                && e.name.is_none()
+                                && e.index == 1)
+                    })
+                    .and_then(|e| e.value);
+                let cur = if let Some(v) = existing {
+                    v
+                } else if op.text == "="
+                    && swizzle_len > 0
+                    && ((matches!(target.text, "gl_FragColor" | "gl_SecondaryFragColorEXT")
+                        && !self.language.modern())
+                        || self
+                            .outputs
+                            .entries
+                            .iter()
+                            .any(|e| e.name == Some(target.text)))
+                {
+                    let z = self.p.push(Expr::Literal(Type::F32, 0), target.line)?;
+                    let one = self
+                        .p
+                        .push(Expr::Literal(Type::F32, 1.0f32.to_bits()), target.line)?;
+                    let mut v = Value::floats(4, 1);
+                    v.idx[..4].copy_from_slice(&[z, z, z, one]);
+                    v
+                } else {
+                    return Err(error(
+                        target.line,
+                        "fragment output modified before assignment",
+                    ));
+                };
+                self.apply_assign_op(cur, &swizzle_lanes[..swizzle_len], op.text, rhs, op.line)?
+            };
+            self.assign_general_fragment_output(target.text, new_val, target.line)?;
             return Ok(());
         }
 
@@ -1369,7 +1470,12 @@ impl<'a> Reader<'a> {
             return Err(error(line, "fragment output must be vec4"));
         }
         if name == "gl_FragColor" && !self.language.modern() {
-            if let Some(idx) = self.outputs.entries.iter().position(|e| e.name.is_none()) {
+            if let Some(idx) = self
+                .outputs
+                .entries
+                .iter()
+                .position(|e| e.name.is_none() && e.index == 0)
+            {
                 let old = self.outputs.entries[idx].value;
                 let merged = match old {
                     None => rhs,
@@ -1378,6 +1484,24 @@ impl<'a> Reader<'a> {
                 self.outputs.entries[idx].value = Some(merged);
             } else {
                 self.outputs.assign_builtin(Builtin::Color, 0, rhs, line)?;
+            }
+            return Ok(());
+        }
+        if name == "gl_SecondaryFragColorEXT" && !self.language.modern() {
+            if let Some(idx) = self
+                .outputs
+                .entries
+                .iter()
+                .position(|e| e.name.is_none() && e.index == 1)
+            {
+                let old = self.outputs.entries[idx].value;
+                let merged = match old {
+                    None => rhs,
+                    Some(prev) => self.predicate_value(prev, rhs, line)?,
+                };
+                self.outputs.entries[idx].value = Some(merged);
+            } else {
+                self.outputs.assign_secondary_builtin(rhs, line)?;
             }
             return Ok(());
         }
@@ -1395,6 +1519,9 @@ impl<'a> Reader<'a> {
             Some(prev) => self.predicate_value(prev, rhs, line)?,
         };
         self.outputs.entries[idx].value = Some(merged);
+        if let Some(pos) = self.names.iter().rposition(|(n, _)| *n == name) {
+            self.names[pos].1 = merged;
+        }
         Ok(())
     }
 
@@ -1538,6 +1665,13 @@ impl<'a> Reader<'a> {
         Ok(true)
     }
 
+    fn loop_bound(&mut self, line: usize) -> Result<i32> {
+        let negative = self.p.eat("-");
+        let magnitude = i64::from(self.p.decimal()?);
+        i32::try_from(if negative { -magnitude } else { magnitude })
+            .map_err(|_| error(line, "loop bound exceeds signed int range"))
+    }
+
     fn general_for(
         &mut self,
         iterations: &mut u32,
@@ -1550,7 +1684,7 @@ impl<'a> Reader<'a> {
         self.p.expect("int")?;
         let name = self.language.identifier(&mut self.p)?;
         self.p.expect("=")?;
-        let start = self.p.decimal()?;
+        let start = self.loop_bound(line)?;
         self.p.expect(";")?;
         let bad = error(line, "expected a bounded ascending int loop");
         if self.p.take()?.text != name {
@@ -1560,12 +1694,16 @@ impl<'a> Reader<'a> {
         if !inclusive {
             self.p.expect("<")?;
         }
-        let end = self.p.decimal()? + u32::from(inclusive);
-        if end < start || end > i32::MAX as u32 {
+        let end = self
+            .loop_bound(line)?
+            .checked_add(i32::from(inclusive))
+            .ok_or(bad)?;
+        if end < start {
             return Err(bad);
         }
+        let span = end.abs_diff(start);
         *iterations = iterations
-            .checked_sub(end - start)
+            .checked_sub(span)
             .ok_or(error(line, "loop iteration limit"))?;
         self.p.expect(";")?;
         let prefix = self.p.eat("++");
@@ -1579,7 +1717,17 @@ impl<'a> Reader<'a> {
         } else {
             return Err(bad);
         };
-        if step == 0 {
+        if step == 0 || step > i32::MAX as u32 {
+            return Err(bad);
+        }
+        // An ascending counter must still be representable at the first
+        // failing comparison, including the final step over a non-unit tail.
+        let trips = span.div_ceil(step);
+        if trips
+            .checked_mul(step)
+            .and_then(|n| start.checked_add_unsigned(n))
+            .is_none()
+        {
             return Err(bad);
         }
         self.p.expect(")")?;
@@ -1605,7 +1753,6 @@ impl<'a> Reader<'a> {
         // For long ascending loops with runtime `break`/`continue`, or large
         // counted loops whose unrolled body would bloat the 4 KB L1 I-cache,
         // emit a real hardware `BRANCHZ` loop (`GeneralLoop`).
-        let trips = (end - start).div_ceil(step);
         if self.cf.active.is_none()
             && self.path_conds.is_empty()
             && !self.cf.in_loop
@@ -1624,7 +1771,7 @@ impl<'a> Reader<'a> {
                 .iter()
                 .any(|t| matches!(t.text, "break" | "continue"));
             let body_tokens = after_pos.saturating_sub(save_scan);
-            let want_loop = (has_jump && (end - start) > 8)
+            let want_loop = (has_jump && span > 8)
                 || (!has_jump && body_tokens.saturating_mul(trips as usize) >= 350);
             if want_loop
                 && self
@@ -1659,7 +1806,7 @@ impl<'a> Reader<'a> {
             self.cf.broken = loop_broken;
             self.cf.continued = None;
             self.recompute_active(outer_cf.active, line)?;
-            let mut v = Value::single(self.p.push(Expr::Literal(Type::U32, k), line)?);
+            let mut v = Value::single(self.p.push(Expr::Literal(Type::U32, k as u32), line)?);
             v.class = Class::Sint;
             self.define(index, v)?;
             if braced {
@@ -1672,7 +1819,7 @@ impl<'a> Reader<'a> {
             self.general_locals[scope..self.names.len()].fill(false);
             self.names.truncate(scope);
             self.local_arrays.truncate(arr_scope);
-            k = k.saturating_add(step);
+            k += step as i32;
         }
         if end_pos == body {
             self.p.at = body;
@@ -1748,7 +1895,7 @@ impl<'a> Reader<'a> {
             let snap_lines = self.p.lines.len();
             let snap_p_names = self.p.names.len();
             let snap_names = self.names.clone();
-            let snap_locals = self.general_locals;
+            let snap_locals = self.general_locals.clone();
             let snap_arrays = self.local_arrays.clone();
             let snap_cf = self.cf;
             let snap_iter = *iterations;
@@ -1931,7 +2078,7 @@ impl<'a> Reader<'a> {
     #[allow(clippy::too_many_arguments)]
     fn try_general_loop(
         &mut self,
-        for_spec: Option<(Decl<'a>, u32, u32, u32)>,
+        for_spec: Option<(Decl<'a>, i32, i32, u32)>,
         while_cond_pos: Option<usize>,
         body_pos: usize,
         after_pos: usize,
@@ -2069,7 +2216,7 @@ impl<'a> Reader<'a> {
 
         // Push `for` initial value before `node_start` so it is outside the loop body.
         let for_init_node = if let Some((_, start, _, _)) = for_spec {
-            Some(self.p.push(Expr::Literal(Type::U32, start), line)?)
+            Some(self.p.push(Expr::Literal(Type::U32, start as u32), line)?)
         } else {
             None
         };
@@ -2113,7 +2260,7 @@ impl<'a> Reader<'a> {
         // Parse loop condition once against phi nodes.
         let cond_id = if let Some((_, _, end, _)) = for_spec {
             let phi_i = for_phi.unwrap().1;
-            let end_lit = self.p.push(Expr::Literal(Type::U32, end), line)?;
+            let end_lit = self.p.push(Expr::Literal(Type::U32, end as u32), line)?;
             self.p
                 .push(Expr::FCompare(FloatCmp::SGt, end_lit, phi_i), line)?
         } else {
@@ -2141,7 +2288,7 @@ impl<'a> Reader<'a> {
         // non-decreasing from `phi_i` across every path in the body.
         let mut verified_while_inc: Option<usize> = None;
         if let Some((_, start, end, _)) = for_spec {
-            if end > start && end - 1 <= i32::MAX as u32 {
+            if end > start {
                 self.loop_tmp_bounds.push((
                     GENERAL_LOOP_TMP_BASE,
                     i64::from(start),
@@ -2789,6 +2936,9 @@ impl<'a> Reader<'a> {
 
     fn general_unary(&mut self, depth: usize) -> Result<Value> {
         let t = self.p.current();
+        if depth >= MAX_DEPTH {
+            return Err(error(t.line, "expression nesting limit"));
+        }
         let mut val = if t.text == "!" {
             self.p.take()?;
             let v = self.general_unary(depth + 1)?;
@@ -2836,6 +2986,11 @@ impl<'a> Reader<'a> {
                 }
                 result
             }
+        } else if t.text == "(" {
+            self.p.take()?;
+            let v = self.general_expr(0, depth + 1)?;
+            self.p.expect(")")?;
+            v
         } else {
             self.general_primary(depth)?
         };
@@ -2972,6 +3127,7 @@ impl<'a> Reader<'a> {
         Ok(out)
     }
 
+    #[inline(never)]
     fn general_primary(&mut self, depth: usize) -> Result<Value> {
         let t = self.p.current();
         if math::builtin(t.text)
@@ -3179,6 +3335,23 @@ impl<'a> Reader<'a> {
                 v.class = Class::Sint;
                 v
             }
+            "gl_LastFragData" if self.stage == Stage::Fragment && !self.language.modern() => {
+                self.p.expect("[")?;
+                let idx_val = self.general_expr(0, depth + 1)?;
+                self.p.expect("]")?;
+                match self.p.nodes[idx_val.idx[0]] {
+                    Expr::Literal(Type::U32 | Type::I32, 0) => {}
+                    _ => return Err(error(t.line, "gl_LastFragData only supports index 0")),
+                }
+                let mut v = Value::floats(4, 1);
+                for (lane, dst) in v.idx.iter_mut().enumerate().take(4) {
+                    *dst = self.p.push(
+                        Expr::Input(Type::F32, GENERAL_TILE_BASE + lane as u8),
+                        t.line,
+                    )?;
+                }
+                v
+            }
             "gl_PointCoord" if self.stage == Stage::Fragment => match self.lookup(t.text) {
                 Some(v) => v,
                 None => self.leaf(
@@ -3229,12 +3402,28 @@ impl<'a> Reader<'a> {
             name => self
                 .lookup(name)
                 .or_else(|| {
-                    (self.stage == Stage::Vertex).then(|| {
+                    if self.stage == Stage::Vertex {
                         self.general_out_values
                             .iter()
                             .rev()
                             .find_map(|&(n, v)| (n == name).then_some(v))
-                    })?
+                    } else {
+                        self.outputs
+                            .entries
+                            .iter()
+                            .find(|e| {
+                                e.name == Some(name)
+                                    || (name == "gl_FragColor"
+                                        && !self.language.modern()
+                                        && e.name.is_none()
+                                        && e.index == 0)
+                                    || (name == "gl_SecondaryFragColorEXT"
+                                        && !self.language.modern()
+                                        && e.name.is_none()
+                                        && e.index == 1)
+                            })
+                            .and_then(|e| e.value)
+                    }
                 })
                 .ok_or(error(
                     t.line,
@@ -3368,13 +3557,13 @@ impl<'a> Reader<'a> {
 
         let saved_at = self.p.at;
         let saved_names = std::mem::take(&mut self.names);
-        let saved_locals = self.general_locals;
+        let saved_locals = self.general_locals.clone();
         let saved_arrays = std::mem::take(&mut self.local_arrays);
         let saved_cf = self.cf;
 
         self.names
             .extend_from_slice(&saved_names[..self.globals_len]);
-        self.general_locals = [false; MAX_NAMES];
+        self.general_locals.fill(false);
         self.cf = CtrlFlow::default();
         for (param, val) in helper.params.iter().zip(arg_vals) {
             self.define(
@@ -3673,7 +3862,7 @@ impl<'a> Reader<'a> {
         }
         let idx = self.lookups.len();
         if idx >= MAX_GENERAL_LOOKUPS {
-            return Err(error(line, "exceeded 16 unique texture lookups"));
+            return Err(error(line, "too many unique texture lookups"));
         }
         let base = GENERAL_LOOKUP_BASE + 4 * idx as u8;
         let first = self.p.nodes.len();
@@ -3851,6 +4040,29 @@ impl<'a> Reader<'a> {
                             lookups::LookupKind::Sample2D
                         };
                         self.emit_general_lookup(unit, [coords.idx[0], coords.idx[1]], kind, line)
+                    }
+                    SamplerKind::Tex3D | SamplerKind::Tex2DShadow => {
+                        if coords.len != 3 || coords.columns != 1 || bias.is_some() {
+                            return Err(error(
+                                line,
+                                "volume and shadow lookups expect vec3 coordinates without bias",
+                            ));
+                        }
+                        let uv = [coords.idx[0], coords.idx[1]];
+                        if skind == SamplerKind::Tex3D {
+                            self.emit_general_lookup(
+                                unit,
+                                uv,
+                                lookups::LookupKind::Volume { z: coords.idx[2] },
+                                line,
+                            )
+                        } else {
+                            let kind = lookups::LookupKind::Shadow {
+                                reference: coords.idx[2],
+                            };
+                            let result = self.emit_general_lookup(unit, uv, kind, line)?;
+                            Ok(Value::single(result.idx[0]))
+                        }
                     }
                     SamplerKind::Tex2DArray => {
                         if coords.len != 3 || coords.columns != 1 || bias.is_some() {

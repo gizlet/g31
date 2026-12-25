@@ -24,6 +24,7 @@ pub(super) mod specializations;
 #[cfg(test)]
 mod subgroup_tests;
 mod uniforms;
+mod vector;
 #[cfg(test)]
 mod visibility_tests;
 pub(super) use interface::needs_maintenance4;
@@ -92,6 +93,7 @@ pub(crate) struct Recorded {
     // Zero is exclusively the deferred size of an indirect dispatch. A
     // direct zero-work command never reaches the execution queue.
     pub(super) groups_x: u32,
+    pub(super) groups_y: u32,
     pub(super) indirect: Option<(std::sync::Weak<memory::Backing>, u64)>,
 }
 
@@ -101,12 +103,17 @@ pub(crate) struct Invocation {
     reads: Vec<(usize, View)>,
     output: View,
     pub(crate) groups_x: u32,
+    pub(crate) groups_y: u32,
+    pub(crate) storage_image: Option<Arc<image::Binding>>,
     indirect: Option<(Arc<memory::Allocation>, u64)>,
 }
 
 impl Kernel {
     pub(super) fn supports_indirect(&self) -> bool {
-        !matches!(self.program.profile, cache::Profile::Scatter(_))
+        !matches!(
+            self.program.profile,
+            cache::Profile::Scatter(_) | cache::Profile::Vector(..)
+        )
     }
     pub(super) fn capture_push(&self, bytes: &[u8; MAX_PUSH]) -> Result<Vec<u8>> {
         let mut push = Vec::new();
@@ -165,6 +172,7 @@ impl Kernel {
                     }
                     cache::Profile::Workgroup(_) => g31_abi::WORKGROUP_STRIDE,
                     cache::Profile::DrawParameters
+                    | cache::Profile::Vector(..)
                     | cache::Profile::Address(_)
                     | cache::Profile::Scatter(_) => {
                         return Err(Error::InvalidRange);
@@ -186,6 +194,7 @@ impl Recorded {
         h.update(at.to_le_bytes());
         h.update(Arc::as_ptr(&self.kernel).addr().to_le_bytes());
         h.update(self.groups_x.to_le_bytes());
+        h.update(self.groups_y.to_le_bytes());
         h.update(self.push.len().to_le_bytes());
         h.update(&self.push);
         self.binding.seal(h)?;
@@ -221,9 +230,12 @@ impl Recorded {
             // work executes. The helper rejects an unsafe positive count.
             1
         } else {
-            self.kernel.required(self.groups_x)?
+            self.kernel.required_xy(self.groups_x, self.groups_y)?
         };
-        if output.range == 0 || (bytes > output.range && (scatter || !self.kernel.layout.robust)) {
+        if output.range == 0
+            || self.kernel.vector() && !output.offset.is_multiple_of(16)
+            || (bytes > output.range && (scatter || !self.kernel.layout.robust))
+        {
             return Err(Error::InvalidRange);
         }
         Ok(output)
@@ -250,6 +262,13 @@ impl Recorded {
             }
             None => None,
         };
+        let storage_image = self.image().map_err(|_| Error::StaleObject)?;
+        if storage_image
+            .as_ref()
+            .is_some_and(|i| Arc::ptr_eq(&i.backing.memory, &output.memory))
+        {
+            return Err(Error::InvalidRange);
+        }
         let uniforms::Parameters { push, reads } = self.inputs()?;
         Ok(Invocation {
             kernel: self.kernel.clone(),
@@ -257,6 +276,8 @@ impl Recorded {
             reads,
             output,
             groups_x: self.groups_x,
+            groups_y: self.groups_y,
+            storage_image,
             indirect,
         })
     }
@@ -269,6 +290,14 @@ impl Invocation {
             .render
             .as_ref()
             .is_some_and(|owner| Arc::ptr_eq(owner, render))
+            && self.storage_image.as_ref().is_none_or(|image| {
+                image
+                    .backing
+                    .memory
+                    .render
+                    .as_ref()
+                    .is_some_and(|owner| Arc::ptr_eq(owner, render))
+            })
             && self.reads.iter().all(|(_, v)| {
                 v.memory
                     .render
@@ -292,6 +321,11 @@ impl Invocation {
         }
         let mut data = [0u8; MAX_PUSH];
         let constants = self.constants(render, &mut data)?;
+        if self.kernel.vector() {
+            return self
+                .start_vector(render, constants)
+                .map(|f| Some((render.api, f)));
+        }
         // Preserve the live argument BO and exact 12-byte offset. No host
         // count is read or cached, even on a replay or a zero dispatch.
         if let Some((commands, offset)) = &self.indirect {
@@ -320,6 +354,7 @@ impl Invocation {
                     }
                     cache::Profile::Workgroup(_) => ops.workgroup,
                     cache::Profile::DrawParameters
+                    | cache::Profile::Vector(..)
                     | cache::Profile::Address(_)
                     | cache::Profile::Scatter(_) => {
                         return Err(Error::InvalidRange);
@@ -401,6 +436,7 @@ impl Invocation {
                     cache::Profile::Dot(_) => robust.dot,
                     cache::Profile::Visibility(_) => robust.visibility,
                     cache::Profile::DrawParameters
+                    | cache::Profile::Vector(..)
                     | cache::Profile::Address(_)
                     | cache::Profile::Atomic(_)
                     | cache::Profile::Scatter(_)
@@ -561,8 +597,11 @@ unsafe extern "system" fn shader(
 ) -> vk::Result {
     status(|| unsafe {
         let info = info.as_ref().ok_or(INVALID)?;
+        // Match compile_vk's bounded general-graphics input. The structured
+        // compute and cache paths retain their own smaller stage limits.
+        let max_words = if device.get()?.vk_fast { 65536 } else { 32768 };
         if !info.flags.is_empty()
-            || !(20..=32768 * 4).contains(&info.code_size)
+            || !(20..=max_words * 4).contains(&info.code_size)
             || !info.code_size.is_multiple_of(4)
         {
             return Err(INVALID);
@@ -617,6 +656,10 @@ unsafe fn compile(
         &specs,
     )?;
     let program = request.executable(key)?;
+    if let cache::Profile::Vector(info, _) = program.profile {
+        launch.check(info.local[0])?;
+        return vector::pipeline(program, info, ops, layout);
+    }
     if let cache::Profile::Address(info) = program.profile {
         launch.check(info.local_x)?;
         let space = request.logical.addresses.as_ref().ok_or(UNSUPPORTED)?;

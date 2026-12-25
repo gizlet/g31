@@ -197,6 +197,8 @@ impl Device {
         dst.write(0, &color)?;
         depth.write(0, &zs)?;
         let attachment = DepthStencil {
+            format: crate::DepthFormat::D24S8,
+            offset: 0,
             buffer: &depth,
             stride: 256,
             clear_depth: 1.,

@@ -210,11 +210,29 @@ extern "C" fn submit_copy(request: Request) {
     if let Err(error) = request.validate() {
         return (table.record_error)(error);
     }
+    // A copy from a user FBO is ordered by the core like any other draw:
+    // it either records a deferred GPU copy behind the producing pass or
+    // performs its own flush. Only EGL server waits must resolve first.
+    // The window surface read still needs the full ordered flush below.
+    let fbo_read = !cfg!(any(test, debug_assertions))
+        && request.sub
+        && (frame.base.bound)(true)
+        && (frame.base.bound)(false)
+        && CURRENT.with_borrow(|slot| {
+            slot.as_ref().is_some_and(|b| {
+                let c = lock(&b.context);
+                !c.lost && !c.indirect_pending && c.poll_draw.is_none() && c.markers.is_empty()
+            })
+        });
     // Drop the outer TLS borrow and context lock before resolving server
     // waits. Flush draws only. A copy must not finish unrelated compute.
     let flushed = {
         let _guard = Guard::enter();
-        flush_current()
+        if fbo_read {
+            super::before_gpu()
+        } else {
+            flush_current()
+        }
     };
     let Some((context, read, handle)) = CURRENT.with_borrow(|slot| {
         let bound = slot.as_ref()?;

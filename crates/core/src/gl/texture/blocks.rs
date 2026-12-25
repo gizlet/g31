@@ -34,7 +34,7 @@ impl Spec {
         match self.format {
             Bc4 | Bc4Snorm | EacR11 | EacR11Snorm => 1,
             Bc5 | Bc5Snorm | EacRg11 | EacRg11Snorm => 2,
-            Etc2Rgb8 => 3,
+            Etc2Rgb8 | Bc1Rgb => 3,
             _ => 4,
         }
     }
@@ -52,7 +52,7 @@ impl Spec {
         }
         match self.format {
             EacR11 | EacR11Snorm | EacRg11 | EacRg11Snorm => 11,
-            Etc2Rgb8A1 if channel == 3 => 1,
+            Etc2Rgb8A1 | Bc1Rgba if channel == 3 => 1,
             _ => 8,
         }
     }
@@ -64,9 +64,23 @@ impl Spec {
     }
 }
 
+const DXT1_RGB: u32 = 0x83f0;
+const DXT1_RGBA: u32 = 0x83f1;
+const DXT3_RGBA: u32 = 0x83f2;
+const DXT5_RGBA: u32 = 0x83f3;
+const ETC1_RGB8: u32 = 0x8d64;
+
+fn is_desktop_block(token: u32) -> bool {
+    matches!(token, 0x8dbb..=0x8dbe)
+}
+
 pub(super) fn spec(token: u32) -> Option<Spec> {
     use BlockFormat::*;
     let format = match token {
+        DXT1_RGB => Bc1Rgb,
+        DXT1_RGBA => Bc1Rgba,
+        DXT3_RGBA => Bc2Rgba,
+        DXT5_RGBA => Bc3Rgba,
         0x8dbb => Bc4,
         0x8dbc => Bc4Snorm,
         0x8dbd => Bc5,
@@ -75,7 +89,7 @@ pub(super) fn spec(token: u32) -> Option<Spec> {
         0x9271 => EacR11Snorm,
         0x9272 => EacRg11,
         0x9273 => EacRg11Snorm,
-        0x9274 | 0x9275 => Etc2Rgb8,
+        ETC1_RGB8 | 0x9274 | 0x9275 => Etc2Rgb8,
         0x9276 | 0x9277 => Etc2Rgb8A1,
         0x9278 | 0x9279 => Etc2Rgba8,
         0x93b0..=0x93bd | 0x93d0..=0x93dd => {
@@ -90,17 +104,19 @@ pub(super) fn spec(token: u32) -> Option<Spec> {
     })
 }
 
-/// S3TC support is checked separately by the device probe. No DXT
-/// extension is implied by the presence of RGTC or ETC2.
+/// Supported block-compressed formats per client profile. Native hardware
+/// sampling vs lossless host decode is selected per device at upload time.
 pub(super) fn formats(client: Client) -> impl Iterator<Item = u32> {
-    (0x8dbb..=0x8dbe)
+    (DXT1_RGB..=DXT5_RGBA)
+        .chain(0x8dbb..=0x8dbe)
+        .chain(std::iter::once(ETC1_RGB8))
         .chain(0x9270..=0x9279)
         .chain(0x93b0..=0x93bd)
         .chain(0x93d0..=0x93dd)
-        .filter(move |&token| (client == Client::Desktop) == (token < 0x9000))
+        .filter(move |&token| (client == Client::Desktop) == is_desktop_block(token))
 }
 pub(super) fn supported(client: Client, token: u32) -> Option<Spec> {
-    spec(token).filter(|_| (client == Client::Desktop) == (token < 0x9000))
+    spec(token).filter(|_| (client == Client::Desktop) == is_desktop_block(token))
 }
 
 fn storage(c: &mut Binding, len: usize) -> Result<Pixels> {

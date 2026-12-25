@@ -36,12 +36,14 @@ impl Budget {
     fn after(&self, op: &Op) -> Result<Self> {
         let extra = match op {
             Op::Transfer(t) => t.retained_bytes(),
+            Op::VkPass(p) => p.clear_count() * size_of::<g31_abi::vk::DepthClear>(),
             Op::Compute(c) => c.retained_bytes(),
             Op::Event(e) => e.retained_bytes(),
             _ => 0,
         };
         let ops = 1 + match op {
             Op::Graphics(packet) => packet.preparation_ops(),
+            Op::VkPass(p) => p.clear_count(),
             Op::Query(q) => q.extra_ops(),
             Op::Event(e) => e.extra_ops(),
             _ => 0,
@@ -261,10 +263,29 @@ impl Queue {
             self.service.sync(submit)?
         } else {
             let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
-            let vk_session = self.vk_session.clone();
-            self.service.submit(submit, move || {
-                render::execute(batch.work, cancel, commit, submit_id, vk_session)
-            })?
+            let inline_vk = commit.is_none()
+                && self.vk_session.is_some()
+                && batch.work.iter().all(Work::is_vk_fast)
+                && matches!(batch.work.last(), Some(Work::VkCopy(_)));
+            let mut work = Some(batch.work);
+            let mut inline_ticket = None;
+            if inline_vk {
+                let vk_session = self.vk_session.as_ref().unwrap();
+                inline_ticket = self.service.try_run_inline(&submit, || {
+                    let w = work.take().unwrap();
+                    render::execute_vk_inline(w, &cancel, submit_id, vk_session)
+                })?;
+            }
+            match inline_ticket {
+                Some(t) => t,
+                None => {
+                    let vk_session = self.vk_session.clone();
+                    let w = work.take().unwrap();
+                    self.service.submit(submit, move || {
+                        render::execute(w, cancel, commit, submit_id, vk_session)
+                    })?
+                }
+            }
         };
         // The sole queue's domain lock remains held. These are projected
         // layouts at queue tail, never a GPU completion or visibility signal.
@@ -377,6 +398,11 @@ impl Batch {
                         Some(resolved.src_layout),
                         None,
                     ))?;
+                    if let Some(Work::VkBlit(prev)) = self.work.last_mut()
+                        && prev.try_merge(&resolved)
+                    {
+                        continue;
+                    }
                     self.work.push(Work::VkBlit(resolved));
                 }
                 Op::VkCopy(copy) => {
@@ -394,7 +420,18 @@ impl Batch {
                 Op::Query(q) => self.work.push(Work::Query(q.resolve()?)),
                 Op::Transfer(transfer) => self.work.push(Work::Transfer(transfer.resolve()?)),
                 Op::Clear(clear) => self.work.push(Work::Clear(clear.clone())),
-                Op::Compute(dispatch) => self.work.push(Work::Compute(dispatch.resolve()?)),
+                Op::Compute(dispatch) => {
+                    let resolved = dispatch.resolve()?;
+                    if let Some(image) = &resolved.storage_image {
+                        self.layouts.apply_ref(
+                            image,
+                            0,
+                            Some(ash::vk::ImageLayout::GENERAL),
+                            None,
+                        )?;
+                    }
+                    self.work.push(Work::Compute(resolved));
+                }
                 Op::Address(packet) => self
                     .work
                     .push(Work::Address(packet.resolve(&mut self.addresses)?)),
@@ -425,6 +462,7 @@ impl Pool {
             domain: self.domain.clone(),
             reset_buffer: self.reset_buffer,
             level,
+            recording: AtomicBool::new(false),
             data: Mutex::new(Data::new()),
         });
         self.members.retain(|m| m.strong_count() > 0);
@@ -440,6 +478,7 @@ impl Pool {
         }
         for buffer in live() {
             buffer.data.lock().unwrap().reset();
+            buffer.recording.store(false, Ordering::Release);
         }
         Ok(())
     }
@@ -457,6 +496,7 @@ impl Pool {
         }
         data.invalidate();
         data.recording = Recording::Freed;
+        buffer.recording.store(false, Ordering::Release);
         self.members.swap_remove(index);
         Ok(())
     }
@@ -469,6 +509,7 @@ impl Drop for Pool {
             let mut data = buffer.data.lock().unwrap();
             data.invalidate();
             data.recording = Recording::Freed;
+            buffer.recording.store(false, Ordering::Release);
         }
     }
 }
@@ -477,6 +518,7 @@ pub struct Buffer {
     domain: Arc<Mutex<()>>,
     reset_buffer: bool,
     level: Level,
+    recording: AtomicBool,
     data: Mutex<Data>,
 }
 
@@ -485,7 +527,7 @@ impl Buffer {
         self.level == Level::PRIMARY
     }
     pub(crate) fn is_recording(&self) -> bool {
-        matches!(self.data.lock().unwrap().recording, Recording::Open(_))
+        self.recording.load(Ordering::Acquire)
     }
     pub(crate) fn quick_state(&self) -> State {
         self.data.lock().unwrap().state()
@@ -544,6 +586,7 @@ impl Buffer {
         }
         data.usage = usage;
         data.recording = Recording::Open(Recorder::new(0));
+        self.recording.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -558,6 +601,7 @@ impl Buffer {
             State::Freed => Err(Error::StaleObject),
             _ => {
                 data.reset();
+                self.recording.store(false, Ordering::Release);
                 Ok(())
             }
         }
@@ -660,7 +704,11 @@ impl Buffer {
     }
 
     pub(crate) fn vk_pass(&self, operation: vk_fast::RecordedPass) -> Result<()> {
-        self.data.lock().unwrap().push(Op::VkPass(operation), &[])
+        let accesses = operation.attachment_accesses()?;
+        self.data
+            .lock()
+            .unwrap()
+            .push(Op::VkPass(operation), &accesses)
     }
 
     pub(crate) fn vk_blit(&self, operation: vk_fast::RecordedBlit) -> Result<()> {
@@ -675,6 +723,7 @@ impl Buffer {
         let mut data = self.data.lock().unwrap();
         if matches!(data.recording, Recording::Open(_)) {
             data.invalidate();
+            self.recording.store(false, Ordering::Release);
         }
     }
 
@@ -752,6 +801,7 @@ impl Buffer {
         else {
             return Err(Error::InvalidSync);
         };
+        self.recording.store(false, Ordering::Release);
         data.recording = Recording::Sealed(recorder.seal());
         Ok(())
     }
@@ -817,6 +867,35 @@ pub(crate) fn inspect_addresses(buffer: &Arc<Buffer>) -> Result<Vec<address::Inv
 }
 
 #[cfg(test)]
+pub(crate) fn inspect_vk_passes(buffer: &Arc<Buffer>) -> Result<Vec<vk_fast::ResolvedPass>> {
+    inspect_work(buffer, |work| match work {
+        Work::VkPass(pass) => Some(pass),
+        _ => None,
+    })
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_vk_readback(
+    buffer: &Arc<Buffer>,
+) -> Result<(Vec<vk_fast::ResolvedPass>, vk_fast::ResolvedCopy)> {
+    let _lock = buffer.domain.lock().unwrap();
+    let mut batch = Batch::default();
+    batch.collect(buffer)?;
+    let Some(Work::VkCopy(copy)) = batch.work.pop() else {
+        return Err(Error::InvalidSync);
+    };
+    let passes = batch
+        .work
+        .into_iter()
+        .map(|w| match w {
+            Work::VkPass(pass) => Ok(pass),
+            _ => Err(Error::InvalidSync),
+        })
+        .collect::<Result<_>>()?;
+    Ok((passes, copy))
+}
+
+#[cfg(test)]
 pub(crate) fn inspect_graphics(
     buffer: &Arc<Buffer>,
 ) -> Result<Vec<crate::device::graphics::Invocation>> {
@@ -824,6 +903,20 @@ pub(crate) fn inspect_graphics(
         Work::Graphics(draw) => Some(draw),
         _ => None,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn inspect_msaa_resolve(
+    buffer: &Arc<Buffer>,
+) -> Result<(vk_fast::ResolvedPass, crate::device::graphics::Invocation)> {
+    let _lock = buffer.domain.lock().unwrap();
+    let mut batch = Batch::default();
+    batch.collect(buffer)?;
+    let mut work = batch.work.into_iter();
+    match (work.next(), work.next(), work.next()) {
+        (Some(Work::VkPass(pass)), Some(Work::Graphics(resolve)), None) => Ok((pass, resolve)),
+        _ => Err(Error::InvalidSync),
+    }
 }
 
 #[cfg(test)]

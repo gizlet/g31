@@ -150,6 +150,8 @@ fn every_atomic_lane_runs_even_if_the_robust_ticket_stream_is_short() {
                     range: 1,
                 },
                 groups_x: 65535,
+                groups_y: 1,
+                storage_image: None,
                 indirect: None,
             };
             for range in [1, 3, 4, 7, required - 1, required] {

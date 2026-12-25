@@ -24,9 +24,12 @@ Implementation and test modules serve different parts of the pipeline.
 
 1. [Compiler](../crates/compiler/src/lib.rs) parses a limited set of GLSL ES,
    desktop GLSL and SPIR-V. Typed SSA is lowered to Bifrost instructions.
-   Unsupported types, register pressure and incompatible stages produce
-   diagnostics. Host fixtures cover scalar and indexed compute kernels
-   and a subset of linked graphics programs.
+   Straight-line fragment programs that run out of physical registers can
+   spill to bounded per-thread storage. The scheduler can overlap independent
+   fills with arithmetic while preserving memory order and waiting for any
+   slot or word conflict. Unsupported types, remaining register pressure
+   and incompatible stages produce diagnostics. Host fixtures also cover
+   scalar, indexed and vector compute kernels.
 2. [Execution](../crates/execution/src/lib.rs) models versioned updates,
    per-submission bindings, ordering, timelines, binary synchronization and
    in-flight resource ownership. Each [job chain](../crates/execution/src/chain.rs)
@@ -147,8 +150,10 @@ A cleared, single-sample pass with four-input geometry can also contain
 untextured XYZ draws with one varying and the ordinary textured layouts.
 The recorder preserves draw boundaries and instance order. An eligible
 program cannot observe primitive or instance IDs. Each list holds up to
-1,024 complete triangles, with at most 64 lists and 32,768 primitives per
-pass. Unsupported passes retain the existing path. A successful packed
+1,024 complete primitives. A linear list charges one entry for each
+point, pair of line vertices or triple of triangle vertices. Indexed and
+general mesh layouts require triangles. A packed pass is limited to 32,768
+primitives. Unsupported passes retain the existing path. A successful packed
 pass uses one geometry chain and one fragment chain without intermediate
 attachment snapshots.
 
@@ -170,6 +175,27 @@ construction and validation for individual triangles, lists built from
 triangle records and lists built from arrays. It uses identical assembled
 input, the two job chain checks and rotating order. It excludes GL recording,
 device uploads, kernel submission, GPU execution and presentation.
+
+### Compact two-buffer vertex uploads
+
+For a validated compact mesh, the [upload writer](../crates/linux/src/triangle/batch/packed/general.rs)
+first checks for an interleaved single buffer. It can also repack two
+streams by copying fixed-size slices from each selected row. The table
+lists byte ranges in destination order. The last eight bytes always come
+from the second stream, which has an eight-byte stride.
+
+| First stride | Ranges from the first stream | Output stride |
+| ---: | --- | ---: |
+| 24 | `12..24`, `0..12` | 32 |
+| 28 | `16..28`, `0..12` | 32 |
+| 36 | `24..36`, `12..24`, `0..12` | 44 |
+
+The writer checks buffer identities, field widths, strides and offsets
+once per draw. It verifies complete source rows for the dense range or
+all sparse IDs before the first write. A mismatch leaves the destination
+untouched for the general attribute writer. Both paths preserve attribute
+formats, snapshot lifetimes and sparse vertex order. They share the same
+index and alignment writer.
 
 ### Indexed instancing on v7
 
@@ -209,6 +235,8 @@ For a separate diagnostic run, add `G31_GL_LIST_TRACE=1` to either
 list setting. Eligible passes emit `G31_LIST_TRACE` records on stderr.
 Each record contains submission IDs, layout sizes, counts computed from
 the verified descriptors and three GPU-written system timestamps.
+`triangles` counts only complete triangles. `primitives` includes points
+and lines and is the total used for tiler heap accounting.
 The two ordered intervals include queueing, dependencies and marker
 overhead. They do not give active shader cycles. Keep the trace disabled
 for throughput comparisons because it adds submissions and a terminal wait.
@@ -406,13 +434,13 @@ framebuffer. EGL and GLX negotiate the optional `G31_GL_FRAME_HANDOFF`
 tail of the framebuffer table. Older tables retain ordinary synchronous
 binding. Only a pre-submit decline can retry through the existing bind.
 
-The [binding check](../crates/core/src/gl/framebuffer/handoff.rs) requires
-a combined read/draw change from a local single-sample texture target to
-framebuffer zero. The pass must start with a full clear, including depth
-and stencil when attached. There must be no active queries, queued
-indirect draws, pending vendor markers or unresolved external waits.
-Rebinding an existing user framebuffer can proceed during retirement
-when the default target has no pending draws.
+Release builds default to paired handoff. The [binding check](../crates/core/src/gl/framebuffer/handoff.rs)
+accepts transitions between existing local single-sample texture targets
+and back to framebuffer zero. Read-only binds leave the draw target in
+place. A pass that keeps previous pixels may use a nearest preload of the
+old color and, where needed, a depth or stencil restore. A supported
+fully cleared depth texture uses a private masked color plane. Observed
+passes and ineligible draws take the ordered path.
 
 The [completion service](../crates/linux/src/submit/streams.rs) observes
 the submitted fence without reserving another hardware job. The
@@ -422,19 +450,98 @@ joins its predecessor. An availability poll can retry without marking
 a default surface as submitted. Failed completion leaves the writer
 invalid and reports context loss.
 
-With diagnostics enabled, `G31_GL_FBO_HANDOFF=2` allows two outstanding
-passes on the same render file. Both must use local targets and sample
-only immutable host snapshots, including every mip level. The queue
-compares the actual reservation identities of color and depth in both
-directions after storage, image and timer publication. A conflict drains
-through its last owner. A full queue also waits for its oldest pass.
-Imported planes, GPU-backed sampled images and timestamp traces use
-the ordered path. Reads of GPU-backed levels, updates and explicit
-finishes still join all outstanding passes under a single deadline.
+`G31_GL_FBO_HANDOFF=2` selects paired mode explicitly. Draw recording
+can overlap worker preparation and GPU execution. The queue compares
+color, depth and sampled buffer reservations before transferring ownership.
+When an earlier pass wrote the sampled texture, the consumer can acquire
+its lease and attach the producer fence to the fragment job. A later
+writer must also account for outstanding readers. Unresolved ownership
+conflicts drain the required prefix. A bounded queue limits both active
+writers and chained jobs. Explicit finishes join outstanding passes and
+report any failed predecessor.
 
 This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
 in the kernel. A shorter CPU wait alone does not prove GPU overlap.
+
+For ordinary GLES draws the release [recorder](../crates/core/src/gl/vertex.rs)
+counts assembled primitives across instances. This includes points, lines,
+line loops, strips, triangle lists and fans. It reserves two triangles for
+each potential color or depth/stencil reload against the limit of 32,768
+primitives. When the next draw crosses the limit, the recorder can finish
+an existing mesh batch on a local single-sample offscreen target with
+paired or batch handoff. It waits for attachment publication before
+recording the next draw so the next pass can reload the stored contents.
+
+The same split protects a mesh batch larger than 2,048 primitives when
+the next linked program cannot use packed lists. For example, a position
+shader with no interpolators may require the ordinary path. The recorder
+checks the captured program before opening rollback state for the next
+draw. A compatible program still needs the usual raster, image and
+resource checks at submission.
+
+The split preserves draw boundaries and the 64 MiB tiler heap limit.
+A pre-submit decline leaves the recorded draws on the original path.
+Observed draws, restart indices, pending server waits, inline clears,
+forced tile rows and audited lists retain their existing handling.
+
+### Coverage and texture reuse
+
+A replacement formed by two triangles can skip the old color only after
+both triangles pass the raster and shader checks. The shared [coverage
+proof](../crates/core/src/preload.rs) requires three distinct clip-square
+corners per triangle and a common diagonal. Triangles sharing an outer
+edge can include all four corners and still leave a hole. Internal opaque
+copies use a separate rectangle proof. A partial tile preserves its old
+texels and an overly fragmented preload falls back to a full load.
+
+For small homogeneous transforms the [vertex bounds](../crates/core/src/gl/vertex/stream/tiles.rs)
+can narrow the fragment job inside a larger scissor. Unknown inputs retain
+the original execution range. This bound cannot authorize a clear. Static
+indexed XY and UV pairs can share one hardware vertex fetch when the
+validated compact mesh matches the linked attribute layout.
+
+The v7 fragment compiler can request two FP32 preload messages. A direct
+2D sample with a uniform bias can use implicit sampling only for an exact
+zero. The original sampler, implicit derivatives and texture levels stay
+active. Other bias values retain the biased sample. The compiler can also
+issue independent volume, array or comparison samples before their results
+are consumed. The dependency analysis includes the layer, Z and reference
+operands as well as XY.
+
+A textured fragment program without other guards can use a single
+specialization bit for a scalar FP32 uniform used as a divisor and in at
+least two products. Only an exact value of positive one replaces that lane
+with a literal before the ordinary optimizer runs. Adjacent floats, signed
+zeros, negative values, infinities and NaNs keep the general path. Other
+lanes, the external uniform layout and the sampler bindings remain live.
+
+### Returning to a private depth attachment
+
+Paired mode can keep one [depth pass](../crates/core/src/gl/vertex/handoff/continuation.rs)
+open across a draw to a different color target. Both targets must be local.
+The intervening draw must return directly to the original framebuffer,
+use immutable inputs and have no depth or stencil access. The renderer
+checks the color, depth, sampled reservations and original wait set before
+continuing. New dependencies, explicit flushes, observations and resource
+conflicts force submission of the earlier packets. The waiting worker slot
+cannot be exported as a dependency until the work has been dispatched.
+
+At most four segments, 64 draw packets and 16,384 triangles share one
+pass. The first segment keeps ownership of its attachments and original
+completion token. Later segments append all their draw packets in order.
+The combined pass checks shader and storage limits and the fragment job
+budget again. Only the redundant internal color and depth reloads between
+segments disappear.
+
+The first intervening color draw can also keep its own queue entry and
+original dependencies. Each later crossing rechecks that its target is
+independent of the depth pass, that the same private planes and generation
+remain bound, and that no new server wait or observable operation has
+appeared. At most three such color draws share a pass. They retain their
+order even where their scissor rectangles overlap. A read, sampling either
+result, a target change, a flush or a failed admission dispatches the
+retained work before continuing. Cancellation fails both completion tokens.
 
 ### Repeated clears and opaque overdraw
 
@@ -1030,8 +1137,17 @@ barrier bit for implicit LOD. It enables helper lanes so the GPU can
 compute derivatives when a 2×2 pixel group straddles a primitive edge.
 The [encoder and verifier](../crates/bifrost/src/raster/forward.rs) check
 this independently of the forward pixel kill permissions. A plain clear
-or buffer fetch does not request these lanes. The packed depth/stencil
-restore shader needs them for its 2D stencil sample.
+or buffer fetch does not request these lanes. The explicit depth/stencil
+restore shader uses them for its 2D stencil sample.
+
+The packed restore with explicit UV coordinates preloads the two views of
+D24S8 at level zero. The RGBA8 view delivers stencil in r3 and the Z24X8
+view delivers depth in r4. Both messages complete before conversion of
+the stencil byte and the usual late depth/stencil export. The two texture
+headers have matching nearest samplers and point to the same 16-byte
+surface entry at offset 128. A depth-only preload binds the second header
+as texture zero. The explicit two-view shader still uses sampler zero for
+both lookups.
 
 With diagnostics enabled, `G31_GL_UTILED=1` selects
 [16 × 16 U-interleaved uploads](../crates/linux/src/triangle/raster/utiled.rs)
@@ -1326,15 +1442,43 @@ The [four-sample pass](../crates/linux/src/triangle/pass/msaa.rs) stores
 four separate planes at a spacing of pitch times height. To resume a pass,
 the GPU snapshots each retained attachment and redraws one masked sample
 at a time. The [GL blit path](../crates/core/src/gl/framebuffer/blit.rs)
-can resolve the full color image to another allocation. A scissored
-resolve uses a private single-sample image, then writes only the surviving
+can resolve the full color image to another allocation. The
+[four-plane shader](../crates/linux/src/triangle/pass/msaa/average.rs)
+uses a single fullscreen triangle and four integer texel fetches per
+pixel. It averages all RGBA channels and leaves the original planes
+available for another blit or draw. The source read and destination
+write leases remain held through completion. The native four-sample
+writeback path is the fallback and the control for the
+[board comparison](../crates/linux/src/triangle/pass/msaa/average/tests.rs).
+A full GLES color resolve from a private renderbuffer into an idle private
+RGBA8 texture can start the destination draw list. Its first draw averages
+all four stored planes. A later color draw can share the same pass, and the
+source remains available for another resolve. The layer views retain the
+original storage, with their byte ranges checked before recording. In the
+default paired handoff mode the pass detaches like any other FBO pass: it
+takes the four-sample producer's leases and waits on its fence in the
+fragment job. A fully cleared private four-sample pass (single RGBA8
+renderbuffer, reset or absent depth, unshared context) also detaches. It
+takes the reader's leases back and waits on that reader's fence in its own
+fragment job, so a later renderbuffer write cannot race the samplers. If
+the leases cannot be chained, the queue drains first. Every fence is
+resolved before submission. Other modes finish the resolve pass
+synchronously on a target switch. Shared contexts, pending server waits,
+multiple destinations, and clipped or scaled rectangles use the ordinary
+paths.
+
+A scissored resolve uses a private single-sample image, then writes only the surviving
 rectangle. Depth and stencil copies preserve the other channels of the
 packed storage. A depth or stencil reduction selects sample zero. EGL and
 GLX pin the default surfaces for the duration of each blit.
 
-The [PASS-03 application](../crates/egl/tests/msaa.c) resolves a sloped
-edge and a masked patch, continues drawing with retained depth and
-stencil, and resolves to a second texture with a protected border. It
+The [PASS-03 application](../crates/egl/tests/msaa.c) starts each of 22
+coverage cases with a full clear so the release driver can pack the draws.
+It checks all 16 complementary mask pairs, both coverage endpoints with
+and without inversion, and both alpha-to-coverage endpoints. State changes
+before the resolve must leave earlier draws intact. The next pass resolves
+a sloped edge and a masked patch, continues drawing with retained depth
+and stencil, and resolves to a second texture with a protected border. It
 checks that the first result is unchanged and samples the results in
 order with blending. The software reference and host descriptor checks
 cannot establish correct hardware sample positions, coverage, depth
@@ -1732,10 +1876,29 @@ GLSL ES 3.10 or 3.20 stage. Its scalar uniforms use up to 62 words including
 explicit location gaps. One std430 output block can select one of eight
 binding points. Its member holds a single 32-bit float or uint, or a
 trailing array. Ordinary indexed stores use `gl_GlobalInvocationID.x`.
-The SSBO indexed path supports 1–64 invocations per group and up to 65,535
-groups along X. Y and Z must both be one for nonempty work. The scalar
-path writes one word. Arbitrary SSBO indexing, general storage reads,
-shared memory and shader-side barriers remain unsupported.
+The scalar indexed path supports 1–64 invocations per group and up to
+65,535 groups along X. Y and Z must both be one for nonempty scalar work.
+
+The [vector frontend](../crates/compiler/src/glsl/compute/vector.rs) also
+accepts direct 2D grids over one std430 `vec4[]` descriptor. It lowers
+unsigned index arithmetic, FP32 scalar and vector expressions, swizzles,
+uniforms, workgroup-local vectors and unconditional `barrier()` calls.
+`memoryBarrierShared()` immediately followed by `barrier()` uses one
+workgroup interlock. The terminal effect is one vec4 SSBO store or one
+RGBA8 `imageStore` at global XY. The workgroup has up to 64 invocations
+and up to 64 shared vectors. The driver reports 1 KiB of shared storage
+only when the render file confirms full-register residency for 64 lanes.
+
+The [common encoder](../crates/bifrost/src/vector.rs) verifies every
+indexed span over the actual grid. Unsupported bounds, partial terminal
+pixels and indirect vector dispatches fail before submission. The
+[Linux path](../crates/linux/src/image/vector.rs) retains all allocations
+through the Panfrost fence. Reuse of mutable job or workgroup memory
+requires successful retirement and exclusive ownership. A dense SSBO
+write can replace the preceding generation without a copy. Sparse writes
+preserve untouched words. An image reader pins the producing GPU buffer
+or assembles overlapping writes by GPU transfer. The new image becomes
+visible only after its own fence succeeds.
 
 Direct and indirect SSBO dispatch share range and mapping checks. Each job
 owns its GPU output until completion. The [buffer store](../crates/core/src/gl/vertex/storage.rs)
@@ -1873,6 +2036,13 @@ glGenTextures remains invalid until it identifies an object. An invalid
 access enum yields INVALID_ENUM. The reference driver can differ on
 these errors. See [ES 3.2 §§7.6, 7.11, 8.23](https://registry.khronos.org/OpenGL/specs/es/3.2/es_spec_3.2.pdf#page=235)
 and [ESSL 3.20 workgroup layout](https://registry.khronos.org/OpenGL/specs/es/3.2/GLSL_ES_Specification_3.20.pdf#page=76).
+
+For complete RGBA8 overwrites, a share group can keep one superseded
+private linear image as a spare. It retains its existing budget charge.
+Reuse requires exclusive ownership of the level and backing allocation,
+retired GPU access, matching layout and the same device and budget. The
+current image stays observable until successful publication. Partial writes
+keep the original preservation path.
 
 The [v7 job](../crates/bifrost/src/image.rs) uses two-dimensional groups.
 A missing local axis defaults to one. The local product is at most 64,

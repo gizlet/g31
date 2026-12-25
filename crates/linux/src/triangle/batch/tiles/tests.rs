@@ -48,6 +48,8 @@ fn every_row_has_its_own_checked_job_and_the_same_polygon_list() {
             .for_each(|s| s.blend = crate::BlendMode::SrcAlpha);
         if zs {
             plan.depth = Some(DepthInfo {
+                format: crate::DepthFormat::D24S8,
+                offset: 0,
                 layout: crate::StorageLayout::Linear,
                 mapping: mapping(6, 2560 * 480),
                 stride: 2560,
@@ -303,6 +305,16 @@ fn automatic_partition_agrees_with_the_planner_for_real_fragment_code() {
         [(&p, 2)].into_iter()
     ));
     assert!(Device::needs_fragment_bands(size, [(&p, 2)].into_iter()));
+    assert!(!Device::needs_scissored_fragment_bands(
+        size,
+        false,
+        [(&p, 2, Some([0, 128, 640, 16]))].into_iter()
+    ));
+    assert!(Device::needs_scissored_fragment_bands(
+        size,
+        false,
+        (0..30).map(|row| (&p, 2, Some([0, row * 16, 640, 16])))
+    ));
     let ops = [RenderOp::Draw(RasterDraw {
         extra: None,
         occlusion: None,
@@ -459,6 +471,8 @@ fn all_32_roots_fit_next_to_the_va_limit_with_and_without_depth() {
         let mut plan = Plan::new(&draws).unwrap();
         if zs {
             plan.depth = Some(DepthInfo {
+                format: crate::DepthFormat::D24S8,
+                offset: 0,
                 layout: crate::StorageLayout::Linear,
                 mapping: mapping(6, 2560 * 512),
                 stride: 2560,
@@ -505,3 +519,72 @@ fn all_32_roots_fit_next_to_the_va_limit_with_and_without_depth() {
 }
 
 mod bands;
+
+#[test]
+fn split_fragment_jobs_retain_tls_and_extra_attributes() {
+    let program = super::super::tests::spill::pressure_program(true);
+    let mut extra = [[[0.0; 4]; 3]; 3];
+    extra[0][1][0] = 1.0;
+    extra[0][2][1] = 1.0;
+    let size = [640, 480];
+    let commands = [BatchDraw {
+        program: &program,
+        uniforms: &[],
+        triangle: Triangle {
+            size,
+            stride: 2560,
+            ..INPUT
+        },
+    }; 2];
+    let ops = commands.map(|draw| {
+        RenderOp::Draw(RasterDraw {
+            draw,
+            extra: Some(&extra),
+            state: Default::default(),
+            occlusion: None,
+            texture: None,
+        })
+    });
+    let rows = schedule(size, &ops, true).unwrap().unwrap();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.extra = vec![Some(&extra); 2];
+    let mut info = crate::submit::faults::fixture().info().clone();
+    info.shader_present = 1;
+    info.thread_tls_alloc = 256;
+    plan.prepare_tls(&info).unwrap();
+    let maps = [
+        mapping(1, plan.tls.unwrap().allocation().into()),
+        mapping(2, plan.fragment_bytes() as u64 * u64::from(rows.jobs())),
+        mapping(3, 65536),
+        mapping(4, 2 << 20),
+        mapping(5, 2560 * 480),
+    ];
+    let image = partition(&plan, rows, maps, 0x809).unwrap();
+    assert_eq!(image.jobs.len(), rows.jobs() as usize);
+    assert_eq!(
+        crate::triangle::ptr(&image.draws[0], triangle::TLS + 8),
+        maps[0].gpu_va + 8192
+    );
+    assert!(
+        image
+            .jobs
+            .iter()
+            .all(|job| job.handles() == [1, 2, 3, 4, 5])
+    );
+}
+
+#[test]
+fn scissor_cost_counts_partial_tiles_and_storage_orientation() {
+    let size = [641, 481];
+    assert_eq!(scissor_tiles(size, false, None), 41 * 31);
+    assert_eq!(scissor_tiles(size, false, Some([0, 16, 640, 32])), 40 * 2);
+    assert_eq!(scissor_tiles(size, true, Some([0, 16, 640, 32])), 40 * 3);
+    assert_eq!(scissor_tiles(size, false, Some([15, 15, 2, 2])), 4);
+    assert_eq!(scissor_tiles(size, false, Some([-100, -100, 101, 101])), 1);
+    assert_eq!(
+        scissor_tiles(size, false, Some([640, 480, i32::MAX, i32::MAX])),
+        1
+    );
+    assert_eq!(scissor_tiles(size, true, Some([0, i32::MIN, 100, 25])), 0);
+    assert_eq!(scissor_tiles(size, false, Some([17, 25, 0, 1])), 0);
+}

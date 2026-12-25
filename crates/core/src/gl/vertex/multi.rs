@@ -48,6 +48,7 @@ unsafe fn submit(mode: u32, counts: *const i32, n: i32, source: Source) {
             index: width.map(|w| (0, w)),
             instances: 1,
             base: 0,
+            range_hint: None,
         };
         // SAFETY: no client data can be fetched by a zero-length draw.
         unsafe {
@@ -80,6 +81,7 @@ unsafe fn submit(mode: u32, counts: *const i32, n: i32, source: Source) {
                 index: None,
                 instances: 1,
                 base: 0,
+                range_hint: None,
             };
             match source {
                 Source::Arrays(first) => {

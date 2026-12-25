@@ -471,7 +471,7 @@ fn diagonal_and_overlapping_masks_keep_the_scissored_zs_clear() {
             assert_eq!(i.clear.map(u32::to_le_bytes), Some(color("background")));
             assert!(i.load_dirty && i.reset_zs);
             assert_eq!((i.depth, i.stencil), (1., 0));
-            let &[(at, state, mask, rgba)] = i.clears.as_slice() else {
+            let &[(at, ref state, mask, rgba)] = i.clears.as_slice() else {
                 panic!("expected one partial clear")
             };
             assert_eq!(at, 0);

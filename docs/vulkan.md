@@ -118,14 +118,130 @@ reader still requires synchronization and completion.
   The core reads the vertex BO on the GPU. There is no CPU rasterizer in
   the ICD. Unsupported stage and attachment combinations are rejected.
 
-## In-pass color clears
+## Input attachments and inline subpasses
+
+The optional `GRAPHICS_VK_INPUT` core feature (bit 51) enables fragment
+input descriptors on the general graphics path. `InputAttachmentIndex`
+selects a subpass input independently of descriptor set and binding.
+Reflection uses sampler kind 5, `has_sampler = 0` and the otherwise unused
+`smp_binding` for the input index. The compiler lowers single-sample
+floating-point `OpImageRead` on `SubpassData` to a level-zero integer
+texel fetch at the current framebuffer pixel. The application needs
+`INPUT_ATTACHMENT` usage and no sampled-image or sampler descriptor.
+
+Both traditional render-pass APIs support full-area inline subpasses with
+single-sample color inputs. Each subpass uses a separate native render job.
+[Pass normalization](../crates/vulkan/src/device/rendering/pass/sequence.rs)
+applies load ops on first use, retains contents across later uses and
+preserves, and transitions each image from its last active layout to the
+next one. Queue admission checks the input view, layout and backing image.
+The native fragment jobs wait on the previous fence of each shared render
+target. Other explicit dependencies use a full session wait.
+
+The supported inputs are single-layer 2D RGBA8 and BGRA8 UNORM or RG16F
+images at mip zero. Input attachments and regular textures share eight
+shader texture slots. Attachment feedback within one subpass, multisample
+inputs, depth/stencil inputs, in-pass barriers and explicit attachment
+clears in split passes remain unsupported. The
+[host regression](../crates/vulkan/src/device/rendering/tests/subpass.rs)
+exercises real shader compilation and queue admission without a GPU.
+
+## Draw-uniform branches
+
+For supported translated fragment shaders, the [variant cache](../crates/compiler/src/glsl/graphics/spirv_glsl/variants.rs)
+records at most six binary branch outcomes. Each draw reads current uniform
+values and checks the exact comparison or conversion before selecting a
+variant. The base program defines descriptor validation and image hazards.
+The selected program receives its live values and sampler bindings in link
+order. A failed relink, incompatible interface or uncertain condition keeps
+the original program. The mesh cache keys include the linked program identity
+and the ends of the bound vertex and index ranges.
+
+## Copy destinations and color attachment loads
+
+A successful GPU image blit marks its destination binding and advances
+its generation. A compatible sampled view can then reference the live
+image plane. The core tracks its reservation through the fragment fence,
+including any later writer. One-time buffer uploads can still use the
+static texture cache. The `TRANSFER_DST` usage bit alone does not identify
+a GPU-rendered copy destination.
+
+A single-sample color `LOAD` pass without depth or stencil can prepend a
+nearest preload to its packed draw list. The [coverage check](../crates/core/src/graphics/vk_fast/keep.rs)
+uses the union of the application scissors. Direct clip-space XY positions
+with a full viewport may further restrict that union to a padded bound of
+the validated mesh. Missing or unsupported proofs retain the scissor or
+full target. Each selected tile loads its old color, including any gaps or
+partially covered edges. Draw order, blending and per-channel masks still
+apply to the original geometry. Clear operations and depth initialization
+keep their own coverage rules.
+
+## Volume images and depth-only passes
+
+`GRAPHICS_VK_VOLUME` (bit 50) enables single-level 3D images and comparison
+samplers. Buffer copies account for every Z slice, including row and image
+height padding. A 3D view uses a single surface with an independent slice
+stride and W address mode. The fragment compiler preserves the floating-point
+Z coordinate for hardware filtering. `OpImageSampleDrefImplicitLod` takes a
+separate reference value and returns the scalar comparison result. Linear
+filtering performs percentage-closer filtering on the texture unit.
+
+`GRAPHICS_VK_DEPTH_ONLY` (bit 53) accepts a full-area single-sample D24S8
+subpass with zero color attachments. Use a depth-aspect view to sample the
+result after transitioning to `SHADER_READ_ONLY_OPTIMAL`. The core uses one
+private color plane with all color writes disabled for its single-target
+raster path. When the extent changes, the session retires the plane before
+replacing it. A packed depth-only D24S8 pass cannot mix LOAD and CLEAR
+across the two aspects.
+
+### Single-sample D16 attachments
+
+`GRAPHICS_VK_D16` (bit 55) selects the native depth format. The ICD requires
+that bit, comparison sampling, depth-only rendering and the ordered clear
+callback `GRAPHICS_VK_DEPTH_CLEAR` (bit 56) with its complete table prefix.
+The ICD then exposes `DEPTH_STENCIL_ATTACHMENT` for optimal 2D
+`D16_UNORM` images, including combined `SAMPLED` usage. The image has one
+mip, one layer and one sample. Use `DEPTH` for attachment and sampling
+views. Stencil load and store operations are ignored. Stencil tests,
+transient D16 attachments and multisampling are unsupported. A core with
+only bit 50 retains D16 sampling and buffer transfers. The ABI reuses one
+reserved byte of `DepthAttachment` for the format tag. Zero keeps D24S8.
+
+The [native frame](../crates/linux/src/triangle/raster.rs) stores Z16 at
+two bytes per pixel, with 64-byte row and binding alignment. Other attachments
+in that subpass need a separate memory allocation. A 17 × 3 image
+uses 192 bytes and a 128 × 128 image uses 32768 bytes. The texture unit reads
+the same plane for filtering and depth comparisons. A full-area CLEAR sets
+the depth value in the framebuffer descriptor. An explicit LOAD or a batch
+continuation [copies the plane on JS1](../crates/linux/src/triangle/pass/d16.rs)
+after earlier readers and writers. The render pass waits for that copy and
+restores each depth value using `texelFetch` and `gl_FragDepth` with every
+color route masked. No CPU readback or pixel conversion occurs during
+rendering or sampling. Depth-only and split subpasses require the full
+render area. A single subpass with color can preserve depth outside a partial
+render area using LOAD.
+
+The [host tests](../crates/vulkan/src/device/rendering/tests/depth_only.rs)
+check both render-pass APIs, feature negotiation, external shader-read
+dependencies, colorless pipeline recording, depth views, suballocations
+and view lifetime. The [job tests](../crates/linux/src/triangle/batch/tests/msaa.rs)
+verify both job slots and reject altered formats, pitches and spans.
+
+## In-pass attachment clears
 
 The [attachment clear recorder](../crates/vulkan/src/device/rendering/clear.rs)
-accepts `vkCmdClearAttachments` inside an inline render pass or dynamic
-rendering. The supported scope has one RGBA8 or BGRA8 UNORM attachment
-at color index zero and one layer. Each rectangle must lie within the
-active render area. Only one or four samples are supported. Depth,
-stencil and additional layers remain outside this path.
+accepts one `vkCmdClearAttachments` attachment and one or more rectangles
+in layer zero. Every nonempty rectangle must lie within the active render
+area. A single-sample D16 depth clear in an inline render pass records its
+value, framebuffer rectangle and position in the draw stream. The core
+checks the complete list and emits scissored depth writes at those positions,
+including before the first draw and after the last. These writes use the
+pass's original load, store and dependency chain, with color writes disabled.
+The callback also handles depth-only passes with zero application draws.
+Stencil and packed D24S8 rectangle clears are unsupported.
+
+The color path accepts an RGBA8 or BGRA8 UNORM attachment at index zero
+in an inline render pass or dynamic rendering, with one or four samples.
 
 The optional `G31_GRAPHICS_CLEAR` feature (bit 46) appends a callback
 after the counted draw table. Each operation copies its rectangle and
@@ -146,10 +262,16 @@ board test `device::tests::board::packaged_clear_attachments` compare all
 ## Partial render areas and scissors
 
 A nonempty render area can start at an offset inside a full-size
-framebuffer or dynamic rendering target. A partial CLEAR or DONT_CARE
-load records one GPU rectangle before any draw. LOAD preserves the old
-samples. Explicit clear rectangles must fit the render area and ignore
-the pipeline scissor. At pass end, the optional four-sample resolve
+framebuffer or dynamic rendering target. Single-subpass general graphics
+intersects every static or dynamic scissor with that area while retaining
+the original viewport. Whole-surface load operations use LOAD so pixels
+outside the area survive writeback. On the single-color linear UNORM path,
+a partial CLEAR or DONT_CARE records a GPU rectangle before any draw.
+Targets requiring native batching, including AFBC and depth/stencil, keep
+existing contents for DONT_CARE and reject partial CLEAR. Explicit clears
+inside a partial area cannot interrupt a pending native batch. Clear
+rectangles must fit the render area and ignore the pipeline scissor.
+At pass end, the optional four-sample resolve
 copies only the matching destination rectangle. Both images retain
 color-attachment usage, even when their allocation lacks transfer usage.
 
@@ -612,7 +734,34 @@ B and A in order. For four samples the resolve is attachment zero. The
 loader verifies buffer identities, offsets and clears. Lavapipe checks
 pixels and guards, including that B survives the final draw into A.
 
-## Four-sample color
+## Four-sample color and D24S8
+
+The general Vulkan draw path negotiates `GRAPHICS_VK_MSAA` (bit 49)
+with the core. With this callback, a full-area render pass can use one
+four-sample RGBA8 or BGRA8 UNORM color attachment, matching D24S8 and
+an optional one-sample color resolve. Both attachment images may be
+transient. Depth storage occupies four pitched planes, with an aligned
+byte offset in a separate BO. Multisample depth sampling, transfers,
+depth resolves and sample shading remain unsupported.
+
+The [Vulkan pass recorder](../crates/vulkan/src/device/rendering/tests/msaa/depth.rs)
+checks both render-pass APIs, color and depth clears, per-draw masks,
+alpha-to-coverage, blend state and the resolve order. Eligible clear passes
+use packed draw lists. With `GRAPHICS_VK_TILE_RESOLVE` (bit 54), a full
+packed pass with discarded, transient color and optional discarded,
+transient D24S8 can average four tile samples directly into a separate
+single-sample linear or AFBC destination. The hardware keeps depth and
+stencil on chip. All three images retain their write leases and predecessor
+fences. Queue admission still checks both recorded operations, their
+layouts and lifetimes. The queue consumes the adjacent resolve only after
+the core acknowledges direct submission.
+
+Loads, restores and shapes that cannot use packed draw lists use the
+streamed renderer. A layered render job
+writes the four color and depth samples. The queue retires its writes
+before the GPU resolve reads the four color planes and averages them at
+writeback. A subsequent `LOAD` restores individual samples from a GPU
+snapshot. Older cores keep the original Vulkan ABI and color-only resolve.
 
 The diagnostic device accepts optimal RGBA8 and BGRA8 UNORM color
 and transfer images at one or four samples. Linear transfer and presentation
@@ -724,6 +873,35 @@ Lavapipe independently checks the pixels, compute output, copied query
 bytes and guards at two software vector widths. Neither source measures
 G31 performance.
 
+## Direct vector compute
+
+The optional `G31_COMPUTE_VECTOR` bit 52 appends a 40-byte tail to the
+456-byte `G31_COMPUTE_SCATTER` table. The callbacks compile a vector
+program, check the required SSBO span for an exact XY grid, submit the
+job, release the token and query the full-register workgroup limit.
+The [SPIR-V reader](../crates/compiler/src/spirv/vector.rs) accepts one
+GLCompute entry, nonrecursive single-use helpers and one std430 vec4
+runtime array. A single vec4 UBO and a write-only RGBA8 storage image
+are optional. The [fixtures](../crates/compiler/tests/shaders/vector/README.md)
+include private entry-wrapper variables and shared-array initialization.
+
+With the complete compute table, native Vulkan image support, transfers
+and 64-lane hardware residency, the diagnostic device reports a maximum
+of 65,535 × 512 × 1 groups, at most 64 × 64 × 1 on individual local axes
+and at most 64 total invocations. The local and group coordinates must fit
+the 32-bit v7 invocation field. One workgroup can use 1 KiB of shared
+storage. The original scalar and indirect paths retain their X-only limits.
+
+One storage image binding can accompany the SSBO and dynamic UBO. The
+image must be an optimal `R8G8B8A8_UNORM` 2D resource of at most 4096 ×
+4096, one mip, one sample and one layer. Transfer and sampled uses are
+permitted. The view uses identity swizzles and `GENERAL` layout at the
+write. [Replay](../crates/vulkan/src/device/pipeline/vector.rs) checks
+the complete descriptor span, rejects out-of-bounds writes and retains
+the backing allocation. The worker publishes the new texture generation
+after successful fence completion. The host tests cover descriptor
+revision, dynamic offsets, skipped transitions and stale storage views.
+
 ## Zero-initialized workgroup memory
 
 The diagnostic compute path accepts a [shared array exchange](../crates/compiler/tests/shaders/workgroup/README.md)
@@ -737,8 +915,8 @@ workgroup scope and the required memory semantics.
 
 The optional `G31_COMPUTE_WORKGROUP` table extends the robust compute
 prefix. An older core can still serve the earlier commands. The ICD
-reports `shaderZeroInitializeWorkgroupMemory` and a 256-byte shared
-memory limit only with the complete table and a device limit of at
+reports `shaderZeroInitializeWorkgroupMemory` and at least 256 bytes of
+shared storage only with the complete table and a device limit of at
 least 64 invocations for this program. The feature must be enabled at
 device creation. A specialization using `LocalSizeId` also needs
 `maintenance4`. These checks apply when importing cache entries too.

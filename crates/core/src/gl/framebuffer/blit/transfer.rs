@@ -296,7 +296,13 @@ impl Copy {
                 return wait(d.copy_msaa4(src, u64::from(self.src.offset), dst, offset, &[]));
             }
             Route::Resolve => {
-                return wait(d.resolve_msaa4(src, u64::from(self.src.offset), dst, offset, &[]));
+                return wait(d.resolve_color_planes4(
+                    src,
+                    u64::from(self.src.offset),
+                    dst,
+                    offset,
+                    &[],
+                ));
             }
             Route::Draw => {}
         }
@@ -371,6 +377,8 @@ fn materialize_uniform_depth(device: &Device, plane: &Plane) -> Result<()> {
     let dummy = Plane::storage(device, plane.size, plane.samples)?;
     let target = attachment(&dummy);
     let ds = g31_linux::DepthStencil {
+        format: g31_linux::DepthFormat::D24S8,
+        offset: 0,
         buffer: &plane.buffer,
         stride: plane.stride,
         clear_depth: d,
@@ -472,7 +480,12 @@ pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>)
         issued += copy.targets.len();
     }
     if let Some(depth) = &groups[1] {
-        depth.targets[0].initialized.set_materialized();
+        let state = &depth.targets[0].initialized;
+        if depth.channels & 8 != 0 {
+            // CopyImage can update a renderbuffer with no current draw FBO.
+            state.set_stencil_dirty(true);
+        }
+        state.set_materialized();
     }
     for write in writes {
         write.complete();

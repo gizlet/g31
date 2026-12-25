@@ -69,7 +69,7 @@ struct Value {
     // A raw integer texel can be swizzled or named, but must reach a
     // legal float conversion before any floating-point arithmetic.
     class: Class,
-    idx: [usize; 16],
+    idx: [usize; 32],
     len: usize,
     // One column for scalars and vectors. A mat2 and a vec4 both have
     // four scalar nodes, so length alone cannot describe an operand.
@@ -81,7 +81,7 @@ impl Value {
     fn floats(len: usize, columns: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [0; 16],
+            idx: [0; 32],
             len,
             columns,
             struct_id: None,
@@ -90,7 +90,7 @@ impl Value {
     fn single(i: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [i; 16],
+            idx: [i; 32],
             len: 1,
             columns: 1,
             struct_id: None,
@@ -150,6 +150,8 @@ pub enum SamplerKind {
     Tex2D,
     Tex2DArray,
     Cube,
+    Tex3D,
+    Tex2DShadow,
 }
 
 /// Independent opt-ins for pure GLSL fragment arithmetic.
@@ -198,7 +200,7 @@ pub struct Shader<'a> {
     staged_tint: bool,
     mesh_alu: bool,
     fast_opt: bool,
-    uniform_guard_specs: Vec<(u8, u8, u32, bool, bool)>,
+    uniform_guard_specs: Vec<(UniformGuard, bool)>,
     vs_const_specs: Vec<(u16, bool, u32)>,
     disable_fp16_blend: bool,
     fixed_function_mrt: bool,
@@ -262,7 +264,32 @@ impl Shader<'_> {
     /// Pin canonical uniform comparison nodes `(slot, cmp, rhs_bits, rhs_on_left)`
     /// to constant `1.0` (`taken == true`) or `0.0` before re-optimizing in `link_general`.
     pub fn set_uniform_guard_specs(&mut self, specs: Vec<(u8, u8, u32, bool, bool)>) {
-        self.uniform_guard_specs = specs;
+        self.uniform_guard_specs = specs
+            .into_iter()
+            .map(|(slot, cmp, rhs_bits, rhs_on_left, taken)| {
+                (
+                    UniformGuard {
+                        word: 0,
+                        slot,
+                        cmp,
+                        rhs_bits,
+                        rhs_on_left,
+                        input: emit::GuardInput::Raw,
+                    },
+                    taken,
+                )
+            })
+            .collect();
+    }
+
+    /// Preserve the exact transformed source expression for each comparison.
+    pub fn set_guard_outcomes(&mut self, guards: &[UniformGuard], mask: u8) {
+        self.uniform_guard_specs = guards
+            .iter()
+            .take(8)
+            .enumerate()
+            .map(|(i, &g)| (g, mask & (1 << i) != 0))
+            .collect();
     }
 
     /// Pin scalar integer vertex uniforms `(vs_uniform_idx, unsigned, bits)`
@@ -429,11 +456,12 @@ struct Reader<'a> {
     helpers: Vec<general::HelperFunc<'a>>,
     structs: Vec<general::StructDef<'a>>,
     local_arrays: Vec<general::LocalArray<'a>>,
-    general_locals: [bool; MAX_NAMES],
+    general_locals: Vec<bool>,
     cf: general::CtrlFlow,
     path_conds: Vec<(usize, bool)>,
     loop_tmp_bounds: Vec<(u8, i64, i64)>,
     globals_len: usize,
+    ext_blend_func_extended: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -466,12 +494,26 @@ impl<'a> Reader<'a> {
         self.p.expect("(")?;
         let mut location = None;
         let mut index = None;
+        let mut noncoherent = false;
         loop {
             let token = self.p.take()?;
+            if token.text == "noncoherent"
+                && self.stage == Stage::Fragment
+                && matches!(self.language, Language::Es(300..))
+            {
+                noncoherent = true;
+                if !self.p.eat(",") {
+                    break;
+                }
+                continue;
+            }
             let slot = match token.text {
                 "location" => &mut location,
                 "index"
-                    if self.stage == Stage::Fragment && self.language == Language::Desktop(330) =>
+                    if self.stage == Stage::Fragment
+                        && (self.language == Language::Desktop(330)
+                            || (matches!(self.language, Language::Es(300..))
+                                && self.ext_blend_func_extended)) =>
                 {
                     &mut index
                 }
@@ -486,7 +528,7 @@ impl<'a> Reader<'a> {
             }
         }
         self.p.expect(")")?;
-        if location.is_none() || index.is_some_and(|i| i > 1) {
+        if (location.is_none() && !noncoherent) || index.is_some_and(|i| i > 1) {
             return Err(error(
                 self.p.current().line,
                 "fragment index requires a location and index 0 or 1",
@@ -685,7 +727,7 @@ impl<'a> Reader<'a> {
     }
 
     fn define(&mut self, d: Decl<'a>, value: Value) -> Result<()> {
-        if self.names.len() >= MAX_NAMES {
+        if self.names.len() >= self.general_locals.len().max(MAX_NAMES) {
             return Err(error(d.line, "too many declarations"));
         }
         self.names.push((d.name, value));
@@ -854,6 +896,42 @@ impl<'a> Reader<'a> {
             // frame per argument at the expression depth limit.
             self.p.take()?;
             self.math_call(t.text, depth, t.line)?
+        } else if t.text == "(" {
+            self.p.take()?;
+            let v = self.expr(0, depth + 1)?;
+            self.p.expect(")")?;
+            v
+        } else if t.text == "-" {
+            self.p.take()?;
+            if self.integer_texels() && self.p.eat("2147483648") {
+                let mut literal = Value::single(
+                    self.p
+                        .push(Expr::Literal(Type::U32, i32::MIN as u32), t.line)?,
+                );
+                literal.class = Class::Sint;
+                literal
+            } else {
+                let v = self.expr(7, depth + 1)?;
+                if v.class != Class::Float {
+                    let mut zero = Value::single(self.p.push(Expr::Literal(Type::U32, 0), t.line)?);
+                    zero.class = v.class;
+                    self.integer_binary("-", zero, v, t.line)?
+                } else {
+                    let mut result = v;
+                    let minus_one = self
+                        .p
+                        .push(Expr::Literal(Type::F32, (-1.0f32).to_bits()), t.line)?;
+                    for i in 0..v.len {
+                        result.idx[i] = match self.p.nodes[v.idx[i]] {
+                            Expr::Literal(Type::F32, bits) => self
+                                .p
+                                .push(Expr::Literal(Type::F32, bits ^ 0x8000_0000), t.line)?,
+                            _ => self.p.push(Expr::FMul(v.idx[i], minus_one), t.line)?,
+                        };
+                    }
+                    result
+                }
+            }
         } else {
             self.primary(depth)?
         };
@@ -982,6 +1060,7 @@ impl<'a> Reader<'a> {
         Ok(value)
     }
 
+    #[inline(never)]
     fn primary(&mut self, depth: usize) -> Result<Value> {
         let t = self.p.take()?;
         Ok(match t.text {
@@ -1014,40 +1093,6 @@ impl<'a> Reader<'a> {
             "texelFetch" if self.profile == Profile::Sampled => self.buffer_fetch(t.line)?,
             "texture" | "texture2D" if self.profile == Profile::Sampled => {
                 self.sample(t.line, t.text == "texture", depth)?
-            }
-            "(" => {
-                let v = self.expr(0, depth + 1)?;
-                self.p.expect(")")?;
-                v
-            }
-            "-" => {
-                if self.integer_texels() && self.p.eat("2147483648") {
-                    let mut literal = Value::single(
-                        self.p
-                            .push(Expr::Literal(Type::U32, i32::MIN as u32), t.line)?,
-                    );
-                    literal.class = Class::Sint;
-                    return Ok(literal);
-                }
-                let v = self.expr(7, depth + 1)?;
-                if v.class != Class::Float {
-                    let mut zero = Value::single(self.p.push(Expr::Literal(Type::U32, 0), t.line)?);
-                    zero.class = v.class;
-                    return self.integer_binary("-", zero, v, t.line);
-                }
-                let mut result = v;
-                let minus_one = self
-                    .p
-                    .push(Expr::Literal(Type::F32, (-1.0f32).to_bits()), t.line)?;
-                for i in 0..v.len {
-                    result.idx[i] = match self.p.nodes[v.idx[i]] {
-                        Expr::Literal(Type::F32, bits) => self
-                            .p
-                            .push(Expr::Literal(Type::F32, bits ^ 0x80000000), t.line)?,
-                        _ => self.p.push(Expr::FMul(v.idx[i], minus_one), t.line)?,
-                    };
-                }
-                result
             }
             ty if width(ty).is_some() => {
                 self.constructor(width(ty).unwrap(), depth, t.line, Class::Float)?
@@ -1227,7 +1272,7 @@ impl<'a> Reader<'a> {
         }
         self.p.expect(")")?;
         if v.len == 1 {
-            v.idx = [v.idx[0]; 16];
+            v.idx = [v.idx[0]; 32];
             v.len = n;
         }
         if v.len != n {
@@ -1294,7 +1339,7 @@ impl<'a> Reader<'a> {
             self.declaration(location, index)?;
         }
         if self.stage == Stage::Fragment && matches!(self.language, Language::Es(_)) {
-            self.outputs.validate_es()?;
+            self.outputs.validate_es(self.ext_blend_func_extended)?;
         }
         if self.profile == Profile::Compatibility && self.input.is_none() {
             // Conventional input aliases hardware position index zero.
@@ -1354,7 +1399,7 @@ impl<'a> Reader<'a> {
                 self.p.expect(";")?;
                 continue;
             }
-            if self.assign_local(&locals)? {
+            if self.assign_local(Some(&locals))? {
                 self.p.expect(";")?;
                 continue;
             }
@@ -1585,14 +1630,26 @@ impl<'a> Reader<'a> {
     }
 }
 
-fn preamble(stage: Stage, source: &str, allow_numeric: bool) -> Result<(Parser<'_>, Language)> {
+fn preamble(
+    stage: Stage,
+    source: &str,
+    allow_numeric: bool,
+) -> Result<(Parser<'_>, Language, bool)> {
+    preamble_tokens(stage, lex(source)?, allow_numeric)
+}
+
+fn preamble_tokens<'a>(
+    stage: Stage,
+    tokens: Vec<super::Token<'a>>,
+    allow_numeric: bool,
+) -> Result<(Parser<'a>, Language, bool)> {
     let max_nodes = if allow_numeric {
         general::MAX_GENERAL_NODES
     } else {
         MAX_NODES
     };
     let mut p = Parser {
-        tokens: lex(source)?,
+        tokens,
         at: 0,
         version: 0,
         names: Vec::new(),
@@ -1627,8 +1684,9 @@ fn preamble(stage: Stage, source: &str, allow_numeric: bool) -> Result<(Parser<'
         Language::Desktop(v) => (false, v),
         Language::Spirv => (false, 310),
     };
-    directives::apply(&mut p, ver_num, is_es, stage == Stage::Fragment && is_es)?;
-    Ok((p, language))
+    let ext_blend_func_extended =
+        directives::apply(&mut p, ver_num, is_es, stage == Stage::Fragment && is_es)?;
+    Ok((p, language, ext_blend_func_extended))
 }
 
 pub fn compile_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
@@ -1660,7 +1718,7 @@ pub fn compile_sampled_fragment(source: &str) -> Result<Shader<'_>> {
 }
 
 fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Shader<'_>> {
-    let (p, language) = preamble(stage, source, false)?;
+    let (p, language, ext_blend_func_extended) = preamble(stage, source, false)?;
     let compat_fragment = stage == Stage::Fragment && profile == Profile::Compatibility;
     if profile == Profile::Compatibility {
         if !matches!(language, Language::Desktop(110 | 120 | 130 | 140)) {
@@ -1747,11 +1805,12 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         helpers: Vec::new(),
         structs: Vec::new(),
         local_arrays: Vec::new(),
-        general_locals: [false; MAX_NAMES],
+        general_locals: Vec::new(),
         cf: general::CtrlFlow::default(),
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),
         globals_len: 0,
+        ext_blend_func_extended,
     }
     .parse()
 }

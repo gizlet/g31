@@ -245,9 +245,9 @@ fn format_lists_and_capture_keep_partial_edges_and_previous_draw_bytes() {
     for es in [true, false] {
         let _s = if es { Session::open() } else { core() };
         named_texture();
-        let n = if es { 38 } else { 4 };
+        let n = if es { 43 } else { 4 };
         let get = entry!(c"glGetIntegerv", unsafe extern "C" fn(u32, *mut i32));
-        let mut values = [-1; 42];
+        let mut values = [-1; 48];
         // SAFETY: room for all supported tokens and sentinel words.
         unsafe {
             get(0x86a2, values.as_mut_ptr());
@@ -256,7 +256,9 @@ fn format_lists_and_capture_keep_partial_edges_and_previous_draw_bytes() {
         assert_eq!(values[0] as usize, n);
         assert_eq!([values[1], values[n + 2]], [-1; 2]);
         let expected: Vec<_> = if es {
-            (0x9270..=0x9279)
+            (0x83f0..=0x83f3)
+                .chain(std::iter::once(0x8d64))
+                .chain(0x9270..=0x9279)
                 .chain(0x93b0..=0x93bd)
                 .chain(0x93d0..=0x93dd)
                 .collect()
@@ -362,7 +364,7 @@ fn immutable_pyramid_uses_whole_blocks_and_format_identity() {
     named_texture();
     storage(TARGET, 4, 0x93b4, 9, 7);
     expect(0);
-    let snapshot = checked_capture().chain.unwrap();
+    let snapshot = checked_capture().chain.clone().unwrap();
     assert_eq!(
         snapshot
             .levels
@@ -386,7 +388,10 @@ fn immutable_pyramid_uses_whole_blocks_and_format_identity() {
     unsafe { image(TARGET, 3, 0x93b4, 1, 1, 0, 16, data.as_ptr().cast()) }
     expect(INVALID_OPERATION);
     assert_eq!(bytes(&snapshot.levels[3]), [0; 16]);
-    assert_eq!(bytes(&checked_capture().chain.unwrap().levels[3]), data);
+    assert_eq!(
+        bytes(&checked_capture().chain.as_ref().unwrap().levels[3]),
+        data
+    );
     named_texture();
     param(TARGET, MAX_LEVEL, 1);
     upload_blocks(0, 0x93b4, [4, 4], &data);
@@ -397,7 +402,7 @@ fn immutable_pyramid_uses_whole_blocks_and_format_identity() {
     });
     expect(0);
     upload_blocks(1, 0x93b4, [2, 2], &data);
-    assert_eq!(checked_capture().chain.unwrap().levels.len(), 2);
+    assert_eq!(checked_capture().chain.as_ref().unwrap().levels.len(), 2);
 }
 
 #[test]
@@ -419,7 +424,7 @@ fn failed_compressed_definitions_do_not_consume_storage_or_replace_valid_bytes()
             get(TARGET, 0, without_provenance_mut(offset));
             expect(INVALID_OPERATION);
         }
-        image(TARGET, 0, 0x8dbb, 16384, 16384, 0, 128 << 20, null());
+        image(TARGET, 0, 0x8dbd, 16384, 16384, 0, 256 << 20, null());
         expect(OUT_OF_MEMORY);
         image(TARGET, 0, 0x9274, 4, 4, 0, 8, data.as_ptr().cast());
         expect(INVALID_ENUM);
@@ -497,4 +502,79 @@ fn compressed_pack_unpack_offsets_are_checked_before_publication() {
         assert_eq!(unmap(PACK), 1);
     }
     expect(0);
+}
+
+#[test]
+fn etc1_s3tc_and_packed_16bit_uploads_and_mip_mru_invalidation() {
+    let _s = Session::open();
+    // ETC1 (0x8d64) and S3TC BC1/BC2/BC3 (0x83f0..=0x83f3) compressed uploads.
+    for (fmt, block_bytes) in [
+        (0x8d64u32, 8usize),
+        (0x83f0, 8),
+        (0x83f1, 8),
+        (0x83f2, 16),
+        (0x83f3, 16),
+    ] {
+        named_texture();
+        param(TARGET, MAX_LEVEL, 0);
+        let data = vec![0x5au8; block_bytes];
+        upload_blocks(0, fmt, [4, 4], &data);
+        let snap = checked_capture();
+        assert_eq!(snap.level.size, [4, 4]);
+    }
+    // 16-bit packed RGB565 (0x8363), RGBA4 (0x8033), RGB5_A1 (0x8034) + mipmapped MRU hit & invalidation.
+    let tex_image = entry!(
+        c"glTexImage2D",
+        unsafe extern "C" fn(u32, i32, i32, i32, i32, i32, u32, u32, *const c_void)
+    );
+    let gen_mip = entry!(c"glGenerateMipmap", extern "C" fn(u32));
+    for (fmt, ty) in [
+        (0x1907u32, 0x8363u32),
+        (0x1908u32, 0x8033u32),
+        (0x1908u32, 0x8034u32),
+    ] {
+        named_texture();
+        let pixels = [0xffffu16; 16];
+        // SAFETY: 4x4 packed 16-bit texture has 16 u16 texels.
+        unsafe {
+            tex_image(
+                TARGET,
+                0,
+                fmt as i32,
+                4,
+                4,
+                0,
+                fmt,
+                ty,
+                pixels.as_ptr().cast(),
+            );
+        }
+        expect(0);
+        gen_mip(TARGET);
+        expect(0);
+        let a = current(|c| c.textures.capture_tex2d_or_sync(0, true)).unwrap();
+        let b = current(|c| c.textures.capture_tex2d_or_sync(0, true)).unwrap();
+        assert!(a.same_single_key(&b));
+        assert!(Arc::ptr_eq(&a.0, &b.0));
+        // Updating level 0 and regenerating mipmaps must invalidate sample_mru.
+        let zeros = [0u16; 16];
+        // SAFETY: 4x4 packed 16-bit texture has 16 u16 texels.
+        unsafe {
+            tex_image(
+                TARGET,
+                0,
+                fmt as i32,
+                4,
+                4,
+                0,
+                fmt,
+                ty,
+                zeros.as_ptr().cast(),
+            );
+        }
+        gen_mip(TARGET);
+        expect(0);
+        let c_snap = current(|c| c.textures.capture_tex2d_or_sync(0, true)).unwrap();
+        assert!(!Arc::ptr_eq(&a.0, &c_snap.0));
+    }
 }

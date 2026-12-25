@@ -1,0 +1,10 @@
+#version 450
+layout(local_size_x=4,local_size_y=2) in;
+layout(std430,set=0,binding=3) buffer Rows { vec4 records[]; } rows;
+layout(set=1,binding=2) uniform Params { vec4 tint; } params;
+void main() {
+    uint col = gl_GlobalInvocationID.x;
+    uint row = gl_GlobalInvocationID.y;
+    float y = float(row) / 6.0;
+    rows.records[row * 12u + col] = vec4(y, float(col), params.tint.z, 1.0);
+}

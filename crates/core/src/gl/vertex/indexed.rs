@@ -99,17 +99,17 @@ impl Capture {
         let active = c.frames.draw_slots() & state.program.output_mask();
         let raster = c
             .raster
-            .for_primitive(c.client, TRIANGLES, false)?
-            .routed(active);
+            .capture_triangles(state.program.dual_source(), active);
         if raster.expands() || raster.passes() != 1 {
             return Err(INVALID_OPERATION);
         }
         let packet = Packet {
+            copy_rect: None,
             occlusion: None,
             generated: None,
             per_instance: self.mesh.indices().len() / 3,
             edges: polygon::Edges::Uniform(7),
-            blends: raster.blends(),
+            mrt_blends: std::sync::OnceLock::new(),
             state,
             raster,
             uv: None,
@@ -204,14 +204,29 @@ impl Packet {
 
 pub(super) struct GeneralCapture {
     pub mesh: Arc<g31_linux::GeneralMesh>,
-    fallback: OnceLock<ExtraStreams>,
+    xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
+    fallback: OnceLock<Box<ExtraStreams>>,
 }
 
+#[cold]
+#[inline(never)]
+fn init_strict_audit(cell: &std::sync::atomic::AtomicU8) -> bool {
+    let strict = std::env::var_os("G31_STRICT_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"));
+    cell.store(
+        if strict { 2 } else { 1 },
+        std::sync::atomic::Ordering::Relaxed,
+    );
+    strict
+}
+
+#[inline(always)]
 pub(super) fn strict_audit() -> bool {
-    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *STRICT.get_or_init(|| {
-        std::env::var_os("G31_STRICT_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"))
-    })
+    static STRICT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+    match STRICT.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => false,
+        2 => true,
+        _ => init_strict_audit(&STRICT),
+    }
 }
 
 pub(super) fn is_color3(p: &g31_compiler::graphics::Program) -> bool {
@@ -228,22 +243,10 @@ pub(super) fn is_color3(p: &g31_compiler::graphics::Program) -> bool {
         && !p.polygon_input()
 }
 
-fn mesh_attr_count(p: &g31_compiler::graphics::Program) -> Option<u8> {
-    if p.is_general() {
-        let n = p.general_attributes().len();
-        (1..=8).contains(&n).then_some(n as u8)
-    } else if is_color3(p) {
-        Some(3)
-    } else {
-        None
-    }
-}
-
-fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
+pub(super) fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
     let p = &state.program;
     !cfg!(any(test, debug_assertions))
         && !strict_audit()
-        && mesh_attr_count(p).is_some()
         && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
         && !p.reads_primitive_id()
         && !p.reads_instance_id()
@@ -253,15 +256,16 @@ fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
         && !p.writes_point_size()
         && !p.reads_point_coord()
         && p.feedback().is_none()
-        && !p.dual_source()
         && p.output_mask() == 1
         && c.inputs.queries.can_detach()
 }
 
 #[allow(clippy::too_many_arguments)]
+#[inline]
 pub(super) fn try_cached_general(
-    c: &Binding,
+    c: &mut Binding,
     state: &Recorded,
+    attr_count: u8,
     index: Option<(usize, usize)>,
     first: usize,
     count: usize,
@@ -270,14 +274,30 @@ pub(super) fn try_cached_general(
     restart: Option<u32>,
     base_vertex: i32,
     triangles: usize,
-) -> Result<Option<(GeneralCapture, bool)>> {
+    range_hint: Option<(u32, u32)>,
+) -> Result<Option<(GeneralCapture, bool, budget::Usage)>> {
     if !eligible_general(c, state, triangles) {
         return Ok(None);
     }
-    let Some(attr_count) = mesh_attr_count(&state.program) else {
-        return Ok(None);
+    let allow_direct_quad = c.inputs.clear.is_some() || !c.inputs.pending.is_empty();
+    let first_provoking = c.raster.first_provoking();
+    let direct_dev = (state.program.is_general() || attr_count != 2)
+        .then_some(c.frames.device.as_ref())
+        .flatten();
+    let strip4_ebo = if !cfg!(any(test, debug_assertions))
+        && mode == 5
+        && index.is_none()
+        && count == 4
+        && instances == 1
+        && restart.is_none()
+        && !first_provoking
+        && !strict_audit()
+    {
+        direct_dev.and_then(|dev| c.inputs.upload_ring.strip4_ebo(dev))
+    } else {
+        None
     };
-    let Some((mesh, static_hit)) = c.inputs.vaos.cached_general_mesh(
+    let Some((mesh, static_hit, xy_pair0, xyuv_ok)) = c.inputs.vaos.cached_general_mesh(
         attr_count,
         state.all_locations,
         index,
@@ -287,11 +307,16 @@ pub(super) fn try_cached_general(
         mode,
         restart,
         base_vertex,
+        direct_dev,
+        strip4_ebo,
+        allow_direct_quad,
+        first_provoking,
+        range_hint,
     )?
     else {
         return Ok(None);
     };
-    let tris_ok = if restart.is_some() {
+    let tris_ok = if restart.is_some() || mode == 5 {
         mesh.triangles() <= triangles
     } else {
         mesh.triangles() == triangles
@@ -299,19 +324,17 @@ pub(super) fn try_cached_general(
     if !tris_ok {
         return Ok(None);
     }
-    let capture = GeneralCapture {
-        mesh,
-        fallback: OnceLock::new(),
-    };
-    Ok(c.inputs
-        .general_mesh_fits(state, &capture)
-        .then_some((capture, static_hit)))
+    Ok(
+        GeneralCapture::checked_with_xy(c, state, mesh, xy_pair0, xyuv_ok)
+            .map(|(capture, next)| (capture, static_hit, next)),
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn capture_general(
     c: &Binding,
     state: &Recorded,
+    attr_count: u8,
     order: &vao::VertexOrder,
     index: Option<(usize, usize)>,
     first: usize,
@@ -320,13 +343,10 @@ pub(super) fn capture_general(
     restart: Option<u32>,
     base_vertex: i32,
     triangles: usize,
-) -> Result<Option<GeneralCapture>> {
+) -> Result<Option<(GeneralCapture, budget::Usage)>> {
     if !eligible_general(c, state, triangles) {
         return Ok(None);
     }
-    let Some(attr_count) = mesh_attr_count(&state.program) else {
-        return Ok(None);
-    };
     let Some(mesh) = c.inputs.vaos.general_mesh(
         attr_count,
         state.all_locations,
@@ -341,25 +361,71 @@ pub(super) fn capture_general(
     else {
         return Ok(None);
     };
-    if mesh.triangles() != triangles {
+    let tris_ok = if mode == 5 {
+        mesh.triangles() <= triangles
+    } else {
+        mesh.triangles() == triangles
+    };
+    if !tris_ok {
         return Ok(None);
     }
-    let capture = GeneralCapture {
-        mesh,
-        fallback: OnceLock::new(),
-    };
-    Ok(c.inputs
-        .general_mesh_fits(state, &capture)
-        .then_some(capture))
+    Ok(GeneralCapture::checked(c, state, mesh))
 }
 
 impl GeneralCapture {
+    pub(super) fn checked(
+        c: &Binding,
+        state: &Recorded,
+        mesh: Arc<g31_linux::GeneralMesh>,
+    ) -> Option<(Self, budget::Usage)> {
+        Self::checked_with_xy(c, state, mesh, None, None)
+    }
+
+    fn checked_with_xy(
+        c: &Binding,
+        state: &Recorded,
+        mesh: Arc<g31_linux::GeneralMesh>,
+        xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
+        cached_xyuv_ok: Option<bool>,
+    ) -> Option<(Self, budget::Usage)> {
+        // Both fresh and cached XY and UV slots must form one checked
+        // hardware attribute. Otherwise retain the original array gather.
+        if mesh.attrs() == 2 && !state.program.is_general() {
+            let ok = cached_xyuv_ok.unwrap_or_else(|| mesh.xyuv_bounds().is_some());
+            if !ok {
+                return None;
+            }
+        }
+        let capture = Self {
+            mesh,
+            xy_pair0,
+            fallback: OnceLock::new(),
+        };
+        let next = c.inputs.general_mesh_fits(state, &capture)?;
+        Some((capture, next))
+    }
+
+    #[cfg(test)]
+    pub(super) fn new(mesh: Arc<g31_linux::GeneralMesh>) -> Self {
+        Self {
+            mesh,
+            xy_pair0: None,
+            fallback: OnceLock::new(),
+        }
+    }
+
     pub(super) fn reserved_bytes(&self) -> usize {
         size_of::<Self>() + self.mesh.bytes()
     }
 
     pub(super) fn attr_xy_pair(&self, slot: usize) -> Option<[[[f32; 2]; 3]; 2]> {
-        if self.mesh.triangles() != 2
+        if slot == 0
+            && let Some(tris) = self.xy_pair0.as_deref()
+        {
+            return Some(*tris);
+        }
+        if self.mesh.is_direct()
+            || self.mesh.triangles() != 2
             || self.mesh.instances() > 1
             || slot >= usize::from(self.mesh.attrs())
         {
@@ -376,8 +442,48 @@ impl GeneralCapture {
         Some(tris)
     }
 
+    /// Check whether a single-instance tessellated quad-grid mesh (`2..=1024`
+    /// even triangles) covers `[-1, 1]^2` without holes after `eval` and with
+    /// every triangle passing face culling `keeps(signed_area)`.
+    pub(super) fn covers_unit_square_grid(
+        &self,
+        slot: usize,
+        eval: impl Fn([f32; 2]) -> Option<[f32; 2]>,
+        keeps: impl Fn(f32) -> bool,
+    ) -> bool {
+        let count = self.mesh.triangles();
+        if self.mesh.is_direct()
+            || !(2..=1024).contains(&count)
+            || !count.is_multiple_of(2)
+            || self.mesh.instances() > 1
+            || slot >= usize::from(self.mesh.attrs())
+        {
+            return false;
+        }
+        let mut tris = Vec::with_capacity(count);
+        for ti in 0..count {
+            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            let mut tri = [[0.0f32; 2]; 3];
+            for (k, &v) in verts.iter().enumerate() {
+                let p = self.read_vec4(v, inst, slot);
+                let Some(ndc) = eval([p[0], p[1]]) else {
+                    return false;
+                };
+                tri[k] = ndc;
+            }
+            let area = (tri[1][0] - tri[0][0]) * (tri[2][1] - tri[0][1])
+                - (tri[2][0] - tri[0][0]) * (tri[1][1] - tri[0][1]);
+            if !keeps(area) {
+                return false;
+            }
+            tris.push(tri);
+        }
+        crate::preload::quad_grid_covers_unit_square(&tris)
+    }
+
     pub(super) fn attr_xyz_pair(&self, slot: usize) -> Option<[[[f32; 3]; 3]; 2]> {
-        if self.mesh.triangles() != 2
+        if self.mesh.is_direct()
+            || self.mesh.triangles() != 2
             || self.mesh.instances() > 1
             || slot >= usize::from(self.mesh.attrs())
         {
@@ -401,7 +507,8 @@ impl GeneralCapture {
         mut f: impl FnMut([f32; 3]) -> bool,
     ) -> bool {
         let tris = self.mesh.triangles();
-        if tris == 0
+        if self.mesh.is_direct()
+            || tris == 0
             || tris > max_tris
             || self.mesh.instances() > 1
             || slot >= usize::from(self.mesh.attrs())
@@ -420,26 +527,32 @@ impl GeneralCapture {
         true
     }
 
-    pub(super) fn enqueue(self, c: &mut Binding, state: Recorded, admitted: bool) -> Result<()> {
+    pub(super) fn enqueue_prechecked(
+        self,
+        c: &mut Binding,
+        state: Recorded,
+        draw_slots: u8,
+        next: budget::Usage,
+    ) -> Result<()> {
         let tris = self.mesh.triangles();
         let per_instance = tris / self.mesh.instances().max(1);
-        if !admitted {
-            admit(c, tris)?;
-        }
-        let active = c.frames.draw_slots() & state.program.output_mask();
+        let active = draw_slots & state.program.output_mask();
         let raster = c
             .raster
-            .for_primitive(c.client, TRIANGLES, false)?
-            .routed(active);
+            .capture_triangles(state.program.dual_source(), active);
         if raster.expands() || raster.passes() != 1 {
             return Err(INVALID_OPERATION);
         }
+        if raster.uses_stencil() {
+            c.frames.set_stencil_dirty(true);
+        }
         let packet = Packet {
+            copy_rect: None,
             occlusion: None,
             generated: None,
             per_instance,
             edges: polygon::Edges::Uniform(7),
-            blends: raster.blends(),
+            mrt_blends: std::sync::OnceLock::new(),
             state,
             raster,
             uv: None,
@@ -450,7 +563,42 @@ impl GeneralCapture {
             flat_integer: None,
             extra: None,
             indexed: None,
-            general_mesh: Some(Box::new(self)),
+            general_mesh: Some(self),
+        };
+        c.inputs.push_general_packet(packet, next)
+    }
+
+    pub(super) fn enqueue(self, c: &mut Binding, state: Recorded, admitted: bool) -> Result<()> {
+        let tris = self.mesh.triangles();
+        let per_instance = tris / self.mesh.instances().max(1);
+        if !admitted {
+            admit(c, tris)?;
+        }
+        let active = c.frames.draw_slots() & state.program.output_mask();
+        let raster = c
+            .raster
+            .capture_triangles(state.program.dual_source(), active);
+        if raster.expands() || raster.passes() != 1 {
+            return Err(INVALID_OPERATION);
+        }
+        let packet = Packet {
+            copy_rect: None,
+            occlusion: None,
+            generated: None,
+            per_instance,
+            edges: polygon::Edges::Uniform(7),
+            mrt_blends: std::sync::OnceLock::new(),
+            state,
+            raster,
+            uv: None,
+            vertices: Vec::new(),
+            position_z: None,
+            position_w: None,
+            colors: None,
+            flat_integer: None,
+            extra: None,
+            indexed: None,
+            general_mesh: Some(self),
         };
         enqueue(c, packet)
     }
@@ -460,14 +608,8 @@ impl GeneralCapture {
         let per = self.mesh.triangles() / instances;
         let inst = tri / per;
         let local_tri = tri % per;
-        let staged = self.mesh.staged();
         let verts = if self.mesh.indices_len() > 0 {
-            let layout = self.mesh.layout(0).expect("validated general mesh layout");
-            let idx_base = layout.index_offset();
-            std::array::from_fn(|k| {
-                let off = idx_base + (local_tri * 3 + k) * 2;
-                usize::from(u16::from_le_bytes([staged[off], staged[off + 1]]))
-            })
+            std::array::from_fn(|k| usize::from(self.mesh.read_index_u16(local_tri * 3 + k)))
         } else {
             [local_tri * 3, local_tri * 3 + 1, local_tri * 3 + 2]
         };
@@ -523,9 +665,9 @@ impl GeneralCapture {
                 }
                 out.push(rows);
             }
-            let _ = self.fallback.set(out);
+            let _ = self.fallback.set(Box::new(out));
         }
-        Ok(Some(self.fallback.get().ok_or(INVALID_OPERATION)?))
+        Ok(Some(self.fallback.get().ok_or(INVALID_OPERATION)?.as_ref()))
     }
 }
 

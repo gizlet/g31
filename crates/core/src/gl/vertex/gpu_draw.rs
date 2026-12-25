@@ -111,6 +111,7 @@ fn record(c: &mut Binding, mode: u32, ty: Option<u32>, offset: usize) -> Result<
     {
         return Err(INVALID_OPERATION);
     }
+    c.raster.ensure_blend_cache();
     c.validate_blend()?;
     let draw = c.record()?;
     if draw.locations[0] != 0
@@ -190,6 +191,23 @@ struct RunningInner {
 }
 
 #[derive(Debug)]
+pub(super) struct Completion(Arc<RunningInner>);
+
+impl Completion {
+    pub(super) fn complete(self, ok: bool) {
+        if !ok {
+            ANY_RUNNING_FAILED.store(true, Ordering::Release);
+        }
+        self.0.state.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
+        if self.0.waiters.load(Ordering::SeqCst) != 0 {
+            let mut guard = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
+            *guard = Some(ok);
+            drop(guard);
+            self.0.wake.notify_all();
+        }
+    }
+}
+
 pub(super) struct Running(Arc<RunningInner>);
 impl Running {
     #[inline]
@@ -197,25 +215,19 @@ impl Running {
         ANY_RUNNING_FAILED.load(Ordering::Acquire)
     }
 
-    pub(super) fn pair() -> (Self, impl FnOnce(bool) + Send + 'static) {
+    pub(super) fn pair_completion() -> (Self, Completion) {
         let shared = Arc::new(RunningInner {
             state: std::sync::atomic::AtomicU8::new(0),
             waiters: std::sync::atomic::AtomicU8::new(0),
             done: std::sync::Mutex::new(None),
             wake: std::sync::Condvar::new(),
         });
-        (Self(shared.clone()), move |ok| {
-            if !ok {
-                ANY_RUNNING_FAILED.store(true, Ordering::Release);
-            }
-            shared.state.store(if ok { 1 } else { 2 }, Ordering::SeqCst);
-            if shared.waiters.load(Ordering::SeqCst) != 0 {
-                let mut guard = shared.done.lock().unwrap_or_else(|e| e.into_inner());
-                *guard = Some(ok);
-                drop(guard);
-                shared.wake.notify_all();
-            }
-        })
+        (Self(shared.clone()), Completion(shared))
+    }
+
+    pub(super) fn pair() -> (Self, impl FnOnce(bool) + Send + 'static) {
+        let (running, done) = Self::pair_completion();
+        (running, move |ok| done.complete(ok))
     }
     #[cfg(test)]
     pub(super) fn mock() -> (Self, impl FnOnce(bool) + Send + 'static) {

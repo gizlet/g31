@@ -3,7 +3,201 @@
 use super::*;
 use g31_linux::IndexedMesh;
 use std::sync::Weak;
+#[cfg(test)]
+mod xyuv;
 type Row = [[f32; 4]; 2];
+const MIN_RAW_VERTICES: usize = 16;
+
+// try_reserve counts additional elements from the current length. After
+// clear the entire next draw must fit, even when an earlier draw was smaller.
+fn prepare_indices<T>(scratch: &mut Vec<T>, count: usize) -> Option<()> {
+    scratch.clear();
+    scratch.try_reserve(count).ok()
+}
+
+fn remap_sparse(
+    words: &[[u8; 2]],
+    min_id: usize,
+    distinct: usize,
+    remap: &mut [u16],
+    unique: &mut Vec<usize>,
+    indices: &mut Vec<u16>,
+) -> Option<()> {
+    prepare_indices(unique, distinct)?;
+    prepare_indices(indices, words.len())?;
+    // The preceding pass counted the distinct IDs and checked their span.
+    // Preserve first-use order and reset only the entries we touched.
+    for &word in words {
+        let id = usize::from(u16::from_le_bytes(word));
+        let slot = &mut remap[id - min_id];
+        if *slot == u16::MAX {
+            *slot = unique.len() as u16;
+            unique.push(id);
+        }
+        indices.push(*slot);
+    }
+    for &id in unique.iter() {
+        remap[id - min_id] = u16::MAX;
+    }
+    debug_assert_eq!(unique.len(), distinct);
+    Some(())
+}
+
+#[test]
+fn growing_index_draws_keep_first_use_order_and_reuse_clean_scratch() {
+    let mut raw = Vec::with_capacity(24);
+    let mut unique = Vec::with_capacity(8);
+    let mut indices = Vec::with_capacity(12);
+    let mut remap = vec![u16::MAX; 256];
+    for count in [12usize, 15, 18, 12, 30, 48, 24, 63] {
+        let n = count * 2 / 3;
+        let ids: Vec<_> = (0..count).map(|i| (300 + 3 * (i % n)) as u16).collect();
+        prepare_indices(&mut raw, 2 * count).unwrap();
+        assert!(raw.is_empty() && raw.capacity() >= 2 * count);
+        raw.extend(ids.iter().flat_map(|x| x.to_le_bytes()));
+        remap_sparse(
+            raw.as_chunks().0,
+            300,
+            n,
+            &mut remap,
+            &mut unique,
+            &mut indices,
+        )
+        .unwrap();
+        assert!(
+            unique
+                .iter()
+                .copied()
+                .eq(ids[..n].iter().copied().map(usize::from))
+        );
+        assert!(
+            indices
+                .iter()
+                .copied()
+                .map(usize::from)
+                .eq((0..count).map(|i| i % n))
+        );
+        assert!(remap.iter().all(|&slot| slot == u16::MAX));
+    }
+    assert!(prepare_indices(&mut indices, usize::MAX).is_none());
+    assert!(indices.is_empty());
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CompactAttrMeta {
+    offset: u32,
+    divisor: u32,
+    stride: u16,
+    ty: u16,
+    /// Bits 0..3: size (`1..=4`, `5` = `BGRA`); bit 3: normalized; bit 4: enabled.
+    flags: u8,
+}
+
+impl CompactAttrMeta {
+    const DISABLED: Self = Self {
+        offset: 0,
+        divisor: 0,
+        stride: 0,
+        ty: 0,
+        flags: 0,
+    };
+
+    #[inline]
+    fn from_attr(a: &Attribute) -> Option<Self> {
+        if !a.enabled {
+            return Some(Self::DISABLED);
+        }
+        let offset = u32::try_from(a.offset).ok()?;
+        let stride = u16::try_from(a.stride).ok()?;
+        let ty = u16::try_from(a.ty).ok()?;
+        let size_code: u8 = match a.size {
+            1..=4 => a.size as u8,
+            BGRA => 5,
+            _ => return None,
+        };
+        let flags = size_code | (u8::from(a.normalized) << 3) | 0x10;
+        Some(Self {
+            offset,
+            divisor: a.divisor,
+            stride,
+            ty,
+            flags,
+        })
+    }
+
+    #[inline]
+    fn from_meta(enabled: bool, m: &AttrMeta) -> Option<Self> {
+        if !enabled {
+            return Some(Self::DISABLED);
+        }
+        let offset = u32::try_from(m.offset).ok()?;
+        let stride = u16::try_from(m.stride).ok()?;
+        let ty = u16::try_from(m.ty).ok()?;
+        let size_code: u8 = match m.size {
+            1..=4 => m.size as u8,
+            BGRA => 5,
+            _ => return None,
+        };
+        let flags = size_code | (u8::from(m.normalized) << 3) | 0x10;
+        Some(Self {
+            offset,
+            divisor: m.divisor,
+            stride,
+            ty,
+            flags,
+        })
+    }
+
+    #[inline]
+    fn enabled(self) -> bool {
+        (self.flags & 0x10) != 0
+    }
+}
+
+type MultiVboSlots = ([Option<Weak<StoreCell>>; 8], [u64; 8]);
+
+enum CachedVbos {
+    Single(Weak<StoreCell>, u64),
+    Multi(Box<MultiVboSlots>),
+}
+
+impl CachedVbos {
+    fn from_slots(
+        n_attrs: usize,
+        enabled: &[bool; 8],
+        mut buffers: [Option<Weak<StoreCell>>; 8],
+        versions: [u64; 8],
+    ) -> Self {
+        let mut first: Option<(usize, *const StoreCell, u64)> = None;
+        let mut all_same = true;
+        for s in 0..n_attrs {
+            if !enabled[s] {
+                continue;
+            }
+            let Some(w) = buffers[s].as_ref() else {
+                all_same = false;
+                break;
+            };
+            let ptr = Weak::as_ptr(w);
+            match first {
+                None => first = Some((s, ptr, versions[s])),
+                Some((_, p0, v0)) => {
+                    if ptr != p0 || versions[s] != v0 {
+                        all_same = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if all_same
+            && let Some((slot0, _, ver0)) = first
+            && let Some(w0) = buffers[slot0].take()
+        {
+            return Self::Single(w0, ver0);
+        }
+        Self::Multi(Box::new((buffers, versions)))
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct AttrMeta {
@@ -250,9 +444,36 @@ impl Arrays {
         }
     }
 
+    /// The legacy XYUV shader reads adjacent vec2s. Reject client memory,
+    /// constants, instancing and conversions before attempting any new capture.
+    /// Normal cache lookup still checks mappings, versions and byte ranges.
+    pub(in crate::gl::vertex) fn static_xyuv(&self, loc: [u8; 8], count: usize) -> bool {
+        if count < MIN_RAW_VERTICES {
+            return false;
+        }
+        let ready =
+            |s: &Store| s.is_static.load(Ordering::Acquire) && !s.dirty.load(Ordering::Acquire);
+        self.active().is_ok_and(|array| {
+            array.element.as_ref().is_some_and(ready)
+                && loc[0] != loc[1]
+                && loc[..2].iter().all(|&slot| {
+                    array.attrs.get(usize::from(slot)).is_some_and(|a| {
+                        a.enabled
+                            && !a.client
+                            && !a.integer
+                            && a.divisor == 0
+                            && a.size == 2
+                            && a.ty == FLOAT
+                            && a.buffer.as_ref().is_some_and(ready)
+                    })
+                })
+        })
+    }
+
     /// Fast-path VAO cache check for static single-instance general shaders
-    /// (and dynamic indexed meshes whose EBO remap is cached) before
-    /// assembling `VertexOrder` or touching vertex/index bytes.
+    /// (and dynamic indexed meshes whose EBO remap is cached or whose VBO/EBO
+    /// overlays live in one GPU upload slab) before assembling `VertexOrder` or
+    /// touching vertex/index bytes.
     #[allow(clippy::too_many_arguments)]
     pub(in crate::gl::vertex) fn cached_general_mesh(
         &self,
@@ -265,7 +486,12 @@ impl Arrays {
         mode: u32,
         restart: Option<u32>,
         base_vertex: i32,
-    ) -> Result<Option<(Arc<g31_linux::GeneralMesh>, bool)>> {
+        device: Option<&g31_linux::Device>,
+        strip4_ebo: Option<g31_linux::Buffer>,
+        allow_direct_quad: bool,
+        first_provoking: bool,
+        range_hint: Option<(u32, u32)>,
+    ) -> Result<Option<CachedGeneralHit>> {
         let n_attrs = usize::from(attr_count);
         if !(1..=8).contains(&n_attrs) || instances == 0 {
             return Ok(None);
@@ -275,63 +501,66 @@ impl Arrays {
             return Ok(None);
         }
         let elem_ptr = array.element.as_ref().map(Arc::as_ptr);
-        {
+        let skip_static = index.is_some()
+            && array.element.as_ref().is_some_and(|el| {
+                !el.is_static.load(Ordering::Acquire) && el.version.load(Ordering::Acquire) > 2
+            });
+        if !skip_static {
             let guard = array.general_mesh_cache.borrow();
-            if !guard.is_empty() {
+            let len = guard.entries.len();
+            if len != 0 {
                 let loc_mask = if n_attrs == 8 {
                     u64::MAX
                 } else {
                     (1u64 << (n_attrs * 8)) - 1
                 };
                 let want_loc = u64::from_le_bytes(loc) & loc_mask;
-                for entry in guard.iter().rev() {
-                    if entry.count != count
-                        || entry.index != index
-                        || entry.first != first
+                let (vbo0_ptr, off0) = array
+                    .attrs
+                    .get(usize::from(loc[0]))
+                    .filter(|a| a.enabled)
+                    .map_or((0usize, 0usize), |a| {
+                        (
+                            a.buffer
+                                .as_ref()
+                                .map_or(0usize, |b| Arc::as_ptr(b) as usize),
+                            a.offset,
+                        )
+                    });
+                let key_hash = general_cache_hash(
+                    elem_ptr.map_or(0, |p| p as usize),
+                    index,
+                    first,
+                    count,
+                    mode,
+                    attr_count,
+                    want_loc,
+                    base_vertex,
+                    vbo0_ptr,
+                    off0,
+                );
+                let want_index = match index {
+                    None => Some(None),
+                    Some((off, w)) => u32::try_from(off)
+                        .ok()
+                        .and_then(|o| u8::try_from(w).ok().map(|w| Some((o, w)))),
+                };
+                let want_first = u32::try_from(first).ok();
+                let want_count = u32::try_from(count).ok();
+                let want_inst = u32::try_from(instances).ok();
+                let check_entry = |entry: &CachedGeneralMesh| -> Result<Option<CachedGeneralHit>> {
+                    if Some(entry.index) != want_index
+                        || Some(entry.count) != want_count
+                        || Some(entry.first) != want_first
                         || entry.attr_count != attr_count
                         || (u64::from_le_bytes(entry.loc) & loc_mask) != want_loc
-                        || entry.instances != instances
+                        || Some(entry.instances) != want_inst
                         || entry.mode != mode
                         || entry.restart != restart
                         || entry.base_vertex != base_vertex
                         || entry.element.as_ref().map(Weak::as_ptr) != elem_ptr
                     {
-                        continue;
-                    }
-                    let mut matched = true;
-                    let mut bufs: [Option<&Store>; 8] = [None; 8];
-                    for slot in 0..n_attrs {
-                        let idx = usize::from(loc[slot]);
-                        let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
-                        if attr.enabled != entry.enabled[slot] {
-                            matched = false;
-                            break;
-                        }
-                        if !attr.enabled {
-                            let cur = self.values[idx].floats();
-                            if cur.map(f32::to_bits) != entry.constants[slot].map(f32::to_bits) {
-                                matched = false;
-                                break;
-                            }
-                            continue;
-                        }
-                        let Some(buffer) = attr.buffer.as_ref() else {
-                            matched = false;
-                            break;
-                        };
-                        if attr.client
-                            || (instances == 1 && attr.divisor != 0)
-                            || AttrMeta::from(attr) != entry.attrs[slot]
-                            || entry.buffers[slot].as_ref().map(Weak::as_ptr)
-                                != Some(Arc::as_ptr(buffer))
-                        {
-                            matched = false;
-                            break;
-                        }
-                        bufs[slot] = Some(buffer);
-                    }
-                    if !matched {
-                        continue;
+                        return Ok(None);
                     }
                     let check = |store: &Store, expected: u64| -> Result<bool> {
                         if !store.dirty.load(Ordering::Acquire) {
@@ -343,146 +572,486 @@ impl Arrays {
                         }
                         Ok(b.writes.is_empty() && b.version == expected)
                     };
-                    if let Some(element) = array.element.as_ref()
-                        && !check(element, entry.element_version)?
-                    {
-                        continue;
-                    }
-                    let mut versions_ok = true;
-                    for slot in 0..n_attrs {
-                        let Some(store) = bufs[slot] else {
-                            continue;
-                        };
-                        if let Some(element) = array.element.as_ref()
-                            && Arc::ptr_eq(store, element)
-                        {
-                            if entry.versions[slot] != entry.element_version {
-                                versions_ok = false;
-                                break;
+                    match &entry.vbos {
+                        CachedVbos::Single(vbo_weak, vbo_ver) => {
+                            let vbo_ptr = Weak::as_ptr(vbo_weak);
+                            let mut vbo_store: Option<&Store> = None;
+                            for slot in 0..n_attrs {
+                                let idx = usize::from(loc[slot]);
+                                let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
+                                let want_meta = entry.attrs[slot];
+                                if attr.enabled != want_meta.enabled() {
+                                    return Ok(None);
+                                }
+                                if !attr.enabled {
+                                    let Some(consts) = entry.constants.as_deref() else {
+                                        return Ok(None);
+                                    };
+                                    let cur = self.values[idx].floats();
+                                    if cur.map(f32::to_bits) != consts[slot].map(f32::to_bits) {
+                                        return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                let Some(buffer) = attr.buffer.as_ref() else {
+                                    return Ok(None);
+                                };
+                                if attr.client
+                                    || (instances == 1 && attr.divisor != 0)
+                                    || Arc::as_ptr(buffer) != vbo_ptr
+                                    || CompactAttrMeta::from_attr(attr) != Some(want_meta)
+                                {
+                                    return Ok(None);
+                                }
+                                vbo_store = Some(buffer);
                             }
-                            continue;
-                        }
-                        if let Some(prev_slot) = bufs[..slot]
-                            .iter()
-                            .position(|prev| prev.is_some_and(|p| Arc::ptr_eq(p, store)))
-                        {
-                            if entry.versions[slot] != entry.versions[prev_slot] {
-                                versions_ok = false;
-                                break;
+                            if let Some(element) = array.element.as_ref()
+                                && !check(element, entry.element_version)?
+                            {
+                                return Ok(None);
                             }
-                            continue;
+                            if let Some(store) = vbo_store {
+                                if let Some(element) = array.element.as_ref()
+                                    && Arc::ptr_eq(store, element)
+                                {
+                                    if *vbo_ver != entry.element_version {
+                                        return Ok(None);
+                                    }
+                                } else if !check(store, *vbo_ver)? {
+                                    return Ok(None);
+                                }
+                            }
                         }
-                        if !check(store, entry.versions[slot])? {
-                            versions_ok = false;
-                            break;
+                        CachedVbos::Multi(multi) => {
+                            let (buffers, versions) = multi.as_ref();
+                            let mut bufs: [Option<&Store>; 8] = [None; 8];
+                            for slot in 0..n_attrs {
+                                let idx = usize::from(loc[slot]);
+                                let attr = array.attrs.get(idx).ok_or(INVALID_VALUE)?;
+                                let want_meta = entry.attrs[slot];
+                                if attr.enabled != want_meta.enabled() {
+                                    return Ok(None);
+                                }
+                                if !attr.enabled {
+                                    let Some(consts) = entry.constants.as_deref() else {
+                                        return Ok(None);
+                                    };
+                                    let cur = self.values[idx].floats();
+                                    if cur.map(f32::to_bits) != consts[slot].map(f32::to_bits) {
+                                        return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                let Some(buffer) = attr.buffer.as_ref() else {
+                                    return Ok(None);
+                                };
+                                if attr.client
+                                    || (instances == 1 && attr.divisor != 0)
+                                    || buffers[slot].as_ref().map(Weak::as_ptr)
+                                        != Some(Arc::as_ptr(buffer))
+                                    || CompactAttrMeta::from_attr(attr) != Some(want_meta)
+                                {
+                                    return Ok(None);
+                                }
+                                bufs[slot] = Some(buffer);
+                            }
+                            if let Some(element) = array.element.as_ref()
+                                && !check(element, entry.element_version)?
+                            {
+                                return Ok(None);
+                            }
+                            for slot in 0..n_attrs {
+                                let Some(store) = bufs[slot] else {
+                                    continue;
+                                };
+                                if let Some(element) = array.element.as_ref()
+                                    && Arc::ptr_eq(store, element)
+                                {
+                                    if versions[slot] != entry.element_version {
+                                        return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                if let Some(prev_slot) = bufs[..slot]
+                                    .iter()
+                                    .position(|prev| prev.is_some_and(|p| Arc::ptr_eq(p, store)))
+                                {
+                                    if versions[slot] != versions[prev_slot] {
+                                        return Ok(None);
+                                    }
+                                    continue;
+                                }
+                                if !check(store, versions[slot])? {
+                                    return Ok(None);
+                                }
+                            }
                         }
                     }
-                    if versions_ok {
-                        return Ok(Some((entry.mesh.clone(), true)));
+                    Ok(Some((
+                        entry.mesh.clone(),
+                        true,
+                        entry.xy_pair0.clone(),
+                        entry.xyuv_ok,
+                    )))
+                };
+                // Probe cyclic next entry first (hits on probe 1 for fixed-order
+                // multi-draw loops like `fbo_feedback_atlas`), then last hit
+                // (hits on probe 2 for repeated single-draw loops like `batch_2d`),
+                // then O(1) open-addressed hash table lookup. Check compact
+                // `guard.hashes` first so hash misses never fault `entries[]`.
+                let last = array.last_general_hit.get();
+                let p0 = if last + 1 < len { last + 1 } else { 0 };
+                if guard.hashes[p0] == key_hash
+                    && let Some(hit) = check_entry(&guard.entries[p0])?
+                {
+                    array.last_general_hit.set(p0);
+                    return Ok(Some(hit));
+                }
+                let p1 = if last < len { last } else { p0 };
+                if p1 != p0
+                    && guard.hashes[p1] == key_hash
+                    && let Some(hit) = check_entry(&guard.entries[p1])?
+                {
+                    array.last_general_hit.set(p1);
+                    return Ok(Some(hit));
+                }
+                if !guard.buckets.is_empty() {
+                    let mut pos = (key_hash as usize) & GENERAL_BUCKET_MASK;
+                    while guard.buckets[pos] != u16::MAX {
+                        let i = usize::from(guard.buckets[pos]);
+                        if i != p0
+                            && i != p1
+                            && guard.hashes[i] == key_hash
+                            && let Some(hit) = check_entry(&guard.entries[i])?
+                        {
+                            array.last_general_hit.set(i);
+                            return Ok(Some(hit));
+                        }
+                        pos = (pos + 1) & GENERAL_BUCKET_MASK;
                     }
                 }
             }
         }
-        // Dynamic indexed fast path:
-        // (1) Check quad EBO fast path for sequential u16 quad index buffers
-        //     (offset 0, width 2, base_vertex 0, count = 6*q) so varying-count
-        //     2D/particle/HUD batches pack directly with zero remap overhead.
-        // (2) Otherwise check the multi-entry EBO remap cache so dynamic
-        //     skinned meshes repack unique vertices without rebuilding VertexOrder.
-        if instances != 1 || mode != 4 || restart.is_some() {
-            return Ok(None);
-        }
-        if let Some((offset, width)) = index
-            && let Some(el) = array.element.as_ref()
-        {
-            if el.dirty.load(Ordering::Acquire) {
+        type DynHit = (Arc<g31_linux::GeneralMesh>, bool, Option<Arc<XyPair>>);
+        let dyn_hit: Result<Option<DynHit>> = (|| {
+            // Dynamic indexed fast path:
+            // (1) Check quad EBO fast path for sequential u16 quad index buffers
+            //     (offset 0, width 2, base_vertex 0, count = 6*q) so varying-count
+            //     2D/particle/HUD batches pack directly with zero remap overhead.
+            // (2) Otherwise check the multi-entry EBO remap cache so dynamic
+            //     skinned meshes repack unique vertices without rebuilding VertexOrder.
+            if instances != 1 || restart.is_some() {
                 return Ok(None);
             }
-            let el_ver = el.version.load(Ordering::Acquire);
-            let el_static = el.is_static.load(Ordering::Acquire);
-            if !el_static
-                && width == 2
-                && base_vertex == 0
-                && count >= 6
-                && count.is_multiple_of(6)
-                && count <= 384
-            {
-                let n_quads = count / 6;
-                let nbytes = count * 2;
-                let matched = {
-                    let mut b = lock_raw(el);
-                    if offset
-                        .checked_add(nbytes)
-                        .is_some_and(|e| e <= b.data.len())
+            if mode == 5 {
+                if index.is_none() && count == 4 && !first_provoking {
+                    if !cfg!(any(test, debug_assertions))
+                        && !super::super::indexed::strict_audit()
+                        && let Some(dev) = device
+                        && let Some(bo) = strip4_ebo
+                        && let Some((mesh, xy_pair0)) = build_direct_mesh_common(
+                            dev,
+                            array,
+                            n_attrs,
+                            loc,
+                            first,
+                            4,
+                            Some((bo, 0, 6)),
+                            !allow_direct_quad,
+                        )?
                     {
-                        let ov = b.find_overlay(offset, offset + nbytes);
-                        let slice: &[u8] = match &ov {
-                            Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
-                            None => {
-                                b.flush_overlays();
-                                &b.data[offset..offset + nbytes]
+                        return Ok(Some((mesh, false, xy_pair0.map(Arc::new))));
+                    }
+                    const STRIP4_INDICES: [u16; 6] = [0, 1, 2, 2, 1, 3];
+                    const STRIP4_BYTES: [u8; 12] = [0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 3, 0];
+                    return Ok(self
+                        .pack_general_mesh_fast(
+                            array,
+                            attr_count,
+                            loc,
+                            None,
+                            first,
+                            4,
+                            1,
+                            5,
+                            None,
+                            base_vertex,
+                            None,
+                            SourceVerts::Contiguous {
+                                base: first,
+                                count: 4,
+                            },
+                            IndexSource::PreEncoded {
+                                bytes: &STRIP4_BYTES,
+                                indices: &STRIP4_INDICES,
+                            },
+                        )?
+                        .map(|m| (m, false, None)));
+                }
+                return Ok(None);
+            }
+            if mode != 4 {
+                return Ok(None);
+            }
+            if let Some((offset, width)) = index
+                && let Some(el) = array.element.as_ref()
+            {
+                if el.dirty.load(Ordering::Acquire) {
+                    return Ok(None);
+                }
+                let el_ver = el.version.load(Ordering::Acquire);
+                let el_static = el.is_static.load(Ordering::Acquire);
+                let any_gpu_overlay = el.has_gpu_overlay.load(Ordering::Acquire)
+                    || (0..n_attrs).any(|s| {
+                        array.attrs.get(usize::from(loc[s])).is_some_and(|a| {
+                            a.enabled
+                                && a.buffer
+                                    .as_ref()
+                                    .is_some_and(|st| st.has_gpu_overlay.load(Ordering::Acquire))
+                        })
+                    });
+                if !cfg!(any(test, debug_assertions))
+                    && (!el_static || !super::handoff::mt_app_heavy())
+                    && any_gpu_overlay
+                    && width == 2
+                    && base_vertex == 0
+                    && count >= 3
+                    && count.is_multiple_of(3)
+                    && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
+                    && !super::super::indexed::strict_audit()
+                    && let Some(dev) = device
+                    && let Some(mesh) = try_build_direct_mesh(
+                        dev, array, el, n_attrs, loc, offset, count, range_hint,
+                    )?
+                {
+                    return Ok(Some((mesh, false, None)));
+                }
+                if !el_static
+                    && width == 2
+                    && base_vertex == 0
+                    && count >= 6
+                    && count.is_multiple_of(6)
+                    && count <= if el_ver > 4 { 24 } else { 384 }
+                {
+                    let n_quads = count / 6;
+                    let nbytes = count * 2;
+                    let matched = {
+                        let mut b = lock_raw(el);
+                        if offset
+                            .checked_add(nbytes)
+                            .is_some_and(|e| e <= b.data.len())
+                        {
+                            let ov = b.find_overlay(offset, offset + nbytes);
+                            let slice: &[u8] = match &ov {
+                                Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
+                                None => {
+                                    if b.resolve_range(offset, offset + nbytes) != Some((None, 0)) {
+                                        b.flush_overlays();
+                                    }
+                                    &b.data[offset..offset + nbytes]
+                                }
+                            };
+                            let mut first6 = [0u16; 6];
+                            let mut base = u16::MAX;
+                            for (k, slot) in first6.iter_mut().enumerate() {
+                                let v = u16::from_le_bytes([slice[k * 2], slice[k * 2 + 1]]);
+                                *slot = v;
+                                base = base.min(v);
                             }
-                        };
-                        let mut first6 = [0u16; 6];
-                        let mut base = u16::MAX;
-                        for (k, slot) in first6.iter_mut().enumerate() {
-                            let v = u16::from_le_bytes([slice[k * 2], slice[k * 2 + 1]]);
-                            *slot = v;
-                            base = base.min(v);
-                        }
-                        let mut pat = [0u16; 6];
-                        let mut mask = 0u8;
-                        let mut ok = true;
-                        for k in 0..6 {
-                            let d = first6[k] - base;
-                            if d >= 4 {
-                                ok = false;
-                                break;
-                            }
-                            pat[k] = d;
-                            mask |= 1u8 << d;
-                        }
-                        ok &= mask == 0b1111;
-                        if ok {
-                            for q in 1..n_quads {
-                                let Some(qb) = base.checked_add((q * 4) as u16) else {
+                            let mut pat = [0u16; 6];
+                            let mut mask = 0u8;
+                            let mut ok = true;
+                            for k in 0..6 {
+                                let d = first6[k] - base;
+                                if d >= 4 {
                                     ok = false;
                                     break;
-                                };
-                                let qo = q * 12;
-                                for (k, &p) in pat.iter().enumerate() {
-                                    let v = u16::from_le_bytes([
-                                        slice[qo + k * 2],
-                                        slice[qo + k * 2 + 1],
-                                    ]);
-                                    if qb.checked_add(p) != Some(v) {
+                                }
+                                pat[k] = d;
+                                mask |= 1u8 << d;
+                            }
+                            ok &= mask == 0b1111;
+                            if ok {
+                                for q in 1..n_quads {
+                                    let Some(qb) = base.checked_add((q * 4) as u16) else {
                                         ok = false;
+                                        break;
+                                    };
+                                    let qo = q * 12;
+                                    for (k, &p) in pat.iter().enumerate() {
+                                        let v = u16::from_le_bytes([
+                                            slice[qo + k * 2],
+                                            slice[qo + k * 2 + 1],
+                                        ]);
+                                        if qb.checked_add(p) != Some(v) {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                    if !ok {
                                         break;
                                     }
                                 }
-                                if !ok {
-                                    break;
-                                }
+                            }
+                            ok.then_some((usize::from(base), pat))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((base, pat)) = matched {
+                        let mut idx_arr = [0u16; 384];
+                        let mut byte_arr = [0u8; 768];
+                        for q in 0..n_quads {
+                            let qb = (q * 4) as u16;
+                            for (k, &p) in pat.iter().enumerate() {
+                                let v = qb + p;
+                                idx_arr[q * 6 + k] = v;
+                                let le = v.to_le_bytes();
+                                byte_arr[(q * 6 + k) * 2] = le[0];
+                                byte_arr[(q * 6 + k) * 2 + 1] = le[1];
                             }
                         }
-                        ok.then_some((usize::from(base), pat))
-                    } else {
-                        None
+                        return Ok(self
+                            .pack_general_mesh_fast(
+                                array,
+                                attr_count,
+                                loc,
+                                index,
+                                first,
+                                count,
+                                1,
+                                4,
+                                None,
+                                base_vertex,
+                                Some((el, el_ver, el_static)),
+                                SourceVerts::Contiguous {
+                                    base,
+                                    count: n_quads * 4,
+                                },
+                                IndexSource::PreEncoded {
+                                    bytes: &byte_arr[..count * 2],
+                                    indices: &idx_arr[..count],
+                                },
+                            )?
+                            .map(|m| (m, false, None)));
                     }
-                };
-                if let Some((base, pat)) = matched {
-                    let mut idx_arr = [0u16; 384];
-                    let mut byte_arr = [0u8; 768];
-                    for q in 0..n_quads {
-                        let qb = (q * 4) as u16;
-                        for (k, &p) in pat.iter().enumerate() {
-                            let v = qb + p;
-                            idx_arr[q * 6 + k] = v;
-                            let le = v.to_le_bytes();
-                            byte_arr[(q * 6 + k) * 2] = le[0];
-                            byte_arr[(q * 6 + k) * 2 + 1] = le[1];
+                }
+                if (el_static || el_ver <= 4)
+                    && offset.is_multiple_of(12)
+                    && width == 2
+                    && base_vertex == 0
+                    && count >= 6
+                    && count.is_multiple_of(6)
+                    && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
+                {
+                    let start_quad = offset / 12;
+                    let n_quads = count / 6;
+                    let n_verts = n_quads * 4;
+                    if n_verts <= usize::from(u16::MAX) {
+                        let cached_limit = {
+                            let guard = array.quad_ebo_cache.borrow();
+                            guard
+                                .as_ref()
+                                .filter(|q| {
+                                    q.element.as_ptr() == Arc::as_ptr(el)
+                                        && q.element_version == el_ver
+                                })
+                                .map(|q| q.quad_limit)
+                        };
+                        let quad_limit = match cached_limit {
+                            Some(lim) => lim,
+                            None => {
+                                let (lim, prefix_bytes, prefix_indices) = {
+                                    let b = lock(el);
+                                    let lim = scan_quad_ebo_limit(&b.data);
+                                    let cap_quads = lim.min(512);
+                                    let cap_bytes = cap_quads * 12;
+                                    let bytes = b.data[..cap_bytes].to_vec();
+                                    let indices: Vec<u16> = bytes
+                                        .as_chunks::<2>()
+                                        .0
+                                        .iter()
+                                        .map(|c| u16::from_le_bytes(*c))
+                                        .collect();
+                                    (lim, bytes, indices)
+                                };
+                                *array.quad_ebo_cache.borrow_mut() = Some(CachedQuadEbo {
+                                    element: Arc::downgrade(el),
+                                    element_version: el_ver,
+                                    quad_limit: lim,
+                                    prefix_bytes,
+                                    prefix_indices,
+                                });
+                                lim
+                            }
+                        };
+                        if start_quad + n_quads <= quad_limit {
+                            let qguard = array.quad_ebo_cache.borrow();
+                            let idx_src = if let Some(q) = qguard.as_ref()
+                                && count * 2 <= q.prefix_bytes.len()
+                            {
+                                IndexSource::PreEncoded {
+                                    bytes: &q.prefix_bytes[..count * 2],
+                                    indices: &q.prefix_indices[..count],
+                                }
+                            } else {
+                                IndexSource::EboPrefix { store: el, count }
+                            };
+                            return Ok(self
+                                .pack_general_mesh_fast(
+                                    array,
+                                    attr_count,
+                                    loc,
+                                    index,
+                                    first,
+                                    count,
+                                    1,
+                                    4,
+                                    None,
+                                    base_vertex,
+                                    Some((el, el_ver, el_static)),
+                                    SourceVerts::Contiguous {
+                                        base: start_quad * 4,
+                                        count: n_verts,
+                                    },
+                                    idx_src,
+                                )?
+                                .map(|m| (m, false, None)));
                         }
                     }
+                }
+                let remap_idx = {
+                    let guard = array.index_remap_cache.borrow();
+                    // Streamed VBOs commonly repeat the same sequence of EBO
+                    // ranges. A hint avoids a reverse scan on each draw, but
+                    // never substitutes for checking the full cache key.
+                    let matches = |r: &CachedIndexRemap| {
+                        r.index == (offset, width)
+                            && r.count == count
+                            && r.base_vertex == base_vertex
+                            && r.element.as_ptr() == Arc::as_ptr(el)
+                            && r.element_version == el_ver
+                    };
+                    let hint = array.next_remap.get();
+                    if guard.get(hint).is_some_and(matches) {
+                        Some(hint)
+                    } else {
+                        guard.iter().rposition(matches)
+                    }
+                };
+                if let Some(ri) = remap_idx {
+                    let guard = array.index_remap_cache.borrow();
+                    let r = &guard[ri];
+                    array
+                        .next_remap
+                        .set(if ri + 1 == guard.len() { 0 } else { ri + 1 });
+                    let verts = match r.contiguous_base {
+                        Some(base) => SourceVerts::Contiguous {
+                            base,
+                            count: r.unique.len(),
+                        },
+                        None => SourceVerts::Indexed(&r.unique, r.max_id),
+                    };
                     return Ok(self
                         .pack_general_mesh_fast(
                             array,
@@ -496,355 +1065,170 @@ impl Arrays {
                             None,
                             base_vertex,
                             Some((el, el_ver, el_static)),
-                            SourceVerts::Contiguous {
-                                base,
-                                count: n_quads * 4,
-                            },
+                            verts,
                             IndexSource::PreEncoded {
-                                bytes: &byte_arr[..count * 2],
-                                indices: &idx_arr[..count],
+                                bytes: &r.index_bytes,
+                                indices: &r.indices,
                             },
                         )?
-                        .map(|m| (m, false)));
+                        .map(|m| (m, false, None)));
                 }
-            }
-            if (el_static || el_ver <= 4)
-                && offset.is_multiple_of(12)
-                && width == 2
-                && base_vertex == 0
-                && count >= 6
-                && count.is_multiple_of(6)
-                && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
-            {
-                let start_quad = offset / 12;
-                let n_quads = count / 6;
-                let n_verts = n_quads * 4;
-                if n_verts <= usize::from(u16::MAX) {
-                    let cached_limit = {
-                        let guard = array.quad_ebo_cache.borrow();
-                        guard
-                            .as_ref()
-                            .filter(|q| {
-                                q.element.as_ptr() == Arc::as_ptr(el) && q.element_version == el_ver
-                            })
-                            .map(|q| q.quad_limit)
-                    };
-                    let quad_limit = match cached_limit {
-                        Some(lim) => lim,
-                        None => {
-                            let (lim, prefix_bytes, prefix_indices) = {
-                                let b = lock(el);
-                                let lim = scan_quad_ebo_limit(&b.data);
-                                let cap_quads = lim.min(512);
-                                let cap_bytes = cap_quads * 12;
-                                let bytes = b.data[..cap_bytes].to_vec();
-                                let indices: Vec<u16> = bytes
-                                    .as_chunks::<2>()
-                                    .0
-                                    .iter()
-                                    .map(|c| u16::from_le_bytes(*c))
-                                    .collect();
-                                (lim, bytes, indices)
-                            };
-                            *array.quad_ebo_cache.borrow_mut() = Some(CachedQuadEbo {
-                                element: Arc::downgrade(el),
-                                element_version: el_ver,
-                                quad_limit: lim,
-                                prefix_bytes,
-                                prefix_indices,
-                            });
-                            lim
-                        }
-                    };
-                    if start_quad + n_quads <= quad_limit {
-                        let qguard = array.quad_ebo_cache.borrow();
-                        let idx_src = if let Some(q) = qguard.as_ref()
-                            && count * 2 <= q.prefix_bytes.len()
-                        {
-                            IndexSource::PreEncoded {
-                                bytes: &q.prefix_bytes[..count * 2],
-                                indices: &q.prefix_indices[..count],
-                            }
-                        } else {
-                            IndexSource::EboPrefix { store: el, count }
-                        };
-                        return Ok(self
-                            .pack_general_mesh_fast(
-                                array,
-                                attr_count,
-                                loc,
-                                index,
-                                first,
-                                count,
-                                1,
-                                4,
-                                None,
-                                base_vertex,
-                                Some((el, el_ver, el_static)),
-                                SourceVerts::Contiguous {
-                                    base: start_quad * 4,
-                                    count: n_verts,
-                                },
-                                idx_src,
-                            )?
-                            .map(|m| (m, false)));
+                if !el_static
+                    && el_ver > 4
+                    && width == 2
+                    && base_vertex == 0
+                    && count >= 3
+                    && count.is_multiple_of(3)
+                    && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
+                {
+                    thread_local! {
+                        static DYN_SEEN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                        static DYN_RAW_IDX: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+                        static DYN_REMAP: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
+                        static DYN_UNIQUE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+                        static DYN_INDICES: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
                     }
-                }
-            }
-            let remap_idx = {
-                let guard = array.index_remap_cache.borrow();
-                guard.iter().rposition(|r| {
-                    r.index == (offset, width)
-                        && r.count == count
-                        && r.base_vertex == base_vertex
-                        && r.element.as_ptr() == Arc::as_ptr(el)
-                        && r.element_version == el_ver
-                })
-            };
-            if let Some(ri) = remap_idx {
-                let guard = array.index_remap_cache.borrow();
-                let r = &guard[ri];
-                let verts = match r.contiguous_base {
-                    Some(base) => SourceVerts::Contiguous {
-                        base,
-                        count: r.unique.len(),
-                    },
-                    None => SourceVerts::Indexed(&r.unique, r.max_id),
-                };
-                return Ok(self
-                    .pack_general_mesh_fast(
-                        array,
-                        attr_count,
-                        loc,
-                        index,
-                        first,
-                        count,
-                        1,
-                        4,
-                        None,
-                        base_vertex,
-                        Some((el, el_ver, el_static)),
-                        verts,
-                        IndexSource::PreEncoded {
-                            bytes: &r.index_bytes,
-                            indices: &r.indices,
+                    enum DynRemapOut {
+                        Dense {
+                            min_id: u16,
+                            count_verts: usize,
                         },
-                    )?
-                    .map(|m| (m, false)));
-            }
-            if !el_static
-                && el_ver > 4
-                && width == 2
-                && base_vertex == 0
-                && count >= 3
-                && count.is_multiple_of(3)
-                && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
-            {
-                thread_local! {
-                    static DYN_SEEN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-                    static DYN_RAW_IDX: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-                    static DYN_REMAP: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
-                    static DYN_UNIQUE: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
-                    static DYN_INDICES: std::cell::RefCell<Vec<u16>> = const { std::cell::RefCell::new(Vec::new()) };
-                }
-                enum DynRemapOut {
-                    Dense {
-                        min_id: u16,
-                        count_verts: usize,
-                    },
-                    DenseShared {
-                        min_id: u16,
-                        count_verts: usize,
-                        data: g31_linux::SharedBuf,
-                        start: usize,
-                    },
-                    Sparse {
-                        max_id: usize,
-                        contig: Option<usize>,
-                    },
-                }
-                let nbytes = count * 2;
-                let remapped: Option<DynRemapOut> = {
-                    let mut b = lock_raw(el);
-                    if b.mapping.is_none()
-                        && b.writes.is_empty()
-                        && offset
-                            .checked_add(nbytes)
-                            .is_some_and(|e| e <= b.data.len())
-                    {
-                        let shared_ov = b.find_overlay(offset, offset + nbytes);
-                        let slice: &[u8] = match &shared_ov {
-                            Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
-                            None => {
-                                b.flush_overlays();
-                                &b.data[offset..offset + nbytes]
-                            }
-                        };
-                        let mut min_id = u16::MAX;
-                        let mut max_id = 0u16;
-                        for ch in slice.as_chunks::<2>().0 {
-                            let v = u16::from_le_bytes(*ch);
-                            min_id = min_id.min(v);
-                            max_id = max_id.max(v);
-                        }
-                        let span = usize::from(max_id - min_id);
-                        let min_u = usize::from(min_id);
-                        if span + 1 < 3 || span >= usize::from(u16::MAX) {
-                            None
-                        } else {
-                            let unique_cnt = DYN_SEEN.with_borrow_mut(|seen| -> Option<usize> {
-                                if seen.len() <= span {
-                                    if seen.try_reserve(span + 1 - seen.len()).is_err() {
-                                        return None;
+                        DenseShared {
+                            min_id: u16,
+                            count_verts: usize,
+                            data: g31_linux::SharedBuf,
+                            start: usize,
+                        },
+                        Sparse {
+                            max_id: usize,
+                            contig: Option<usize>,
+                        },
+                    }
+                    let nbytes = count * 2;
+                    let remapped: Option<DynRemapOut> = {
+                        let mut b = lock_raw(el);
+                        if b.mapping.is_none()
+                            && b.writes.is_empty()
+                            && offset
+                                .checked_add(nbytes)
+                                .is_some_and(|e| e <= b.data.len())
+                        {
+                            let shared_ov = b.find_overlay(offset, offset + nbytes);
+                            let slice: &[u8] = match &shared_ov {
+                                Some((sb, rel)) => &sb.as_slice()[*rel..*rel + nbytes],
+                                None => {
+                                    if b.resolve_range(offset, offset + nbytes) != Some((None, 0)) {
+                                        b.flush_overlays();
                                     }
-                                    seen.resize(span + 1, 0);
+                                    &b.data[offset..offset + nbytes]
                                 }
-                                let mut cnt = 0usize;
-                                for ch in slice.as_chunks::<2>().0 {
-                                    let k = usize::from(u16::from_le_bytes(*ch)) - min_u;
-                                    // SAFETY: `min_id <= v <= max_id`, so `k <= span < seen.len()`.
-                                    let s = unsafe { seen.get_unchecked_mut(k) };
-                                    cnt += usize::from(*s == 0);
-                                    *s = 1;
-                                }
-                                seen[..=span].fill(0);
-                                Some(cnt)
-                            });
-                            match unique_cnt {
-                                Some(uc) if uc < 3 || uc >= usize::from(u16::MAX) => None,
-                                Some(uc) if uc == span + 1 => {
-                                    if let Some((data, start)) = shared_ov {
-                                        Some(DynRemapOut::DenseShared {
+                            };
+                            let (min_id, max_id) = min_max_u16_le(slice);
+                            let span = usize::from(max_id - min_id);
+                            let min_u = usize::from(min_id);
+                            if span + 1 < 3 || span >= usize::from(u16::MAX) {
+                                None
+                            } else if span < count {
+                                if let Some((data, start)) = shared_ov {
+                                    Some(DynRemapOut::DenseShared {
+                                        min_id,
+                                        count_verts: span + 1,
+                                        data,
+                                        start,
+                                    })
+                                } else {
+                                    DYN_RAW_IDX.with_borrow_mut(|raw| {
+                                        prepare_indices(raw, nbytes)?;
+                                        raw.extend_from_slice(slice);
+                                        Some(DynRemapOut::Dense {
                                             min_id,
-                                            count_verts: uc,
-                                            data,
-                                            start,
-                                        })
-                                    } else {
-                                        DYN_RAW_IDX.with_borrow_mut(|raw| {
-                                            raw.clear();
-                                            if raw.capacity() < nbytes
-                                                && raw.try_reserve(nbytes - raw.capacity()).is_err()
-                                            {
-                                                return None;
-                                            }
-                                            raw.extend_from_slice(slice);
-                                            Some(DynRemapOut::Dense {
-                                                min_id,
-                                                count_verts: uc,
-                                            })
-                                        })
-                                    }
-                                }
-                                Some(uc) => DYN_REMAP.with_borrow_mut(|remap| {
-                                    DYN_UNIQUE.with_borrow_mut(|unique| {
-                                        DYN_INDICES.with_borrow_mut(|indices| {
-                                            if remap.len() <= span {
-                                                if remap
-                                                    .try_reserve(span + 1 - remap.len())
-                                                    .is_err()
-                                                {
-                                                    return None;
-                                                }
-                                                remap.resize(span + 1, u16::MAX);
-                                            }
-                                            unique.clear();
-                                            indices.clear();
-                                            if unique.capacity() < uc
-                                                && unique
-                                                    .try_reserve(uc - unique.capacity())
-                                                    .is_err()
-                                            {
-                                                return None;
-                                            }
-                                            if indices.capacity() < count
-                                                && indices
-                                                    .try_reserve(count - indices.capacity())
-                                                    .is_err()
-                                            {
-                                                return None;
-                                            }
-                                            // SAFETY: `unique` has cap >= `uc`, `indices` has cap >= `count`,
-                                            // and every `k = id - min_u <= span < remap.len()`.
-                                            unsafe {
-                                                let u_ptr = unique.as_mut_ptr();
-                                                let i_ptr = indices.as_mut_ptr();
-                                                let mut u_len = 0usize;
-                                                for (idx_pos, ch) in
-                                                    slice.as_chunks::<2>().0.iter().enumerate()
-                                                {
-                                                    let id = usize::from(u16::from_le_bytes(*ch));
-                                                    let slot = remap.get_unchecked_mut(id - min_u);
-                                                    let mapped = if *slot == u16::MAX {
-                                                        let next = u_len as u16;
-                                                        *slot = next;
-                                                        u_ptr.add(u_len).write(id);
-                                                        u_len += 1;
-                                                        next
-                                                    } else {
-                                                        *slot
-                                                    };
-                                                    i_ptr.add(idx_pos).write(mapped);
-                                                }
-                                                unique.set_len(u_len);
-                                                indices.set_len(count);
-                                                for &u in unique.iter() {
-                                                    *remap.get_unchecked_mut(u - min_u) = u16::MAX;
-                                                }
-                                            }
-                                            Some(DynRemapOut::Sparse {
-                                                max_id: usize::from(max_id),
-                                                contig: None,
-                                            })
+                                            count_verts: span + 1,
                                         })
                                     })
-                                }),
-                                None => None,
+                                }
+                            } else {
+                                let unique_cnt =
+                                    DYN_SEEN.with_borrow_mut(|seen| -> Option<usize> {
+                                        if seen.len() <= span {
+                                            if seen.try_reserve(span + 1 - seen.len()).is_err() {
+                                                return None;
+                                            }
+                                            seen.resize(span + 1, 0);
+                                        }
+                                        let mut cnt = 0usize;
+                                        for ch in slice.as_chunks::<2>().0 {
+                                            let k = usize::from(u16::from_le_bytes(*ch)) - min_u;
+                                            // SAFETY: `min_id <= v <= max_id`, so `k <= span < seen.len()`.
+                                            let s = unsafe { seen.get_unchecked_mut(k) };
+                                            cnt += usize::from(*s == 0);
+                                            *s = 1;
+                                        }
+                                        seen[..=span].fill(0);
+                                        Some(cnt)
+                                    });
+                                match unique_cnt {
+                                    Some(uc) if uc < 3 || uc >= usize::from(u16::MAX) => None,
+                                    Some(uc) if uc == span + 1 => {
+                                        if let Some((data, start)) = shared_ov {
+                                            Some(DynRemapOut::DenseShared {
+                                                min_id,
+                                                count_verts: uc,
+                                                data,
+                                                start,
+                                            })
+                                        } else {
+                                            DYN_RAW_IDX.with_borrow_mut(|raw| {
+                                                prepare_indices(raw, nbytes)?;
+                                                raw.extend_from_slice(slice);
+                                                Some(DynRemapOut::Dense {
+                                                    min_id,
+                                                    count_verts: uc,
+                                                })
+                                            })
+                                        }
+                                    }
+                                    Some(uc) => DYN_REMAP.with_borrow_mut(|remap| {
+                                        DYN_UNIQUE.with_borrow_mut(|unique| {
+                                            DYN_INDICES.with_borrow_mut(|indices| {
+                                                if remap.len() <= span {
+                                                    if remap
+                                                        .try_reserve(span + 1 - remap.len())
+                                                        .is_err()
+                                                    {
+                                                        return None;
+                                                    }
+                                                    remap.resize(span + 1, u16::MAX);
+                                                }
+                                                remap_sparse(
+                                                    slice.as_chunks::<2>().0,
+                                                    min_u,
+                                                    uc,
+                                                    remap,
+                                                    unique,
+                                                    indices,
+                                                )?;
+                                                Some(DynRemapOut::Sparse {
+                                                    max_id: usize::from(max_id),
+                                                    contig: None,
+                                                })
+                                            })
+                                        })
+                                    }),
+                                    None => None,
+                                }
                             }
+                        } else {
+                            None
                         }
-                    } else {
-                        None
-                    }
-                };
-                match remapped {
-                    Some(DynRemapOut::DenseShared {
-                        min_id,
-                        count_verts,
-                        data,
-                        start,
-                    }) => {
-                        return Ok(self
-                            .pack_general_mesh_fast(
-                                array,
-                                attr_count,
-                                loc,
-                                index,
-                                first,
-                                count,
-                                1,
-                                4,
-                                None,
-                                base_vertex,
-                                Some((el, el_ver, el_static)),
-                                SourceVerts::Contiguous {
-                                    base: usize::from(min_id),
-                                    count: count_verts,
-                                },
-                                IndexSource::RawU16ShiftShared {
-                                    data,
-                                    start,
-                                    min_id,
-                                    count,
-                                },
-                            )?
-                            .map(|m| (m, false)));
-                    }
-                    Some(DynRemapOut::Dense {
-                        min_id,
-                        count_verts,
-                    }) => {
-                        return DYN_RAW_IDX.with_borrow(|raw| {
-                            Ok(self
+                    };
+                    match remapped {
+                        Some(DynRemapOut::DenseShared {
+                            min_id,
+                            count_verts,
+                            data,
+                            start,
+                        }) => {
+                            return Ok(self
                                 .pack_general_mesh_fast(
                                     array,
                                     attr_count,
@@ -861,25 +1245,20 @@ impl Arrays {
                                         base: usize::from(min_id),
                                         count: count_verts,
                                     },
-                                    IndexSource::RawU16Shift {
-                                        bytes: raw.as_slice(),
+                                    IndexSource::RawU16ShiftShared {
+                                        data,
+                                        start,
                                         min_id,
                                         count,
                                     },
                                 )?
-                                .map(|m| (m, false)))
-                        });
-                    }
-                    Some(DynRemapOut::Sparse { max_id, contig }) => {
-                        return DYN_UNIQUE.with_borrow(|unique| {
-                            DYN_INDICES.with_borrow(|indices| {
-                                let verts = match contig {
-                                    Some(base) => SourceVerts::Contiguous {
-                                        base,
-                                        count: unique.len(),
-                                    },
-                                    None => SourceVerts::Indexed(unique.as_slice(), max_id),
-                                };
+                                .map(|m| (m, false, None)));
+                        }
+                        Some(DynRemapOut::Dense {
+                            min_id,
+                            count_verts,
+                        }) => {
+                            return DYN_RAW_IDX.with_borrow(|raw| {
                                 Ok(self
                                     .pack_general_mesh_fast(
                                         array,
@@ -893,43 +1272,90 @@ impl Arrays {
                                         None,
                                         base_vertex,
                                         Some((el, el_ver, el_static)),
-                                        verts,
-                                        IndexSource::Indices(indices.as_slice()),
+                                        SourceVerts::Contiguous {
+                                            base: usize::from(min_id),
+                                            count: count_verts,
+                                        },
+                                        IndexSource::RawU16Shift {
+                                            bytes: raw.as_slice(),
+                                            min_id,
+                                            count,
+                                        },
                                     )?
-                                    .map(|m| (m, false)))
-                            })
-                        });
+                                    .map(|m| (m, false, None)))
+                            });
+                        }
+                        Some(DynRemapOut::Sparse { max_id, contig }) => {
+                            return DYN_UNIQUE.with_borrow(|unique| {
+                                DYN_INDICES.with_borrow(|indices| {
+                                    let verts = match contig {
+                                        Some(base) => SourceVerts::Contiguous {
+                                            base,
+                                            count: unique.len(),
+                                        },
+                                        None => SourceVerts::Indexed(unique.as_slice(), max_id),
+                                    };
+                                    Ok(self
+                                        .pack_general_mesh_fast(
+                                            array,
+                                            attr_count,
+                                            loc,
+                                            index,
+                                            first,
+                                            count,
+                                            1,
+                                            4,
+                                            None,
+                                            base_vertex,
+                                            Some((el, el_ver, el_static)),
+                                            verts,
+                                            IndexSource::Indices(indices.as_slice()),
+                                        )?
+                                        .map(|m| (m, false, None)))
+                                })
+                            });
+                        }
+                        None => {}
                     }
-                    None => {}
                 }
+            } else if index.is_none()
+                && count >= 3
+                && count.is_multiple_of(3)
+                && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
+            {
+                if !cfg!(any(test, debug_assertions))
+                    && (count > 6 || allow_direct_quad)
+                    && !super::super::indexed::strict_audit()
+                    && let Some(dev) = device
+                    && let Some(mesh) =
+                        try_build_direct_arrays(dev, array, n_attrs, loc, first, count)?
+                {
+                    return Ok(Some((mesh, false, None)));
+                }
+                // Direct non-indexed general draw (both static and dynamic VBOs):
+                // pack contiguous `first..first+count` directly into a GeneralMesh
+                // without allocating VertexOrder or intermediate triangle arrays.
+                return Ok(self
+                    .pack_general_mesh_fast(
+                        array,
+                        attr_count,
+                        loc,
+                        None,
+                        first,
+                        count,
+                        1,
+                        4,
+                        None,
+                        base_vertex,
+                        None,
+                        SourceVerts::Contiguous { base: first, count },
+                        IndexSource::None,
+                    )?
+                    .map(|m| (m, false, None)));
             }
-        } else if index.is_none()
-            && count >= 3
-            && count.is_multiple_of(3)
-            && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
-        {
-            // Direct non-indexed general draw (both static and dynamic VBOs):
-            // pack contiguous `first..first+count` directly into a GeneralMesh
-            // without allocating VertexOrder or intermediate triangle arrays.
-            return Ok(self
-                .pack_general_mesh_fast(
-                    array,
-                    attr_count,
-                    loc,
-                    None,
-                    first,
-                    count,
-                    1,
-                    4,
-                    None,
-                    base_vertex,
-                    None,
-                    SourceVerts::Contiguous { base: first, count },
-                    IndexSource::None,
-                )?
-                .map(|m| (m, false)));
-        }
-        Ok(None)
+            Ok(None)
+        })();
+        Ok(dyn_hit?.map(|(m, s, xy)| (m, s, xy, None)))
     }
 
     /// Pack and cache a static or dynamic (single- or multi-instance) mesh for
@@ -962,24 +1388,71 @@ impl Arrays {
             return Ok(None);
         }
         let array = self.active()?;
-        let element_info = if index.is_some() {
-            let Some(el) = array.element.as_ref() else {
-                return Ok(None);
-            };
-            let b = lock(el);
-            if b.mapping.is_some() || !b.writes.is_empty() {
+        // Reject client-pointer or missing-VBO attributes before allocating
+        // remapped index buffers so `general_mesh_from_gather` runs immediately.
+        for &slot_idx in &loc[..n_attrs] {
+            let attr = array
+                .attrs
+                .get(usize::from(slot_idx))
+                .ok_or(INVALID_VALUE)?;
+            if attr.enabled
+                && (attr.client
+                    || attr.buffer.is_none()
+                    || (order.instances == 1 && attr.divisor != 0))
+            {
                 return Ok(None);
             }
-            Some((el, b.version, b.usage == STATIC_DRAW))
+        }
+        let element_info = if index.is_some() {
+            if let Some(el) = array.element.as_ref() {
+                let b = lock_raw(el);
+                if b.mapping.is_some() || !b.writes.is_empty() {
+                    return Ok(None);
+                }
+                Some((el, b.version, b.usage == STATIC_DRAW || b.version <= 2))
+            } else {
+                // Client-side index array: `order.indices` already decoded it.
+                None
+            }
         } else {
             None
         };
 
         // Build compact vertex list and optional u16 index stream in O(N).
+        // For indexed triangle strips (`mode == 5`), discard zero-area
+        // degenerate stitching triangles (`a == b || b == c || a == c`).
+        let mut stripped_indices: Vec<usize> = Vec::new();
+        let src_indices: &[usize] = if mode == 5 && index.is_some() {
+            let mut has_degen = false;
+            for tri in order.indices.as_chunks::<3>().0 {
+                if tri[0] == tri[1] || tri[1] == tri[2] || tri[0] == tri[2] {
+                    has_degen = true;
+                    break;
+                }
+            }
+            if has_degen {
+                stripped_indices
+                    .try_reserve(order.indices.len())
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                for tri in order.indices.as_chunks::<3>().0 {
+                    if tri[0] != tri[1] && tri[1] != tri[2] && tri[0] != tri[2] {
+                        stripped_indices.extend_from_slice(tri);
+                    }
+                }
+                if stripped_indices.is_empty() {
+                    return Ok(None);
+                }
+                &stripped_indices
+            } else {
+                &order.indices
+            }
+        } else {
+            &order.indices
+        };
         let (unique, indices): (Vec<usize>, Vec<u16>) = if let Some(idx_spec) = index {
             let mut min_id = usize::MAX;
             let mut max_id = 0usize;
-            for &id in &order.indices {
+            for &id in src_indices {
                 min_id = min_id.min(id);
                 max_id = max_id.max(id);
             }
@@ -987,10 +1460,10 @@ impl Arrays {
             let mut unique = Vec::new();
             let mut indices = Vec::new();
             indices
-                .try_reserve_exact(order.indices.len())
+                .try_reserve_exact(src_indices.len())
                 .map_err(|_| OUT_OF_MEMORY)?;
-            if order.indices.len() <= 64 && span > order.indices.len() * 8 {
-                for &id in &order.indices {
+            if src_indices.len() <= 64 && span > src_indices.len() * 8 {
+                for &id in src_indices {
                     let slot = if let Some(pos) = unique.iter().position(|&u| u == id) {
                         pos as u16
                     } else {
@@ -1011,7 +1484,7 @@ impl Arrays {
                             .map_err(|_| OUT_OF_MEMORY)?;
                         remap.resize(span + 1, u16::MAX);
                     }
-                    for &id in &order.indices {
+                    for &id in src_indices {
                         let slot = &mut remap[id - min_id];
                         if *slot == u16::MAX {
                             let next = unique.len();
@@ -1036,7 +1509,7 @@ impl Arrays {
                 }
             } else {
                 let mut map: HashMap<usize, u16> = HashMap::new();
-                for &id in &order.indices {
+                for &id in src_indices {
                     let idx = match map.get(&id) {
                         Some(&v) => v,
                         None => {
@@ -1054,61 +1527,67 @@ impl Arrays {
                 }
             }
             if unique.len() < 3 {
-                return Ok(None);
-            }
-            if mode == 4
-                && restart.is_none()
-                && order.instances == 1
-                && let Some((el, el_ver, el_static)) = element_info
-                && (el_static || {
-                    let key = (
-                        Arc::as_ptr(el) as usize,
-                        el_ver,
-                        idx_spec.0,
-                        idx_spec.1,
+                let mut unindexed = Vec::new();
+                unindexed
+                    .try_reserve_exact(src_indices.len())
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                unindexed.extend_from_slice(src_indices);
+                (unindexed, Vec::new())
+            } else {
+                if mode == 4
+                    && restart.is_none()
+                    && order.instances == 1
+                    && let Some((el, el_ver, el_static)) = element_info
+                    && (el_static || {
+                        let key = (
+                            Arc::as_ptr(el) as usize,
+                            el_ver,
+                            idx_spec.0,
+                            idx_spec.1,
+                            count,
+                            base_vertex,
+                        );
+                        array.last_dyn_remap.replace(key) == key
+                    })
+                {
+                    let mut index_bytes = Vec::new();
+                    index_bytes
+                        .try_reserve_exact(indices.len() * 2)
+                        .map_err(|_| OUT_OF_MEMORY)?;
+                    for &id in &indices {
+                        index_bytes.extend_from_slice(&id.to_le_bytes());
+                    }
+                    let max_id = unique.iter().copied().max().unwrap_or(0);
+                    let contiguous_base = unique
+                        .first()
+                        .copied()
+                        .filter(|&base| unique.iter().enumerate().all(|(i, &id)| id == base + i));
+                    let mut cache = array.index_remap_cache.borrow_mut();
+                    let entry = CachedIndexRemap {
+                        element: Arc::downgrade(el),
+                        element_version: el_ver,
+                        index: idx_spec,
                         count,
                         base_vertex,
-                    );
-                    array.last_dyn_remap.replace(key) == key
-                })
-            {
-                let mut index_bytes = Vec::new();
-                index_bytes
-                    .try_reserve_exact(indices.len() * 2)
-                    .map_err(|_| OUT_OF_MEMORY)?;
-                for &id in &indices {
-                    index_bytes.extend_from_slice(&id.to_le_bytes());
-                }
-                let max_id = unique.iter().copied().max().unwrap_or(0);
-                let contiguous_base = unique
-                    .first()
-                    .copied()
-                    .filter(|&base| unique.iter().enumerate().all(|(i, &id)| id == base + i));
-                let mut cache = array.index_remap_cache.borrow_mut();
-                let entry = CachedIndexRemap {
-                    element: Arc::downgrade(el),
-                    element_version: el_ver,
-                    index: idx_spec,
-                    count,
-                    base_vertex,
-                    unique: unique.clone(),
-                    indices: indices.clone(),
-                    index_bytes,
-                    max_id,
-                    contiguous_base,
-                };
-                if let Some(existing) = cache.iter_mut().find(|r| {
-                    r.index == idx_spec && r.count == count && r.base_vertex == base_vertex
-                }) {
-                    *existing = entry;
-                } else {
-                    if cache.len() >= 8 {
-                        cache.remove(0);
+                        unique: unique.clone(),
+                        indices: indices.clone(),
+                        index_bytes,
+                        max_id,
+                        contiguous_base,
+                    };
+                    if let Some(existing) = cache.iter_mut().find(|r| {
+                        r.index == idx_spec && r.count == count && r.base_vertex == base_vertex
+                    }) {
+                        *existing = entry;
+                    } else {
+                        if cache.len() >= 128 {
+                            cache.remove(0);
+                        }
+                        cache.push(entry);
                     }
-                    cache.push(entry);
                 }
+                (unique, indices)
             }
-            (unique, indices)
         } else {
             let mut unique = Vec::new();
             unique
@@ -1152,6 +1631,82 @@ impl Arrays {
         )
     }
 
+    /// Universal unindexed `GeneralMesh` fallback built via `gather_with` /
+    /// `gather_integer` so `5..=8`-attribute triangle draws with client-side
+    /// pointers, mapped VBOs, or non-standard divisors never fall through to
+    /// the 4-attribute unpacked inline path.
+    ///
+    /// # Safety
+    /// Every client stream referenced by `order` stays readable until return.
+    pub(in crate::gl::vertex) unsafe fn general_mesh_from_gather(
+        &self,
+        attr_count: u8,
+        loc: [u8; 8],
+        order: &VertexOrder,
+    ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
+        let n_attrs = usize::from(attr_count);
+        let n_tris = (order.indices.len() / 3).saturating_mul(order.instances);
+        let n_verts = n_tris.saturating_mul(3);
+        if !(1..=8).contains(&n_attrs)
+            || order.width != 3
+            || n_tris == 0
+            || n_tris > g31_linux::MAX_MESH_PASS_TRIANGLES
+        {
+            return Ok(None);
+        }
+        let Ok((stride, _, _, _, input_bytes)) =
+            g31_linux::GeneralMesh::staged_layout_instanced(n_verts, 0, 1, attr_count, 0)
+        else {
+            return Ok(None);
+        };
+        let mut staged =
+            g31_linux::GeneralMesh::take_staged_buf(input_bytes).map_err(|_| OUT_OF_MEMORY)?;
+        staged.resize(input_bytes, 0);
+        let array = self.active()?;
+        let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+        for slot in 0..n_attrs {
+            let location = usize::from(loc[slot]);
+            let attr = array.attrs.get(location).ok_or(INVALID_VALUE)?;
+            if attr.enabled && attr.integer {
+                // SAFETY: caller pins client streams for the duration of this draw.
+                let rows = unsafe { self.gather_integer::<4>(location, order, false)? };
+                for (ti, tri) in rows.iter().enumerate() {
+                    for (vi, words) in tri.iter().enumerate() {
+                        let at = (ti * 3 + vi) * stride + slot * 16;
+                        for (lane, w) in words.iter().enumerate() {
+                            staged[at + lane * 4..at + lane * 4 + 4]
+                                .copy_from_slice(&w.to_le_bytes());
+                        }
+                    }
+                }
+            } else {
+                let mut ti = 0usize;
+                // SAFETY: caller pins client streams for the duration of this draw.
+                unsafe {
+                    self.gather_with(location, false, order, |tri| {
+                        if ti == 0 {
+                            first_tri[slot] = tri;
+                        }
+                        for (vi, vec4) in tri.iter().enumerate() {
+                            let at = (ti * 3 + vi) * stride + slot * 16;
+                            for (lane, f) in vec4.iter().enumerate() {
+                                staged[at + lane * 4..at + lane * 4 + 4]
+                                    .copy_from_slice(&f.to_le_bytes());
+                            }
+                        }
+                        ti += 1;
+                    })?;
+                }
+            }
+        }
+        match g31_linux::GeneralMesh::new_instanced(
+            n_verts, 1, attr_count, 0, 0, staged, first_tri, true,
+        ) {
+            Ok(mesh) => Ok(Some(Arc::new(mesh))),
+            Err(_) => Ok(None),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn pack_general_mesh_fast(
         &self,
@@ -1174,7 +1729,7 @@ impl Arrays {
         let n_attrs = usize::from(attr_count);
         let n_verts = verts.len();
         let indices_len = idx_src.len();
-        let mut all_static = element_info.is_none_or(|(_, _, s)| s);
+        let mut all_static = index.is_none() || element_info.is_some_and(|(_, _, s)| s);
         let mut enabled = [false; 8];
         let mut constants = [[0.0f32; 4]; 8];
         let mut attr_meta = [AttrMeta::from(&array.attrs[0]); 8];
@@ -1239,7 +1794,7 @@ impl Arrays {
             if g.mapping.is_some() || !g.writes.is_empty() {
                 return Ok(None);
             }
-            if g.usage != STATIC_DRAW {
+            if g.usage != STATIC_DRAW && g.version > 2 {
                 all_static = false;
             }
             guards[ui] = Some(g);
@@ -1258,7 +1813,7 @@ impl Arrays {
         };
         if !cfg!(any(test, debug_assertions))
             && instances == 1
-            && n_verts >= 16
+            && n_verts >= MIN_RAW_VERTICES
             && (all_static || input_bytes >= 2048)
             && !super::super::indexed::strict_audit()
             && (0..n_attrs).all(|s| !inputs[s].is_some_and(|(a, _)| a.integer))
@@ -1288,8 +1843,25 @@ impl Arrays {
             drop(guards);
             if all_static {
                 let buffers = std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
-                let mut cache = array.general_mesh_cache.borrow_mut();
-                let entry = CachedGeneralMesh {
+                let loc_mask = if n_attrs == 8 {
+                    u64::MAX
+                } else {
+                    (1u64 << (n_attrs * 8)) - 1
+                };
+                let hash = general_cache_hash(
+                    element_info.map_or(0, |(el, _, _)| Arc::as_ptr(el) as usize),
+                    index,
+                    first,
+                    count,
+                    mode,
+                    attr_count,
+                    u64::from_le_bytes(loc) & loc_mask,
+                    base_vertex,
+                    inputs[0].map_or(0, |(_, b)| Arc::as_ptr(b) as usize),
+                    if enabled[0] { attr_meta[0].offset } else { 0 },
+                );
+                if let Some(entry) = CachedGeneralMesh::new(
+                    hash,
                     attr_count,
                     loc,
                     index,
@@ -1299,45 +1871,18 @@ impl Arrays {
                     mode,
                     restart,
                     base_vertex,
-                    element: element_info.map(|(el, _, _)| Arc::downgrade(el)),
-                    element_version: element_info.map_or(0, |(_, v, _)| v),
+                    element_info.map(|(el, _, _)| Arc::downgrade(el)),
+                    element_info.map_or(0, |(_, v, _)| v),
                     enabled,
                     constants,
-                    attrs: attr_meta,
+                    &attr_meta,
                     buffers,
                     versions,
-                    mesh: raw_mesh.clone(),
-                };
-                if let Some(existing) = cache.iter_mut().find(|e| {
-                    e.attr_count == attr_count
-                        && e.loc[..n_attrs] == loc[..n_attrs]
-                        && e.index == index
-                        && e.first == first
-                        && e.count == count
-                        && e.instances == instances
-                        && e.mode == mode
-                        && e.restart == restart
-                        && e.base_vertex == base_vertex
-                        && e.element.as_ref().map(Weak::as_ptr)
-                            == element_info.map(|(el, _, _)| Arc::as_ptr(el))
-                        && (0..n_attrs).all(|s| {
-                            e.enabled[s] == enabled[s]
-                                && if enabled[s] {
-                                    e.attrs[s] == attr_meta[s]
-                                        && e.buffers[s].as_ref().map(Weak::as_ptr)
-                                            == inputs[s].map(|(_, b)| Arc::as_ptr(b))
-                                } else {
-                                    e.constants[s].map(f32::to_bits)
-                                        == constants[s].map(f32::to_bits)
-                                }
-                        })
-                }) {
-                    *existing = entry;
-                } else {
-                    if cache.len() >= 256 {
-                        cache.remove(0);
-                    }
-                    cache.push(entry);
+                    compute_xy_pair0(&raw_mesh),
+                    (attr_count == 2).then(|| raw_mesh.xyuv_bounds().is_some()),
+                    raw_mesh.clone(),
+                ) {
+                    array.general_mesh_cache.borrow_mut().insert(entry);
                 }
             }
             return Ok(Some(raw_mesh));
@@ -1345,13 +1890,19 @@ impl Arrays {
         // Preserve zero-copy VBO overlays for small inline draws (`< 16` verts
         // or `< 2048 B`) so tiny sprites/quads sharing a dynamic ring buffer
         // never materialize and destroy overlays needed by subsequent large
-        // `RawMesh` draws.
+        // `RawMesh` / `Direct` draws.
         let mut ov_idxs = [None::<usize>; 8];
         let mut ov_bases = [0usize; 8];
+        let mut gpu_scratches: [Vec<u8>; 8] = Default::default();
+        let mut use_scratch = [false; 8];
+        let mut eff_strides = [0usize; 8];
+        let mut min_v_shift = 0usize;
+        let mut need_rebase = false;
         if guards.iter().flatten().any(|g| !g.overlays.is_empty()) {
             let mut lo = [usize::MAX; 8];
             let mut hi = [0usize; 8];
             let mut has_inst = [false; 8];
+            let mut all_vert_ok = true;
             let (min_v, max_v) = match verts {
                 SourceVerts::Contiguous { base, count } => (base, base + count.saturating_sub(1)),
                 SourceVerts::Indexed(unique, max_id) => {
@@ -1375,6 +1926,7 @@ impl Arrays {
                     DOUBLE => attr.size as usize * 8,
                     _ => {
                         has_inst[ui] = true;
+                        all_vert_ok = false;
                         continue;
                     }
                 };
@@ -1383,6 +1935,7 @@ impl Arrays {
                 } else {
                     attr.stride
                 };
+                eff_strides[slot] = stride;
                 if let Some(s) = min_v
                     .checked_mul(stride)
                     .and_then(|v| attr.offset.checked_add(v))
@@ -1395,6 +1948,7 @@ impl Arrays {
                     hi[ui] = hi[ui].max(e);
                 } else {
                     has_inst[ui] = true;
+                    all_vert_ok = false;
                 }
             }
             for ui in 0..n_unique {
@@ -1402,34 +1956,76 @@ impl Arrays {
                 if g.overlays.is_empty() {
                     continue;
                 }
-                if !has_inst[ui]
-                    && hi[ui] > lo[ui]
-                    && hi[ui] <= g.data.len()
-                    && let Some((oi, base)) = g.resolve_range(lo[ui], hi[ui])
-                    && (0..n_attrs)
-                        .filter(|&s| enabled[s] && slot_store[s] == ui)
-                        .all(|s| inputs[s].unwrap().0.offset >= base)
-                {
-                    ov_idxs[ui] = oi;
-                    ov_bases[ui] = base;
-                    continue;
+                if !has_inst[ui] && hi[ui] > lo[ui] && hi[ui] <= g.data.len() {
+                    if let Some((oi, base)) = g.resolve_range(lo[ui], hi[ui]) {
+                        let fits_unshifted = (0..n_attrs)
+                            .filter(|&s| enabled[s] && slot_store[s] == ui)
+                            .all(|s| inputs[s].unwrap().0.offset >= base);
+                        if fits_unshifted || all_vert_ok {
+                            ov_idxs[ui] = oi;
+                            ov_bases[ui] = base;
+                            if !fits_unshifted {
+                                need_rebase = true;
+                            }
+                            continue;
+                        }
+                    }
+                    if all_vert_ok && g.read_gpu_range(lo[ui], hi[ui], &mut gpu_scratches[ui]) {
+                        ov_bases[ui] = lo[ui];
+                        use_scratch[ui] = true;
+                        if (0..n_attrs)
+                            .filter(|&s| enabled[s] && slot_store[s] == ui)
+                            .any(|s| inputs[s].unwrap().0.offset < lo[ui])
+                        {
+                            need_rebase = true;
+                        }
+                        continue;
+                    }
                 }
                 g.flush_overlays();
             }
+            if need_rebase {
+                min_v_shift = min_v;
+            }
         }
+        let rebased_unique: Vec<usize> = if need_rebase && let SourceVerts::Indexed(u, _) = verts {
+            u.iter().map(|&id| id - min_v_shift).collect()
+        } else {
+            Vec::new()
+        };
+        let verts_use = if need_rebase {
+            match verts {
+                SourceVerts::Contiguous { count, .. } => SourceVerts::Contiguous { base: 0, count },
+                SourceVerts::Indexed(_, max_id) => {
+                    SourceVerts::Indexed(&rebased_unique, max_id - min_v_shift)
+                }
+            }
+        } else {
+            verts
+        };
         let adj_attrs: [Attribute; 8] = std::array::from_fn(|slot| {
             if slot < n_attrs
                 && let Some((attr, _)) = inputs[slot]
             {
-                attr.with_offset(attr.offset - ov_bases[slot_store[slot]])
+                let is_inst = instances > 1 && (inst_mask & (1 << slot)) != 0;
+                let base_shift = if need_rebase && !is_inst {
+                    attr.offset + min_v_shift * eff_strides[slot]
+                } else {
+                    attr.offset
+                };
+                attr.with_offset(base_shift - ov_bases[slot_store[slot]])
             } else {
                 Attribute::default()
             }
         });
         let slices: [&[u8]; 8] = std::array::from_fn(|ui| {
-            guards[ui]
-                .as_ref()
-                .map_or(&[][..], |g| g.slice_for(ov_idxs[ui]))
+            if use_scratch[ui] {
+                gpu_scratches[ui].as_slice()
+            } else {
+                guards[ui]
+                    .as_ref()
+                    .map_or(&[][..], |g| g.slice_for(ov_idxs[ui]))
+            }
         });
         let mut staged: Vec<u8> = if !all_static {
             g31_linux::GeneralMesh::take_staged_buf(input_bytes).map_err(|_| OUT_OF_MEMORY)?
@@ -1460,7 +2056,7 @@ impl Arrays {
                             slices[slot_store[2]],
                             &adj_attrs[3],
                             slices[slot_store[3]],
-                            verts,
+                            verts_use,
                             out,
                         )?
                     } else if n_attrs == 3 && enabled[0] && enabled[1] && enabled[2] {
@@ -1471,7 +2067,7 @@ impl Arrays {
                             slices[slot_store[1]],
                             &adj_attrs[2],
                             slices[slot_store[2]],
-                            verts,
+                            verts_use,
                             out,
                         )?
                     } else if n_attrs == 2 && enabled[0] && enabled[1] {
@@ -1480,7 +2076,7 @@ impl Arrays {
                             slices[slot_store[0]],
                             &adj_attrs[1],
                             slices[slot_store[1]],
-                            verts,
+                            verts_use,
                             out,
                         )?
                     } else {
@@ -1496,7 +2092,7 @@ impl Arrays {
                         &adj_attrs,
                         &slot_store,
                         &slices,
-                        verts,
+                        verts_use,
                         out,
                     )?
                 } else {
@@ -1553,7 +2149,7 @@ impl Arrays {
                     } else {
                         let attr = &adj_attrs[slot];
                         let data = slices[slot_store[slot]];
-                        pack_attr_fast(attr, data, verts, out, stride, v_slot * 16)?;
+                        pack_attr_fast(attr, data, verts_use, out, stride, v_slot * 16)?;
                     }
                     v_slot += 1;
                 }
@@ -1756,8 +2352,25 @@ impl Arrays {
                 if all_static {
                     let buffers =
                         std::array::from_fn(|s| inputs[s].map(|(_, b)| Arc::downgrade(b)));
-                    let mut cache = array.general_mesh_cache.borrow_mut();
-                    let entry = CachedGeneralMesh {
+                    let loc_mask = if n_attrs == 8 {
+                        u64::MAX
+                    } else {
+                        (1u64 << (n_attrs * 8)) - 1
+                    };
+                    let hash = general_cache_hash(
+                        element_info.map_or(0, |(el, _, _)| Arc::as_ptr(el) as usize),
+                        index,
+                        first,
+                        count,
+                        mode,
+                        attr_count,
+                        u64::from_le_bytes(loc) & loc_mask,
+                        base_vertex,
+                        inputs[0].map_or(0, |(_, b)| Arc::as_ptr(b) as usize),
+                        if enabled[0] { attr_meta[0].offset } else { 0 },
+                    );
+                    if let Some(entry) = CachedGeneralMesh::new(
+                        hash,
                         attr_count,
                         loc,
                         index,
@@ -1767,45 +2380,18 @@ impl Arrays {
                         mode,
                         restart,
                         base_vertex,
-                        element: element_info.map(|(el, _, _)| Arc::downgrade(el)),
-                        element_version: element_info.map_or(0, |(_, v, _)| v),
+                        element_info.map(|(el, _, _)| Arc::downgrade(el)),
+                        element_info.map_or(0, |(_, v, _)| v),
                         enabled,
                         constants,
-                        attrs: attr_meta,
+                        &attr_meta,
                         buffers,
                         versions,
-                        mesh: mesh.clone(),
-                    };
-                    if let Some(existing) = cache.iter_mut().find(|e| {
-                        e.attr_count == attr_count
-                            && e.loc[..n_attrs] == loc[..n_attrs]
-                            && e.index == index
-                            && e.first == first
-                            && e.count == count
-                            && e.instances == instances
-                            && e.mode == mode
-                            && e.restart == restart
-                            && e.base_vertex == base_vertex
-                            && e.element.as_ref().map(Weak::as_ptr)
-                                == element_info.map(|(el, _, _)| Arc::as_ptr(el))
-                            && (0..n_attrs).all(|s| {
-                                e.enabled[s] == enabled[s]
-                                    && if enabled[s] {
-                                        e.attrs[s] == attr_meta[s]
-                                            && e.buffers[s].as_ref().map(Weak::as_ptr)
-                                                == inputs[s].map(|(_, b)| Arc::as_ptr(b))
-                                    } else {
-                                        e.constants[s].map(f32::to_bits)
-                                            == constants[s].map(f32::to_bits)
-                                    }
-                            })
-                    }) {
-                        *existing = entry;
-                    } else {
-                        if cache.len() >= 256 {
-                            cache.remove(0);
-                        }
-                        cache.push(entry);
+                        compute_xy_pair0(&mesh),
+                        (attr_count == 2).then(|| mesh.xyuv_bounds().is_some()),
+                        mesh.clone(),
+                    ) {
+                        array.general_mesh_cache.borrow_mut().insert(entry);
                     }
                 }
                 Ok(Some(mesh))
@@ -1874,6 +2460,416 @@ impl IndexSource<'_> {
             | Self::RawU16ShiftShared { count, .. } => *count,
         }
     }
+}
+
+/// Resolve `1..=3` direct GPU-resident vertex buffer groups (allowing multiple
+/// distinct strides or SoA windows within the same GL buffer) and construct a
+/// zero-copy `GeneralMesh::new_direct`.
+#[allow(clippy::too_many_arguments)]
+fn build_direct_mesh_common(
+    device: &g31_linux::Device,
+    array: &Array,
+    n_attrs: usize,
+    loc: [u8; 8],
+    first_vertex: usize,
+    vertices: usize,
+    ebo: Option<(g31_linux::Buffer, u64, usize)>,
+    want_strip4_xy: bool,
+) -> Result<Option<(Arc<g31_linux::GeneralMesh>, Option<XyPair>)>> {
+    use g31_linux::{DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec};
+    let mut grp_stores: [Option<&Store>; 3] = [None; 3];
+    let mut n_groups = 0usize;
+    let mut strides = [0usize; 3];
+    let mut base_off = [usize::MAX; 3];
+    let mut max_abs_end = [0usize; 3];
+    let mut slot_grp = [0usize; 8];
+    let mut fmts = [RawAttrFmt::F32_4; 8];
+    let mut raw_offsets = [0usize; 8];
+    for s in 0..n_attrs {
+        let attr = array.attrs.get(usize::from(loc[s])).ok_or(INVALID_VALUE)?;
+        if !attr.enabled || attr.client || attr.integer || attr.divisor != 0 {
+            return Ok(None);
+        }
+        let Some(store) = attr.buffer.as_ref() else {
+            return Ok(None);
+        };
+        let (fmt, elem_bytes) = match (attr.ty, attr.size, attr.normalized) {
+            (FLOAT, 1, _) => (RawAttrFmt::F32_1, 4),
+            (FLOAT, 2, _) => (RawAttrFmt::F32_2, 8),
+            (FLOAT, 3, _) => (RawAttrFmt::F32_3, 12),
+            (FLOAT, 4, _) => (RawAttrFmt::F32_4, 16),
+            (0x1401, 3, true) => (RawAttrFmt::U8N3, 3),
+            (0x1401, 4, true) => (RawAttrFmt::U8N4, 4),
+            (0x1400, 3, true) => (RawAttrFmt::I8N3, 3),
+            (0x1400, 4, true) => (RawAttrFmt::I8N4, 4),
+            _ => return Ok(None),
+        };
+        let stride = if attr.stride == 0 {
+            elem_bytes
+        } else {
+            attr.stride
+        };
+        if stride == 0 || stride > usize::from(u16::MAX) || elem_bytes > stride {
+            return Ok(None);
+        }
+        let Some(attr_end) = attr.offset.checked_add(elem_bytes) else {
+            return Ok(None);
+        };
+        let mut found = None;
+        for g in 0..n_groups {
+            if grp_stores[g].is_some_and(|st| Arc::ptr_eq(st, store)) && strides[g] == stride {
+                let cand_min = base_off[g].min(attr.offset);
+                let cand_end = max_abs_end[g].max(attr_end);
+                if cand_end - cand_min <= stride
+                    && cand_end - cand_min <= usize::from(u16::MAX) - 64
+                {
+                    base_off[g] = cand_min;
+                    max_abs_end[g] = cand_end;
+                    found = Some(g);
+                    break;
+                }
+            }
+        }
+        let gi = match found {
+            Some(g) => g,
+            None => {
+                if n_groups >= 3 {
+                    return Ok(None);
+                }
+                let g = n_groups;
+                grp_stores[g] = Some(store);
+                strides[g] = stride;
+                base_off[g] = attr.offset;
+                max_abs_end[g] = attr_end;
+                n_groups += 1;
+                g
+            }
+        };
+        slot_grp[s] = gi;
+        fmts[s] = fmt;
+        raw_offsets[s] = attr.offset;
+    }
+    if n_groups == 0 {
+        return Ok(None);
+    }
+    let mut specs = [RawAttrSpec {
+        fmt: RawAttrFmt::F32_4,
+        buf_idx: 0,
+        offset: 0,
+        stride: 0,
+    }; 8];
+    for s in 0..n_attrs {
+        let gi = slot_grp[s];
+        let rel = raw_offsets[s] - base_off[gi];
+        if rel > usize::from(u16::MAX) - 64 {
+            return Ok(None);
+        }
+        specs[s] = RawAttrSpec {
+            fmt: fmts[s],
+            buf_idx: gi as u8,
+            offset: rel,
+            stride: strides[gi],
+        };
+    }
+    // Deduplicate GL buffer locks across groups (multiple groups may reference
+    // distinct strides or windows of the same streaming VBO) in ascending
+    // pointer order for deadlock freedom.
+    let mut unique_stores: [Option<&Store>; 3] = [None; 3];
+    let mut n_locks = 0usize;
+    for st in grp_stores.iter().take(n_groups).flatten().copied() {
+        if !unique_stores[..n_locks]
+            .iter()
+            .any(|u| u.is_some_and(|prev| Arc::ptr_eq(prev, st)))
+        {
+            unique_stores[n_locks] = Some(st);
+            n_locks += 1;
+        }
+    }
+    unique_stores[..n_locks].sort_unstable_by_key(|u| Arc::as_ptr(u.unwrap()) as usize);
+    let mut bos: [Option<g31_linux::Buffer>; 4] = [None, None, None, None];
+    let mut bos_handles = [0u32; 4];
+    let mut n_bos = 0usize;
+    let index_spec = ebo.map(|(ibo, off, cnt)| {
+        let h = ibo.handle();
+        bos[0] = Some(ibo);
+        bos_handles[0] = h;
+        n_bos = 1;
+        (0u8, off, cnt)
+    });
+    let mut buf_slots = [(
+        0u8,
+        DirectBuf {
+            offset: 0,
+            stride: 0,
+            bytes: 0,
+        },
+    ); 3];
+    let mut xy_pair0: Option<[[[f32; 2]; 3]; 2]> = None;
+    for st in unique_stores[..n_locks].iter().flatten() {
+        let mut guard = lock_raw(st);
+        if guard.mapping.is_some() || !guard.writes.is_empty() {
+            return Ok(None);
+        }
+        for gi in 0..n_groups {
+            if !Arc::ptr_eq(grp_stores[gi].unwrap(), st) {
+                continue;
+            }
+            let max_end = max_abs_end[gi] - base_off[gi];
+            let Some(start) = first_vertex
+                .checked_mul(strides[gi])
+                .and_then(|v| base_off[gi].checked_add(v))
+            else {
+                return Ok(None);
+            };
+            let Some(need) = (vertices - 1)
+                .checked_mul(strides[gi])
+                .and_then(|v| v.checked_add(max_end))
+            else {
+                return Ok(None);
+            };
+            if need > (u32::MAX - 64) as usize {
+                return Ok(None);
+            }
+            let Some(hi) = start.checked_add(need) else {
+                return Ok(None);
+            };
+            if hi > guard.data.len() {
+                return Ok(None);
+            }
+            let mut read_buf = [0u8; 256];
+            let mut hit_gpu_overlay = false;
+            let (bo_slot, vb_gpu_off, xy_slice) = if let Some((bo, gpu_off, cpu)) =
+                guard.find_gpu_overlay_ref(start, hi)
+            {
+                if bo.file_id() != device.id() {
+                    return Ok(None);
+                }
+                hit_gpu_overlay = true;
+                let h = bo.handle();
+                let slot = if let Some(pos) = bos_handles[..n_bos].iter().position(|&bh| bh == h) {
+                    pos as u8
+                } else {
+                    let pos = n_bos;
+                    bos[pos] = Some(bo.clone());
+                    bos_handles[pos] = h;
+                    n_bos += 1;
+                    pos as u8
+                };
+                let xy = if want_strip4_xy && gi == slot_grp[0] && vertices == 4 {
+                    if let Some(s) = cpu {
+                        Some(s)
+                    } else if need <= read_buf.len()
+                        && bo.read(gpu_off, &mut read_buf[..need]).is_ok()
+                    {
+                        Some(&read_buf[..need])
+                    } else {
+                        return Ok(None);
+                    }
+                } else {
+                    None
+                };
+                (slot, gpu_off, xy)
+            } else if guard.usage == 0x88e4
+                && let Some(bo) = guard.static_gpu_buffer(device)
+            {
+                if bo.file_id() != device.id() {
+                    return Ok(None);
+                }
+                let h = bo.handle();
+                let slot = if let Some(pos) = bos_handles[..n_bos].iter().position(|&bh| bh == h) {
+                    pos as u8
+                } else {
+                    let pos = n_bos;
+                    bos[pos] = Some(bo);
+                    bos_handles[pos] = h;
+                    n_bos += 1;
+                    pos as u8
+                };
+                let xy = (want_strip4_xy && gi == slot_grp[0] && vertices == 4)
+                    .then_some(&guard.data[start..hi]);
+                (slot, start as u64, xy)
+            } else {
+                return Ok(None);
+            };
+            if want_strip4_xy && gi == slot_grp[0] && vertices == 4 {
+                if !matches!(
+                    fmts[0],
+                    RawAttrFmt::F32_2 | RawAttrFmt::F32_3 | RawAttrFmt::F32_4
+                ) {
+                    return Ok(None);
+                }
+                let Some(slice) = xy_slice else {
+                    return Ok(None);
+                };
+                let stride = strides[gi];
+                let off0 = specs[0].offset;
+                let mut pts = [[0.0f32; 2]; 4];
+                for (k, pt) in pts.iter_mut().enumerate() {
+                    let o = off0 + k * stride;
+                    *pt = [
+                        f32::from_le_bytes(slice[o..o + 4].try_into().unwrap()),
+                        f32::from_le_bytes(slice[o + 4..o + 8].try_into().unwrap()),
+                    ];
+                }
+                xy_pair0 = Some([[pts[0], pts[1], pts[2]], [pts[2], pts[1], pts[3]]]);
+            }
+            buf_slots[gi] = (
+                bo_slot,
+                DirectBuf {
+                    offset: vb_gpu_off,
+                    stride: strides[gi] as u32,
+                    bytes: need as u32,
+                },
+            );
+            if hit_gpu_overlay {
+                guard.record_direct_gpu_hit();
+            }
+        }
+    }
+    match GeneralMesh::new_direct_dedup(
+        device,
+        bos,
+        n_bos,
+        index_spec,
+        buf_slots,
+        n_groups,
+        &specs[..n_attrs],
+        vertices,
+        None,
+    ) {
+        Ok(mesh) => Ok(Some((Arc::new(mesh), xy_pair0))),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Zero-copy `GeneralMesh::new_direct` path for dynamic `u16` indexed draws
+/// whose EBO and `1..=3` VBO slices all live in the same write-combined GPU
+/// upload slab. Eliminates both CPU `RawMesh` staging and worker vertex repacking.
+#[allow(clippy::too_many_arguments)]
+fn try_build_direct_mesh(
+    device: &g31_linux::Device,
+    array: &Array,
+    el: &Store,
+    n_attrs: usize,
+    loc: [u8; 8],
+    offset: usize,
+    count: usize,
+    range_hint: Option<(u32, u32)>,
+) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
+    let nbytes = count * 2;
+    let hint_verts = range_hint.and_then(|(start, end)| {
+        if end < start || end >= u32::from(u16::MAX) {
+            return None;
+        }
+        let vertices = (end as usize + 1).max(3);
+        (vertices <= usize::from(u16::MAX) && (start as usize) * 2 <= vertices).then_some(vertices)
+    });
+    if let Some(vertices) = hint_verts {
+        let ebo = {
+            let mut b = lock_raw(el);
+            if b.mapping.is_some()
+                || !b.writes.is_empty()
+                || offset.checked_add(nbytes).is_none_or(|e| e > b.data.len())
+            {
+                return Ok(None);
+            }
+            let mut hit_gpu = false;
+            let ebo_res =
+                if let Some((bo, gpu_off, _)) = b.find_gpu_overlay_ref(offset, offset + nbytes) {
+                    if bo.file_id() != device.id() || !gpu_off.is_multiple_of(2) {
+                        return Ok(None);
+                    }
+                    hit_gpu = true;
+                    (bo.clone(), gpu_off)
+                } else if b.usage == 0x88e4
+                    && offset.is_multiple_of(2)
+                    && let Some(bo) = b.static_gpu_buffer(device)
+                {
+                    (bo, offset as u64)
+                } else {
+                    return Ok(None);
+                };
+            if hit_gpu {
+                b.record_direct_gpu_hit();
+            }
+            ebo_res
+        };
+        if let Some((mesh, _)) = build_direct_mesh_common(
+            device,
+            array,
+            n_attrs,
+            loc,
+            0,
+            vertices,
+            Some((ebo.0, ebo.1, count)),
+            false,
+        )? {
+            return Ok(Some(mesh));
+        }
+    }
+    let (ebo_bo, ebo_gpu_off, vertices) = {
+        let mut b = lock_raw(el);
+        if b.mapping.is_some()
+            || !b.writes.is_empty()
+            || offset.checked_add(nbytes).is_none_or(|e| e > b.data.len())
+        {
+            return Ok(None);
+        }
+        let mut hit_gpu = false;
+        let (bo, gpu_off, min_id, max_id) = if let Some((bo, gpu_off, Some(idx_slice))) =
+            b.find_gpu_overlay_ref(offset, offset + nbytes)
+        {
+            if bo.file_id() != device.id() || !gpu_off.is_multiple_of(2) {
+                return Ok(None);
+            }
+            hit_gpu = true;
+            let (lo, hi) = min_max_u16_le(idx_slice);
+            (bo.clone(), gpu_off, lo, hi)
+        } else if b.usage == 0x88e4
+            && offset.is_multiple_of(2)
+            && let Some(bo) = b.static_gpu_buffer(device)
+        {
+            let (lo, hi) = min_max_u16_le(&b.data[offset..offset + nbytes]);
+            (bo, offset as u64, lo, hi)
+        } else {
+            return Ok(None);
+        };
+        let vertices = (usize::from(max_id) + 1).max(3);
+        if vertices > usize::from(u16::MAX) || usize::from(min_id) * 2 > vertices {
+            return Ok(None);
+        }
+        if hit_gpu {
+            b.record_direct_gpu_hit();
+        }
+        (bo, gpu_off, vertices)
+    };
+    Ok(build_direct_mesh_common(
+        device,
+        array,
+        n_attrs,
+        loc,
+        0,
+        vertices,
+        Some((ebo_bo, ebo_gpu_off, count)),
+        false,
+    )?
+    .map(|(m, _)| m))
+}
+
+/// Zero-copy `GeneralMesh::new_direct` path for dynamic non-indexed triangle
+/// draws (`glDrawArrays`) whose `1..=3` VBO slices live in the same GPU slab.
+fn try_build_direct_arrays(
+    device: &g31_linux::Device,
+    array: &Array,
+    n_attrs: usize,
+    loc: [u8; 8],
+    first: usize,
+    count: usize,
+) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
+    Ok(
+        build_direct_mesh_common(device, array, n_attrs, loc, first, count, None, false)?
+            .map(|(m, _)| m),
+    )
 }
 
 /// Capture compact raw VBO + index slices on the main thread so the submission
@@ -1981,8 +2977,19 @@ fn try_build_raw_mesh(
             let g = guards[ui].as_mut().unwrap();
             if let Some((data, start)) = g.find_overlay(lo[ui], hi[ui]) {
                 bufs.push(RawBuf::Shared { data, start, len });
+            } else if let Some((bo, gpu_off, _)) = g.find_gpu_overlay(lo[ui], hi[ui]) {
+                g.record_wc_gpu_readback();
+                let mut v =
+                    g31_linux::GeneralMesh::take_staged_buf(len).map_err(|_| OUT_OF_MEMORY)?;
+                v.resize(len, 0);
+                if bo.read(gpu_off, &mut v).is_err() {
+                    return Ok(None);
+                }
+                bufs.push(RawBuf::Owned(v));
             } else {
-                g.flush_overlays();
+                if g.resolve_range(lo[ui], hi[ui]) != Some((None, 0)) {
+                    g.flush_overlays();
+                }
                 let mut v =
                     g31_linux::GeneralMesh::take_staged_buf(len).map_err(|_| OUT_OF_MEMORY)?;
                 v.extend_from_slice(&g.data[lo[ui]..hi[ui]]);
@@ -2185,6 +3192,36 @@ fn try_build_raw_mesh(
 /// `pat[k] + 4*q` hitting all 4 vertices `{4q, 4q+1, 4q+2, 4q+3}`. Because every
 /// quad has identical relative indices, any sub-range `start_quad..start_quad+n`
 /// remaps to 0-based indices identical to `&ebo[0..n*12]`.
+#[inline]
+fn min_max_u16_le(slice: &[u8]) -> (u16, u16) {
+    let mut min_id = u16::MAX;
+    let mut max_id = 0u16;
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    if slice.len() >= 16 && (slice.as_ptr() as usize).is_multiple_of(2) {
+        // SAFETY: `slice.as_ptr()` is 2-byte aligned and every 16-byte load is within `slice`.
+        unsafe {
+            use std::arch::aarch64::*;
+            let mut vmin = vdupq_n_u16(u16::MAX);
+            let mut vmax = vdupq_n_u16(0);
+            while i + 16 <= slice.len() {
+                let v = vld1q_u16(slice.as_ptr().add(i).cast::<u16>());
+                vmin = vminq_u16(vmin, v);
+                vmax = vmaxq_u16(vmax, v);
+                i += 16;
+            }
+            min_id = vminvq_u16(vmin);
+            max_id = vmaxvq_u16(vmax);
+        }
+    }
+    for ch in slice[i..].as_chunks::<2>().0 {
+        let v = u16::from_le_bytes(*ch);
+        min_id = min_id.min(v);
+        max_id = max_id.max(v);
+    }
+    (min_id, max_id)
+}
+
 fn scan_quad_ebo_limit(data: &[u8]) -> usize {
     let max_quads = (data.len() / 12).min(usize::from(u16::MAX) / 4);
     if max_quads == 0 {
@@ -3585,22 +4622,287 @@ pub(super) struct CachedIndexRemap {
     contiguous_base: Option<usize>,
 }
 
-pub(super) struct CachedGeneralMesh {
-    attr_count: u8,
-    loc: [u8; 8],
+type XyPair = [[[f32; 2]; 3]; 2];
+
+pub(in crate::gl::vertex) type CachedGeneralHit = (
+    Arc<g31_linux::GeneralMesh>,
+    bool,
+    Option<Arc<XyPair>>,
+    Option<bool>,
+);
+
+fn compute_xy_pair0(mesh: &g31_linux::GeneralMesh) -> Option<Arc<[[[f32; 2]; 3]; 2]>> {
+    if mesh.triangles() != 2 || mesh.instances() > 1 || mesh.attrs() == 0 {
+        return None;
+    }
+    let staged = mesh.staged();
+    let idx_base = (mesh.indices_len() > 0).then(|| {
+        mesh.layout(0)
+            .expect("validated general mesh layout")
+            .index_offset()
+    });
+    let mut tris = [[[0.0f32; 2]; 3]; 2];
+    for (ti, tri) in tris.iter_mut().enumerate() {
+        let verts = if let Some(base) = idx_base {
+            std::array::from_fn(|k| {
+                let off = base + (ti * 3 + k) * 2;
+                usize::from(u16::from_le_bytes([staged[off], staged[off + 1]]))
+            })
+        } else {
+            [ti * 3, ti * 3 + 1, ti * 3 + 2]
+        };
+        for (k, &v) in verts.iter().enumerate() {
+            let p = mesh.read_vec4(v, 0, 0);
+            tri[k] = [p[0], p[1]];
+        }
+    }
+    Some(Arc::new(tris))
+}
+
+const MAX_GENERAL_CACHE: usize = 2048;
+const GENERAL_BUCKETS: usize = 4096;
+const GENERAL_BUCKET_MASK: usize = GENERAL_BUCKETS - 1;
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn general_cache_hash(
+    elem_ptr: usize,
     index: Option<(usize, usize)>,
     first: usize,
     count: usize,
-    instances: usize,
+    mode: u32,
+    attr_count: u8,
+    want_loc: u64,
+    base_vertex: i32,
+    vbo0_ptr: usize,
+    off0: usize,
+) -> u64 {
+    const K: u64 = 0x517cc1b727220a95;
+    let mut h = (elem_ptr as u64).wrapping_mul(K);
+    h = (h ^ (vbo0_ptr as u64)).wrapping_mul(K);
+    h = (h ^ (off0 as u64)).wrapping_mul(K);
+    let (idx_off, idx_w) = index.unwrap_or((usize::MAX, 0));
+    h = (h ^ (idx_off as u64)).wrapping_mul(K);
+    h = (h
+        ^ (((count as u64) << 16)
+            ^ ((first as u64) << 3)
+            ^ u64::from(mode)
+            ^ ((idx_w as u64) << 56)))
+        .wrapping_mul(K);
+    h = (h ^ want_loc ^ (u64::from(attr_count) << 48) ^ (base_vertex as u32 as u64))
+        .wrapping_mul(K);
+    h ^ (h >> 32)
+}
+
+#[derive(Default)]
+pub(super) struct GeneralMeshCache {
+    hashes: Vec<u64>,
+    entries: Vec<CachedGeneralMesh>,
+    buckets: Vec<u16>,
+    evict_cursor: usize,
+}
+
+impl GeneralMeshCache {
+    fn same_key(a: &CachedGeneralMesh, b: &CachedGeneralMesh) -> bool {
+        let n = usize::from(a.attr_count);
+        a.hash == b.hash
+            && a.attr_count == b.attr_count
+            && a.loc[..n] == b.loc[..n]
+            && a.index == b.index
+            && a.first == b.first
+            && a.count == b.count
+            && a.instances == b.instances
+            && a.mode == b.mode
+            && a.restart == b.restart
+            && a.base_vertex == b.base_vertex
+            && a.element.as_ref().map(Weak::as_ptr) == b.element.as_ref().map(Weak::as_ptr)
+            && (0..n).all(|s| {
+                a.attrs[s] == b.attrs[s]
+                    && if a.attrs[s].enabled() {
+                        a.vbo_ptr(s) == b.vbo_ptr(s)
+                    } else {
+                        a.const_bits(s) == b.const_bits(s)
+                    }
+            })
+    }
+
+    fn is_dead(e: &CachedGeneralMesh) -> bool {
+        if e.element.as_ref().is_some_and(|w| w.strong_count() == 0) {
+            return true;
+        }
+        match &e.vbos {
+            CachedVbos::Single(w, _) => w.strong_count() == 0,
+            CachedVbos::Multi(m) => m.0[..usize::from(e.attr_count)]
+                .iter()
+                .flatten()
+                .any(|w| w.strong_count() == 0),
+        }
+    }
+
+    fn remove_bucket(&mut self, slot: u16, hash: u64) {
+        let mut pos = (hash as usize) & GENERAL_BUCKET_MASK;
+        while self.buckets[pos] != u16::MAX {
+            if self.buckets[pos] == slot {
+                let mut hole = pos;
+                let mut cur = (hole + 1) & GENERAL_BUCKET_MASK;
+                while self.buckets[cur] != u16::MAX {
+                    let entry_idx = usize::from(self.buckets[cur]);
+                    let home = (self.hashes[entry_idx] as usize) & GENERAL_BUCKET_MASK;
+                    let dist_cur = cur.wrapping_sub(home) & GENERAL_BUCKET_MASK;
+                    let dist_hole = hole.wrapping_sub(home) & GENERAL_BUCKET_MASK;
+                    if dist_hole < dist_cur {
+                        self.buckets[hole] = self.buckets[cur];
+                        hole = cur;
+                    }
+                    cur = (cur + 1) & GENERAL_BUCKET_MASK;
+                }
+                self.buckets[hole] = u16::MAX;
+                return;
+            }
+            pos = (pos + 1) & GENERAL_BUCKET_MASK;
+        }
+    }
+
+    fn insert_bucket(&mut self, slot: u16, hash: u64) {
+        let mut pos = (hash as usize) & GENERAL_BUCKET_MASK;
+        while self.buckets[pos] != u16::MAX {
+            pos = (pos + 1) & GENERAL_BUCKET_MASK;
+        }
+        self.buckets[pos] = slot;
+    }
+
+    fn insert(&mut self, entry: CachedGeneralMesh) {
+        if self.buckets.is_empty() {
+            self.buckets = vec![u16::MAX; GENERAL_BUCKETS];
+        }
+        let mut pos = (entry.hash as usize) & GENERAL_BUCKET_MASK;
+        while self.buckets[pos] != u16::MAX {
+            let idx = usize::from(self.buckets[pos]);
+            if self.hashes[idx] == entry.hash && Self::same_key(&self.entries[idx], &entry) {
+                self.entries[idx] = entry;
+                return;
+            }
+            pos = (pos + 1) & GENERAL_BUCKET_MASK;
+        }
+        if self.entries.len() < MAX_GENERAL_CACHE {
+            let slot = self.entries.len() as u16;
+            self.hashes.push(entry.hash);
+            self.entries.push(entry);
+            self.buckets[pos] = slot;
+            return;
+        }
+        let mut victim = self.evict_cursor;
+        for step in 0..16 {
+            let cand = (self.evict_cursor + step) % MAX_GENERAL_CACHE;
+            if Self::is_dead(&self.entries[cand]) {
+                victim = cand;
+                break;
+            }
+        }
+        self.evict_cursor = (victim + 1) % MAX_GENERAL_CACHE;
+        let old_hash = self.hashes[victim];
+        self.remove_bucket(victim as u16, old_hash);
+        let new_hash = entry.hash;
+        self.hashes[victim] = new_hash;
+        self.entries[victim] = entry;
+        self.insert_bucket(victim as u16, new_hash);
+    }
+}
+
+pub(super) struct CachedGeneralMesh {
+    hash: u64,
+    element_version: u64,
+    element: Option<Weak<StoreCell>>,
+    vbos: CachedVbos,
+    attrs: [CompactAttrMeta; 8],
+    constants: Option<Box<[[f32; 4]; 8]>>,
+    index: Option<(u32, u8)>,
+    first: u32,
+    count: u32,
+    instances: u32,
     mode: u32,
     restart: Option<u32>,
     base_vertex: i32,
-    element: Option<Weak<StoreCell>>,
-    element_version: u64,
-    enabled: [bool; 8],
-    constants: [[f32; 4]; 8],
-    attrs: [AttrMeta; 8],
-    buffers: [Option<Weak<StoreCell>>; 8],
-    versions: [u64; 8],
+    loc: [u8; 8],
+    attr_count: u8,
+    xyuv_ok: Option<bool>,
+    xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
     mesh: Arc<g31_linux::GeneralMesh>,
+}
+
+impl CachedGeneralMesh {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        hash: u64,
+        attr_count: u8,
+        loc: [u8; 8],
+        index: Option<(usize, usize)>,
+        first: usize,
+        count: usize,
+        instances: usize,
+        mode: u32,
+        restart: Option<u32>,
+        base_vertex: i32,
+        element: Option<Weak<StoreCell>>,
+        element_version: u64,
+        enabled: [bool; 8],
+        constants: [[f32; 4]; 8],
+        attr_meta: &[AttrMeta; 8],
+        buffers: [Option<Weak<StoreCell>>; 8],
+        versions: [u64; 8],
+        xy_pair0: Option<Arc<[[[f32; 2]; 3]; 2]>>,
+        xyuv_ok: Option<bool>,
+        mesh: Arc<g31_linux::GeneralMesh>,
+    ) -> Option<Self> {
+        let index = match index {
+            None => None,
+            Some((off, w)) => Some((u32::try_from(off).ok()?, u8::try_from(w).ok()?)),
+        };
+        let first = u32::try_from(first).ok()?;
+        let count = u32::try_from(count).ok()?;
+        let instances = u32::try_from(instances).ok()?;
+        let n = usize::from(attr_count);
+        let mut compact = [CompactAttrMeta::DISABLED; 8];
+        let mut any_disabled = false;
+        for s in 0..n {
+            if !enabled[s] {
+                any_disabled = true;
+            }
+            compact[s] = CompactAttrMeta::from_meta(enabled[s], &attr_meta[s])?;
+        }
+        let vbos = CachedVbos::from_slots(n, &enabled, buffers, versions);
+        Some(Self {
+            hash,
+            element_version,
+            element,
+            vbos,
+            attrs: compact,
+            constants: any_disabled.then(|| Box::new(constants)),
+            index,
+            first,
+            count,
+            instances,
+            mode,
+            restart,
+            base_vertex,
+            loc,
+            attr_count,
+            xyuv_ok,
+            xy_pair0,
+            mesh,
+        })
+    }
+
+    #[inline]
+    fn vbo_ptr(&self, slot: usize) -> Option<*const StoreCell> {
+        match &self.vbos {
+            CachedVbos::Single(w, _) => Some(Weak::as_ptr(w)),
+            CachedVbos::Multi(m) => m.0[slot].as_ref().map(Weak::as_ptr),
+        }
+    }
+
+    #[inline]
+    fn const_bits(&self, slot: usize) -> Option<[u32; 4]> {
+        self.constants.as_deref().map(|c| c[slot].map(f32::to_bits))
+    }
 }

@@ -49,6 +49,8 @@ enum { G31_COMPUTE_BALLOT = 536870912 };
 #define G31_GL_OCCLUSION (UINT64_C(1) << 43)
 #define G31_GL_FRAME_HANDOFF (UINT64_C(1) << 44)
 #define G31_COMPUTE_SCATTER (UINT64_C(1) << 45)
+#define G31_COMPUTE_VECTOR (UINT64_C(1) << 52)
+enum { G31_VECTOR_UNIFORM = 1, G31_VECTOR_IMAGE = 2 };
 #define G31_GRAPHICS_CLEAR (UINT64_C(1) << 46)
 #define G31_GRAPHICS_SCISSOR (UINT64_C(1) << 47)
 #define G31_FRAME_DECLINED 1
@@ -330,6 +332,27 @@ struct g31_compute_scatter {
                              const uint32_t *specs, size_t pairs, struct g31_scatter_info *info);
     g31_robust_submit submit_scatter;
     void (*destroy_scatter)(void *program);
+};
+/* G31_COMPUTE_VECTOR appends to the 456-byte scatter table. Descriptors
+ * are [set,binding] pairs. Missing bindings and sizes must be zeroed. */
+struct g31_vector_info {
+    uint32_t storage[2], uniform[2], image[2], local[2], shared_bytes, flags;
+};
+struct g31_vector_dispatch {
+    void *storage;
+    uint64_t offset, range;
+    void *image;
+    uint64_t image_offset;
+    uint32_t size[2], stride, groups[2], word_count, words[4];
+};
+struct g31_compute_vector {
+    struct g31_compute_scatter base;
+    void *(*compile_vector)(const uint32_t *spirv, size_t words, const char *entry,
+                            const uint32_t *specs, size_t pairs, struct g31_vector_info *info);
+    uint64_t (*vector_storage_bytes)(void *program, uint32_t groups_x, uint32_t groups_y);
+    void *(*submit_vector)(void *device, void *program, const struct g31_vector_dispatch *dispatch);
+    void (*destroy_vector)(void *program);
+    uint32_t (*vector_limit)(void *device);
 };
 struct g31_pixel_request {
     int32_t rect[4];

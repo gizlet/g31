@@ -179,7 +179,7 @@ fn sparse_clear_cannot_discard_an_unrelated_draw_or_change_a_pending_route() {
             assert_eq!(c.inputs.pending.len(), 1);
             assert_eq!(c.inputs.pending[0].raster.written(), 1);
             assert_eq!(c.inputs.clears.len(), 1);
-            let (i, s, _, color) = c.inputs.clears[0];
+            let (i, ref s, _, color) = c.inputs.clears[0];
             assert_eq!((i, s.written(), color), (1, 128, [255, 0, 255, 0]));
             assert_eq!(written_slots(c), 129);
             Ok(())
@@ -239,7 +239,7 @@ fn indexed_masks_and_blends_have_independent_guarded_queries_and_global_reset() 
         gl!(c"glDisable", Cap)(BLEND);
         gl!(c"glColorMask", extern "C" fn(u8, u8, u8, u8))(1, 1, 1, 1);
         current(|c| {
-            let (_, s, _, _) = c.inputs.clears[0];
+            let (_, ref s, _, _) = c.inputs.clears[0];
             assert_eq!(s.masks(), [15, 15, 15, 15, 15, 15, 15, 5]);
             assert_eq!(s.blends()[0], BlendMode::Additive);
             assert_eq!(s.blends()[4], BlendMode::Replace);

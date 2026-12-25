@@ -141,7 +141,7 @@ pub(super) struct Prepared<'a> {
     pub(super) per_instance: u32,
 }
 pub(super) fn prepare<'a>(
-    c: &Binding,
+    c: &mut Binding,
     geometry: &'a Geometry,
     state: Recorded,
     total: usize,
@@ -197,6 +197,7 @@ pub(super) fn prepare<'a>(
         .try_reserve_exact(batches.len())
         .map_err(|_| OUT_OF_MEMORY)?;
     let packet = Packet {
+        copy_rect: None,
         indexed: None,
         general_mesh: None,
         extra: None,
@@ -209,7 +210,7 @@ pub(super) fn prepare<'a>(
         })),
         per_instance: per_instance as usize,
         edges: polygon::Edges::Uniform(7),
-        blends: raster.blends(),
+        mrt_blends: std::sync::OnceLock::new(),
         raster,
         state,
         vertices: Vec::new(),
@@ -235,7 +236,7 @@ pub(super) fn draw(
     instances: usize,
     discard: bool,
 ) -> Result<()> {
-    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?.clone();
     let page = device.info().page_size as usize;
     let Prepared {
         batches,
@@ -292,7 +293,7 @@ pub(super) fn draw(
                 query: inputs.queries.needs_generated(),
             };
             let (output, produced, written) =
-                storage::publish_geometry(&mut inputs.storage, device, job)?;
+                storage::publish_geometry(&mut inputs.storage, &device, job)?;
             issued = true;
             inputs
                 .feedback
@@ -307,6 +308,7 @@ pub(super) fn draw(
         if !discard {
             inputs.pending.pop();
             inputs.budget = previous;
+            inputs.recompute_pending_flags();
         }
         // Side effects from an accepted prefix cannot be replayed.
         if issued || error == 0x507 {

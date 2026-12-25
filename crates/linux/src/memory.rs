@@ -27,6 +27,30 @@ const DMA_BUF_END: u64 = 4;
 // Match the GL group's texture budget. This is also the aggregate
 // allowance for uncharged destinations on each render file.
 const IMAGE_SCRATCH_LIMIT: usize = 96 << 20;
+const SMALL_TEX_BO_MAX_BYTES: u32 = 64 << 10;
+const SMALL_TEX_BO_POOL_LIMIT: usize = 32;
+
+#[derive(Debug)]
+pub(crate) struct PooledBo {
+    handle: u32,
+    size: u32,
+    flags: u32,
+    va: u64,
+    map: Option<Mapping>,
+}
+
+impl Drop for Render {
+    fn drop(&mut self) {
+        let pool = self
+            .tex_bo_pool
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner());
+        for bo in pool.drain(..) {
+            drop(bo.map);
+            close(&self.fd, bo.handle);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MemoryKind {
@@ -221,8 +245,21 @@ pub(super) struct Storage {
     // Tracks whether this private BO may have been submitted to the GPU since
     // allocation or proven fence completion, avoiding redundant WAIT_BO ioctls.
     submitted: AtomicBool,
+    // Set for client memory whose host and device access the client API
+    // orders explicitly (Vulkan fences and barriers). GPU reads of it in
+    // place never make internal CPU accesses wait for or refuse it.
+    client_ordered: AtomicBool,
+    // True once a `PANFROST_BO_HEAP` BO has completed at least one GPU pass
+    // (its initial 2 MiB granule is faulted into the GPU MMU).
+    heap_warm: AtomicBool,
+    // True once an immutable read-only BO (e.g. cached shader code or texture
+    // descriptor view) is fully populated; refuses further CPU writes and lets
+    // submit skip `map.lock()`.
+    sealed: AtomicBool,
     // Storage layout of this private render target / depth plane (Linear, UTiled, or AFBC).
     storage_layout: AtomicU8,
+    // Private small texture upload BO eligible for `Render::tex_bo_pool` on drop.
+    poolable: bool,
 }
 
 fn close(fd: &File, handle: u32) {
@@ -231,6 +268,52 @@ fn close(fd: &File, handle: u32) {
 
 impl Drop for Storage {
     fn drop(&mut self) {
+        if self.poolable
+            && !cfg!(any(test, debug_assertions))
+            && !crate::triangle::batch::strict_audit()
+            && self.dma_buf.is_none()
+            && self.flags == NOEXEC
+            && self.size <= SMALL_TEX_BO_MAX_BYTES
+            && !self.client_ordered.load(Ordering::Acquire)
+            && self
+                .client_map
+                .get_mut()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none()
+            && self.image.private_idle()
+            && !self.device.lost.load(Ordering::Acquire)
+        {
+            self.texture_charge.take();
+            {
+                let mut table = self
+                    .device
+                    .buffers
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                table.remove(&self.handle);
+            }
+            {
+                let mut pool = self
+                    .device
+                    .tex_bo_pool
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if pool.len() < SMALL_TEX_BO_POOL_LIMIT {
+                    let map = self.map.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+                    pool.push(PooledBo {
+                        handle: self.handle,
+                        size: self.size,
+                        flags: self.flags,
+                        va: self.va,
+                        map,
+                    });
+                    return;
+                }
+            }
+            self.map.get_mut().unwrap_or_else(|e| e.into_inner()).take();
+            close(&self.device.fd, self.handle);
+            return;
+        }
         self.map.get_mut().unwrap_or_else(|e| e.into_inner()).take();
         self.client_map
             .get_mut()
@@ -255,6 +338,14 @@ struct Allocation {
 }
 
 impl Device {
+    pub(crate) fn with_buffer_table<R>(
+        &self,
+        f: impl FnOnce(&mut HashMap<u32, Weak<Storage>>) -> R,
+    ) -> Option<R> {
+        let mut table = self.0.buffers.lock().ok()?;
+        Some(f(&mut table))
+    }
+
     pub fn allocate(&self, bytes: u32, kind: MemoryKind) -> io::Result<Buffer> {
         if kind == MemoryKind::Cached && self.info().drm_version[1] < 6 {
             return Err(unsupported("WB cache management needs Panfrost 1.6"));
@@ -265,6 +356,11 @@ impl Device {
             flags,
             ..Default::default()
         };
+        let _fault_guard = self
+            .0
+            .heap_fault_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
         let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
         drm::CREATE_BO.call(&self.0.fd, &mut arg)?;
         self.register(
@@ -326,10 +422,82 @@ impl Device {
         )
     }
 
+    pub(crate) fn allocate_tex_upload(&self, bytes: u32) -> io::Result<Buffer> {
+        let (size, flags) = MemoryKind::Data.layout(bytes, self.0.info.page_size)?;
+        let can_pool = !cfg!(any(test, debug_assertions))
+            && !crate::triangle::batch::strict_audit()
+            && size <= SMALL_TEX_BO_MAX_BYTES;
+        if can_pool {
+            let popped = {
+                let mut pool = self.0.tex_bo_pool.lock().unwrap_or_else(|e| e.into_inner());
+                pool.iter()
+                    .rposition(|bo| bo.size == size && bo.flags == flags)
+                    .map(|idx| pool.swap_remove(idx))
+            };
+            if let Some(bo) = popped {
+                let generation = next_id()?;
+                let storage = Arc::new(Storage {
+                    image: Arc::default(),
+                    device: self.0.clone(),
+                    handle: bo.handle,
+                    generation,
+                    size: bo.size,
+                    flags: bo.flags,
+                    va: bo.va,
+                    dma_buf: None,
+                    map: Mutex::new(bo.map),
+                    client_map: Mutex::new(None),
+                    texture_charge: OnceLock::new(),
+                    submitted: AtomicBool::new(false),
+                    client_ordered: AtomicBool::new(false),
+                    heap_warm: AtomicBool::new(true),
+                    sealed: AtomicBool::new(false),
+                    storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+                    poolable: true,
+                });
+                let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
+                table.insert(bo.handle, Arc::downgrade(&storage));
+                return Ok(Buffer(storage));
+            }
+        }
+        let mut arg = drm::CreateBo {
+            size,
+            flags,
+            ..Default::default()
+        };
+        let _fault_guard = self
+            .0
+            .heap_fault_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut table = self.0.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        drm::CREATE_BO.call(&self.0.fd, &mut arg)?;
+        self.register_with_pool(
+            &mut table,
+            Allocation {
+                handle: arg.handle,
+                size,
+                flags,
+                va: arg.offset,
+                dma_buf: None,
+            },
+            can_pool,
+        )
+    }
+
     fn register(
         &self,
         table: &mut HashMap<u32, Weak<Storage>>,
         a: Allocation,
+    ) -> io::Result<Buffer> {
+        self.register_with_pool(table, a, false)
+    }
+
+    fn register_with_pool(
+        &self,
+        table: &mut HashMap<u32, Weak<Storage>>,
+        a: Allocation,
+        poolable: bool,
     ) -> io::Result<Buffer> {
         if a.handle == 0 || table.contains_key(&a.handle) {
             return Err(invalid("invalid GEM handle returned"));
@@ -378,7 +546,11 @@ impl Device {
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
             submitted: AtomicBool::new(imported),
+            client_ordered: AtomicBool::new(false),
+            heap_warm: AtomicBool::new(flags & HEAP == 0),
+            sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+            poolable,
         });
         table.insert(a.handle, Arc::downgrade(&storage));
         Ok(Buffer(storage))
@@ -498,11 +670,41 @@ impl Buffer {
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
             submitted: AtomicBool::new(false),
+            client_ordered: AtomicBool::new(false),
+            heap_warm: AtomicBool::new(true),
+            sealed: AtomicBool::new(false),
             storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
+            poolable: false,
         }))
     }
     pub(crate) fn mark_submitted(&self) {
-        self.0.submitted.store(true, Ordering::Release);
+        if !self.0.client_ordered.load(Ordering::Acquire) {
+            self.0.submitted.store(true, Ordering::Release);
+        }
+    }
+    /// Permanently mark this BO as read-only after populating immutable shader
+    /// code, static vertex/index buffers, or texture view descriptors. Refuses
+    /// later CPU writes and allows submit to skip per-BO `map` mutex locking.
+    pub fn seal(&self) {
+        self.0.sealed.store(true, Ordering::Release);
+    }
+    pub(crate) fn is_sealed(&self) -> bool {
+        self.0.sealed.load(Ordering::Acquire)
+    }
+    pub(crate) fn is_client_ordered(&self) -> bool {
+        self.0.client_ordered.load(Ordering::Acquire)
+    }
+    /// Native, non-imported client memory only. The caller's API orders
+    /// all host and device accesses, so in-place GPU reads need no implicit
+    /// WAIT_BO before later internal CPU accesses.
+    pub(crate) fn set_client_ordered(&self) -> bool {
+        if self.0.dma_buf.is_some() || self.is_imported() || self.is_heap() {
+            return false;
+        }
+        if !self.0.client_ordered.load(Ordering::Relaxed) {
+            self.0.client_ordered.store(true, Ordering::Release);
+        }
+        true
     }
     pub(crate) fn mark_retired(&self) {
         if self.0.dma_buf.is_none() {
@@ -529,6 +731,29 @@ impl Buffer {
         bytes: u32,
         kind: MemoryKind,
     ) -> bool {
+        self.0.texture_charge.get().is_none() && self.private_storage(device, bytes, kind)
+    }
+
+    /// Reuse an unpublished, fully superseded linear image. The original
+    /// page charge stays attached. A descriptor, imported alias, live GPU
+    /// job, host map or even a weak external BO reference prevents reuse.
+    pub fn reusable_image_store(
+        &mut self,
+        device: &Device,
+        bytes: u32,
+        budget: &Arc<AtomicUsize>,
+    ) -> bool {
+        !device.is_lost()
+            && self.storage_layout() == StorageLayout::Linear
+            && self.0.texture_charge.get().is_some_and(|charge| {
+                Arc::ptr_eq(&charge.budget, budget)
+                    && charge.backing.is_none()
+                    && Arc::strong_count(charge) == 1
+            })
+            && self.private_storage(device, bytes, MemoryKind::Data)
+    }
+
+    fn private_storage(&mut self, device: &Device, bytes: u32, kind: MemoryKind) -> bool {
         let Ok((size, flags)) = kind.layout(bytes, device.info().page_size) else {
             return false;
         };
@@ -536,7 +761,6 @@ impl Buffer {
             || self.0.flags != flags
             || self.0.size != size
             || self.is_imported()
-            || self.0.texture_charge.get().is_some()
             || self.image_failed()
             || self.0.map.is_poisoned()
         {
@@ -567,6 +791,21 @@ impl Buffer {
         max_bytes: u32,
         kind: MemoryKind,
     ) -> bool {
+        device
+            .with_buffer_table(|table| {
+                self.check_private_batch_in_table(device, table, min_bytes, max_bytes, kind)
+            })
+            .unwrap_or(false)
+    }
+
+    pub(crate) fn check_private_batch_in_table(
+        &mut self,
+        device: &Device,
+        table: &mut HashMap<u32, Weak<Storage>>,
+        min_bytes: u32,
+        max_bytes: u32,
+        kind: MemoryKind,
+    ) -> bool {
         let Ok((min_size, flags)) = kind.layout(min_bytes, device.info().page_size) else {
             return false;
         };
@@ -581,9 +820,6 @@ impl Buffer {
         {
             return false;
         }
-        let Ok(mut table) = device.0.buffers.lock() else {
-            return false;
-        };
         let Some(entry) = table.get_mut(&self.handle()) else {
             return false;
         };
@@ -610,6 +846,12 @@ impl Buffer {
     }
     pub fn is_heap(&self) -> bool {
         self.0.flags & HEAP != 0
+    }
+    pub(crate) fn is_heap_warm(&self) -> bool {
+        self.0.heap_warm.load(Ordering::Acquire)
+    }
+    pub(crate) fn mark_heap_warm(&self) {
+        self.0.heap_warm.store(true, Ordering::Release);
     }
     pub(super) fn transfer_data(&self) -> bool {
         self.0.flags & (HEAP | NOEXEC) == NOEXEC && !self.image_failed()
@@ -807,6 +1049,7 @@ impl Buffer {
         if !self.transfer_data()
             || self.is_imported()
             || self.is_write_back()
+            || self.is_sealed()
             || !offset.is_multiple_of(64)
             || offset
                 .checked_add(src.len() as u64)
@@ -905,7 +1148,8 @@ impl Buffer {
         } else {
             (Some(self.image_read()?), None)
         };
-        if self.is_heap()
+        if (write && self.is_sealed())
+            || self.is_heap()
             || offset
                 .checked_add(len as u64)
                 .is_none_or(|end| end > self.size())
@@ -916,7 +1160,10 @@ impl Buffer {
             return Ok(());
         }
         let mut guard = self.lock()?;
-        if self.0.dma_buf.is_some() || self.0.submitted.load(Ordering::Acquire) {
+        if self.0.dma_buf.is_some()
+            || (self.0.submitted.load(Ordering::Acquire)
+                && !self.0.client_ordered.load(Ordering::Acquire))
+        {
             let mut wait = drm::WaitBo {
                 handle: self.handle(),
                 ..Default::default()
@@ -1037,6 +1284,109 @@ pub(super) fn memory_barrier() {
     std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
 }
 
+/// Bump-allocated pool of client-ordered write-combined GPU slabs for zero-copy
+/// streaming vertex/index uploads (`GeneralMesh::new_direct`). Every allocated
+/// slice is 64-byte aligned and immutable once written; slabs recycle strictly
+/// once `Buffer::is_unshared()` (no live overlays, meshes, or in-flight GPU jobs).
+#[derive(Default)]
+pub struct UploadRing {
+    device_id: u64,
+    active: Option<(Buffer, u64)>,
+    retired: Vec<Buffer>,
+    strip4_bo: Option<Buffer>,
+}
+
+const UPLOAD_SLAB_BYTES: u32 = 8 << 20;
+const UPLOAD_ROLLOVER_MIN: u64 = 3 << 20;
+const MAX_UPLOAD_SLABS: usize = 4;
+
+impl UploadRing {
+    pub fn alloc_write(&mut self, device: &Device, src: &[u8]) -> Option<(Buffer, u64)> {
+        if device.is_lost() || src.is_empty() || src.len() > UPLOAD_SLAB_BYTES as usize {
+            return None;
+        }
+        let dev_id = device.id();
+        if self.device_id != dev_id {
+            self.active = None;
+            self.retired.clear();
+            self.strip4_bo = None;
+            self.device_id = dev_id;
+        }
+        let need = (src.len() as u64).next_multiple_of(64);
+        if let Some((bo, cursor)) = &mut self.active
+            && cursor.checked_add(need).is_some_and(|end| end <= bo.size())
+        {
+            let start = *cursor;
+            bo.write_arena_slice(start, src).ok()?;
+            *cursor = start + need;
+            return Some((bo.clone(), start));
+        }
+        if let Some((old, _)) = self.active.take() {
+            self.retired.push(old);
+        }
+        let bo = if let Some(idx) = self.retired.iter().position(Buffer::is_unshared) {
+            self.retired.swap_remove(idx)
+        } else if self.retired.len() < MAX_UPLOAD_SLABS {
+            let fresh = device.allocate(UPLOAD_SLAB_BYTES, MemoryKind::Data).ok()?;
+            if !fresh.set_client_ordered() {
+                return None;
+            }
+            fresh
+        } else {
+            return None;
+        };
+        bo.write_arena_slice(0, src).ok()?;
+        self.active = Some((bo.clone(), need));
+        Some((bo, 0))
+    }
+
+    /// Shared 64-byte client-ordered GPU BO containing the 6 `u16` indices
+    /// `[0, 1, 2, 2, 1, 3]` for a 4-vertex `GL_TRIANGLE_STRIP` quad.
+    pub fn strip4_ebo(&mut self, device: &Device) -> Option<Buffer> {
+        const STRIP4: [u8; 12] = [0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 3, 0];
+        if device.is_lost() {
+            return None;
+        }
+        let dev_id = device.id();
+        if self.device_id != dev_id {
+            self.active = None;
+            self.retired.clear();
+            self.strip4_bo = None;
+            self.device_id = dev_id;
+        }
+        if let Some(bo) = &self.strip4_bo {
+            return Some(bo.clone());
+        }
+        let bo = device.allocate(64, MemoryKind::Data).ok()?;
+        if !bo.set_client_ordered() || bo.write_arena_slice(0, &STRIP4).is_err() {
+            return None;
+        }
+        bo.seal();
+        self.strip4_bo = Some(bo.clone());
+        Some(bo)
+    }
+
+    /// Proactively rotate a nearly-full slab at frame swap boundaries so the
+    /// next frame's VBOs and EBOs land in a single GPU BO for `new_direct`.
+    pub fn end_frame(&mut self) {
+        let should_rotate = self
+            .active
+            .as_ref()
+            .is_some_and(|(bo, cursor)| bo.size().saturating_sub(*cursor) < UPLOAD_ROLLOVER_MIN);
+        if should_rotate && let Some((old, _)) = self.active.take() {
+            self.retired.push(old);
+        }
+        // Drop excess unshared slabs beyond 2 so memory stays compact when idle.
+        while self.retired.len() > 2 {
+            if let Some(idx) = self.retired.iter().position(Buffer::is_unshared) {
+                self.retired.swap_remove(idx);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1095,5 +1445,28 @@ mod tests {
         assert_eq!(cache_range(4095, 2, 4096).unwrap(), (0, 8192));
         assert_eq!(cache_range(4096, 4096, 4096).unwrap(), (4096, 4096));
         assert!(cache_range(u32::MAX, 1, 4096).is_err());
+    }
+    #[test]
+    fn seal_and_client_ordered_flags_behave_as_expected() {
+        let d = crate::submit::faults::fixture();
+        let bo = Buffer::retirement_fixture(&d);
+        assert!(!bo.is_sealed());
+        assert!(!bo.is_client_ordered());
+        assert!(bo.set_client_ordered());
+        assert!(bo.is_client_ordered());
+        bo.seal();
+        assert!(bo.is_sealed());
+        assert!(bo.write_arena_slice(0, &[1, 2, 3, 4]).is_err());
+    }
+    #[test]
+    fn small_tex_bo_pool_bounds_match_page_layout() {
+        assert_eq!(SMALL_TEX_BO_MAX_BYTES, 64 * 1024);
+        let (size, flags) = MemoryKind::Data.layout(4096, 4096).unwrap();
+        assert!(size <= SMALL_TEX_BO_MAX_BYTES);
+        assert_eq!(flags, NOEXEC);
+        let (large, _) = MemoryKind::Data
+            .layout(SMALL_TEX_BO_MAX_BYTES + 1, 4096)
+            .unwrap();
+        assert!(large > SMALL_TEX_BO_MAX_BYTES);
     }
 }
