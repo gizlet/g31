@@ -9,10 +9,11 @@ use g31_compiler::graphics::{
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     Compare, DepthFormat, DepthStencil, DepthTest, Device, Equation, Factor, Fence, Filter,
-    GeneralMesh, ImageWrite, ListDraw, ListSubmitOpts, MAX_PACKED_DRAWS, MrtColor, MrtOp,
-    PreparedLists, Primitive, RasterDraw, RasterState, RenderOp, SampledImage, Sampler,
-    SamplerParams, Status, StencilOp, StencilTest, StorageLayout, TextureCharge, TextureFormat,
-    Triangle, TriangleArrays, Wrap, afbc_tiled_layout, color_preload_program, utiled_texture_bytes,
+    GeneralMesh, ImageWrite, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
+    MrtColor, MrtOp, PreparedLists, Primitive, RasterDraw, RasterState, RenderOp, SampledImage,
+    Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout, TextureCharge,
+    TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program,
+    color_preload_program, depth_restore_program, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -29,13 +30,10 @@ const MAX_INFLIGHT: usize = 4;
 const MAX_INFLIGHT_SHORT: usize = 8;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TEX_BUDGET_BYTES: usize = 96 << 20;
-const TEX_CACHE_CAP: usize = 64;
-const MULTI_TEX_CACHE_CAP: usize = 32;
-const RT_VIEW_CACHE_CAP: usize = 16;
-const MESH_CACHE_CAP: usize = 64;
-const DIRECT_MESH_CACHE_CAP: usize = 8;
-const MAX_DIRECT_CACHE_INDICES: usize = 12;
-const MAX_DIRECT_SNAPSHOT_BYTES: usize = 512;
+const TEX_CACHE_CAP: usize = 512;
+const MULTI_TEX_CACHE_CAP: usize = 128;
+const RT_VIEW_CACHE_CAP: usize = 64;
+const MESH_CACHE_CAP: usize = 256;
 const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
 
 const VK_FMT_R8_UNORM: u32 = 9;
@@ -46,6 +44,8 @@ const VK_FMT_R8G8B8A8_UNORM: u32 = 37;
 const VK_FMT_R8G8B8A8_SNORM: u32 = 38;
 const VK_FMT_R8G8B8A8_SRGB: u32 = 43;
 const VK_FMT_B8G8R8A8_UNORM: u32 = 44;
+const VK_FMT_A8B8G8R8_UNORM_PACK32: u32 = 51;
+const INLINE_CLEAR_TOPOLOGY: u32 = 0x7FFF_0001;
 const VK_FMT_R16_UNORM: u32 = 70;
 const VK_FMT_R16_SNORM: u32 = 71;
 const VK_FMT_R16_SFLOAT: u32 = 76;
@@ -115,9 +115,9 @@ struct TexKey {
 }
 
 struct CachedTex {
-    key: TexKey,
     view: SampledImage,
     _charge: Option<Arc<TextureCharge>>,
+    last_used: u64,
 }
 
 struct CachedMultiTex {
@@ -125,7 +125,7 @@ struct CachedMultiTex {
     view: SampledImage,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RtViewKey {
     bo_gen: u64,
     offset: u32,
@@ -138,10 +138,11 @@ struct RtViewKey {
 }
 
 struct CachedRtView {
-    key: RtViewKey,
     view: SampledImage,
+    last_used: u64,
 }
 
+#[cfg(test)]
 #[derive(Clone, PartialEq, Eq)]
 struct DirectMeshKey {
     prog_id: u64,
@@ -160,16 +161,7 @@ struct DirectMeshKey {
     vertex_offset: i32,
 }
 
-struct CachedDirectMesh {
-    key_hash: u64,
-    key: DirectMeshKey,
-    mesh: Arc<GeneralMesh>,
-    last_submit_id: u64,
-    ib_start: u64,
-    ib_bytes: Vec<u8>,
-    vb_spans: Vec<(u64, Vec<u8>)>,
-}
-
+#[cfg(test)]
 fn direct_mesh_key_hash(k: &DirectMeshKey) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     let mix = |h: &mut u64, v: u64| {
@@ -259,14 +251,14 @@ impl InlineBuf {
             Self::Heap(v) => v.as_slice(),
         }
     }
-    fn read_from(bo: &Buffer, off: u64, len: usize) -> io::Result<Self> {
+    fn read_from(bo: &Buffer, off: u64, len: usize, st: &mut SessionState) -> io::Result<Self> {
         if len <= 512 {
             let mut a = [0u8; 512];
-            bo.read(off, &mut a[..len])?;
+            st.read_bo(bo, off, &mut a[..len])?;
             Ok(Self::Stack(a, len))
         } else {
             let mut v = vec![0u8; len];
-            bo.read(off, &mut v)?;
+            st.read_bo(bo, off, &mut v)?;
             Ok(Self::Heap(v))
         }
     }
@@ -282,11 +274,14 @@ struct SessionState {
     depth_uniform: HashMap<u64, (u32, u8)>,
     /// One private, masked color plane for single-sample depth-only passes.
     depth_only_color: Option<([u32; 2], Buffer, u32)>,
-    tex_cache: Vec<CachedTex>,
+    /// Reusable temporary linear plane for same-BO blits/copies.
+    blit_tmp: Option<([u32; 2], Buffer, u32)>,
+    cache_tick: u64,
+    tex_cache: HashMap<TexKey, CachedTex>,
+    tex_base_cache: HashMap<TexImageKey, SampledImage>,
     multi_tex_cache: Vec<CachedMultiTex>,
-    rt_view_cache: Vec<CachedRtView>,
+    rt_view_cache: HashMap<RtViewKey, CachedRtView>,
     mesh_cache: Vec<CachedMesh>,
-    direct_mesh_cache: Vec<CachedDirectMesh>,
     mesh_seen: VecDeque<u64>,
     scratch: Vec<u8>,
 }
@@ -324,6 +319,71 @@ impl SessionState {
         Ok((bo, stride))
     }
 
+    fn blit_tmp_target(&mut self, device: &Device, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
+        if let Some((extent, bo, stride)) = &self.blit_tmp {
+            if *extent == size && !bo.image_failed() {
+                return Ok((bo.clone(), *stride));
+            }
+            self.drain_all()?;
+            self.blit_tmp = None;
+        }
+        let (bo, stride) = device.allocate_color(size)?;
+        self.blit_tmp = Some((size, bo.clone(), stride));
+        Ok((bo, stride))
+    }
+
+    fn next_tick(&mut self) -> u64 {
+        self.cache_tick = self.cache_tick.wrapping_add(1);
+        self.cache_tick
+    }
+
+    fn insert_rt_view(&mut self, key: RtViewKey, view: SampledImage) {
+        if self.rt_view_cache.len() >= RT_VIEW_CACHE_CAP
+            && let Some(oldest) = self
+                .rt_view_cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(&k, _)| k)
+        {
+            self.rt_view_cache.remove(&oldest);
+        }
+        let tick = self.next_tick();
+        self.rt_view_cache.insert(
+            key,
+            CachedRtView {
+                view,
+                last_used: tick,
+            },
+        );
+    }
+
+    fn insert_tex(&mut self, key: TexKey, view: SampledImage, charge: Option<Arc<TextureCharge>>) {
+        if self.tex_cache.len() >= TEX_CACHE_CAP
+            && let Some(oldest) = self
+                .tex_cache
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(&k, _)| k)
+        {
+            self.tex_cache.remove(&oldest);
+            if !self.tex_cache.keys().any(|k| k.image == oldest.image) {
+                self.tex_base_cache.remove(&oldest.image);
+            }
+        }
+        let tick = self.next_tick();
+        self.tex_base_cache
+            .entry(key.image)
+            .or_insert_with(|| view.clone());
+        self.tex_cache.insert(
+            key,
+            CachedTex {
+                view,
+                _charge: charge,
+                last_used: tick,
+            },
+        );
+    }
+
     fn release_writes(&mut self, ok: bool) {
         for (w, dirty) in self
             .active_writes
@@ -358,6 +418,39 @@ impl SessionState {
             self.last_fence.clear();
         }
         Ok(())
+    }
+
+    fn wait_inflight(&mut self) -> io::Result<()> {
+        if let Some(last) = self.inflight.back() {
+            let _ = last.wait(WAIT_TIMEOUT);
+        }
+        let mut first_err: Option<io::Error> = None;
+        while let Some(f) = self.inflight.pop_front() {
+            if let Err(e) = f.wait(WAIT_TIMEOUT)
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        self.last_fence.clear();
+        match first_err {
+            None => Ok(()),
+            Some(e) => {
+                self.release_writes(false);
+                Err(e)
+            }
+        }
+    }
+
+    fn read_bo(&mut self, bo: &Buffer, off: u64, dst: &mut [u8]) -> io::Result<()> {
+        match bo.read_owned(off, dst, &self.active_writes) {
+            Ok(()) => Ok(()),
+            Err(e) if e.raw_os_error() == Some(16) || e.kind() == io::ErrorKind::WouldBlock => {
+                self.wait_inflight()?;
+                bo.read_owned(off, dst, &self.active_writes)
+            }
+            Err(e) => Err(e),
+        }
     }
 
     fn drain_all(&mut self) -> io::Result<()> {
@@ -666,6 +759,7 @@ fn format_src_bpp(fmt: u32) -> io::Result<usize> {
         VK_FMT_R8_UNORM => Ok(1),
         VK_FMT_R8G8_UNORM => Ok(2),
         VK_FMT_R8G8B8A8_UNORM
+        | VK_FMT_A8B8G8R8_UNORM_PACK32
         | VK_FMT_R8G8B8A8_SRGB
         | VK_FMT_B8G8R8A8_UNORM
         | VK_FMT_R16G16_SFLOAT => Ok(4),
@@ -716,6 +810,7 @@ fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io:
             Ok(out)
         }
         VK_FMT_R8G8B8A8_UNORM
+        | VK_FMT_A8B8G8R8_UNORM_PACK32
         | VK_FMT_R8G8B8A8_SRGB
         | VK_FMT_R16G16_SFLOAT
         | VK_FMT_R16G16B16A16_SFLOAT => {
@@ -737,9 +832,11 @@ fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io:
 
 fn target_tex_format(fmt: u32) -> io::Result<(TextureFormat, bool)> {
     match fmt {
-        VK_FMT_R8_UNORM | VK_FMT_R8G8_UNORM | VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM => {
-            Ok((TextureFormat::Rgba8, false))
-        }
+        VK_FMT_R8_UNORM
+        | VK_FMT_R8G8_UNORM
+        | VK_FMT_R8G8B8A8_UNORM
+        | VK_FMT_A8B8G8R8_UNORM_PACK32
+        | VK_FMT_B8G8R8A8_UNORM => Ok((TextureFormat::Rgba8, false)),
         VK_FMT_R8G8B8A8_SRGB => Ok((TextureFormat::Rgba8, true)),
         VK_FMT_R16G16_SFLOAT => Ok((TextureFormat::Rg16Float, false)),
         VK_FMT_R16G16B16A16_SFLOAT => Ok((TextureFormat::Rgba16Float, false)),
@@ -804,13 +901,15 @@ fn resolve_single_texture(
     };
     let rt_direct = (tex.is_render_target != 0
         || matches!(tex.format, VK_FMT_D16_UNORM | VK_FMT_D24_UNORM_S8_UINT))
-        && tex.view_type == abi::VIEW_TYPE_2D
+        && (tex.view_type == abi::VIEW_TYPE_2D
+            || (tex.view_type == abi::VIEW_TYPE_2D_ARRAY && tex.layer_count == 1))
         && tex.mip_count == 1
         && tex.layer_count == 1
         && tex.base_layer == 0
         && matches!(
             tex.format,
             VK_FMT_R8G8B8A8_UNORM
+                | VK_FMT_A8B8G8R8_UNORM_PACK32
                 | VK_FMT_B8G8R8A8_UNORM
                 | VK_FMT_R16G16_SFLOAT
                 | VK_FMT_D16_UNORM
@@ -828,15 +927,11 @@ fn resolve_single_texture(
             layout: bo.storage_layout(),
             sampler: skey,
         };
-        if let Some(pos) = st.rt_view_cache.iter().position(|e| e.key == rt_key) {
-            if pos != 0 {
-                st.rt_view_cache[..=pos].rotate_right(1);
-            }
-            return Ok((
-                st.rt_view_cache[0].view.clone(),
-                key,
-                Some(bo.mapping().reservation),
-            ));
+        if st.rt_view_cache.contains_key(&rt_key) {
+            let tick = st.next_tick();
+            let e = st.rt_view_cache.get_mut(&rt_key).unwrap();
+            e.last_used = tick;
+            return Ok((e.view.clone(), key, Some(bo.mapping().reservation)));
         }
         let fourcc = match tex.format {
             VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
@@ -856,41 +951,21 @@ fn resolve_single_texture(
         if params != SamplerParams::default() {
             view = device.resample(&view, sampler, params)?;
         }
-        if st.rt_view_cache.len() >= RT_VIEW_CACHE_CAP {
-            st.rt_view_cache.pop();
-        }
-        st.rt_view_cache.insert(
-            0,
-            CachedRtView {
-                key: rt_key,
-                view: view.clone(),
-            },
-        );
+        st.insert_rt_view(rt_key, view.clone());
         return Ok((view, key, Some(bo.mapping().reservation)));
     }
     // Check exact cache hit.
-    if let Some(pos) = st.tex_cache.iter().position(|e| e.key == key) {
-        if pos != 0 {
-            st.tex_cache[..=pos].rotate_right(1);
-        }
-        return Ok((st.tex_cache[0].view.clone(), key, None));
+    if st.tex_cache.contains_key(&key) {
+        let tick = st.next_tick();
+        let e = st.tex_cache.get_mut(&key).unwrap();
+        e.last_used = tick;
+        return Ok((e.view.clone(), key, None));
     }
     // Check same-image hit with different sampler (resample shares texel BO,
     // which already carries `base_view`'s texture charge).
-    if let Some(pos) = st.tex_cache.iter().position(|e| e.key.image == ikey) {
-        let base_view = st.tex_cache[pos].view.clone();
+    if let Some(base_view) = st.tex_base_cache.get(&ikey).cloned() {
         let view = device.resample(&base_view, sampler, params)?;
-        if st.tex_cache.len() >= TEX_CACHE_CAP {
-            st.tex_cache.pop();
-        }
-        st.tex_cache.insert(
-            0,
-            CachedTex {
-                key,
-                view: view.clone(),
-                _charge: None,
-            },
-        );
+        st.insert_tex(key, view.clone(), None);
         return Ok((view, key, None));
     }
     // Static / uploaded texture: read linear bytes from `bo` and upload.
@@ -951,17 +1026,11 @@ fn resolve_single_texture(
         {
             return Err(invalid());
         }
-        st.scratch.resize(plane_bytes, 0);
+        let mut plane_buf = vec![0u8; plane_bytes];
         for l in 0..layers {
             let off = layer_offset(l)?;
-            bo.read(off, &mut st.scratch[..plane_bytes])?;
-            owned.push(convert_texels(
-                tex.format,
-                &st.scratch[..plane_bytes],
-                w,
-                h,
-                pitch,
-            )?);
+            st.read_bo(bo, off, &mut plane_buf)?;
+            owned.push(convert_texels(tex.format, &plane_buf, w, h, pitch)?);
         }
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         let upload = if volume {
@@ -991,18 +1060,10 @@ fn resolve_single_texture(
             let h = (tex.height >> m).max(1) as usize;
             let pitch = tex.mip_pitches[m] as usize;
             let plane_bytes = pitch * h;
-            if st.scratch.len() < plane_bytes {
-                st.scratch.resize(plane_bytes, 0);
-            }
             let off = tex.mip_offsets[m] + u64::from(tex.base_layer) * tex.layer_stride;
-            bo.read(off, &mut st.scratch[..plane_bytes])?;
-            owned.push(convert_texels(
-                tex.format,
-                &st.scratch[..plane_bytes],
-                w,
-                h,
-                pitch,
-            )?);
+            let mut plane_buf = vec![0u8; plane_bytes];
+            st.read_bo(bo, off, &mut plane_buf)?;
+            owned.push(convert_texels(tex.format, &plane_buf, w, h, pitch)?);
         }
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
         let use_utiled = fmt == TextureFormat::Rgba8
@@ -1037,18 +1098,10 @@ fn resolve_single_texture(
     };
     // Evict stale generations for the same `uid`.
     st.tex_cache
-        .retain(|e| e.key.image.uid != tex.image_uid || e.key.image.generation == tex.image_gen);
-    if st.tex_cache.len() >= TEX_CACHE_CAP {
-        st.tex_cache.pop();
-    }
-    st.tex_cache.insert(
-        0,
-        CachedTex {
-            key,
-            view: view.clone(),
-            _charge: charge,
-        },
-    );
+        .retain(|k, _| k.image.uid != tex.image_uid || k.image.generation == tex.image_gen);
+    st.tex_base_cache
+        .retain(|k, _| k.uid != tex.image_uid || k.generation == tex.image_gen);
+    st.insert_tex(key, view.clone(), charge);
     Ok((view, key, None))
 }
 
@@ -1455,92 +1508,97 @@ fn map_blend(b: abi::BlendDesc, constants: [f32; 4]) -> BlendMode {
 fn build_uniforms(
     prog: &VkProgram,
     ubos: &[abi::BoundUbo],
-    scratch: &mut Vec<u8>,
+    st: &mut SessionState,
 ) -> io::Result<Vec<f32>> {
     let n_words = prog.inner.program.uniform_words();
     let mut words = vec![0.0f32; n_words];
     if prog.ubos.is_empty() {
         return Ok(words);
     }
-    if prog.ubos.len() == 1 {
-        let (set, binding) = prog.ubos[0];
-        let max_b = prog.ubo_max_bytes[0];
-        let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        };
-        if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    let mut scratch = std::mem::take(&mut st.scratch);
+    let res = (|| -> io::Result<Vec<f32>> {
+        if prog.ubos.len() == 1 {
+            let (set, binding) = prog.ubos[0];
+            let max_b = prog.ubo_max_bytes[0];
+            let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            };
+            if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            // SAFETY: caller keeps BO live during submission.
+            let bo = unsafe { &*bound.bo.cast::<Buffer>() };
+            let to_read = max_b
+                .min(bound.range as usize)
+                .min(bo.size().saturating_sub(bound.offset) as usize);
+            scratch.clear();
+            scratch.resize(max_b, 0);
+            if to_read > 0 {
+                st.read_bo(bo, bound.offset, &mut scratch[..to_read])?;
+            }
+            for copy in &prog.inner.uniform_copies {
+                for w in 0..copy.words as usize {
+                    let s_off = (copy.src_word as usize + w) * 4;
+                    let d_idx = copy.dst_word as usize + w;
+                    if s_off + 4 <= max_b && d_idx < n_words {
+                        let bits = u32::from_le_bytes([
+                            scratch[s_off],
+                            scratch[s_off + 1],
+                            scratch[s_off + 2],
+                            scratch[s_off + 3],
+                        ]);
+                        words[d_idx] = f32::from_bits(bits);
+                    }
+                }
+            }
+            return Ok(words);
         }
-        // SAFETY: caller keeps BO live during submission.
-        let bo = unsafe { &*bound.bo.cast::<Buffer>() };
-        let to_read = max_b
-            .min(bound.range as usize)
-            .min(bo.size().saturating_sub(bound.offset) as usize);
+        // Read each distinct referenced UBO once (contiguous span up to `max_bytes`).
+        let mut slices: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(prog.ubos.len());
         scratch.clear();
-        scratch.resize(max_b, 0);
-        if to_read > 0 {
-            bo.read(bound.offset, &mut scratch[..to_read])?;
+        for (&(set, binding), &max_b) in prog.ubos.iter().zip(&prog.ubo_max_bytes) {
+            let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            };
+            if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            // SAFETY: caller keeps BO live during submission.
+            let bo = unsafe { &*bound.bo.cast::<Buffer>() };
+            let to_read = max_b
+                .min(bound.range as usize)
+                .min(bo.size().saturating_sub(bound.offset) as usize);
+            let start = scratch.len();
+            scratch.resize(start + max_b, 0);
+            if to_read > 0 {
+                st.read_bo(bo, bound.offset, &mut scratch[start..start + to_read])?;
+            }
+            slices.push((set, binding, start, max_b));
         }
         for copy in &prog.inner.uniform_copies {
-            for w in 0..copy.words as usize {
-                let s_off = (copy.src_word as usize + w) * 4;
-                let d_idx = copy.dst_word as usize + w;
-                if s_off + 4 <= max_b && d_idx < n_words {
-                    let bits = u32::from_le_bytes([
-                        scratch[s_off],
-                        scratch[s_off + 1],
-                        scratch[s_off + 2],
-                        scratch[s_off + 3],
-                    ]);
-                    words[d_idx] = f32::from_bits(bits);
+            if let Some(&(_, _, start, len)) = slices
+                .iter()
+                .find(|&&(s, b, _, _)| s == copy.set && b == copy.binding)
+            {
+                for w in 0..copy.words as usize {
+                    let s_off = (copy.src_word as usize + w) * 4;
+                    let d_idx = copy.dst_word as usize + w;
+                    if s_off + 4 <= len && d_idx < n_words {
+                        let bits = u32::from_le_bytes([
+                            scratch[start + s_off],
+                            scratch[start + s_off + 1],
+                            scratch[start + s_off + 2],
+                            scratch[start + s_off + 3],
+                        ]);
+                        words[d_idx] = f32::from_bits(bits);
+                    }
                 }
             }
         }
-        return Ok(words);
-    }
-    // Read each distinct referenced UBO once (contiguous span up to `max_bytes`).
-    let mut slices: Vec<(u32, u32, usize, usize)> = Vec::with_capacity(prog.ubos.len());
-    scratch.clear();
-    for (&(set, binding), &max_b) in prog.ubos.iter().zip(&prog.ubo_max_bytes) {
-        let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        };
-        if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        // SAFETY: caller keeps BO live during submission.
-        let bo = unsafe { &*bound.bo.cast::<Buffer>() };
-        let to_read = max_b
-            .min(bound.range as usize)
-            .min(bo.size().saturating_sub(bound.offset) as usize);
-        let start = scratch.len();
-        scratch.resize(start + max_b, 0);
-        if to_read > 0 {
-            bo.read(bound.offset, &mut scratch[start..start + to_read])?;
-        }
-        slices.push((set, binding, start, max_b));
-    }
-    for copy in &prog.inner.uniform_copies {
-        if let Some(&(_, _, start, len)) = slices
-            .iter()
-            .find(|&&(s, b, _, _)| s == copy.set && b == copy.binding)
-        {
-            for w in 0..copy.words as usize {
-                let s_off = (copy.src_word as usize + w) * 4;
-                let d_idx = copy.dst_word as usize + w;
-                if s_off + 4 <= len && d_idx < n_words {
-                    let bits = u32::from_le_bytes([
-                        scratch[start + s_off],
-                        scratch[start + s_off + 1],
-                        scratch[start + s_off + 2],
-                        scratch[start + s_off + 3],
-                    ]);
-                    words[d_idx] = f32::from_bits(bits);
-                }
-            }
-        }
-    }
-    Ok(words)
+        Ok(words)
+    })();
+    st.scratch = scratch;
+    res
 }
 
 fn read_indices_as_tris(
@@ -1616,6 +1674,50 @@ fn read_indices_as_tris(
         Ok(())
     };
     match draw.topology {
+        0 => {
+            // POINT_LIST: emit one degenerate 3-index tuple per point.
+            for v in raw {
+                if restart && v == restart_val {
+                    continue;
+                }
+                push_v(v, &mut tris, &mut max_v)?;
+                push_v(v, &mut tris, &mut max_v)?;
+                push_v(v, &mut tris, &mut max_v)?;
+            }
+        }
+        1 => {
+            // LINE_LIST: emit one 3-index tuple per line segment (v0, v1, v1).
+            let mut prev = None;
+            for v in raw {
+                if restart && v == restart_val {
+                    prev = None;
+                    continue;
+                }
+                if let Some(p0) = prev.take() {
+                    push_v(p0, &mut tris, &mut max_v)?;
+                    push_v(v, &mut tris, &mut max_v)?;
+                    push_v(v, &mut tris, &mut max_v)?;
+                } else {
+                    prev = Some(v);
+                }
+            }
+        }
+        2 => {
+            // LINE_STRIP: emit consecutive segments (prev, v, v).
+            let mut prev = None;
+            for v in raw {
+                if restart && v == restart_val {
+                    prev = None;
+                    continue;
+                }
+                if let Some(p0) = prev {
+                    push_v(p0, &mut tris, &mut max_v)?;
+                    push_v(v, &mut tris, &mut max_v)?;
+                    push_v(v, &mut tris, &mut max_v)?;
+                }
+                prev = Some(v);
+            }
+        }
         3 => {
             // TRIANGLE_LIST
             let mut run = [0u32; 3];
@@ -1669,6 +1771,31 @@ fn read_indices_as_tris(
                 }
             }
         }
+        5 => {
+            // TRIANGLE_FAN: (first_v, prev_v, v).
+            let mut first_v = 0u32;
+            let mut prev_v = 0u32;
+            let mut rlen = 0usize;
+            for v in raw {
+                if restart && v == restart_val {
+                    rlen = 0;
+                    continue;
+                }
+                if rlen == 0 {
+                    first_v = v;
+                    rlen = 1;
+                } else if rlen == 1 {
+                    prev_v = v;
+                    rlen = 2;
+                } else {
+                    push_v(first_v, &mut tris, &mut max_v)?;
+                    push_v(prev_v, &mut tris, &mut max_v)?;
+                    push_v(v, &mut tris, &mut max_v)?;
+                    prev_v = v;
+                    rlen += 1;
+                }
+            }
+        }
         _ => return Err(io::Error::from(io::ErrorKind::Unsupported)),
     }
     Ok((tris, max_v))
@@ -1688,7 +1815,12 @@ struct PreparedDraw<'a> {
     coverage: Option<keep::Coverage>,
 }
 
-fn validate_snapshot(draw: &abi::DrawDesc, snap: &MeshSnapshot, scratch: &mut Vec<u8>) -> bool {
+fn validate_snapshot(
+    draw: &abi::DrawDesc,
+    snap: &MeshSnapshot,
+    scratch: &mut Vec<u8>,
+    owned: &[ImageWrite],
+) -> bool {
     for (kind, slot, off, expected) in &snap.spans {
         let bo_h = if *kind == 0 {
             draw.vbs[*slot as usize].bo
@@ -1703,7 +1835,10 @@ fn validate_snapshot(draw: &abi::DrawDesc, snap: &MeshSnapshot, scratch: &mut Ve
         if scratch.len() < expected.len() {
             scratch.resize(expected.len(), 0);
         }
-        if bo.read(*off, &mut scratch[..expected.len()]).is_err() {
+        if bo
+            .read_owned(*off, &mut scratch[..expected.len()], owned)
+            .is_err()
+        {
             return false;
         }
         if &scratch[..expected.len()] != expected.as_slice() {
@@ -1853,26 +1988,25 @@ fn compact_vk_indices_match_assembly_with_unaligned_inputs_and_trailing_words() 
 fn direct_mesh(
     st: &mut SessionState,
     device: &Device,
-    submit_id: u64,
     prog: &VkProgram,
     draw: &abi::DrawDesc,
 ) -> io::Result<Option<Arc<GeneralMesh>>> {
     use g31_linux::{DirectBuf, RawAttrFmt, RawAttrSpec};
     let n_attrs = prog.inner.inputs.len();
-    if draw.instances != 1
-        || draw.topology != 3
+    let indexed = !draw.ib_bo.is_null();
+    if draw.topology != 3
+        || draw.instances != 1
         || draw.primitive_restart != 0
-        || draw.index_width != 2
-        || draw.ib_bo.is_null()
-        || !draw.ib_bo.cast::<Buffer>().is_aligned()
-        || draw.vertex_offset < 0
         || !prog.inner.program.is_general()
         || !(1..=8).contains(&n_attrs)
+        || (indexed
+            && (draw.index_width != 2
+                || !draw.ib_bo.cast::<Buffer>().is_aligned()
+                || draw.vertex_offset < 0))
+        || (!indexed && draw.index_width != 0)
     {
         return Ok(None);
     }
-    // SAFETY: the caller keeps every bound BO live during submission.
-    let bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
     let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
     let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
     let mut specs = [RawAttrSpec {
@@ -1881,7 +2015,6 @@ fn direct_mesh(
         offset: 0,
         stride: 0,
     }; 8];
-    let mut formats = [0u32; 8];
     let mut ends = [0usize; 8];
     let mut bindings = [0usize; 3];
     let mut n_bufs = 0usize;
@@ -1902,12 +2035,11 @@ fn direct_mesh(
             VK_FMT_R8G8B8A8_SNORM => RawAttrFmt::I8N4,
             _ => return Ok(None),
         };
-        // One BO for all streams and the indices keeps a single GPU mapping
-        // per draw. Every fetched field is 4-byte aligned.
         let end = attr.offset as usize + attr_size(attr.format)?;
         if is_int
             || vb.rate != 0
-            || !std::ptr::eq(vb.bo, draw.ib_bo)
+            || vb.bo.is_null()
+            || !vb.bo.cast::<Buffer>().is_aligned()
             || vb.stride == 0
             || !vb.stride.is_multiple_of(4)
             || !attr.offset.is_multiple_of(4)
@@ -1930,137 +2062,86 @@ fn direct_mesh(
             offset: attr.offset as usize,
             stride: vb.stride as usize,
         };
-        formats[slot] = attr.format;
         ends[slot] = end;
     }
-    let count = draw.count as usize / 3 * 3;
-    let start = draw.ib_offset + u64::from(draw.first) * 2;
-    let ib_end = start + count as u64 * 2;
-    if count == 0 || !start.is_multiple_of(2) || ib_end > draw.ib_end || ib_end > bo.size() {
-        return Ok(None);
-    }
-    // Only cache small single-stream direct meshes (quads/sprites) so
-    // multi-stream split-indexed streaming draws take zero cache overhead.
-    let cacheable = n_bufs == 1 && count <= MAX_DIRECT_CACHE_INDICES;
-    let mut dkey_opt: Option<(u64, DirectMeshKey)> = None;
-    let mut evicted_dynamic = false;
-    if cacheable {
-        let mut vb_offsets = [0u64; 3];
-        let mut vb_strides = [0u32; 3];
-        let mut vb_ends = [0u64; 3];
-        let mut vb_bindings = [0u32; 3];
-        for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
-            let vb = &draw.vbs[vb_idx];
-            vb_offsets[b] = vb.offset;
-            vb_strides[b] = vb.stride;
-            vb_ends[b] = vb.end;
-            vb_bindings[b] = vb.binding;
-        }
-        let mut attrs_norm = [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS];
-        attrs_norm[..attr_count].copy_from_slice(&draw.attrs[..attr_count]);
-        let dkey = DirectMeshKey {
-            prog_id: prog.inner.program.id(),
-            bo_gen: bo.generation(),
-            vb_offsets,
-            vb_strides,
-            vb_ends,
-            vb_bindings,
-            vb_count: n_bufs as u8,
-            attrs: attrs_norm,
-            attr_count: attr_count as u8,
-            ib_offset: draw.ib_offset,
-            ib_end: draw.ib_end,
-            count: draw.count,
-            first: draw.first,
-            vertex_offset: draw.vertex_offset,
-        };
-        let dhash = direct_mesh_key_hash(&dkey);
-        if let Some(pos) = st
-            .direct_mesh_cache
+
+    let mut bos: [Option<Buffer>; 4] = [None, None, None, None];
+    let mut n_bos = 0usize;
+    let mut intern_bo = |bo: &Buffer| -> Option<u8> {
+        let h = bo.handle();
+        if let Some(pos) = bos[..n_bos]
             .iter()
-            .position(|e| e.key_hash == dhash && e.key == dkey)
+            .position(|e| e.as_ref().is_some_and(|prev| prev.handle() == h))
         {
-            let same_submit = st.direct_mesh_cache[pos].last_submit_id == submit_id;
-            let valid = if same_submit {
-                true
-            } else {
-                let entry = &st.direct_mesh_cache[pos];
-                let mut ok = true;
-                if !entry.ib_bytes.is_empty() {
-                    if st.scratch.len() < entry.ib_bytes.len() {
-                        st.scratch.resize(entry.ib_bytes.len(), 0);
-                    }
-                    if bo
-                        .read(entry.ib_start, &mut st.scratch[..entry.ib_bytes.len()])
-                        .is_err()
-                        || st.scratch[..entry.ib_bytes.len()] != entry.ib_bytes[..]
-                    {
-                        ok = false;
-                    }
-                }
-                if ok {
-                    for (off, expected) in &entry.vb_spans {
-                        if st.scratch.len() < expected.len() {
-                            st.scratch.resize(expected.len(), 0);
-                        }
-                        if bo.read(*off, &mut st.scratch[..expected.len()]).is_err()
-                            || st.scratch[..expected.len()] != expected[..]
-                        {
-                            ok = false;
-                            break;
-                        }
-                    }
-                }
-                ok
-            };
-            if valid {
-                st.direct_mesh_cache[pos].last_submit_id = submit_id;
-                if pos != 0 {
-                    st.direct_mesh_cache[..=pos].rotate_right(1);
-                }
-                return Ok(Some(st.direct_mesh_cache[0].mesh.clone()));
-            }
-            st.direct_mesh_cache.remove(pos);
-            evicted_dynamic = true;
+            return Some(pos as u8);
         }
-        if !evicted_dynamic {
-            dkey_opt = Some((dhash, dkey));
+        if n_bos >= 4 {
+            return None;
         }
-    }
-    let ib = InlineBuf::read_from(bo, start, count * 2)?;
-    let words = ib.as_slice().as_chunks::<2>().0;
-    let (mut lo, mut hi) = (u16::MAX, 0u16);
-    for &w in words {
-        let v = u16::from_le_bytes(w);
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    // Shade `0..=hi` from each buffer's base vertex. A large unused prefix
-    // is cheaper to compact on the CPU path.
-    let vertices = (usize::from(hi) + 1).max(3);
-    if vertices > usize::from(u16::MAX) || usize::from(lo) * 2 > vertices {
-        return Ok(None);
-    }
-    let tri = [0, 1, 2].map(|i| usize::from(u16::from_le_bytes(words[i])));
-    let t0 = tri.iter().copied().min().unwrap_or(0);
-    let t1 = tri.iter().copied().max().unwrap_or(0);
-    let mut bufs = [DirectBuf {
-        offset: 0,
-        stride: 0,
-        bytes: 0,
-    }; 3];
-    let mut first_tri = [[[0.0f32; 4]; 3]; 8];
-    let mut vb_spans: Vec<(u64, Vec<u8>)> = Vec::new();
-    let mut snap_ok = dkey_opt.is_some();
+        let pos = n_bos;
+        bos[pos] = Some(bo.clone());
+        n_bos += 1;
+        Some(pos as u8)
+    };
+
+    let (vertices, base_vertex, index_arg) = if indexed {
+        // SAFETY: the caller keeps every bound BO live during submission.
+        let ib_bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
+        let count = draw.count as usize / 3 * 3;
+        let start = draw.ib_offset + u64::from(draw.first) * 2;
+        let ib_end = start + count as u64 * 2;
+        if count == 0 || !start.is_multiple_of(2) || ib_end > draw.ib_end || ib_end > ib_bo.size() {
+            return Ok(None);
+        }
+        let ib = InlineBuf::read_from(ib_bo, start, count * 2, st)?;
+        let words = ib.as_slice().as_chunks::<2>().0;
+        let (mut lo, mut hi) = (u16::MAX, 0u16);
+        for &w in words {
+            let v = u16::from_le_bytes(w);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+        // Shade `0..=hi` from each buffer's base vertex. A large unused prefix
+        // is cheaper to compact on the CPU path.
+        let vertices = (usize::from(hi) + 1).max(3);
+        if vertices > usize::from(u16::MAX) || usize::from(lo) * 2 > vertices {
+            return Ok(None);
+        }
+        let Some(ib_slot) = intern_bo(ib_bo) else {
+            return Ok(None);
+        };
+        (
+            vertices,
+            draw.vertex_offset as u64,
+            Some((ib_slot, start, count)),
+        )
+    } else {
+        let vertices = draw.count as usize / 3 * 3;
+        if vertices < 3 || vertices > usize::from(u16::MAX) {
+            return Ok(None);
+        }
+        (vertices, u64::from(draw.first), None)
+    };
+
+    let mut buf_slots = [(
+        0u8,
+        DirectBuf {
+            offset: 0,
+            stride: 0,
+            bytes: 0,
+        },
+    ); 3];
     for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
         let vb = &draw.vbs[vb_idx];
+        // SAFETY: validated aligned non-null BO above.
+        let vb_bo = unsafe { &*vb.bo.cast::<Buffer>() };
         let stride = u64::from(vb.stride);
         let max_end = (0..n_attrs)
             .filter(|&s| usize::from(specs[s].buf_idx) == b)
             .map(|s| ends[s])
             .max()
             .unwrap_or(0) as u64;
-        let Some(offset) = (draw.vertex_offset as u64)
+        let Some(offset) = base_vertex
             .checked_mul(stride)
             .and_then(|o| o.checked_add(vb.offset))
         else {
@@ -2069,69 +2150,36 @@ fn direct_mesh(
         let need = (vertices as u64 - 1) * stride + max_end;
         if offset
             .checked_add(need)
-            .is_none_or(|e| e > vb.end || e > bo.size())
+            .is_none_or(|e| e > vb.end || e > vb_bo.size())
             || need > u64::from(u32::MAX - 64)
         {
             return Ok(None);
         }
-        bufs[b] = DirectBuf {
-            offset,
-            stride: vb.stride,
-            bytes: need as u32,
+        let Some(bo_slot) = intern_bo(vb_bo) else {
+            return Ok(None);
         };
-        // The packed head keeps the first triangle's decoded attributes.
-        let span = (t1 - t0) * vb.stride as usize + max_end as usize;
-        let rows_off = offset + t0 as u64 * stride;
-        let rows = InlineBuf::read_from(bo, rows_off, span)?;
-        if snap_ok {
-            if span <= MAX_DIRECT_SNAPSHOT_BYTES {
-                vb_spans.push((rows_off, rows.as_slice().to_vec()));
-            } else {
-                snap_ok = false;
-            }
-        }
-        for (v, &vi) in tri.iter().enumerate() {
-            for s in (0..n_attrs).filter(|&s| usize::from(specs[s].buf_idx) == b) {
-                let rel = (vi - t0) * vb.stride as usize + specs[s].offset;
-                let raw = decode_attr_bytes(formats[s], &rows.as_slice()[rel..], false);
-                for lane in 0..4 {
-                    first_tri[s][v][lane] =
-                        f32::from_le_bytes(raw[lane * 4..lane * 4 + 4].try_into().unwrap());
-                }
-            }
-        }
+        buf_slots[b] = (
+            bo_slot,
+            DirectBuf {
+                offset,
+                stride: vb.stride,
+                bytes: need as u32,
+            },
+        );
     }
-    match GeneralMesh::new_direct(
+
+    match GeneralMesh::new_direct_dedup(
         device,
-        bo,
-        &bufs[..n_bufs],
+        bos,
+        n_bos,
+        index_arg,
+        buf_slots,
+        n_bufs,
         &specs[..n_attrs],
         vertices,
-        start,
-        count,
-        first_tri,
+        None,
     ) {
-        Ok(mesh) => {
-            let arc = Arc::new(mesh);
-            if snap_ok && let Some((key_hash, key)) = dkey_opt {
-                if st.direct_mesh_cache.len() >= DIRECT_MESH_CACHE_CAP {
-                    st.direct_mesh_cache.pop();
-                }
-                st.direct_mesh_cache.insert(
-                    0,
-                    CachedDirectMesh {
-                        key_hash,
-                        key,
-                        mesh: arc.clone(),
-                        last_submit_id: submit_id,
-                        ib_start: start,
-                        ib_bytes: ib.as_slice().to_vec(),
-                        vb_spans,
-                    },
-                );
-            }
-            Ok(Some(arc))
-        }
+        Ok(mesh) => Ok(Some(Arc::new(mesh))),
         Err(_) => Ok(None),
     }
 }
@@ -2145,10 +2193,13 @@ fn build_or_get_mesh(
     first_load: bool,
 ) -> io::Result<MeshResult> {
     let n_attrs = prog.inner.inputs.len();
-    if draw.instances == 0 || draw.count < 3 || n_attrs == 0 || n_attrs > 8 {
+    if draw.instances == 0 || draw.count < 3 || n_attrs > 8 {
         return Ok(None);
     }
-    if !first_load && let Some(mesh) = direct_mesh(st, device, submit_id, prog, draw)? {
+    if n_attrs > 0
+        && !first_load
+        && let Some(mesh) = direct_mesh(st, device, prog, draw)?
+    {
         return Ok(Some((mesh, None)));
     }
     let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
@@ -2214,7 +2265,7 @@ fn build_or_get_mesh(
             true
         } else {
             let entry = &st.mesh_cache[pos];
-            validate_snapshot(draw, &entry.snapshot, &mut st.scratch)
+            validate_snapshot(draw, &entry.snapshot, &mut st.scratch, &st.active_writes)
         };
         if valid {
             st.mesh_cache[pos].snapshot.last_submit_id = submit_id;
@@ -2249,7 +2300,7 @@ fn build_or_get_mesh(
         if start + len as u64 > draw.ib_end || start + len as u64 > bo.size() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        let buf = InlineBuf::read_from(bo, start, len)?;
+        let buf = InlineBuf::read_from(bo, start, len, st)?;
         if cacheable {
             total_snap += len;
             if total_snap <= MAX_MESH_SNAPSHOT_BYTES {
@@ -2270,11 +2321,20 @@ fn build_or_get_mesh(
         return Ok(None);
     };
     let span_v = (max_v - min_v) as usize;
-    if usize::from(u16::MAX) <= span_v {
+    let unrebased = n_attrs == 0;
+    if unrebased {
+        if usize::from(u16::MAX) <= max_v as usize {
+            return Ok(None);
+        }
+    } else if usize::from(u16::MAX) <= span_v {
         // Fallback to non-indexed expansion when vertex index span exceeds u16::MAX.
         return Ok(None);
     }
-    let count_v = span_v + 1;
+    let count_v = if unrebased {
+        max_v as usize + 1
+    } else {
+        span_v + 1
+    };
     let n_verts = count_v.max(3);
     let instances = draw.instances as usize;
 
@@ -2335,7 +2395,7 @@ fn build_or_get_mesh(
         if abs_start + len as u64 > vb.end || abs_start + len as u64 > bo.size() {
             return Err(io::Error::from(io::ErrorKind::InvalidInput));
         }
-        let buf = InlineBuf::read_from(bo, abs_start, len)?;
+        let buf = InlineBuf::read_from(bo, abs_start, len, st)?;
         if cacheable {
             total_snap += len;
             if total_snap <= MAX_MESH_SNAPSHOT_BYTES {
@@ -2353,7 +2413,7 @@ fn build_or_get_mesh(
     // hardware attribute formats (`F32_1..4`, `RGBA8_UNORM`, `RGBA8_SNORM`).
     // Only a pair of triangles needs decoded vertices for the fullscreen proof.
     let need_pair = first_load && indices_len == 6;
-    if instances == 1 && !need_pair && count_v >= 3 && n_attrs <= 8 {
+    if n_attrs > 0 && instances == 1 && !need_pair && count_v >= 3 && n_attrs <= 8 {
         use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
         let mut raw_ok = true;
         let mut raw_attrs = [RawAttrSpec {
@@ -2471,12 +2531,13 @@ fn build_or_get_mesh(
             }
         }
     }
+    let staged_attrs = n_attrs.max(1) as u8;
     let Ok((v_stride, i_stride, i_off, idx_off, total_bytes)) =
         GeneralMesh::staged_layout_instanced(
             n_verts,
             indices_len,
             instances,
-            n_attrs as u8,
+            staged_attrs,
             inst_mask,
         )
     else {
@@ -2525,10 +2586,16 @@ fn build_or_get_mesh(
         }
     }
 
-    // Write rebased u16 indices (`vi - min_v`).
+    // Write rebased u16 indices (`vi - min_v`), or raw vertex indices for
+    // attributeless `gl_VertexIndex` draws so hardware `gl_VertexID` is exact.
     for i in 0..tris.len() {
         let off = idx_off + i * 2;
-        staged[off..off + 2].copy_from_slice(&(tris.relative(i) as u16).to_le_bytes());
+        let idx = if unrebased {
+            (tris.relative(i) as u32 + min_v) as u16
+        } else {
+            tris.relative(i) as u16
+        };
+        staged[off..off + 2].copy_from_slice(&idx.to_le_bytes());
     }
 
     let mut first_tri = [[[0.0f32; 4]; 3]; 8];
@@ -2588,7 +2655,7 @@ fn build_or_get_mesh(
     let mesh = Arc::new(GeneralMesh::new_instanced(
         n_verts,
         instances,
-        n_attrs as u8,
+        staged_attrs,
         inst_mask,
         indices_len,
         staged,
@@ -2623,9 +2690,18 @@ struct ExpandedTris {
     extra: Vec<[[[f32; 4]; 3]; 3]>,
 }
 
-fn expand_draw_tris(prog: &VkProgram, draw: &abi::DrawDesc) -> io::Result<ExpandedTris> {
+fn expand_draw_tris(
+    prog: &VkProgram,
+    draw: &abi::DrawDesc,
+    owned: &[ImageWrite],
+) -> io::Result<ExpandedTris> {
     let n_attrs = prog.inner.inputs.len();
-    if draw.instances == 0 || draw.count < 3 {
+    let min_verts = match draw.topology {
+        0 => 1,
+        1 | 2 => 2,
+        _ => 3,
+    };
+    if draw.instances == 0 || draw.count < min_verts {
         return Ok(ExpandedTris {
             points: Vec::new(),
             z: Vec::new(),
@@ -2643,7 +2719,7 @@ fn expand_draw_tris(prog: &VkProgram, draw: &abi::DrawDesc) -> io::Result<Expand
         let start = draw.ib_offset + u64::from(draw.first) * u64::from(draw.index_width);
         let len = (draw.count as usize) * (draw.index_width as usize);
         let mut buf = vec![0u8; len];
-        bo.read(start, &mut buf)?;
+        bo.read_owned(start, &mut buf, owned)?;
         Some(buf)
     } else {
         None
@@ -2690,7 +2766,7 @@ fn expand_draw_tris(prog: &VkProgram, draw: &abi::DrawDesc) -> io::Result<Expand
         let byte_end = u64::from(max_elem) * u64::from(vb.stride) + max_attr_end;
         let len = (byte_end - byte_start) as usize;
         let mut buf = vec![0u8; len];
-        bo.read(vb.offset + byte_start, &mut buf)?;
+        bo.read_owned(vb.offset + byte_start, &mut buf, owned)?;
         vb_data[vb_idx] = Some((byte_start, buf));
     }
     let n_tris = (tris.len() / 3) * draw.instances as usize;
@@ -3121,15 +3197,52 @@ fn submit_pass_inner(
     }
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
     let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
+    let mut inline_clears: Vec<(u32, Option<u8>, g31_linux::RectClear)> = Vec::new();
     let mut any_zs_used = depth_only;
     let mut any_zs_written = false;
 
     for (index, d) in draws.iter().enumerate() {
         let sample = coverage.map(|samples| samples[index]);
+        if d.program.is_null() && d.topology == INLINE_CLEAR_TOPOLOGY {
+            let (color_idx, color, color_mask) = if d.blend_count > 0 && d.blends[0].enable != 0 {
+                let b0 = d.blends[0];
+                (
+                    Some(b0.dst_a),
+                    [b0.src_rgb, b0.dst_rgb, b0.op_rgb, b0.src_a],
+                    b0.mask & 0xf,
+                )
+            } else {
+                (None, [0; 4], 0)
+            };
+            let clear_depth = (d.depth_write != 0).then_some(d.depth_range[0].clamp(0.0, 1.0));
+            let clear_stencil =
+                (d.stencil_test != 0).then_some((d.stencil.reference, d.stencil.write_mask));
+            if clear_depth.is_some() || clear_stencil.is_some() {
+                any_zs_used = true;
+                any_zs_written = true;
+            }
+            inline_clears.push((
+                index as u32,
+                color_idx,
+                g31_linux::RectClear {
+                    color,
+                    color_mask,
+                    scissor: Some(d.scissor),
+                    depth: clear_depth,
+                    stencil: clear_stencil,
+                },
+            ));
+            continue;
+        }
         if d.program.is_null() || !d.program.cast::<VkProgram>().is_aligned() {
             return Err(inv());
         }
-        if d.instances == 0 || d.count < 3 || sample.is_some_and(|s| s.mask == 0) {
+        let min_verts = match d.topology {
+            0 => 1,
+            1 | 2 => 2,
+            _ => 3,
+        };
+        if d.instances == 0 || d.count < min_verts || sample.is_some_and(|s| s.mask == 0) {
             continue;
         }
         let di = prepared.len();
@@ -3139,13 +3252,30 @@ fn submit_pass_inner(
         } else {
             unsafe { std::slice::from_raw_parts(d.ubos, d.ubo_count as usize) }
         };
-        let mut uniforms = build_uniforms(prog, ubos, &mut st.scratch)?;
-        let (shader, sampler_map) = prog.inner.select_fragment(&mut uniforms);
+        let mut uniforms = build_uniforms(prog, ubos, &mut st)?;
         let tex_slice = if d.texture_count == 0 {
             &[][..]
         } else {
             unsafe { std::slice::from_raw_parts(d.textures, d.texture_count as usize) }
         };
+        for ts in &prog.inner.texture_sizes {
+            if let Some(slot) = prog
+                .inner
+                .samplers
+                .iter()
+                .position(|s| s.img_set == ts.img_set && s.img_binding == ts.img_binding)
+                && let Some(t) = tex_slice.get(slot)
+            {
+                let dims = [t.width, t.height, t.layer_count.max(1)];
+                let base = ts.dst_word as usize;
+                for (i, &dim) in dims.iter().take(usize::from(ts.components)).enumerate() {
+                    if base + i < uniforms.len() {
+                        uniforms[base + i] = f32::from_bits(dim);
+                    }
+                }
+            }
+        }
+        let (shader, sampler_map) = prog.inner.select_fragment(&mut uniforms);
         let texture = resolve_draw_texture(
             &session.device,
             &session.budget,
@@ -3211,8 +3341,13 @@ fn submit_pass_inner(
             d.scissor[2].max(0),
             d.scissor[3].max(0),
         ];
+        let primitive = match d.topology {
+            0 => Primitive::Points,
+            1 | 2 => Primitive::Lines,
+            _ => Primitive::Triangles,
+        };
         let state = RasterState {
-            primitive: Primitive::Triangles,
+            primitive,
             flip_y: false,
             front_ccw: d.front_face == 0,
             cull_front: (d.cull_mode & 1) != 0,
@@ -3236,9 +3371,11 @@ fn submit_pass_inner(
         };
         let want_xy = !msaa && di == 0 && colors.iter().all(|c| c.load_op == abi::LOAD_OP_LOAD);
         let mesh_res = if clears.is_empty()
+            && d.topology >= 3
             && color_count == 1
             && (!msaa
-                || (colors[0].load_op != abi::LOAD_OP_LOAD
+                || (inline_clears.is_empty()
+                    && colors[0].load_op != abi::LOAD_OP_LOAD
                     && depth.is_none_or(|d| {
                         d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
                     })))
@@ -3467,6 +3604,7 @@ fn submit_pass_inner(
         &session.pooled
     };
     let owned_writes = &st.active_writes;
+    let mut extra_fences: Vec<Fence> = Vec::new();
 
     let fence_res = if color_count == 1 && colors[0].format != VK_FMT_R16G16_SFLOAT {
         let c = &colors[0];
@@ -3483,6 +3621,7 @@ fn submit_pass_inner(
         };
         if !msaa
             && clears.is_empty()
+            && inline_clears.is_empty()
             && matches!(load, ColorLoad::Keep)
             && let Some(first) = prepared.first()
             && try_promote_clear(first, size, 1)
@@ -3510,6 +3649,7 @@ fn submit_pass_inner(
             ));
         } else if let ColorLoad::Clear(clear_rgba) = load
             && clears.is_empty()
+            && inline_clears.is_empty()
             && !restore_depth
         {
             if !msaa {
@@ -3555,6 +3695,8 @@ fn submit_pass_inner(
                 });
             }
         } else if keep::eligible(load, msaa, ds.is_some())
+            && clears.is_empty()
+            && inline_clears.is_empty()
             && !prepared.is_empty()
             && prepared.len() < MAX_PACKED_DRAWS
             && prepared.iter().all(|p| p.mesh.is_some())
@@ -3606,20 +3748,299 @@ fn submit_pass_inner(
                 ));
             }
         }
+        // General chunked packed GeneralMesh path: handles ColorLoad::Keep + depth,
+        // depth/stencil LOAD restore, inline clears, >MAX_PACKED_DRAWS draws, and
+        // shaders with 5..=8 vertex attributes without falling back to CPU expansion.
+        if submitted.is_none()
+            && !msaa
+            && !d16
+            && clears.is_empty()
+            && !prepared.is_empty()
+            && prepared.iter().all(|p| p.mesh.is_some())
+            && let Ok(c_off_u32) = u32::try_from(c.offset)
+        {
+            const FULL_PTS: [[[f32; 2]; 3]; 1] = [[[-1., -1.], [3., -1.], [-1., 3.]]];
+            const FULL_UV: [[[f32; 2]; 3]; 1] = [[[0., 0.], [2., 0.], [0., 2.]]];
+            let preload_prog = color_preload_program().ok();
+            let restore_prog = depth_restore_program().ok();
+            let clear_prog = clear_quad_program().ok();
+            let mut prior_view: Option<SampledImage> = None;
+            let mut depth_view: Option<SampledImage> = None;
+            let can_pack = (!matches!(load, ColorLoad::Keep) || preload_prog.is_some())
+                && (!restore_depth || restore_prog.is_some())
+                && (inline_clears.is_empty() || clear_prog.is_some());
+            if can_pack {
+                let mut clear_ops: Vec<(u32, [f32; 4], RasterState)> = Vec::new();
+                let mut clear_ok = true;
+                if restore_depth
+                    && let Some(d) = depth
+                    && (d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR)
+                {
+                    let rc = g31_linux::RectClear {
+                        depth: (d.load_op == abi::LOAD_OP_CLEAR).then_some(d.clear_depth),
+                        stencil: (d.stencil_load_op == abi::LOAD_OP_CLEAR)
+                            .then_some((d.clear_stencil, 255)),
+                        ..Default::default()
+                    };
+                    match rc.state(ds.is_some()) {
+                        Ok(st_clear) => clear_ops.push((0, [0.0; 4], st_clear)),
+                        Err(_) => clear_ok = false,
+                    }
+                }
+                for &(ord, _, rc) in &inline_clears {
+                    if rc.color_mask == 0 && rc.depth.is_none() && rc.stencil.is_none() {
+                        continue;
+                    }
+                    if rc.scissor.is_some_and(|r| r[2] <= 0 || r[3] <= 0) {
+                        continue;
+                    }
+                    match rc.state(ds.is_some()) {
+                        Ok(st_clear) => {
+                            clear_ops.push((ord, rc.color.map(|v| f32::from(v) / 255.0), st_clear))
+                        }
+                        Err(_) => clear_ok = false,
+                    }
+                }
+                if clear_ok {
+                    let mut chunk_start = 0usize;
+                    let mut ic_cursor = 0usize;
+                    let mut prev_fence: Option<Fence> = None;
+                    let mut chunk_err: Option<io::Error> = None;
+                    let mut all_ok = true;
+                    while chunk_start < prepared.len() {
+                        let first_chunk = chunk_start == 0;
+                        let chunk_keep = !first_chunk || matches!(load, ColorLoad::Keep);
+                        let chunk_restore = ds.is_some() && (!first_chunk || restore_depth);
+                        if chunk_keep && prior_view.is_none() {
+                            prior_view = target.load_view(&session.device, c_off_u32).ok();
+                        }
+                        if chunk_restore
+                            && depth_view.is_none()
+                            && let Some(d_att) = ds.as_ref()
+                        {
+                            depth_view = session.device.depth_restore_view(d_att, size).ok();
+                        }
+                        if (chunk_keep && (prior_view.is_none() || preload_prog.is_none()))
+                            || (chunk_restore && (depth_view.is_none() || restore_prog.is_none()))
+                        {
+                            all_ok = false;
+                            break;
+                        }
+                        let clear_rgba = if !first_chunk {
+                            [0; 4]
+                        } else {
+                            match load {
+                                ColorLoad::Clear(rgba) => rgba,
+                                _ => [0; 4],
+                            }
+                        };
+                        let overhead = usize::from(chunk_keep) + usize::from(chunk_restore);
+                        let max_draws = MAX_PACKED_DRAWS.saturating_sub(overhead + 4);
+                        let mut chunk_end = chunk_start;
+                        let mut draw_slots = 0usize;
+                        let mut tri_budget = overhead;
+                        let mut scan_ic = ic_cursor;
+                        while chunk_end < prepared.len() {
+                            let p = &prepared[chunk_end];
+                            let mut ic_here = 0usize;
+                            while scan_ic < clear_ops.len() && clear_ops[scan_ic].0 <= p.ordinal {
+                                ic_here += 1;
+                                scan_ic += 1;
+                            }
+                            let p_tris = p.mesh.as_ref().map_or(1, |m| m.triangles().max(1));
+                            if chunk_end > chunk_start
+                                && (draw_slots + ic_here + 1 > max_draws
+                                    || tri_budget + ic_here + p_tris > MAX_MESH_PASS_TRIANGLES)
+                            {
+                                break;
+                            }
+                            draw_slots += ic_here + 1;
+                            tri_budget += ic_here + p_tris;
+                            chunk_end += 1;
+                        }
+                        let is_last = chunk_end == prepared.len();
+                        let mut list_draws: Vec<ListDraw<'_>> =
+                            Vec::with_capacity(overhead + draw_slots + 8);
+                        if chunk_keep {
+                            list_draws.push(ListDraw::Arrays(TriangleArrays {
+                                program: preload_prog.unwrap(),
+                                uniforms: &[],
+                                texture: prior_view.as_ref(),
+                                state: RasterState::default(),
+                                per_instance: 1,
+                                points: &FULL_PTS,
+                                z: None,
+                                uv: Some(&FULL_UV),
+                                colors: None,
+                                extra: None,
+                            }));
+                        }
+                        if chunk_restore {
+                            list_draws.push(ListDraw::Arrays(TriangleArrays {
+                                program: restore_prog.unwrap(),
+                                uniforms: &[],
+                                texture: depth_view.as_ref(),
+                                state: RasterState::depth_restore(),
+                                per_instance: 1,
+                                points: &FULL_PTS,
+                                z: None,
+                                uv: Some(&FULL_UV),
+                                colors: None,
+                                extra: None,
+                            }));
+                        }
+                        let mut local_ic = ic_cursor;
+                        for p in &prepared[chunk_start..chunk_end] {
+                            while local_ic < clear_ops.len() && clear_ops[local_ic].0 <= p.ordinal {
+                                list_draws.push(ListDraw::Arrays(TriangleArrays {
+                                    program: clear_prog.unwrap(),
+                                    uniforms: &clear_ops[local_ic].1,
+                                    texture: None,
+                                    state: clear_ops[local_ic].2,
+                                    per_instance: 1,
+                                    points: &FULL_PTS,
+                                    z: None,
+                                    uv: None,
+                                    colors: None,
+                                    extra: None,
+                                }));
+                                local_ic += 1;
+                            }
+                            list_draws.push(ListDraw::GeneralMesh {
+                                mesh: p.mesh.as_ref().unwrap(),
+                                program: p.shader,
+                                uniforms: &p.uniforms,
+                                texture: p.texture.as_ref(),
+                                state: p.state,
+                            });
+                        }
+                        if is_last {
+                            while local_ic < clear_ops.len() && list_draws.len() < MAX_PACKED_DRAWS
+                            {
+                                list_draws.push(ListDraw::Arrays(TriangleArrays {
+                                    program: clear_prog.unwrap(),
+                                    uniforms: &clear_ops[local_ic].1,
+                                    texture: None,
+                                    state: clear_ops[local_ic].2,
+                                    per_instance: 1,
+                                    points: &FULL_PTS,
+                                    z: None,
+                                    uv: None,
+                                    colors: None,
+                                    extra: None,
+                                }));
+                                local_ic += 1;
+                            }
+                        }
+                        let chunk_ds = ds.map(|d| {
+                            if chunk_restore {
+                                DepthStencil {
+                                    clear_depth: 1.0,
+                                    clear_stencil: 0,
+                                    ..d
+                                }
+                            } else {
+                                d
+                            }
+                        });
+                        let opts = ListSubmitOpts {
+                            store_zs: true,
+                            allow_crc: !chunk_keep && !chunk_restore && clear_ops.is_empty(),
+                            tile_bounds: None,
+                        };
+                        let prev_one;
+                        let chunk_waits: &[&Fence] = match &prev_fence {
+                            Some(f) => {
+                                prev_one = [f];
+                                &prev_one
+                            }
+                            None => wait_refs,
+                        };
+                        let chunk_fence = match pooled.try_submit_fast_draws(
+                            size,
+                            c.stride,
+                            clear_rgba,
+                            &list_draws,
+                            target,
+                            c.offset,
+                            chunk_ds,
+                            &[],
+                            chunk_waits,
+                            None,
+                            owned_writes,
+                            None,
+                            opts,
+                        ) {
+                            Ok(Some(f)) => Ok(f),
+                            Ok(None) => match PreparedLists::prepare_draws(
+                                size,
+                                c.stride,
+                                clear_rgba,
+                                &list_draws,
+                                chunk_ds.is_some(),
+                            ) {
+                                Ok(Some(batch)) => pooled.submit_lists_deferred_waits_opts(
+                                    batch,
+                                    target,
+                                    c.offset,
+                                    chunk_ds,
+                                    &[],
+                                    chunk_waits,
+                                    None,
+                                    owned_writes,
+                                    None,
+                                    opts,
+                                ),
+                                Ok(None) => {
+                                    if prev_fence.is_none() {
+                                        all_ok = false;
+                                    } else {
+                                        chunk_err = Some(io::Error::other(
+                                            "chunked packed draw preparation declined",
+                                        ));
+                                    }
+                                    break;
+                                }
+                                Err(e) => Err(e),
+                            },
+                            Err(e) => Err(e),
+                        };
+                        match chunk_fence {
+                            Ok(fence) => {
+                                if let Some(old) = prev_fence.replace(fence) {
+                                    extra_fences.push(old);
+                                }
+                                chunk_start = chunk_end;
+                                ic_cursor = local_ic;
+                            }
+                            Err(e) => {
+                                chunk_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(e) = chunk_err {
+                        submitted = Some(Err(e));
+                    } else if all_ok && let Some(f) = prev_fence {
+                        submitted = Some(Ok(f));
+                    }
+                }
+            }
+        }
         match submitted {
             Some(r) => r,
             None => {
                 // Streamed per-triangle fallback (`Keep`, `restore_depth`, or `>128` draws / blend shader).
                 let expanded: Vec<ExpandedTris> = prepared
                     .iter()
-                    .map(|p| expand_draw_tris(p.prog, p.desc))
+                    .map(|p| expand_draw_tris(p.prog, p.desc, owned_writes))
                     .collect::<io::Result<Vec<_>>>()?;
                 let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
-                let mut ops: Vec<RenderOp<'_>> = Vec::with_capacity(total_tris + clears.len());
+                let mut ops: Vec<RenderOp<'_>> =
+                    Vec::with_capacity(total_tris + clears.len() + inline_clears.len());
                 // A packed D24S8 LOAD restores both aspects. Apply an independent
                 // clear of the other aspect before any of the user's geometry.
-                if msaa
-                    && restore_depth
+                if restore_depth
                     && let Some(d) = depth
                     && (d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR)
                 {
@@ -3630,8 +4051,13 @@ fn submit_pass_inner(
                         ..Default::default()
                     }));
                 }
+                let mut ic_idx = 0usize;
                 for (p, ex) in prepared.iter().zip(&expanded) {
                     ops.extend(depth_clears.through(p.ordinal).map(RenderOp::Clear));
+                    while ic_idx < inline_clears.len() && inline_clears[ic_idx].0 <= p.ordinal {
+                        ops.push(RenderOp::Clear(inline_clears[ic_idx].2));
+                        ic_idx += 1;
+                    }
                     let pos_c = p.shader.position_components();
                     let has_extra = p.shader.general_attributes().len() > 1;
                     for ti in 0..ex.points.len() {
@@ -3659,6 +4085,10 @@ fn submit_pass_inner(
                     }
                 }
                 ops.extend(depth_clears.through(pass.draw_count).map(RenderOp::Clear));
+                while ic_idx < inline_clears.len() {
+                    ops.push(RenderOp::Clear(inline_clears[ic_idx].2));
+                    ic_idx += 1;
+                }
                 if msaa {
                     pooled.render_pass_streamed_msaa4_chained(
                         target,
@@ -3709,17 +4139,46 @@ fn submit_pass_inner(
         }
         let expanded: Vec<ExpandedTris> = prepared
             .iter()
-            .map(|p| expand_draw_tris(p.prog, p.desc))
+            .map(|p| expand_draw_tris(p.prog, p.desc, owned_writes))
             .collect::<io::Result<Vec<_>>>()?;
         let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
         let stride0 = colors[0].stride;
-        let mut ops: Vec<MrtOp<'_>> = Vec::with_capacity(total_tris + clears.len());
+        let mut ops: Vec<MrtOp<'_>> =
+            Vec::with_capacity(total_tris + clears.len() + inline_clears.len());
         let depth_only_clear = |clear| MrtOp::Clear {
             clear,
             masks: [0; 8],
         };
+        let to_mrt_clear = |(color_idx, clear): (Option<u8>, g31_linux::RectClear)| {
+            let mut masks = [0u8; 8];
+            if let Some(ci) = color_idx
+                && (ci as usize) < 8
+            {
+                masks[ci as usize] = clear.color_mask;
+            }
+            MrtOp::Clear { clear, masks }
+        };
+        if restore_depth
+            && let Some(d) = depth
+            && (d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR)
+        {
+            ops.push(depth_only_clear(g31_linux::RectClear {
+                depth: (d.load_op == abi::LOAD_OP_CLEAR).then_some(d.clear_depth),
+                stencil: (d.stencil_load_op == abi::LOAD_OP_CLEAR)
+                    .then_some((d.clear_stencil, 255)),
+                ..Default::default()
+            }));
+        }
+        let mut ic_idx = 0usize;
         for (p, ex) in prepared.iter().zip(&expanded) {
             ops.extend(depth_clears.through(p.ordinal).map(depth_only_clear));
+            while ic_idx < inline_clears.len() && inline_clears[ic_idx].0 <= p.ordinal {
+                ops.push(to_mrt_clear((
+                    inline_clears[ic_idx].1,
+                    inline_clears[ic_idx].2,
+                )));
+                ic_idx += 1;
+            }
             let pos_c = p.shader.position_components();
             let has_extra = p.shader.general_attributes().len() > 1;
             for ti in 0..ex.points.len() {
@@ -3751,6 +4210,13 @@ fn submit_pass_inner(
             }
         }
         ops.extend(depth_clears.through(pass.draw_count).map(depth_only_clear));
+        while ic_idx < inline_clears.len() {
+            ops.push(to_mrt_clear((
+                inline_clears[ic_idx].1,
+                inline_clears[ic_idx].2,
+            )));
+            ic_idx += 1;
+        }
         pooled.render_pass_streamed_mrt_ordered_chained(
             &targets[..color_count],
             &ops,
@@ -3780,10 +4246,16 @@ fn submit_pass_inner(
                     );
                 }
             }
+            for f in extra_fences {
+                st.inflight.push_back(f);
+            }
             st.record_fence(fence, &touched_res);
             Ok(resolved)
         }
         Err(e) => {
+            for f in extra_fences {
+                st.inflight.push_back(f);
+            }
             st.rollback_new_writes(old_writes);
             Err(e)
         }
@@ -3801,6 +4273,44 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     {
         return Err(inv());
     }
+    if b.src_bo == b.dst_bo {
+        // Same-BO blit/copy (same-image copy or VMA shared-BO copy): bounce
+        // through a reusable linear scratch plane fully pipelined on GPU.
+        let (tmp_bo, tmp_stride) = {
+            let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.blit_tmp_target(&session.device, [b.src_width, b.src_height])?
+        };
+        let tmp_handle: Handle = std::ptr::from_ref(&tmp_bo).cast_mut().cast();
+        let to_tmp = abi::BlitDesc {
+            src_bo: b.src_bo,
+            src_offset: b.src_offset,
+            src_width: b.src_width,
+            src_height: b.src_height,
+            src_stride: b.src_stride,
+            src_format: b.src_format,
+            dst_bo: tmp_handle,
+            dst_offset: 0,
+            dst_width: b.src_width,
+            dst_height: b.src_height,
+            dst_stride: tmp_stride,
+            dst_format: VK_FMT_R8G8B8A8_UNORM,
+            src_rect: [0, 0, b.src_width as i32, b.src_height as i32],
+            dst_rect: [0, 0, b.src_width as i32, b.src_height as i32],
+            filter: 0,
+            extra_rects: std::ptr::null(),
+            extra_count: 0,
+        };
+        blit_inner(session, &to_tmp)?;
+        let from_tmp = abi::BlitDesc {
+            src_bo: tmp_handle,
+            src_offset: 0,
+            src_stride: tmp_stride,
+            src_format: VK_FMT_R8G8B8A8_UNORM,
+            ..*b
+        };
+        blit_inner(session, &from_tmp)?;
+        return Ok(());
+    }
     let src_bo = unsafe { &*b.src_bo.cast::<Buffer>() };
     let dst_bo = unsafe { &*b.dst_bo.cast::<Buffer>() };
     let filter = if b.filter == 1 {
@@ -3814,19 +4324,25 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         mip: None,
         wrap: [Wrap::Clamp; 2],
     };
+    let skey = SamplerKey {
+        min: u8::from(b.filter == 1),
+        mag: u8::from(b.filter == 1),
+        mip: 0,
+        wu: 2,
+        wv: 2,
+        ww: 2,
+        compare: None,
+        border: 0,
+        min_lod: 0,
+        max_lod: 0,
+        bias: 0,
+        swizzle: [0, 1, 2, 3],
+    };
     let fourcc = match b.src_format {
         VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
         VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
         _ => u32::from_le_bytes(*b"AB24"),
     };
-    let view = session.device.sample_linear_with_sampler(
-        src_bo,
-        b.src_offset as u32,
-        [b.src_width, b.src_height],
-        b.src_stride,
-        fourcc,
-        sampler,
-    )?;
     let prog = copy_uv_shader()?;
     let sw = b.src_width as f32;
     let sh = b.src_height as f32;
@@ -3887,6 +4403,34 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     };
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+    let src_off_u32 = u32::try_from(b.src_offset).map_err(|_| inv())?;
+    let rt_key = RtViewKey {
+        bo_gen: src_bo.generation(),
+        offset: src_off_u32,
+        width: b.src_width,
+        height: b.src_height,
+        stride: b.src_stride,
+        format: b.src_format,
+        layout: src_bo.storage_layout(),
+        sampler: skey,
+    };
+    let view = if st.rt_view_cache.contains_key(&rt_key) {
+        let tick = st.next_tick();
+        let e = st.rt_view_cache.get_mut(&rt_key).unwrap();
+        e.last_used = tick;
+        e.view.clone()
+    } else {
+        let v = session.device.sample_linear_with_sampler(
+            src_bo,
+            src_off_u32,
+            [b.src_width, b.src_height],
+            b.src_stride,
+            fourcc,
+            sampler,
+        )?;
+        st.insert_rt_view(rt_key, v.clone());
+        v
+    };
     st.throttle(MAX_INFLIGHT_SHORT)?;
     let old_writes = st.active_writes.len();
     if let Err(e) = st.ensure_write(dst_bo, true) {
@@ -4073,10 +4617,75 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     let h = c.height as usize;
     let bp = c.buffer_row_pitch as usize;
     let ip = c.image_row_pitch as usize;
-    st.drain_all()?;
+    let buf_res = buf_bo.mapping().reservation;
+    let img_res = img_bo.mapping().reservation;
+    let needs_drain = c.upload == 0
+        || img_bo.is_afbc()
+        || st
+            .active_writes
+            .iter()
+            .any(|w| w.owns(buf_bo) || w.owns(img_bo))
+        || st.last_fence.contains_key(&buf_res)
+        || st.last_fence.contains_key(&img_res);
+    if needs_drain {
+        st.drain_all()?;
+    }
     if c.upload != 0 {
         if img_bo.is_afbc() {
-            return Err(io::Error::from(io::ErrorKind::Unsupported));
+            if c.bpp != 4 {
+                return Err(io::Error::from(io::ErrorKind::Unsupported));
+            }
+            let (tmp_bo, tmp_stride) = session.device.allocate_color([c.width, c.height])?;
+            let ts = tmp_stride as usize;
+            if bp == row_bytes && ts == row_bytes {
+                let total = row_bytes * h;
+                if st.scratch.len() < total {
+                    st.scratch.resize(total, 0);
+                }
+                buf_bo.read(c.buffer_offset, &mut st.scratch[..total])?;
+                tmp_bo.write(0, &st.scratch[..total])?;
+            } else {
+                let src_span = (h - 1) * bp + row_bytes;
+                let mut src_tmp = vec![0u8; src_span];
+                buf_bo.read(c.buffer_offset, &mut src_tmp)?;
+                for y in 0..h {
+                    let s0 = y * bp;
+                    tmp_bo.write((y * ts) as u64, &src_tmp[s0..s0 + row_bytes])?;
+                }
+            }
+            drop(st);
+            let tmp_handle: Handle = std::ptr::from_ref(&tmp_bo).cast_mut().cast();
+            let desc = abi::BlitDesc {
+                src_bo: tmp_handle,
+                src_offset: 0,
+                src_width: c.width,
+                src_height: c.height,
+                src_stride: tmp_stride,
+                src_format: c.format,
+                dst_bo: c.image_bo,
+                dst_offset: c.image_offset,
+                dst_width: c.image_width,
+                dst_height: c.image_height,
+                dst_stride: c.image_row_pitch,
+                dst_format: c.format,
+                src_rect: [0, 0, c.width as i32, c.height as i32],
+                dst_rect: [
+                    c.x as i32,
+                    c.y as i32,
+                    (c.x + c.width) as i32,
+                    (c.y + c.height) as i32,
+                ],
+                filter: 0,
+                extra_rects: std::ptr::null(),
+                extra_count: 0,
+            };
+            let res = blit_inner(session, &desc);
+            let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+            let drain = st.drain_all();
+            drop(st);
+            res?;
+            drain?;
+            return Ok(());
         }
         if bp == row_bytes && ip == row_bytes {
             let total = row_bytes * h;
@@ -4099,9 +4708,27 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
                 img_bo.write(dst_off, &src_tmp[s0..s0 + row_bytes])?;
             }
         }
+    } else if c.format == VK_FMT_D24_UNORM_S8_UINT && c.bpp == 1 {
+        // Stencil-only readback from linear packed Z24S8: extract byte 3 of each 32-bit texel.
+        let src_row_bytes = (c.width as usize) * 4;
+        if st.scratch.len() < src_row_bytes {
+            st.scratch.resize(src_row_bytes, 0);
+        }
+        let mut dst_row = vec![0u8; c.width as usize];
+        for y in 0..h {
+            let src_off =
+                c.image_offset + (u64::from(c.y) + y as u64) * ip as u64 + u64::from(c.x) * 4;
+            img_bo.read(src_off, &mut st.scratch[..src_row_bytes])?;
+            for (x, out) in dst_row.iter_mut().enumerate() {
+                *out = st.scratch[x * 4 + 3];
+            }
+            buf_bo.write(c.buffer_offset + (y * bp) as u64, &dst_row)?;
+        }
     } else if img_bo.is_afbc() {
-        let (lin, lin_stride) = if c.format == VK_FMT_R8G8B8A8_UNORM
-            && let Ok(off) = u32::try_from(c.image_offset)
+        let (lin, lin_stride) = if matches!(
+            c.format,
+            VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32
+        ) && let Ok(off) = u32::try_from(c.image_offset)
             && let Some(decoded) = crate::afbc::try_read_rect(
                 img_bo,
                 off,
@@ -4297,11 +4924,13 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             last_fence: HashMap::new(),
             depth_uniform: HashMap::new(),
             depth_only_color: None,
-            tex_cache: Vec::new(),
+            blit_tmp: None,
+            cache_tick: 0,
+            tex_cache: HashMap::with_capacity(TEX_CACHE_CAP),
+            tex_base_cache: HashMap::with_capacity(TEX_CACHE_CAP),
             multi_tex_cache: Vec::new(),
-            rt_view_cache: Vec::new(),
+            rt_view_cache: HashMap::with_capacity(RT_VIEW_CACHE_CAP),
             mesh_cache: Vec::new(),
-            direct_mesh_cache: Vec::new(),
             mesh_seen: VecDeque::with_capacity(MESH_CACHE_CAP),
             scratch: Vec::new(),
         }),
@@ -4536,6 +5165,43 @@ fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
     assert_eq!(
         read_indices_as_tris(&draw, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
         (vec![0, 1, 2, 1, 3, 2], 3)
+    );
+    // TRIANGLE_FAN (topology = 5) with primitive restart.
+    draw.topology = 5;
+    draw.primitive_restart = 1;
+    let fan: Vec<u8> = [0u16, 1, 2, 3, 0xFFFF, 4, 5, 6]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    draw.count = 8;
+    assert_eq!(
+        read_indices_as_tris(&draw, Some(&fan)).unwrap(),
+        (vec![0, 1, 2, 0, 2, 3, 4, 5, 6], 6)
+    );
+    // POINT_LIST (0), LINE_LIST (1), LINE_STRIP (2).
+    draw.primitive_restart = 0;
+    draw.topology = 0;
+    draw.count = 2;
+    assert_eq!(
+        read_indices_as_tris(&draw, Some(&[1, 0, 3, 0])).unwrap(),
+        (vec![1, 1, 1, 3, 3, 3], 3)
+    );
+    draw.topology = 1;
+    draw.count = 4;
+    assert_eq!(
+        read_indices_as_tris(&draw, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
+        (vec![0, 1, 1, 2, 3, 3], 3)
+    );
+    draw.topology = 2;
+    draw.count = 3;
+    assert_eq!(
+        read_indices_as_tris(&draw, Some(&[0, 0, 1, 0, 2, 0])).unwrap(),
+        (vec![0, 1, 1, 1, 2, 2], 2)
+    );
+    assert_eq!(format_src_bpp(VK_FMT_A8B8G8R8_UNORM_PACK32).unwrap(), 4);
+    assert_eq!(
+        target_tex_format(VK_FMT_A8B8G8R8_UNORM_PACK32).unwrap(),
+        (TextureFormat::Rgba8, false)
     );
 }
 

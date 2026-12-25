@@ -78,7 +78,7 @@ pub(in crate::device) fn barrier_scope(stage: Stage, access: Access) -> Result {
     if stage.contains(Stage::HOST) {
         valid |= Access::HOST_READ | Access::HOST_WRITE;
     }
-    if !valid.is_empty() {
+    if !stage.is_empty() {
         valid |= Access::MEMORY_READ | Access::MEMORY_WRITE;
     }
     if !valid.contains(access) {

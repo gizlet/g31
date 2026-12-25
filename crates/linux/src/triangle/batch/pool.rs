@@ -1796,6 +1796,7 @@ impl Device {
                     let fs_len = program
                         .push_into(ShaderStage::Fragment, dst.size, uniforms, &mut fs_buf)
                         .map_err(io::Error::other)?;
+                    state.patch_vs_push(&mut vs_buf[..vs_len], dst.size);
                     program.fragment_config().patch_fs_push(
                         &mut fs_buf[..fs_len],
                         dst.size[1],
@@ -1968,6 +1969,7 @@ impl Device {
                     let fs_len = cp
                         .push_into(ShaderStage::Fragment, dst.size, &clear_rgba, &mut fs_buf)
                         .map_err(io::Error::other)?;
+                    clear_state.patch_vs_push(&mut vs_buf[..vs_len], dst.size);
                     if let Some((tpl_state, tpl_gpu, tpl_rec)) = &clear_tpl
                         && *tpl_state == clear_state
                     {
@@ -2310,6 +2312,7 @@ impl Device {
             FastCache::insert_baked(fast, slot);
             return Ok(None);
         };
+        state.patch_vs_push(&mut vs_buf[..vs_len], dst.size);
         program
             .fragment_config()
             .patch_fs_push(&mut fs_buf[..fs_len], dst.size[1], state.flip_y);

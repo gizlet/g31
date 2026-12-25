@@ -250,6 +250,14 @@ impl Image {
         }
     }
 
+    pub(super) fn prefers_dedicated(&self) -> bool {
+        self.vk_fast
+            && self.tiling == vk::ImageTiling::OPTIMAL
+            && self
+                .usage
+                .intersects(Usage::COLOR_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT)
+    }
+
     fn prepare(
         &self,
         device: vk::Device,
@@ -274,9 +282,12 @@ impl Image {
             tail.push((level, Mutex::new(self.initial)));
         }
         let backing = Backing::bind(device, memory, offset, self.requirements())?;
+        // Only enable BO-wide AFBC when this image exclusively owns the BO
+        // (dedicated or single-image allocation), never on a shared VMA pool.
         let mut afbc_active = false;
         if self.afbc
             && offset == 0
+            && memory.size <= self.bytes.saturating_add(4096)
             && let Some(render) = memory.render.as_ref()
             && let Some(ops) = graphics::vk_table(render)
         {
@@ -489,10 +500,13 @@ impl Image {
             && info
                 .usage
                 .intersects(Usage::COLOR_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT)
-            && matches!(
+            && (matches!(
                 info.format,
-                F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::D24_UNORM_S8_UINT
-            )
+                F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::A8B8G8R8_UNORM_PACK32
+            ) || (info.format == F::D24_UNORM_S8_UINT
+                && !info
+                    .usage
+                    .intersects(Usage::TRANSFER_SRC | Usage::TRANSFER_DST)))
             && let Some(render) = d.queue.backend.render.as_ref()
             && let Some(ops) = graphics::vk_table(render)
         {
@@ -622,7 +636,11 @@ unsafe extern "system" fn requirements2(
             && let Ok(image) = info.image.get()
             && image.device == device
         {
-            memory::write_requirements(out, image.requirements());
+            memory::write_requirements_dedicated(
+                out,
+                image.requirements(),
+                image.prefers_dedicated(),
+            );
         }
     }
 }

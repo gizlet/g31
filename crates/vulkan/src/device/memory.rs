@@ -470,6 +470,14 @@ pub(super) unsafe fn write_requirements(
     out: *mut vk::MemoryRequirements2<'_>,
     requirements: vk::MemoryRequirements,
 ) {
+    unsafe { write_requirements_dedicated(out, requirements, false) }
+}
+
+pub(super) unsafe fn write_requirements_dedicated(
+    out: *mut vk::MemoryRequirements2<'_>,
+    requirements: vk::MemoryRequirements,
+    prefers_dedicated: bool,
+) {
     unsafe {
         if out.is_null()
             || !out.is_aligned()
@@ -485,7 +493,13 @@ pub(super) unsafe fn write_requirements(
             }
             if (*next).s_type == vk::StructureType::MEMORY_DEDICATED_REQUIREMENTS {
                 let dedicated = next.cast::<vk::MemoryDedicatedRequirements<'_>>();
-                ptr::addr_of_mut!((*dedicated).prefers_dedicated_allocation).write(vk::FALSE);
+                ptr::addr_of_mut!((*dedicated).prefers_dedicated_allocation).write(
+                    if prefers_dedicated {
+                        vk::TRUE
+                    } else {
+                        vk::FALSE
+                    },
+                );
                 ptr::addr_of_mut!((*dedicated).requires_dedicated_allocation).write(vk::FALSE);
             }
             next = (*next).p_next;

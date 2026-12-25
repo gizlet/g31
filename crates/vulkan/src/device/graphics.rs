@@ -140,6 +140,10 @@ pub(super) struct State {
     viewport: Option<[u32; 2]>,
     pub(super) vk_viewport: Option<([f32; 4], [f32; 2])>,
     scissor: Option<[u32; 4]>,
+    pub(super) dyn_blend_constants: Option<[f32; 4]>,
+    pub(super) dyn_stencil_compare_mask: [Option<u8>; 2],
+    pub(super) dyn_stencil_write_mask: [Option<u8>; 2],
+    pub(super) dyn_stencil_reference: [Option<u8>; 2],
 }
 impl State {
     pub(super) fn bind(&mut self, pipeline: &Arc<Pipeline>) {
@@ -900,6 +904,62 @@ unsafe extern "system" fn set_scissor(
         })
     }
 }
+unsafe extern "system" fn set_blend_constants(cmd: vk::CommandBuffer, constants: *const [f32; 4]) {
+    unsafe {
+        command::record_graphics(cmd, |_, s, _| {
+            let vals = items(constants.cast::<f32>(), 4)?;
+            s.dyn_blend_constants = Some([vals[0], vals[1], vals[2], vals[3]]);
+            Ok(())
+        })
+    }
+}
+fn apply_stencil_face(dst: &mut [Option<u8>; 2], face: vk::StencilFaceFlags, value: u32) -> Result {
+    let valid = vk::StencilFaceFlags::FRONT | vk::StencilFaceFlags::BACK;
+    if face.is_empty() || !valid.contains(face) {
+        return Err(INVALID);
+    }
+    let byte = value as u8;
+    if face.contains(vk::StencilFaceFlags::FRONT) {
+        dst[0] = Some(byte);
+    }
+    if face.contains(vk::StencilFaceFlags::BACK) {
+        dst[1] = Some(byte);
+    }
+    Ok(())
+}
+unsafe extern "system" fn set_stencil_compare_mask(
+    cmd: vk::CommandBuffer,
+    face: vk::StencilFaceFlags,
+    compare_mask: u32,
+) {
+    unsafe {
+        command::record_graphics(cmd, |_, s, _| {
+            apply_stencil_face(&mut s.dyn_stencil_compare_mask, face, compare_mask)
+        })
+    }
+}
+unsafe extern "system" fn set_stencil_write_mask(
+    cmd: vk::CommandBuffer,
+    face: vk::StencilFaceFlags,
+    write_mask: u32,
+) {
+    unsafe {
+        command::record_graphics(cmd, |_, s, _| {
+            apply_stencil_face(&mut s.dyn_stencil_write_mask, face, write_mask)
+        })
+    }
+}
+unsafe extern "system" fn set_stencil_reference(
+    cmd: vk::CommandBuffer,
+    face: vk::StencilFaceFlags,
+    reference: u32,
+) {
+    unsafe {
+        command::record_graphics(cmd, |_, s, _| {
+            apply_stencil_face(&mut s.dyn_stencil_reference, face, reference)
+        })
+    }
+}
 unsafe extern "system" fn bind(
     cmd: vk::CommandBuffer,
     first: u32,
@@ -1014,6 +1074,18 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdBindVertexBuffers2" => entry!(bind2, vk::PFN_vkCmdBindVertexBuffers2),
         b"vkCmdSetViewport" => entry!(set_viewport, vk::PFN_vkCmdSetViewport),
         b"vkCmdSetScissor" => entry!(set_scissor, vk::PFN_vkCmdSetScissor),
+        b"vkCmdSetBlendConstants" => {
+            entry!(set_blend_constants, vk::PFN_vkCmdSetBlendConstants)
+        }
+        b"vkCmdSetStencilCompareMask" => {
+            entry!(set_stencil_compare_mask, vk::PFN_vkCmdSetStencilCompareMask)
+        }
+        b"vkCmdSetStencilWriteMask" => {
+            entry!(set_stencil_write_mask, vk::PFN_vkCmdSetStencilWriteMask)
+        }
+        b"vkCmdSetStencilReference" => {
+            entry!(set_stencil_reference, vk::PFN_vkCmdSetStencilReference)
+        }
         b"vkCmdDraw" => entry!(draw::draw, vk::PFN_vkCmdDraw),
         b"vkCmdDrawIndirectCount" => {
             entry!(indirect::counted::<false>, vk::PFN_vkCmdDrawIndirectCount)

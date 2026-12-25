@@ -167,17 +167,22 @@ impl Descriptor {
         info: &vk::DescriptorImageInfo,
         immutable: Option<Settings>,
     ) -> Result<Self> {
+        let logical = unsafe { device.get()? };
         let layout = info.image_layout;
         if !matches!(
             layout,
             vk::ImageLayout::GENERAL | vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL
-        ) && !(layout == vk::ImageLayout::READ_ONLY_OPTIMAL
-            && unsafe { device.get()?.synchronization2 })
+        ) && !(layout == vk::ImageLayout::READ_ONLY_OPTIMAL && logical.synchronization2)
+            && !(layout == vk::ImageLayout::DEPTH_STENCIL_READ_ONLY_OPTIMAL && logical.vk_fast)
         {
             return Err(INVALID);
         }
         let view = unsafe { info.image_view.get()? };
-        view.sample(device)?;
+        if logical.vk_fast {
+            view.sample_vk(device)?;
+        } else {
+            view.sample(device)?;
+        }
         let source = if let Some(settings) = immutable {
             Source::Immutable(settings)
         } else {
@@ -200,6 +205,12 @@ impl Descriptor {
     }
     pub fn view_and_layout(&self) -> Result<(Arc<rendering::View>, vk::ImageLayout)> {
         Ok((self.view.upgrade().ok_or(INVALID)?, self.layout))
+    }
+    pub fn sampler_settings(&self) -> Result<Settings> {
+        match &self.source {
+            Source::Immutable(s) => Ok(*s),
+            Source::Dynamic(s) => s.upgrade().ok_or(INVALID)?.settings(self.device),
+        }
     }
     pub fn resolve(&self) -> Result<Resolved> {
         let view = self.view.upgrade().ok_or(INVALID)?;

@@ -3915,45 +3915,101 @@ impl<'a> Reader<'a> {
 
         match func {
             "texelFetch" => {
-                if skind != SamplerKind::Tex2D {
-                    return Err(error(line, "texelFetch expects sampler2D"));
-                }
                 let coords = self.general_expr(0, depth + 1)?;
                 self.p.expect(",")?;
                 let lod = self.general_expr(0, depth + 1)?;
                 self.p.expect(")")?;
-                if coords.len != 2 || coords.columns != 1 || coords.class == Class::Float {
-                    return Err(error(line, "texelFetch expects ivec2 coordinates"));
-                }
                 if lod.len != 1 || lod.columns != 1 || lod.class == Class::Float {
                     return Err(error(line, "texelFetch expects scalar integer lod"));
                 }
-                self.emit_general_lookup(
-                    unit,
-                    [coords.idx[0], coords.idx[1]],
-                    lookups::LookupKind::Fetch { lod: lod.idx[0] },
-                    line,
-                )
+                match skind {
+                    SamplerKind::Tex2D => {
+                        if coords.len != 2 || coords.columns != 1 || coords.class == Class::Float {
+                            return Err(error(line, "texelFetch expects ivec2 coordinates"));
+                        }
+                        self.emit_general_lookup(
+                            unit,
+                            [coords.idx[0], coords.idx[1]],
+                            lookups::LookupKind::Fetch {
+                                lod: lod.idx[0],
+                                layer: None,
+                            },
+                            line,
+                        )
+                    }
+                    SamplerKind::Tex2DArray => {
+                        if coords.len != 3 || coords.columns != 1 || coords.class == Class::Float {
+                            return Err(error(
+                                line,
+                                "texelFetch(sampler2DArray, ...) expects ivec3 coordinates",
+                            ));
+                        }
+                        self.emit_general_lookup(
+                            unit,
+                            [coords.idx[0], coords.idx[1]],
+                            lookups::LookupKind::Fetch {
+                                lod: lod.idx[0],
+                                layer: Some(coords.idx[2]),
+                            },
+                            line,
+                        )
+                    }
+                    _ => Err(error(
+                        line,
+                        "texelFetch expects sampler2D or sampler2DArray",
+                    )),
+                }
             }
             "textureLod" => {
-                if skind != SamplerKind::Tex2D {
-                    return Err(error(line, "textureLod expects sampler2D"));
-                }
                 let coords = self.general_expr(0, depth + 1)?;
                 self.p.expect(",")?;
                 let lod = self.general_expr(0, depth + 1)?;
                 self.p.expect(")")?;
                 let coords = self.float_operand(coords, line)?;
                 let lod = self.float_operand(lod, line)?;
-                if coords.len != 2 || coords.columns != 1 || lod.len != 1 || lod.columns != 1 {
-                    return Err(error(line, "textureLod expects (sampler2D, vec2, float)"));
+                if lod.len != 1 || lod.columns != 1 {
+                    return Err(error(line, "textureLod expects scalar float lod"));
                 }
-                self.emit_general_lookup(
-                    unit,
-                    [coords.idx[0], coords.idx[1]],
-                    lookups::LookupKind::Lod { lod: lod.idx[0] },
-                    line,
-                )
+                match skind {
+                    SamplerKind::Tex2D => {
+                        if coords.len != 2 || coords.columns != 1 {
+                            return Err(error(line, "textureLod expects (sampler2D, vec2, float)"));
+                        }
+                        self.emit_general_lookup(
+                            unit,
+                            [coords.idx[0], coords.idx[1]],
+                            lookups::LookupKind::Lod { lod: lod.idx[0] },
+                            line,
+                        )
+                    }
+                    SamplerKind::Tex2DArray => {
+                        if coords.len != 3 || coords.columns != 1 {
+                            return Err(error(
+                                line,
+                                "textureLod expects (sampler2DArray, vec3, float)",
+                            ));
+                        }
+                        let array_lod = match self.p.nodes[lod.idx[0]] {
+                            Expr::Literal(Type::F32, bits) if f32::from_bits(bits) == 0.0 => {
+                                lookups::ArrayLod::Zero
+                            }
+                            _ => lookups::ArrayLod::Explicit(lod.idx[0]),
+                        };
+                        self.emit_general_lookup(
+                            unit,
+                            [coords.idx[0], coords.idx[1]],
+                            lookups::LookupKind::Array {
+                                layer: coords.idx[2],
+                                lod: array_lod,
+                            },
+                            line,
+                        )
+                    }
+                    _ => Err(error(
+                        line,
+                        "textureLod expects sampler2D or sampler2DArray",
+                    )),
+                }
             }
             "textureGrad" => {
                 if skind != SamplerKind::Tex2D {
@@ -4010,7 +4066,7 @@ impl<'a> Reader<'a> {
                     uv,
                     lookups::LookupKind::Array {
                         layer: face,
-                        zero_lod: true,
+                        lod: lookups::ArrayLod::Zero,
                     },
                     line,
                 )
@@ -4065,18 +4121,27 @@ impl<'a> Reader<'a> {
                         }
                     }
                     SamplerKind::Tex2DArray => {
-                        if coords.len != 3 || coords.columns != 1 || bias.is_some() {
+                        if coords.len != 3 || coords.columns != 1 {
                             return Err(error(
                                 line,
                                 "texture(sampler2DArray, ...) expects vec3 coordinates",
                             ));
                         }
+                        let array_lod = if let Some(b) = bias {
+                            let b = self.float_operand(b, line)?;
+                            if b.len != 1 || b.columns != 1 {
+                                return Err(error(line, "texture() bias must be scalar float"));
+                            }
+                            lookups::ArrayLod::Bias(b.idx[0])
+                        } else {
+                            lookups::ArrayLod::Implicit
+                        };
                         self.emit_general_lookup(
                             unit,
                             [coords.idx[0], coords.idx[1]],
                             lookups::LookupKind::Array {
                                 layer: coords.idx[2],
-                                zero_lod: false,
+                                lod: array_lod,
                             },
                             line,
                         )
@@ -4097,7 +4162,7 @@ impl<'a> Reader<'a> {
                             uv,
                             lookups::LookupKind::Array {
                                 layer: face,
-                                zero_lod: true,
+                                lod: lookups::ArrayLod::Zero,
                             },
                             line,
                         )

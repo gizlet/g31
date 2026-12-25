@@ -392,6 +392,12 @@ unsafe extern "system" fn properties(
             l.max_per_stage_descriptor_sampled_images = 16;
             l.max_descriptor_set_samplers = 16;
             l.max_descriptor_set_sampled_images = 16;
+            if device.vector() {
+                l.max_per_stage_descriptor_storage_images = 4;
+                l.max_descriptor_set_storage_images = 4;
+            }
+            l.max_per_stage_descriptor_storage_buffers = 4;
+            l.max_descriptor_set_storage_buffers = 4;
             l.max_per_stage_resources = 48;
             l.max_image_array_layers = 15;
             if crate::device::graphics::volume_support(&device.render) {
@@ -591,9 +597,21 @@ unsafe extern "system" fn extensions(
     let Some(p) = (unsafe { get(d) }) else {
         return vk::Result::ERROR_INITIALIZATION_FAILED;
     };
-    let list = p
-        .wsi
-        .then(|| crate::wsi::properties(vk::KHR_SWAPCHAIN_NAME, vk::KHR_SWAPCHAIN_SPEC_VERSION));
+    let mut list = Vec::with_capacity(3);
+    if p.wsi {
+        list.push(crate::wsi::properties(
+            vk::KHR_SWAPCHAIN_NAME,
+            vk::KHR_SWAPCHAIN_SPEC_VERSION,
+        ));
+    }
+    list.push(crate::wsi::properties(
+        vk::KHR_GET_MEMORY_REQUIREMENTS2_NAME,
+        vk::KHR_GET_MEMORY_REQUIREMENTS2_SPEC_VERSION,
+    ));
+    list.push(crate::wsi::properties(
+        vk::KHR_DEDICATED_ALLOCATION_NAME,
+        vk::KHR_DEDICATED_ALLOCATION_SPEC_VERSION,
+    ));
     unsafe { crate::wsi::enumerate(count, out, list.into_iter()) }
 }
 

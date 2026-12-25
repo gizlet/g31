@@ -8,6 +8,14 @@ pub(super) const ALL: u128 = 15 | (0xfff_u128 << 74);
 const LIMIT: usize = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ArrayLod {
+    Implicit,
+    Zero,
+    Bias(usize),
+    Explicit(usize),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LookupKind {
     Sample2D,
     Volume { z: usize },
@@ -15,8 +23,8 @@ pub(super) enum LookupKind {
     Bias { bias: usize },
     Lod { lod: usize },
     Grad { ddx: [usize; 2], ddy: [usize; 2] },
-    Fetch { lod: usize },
-    Array { layer: usize, zero_lod: bool },
+    Fetch { lod: usize, layer: Option<usize> },
+    Array { layer: usize, lod: ArrayLod },
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -36,14 +44,26 @@ impl Lookup {
             LookupKind::Volume { z } => f(z),
             LookupKind::Shadow { reference } => f(reference),
             LookupKind::Bias { bias } => f(bias),
-            LookupKind::Lod { lod } | LookupKind::Fetch { lod } => f(lod),
+            LookupKind::Lod { lod } => f(lod),
+            LookupKind::Fetch { lod, layer } => {
+                f(lod);
+                if let Some(layer) = layer {
+                    f(layer);
+                }
+            }
             LookupKind::Grad { ddx, ddy } => {
                 f(ddx[0]);
                 f(ddx[1]);
                 f(ddy[0]);
                 f(ddy[1]);
             }
-            LookupKind::Array { layer, .. } => f(layer),
+            LookupKind::Array { layer, lod } => {
+                f(layer);
+                match lod {
+                    ArrayLod::Implicit | ArrayLod::Zero => {}
+                    ArrayLod::Bias(v) | ArrayLod::Explicit(v) => f(v),
+                }
+            }
         }
     }
     pub fn map_sources(&mut self, mut f: impl FnMut(usize) -> usize) {
@@ -54,14 +74,26 @@ impl Lookup {
             LookupKind::Volume { z } => *z = f(*z),
             LookupKind::Shadow { reference } => *reference = f(*reference),
             LookupKind::Bias { bias } => *bias = f(*bias),
-            LookupKind::Lod { lod } | LookupKind::Fetch { lod } => *lod = f(*lod),
+            LookupKind::Lod { lod } => *lod = f(*lod),
+            LookupKind::Fetch { lod, layer } => {
+                *lod = f(*lod);
+                if let Some(layer) = layer {
+                    *layer = f(*layer);
+                }
+            }
             LookupKind::Grad { ddx, ddy } => {
                 ddx[0] = f(ddx[0]);
                 ddx[1] = f(ddx[1]);
                 ddy[0] = f(ddy[0]);
                 ddy[1] = f(ddy[1]);
             }
-            LookupKind::Array { layer, .. } => *layer = f(*layer),
+            LookupKind::Array { layer, lod } => {
+                *layer = f(*layer);
+                match lod {
+                    ArrayLod::Implicit | ArrayLod::Zero => {}
+                    ArrayLod::Bias(v) | ArrayLod::Explicit(v) => *v = f(*v),
+                }
+            }
         }
     }
     pub fn result(self, i: usize) -> Option<u8> {

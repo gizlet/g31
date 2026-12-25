@@ -93,6 +93,7 @@ pub(super) struct State {
     clear_depth: f32,
     stencil: bool,
     stencil_test: StencilTest,
+    stencil_back: StencilTest,
     clear_stencil: u8,
 }
 impl Default for State {
@@ -136,6 +137,15 @@ impl Default for State {
             clear_depth: 1.,
             stencil: false,
             stencil_test: StencilTest {
+                compare: Compare::Always,
+                reference: 0,
+                compare_mask: 255,
+                write_mask: 255,
+                fail: StencilOp::Keep,
+                depth_fail: StencilOp::Keep,
+                pass: StencilOp::Keep,
+            },
+            stencil_back: StencilTest {
                 compare: Compare::Always,
                 reference: 0,
                 compare_mask: 255,
@@ -591,6 +601,8 @@ impl State {
             depth_range: self.range,
             depth: (ds && self.depth).then_some(self.depth_test),
             stencil: (ds && self.stencil).then_some(self.stencil_test),
+            stencil_back: (ds && self.stencil && self.stencil_back != self.stencil_test)
+                .then_some(self.stencil_back),
             uv: None,
             position_z: None,
             position_w: None,
@@ -971,28 +983,72 @@ extern "C" fn clear_stencil(v: i32) {
         Ok(())
     })
 }
-extern "C" fn stencil_func(f: u32, reference: i32, mask: u32) {
-    current(|c| {
+fn set_stencil_func(c: &mut Binding, face: u32, f: u32, reference: i32, mask: u32) -> Result<()> {
+    if !matches!(face, FRONT | BACK | BOTH) {
+        return Err(INVALID_ENUM);
+    }
+    let cmp = compare(f)?;
+    let r = reference.clamp(0, 255) as u8;
+    let m = mask as u8;
+    if matches!(face, FRONT | BOTH) {
         let v = &mut c.raster.stencil_test;
-        v.compare = compare(f)?;
-        v.reference = reference.clamp(0, 255) as u8;
-        v.compare_mask = mask as u8;
-        Ok(())
-    })
+        v.compare = cmp;
+        v.reference = r;
+        v.compare_mask = m;
+    }
+    if matches!(face, BACK | BOTH) {
+        let v = &mut c.raster.stencil_back;
+        v.compare = cmp;
+        v.reference = r;
+        v.compare_mask = m;
+    }
+    Ok(())
+}
+extern "C" fn stencil_func(f: u32, reference: i32, mask: u32) {
+    current(|c| set_stencil_func(c, BOTH, f, reference, mask))
+}
+extern "C" fn stencil_func_separate(face: u32, f: u32, reference: i32, mask: u32) {
+    current(|c| set_stencil_func(c, face, f, reference, mask))
+}
+fn set_stencil_mask(c: &mut Binding, face: u32, mask: u32) -> Result<()> {
+    if !matches!(face, FRONT | BACK | BOTH) {
+        return Err(INVALID_ENUM);
+    }
+    let m = mask as u8;
+    if matches!(face, FRONT | BOTH) {
+        c.raster.stencil_test.write_mask = m;
+    }
+    if matches!(face, BACK | BOTH) {
+        c.raster.stencil_back.write_mask = m;
+    }
+    Ok(())
 }
 extern "C" fn stencil_mask(mask: u32) {
-    current(|c| {
-        c.raster.stencil_test.write_mask = mask as u8;
-        Ok(())
-    })
+    current(|c| set_stencil_mask(c, BOTH, mask))
 }
-extern "C" fn stencil_ops(fail: u32, zfail: u32, pass: u32) {
-    current(|c| {
-        let ops = [stencil_op(fail)?, stencil_op(zfail)?, stencil_op(pass)?];
+extern "C" fn stencil_mask_separate(face: u32, mask: u32) {
+    current(|c| set_stencil_mask(c, face, mask))
+}
+fn set_stencil_ops(c: &mut Binding, face: u32, fail: u32, zfail: u32, pass: u32) -> Result<()> {
+    if !matches!(face, FRONT | BACK | BOTH) {
+        return Err(INVALID_ENUM);
+    }
+    let ops = [stencil_op(fail)?, stencil_op(zfail)?, stencil_op(pass)?];
+    if matches!(face, FRONT | BOTH) {
         let v = &mut c.raster.stencil_test;
         [v.fail, v.depth_fail, v.pass] = ops;
-        Ok(())
-    })
+    }
+    if matches!(face, BACK | BOTH) {
+        let v = &mut c.raster.stencil_back;
+        [v.fail, v.depth_fail, v.pass] = ops;
+    }
+    Ok(())
+}
+extern "C" fn stencil_ops(fail: u32, zfail: u32, pass: u32) {
+    current(|c| set_stencil_ops(c, BOTH, fail, zfail, pass))
+}
+extern "C" fn stencil_op_separate(face: u32, fail: u32, zfail: u32, pass: u32) {
+    current(|c| set_stencil_ops(c, face, fail, zfail, pass))
 }
 pub(super) fn lookup(n: &[u8]) -> *const c_void {
     match n {
@@ -1011,8 +1067,11 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glClearDepthf" => clear_depth_f as _,
         b"glClearStencil" => clear_stencil as _,
         b"glStencilFunc" => stencil_func as _,
+        b"glStencilFuncSeparate" => stencil_func_separate as _,
         b"glStencilMask" => stencil_mask as _,
+        b"glStencilMaskSeparate" => stencil_mask_separate as _,
         b"glStencilOp" => stencil_ops as _,
+        b"glStencilOpSeparate" => stencil_op_separate as _,
         _ => {
             let pf = primitive::lookup(n);
             if !pf.is_null() {
@@ -1160,5 +1219,28 @@ mod tests {
         assert_eq!(split.masks(), single.masks());
         assert_eq!(split.written(), single.written());
         assert_eq!(split.blends(), single.blends());
+    }
+
+    #[test]
+    fn separate_stencil_front_and_back_resolve_independently() {
+        let mut s = State {
+            stencil: true,
+            ..State::default()
+        };
+        assert_eq!(s.resolve(64, false, true).unwrap().stencil_back, None);
+        s.stencil_test.compare = Compare::Equal;
+        s.stencil_test.reference = 2;
+        s.stencil_test.pass = StencilOp::Replace;
+        let resolved = s.resolve(64, false, true).unwrap();
+        assert_eq!(resolved.stencil.unwrap().compare, Compare::Equal);
+        assert_eq!(resolved.stencil.unwrap().reference, 2);
+        assert_eq!(resolved.stencil_back.unwrap().compare, Compare::Always);
+        assert_eq!(resolved.stencil_back.unwrap().reference, 0);
+        // Matching front and back collapses `stencil_back` back to None.
+        s.stencil_back = s.stencil_test;
+        assert_eq!(s.resolve(64, false, true).unwrap().stencil_back, None);
+        assert!(!lookup(b"glStencilFuncSeparate").is_null());
+        assert!(!lookup(b"glStencilOpSeparate").is_null());
+        assert!(!lookup(b"glStencilMaskSeparate").is_null());
     }
 }

@@ -269,7 +269,13 @@ impl Active {
                 Some(job) => job,
                 None => return Ok(None),
             },
-            Work::Transfer(transfer) => transfer.start()?,
+            Work::Transfer(transfer) => {
+                if vk_session.is_some() {
+                    transfer.execute_cpu()?;
+                    return Ok(None);
+                }
+                transfer.start()?
+            }
             Work::Clear(clear) => {
                 let image = &clear.image;
                 let device = &image.render;
@@ -306,6 +312,9 @@ impl Active {
                     image
                         .generation
                         .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+                if let Work::Transfer(transfer) = &self.work {
+                    transfer.bump_image_generation();
                 }
                 if let Work::Query(q) = &mut self.work {
                     cancel.check()?;
@@ -384,7 +393,8 @@ pub(super) fn execute(
         // Bound non-Vk steps so legacy synchronous work still yields regularly;
         // pipelined `Vk*` passes execute through `VkSession` backpressure.
         let mut non_vk = 0usize;
-        while non_vk < 64 {
+        let mut vk_sync = 0usize;
+        while non_vk < 64 && vk_sync < 2048 {
             cancel.check()?;
             if let Some(job) = &mut active
                 && !job.complete(&cancel)?
@@ -409,6 +419,7 @@ pub(super) fn execute(
                 return Ok(done);
             };
             let is_vk = next.is_vk_fast();
+            let is_vk_xfer = vk_session.is_some() && matches!(next, Work::Transfer(_));
             cancel.check()?;
             active = Active::begin(
                 next,
@@ -417,7 +428,9 @@ pub(super) fn execute(
                 vk_session.as_ref(),
                 &mut vk_dirty,
             )?;
-            if !is_vk {
+            if is_vk_xfer {
+                vk_sync += 1;
+            } else if !is_vk {
                 non_vk += 1;
             }
         }

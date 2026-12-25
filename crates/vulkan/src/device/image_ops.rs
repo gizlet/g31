@@ -51,7 +51,9 @@ fn usage(layout: L, vk_fast: bool) -> Result<U> {
         L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
         L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
         L::COLOR_ATTACHMENT_OPTIMAL | L::ATTACHMENT_OPTIMAL => Ok(U::COLOR_ATTACHMENT),
-        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL if vk_fast => Ok(U::DEPTH_STENCIL_ATTACHMENT),
+        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL | L::DEPTH_STENCIL_READ_ONLY_OPTIMAL if vk_fast => {
+            Ok(U::DEPTH_STENCIL_ATTACHMENT)
+        }
         _ => Err(UNSUPPORTED),
     }
 }
@@ -156,14 +158,19 @@ fn expect_layout(stream: &queue::Buffer, binding: &Arc<Binding>, mask: u32, layo
     Ok(())
 }
 
-fn color(f: vk::Format, v: vk::ClearColorValue) -> Result<u32> {
+fn color(f: vk::Format, v: vk::ClearColorValue) -> Result<(u32, u64)> {
     // SAFETY: all four variants consist of exactly four 32-bit words.
     // Select the member by the image's numeric class.
-    let pixels = unsafe {
+    let (pixels, bpp) = unsafe {
         match f {
-            vk::Format::R8G8B8A8_UINT => v.uint32.map(|c| c.min(255) as u8),
-            vk::Format::R8G8B8A8_SINT => v.int32.map(|c| c.clamp(-128, 127) as u8),
+            vk::Format::R8_UNORM => {
+                let r = (v.float32[0].clamp(0., 1.) * 255.).round_ties_even() as u8;
+                ([r; 4], 1u64)
+            }
+            vk::Format::R8G8B8A8_UINT => (v.uint32.map(|c| c.min(255) as u8), 4),
+            vk::Format::R8G8B8A8_SINT => (v.int32.map(|c| c.clamp(-128, 127) as u8), 4),
             vk::Format::R8G8B8A8_UNORM
+            | vk::Format::A8B8G8R8_UNORM_PACK32
             | vk::Format::B8G8R8A8_UNORM
             | vk::Format::R8G8B8A8_SRGB
             | vk::Format::B8G8R8A8_SRGB => {
@@ -181,12 +188,12 @@ fn color(f: vk::Format, v: vk::ClearColorValue) -> Result<u32> {
                 if matches!(f, vk::Format::B8G8R8A8_UNORM | vk::Format::B8G8R8A8_SRGB) {
                     rgba.swap(0, 2);
                 }
-                rgba
+                (rgba, 4)
             }
             _ => return Err(UNSUPPORTED),
         }
     };
-    Ok(u32::from_le_bytes(pixels))
+    Ok((u32::from_le_bytes(pixels), bpp))
 }
 
 unsafe extern "system" fn clear(
@@ -208,18 +215,25 @@ unsafe extern "system" fn clear(
                 mask |= range(dst, *r)?;
             }
             // VkCmdClearColorImage does not accept a compressed format.
-            let word = color(dst.format, items(value, 1)?[0])?;
+            let (word, bpp) = color(dst.format, items(value, 1)?[0])?;
             expect_layout(stream, dst, mask, layout)?;
             for mip in selected(mask) {
                 let level = dst.level(mip)?;
-                let bytes = 4 * u64::from(level.size[0]);
+                let bytes = bpp * u64::from(level.size[0]);
                 let rows = u64::from(level.size[1])
                     * u64::from(dst.samples.as_raw())
                     * u64::from(dst.volume_depth.unwrap_or(1));
                 let offset = dst.backing.offset + level.offset;
-                if bytes == level.stride {
-                    transfer::fill_span(stream, &dst.backing, offset, bytes * rows, word)?;
-                } else {
+                if bytes == level.stride && (bytes * rows).is_multiple_of(4) {
+                    transfer::fill_span(
+                        stream,
+                        &dst.backing,
+                        offset,
+                        bytes * rows,
+                        word,
+                        Some(dst),
+                    )?;
+                } else if bytes.is_multiple_of(4) {
                     if rows >= queue::MAX_OPS as u64 {
                         return Err(OOM);
                     }
@@ -230,6 +244,20 @@ unsafe extern "system" fn clear(
                             offset + y * level.stride,
                             bytes,
                             word,
+                            (y + 1 == rows).then_some(dst),
+                        )?;
+                    }
+                } else {
+                    // Sub-4-byte row widths (e.g. narrow R8_UNORM mips): pad fill to stride.
+                    let fill_len = (level.stride * rows) & !3;
+                    if fill_len > 0 {
+                        transfer::fill_span(
+                            stream,
+                            &dst.backing,
+                            offset,
+                            fill_len,
+                            word,
+                            Some(dst),
                         )?;
                     }
                 }
@@ -261,7 +289,15 @@ impl Plane {
         offset: vk::Offset3D,
         extent: vk::Extent3D,
     ) -> Result<Self> {
-        if layers.aspect_mask != vk::ImageAspectFlags::COLOR
+        let aspect_ok = if i.vk_fast && i.format == vk::Format::D16_UNORM {
+            layers.aspect_mask == vk::ImageAspectFlags::DEPTH
+        } else if i.vk_fast && i.format == vk::Format::D24_UNORM_S8_UINT {
+            let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+            !layers.aspect_mask.is_empty() && ds.contains(layers.aspect_mask)
+        } else {
+            layers.aspect_mask == vk::ImageAspectFlags::COLOR
+        };
+        if !aspect_ok
             || layers.base_array_layer != 0
             || layers.layer_count != 1
             || offset.z != 0
@@ -272,7 +308,11 @@ impl Plane {
             return Err(INVALID);
         }
         let level = i.level(layers.mip_level)?;
-        let block = Block::of(i.format)?;
+        let block = if i.vk_fast {
+            Block::of_vk(i.format)?
+        } else {
+            Block::of(i.format)?
+        };
         let axis = |start: i32, length: u32, limit: u32, unit: u32| -> Result<u64> {
             let start = u32::try_from(start).map_err(|_| INVALID)?;
             let end = start.checked_add(length).ok_or(INVALID)?;
@@ -401,15 +441,40 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 for r in regions {
                     let r = r?;
                     let sub = r.image_subresource;
-                    let aspect = if i.format == vk::Format::D16_UNORM {
-                        vk::ImageAspectFlags::DEPTH
+                    let (aspect_ok, buf_block, copy_bpp) = if i.format == vk::Format::D16_UNORM {
+                        (
+                            sub.aspect_mask == vk::ImageAspectFlags::DEPTH,
+                            block,
+                            block.bytes as u32,
+                        )
                     } else if i.format == vk::Format::D24_UNORM_S8_UINT {
-                        // Packed D24S8 copies need an aspect-preserving read-modify-write.
-                        return Err(UNSUPPORTED);
+                        if UPLOAD {
+                            // Packed D24S8 uploads need an aspect-preserving read-modify-write.
+                            return Err(UNSUPPORTED);
+                        }
+                        if sub.aspect_mask == vk::ImageAspectFlags::DEPTH {
+                            (true, block, 4u32)
+                        } else if sub.aspect_mask == vk::ImageAspectFlags::STENCIL {
+                            (
+                                true,
+                                Block {
+                                    width: 1,
+                                    height: 1,
+                                    bytes: 1,
+                                },
+                                1u32,
+                            )
+                        } else {
+                            (false, block, 4u32)
+                        }
                     } else {
-                        vk::ImageAspectFlags::COLOR
+                        (
+                            sub.aspect_mask == vk::ImageAspectFlags::COLOR,
+                            block,
+                            block.bytes as u32,
+                        )
                     };
-                    if sub.aspect_mask != aspect
+                    if !aspect_ok
                         || sub.layer_count == 0
                         || sub
                             .base_array_layer
@@ -426,7 +491,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                         return Err(INVALID);
                     }
                     let level = i.level(sub.mip_level)?;
-                    let buf = Plane::buffer(binding.offset, buffer.size, &r, block)?;
+                    let buf = Plane::buffer(binding.offset, buffer.size, &r, buf_block)?;
                     let x = u32::try_from(r.image_offset.x).map_err(|_| INVALID)?;
                     let y = u32::try_from(r.image_offset.y).map_err(|_| INVALID)?;
                     if x.checked_add(r.image_extent.width)
@@ -454,7 +519,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                     for li in 0..count {
                         ops.push(graphics::vk_fast::RecordedCopy {
                             upload: UPLOAD,
-                            bpp: block.bytes as u32,
+                            bpp: copy_bpp,
                             buffer: Arc::downgrade(binding),
                             buffer_offset: buf.start + u64::from(li) * buf_layer_bytes,
                             buffer_row_pitch: buf.pitch as u32,
@@ -494,7 +559,7 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                 (&i.backing, binding)
             };
             expect_layout(stream, i, mask, layout)?;
-            transfer::copy_spans(stream, src, dst, list)
+            transfer::copy_spans(stream, src, dst, list, UPLOAD.then_some(i))
         })
     }
 }
@@ -555,8 +620,16 @@ unsafe fn image_copy<const RESOLVE: bool>(
             if !RESOLVE && a.samples != b.samples {
                 return Err(INVALID);
             }
-            let from = Block::of(a.format)?;
-            let to = Block::of(b.format)?;
+            let from = if a.vk_fast {
+                Block::of_vk(a.format)?
+            } else {
+                Block::of(a.format)?
+            };
+            let to = if b.vk_fast {
+                Block::of_vk(b.format)?
+            } else {
+                Block::of(b.format)?
+            };
             // VUID 01548 requires size compatibility. VUID 09247 also
             // requires matching compressed block extents. All uncompressed
             // formats in this driver are 4-byte texels, compressed blocks
@@ -565,16 +638,19 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 return Err(INVALID);
             }
             let use_afbc_blit = !RESOLVE
-                && (a.afbc || b.afbc)
+                && (a.afbc || b.afbc || (a.vk_fast && b.vk_fast && a.format == b.format))
                 && a.samples == Samples::TYPE_1
-                && !Arc::ptr_eq(a, b)
                 && matches!(
                     a.format,
-                    vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+                    vk::Format::R8G8B8A8_UNORM
+                        | vk::Format::B8G8R8A8_UNORM
+                        | vk::Format::A8B8G8R8_UNORM_PACK32
                 )
                 && matches!(
                     b.format,
-                    vk::Format::R8G8B8A8_UNORM | vk::Format::B8G8R8A8_UNORM
+                    vk::Format::R8G8B8A8_UNORM
+                        | vk::Format::B8G8R8A8_UNORM
+                        | vk::Format::A8B8G8R8_UNORM_PACK32
                 );
             if !RESOLVE && use_afbc_blit && regions.len() == 1 {
                 let r = regions.into_iter().next().unwrap()?;
@@ -584,7 +660,13 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 let extent = r.extent;
                 let _dst = Plane::image(b, r.dst_subresource, r.dst_offset, extent)?;
                 let src_mask = 1u32 << src_mip;
-                let dst_mask = 1u32 << dst_mip;
+                let mut dst_mask = 1u32 << dst_mip;
+                if Arc::ptr_eq(a, b) && src_mask & dst_mask != 0 {
+                    if old != L::GENERAL || new != L::GENERAL {
+                        return Err(INVALID);
+                    }
+                    dst_mask &= !src_mask;
+                }
                 expect_layout(stream, a, src_mask, old)?;
                 expect_layout(stream, b, dst_mask, new)?;
                 let srect = [
@@ -713,7 +795,7 @@ unsafe fn image_copy<const RESOLVE: bool>(
                 }
                 Ok(())
             } else {
-                transfer::copy_spans(stream, &a.backing, &b.backing, list)
+                transfer::copy_spans(stream, &a.backing, &b.backing, list, Some(b))
             }
         })
     }

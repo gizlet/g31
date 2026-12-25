@@ -838,13 +838,14 @@ impl<'a> Plan<'a> {
                     mask: state.color_mask,
                 }
                 .needs_shader();
+            let cur_mesh = self
+                .packed
+                .and_then(|l| l.block(i).ok())
+                .and_then(|b| b.general_mesh);
+            let cur_inst = cur_mesh.is_some_and(|m| m.instances > 1);
+            let cur_is_compact = cur_mesh.is_some_and(|m| m.compact.is_some());
             let wants_idvs = use_idvs(item.program, state.cull_front || state.cull_back)
-                && self.packed.is_some_and(|l| {
-                    l.block(i).is_ok_and(|b| {
-                        b.general_mesh
-                            .is_some_and(|m| m.indices > 0 && m.idvs_aligned())
-                    })
-                });
+                && cur_mesh.is_some_and(|m| m.indices > 0 && m.idvs_aligned());
             if i > 0
                 && !strict_audit()
                 && !wants_idvs
@@ -859,9 +860,12 @@ impl<'a> Plan<'a> {
                 && let Some((prev_idx, exact_fs)) = (0..i)
                     .rev()
                     .find(|&p| {
+                        let prev_mesh = lists.block(p).ok().and_then(|b| b.general_mesh);
                         ((draws[p][16] >> 1) & 0x7f) != g31_bifrost::JobType::IndexedVertex as u8
                             && std::ptr::eq(item.program, self.draws[p].program)
                             && item.triangle.size == self.draws[p].triangle.size
+                            && prev_mesh.is_some_and(|m| m.instances > 1) == cur_inst
+                            && (!prev_mesh.is_some_and(|m| m.compact.is_some()) || cur_is_compact)
                             && self.forward_pixels(i) == self.forward_pixels(p)
                             && same_fixed_state(&self.states[p], &state)
                     })
@@ -870,10 +874,15 @@ impl<'a> Plan<'a> {
                         can_relax_fs
                             .then(|| {
                                 (0..i).rev().find(|&p| {
+                                    let prev_mesh =
+                                        lists.block(p).ok().and_then(|b| b.general_mesh);
                                     ((draws[p][16] >> 1) & 0x7f)
                                         != g31_bifrost::JobType::IndexedVertex as u8
                                         && std::ptr::eq(item.program, self.draws[p].program)
                                         && item.triangle.size == self.draws[p].triangle.size
+                                        && prev_mesh.is_some_and(|m| m.instances > 1) == cur_inst
+                                        && (!prev_mesh.is_some_and(|m| m.compact.is_some())
+                                            || cur_is_compact)
                                         && same_base_state(&self.states[p], &state)
                                         && !g31_bifrost::raster::ColorState {
                                             blend: self.states[p].blend,
@@ -951,6 +960,7 @@ impl<'a> Plan<'a> {
                             &mut fs_buf,
                         )
                         .map_err(io::Error::other)?;
+                    state.patch_vs_push(&mut vs_buf[..vs_len], item.triangle.size);
                     program.fragment_config().patch_fs_push(
                         &mut fs_buf[..fs_len],
                         item.triangle.size[1],
@@ -981,6 +991,7 @@ impl<'a> Plan<'a> {
                             &mut fs_buf,
                         )
                         .map_err(io::Error::other)?;
+                    state.patch_vs_push(&mut vs_buf[..vs_len], item.triangle.size);
                     program.fragment_config().patch_fs_push(
                         &mut fs_buf[..fs_len],
                         item.triangle.size[1],
@@ -1142,6 +1153,7 @@ impl<'a> Plan<'a> {
                             &mut fs_buf,
                         )
                         .map_err(io::Error::other)?;
+                    state.patch_vs_push(&mut vs_buf[..vs_len], item.triangle.size);
                     item.program.fragment_config().patch_fs_push(
                         &mut fs_buf[..fs_len],
                         item.triangle.size[1],
@@ -1926,8 +1938,17 @@ impl<'a> Plan<'a> {
         let mut job_index = 0u32;
         let mut prev_tiler = 0u32;
         let mut idvs_mask = [0u64; 16];
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct UbufPushKey {
+            program: usize,
+            ubuf_va: u64,
+            size: [u32; 2],
+            viewport: Option<[i32; 4]>,
+            depth_range: [u32; 2],
+            flip_y: bool,
+        }
         let mut prev_ubuf: Option<(*const f32, usize, u64)> = None;
-        let mut prev_ubuf_push: Option<(usize, u64, [u32; 2], bool, usize, usize)> = None;
+        let mut prev_ubuf_push: Option<(UbufPushKey, usize, usize)> = None;
         let mut last_tpl_hit = 0usize;
         struct TplGuard(Vec<[u8; GEOMETRY_BYTES]>);
         impl Drop for TplGuard {
@@ -2222,11 +2243,19 @@ impl<'a> Plan<'a> {
                         prev_ubuf = Some((item.uniforms.as_ptr(), item.uniforms.len(), va));
                         va
                     };
-                    if let Some((pp, pva, psize, pflip, pvs, pfs)) = prev_ubuf_push
-                        && pp == cur_prog
-                        && pva == ubuf_va
-                        && psize == item.triangle.size
-                        && pflip == self.states[i].flip_y
+                    let ubuf_key = UbufPushKey {
+                        program: cur_prog,
+                        ubuf_va,
+                        size: item.triangle.size,
+                        viewport: state.viewport,
+                        depth_range: [
+                            state.depth_range[0].to_bits(),
+                            state.depth_range[1].to_bits(),
+                        ],
+                        flip_y: state.flip_y,
+                    };
+                    if let Some((pk, pvs, pfs)) = prev_ubuf_push
+                        && pk == ubuf_key
                     {
                         vs_push_len = pvs;
                         fs_push_len = pfs;
@@ -2249,19 +2278,13 @@ impl<'a> Plan<'a> {
                                 &mut fs_stack,
                             )
                             .map_err(io::Error::other)?;
+                        state.patch_vs_push(&mut vs_stack[..vs_push_len], item.triangle.size);
                         program.fragment_config().patch_fs_push(
                             &mut fs_stack[..fs_push_len],
                             item.triangle.size[1],
-                            self.states[i].flip_y,
+                            state.flip_y,
                         );
-                        prev_ubuf_push = Some((
-                            cur_prog,
-                            ubuf_va,
-                            item.triangle.size,
-                            self.states[i].flip_y,
-                            vs_push_len,
-                            fs_push_len,
-                        ));
+                        prev_ubuf_push = Some((ubuf_key, vs_push_len, fs_push_len));
                     }
                     if vs_push_len > 0 {
                         rec[112..120]
@@ -2289,10 +2312,11 @@ impl<'a> Plan<'a> {
                             &mut fs_stack,
                         )
                         .map_err(io::Error::other)?;
+                    state.patch_vs_push(&mut vs_stack[..vs_push_len], item.triangle.size);
                     program.fragment_config().patch_fs_push(
                         &mut fs_stack[..fs_push_len],
                         item.triangle.size[1],
-                        self.states[i].flip_y,
+                        state.flip_y,
                     );
                     if vs_push_len > 0 {
                         rec[112..120]
@@ -2379,11 +2403,10 @@ impl<'a> Plan<'a> {
                     };
                     tpl_len += 1;
                 }
-                lists.block(i)?.bind(
+                lists.block(i)?.bind_cloned(
                     &mut rec,
                     geometry,
                     addresses.geometry,
-                    lists,
                     idvs_va,
                     external_va,
                 )?;
@@ -2575,6 +2598,7 @@ impl<'a> Plan<'a> {
                             &mut fs_stack,
                         )
                         .map_err(io::Error::other)?;
+                    state.patch_vs_push(&mut vs_stack[..vs_push_len], item.triangle.size);
                     item.program.fragment_config().patch_fs_push(
                         &mut fs_stack[..fs_push_len],
                         item.triangle.size[1],
@@ -2617,11 +2641,10 @@ impl<'a> Plan<'a> {
                     .get(i)
                     .and_then(|o| o.as_ref())
                     .map(|(bo, off)| bo.gpu_va() + *off);
-                lists.block(i)?.bind(
+                lists.block(i)?.bind_cloned(
                     &mut rec,
                     geometry,
                     addresses.geometry,
-                    lists,
                     None,
                     external_va,
                 )?;
@@ -6667,6 +6690,225 @@ mod tests {
         if !strict_audit() {
             assert_eq!(ptr(&packet.draws[0], 352), tex0.mapping.gpu_va);
             assert_eq!(ptr(&packet.draws[1], 352), tex1.mapping.gpu_va);
+        }
+    }
+
+    #[test]
+    fn encode_packed_clone_preserves_flip_y_viewport_and_depth_range() {
+        use g31_compiler::graphics::{Stage, compile_general_shader, link};
+        let vs = compile_general_shader(
+            Stage::Vertex,
+            "#version 300 es
+             layout(location = 0) in vec2 pos;
+             layout(location = 1) in vec2 uv;
+             uniform vec4 offset;
+             out vec2 v_uv;
+             void main() { v_uv = uv; gl_Position = vec4(pos + offset.xy, 0.0, 1.0); }",
+        )
+        .unwrap();
+        let fs = compile_general_shader(
+            Stage::Fragment,
+            "#version 300 es
+             precision highp float;
+             uniform vec4 tint;
+             in vec2 v_uv;
+             out vec4 color;
+             void main() { color = vec4(v_uv, 0.0, 1.0) * tint; }",
+        )
+        .unwrap();
+        let p_gen = link(&vs, &fs).unwrap();
+        assert!(p_gen.is_general());
+        assert!(!p_gen.uses_uniform_buffer());
+        assert_eq!(p_gen.uniform_words(), 8);
+
+        let vs_ubuf = compile_general_shader(
+            Stage::Vertex,
+            "#version 300 es
+             layout(location = 0) in vec2 pos;
+             layout(location = 1) in vec2 uv;
+             uniform vec4 slots[20];
+             out vec2 v_uv;
+             void main() {
+                 v_uv = uv;
+                 int idx = int(uv.x * 15.0);
+                 gl_Position = vec4(pos + slots[idx].xy, 0.0, 1.0);
+             }",
+        )
+        .unwrap();
+        let p_ubuf = link(&vs_ubuf, &fs).unwrap();
+        assert!(p_ubuf.is_general());
+        assert!(p_ubuf.uses_uniform_buffer());
+
+        let vs_fixed = g31_compiler::graphics::compile_uv_vertex(
+            "#version 300 es
+             in vec2 pos;
+             in vec2 uv;
+             uniform vec4 shift;
+             out vec2 v_uv;
+             void main() { v_uv = uv; gl_Position = vec4(pos + shift.xy, 0.0, 1.0); }",
+        )
+        .unwrap();
+        let fs_fixed = g31_compiler::graphics::compile_shader(
+            Stage::Fragment,
+            "#version 300 es
+             precision highp float;
+             uniform vec4 tint;
+             in vec2 v_uv;
+             out vec4 color;
+             void main() { color = vec4(v_uv, 0.0, 1.0) * tint; }",
+        )
+        .unwrap();
+        let p_fixed = link(&vs_fixed, &fs_fixed).unwrap();
+        assert!(!p_fixed.is_general());
+
+        let u_gen0 = [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.2, 0.3, 1.0];
+        let u_gen1 = [0.25f32, -0.25, 0.0, 0.0, 0.4, 0.8, 0.9, 1.0];
+        let u_ubuf0 = vec![0.1f32; p_ubuf.uniform_words()];
+        let mut u_ubuf1 = vec![0.2f32; p_ubuf.uniform_words()];
+        u_ubuf1[0] = 0.7;
+        let u_fix0 = [0.0f32, 0.0, 0.0, 0.0, 1.0, 0.2, 0.3, 1.0];
+        let u_fix1 = [0.1f32, -0.1, 0.0, 0.0, 0.3, 0.7, 0.9, 1.0];
+
+        let state = RasterState {
+            flip_y: true,
+            viewport: Some([64, 32, 800, 600]),
+            depth_range: [0.2, 0.8],
+            cull_back: true,
+            ..RasterState::default()
+        };
+        let pts = [[[-0.5f32, -0.5], [0.5, -0.5], [0.0, 0.5]]; 2];
+        let uvs = [[[0.0f32, 0.0], [1.0, 0.0], [0.5, 1.0]]; 2];
+        let extra = [[[[0.0f32, 0.0, 0.0, 1.0]; 3]; 3]; 2];
+        let list_draws = [
+            ListDraw::Arrays(TriangleArrays {
+                program: &p_gen,
+                uniforms: &u_gen0,
+                state,
+                texture: None,
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: None,
+                colors: None,
+                extra: Some(&extra),
+            }),
+            ListDraw::Arrays(TriangleArrays {
+                program: &p_gen,
+                uniforms: &u_gen1,
+                state,
+                texture: None,
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: None,
+                colors: None,
+                extra: Some(&extra),
+            }),
+            ListDraw::Arrays(TriangleArrays {
+                program: &p_ubuf,
+                uniforms: &u_ubuf0,
+                state,
+                texture: None,
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: None,
+                colors: None,
+                extra: Some(&extra),
+            }),
+            ListDraw::Arrays(TriangleArrays {
+                program: &p_ubuf,
+                uniforms: &u_ubuf1,
+                state,
+                texture: None,
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: None,
+                colors: None,
+                extra: Some(&extra),
+            }),
+            ListDraw::Arrays(TriangleArrays {
+                program: &p_fixed,
+                uniforms: &u_fix0,
+                state,
+                texture: None,
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: Some(&uvs),
+                colors: None,
+                extra: None,
+            }),
+            ListDraw::Arrays(TriangleArrays {
+                program: &p_fixed,
+                uniforms: &u_fix1,
+                state,
+                texture: None,
+                per_instance: 2,
+                points: &pts,
+                z: None,
+                uv: Some(&uvs),
+                colors: None,
+                extra: None,
+            }),
+        ];
+        let (ref_draws, ref_lists) = packed::PreparedLists::prepare_draws(
+            [1024, 768],
+            4096,
+            [0, 0, 0, 255],
+            &list_draws,
+            false,
+        )
+        .unwrap()
+        .unwrap()
+        .into_parts();
+        let cmds: Vec<BatchDraw<'_>> = ref_draws.iter().map(|r| r.draw).collect();
+        let mut plan = Plan::new_for_rasters(&cmds, &ref_draws).unwrap();
+        plan.packed = Some(&ref_lists);
+        plan.extra = ref_draws.iter().map(|r| r.extra).collect();
+        let base_bytes = ref_lists.validate(plan.draws.len()).unwrap();
+        let aux_bytes = plan.aux_bytes(base_bytes);
+        let mut dst = vec![0u8; base_bytes + aux_bytes];
+        let mut frag = vec![0u8; plan.fragment_bytes()];
+        let (hits, _) = plan
+            .encode_packed_into_slice_tls(
+                &mut dst,
+                &mut frag,
+                BASE,
+                0x809,
+                &vec![None; plan.draws.len()],
+                &ref_lists,
+                base_bytes,
+                aux_bytes > 0,
+                None,
+            )
+            .unwrap();
+        assert_eq!(
+            hits, 3,
+            "general push, general ubuf, and fixed second draws must all hit clone path"
+        );
+
+        let read_vs_window = |draw_idx: usize| -> [u32; 6] {
+            let off = draw_idx * GEOMETRY_BYTES + triangle::VS_PUSH;
+            std::array::from_fn(|k| {
+                u32::from_le_bytes(dst[off + k * 4..off + (k + 1) * 4].try_into().unwrap())
+            })
+        };
+        let expected = [
+            400.0f32.to_bits(),
+            464.0f32.to_bits(),
+            (-300.0f32).to_bits(),
+            332.0f32.to_bits(),
+            0.3f32.to_bits(),
+            0.5f32.to_bits(),
+        ];
+        for draw_idx in 0..plan.draws.len() {
+            assert_eq!(
+                read_vs_window(draw_idx),
+                expected,
+                "draw {draw_idx} must preserve flip_y, viewport, and depth_range in VS_PUSH[0..6]"
+            );
         }
     }
 }

@@ -409,10 +409,12 @@ impl Device {
         if let Some(d) = depth
             && (d.buffer.file_id() != self.id()
                 || d.buffer.is_heap()
-                || d.buffer.handle() == dst.buffer.handle()
-                || d.buffer.shares_image(dst.buffer)
                 || !(0.0..=1.0).contains(&d.clear_depth)
-                || !d.fits(dst.size)?)
+                || !d.fits(dst.size)?
+                || (mode == SampleMode::Layered4
+                    && (d.buffer.handle() == dst.buffer.handle()
+                        || d.buffer.shares_image(dst.buffer)))
+                || !d.disjoint_from_color(dst, offset)?)
         {
             return Err(invalid("invalid packed depth attachment"));
         }
@@ -721,6 +723,53 @@ impl Block {
         layout
             .bind(b, geometry, self.arena(base)?, layout.bytes())
             .map_err(io::Error::other)
+    }
+
+    /// Relocate vertex/index storage for a template-cloned record whose shared
+    /// RSD/TLS/attribute-table pointers intentionally reference an earlier draw.
+    pub(super) fn bind_cloned(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        geometry: u64,
+        base: u64,
+        idvs: Option<(u64, u64, bool, bool)>,
+        external_va: Option<u64>,
+    ) -> io::Result<()> {
+        if let Some(layout) = self.general_mesh {
+            let (inputs_va, outputs_va) = if self.general_inline {
+                let inputs_va = self.arena(base)?;
+                let outputs_va = inputs_va + layout.input_bytes().next_multiple_of(64) as u64;
+                (inputs_va, outputs_va)
+            } else {
+                let inputs_va =
+                    external_va.ok_or_else(|| invalid("missing general mesh GPU buffer"))?;
+                (inputs_va, self.arena(base)?)
+            };
+            if let Some((pos_va, var_va, pos_wide, var_wide)) = idvs
+                && layout.indices > 0
+                && layout.idvs_aligned()
+            {
+                layout.bind_idvs_fast(
+                    b, geometry, inputs_va, outputs_va, pos_va, var_va, pos_wide, var_wide,
+                );
+            } else {
+                layout.bind_split_fast(b, geometry, inputs_va, outputs_va);
+            }
+            return Ok(());
+        }
+        if let Some(layout) = self.native {
+            if let Some((pos_va, var_va, _, _)) = idvs
+                && layout.idvs_aligned()
+            {
+                layout.bind_idvs_fast(b, geometry, self.arena(base)?, pos_va, var_va);
+            } else {
+                layout.bind_staged_fast(b, geometry, self.arena(base)?);
+            }
+            return Ok(());
+        }
+        let layout = self.layout()?;
+        layout.bind_fast(b, geometry, self.arena(base)?);
+        Ok(())
     }
     pub(super) fn validate(
         self,
