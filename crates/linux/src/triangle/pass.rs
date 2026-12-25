@@ -120,7 +120,12 @@ impl DepthStencil<'_> {
             return Ok(false);
         }
         let c_start = u64::from(color_offset);
-        let c_end = c_start + u64::from(footprint(dst.size, dst.stride)?);
+        let c_end = c_start
+            + u64::from(plane_bytes(
+                dst.size,
+                dst.stride,
+                dst.buffer.target_format().bytes_per_pixel(),
+            )?);
         let d_start = u64::from(self.offset);
         let d_end = d_start + u64::from(plane_bytes(dst.size, self.stride, self.format.bytes())?);
         Ok(c_end <= d_start || d_end <= c_start)
@@ -181,9 +186,7 @@ impl ColorAttachment<'_> {
     // Includes the temporary copy of an aliased blit source. The owner
     // can already hold the destination's exclusive lease during this read.
     pub fn load_view(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
-        let mut view = self.sample_at(device, offset, Sampler::NEAREST)?;
-        view.attachment_load = true;
-        Ok(view)
+        self.load_view_target_format(device, offset, self.buffer.target_format())
     }
     pub(super) fn load_view_target_format(
         &self,
@@ -201,6 +204,7 @@ impl ColorAttachment<'_> {
             }
             crate::TargetFormat::R8 => *b"R8  ",
             crate::TargetFormat::Rg8 => *b"GR88",
+            crate::TargetFormat::Rgb565 => *b"RG16",
             crate::TargetFormat::Srgb8Alpha8 => *b"SB24",
             crate::TargetFormat::Rg16Float => *b"RF16",
             crate::TargetFormat::Rgba16Float => *b"AB4H",
@@ -490,6 +494,45 @@ impl Device {
         buffer.set_target_format(format);
         buffer.charge_texture(&charge, None)?;
         Ok((buffer, stride))
+    }
+
+    /// Reserve texture-budgeted backing for a complete linear mip pyramid
+    /// (`0..levels`) inside a single BO so FBO rendering, in-place GPU
+    /// mipmap generation, and multi-level `sample_mips` share one allocation.
+    pub fn allocate_texture_mip_chain(
+        &self,
+        size: [u32; 2],
+        levels: usize,
+        format: crate::TargetFormat,
+        budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> io::Result<(Buffer, Vec<crate::LinearMip>)> {
+        if !(1..=g31_bifrost::texture::MAX_MIPS).contains(&levels) || size.contains(&0) {
+            return Err(invalid("invalid mip pyramid dimensions"));
+        }
+        let cpp = format.bytes_per_pixel();
+        let mut cursor = 0u32;
+        let mut mips = Vec::with_capacity(levels);
+        for i in 0..levels {
+            let mw = (size[0] >> i).max(1);
+            let mh = (size[1] >> i).max(1);
+            let (plane_bytes, stride) = color_layout_bpp([mw, mh], cpp)?;
+            let offset = cursor
+                .checked_next_multiple_of(64)
+                .ok_or_else(|| invalid("mip pyramid offset overflow"))?;
+            cursor = offset
+                .checked_add(plane_bytes)
+                .ok_or_else(|| invalid("mip pyramid size overflow"))?;
+            mips.push(crate::LinearMip {
+                offset,
+                row_pitch: stride,
+            });
+        }
+        let charge = crate::TextureCharge::reserve(budget, limit, cursor, self.info().page_size)?;
+        let mut buffer = self.allocate(cursor, MemoryKind::Data)?;
+        buffer.set_target_format(format);
+        buffer.charge_texture(&charge, None)?;
+        Ok((buffer, mips))
     }
 
     /// Allocate a texture-budgeted private RGBA8 render target in AFBC Tiled layout.
@@ -840,6 +883,7 @@ impl Device {
             && mode == SampleMode::Single
             && fs_waits.is_empty()
             && dst.buffer.storage_layout() == crate::StorageLayout::Linear
+            && dst.buffer.target_format() == crate::TargetFormat::Rgba8
         {
             let mut bytes = initial;
             if dst.bgra {
@@ -919,7 +963,8 @@ impl Device {
                     let (buffer, stride) = if dst.buffer.is_afbc() {
                         self.allocate_color_afbc(dst.size, dst.buffer.storage_layout().ytr())?
                     } else {
-                        let (b, s) = self.allocate_color(dst.size)?;
+                        let (b, s) =
+                            self.allocate_color_format(dst.size, dst.buffer.target_format())?;
                         b.set_storage_layout(dst.buffer.storage_layout());
                         (b, s)
                     };

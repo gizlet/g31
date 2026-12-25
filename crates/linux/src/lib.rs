@@ -8,6 +8,7 @@ mod gather;
 mod image;
 pub mod kms;
 mod memory;
+mod mip;
 mod probe;
 mod records;
 mod submit;
@@ -18,7 +19,7 @@ mod triangle;
 mod uapi;
 mod visibility;
 pub use address::MAX_ADDRESS_BUFFERS;
-pub use blit::BufferTransfer;
+pub use blit::{BatchCopy, BufferTransfer};
 pub use feedback::{MAX_FEEDBACK_VERTICES, Vertex};
 pub use g31_bifrost::Dispatch1D;
 pub use g31_bifrost::Samples;
@@ -30,6 +31,7 @@ pub use g31_bifrost::blend::{Advanced, Arithmetic, Channel, Equation, Factor, Lo
 pub use g31_bifrost::blit::WordConversion;
 pub use g31_bifrost::dot::Shape as DotShape;
 pub use g31_bifrost::image::{Grid as ImageStoreGrid, Kernel as ImageStoreKernel};
+pub use g31_bifrost::mip::MipFormat;
 pub use g31_bifrost::raster::{
     BlendMode, Compare, DepthBias, DepthTest, MAX_LINE_WIDTH, MAX_POINT_SIZE, Primitive,
     RasterState, StencilOp, StencilTest, TargetFormat,
@@ -47,6 +49,7 @@ pub use image::{ImageStoreSource, indirect::IndirectImageResult};
 pub use memory::{
     Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge, UploadRing,
 };
+pub use mip::MipStep;
 pub use records::robust::RobustProgram;
 pub use submit::{
     Fence, RetireWaitGuard, Stage, Status, StreamPermit, SubmittedHook, set_submitted_hook,
@@ -181,6 +184,8 @@ struct Render {
     /// `AS_COMMAND_FLUSH_PT` races that wedge `JS1` with `Soft-stop failed`).
     heap_fault_gate: std::sync::RwLock<()>,
     mesh_arena: std::sync::Mutex<Vec<MeshSlab>>,
+    mip_code: std::sync::Mutex<Option<(Buffer, [u32; g31_bifrost::mip::KERNEL_COUNT], usize)>>,
+    copy4_code: std::sync::Mutex<Option<Buffer>>,
     linear_scratch: std::sync::Mutex<Option<Buffer>>,
     linear_pool: std::sync::OnceLock<BatchPool>,
     view_cache: std::sync::Mutex<Vec<(ViewKey, Buffer)>>,
@@ -244,6 +249,8 @@ impl Device {
                         slot_gate: Default::default(),
                         heap_fault_gate: std::sync::RwLock::new(()),
                         mesh_arena: Default::default(),
+                        mip_code: Default::default(),
+                        copy4_code: Default::default(),
                         linear_scratch: Default::default(),
                         linear_pool: std::sync::OnceLock::new(),
                         view_cache: Default::default(),

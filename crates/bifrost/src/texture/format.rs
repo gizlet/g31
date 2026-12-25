@@ -134,6 +134,8 @@ pub enum Format {
     R8Snorm,
     Rg8Snorm,
     Rgba8Snorm,
+    Rgb565,
+    Rgba4444,
     Rgba8,
     Bgra8,
     Rgbx8,
@@ -169,6 +171,8 @@ impl Format {
             Self::R8Unorm | Self::R8Snorm => 1,
             Self::Rg8Unorm
             | Self::Rg8Snorm
+            | Self::Rgb565
+            | Self::Rgba4444
             | Self::R16Unorm
             | Self::R16Snorm
             | Self::R16Float
@@ -214,6 +218,8 @@ impl Format {
             Self::R8Snorm => (99, 16),
             Self::Rg8Snorm => (107, 16),
             Self::Rgba8Snorm => (123, 0),
+            Self::Rgb565 => (64, 20),
+            Self::Rgba4444 => (186, 12),
             Self::Rgba8 => (187, 0),
             Self::Bgra8 => (187, 4),
             Self::Rgbx8 => (187, 16),

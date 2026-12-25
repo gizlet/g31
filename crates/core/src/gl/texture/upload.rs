@@ -4,6 +4,11 @@
 use super::super::{framebuffer, legacy, vertex};
 use super::*;
 
+thread_local! {
+    static SMALL_TEX_SCRATCH: std::cell::RefCell<Vec<u8>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 pub(in crate::gl) struct Upload(Command);
 enum Command {
     Blocks(blocks::Patch, Pixels),
@@ -72,7 +77,15 @@ impl Upload {
                     .replace(image.clone());
                 let old_cached = tex.cached_sample.take();
                 let old_chain = tex.chain.take();
+                let old_spare = if *i == 0 {
+                    tex.dynamic_spare.take()
+                } else {
+                    None
+                };
                 drop(tex);
+                if let Some(old) = old_spare {
+                    retire_level(old);
+                }
                 if let Some(old) = old_level {
                     let large = match &old.source {
                         Source::Owned(p) | Source::Blocks(p) => p.bytes.len() > 65_536,
@@ -244,10 +257,6 @@ pub(super) unsafe extern "C" fn image(
             };
             if has_matching_owned {
                 let mut unpacked_non_null = false;
-                thread_local! {
-                    static SMALL_TEX_SCRATCH: std::cell::RefCell<Vec<u8>> =
-                        const { std::cell::RefCell::new(Vec::new()) };
-                }
                 let same_existing =
                     SMALL_TEX_SCRATCH.with_borrow_mut(|scratch| -> Result<bool> {
                         if scratch.len() < pixel_len {
@@ -312,8 +321,16 @@ pub(super) unsafe extern "C" fn image(
                     .replace(image);
                 let old_cached = tex.cached_sample.take();
                 let old_chain = tex.chain.take();
+                let old_spare = if level == 0 {
+                    tex.dynamic_spare.take()
+                } else {
+                    None
+                };
                 drop(tex);
                 if let Some(old) = old_level {
+                    retire_level(old);
+                }
+                if let Some(old) = old_spare {
                     retire_level(old);
                 }
                 if let Some((_, _, _, _, _, old)) = old_cached {
@@ -684,10 +701,143 @@ fn patch(
     }
     let channels = old.channels();
     if matches!(old.source, Source::Rendered(_)) {
-        // Pin the generation but release its name lock before capturing
-        // an unpack buffer or waiting on a GPU-produced region.
+        // Pin the generation (and an idle ping-pong spare if available) while
+        // releasing the texture lock before accessing client/PBO memory.
         let previous = old.clone();
+        let spare_candidate = if level == 0 && size == full {
+            tex.dynamic_spare.as_ref().and_then(|s| {
+                (s.size == full
+                    && s.internal == previous.internal
+                    && matches!(
+                        &s.source,
+                        Source::Rendered(sp)
+                            if !sp.buffer.is_afbc() && sp.buffer.is_image_idle()
+                    ))
+                .then(|| s.clone())
+            })
+        } else {
+            None
+        };
         drop(tex);
+        let prev_in_place = match &previous.source {
+            Source::Rendered(existing) => {
+                !existing.buffer.is_afbc()
+                    && existing.buffer.is_image_idle()
+                    && !vertex::handoff::has_live_reference(
+                        c,
+                        existing.buffer.mapping().reservation,
+                    )
+            }
+            _ => false,
+        };
+        let spare_ready = if !prev_in_place {
+            spare_candidate.filter(|s| {
+                matches!(
+                    &s.source,
+                    Source::Rendered(sp)
+                        if !vertex::handoff::has_live_reference(c, sp.buffer.mapping().reservation)
+                )
+            })
+        } else {
+            None
+        };
+        let target_plane = if prev_in_place {
+            match &previous.source {
+                Source::Rendered(p) => Some((p, false)),
+                _ => None,
+            }
+        } else if let Some(ref s) = spare_ready {
+            match &s.source {
+                Source::Rendered(p) => Some((p, true)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        // Zero-alloc direct upload into an idle in-place or ping-pong spare linear
+        // GPU plane: direct client-pointer copy for tight R8/RG8/RGBA8, and
+        // thread-local scratch unpack for RGB565/RGBA4/general formats.
+        if let Some((dst_plane, using_spare)) = target_plane
+            && !rows.half_float
+            && rows.integer.is_none()
+        {
+            let bpp = dst_plane.bpp();
+            let direct_tight = rows.pitch == rows.row_bytes
+                && ((rows.packed16.is_none()
+                    && ((bpp == 1 && rows.format == RED && rows.row_bytes == size[0] as usize)
+                        || (bpp == 2
+                            && dst_plane.format == framebuffer::RG8_FOURCC
+                            && rows.format == RG
+                            && rows.row_bytes == size[0] as usize * 2)
+                        || (bpp == 4
+                            && rows.format == RGBA
+                            && channels == 4
+                            && rows.row_bytes == size[0] as usize * 4)))
+                    || (bpp == 2
+                        && dst_plane.format == framebuffer::RGB565_FOURCC
+                        && rows.packed16 == Some(UNSIGNED_SHORT_5_6_5)
+                        && rows.row_bytes == size[0] as usize * 2)
+                    || (bpp == 2
+                        && dst_plane.format == framebuffer::RGBA4_FOURCC
+                        && rows.packed16 == Some(UNSIGNED_SHORT_4_4_4_4)
+                        && rows.row_bytes == size[0] as usize * 2));
+            let write_res = if direct_tight {
+                input.access(c, rows.span, |source| {
+                    if source.is_null() {
+                        return Err(INVALID_VALUE);
+                    }
+                    let total = rows.row_bytes * (size[1] as usize);
+                    // SAFETY: caller's unpacked byte span was validated by `rows`.
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(source.cast::<u8>().add(rows.start), total)
+                    };
+                    dst_plane.write_linear_rect(at, size, bytes)
+                })
+            } else if bpp == 4 && (size[0] as usize) * (size[1] as usize) * 4 <= 256 * 1024 {
+                let pixel_len = (size[0] as usize) * (size[1] as usize) * 4;
+                SMALL_TEX_SCRATCH.with_borrow_mut(|scratch| {
+                    if scratch.len() < pixel_len {
+                        scratch.resize(pixel_len, 0);
+                    }
+                    input.access(c, rows.span, |source| {
+                        if source.is_null() {
+                            return Err(INVALID_VALUE);
+                        }
+                        // SAFETY: caller's unpacked byte span was validated by `rows`.
+                        unsafe {
+                            rows.copy(
+                                source,
+                                size,
+                                &mut scratch[..pixel_len],
+                                [0; 2],
+                                size[0],
+                                channels,
+                            );
+                        }
+                        Ok(())
+                    })?;
+                    dst_plane.write_linear_rect(at, size, &scratch[..pixel_len])
+                })
+            } else {
+                Err(INVALID_OPERATION)
+            };
+            if write_res.is_ok() {
+                let mut tex = lock(&slot);
+                let cur_ok = tex
+                    .at(level as usize)
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &previous));
+                if cur_ok {
+                    if using_spare {
+                        let spare = spare_ready.unwrap();
+                        tex.dynamic_spare = Some(previous);
+                        *tex.at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)? = Some(spare);
+                        tex.cached_sample = None;
+                    }
+                    tex.chain = None;
+                    return Ok(());
+                }
+            }
+        }
         let mut data = Pixels::new(&budget, size)?;
         input.access(c, rows.span, |source| {
             if source.is_null() {
@@ -707,6 +857,31 @@ fn patch(
                     packed.push(px[0]);
                 }
                 p.write_linear_rect(at, size, &packed)
+            } else if bpp == 2
+                && p.format == framebuffer::RGB565_FOURCC
+                && data.bytes.len() == (size[0] as usize) * (size[1] as usize) * 4
+            {
+                let mut packed = Vec::with_capacity((size[0] as usize) * (size[1] as usize) * 2);
+                for px in data.bytes.as_chunks::<4>().0 {
+                    let r = ((u16::from(px[0]) * 31 + 127) / 255) & 0x1f;
+                    let g = ((u16::from(px[1]) * 63 + 127) / 255) & 0x3f;
+                    let b = ((u16::from(px[2]) * 31 + 127) / 255) & 0x1f;
+                    packed.extend_from_slice(&((r << 11) | (g << 5) | b).to_le_bytes());
+                }
+                p.write_linear_rect(at, size, &packed)
+            } else if bpp == 2
+                && p.format == framebuffer::RGBA4_FOURCC
+                && data.bytes.len() == (size[0] as usize) * (size[1] as usize) * 4
+            {
+                let mut packed = Vec::with_capacity((size[0] as usize) * (size[1] as usize) * 2);
+                for px in data.bytes.as_chunks::<4>().0 {
+                    let r = ((u16::from(px[0]) * 15 + 127) / 255) & 0xf;
+                    let g = ((u16::from(px[1]) * 15 + 127) / 255) & 0xf;
+                    let b = ((u16::from(px[2]) * 15 + 127) / 255) & 0xf;
+                    let a = ((u16::from(px[3]) * 15 + 127) / 255) & 0xf;
+                    packed.extend_from_slice(&((r << 12) | (g << 8) | (b << 4) | a).to_le_bytes());
+                }
+                p.write_linear_rect(at, size, &packed)
             } else if bpp == 2 && data.bytes.len() == (size[0] as usize) * (size[1] as usize) * 4 {
                 let mut packed = Vec::with_capacity((size[0] as usize) * (size[1] as usize) * 2);
                 for px in data.bytes.as_chunks::<4>().0 {
@@ -717,20 +892,26 @@ fn patch(
                 p.write_linear_rect(at, size, &data.bytes)
             }
         };
+        let live_ref = match &previous.source {
+            Source::Rendered(existing) => {
+                vertex::handoff::has_live_reference(c, existing.buffer.mapping().reservation)
+            }
+            _ => true,
+        };
         let mut tex = lock(&slot);
         let current = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
         if !Arc::ptr_eq(current, &previous) {
             return Err(INVALID_OPERATION);
         }
-        // The slot and our local pin are the only two references. No draw
-        // can capture a new one under the slot lock during this one write.
+        // In-place update when the linear BO is idle and no pending or detached
+        // pass references it (even if `cached_sample` / `sample_mru` holds an Arc).
         let can_in_place = match &previous.source {
             Source::Rendered(existing) => {
-                !existing.buffer.is_afbc() && existing.buffer.is_image_idle()
+                !existing.buffer.is_afbc() && existing.buffer.is_image_idle() && !live_ref
             }
             _ => false,
         };
-        if Arc::strong_count(&previous) == 2 && can_in_place {
+        if can_in_place {
             let Source::Rendered(existing) = &previous.source else {
                 unreachable!()
             };
@@ -739,8 +920,11 @@ fn patch(
             return Ok(());
         }
         drop(tex);
-        let replacement =
+        let mut replacement =
             Plane::texture_for_format(device, full, previous.internal, &budget, false)?;
+        if matches!(previous.internal, RGB | RGB8) {
+            replacement.format = u32::from_le_bytes(*b"XB24");
+        }
         if size != full {
             if word_type(previous.internal).is_some() {
                 image::seed_word(device, &previous, &replacement)?;
@@ -759,6 +943,10 @@ fn patch(
             previous.internal,
             Source::Rendered(replacement),
         )));
+        if level == 0 && size == full && tex.higher[0].is_none() {
+            tex.dynamic_spare = Some(previous);
+        }
+        tex.cached_sample = None;
         tex.chain = None;
         drop(tex);
         framebuffer::invalidate_completeness();
@@ -790,6 +978,81 @@ fn patch(
         }
         Ok(())
     })?;
+    tex.sub_updates = tex.sub_updates.saturating_add(1);
+    let promote_dynamic = tex.sub_updates >= 2
+        && level == 0
+        && size == full
+        && tex.higher[0].is_none()
+        && matches!(
+            tex.level.as_ref().map(|l| l.internal),
+            Some(R8 | RG8 | RGB565 | RGBA4 | RGBA | RGBA8)
+        )
+        && c.frames.device.is_some();
+    if promote_dynamic
+        && let Some(device) = c.frames.device.as_ref()
+        && let Some(lvl) = tex.level.clone()
+        && let Source::Owned(store) = &lvl.source
+        && let Ok(mut plane) =
+            Plane::texture_for_format(device, full, lvl.internal, &store.budget, false)
+    {
+        if matches!(lvl.internal, RGB | RGB8) {
+            plane.format = u32::from_le_bytes(*b"XB24");
+        }
+        let ok = if plane.bpp() == 1
+            && store.bytes.len() == (full[0] as usize) * (full[1] as usize) * 4
+        {
+            let mut packed = Vec::with_capacity((full[0] as usize) * (full[1] as usize));
+            for px in store.bytes.as_chunks::<4>().0 {
+                packed.push(px[0]);
+            }
+            plane.write_linear_rect([0, 0], full, &packed).is_ok()
+        } else if plane.bpp() == 2
+            && plane.format == framebuffer::RGB565_FOURCC
+            && store.bytes.len() == (full[0] as usize) * (full[1] as usize) * 4
+        {
+            let mut packed = Vec::with_capacity((full[0] as usize) * (full[1] as usize) * 2);
+            for px in store.bytes.as_chunks::<4>().0 {
+                let r = ((u16::from(px[0]) * 31 + 127) / 255) & 0x1f;
+                let g = ((u16::from(px[1]) * 63 + 127) / 255) & 0x3f;
+                let b = ((u16::from(px[2]) * 31 + 127) / 255) & 0x1f;
+                packed.extend_from_slice(&((r << 11) | (g << 5) | b).to_le_bytes());
+            }
+            plane.write_linear_rect([0, 0], full, &packed).is_ok()
+        } else if plane.bpp() == 2
+            && plane.format == framebuffer::RGBA4_FOURCC
+            && store.bytes.len() == (full[0] as usize) * (full[1] as usize) * 4
+        {
+            let mut packed = Vec::with_capacity((full[0] as usize) * (full[1] as usize) * 2);
+            for px in store.bytes.as_chunks::<4>().0 {
+                let r = ((u16::from(px[0]) * 15 + 127) / 255) & 0xf;
+                let g = ((u16::from(px[1]) * 15 + 127) / 255) & 0xf;
+                let b = ((u16::from(px[2]) * 15 + 127) / 255) & 0xf;
+                let a = ((u16::from(px[3]) * 15 + 127) / 255) & 0xf;
+                packed.extend_from_slice(&((r << 12) | (g << 8) | (b << 4) | a).to_le_bytes());
+            }
+            plane.write_linear_rect([0, 0], full, &packed).is_ok()
+        } else if plane.bpp() == 2
+            && store.bytes.len() == (full[0] as usize) * (full[1] as usize) * 4
+        {
+            let mut packed = Vec::with_capacity((full[0] as usize) * (full[1] as usize) * 2);
+            for px in store.bytes.as_chunks::<4>().0 {
+                packed.extend_from_slice(&px[..2]);
+            }
+            plane.write_linear_rect([0, 0], full, &packed).is_ok()
+        } else {
+            plane.write_linear_rect([0, 0], full, &store.bytes).is_ok()
+        };
+        if ok {
+            tex.plane_budget = Some(store.budget.clone());
+            tex.level = Some(Arc::new(Level::new(
+                full,
+                lvl.internal,
+                Source::Rendered(plane),
+            )));
+            tex.cached_sample = None;
+            bump_slot_mutation(Arc::as_ptr(&slot) as usize);
+        }
+    }
     tex.chain = None;
     Ok(())
 }

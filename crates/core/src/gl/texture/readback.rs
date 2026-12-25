@@ -169,18 +169,19 @@ pub(super) fn copy_plane(
     offset: u32,
     bgra: bool,
     opaque: bool,
-    mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
+    fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
 ) -> Result<Pixels> {
-    copy_plane_bpp(budget, size, stride, offset, 4, bgra, opaque, &mut fetch)
+    copy_plane_fourcc(budget, size, stride, offset, 4, 0, bgra, opaque, fetch)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn copy_plane_bpp(
+pub(super) fn copy_plane_fourcc(
     budget: &Arc<AtomicUsize>,
     size: [u32; 2],
     stride: u32,
     offset: u32,
     src_bpp: usize,
+    fourcc: u32,
     bgra: bool,
     opaque: bool,
     mut fetch: impl FnMut(u64, &mut [u8]) -> Result<()>,
@@ -222,6 +223,40 @@ pub(super) fn copy_plane_bpp(
             1 => {
                 for (&r, pixel) in raw.iter().zip(row.as_chunks_mut::<4>().0) {
                     *pixel = [r, 0, 0, 255];
+                }
+            }
+            2 if fourcc == super::super::framebuffer::RGB565_FOURCC => {
+                for (&p, pixel) in raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(row.as_chunks_mut::<4>().0)
+                {
+                    let v = u16::from_le_bytes(p);
+                    let r = ((v >> 11) & 0x1f) as u8;
+                    let g = ((v >> 5) & 0x3f) as u8;
+                    let b = (v & 0x1f) as u8;
+                    *pixel = [
+                        (r << 3) | (r >> 2),
+                        (g << 2) | (g >> 4),
+                        (b << 3) | (b >> 2),
+                        255,
+                    ];
+                }
+            }
+            2 if fourcc == super::super::framebuffer::RGBA4_FOURCC => {
+                for (&p, pixel) in raw
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(row.as_chunks_mut::<4>().0)
+                {
+                    let v = u16::from_le_bytes(p);
+                    let r = ((v >> 12) & 0xf) as u8;
+                    let g = ((v >> 8) & 0xf) as u8;
+                    let b = ((v >> 4) & 0xf) as u8;
+                    let a = (v & 0xf) as u8;
+                    *pixel = [r * 17, g * 17, b * 17, a * 17];
                 }
             }
             2 => {

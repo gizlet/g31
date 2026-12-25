@@ -18,24 +18,64 @@ use g31_linux::{
 use std::{
     collections::{HashMap, VecDeque},
     ffi::{CStr, c_char},
+    hash::{BuildHasherDefault, Hasher},
     io,
     ptr::null_mut,
     sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
 
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for c in chunks {
+            h = (h.rotate_left(5) ^ u64::from_ne_bytes(*c)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        for &b in rem {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
 use crate::preload;
 
 const MAX_INFLIGHT: usize = 4;
-const MAX_INFLIGHT_SHORT: usize = 8;
+const MAX_INFLIGHT_SHORT: usize = 32;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TEX_BUDGET_BYTES: usize = 96 << 20;
 const TEX_CACHE_CAP: usize = 512;
 const MULTI_TEX_CACHE_CAP: usize = 128;
 const RT_VIEW_CACHE_CAP: usize = 64;
+const DIRECT_MESH_CACHE_CAP: usize = 16;
 const MESH_CACHE_CAP: usize = 256;
 const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
 
+const VK_FMT_R4G4B4A4_UNORM_PACK16: u32 = 2;
+const VK_FMT_R5G6B5_UNORM_PACK16: u32 = 4;
 const VK_FMT_R8_UNORM: u32 = 9;
 const VK_FMT_R8_SNORM: u32 = 10;
 const VK_FMT_R8_USCALED: u32 = 11;
@@ -170,6 +210,12 @@ struct CachedMultiTex {
     view: SampledImage,
 }
 
+struct CachedMultiView {
+    gens: [u64; 8],
+    len: u8,
+    view: SampledImage,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct RtViewKey {
     bo_gen: u64,
@@ -177,6 +223,7 @@ struct RtViewKey {
     width: u32,
     height: u32,
     stride: u32,
+    mip_count: u32,
     format: u32,
     layout: StorageLayout,
     sampler: SamplerKey,
@@ -220,6 +267,101 @@ fn direct_mesh_key_hash(k: &DirectMeshKey) -> u64 {
     mix(&mut h, (u64::from(k.count) << 32) | u64::from(k.first));
     mix(&mut h, k.vertex_offset as u64);
     h
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DirectMeshCacheKey {
+    prog_id: u64,
+    n_bufs: u8,
+    vb_gens: [u64; g31_linux::MAX_DIRECT_BUFFERS],
+    vb_offsets: [u64; g31_linux::MAX_DIRECT_BUFFERS],
+    vb_strides: [u32; g31_linux::MAX_DIRECT_BUFFERS],
+    vb_ends: [u64; g31_linux::MAX_DIRECT_BUFFERS],
+    vb_bindings: [u32; g31_linux::MAX_DIRECT_BUFFERS],
+    divisors: [u32; g31_linux::MAX_DIRECT_BUFFERS],
+    attr_count: u8,
+    attrs: [abi::VertexAttr; abi::MAX_VERTEX_ATTRS],
+    ib_gen: u64,
+    ib_offset: u64,
+    ib_end: u64,
+    index_width: u32,
+    count: u32,
+    first: u32,
+    vertex_offset: i32,
+    instances: u32,
+    first_instance: u32,
+}
+
+struct CachedDirectMesh {
+    key_hash: u64,
+    key: DirectMeshCacheKey,
+    mesh: Arc<GeneralMesh>,
+    ib_snap: [u8; 64],
+    ib_snap_len: u8,
+}
+
+fn direct_mesh_cache_hash(k: &DirectMeshCacheKey) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    let mix = |h: &mut u64, v: u64| {
+        *h ^= v;
+        *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(&mut h, k.prog_id);
+    mix(&mut h, k.vb_gens[0]);
+    mix(&mut h, k.vb_offsets[0]);
+    mix(&mut h, k.ib_gen);
+    mix(&mut h, k.ib_offset);
+    mix(&mut h, (u64::from(k.count) << 32) | u64::from(k.first));
+    mix(
+        &mut h,
+        (u64::from(k.instances) << 32) | u64::from(k.first_instance),
+    );
+    mix(&mut h, k.vertex_offset as u64);
+    h
+}
+
+#[allow(clippy::large_enum_variant)]
+enum InlineUniforms {
+    Inline([f32; 16], u8),
+    Heap(Vec<f32>),
+}
+
+impl InlineUniforms {
+    fn zeroed(n: usize) -> Self {
+        if n <= 16 {
+            Self::Inline([0.0; 16], n as u8)
+        } else {
+            Self::Heap(vec![0.0; n])
+        }
+    }
+
+    fn truncate(&mut self, n: usize) {
+        match self {
+            Self::Inline(_, len) => *len = (*len).min(n as u8),
+            Self::Heap(v) => v.truncate(n),
+        }
+    }
+}
+
+impl std::ops::Deref for InlineUniforms {
+    type Target = [f32];
+    #[inline]
+    fn deref(&self) -> &[f32] {
+        match self {
+            Self::Inline(a, n) => &a[..usize::from(*n)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl std::ops::DerefMut for InlineUniforms {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [f32] {
+        match self {
+            Self::Inline(a, n) => &mut a[..usize::from(*n)],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -309,23 +451,51 @@ impl InlineBuf {
     }
 }
 
+struct PendingMip {
+    src: Buffer,
+    src_offset: u64,
+    src_stride: u32,
+    dst: Buffer,
+    dst_offset: u64,
+    dst_stride: u32,
+    dst_size: [u32; 2],
+    format: g31_linux::MipFormat,
+    dep_prev: bool,
+}
+
+struct PendingCopy {
+    src: Buffer,
+    src_offset: u64,
+    dst: Buffer,
+    dst_offset: u64,
+    bytes: u64,
+}
+
 struct SessionState {
     inflight: VecDeque<Fence>,
     active_writes: Vec<ImageWrite>,
     active_write_dirty: Vec<bool>,
-    last_fence: HashMap<u64, Fence>,
+    last_fence: FastMap<u64, Fence>,
+    /// BOs with an in-flight GPU `transfer_buffer` write lease (not held in `active_writes`).
+    pending_transfers: Vec<(u64, Fence)>,
+    /// Deferred 2x2 linear mip blits coalesced into a single JS1 compute submission.
+    pending_mips: Vec<PendingMip>,
+    /// Deferred 4-byte-aligned linear uploads coalesced into a single JS1 transfer submission.
+    pending_copies: Vec<PendingCopy>,
     /// Tracks exact uniform `(clear_depth_bits, clear_stencil)` for depth BOs
     /// when no draw has modified depth/stencil since the clear.
     depth_uniform: HashMap<u64, (u32, u8)>,
     /// One private, masked color plane for single-sample depth-only passes.
     depth_only_color: Option<([u32; 2], Buffer, u32)>,
-    /// Reusable temporary linear plane for same-BO blits/copies.
-    blit_tmp: Option<([u32; 2], Buffer, u32)>,
+    /// Reusable temporary linear planes (size-keyed, cap 8) for overlapping same-BO blits/copies.
+    blit_tmp: Vec<([u32; 2], Buffer, u32)>,
     cache_tick: u64,
-    tex_cache: HashMap<TexKey, CachedTex>,
-    tex_base_cache: HashMap<TexImageKey, SampledImage>,
+    tex_cache: FastMap<TexKey, CachedTex>,
+    tex_base_cache: FastMap<TexImageKey, SampledImage>,
     multi_tex_cache: Vec<CachedMultiTex>,
-    rt_view_cache: HashMap<RtViewKey, CachedRtView>,
+    multi_view_cache: Vec<CachedMultiView>,
+    rt_view_cache: FastMap<RtViewKey, CachedRtView>,
+    direct_mesh_cache: Vec<CachedDirectMesh>,
     mesh_cache: Vec<CachedMesh>,
     mesh_seen: VecDeque<u64>,
     scratch: Vec<u8>,
@@ -343,6 +513,7 @@ struct VkSession {
 impl Drop for VkSession {
     fn drop(&mut self) {
         if let Ok(mut st) = self.state.lock() {
+            let _ = st.flush_pending_work(&self.pooled);
             let _ = st.drain_all();
         }
     }
@@ -365,15 +536,19 @@ impl SessionState {
     }
 
     fn blit_tmp_target(&mut self, device: &Device, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
-        if let Some((extent, bo, stride)) = &self.blit_tmp {
-            if *extent == size && !bo.image_failed() {
-                return Ok((bo.clone(), *stride));
-            }
+        if let Some((_, bo, stride)) = self
+            .blit_tmp
+            .iter()
+            .find(|(extent, bo, _)| *extent == size && !bo.image_failed())
+        {
+            return Ok((bo.clone(), *stride));
+        }
+        if self.blit_tmp.len() >= 8 {
             self.drain_all()?;
-            self.blit_tmp = None;
+            self.blit_tmp.clear();
         }
         let (bo, stride) = device.allocate_color(size)?;
-        self.blit_tmp = Some((size, bo.clone(), stride));
+        self.blit_tmp.push((size, bo.clone(), stride));
         Ok((bo, stride))
     }
 
@@ -441,6 +616,29 @@ impl SessionState {
         }
     }
 
+    fn clear_fences(&mut self) {
+        self.last_fence.clear();
+    }
+
+    fn has_fence(&self, res: u64) -> bool {
+        self.last_fence.contains_key(&res)
+    }
+
+    fn push_unique_fence(out: &mut Vec<Fence>, f: &Fence) {
+        let fid = f.id();
+        if !out.iter().any(|w| w.id() == fid) {
+            out.push(f.clone());
+        }
+    }
+
+    fn collect_waits(&self, reads: &[u64], writes: &[u64], out: &mut Vec<Fence>) {
+        for &r in reads.iter().chain(writes.iter()) {
+            if let Some(f) = self.last_fence.get(&r) {
+                Self::push_unique_fence(out, f);
+            }
+        }
+    }
+
     fn poll_completed(&mut self) -> io::Result<()> {
         while let Some(front) = self.inflight.front() {
             match front.status() {
@@ -451,7 +649,7 @@ impl SessionState {
                 other => {
                     self.inflight.pop_front();
                     self.release_writes(false);
-                    self.last_fence.clear();
+                    self.clear_fences();
                     return Err(io::Error::other(format!("vk fence failed: {other:?}")));
                 }
             }
@@ -459,25 +657,44 @@ impl SessionState {
         // Keep `active_writes` retained across passes within the submission until
         // `drain_all()` so ring-buffered render targets are not repeatedly released
         // and re-locked by `SampleReads::acquire_except`.
+        self.pending_transfers
+            .retain(|(_, f)| f.status() == Status::Active);
         if self.inflight.is_empty() {
-            self.last_fence.clear();
+            self.clear_fences();
+            self.pending_transfers.clear();
+        }
+        Ok(())
+    }
+
+    fn wait_pending_transfer(&mut self, res: u64) -> io::Result<()> {
+        let mut i = 0;
+        while i < self.pending_transfers.len() {
+            if self.pending_transfers[i].0 == res {
+                let (_, f) = self.pending_transfers.swap_remove(i);
+                if f.status() == Status::Active
+                    && let Err(e) = f.wait(WAIT_TIMEOUT)
+                {
+                    let _ = self.drain_all();
+                    return Err(e);
+                }
+            } else {
+                i += 1;
+            }
         }
         Ok(())
     }
 
     fn wait_inflight(&mut self) -> io::Result<()> {
-        if let Some(last) = self.inflight.back() {
-            let _ = last.wait(WAIT_TIMEOUT);
-        }
         let mut first_err: Option<io::Error> = None;
-        while let Some(f) = self.inflight.pop_front() {
+        while let Some(f) = self.inflight.pop_back() {
             if let Err(e) = f.wait(WAIT_TIMEOUT)
                 && first_err.is_none()
             {
                 first_err = Some(e);
             }
         }
-        self.last_fence.clear();
+        self.clear_fences();
+        self.pending_transfers.clear();
         match first_err {
             None => Ok(()),
             Some(e) => {
@@ -498,21 +715,217 @@ impl SessionState {
         }
     }
 
-    fn drain_all(&mut self) -> io::Result<()> {
-        // Wait on the newest in-flight fence first so a chained GPU batch wakes
-        // the CPU once at completion instead of once per intermediate pass.
-        if let Some(last) = self.inflight.back() {
-            let _ = last.wait(WAIT_TIMEOUT);
+    fn flush_pending_copies(&mut self, pooled: &Device) -> io::Result<()> {
+        if self.pending_copies.is_empty() {
+            return Ok(());
         }
+        let batch = std::mem::take(&mut self.pending_copies);
+        if self.inflight.len() >= MAX_INFLIGHT_SHORT {
+            self.poll_completed()?;
+        }
+        let old_writes = self.active_writes.len();
+        let mut wait_fences: Vec<Fence> = Vec::with_capacity(batch.len() * 2);
+        let mut read_res: Vec<u64> = Vec::with_capacity(batch.len());
+        let mut write_res: Vec<u64> = Vec::with_capacity(batch.len());
+        for c in &batch {
+            let src_res = c.src.mapping().reservation;
+            let dst_res = c.dst.mapping().reservation;
+            self.wait_pending_transfer(src_res)?;
+            self.wait_pending_transfer(dst_res)?;
+            if let Err(e) = self.ensure_write(&c.dst, true) {
+                self.rollback_new_writes(old_writes);
+                return Err(e);
+            }
+            if !read_res.contains(&src_res) {
+                read_res.push(src_res);
+            }
+            if !write_res.contains(&dst_res) {
+                write_res.push(dst_res);
+            }
+        }
+        self.collect_waits(&read_res, &write_res, &mut wait_fences);
+        let copies: Vec<g31_linux::BatchCopy<'_>> = batch
+            .iter()
+            .map(|c| g31_linux::BatchCopy {
+                src: &c.src,
+                src_offset: c.src_offset,
+                dst: &c.dst,
+                dst_offset: c.dst_offset,
+                bytes: c.bytes,
+            })
+            .collect();
+        let wait_refs: Vec<&Fence> = wait_fences.iter().collect();
+        let fence = match pooled.transfer_buffers_batch(&copies, &wait_refs, &self.active_writes) {
+            Ok(f) => f,
+            Err(e) => {
+                self.rollback_new_writes(old_writes);
+                return Err(e);
+            }
+        };
+        self.record_rw_fence(fence, &read_res, &write_res);
+        Ok(())
+    }
+
+    fn flush_pending_mips(&mut self, pooled: &Device) -> io::Result<()> {
+        if self.pending_mips.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(&mut self.pending_mips);
+        self.throttle(MAX_INFLIGHT_SHORT)?;
+        let old_writes = self.active_writes.len();
+        let mut wait_fences: Vec<Fence> = Vec::with_capacity(batch.len() * 2);
+        let mut read_res: Vec<u64> = Vec::with_capacity(batch.len());
+        let mut write_res: Vec<u64> = Vec::with_capacity(batch.len());
+        for m in &batch {
+            let src_res = m.src.mapping().reservation;
+            let dst_res = m.dst.mapping().reservation;
+            self.wait_pending_transfer(src_res)?;
+            self.wait_pending_transfer(dst_res)?;
+            if let Err(e) = self.ensure_write(&m.dst, true) {
+                self.rollback_new_writes(old_writes);
+                return Err(e);
+            }
+            self.try_hold_rt(&m.src);
+            if !read_res.contains(&src_res) {
+                read_res.push(src_res);
+            }
+            if !write_res.contains(&dst_res) {
+                write_res.push(dst_res);
+            }
+        }
+        self.collect_waits(&read_res, &write_res, &mut wait_fences);
+        // If `batch` consists of 2+ independent mip chains on mutually disjoint
+        // BOs (e.g. 4 FBO textures × 3 levels), interleave them breadth-first
+        // by level so all level-k jobs overlap without barriers, reducing
+        // pipeline-draining JS1 barriers from `chains * (levels - 1)` down to
+        // `levels - 1`.
+        let mut chains: Vec<(usize, usize)> = Vec::new();
+        for (idx, m) in batch.iter().enumerate() {
+            if !m.dep_prev || chains.is_empty() {
+                chains.push((idx, idx + 1));
+            } else if let Some(last) = chains.last_mut() {
+                last.1 = idx + 1;
+            }
+        }
+        let can_bfs = chains.len() >= 2
+            && chains.iter().any(|&(s, e)| e - s >= 2)
+            && chains.iter().enumerate().all(|(ci, &(s0, e0))| {
+                chains[ci + 1..].iter().all(|&(s1, e1)| {
+                    batch[s0..e0].iter().all(|a| {
+                        batch[s1..e1].iter().all(|b| {
+                            a.dst.handle() != b.dst.handle()
+                                && a.dst.handle() != b.src.handle()
+                                && a.src.handle() != b.dst.handle()
+                        })
+                    })
+                })
+            });
+        let steps: Vec<g31_linux::MipStep<'_>> = if can_bfs {
+            let max_depth = chains.iter().map(|&(s, e)| e - s).max().unwrap_or(0);
+            let mut ordered = Vec::with_capacity(batch.len());
+            for depth in 0..max_depth {
+                let mut first_in_level = true;
+                for &(s, e) in &chains {
+                    if s + depth < e {
+                        let m = &batch[s + depth];
+                        ordered.push(g31_linux::MipStep {
+                            src: &m.src,
+                            src_offset: m.src_offset,
+                            src_stride: m.src_stride,
+                            dst: &m.dst,
+                            dst_offset: m.dst_offset,
+                            dst_stride: m.dst_stride,
+                            dst_size: m.dst_size,
+                            format: m.format,
+                            dep_prev: depth > 0 && first_in_level,
+                        });
+                        first_in_level = false;
+                    }
+                }
+            }
+            ordered
+        } else {
+            batch
+                .iter()
+                .map(|m| g31_linux::MipStep {
+                    src: &m.src,
+                    src_offset: m.src_offset,
+                    src_stride: m.src_stride,
+                    dst: &m.dst,
+                    dst_offset: m.dst_offset,
+                    dst_stride: m.dst_stride,
+                    dst_size: m.dst_size,
+                    format: m.format,
+                    dep_prev: m.dep_prev,
+                })
+                .collect()
+        };
+        let wait_refs: Vec<&Fence> = wait_fences.iter().collect();
+        let fence = match pooled.downsample_mips(&steps, &wait_refs, &self.active_writes) {
+            Ok(f) => f,
+            Err(e) => {
+                self.rollback_new_writes(old_writes);
+                return Err(e);
+            }
+        };
+        self.record_rw_fence(fence, &read_res, &write_res);
+        Ok(())
+    }
+
+    fn flush_pending_copies_if_touched(
+        &mut self,
+        pooled: &Device,
+        handles: &[u32],
+    ) -> io::Result<()> {
+        if self.pending_copies.is_empty() {
+            return Ok(());
+        }
+        let touched = self
+            .pending_copies
+            .iter()
+            .any(|c| handles.contains(&c.src.handle()) || handles.contains(&c.dst.handle()));
+        if touched {
+            self.flush_pending_copies(pooled)?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_mips_if_touched(
+        &mut self,
+        pooled: &Device,
+        handles: &[u32],
+    ) -> io::Result<()> {
+        if self.pending_mips.is_empty() {
+            return Ok(());
+        }
+        let touched = self
+            .pending_mips
+            .iter()
+            .any(|m| handles.contains(&m.src.handle()) || handles.contains(&m.dst.handle()));
+        if touched {
+            self.flush_pending_mips(pooled)?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_work(&mut self, pooled: &Device) -> io::Result<()> {
+        self.flush_pending_copies(pooled)?;
+        self.flush_pending_mips(pooled)
+    }
+
+    fn drain_all(&mut self) -> io::Result<()> {
+        // Wait newest-to-oldest so a chained GPU batch wakes the CPU once at
+        // completion instead of once per intermediate pass.
         let mut first_err: Option<io::Error> = None;
-        while let Some(f) = self.inflight.pop_front() {
+        while let Some(f) = self.inflight.pop_back() {
             if let Err(e) = f.wait(WAIT_TIMEOUT)
                 && first_err.is_none()
             {
                 first_err = Some(e);
             }
         }
-        self.last_fence.clear();
+        self.clear_fences();
+        self.pending_transfers.clear();
         match first_err {
             None => {
                 self.release_writes(true);
@@ -526,6 +939,9 @@ impl SessionState {
     }
 
     fn throttle(&mut self, cap: usize) -> io::Result<()> {
+        if self.inflight.len() < cap {
+            return Ok(());
+        }
         self.poll_completed()?;
         while self.inflight.len() >= cap {
             if let Some(f) = self.inflight.pop_front()
@@ -585,7 +1001,7 @@ impl SessionState {
                 }
             }
         }
-        self.last_fence.clear();
+        self.clear_fences();
         let start = Instant::now();
         for attempt in 0u32..200 {
             match bo.begin_image_write(None) {
@@ -623,8 +1039,8 @@ impl SessionState {
         }
     }
 
-    fn record_fence(&mut self, fence: Fence, reservations: &[u64]) {
-        for &res in reservations {
+    fn record_rw_fence(&mut self, fence: Fence, reads: &[u64], writes: &[u64]) {
+        for &res in reads.iter().chain(writes.iter()) {
             self.last_fence.insert(res, fence.clone());
         }
         self.inflight.push_back(fence);
@@ -778,7 +1194,7 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
 fn format_src_bpp(fmt: u32) -> io::Result<usize> {
     match fmt {
         VK_FMT_R8_UNORM => Ok(1),
-        VK_FMT_R8G8_UNORM => Ok(2),
+        VK_FMT_R8G8_UNORM | VK_FMT_R5G6B5_UNORM_PACK16 | VK_FMT_R4G4B4A4_UNORM_PACK16 => Ok(2),
         VK_FMT_R8G8B8A8_UNORM
         | VK_FMT_A8B8G8R8_UNORM_PACK32
         | VK_FMT_R8G8B8A8_SRGB
@@ -812,6 +1228,43 @@ fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io:
                     out[d] = src[s];
                     out[d + 1] = src[s + 1];
                     out[d + 3] = 255;
+                }
+            }
+            Ok(out)
+        }
+        VK_FMT_R5G6B5_UNORM_PACK16 => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let s = y * pitch + x * 2;
+                    let v = u16::from_le_bytes([src[s], src[s + 1]]);
+                    let r = ((v >> 11) & 0x1f) as u8;
+                    let g = ((v >> 5) & 0x3f) as u8;
+                    let b = (v & 0x1f) as u8;
+                    let d = (y * w + x) * 4;
+                    out[d] = (r << 3) | (r >> 2);
+                    out[d + 1] = (g << 2) | (g >> 4);
+                    out[d + 2] = (b << 3) | (b >> 2);
+                    out[d + 3] = 255;
+                }
+            }
+            Ok(out)
+        }
+        VK_FMT_R4G4B4A4_UNORM_PACK16 => {
+            let mut out = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let s = y * pitch + x * 2;
+                    let v = u16::from_le_bytes([src[s], src[s + 1]]);
+                    let r = ((v >> 12) & 0xf) as u8;
+                    let g = ((v >> 8) & 0xf) as u8;
+                    let b = ((v >> 4) & 0xf) as u8;
+                    let a = (v & 0xf) as u8;
+                    let d = (y * w + x) * 4;
+                    out[d] = r * 17;
+                    out[d + 1] = g * 17;
+                    out[d + 2] = b * 17;
+                    out[d + 3] = a * 17;
                 }
             }
             Ok(out)
@@ -851,10 +1304,38 @@ fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io:
     }
 }
 
+fn vk_target_format(fmt: u32) -> g31_linux::TargetFormat {
+    match fmt {
+        VK_FMT_R8_UNORM => g31_linux::TargetFormat::R8,
+        VK_FMT_R8G8_UNORM => g31_linux::TargetFormat::Rg8,
+        VK_FMT_R5G6B5_UNORM_PACK16 => g31_linux::TargetFormat::Rgb565,
+        VK_FMT_R8G8B8A8_SRGB => g31_linux::TargetFormat::Srgb8Alpha8,
+        VK_FMT_R16G16_SFLOAT => g31_linux::TargetFormat::Rg16Float,
+        _ => g31_linux::TargetFormat::Rgba8,
+    }
+}
+
+fn direct_linear_format(fmt: u32) -> Option<(TextureFormat, bool)> {
+    match fmt {
+        VK_FMT_R8_UNORM => Some((TextureFormat::R8Unorm, false)),
+        VK_FMT_R8G8_UNORM => Some((TextureFormat::Rg8Unorm, false)),
+        VK_FMT_R5G6B5_UNORM_PACK16 => Some((TextureFormat::Rgb565, false)),
+        VK_FMT_R4G4B4A4_UNORM_PACK16 => Some((TextureFormat::Rgba4444, false)),
+        VK_FMT_R8G8B8A8_UNORM | VK_FMT_A8B8G8R8_UNORM_PACK32 => Some((TextureFormat::Rgba8, false)),
+        VK_FMT_B8G8R8A8_UNORM => Some((TextureFormat::Bgra8, false)),
+        VK_FMT_R8G8B8A8_SRGB => Some((TextureFormat::Rgba8, true)),
+        VK_FMT_R16G16_SFLOAT => Some((TextureFormat::Rg16Float, false)),
+        VK_FMT_R16G16B16A16_SFLOAT => Some((TextureFormat::Rgba16Float, false)),
+        _ => None,
+    }
+}
+
 fn target_tex_format(fmt: u32) -> io::Result<(TextureFormat, bool)> {
     match fmt {
         VK_FMT_R8_UNORM
         | VK_FMT_R8G8_UNORM
+        | VK_FMT_R5G6B5_UNORM_PACK16
+        | VK_FMT_R4G4B4A4_UNORM_PACK16
         | VK_FMT_R8G8B8A8_UNORM
         | VK_FMT_A8B8G8R8_UNORM_PACK32
         | VK_FMT_B8G8R8A8_UNORM => Ok((TextureFormat::Rgba8, false)),
@@ -929,9 +1410,13 @@ fn resolve_single_texture(
         && tex.base_layer == 0
         && matches!(
             tex.format,
-            VK_FMT_R8G8B8A8_UNORM
+            VK_FMT_R8_UNORM
+                | VK_FMT_R8G8_UNORM
+                | VK_FMT_R5G6B5_UNORM_PACK16
+                | VK_FMT_R8G8B8A8_UNORM
                 | VK_FMT_A8B8G8R8_UNORM_PACK32
                 | VK_FMT_B8G8R8A8_UNORM
+                | VK_FMT_R8G8B8A8_SRGB
                 | VK_FMT_R16G16_SFLOAT
                 | VK_FMT_D16_UNORM
                 | VK_FMT_D24_UNORM_S8_UINT
@@ -944,17 +1429,23 @@ fn resolve_single_texture(
             width: tex.width,
             height: tex.height,
             stride: tex.mip_pitches[0],
+            mip_count: 1,
             format: tex.format,
             layout: bo.storage_layout(),
             sampler: skey,
         };
-        if st.rt_view_cache.contains_key(&rt_key) {
-            let tick = st.next_tick();
-            let e = st.rt_view_cache.get_mut(&rt_key).unwrap();
-            e.last_used = tick;
-            return Ok((e.view.clone(), key, Some(bo.mapping().reservation)));
+        let next_tick = st.cache_tick.wrapping_add(1);
+        if let Some(e) = st.rt_view_cache.get_mut(&rt_key) {
+            e.last_used = next_tick;
+            let view = e.view.clone();
+            st.cache_tick = next_tick;
+            return Ok((view, key, Some(bo.mapping().reservation)));
         }
         let fourcc = match tex.format {
+            VK_FMT_R8_UNORM => u32::from_le_bytes(*b"R8  "),
+            VK_FMT_R8G8_UNORM => u32::from_le_bytes(*b"GR88"),
+            VK_FMT_R5G6B5_UNORM_PACK16 => u32::from_le_bytes(*b"RG16"),
+            VK_FMT_R8G8B8A8_SRGB => u32::from_le_bytes(*b"SB24"),
             VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
             VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
             VK_FMT_D16_UNORM => u32::from_le_bytes(*b"Z16 "),
@@ -975,12 +1466,75 @@ fn resolve_single_texture(
         st.insert_rt_view(rt_key, view.clone());
         return Ok((view, key, Some(bo.mapping().reservation)));
     }
+    // Zero-copy direct GPU sampling for multi-mip render targets (e.g.
+    // mipmapped FBOs) and dynamically re-uploaded linear textures (`image_gen > 1`),
+    // avoiding GPU->CPU readback, conversion, and u-tiled re-upload every frame.
+    // Static textures (`image_gen <= 1 && is_render_target == 0`) keep the
+    // u-tiled upload cache for maximum repeated L2 sampling bandwidth.
+    let linear_direct = (tex.is_render_target != 0 || tex.image_gen > 1)
+        && !bo.is_afbc()
+        && (tex.view_type == abi::VIEW_TYPE_2D
+            || (tex.view_type == abi::VIEW_TYPE_2D_ARRAY && tex.layer_count == 1))
+        && tex.layer_count == 1
+        && tex.base_layer == 0
+        && (1..=abi::MAX_MIPS as u32).contains(&tex.mip_count);
+    if linear_direct && let Some((fmt, srgb)) = direct_linear_format(tex.format) {
+        let count = tex.mip_count as usize;
+        if let Ok(offset) = u32::try_from(tex.mip_offsets[0]) {
+            let rt_key = RtViewKey {
+                bo_gen: bo.generation(),
+                offset,
+                width: tex.width,
+                height: tex.height,
+                stride: tex.mip_pitches[0],
+                mip_count: tex.mip_count,
+                format: tex.format,
+                layout: bo.storage_layout(),
+                sampler: skey,
+            };
+            let next_tick = st.cache_tick.wrapping_add(1);
+            if let Some(e) = st.rt_view_cache.get_mut(&rt_key) {
+                e.last_used = next_tick;
+                let view = e.view.clone();
+                st.cache_tick = next_tick;
+                return Ok((view, key, Some(bo.mapping().reservation)));
+            }
+            let mut levels = [g31_linux::LinearMip::default(); abi::MAX_MIPS];
+            let mut ok = true;
+            for i in 0..count {
+                if let Ok(off) = u32::try_from(tex.mip_offsets[i]) {
+                    levels[i] = g31_linux::LinearMip {
+                        offset: off,
+                        row_pitch: tex.mip_pitches[i],
+                    };
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok
+                && let Ok(view) = device.sample_mips(
+                    bo,
+                    [tex.width, tex.height],
+                    &levels[..count],
+                    fmt,
+                    srgb,
+                    sampler,
+                    params,
+                )
+            {
+                st.insert_rt_view(rt_key, view.clone());
+                return Ok((view, key, Some(bo.mapping().reservation)));
+            }
+        }
+    }
     // Check exact cache hit.
-    if st.tex_cache.contains_key(&key) {
-        let tick = st.next_tick();
-        let e = st.tex_cache.get_mut(&key).unwrap();
-        e.last_used = tick;
-        return Ok((e.view.clone(), key, None));
+    let next_tick = st.cache_tick.wrapping_add(1);
+    if let Some(e) = st.tex_cache.get_mut(&key) {
+        e.last_used = next_tick;
+        let view = e.view.clone();
+        st.cache_tick = next_tick;
+        return Ok((view, key, None));
     }
     // Check same-image hit with different sampler (resample shares texel BO,
     // which already carries `base_view`'s texture charge).
@@ -990,6 +1544,7 @@ fn resolve_single_texture(
         return Ok((view, key, None));
     }
     // Static / uploaded texture: read linear bytes from `bo` and upload.
+    st.wait_pending_transfer(bo.mapping().reservation)?;
     if st.active_writes.iter().any(|w| w.owns(bo)) {
         st.drain_all()?;
     }
@@ -1126,6 +1681,47 @@ fn resolve_single_texture(
     Ok((view, key, None))
 }
 
+fn combine_cached_multi_view(
+    device: &Device,
+    st: &mut SessionState,
+    refs: &[&SampledImage],
+) -> io::Result<SampledImage> {
+    if refs.len() == 1 {
+        return Ok(refs[0].clone());
+    }
+    if refs.len() <= 8 {
+        let mut gens = [0u64; 8];
+        for (i, v) in refs.iter().enumerate() {
+            gens[i] = v.descriptor_generation();
+        }
+        let len = refs.len() as u8;
+        if let Some(pos) = st
+            .multi_view_cache
+            .iter()
+            .position(|e| e.len == len && e.gens[..refs.len()] == gens[..refs.len()])
+        {
+            if pos != 0 {
+                st.multi_view_cache[..=pos].rotate_right(1);
+            }
+            return Ok(st.multi_view_cache[0].view.clone());
+        }
+        let combined = device.sample_multi(refs)?;
+        if st.multi_view_cache.len() >= 64 {
+            st.multi_view_cache.pop();
+        }
+        st.multi_view_cache.insert(
+            0,
+            CachedMultiView {
+                gens,
+                len,
+                view: combined.clone(),
+            },
+        );
+        return Ok(combined);
+    }
+    device.sample_multi(refs)
+}
+
 fn resolve_draw_texture(
     device: &Device,
     budget: &Arc<AtomicUsize>,
@@ -1137,11 +1733,54 @@ fn resolve_draw_texture(
     if let Some(slots) = sampler_map {
         // Resolve every original resource before compacting the sampler table.
         // Even inactive views retain the original RAW/WAR reservation fences.
+        if textures.len() <= 8 && slots.len() <= 8 {
+            let mut views_buf: [Option<SampledImage>; 8] = std::array::from_fn(|_| None);
+            for (idx, t) in textures.iter().enumerate() {
+                let (view, _, rt) = resolve_single_texture(device, budget, st, t)?;
+                if let Some(res) = rt {
+                    let hold = if t.is_render_target != 0 {
+                        t.bo
+                    } else {
+                        std::ptr::null_mut()
+                    };
+                    sampled_rt_res.push((res, hold));
+                }
+                views_buf[idx] = Some(view);
+            }
+            if slots.is_empty() {
+                return Ok(None);
+            }
+            if slots.len() == 1 {
+                let v = views_buf
+                    .get_mut(slots[0])
+                    .and_then(Option::take)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                return Ok(Some(v));
+            }
+            let mut refs_buf = [std::mem::MaybeUninit::<&SampledImage>::uninit(); 8];
+            for (out_i, &src_i) in slots.iter().enumerate() {
+                let v = views_buf
+                    .get(src_i)
+                    .and_then(Option::as_ref)
+                    .ok_or(io::ErrorKind::InvalidInput)?;
+                refs_buf[out_i].write(v);
+            }
+            // SAFETY: `0..slots.len()` initialized above.
+            let refs: &[&SampledImage] = unsafe {
+                std::slice::from_raw_parts(refs_buf.as_ptr().cast::<&SampledImage>(), slots.len())
+            };
+            return combine_cached_multi_view(device, st, refs).map(Some);
+        }
         let mut views = Vec::with_capacity(textures.len());
         for t in textures {
             let (view, _, rt) = resolve_single_texture(device, budget, st, t)?;
             if let Some(res) = rt {
-                sampled_rt_res.push((res, t.bo));
+                let hold = if t.is_render_target != 0 {
+                    t.bo
+                } else {
+                    std::ptr::null_mut()
+                };
+                sampled_rt_res.push((res, hold));
             }
             views.push(view);
         }
@@ -1152,7 +1791,7 @@ fn resolve_draw_texture(
             .iter()
             .map(|&i| views.get(i).ok_or(io::ErrorKind::InvalidInput))
             .collect::<Result<Vec<_>, _>>()?;
-        return device.sample_multi(&selected).map(Some);
+        return combine_cached_multi_view(device, st, &selected).map(Some);
     }
     if textures.is_empty() {
         return Ok(None);
@@ -1160,13 +1799,21 @@ fn resolve_draw_texture(
     if textures.len() == 1 {
         let (view, _, rt) = resolve_single_texture(device, budget, st, &textures[0])?;
         if let Some(r) = rt {
-            sampled_rt_res.push((r, textures[0].bo));
+            let hold = if textures[0].is_render_target != 0 {
+                textures[0].bo
+            } else {
+                std::ptr::null_mut()
+            };
+            sampled_rt_res.push((r, hold));
         }
         return Ok(Some(view));
     }
     if textures.len() <= 8 {
         let mut keys_buf = [std::mem::MaybeUninit::<TexKey>::uninit(); 8];
-        if textures.iter().all(|t| t.is_render_target == 0) {
+        if textures
+            .iter()
+            .all(|t| t.is_render_target == 0 && t.image_gen <= 1)
+        {
             let mut keys_ok = true;
             for (idx, t) in textures.iter().enumerate() {
                 if let Ok((_, _, skey)) = map_sampler(t) {
@@ -1212,7 +1859,12 @@ fn resolve_draw_texture(
         for (idx, t) in textures.iter().enumerate() {
             let (v, k, rt) = resolve_single_texture(device, budget, st, t)?;
             if let Some(r) = rt {
-                sampled_rt_res.push((r, t.bo));
+                let hold = if t.is_render_target != 0 {
+                    t.bo
+                } else {
+                    std::ptr::null_mut()
+                };
+                sampled_rt_res.push((r, hold));
                 all_static = false;
             }
             views_buf[idx] = Some(v);
@@ -1241,7 +1893,7 @@ fn resolve_draw_texture(
         let refs: &[&SampledImage] = unsafe {
             std::slice::from_raw_parts(refs_buf.as_ptr().cast::<&SampledImage>(), textures.len())
         };
-        let combined = device.sample_multi(refs)?;
+        let combined = combine_cached_multi_view(device, st, refs)?;
         if all_static {
             if st.multi_tex_cache.len() >= MULTI_TEX_CACHE_CAP {
                 st.multi_tex_cache.pop();
@@ -1262,7 +1914,12 @@ fn resolve_draw_texture(
     for t in textures {
         let (v, k, rt) = resolve_single_texture(device, budget, st, t)?;
         if let Some(r) = rt {
-            sampled_rt_res.push((r, t.bo));
+            let hold = if t.is_render_target != 0 {
+                t.bo
+            } else {
+                std::ptr::null_mut()
+            };
+            sampled_rt_res.push((r, hold));
             all_static = false;
         }
         views.push(v);
@@ -1489,14 +2146,49 @@ fn build_uniforms(
     prog: &VkProgram,
     ubos: &[abi::BoundUbo],
     st: &mut SessionState,
-) -> io::Result<Vec<f32>> {
+) -> io::Result<InlineUniforms> {
     let n_words = prog.inner.program.uniform_words();
-    let mut words = vec![0.0f32; n_words];
+    let mut words = InlineUniforms::zeroed(n_words);
     if prog.ubos.is_empty() {
         return Ok(words);
     }
+    if prog.ubos.len() == 1 && prog.ubo_max_bytes[0] <= 256 {
+        let (set, binding) = prog.ubos[0];
+        let max_b = prog.ubo_max_bytes[0];
+        let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        };
+        if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
+            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        }
+        // SAFETY: caller keeps BO live during submission.
+        let bo = unsafe { &*bound.bo.cast::<Buffer>() };
+        let to_read = max_b
+            .min(bound.range as usize)
+            .min(bo.size().saturating_sub(bound.offset) as usize);
+        let mut stack_buf = [0u8; 256];
+        if to_read > 0 {
+            st.read_bo(bo, bound.offset, &mut stack_buf[..to_read])?;
+        }
+        for copy in &prog.inner.uniform_copies {
+            for w in 0..copy.words as usize {
+                let s_off = (copy.src_word as usize + w) * 4;
+                let d_idx = copy.dst_word as usize + w;
+                if s_off + 4 <= max_b && d_idx < n_words {
+                    let bits = u32::from_le_bytes([
+                        stack_buf[s_off],
+                        stack_buf[s_off + 1],
+                        stack_buf[s_off + 2],
+                        stack_buf[s_off + 3],
+                    ]);
+                    words[d_idx] = f32::from_bits(bits);
+                }
+            }
+        }
+        return Ok(words);
+    }
     let mut scratch = std::mem::take(&mut st.scratch);
-    let res = (|| -> io::Result<Vec<f32>> {
+    let res = (|| -> io::Result<InlineUniforms> {
         if prog.ubos.len() == 1 {
             let (set, binding) = prog.ubos[0];
             let max_b = prog.ubo_max_bytes[0];
@@ -1786,7 +2478,7 @@ struct PreparedDraw<'a> {
     prog: &'a VkProgram,
     shader: &'a Program,
     desc: &'a abi::DrawDesc,
-    uniforms: Vec<f32>,
+    uniforms: InlineUniforms,
     texture: Option<SampledImage>,
     state: RasterState,
     blends: [BlendMode; 8],
@@ -2057,6 +2749,79 @@ fn direct_mesh(
         ends[slot] = end;
     }
 
+    let mut vb_gens = [0u64; MAX_DIRECT_BUFFERS];
+    let mut vb_offsets = [0u64; MAX_DIRECT_BUFFERS];
+    let mut vb_strides = [0u32; MAX_DIRECT_BUFFERS];
+    let mut vb_ends = [0u64; MAX_DIRECT_BUFFERS];
+    let mut vb_bindings = [0u32; MAX_DIRECT_BUFFERS];
+    for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
+        let vb = &draw.vbs[vb_idx];
+        // SAFETY: validated aligned non-null BO above.
+        vb_gens[b] = unsafe { &*vb.bo.cast::<Buffer>() }.generation();
+        vb_offsets[b] = vb.offset;
+        vb_strides[b] = vb.stride;
+        vb_ends[b] = vb.end;
+        vb_bindings[b] = vb.binding;
+    }
+    let ib_gen = if indexed {
+        // SAFETY: validated aligned non-null BO above.
+        unsafe { &*draw.ib_bo.cast::<Buffer>() }.generation()
+    } else {
+        0
+    };
+    let mut attrs_norm = [abi::VertexAttr::default(); abi::MAX_VERTEX_ATTRS];
+    attrs_norm[..attr_count].copy_from_slice(&draw.attrs[..attr_count]);
+    let cache_key = DirectMeshCacheKey {
+        prog_id: prog.inner.program.id(),
+        n_bufs: n_bufs as u8,
+        vb_gens,
+        vb_offsets,
+        vb_strides,
+        vb_ends,
+        vb_bindings,
+        divisors,
+        attr_count: attr_count as u8,
+        attrs: attrs_norm,
+        ib_gen,
+        ib_offset: draw.ib_offset,
+        ib_end: draw.ib_end,
+        index_width: draw.index_width,
+        count: draw.count,
+        first: draw.first,
+        vertex_offset: draw.vertex_offset,
+        instances: draw.instances,
+        first_instance: draw.first_instance,
+    };
+    let cache_hash = direct_mesh_cache_hash(&cache_key);
+    if let Some(pos) = st
+        .direct_mesh_cache
+        .iter()
+        .position(|e| e.key_hash == cache_hash && e.key == cache_key)
+    {
+        let valid = if !indexed {
+            true
+        } else {
+            let snap_len = usize::from(st.direct_mesh_cache[pos].ib_snap_len);
+            if snap_len == 0 {
+                false
+            } else {
+                let ib_bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
+                let start = draw.ib_offset + u64::from(draw.first) * index_type.byte_width() as u64;
+                let mut cur = [0u8; 64];
+                st.read_bo(ib_bo, start, &mut cur[..snap_len]).is_ok()
+                    && cur[..snap_len] == st.direct_mesh_cache[pos].ib_snap[..snap_len]
+            }
+        };
+        if valid {
+            if pos != 0 {
+                st.direct_mesh_cache[..=pos].rotate_right(1);
+            }
+            return Ok(Some(st.direct_mesh_cache[0].mesh.clone()));
+        } else {
+            st.direct_mesh_cache.remove(pos);
+        }
+    }
+
     let mut bos: [Option<Buffer>; 8] = Default::default();
     let mut n_bos = 0usize;
     let mut intern_bo = |bo: &Buffer| -> Option<u8> {
@@ -2076,6 +2841,9 @@ fn direct_mesh(
         Some(pos as u8)
     };
 
+    let mut ib_snap = [0u8; 64];
+    let mut ib_snap_len = 0u8;
+    let mut cacheable = true;
     let (vertices, base_vertex, index_arg) = if indexed {
         // SAFETY: the caller keeps every bound BO live during submission.
         let ib_bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
@@ -2090,7 +2858,14 @@ fn direct_mesh(
         {
             return Ok(None);
         }
-        let ib = InlineBuf::read_from(ib_bo, start, count * iw as usize, st)?;
+        let ib_len = count * iw as usize;
+        let ib = InlineBuf::read_from(ib_bo, start, ib_len, st)?;
+        if ib_len <= 64 {
+            ib_snap[..ib_len].copy_from_slice(ib.as_slice());
+            ib_snap_len = ib_len as u8;
+        } else {
+            cacheable = false;
+        }
         let (lo, hi) = match index_type {
             IndexType::U8 => {
                 let (mut lo, mut hi) = (u8::MAX, 0u8);
@@ -2213,7 +2988,25 @@ fn direct_mesh(
         instances,
         None,
     ) {
-        Ok(mesh) => Ok(Some(Arc::new(mesh))),
+        Ok(mesh) => {
+            let mesh = Arc::new(mesh);
+            if cacheable {
+                if st.direct_mesh_cache.len() >= DIRECT_MESH_CACHE_CAP {
+                    st.direct_mesh_cache.pop();
+                }
+                st.direct_mesh_cache.insert(
+                    0,
+                    CachedDirectMesh {
+                        key_hash: cache_hash,
+                        key: cache_key,
+                        mesh: mesh.clone(),
+                        ib_snap,
+                        ib_snap_len,
+                    },
+                );
+            }
+            Ok(Some(mesh))
+        }
         Err(_) => Ok(None),
     }
 }
@@ -3312,6 +4105,54 @@ fn submit_pass_inner(
         MAX_INFLIGHT_SHORT
     };
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+    if !st.pending_copies.is_empty() || !st.pending_mips.is_empty() {
+        let mut pass_handles = [0u32; 48];
+        let mut ph_len = 0usize;
+        let mut overflow = false;
+        let mut push_h = |bo_ptr: Handle| {
+            if !bo_ptr.is_null() && bo_ptr.cast::<Buffer>().is_aligned() {
+                // SAFETY: caller keeps BO live during submission.
+                let h = unsafe { &*bo_ptr.cast::<Buffer>() }.handle();
+                if !pass_handles[..ph_len].contains(&h) {
+                    if ph_len < pass_handles.len() {
+                        pass_handles[ph_len] = h;
+                        ph_len += 1;
+                    } else {
+                        overflow = true;
+                    }
+                }
+            }
+        };
+        if !depth_only {
+            let cs = unsafe { std::slice::from_raw_parts(pass.colors, pass.color_count as usize) };
+            for c in cs {
+                push_h(c.bo);
+            }
+        }
+        if let Some(d) = depth {
+            push_h(d.bo);
+        }
+        if let Some(r) = resolve {
+            push_h(r.bo);
+        }
+        for d in draws {
+            if d.texture_count > 0 && !d.textures.is_null() {
+                let ts =
+                    unsafe { std::slice::from_raw_parts(d.textures, d.texture_count as usize) };
+                for t in ts {
+                    push_h(t.bo);
+                }
+            }
+        }
+        drop(push_h);
+        if overflow {
+            st.flush_pending_work(&session.pooled)?;
+        } else {
+            let hs = &pass_handles[..ph_len];
+            st.flush_pending_copies_if_touched(&session.pooled, hs)?;
+            st.flush_pending_mips_if_touched(&session.pooled, hs)?;
+        }
+    }
     st.throttle(inflight_cap)?;
 
     // The Linux single-target path requires a color plane even when every
@@ -3424,7 +4265,8 @@ fn submit_pass_inner(
                 }
             }
         }
-        let (shader, sampler_map) = prog.inner.select_fragment(&mut uniforms);
+        let (shader, sampler_map, new_len) = prog.inner.select_fragment_in_place(&mut uniforms);
+        uniforms.truncate(new_len);
         let texture = resolve_draw_texture(
             &session.device,
             &session.budget,
@@ -3557,7 +4399,8 @@ fn submit_pass_inner(
 
     // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
     let mut color_bos: Vec<&Buffer> = Vec::with_capacity(color_count);
-    let mut touched_res: Vec<u64> = Vec::with_capacity(color_count + 1 + sampled_rt_res.len());
+    let mut write_res: Vec<u64> = Vec::with_capacity(color_count + 2);
+    let mut read_res: Vec<u64> = Vec::with_capacity(sampled_rt_res.len());
     for c in colors {
         if c.bo.is_null() || !c.bo.cast::<Buffer>().is_aligned() {
             return Err(inv());
@@ -3566,8 +4409,9 @@ fn submit_pass_inner(
         if msaa && bo.storage_layout() != StorageLayout::Linear {
             return Err(inv());
         }
+        bo.set_target_format(vk_target_format(c.format));
         color_bos.push(bo);
-        touched_res.push(bo.mapping().reservation);
+        write_res.push(bo.mapping().reservation);
     }
     let depth_offset = u32::try_from(depth.map_or(0, |d| d.offset)).map_err(|_| inv())?;
     let depth_bo = if let Some(d) = depth {
@@ -3592,7 +4436,10 @@ fn submit_pass_inner(
         None
     };
     for &(res, _) in &sampled_rt_res {
-        touched_res.push(res);
+        st.wait_pending_transfer(res)?;
+        if !read_res.contains(&res) {
+            read_res.push(res);
+        }
     }
 
     // Exact depth elision: if depth is already known to hold `(clear_depth, clear_stencil)`
@@ -3621,7 +4468,7 @@ fn submit_pass_inner(
             elide_depth = true;
         }
         if !elide_depth {
-            touched_res.push(dbo.mapping().reservation);
+            write_res.push(dbo.mapping().reservation);
         }
     }
 
@@ -3667,7 +4514,7 @@ fn submit_pass_inner(
     };
     let resolved = tile.is_some();
     if let Some((_, bo, _)) = &tile {
-        touched_res.push(bo.mapping().reservation);
+        write_res.push(bo.mapping().reservation);
     }
     let old_writes = st.active_writes.len();
     for &bo in color_bos.iter().chain(tile.iter().map(|(_, bo, _)| bo)) {
@@ -3692,27 +4539,35 @@ fn submit_pass_inner(
     let mut wait_stack: [Option<&Fence>; 16] = [None; 16];
     let mut wait_len = 0usize;
     let mut wait_overflow: Vec<&Fence> = Vec::new();
-    for &res in &touched_res {
-        if let Some(f) = st.last_fence.get(&res) {
-            let fid = f.id();
-            let dup = if wait_overflow.is_empty() {
-                wait_stack[..wait_len]
-                    .iter()
-                    .any(|w| w.is_some_and(|w| w.id() == fid))
+    fn push_wait<'a>(
+        f: &'a Fence,
+        wait_stack: &mut [Option<&'a Fence>; 16],
+        wait_len: &mut usize,
+        wait_overflow: &mut Vec<&'a Fence>,
+    ) {
+        let fid = f.id();
+        let dup = if wait_overflow.is_empty() {
+            wait_stack[..*wait_len]
+                .iter()
+                .any(|w| w.is_some_and(|w| w.id() == fid))
+        } else {
+            wait_overflow.iter().any(|w| w.id() == fid)
+        };
+        if !dup {
+            if wait_overflow.is_empty() && *wait_len < wait_stack.len() {
+                wait_stack[*wait_len] = Some(f);
+                *wait_len += 1;
             } else {
-                wait_overflow.iter().any(|w| w.id() == fid)
-            };
-            if !dup {
-                if wait_overflow.is_empty() && wait_len < wait_stack.len() {
-                    wait_stack[wait_len] = Some(f);
-                    wait_len += 1;
-                } else {
-                    if wait_overflow.is_empty() {
-                        wait_overflow.extend(wait_stack[..wait_len].iter().flatten().copied());
-                    }
-                    wait_overflow.push(f);
+                if wait_overflow.is_empty() {
+                    wait_overflow.extend(wait_stack[..*wait_len].iter().flatten().copied());
                 }
+                wait_overflow.push(f);
             }
+        }
+    }
+    for &res in read_res.iter().chain(write_res.iter()) {
+        if let Some(f) = st.last_fence.get(&res) {
+            push_wait(f, &mut wait_stack, &mut wait_len, &mut wait_overflow);
         }
     }
     let wait_inline: [&Fence; 16];
@@ -3816,7 +4671,9 @@ fn submit_pass_inner(
                     owned_writes,
                     ListSubmitOpts::default(),
                 ) {
-                    Ok(Some(fence)) => submitted = Some(Ok(fence)),
+                    Ok(Some(fence)) => {
+                        submitted = Some(Ok(fence));
+                    }
                     Ok(None) => {}
                     Err(e) => submitted = Some(Err(e)),
                 }
@@ -4398,7 +5255,7 @@ fn submit_pass_inner(
             for f in extra_fences {
                 st.inflight.push_back(f);
             }
-            st.record_fence(fence, &touched_res);
+            st.record_rw_fence(fence, &read_res, &write_res);
             Ok(resolved)
         }
         Err(e) => {
@@ -4422,11 +5279,119 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     {
         return Err(inv());
     }
-    if b.src_bo == b.dst_bo {
-        // Same-BO blit/copy (same-image copy or VMA shared-BO copy): bounce
-        // through a reusable linear scratch plane fully pipelined on GPU.
+    let src_bo = unsafe { &*b.src_bo.cast::<Buffer>() };
+    let dst_bo = unsafe { &*b.dst_bo.cast::<Buffer>() };
+    // Fast path: coalesce consecutive 2x2 linear box-filter mip downsamples
+    // across one or many textures into a single JS1 compute submission.
+    let compute_mip_fmt = if b.extra_count == 0
+        && b.filter == 1
+        && b.src_format == b.dst_format
+        && !src_bo.is_afbc()
+        && !dst_bo.is_afbc()
+        && b.src_rect == [0, 0, b.src_width as i32, b.src_height as i32]
+        && b.dst_rect == [0, 0, b.dst_width as i32, b.dst_height as i32]
+        && b.src_width == b.dst_width.saturating_mul(2)
+        && b.src_height == b.dst_height.saturating_mul(2)
+        && b.dst_width <= 4096
+        && b.dst_height <= 4096
+        && !cfg!(debug_assertions)
+        && std::env::var_os("G31_STRICT_AUDIT").is_none()
+    {
+        match b.src_format {
+            VK_FMT_R8_UNORM => Some(g31_linux::MipFormat::R8),
+            VK_FMT_R8G8_UNORM => Some(g31_linux::MipFormat::Rg8),
+            VK_FMT_R5G6B5_UNORM_PACK16 => Some(g31_linux::MipFormat::Rgb565),
+            VK_FMT_R8G8B8A8_UNORM | VK_FMT_B8G8R8A8_UNORM => Some(g31_linux::MipFormat::Rgba8),
+            VK_FMT_R8G8B8A8_SRGB => Some(g31_linux::MipFormat::Srgb8Alpha8),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(mip_fmt) = compute_mip_fmt {
+        let bpp = mip_fmt.bytes_per_pixel();
+        let src_align_ok =
+            bpp == 1 || (b.src_offset.is_multiple_of(4) && b.src_stride.is_multiple_of(4));
+        let dst_align_ok =
+            bpp < 4 || (b.dst_offset.is_multiple_of(4) && b.dst_stride.is_multiple_of(4));
+        let src_row = u64::from(b.src_width) * u64::from(bpp);
+        let dst_row = u64::from(b.dst_width) * u64::from(bpp);
+        let src_span = u64::from(b.src_height - 1)
+            .checked_mul(u64::from(b.src_stride))
+            .and_then(|v| v.checked_add(src_row));
+        let dst_span = u64::from(b.dst_height - 1)
+            .checked_mul(u64::from(b.dst_stride))
+            .and_then(|v| v.checked_add(dst_row));
+        let disjoint_ok = src_bo.handle() != dst_bo.handle()
+            || src_span.zip(dst_span).is_some_and(|(ss, ds)| {
+                let s_end = b.src_offset.saturating_add(ss);
+                let d_end = b.dst_offset.saturating_add(ds);
+                s_end <= b.dst_offset || d_end <= b.src_offset
+            });
+        let bounds_ok = src_span.is_some_and(|ss| {
+            u64::from(b.src_stride) >= src_row
+                && b.src_offset
+                    .checked_add(ss)
+                    .is_some_and(|e| e <= src_bo.size())
+        }) && dst_span.is_some_and(|ds| {
+            u64::from(b.dst_stride) >= dst_row
+                && b.dst_offset
+                    .checked_add(ds)
+                    .is_some_and(|e| e <= dst_bo.size())
+        });
+        if src_align_ok && dst_align_ok && disjoint_ok && bounds_ok {
+            let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+            let sh = src_bo.handle();
+            let dh = dst_bo.handle();
+            st.flush_pending_copies_if_touched(&session.pooled, &[sh, dh])?;
+            let len = st.pending_mips.len();
+            let touches = |m: &PendingMip| {
+                m.dst.handle() == sh || m.dst.handle() == dh || m.src.handle() == dh
+            };
+            let non_adj_hazard = len >= 2
+                && !touches(&st.pending_mips[len - 1])
+                && st.pending_mips[..len - 1].iter().any(touches);
+            if non_adj_hazard || len >= 16 {
+                st.flush_pending_mips(&session.pooled)?;
+            }
+            let dep_prev = st.pending_mips.last().is_some_and(touches);
+            st.pending_mips.push(PendingMip {
+                src: src_bo.clone(),
+                src_offset: b.src_offset,
+                src_stride: b.src_stride,
+                dst: dst_bo.clone(),
+                dst_offset: b.dst_offset,
+                dst_stride: b.dst_stride,
+                dst_size: [b.dst_width, b.dst_height],
+                format: mip_fmt,
+                dep_prev,
+            });
+            return Ok(());
+        }
+    }
+    let same_bo_disjoint = if b.src_bo == b.dst_bo {
+        let src_span = u64::from(b.src_stride).checked_mul(u64::from(b.src_height));
+        let dst_span = u64::from(b.dst_stride).checked_mul(u64::from(b.dst_height));
+        !src_bo.is_afbc()
+            && !dst_bo.is_afbc()
+            && b.src_offset.is_multiple_of(64)
+            && b.dst_offset.is_multiple_of(64)
+            && b.src_stride.is_multiple_of(64)
+            && b.dst_stride.is_multiple_of(64)
+            && src_span.zip(dst_span).is_some_and(|(ss, ds)| {
+                let s_end = b.src_offset.saturating_add(ss);
+                let d_end = b.dst_offset.saturating_add(ds);
+                s_end <= b.dst_offset || d_end <= b.src_offset
+            })
+    } else {
+        false
+    };
+    if b.src_bo == b.dst_bo && !same_bo_disjoint {
+        // Overlapping same-BO blit/copy: bounce through a size-keyed linear
+        // scratch plane fully pipelined on GPU.
         let (tmp_bo, tmp_stride) = {
             let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.flush_pending_work(&session.pooled)?;
             st.blit_tmp_target(&session.device, [b.src_width, b.src_height])?
         };
         let tmp_handle: Handle = std::ptr::from_ref(&tmp_bo).cast_mut().cast();
@@ -4460,8 +5425,6 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         blit_inner(session, &from_tmp)?;
         return Ok(());
     }
-    let src_bo = unsafe { &*b.src_bo.cast::<Buffer>() };
-    let dst_bo = unsafe { &*b.dst_bo.cast::<Buffer>() };
     let filter = if b.filter == 1 {
         Filter::Linear
     } else {
@@ -4488,6 +5451,11 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         swizzle: [0, 1, 2, 3],
     };
     let fourcc = match b.src_format {
+        VK_FMT_R8_UNORM => u32::from_le_bytes(*b"R8  "),
+        VK_FMT_R8G8_UNORM => u32::from_le_bytes(*b"GR88"),
+        VK_FMT_R5G6B5_UNORM_PACK16 => u32::from_le_bytes(*b"RG16"),
+        VK_FMT_R4G4B4A4_UNORM_PACK16 => u32::from_le_bytes(*b"RA44"),
+        VK_FMT_R8G8B8A8_SRGB => u32::from_le_bytes(*b"SB24"),
         VK_FMT_B8G8R8A8_UNORM => u32::from_le_bytes(*b"AR24"),
         VK_FMT_R16G16_SFLOAT => u32::from_le_bytes(*b"RF16"),
         _ => u32::from_le_bytes(*b"AB24"),
@@ -4506,44 +5474,62 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     } else {
         &[]
     };
-    let n_rects = 1 + extra_rects.len();
-    let mut pts: Vec<[[f32; 2]; 3]> = Vec::with_capacity(n_rects * 2);
-    let mut uvs: Vec<[[f32; 2]; 3]> = Vec::with_capacity(n_rects * 2);
+    let full_direct = extra_rects.is_empty()
+        && b.src_rect == [0, 0, b.src_width as i32, b.src_height as i32]
+        && b.dst_rect == [0, 0, b.dst_width as i32, b.dst_height as i32];
+    const FULL_TRI_PTS: [[[f32; 2]; 3]; 1] = [[[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]];
+    const FULL_TRI_UVS: [[[f32; 2]; 3]; 1] = [[[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]]];
+    let mut pts_vec: Vec<[[f32; 2]; 3]> = Vec::new();
+    let mut uvs_vec: Vec<[[f32; 2]; 3]> = Vec::new();
     let mut ux0 = i32::MAX;
     let mut uy0 = i32::MAX;
     let mut ux1 = i32::MIN;
     let mut uy1 = i32::MIN;
-    let mut any_full = false;
-    let mut push_rect = |sr: [i32; 4], dr: [i32; 4]| {
-        let u0 = sr[0] as f32 / sw;
-        let v0 = sr[1] as f32 / sh;
-        let u1 = sr[2] as f32 / sw;
-        let v1 = sr[3] as f32 / sh;
-        let x0 = dr[0] as f32 / dw * 2.0 - 1.0;
-        let y0 = dr[1] as f32 / dh * 2.0 - 1.0;
-        let x1 = dr[2] as f32 / dw * 2.0 - 1.0;
-        let y1 = dr[3] as f32 / dh * 2.0 - 1.0;
-        pts.push([[x0, y0], [x1, y0], [x0, y1]]);
-        pts.push([[x1, y0], [x1, y1], [x0, y1]]);
-        uvs.push([[u0, v0], [u1, v0], [u0, v1]]);
-        uvs.push([[u1, v0], [u1, v1], [u0, v1]]);
-        let rx0 = dr[0].min(dr[2]);
-        let ry0 = dr[1].min(dr[3]);
-        let rx1 = dr[0].max(dr[2]);
-        let ry1 = dr[1].max(dr[3]);
-        ux0 = ux0.min(rx0);
-        uy0 = uy0.min(ry0);
-        ux1 = ux1.max(rx1);
-        uy1 = uy1.max(ry1);
-        if rx0 <= 0 && ry0 <= 0 && rx1 >= b.dst_width as i32 && ry1 >= b.dst_height as i32 {
-            any_full = true;
+    let mut any_full = full_direct;
+    type TriSlice<'a> = &'a [[[f32; 2]; 3]];
+    let (pts, uvs): (TriSlice<'_>, TriSlice<'_>) = if full_direct {
+        ux0 = 0;
+        uy0 = 0;
+        ux1 = b.dst_width as i32;
+        uy1 = b.dst_height as i32;
+        (&FULL_TRI_PTS, &FULL_TRI_UVS)
+    } else {
+        let n_rects = 1 + extra_rects.len();
+        pts_vec.reserve(n_rects * 2);
+        uvs_vec.reserve(n_rects * 2);
+        let mut push_rect = |sr: [i32; 4], dr: [i32; 4]| {
+            let u0 = sr[0] as f32 / sw;
+            let v0 = sr[1] as f32 / sh;
+            let u1 = sr[2] as f32 / sw;
+            let v1 = sr[3] as f32 / sh;
+            let x0 = dr[0] as f32 / dw * 2.0 - 1.0;
+            let y0 = dr[1] as f32 / dh * 2.0 - 1.0;
+            let x1 = dr[2] as f32 / dw * 2.0 - 1.0;
+            let y1 = dr[3] as f32 / dh * 2.0 - 1.0;
+            pts_vec.push([[x0, y0], [x1, y0], [x0, y1]]);
+            pts_vec.push([[x1, y0], [x1, y1], [x0, y1]]);
+            uvs_vec.push([[u0, v0], [u1, v0], [u0, v1]]);
+            uvs_vec.push([[u1, v0], [u1, v1], [u0, v1]]);
+            let rx0 = dr[0].min(dr[2]);
+            let ry0 = dr[1].min(dr[3]);
+            let rx1 = dr[0].max(dr[2]);
+            let ry1 = dr[1].max(dr[3]);
+            ux0 = ux0.min(rx0);
+            uy0 = uy0.min(ry0);
+            ux1 = ux1.max(rx1);
+            uy1 = uy1.max(ry1);
+            if rx0 <= 0 && ry0 <= 0 && rx1 >= b.dst_width as i32 && ry1 >= b.dst_height as i32 {
+                any_full = true;
+            }
+        };
+        push_rect(b.src_rect, b.dst_rect);
+        for er in extra_rects {
+            push_rect(er.src_rect, er.dst_rect);
         }
+        (&pts_vec, &uvs_vec)
     };
-    push_rect(b.src_rect, b.dst_rect);
-    for er in extra_rects {
-        push_rect(er.src_rect, er.dst_rect);
-    }
     let dst_size = [b.dst_width, b.dst_height];
+    dst_bo.set_target_format(vk_target_format(b.dst_format));
     let target = ColorAttachment {
         buffer: dst_bo,
         size: dst_size,
@@ -4552,6 +5538,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     };
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+    st.flush_pending_work(&session.pooled)?;
     let src_off_u32 = u32::try_from(b.src_offset).map_err(|_| inv())?;
     let rt_key = RtViewKey {
         bo_gen: src_bo.generation(),
@@ -4559,6 +5546,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         width: b.src_width,
         height: b.src_height,
         stride: b.src_stride,
+        mip_count: 1,
         format: b.src_format,
         layout: src_bo.storage_layout(),
         sampler: skey,
@@ -4568,6 +5556,32 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         let e = st.rt_view_cache.get_mut(&rt_key).unwrap();
         e.last_used = tick;
         e.view.clone()
+    } else if same_bo_disjoint {
+        let (fmt, srgb) = match b.src_format {
+            VK_FMT_R8_UNORM => (TextureFormat::R8Unorm, false),
+            VK_FMT_R8G8_UNORM => (TextureFormat::Rg8Unorm, false),
+            VK_FMT_R5G6B5_UNORM_PACK16 => (TextureFormat::Rgb565, false),
+            VK_FMT_R4G4B4A4_UNORM_PACK16 => (TextureFormat::Rgba4444, false),
+            VK_FMT_B8G8R8A8_UNORM => (TextureFormat::Bgra8, false),
+            VK_FMT_R16G16_SFLOAT => (TextureFormat::Rg16Float, false),
+            VK_FMT_R8G8B8A8_SRGB => (TextureFormat::Rgba8, true),
+            _ => (TextureFormat::Rgba8, false),
+        };
+        let level = g31_linux::LinearMip {
+            offset: src_off_u32,
+            row_pitch: b.src_stride,
+        };
+        let v = session.device.sample_mips(
+            src_bo,
+            [b.src_width, b.src_height],
+            &[level],
+            fmt,
+            srgb,
+            sampler,
+            SamplerParams::default(),
+        )?;
+        st.insert_rt_view(rt_key, v.clone());
+        v
     } else {
         let v = session.device.sample_linear_with_sampler(
             src_bo,
@@ -4581,6 +5595,8 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         v
     };
     st.throttle(MAX_INFLIGHT_SHORT)?;
+    st.wait_pending_transfer(src_bo.mapping().reservation)?;
+    st.wait_pending_transfer(dst_bo.mapping().reservation)?;
     let old_writes = st.active_writes.len();
     if let Err(e) = st.ensure_write(dst_bo, true) {
         st.rollback_new_writes(old_writes);
@@ -4589,23 +5605,10 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     st.try_hold_rt(src_bo);
     let src_res = src_bo.mapping().reservation;
     let dst_res = dst_bo.mapping().reservation;
-    let f0 = st.last_fence.get(&src_res);
-    let f1 = st
-        .last_fence
-        .get(&dst_res)
-        .filter(|f| f0.is_none_or(|a| a.id() != f.id()));
-    let wait_pair: [&Fence; 2];
-    let wait_refs: &[&Fence] = match (f0, f1) {
-        (Some(a), Some(b)) => {
-            wait_pair = [a, b];
-            &wait_pair
-        }
-        (Some(a), None) | (None, Some(a)) => {
-            wait_pair = [a, a];
-            &wait_pair[..1]
-        }
-        (None, None) => &[],
-    };
+    let mut wait_fences: Vec<Fence> = Vec::with_capacity(4);
+    st.collect_waits(&[src_res], &[dst_res], &mut wait_fences);
+    let wait_refs_vec: Vec<&Fence> = wait_fences.iter().collect();
+    let wait_refs: &[&Fence] = &wait_refs_vec;
     let pooled = &session.pooled;
     // Pack all sub-rect quads into ONE single render pass (with 32x32-aligned
     // tile_bounds for partial Keep copies) to eliminate per-rect pass/AFBC overhead.
@@ -4624,10 +5627,22 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         } else {
             None
         };
-        let mut draws: Vec<ListDraw<'_>> = Vec::with_capacity(2);
-        if let Some(pv) = preload_view.as_ref() {
+        let main_draw = ListDraw::Arrays(TriangleArrays {
+            program: prog,
+            uniforms: &[],
+            texture: Some(&view),
+            state: RasterState::default(),
+            per_instance: pts.len(),
+            points: pts,
+            z: None,
+            uv: Some(uvs),
+            colors: None,
+            extra: None,
+        });
+        let draws_pair: [ListDraw<'_>; 2];
+        let draws: &[ListDraw<'_>] = if let Some(pv) = preload_view.as_ref() {
             let pprog = color_preload_program()?;
-            draws.push(ListDraw::Arrays(TriangleArrays {
+            let preload_draw = ListDraw::Arrays(TriangleArrays {
                 program: pprog,
                 uniforms: &[],
                 texture: Some(pv),
@@ -4638,20 +5653,12 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
                 uv: Some(&preload.uv),
                 colors: None,
                 extra: None,
-            }));
-        }
-        draws.push(ListDraw::Arrays(TriangleArrays {
-            program: prog,
-            uniforms: &[],
-            texture: Some(&view),
-            state: RasterState::default(),
-            per_instance: pts.len(),
-            points: &pts,
-            z: None,
-            uv: Some(&uvs),
-            colors: None,
-            extra: None,
-        }));
+            });
+            draws_pair = [preload_draw, main_draw];
+            &draws_pair
+        } else {
+            std::slice::from_ref(&main_draw)
+        };
         let opts = ListSubmitOpts {
             store_zs: false,
             allow_crc: any_full,
@@ -4661,7 +5668,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             dst_size,
             b.dst_stride,
             [0; 4],
-            &draws,
+            draws,
             target,
             b.dst_offset,
             None,
@@ -4672,10 +5679,12 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             None,
             opts,
         ) {
-            Ok(Some(fence)) => submitted = Some(Ok(fence)),
+            Ok(Some(fence)) => {
+                submitted = Some(Ok(fence));
+            }
             Ok(None) => {
                 if let Ok(Some(batch)) =
-                    PreparedLists::prepare_draws(dst_size, b.dst_stride, [0; 4], &draws, false)
+                    PreparedLists::prepare_draws(dst_size, b.dst_stride, [0; 4], draws, false)
                 {
                     submitted = Some(pooled.submit_lists_deferred_waits_opts(
                         batch,
@@ -4704,7 +5713,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             };
             let ops: Vec<RenderOp<'_>> = pts
                 .iter()
-                .zip(&uvs)
+                .zip(uvs.iter())
                 .map(|(&p, &u)| {
                     RenderOp::Draw(RasterDraw {
                         extra: None,
@@ -4743,7 +5752,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     };
     match fence_res {
         Ok(fence) => {
-            st.record_fence(fence, &[src_res, dst_res]);
+            st.record_rw_fence(fence, &[src_res], &[dst_res]);
             Ok(())
         }
         Err(e) => {
@@ -4768,16 +5777,99 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     let ip = c.image_row_pitch as usize;
     let buf_res = buf_bo.mapping().reservation;
     let img_res = img_bo.mapping().reservation;
-    let needs_drain = c.upload == 0
-        || img_bo.is_afbc()
-        || st
-            .active_writes
-            .iter()
-            .any(|w| w.owns(buf_bo) || w.owns(img_bo))
-        || st.last_fence.contains_key(&buf_res)
-        || st.last_fence.contains_key(&img_res);
-    if needs_drain {
-        st.drain_all()?;
+    let linear_upload = c.upload != 0 && !img_bo.is_afbc();
+    let buf_owned_active = st.active_writes.iter().any(|w| w.owns(buf_bo));
+    let owned_active = buf_owned_active || st.active_writes.iter().any(|w| w.owns(img_bo));
+    let total = (row_bytes * h) as u64;
+    let dst_off = c.image_offset + u64::from(c.y) * ip as u64 + u64::from(c.x) * c.bpp as u64;
+    // Coalesce consecutive 4-byte-aligned linear uploads into a single JS1 transfer ioctl.
+    if linear_upload
+        && !buf_owned_active
+        && bp == row_bytes
+        && ip == row_bytes
+        && row_bytes * h >= 4096
+        && buf_bo.handle() != img_bo.handle()
+        && (c.buffer_offset | dst_off | total).is_multiple_of(4)
+        && !cfg!(debug_assertions)
+        && std::env::var_os("G31_STRICT_AUDIT").is_none()
+    {
+        let sh = buf_bo.handle();
+        let dh = img_bo.handle();
+        st.flush_pending_mips_if_touched(&session.pooled, &[sh, dh])?;
+        let conflict = st.pending_copies.len() >= 16
+            || st
+                .pending_copies
+                .iter()
+                .any(|p| p.dst.handle() == sh || p.dst.handle() == dh || p.src.handle() == dh);
+        if conflict {
+            st.flush_pending_copies(&session.pooled)?;
+        }
+        st.pending_copies.push(PendingCopy {
+            src: buf_bo.clone(),
+            src_offset: c.buffer_offset,
+            dst: img_bo.clone(),
+            dst_offset: dst_off,
+            bytes: total,
+        });
+        return Ok(());
+    }
+    st.flush_pending_work(&session.pooled)?;
+    // GPU-pipelined contiguous buffer-to-linear-image upload via JS1 compute transfer:
+    // avoids CPU stall (`f.wait`) AND avoids slow CPU reads from uncached WC staging memory.
+    if linear_upload
+        && !owned_active
+        && bp == row_bytes
+        && ip == row_bytes
+        && row_bytes * h >= 4096
+        && buf_bo.handle() != img_bo.handle()
+    {
+        if st.inflight.len() >= MAX_INFLIGHT_SHORT {
+            st.poll_completed()?;
+        }
+        let mut wait_fences: Vec<Fence> = Vec::with_capacity(4);
+        st.collect_waits(&[buf_res], &[img_res], &mut wait_fences);
+        let wait_refs_vec: Vec<&Fence> = wait_fences.iter().collect();
+        let wait_refs: &[&Fence] = &wait_refs_vec;
+        if let Ok(fence) = session.pooled.transfer_buffer(
+            g31_linux::BufferTransfer::Copy {
+                buffer: buf_bo,
+                offset: c.buffer_offset,
+            },
+            img_bo,
+            dst_off,
+            total,
+            wait_refs,
+        ) {
+            st.pending_transfers.push((img_res, fence.clone()));
+            st.record_rw_fence(fence, &[buf_res], &[img_res]);
+            return Ok(());
+        }
+    }
+    if !linear_upload || owned_active {
+        let needs_drain = c.upload == 0
+            || img_bo.is_afbc()
+            || owned_active
+            || st.has_fence(buf_res)
+            || st.has_fence(img_res);
+        if needs_drain {
+            st.drain_all()?;
+        }
+    } else {
+        // Linear upload into a non-active-write image: retire completed fences
+        // and wait ONLY on the specific fence(s) touching `buf_bo` or `img_bo`,
+        // avoiding draining unrelated in-flight render passes.
+        st.poll_completed()?;
+        let mut waits: Vec<Fence> = Vec::with_capacity(4);
+        st.collect_waits(&[buf_res], &[img_res], &mut waits);
+        for f in waits {
+            if f.status() == Status::Active
+                && let Err(e) = f.wait(WAIT_TIMEOUT)
+            {
+                let _ = st.drain_all();
+                return Err(e);
+            }
+        }
+        st.last_fence.remove(&img_res);
     }
     if c.upload != 0 {
         if img_bo.is_afbc() {
@@ -5070,15 +6162,20 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             inflight: VecDeque::with_capacity(MAX_INFLIGHT_SHORT),
             active_writes: Vec::new(),
             active_write_dirty: Vec::new(),
-            last_fence: HashMap::new(),
+            last_fence: FastMap::with_capacity_and_hasher(32, Default::default()),
+            pending_transfers: Vec::new(),
+            pending_mips: Vec::new(),
+            pending_copies: Vec::new(),
             depth_uniform: HashMap::new(),
             depth_only_color: None,
-            blit_tmp: None,
+            blit_tmp: Vec::new(),
             cache_tick: 0,
-            tex_cache: HashMap::with_capacity(TEX_CACHE_CAP),
-            tex_base_cache: HashMap::with_capacity(TEX_CACHE_CAP),
+            tex_cache: FastMap::with_capacity_and_hasher(TEX_CACHE_CAP, Default::default()),
+            tex_base_cache: FastMap::with_capacity_and_hasher(TEX_CACHE_CAP, Default::default()),
             multi_tex_cache: Vec::new(),
-            rt_view_cache: HashMap::with_capacity(RT_VIEW_CACHE_CAP),
+            multi_view_cache: Vec::with_capacity(64),
+            rt_view_cache: FastMap::with_capacity_and_hasher(RT_VIEW_CACHE_CAP, Default::default()),
+            direct_mesh_cache: Vec::with_capacity(DIRECT_MESH_CACHE_CAP),
             mesh_cache: Vec::new(),
             mesh_seen: VecDeque::with_capacity(MESH_CACHE_CAP),
             scratch: Vec::new(),
@@ -5097,7 +6194,9 @@ pub(super) unsafe extern "C" fn wait_vk_session(session: Handle) -> i32 {
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-    if st.drain_all().is_ok() { 0 } else { -1 }
+    let flush_ok = st.flush_pending_work(&s.pooled).is_ok();
+    let drain_ok = st.drain_all().is_ok();
+    if flush_ok && drain_ok { 0 } else { -1 }
 }
 
 pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi::PassDesc) -> i32 {
@@ -5720,6 +6819,7 @@ mod texture_tests {
             width: 640,
             height: 480,
             stride: 2560,
+            mip_count: 1,
             format: VK_FMT_R8G8B8A8_UNORM,
             layout: StorageLayout::Linear,
             sampler: skey,

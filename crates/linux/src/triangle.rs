@@ -137,6 +137,7 @@ fn graph(
         0,
         output_bytes,
         crate::StorageLayout::Linear,
+        [crate::TargetFormat::Rgba8; 8],
         None,
         true,
         SampleMode::Single,
@@ -238,6 +239,7 @@ fn batch_graph(
     output_offset: u32,
     output_bytes: u64,
     color_layout: crate::StorageLayout,
+    target_formats: [crate::TargetFormat; 8],
     depth: Option<raster::DepthInfo>,
     store_zs: bool,
     mode: SampleMode,
@@ -341,13 +343,14 @@ fn batch_graph(
         suballocated && mrt.is_none() && depth.is_none() && output_end <= dst.size;
     let word = |at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
     if let Some(frame) = mrt {
-        frame.reference(
+        frame.reference_with_formats(
             &mut space,
             &mut second,
             fb,
             [geom, frag, code, heap, dst],
             depth,
             mode,
+            &target_formats,
             f,
         )?;
     } else {
@@ -364,9 +367,25 @@ fn batch_graph(
             crate::StorageLayout::UTiled => 1u32,
             crate::StorageLayout::AfbcColor | crate::StorageLayout::AfbcDepth => 13u32,
         };
+        let target_fmt = target_formats[0];
+        let (expected_internal, expected_fmt, expected_srgb) = match target_fmt {
+            crate::TargetFormat::Rgba8 => (1u32, 19u32, 0u32),
+            crate::TargetFormat::R8 => (1, 16, 0),
+            crate::TargetFormat::Rg8 => (1, 17, 0),
+            crate::TargetFormat::Rgb565 => (5, 21, 0),
+            crate::TargetFormat::Srgb8Alpha8 => (1, 19, 1 << 14),
+            crate::TargetFormat::Rg16Float => (34, 3, 0),
+            crate::TargetFormat::Rgba16Float => (35, 5, 0),
+        };
+        let expected_w1_lo = (1 << 15)
+            | expected_srgb
+            | (writeback << 12)
+            | (color_block << 8)
+            | (expected_fmt << 3)
+            | 1;
         if word(108) & 0x0038_003f != (samples as u32).ilog2() | samples.pattern() << 3
-            || word(192 + extra) != 1 << 26
-            || word(196 + extra) & 0xffff != (writeback << 12) | (color_block << 8) | 0x8099
+            || word(192 + extra) != expected_internal << 26
+            || word(196 + extra) & 0xffff != expected_w1_lo
             || f[256 + extra..] != samples.locations()
         {
             return Err(invalid("inconsistent sample pattern or color writeback"));
@@ -389,12 +408,13 @@ fn batch_graph(
                 header,
             );
         } else {
+            let cpp = u64::from(target_fmt.bytes_per_pixel());
             let pitch_ok = if color_layout.is_utiled() {
                 pitch.is_multiple_of(16 * 64)
-                    && pitch / 16 >= width * 4
+                    && pitch / 16 >= width * cpp
                     && pitch * height.div_ceil(16) == output_bytes
             } else {
-                pitch.is_multiple_of(64) && pitch >= width * 4 && pitch * height == output_bytes
+                pitch.is_multiple_of(64) && pitch >= width * cpp && pitch * height == output_bytes
             };
             if !output_offset.is_multiple_of(64)
                 || !pitch_ok

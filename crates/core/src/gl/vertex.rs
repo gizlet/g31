@@ -737,6 +737,7 @@ pub(super) struct Inputs {
     flight: Option<stream::Flight>,
     detached: handoff::Queue,
     open_batches: handoff::OpenBatches,
+    pending_gl_mips: handoff::PendingMips,
     server_waits: Vec<g31_linux::Fence>,
     had_server_wait: bool,
     recent_fbo_outputs: [u64; 32],
@@ -1784,8 +1785,14 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         }
         return;
     }
-    let clip_tris = if prog.direct_clip_xy() && first.vertices.len() == 2 {
-        Some([first.vertices[0], first.vertices[1]])
+    let clip_tris = if prog.direct_clip_xy() {
+        if let Some(gm) = &first.general_mesh {
+            gm.attr_xy_pair(0)
+        } else if first.vertices.len() == 2 {
+            Some([first.vertices[0], first.vertices[1]])
+        } else {
+            None
+        }
     } else if let Some(aff) = prog.affine_pos2d()
         && aff.z_in_clip(&first.state.values)
     {
@@ -3374,7 +3381,7 @@ fn valid_target(device: &g31_linux::Device, dst: &super::framebuffer::Plane) -> 
     let [width, height] = dst.size;
     (1..=16384).contains(&width)
         && (1..=16384).contains(&height)
-        && dst.stride >= width * 4
+        && dst.stride >= width * (dst.bpp() as u32)
         && dst.stride.is_multiple_of(64)
         && dst.offset.is_multiple_of(64)
         && matches!(dst.samples, 0 | 4)

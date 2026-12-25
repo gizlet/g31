@@ -1792,3 +1792,65 @@ void main() {
     assert!(prog.is_general());
     assert_eq!(prog.general_attributes().len(), 2);
 }
+
+#[test]
+fn general_instance_id_with_ubo_and_fast_push() {
+    let vs_src = r#"#version 300 es
+layout(location = 0) in vec2 aPos;
+uniform vec4 uTable[32];
+flat out vec3 vCol;
+void main() {
+    int iid = gl_InstanceID;
+    vec4 t = uTable[iid & 31];
+    vCol = t.rgb;
+    gl_Position = vec4(aPos + t.xy * 0.01, 0.0, 1.0);
+}
+"#;
+    let fs_src = r#"#version 300 es
+precision highp float;
+flat in vec3 vCol;
+out vec4 fragOut;
+void main() {
+    fragOut = vec4(vCol, 1.0);
+}
+"#;
+    let mut vs = compile_general_shader(Stage::Vertex, vs_src).expect("vs compile");
+    let mut fs = compile_general_shader(Stage::Fragment, fs_src).expect("fs compile");
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+    let prog = link(&vs, &fs).expect("link");
+    assert!(prog.is_general());
+    assert!(prog.reads_instance_id());
+    assert!(prog.hw_instance_id());
+    assert!(prog.uses_uniform_buffer());
+    assert!(prog.has_fast_push());
+    let vals = vec![0.25f32; prog.uniform_words()];
+    let mut vp0 = [0u32; 64];
+    let mut vp7 = [0u32; 64];
+    let n0 = prog
+        .push_into_with_ubuf_for_instance(
+            Stage::Vertex,
+            [640, 480],
+            &vals,
+            0x1000_2000,
+            0,
+            &mut vp0,
+        )
+        .expect("push inst 0");
+    let n7 = prog
+        .push_into_with_ubuf_for_instance(
+            Stage::Vertex,
+            [640, 480],
+            &vals,
+            0x1000_2000,
+            7,
+            &mut vp7,
+        )
+        .expect("push inst 7");
+    assert_eq!(n0, n7);
+    assert!(vp7[..n7].contains(&7));
+    assert!(
+        prog.push_into_with_ubuf(Stage::Vertex, [640, 480], &vals, 0x1000_2000, &mut vp0)
+            .is_err()
+    );
+}

@@ -194,6 +194,8 @@ pub enum Color {
     R8(u8),
     /// Two-channel 8-bit UNORM writeback (v7 `Color Format::R8G8` = 17).
     Rg8([u8; 2]),
+    /// Packed 16-bit RGB565 writeback (v7 `Internal::R5G6B5A0`=5, `Color::R5G6B5`=21).
+    Rgb565([u8; 4]),
     /// Four-channel IEEE-754 binary16 writeback (v7 `RAW64` = 35/5).
     Rgba16Float([u16; 4]),
     Raw32(u32),
@@ -214,7 +216,7 @@ impl Color {
     fn cpp(self) -> u32 {
         match self {
             Self::R8(_) => 1,
-            Self::Rg8(_) => 2,
+            Self::Rg8(_) | Self::Rgb565(_) => 2,
             Self::Rgba16Float(_) | Self::Raw64(_) => 8,
             Self::Raw128(_) => 16,
             _ => 4,
@@ -242,6 +244,13 @@ impl Color {
             Self::Bgra8(bytes) => (1, 19, BGRA, [u32::from_le_bytes(bytes); 4]),
             Self::R8(v) => (1, 16, RGBA, [u32::from_le_bytes([v, 0, 0, 255]); 4]),
             Self::Rg8([r, g]) => (1, 17, RGBA, [u32::from_le_bytes([r, g, 0, 255]); 4]),
+            Self::Rgb565([r, g, b, _]) => {
+                let r5 = (u32::from(r) * 31 + 127) / 255;
+                let g6 = (u32::from(g) * 63 + 127) / 255;
+                let b5 = (u32::from(b) * 31 + 127) / 255;
+                let w = (r5 << 5) | (g6 << 14) | (b5 << 25);
+                (5, 21, BGRA, [w; 4])
+            }
             Self::Rgba16Float([r, g, b, a]) => {
                 let lo = u32::from(r) | (u32::from(g) << 16);
                 let hi = u32::from(b) | (u32::from(a) << 16);

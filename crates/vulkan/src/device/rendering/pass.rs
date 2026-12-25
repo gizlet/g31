@@ -728,7 +728,14 @@ fn prepare_scope(
         let required = slot.split()
             || pass.colors.len() > 1
             || pass.depth.is_some()
-            || primary.description.format == F::R16G16_SFLOAT
+            || matches!(
+                primary.description.format,
+                F::R16G16_SFLOAT
+                    | F::R8_UNORM
+                    | F::R8G8_UNORM
+                    | F::R5G6B5_UNORM_PACK16
+                    | F::R8G8B8A8_SRGB
+            )
             || target.afbc;
         Some(graphics::vk_fast::ScopeData::new(
             target.size,

@@ -1270,7 +1270,7 @@ fn pack<'a>(
     {
         return Ok(None);
     }
-    pass::footprint(size, stride)?;
+    pass::plane_bytes(size, stride, 1)?;
     // Large four-input passes reserve one heap page per original
     // primitive budget. Ordinary lists keep the single page and may use
     // the existing scissor allowance.

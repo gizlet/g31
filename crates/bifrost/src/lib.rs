@@ -28,6 +28,7 @@ pub use frame::{
     pre_frame_color_shader, set_fragment_tile_bounds,
 };
 pub mod isa;
+pub mod mip;
 pub mod occlusion;
 pub mod polygon;
 pub mod raster;

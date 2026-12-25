@@ -164,6 +164,8 @@ struct GenEmitter<'a> {
     reserved_mask: u64,
     /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
     frag_coord_y_slot: Option<u8>,
+    /// Optional `VS_PUSH` word index holding base `gl_InstanceID` offset (`Push::InstanceId`).
+    instance_id_slot: Option<u8>,
     attr_done: [bool; 8],
     var_done: [bool; MAX_GENERAL_FS_VARYINGS],
     lookup_done: [bool; MAX_GENERAL_LOOKUPS],
@@ -2657,6 +2659,15 @@ impl<'a> GenEmitter<'a> {
             Expr::Input(_, GENERAL_INSTANCE_ID) if self.shader.stage == Stage::Vertex => {
                 let dst = self.alloc_reg(pinned, line)?;
                 self.emit(Op::Move { dst, src: 62 })?;
+                if let Some(word) = self.instance_id_slot {
+                    let tmp = self.alloc_temp(pinned | (1u64 << dst), line)?;
+                    self.emit(Op::Push { dst: tmp, word })?;
+                    self.emit(Op::Arithmetic {
+                        dst,
+                        op: Alu::Add(dst, tmp),
+                    })?;
+                    self.free_temp(tmp);
+                }
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
@@ -4996,6 +5007,7 @@ struct StageUniformPlan {
     needs_ubuf: bool,
     needs_frag_pos: bool,
     needs_frag_y: bool,
+    reads_instance_id: bool,
 }
 
 fn plan_stage_uniforms(
@@ -5010,6 +5022,7 @@ fn plan_stage_uniforms(
     let mut needs_ubuf = false;
     let mut needs_frag_pos = false;
     let mut needs_frag_y = false;
+    let mut reads_instance_id = false;
     for (i, &e) in shader.nodes.iter().enumerate() {
         if !live_nodes[i] {
             continue;
@@ -5017,6 +5030,11 @@ fn plan_stage_uniforms(
         match e {
             Expr::Input(_, slot @ 4..=59) => {
                 live_push_slots[usize::from(slot - 4)] = true;
+            }
+            Expr::Input(_, GENERAL_INSTANCE_ID)
+                if shader.stage == Stage::Vertex && shader.language != Language::Spirv =>
+            {
+                reads_instance_id = true;
             }
             Expr::Input(_, GENERAL_FRAG_COORD_X) if shader.stage == Stage::Fragment => {
                 needs_frag_pos = true;
@@ -5059,6 +5077,7 @@ fn plan_stage_uniforms(
         needs_ubuf,
         needs_frag_pos,
         needs_frag_y,
+        reads_instance_id,
     })
 }
 
@@ -5467,7 +5486,8 @@ fn build_general_stage(
 
     // Promote static-offset `Expr::UniformLoad` words (overflow uniforms, constant-indexed
     // arrays, static UBO fields) into unused FAU push slots so they become zero-load FAU reads.
-    let frag_y_reserve = if plan.needs_frag_y { 3 } else { 0 };
+    let frag_y_reserve =
+        (if plan.needs_frag_y { 3 } else { 0 }) + usize::from(plan.reads_instance_id);
     let mut promoted_push: Vec<(u16, u8)> = Vec::new();
     let mut still_needs_ubuf = false;
     if plan.needs_ubuf {
@@ -5603,6 +5623,17 @@ fn build_general_stage(
         None
     };
 
+    let instance_id_slot = if plan.reads_instance_id {
+        if slots.len() >= 64 {
+            return Err(error(1, "no push room for gl_InstanceID base"));
+        }
+        let s = slots.len() as u8;
+        slots.push(Push::InstanceId);
+        Some(s)
+    } else {
+        None
+    };
+
     let n = shader.nodes.len();
     let tex_skip_mask = if shader.stage == Stage::Fragment
         && shader.discards.is_empty()
@@ -5692,6 +5723,7 @@ fn build_general_stage(
             spills: None,
             reserved_mask: if plan.needs_frag_pos { 1u64 << 59 } else { 0 },
             frag_coord_y_slot,
+            instance_id_slot,
             attr_done: [false; 8],
             var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
@@ -6085,6 +6117,7 @@ fn build_general_idvs(
     uniform_linked_word: &[u16],
     ubo_linked_word: &[u16],
     ubuf_slots: Option<(u8, u8)>,
+    instance_id_slot: Option<u8>,
     vs_attr_hw_slot: &[Option<u8>],
     packed_vs_varyings: &[PackedVarying],
     code: &mut Vec<u8>,
@@ -6117,6 +6150,7 @@ fn build_general_idvs(
             spills: None,
             reserved_mask: (1u64 << 58) | (1u64 << 59),
             frag_coord_y_slot: None,
+            instance_id_slot,
             attr_done: [false; 8],
             var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
@@ -6242,6 +6276,7 @@ fn build_general_idvs(
             spills: None,
             reserved_mask: 0,
             frag_coord_y_slot: None,
+            instance_id_slot,
             attr_done: [false; 8],
             var_done: [false; MAX_GENERAL_FS_VARYINGS],
             lookup_done: [false; MAX_GENERAL_LOOKUPS],
@@ -7261,6 +7296,11 @@ pub(super) fn link_general(
                     .position(|p| *p == Push::UniformBufferHi)?;
                 Some((lo as u8, hi as u8))
             });
+        let instance_id_slot = vs_built
+            .push
+            .iter()
+            .position(|p| *p == Push::InstanceId)
+            .map(|i| i as u8);
         match build_general_idvs(
             vertex,
             vs_built.push_map,
@@ -7268,6 +7308,7 @@ pub(super) fn link_general(
             &idvs_uni_words,
             &idvs_ubo_words,
             ubuf_slots,
+            instance_id_slot,
             &vs_attr_hw_slot,
             &packed_vs_varyings,
             &mut code,

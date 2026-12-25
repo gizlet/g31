@@ -3,8 +3,41 @@
 //! failed preflight or admission never changes the next submit's inputs.
 use super::*;
 use crate::device::image::Binding;
-use std::{collections::HashMap, sync::atomic::AtomicU8};
+use std::{
+    collections::HashMap,
+    hash::{BuildHasherDefault, Hasher},
+    sync::atomic::AtomicU8,
+};
 use vk::ImageLayout;
+
+#[derive(Default)]
+struct LayoutHasher(u64);
+
+impl Hasher for LayoutHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(0x517c_c1b7_2722_0a95);
+        }
+        self.0 = h;
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.0 = (self.0.rotate_left(5) ^ i as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.0 = (self.0.rotate_left(5) ^ u64::from(i)).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+}
+
+type LayoutMap =
+    HashMap<(usize, u32), (Arc<Binding>, ImageLayout), BuildHasherDefault<LayoutHasher>>;
 
 pub(super) struct Transition {
     image: Weak<Binding>,
@@ -36,7 +69,7 @@ impl Transition {
 
 #[derive(Default)]
 pub(super) struct Pending {
-    images: HashMap<(usize, u32), (Arc<Binding>, ImageLayout)>,
+    images: LayoutMap,
     deferred: bool,
 }
 impl Pending {
@@ -45,6 +78,28 @@ impl Pending {
         self.apply(t)
     }
     pub(super) fn apply(&mut self, t: &Transition) -> Result<()> {
+        let id = (t.image.as_ptr() as usize, t.mip);
+        if let Some((image, layout)) = self.images.get_mut(&id) {
+            if !image.live() {
+                return Err(Error::StaleObject);
+            }
+            match &image.acquired {
+                Some(flag) if !flag.load(Ordering::Acquire) => return Err(Error::InvalidSync),
+                None if t.before == Some(ImageLayout::PRESENT_SRC_KHR)
+                    || t.after == Some(ImageLayout::PRESENT_SRC_KHR) =>
+                {
+                    return Err(Error::InvalidSync);
+                }
+                _ => (),
+            }
+            if t.before.is_some_and(|old| old != *layout) {
+                return Err(Error::InvalidSync);
+            }
+            if let Some(next) = t.after {
+                *layout = next;
+            }
+            return Ok(());
+        }
         let image = t.resolve()?;
         self.apply_image(image, t.mip, t.before, t.after)
     }

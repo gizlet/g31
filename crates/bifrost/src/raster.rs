@@ -591,6 +591,7 @@ pub enum TargetFormat {
     Srgb8Alpha8 = 3,
     Rg16Float = 4,
     Rgba16Float = 5,
+    Rgb565 = 6,
 }
 
 impl TargetFormat {
@@ -601,23 +602,31 @@ impl TargetFormat {
             3 => Self::Srgb8Alpha8,
             4 => Self::Rg16Float,
             5 => Self::Rgba16Float,
+            6 => Self::Rgb565,
             _ => Self::Rgba8,
         }
     }
     pub const fn bytes_per_pixel(self) -> u32 {
         match self {
             Self::R8 => 1,
-            Self::Rg8 => 2,
+            Self::Rg8 | Self::Rgb565 => 2,
             Self::Rgba16Float => 8,
             Self::Rgba8 | Self::Srgb8Alpha8 | Self::Rg16Float => 4,
         }
     }
     const fn blend_mem_format_and_srgb(self) -> (u32, u32) {
         match self {
-            Self::Rgba8 => (237 << 12, 0),
-            Self::R8 => ((163 << 12) | 16, 0),
-            Self::Rg8 => ((171 << 12) | 16, 0),
-            Self::Srgb8Alpha8 => ((187 << 12) | (1 << 20), 1 << 10),
+            // R8, RG8, RGBA8 and SRGB8_ALPHA8 all use the R8G8B8A8 internal
+            // tile-buffer layout (`RGBA8 TB` = 237); FBD Color Format converts
+            // on writeback (`R8`=16, `R8G8`=17, `R8G8B8A8`=19).
+            Self::Rgba8 | Self::R8 | Self::Rg8 => (237 << 12, 0),
+            // Bifrost v7 (`pan_format.c` `BFMT_SRGB`): set both `Blend.sRGB` (word 0
+            // bit 10) and `Internal Conversion.Memory Format` sRGB bit (word 3 bit 20)
+            // so linear fragment outputs encode to sRGB into the tile buffer.
+            Self::Srgb8Alpha8 => ((237 << 12) | (1 << 20), 1 << 10),
+            // Bifrost v7 (`pan_format.c` `MALI_BLEND_PU_R5G6B5A0`): undithered
+            // `R5G6B5_PU` (227) with `RGB1` swizzle (16) into `R5G6B5A0` TIB.
+            Self::Rgb565 => ((227 << 12) | 16, 0),
             Self::Rg16Float => (207 << 12, 0),
             Self::Rgba16Float => (223 << 12, 0),
         }
@@ -1328,6 +1337,15 @@ impl RasterState {
         four: bool,
         links: &Links,
     ) -> Result<[u32; 4], Error> {
+        self.single_target_format(b, four, links, TargetFormat::Rgba8)
+    }
+    fn single_target_format(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        four: bool,
+        links: &Links,
+        fmt: TargetFormat,
+    ) -> Result<[u32; 4], Error> {
         if links[1..].iter().any(Option::is_some) {
             return Err(Error::InvalidTarget);
         }
@@ -1339,14 +1357,15 @@ impl RasterState {
         // Keep the pre-existing disabled single-target descriptor including
         // the conversion format. This path also serves internal Z/S passes.
         if self.color_mask == 0 && links[0].is_none() {
+            let (mem_fmt, srgb_bit) = fmt.blend_mem_format_and_srgb();
             return Ok([
-                (1 << 9) | (1 << 11) | 1 | (u32::from(alpha_one) << 8),
+                srgb_bit | (1 << 9) | (1 << 11) | 1 | (u32::from(alpha_one) << 8),
                 self.blend.equation(0),
                 (3 << 3) | 3,
-                (237 << 12) | (1 << 24),
+                mem_fmt | (1 << 24),
             ]);
         }
-        color.linked(0, alpha_one, fragment(b), links[0])
+        color.linked_target_format(0, alpha_one, fragment(b), links[0], fmt)
     }
     pub fn apply_linked(
         self,
@@ -1355,7 +1374,17 @@ impl RasterState {
         has_zs: bool,
         links: &Links,
     ) -> Result<(), Error> {
-        let descriptor = self.single(b, sample_pattern(b) == 2, links)?;
+        self.apply_linked_target_format(b, size, has_zs, links, TargetFormat::Rgba8)
+    }
+    pub fn apply_linked_target_format(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        links: &Links,
+        fmt: TargetFormat,
+    ) -> Result<(), Error> {
+        let descriptor = self.single_target_format(b, sample_pattern(b) == 2, links, fmt)?;
         self.apply_common_opt(b, size, has_zs, links[0].is_some(), false)?;
         for (i, v) in descriptor.into_iter().enumerate() {
             word(b, BLENDS + 4 * i, v)
@@ -1372,7 +1401,18 @@ impl RasterState {
         has_zs: bool,
         links: &Links,
     ) -> Result<(), Error> {
-        let descriptor = self.single(b, sample_pattern(b) == 2, links)?;
+        self.apply_linked_trusted_target_format(b, size, has_zs, links, TargetFormat::Rgba8)
+    }
+
+    pub fn apply_linked_trusted_target_format(
+        self,
+        b: &mut [u8; GEOMETRY_BYTES],
+        size: [u32; 2],
+        has_zs: bool,
+        links: &Links,
+        fmt: TargetFormat,
+    ) -> Result<(), Error> {
+        let descriptor = self.single_target_format(b, sample_pattern(b) == 2, links, fmt)?;
         self.apply_common_opt(b, size, has_zs, links[0].is_some(), true)?;
         for (i, v) in descriptor.into_iter().enumerate() {
             word(b, BLENDS + 4 * i, v)
@@ -1464,7 +1504,16 @@ impl RasterState {
         links: &Links,
         cfg: FragmentConfig,
     ) -> Result<(), Error> {
-        let mut expected = self.single(b, b[546] & 1 != 0, links)?;
+        self.validate_linked_with_config_target_format(b, links, cfg, TargetFormat::Rgba8)
+    }
+    pub fn validate_linked_with_config_target_format(
+        self,
+        b: &[u8; GEOMETRY_BYTES],
+        links: &Links,
+        cfg: FragmentConfig,
+        fmt: TargetFormat,
+    ) -> Result<(), Error> {
+        let mut expected = self.single_target_format(b, b[546] & 1 != 0, links, fmt)?;
         if cfg.reads_tile && matches!(expected[2] & 3, 1 | 2) {
             expected[0] |= 1;
             if (expected[2] & 3) == 1 {

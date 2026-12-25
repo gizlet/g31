@@ -1248,7 +1248,6 @@ impl Objects {
         let full_texel_extent = std::env::var_os("G31_GL_TEXEL_EXTENT").as_deref()
             == Some(std::ffi::OsStr::new("full"));
         let cache_key = if !is_relink
-            && options.trig.is_none()
             && let Some(ref va) = vs_src
             && (ids.len() == 1 || fs_src.is_some())
         {

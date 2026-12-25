@@ -30,6 +30,12 @@ pub struct SampledImage {
 }
 
 impl SampledImage {
+    /// Monotonic generation ID of this image's immutable descriptor BO.
+    #[inline]
+    pub fn descriptor_generation(&self) -> u64 {
+        self.buffer.generation()
+    }
+
     /// Bind a reservation exactly once to the freshly allocated descriptor
     /// BO. A rebound sampler's source already owns the texel reservation.
     pub fn with_texture_charge(
@@ -224,23 +230,82 @@ pub(super) fn surface_bytes(
     }
 }
 
-pub(super) fn encode_color_frame(
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mant = bits & 0x007f_ffff;
+    if exp > 15 {
+        sign | 0x7c00
+    } else if exp < -14 {
+        if exp < -24 {
+            sign
+        } else {
+            let shift = (-14 - exp) as u32;
+            sign | (((mant | 0x0080_0000) >> (shift + 13)) as u16)
+        }
+    } else {
+        sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
+    }
+}
+
+pub(super) fn color_for_target(
+    order: StoreOrder,
+    clear: [u8; 4],
+    fmt: crate::TargetFormat,
+) -> Color {
+    match fmt {
+        crate::TargetFormat::R8 => Color::R8(clear[0]),
+        crate::TargetFormat::Rg8 => Color::Rg8([clear[0], clear[1]]),
+        crate::TargetFormat::Rgb565 => Color::Rgb565(clear),
+        crate::TargetFormat::Srgb8Alpha8 => Color::Srgb8Alpha8(clear),
+        crate::TargetFormat::Rg16Float => {
+            let r = f32_to_f16(f32::from(clear[0]) / 255.0);
+            let g = f32_to_f16(f32::from(clear[1]) / 255.0);
+            Color::Raw32(u32::from(r) | (u32::from(g) << 16))
+        }
+        crate::TargetFormat::Rgba16Float => Color::Rgba16Float([
+            f32_to_f16(f32::from(clear[0]) / 255.0),
+            f32_to_f16(f32::from(clear[1]) / 255.0),
+            f32_to_f16(f32::from(clear[2]) / 255.0),
+            f32_to_f16(f32::from(clear[3]) / 255.0),
+        ]),
+        crate::TargetFormat::Rgba8 => match order {
+            StoreOrder::Rgba => Color::Rgba8(clear),
+            StoreOrder::Bgra => Color::Bgra8(clear),
+        },
+    }
+}
+
+pub(super) fn encode_color_frame_format(
     draw: Triangle,
     order: StoreOrder,
     mode: SampleMode,
     color_layout: crate::StorageLayout,
+    target_format: crate::TargetFormat,
     a: g31_bifrost::triangle::Addresses,
     out: &mut [u8],
 ) -> io::Result<()> {
     let bytes = surface_bytes(draw.size, draw.stride, mode, color_layout)?;
-    encode_color_frame_bytes(draw, order, mode, color_layout, bytes, a, out)
+    encode_color_frame_bytes_format(
+        draw,
+        order,
+        mode,
+        color_layout,
+        target_format,
+        bytes,
+        a,
+        out,
+    )
 }
 
-pub(super) fn encode_color_frame_bytes(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn encode_color_frame_bytes_format(
     draw: Triangle,
     order: StoreOrder,
     mode: SampleMode,
     color_layout: crate::StorageLayout,
+    target_format: crate::TargetFormat,
     color_bytes: u64,
     a: g31_bifrost::triangle::Addresses,
     out: &mut [u8],
@@ -251,10 +316,7 @@ pub(super) fn encode_color_frame_bytes(
             bytes: color_bytes,
             layout: color_layout.to_bifrost(draw.stride),
         },
-        clear: match order {
-            StoreOrder::Rgba => Color::Rgba8(draw.clear),
-            StoreOrder::Bgra => Color::Bgra8(draw.clear),
-        },
+        clear: color_for_target(order, draw.clear, target_format),
         resolve: mode.resolve(),
     };
     let n = ClearPass {
@@ -334,17 +396,52 @@ impl DepthInfo {
         out: &mut [u8],
         store_zs: bool,
     ) -> io::Result<()> {
-        let bytes = surface_bytes(draw.size, draw.stride, mode, color_layout)?;
-        self.frame_with_store_bytes(draw, order, mode, color_layout, bytes, a, out, store_zs)
+        self.frame_with_store_format(
+            draw,
+            order,
+            mode,
+            color_layout,
+            crate::TargetFormat::Rgba8,
+            a,
+            out,
+            store_zs,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn frame_with_store_bytes(
+    pub fn frame_with_store_format(
         self,
         draw: Triangle,
         order: StoreOrder,
         mode: SampleMode,
         color_layout: crate::StorageLayout,
+        target_format: crate::TargetFormat,
+        a: g31_bifrost::triangle::Addresses,
+        out: &mut [u8],
+        store_zs: bool,
+    ) -> io::Result<()> {
+        let bytes = surface_bytes(draw.size, draw.stride, mode, color_layout)?;
+        self.frame_with_store_bytes_format(
+            draw,
+            order,
+            mode,
+            color_layout,
+            target_format,
+            bytes,
+            a,
+            out,
+            store_zs,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn frame_with_store_bytes_format(
+        self,
+        draw: Triangle,
+        order: StoreOrder,
+        mode: SampleMode,
+        color_layout: crate::StorageLayout,
+        target_format: crate::TargetFormat,
         color_bytes: u64,
         a: g31_bifrost::triangle::Addresses,
         out: &mut [u8],
@@ -359,10 +456,7 @@ impl DepthInfo {
                 bytes: color_bytes,
                 layout: color_layout.to_bifrost(draw.stride),
             },
-            clear: match order {
-                StoreOrder::Rgba => Color::Rgba8(draw.clear),
-                StoreOrder::Bgra => Color::Bgra8(draw.clear),
-            },
+            clear: color_for_target(order, draw.clear, target_format),
             resolve: mode.resolve(),
         };
         let pass = ClearPass {
@@ -462,6 +556,8 @@ fn fourcc(value: u32) -> io::Result<(Format, bool)> {
         b"XR24" => Ok((Format::Bgrx8, false)),
         b"R8  " => Ok((Format::R8Unorm, false)),
         b"GR88" => Ok((Format::Rg8Unorm, false)),
+        b"RG16" => Ok((Format::Rgb565, false)),
+        b"RA44" => Ok((Format::Rgba4444, false)),
         b"RF16" => Ok((Format::Rg16Float, false)),
         b"AB4H" => Ok((Format::Rgba16Float, false)),
         b"Z16 " => Ok((Format::Z16, false)),
@@ -708,6 +804,8 @@ impl TextureInfo {
                     ) | (
                         Format::R8Unorm
                             | Format::Rg8Unorm
+                            | Format::Rgb565
+                            | Format::Rgba4444
                             | Format::Rg16Float
                             | Format::Rgba16Float
                             | Format::Z16

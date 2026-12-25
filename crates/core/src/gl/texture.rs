@@ -405,6 +405,9 @@ impl SampleInner {
     }
 
     fn owned_utiled(&self, texture: &Texture) -> bool {
+        if texture.sub_updates >= 2 {
+            return false;
+        }
         if self.owned_pyramid(texture) {
             return true;
         }
@@ -858,6 +861,47 @@ impl Sample {
                     level.srgb(),
                 );
             }
+            Source::Rendered(p)
+                if levels.len() > 1
+                    && !p.buffer.is_afbc()
+                    && p.samples == 0
+                    && gpu_mip_tex_format(level.internal).is_some()
+                    && levels.iter().all(|l| {
+                        matches!(
+                            &l.source,
+                            Source::Rendered(lp)
+                                if lp.samples == 0
+                                    && !lp.buffer.is_afbc()
+                                    && lp.buffer.mapping().reservation
+                                        == p.buffer.mapping().reservation
+                        )
+                    }) =>
+            {
+                let (tex_fmt, _, is_srgb) = gpu_mip_tex_format(level.internal).unwrap();
+                let mut mips = [g31_linux::LinearMip::default(); 15];
+                for (dst, l) in mips.iter_mut().zip(levels) {
+                    let Source::Rendered(lp) = &l.source else {
+                        unreachable!()
+                    };
+                    *dst = g31_linux::LinearMip {
+                        offset: lp.offset,
+                        row_pitch: lp.stride,
+                    };
+                }
+                let mut params = self.params;
+                if matches!(level.internal, RGB | RGB8 | RGB565) && params.swizzle[3] == 3 {
+                    params.swizzle[3] = 5;
+                }
+                return device.sample_mips(
+                    &p.buffer,
+                    level.size,
+                    &mips[..levels.len()],
+                    tex_fmt,
+                    is_srgb,
+                    self.sampler,
+                    params,
+                );
+            }
             Source::Rendered(p) if level.srgb() => {
                 let local = p
                     .local(device)
@@ -975,6 +1019,9 @@ pub(super) struct Texture {
     // At most one texture in the share group owns a superseded compute
     // level. Dropping this texture also returns its spare's page charge.
     retired_store: Option<Arc<Level>>,
+    // One idle linear GPU plane for 2-slot ping-pong on dynamically updated
+    // textures (avoids per-frame BO allocation/free and descriptor rebuilds).
+    dynamic_spare: Option<Arc<Level>>,
     params: Params,
     level: Option<Arc<Level>>,
     higher: [Option<Arc<Level>>; 14],
@@ -983,6 +1030,7 @@ pub(super) struct Texture {
     cube_cache: Option<Arc<ArrayLayers>>,
     array_layers: Option<Arc<ArrayLayers>>,
     immutable: bool,
+    sub_updates: u32,
     cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, bool, Sample)>,
 }
 fn mip_extent(base: [u32; 2], index: usize) -> [u32; 2] {
@@ -1043,6 +1091,38 @@ impl Texture {
             (base, max)
         }
     }
+    fn is_shared_rendered_mips(&self, first: usize, n: usize) -> bool {
+        if n <= 1 {
+            return false;
+        }
+        let Some(base) = self.at(first) else {
+            return false;
+        };
+        if gpu_mip_tex_format(base.internal).is_none() {
+            return false;
+        }
+        let Source::Rendered(p0) = &base.source else {
+            return false;
+        };
+        if p0.samples != 0 || p0.buffer.is_afbc() {
+            return false;
+        }
+        let res = p0.buffer.mapping().reservation;
+        (0..n).all(|i| {
+            self.at(first + i).is_some_and(|l| {
+                l.size == mip_extent(base.size, i)
+                    && l.same_mip_format(base)
+                    && matches!(
+                        &l.source,
+                        Source::Rendered(lp)
+                            if lp.samples == 0
+                                && !lp.buffer.is_afbc()
+                                && lp.buffer.mapping().reservation == res
+                    )
+            })
+        })
+    }
+
     fn materialize(&self, image: &Arc<Level>) -> Result<Arc<Level>> {
         let plane = match &image.source {
             Source::Owned(_) | Source::Blocks(_) => return Ok(image.clone()),
@@ -1055,12 +1135,13 @@ impl Texture {
         let _pin = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
         let plane = plane.linear_view()?;
         let budget = self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?;
-        let pixels = readback::copy_plane_bpp(
+        let pixels = readback::copy_plane_fourcc(
             budget,
             plane.size,
             plane.stride,
             plane.offset,
             plane.bpp(),
+            plane.format,
             plane.bgra(),
             word_type(image.internal).is_none()
                 && !is_depth_format(image.internal)
@@ -1140,9 +1221,12 @@ impl Texture {
                 }
                 levels.push(level.clone());
             }
-            for level in &mut levels {
-                if !matches!(level.source, Source::Owned(_) | Source::Blocks(_)) {
-                    *level = self.materialize(level)?;
+            let shared_rendered_mips = self.is_shared_rendered_mips(first, n);
+            if !shared_rendered_mips {
+                for level in &mut levels {
+                    if !matches!(level.source, Source::Owned(_) | Source::Blocks(_)) {
+                        *level = self.materialize(level)?;
+                    }
                 }
             }
             let replaced = self.chain.is_some();
@@ -1455,7 +1539,7 @@ pub(super) fn blit_source(slot: &Slot, level: i32, device: &Device) -> Result<Pl
     let tex = lock(slot);
     let image = tex.at(level as usize).cloned().ok_or(INVALID_OPERATION)?;
     drop(tex);
-    image_plane(&image, device)
+    image_plane(&image, device, false)
 }
 
 pub(super) fn cpu_copy_subrect(
@@ -1559,7 +1643,7 @@ pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sampl
     }))
 }
 
-fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
+fn image_plane(old: &Level, device: &Device, has_mips: bool) -> Result<Plane> {
     if !old.renderable() || old.size.contains(&0) {
         return Err(INVALID_OPERATION);
     }
@@ -1568,6 +1652,30 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
         Source::External(source) => Plane::imported(source)?.local(device),
         Source::Rendered(plane) => plane.local(device),
         Source::Owned(store) => {
+            if has_mips
+                && old.size[0].is_power_of_two()
+                && old.size[1].is_power_of_two()
+                && let Some((_, target_fmt, _)) = gpu_mip_tex_format(old.internal)
+            {
+                let (buffer, mips) = device
+                    .allocate_texture_mip_chain(
+                        old.size,
+                        levels_for(old.size),
+                        target_fmt,
+                        &store.budget,
+                        MAX_STORAGE,
+                    )
+                    .map_err(|_| OUT_OF_MEMORY)?;
+                let format = if matches!(old.internal, RGB | RGB8) {
+                    u32::from_le_bytes(*b"XB24")
+                } else {
+                    super::framebuffer::fourcc_for_gl(old.internal)
+                };
+                let plane =
+                    Plane::mip_slice(old.size, mips[0].offset, buffer, mips[0].row_pitch, format);
+                copy::seed(device, old, &plane)?;
+                return Ok(plane);
+            }
             let allow_tiled = !old.srgb()
                 && !matches!(old.internal, R8 | RG8 | RG16F | RGBA16F)
                 && word_type(old.internal).is_none();
@@ -1578,7 +1686,7 @@ fn image_plane(old: &Level, device: &Device) -> Result<Plane> {
                 &store.budget,
                 allow_tiled,
             )?;
-            if matches!(old.internal, RGB | RGB8 | RGB565) {
+            if matches!(old.internal, RGB | RGB8) {
                 plane.format = u32::from_le_bytes(*b"XB24");
             }
             copy::seed(device, old, &plane)?;
@@ -1667,7 +1775,8 @@ pub(super) fn local_render_target(
     }
     if matches!(old_ref.source, Source::Owned(_)) {
         let old = old_ref.clone();
-        let plane = image_plane(&old, device)?;
+        let has_mips = level == 0 && tex.higher[0].is_some();
+        let plane = image_plane(&old, device, has_mips)?;
         tex.chain = None;
         if let Source::Owned(store) = &old.source {
             tex.plane_budget = Some(store.budget.clone());
@@ -1680,7 +1789,8 @@ pub(super) fn local_render_target(
         }
         return Ok(Some(plane));
     }
-    let plane = image_plane(old_ref, device)?;
+    let has_mips = level == 0 && tex.higher[0].is_some();
+    let plane = image_plane(old_ref, device, has_mips)?;
     if tex.chain.take().is_some() {
         bump_slot_mutation(Arc::as_ptr(slot) as usize);
     }
@@ -1691,7 +1801,9 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
     // Invalidate the sampled chain but only replace this attachment.
     // Earlier draws retain their snapshots of the previous generation.
     let old_ref = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
-    if let Source::Rendered(plane) = &old_ref.source {
+    if let Source::Rendered(plane) = &old_ref.source
+        && plane.format != super::framebuffer::RGBA4_FOURCC
+    {
         if !old_ref.renderable() || old_ref.size.contains(&0) {
             return Err(INVALID_OPERATION);
         }
@@ -1700,14 +1812,37 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
         } else {
             plane.local(device)?
         };
-        if tex.chain.take().is_some() {
+        // A shared single-BO GPU mip pyramid keeps the exact same BO, offsets,
+        // strides and descriptor across renders to level 0 + `glGenerateMipmap`;
+        // preserving `tex.chain` avoids per-frame `SampledImage` descriptor BO
+        // allocations and global MRU invalidations.
+        let keep_shared_chain = tex.chain.as_ref().is_some_and(|ch| {
+            ch.first == level as usize && tex.is_shared_rendered_mips(ch.first, ch.levels.len())
+        });
+        if !keep_shared_chain && tex.chain.take().is_some() {
             bump_slot_mutation(Arc::as_ptr(slot) as usize);
         }
         return Ok(plane);
     }
+    if matches!(old_ref.source, Source::Rendered(_)) {
+        let old = old_ref.clone();
+        let mat = tex.materialize(&old)?;
+        let has_mips = level == 0 && tex.higher[0].is_some();
+        let plane = image_plane(&mat, device, has_mips)?;
+        tex.chain = None;
+        tex.cached_sample = None;
+        tex.dynamic_spare = None;
+        *tex.at_mut_for_slot(level, Arc::as_ptr(slot) as usize)? = Some(Arc::new(Level::new(
+            old.size,
+            old.internal,
+            Source::Rendered(plane.clone()),
+        )));
+        return Ok(plane);
+    }
     if matches!(old_ref.source, Source::Owned(_)) {
         let old = old_ref.clone();
-        let plane = image_plane(&old, device)?;
+        let has_mips = level == 0 && tex.higher[0].is_some();
+        let plane = image_plane(&old, device, has_mips)?;
         tex.chain = None;
         if let Source::Owned(store) = &old.source {
             tex.plane_budget = Some(store.budget.clone());
@@ -1720,7 +1855,8 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
         }
         return Ok(plane);
     }
-    let plane = image_plane(old_ref, device)?;
+    let has_mips = level == 0 && tex.higher[0].is_some();
+    let plane = image_plane(old_ref, device, has_mips)?;
     if tex.chain.take().is_some() {
         bump_slot_mutation(Arc::as_ptr(slot) as usize);
     }
@@ -2407,7 +2543,7 @@ impl Units {
                 || chain.first != first
                 || matches!(base.source, Source::External(_))
         });
-        if !needs_chain {
+        if !needs_chain || t.is_shared_rendered_mips(first, n) {
             return false;
         }
         (0..n).any(|i| t.at(first + i).is_some_and(|v| v.source.buffer().is_some()))
@@ -2491,7 +2627,7 @@ impl Units {
                             .at(first + i)
                             .is_some_and(|v| v.source.buffer().is_some())
                     });
-                    if !any_gpu {
+                    if !any_gpu || texture.is_shared_rendered_mips(first, n) {
                         no_mip_sync = true;
                     } else if check_mip_sync {
                         let needs_chain = texture.chain.as_ref().is_none_or(|chain| {
@@ -3122,6 +3258,7 @@ extern "C" fn image_target(target: u32, key: g31_abi::Handle) {
         }
         tex.plane_budget = Some(budget);
         tex.chain = None;
+        tex.dynamic_spare = None;
         tex.higher.fill(None);
         tex.level = Some(Arc::new(Level::new(
             [img.width, img.height],
@@ -3185,122 +3322,460 @@ fn gpu_downsample_shader() -> Result<&'static g31_compiler::graphics::Program> {
     static PROG: std::sync::OnceLock<std::result::Result<g31_compiler::graphics::Program, ()>> =
         std::sync::OnceLock::new();
     let res = PROG.get_or_init(|| {
-        let vs = g31_compiler::graphics::compile_general_shader(
-            g31_compiler::graphics::Stage::Vertex,
-            "#version 300 es\nlayout(location=0) in vec2 position;out vec2 v_uv;void main(){v_uv=position*0.5+0.5;gl_Position=vec4(position,0.0,1.0);}",
+        let mut vs = g31_compiler::graphics::compile_uv_vertex(
+            "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
         )
         .map_err(|_| ())?;
-        let fs = g31_compiler::graphics::compile_general_shader(
-            g31_compiler::graphics::Stage::Fragment,
-            "#version 300 es\nprecision highp float;in vec2 v_uv;uniform sampler2D src;layout(location=0) out vec4 color;void main(){color=texture(src,v_uv);}",
+        let mut fs = g31_compiler::graphics::compile_sampled_fragment(
+            "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 color; void main(){color=texture(source,uv);}",
         )
         .map_err(|_| ())?;
-        g31_compiler::graphics::link_with_indexed_targets(&vs, &fs, 0, &[], 1).map_err(|_| ())
+        if !cfg!(any(test, debug_assertions)) {
+            vs.enable_fast_opt();
+            fs.enable_fast_opt();
+        }
+        g31_compiler::graphics::link(&vs, &fs).map_err(|_| ())
     });
     res.as_ref().map_err(|_| INVALID_OPERATION)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct MipViewKey {
+    dev_id: u64,
+    bo_gen: u64,
+    offset: u32,
+    stride: u32,
+    size: [u32; 2],
+    internal: u32,
+    linear: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_mip_source_view(
+    device: &Device,
+    bo: &g31_linux::Buffer,
+    size: [u32; 2],
+    mip: g31_linux::LinearMip,
+    internal: u32,
+    tex_fmt: g31_linux::TextureFormat,
+    is_srgb: bool,
+    linear: bool,
+) -> Result<SampledImage> {
+    static CACHE: std::sync::OnceLock<Mutex<Vec<(MipViewKey, SampledImage)>>> =
+        std::sync::OnceLock::new();
+    let key = MipViewKey {
+        dev_id: device.id(),
+        bo_gen: bo.generation(),
+        offset: mip.offset,
+        stride: mip.row_pitch,
+        size,
+        internal,
+        linear,
+    };
+    let mutex = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(32)));
+    {
+        let guard = lock(mutex);
+        if let Some((_, view)) = guard.iter().find(|(k, _)| *k == key) {
+            return Ok(view.clone());
+        }
+    }
+    let filter = if linear {
+        Filter::Linear
+    } else {
+        Filter::Nearest
+    };
+    let sampler = Sampler {
+        min: filter,
+        mag: filter,
+        wrap: [Wrap::Clamp, Wrap::Clamp],
+        ..Sampler::NEAREST
+    };
+    let mut params = SamplerParams::default();
+    if matches!(internal, RGB | RGB8 | RGB565) {
+        params.swizzle[3] = 5;
+    }
+    let view = device
+        .sample_mips(bo, size, &[mip], tex_fmt, is_srgb, sampler, params)
+        .map_err(|_| INVALID_OPERATION)?;
+    let mut guard = lock(mutex);
+    if guard.len() >= 64 {
+        guard.drain(..16);
+    }
+    guard.push((key, view.clone()));
+    Ok(view)
+}
+
+fn gpu_mip_tex_format(
+    internal: u32,
+) -> Option<(g31_linux::TextureFormat, g31_linux::TargetFormat, bool)> {
+    match internal {
+        R8 => Some((
+            g31_linux::TextureFormat::R8Unorm,
+            g31_linux::TargetFormat::R8,
+            false,
+        )),
+        RG8 => Some((
+            g31_linux::TextureFormat::Rg8Unorm,
+            g31_linux::TargetFormat::Rg8,
+            false,
+        )),
+        RGB565 => Some((
+            g31_linux::TextureFormat::Rgb565,
+            g31_linux::TargetFormat::Rgb565,
+            false,
+        )),
+        RGB | RGB8 | RGBA | RGBA8 => Some((
+            g31_linux::TextureFormat::Rgba8,
+            g31_linux::TargetFormat::Rgba8,
+            false,
+        )),
+        SRGB8_ALPHA8 => Some((
+            g31_linux::TextureFormat::Rgba8,
+            g31_linux::TargetFormat::Srgb8Alpha8,
+            true,
+        )),
+        _ => None,
+    }
+}
+
+fn mip_pyramid_layout(
+    base_size: [u32; 2],
+    levels: usize,
+    cpp: u32,
+) -> Option<(u32, Vec<g31_linux::LinearMip>)> {
+    let mut cursor = 0u32;
+    let mut out = Vec::with_capacity(levels);
+    for i in 0..levels {
+        let mw = (base_size[0] >> i).max(1);
+        let mh = (base_size[1] >> i).max(1);
+        let stride = mw.checked_mul(cpp)?.checked_next_multiple_of(64)?;
+        let plane_bytes = stride.checked_mul(mh)?;
+        let offset = cursor.checked_next_multiple_of(64)?;
+        cursor = offset.checked_add(plane_bytes)?;
+        out.push(g31_linux::LinearMip {
+            offset,
+            row_pitch: stride,
+        });
+    }
+    Some((cursor, out))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn generate_mips_gpu(
+    c: &mut Binding,
     device: &Device,
     base_plane: &Plane,
     base_size: [u32; 2],
     internal: u32,
     max: usize,
     budget: &Arc<AtomicUsize>,
-) -> Result<Vec<Arc<Level>>> {
+    mut stolen: Option<(g31_linux::ImageWrite, Vec<g31_linux::Fence>)>,
+) -> Result<(Option<Plane>, Vec<Plane>)> {
+    let (tex_fmt, target_fmt, is_srgb) = gpu_mip_tex_format(internal).ok_or(INVALID_OPERATION)?;
     let shader = gpu_downsample_shader()?;
-    let mut prev = base_plane.local(device)?;
-    let mut prev_size = base_size;
-    let mut out = Vec::with_capacity(max);
-    let mut last_fence: Option<g31_linux::Fence> = None;
-    let points = [
-        [[-1., -1.], [1., -1.], [-1., 1.]],
-        [[1., -1.], [1., 1.], [-1., 1.]],
-    ];
-    let sampler = Sampler {
-        min: Filter::Linear,
-        mag: Filter::Linear,
-        wrap: [Wrap::Clamp, Wrap::Clamp],
-        ..Sampler::NEAREST
+    let src_base = base_plane.local(device)?;
+    if src_base.buffer.is_afbc() {
+        return Err(INVALID_OPERATION);
+    }
+    let full_levels = levels_for(base_size);
+    let (total_bytes, mips) = mip_pyramid_layout(base_size, max + 1, target_fmt.bytes_per_pixel())
+        .ok_or(INVALID_OPERATION)?;
+    let in_place = src_base.offset == 0
+        && src_base.stride == mips[0].row_pitch
+        && src_base.buffer.size() >= u64::from(total_bytes)
+        && src_base.buffer.target_format() == target_fmt;
+    let (bo, replaced_base) = if in_place {
+        (src_base.buffer.clone(), None)
+    } else {
+        if let Some((w, _)) = stolen.take() {
+            w.complete();
+        }
+        let (new_bo, new_mips) = device
+            .allocate_texture_mip_chain(base_size, full_levels, target_fmt, budget, MAX_STORAGE)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        let base_out = Plane::mip_slice(
+            base_size,
+            new_mips[0].offset,
+            new_bo.clone(),
+            new_mips[0].row_pitch,
+            src_base.format,
+        );
+        (new_bo, Some(base_out))
     };
-    for _ in 0..max {
-        let next = mip_extent(prev_size, 1);
-        let dst = Plane::texture_for_format(device, next, internal, budget, false)?;
-        let sampled = device
-            .sample_linear_with_sampler(
-                &prev.buffer,
-                prev.offset,
-                prev_size,
-                prev.stride,
-                prev.format,
-                sampler,
-            )
-            .map_err(|_| INVALID_OPERATION)?;
-        let ops = [
-            g31_linux::RenderOp::Draw(g31_linux::RasterDraw {
-                extra: None,
-                occlusion: None,
-                state: g31_linux::RasterState::default(),
-                texture: Some(&sampled),
-                draw: g31_linux::BatchDraw {
-                    program: shader,
-                    uniforms: &[],
-                    triangle: g31_linux::Triangle {
-                        size: next,
-                        stride: dst.stride,
-                        points: points[0],
-                        clear: [0; 4],
-                        color: [0; 4],
+
+    const FULL_TRI: [[[f32; 2]; 3]; 1] = [[[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]];
+    const FULL_UV: [[[f32; 2]; 3]; 1] = [[[0.0, 0.0], [2.0, 0.0], [0.0, 2.0]]];
+
+    let (writer, initial_waits) = match (in_place, stolen) {
+        (true, Some((w, waits))) => (w, waits),
+        _ => (
+            bo.begin_image_write(None).map_err(|_| INVALID_OPERATION)?,
+            Vec::new(),
+        ),
+    };
+    let owned_writes = [writer];
+    let pooled = c.batch_pool.as_ref().map(|p| device.with_batch_pool(p));
+    let dev = pooled.as_ref().unwrap_or(device);
+
+    // Fast path: single-ioctl chained JS1 compute 2x2 downsample for in-place
+    // linear power-of-two pyramids (`R8`, `RG8`, `RGB565`, `RGBA8`, `SRGB8_ALPHA8`).
+    let compute_fmt = match internal {
+        R8 => Some(g31_linux::MipFormat::R8),
+        RG8 => Some(g31_linux::MipFormat::Rg8),
+        RGB565 => Some(g31_linux::MipFormat::Rgb565),
+        RGBA | RGBA8 => Some(g31_linux::MipFormat::Rgba8),
+        SRGB8_ALPHA8 => Some(g31_linux::MipFormat::Srgb8Alpha8),
+        _ => None,
+    };
+    if in_place
+        && base_size[0] >= 2
+        && base_size[1] >= 2
+        && let Some(mip_fmt) = compute_fmt
+    {
+        let mut steps = Vec::with_capacity(max);
+        let mut prev_size = base_size;
+        let mut exact_halves = true;
+        for k in 0..max {
+            let next = mip_extent(prev_size, 1);
+            if prev_size[0] != next[0] * 2 || prev_size[1] != next[1] * 2 {
+                exact_halves = false;
+                break;
+            }
+            steps.push(g31_linux::MipStep {
+                src: &bo,
+                src_offset: u64::from(mips[k].offset),
+                src_stride: mips[k].row_pitch,
+                dst: &bo,
+                dst_offset: u64::from(mips[k + 1].offset),
+                dst_stride: mips[k + 1].row_pitch,
+                dst_size: next,
+                format: mip_fmt,
+                dep_prev: k > 0,
+            });
+            prev_size = next;
+        }
+        if exact_halves && !steps.is_empty() {
+            let mut out_planes = Vec::with_capacity(max);
+            let mut ps = base_size;
+            for k in 0..max {
+                let next = mip_extent(ps, 1);
+                out_planes.push(Plane::mip_slice(
+                    next,
+                    mips[k + 1].offset,
+                    bo.clone(),
+                    mips[k + 1].row_pitch,
+                    src_base.format,
+                ));
+                ps = next;
+            }
+            if !cfg!(any(test, debug_assertions))
+                && !c.trace_lists
+                && super::vertex::handoff::can_publish_compute(c, device, &src_base)
+            {
+                let [writer] = owned_writes;
+                let res = src_base.buffer.mapping().reservation;
+                drop(steps);
+                super::vertex::handoff::queue_compute_mip(
+                    c,
+                    super::vertex::handoff::PendingGlMip {
+                        device: device.clone(),
+                        bo,
+                        base_size,
+                        mips,
+                        max,
+                        format: mip_fmt,
+                        res,
+                        writer,
+                        waits: initial_waits,
                     },
-                },
-            }),
-            g31_linux::RenderOp::Draw(g31_linux::RasterDraw {
-                extra: None,
-                occlusion: None,
-                state: g31_linux::RasterState::default(),
-                texture: Some(&sampled),
-                draw: g31_linux::BatchDraw {
-                    program: shader,
-                    uniforms: &[],
-                    triangle: g31_linux::Triangle {
-                        size: next,
-                        stride: dst.stride,
-                        points: points[1],
-                        clear: [0; 4],
-                        color: [0; 4],
-                    },
-                },
-            }),
-        ];
+                )?;
+                return Ok((None, out_planes));
+            }
+            let wait_refs: Vec<&g31_linux::Fence> = initial_waits.iter().collect();
+            if let Ok(fence) = dev.downsample_mips(&steps, &wait_refs, &owned_writes) {
+                let [writer] = owned_writes;
+                if super::vertex::handoff::can_publish_compute(c, device, &src_base) {
+                    super::vertex::handoff::push_compute_write(
+                        c,
+                        device,
+                        fence,
+                        &src_base,
+                        writer,
+                        Box::new(initial_waits),
+                    );
+                } else {
+                    let res = fence.wait(std::time::Duration::from_secs(5));
+                    drop(initial_waits);
+                    match res {
+                        Ok(()) => writer.complete(),
+                        Err(_) => return Err(0x507u32),
+                    }
+                }
+                return Ok((None, out_planes));
+            }
+        }
+    }
+
+    let submit_step = |sampled: &SampledImage,
+                       dst_size: [u32; 2],
+                       dst_mip: g31_linux::LinearMip,
+                       waits: &[&g31_linux::Fence]|
+     -> Result<g31_linux::Fence> {
         let target = g31_linux::ColorAttachment {
-            buffer: &dst.buffer,
-            size: next,
-            stride: dst.stride,
-            bgra: dst.bgra(),
+            buffer: &bo,
+            size: dst_size,
+            stride: dst_mip.row_pitch,
+            bgra: false,
         };
-        let wait_ref = last_fence.as_ref().map(|f| [f]);
-        let deps: &[&g31_linux::Fence] = wait_ref.as_ref().map_or(&[], |a| a.as_slice());
-        let fence = device
-            .render_pass_at(
-                target,
-                dst.offset,
-                g31_linux::ColorLoad::Clear([0; 4]),
-                &ops,
-                None,
-                deps,
-            )
+        let draw = g31_linux::ListDraw::Arrays(g31_linux::TriangleArrays {
+            program: shader,
+            uniforms: &[],
+            texture: Some(sampled),
+            state: g31_linux::RasterState::default(),
+            per_instance: 1,
+            points: &FULL_TRI,
+            z: None,
+            uv: Some(&FULL_UV),
+            colors: None,
+            extra: None,
+        });
+        let opts = g31_linux::ListSubmitOpts {
+            store_zs: false,
+            allow_crc: false,
+            tile_bounds: None,
+        };
+        match dev.try_submit_fast_draws(
+            dst_size,
+            dst_mip.row_pitch,
+            [0; 4],
+            std::slice::from_ref(&draw),
+            target,
+            u64::from(dst_mip.offset),
+            None,
+            &[],
+            waits,
+            None,
+            &owned_writes,
+            None,
+            opts,
+        ) {
+            Ok(Some(f)) => Ok(f),
+            Ok(None) => {
+                let batch = g31_linux::PreparedLists::prepare_draws(
+                    dst_size,
+                    dst_mip.row_pitch,
+                    [0; 4],
+                    std::slice::from_ref(&draw),
+                    false,
+                )
+                .map_err(|_| INVALID_OPERATION)?
+                .ok_or(INVALID_OPERATION)?;
+                dev.submit_lists_deferred_waits_opts(
+                    batch,
+                    target,
+                    u64::from(dst_mip.offset),
+                    None,
+                    &[],
+                    waits,
+                    None,
+                    &owned_writes,
+                    None,
+                    opts,
+                )
+                .map_err(|_| INVALID_OPERATION)
+            }
+            Err(_) => Err(INVALID_OPERATION),
+        }
+    };
+
+    let mut keep_alive: Vec<g31_linux::Fence> = Vec::with_capacity(max + 1 + initial_waits.len());
+    let mut last_fence: Option<g31_linux::Fence> = None;
+    let _src_pin = if replaced_base.is_some() {
+        let pin = src_base
+            .buffer
+            .image_read()
             .map_err(|_| INVALID_OPERATION)?;
+        let sampled = cached_mip_source_view(
+            device,
+            &src_base.buffer,
+            base_size,
+            g31_linux::LinearMip {
+                offset: src_base.offset,
+                row_pitch: src_base.stride,
+            },
+            internal,
+            tex_fmt,
+            is_srgb,
+            false,
+        )?;
+        let fence = submit_step(&sampled, base_size, mips[0], &[])?;
         last_fence = Some(fence);
-        prev = dst.clone();
+        Some(pin)
+    } else {
+        None
+    };
+
+    let mut prev_size = base_size;
+    let mut out_planes = Vec::with_capacity(max);
+    for k in 0..max {
+        let next = mip_extent(prev_size, 1);
+        let sampled = cached_mip_source_view(
+            device, &bo, prev_size, mips[k], internal, tex_fmt, is_srgb, true,
+        )?;
+        let fence = if k == 0 && last_fence.is_none() && !initial_waits.is_empty() {
+            let refs: Vec<&g31_linux::Fence> = initial_waits.iter().collect();
+            submit_step(&sampled, next, mips[k + 1], &refs)?
+        } else {
+            let wait_arr;
+            let refs: &[&g31_linux::Fence] = match last_fence.as_ref() {
+                Some(f) => {
+                    wait_arr = [f];
+                    &wait_arr
+                }
+                None => &[],
+            };
+            submit_step(&sampled, next, mips[k + 1], refs)?
+        };
+        if let Some(old) = last_fence.replace(fence) {
+            keep_alive.push(old);
+        }
+        let dst_plane = Plane::mip_slice(
+            next,
+            mips[k + 1].offset,
+            bo.clone(),
+            mips[k + 1].row_pitch,
+            src_base.format,
+        );
+        out_planes.push(dst_plane);
         prev_size = next;
-        out.push(Arc::new(Level::new(next, internal, Source::Rendered(dst))));
     }
+    keep_alive.extend(initial_waits);
+
+    let [writer] = owned_writes;
+    let publish_plane = replaced_base.as_ref().unwrap_or(&src_base);
     if let Some(fence) = last_fence {
-        fence
-            .wait(std::time::Duration::from_secs(5))
-            .map_err(|_| 0x507u32)?;
+        if super::vertex::handoff::can_publish_compute(c, device, publish_plane) {
+            super::vertex::handoff::push_compute_write(
+                c,
+                device,
+                fence,
+                publish_plane,
+                writer,
+                Box::new((keep_alive, _src_pin)),
+            );
+        } else {
+            let res = fence.wait(std::time::Duration::from_secs(5));
+            drop(keep_alive);
+            drop(_src_pin);
+            match res {
+                Ok(()) => writer.complete(),
+                Err(_) => return Err(0x507u32),
+            }
+        }
+    } else {
+        writer.complete();
     }
-    Ok(out)
+    Ok((replaced_base, out_planes))
 }
 
 // Average in linear light. Fast 2x2 box-filter path for power-of-two downsamples
@@ -3452,8 +3927,6 @@ extern "C" fn generate_mipmap(target: u32) {
             return Err(INVALID_OPERATION);
         }
         let texture = c.textures.active(target)?.clone();
-        let base_level = lock(&texture).window().0 as i32;
-        super::framebuffer::before_generate_mipmap(c, &texture, base_level)?;
         let (first, max, base, immutable, existing_budget) = {
             let tex = lock(&texture);
             let (first, last) = tex.window();
@@ -3472,17 +3945,40 @@ extern "C" fn generate_mipmap(target: u32) {
             }
             (first, max, base, tex.immutable, tex.plane_budget.clone())
         };
-        // Fast GPU downsample path when the base level was just rendered on the GPU
-        // (avoids a full GPU -> CPU -> GPU round-trip).
-        let gpu_generated = if !base.srgb()
-            && matches!(base.internal, RGBA | RGBA8)
+        let gpu_eligible = gpu_mip_tex_format(base.internal).is_some()
             && base.size[0].is_power_of_two()
             && base.size[1].is_power_of_two()
+            && matches!(
+                &base.source,
+                Source::Rendered(p) if p.samples == 0 && !p.bgra() && !p.buffer.is_afbc()
+            )
+            && c.frames.device.is_some()
+            && existing_budget.is_some();
+        let stolen = if gpu_eligible {
+            super::framebuffer::flush_for_async_mipmap(c, &texture)?;
+            let Source::Rendered(plane) = &base.source else {
+                unreachable!()
+            };
+            let device = c.frames.device.as_ref().unwrap().clone();
+            if let Some(s) = super::vertex::handoff::steal_mip_writer(c, &device, plane) {
+                Some(s)
+            } else {
+                super::vertex::handoff::join_writers(
+                    c,
+                    Some(plane.buffer.mapping().reservation),
+                    false,
+                )?;
+                None
+            }
+        } else {
+            super::framebuffer::before_generate_mipmap(c, &texture, first as i32)?;
+            None
+        };
+        // Fast GPU downsample path when the base level was just rendered on the GPU
+        // (avoids a full GPU -> CPU -> GPU round-trip and reuses a single mip-pyramid BO).
+        let gpu_generated = if gpu_eligible
             && let Source::Rendered(plane) = &base.source
-            && plane.samples == 0
-            && !plane.opaque()
-            && !plane.bgra()
-            && let Some(device) = c.frames.device.as_ref()
+            && let Some(device) = c.frames.device.clone()
             && let Some(budget) = existing_budget.as_ref()
         {
             let count = if immutable {
@@ -3497,32 +3993,93 @@ extern "C" fn generate_mipmap(target: u32) {
                 max
             };
             if count > 0 {
-                generate_mips_gpu(device, plane, base.size, base.internal, count, budget).ok()
+                generate_mips_gpu(
+                    c,
+                    &device,
+                    plane,
+                    base.size,
+                    base.internal,
+                    count,
+                    budget,
+                    stolen,
+                )
+                .ok()
             } else {
-                Some(Vec::new())
+                if let Some((w, _)) = stolen {
+                    w.complete();
+                }
+                Some((None, Vec::new()))
             }
         } else {
+            if let Some((w, _)) = stolen {
+                w.complete();
+            }
             None
         };
         let mut tex = lock(&texture);
-        let mut levels = tex.higher.clone();
-        if let Some(generated) = gpu_generated {
-            for (slot, lvl) in levels.iter_mut().skip(first).zip(generated) {
-                *slot = Some(lvl);
-            }
-        } else {
-            let mut previous = tex.materialize(&base)?;
-            for slot in levels.iter_mut().skip(first).take(max) {
-                if tex.immutable && slot.is_none() {
-                    break;
+        if let Some((replaced_base, generated)) = gpu_generated {
+            let layout_unchanged = replaced_base.is_none()
+                && tex
+                    .higher
+                    .iter()
+                    .skip(first)
+                    .take(generated.len())
+                    .zip(&generated)
+                    .all(|(slot, p)| {
+                        slot.as_ref().is_some_and(|lvl| {
+                            lvl.size == p.size
+                                && lvl.internal == base.internal
+                                && matches!(
+                                    &lvl.source,
+                                    Source::Rendered(ep)
+                                        if ep.buffer.mapping().reservation
+                                            == p.buffer.mapping().reservation
+                                            && ep.offset == p.offset
+                                            && ep.stride == p.stride
+                                )
+                        })
+                    });
+            if !layout_unchanged {
+                if let Some(new_base) = replaced_base {
+                    let new_lvl = Arc::new(Level::new(
+                        base.size,
+                        base.internal,
+                        Source::Rendered(new_base),
+                    ));
+                    if first == 0 {
+                        tex.level = Some(new_lvl);
+                    } else if let Some(slot) = tex.higher.get_mut(first - 1) {
+                        *slot = Some(new_lvl);
+                    }
                 }
-                previous = if previous.block().is_some() {
-                    blocks::rgtc::mip(&previous)?
-                } else {
-                    shrink(&previous)?
-                };
-                *slot = Some(previous.clone());
+                let mut levels = tex.higher.clone();
+                for (slot, p) in levels.iter_mut().skip(first).zip(generated) {
+                    *slot = Some(Arc::new(Level::new(
+                        p.size,
+                        base.internal,
+                        Source::Rendered(p),
+                    )));
+                }
+                tex.higher = levels;
+                tex.chain = None;
+                tex.cached_sample = None;
+                bump_slot_mutation(Arc::as_ptr(&texture) as usize);
+                super::framebuffer::invalidate_completeness();
             }
+            return Ok(());
+        }
+        let mut levels = tex.higher.clone();
+        let mut previous = tex.materialize(&base)?;
+        for slot in levels.iter_mut().skip(first).take(max) {
+            if tex.immutable && slot.is_none() {
+                break;
+            }
+            previous = if previous.block().is_some() {
+                blocks::rgtc::mip(&previous)?
+            } else {
+                shrink(&previous)?
+            };
+            *slot = Some(previous.clone());
         }
         tex.higher = levels;
         tex.chain = None;

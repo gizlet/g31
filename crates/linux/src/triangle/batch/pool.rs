@@ -984,6 +984,140 @@ impl BatchPool {
         }
     }
 
+    pub(crate) fn take_data_buffer(&self, device: &Device, bytes: u32) -> Option<Buffer> {
+        let cache = self.fast.as_deref()?;
+        FastCache::take_data(cache, device, bytes)
+    }
+
+    pub(crate) fn retire_data_buffer(&self, bo: Buffer, finish: &Fence) {
+        let Some(cache) = self.fast.as_deref() else {
+            return;
+        };
+        let mut dropped = Vec::new();
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let g = &mut *guard;
+            FastCache::push_data(
+                &mut g.data,
+                &mut g.data_bytes,
+                bo,
+                finish.clone(),
+                FAST_DATA_SLOTS,
+                FAST_DATA_BUDGET,
+                &mut dropped,
+            );
+        }
+        drop(dropped);
+    }
+
+    pub(crate) fn take_transfer_buffers(
+        &self,
+        device: &Device,
+        job_bytes: u32,
+        code_src: &[u8],
+    ) -> (Option<Buffer>, Option<(Buffer, bool)>) {
+        let Some(cache) = self.fast.as_deref() else {
+            return (None, None);
+        };
+        let job = FastCache::take_data(cache, device, job_bytes);
+        let code_hash = hash_bytes(code_src);
+        let code_pick = {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            FastCache::take_code_locked(
+                &mut guard,
+                device,
+                code_src.len(),
+                code_src,
+                None,
+                None,
+                code_hash,
+            )
+        };
+        let code = match code_pick {
+            CodePick::Hit(bo) => Some((bo, true)),
+            CodePick::Recycle(mut item, needed) => {
+                if item.finish.belongs_to(device)
+                    && !device.is_lost()
+                    && item.bo.private_batch_storage_at_least(
+                        device,
+                        needed,
+                        needed.saturating_mul(2),
+                        MemoryKind::Code,
+                    )
+                {
+                    item.bo.mark_retired();
+                    Some((item.bo, false))
+                } else {
+                    None
+                }
+            }
+            CodePick::Miss => None,
+        };
+        (job, code)
+    }
+
+    pub(crate) fn retire_transfer_buffers(
+        &self,
+        job: Buffer,
+        code: Buffer,
+        code_src: &[u8],
+        finish: &Fence,
+    ) {
+        let Some(cache) = self.fast.as_deref() else {
+            return;
+        };
+        let hash = hash_bytes(code_src);
+        let mut dropped = Vec::new();
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            let g = &mut *guard;
+            FastCache::push_data(
+                &mut g.data,
+                &mut g.data_bytes,
+                job,
+                finish.clone(),
+                FAST_DATA_SLOTS,
+                FAST_DATA_BUDGET,
+                &mut dropped,
+            );
+            let code_handle = code.handle();
+            g.last_code_handle = code_handle;
+            if let Some(existing) = g.code.iter_mut().find(|e| e.handle == code_handle) {
+                existing.finish = finish.clone();
+            } else if code.size() <= FAST_CODE_BUDGET {
+                let sz = code.size();
+                let file_id = code.file_id();
+                g.code.push(RetiredCode {
+                    size: sz,
+                    file_id,
+                    handle: code_handle,
+                    bo: code,
+                    finish: finish.clone(),
+                    program_id: None,
+                    program_ids: Vec::new(),
+                    hash,
+                    source: code_src.to_vec(),
+                });
+                g.code_bytes += sz;
+                if g.code.len() > FAST_CODE_SLOTS || g.code_bytes > FAST_CODE_BUDGET {
+                    g.code.retain(|e| {
+                        let keep = matches!(e.finish.status(), Status::Active | Status::Success);
+                        if !keep {
+                            g.code_bytes = g.code_bytes.saturating_sub(e.size);
+                        }
+                        keep
+                    });
+                    while g.code.len() > FAST_CODE_SLOTS || g.code_bytes > FAST_CODE_BUDGET {
+                        let old = g.code.remove(0);
+                        g.code_bytes = g.code_bytes.saturating_sub(old.size);
+                        dropped.push(old.bo);
+                    }
+                }
+            }
+        }
+        drop(dropped);
+    }
+
     pub(super) fn acquire_tls_slot(
         &self,
         device: &Device,
@@ -1259,7 +1393,13 @@ impl Device {
                     )
                     .map_err(io::Error::other)?;
                 clear_state
-                    .apply_linked(&mut inst.geometry, dst.size, depth.is_some(), &mesh_links)
+                    .apply_linked_target_format(
+                        &mut inst.geometry,
+                        dst.size,
+                        depth.is_some(),
+                        &mesh_links,
+                        dst.buffer.target_format(),
+                    )
                     .map_err(io::Error::other)?;
                 if self.1.forward_pixels {
                     if clear_state.stencil.is_none()
@@ -1279,7 +1419,12 @@ impl Device {
                             .copy_from_slice(&((p & !(0x3f << 19)) | weak_early).to_le_bytes());
                     } else {
                         g31_bifrost::raster::ForwardPixels::for_state(&clear_state, true)
-                            .apply_shader(&clear_state, &mut inst.geometry, false)
+                            .apply_shader_target_format(
+                                &clear_state,
+                                &mut inst.geometry,
+                                false,
+                                dst.buffer.target_format(),
+                            )
                             .map_err(io::Error::other)?;
                     }
                 }
@@ -1299,7 +1444,13 @@ impl Device {
             let draw_gpu = geom_va + (mesh_rec_idx * GEOMETRY_BYTES) as u64;
             let out_gpu = geom_va + (outputs_off + idx * per_out) as u64;
             let vs_len = program
-                .push_into(ShaderStage::Vertex, dst.size, frame.uniforms, &mut vs_buf)
+                .push_into_for_instance(
+                    ShaderStage::Vertex,
+                    dst.size,
+                    frame.uniforms,
+                    0,
+                    &mut vs_buf,
+                )
                 .map_err(io::Error::other)?;
             let fs_len = program
                 .push_into(ShaderStage::Fragment, dst.size, frame.uniforms, &mut fs_buf)
@@ -1339,7 +1490,13 @@ impl Device {
                 )
                 .map_err(io::Error::other)?;
             mesh_state
-                .apply_linked(&mut inst.geometry, dst.size, depth.is_some(), &mesh_links)
+                .apply_linked_target_format(
+                    &mut inst.geometry,
+                    dst.size,
+                    depth.is_some(),
+                    &mesh_links,
+                    dst.buffer.target_format(),
+                )
                 .map_err(io::Error::other)?;
             triangle::bind_four_inputs(&mut inst.geometry, draw_gpu, first_extra)
                 .map_err(io::Error::other)?;
@@ -1347,7 +1504,12 @@ impl Device {
             // Match Bifrost v7 64-vertex task split on the vertex job (6 << 26).
             inst.geometry[40..44].copy_from_slice(&(6u32 << 26).to_le_bytes());
             mesh_fpk
-                .apply_shader(&mesh_state, &mut inst.geometry, false)
+                .apply_shader_target_format(
+                    &mesh_state,
+                    &mut inst.geometry,
+                    false,
+                    dst.buffer.target_format(),
+                )
                 .map_err(io::Error::other)?;
             if fixed_state.blend == g31_bifrost::raster::BlendMode::Replace
                 && !fixed_state.alpha_to_coverage
@@ -1793,7 +1955,13 @@ impl Device {
                     Some((layout, arena_off, code_off)),
                 ) => {
                     let vs_len = program
-                        .push_into(ShaderStage::Vertex, dst.size, uniforms, &mut vs_buf)
+                        .push_into_for_instance(
+                            ShaderStage::Vertex,
+                            dst.size,
+                            uniforms,
+                            0,
+                            &mut vs_buf,
+                        )
                         .map_err(io::Error::other)?;
                     let fs_len = program
                         .push_into(ShaderStage::Fragment, dst.size, uniforms, &mut fs_buf)
@@ -1889,7 +2057,13 @@ impl Device {
                         ..*state
                     };
                     draw_state
-                        .apply_linked(&mut inst.geometry, dst.size, depth.is_some(), &empty_links)
+                        .apply_linked_target_format(
+                            &mut inst.geometry,
+                            dst.size,
+                            depth.is_some(),
+                            &empty_links,
+                            dst.buffer.target_format(),
+                        )
                         .map_err(io::Error::other)?;
                     if let Some(second) = &texture.second {
                         let key = (texture.info.mapping.gpu_va, second.info.mapping.gpu_va);
@@ -1912,10 +2086,11 @@ impl Device {
                     inst.geometry[40..44].copy_from_slice(&(6u32 << 26).to_le_bytes());
                     if self.1.forward_pixels {
                         let fpk = g31_bifrost::raster::ForwardPixels::for_state(&draw_state, false);
-                        fpk.apply_shader(
+                        fpk.apply_shader_target_format(
                             &draw_state,
                             &mut inst.geometry,
                             super::quad_helpers(program),
+                            dst.buffer.target_format(),
                         )
                         .map_err(io::Error::other)?;
                         if fpk != g31_bifrost::raster::ForwardPixels::Disabled {
@@ -2039,7 +2214,13 @@ impl Device {
                         )
                         .map_err(io::Error::other)?;
                     clear_state
-                        .apply_linked(&mut inst.geometry, dst.size, depth.is_some(), &empty_links)
+                        .apply_linked_target_format(
+                            &mut inst.geometry,
+                            dst.size,
+                            depth.is_some(),
+                            &empty_links,
+                            dst.buffer.target_format(),
+                        )
                         .map_err(io::Error::other)?;
                     if self.1.forward_pixels {
                         if clear_state.stencil.is_none()
@@ -2056,7 +2237,12 @@ impl Device {
                                 .copy_from_slice(&((p & !(0x3f << 19)) | weak_early).to_le_bytes());
                         } else {
                             g31_bifrost::raster::ForwardPixels::for_state(&clear_state, true)
-                                .apply_shader(&clear_state, &mut inst.geometry, false)
+                                .apply_shader_target_format(
+                                    &clear_state,
+                                    &mut inst.geometry,
+                                    false,
+                                    dst.buffer.target_format(),
+                                )
                                 .map_err(io::Error::other)?;
                         }
                     }

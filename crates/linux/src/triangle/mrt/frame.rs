@@ -127,6 +127,7 @@ impl Plane {
             crate::TargetFormat::Rg16Float => Color::Raw32(pack_rg16f_clear(self.clear)),
             crate::TargetFormat::R8 => Color::R8(self.clear[0]),
             crate::TargetFormat::Rg8 => Color::Rg8([self.clear[0], self.clear[1]]),
+            crate::TargetFormat::Rgb565 => Color::Rgb565(self.clear),
             crate::TargetFormat::Srgb8Alpha8 => Color::Srgb8Alpha8(self.clear_color()),
             crate::TargetFormat::Rgba16Float => Color::Rgba16Float(pack_rgba16f_clear(self.clear)),
             crate::TargetFormat::Rgba8 => {
@@ -197,6 +198,7 @@ impl Frame {
         })
     }
 
+    #[allow(dead_code)]
     pub fn encode(
         &self,
         a: Addresses,
@@ -260,7 +262,7 @@ impl Frame {
         clippy::too_many_arguments,
         reason = "Verify FBD bytes against both mapping identities and the attachment contract"
     )]
-    pub fn reference(
+    pub fn reference_with_formats(
         &self,
         space: &mut AddressSpace,
         chain: &mut Chain,
@@ -268,6 +270,7 @@ impl Frame {
         mappings: [Mapping; 5],
         depth: Option<DepthInfo>,
         mode: SampleMode,
+        formats: &[crate::TargetFormat; 8],
         image: &[u8],
     ) -> io::Result<()> {
         let [geom, frag, code, heap, dst] = mappings;
@@ -287,7 +290,7 @@ impl Frame {
                 .checked_add(u64::from(primary.offset))
                 .ok_or(invalid("invalid MRT suballocation"))?,
         };
-        self.encode(a, depth, mode, &mut expected[..image.len()])?;
+        self.encode_with_formats(a, depth, mode, formats, &mut expected[..image.len()])?;
         if image != &expected[..image.len()] {
             return Err(invalid("inconsistent MRT descriptor"));
         }

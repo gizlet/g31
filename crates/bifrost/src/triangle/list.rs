@@ -1323,16 +1323,17 @@ impl GeneralMeshLayout {
                     let slot = table + 32 * i;
                     let (mode, divisor) = if div == 0 {
                         (3u64, stride_code)
-                    } else if let Some(eff) = self.padded.checked_mul(div as usize)
-                        && eff.is_power_of_two()
-                    {
-                        (2u64, eff.trailing_zeros() as u8)
                     } else {
-                        let (re, numerator) = super::native::npot(self.padded);
-                        word(b, slot + 16, 32); // continuation
-                        word(b, slot + 20, numerator);
-                        word(b, slot + 28, div);
-                        (4u64, re)
+                        let eff = self.padded * div as usize;
+                        if eff.is_power_of_two() {
+                            (2u64, eff.trailing_zeros() as u8)
+                        } else {
+                            let (re, numerator) = super::native::npot(eff);
+                            word(b, slot + 16, 32); // continuation
+                            word(b, slot + 20, numerator);
+                            word(b, slot + 28, div);
+                            (4u64, re)
+                        }
                     };
                     double(b, slot, ((va & !63) | mode) | (u64::from(divisor) << 56));
                     word(b, slot + 8, stride);
@@ -1799,12 +1800,20 @@ mod compact_tests {
         for i in 0..4 {
             assert_eq!(get64(&rec, table + 32 * i) & 0x3f, 3);
         }
-        // Per-instance NPOT buffers 4 (div=1) and 5 (div=2) write continuations.
+        // Per-instance NPOT buffers 4 (div=1, eff=5) and 5 (div=2, eff=10)
+        // write continuations using npot(padded * div) per Mali Bifrost v7.
+        let (re1, num1) = super::super::native::npot(5);
         assert_eq!(get64(&rec, table + 32 * 4) & 0x3f, 4);
+        assert_eq!((get64(&rec, table + 32 * 4) >> 56) as u8, re1);
         assert_eq!(get(&rec, table + 32 * 4 + 16), 32);
+        assert_eq!(get(&rec, table + 32 * 4 + 20), num1);
         assert_eq!(get(&rec, table + 32 * 4 + 28), 1);
+        let (re2, num2) = super::super::native::npot(10);
+        assert_ne!((re1, num1), (re2, num2));
         assert_eq!(get64(&rec, table + 32 * 5) & 0x3f, 4);
+        assert_eq!((get64(&rec, table + 32 * 5) >> 56) as u8, re2);
         assert_eq!(get(&rec, table + 32 * 5 + 16), 32);
+        assert_eq!(get(&rec, table + 32 * 5 + 20), num2);
         assert_eq!(get(&rec, table + 32 * 5 + 28), 2);
         // Hardware indexes 32-byte Attribute Buffer slots in 16-byte units.
         for (s, fmt) in compact.formats.iter().enumerate().take(6) {

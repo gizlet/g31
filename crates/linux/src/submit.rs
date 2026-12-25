@@ -2484,6 +2484,286 @@ impl Device {
         )
     }
 
+    /// Unchecked fast path for release JS1 buffer transfers: skips `AddressSpace`
+    /// graph verification, uses stack arrays for handles/locks and pooled `Vec`s,
+    /// and avoids saturating the graphics `SlotGate` with tiny memcpy jobs.
+    pub(super) fn submit_transfer_fast(
+        &self,
+        jc: u64,
+        job: &Buffer,
+        code: &Buffer,
+        dst: &Buffer,
+        src: Option<&Buffer>,
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        let mut in_syncs = [0u32; 8];
+        let mut in_count = 0usize;
+        let mut deps = if inputs.is_empty() {
+            Vec::new()
+        } else {
+            take_fence_vec(inputs.len())
+        };
+        for &f in inputs {
+            if f.0.render.id != self.id() {
+                return Err(invalid("foreign syncobj"));
+            }
+            f.require_attached()?;
+            let status = f.status();
+            if status != Status::Active {
+                status.result()?;
+            } else if !in_syncs[..in_count].contains(&f.0.handle) {
+                if in_count >= in_syncs.len() {
+                    return Err(invalid("too many transfer wait fences"));
+                }
+                in_syncs[in_count] = f.0.handle;
+                in_count += 1;
+                deps.push(f.clone());
+            }
+        }
+        let mut buffers = take_buffer_vec(4);
+        buffers.push(job.clone());
+        buffers.push(code.clone());
+        buffers.push(dst.clone());
+        if let Some(s) = src {
+            buffers.push(s.clone());
+        }
+        // Small insertion sort (3-4 BOs) for AB-BA lock order.
+        for i in 1..buffers.len() {
+            let mut j = i;
+            while j > 0 && buffers[j - 1].handle() > buffers[j].handle() {
+                buffers.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut handles = [0u32; 4];
+        let bo_count = buffers.len();
+        for (slot, bo) in handles.iter_mut().zip(&buffers) {
+            *slot = bo.handle();
+        }
+        let progress = self.progress()?;
+        let reservation = Reservation::one(self, progress.take()?)?;
+        let (mut pending, spare) = reservation.pending(deps, buffers);
+        let fence = pending.fence.clone();
+        let mut req = drm::Submit {
+            jc,
+            in_syncs: if in_count > 0 {
+                in_syncs.as_ptr() as u64
+            } else {
+                0
+            },
+            in_sync_count: in_count as u32,
+            out_sync: fence.0.handle,
+            bo_handles: handles.as_ptr() as u64,
+            bo_handle_count: bo_count as u32,
+            requirements: 0,
+            ..Default::default()
+        };
+        let _fault_read = self
+            .0
+            .heap_fault_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut locks: [Option<_>; 4] = std::array::from_fn(|_| None);
+        for (slot, bo) in locks.iter_mut().zip(&pending.buffers) {
+            if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
+                continue;
+            }
+            *slot = Some(bo.lock()?);
+        }
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        pending.leases = ImageUse::Transfer(dst, src).reserve_after(inputs)?;
+        pending.leases.tag(&fence);
+        for bo in &pending.buffers {
+            bo.mark_submitted();
+        }
+        memory::memory_barrier();
+        if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
+            std::mem::take(&mut pending.leases).release(true);
+            return Err(error);
+        }
+        pending.leases.accepted();
+        pending.fence.0.deferred.store(false, Ordering::Release);
+        drop(locks);
+        drop(spare);
+        pending.file = None;
+        pending.fast_retire = !cfg!(any(test, debug_assertions));
+        progress.enqueue_quiet(pending)?;
+        drop(_fault_read);
+        Ok(fence)
+    }
+
+    /// Unchecked fast path for multi-BO chained JS1 compute batches (mip
+    /// downsampling and batched buffer transfers). Dedupes/sorts BO handles,
+    /// skips `begin_image_write` for any BO already held in `owned_writes`,
+    /// chains `image_read_after(inputs)` for distinct read-only sources, and
+    /// submits everything in a single JS1 ioctl without touching `SlotGate`.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn submit_compute_batch_fast(
+        &self,
+        jc: u64,
+        job: &Buffer,
+        code: &Buffer,
+        writers: &[&Buffer],
+        readers: &[&Buffer],
+        owned_writes: &[crate::ImageWrite],
+        inputs: &[&Fence],
+    ) -> io::Result<Fence> {
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+        let mut in_syncs = [0u32; 16];
+        let mut in_count = 0usize;
+        let mut deps = if inputs.is_empty() {
+            Vec::new()
+        } else {
+            take_fence_vec(inputs.len())
+        };
+        for &f in inputs {
+            if f.0.render.id != self.id() {
+                return Err(invalid("foreign syncobj"));
+            }
+            f.require_attached()?;
+            let status = f.status();
+            if status != Status::Active {
+                status.result()?;
+            } else if !in_syncs[..in_count].contains(&f.0.handle) {
+                if in_count >= in_syncs.len() {
+                    return Err(invalid("too many compute batch wait fences"));
+                }
+                in_syncs[in_count] = f.0.handle;
+                in_count += 1;
+                deps.push(f.clone());
+            }
+        }
+
+        let mut buffers = take_buffer_vec(2 + writers.len() + readers.len());
+        let mut push_unique = |bo: &Buffer| {
+            if !buffers.iter().any(|b| b.handle() == bo.handle()) {
+                buffers.push(bo.clone());
+            }
+        };
+        push_unique(job);
+        push_unique(code);
+        for &w in writers {
+            push_unique(w);
+        }
+        for &r in readers {
+            push_unique(r);
+        }
+        buffers.sort_unstable_by_key(Buffer::handle);
+        let bo_count = buffers.len();
+        let mut stack_handles = [0u32; 16];
+        let mut heap_handles: Vec<u32> = Vec::new();
+        let handles_ptr = if bo_count <= stack_handles.len() {
+            for (slot, bo) in stack_handles[..bo_count].iter_mut().zip(&buffers) {
+                *slot = bo.handle();
+            }
+            stack_handles.as_ptr() as u64
+        } else {
+            heap_handles.extend(buffers.iter().map(Buffer::handle));
+            heap_handles.as_ptr() as u64
+        };
+
+        let progress = self.progress()?;
+        let reservation = Reservation::one(self, progress.take()?)?;
+        let (mut pending, spare) = reservation.pending(deps, buffers);
+        let fence = pending.fence.clone();
+        let mut req = drm::Submit {
+            jc,
+            in_syncs: if in_count > 0 {
+                in_syncs.as_ptr() as u64
+            } else {
+                0
+            },
+            in_sync_count: in_count as u32,
+            out_sync: fence.0.handle,
+            bo_handles: handles_ptr,
+            bo_handle_count: bo_count
+                .try_into()
+                .map_err(|_| invalid("too many compute batch BOs"))?,
+            requirements: 0,
+            ..Default::default()
+        };
+        let _fault_read = self
+            .0
+            .heap_fault_gate
+            .read()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut stack_locks: [Option<_>; 16] = std::array::from_fn(|_| None);
+        let mut heap_locks = Vec::new();
+        if pending.buffers.len() <= stack_locks.len() {
+            for (slot, bo) in stack_locks.iter_mut().zip(&pending.buffers) {
+                if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
+                    continue;
+                }
+                *slot = Some(bo.lock()?);
+            }
+        } else {
+            heap_locks.reserve(pending.buffers.len());
+            for bo in &pending.buffers {
+                if bo.is_heap() || bo.is_sealed() || bo.is_client_ordered() {
+                    continue;
+                }
+                heap_locks.push(bo.lock()?);
+            }
+        }
+        if self.is_lost() {
+            return Err(io::Error::from_raw_os_error(libc::ENODEV));
+        }
+
+        let mut leases = Leases::default();
+        for &r in readers {
+            if writers.iter().any(|w| w.shares_image(r)) || owned_writes.iter().any(|ow| ow.owns(r))
+            {
+                continue;
+            }
+            match r.image_read_after(inputs) {
+                Ok(read) => leases._samples.0.push(read),
+                Err(e) => {
+                    leases.release(true);
+                    return Err(e);
+                }
+            }
+        }
+        for &w in writers {
+            if owned_writes.iter().any(|ow| ow.owns(w)) {
+                continue;
+            }
+            match w.begin_image_write(None) {
+                Ok(write) => leases.writes.push(write),
+                Err(e) => {
+                    leases.release(true);
+                    return Err(e);
+                }
+            }
+        }
+        leases.tag(&fence);
+        pending.leases = leases;
+        for bo in &pending.buffers {
+            bo.mark_submitted();
+        }
+        memory::memory_barrier();
+        if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
+            std::mem::take(&mut pending.leases).release(true);
+            return Err(error);
+        }
+        pending.leases.accepted();
+        pending.fence.0.deferred.store(false, Ordering::Release);
+        drop((stack_locks, heap_locks));
+        drop(heap_handles);
+        drop(spare);
+        pending.file = None;
+        pending.fast_retire = !cfg!(any(test, debug_assertions));
+        progress.enqueue_quiet(pending)?;
+        drop(_fault_read);
+        Ok(fence)
+    }
+
     /// Fast paired JS1 (Vertex/Tiler) + JS0 (Fragment) graphics submission:
     /// submits JS1 and JS0 under one BO lock pass, uses a pooled internal
     /// syncobj for JS1 -> JS0 handoff, and retires both with a single sync_file
@@ -3255,6 +3535,8 @@ pub(crate) mod faults {
             linear_scratch: Default::default(),
             linear_pool: std::sync::OnceLock::new(),
             view_cache: Default::default(),
+            copy4_code: Default::default(),
+            mip_code: Default::default(),
             waiters: AtomicUsize::new(0),
             lost: Default::default(),
             workgroup: None,

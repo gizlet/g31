@@ -68,6 +68,7 @@ pub(super) fn target_format_for_gl(format: u32) -> g31_linux::TargetFormat {
     match format {
         R8 => g31_linux::TargetFormat::R8,
         RG8 => g31_linux::TargetFormat::Rg8,
+        RGB565 => g31_linux::TargetFormat::Rgb565,
         SRGB8_ALPHA8 => g31_linux::TargetFormat::Srgb8Alpha8,
         texture::RG16F => g31_linux::TargetFormat::Rg16Float,
         texture::RGBA16F => g31_linux::TargetFormat::Rgba16Float,
@@ -78,6 +79,7 @@ pub(super) fn fourcc_for_gl(format: u32) -> u32 {
     match format {
         R8 => R8_FOURCC,
         RG8 => RG8_FOURCC,
+        RGB565 => RGB565_FOURCC,
         SRGB8_ALPHA8 => SRGB8_ALPHA8_FOURCC,
         texture::RG16F => RG16F_FOURCC,
         texture::RGBA16F => RGBA16F_FOURCC,
@@ -92,6 +94,8 @@ const STENCIL8: u32 = 0x8d48;
 const COMPLETE: u32 = 0x8cd5;
 pub(super) const R8_FOURCC: u32 = u32::from_le_bytes(*b"R8  ");
 pub(super) const RG8_FOURCC: u32 = u32::from_le_bytes(*b"GR88");
+pub(super) const RGB565_FOURCC: u32 = u32::from_le_bytes(*b"RG16");
+pub(super) const RGBA4_FOURCC: u32 = u32::from_le_bytes(*b"RA44");
 pub(super) const SRGB8_ALPHA8_FOURCC: u32 = u32::from_le_bytes(*b"SB24");
 pub(super) const RG16F_FOURCC: u32 = u32::from_le_bytes(*b"RF16");
 pub(super) const RGBA16F_FOURCC: u32 = u32::from_le_bytes(*b"AB4H");
@@ -316,7 +320,16 @@ impl Plane {
                 target_fmt,
                 g31_linux::TargetFormat::Rgba8 | g31_linux::TargetFormat::Srgb8Alpha8
             );
-        let (buffer, stride) = if can_afbc {
+        let (buffer, stride) = if !allow_compressed && internal == RGBA4 {
+            device
+                .allocate_texture_color_format(
+                    size,
+                    g31_linux::TargetFormat::Rg8,
+                    budget,
+                    texture::MAX_STORAGE,
+                )
+                .map_err(|_| OUT_OF_MEMORY)?
+        } else if can_afbc {
             let (b, s) = device
                 .allocate_texture_color_afbc(size, budget, texture::MAX_STORAGE)
                 .map_err(|_| OUT_OF_MEMORY)?;
@@ -328,7 +341,11 @@ impl Plane {
                 .map_err(|_| OUT_OF_MEMORY)?
         };
         let mut plane = Self::owned(size, 0, buffer, stride);
-        plane.format = fourcc_for_gl(internal);
+        plane.format = if !allow_compressed && internal == RGBA4 {
+            RGBA4_FOURCC
+        } else {
+            fourcc_for_gl(internal)
+        };
         Ok(plane)
     }
     fn storage(device: &Device, size: [u32; 2], samples: u32) -> Result<Self> {
@@ -394,6 +411,23 @@ impl Plane {
             offset: 0,
             size,
             format: u32::from_le_bytes(*b"AB24"),
+            initialized: Arc::default(),
+        }
+    }
+    pub(super) fn mip_slice(
+        size: [u32; 2],
+        offset: u32,
+        buffer: Buffer,
+        stride: u32,
+        format: u32,
+    ) -> Self {
+        Self {
+            samples: 0,
+            buffer,
+            stride,
+            offset,
+            size,
+            format,
             initialized: Arc::default(),
         }
     }
@@ -555,7 +589,7 @@ impl Plane {
         matches!(&self.format.to_le_bytes(), b"XR24" | b"XB24")
     }
     pub fn bgra(&self) -> bool {
-        self.format.to_le_bytes()[1] == b'R'
+        matches!(&self.format.to_le_bytes(), b"AR24" | b"XR24")
     }
     pub fn rg16f(&self) -> bool {
         self.format == RG16F_FOURCC
@@ -563,7 +597,7 @@ impl Plane {
     pub fn bpp(&self) -> usize {
         match self.format {
             R8_FOURCC => 1,
-            RG8_FOURCC => 2,
+            RG8_FOURCC | RGB565_FOURCC | RGBA4_FOURCC => 2,
             RGBA16F_FOURCC => 8,
             _ => 4,
         }
@@ -1484,6 +1518,36 @@ pub(super) fn before_orphan(c: &mut Binding, slot: &Slot, level: Option<i32>) ->
 /// storage actively targeted by an in-flight pass.
 pub(super) fn before_generate_mipmap(c: &mut Binding, slot: &Slot, base_level: i32) -> Result<()> {
     before_change(c, slot, Some(base_level), ChangeMode::ReadBase)
+}
+/// Flush the currently bound draw FBO asynchronously if `slot` is attached,
+/// without joining detached writers on CPU (used when `generate_mips_gpu`
+/// will steal the producer's write lease and chain via GPU `fs_wait`).
+pub(super) fn flush_for_async_mipmap(c: &mut Binding, slot: &Slot) -> Result<()> {
+    if c.inputs
+        .copy_target
+        .as_ref()
+        .is_some_and(|(t, _)| Arc::ptr_eq(t, slot))
+    {
+        vertex::flush_copy_target(c, false)?;
+    }
+    if !vertex::has_work(c) || c.frames.draw == 0 {
+        return Ok(());
+    }
+    let attached = {
+        let f = c.frames.frame(DRAW)?;
+        f.colors
+            .iter()
+            .chain([&f.depth, &f.stencil])
+            .any(|a| matches!(a, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, slot)))
+    };
+    if !attached {
+        return Ok(());
+    }
+    match handoff::flush_draw_async(c)? {
+        0 => Ok(()),
+        g31_abi::FRAME_DECLINED => flush_current(c),
+        status => flush_result(status),
+    }
 }
 /// A compute image store that publishes a fresh (or provably idle) plane
 /// for `level`. A detached pass that only samples or renders the current

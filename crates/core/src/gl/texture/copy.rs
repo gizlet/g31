@@ -218,7 +218,7 @@ impl Plan {
         // texture is not a renderable texture attachment in this profile.
         let src = match &self.read.image.source {
             Source::Rendered(p) => p.local(device)?,
-            _ => image_plane(&self.read.image, device)?,
+            _ => image_plane(&self.read.image, device, false)?,
         };
         let mut initialize = true;
         let dst = if let Some(Source::External(image)) = self

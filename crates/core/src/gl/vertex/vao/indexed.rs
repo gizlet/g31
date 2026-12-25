@@ -758,23 +758,23 @@ impl Arrays {
                         && count.is_multiple_of(3)
                         && (count / 3).saturating_mul(instances)
                             <= g31_linux::MAX_MESH_PASS_TRIANGLES
-                        && let Some(mesh) = try_build_direct_mesh(
+                        && let Some((mesh, xy_pair0)) = try_build_direct_mesh(
                             dev, array, el, n_attrs, loc, offset, width, count, instances,
                             range_hint,
                         )?
                     {
-                        return Ok(Some((mesh, false, None)));
+                        return Ok(Some((mesh, false, xy_pair0.map(Arc::new))));
                     }
                     if index.is_none()
                         && count >= 3
                         && count.is_multiple_of(3)
                         && (count / 3).saturating_mul(instances)
                             <= g31_linux::MAX_MESH_PASS_TRIANGLES
-                        && let Some(mesh) = try_build_direct_arrays(
+                        && let Some((mesh, xy_pair0)) = try_build_direct_arrays(
                             dev, array, n_attrs, loc, first, count, instances,
                         )?
                     {
-                        return Ok(Some((mesh, false, None)));
+                        return Ok(Some((mesh, false, xy_pair0.map(Arc::new))));
                     }
                 }
                 return Ok(None);
@@ -794,7 +794,7 @@ impl Arrays {
                             4,
                             1,
                             Some((bo, 0, 6, g31_linux::IndexType::U16)),
-                            !allow_direct_quad,
+                            (!allow_direct_quad).then_some(([0, 1, 2, 2, 1, 3], true)),
                         )?
                     {
                         return Ok(Some((mesh, false, xy_pair0.map(Arc::new))));
@@ -857,11 +857,11 @@ impl Arrays {
                     && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
                     && !super::super::indexed::strict_audit()
                     && let Some(dev) = device
-                    && let Some(mesh) = try_build_direct_mesh(
+                    && let Some((mesh, xy_pair0)) = try_build_direct_mesh(
                         dev, array, el, n_attrs, loc, offset, width, count, 1, range_hint,
                     )?
                 {
-                    return Ok(Some((mesh, false, None)));
+                    return Ok(Some((mesh, false, xy_pair0.map(Arc::new))));
                 }
                 if !el_static
                     && width == 2
@@ -1364,10 +1364,10 @@ impl Arrays {
                     && (count > 6 || allow_direct_quad)
                     && !super::super::indexed::strict_audit()
                     && let Some(dev) = device
-                    && let Some(mesh) =
+                    && let Some((mesh, xy_pair0)) =
                         try_build_direct_arrays(dev, array, n_attrs, loc, first, count, 1)?
                 {
-                    return Ok(Some((mesh, false, None)));
+                    return Ok(Some((mesh, false, xy_pair0.map(Arc::new))));
                 }
                 // Direct non-indexed general draw (both static and dynamic VBOs):
                 // pack contiguous `first..first+count` directly into a GeneralMesh
@@ -2606,7 +2606,7 @@ fn build_direct_mesh_common(
     vertices: usize,
     instances: usize,
     ebo: Option<(g31_linux::Buffer, u64, usize, g31_linux::IndexType)>,
-    want_strip4_xy: bool,
+    want_xy: Option<([usize; 6], bool)>,
 ) -> Result<Option<(Arc<g31_linux::GeneralMesh>, Option<XyPair>)>> {
     use g31_linux::{DirectBuf, GeneralMesh, MAX_DIRECT_BUFFERS, RawAttrFmt, RawAttrSpec};
     const STATIC_DRAW: u32 = 0x88e4;
@@ -2796,15 +2796,20 @@ fn build_direct_mesh_common(
                     n_bos += 1;
                     pos as u8
                 };
-                let xy = if want_strip4_xy && gi == slot_grp[0] && vertices == 4 {
+                let xy = if let Some((_, required)) = want_xy
+                    && gi == slot_grp[0]
+                    && div == 0
+                {
                     if let Some(s) = cpu {
                         Some(s)
                     } else if need <= read_buf.len()
                         && bo.read(gpu_off, &mut read_buf[..need]).is_ok()
                     {
                         Some(&read_buf[..need])
-                    } else {
+                    } else if required {
                         return Ok(None);
+                    } else {
+                        None
                     }
                 } else {
                     None
@@ -2829,33 +2834,45 @@ fn build_direct_mesh_common(
                     n_bos += 1;
                     pos as u8
                 };
-                let xy = (want_strip4_xy && gi == slot_grp[0] && vertices == 4)
+                let xy = (want_xy.is_some() && gi == slot_grp[0] && div == 0)
                     .then_some(&guard.data[start..hi]);
                 (slot, start as u64, xy)
             } else {
                 return Ok(None);
             };
-            if want_strip4_xy && gi == slot_grp[0] && vertices == 4 {
-                if !matches!(
+            if let Some((tri_idx, required)) = want_xy
+                && gi == slot_grp[0]
+                && div == 0
+            {
+                let fmt_ok = matches!(
                     fmts[0],
                     RawAttrFmt::F32_2 | RawAttrFmt::F32_3 | RawAttrFmt::F32_4
-                ) {
+                );
+                let idx_ok = tri_idx.iter().all(|&i| i < elem_count);
+                if fmt_ok
+                    && idx_ok
+                    && let Some(slice) = xy_slice
+                {
+                    let stride = strides[gi];
+                    let off0 = specs[0].offset;
+                    if tri_idx
+                        .iter()
+                        .all(|&i| off0 + i * stride + 8 <= slice.len())
+                    {
+                        let pts: [[f32; 2]; 6] = std::array::from_fn(|k| {
+                            let o = off0 + tri_idx[k] * stride;
+                            [
+                                f32::from_le_bytes(slice[o..o + 4].try_into().unwrap()),
+                                f32::from_le_bytes(slice[o + 4..o + 8].try_into().unwrap()),
+                            ]
+                        });
+                        xy_pair0 = Some([[pts[0], pts[1], pts[2]], [pts[3], pts[4], pts[5]]]);
+                    } else if required {
+                        return Ok(None);
+                    }
+                } else if required {
                     return Ok(None);
                 }
-                let Some(slice) = xy_slice else {
-                    return Ok(None);
-                };
-                let stride = strides[gi];
-                let off0 = specs[0].offset;
-                let mut pts = [[0.0f32; 2]; 4];
-                for (k, pt) in pts.iter_mut().enumerate() {
-                    let o = off0 + k * stride;
-                    *pt = [
-                        f32::from_le_bytes(slice[o..o + 4].try_into().unwrap()),
-                        f32::from_le_bytes(slice[o + 4..o + 8].try_into().unwrap()),
-                    ];
-                }
-                xy_pair0 = Some([[pts[0], pts[1], pts[2]], [pts[2], pts[1], pts[3]]]);
             }
             buf_slots[gi] = (
                 bo_slot,
@@ -2911,6 +2928,26 @@ fn min_max_u32_le(slice: &[u8]) -> (u32, u32) {
     (lo, hi)
 }
 
+fn read_idx6(ity: g31_linux::IndexType, slice: &[u8]) -> Option<[usize; 6]> {
+    match ity {
+        g31_linux::IndexType::U8 if slice.len() >= 6 => {
+            Some(std::array::from_fn(|i| usize::from(slice[i])))
+        }
+        g31_linux::IndexType::U16 if slice.len() >= 12 => Some(std::array::from_fn(|i| {
+            usize::from(u16::from_le_bytes([slice[i * 2], slice[i * 2 + 1]]))
+        })),
+        g31_linux::IndexType::U32 if slice.len() >= 24 => Some(std::array::from_fn(|i| {
+            u32::from_le_bytes([
+                slice[i * 4],
+                slice[i * 4 + 1],
+                slice[i * 4 + 2],
+                slice[i * 4 + 3],
+            ]) as usize
+        })),
+        _ => None,
+    }
+}
+
 /// Zero-copy `GeneralMesh::new_direct_dedup_ext` path for `u8`/`u16`/`u32`
 /// indexed draws (single- or multi-instance) whose EBO and `1..=6` VBO slices
 /// live in GPU BOs (upload slab or immutable generation-versioned buffer).
@@ -2926,7 +2963,7 @@ fn try_build_direct_mesh(
     count: usize,
     instances: usize,
     range_hint: Option<(u32, u32)>,
-) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
+) -> Result<Option<(Arc<g31_linux::GeneralMesh>, Option<XyPair>)>> {
     const STATIC_DRAW: u32 = 0x88e4;
     const DYNAMIC_DRAW: u32 = 0x88e8;
     const STREAM_DRAW: u32 = 0x88e0;
@@ -2953,7 +2990,7 @@ fn try_build_direct_mesh(
         (vertices <= max_v && (start as usize) * 2 <= vertices).then_some(vertices)
     });
     if let Some(vertices) = hint_verts {
-        let ebo = {
+        let (ebo, idx6) = {
             let mut b = lock_raw(el);
             if b.mapping.is_some()
                 || !b.writes.is_empty()
@@ -2962,27 +2999,37 @@ fn try_build_direct_mesh(
                 return Ok(None);
             }
             let mut hit_gpu = false;
-            let ebo_res =
-                if let Some((bo, gpu_off, _)) = b.find_gpu_overlay_ref(offset, offset + nbytes) {
+            let (ebo_res, idx6) =
+                if let Some((bo, gpu_off, cpu)) = b.find_gpu_overlay_ref(offset, offset + nbytes) {
                     if bo.file_id() != device.id() || !gpu_off.is_multiple_of(width as u64) {
                         return Ok(None);
                     }
                     hit_gpu = true;
-                    (bo.clone(), gpu_off)
+                    let q = if count == 6 && instances == 1 {
+                        cpu.and_then(|s| read_idx6(ity, s))
+                    } else {
+                        None
+                    };
+                    ((bo.clone(), gpu_off), q)
                 } else if matches!(b.usage, STATIC_DRAW | DYNAMIC_DRAW | STREAM_DRAW)
                     && offset.is_multiple_of(width)
                     && let Some(bo) = b.static_gpu_buffer(device)
                 {
-                    (bo, offset as u64)
+                    let q = if count == 6 && instances == 1 {
+                        read_idx6(ity, &b.data[offset..offset + nbytes])
+                    } else {
+                        None
+                    };
+                    ((bo, offset as u64), q)
                 } else {
                     return Ok(None);
                 };
             if hit_gpu {
                 b.record_direct_gpu_hit();
             }
-            ebo_res
+            (ebo_res, idx6)
         };
-        if let Some((mesh, _)) = build_direct_mesh_common(
+        if let Some(res) = build_direct_mesh_common(
             device,
             array,
             n_attrs,
@@ -2991,12 +3038,12 @@ fn try_build_direct_mesh(
             vertices,
             instances,
             Some((ebo.0, ebo.1, count, ity)),
-            false,
+            idx6.map(|i| (i, false)),
         )? {
-            return Ok(Some(mesh));
+            return Ok(Some(res));
         }
     }
-    let (ebo_bo, ebo_gpu_off, vertices) = {
+    let (ebo_bo, ebo_gpu_off, vertices, idx6) = {
         let mut b = lock_raw(el);
         if b.mapping.is_some()
             || !b.writes.is_empty()
@@ -3022,7 +3069,7 @@ fn try_build_direct_mesh(
             }
         };
         let mut hit_gpu = false;
-        let (bo, gpu_off, min_id, max_id) = if let Some((bo, gpu_off, Some(idx_slice))) =
+        let (bo, gpu_off, min_id, max_id, idx6) = if let Some((bo, gpu_off, Some(idx_slice))) =
             b.find_gpu_overlay_ref(offset, offset + nbytes)
         {
             if bo.file_id() != device.id() || !gpu_off.is_multiple_of(width as u64) {
@@ -3030,13 +3077,20 @@ fn try_build_direct_mesh(
             }
             hit_gpu = true;
             let (lo, hi) = scan(idx_slice);
-            (bo.clone(), gpu_off, lo, hi)
+            let q = (count == 6 && instances == 1)
+                .then(|| read_idx6(ity, idx_slice))
+                .flatten();
+            (bo.clone(), gpu_off, lo, hi, q)
         } else if matches!(b.usage, STATIC_DRAW | DYNAMIC_DRAW | STREAM_DRAW)
             && offset.is_multiple_of(width)
             && let Some(bo) = b.static_gpu_buffer(device)
         {
-            let (lo, hi) = scan(&b.data[offset..offset + nbytes]);
-            (bo, offset as u64, lo, hi)
+            let slice = &b.data[offset..offset + nbytes];
+            let (lo, hi) = scan(slice);
+            let q = (count == 6 && instances == 1)
+                .then(|| read_idx6(ity, slice))
+                .flatten();
+            (bo, offset as u64, lo, hi, q)
         } else {
             return Ok(None);
         };
@@ -3047,9 +3101,9 @@ fn try_build_direct_mesh(
         if hit_gpu {
             b.record_direct_gpu_hit();
         }
-        (bo, gpu_off, vertices)
+        (bo, gpu_off, vertices, idx6)
     };
-    Ok(build_direct_mesh_common(
+    build_direct_mesh_common(
         device,
         array,
         n_attrs,
@@ -3058,9 +3112,8 @@ fn try_build_direct_mesh(
         vertices,
         instances,
         Some((ebo_bo, ebo_gpu_off, count, ity)),
-        false,
-    )?
-    .map(|(m, _)| m))
+        idx6.map(|i| (i, false)),
+    )
 }
 
 /// Zero-copy `GeneralMesh::new_direct_dedup_ext` path for non-indexed triangle
@@ -3074,11 +3127,11 @@ fn try_build_direct_arrays(
     first: usize,
     count: usize,
     instances: usize,
-) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
-    Ok(build_direct_mesh_common(
-        device, array, n_attrs, loc, first, count, instances, None, false,
-    )?
-    .map(|(m, _)| m))
+) -> Result<Option<(Arc<g31_linux::GeneralMesh>, Option<XyPair>)>> {
+    let want_xy = (count == 6 && instances == 1).then_some(([0, 1, 2, 3, 4, 5], false));
+    build_direct_mesh_common(
+        device, array, n_attrs, loc, first, count, instances, None, want_xy,
+    )
 }
 
 /// Capture compact raw VBO + index slices on the main thread so the submission

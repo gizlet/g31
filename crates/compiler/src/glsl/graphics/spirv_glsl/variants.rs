@@ -79,6 +79,46 @@ impl SpirvProgram {
         (&self.program, None)
     }
 
+    /// Like [`Self::select_fragment`], operating in place on a uniform slice
+    /// without reallocating and returning the active word count.
+    pub fn select_fragment_in_place(
+        &self,
+        uniforms: &mut [f32],
+    ) -> (&Program, Option<&[usize]>, usize) {
+        let len = uniforms.len();
+        if self.variants.enabled()
+            && len == self.program.uniform_words()
+            && let Some(mask) = outcomes(self.program.uniform_guards(), uniforms)
+            && let Some(entry) = self.variants.0.get(usize::from(mask))
+            && let Some(variant) = entry.get_or_init(|| self.specialize(mask).map(Box::new))
+            && variant.words.len() <= len
+        {
+            if variant.words.iter().enumerate().all(|(i, &src)| src >= i) {
+                for (i, &src) in variant.words.iter().enumerate() {
+                    uniforms[i] = uniforms[src];
+                }
+            } else if variant.words.len() <= 16 {
+                let mut tmp = [0.0f32; 16];
+                for (i, &src) in variant.words.iter().enumerate() {
+                    tmp[i] = uniforms[src];
+                }
+                uniforms[..variant.words.len()].copy_from_slice(&tmp[..variant.words.len()]);
+            } else {
+                let remapped: Vec<f32> = variant.words.iter().map(|&src| uniforms[src]).collect();
+                uniforms[..remapped.len()].copy_from_slice(&remapped);
+            }
+            let remap = (variant.samplers.len() != self.program.sampler_count()
+                || !variant
+                    .samplers
+                    .iter()
+                    .copied()
+                    .eq(0..variant.samplers.len()))
+            .then_some(variant.samplers.as_slice());
+            return (&variant.program, remap, variant.words.len());
+        }
+        (&self.program, None, len)
+    }
+
     fn specialize(&self, mask: u8) -> Option<Variant> {
         use super::super::general::compile_translated;
         let base = &self.program;
