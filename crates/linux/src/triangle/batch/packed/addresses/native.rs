@@ -123,7 +123,7 @@ impl Fetch {
         }
         // Both stages use push data exclusively. The VS has no position
         // input pointer, sampler tables, viewport or occlusion buffer.
-        if word(464) != 2 << 12
+        if !matches!(word(464), 0 | 0x2000)
             || word(528) & 0xff != 0
             || g[80..112] != [0; 32]
             || g[160..176] != [0; 16]

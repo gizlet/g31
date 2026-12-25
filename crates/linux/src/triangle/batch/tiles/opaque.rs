@@ -6,7 +6,7 @@ mod bands;
 mod corners;
 use crate::triangle::{pass, sampled};
 pub use bands::OpaqueBands;
-use g31_bifrost::{ClearPass, Color, Depth, Layout, Surface, Target, raster::ForwardPixels};
+use g31_bifrost::{ClearPass, Color, Depth, Surface, Target, raster::ForwardPixels};
 
 /// Let T be the window-space triangle, in units of 16x16 tiles. If all
 /// three vertices are inside a W by H rectangle, T has area <= WH/2
@@ -81,6 +81,7 @@ fn shader(p: &Program) -> bool {
         && !p.broadcast_color()
         && !p.may_discard()
         && !p.restores_depth()
+        && !p.writes_depth()
         && !p.polygon_input()
         && !p.reads_point_coord()
         && !p.writes_point_size()
@@ -143,10 +144,11 @@ impl OpaqueBudget {
     }
 
     fn estimate((work, boundary): (u64, u64)) -> Option<(u64, usize)> {
-        if boundary == 0 || work <= boundary || work > ROW_BUDGET {
+        let budget = clear_batch_budget();
+        if boundary == 0 || work <= boundary || work > budget {
             return None;
         }
-        Some((work, ((ROW_BUDGET + boundary) / work) as usize))
+        Some((work, ((budget + boundary) / work) as usize))
     }
 
     /// The clipped estimate retains the original clear price. Only the
@@ -156,14 +158,14 @@ impl OpaqueBudget {
     }
 
     fn charge(&mut self, p: &Program, tiles: u64) -> bool {
-        let cost = fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16;
+        let cost = clear_fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16;
         if tiles == 0 || cost >= 1024 {
             return false;
         }
         self.work = self
             .work
             .saturating_add((cost as u64).saturating_mul(tiles));
-        self.totals().0 <= ROW_BUDGET
+        self.totals().0 <= clear_batch_budget()
     }
 
     pub fn include(&mut self, p: &Program, s: &RasterState, points: &[[[f32; 2]; 3]]) -> bool {
@@ -197,7 +199,7 @@ impl OpaqueBudget {
             && (!full
                 || !corners.add(
                     points,
-                    (fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64,
+                    (clear_fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64,
                 ))
         {
             // A single unsupported primitive cancels *all* discounts,
@@ -259,7 +261,7 @@ impl Plan<'_> {
                     .checked_add(self.output_offset.into())
                     .ok_or(invalid("opaque target offset overflow"))?,
                 bytes: self.output_bytes,
-                layout: Layout::Linear { pitch: draw.stride },
+                layout: self.color_layout.to_bifrost(draw.stride),
             },
             clear: Color::Rgba8(draw.clear),
             resolve: SampleMode::Single.resolve(),
@@ -269,7 +271,7 @@ impl Plan<'_> {
                 Surface {
                     gpu: z.mapping.gpu_va,
                     bytes: z.mapping.size,
-                    layout: Layout::Linear { pitch: z.stride },
+                    layout: z.layout.to_bifrost(z.stride),
                 },
                 Depth::D24S8(z.depth, z.stencil),
             )

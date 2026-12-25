@@ -75,6 +75,7 @@ fn candidate(ops: &[RenderOp<'_>], size: [u32; 2], has_depth: bool, bound_work: 
                 if d.occlusion.is_some()
                     || d.extra.is_some()
                     || d.draw.program.restores_depth()
+                    || d.draw.program.writes_depth()
                     || d.draw.program.polygon_input()
                     || d.draw.program.dual_source()
                     || d.draw.program.output_mask() != 1

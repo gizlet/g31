@@ -19,7 +19,6 @@ use crate::interop;
 use g31_abi::{FrameApi, Handle};
 use g31_linux::{Buffer, Device};
 use std::{
-    collections::HashMap,
     ffi::c_void,
     os::fd::AsFd,
     ptr::null,
@@ -39,8 +38,14 @@ const DEPTH_STENCIL: u32 = 0x821a;
 const TEXTURE_2D: u32 = 0xde1;
 const RGBA8: u32 = 0x8058;
 const D24S8: u32 = 0x88f0;
+const DEPTH16: u32 = 0x81a5;
 const DEPTH24: u32 = 0x81a6;
+const DEPTH32F: u32 = 0x8cac;
+const D32FS8: u32 = 0x8cad;
+const STENCIL8: u32 = 0x8d48;
 const COMPLETE: u32 = 0x8cd5;
+pub(super) const RG16F_FOURCC: u32 = u32::from_le_bytes(*b"RF16");
+pub(super) const Z24X8_FOURCC: u32 = u32::from_le_bytes(*b"Z24X");
 const MISSING: u32 = 0x8cd7;
 const INCOMPLETE: u32 = 0x8cd6;
 const INCOMPLETE_DRAW_BUFFER: u32 = 0x8cdb;
@@ -74,6 +79,68 @@ pub(super) extern "C" fn table() -> *const FrameApi {
     std::ptr::addr_of!(API).cast()
 }
 
+/// Tracks whether a depth/stencil attachment's backing BO is uninitialized,
+/// holds materialized pixel data, or logically holds a uniform clear value
+/// whose DRAM writeback was elided because no draw touched depth or stencil.
+#[derive(Default)]
+pub(super) struct DepthState {
+    state: std::sync::atomic::AtomicU64,
+    stencil_dirty: std::sync::atomic::AtomicBool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum DepthPublish {
+    Materialized,
+    UniformClear(f32, u8),
+    Keep,
+}
+
+impl DepthState {
+    const MATERIALIZED: u64 = 1;
+    const UNIFORM_TAG: u64 = 2;
+
+    pub(super) fn new(materialized: bool) -> Self {
+        Self {
+            state: std::sync::atomic::AtomicU64::new(u64::from(materialized)),
+            stencil_dirty: std::sync::atomic::AtomicBool::new(materialized),
+        }
+    }
+    pub(super) fn is_materialized(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == Self::MATERIALIZED
+    }
+    pub(super) fn is_stencil_dirty(&self) -> bool {
+        self.stencil_dirty
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub(super) fn set_stencil_dirty(&self, dirty: bool) {
+        self.stencil_dirty
+            .store(dirty, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn uniform_clear(&self) -> Option<(f32, u8)> {
+        let v = self.state.load(std::sync::atomic::Ordering::Acquire);
+        if (v & 0xff) == Self::UNIFORM_TAG {
+            Some((f32::from_bits((v >> 32) as u32), ((v >> 8) & 0xff) as u8))
+        } else {
+            None
+        }
+    }
+    pub(super) fn set_materialized(&self) {
+        self.state
+            .store(Self::MATERIALIZED, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn set_uniform_clear(&self, depth: f32, stencil: u8) {
+        let v = Self::UNIFORM_TAG | (u64::from(stencil) << 8) | (u64::from(depth.to_bits()) << 32);
+        self.state.store(v, std::sync::atomic::Ordering::Release);
+    }
+    pub(super) fn publish(&self, state: DepthPublish) {
+        match state {
+            DepthPublish::Materialized => self.set_materialized(),
+            DepthPublish::UniformClear(d, s) => self.set_uniform_clear(d, s),
+            DepthPublish::Keep => (),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Plane {
     pub samples: u32,
@@ -82,26 +149,121 @@ pub(super) struct Plane {
     pub stride: u32,
     pub size: [u32; 2],
     pub format: u32,
-    pub initialized: Arc<std::sync::atomic::AtomicBool>,
+    pub initialized: Arc<DepthState>,
 }
+fn afbc_eligible(size: [u32; 2], samples: u32) -> bool {
+    samples == 0
+        && size[0] >= 64
+        && size[1] >= 64
+        && size[0].is_multiple_of(16)
+        && size[1].is_multiple_of(16)
+}
+
+pub(super) fn pooled_device(c: &Binding) -> Option<Device> {
+    let dev = c.frames.device.as_ref()?;
+    Some(
+        c.batch_pool
+            .as_ref()
+            .map_or_else(|| dev.clone(), |pool| dev.with_batch_pool(pool)),
+    )
+}
+
+pub(super) enum ReadView {
+    Plane(Plane),
+    Bytes {
+        bytes: Vec<u8>,
+        size: [u32; 2],
+        stride: u32,
+        bgra: bool,
+        opaque: bool,
+    },
+}
+
+impl ReadView {
+    pub fn size(&self) -> [u32; 2] {
+        match self {
+            Self::Plane(p) => p.size,
+            Self::Bytes { size, .. } => *size,
+        }
+    }
+    pub fn stride(&self) -> u32 {
+        match self {
+            Self::Plane(p) => p.stride,
+            Self::Bytes { stride, .. } => *stride,
+        }
+    }
+    pub fn offset(&self) -> u64 {
+        match self {
+            Self::Plane(p) => u64::from(p.offset),
+            Self::Bytes { .. } => 0,
+        }
+    }
+    pub fn bgra(&self) -> bool {
+        match self {
+            Self::Plane(p) => p.bgra(),
+            Self::Bytes { bgra, .. } => *bgra,
+        }
+    }
+    pub fn opaque(&self) -> bool {
+        match self {
+            Self::Plane(p) => p.opaque(),
+            Self::Bytes { opaque, .. } => *opaque,
+        }
+    }
+    pub fn read_linear(&self, at: u64, row: &mut [u8]) -> Result<()> {
+        match self {
+            Self::Plane(p) => p.read_linear(at, row),
+            Self::Bytes { bytes, .. } => {
+                let at = usize::try_from(at).map_err(|_| INVALID_OPERATION)?;
+                let src = bytes
+                    .get(at..)
+                    .and_then(|b| b.get(..row.len()))
+                    .ok_or(INVALID_OPERATION)?;
+                row.copy_from_slice(src);
+                Ok(())
+            }
+        }
+    }
+}
+
 impl Plane {
     pub fn allocate(device: &Device, size: [u32; 2]) -> Result<Self> {
-        Self::storage(device, size, 0)
+        Self::storage_for_format(device, size, 0, false)
     }
     /// The CPU generation can still be sampled when the plane is created.
     /// Reserve its replacement separately until the old references retire.
-    pub fn texture(
+    pub fn texture_linear(
         device: &Device,
         size: [u32; 2],
         budget: &Arc<std::sync::atomic::AtomicUsize>,
     ) -> Result<Self> {
-        let (buffer, stride) = device
-            .allocate_texture_color(size, budget, texture::MAX_STORAGE)
-            .map_err(|_| OUT_OF_MEMORY)?;
+        Self::texture_with_layout(device, size, budget, false)
+    }
+    pub fn texture_with_layout(
+        device: &Device,
+        size: [u32; 2],
+        budget: &Arc<std::sync::atomic::AtomicUsize>,
+        allow_compressed: bool,
+    ) -> Result<Self> {
+        let (buffer, stride) = if allow_compressed && afbc_eligible(size, 0) {
+            device.allocate_texture_color_afbc(size, budget, texture::MAX_STORAGE)
+        } else {
+            device.allocate_texture_color(size, budget, texture::MAX_STORAGE)
+        }
+        .map_err(|_| OUT_OF_MEMORY)?;
         Ok(Self::owned(size, 0, buffer, stride))
     }
     fn storage(device: &Device, size: [u32; 2], samples: u32) -> Result<Self> {
+        Self::storage_for_format(device, size, samples, true)
+    }
+    pub(super) fn storage_for_format(
+        device: &Device,
+        size: [u32; 2],
+        samples: u32,
+        is_color: bool,
+    ) -> Result<Self> {
         let (buffer, stride) = match samples {
+            0 if afbc_eligible(size, 0) => device.allocate_color_afbc(size, is_color),
             0 => device.allocate_color(size),
             4 => device.allocate_color_msaa4(size),
             _ => return Err(INVALID_OPERATION),
@@ -153,10 +315,105 @@ impl Plane {
         }
         let mut plane = self.clone();
         if device.id() != plane.buffer.file_id() {
+            let layout = plane.buffer.storage_layout();
             let fd = plane.buffer.export().map_err(|_| INVALID_OPERATION)?;
             plane.buffer = device.import(fd.as_fd()).map_err(|_| INVALID_OPERATION)?;
+            plane.buffer.set_storage_layout(layout);
         }
         Ok(plane)
+    }
+    pub fn linear_view(&self) -> Result<Self> {
+        if !self.buffer.is_afbc() {
+            return Ok(self.clone());
+        }
+        let device = self.buffer.owner_device();
+        let src = g31_linux::ColorAttachment {
+            buffer: &self.buffer,
+            size: self.size,
+            stride: self.stride,
+            bgra: self.bgra(),
+        };
+        let (buffer, stride) = device
+            .linearize_plane(src, self.offset)
+            .map_err(|_| INVALID_OPERATION)?;
+        Ok(Self {
+            samples: 0,
+            buffer,
+            offset: 0,
+            stride,
+            size: self.size,
+            format: self.format,
+            initialized: Arc::default(),
+        })
+    }
+    pub fn read_rect(
+        &self,
+        device: Option<&Device>,
+        rect: [i32; 4],
+    ) -> Result<(ReadView, [i32; 4])> {
+        if !self.buffer.is_afbc() {
+            return Ok((ReadView::Plane(self.clone()), rect));
+        }
+        if rect[2] <= 0 || rect[3] <= 0 {
+            return Ok((
+                ReadView::Bytes {
+                    bytes: Vec::new(),
+                    size: [0, 0],
+                    stride: 0,
+                    bgra: self.bgra(),
+                    opaque: self.opaque(),
+                },
+                rect,
+            ));
+        }
+        let x0 = i64::from(rect[0]).max(0);
+        let x1 = (i64::from(rect[0]) + i64::from(rect[2])).min(i64::from(self.size[0]));
+        let y0 = i64::from(rect[1]).max(0);
+        let y1 = (i64::from(rect[1]) + i64::from(rect[3])).min(i64::from(self.size[1]));
+        if x1 <= x0 || y1 <= y0 {
+            return Ok((
+                ReadView::Bytes {
+                    bytes: Vec::new(),
+                    size: [0, 0],
+                    stride: 0,
+                    bgra: self.bgra(),
+                    opaque: self.opaque(),
+                },
+                rect,
+            ));
+        }
+        let rx = x0 as u32;
+        let ry = y0 as u32;
+        let rw = (x1 - x0) as u32;
+        let rh = (y1 - y0) as u32;
+        let owner;
+        let dev = match device {
+            Some(d) if d.id() == self.buffer.file_id() => d,
+            _ => {
+                owner = self.buffer.owner_device();
+                &owner
+            }
+        };
+        let src = g31_linux::ColorAttachment {
+            buffer: &self.buffer,
+            size: self.size,
+            stride: self.stride,
+            bgra: self.bgra(),
+        };
+        let (bytes, stride) = dev
+            .linearize_rect(src, self.offset, [rx, ry, rw, rh])
+            .map_err(|_| INVALID_OPERATION)?;
+        let shifted = [rect[0] - rx as i32, rect[1] - ry as i32, rect[2], rect[3]];
+        Ok((
+            ReadView::Bytes {
+                bytes,
+                size: [rw, rh],
+                stride,
+                bgra: self.bgra(),
+                opaque: self.opaque(),
+            },
+            shifted,
+        ))
     }
     pub fn opaque(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"XR24" | b"XB24")
@@ -164,6 +421,125 @@ impl Plane {
     pub fn bgra(&self) -> bool {
         self.format.to_le_bytes()[1] == b'R'
     }
+    pub fn rg16f(&self) -> bool {
+        self.format == RG16F_FOURCC
+    }
+    pub fn read_linear(&self, at: u64, row: &mut [u8]) -> Result<()> {
+        if !self.buffer.is_utiled() {
+            return self.buffer.read(at, row).map_err(|_| INVALID_OPERATION);
+        }
+        if row.is_empty() {
+            return Ok(());
+        }
+        let rel = at
+            .checked_sub(u64::from(self.offset))
+            .ok_or(INVALID_OPERATION)?;
+        let stride = u64::from(self.stride);
+        if stride == 0 {
+            return Err(INVALID_OPERATION);
+        }
+        let y = u32::try_from(rel / stride).map_err(|_| INVALID_OPERATION)?;
+        let x_bytes = (rel % stride) as u32;
+        if !x_bytes.is_multiple_of(4) || !row.len().is_multiple_of(4) {
+            return Err(INVALID_OPERATION);
+        }
+        let x0 = x_bytes / 4;
+        let pixels = (row.len() / 4) as u32;
+        if y >= self.size[1] || x0.saturating_add(pixels) > self.size[0] {
+            return Err(INVALID_OPERATION);
+        }
+        let ty = y / 16;
+        let ly = y & 15;
+        let tx0 = x0 / 16;
+        let tx1 = (x0 + pixels - 1) / 16;
+        let tile_count = (tx1 - tx0 + 1) as usize;
+        let tile_row_bytes = stride * 16;
+        let base = u64::from(self.offset) + u64::from(ty) * tile_row_bytes + u64::from(tx0) * 1024;
+        let mut tiles = vec![0u8; tile_count * 1024];
+        self.buffer
+            .read(base, &mut tiles)
+            .map_err(|_| INVALID_OPERATION)?;
+        for i in 0..pixels {
+            let x = x0 + i;
+            let tx = (x / 16 - tx0) as usize;
+            let lx = x & 15;
+            let src = tx * 1024 + utiled_morton(lx, ly) * 4;
+            let dst = (i as usize) * 4;
+            row[dst..dst + 4].copy_from_slice(&tiles[src..src + 4]);
+        }
+        Ok(())
+    }
+    pub fn write_linear_rect(&self, at_xy: [u32; 2], size: [u32; 2], data: &[u8]) -> Result<()> {
+        if size.contains(&0) {
+            return Ok(());
+        }
+        if !self.buffer.is_utiled() {
+            let offset = u64::from(self.offset)
+                + u64::from(at_xy[1]) * u64::from(self.stride)
+                + u64::from(at_xy[0]) * 4;
+            return self
+                .buffer
+                .write_rows(offset, self.stride, size[0] * 4, data)
+                .map_err(|_| INVALID_OPERATION);
+        }
+        let x0 = at_xy[0];
+        let y0 = at_xy[1];
+        let w = size[0];
+        let h = size[1];
+        if x0.saturating_add(w) > self.size[0]
+            || y0.saturating_add(h) > self.size[1]
+            || data.len() < (w as usize) * (h as usize) * 4
+        {
+            return Err(INVALID_OPERATION);
+        }
+        let stride = u64::from(self.stride);
+        let tile_row_bytes = stride * 16;
+        let tx0 = x0 / 16;
+        let tx1 = (x0 + w - 1) / 16;
+        let ty0 = y0 / 16;
+        let ty1 = (y0 + h - 1) / 16;
+        let tile_count = (tx1 - tx0 + 1) as usize;
+        let mut tiles = vec![0u8; tile_count * 1024];
+        let full_x = x0.is_multiple_of(16) && w.is_multiple_of(16);
+        for ty in ty0..=ty1 {
+            let y_lo = (ty * 16).max(y0);
+            let y_hi = ((ty + 1) * 16).min(y0 + h);
+            let full_tile_row = full_x && y_lo == ty * 16 && y_hi == (ty + 1) * 16;
+            let base =
+                u64::from(self.offset) + u64::from(ty) * tile_row_bytes + u64::from(tx0) * 1024;
+            if full_tile_row {
+                tiles.fill(0);
+            } else {
+                self.buffer
+                    .read(base, &mut tiles)
+                    .map_err(|_| INVALID_OPERATION)?;
+            }
+            for y in y_lo..y_hi {
+                let ly = y & 15;
+                let src_row = ((y - y0) as usize) * (w as usize) * 4;
+                for i in 0..w {
+                    let x = x0 + i;
+                    let tx = (x / 16 - tx0) as usize;
+                    let lx = x & 15;
+                    let dst = tx * 1024 + utiled_morton(lx, ly) * 4;
+                    let src = src_row + (i as usize) * 4;
+                    tiles[dst..dst + 4].copy_from_slice(&data[src..src + 4]);
+                }
+            }
+            self.buffer
+                .write(base, &tiles)
+                .map_err(|_| INVALID_OPERATION)?;
+        }
+        Ok(())
+    }
+}
+fn utiled_morton(lx: u32, ly: u32) -> usize {
+    let mut m = 0u32;
+    for shift in 0..4 {
+        let q = (((lx ^ ly) >> shift) & 1) | (((ly >> shift) & 1) << 1);
+        m |= q << (2 * shift);
+    }
+    m as usize
 }
 /// Acquire every destination before issuing work. Failure at any point
 /// leaves earlier planes healthy, since no write has reached the kernel.
@@ -234,28 +610,68 @@ impl Attachment {
             Self::Buffer(buf) => {
                 let mut b = lock(buf);
                 if b.plane.is_none() {
-                    b.plane = Some(Plane::storage(device, b.size, b.samples)?)
+                    b.plane = Some(Plane::storage_for_format(
+                        device,
+                        b.size,
+                        b.samples,
+                        b.format == RGBA8,
+                    )?)
                 }
                 b.plane.as_ref().ok_or(INVALID_FRAMEBUFFER)?.local(device)
             }
         }
     }
+    fn resolve_depth(&self, device: &Device) -> Result<Plane> {
+        match self {
+            Self::Texture(tex, level) => texture::depth_target(tex, *level, device),
+            Self::Buffer(_) => self.resolve(device),
+        }
+    }
+    fn zs_info(&self) -> Option<([u32; 2], u32, u32)> {
+        match self {
+            Self::Buffer(buf) => {
+                let b = lock(buf);
+                Some((b.size, b.samples, b.format))
+            }
+            Self::Texture(tex, level) => {
+                let (size, fmt) = texture::info(tex, *level)?;
+                Some((size, 0, texture::canonical_depth_format(fmt)))
+            }
+        }
+    }
+    fn zs_format(&self) -> u32 {
+        self.zs_info().map_or(0, |(_, _, f)| f)
+    }
+    fn depth_state(&self) -> Option<Arc<DepthState>> {
+        match self {
+            Self::Buffer(buf) => lock(buf).plane.as_ref().map(|p| p.initialized.clone()),
+            Self::Texture(tex, level) => texture::depth_state(tex, *level),
+        }
+    }
 }
+static COMPLETE_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(super) fn invalidate_completeness() {
+    COMPLETE_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
 #[derive(Default)]
 struct Frame {
     desktop: bool,
     routes: routing::Routes,
     colors: [Option<Attachment>; 8],
-    depth: Option<Shared>,
-    stencil: Option<Shared>,
+    attached_mask: u8,
+    depth: Option<Attachment>,
+    stencil: Option<Attachment>,
+    complete_epoch: std::cell::Cell<u64>,
 }
 impl Frame {
     fn extent(&self) -> Option<([u32; 2], u32)> {
         if let Some(color) = self.colors.iter().flatten().next() {
             return color.color_extent();
         }
-        let aux = lock(self.depth.as_ref().or(self.stencil.as_ref())?);
-        Some((aux.size, aux.samples))
+        let (size, samples, _) = self.depth.as_ref().or(self.stencil.as_ref())?.zs_info()?;
+        Some((size, samples))
     }
     fn samples(&self) -> u32 {
         self.extent().map_or(0, |(_, n)| n)
@@ -289,6 +705,20 @@ impl Frame {
         false
     }
     fn status(&self) -> u32 {
+        let epoch = COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+        if self.complete_epoch.get() == epoch {
+            return COMPLETE;
+        }
+        let result = self.compute_status();
+        if result == COMPLETE && COMPLETE_EPOCH.load(std::sync::atomic::Ordering::Acquire) == epoch
+        {
+            self.complete_epoch.set(epoch);
+        } else {
+            self.complete_epoch.set(0);
+        }
+        result
+    }
+    fn compute_status(&self) -> u32 {
         let physical = self.storage_status();
         if physical != COMPLETE {
             return physical;
@@ -296,9 +726,16 @@ impl Frame {
         // ES 3.2 §9.4.1 applies mip completeness to mutable non-base
         // attachments. This is a recording-time constraint. Later changes
         // to other levels must not invalidate a previously recorded pass.
-        if !self.desktop && self.colors.iter().flatten().any(|a| {
-            matches!(a, Attachment::Texture(t, level) if !texture::es_attachment_complete(t, *level))
-        }) {
+        if !self.desktop
+            && self
+                .colors
+                .iter()
+                .chain([&self.depth, &self.stencil])
+                .flatten()
+                .any(|a| {
+                    matches!(a, Attachment::Texture(t, level) if !texture::es_attachment_complete(t, *level))
+                })
+        {
             return INCOMPLETE;
         }
         if self.aliases(self.routes.active) {
@@ -337,21 +774,27 @@ impl Frame {
             }
         }
         for (i, other) in [&self.depth, &self.stencil].iter().enumerate() {
-            if let Some(buf) = other {
-                let b = lock(buf);
-                if b.size.contains(&0) || !(b.format == D24S8 || i == 0 && b.format == DEPTH24) {
+            if let Some(att) = other {
+                let Some((b_size, b_samples, b_format)) = att.zs_info() else {
+                    return INCOMPLETE;
+                };
+                if b_size.contains(&0)
+                    || !(matches!(b_format, D24S8 | D32FS8)
+                        || (i == 0 && matches!(b_format, DEPTH24 | DEPTH16 | DEPTH32F))
+                        || (i == 1 && b_format == STENCIL8))
+                {
                     return INCOMPLETE;
                 }
-                if b.samples != samples {
+                if b_samples != samples {
                     return INCOMPLETE_MULTISAMPLE;
                 }
-                if size != b.size {
+                if size != b_size {
                     return UNSUPPORTED;
                 }
             }
         }
         if let (Some(a), Some(b)) = (&self.depth, &self.stencil)
-            && !Arc::ptr_eq(a, b)
+            && !a.same_image(b)
         {
             return UNSUPPORTED;
         }
@@ -387,7 +830,7 @@ impl Frame {
             .depth
             .as_ref()
             .or(self.stencil.as_ref())
-            .map(|r| Attachment::Buffer(r.clone()).resolve(d))
+            .map(|a| a.resolve_depth(d))
             .transpose()?;
         if depth
             .as_ref()
@@ -406,7 +849,7 @@ pub(super) struct Output {
 
 #[derive(Default)]
 struct Names<T> {
-    map: HashMap<u32, Option<T>>,
+    map: super::FastMap<Option<T>>,
     last: u32,
 }
 impl<T> Names<T> {
@@ -439,8 +882,39 @@ pub(super) struct Bindings {
     read: u32,
     buffer: Option<(u32, Shared)>,
     pub(super) default_zs: bool,
+    pub(super) default_stencil_dirty: bool,
+    pub(super) default_zs_clear: Option<(f32, u8)>,
 }
 impl Bindings {
+    pub(super) fn default_bound(&self) -> bool {
+        self.draw == 0
+    }
+    pub(super) fn stencil_clean(&self) -> bool {
+        if self.draw == 0 {
+            self.default_zs && !self.default_stencil_dirty
+        } else {
+            self.frame(DRAW).ok().is_some_and(|f| {
+                f.depth
+                    .as_ref()
+                    .or(f.stencil.as_ref())
+                    .and_then(Attachment::depth_state)
+                    .is_some_and(|st| !st.is_stencil_dirty())
+            })
+        }
+    }
+    pub(super) fn set_stencil_dirty(&mut self, dirty: bool) {
+        if self.draw == 0 {
+            self.default_stencil_dirty = dirty;
+        } else if let Ok(f) = self.frame(DRAW)
+            && let Some(st) = f
+                .depth
+                .as_ref()
+                .or(f.stencil.as_ref())
+                .and_then(Attachment::depth_state)
+        {
+            st.set_stencil_dirty(dirty);
+        }
+    }
     pub(super) fn samples(&self) -> Result<u32> {
         self.require_draw()?;
         if self.draw == 0 {
@@ -473,11 +947,14 @@ impl Bindings {
     }
     fn frame_mut(&mut self, target: u32) -> Result<&mut Frame> {
         let key = self.id(target)?;
-        self.names
+        let f = self
+            .names
             .map
             .get_mut(&key)
             .and_then(Option::as_mut)
-            .ok_or(INVALID_OPERATION)
+            .ok_or(INVALID_OPERATION)?;
+        f.complete_epoch.set(0);
+        Ok(f)
     }
     pub fn aspects(&self) -> (bool, bool) {
         if self.draw == 0 {
@@ -496,8 +973,8 @@ impl Bindings {
         }
         self.frame(DRAW)
             .is_ok_and(|f| match (&f.depth, &f.stencil) {
-                (Some(z), None) => lock(z).format == DEPTH24,
-                (None, Some(_)) => false,
+                (Some(z), None) => matches!(z.zs_format(), DEPTH24 | DEPTH16 | DEPTH32F),
+                (None, Some(s)) => s.zs_format() == STENCIL8,
                 _ => true,
             })
     }
@@ -528,11 +1005,13 @@ impl Bindings {
     pub fn forget_texture(&mut self, tex: &Slot) {
         for id in [self.draw, self.read] {
             if let Some(Some(f)) = self.names.map.get_mut(&id) {
-                for slot in &mut f.colors {
+                for slot in f.colors.iter_mut().chain([&mut f.depth, &mut f.stencil]) {
                     if matches!(slot, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, tex)) {
                         *slot = None;
+                        f.complete_epoch.set(0);
                     }
                 }
+                f.refresh_attached();
             }
         }
     }
@@ -544,16 +1023,13 @@ impl Bindings {
             let Some(Some(f)) = self.names.map.get_mut(&id) else {
                 continue;
             };
-            for slot in &mut f.colors {
+            for slot in f.colors.iter_mut().chain([&mut f.depth, &mut f.stencil]) {
                 if matches!(slot,Some(Attachment::Buffer(b)) if Arc::ptr_eq(b,buf)) {
                     *slot = None;
+                    f.complete_epoch.set(0);
                 }
             }
-            for other in [&mut f.depth, &mut f.stencil] {
-                if other.as_ref().is_some_and(|b| Arc::ptr_eq(b, buf)) {
-                    *other = None
-                }
-            }
+            f.refresh_attached();
         }
     }
     fn resolve(&self, writes: u8) -> Result<(Device, Output)> {
@@ -629,17 +1105,19 @@ pub(super) fn before_replace(c: &mut Binding, slot: &Slot) -> Result<()> {
     before_change(c, slot, None)
 }
 fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>) -> Result<()> {
-    vertex::handoff::join(c)?;
+    if texture::has_gpu_storage(slot) {
+        vertex::handoff::join(c)?;
+    }
     if !vertex::has_work(c) || c.frames.draw == 0 {
         return Ok(());
     }
-    if !c
-        .frames
-        .frame(DRAW)?
-        .colors
-        .iter()
-        .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i)))
-    {
+    if !{
+        let f = c.frames.frame(DRAW)?;
+        f.colors
+            .iter()
+            .chain([&f.depth, &f.stencil])
+            .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i)))
+    } {
         return Ok(());
     }
     flush_current(c)
@@ -713,22 +1191,19 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         if plane.samples != 0 {
             return Err(INVALID_OPERATION);
         }
-        let source = g31_abi::pixel::Source {
-            size: plane.size,
-            stride: plane.stride,
-            offset: u64::from(plane.offset),
-            top_down: false,
-            bgra: plane.bgra(),
-            opaque: plane.opaque(),
-        };
-        // Keep the same plane pinned across every transfer. Offscreen
-        // rendering writes the lower-left row first.
         let _read = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
-        unsafe {
-            super::pack::read(c, request, source, |at, row| {
-                plane.buffer.read(at, row).map_err(|_| INVALID_OPERATION)
-            })
-        }
+        let dev = pooled_device(c);
+        let (view, rect) = plane.read_rect(dev.as_ref(), request.rect)?;
+        let request = g31_abi::pixel::Request { rect, ..request };
+        let source = g31_abi::pixel::Source {
+            size: view.size(),
+            stride: view.stride(),
+            offset: view.offset(),
+            top_down: false,
+            bgra: view.bgra(),
+            opaque: view.opaque(),
+        };
+        unsafe { super::pack::read(c, request, source, |at, row| view.read_linear(at, row)) }
     })
 }
 unsafe extern "C" fn generate<const FRAME: bool>(n: i32, out: *mut u32) {
@@ -826,7 +1301,7 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
         return;
     }
     current(|c| {
-        if target != RBO || !matches!(format, RGBA8 | D24S8 | DEPTH24) {
+        if target != RBO || !matches!(format, RGBA8 | D24S8 | DEPTH24 | DEPTH16 | STENCIL8) {
             return Err(INVALID_ENUM);
         }
         if c.legacy.in_begin() {
@@ -853,7 +1328,12 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
             .and_then(|n| n.checked_mul(samples.max(1)))
             .ok_or(OUT_OF_MEMORY)?;
         let plane = match &c.frames.device {
-            Some(d) if !size.contains(&0) => Some(Plane::storage(d, size, samples)?),
+            Some(d) if !size.contains(&0) => Some(Plane::storage_for_format(
+                d,
+                size,
+                samples,
+                format == RGBA8,
+            )?),
             _ => None,
         };
         *lock(buf) = Renderbuffer {
@@ -865,6 +1345,7 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
             format,
             plane,
         };
+        invalidate_completeness();
         Ok(())
     })
 }
@@ -886,6 +1367,7 @@ extern "C" fn bind_image(target: u32, key: Handle) {
             format: RGBA8,
             plane: Some(plane),
         };
+        invalidate_completeness();
         Ok(())
     })
 }
@@ -911,15 +1393,17 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
             )
         };
         let f = c.frames.frame_mut(target)?;
+        let att = buf.map(Attachment::Buffer);
         match attachment {
             COLOR0..=COLOR7 => {
-                f.colors[(attachment - COLOR0) as usize] = buf.map(Attachment::Buffer)
+                f.colors[(attachment - COLOR0) as usize] = att;
+                f.refresh_attached();
             }
-            DEPTH => f.depth = buf,
-            STENCIL => f.stencil = buf,
+            DEPTH => f.depth = att,
+            STENCIL => f.stencil = att,
             DEPTH_STENCIL => {
-                f.depth = buf.clone();
-                f.stencil = buf
+                f.depth = att.clone();
+                f.stencil = att
             }
             _ => return Err(INVALID_ENUM),
         }
@@ -934,7 +1418,9 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
         if (COLOR0 + 8..=COLOR0 + 31).contains(&attachment) {
             return Err(INVALID_OPERATION);
         }
-        if !(COLOR0..=COLOR7).contains(&attachment) {
+        if !(COLOR0..=COLOR7).contains(&attachment)
+            && !matches!(attachment, DEPTH | STENCIL | DEPTH_STENCIL)
+        {
             return Err(INVALID_ENUM);
         }
         let slot = if id == 0 {
@@ -948,7 +1434,20 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
             texture::attachment_level(&tex, level, c.client)?;
             Some(Attachment::Texture(tex, level))
         };
-        c.frames.frame_mut(target)?.colors[(attachment - COLOR0) as usize] = slot;
+        let f = c.frames.frame_mut(target)?;
+        match attachment {
+            COLOR0..=COLOR7 => {
+                f.colors[(attachment - COLOR0) as usize] = slot;
+                f.refresh_attached();
+            }
+            DEPTH => f.depth = slot,
+            STENCIL => f.stencil = slot,
+            DEPTH_STENCIL => {
+                f.depth = slot.clone();
+                f.stencil = slot;
+            }
+            _ => unreachable!(),
+        }
         Ok(())
     })
 }
@@ -1033,7 +1532,7 @@ mod tests {
         state.names.map.insert(
             1,
             Some(Frame {
-                depth: Some(packed.clone()),
+                depth: Some(Attachment::Buffer(packed.clone())),
                 ..Frame::default()
             }),
         );
@@ -1044,7 +1543,7 @@ mod tests {
         assert!(state.full_zs_view());
         lock(&packed).format = D24S8;
         let f = state.frame_mut(DRAW).unwrap();
-        f.stencil = Some(packed);
+        f.stencil = Some(Attachment::Buffer(packed));
         assert_eq!(state.aspects(), (true, true));
         assert!(state.full_zs_view());
         state.frame_mut(DRAW).unwrap().depth = None;

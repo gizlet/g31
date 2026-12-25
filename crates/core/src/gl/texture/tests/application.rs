@@ -195,7 +195,7 @@ fn capture(u: f32, v: f32, span: f32) -> Sample {
         assert_eq!(record.program.uv_attribute(), Some("coords"));
         assert_eq!(record.program.sampler(), Some("source"));
         assert_eq!(record.locations[..2], [0, 1]);
-        let image = record.texture.unwrap();
+        let image = record.texture.clone().unwrap();
         let before = Arc::strong_count(&image.level);
         pfn!(c"glDrawArrays", unsafe extern "C" fn(u32, i32, i32))(4, 0, 6);
         assert_eq!(error(), 0);

@@ -6,6 +6,7 @@ pub mod occlusion;
 pub mod open_file;
 pub mod pixel;
 pub mod surface;
+pub mod vk;
 use std::ffi::c_void;
 use std::ptr;
 
@@ -72,8 +73,12 @@ pub const GL_FRAME_HANDOFF: u64 = 1 << 44;
 pub const COMPUTE_SCATTER: u64 = 1 << 45;
 pub const GRAPHICS_CLEAR: u64 = 1 << 46;
 pub const GRAPHICS_SCISSOR: u64 = 1 << 47;
+pub const GRAPHICS_VK: u64 = 1 << 48;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
+/// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
+/// flush of the currently bound user framebuffer without changing bindings.
+pub const FRAME_FLUSH_ASYNC: u32 = 0;
 /// Submitted, with completion and attachment publication still outstanding.
 pub const OCCLUSION_PENDING: i32 = 1;
 /// No new batch accepted. Keep the recorded commands for another poll.
@@ -83,6 +88,7 @@ pub const SCATTER_FEATURES: u64 = ATOMIC_FEATURES | COMPUTE_SCATTER;
 pub const GRAPHICS_COUNT_FEATURES: u64 = GRAPHICS_INDIRECT_FEATURES | GRAPHICS_COUNT;
 pub const GRAPHICS_CLEAR_FEATURES: u64 = GRAPHICS_COUNT_FEATURES | GRAPHICS_CLEAR;
 pub const GRAPHICS_SCISSOR_FEATURES: u64 = GRAPHICS_CLEAR_FEATURES | GRAPHICS_SCISSOR;
+pub const GRAPHICS_VK_FEATURES: u64 = GRAPHICS_SCISSOR_FEATURES | GRAPHICS_VK;
 /// Static limits of the diagnostic per-command expansion.
 pub const INDIRECT_VERTICES: u32 = 3072;
 pub const INDIRECT_INSTANCES: u32 = 4;
@@ -400,7 +406,46 @@ pub struct GraphicsScissor {
     ) -> Handle,
 }
 
+#[repr(C)]
+pub struct GraphicsVk {
+    pub base: GraphicsScissor,
+    pub compile_vk: unsafe extern "C" fn(
+        vs: *const u32,
+        vwords: usize,
+        ventry: *const std::ffi::c_char,
+        fs: *const u32,
+        fwords: usize,
+        fentry: *const std::ffi::c_char,
+    ) -> Handle,
+    pub destroy_vk_program: unsafe extern "C" fn(Handle),
+    pub program_vk_info: unsafe extern "C" fn(Handle, *mut vk::ProgramInfo) -> bool,
+    pub create_vk_session: unsafe extern "C" fn(Handle) -> Handle,
+    pub destroy_vk_session: unsafe extern "C" fn(Handle),
+    pub wait_vk_session: unsafe extern "C" fn(Handle) -> i32,
+    pub submit_vk_pass: unsafe extern "C" fn(Handle, *const vk::PassDesc) -> i32,
+    pub blit_vk_image: unsafe extern "C" fn(Handle, *const vk::BlitDesc) -> i32,
+    pub copy_vk_image_buffer: unsafe extern "C" fn(Handle, *const vk::ImageBufferCopy) -> i32,
+    pub afbc_bytes: unsafe extern "C" fn(width: u32, height: u32) -> u32,
+    pub mark_image_afbc:
+        unsafe extern "C" fn(bo: Handle, width: u32, height: u32, depth: u32) -> i32,
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk(&self) -> Option<&GraphicsVk> {
+        if !self
+            .header
+            .supports(MAJOR, MINOR, API_BYTES, GRAPHICS_VK_FEATURES)
+        {
+            return None;
+        }
+        let t = (self.graphics)().cast::<GraphicsVk>();
+        if !t.is_aligned() {
+            return None;
+        }
+        unsafe { t.as_ref() }
+    }
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_scissor(&self) -> Option<&GraphicsScissor> {

@@ -127,6 +127,7 @@ child!(
         pipeline::Pipeline::Compute(k) => k.layout.device,
         pipeline::Pipeline::Address(k) => k.layout.device,
         pipeline::Pipeline::Graphics(p) => p.device,
+        pipeline::Pipeline::VkGraphics(p) => p.device,
     }
 );
 

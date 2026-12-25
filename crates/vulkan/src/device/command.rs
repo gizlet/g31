@@ -261,7 +261,7 @@ pub(super) unsafe fn record_graphics(
 ) {
     unsafe {
         record(cmd, |stream, state| {
-            if stream.state() != queue::State::Recording {
+            if !stream.is_recording() {
                 return Err(INVALID);
             }
             f(stream, &mut state.graphics, state.scope.as_mut())
@@ -285,14 +285,18 @@ pub(super) unsafe fn begin_render(cmd: vk::CommandBuffer, scope: Result<renderin
 pub(super) unsafe fn end_render(cmd: vk::CommandBuffer, dynamic: bool) {
     unsafe {
         record(cmd, |stream, state| {
-            let scope = state.scope.take().ok_or(INVALID)?;
+            let mut scope = state.scope.take().ok_or(INVALID)?;
             if scope.dynamic != dynamic {
                 return Err(INVALID);
             }
-            // Also retain empty LOAD passes for object lifetime validation.
-            stream
-                .graphics(graphics::Recorded::finish(&scope))
-                .map_err(error)?;
+            if let Some(vk_scope) = scope.vk.take().filter(|v| v.should_emit()) {
+                stream.vk_pass(vk_scope.finish()).map_err(error)?;
+            } else {
+                // Also retain empty LOAD passes for object lifetime validation.
+                stream
+                    .graphics(graphics::Recorded::finish(&scope))
+                    .map_err(error)?;
+            }
             scope.end(stream)
         })
     }
@@ -323,6 +327,11 @@ unsafe extern "system" fn bind_pipeline(
                     if p.device == d =>
                 {
                     state.graphics.bind(p)
+                }
+                (vk::PipelineBindPoint::GRAPHICS, pipeline::Pipeline::VkGraphics(p))
+                    if p.device == d =>
+                {
+                    state.graphics.bind_vk(p)
                 }
                 _ => return Err(INVALID),
             };
@@ -617,7 +626,7 @@ pub(super) unsafe extern "system" fn barrier(
     // barrier APIs share validation for the scopes actually implemented.
     unsafe {
         record_op(cmd, |stream, sync2| {
-            if stream.state() != queue::State::Recording {
+            if !stream.is_recording() {
                 return Err(INVALID);
             }
             if !vk::DependencyFlags::BY_REGION.contains(flags) {

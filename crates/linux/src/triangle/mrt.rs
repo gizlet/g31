@@ -25,6 +25,8 @@ pub struct MrtColor<'a> {
     /// XR24/XB24 have no alpha channel. Seed the tile destination alpha
     /// with one and leave it unchanged on all draws, including restores.
     pub opaque: bool,
+    /// Two-channel IEEE-754 half-float (GL_RG16F) linear/RAW32 render target.
+    pub rg16f: bool,
     pub offset: u64,
     pub load: ColorLoad<'a>,
 }

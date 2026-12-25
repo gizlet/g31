@@ -41,6 +41,7 @@ fn view(i: usize, depth: bool) -> TextureInfo {
         source: TextureSource::Plane(Plane {
             mapping: mapping(8 + u32::from(depth), u64::from(SRC_OFFSET + 4 * SRC_STEP)),
             depth_pair: depth,
+            layout: crate::StorageLayout::Linear,
             stride: 320,
             offset: SRC_OFFSET + index * SRC_STEP,
             format: if depth { Format::Rgba8 } else { Format::Bgra8 },
@@ -243,6 +244,7 @@ fn scissored_partial_clear_uses_all_samples_after_coverage_limited_geometry() {
     let mut plan = Plan::new(&draws).unwrap();
     plan.mode = SampleMode::Layered4;
     plan.depth = Some(DepthInfo {
+        layout: crate::StorageLayout::Linear,
         mapping: mapping(6, LAYER * 4),
         stride: 256,
         depth: 1.0,
@@ -284,6 +286,7 @@ fn layered_d24s8_restore_and_color_survive_the_same_pass() {
     plan.mode = SampleMode::Layered4;
     plan.order = StoreOrder::Bgra;
     plan.depth = Some(DepthInfo {
+        layout: crate::StorageLayout::Linear,
         mapping: mapping(6, 384 * 64 * 4),
         stride: 384,
         depth: 0.5,

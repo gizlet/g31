@@ -59,7 +59,9 @@ impl Reader<'_> {
         let even = self.p.push(Fma(square, fourth, second), line)?;
         let even = self.p.push(FMul(even, square), line)?;
         let value = self.p.push(Fma(even, base, base), line)?;
-        self.p.push(Fma(odd, slope, value), line)
+        let out = self.p.push(Fma(odd, slope, value), line)?;
+        self.trig_ops.push((out, x, cosine));
+        Ok(out)
     }
 
     /// Exact integral exponents avoid a logarithm at zero and require at

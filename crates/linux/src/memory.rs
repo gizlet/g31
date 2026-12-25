@@ -12,7 +12,7 @@ use std::{
     ptr::NonNull,
     sync::{
         Arc, Mutex, MutexGuard, OnceLock, Weak,
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
     },
 };
 
@@ -159,6 +159,45 @@ impl Drop for TextureCharge {
     }
 }
 
+/// Storage layout of a private GPU render target or depth attachment BO.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum StorageLayout {
+    #[default]
+    Linear = 0,
+    UTiled = 1,
+    AfbcColor = 2,
+    AfbcDepth = 3,
+}
+
+impl StorageLayout {
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::UTiled,
+            2 => Self::AfbcColor,
+            3 => Self::AfbcDepth,
+            _ => Self::Linear,
+        }
+    }
+    pub fn is_afbc(self) -> bool {
+        matches!(self, Self::AfbcColor | Self::AfbcDepth)
+    }
+    pub fn is_utiled(self) -> bool {
+        self == Self::UTiled
+    }
+    pub fn ytr(self) -> bool {
+        self == Self::AfbcColor
+    }
+    pub fn to_bifrost(self, pitch: u32) -> g31_bifrost::Layout {
+        match self {
+            Self::Linear => g31_bifrost::Layout::Linear { pitch },
+            Self::UTiled => g31_bifrost::Layout::UTiled { pitch },
+            Self::AfbcColor => g31_bifrost::Layout::AfbcTiled { ytr: true },
+            Self::AfbcDepth => g31_bifrost::Layout::AfbcTiled { ytr: false },
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Buffer(pub(super) Arc<Storage>);
 
@@ -179,6 +218,11 @@ pub(super) struct Storage {
     // The final owner may be an accepted/unknown GPU job. Storage::drop
     // closes GEM before Rust drops this field. Buffer clones stay one Arc.
     texture_charge: OnceLock<Arc<TextureCharge>>,
+    // Tracks whether this private BO may have been submitted to the GPU since
+    // allocation or proven fence completion, avoiding redundant WAIT_BO ioctls.
+    submitted: AtomicBool,
+    // Storage layout of this private render target / depth plane (Linear, UTiled, or AFBC).
+    storage_layout: AtomicU8,
 }
 
 fn close(fd: &File, handle: u32) {
@@ -292,7 +336,11 @@ impl Device {
         }
         let create = || {
             let mut flags = a.flags;
-            if self.info().drm_version[1] >= 6 {
+            if self.info().drm_version[1] >= 6
+                && (a.dma_buf.is_some()
+                    || a.flags & WB != 0
+                    || crate::triangle::batch::strict_audit())
+            {
                 let mut info = drm::QueryBo {
                     handle: a.handle,
                     ..Default::default()
@@ -316,6 +364,7 @@ impl Device {
             Ok((next_id()?, flags, image))
         };
         let (generation, flags, image) = create().inspect_err(|_| close(&self.0.fd, a.handle))?;
+        let imported = a.dma_buf.is_some();
         let storage = Arc::new(Storage {
             image,
             device: self.0.clone(),
@@ -328,6 +377,8 @@ impl Device {
             map: Mutex::new(None),
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
+            submitted: AtomicBool::new(imported),
+            storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         });
         table.insert(a.handle, Arc::downgrade(&storage));
         Ok(Buffer(storage))
@@ -446,7 +497,17 @@ impl Buffer {
             map: Mutex::new(None),
             client_map: Mutex::new(None),
             texture_charge: OnceLock::new(),
+            submitted: AtomicBool::new(false),
+            storage_layout: AtomicU8::new(StorageLayout::Linear as u8),
         }))
+    }
+    pub(crate) fn mark_submitted(&self) {
+        self.0.submitted.store(true, Ordering::Release);
+    }
+    pub(crate) fn mark_retired(&self) {
+        if self.0.dma_buf.is_none() {
+            self.0.submitted.store(false, Ordering::Release);
+        }
     }
     pub fn handle(&self) -> u32 {
         self.0.handle
@@ -458,6 +519,10 @@ impl Buffer {
     /// rather than a racy strong-count sample. While holding the registry
     /// lock, detach only its own weak pointer. Arc::get_mut now rejects
     /// external Weak handles too, and the table is restored before unlock.
+    pub(crate) fn is_unshared(&self) -> bool {
+        Arc::strong_count(&self.0) == 1 && !self.is_imported()
+    }
+
     pub(crate) fn private_batch_storage(
         &mut self,
         device: &Device,
@@ -477,7 +542,46 @@ impl Buffer {
         {
             return false;
         }
-        let Ok(mut table) = device.0.buffers.try_lock() else {
+        let Ok(mut table) = device.0.buffers.lock() else {
+            return false;
+        };
+        let Some(entry) = table.get_mut(&self.handle()) else {
+            return false;
+        };
+        if entry.as_ptr() != Arc::as_ptr(&self.0) {
+            return false;
+        }
+        *entry = Weak::new();
+        let private = Arc::get_mut(&mut self.0).is_some_and(|s| {
+            s.client_map.get_mut().is_ok_and(|map| map.is_none())
+                && Arc::get_mut(&mut s.image).is_some_and(|image| image.private_idle())
+        });
+        *entry = Arc::downgrade(&self.0);
+        private
+    }
+
+    pub(crate) fn private_batch_storage_at_least(
+        &mut self,
+        device: &Device,
+        min_bytes: u32,
+        max_bytes: u32,
+        kind: MemoryKind,
+    ) -> bool {
+        let Ok((min_size, flags)) = kind.layout(min_bytes, device.info().page_size) else {
+            return false;
+        };
+        if !Arc::ptr_eq(&self.0.device, &device.0)
+            || self.0.flags != flags
+            || self.0.size < min_size
+            || self.0.size > max_bytes.max(min_size)
+            || self.is_imported()
+            || self.0.texture_charge.get().is_some()
+            || self.image_failed()
+            || self.0.map.is_poisoned()
+        {
+            return false;
+        }
+        let Ok(mut table) = device.0.buffers.lock() else {
             return false;
         };
         let Some(entry) = table.get_mut(&self.handle()) else {
@@ -528,6 +632,28 @@ impl Buffer {
     }
     pub fn is_imported(&self) -> bool {
         self.0.dma_buf.is_some()
+    }
+    pub fn storage_layout(&self) -> StorageLayout {
+        StorageLayout::from_u8(self.0.storage_layout.load(Ordering::Relaxed))
+    }
+    pub fn set_storage_layout(&self, layout: StorageLayout) {
+        self.0.storage_layout.store(layout as u8, Ordering::Relaxed);
+    }
+    pub fn set_utiled(&self, tiled: bool) {
+        self.set_storage_layout(if tiled {
+            StorageLayout::UTiled
+        } else {
+            StorageLayout::Linear
+        });
+    }
+    pub fn is_utiled(&self) -> bool {
+        self.storage_layout().is_utiled()
+    }
+    pub fn is_afbc(&self) -> bool {
+        self.storage_layout().is_afbc()
+    }
+    pub fn owner_device(&self) -> Device {
+        Device(self.0.device.clone(), crate::View::default())
     }
 
     /// Charge redirected image stores independently of the destination.
@@ -673,6 +799,41 @@ impl Buffer {
     pub fn write(&self, offset: u64, src: &[u8]) -> io::Result<()> {
         self.write_with(offset, src, None)
     }
+
+    /// Populate a freshly bump-allocated, 64-byte-aligned disjoint slice of a
+    /// private write-combined read-only mesh slab without waiting on earlier
+    /// GPU reads from unrelated slices of the same BO.
+    pub(crate) fn write_arena_slice(&self, offset: u64, src: &[u8]) -> io::Result<()> {
+        if !self.transfer_data()
+            || self.is_imported()
+            || self.is_write_back()
+            || !offset.is_multiple_of(64)
+            || offset
+                .checked_add(src.len() as u64)
+                .is_none_or(|end| end > self.size())
+        {
+            return Err(invalid("invalid mesh arena slice write"));
+        }
+        if src.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self.lock()?;
+        let map = match &*guard {
+            Some(map) => map,
+            None => guard.insert(Mapping::new(&self.0)?),
+        };
+        // SAFETY: verified disjoint range within private WC mapping; lock
+        // serializes mapping initialization and barrier flushes WC buffers.
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                src.as_ptr(),
+                map.ptr.as_ptr().add(offset as usize),
+                src.len(),
+            );
+        }
+        memory_barrier();
+        Ok(())
+    }
     pub(super) fn write_with(
         &self,
         offset: u64,
@@ -755,11 +916,16 @@ impl Buffer {
             return Ok(());
         }
         let mut guard = self.lock()?;
-        let mut wait = drm::WaitBo {
-            handle: self.handle(),
-            ..Default::default()
-        };
-        drm::WAIT_BO.call(&self.0.device.fd, &mut wait)?;
+        if self.0.dma_buf.is_some() || self.0.submitted.load(Ordering::Acquire) {
+            let mut wait = drm::WaitBo {
+                handle: self.handle(),
+                ..Default::default()
+            };
+            drm::WAIT_BO.call(&self.0.device.fd, &mut wait)?;
+            if self.0.dma_buf.is_none() {
+                self.0.submitted.store(false, Ordering::Release);
+            }
+        }
         let map = match &*guard {
             Some(map) => map,
             None => guard.insert(Mapping::new(&self.0)?),

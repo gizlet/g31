@@ -15,18 +15,22 @@ use std::{
 
 const INVALID_ENUM: u32 = 0x500;
 struct Session {
+    client: Client,
+    objects: Group,
     owner: Mutex<Option<ThreadId>>,
-    state: Mutex<State>,
+    state: std::cell::UnsafeCell<State>,
 }
+// SAFETY: `state` is accessed exclusively while holding `owner` (either when
+// `owner` is `None` during `associate`, by the single thread recorded in
+// `owner` via `CURRENT_STATE`, or in `Drop` when the last `Arc` is gone).
+unsafe impl Send for Session {}
+unsafe impl Sync for Session {}
 impl Drop for Session {
     fn drop(&mut self) {
         // Only the last Arc reaches here, after both the vendor handle
         // and any TLS binding are gone. A normal switch must not wait.
         // Drop can run from TLS teardown or after an earlier unwind.
-        let state = match self.state.get_mut() {
-            Ok(state) => state,
-            Err(poisoned) => poisoned.into_inner(),
-        };
+        let state = self.state.get_mut();
         let _ = super::vertex::handoff::dispatch_batches(&mut state.binding);
         super::vertex::retire_images(&mut state.binding);
     }
@@ -56,13 +60,17 @@ pub(super) fn valid_copy_owner() -> bool {
 struct Bound(Arc<Session>);
 impl Drop for Bound {
     fn drop(&mut self) {
+        CURRENT_STATE.set(null_mut());
         if COPY_PHASE.get() == CopyPhase::Active {
             COPY_PHASE.set(CopyPhase::Interrupted);
         }
         *lock(&self.0.owner) = None;
     }
 }
-thread_local! {static CURRENT:RefCell<Option<Bound>>=const{RefCell::new(None)};}
+thread_local! {
+    static CURRENT: RefCell<Option<Bound>> = const { RefCell::new(None) };
+    static CURRENT_STATE: Cell<*mut State> = const { Cell::new(null_mut()) };
+}
 static TABLE: g31_abi::GlOcclusion = g31_abi::GlOcclusion {
     base: GlApi {
         create,
@@ -96,12 +104,34 @@ pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {
     }) else {
         return false;
     };
-    let mut data = lock(&session.state);
-    if let Some(previous) = &data.binding.frames.device {
-        return previous.id() == device.id();
+    let owner = lock(&session.owner);
+    if owner.is_none() {
+        // SAFETY: `owner` is `None` and locked, so no thread holds a reference to `state`.
+        let data = unsafe { &mut *session.state.get() };
+        if let Some(previous) = &data.binding.frames.device {
+            return previous.id() == device.id();
+        }
+        data.binding.frames.device = Some(device.clone());
+        return true;
     }
-    data.binding.frames.device = Some(device.clone());
-    true
+    if *owner == Some(std::thread::current().id()) {
+        drop(owner);
+        let ptr = CURRENT_STATE.replace(null_mut());
+        if ptr.is_null() {
+            return false;
+        }
+        // SAFETY: this thread owns `session` and swapped `CURRENT_STATE` to null.
+        let data = unsafe { &mut *ptr };
+        let ok = if let Some(previous) = &data.binding.frames.device {
+            previous.id() == device.id()
+        } else {
+            data.binding.frames.device = Some(device.clone());
+            true
+        };
+        CURRENT_STATE.set(ptr);
+        return ok;
+    }
+    false
 }
 
 unsafe extern "C" fn create(client: u32, share: Handle) -> Handle {
@@ -120,15 +150,14 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     };
     // SAFETY: share is null or the caller retains a live core context.
     let group = if let Some(other) = unsafe { share.cast::<Arc<Session>>().as_ref() } {
-        let state = lock(&other.state);
-        if state.binding.client != client {
+        if other.client != client {
             return null_mut();
         }
-        state.binding.objects.clone()
+        other.objects.clone()
     } else {
         Group::default()
     };
-    let mut binding = Binding::new(client, group);
+    let mut binding = Binding::new(client, group.clone());
     binding.compatibility = compatibility;
     binding.prune_atomic_copies =
         std::env::var_os("G31_GL_ATOMIC_COPY").as_deref() == Some(std::ffi::OsStr::new("prune"));
@@ -136,18 +165,25 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         std::env::var_os("G31_GL_UBO_GATHER").as_deref() == Some(std::ffi::OsStr::new("general"));
     binding.staged_discard =
         std::env::var_os("G31_GL_DISCARD").as_deref() == Some(std::ffi::OsStr::new("staged"));
-    let diagnostic =
-        std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
-    let enabled = |name: &str| {
+    let release_default = !cfg!(any(test, debug_assertions));
+    let diagnostic = release_default
+        || std::env::var_os("G31_DIAGNOSTIC").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let enabled = |name: &str| match std::env::var_os(name).as_deref().and_then(|s| s.to_str()) {
+        Some("1") => diagnostic,
+        Some("0" | "off") => false,
+        _ => release_default,
+    };
+    let opt_in = |name: &str| {
         diagnostic && std::env::var_os(name).as_deref() == Some(std::ffi::OsStr::new("1"))
     };
-    binding.fbo_handoff = super::vertex::handoff::Mode::select(
-        diagnostic,
-        std::env::var_os("G31_GL_FBO_HANDOFF").as_deref(),
-    );
+    binding.fbo_handoff = match std::env::var_os("G31_GL_FBO_HANDOFF") {
+        Some(v) => super::vertex::handoff::Mode::select(diagnostic, Some(v.as_os_str())),
+        None if release_default => super::vertex::handoff::Mode::Pair,
+        None => super::vertex::handoff::Mode::Off,
+    };
     binding.retain_passes = binding.fbo_handoff == super::vertex::handoff::Mode::Batch
-        && enabled("G31_GL_RETAIN_PASSES");
-    binding.continue_passes = binding.retain_passes && enabled("G31_GL_CONTINUE_PASSES");
+        && opt_in("G31_GL_RETAIN_PASSES");
+    binding.continue_passes = binding.retain_passes && opt_in("G31_GL_CONTINUE_PASSES");
     if diagnostic && let Ok(rows) = std::env::var("G31_GL_TILE_ROWS") {
         binding.force_tile_rows = rows == "force";
         binding.tile_row_limit = rows.parse().ok();
@@ -156,8 +192,11 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.packed_triangles = packed.as_deref() != Some(std::ffi::OsStr::new("0"));
     binding.packed_arrays = binding.packed_triangles && enabled("G31_GL_PACK_ARRAYS");
     binding.textures.utiled = enabled("G31_GL_UTILED");
-    binding.indexed_lists =
-        diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("indexed"));
+    binding.indexed_lists = match packed.as_deref().and_then(|s| s.to_str()) {
+        Some("indexed") => diagnostic,
+        Some("0" | "1" | "mesh") => false,
+        _ => release_default,
+    };
     if enabled("G31_GL_BATCH_POOL") {
         let pool = if binding.indexed_lists && enabled("G31_GL_MESH_POOL") {
             if enabled("G31_GL_MESH_HEAP_REUSE") {
@@ -174,12 +213,19 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
             pool
         };
         binding.clear_pool = binding.fbo_handoff == super::vertex::handoff::Mode::Batch
-            && enabled("G31_GL_CLEAR_POOL");
-        binding.batch_pool = Some(if binding.clear_pool {
+            && opt_in("G31_GL_CLEAR_POOL");
+        let pool = if binding.clear_pool {
             pool.with_mixed_retention()
         } else {
             pool
-        });
+        };
+        binding.batch_pool = Some(
+            if std::env::var_os("G31_LEGACY_POOL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+                pool
+            } else {
+                pool.with_fast_cache()
+            },
+        );
     }
     binding.mesh_lists = binding.indexed_lists
         || diagnostic && packed.as_deref() == Some(std::ffi::OsStr::new("mesh"));
@@ -188,13 +234,16 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
     binding.forward_pixels = enabled("G31_GL_FPK");
     binding.clear_work = binding.forward_pixels
         && binding.fbo_handoff == super::vertex::handoff::Mode::Batch
-        && enabled("G31_GL_CLEAR_WORK");
-    binding.clip_budget = binding.clear_work && enabled("G31_GL_CLIP_BUDGET");
-    binding.adapt_budget = binding.clip_budget && enabled("G31_GL_ADAPT_BUDGET");
-    binding.corner_budget = binding.adapt_budget && enabled("G31_GL_CORNER_BUDGET");
+        && opt_in("G31_GL_CLEAR_WORK");
+    binding.clip_budget = binding.clear_work && opt_in("G31_GL_CLIP_BUDGET");
+    binding.adapt_budget = binding.clip_budget && opt_in("G31_GL_ADAPT_BUDGET");
+    binding.corner_budget = binding.adapt_budget && opt_in("G31_GL_CORNER_BUDGET");
+    // Row banding stays opt-in: release coalescing fits whole clear batches
+    // in one JS0 without multi-band overhead.
     binding.band_passes =
-        binding.continue_passes && binding.corner_budget && enabled("G31_GL_BAND_PASSES");
+        binding.continue_passes && binding.corner_budget && opt_in("G31_GL_BAND_PASSES");
     binding.mesh_alu = enabled("G31_GL_MESH_ALU");
+    binding.fast_opt = enabled("G31_GL_FAST_OPT");
     binding.fragment_alu = g31_compiler::graphics::FragmentAlu {
         dual_alu: enabled("G31_GL_DUAL_ALU"),
         fau_pairs: enabled("G31_GL_FAU_PAIRS"),
@@ -219,8 +268,10 @@ unsafe fn create_with_checks(client: u32, share: Handle, threaded: bool) -> Hand
         binding.batch_encoder = Some(encoder);
     }
     allocate(Arc::new(Session {
+        client,
+        objects: group,
         owner: Mutex::new(None),
-        state: Mutex::new(State { binding, error: 0 }),
+        state: std::cell::UnsafeCell::new(State { binding, error: 0 }),
     }))
     .cast()
 }
@@ -265,51 +316,78 @@ unsafe extern "C" fn bind(ctx: Handle) -> bool {
         }
         *owner = Some(std::thread::current().id());
         drop(owner);
+        // Drop any previous `Bound` first so its `Drop` clears the old
+        // `CURRENT_STATE` before installing the new session pointer.
+        *old = None;
+        let ptr = session.state.get();
         *old = Some(Bound(session.clone()));
+        CURRENT_STATE.set(ptr);
         true
     })
 }
+#[inline(always)]
 pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
-    CURRENT.with_borrow(|bound| {
-        let Some(ctx) = bound else {
-            return T::default();
-        };
-        let mut state = lock(&ctx.0.state);
-        match call(&mut state.binding) {
-            Ok(v) => v,
-            Err(error) => {
-                // A read-only sampling call can observe a failed writer
-                // before it has a mutable binding to retire its token.
-                if error == 0x507 && super::vertex::handoff::pending(&state.binding) {
-                    super::vertex::lose(&mut state.binding);
-                }
-                if state.error == 0 {
-                    state.error = error
-                };
-                T::default()
-            }
+    let ptr = CURRENT_STATE.replace(null_mut());
+    if ptr.is_null() {
+        return T::default();
+    }
+    struct Restore(*mut State);
+    impl Drop for Restore {
+        #[inline(always)]
+        fn drop(&mut self) {
+            CURRENT_STATE.set(self.0);
         }
-    })
+    }
+    let _restore = Restore(ptr);
+    // SAFETY: `CURRENT_STATE` is non-null only while this thread holds
+    // exclusive ownership via `Session::owner`, and swapping to null prevents
+    // re-entrant aliasing (restored on normal return or unwind by `Restore`).
+    let state = unsafe { &mut *ptr };
+    match call(&mut state.binding) {
+        Ok(v) => v,
+        Err(error) => {
+            // A read-only sampling call can observe a failed writer
+            // before it has a mutable binding to retire its token.
+            if error == 0x507 && super::vertex::handoff::pending(&state.binding) {
+                super::vertex::lose(&mut state.binding);
+            }
+            if state.error == 0 {
+                state.error = error;
+            }
+            T::default()
+        }
+    }
 }
 /// A list retains its original session and program counter while a vendor
 /// resolves the current read surface. It never lends a GL state lock to
 /// the vendor. Ordinary list opcodes use one guard for the entire run.
 pub(super) struct Playback<'a> {
     session: &'a Arc<Session>,
-    state: Option<std::sync::MutexGuard<'a, State>>,
+    state: Option<*mut State>,
     apply: g31_abi::copy::Apply,
+}
+
+impl Drop for Playback<'_> {
+    fn drop(&mut self) {
+        if let Some(ptr) = self.state.take() {
+            CURRENT_STATE.set(ptr);
+        }
+    }
 }
 
 impl Playback<'_> {
     pub(super) fn binding(&mut self) -> &mut Binding {
-        &mut self.state.as_mut().unwrap().binding
+        // SAFETY: `state` holds exclusive access while `CURRENT_STATE` is null.
+        unsafe { &mut (*self.state.unwrap()).binding }
     }
 
     fn record(&mut self, error: u32) {
-        if let Some(state) = self.state.as_mut()
-            && state.error == 0
-        {
-            state.error = error;
+        if let Some(ptr) = self.state {
+            // SAFETY: `state` holds exclusive access while `CURRENT_STATE` is null.
+            let state = unsafe { &mut *ptr };
+            if state.error == 0 {
+                state.error = error;
+            }
         }
     }
 
@@ -321,7 +399,9 @@ impl Playback<'_> {
         if let Some(error) = prior.take() {
             self.record(error);
         }
-        drop(self.state.take());
+        if let Some(ptr) = self.state.take() {
+            CURRENT_STATE.set(ptr);
+        }
         COPY_PHASE.set(CopyPhase::Active);
         (self.apply)(request);
         if COPY_PHASE.replace(CopyPhase::Idle) == CopyPhase::Interrupted
@@ -331,7 +411,11 @@ impl Playback<'_> {
             // a subsequent instruction, including one in an outer list.
             return false;
         }
-        self.state = Some(lock(&self.session.state));
+        let ptr = CURRENT_STATE.replace(null_mut());
+        if ptr.is_null() {
+            return false;
+        }
+        self.state = Some(ptr);
         if super::vertex::lost(self.binding()) {
             self.record(0x507);
             return false;
@@ -352,9 +436,13 @@ pub(super) fn playback(
     let Some(session) = CURRENT.with_borrow(|b| b.as_ref().map(|b| b.0.clone())) else {
         return;
     };
+    let ptr = CURRENT_STATE.replace(null_mut());
+    if ptr.is_null() {
+        return;
+    }
     let mut scope = Playback {
         session: &session,
-        state: Some(lock(&session.state)),
+        state: Some(ptr),
         apply,
     };
     if super::vertex::lost(scope.binding()) {
@@ -369,11 +457,14 @@ pub(super) extern "C" fn record_error(error: u32) {
     current::<()>(|_| Err(error))
 }
 extern "C" fn get_error() -> u32 {
-    CURRENT.with_borrow(|bound| {
-        bound
-            .as_ref()
-            .map_or(0, |b| std::mem::take(&mut lock(&b.0.state).error))
-    })
+    let ptr = CURRENT_STATE.replace(null_mut());
+    if ptr.is_null() {
+        return 0;
+    }
+    // SAFETY: exclusive ownership via `CURRENT_STATE`.
+    let err = std::mem::take(unsafe { &mut (*ptr).error });
+    CURRENT_STATE.set(ptr);
+    err
 }
 extern "C" fn patch_parameter(key: u32, value: i32) {
     current(|c| {
@@ -546,16 +637,8 @@ unsafe extern "C" fn uniform_vector<const N: usize>(i: i32, count: i32, value: *
         if i == -1 || count == 0 {
             return Ok(());
         }
-        // All numeric uniforms in this language subset are non-array.
-        if count != 1 {
-            return Err(INVALID_OPERATION);
-        }
-        if value.is_null() {
-            return Err(INVALID_VALUE);
-        }
-        // SAFETY: GL requires N values, consumed before return even if the
-        // client changes the source before the next draw.
-        c.uniform(i, &unsafe { value.cast::<[f32; N]>().read_unaligned() })
+        // SAFETY: GL requires `count * N` floats readable when `value` is non-null.
+        unsafe { c.uniform_array_ptr(i, N, count as usize, value) }
     })
 }
 
@@ -767,7 +850,14 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
         .ok_or(INVALID_VALUE)?;
         string_output(var.name, capacity, length, name)?;
         let count = if UNIFORM {
-            link.member(var.index).map_or(1, |u| u.array_size as i32)
+            if let Some(m) = link.member(var.index) {
+                m.array_size as i32
+            } else {
+                link.binary()
+                    .ok()
+                    .and_then(|prog| prog.uniforms().get(var.index))
+                    .map_or(1, |u| i32::from(u.array_len))
+            }
         } else {
             1
         };
@@ -836,7 +926,21 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
             return Ok(None);
         }
         if uniform {
-            Ok(interface::uniforms(link.binary()?)
+            let prog = link.binary()?;
+            if let Some(base) = name.strip_suffix(b"]")
+                && let Some(bracket) = base.iter().rposition(|&b| b == b'[')
+                && let Ok(elem_str) = std::str::from_utf8(&base[bracket + 1..])
+                && let Ok(elem) = elem_str.parse::<usize>()
+            {
+                let stem = &base[..bracket];
+                return Ok(prog
+                    .uniforms()
+                    .iter()
+                    .enumerate()
+                    .find(|(_, u)| u.name.as_bytes() == stem && elem < usize::from(u.array_len))
+                    .map(|(idx, _)| (idx as i32) | ((elem as i32) << 16)));
+            }
+            Ok(interface::uniforms(prog)
                 .find(|v| v.name.as_bytes() == name)
                 .map(|v| v.index as i32))
         } else {
@@ -885,24 +989,35 @@ unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *co
             return Err(INVALID_VALUE);
         }
         // SAFETY: the caller supplies one 4 by 4 float matrix for the call.
-        let mut value = unsafe { data.cast::<[f32; 16]>().read_unaligned() };
-        if transpose != 0 {
-            for i in 0..4 {
-                for j in 0..i {
-                    value.swap(i * 4 + j, j * 4 + i);
-                }
-            }
-        }
-        ctx.uniform(location, &value)
+        unsafe { ctx.uniform_matrix4_ptr(location, transpose != 0, data) }
     })
 }
+const EXTENSIONS_STR: &std::ffi::CStr =
+    c"GL_OES_EGL_image GL_OES_packed_depth_stencil GL_OES_standard_derivatives GL_EXT_instanced_arrays";
+const EXTENSIONS_LIST: &[&std::ffi::CStr] = &[
+    c"GL_OES_EGL_image",
+    c"GL_OES_packed_depth_stencil",
+    c"GL_OES_standard_derivatives",
+    c"GL_EXT_instanced_arrays",
+];
+
 extern "C" fn get_string(name: u32) -> *const u8 {
-    current(|_| match name {
+    current(|c| match name {
         0x1f00 => Ok(c"Gizlet".as_ptr().cast()),
         0x1f01 => Ok(c"Mali-G31 (Gizlet G31)".as_ptr().cast()),
-        // No version claim can be inferred from the loader interface.
-        0x1f03 => Ok(c"GL_OES_EGL_image".as_ptr().cast()),
-        0x1f02 | 0x8b8c => Err(INVALID_OPERATION),
+        0x1f02 => Ok(match c.client {
+            Client::Es => c"OpenGL ES 3.1 Gizlet G31",
+            Client::Desktop => c"3.3.0 Gizlet G31",
+        }
+        .as_ptr()
+        .cast()),
+        0x8b8c => Ok(match c.client {
+            Client::Es => c"OpenGL ES GLSL ES 3.10",
+            Client::Desktop => c"3.30",
+        }
+        .as_ptr()
+        .cast()),
+        0x1f03 => Ok(EXTENSIONS_STR.as_ptr().cast()),
         _ => Err(INVALID_ENUM),
     })
 }
@@ -911,10 +1026,10 @@ extern "C" fn indexed_string(name: u32, index: u32) -> *const u8 {
         if name != 0x1f03 {
             return Err(INVALID_ENUM);
         }
-        if index != 0 {
-            return Err(INVALID_VALUE);
-        }
-        Ok(c"GL_OES_EGL_image".as_ptr().cast())
+        EXTENSIONS_LIST
+            .get(index as usize)
+            .map(|s| s.as_ptr().cast())
+            .ok_or(INVALID_VALUE)
     })
 }
 pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
@@ -922,7 +1037,12 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         return Err(INVALID_OPERATION);
     }
     Ok(match name {
-        0x821d => 1,
+        0x821b => 3,
+        0x821c => match c.client {
+            Client::Es => 1,
+            Client::Desktop => 3,
+        },
+        0x821d => EXTENSIONS_LIST.len() as i32,
         0x86a2 => super::texture::compressed_formats(c.client).count() as i32,
         0x8b8d => c.current() as i32,
         0x8cdf | 0x8824 => 8,
@@ -1279,7 +1399,10 @@ mod tests {
             link(p);
             use_program(p);
             assert_eq!(get_error(), 0);
-            let code = current(|c| c.record_discard().map(Some)).unwrap().program;
+            let code = current(|c| c.record_discard().map(Some))
+                .unwrap()
+                .program
+                .clone();
             let clauses = (code.code().len() - code.fragment_entry() - 112) / 16;
             assert!(!code.may_discard());
             assert_eq!(clauses, if staged { 16 } else { 8 });

@@ -73,6 +73,7 @@ fn v7_sampler_matches_hand_packed_lod_and_logical_border_words() {
         max_lod: 2.75,
         bias: -1.25,
         border: [0.125, 0.5, 2.0, -0.75],
+        ..SamplerParams::default()
     };
     // The first 32 bytes are texture state. The eight sampler words are
     // fields from v7.xml, independent of the upload's storage byte order.
@@ -216,6 +217,7 @@ fn lod_is_rounded_after_saturation_and_never_spills_into_compare_or_anisotropy()
             max_lod,
             bias,
             border: [1.; 4],
+            ..SamplerParams::default()
         };
         let bytes = mip_descriptor(Format::Rgba8, trilinear, params).unwrap();
         assert_eq!((word(&bytes, 36), word(&bytes, 40)), (limits, signed));

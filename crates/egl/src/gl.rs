@@ -121,7 +121,7 @@ fn submitted(result: state::Result<()>) -> bool {
     true
 }
 extern "C" fn flush() {
-    submitted(state::flush_current());
+    submitted(state::async_flush_current());
 }
 extern "C" fn finish() {
     submitted(state::finish_current());

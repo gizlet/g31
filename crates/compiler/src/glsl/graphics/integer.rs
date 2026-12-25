@@ -9,7 +9,7 @@ pub(super) enum Expression {
     PlusInstance(u32),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Interface<'a> {
     pub attribute: Option<(&'a str, Option<u32>)>,
     pub varying: Option<&'a str>,

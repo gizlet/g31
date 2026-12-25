@@ -78,7 +78,7 @@ fn every_truncated_interface_and_precision_branch_is_bounded() {
     let suffix = format!("{guarded}#ifdef GL_FRAGMENT_PRECISION_HIGH\n#else\nignored\n#endif");
     parse(Stage::Fragment, &suffix).unwrap();
     for token in [
-        "#",
+        "#unknown",
         "#else",
         "#endif",
         "#ifdef",

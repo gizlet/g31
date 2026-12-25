@@ -78,6 +78,7 @@ pub(super) enum Pipeline {
     Compute(Arc<Kernel>),
     Address(Arc<address::Kernel>),
     Graphics(Arc<super::graphics::Pipeline>),
+    VkGraphics(Arc<super::graphics::vk_fast::VkPipeline>),
 }
 impl Object for vk::Pipeline {
     type Data = Pipeline;

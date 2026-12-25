@@ -52,13 +52,15 @@ impl Batch {
         Ok(())
     }
 
-    unsafe fn stream(&mut self, queue: &Queue, cmd: vk::CommandBuffer) -> Result {
+    unsafe fn stream(&mut self, queue: &Queue, cmd: vk::CommandBuffer, inspect: bool) -> Result {
         let cmd = unsafe { cmd.get()? };
+        let state = if inspect {
+            cmd.stream.state()
+        } else {
+            cmd.stream.quick_state()
+        };
         if !ptr::eq(queue, &unsafe { cmd.device.get()? }.queue)
-            || !matches!(
-                cmd.stream.state(),
-                queue::State::Executable | queue::State::Pending
-            )
+            || !matches!(state, queue::State::Executable | queue::State::Pending)
         {
             return Err(INVALID);
         }
@@ -71,6 +73,7 @@ unsafe fn copy_legacy(
     queue: &Queue,
     info: &vk::SubmitInfo<'_>,
     budget: &mut Budget,
+    inspect: bool,
 ) -> Result<Batch> {
     if info.s_type != vk::StructureType::SUBMIT_INFO {
         return Err(INVALID);
@@ -128,7 +131,7 @@ unsafe fn copy_legacy(
             b.point(queue, sem, signals.get(i).copied(), true)?;
         }
         for &cmd in items(info.p_command_buffers, info.command_buffer_count)? {
-            b.stream(queue, cmd)?;
+            b.stream(queue, cmd, inspect)?;
         }
     }
     Ok(b)
@@ -138,6 +141,7 @@ unsafe fn copy_modern(
     queue: &Queue,
     info: &vk::SubmitInfo2<'_>,
     budget: &mut Budget,
+    inspect: bool,
 ) -> Result<Batch> {
     if info.s_type != vk::StructureType::SUBMIT_INFO_2 {
         return Err(INVALID);
@@ -186,7 +190,7 @@ unsafe fn copy_modern(
             if !c.p_next.is_null() {
                 return Err(UNSUPPORTED);
             }
-            b.stream(queue, c.command_buffer)?;
+            b.stream(queue, c.command_buffer, inspect)?;
         }
     }
     Ok(b)
@@ -196,14 +200,15 @@ unsafe fn enqueue<T>(
     queue: &Queue,
     infos: &[T],
     fence: vk::Fence,
-    copy: unsafe fn(&Queue, &T, &mut Budget) -> Result<Batch>,
+    copy: unsafe fn(&Queue, &T, &mut Budget, bool) -> Result<Batch>,
 ) -> Result {
     queue.check_live()?;
     let mut budget = Budget(32 << 20);
     let mut batches = Vec::new();
     budget.reserve(&mut batches, infos.len().max(1))?;
+    let inspect = infos.len() > 1;
     for info in infos {
-        batches.push(unsafe { copy(queue, info, &mut budget)? });
+        batches.push(unsafe { copy(queue, info, &mut budget, inspect)? });
     }
     if batches.is_empty() {
         // Even submitCount zero must retire after earlier queue operations.

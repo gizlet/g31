@@ -2,7 +2,7 @@
 //! captures its own view references, even across concurrent recordings.
 use super::*;
 
-pub(super) type Views = [Weak<View>; 2];
+pub(super) type Views = [Weak<View>; 8];
 
 pub(super) enum Attachments {
     Fixed(Views),
@@ -72,7 +72,7 @@ unsafe fn node<'a, T: vk::TaggedStructure>(link: *const c_void) -> Result<Option
 
 unsafe fn views(p: *const vk::ImageView, count: u32) -> Result<Views> {
     let mut selected = std::array::from_fn(|_| Weak::new());
-    if !(1..=2).contains(&count) {
+    if !(1..=8).contains(&count) {
         return Err(INVALID);
     }
     for (slot, view) in selected.iter_mut().zip(unsafe { items(p, count)? }) {
@@ -101,9 +101,18 @@ impl Framebuffer {
         }
     }
 
-    pub(super) fn binding(&self, selected: &Views, index: usize) -> Result<Arc<image::Binding>> {
+    pub(super) fn binding_kind(
+        &self,
+        selected: &Views,
+        index: usize,
+        is_depth: bool,
+    ) -> Result<Arc<image::Binding>> {
         let view = selected.get(index).and_then(Weak::upgrade).ok_or(INVALID)?;
-        let image = view.binding(self.device)?;
+        let image = if is_depth {
+            view.binding_depth(self.device)?
+        } else {
+            view.binding(self.device)?
+        };
         if image.size != self.size {
             return Err(INVALID);
         }
@@ -190,7 +199,7 @@ pub(super) unsafe extern "system" fn create_framebuffer(
             attachments,
         };
         if let Attachments::Fixed(bound) = &fb.attachments {
-            pass.attachments(d, &fb, bound)?;
+            pass.attachments_all(d, &fb, bound)?;
         }
         create(out, alloc, Arc::new(fb))
     })

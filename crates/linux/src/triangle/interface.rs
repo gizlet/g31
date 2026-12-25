@@ -24,14 +24,29 @@ fn instructions(code: &[u8]) -> io::Result<impl Iterator<Item = (u32, u32)> + '_
 }
 
 pub(super) fn validate(p: &Program) -> io::Result<()> {
+    if p.raster_validated() {
+        return Ok(());
+    }
+    validate_uncached(p)?;
+    p.mark_raster_validated();
+    Ok(())
+}
+
+fn validate_uncached(p: &Program) -> io::Result<()> {
     if p.vertex_only() {
         return Err(invalid("expected a complete raster program"));
     }
-    let (vertex, fragment) = p
+    let fs_end = p.fragment_end();
+    let (vertex, rest) = p
         .code()
         .split_at_checked(p.fragment_entry())
         .ok_or(invalid("invalid fragment entry"))?;
-    let inputs = if p.four_attributes().is_some() {
+    let fragment = rest
+        .get(..fs_end.saturating_sub(p.fragment_entry()))
+        .ok_or(invalid("invalid fragment end"))?;
+    let inputs = if p.is_general() {
+        p.general_attributes().len()
+    } else if p.four_attributes().is_some() {
         4
     } else if p.polygon_input() {
         1 + p.interpolator_count() + usize::from(p.writes_point_size())
@@ -45,8 +60,25 @@ pub(super) fn validate(p: &Program) -> io::Result<()> {
     let Some(ordinary) = streams.checked_sub(clip) else {
         return Err(invalid("missing clip varying"));
     };
-    if streams > 3 || ordinary > 2 || p.flat_mask() >> ordinary != 0 {
+    if streams > 3 || ordinary > 3 || p.flat_mask() >> ordinary != 0 {
         return Err(invalid("invalid flat interpolation mask"));
+    }
+    if p.fast_scheduled() {
+        let _ = instructions(vertex)?;
+        let _ = instructions(fragment)?;
+        if let Some((pos, var)) = p.idvs_entries() {
+            let pos_code = p
+                .code()
+                .get(pos..var)
+                .ok_or(invalid("invalid IDVS position range"))?;
+            let var_code = p
+                .code()
+                .get(var..)
+                .ok_or(invalid("invalid IDVS varying range"))?;
+            let _ = instructions(pos_code)?;
+            let _ = instructions(var_code)?;
+        }
+        return Ok(());
     }
     outputs(vertex, inputs, streams, p.writes_point_size())?;
     let scheduled = p.fragment_schedule();

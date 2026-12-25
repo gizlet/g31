@@ -14,8 +14,16 @@ const READ_ONLY: u32 = 0x88b8;
 const WRITE_ONLY: u32 = 0x88b9;
 const READ_WRITE: u32 = 0x88ba;
 
+static MAPPED_BUFFERS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(super) fn any_mapped() -> bool {
+    MAPPED_BUFFERS.load(Ordering::Acquire) != 0
+}
+
 pub(super) struct Mapping {
     staging: Vec<u8>,
+    budget_len: usize,
     start: usize,
     offset: usize,
     len: usize,
@@ -24,7 +32,8 @@ pub(super) struct Mapping {
 }
 impl Drop for Mapping {
     fn drop(&mut self) {
-        self.budget.fetch_sub(self.staging.len(), Ordering::AcqRel);
+        MAPPED_BUFFERS.fetch_sub(1, Ordering::AcqRel);
+        self.budget.fetch_sub(self.budget_len, Ordering::AcqRel);
     }
 }
 fn range(offset: isize, len: isize, capacity: usize) -> Result<Range<usize>> {
@@ -38,7 +47,7 @@ fn range(offset: isize, len: isize, capacity: usize) -> Result<Range<usize>> {
 }
 
 impl Mapping {
-    fn new(store: &Bytes, r: Range<usize>, access: u32) -> Result<Self> {
+    fn new(store: &mut Bytes, r: Range<usize>, access: u32) -> Result<Self> {
         if access
             & !(READ | WRITE | INVALIDATE_RANGE | INVALIDATE_BUFFER | EXPLICIT | UNSYNCHRONIZED)
             != 0
@@ -63,18 +72,31 @@ impl Mapping {
                 n.checked_add(size).filter(|&total| total <= LIMIT)
             })
             .map_err(|_| OUT_OF_MEMORY)?;
-        let mut staging = Vec::new();
-        if staging.try_reserve_exact(size).is_err() {
-            budget.fetch_sub(size, Ordering::AcqRel);
-            return Err(OUT_OF_MEMORY);
+        // Reuse this buffer's own staging allocation across map/unmap cycles
+        // to avoid per-frame mmap/munmap + demand-zero page faults while never
+        // exposing bytes from another buffer.
+        let mut staging = std::mem::take(&mut store.cached_staging);
+        if staging.capacity() < size {
+            let need = size - staging.len();
+            if staging.try_reserve_exact(need).is_err() {
+                budget.fetch_sub(size, Ordering::AcqRel);
+                store.cached_staging = staging;
+                return Err(OUT_OF_MEMORY);
+            }
         }
-        staging.resize(size, 0);
+        if staging.len() < size {
+            staging.resize(size, 0);
+        } else {
+            staging.truncate(size);
+        }
         let start = r.start.wrapping_sub(staging.as_ptr() as usize) & 63;
         if access & (INVALIDATE_RANGE | INVALIDATE_BUFFER) == 0 {
             staging[start..start + r.len()].copy_from_slice(&store.data[r.clone()]);
         }
+        MAPPED_BUFFERS.fetch_add(1, Ordering::AcqRel);
         Ok(Self {
             staging,
+            budget_len: size,
             start,
             offset: r.start,
             len: r.len(),
@@ -93,9 +115,21 @@ impl Mapping {
 
 impl Bytes {
     pub(super) fn unmap(&mut self) -> Result<()> {
-        let map = self.mapping.take().ok_or(INVALID_OPERATION)?;
+        const MAX_CACHED_STAGING: usize = 8 << 20;
+        let mut map = self.mapping.take().ok_or(INVALID_OPERATION)?;
         if map.access & (WRITE | EXPLICIT) == WRITE {
-            map.publish(&mut self.data, 0..map.len)
+            if map.offset == 0 && map.len == self.data.len() && map.start == 0 {
+                map.staging.truncate(map.len);
+                std::mem::swap(&mut self.data, &mut map.staging);
+            } else {
+                map.publish(&mut self.data, 0..map.len);
+            }
+            self.bump();
+        }
+        if map.staging.capacity() <= MAX_CACHED_STAGING
+            && map.staging.capacity() > self.cached_staging.capacity()
+        {
+            self.cached_staging = std::mem::take(&mut map.staging);
         }
         Ok(())
     }
@@ -156,13 +190,19 @@ extern "C" fn flush_range(target: u32, offset: isize, len: isize) {
     command(|c| {
         let store = bound(c, target)?;
         let mut b = lock(&store);
-        let Bytes { mapping, data, .. } = &mut *b;
+        let Bytes {
+            mapping,
+            data,
+            version,
+            ..
+        } = &mut *b;
         let m = mapping
             .as_ref()
             .filter(|m| m.access & EXPLICIT != 0)
             .ok_or(INVALID_OPERATION)?;
         let r = range(offset, len, m.len)?;
         m.publish(data, r);
+        *version = version.wrapping_add(1);
         Ok(())
     })
 }
@@ -254,6 +294,7 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
             b.sync_range(from.clone())?;
             b.sync_range(to.clone())?;
             b.data.copy_within(from, to.start);
+            b.bump();
         } else {
             // Other sharing contexts can perform the reverse copy. Lock
             // in one stable allocation order independent of the two names.
@@ -269,6 +310,7 @@ extern "C" fn copy(src: u32, dst: u32, from: isize, to: isize, len: isize) {
             a.sync_range(from.clone())?;
             b.sync_range(to.clone())?;
             b.data[to].copy_from_slice(&a.data[from]);
+            b.bump();
         }
         Ok(())
     })

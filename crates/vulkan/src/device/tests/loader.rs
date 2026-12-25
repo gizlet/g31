@@ -249,7 +249,8 @@ pub(crate) fn fixture() -> Option<Arc<queue::Render>> {
         Api {
             // The host provider ends at ComputeAtomic.
             header: g31_abi::Header {
-                features: original.header.features & !g31_abi::COMPUTE_SCATTER,
+                features: original.header.features
+                    & !(g31_abi::COMPUTE_SCATTER | g31_abi::GRAPHICS_VK),
                 ..original.header
             },
             create: create_bo,

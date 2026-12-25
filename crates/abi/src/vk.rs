@@ -1,0 +1,327 @@
+//! POD descriptor records for the general Vulkan graphics fast path.
+//! All pointers are borrowed strictly for the duration of the FFI call.
+use crate::Handle;
+
+pub const MAX_SAMPLERS: usize = 16;
+pub const MAX_UBOS: usize = 8;
+pub const MAX_VERTEX_BINDINGS: usize = 8;
+pub const MAX_VERTEX_ATTRS: usize = 8;
+pub const MAX_COLOR_ATTACHMENTS: usize = 8;
+pub const MAX_MIPS: usize = 15;
+
+pub const LOAD_OP_LOAD: u32 = 0;
+pub const LOAD_OP_CLEAR: u32 = 1;
+pub const LOAD_OP_DONT_CARE: u32 = 2;
+
+pub const VIEW_TYPE_2D: u32 = 1;
+pub const VIEW_TYPE_CUBE: u32 = 3;
+pub const VIEW_TYPE_2D_ARRAY: u32 = 5;
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SamplerBinding {
+    pub img_set: u32,
+    pub img_binding: u32,
+    pub smp_set: u32,
+    pub smp_binding: u32,
+    pub has_sampler: u32,
+    /// `0 = 2D, 1 = 2DArray, 2 = Cube`.
+    pub kind: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct UboBinding {
+    pub set: u32,
+    pub binding: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ProgramInfo {
+    pub output_mask: u32,
+    pub input_mask: u32,
+    pub sampler_count: u32,
+    pub ubo_count: u32,
+    pub samplers: [SamplerBinding; MAX_SAMPLERS],
+    pub ubos: [UboBinding; MAX_UBOS],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SamplerDesc {
+    /// Vulkan `VkFilter` (`0 = NEAREST, 1 = LINEAR`).
+    pub min_filter: u32,
+    pub mag_filter: u32,
+    /// Vulkan `VkSamplerMipmapMode` (`0 = NEAREST, 1 = LINEAR`).
+    pub mipmap_mode: u32,
+    /// Vulkan `VkSamplerAddressMode`.
+    pub address_u: u32,
+    pub address_v: u32,
+    /// Vulkan `VkBorderColor`.
+    pub border_color: u32,
+    pub min_lod: f32,
+    pub max_lod: f32,
+    pub mip_lod_bias: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BoundTexture {
+    pub bo: Handle,
+    pub base_offset: u64,
+    /// Monotonic unique image binding ID (never reused).
+    pub image_uid: u64,
+    /// Incremented whenever image contents are modified via upload/copy.
+    pub image_gen: u64,
+    pub width: u32,
+    pub height: u32,
+    pub mip_count: u32,
+    pub base_layer: u32,
+    pub layer_count: u32,
+    pub format: u32,
+    /// `VIEW_TYPE_2D`, `VIEW_TYPE_CUBE`, or `VIEW_TYPE_2D_ARRAY`.
+    pub view_type: u32,
+    /// Non-zero when the source image may be written as a color attachment.
+    pub is_render_target: u32,
+    /// Post-sample swizzle (`0=R, 1=G, 2=B, 3=A, 4=ZERO, 5=ONE`).
+    pub swizzle: [u8; 4],
+    pub has_sampler: u32,
+    pub layer_stride: u64,
+    /// Offsets relative to `bo` (already includes `backing.offset` and `base_mip`).
+    pub mip_offsets: [u64; MAX_MIPS],
+    pub mip_pitches: [u32; MAX_MIPS],
+    pub sampler: SamplerDesc,
+}
+
+impl Default for BoundTexture {
+    fn default() -> Self {
+        Self {
+            bo: std::ptr::null_mut(),
+            base_offset: 0,
+            image_uid: 0,
+            image_gen: 0,
+            width: 0,
+            height: 0,
+            mip_count: 0,
+            base_layer: 0,
+            layer_count: 0,
+            format: 0,
+            view_type: VIEW_TYPE_2D,
+            is_render_target: 0,
+            swizzle: [0, 1, 2, 3],
+            has_sampler: 0,
+            layer_stride: 0,
+            mip_offsets: [0; MAX_MIPS],
+            mip_pitches: [0; MAX_MIPS],
+            sampler: SamplerDesc::default(),
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BoundUbo {
+    pub set: u32,
+    pub binding: u32,
+    pub bo: Handle,
+    pub offset: u64,
+    pub range: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BoundVb {
+    pub binding: u32,
+    pub stride: u32,
+    /// `0 = VERTEX, 1 = INSTANCE`.
+    pub rate: u32,
+    pub divisor: u32,
+    pub bo: Handle,
+    pub offset: u64,
+    pub end: u64,
+}
+
+impl Default for BoundVb {
+    fn default() -> Self {
+        Self {
+            binding: 0,
+            stride: 0,
+            rate: 0,
+            divisor: 1,
+            bo: std::ptr::null_mut(),
+            offset: 0,
+            end: 0,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VertexAttr {
+    pub location: u32,
+    pub binding: u32,
+    /// Vulkan `VkFormat`.
+    pub format: u32,
+    pub offset: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StencilDesc {
+    /// Vulkan `VkCompareOp`.
+    pub compare: u32,
+    /// Vulkan `VkStencilOp`.
+    pub fail: u32,
+    pub depth_fail: u32,
+    pub pass: u32,
+    pub compare_mask: u8,
+    pub write_mask: u8,
+    pub reference: u8,
+    pub reserved: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BlendDesc {
+    pub enable: u8,
+    pub src_rgb: u8,
+    pub dst_rgb: u8,
+    pub op_rgb: u8,
+    pub src_a: u8,
+    pub dst_a: u8,
+    pub op_a: u8,
+    pub mask: u8,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ColorAttachment {
+    pub bo: Handle,
+    pub offset: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
+    /// Vulkan `VkFormat`.
+    pub format: u32,
+    pub load_op: u32,
+    pub clear_rgba: [u8; 4],
+    pub image_uid: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DepthAttachment {
+    pub bo: Handle,
+    pub offset: u64,
+    pub stride: u32,
+    pub load_op: u32,
+    pub stencil_load_op: u32,
+    pub clear_depth: f32,
+    pub clear_stencil: u8,
+    pub reserved: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DrawDesc {
+    pub program: Handle,
+    pub ubos: *const BoundUbo,
+    pub ubo_count: u32,
+    pub texture_count: u32,
+    pub textures: *const BoundTexture,
+    pub vb_count: u32,
+    pub attr_count: u32,
+    pub vbs: [BoundVb; MAX_VERTEX_BINDINGS],
+    pub attrs: [VertexAttr; MAX_VERTEX_ATTRS],
+    /// Null for non-indexed `vkCmdDraw`.
+    pub ib_bo: Handle,
+    pub ib_offset: u64,
+    pub ib_end: u64,
+    pub index_width: u32,
+    /// `3 = TRIANGLE_LIST, 4 = TRIANGLE_STRIP`.
+    pub topology: u32,
+    pub primitive_restart: u32,
+    pub count: u32,
+    pub instances: u32,
+    pub first: u32,
+    pub vertex_offset: i32,
+    pub first_instance: u32,
+    pub viewport: [f32; 4],
+    pub depth_range: [f32; 2],
+    pub scissor: [i32; 4],
+    /// Bit 0 = front, bit 1 = back.
+    pub cull_mode: u32,
+    /// `0 = COUNTER_CLOCKWISE, 1 = CLOCKWISE`.
+    pub front_face: u32,
+    pub depth_test: u32,
+    pub depth_write: u32,
+    pub depth_compare: u32,
+    pub stencil_test: u32,
+    pub stencil: StencilDesc,
+    pub stencil_back: StencilDesc,
+    pub blend_count: u32,
+    pub blends: [BlendDesc; MAX_COLOR_ATTACHMENTS],
+    pub blend_constants: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PassDesc {
+    /// Monotonic queue-submit sequence for validating persistently-mapped mesh caches once per submit.
+    pub submit_id: u64,
+    pub width: u32,
+    pub height: u32,
+    pub color_count: u32,
+    pub draw_count: u32,
+    pub colors: *const ColorAttachment,
+    /// Null when the pass has no depth/stencil attachment.
+    pub depth: *const DepthAttachment,
+    pub draws: *const DrawDesc,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct BlitDesc {
+    pub src_bo: Handle,
+    pub src_offset: u64,
+    pub src_width: u32,
+    pub src_height: u32,
+    pub src_stride: u32,
+    pub src_format: u32,
+    pub dst_bo: Handle,
+    pub dst_offset: u64,
+    pub dst_width: u32,
+    pub dst_height: u32,
+    pub dst_stride: u32,
+    pub dst_format: u32,
+    /// `[x0, y0, x1, y1]`.
+    pub src_rect: [i32; 4],
+    pub dst_rect: [i32; 4],
+    /// `0 = NEAREST, 1 = LINEAR`.
+    pub filter: u32,
+    pub reserved: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ImageBufferCopy {
+    /// Non-zero for buffer -> image upload, zero for image -> buffer download.
+    pub upload: u32,
+    pub bpp: u32,
+    pub buffer_bo: Handle,
+    pub buffer_offset: u64,
+    pub buffer_row_pitch: u32,
+    pub image_row_pitch: u32,
+    pub image_bo: Handle,
+    /// Byte offset of `(0, 0)` of the target mip/layer inside `image_bo`.
+    pub image_offset: u64,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+    pub format: u32,
+    pub reserved: u32,
+}

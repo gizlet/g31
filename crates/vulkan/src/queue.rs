@@ -9,7 +9,7 @@ mod render;
 pub(crate) mod sealed;
 #[cfg(test)]
 mod tests;
-use crate::device::{address, event, query, transfer};
+use crate::device::{address, event, graphics::vk_fast, query, transfer};
 pub use render::Image;
 pub(crate) use render::Render;
 use render::{Clear, Work};
@@ -18,7 +18,7 @@ use ash::vk::{self, CommandBufferLevel as Level, CommandBufferUsageFlags as Usag
 use g31_execution::{Commands, Device, Error, Recorder, Submit, Ticket};
 use std::sync::{
     Arc, Mutex, Weak,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 type Result<T> = std::result::Result<T, Error>;
@@ -68,6 +68,9 @@ pub enum State {
 
 enum Op {
     Graphics(crate::device::graphics::Recorded),
+    VkPass(vk_fast::RecordedPass),
+    VkBlit(vk_fast::RecordedBlit),
+    VkCopy(vk_fast::RecordedCopy),
     Layout(layouts::Transition),
     Clear(Clear),
     Compute(crate::device::Recorded),
@@ -178,6 +181,8 @@ pub struct Queue {
     service: Device,
     domain: Arc<Mutex<()>>,
     pub(crate) render: Option<Arc<Render>>,
+    pub(crate) vk_session: Option<Arc<vk_fast::Session>>,
+    submit_seq: AtomicU64,
 }
 
 impl Queue {
@@ -185,10 +190,14 @@ impl Queue {
         Self::from_render(Render::open(node)?, pending)
     }
     pub(crate) fn from_render(render: Arc<Render>, pending: usize) -> Result<Self> {
+        let vk_session = crate::device::graphics::vk_table(&render)
+            .and_then(|ops| vk_fast::Session::new(render.clone(), ops));
         Ok(Self {
             service: Device::new(pending, 1)?,
             domain: Arc::new(Mutex::new(())),
             render: Some(render),
+            vk_session,
+            submit_seq: AtomicU64::new(1),
         })
     }
 
@@ -226,7 +235,17 @@ impl Queue {
             if !Arc::ptr_eq(&self.domain, &buffer.domain) || buffer.level != Level::PRIMARY {
                 return Err(Error::InvalidSync);
             }
-            batch.collect(buffer)?;
+            if let Err(err) = batch.collect(buffer) {
+                if matches!(err, Error::StaleObject) {
+                    buffer
+                        .data
+                        .lock()
+                        .unwrap()
+                        .generation
+                        .store(false, Ordering::Release);
+                }
+                return Err(err);
+            }
         }
         if let Some(render) = &self.render
             && batch.work.iter().any(|work| !work.belongs_to(render))
@@ -241,8 +260,11 @@ impl Queue {
         let ticket = if batch.work.is_empty() && commit.is_none() {
             self.service.sync(submit)?
         } else {
-            self.service
-                .submit(submit, move || render::execute(batch.work, cancel, commit))?
+            let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
+            let vk_session = self.vk_session.clone();
+            self.service.submit(submit, move || {
+                render::execute(batch.work, cancel, commit, submit_id, vk_session)
+            })?
         };
         // The sole queue's domain lock remains held. These are projected
         // layouts at queue tail, never a GPU completion or visibility signal.
@@ -337,6 +359,28 @@ impl Batch {
                         }
                         self.work.push(Work::Graphics(draw));
                     }
+                }
+                Op::VkPass(pass) => {
+                    let resolved = pass.resolve()?;
+                    for (image, levels, layout) in resolved.sampled_levels() {
+                        for mip in levels {
+                            self.layouts.apply_ref(image, mip, Some(layout), None)?;
+                        }
+                    }
+                    self.work.push(Work::VkPass(resolved));
+                }
+                Op::VkBlit(blit) => {
+                    let resolved = blit.resolve()?;
+                    self.layouts.apply(&layouts::Transition::new(
+                        &resolved.src,
+                        resolved.src_mip,
+                        Some(resolved.src_layout),
+                        None,
+                    ))?;
+                    self.work.push(Work::VkBlit(resolved));
+                }
+                Op::VkCopy(copy) => {
+                    self.work.push(Work::VkCopy(copy.resolve()?));
                 }
                 Op::Layout(layout) => self.layouts.apply(layout)?,
                 Op::Event(event) => {
@@ -440,6 +484,12 @@ impl Buffer {
     pub(crate) fn primary(&self) -> bool {
         self.level == Level::PRIMARY
     }
+    pub(crate) fn is_recording(&self) -> bool {
+        matches!(self.data.lock().unwrap().recording, Recording::Open(_))
+    }
+    pub(crate) fn quick_state(&self) -> State {
+        self.data.lock().unwrap().state()
+    }
     pub fn state(&self) -> State {
         let _lock = self.domain.lock().unwrap();
         self.inspect(&mut std::collections::HashSet::new())
@@ -453,6 +503,9 @@ impl Buffer {
         if let Recording::Sealed(stream) = &data.recording {
             let invalid = stream.iter().any(|(op, _)| match op {
                 Op::Graphics(packet) => packet.resolve_for(false).is_err(),
+                Op::VkPass(packet) => packet.resolve().is_err(),
+                Op::VkBlit(packet) => packet.resolve().is_err(),
+                Op::VkCopy(packet) => packet.resolve().is_err(),
                 Op::Clear(_) => false,
                 Op::Compute(packet) => !packet.live(),
                 Op::Address(packet) => !packet.live(),
@@ -606,6 +659,18 @@ impl Buffer {
         self.data.lock().unwrap().push(Op::Compute(operation), &[])
     }
 
+    pub(crate) fn vk_pass(&self, operation: vk_fast::RecordedPass) -> Result<()> {
+        self.data.lock().unwrap().push(Op::VkPass(operation), &[])
+    }
+
+    pub(crate) fn vk_blit(&self, operation: vk_fast::RecordedBlit) -> Result<()> {
+        self.data.lock().unwrap().push(Op::VkBlit(operation), &[])
+    }
+
+    pub(crate) fn vk_copy(&self, operation: vk_fast::RecordedCopy) -> Result<()> {
+        self.data.lock().unwrap().push(Op::VkCopy(operation), &[])
+    }
+
     pub(crate) fn invalidate_recording(&self) {
         let mut data = self.data.lock().unwrap();
         if matches!(data.recording, Recording::Open(_)) {
@@ -698,6 +763,8 @@ pub(crate) fn host_fixture() -> Queue {
         service: Device::new(8, 1).unwrap(),
         domain: Arc::new(Mutex::new(())),
         render: None,
+        vk_session: None,
+        submit_seq: AtomicU64::new(1),
     }
 }
 
@@ -725,7 +792,7 @@ pub(crate) fn query_poll_fixture(
     let jobs = inspect_work(buffer, |work| {
         matches!(work, Work::Query(_)).then_some(work)
     })?;
-    render::execute(jobs, cancel, None)
+    render::execute(jobs, cancel, None, 0, None)
 }
 
 #[cfg(test)]
@@ -738,7 +805,7 @@ pub(crate) fn layout_poll_fixture(
     batch.collect(buffer)?;
     let commit = batch.layouts.reserve(&cancel)?.ok_or(Error::InvalidRange)?;
     commit.admission().admit();
-    render::execute(batch.work, cancel, Some(commit))
+    render::execute(batch.work, cancel, Some(commit), 0, None)
 }
 
 #[cfg(test)]

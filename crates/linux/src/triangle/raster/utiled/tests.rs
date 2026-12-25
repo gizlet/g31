@@ -65,8 +65,12 @@ fn immutable_upload_reconstructs_every_level_and_zeroes_edge_padding() {
         let body = &guarded[64..64 + n];
         assert_eq!(&body[..TEXTURE_BYTES], &header);
         assert_eq!(ptr(&header, 8) as u32, 0x1688 | ((levels as u32 - 1) << 16));
-        assert!(body[TEXTURE_BYTES..320].iter().all(|&v| v == 0));
-        let mut at = 320;
+        assert!(
+            body[TEXTURE_BYTES..sampled::UTILED_PIXELS]
+                .iter()
+                .all(|&v| v == 0)
+        );
+        let mut at = sampled::UTILED_PIXELS;
         for (mip, &src) in input.iter().enumerate() {
             let w = ((size[0] as usize) >> mip).max(1);
             let h = ((size[1] as usize) >> mip).max(1);
@@ -151,8 +155,8 @@ fn rebinding_uses_the_original_tiled_bytes_and_rejects_short_or_foreign_storage(
             .is_err()
         );
     }
+    assert!(TextureInfo { srgb: true, ..i }.descriptor().is_ok());
     for bad in [
-        TextureInfo { srgb: true, ..i },
         TextureInfo { clamped: true, ..i },
         TextureInfo { levels: 4, ..i },
         TextureInfo {
@@ -171,5 +175,43 @@ fn rebinding_uses_the_original_tiled_bytes_and_rejects_short_or_foreign_storage(
         ([2, 2], 3),
     ] {
         assert!(utiled_texture_bytes(invalid.0, invalid.1).is_err());
+        assert!(afbc_texture_bytes(invalid.0, invalid.1).is_err());
     }
+    let afbc_n = afbc_texture_bytes([1024, 1024], 11).unwrap();
+    assert!(afbc_n > 4_000_000 && afbc_n.is_multiple_of(4096));
+    let afbc_map = Mapping {
+        gpu_va: 0x0800_0000,
+        ..map(5, afbc_n)
+    };
+    let afbc_info = TextureInfo {
+        mapping: afbc_map,
+        size: [1024, 1024],
+        levels: 11,
+        clamped: false,
+        srgb: false,
+        sampler: Sampler {
+            mip: Some(crate::Filter::Linear),
+            ..Sampler::NEAREST
+        },
+        params: SamplerParams::default(),
+        source: TextureSource::Afbc(None),
+    };
+    let afbc_hdr = afbc_info.descriptor().unwrap();
+    let mut off = sampled::AFBC_PIXELS as u64;
+    for mip in 0..11 {
+        let lay = g31_bifrost::afbc_tiled_layout([1024 >> mip, 1024 >> mip], 4).unwrap();
+        let base = ptr(&afbc_hdr, 64 + 16 * mip);
+        let lengths = ptr(&afbc_hdr, 72 + 16 * mip);
+        assert_eq!(base, (afbc_map.gpu_va + off) | (1 | 8 | 16 | 32));
+        assert_eq!(
+            lengths,
+            u64::from(lay.tex_row_stride) | (u64::from(lay.total_bytes) << 32)
+        );
+        assert_eq!(
+            afbc_info.mip_span(mip, base, lengths).unwrap(),
+            (afbc_map.gpu_va + off, u64::from(lay.total_bytes))
+        );
+        off += u64::from(lay.total_bytes);
+    }
+    assert_eq!(off, u64::from(afbc_n));
 }

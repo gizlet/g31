@@ -3,8 +3,7 @@
 use super::*;
 use crate::triangle::{Addresses, Mapping, ptr, raster::DepthInfo};
 use g31_bifrost::{
-    Color, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface, Target, raster::ColorState,
-    triangle::CONTEXT,
+    Color, Depth, MAX_CLEAR_BYTES, MrtPass, Surface, Target, raster::ColorState, triangle::CONTEXT,
 };
 use g31_execution::{Address, AddressSpace, Chain};
 
@@ -15,6 +14,8 @@ pub(in crate::triangle) struct Plane {
     pub stride: u32,
     pub bgra: bool,
     pub opaque: bool,
+    pub rg16f: bool,
+    pub layout: crate::StorageLayout,
     pub clear: [u8; 4],
 }
 #[derive(Clone, Copy)]
@@ -32,6 +33,31 @@ pub(in crate::triangle) struct Batch<'a> {
     pub polygons: crate::triangle::polygon::Streams<'a>,
 }
 
+fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    let mant = bits & 0x007f_ffff;
+    if exp > 15 {
+        sign | 0x7c00
+    } else if exp < -14 {
+        if exp < -24 {
+            sign
+        } else {
+            let shift = (-14 - exp) as u32;
+            sign | (((mant | 0x0080_0000) >> (shift + 13)) as u16)
+        }
+    } else {
+        sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
+    }
+}
+
+fn pack_rg16f_clear(clear: [u8; 4]) -> u32 {
+    let r = f32_to_f16(f32::from(clear[0]) / 255.0);
+    let g = f32_to_f16(f32::from(clear[1]) / 255.0);
+    u32::from(r) | (u32::from(g) << 16)
+}
+
 impl Plane {
     pub(super) fn clear_color(self) -> [u8; 4] {
         let mut color = self.clear;
@@ -41,7 +67,15 @@ impl Plane {
         color
     }
     fn span(self, size: [u32; 2], mode: SampleMode) -> io::Result<u64> {
-        let bytes = u64::from(footprint(size, self.stride)?) * u64::from(mode.color_planes());
+        let bytes = if self.layout.is_afbc() {
+            u64::from(
+                g31_bifrost::afbc_tiled_layout(size, 4)
+                    .map_err(io::Error::other)?
+                    .total_bytes,
+            )
+        } else {
+            u64::from(footprint(size, self.stride)?) * u64::from(mode.color_planes())
+        };
         if !self.offset.is_multiple_of(64) || u64::from(self.offset) + bytes > self.mapping.size {
             return Err(invalid("color slot exceeds its BO"));
         }
@@ -57,9 +91,11 @@ impl Plane {
             surface: Surface {
                 gpu,
                 bytes: self.span(size, mode)?,
-                layout: Layout::Linear { pitch: self.stride },
+                layout: self.layout.to_bifrost(self.stride),
             },
-            clear: if self.bgra {
+            clear: if self.rg16f {
+                Color::Raw32(pack_rg16f_clear(self.clear))
+            } else if self.bgra {
                 Color::Bgra8(self.clear_color())
             } else {
                 Color::Rgba8(self.clear_color())
@@ -70,6 +106,14 @@ impl Plane {
 }
 
 impl Frame {
+    pub(in crate::triangle) fn rg16f_mask(&self) -> u8 {
+        self.slots
+            .iter()
+            .enumerate()
+            .fold(0, |bits, (slot, plane)| {
+                bits | (u8::from(plane.is_some_and(|p| p.rg16f)) << slot)
+            })
+    }
     pub(super) fn opaque(&self) -> u8 {
         self.slots
             .iter()
@@ -127,7 +171,7 @@ impl Frame {
                 Surface {
                     gpu: z.mapping.gpu_va,
                     bytes: z.mapping.size,
-                    layout: Layout::Linear { pitch: z.stride },
+                    layout: z.layout.to_bifrost(z.stride),
                 },
                 Depth::D24S8(z.depth, z.stencil),
             )
@@ -205,10 +249,15 @@ impl Frame {
                 }
                 let key = space.insert(m).map_err(io::Error::other)?;
                 let span = plane.span(self.extent, mode)?;
+                let addr_at = if plane.layout.is_afbc() {
+                    start - 16 + 64 * i
+                } else {
+                    start + 64 * i
+                };
                 chain.reference(
                     fb,
                     Address::new(key, u64::from(plane.offset), span),
-                    ptr(image, start + 64 * i),
+                    ptr(image, addr_at),
                 );
             }
         }

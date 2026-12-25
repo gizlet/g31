@@ -108,8 +108,17 @@ impl ColorAttachment<'_> {
         offset: u32,
         sampler: Sampler,
     ) -> io::Result<SampledImage> {
-        self.validate(device, offset)?;
         let format = if self.bgra { *b"AR24" } else { *b"AB24" };
+        self.sample_at_format(device, offset, format, sampler)
+    }
+    pub fn sample_at_format(
+        &self,
+        device: &Device,
+        offset: u32,
+        format: [u8; 4],
+        sampler: Sampler,
+    ) -> io::Result<SampledImage> {
+        self.validate(device, offset)?;
         device.sample_linear_with_sampler(
             self.buffer,
             offset,
@@ -122,15 +131,20 @@ impl ColorAttachment<'_> {
 
     // Includes the temporary copy of an aliased blit source. The owner
     // can already hold the destination's exclusive lease during this read.
-    pub(super) fn load_view(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
+    pub fn load_view(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
         let mut view = self.sample_at(device, offset, Sampler::NEAREST)?;
+        view.attachment_load = true;
+        Ok(view)
+    }
+    pub(super) fn load_view_rg16f(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
+        let mut view = self.sample_at_format(device, offset, *b"RF16", Sampler::NEAREST)?;
         view.attachment_load = true;
         Ok(view)
     }
 }
 
 impl RectClear {
-    pub(super) fn state(self, zs: bool) -> io::Result<RasterState> {
+    pub fn state(self, zs: bool) -> io::Result<RasterState> {
         if self.color_mask > 15
             || self.scissor.is_some_and(|r| r[2] < 0 || r[3] < 0)
             || self.depth.is_some_and(|d| !(0.0..=1.0).contains(&d))
@@ -177,6 +191,29 @@ pub(super) fn clear_shader() -> io::Result<&'static Program> {
     Ok(CLEAR.get_or_init(|| program))
 }
 
+pub(super) fn clear_uv_shader() -> io::Result<&'static Program> {
+    static CLEAR_UV: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = CLEAR_UV.get() {
+        return Ok(p);
+    }
+    let mut vs = g31_compiler::graphics::compile_general_shader(
+        ShaderStage::Vertex,
+        "#version 300 es\nlayout(location=0) in vec2 position;void main(){gl_Position=vec4(position,0.0,1.0);}",
+    )
+    .map_err(io::Error::other)?;
+    let mut fs = g31_compiler::graphics::compile_general_shader(
+        ShaderStage::Fragment,
+        "#version 300 es\nprecision highp float;uniform vec4 fill;layout(location=0) out vec4 result;void main(){result=fill;}",
+    )
+    .map_err(io::Error::other)?;
+    if !super::batch::strict_audit() {
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+    }
+    let program = super::link(&vs, &fs).map_err(io::Error::other)?;
+    Ok(CLEAR_UV.get_or_init(|| program))
+}
+
 fn copy_shader() -> io::Result<&'static Program> {
     static COPY: OnceLock<Program> = OnceLock::new();
     if let Some(p) = COPY.get() {
@@ -186,6 +223,27 @@ fn copy_shader() -> io::Result<&'static Program> {
     Ok(COPY.get_or_init(|| program))
 }
 
+pub(super) fn copy_uv_shader() -> io::Result<&'static Program> {
+    static COPY_UV: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = COPY_UV.get() {
+        return Ok(p);
+    }
+    let mut vs = g31_compiler::graphics::compile_uv_vertex(
+        "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
+    )
+    .map_err(io::Error::other)?;
+    let mut fs = g31_compiler::graphics::compile_sampled_fragment(
+        "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 color; void main(){color=texture(source,uv);}",
+    )
+    .map_err(io::Error::other)?;
+    if !super::batch::strict_audit() {
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+    }
+    let program = super::link(&vs, &fs).map_err(io::Error::other)?;
+    Ok(COPY_UV.get_or_init(|| program))
+}
+
 pub(super) fn restore_shader() -> io::Result<&'static Program> {
     static RESTORE: OnceLock<Program> = OnceLock::new();
     if let Some(p) = RESTORE.get() {
@@ -193,6 +251,33 @@ pub(super) fn restore_shader() -> io::Result<&'static Program> {
     }
     let program = g31_compiler::graphics::depth_restore().map_err(io::Error::other)?;
     Ok(RESTORE.get_or_init(|| program))
+}
+
+pub(super) fn restore_uv_shader() -> io::Result<&'static Program> {
+    static RESTORE_UV: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = RESTORE_UV.get() {
+        return Ok(p);
+    }
+    let program = g31_compiler::graphics::depth_restore_uv().map_err(io::Error::other)?;
+    Ok(RESTORE_UV.get_or_init(|| program))
+}
+
+fn depth_only_restore_shader() -> io::Result<&'static Program> {
+    static RESTORE_DEPTH: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = RESTORE_DEPTH.get() {
+        return Ok(p);
+    }
+    let program = g31_compiler::graphics::depth_only_restore().map_err(io::Error::other)?;
+    Ok(RESTORE_DEPTH.get_or_init(|| program))
+}
+
+pub(super) fn depth_only_restore_uv_shader() -> io::Result<&'static Program> {
+    static RESTORE_DEPTH_UV: OnceLock<Program> = OnceLock::new();
+    if let Some(p) = RESTORE_DEPTH_UV.get() {
+        return Ok(p);
+    }
+    let program = g31_compiler::graphics::depth_only_restore_uv().map_err(io::Error::other)?;
+    Ok(RESTORE_DEPTH_UV.get_or_init(|| program))
 }
 
 pub(super) fn quad<'a>(
@@ -226,9 +311,9 @@ impl RenderOp<'_> {
     fn triangles(&self, depth: bool) -> io::Result<usize> {
         Ok(match self {
             RenderOp::Draw(r) => {
-                if !super::raster::pair::matches(
+                if !super::raster::pair::matches_views(
                     r.draw.program,
-                    r.texture.is_some_and(|image| image.second.is_some()),
+                    r.texture.map_or(0, |image| image.view_count()),
                 ) {
                     return Err(invalid("incompatible texture pair"));
                 }
@@ -282,6 +367,19 @@ impl Device {
         Ok((self.allocate(bytes, MemoryKind::Data)?, stride))
     }
 
+    /// Allocate a private single-sample 32-bit plane backed by Bifrost v7 AFBC Tiled storage.
+    pub fn allocate_color_afbc(&self, size: [u32; 2], ytr: bool) -> io::Result<(Buffer, u32)> {
+        let (_, stride) = color_layout(size)?;
+        let afbc = g31_bifrost::afbc_tiled_layout(size, 4).map_err(io::Error::other)?;
+        let buffer = self.allocate(afbc.total_bytes, MemoryKind::Data)?;
+        buffer.set_storage_layout(if ytr {
+            crate::StorageLayout::AfbcColor
+        } else {
+            crate::StorageLayout::AfbcDepth
+        });
+        Ok((buffer, stride))
+    }
+
     /// Reserve the physical backing against the GL share group's texture
     /// budget before allocation. The charge follows the BO through retirement.
     pub fn allocate_texture_color(
@@ -295,6 +393,133 @@ impl Device {
         let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
         buffer.charge_texture(&charge, None)?;
         Ok((buffer, stride))
+    }
+
+    /// Allocate a texture-budgeted private RGBA8 render target in AFBC Tiled layout.
+    pub fn allocate_texture_color_afbc(
+        &self,
+        size: [u32; 2],
+        budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> io::Result<(Buffer, u32)> {
+        let (_, stride) = color_layout(size)?;
+        let afbc = g31_bifrost::afbc_tiled_layout(size, 4).map_err(io::Error::other)?;
+        let charge =
+            crate::TextureCharge::reserve(budget, limit, afbc.total_bytes, self.info().page_size)?;
+        let mut buffer = self.allocate(afbc.total_bytes, MemoryKind::Data)?;
+        buffer.set_storage_layout(crate::StorageLayout::AfbcColor);
+        buffer.charge_texture(&charge, None)?;
+        Ok((buffer, stride))
+    }
+
+    /// Decode an AFBC (or tiled) color attachment into a fresh linear BO via
+    /// the GPU's hardware AFBC texture sampler for lossless CPU readback.
+    pub fn linearize_plane(
+        &self,
+        src: ColorAttachment<'_>,
+        offset: u32,
+    ) -> io::Result<(Buffer, u32)> {
+        let (buffer, stride) = self.allocate_color(src.size)?;
+        let dst = ColorAttachment {
+            buffer: &buffer,
+            size: src.size,
+            stride,
+            bgra: src.bgra,
+        };
+        let fence = self.render_pass(dst, ColorLoad::FromAt(src, offset), &[], None, &[])?;
+        fence.wait(std::time::Duration::from_secs(5))?;
+        Ok((buffer, stride))
+    }
+
+    /// Decode only a clipped sub-rectangle `[x, y, w, h]` of an AFBC (or tiled)
+    /// color attachment into a pooled scratch linear BO and return the linear
+    /// bytes plus row stride. Uses `self`'s `BatchPool` and reuses a persistent
+    /// scratch BO to eliminate full-frame decode and per-readback BO churn.
+    pub fn linearize_rect(
+        &self,
+        src: ColorAttachment<'_>,
+        offset: u32,
+        rect: [u32; 4],
+    ) -> io::Result<(Vec<u8>, u32)> {
+        let [rx, ry, rw, rh] = rect;
+        if rw == 0
+            || rh == 0
+            || rx.checked_add(rw).is_none_or(|e| e > src.size[0])
+            || ry.checked_add(rh).is_none_or(|e| e > src.size[1])
+        {
+            return Err(invalid("invalid linearize_rect sub-rectangle"));
+        }
+        let dst_size = [rw, rh];
+        let (bytes, stride) = color_layout(dst_size)?;
+        let scratch_kind = if self.info().drm_version[1] >= 6 {
+            MemoryKind::Cached
+        } else {
+            MemoryKind::Data
+        };
+        let cached = self
+            .0
+            .linear_scratch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let buffer = match cached {
+            Some(bo) if bo.size() >= u64::from(bytes) => bo,
+            _ => self.allocate(bytes, scratch_kind)?,
+        };
+        let view = src.load_view(self, offset)?;
+        let program = copy_uv_shader()?;
+        let w = src.size[0] as f32;
+        let h = src.size[1] as f32;
+        let u0 = rx as f32 / w;
+        let u1 = (rx + rw) as f32 / w;
+        let v0 = ry as f32 / h;
+        let v1 = (ry + rh) as f32 / h;
+        let tri_points = [
+            [[-1., -1.], [1., -1.], [-1., 1.]],
+            [[1., -1.], [1., 1.], [-1., 1.]],
+        ];
+        let tri_uvs = [
+            [[u0, v0], [u1, v0], [u0, v1]],
+            [[u1, v0], [u1, v1], [u0, v1]],
+        ];
+        let draws = [0, 1].map(|i| RasterDraw {
+            extra: None,
+            occlusion: None,
+            draw: BatchDraw {
+                program,
+                uniforms: &[],
+                triangle: Triangle {
+                    size: dst_size,
+                    stride,
+                    clear: [0; 4],
+                    points: tri_points[i],
+                    color: [0; 4],
+                },
+            },
+            state: RasterState {
+                uv: Some(tri_uvs[i]),
+                ..Default::default()
+            },
+            texture: Some(&view),
+        });
+        let fence = self
+            .linear_device()
+            .draw_raster_batch(&draws, &buffer, src.bgra, None, &[])?;
+        fence.wait(std::time::Duration::from_secs(5))?;
+        let mut out = vec![0u8; bytes as usize];
+        buffer.read(0, &mut out)?;
+        const MAX_SCRATCH_BYTES: u64 = 16 << 20;
+        if buffer.size() <= MAX_SCRATCH_BYTES {
+            let mut slot = self
+                .0
+                .linear_scratch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_none_or(|b| buffer.size() > b.size()) {
+                *slot = Some(buffer);
+            }
+        }
+        Ok((out, stride))
     }
 
     /// Copy a currently readable, single-sample texture to a new private
@@ -354,7 +579,22 @@ impl Device {
         depth: Option<DepthStencil<'_>>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
-        self.render_pass_inner(
+        self.render_pass_at_chained(dst, offset, load, ops, depth, inputs, &[], &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_pass_at_chained(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        self.issue_pass_chained(
             dst,
             offset,
             load,
@@ -363,6 +603,9 @@ impl Device {
             inputs,
             None,
             SampleMode::Single,
+            Work::Ordinary,
+            fs_waits,
+            owned_writes,
         )
     }
 
@@ -410,6 +653,74 @@ impl Device {
         mode: SampleMode,
         work: Work,
     ) -> io::Result<Fence> {
+        self.issue_pass_chained(
+            dst,
+            offset,
+            load,
+            ops,
+            depth,
+            inputs,
+            external,
+            mode,
+            work,
+            &[],
+            &[],
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Pass kind selects the additional fragment-work proof"
+    )]
+    pub(super) fn issue_pass_chained(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        external: Option<super::vertices::External<'_>>,
+        mode: SampleMode,
+        work: Work,
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
+        self.issue_pass_opts(
+            dst,
+            offset,
+            load,
+            ops,
+            depth,
+            inputs,
+            external,
+            mode,
+            work,
+            fs_waits,
+            owned_writes,
+            true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Pass kind and ZS writeback flag extend the chained render pass"
+    )]
+    fn issue_pass_opts(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: Option<DepthStencil<'_>>,
+        inputs: &[&Fence],
+        external: Option<super::vertices::External<'_>>,
+        mode: SampleMode,
+        work: Work,
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+        store_zs: bool,
+    ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         if let Some(d) = depth
             && (d.buffer.file_id() != self.id()
@@ -430,6 +741,7 @@ impl Device {
             && offset == 0
             && external.is_none()
             && mode == SampleMode::Single
+            && fs_waits.is_empty()
         {
             let mut bytes = initial;
             if dst.bgra {
@@ -487,38 +799,64 @@ impl Device {
                 inputs
             }
             ColorLoad::Keep => {
-                // The destination is read only by the snapshot pass, then
-                // written only by the final pass. Its last writer is an
-                // explicit predecessor of the sample, even across JM slots.
-                let previous = dst.load_view(self, offset)?;
-                let (buffer, stride) = self.allocate_color(dst.size)?;
-                let scratch = ColorAttachment {
-                    buffer: &buffer,
-                    size: dst.size,
-                    stride,
-                    bgra: false,
-                };
-                let copy = copy_shader()?;
-                let seed = quad(
-                    scratch,
-                    [0; 4],
-                    copy,
-                    &[],
-                    Some(&previous),
-                    RasterState::default(),
-                );
-                texture = scratch.load_view(self, 0)?;
-                copied = self.draw_raster_batch(&seed, &buffer, false, None, inputs)?;
-                draws.extend(quad(
-                    dst,
-                    initial,
-                    copy,
-                    &[],
-                    Some(&texture),
-                    RasterState::default(),
-                ));
-                wait = [&copied];
-                &wait[..]
+                if mode == SampleMode::Single && !super::batch::strict_audit() {
+                    // On Mali-G31 TBDR, each 16x16 tile finishes executing the
+                    // 1:1 NEAREST preload quad before writing that tile back to
+                    // its fixed Linear, U-tiled, or AFBC-Tiled slot in DRAM.
+                    texture = dst.load_view(self, offset)?;
+                    draws.extend(quad(
+                        dst,
+                        initial,
+                        copy_shader()?,
+                        &[],
+                        Some(&texture),
+                        RasterState::default(),
+                    ));
+                    inputs
+                } else {
+                    // The destination is read only by the snapshot pass, then
+                    // written only by the final pass. Its last writer is an
+                    // explicit predecessor of the sample, even across JM slots.
+                    let previous = dst.load_view(self, offset)?;
+                    let (buffer, stride) = if dst.buffer.is_afbc() {
+                        self.allocate_color_afbc(dst.size, dst.buffer.storage_layout().ytr())?
+                    } else {
+                        let (b, s) = self.allocate_color(dst.size)?;
+                        b.set_storage_layout(dst.buffer.storage_layout());
+                        (b, s)
+                    };
+                    let scratch = ColorAttachment {
+                        buffer: &buffer,
+                        size: dst.size,
+                        stride,
+                        bgra: false,
+                    };
+                    let copy = copy_shader()?;
+                    let seed = quad(
+                        scratch,
+                        [0; 4],
+                        copy,
+                        &[],
+                        Some(&previous),
+                        RasterState::default(),
+                    );
+                    texture = scratch.load_view(self, 0)?;
+                    let mut copy_inputs: Vec<&Fence> =
+                        Vec::with_capacity(inputs.len() + fs_waits.len());
+                    copy_inputs.extend_from_slice(inputs);
+                    copy_inputs.extend_from_slice(fs_waits);
+                    copied = self.draw_raster_batch(&seed, &buffer, false, None, &copy_inputs)?;
+                    draws.extend(quad(
+                        dst,
+                        initial,
+                        copy,
+                        &[],
+                        Some(&texture),
+                        RasterState::default(),
+                    ));
+                    wait = [&copied];
+                    &wait[..]
+                }
             }
         };
         let mut forward = super::batch::forward::Policy::new(
@@ -565,7 +903,14 @@ impl Device {
                 },
             ));
         }
-        self.submit_raster_at(
+        let pass_fs_waits: &[&Fence] = if matches!(load, ColorLoad::Keep)
+            && (mode != SampleMode::Single || super::batch::strict_audit())
+        {
+            &[]
+        } else {
+            fs_waits
+        };
+        self.submit_raster_at_opts(
             &draws,
             dst.buffer,
             offset,
@@ -576,6 +921,9 @@ impl Device {
             mode,
             None,
             forward,
+            pass_fs_waits,
+            owned_writes,
+            store_zs,
         )
         .map(|batch| batch.finish)
     }
@@ -599,6 +947,21 @@ impl Device {
         depth: DepthStencil<'_>,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        self.render_pass_keep_depth_chained(dst, offset, load, ops, depth, inputs, &[], &[])
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn render_pass_keep_depth_chained(
+        &self,
+        dst: ColorAttachment<'_>,
+        offset: u32,
+        load: ColorLoad<'_>,
+        ops: &[RenderOp<'_>],
+        depth: DepthStencil<'_>,
+        inputs: &[&Fence],
+        fs_waits: &[&Fence],
+        owned_writes: &[crate::ImageWrite],
+    ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         let raw = ColorAttachment {
             buffer: depth.buffer,
@@ -615,7 +978,108 @@ impl Device {
             ));
         }
         let shader = restore_shader()?;
+        if !super::batch::strict_audit() {
+            let mut reads_depth = false;
+            let mut writes_zs = false;
+            let mut reads_stencil = false;
+            for op in ops {
+                match op {
+                    RenderOp::Clear(c) => {
+                        if c.depth.is_some() || c.stencil.is_some_and(|(_, m)| m != 0) {
+                            writes_zs = true;
+                        }
+                    }
+                    RenderOp::Draw(d) => {
+                        if d.draw.program.restores_depth() {
+                            writes_zs = true;
+                        }
+                        if let Some(dt) = d.state.depth {
+                            if dt.compare != Compare::Always {
+                                reads_depth = true;
+                            }
+                            if dt.write {
+                                writes_zs = true;
+                            }
+                        }
+                        if let Some(st) = d.state.stencil {
+                            reads_stencil = true;
+                            if st.write_mask != 0 {
+                                writes_zs = true;
+                            }
+                        }
+                        if let Some(st) = d.state.stencil_back {
+                            reads_stencil = true;
+                            if st.write_mask != 0 {
+                                writes_zs = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if !reads_depth && !writes_zs && !reads_stencil {
+                return self.render_pass_at_chained(
+                    dst,
+                    offset,
+                    load,
+                    ops,
+                    None,
+                    inputs,
+                    fs_waits,
+                    owned_writes,
+                );
+            }
+            let depth_only = !writes_zs && !reads_stencil;
+            let restore_prog = if depth_only {
+                depth_only_restore_shader()?
+            } else {
+                shader
+            };
+            let restore_state = if depth_only {
+                RasterState::depth_only_restore()
+            } else {
+                RasterState::depth_restore()
+            };
+            let snapshot = self.depth_pair(depth.buffer, 0, dst.size, depth.stride)?;
+            let mut restored = Vec::new();
+            restored
+                .try_reserve_exact(ops.len() + 2)
+                .map_err(io::Error::other)?;
+            restored.extend(
+                quad(
+                    dst,
+                    [0; 4],
+                    restore_prog,
+                    &[],
+                    Some(&snapshot),
+                    restore_state,
+                )
+                .map(RenderOp::Draw),
+            );
+            restored.extend_from_slice(ops);
+            let initialized = DepthStencil {
+                clear_depth: 1.,
+                clear_stencil: 0,
+                ..depth
+            };
+            return self.issue_pass_opts(
+                dst,
+                offset,
+                load,
+                &restored,
+                Some(initialized),
+                inputs,
+                None,
+                SampleMode::Single,
+                Work::Ordinary,
+                fs_waits,
+                owned_writes,
+                !depth_only,
+            );
+        }
         let (buffer, stride) = self.allocate_color(dst.size)?;
+        if depth.buffer.is_utiled() {
+            buffer.set_utiled(true);
+        }
         let scratch = ColorAttachment {
             buffer: &buffer,
             size: dst.size,
@@ -639,12 +1103,24 @@ impl Device {
             .map(RenderOp::Draw),
         );
         restored.extend_from_slice(ops);
-        let copied = self.render_pass(scratch, ColorLoad::From(raw), &[], None, inputs)?;
+        let mut copy_inputs: Vec<&Fence> = Vec::with_capacity(inputs.len() + fs_waits.len());
+        copy_inputs.extend_from_slice(inputs);
+        copy_inputs.extend_from_slice(fs_waits);
+        let copied = self.render_pass(scratch, ColorLoad::From(raw), &[], None, &copy_inputs)?;
         let initialized = DepthStencil {
             clear_depth: 1.,
             clear_stencil: 0,
             ..depth
         };
-        self.render_pass_at(dst, offset, load, &restored, Some(initialized), &[&copied])
+        self.render_pass_at_chained(
+            dst,
+            offset,
+            load,
+            &restored,
+            Some(initialized),
+            &[&copied],
+            &[],
+            owned_writes,
+        )
     }
 }

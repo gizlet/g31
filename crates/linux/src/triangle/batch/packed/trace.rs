@@ -56,7 +56,12 @@ impl<'a> Markers<'a> {
         let mut vertices = 0;
         for b in &self.lists.blocks {
             triangles += b.vertices / 3;
-            if let Some(layout) = b.native {
+            if let Some(layout) = b.general_mesh {
+                if layout.indices > 0 {
+                    indexed += 1;
+                }
+                vertices += layout.vertices;
+            } else if let Some(layout) = b.native {
                 indexed += 1;
                 vertices += layout.instances() * layout.vertices();
             } else {

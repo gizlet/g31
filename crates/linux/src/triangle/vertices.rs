@@ -41,6 +41,7 @@ pub(super) fn validate_shader(p: &Program) -> io::Result<()> {
         || p.writes_point_size()
         || p.reads_point_coord()
         || p.restores_depth()
+        || p.writes_depth()
         || p.interpolator_count() > 1
         || p.color_attribute().is_some()
         || p.uv_attribute().is_some()

@@ -10,6 +10,10 @@ use g31_bifrost::{
 use std::{io, time::Duration};
 
 pub(super) const PIXELS: usize = 320;
+/// Payload offset for U-tiled RGBA8 textures (matches header+surface end `PIXELS`).
+pub(super) const UTILED_PIXELS: usize = PIXELS;
+/// 4 KiB-aligned payload offset required by AFBC tiled textures.
+pub(super) const AFBC_PIXELS: usize = 4096;
 pub(super) const BYTES: usize = PIXELS + 512;
 
 pub(super) fn descriptor(gpu: u64) -> io::Result<[u8; TEXTURE_BYTES]> {
@@ -30,15 +34,19 @@ pub(super) fn descriptor(gpu: u64) -> io::Result<[u8; TEXTURE_BYTES]> {
 }
 
 pub(super) fn program() -> io::Result<Program> {
-    let vs = super::compile_shader(
+    let mut vs = super::compile_shader(
         ShaderStage::Vertex,
         include_str!("../../../compiler/tests/shaders/sampled.vert"),
     )
     .map_err(io::Error::other)?;
-    let fs = g31_compiler::graphics::compile_sampled_fragment(include_str!(
+    let mut fs = g31_compiler::graphics::compile_sampled_fragment(include_str!(
         "../../../compiler/tests/shaders/sampled.frag"
     ))
     .map_err(io::Error::other)?;
+    if !super::batch::strict_audit() {
+        vs.enable_fast_opt();
+        fs.enable_fast_opt();
+    }
     super::link(&vs, &fs).map_err(io::Error::other)
 }
 

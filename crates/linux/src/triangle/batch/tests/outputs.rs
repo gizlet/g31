@@ -27,6 +27,7 @@ fn plane(handle: u32, slot: u32, mode: SampleMode) -> Plane {
     let stride = 256 + 64 * (slot % 3);
     let offset = 64 * (slot + 1);
     Plane {
+        layout: crate::StorageLayout::Linear,
         mapping: memory(
             handle,
             u64::from(offset + 64 * stride * mode.color_planes()),
@@ -35,6 +36,7 @@ fn plane(handle: u32, slot: u32, mode: SampleMode) -> Plane {
         stride,
         bgra: !slot.is_multiple_of(2),
         opaque: false,
+        rg16f: false,
         clear: [3 + slot as u8, 17, 55, 239],
     }
 }
@@ -91,6 +93,7 @@ fn sparse_outputs_use_one_geometry_record_and_one_fragment_job() {
         plan.output_offset = first.offset;
         plan.order = StoreOrder::Bgra;
         plan.depth = Some(DepthInfo {
+            layout: crate::StorageLayout::Linear,
             mapping: memory(8, 64 * 256 * u64::from(mode.color_planes())),
             stride: 256,
             depth: 0.125,
@@ -200,6 +203,7 @@ fn color_restore_samples_only_the_chosen_slot_and_never_any_attachment() {
                 offset: (i / 2) as u32 * 64 * 256,
                 stride: 256,
                 depth_pair: false,
+                layout: crate::StorageLayout::Linear,
                 format: g31_bifrost::texture::Format::Rgba8,
             });
         plan.textures[i] = Some(texture);
@@ -338,6 +342,7 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
     };
     let primary = frame.slots[0].unwrap();
     let depth = DepthInfo {
+        layout: crate::StorageLayout::Linear,
         mapping: memory(13, 448 * 64 * 4),
         stride: 448,
         depth: 0.75,
@@ -399,6 +404,7 @@ fn eight_colors_and_depth_restore_all_36_sample_views_in_one_checked_chain() {
         info.source = TextureSource::Plane(SamplePlane {
             mapping: snapshot,
             depth_pair: zs,
+            layout: crate::StorageLayout::Linear,
             offset: sample as u32 * step,
             stride: pitch,
             format,

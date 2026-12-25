@@ -66,11 +66,13 @@ fn check(program: &Program, layout: Layout, mode: SampleMode) {
         slots: [None; 8],
     };
     let plane = Plane {
+        layout: crate::StorageLayout::Linear,
         mapping: maps[4],
         offset: 0,
         stride: 256,
         bgra: false,
         opaque: false,
+        rg16f: false,
         clear: INPUT.clear,
     };
     frame.slots[0] = Some(plane);
@@ -135,6 +137,7 @@ fn check(program: &Program, layout: Layout, mode: SampleMode) {
     plan.textures[0] = tex;
     plan.textures[total - 1] = tex;
     plan.depth = Some(DepthInfo {
+        layout: crate::StorageLayout::Linear,
         mapping: mapping(8, maps[4].size),
         stride: 256,
         depth: 1.,
@@ -303,11 +306,13 @@ fn geometry_list_fetch_preserves_native_depth_and_one_primitive_per_slot() {
         slots: [None; 8],
     };
     frame.slots[0] = Some(Plane {
+        layout: crate::StorageLayout::Linear,
         mapping: maps[4],
         offset: 0,
         stride: INPUT.stride,
         bgra: false,
         opaque: false,
+        rg16f: false,
         clear: INPUT.clear,
     });
     let route = frame.routes(1, [15; 8], [BlendMode::Replace; 8]);
@@ -381,6 +386,7 @@ fn geometry_list_fetch_preserves_native_depth_and_one_primitive_per_slot() {
         plan.mode = SampleMode::Layered4;
         plan.states.fill(state);
         plan.depth = Some(DepthInfo {
+            layout: crate::StorageLayout::Linear,
             mapping: Mapping {
                 file: d.id(),
                 ..mapping(9, maps[4].size)
@@ -529,11 +535,13 @@ fn fs_push_uses_original_primitive_id_across_expanded_slots_and_batch_restart() 
     maps[2].size = 65536;
     maps[4].size *= 4;
     frame.slots[0] = Some(Plane {
+        layout: crate::StorageLayout::Linear,
         mapping: maps[4],
         offset: 0,
         stride: INPUT.stride,
         bgra: false,
         opaque: false,
+        rg16f: false,
         clear: INPUT.clear,
     });
     let route = frame.routes(1, [15; 8], [BlendMode::Replace; 8]);

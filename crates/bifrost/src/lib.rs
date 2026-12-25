@@ -21,7 +21,10 @@ pub mod gather;
 pub mod image;
 pub mod indirect;
 pub use compute::{COMPUTE_BYTES, Dispatch1D, encode_scalar_compute};
-pub use frame::{ClearPass, Color, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface, Target};
+pub use frame::{
+    AfbcTiledLayout, ClearPass, Color, Crc, Depth, Layout, MAX_CLEAR_BYTES, MrtPass, Surface,
+    Target, afbc_tiled_layout, apply_crc, crc_clear_color, crc_layout, set_fragment_tile_bounds,
+};
 pub mod isa;
 pub mod occlusion;
 pub mod polygon;
@@ -101,6 +104,7 @@ pub enum JobType {
     Vertex = 5,
     Tiler = 7,
     Fragment = 9,
+    IndexedVertex = 10,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,6 +137,7 @@ impl JobHeader {
             5 => JobType::Vertex,
             7 => JobType::Tiler,
             9 => JobType::Fragment,
+            10 => JobType::IndexedVertex,
             _ => return Err(Error::InvalidJob),
         };
         let index = (flags >> 16) as u16;

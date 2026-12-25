@@ -15,16 +15,37 @@ pub(super) fn level(size: [u32; 2], mip: usize) -> io::Result<upload::Level> {
         .ok_or_else(|| invalid("U-tiled surface stride overflow"))?;
     Ok(l)
 }
-/// Full private snapshot size, including headers and edge padding.
-pub fn utiled_texture_bytes(size: [u32; 2], count: usize) -> io::Result<u32> {
-    if size.contains(&0)
-        || size.iter().any(|&v| v > 16384)
-        || count < 2
-        || count != size[0].max(size[1]).ilog2() as usize + 1
-    {
+/// Full private AFBC Tiled (YTR) RGBA8 mip chain size, starting at `UTILED_PIXELS`.
+pub fn afbc_texture_bytes(size: [u32; 2], count: usize) -> io::Result<u32> {
+    if size.contains(&0) || size.iter().any(|&v| v > 16384) {
         return Err(invalid("expected a complete RGBA8 mip chain"));
     }
-    (0..count).try_fold(sampled::PIXELS as u32, |bytes, i| {
+    let single = count == 1 && size[0] >= 16 && size[1] >= 16;
+    let complete_chain = count >= 2 && count == size[0].max(size[1]).ilog2() as usize + 1;
+    if !single && !complete_chain {
+        return Err(invalid("expected a complete RGBA8 mip chain"));
+    }
+    (0..count).try_fold(sampled::AFBC_PIXELS as u32, |bytes, i| {
+        let lay = g31_bifrost::afbc_tiled_layout([(size[0] >> i).max(1), (size[1] >> i).max(1)], 4)
+            .map_err(io::Error::other)?;
+        bytes
+            .checked_add(lay.total_bytes)
+            .ok_or_else(|| invalid("AFBC mip overflow"))
+    })
+}
+
+/// Full private snapshot size, including headers and edge padding.
+/// Supports both complete mip pyramids and single-level textures >= 16x16.
+pub fn utiled_texture_bytes(size: [u32; 2], count: usize) -> io::Result<u32> {
+    if size.contains(&0) || size.iter().any(|&v| v > 16384) {
+        return Err(invalid("expected a complete RGBA8 mip chain"));
+    }
+    let single = count == 1 && size[0] >= 16 && size[1] >= 16;
+    let complete_chain = count >= 2 && count == size[0].max(size[1]).ilog2() as usize + 1;
+    if !single && !complete_chain {
+        return Err(invalid("expected a complete RGBA8 mip chain"));
+    }
+    (0..count).try_fold(sampled::UTILED_PIXELS as u32, |bytes, i| {
         bytes
             .checked_add(level(size, i)?.bytes)
             .ok_or_else(|| invalid("U-tiled mip overflow"))
@@ -40,7 +61,7 @@ fn pack(
     if dst.len() != utiled_texture_bytes(size, levels.len())? as usize {
         return Err(invalid("U-tiled upload size mismatch"));
     }
-    let (prefix, mut tail) = dst.split_at_mut(sampled::PIXELS);
+    let (prefix, mut tail) = dst.split_at_mut(sampled::UTILED_PIXELS);
     prefix.fill(0);
     prefix[..TEXTURE_BYTES].copy_from_slice(header);
     for (i, &src) in levels.iter().enumerate() {
@@ -107,19 +128,31 @@ impl Device {
         params: SamplerParams,
         charge: &Arc<TextureCharge>,
     ) -> io::Result<SampledImage> {
-        upload::available(self.info(), Format::Rgba8, false, sampler)?;
+        self.upload_utiled_rgba8_srgb(size, levels, sampler, params, false, charge)
+    }
+
+    pub fn upload_utiled_rgba8_srgb(
+        &self,
+        size: [u32; 2],
+        levels: &[&[u8]],
+        sampler: Sampler,
+        params: SamplerParams,
+        srgb: bool,
+        charge: &Arc<TextureCharge>,
+    ) -> io::Result<SampledImage> {
+        upload::available(self.info(), Format::Rgba8, srgb, sampler)?;
         params
             .validate()
             .map_err(|_| invalid("invalid sampler parameters"))?;
-        let bytes = utiled_texture_bytes(size, levels.len())?;
         upload::tight(size, levels, Format::Rgba8)?;
+        let bytes = utiled_texture_bytes(size, levels.len())?;
         let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,
             levels: levels.len() as u8,
             clamped: false,
-            srgb: false,
+            srgb,
             sampler,
             params,
             source: TextureSource::UTiled(None),
@@ -136,6 +169,109 @@ impl Device {
             attachment_load: false,
         }
         .with_texture_charge(charge)
+    }
+
+    pub fn upload_afbc_rgba8(
+        &self,
+        size: [u32; 2],
+        levels: &[&[u8]],
+        sampler: Sampler,
+        params: SamplerParams,
+        charge: &Arc<TextureCharge>,
+    ) -> io::Result<SampledImage> {
+        upload::available(self.info(), Format::Rgba8, false, sampler)?;
+        params
+            .validate()
+            .map_err(|_| invalid("invalid sampler parameters"))?;
+        upload::tight(size, levels, Format::Rgba8)?;
+        let bytes = afbc_texture_bytes(size, levels.len())?;
+        let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
+        buffer.set_storage_layout(crate::StorageLayout::AfbcColor);
+        buffer.charge_texture(charge, None)?;
+        let program = super::super::pass::copy_uv_shader()?;
+        const TRI_PTS: [[[f32; 2]; 3]; 2] = [
+            [[-1., -1.], [1., -1.], [-1., 1.]],
+            [[1., -1.], [1., 1.], [-1., 1.]],
+        ];
+        const TRI_UVS: [[[f32; 2]; 3]; 2] = [
+            [[0., 0.], [1., 0.], [0., 1.]],
+            [[1., 0.], [1., 1.], [0., 1.]],
+        ];
+        let linear = self.linear_device();
+        let mut offset = sampled::AFBC_PIXELS as u32;
+        for (i, &src) in levels.iter().enumerate() {
+            let mip_size = [(size[0] >> i).max(1), (size[1] >> i).max(1)];
+            let lay = g31_bifrost::afbc_tiled_layout(mip_size, 4).map_err(io::Error::other)?;
+            let stride = mip_size[0]
+                .checked_mul(4)
+                .and_then(|v| v.checked_next_multiple_of(64))
+                .ok_or_else(|| invalid("AFBC staging stride overflow"))?;
+            let view = linear.upload_levels_with_format(
+                mip_size,
+                &[src],
+                Sampler::NEAREST,
+                SamplerParams::default(),
+                Format::Rgba8,
+                false,
+            )?;
+            let ops = [0, 1].map(|t| {
+                crate::RenderOp::Draw(RasterDraw {
+                    extra: None,
+                    occlusion: None,
+                    draw: crate::BatchDraw {
+                        program,
+                        uniforms: &[],
+                        triangle: crate::Triangle {
+                            size: mip_size,
+                            stride,
+                            clear: [0; 4],
+                            points: TRI_PTS[t],
+                            color: [0; 4],
+                        },
+                    },
+                    state: RasterState {
+                        uv: Some(TRI_UVS[t]),
+                        ..Default::default()
+                    },
+                    texture: Some(&view),
+                })
+            });
+            let dst = crate::ColorAttachment {
+                buffer: &buffer,
+                size: mip_size,
+                stride,
+                bgra: false,
+            };
+            let fence = linear.render_pass_at(
+                dst,
+                offset,
+                crate::ColorLoad::Clear([0; 4]),
+                &ops,
+                None,
+                &[],
+            )?;
+            fence.wait(std::time::Duration::from_secs(5))?;
+            offset += lay.total_bytes;
+        }
+        let info = TextureInfo {
+            mapping: buffer.mapping(),
+            size,
+            levels: levels.len() as u8,
+            clamped: false,
+            srgb: false,
+            sampler,
+            params,
+            source: TextureSource::Afbc(None),
+        };
+        let header = info.descriptor_with_features(self.info().texture_features)?;
+        buffer.write(0, &header)?;
+        Ok(SampledImage {
+            buffer,
+            info,
+            second: None,
+            source: None,
+            attachment_load: false,
+        })
     }
 }
 

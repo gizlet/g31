@@ -390,7 +390,7 @@ extern "C" fn set_uint(location: i32, value: u32) {
         if location == -1 {
             return Ok(());
         }
-        c.compute_program()?.set(location, Type::U32, value)
+        c.uint_uniform(location, value)
     })
 }
 unsafe extern "C" fn set_uints(location: i32, n: i32, p: *const u32) {

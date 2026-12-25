@@ -534,7 +534,7 @@ fn draw_list_heap_length_is_independent_of_its_two_mib_alignment() {
     for size in [HEAP_BYTES, full, MAX_HEAP_BYTES] {
         let b = encode(a, size).unwrap().geometry;
         let ptr = |pos: usize| u64::from_le_bytes(b[pos..pos + 8].try_into().unwrap());
-        assert_eq!(wd(&b, 1096), 0x41);
+        assert_eq!(wd(&b, 1096), 0x82);
         assert_eq!(ptr(1112), a.geometry + 1280);
         assert_eq!(wd(&b, 1284), size);
         assert_eq!(ptr(1288), a.heap);

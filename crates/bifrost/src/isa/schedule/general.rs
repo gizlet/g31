@@ -1,0 +1,4707 @@
+//! General Bifrost v7 1..=8-tuple clause packer and dependency-DAG scheduler.
+//!
+//! Operates directly on `&[GraphicsOp]` for both vertex and fragment stages,
+//! supporting:
+//! - All clause lengths 1..=8 (formats 0..=11) with 0..=5 64-bit embedded
+//!   constant slots (format 12 quadwords, automatic `m1` modifier avoidance).
+//! - Per-block copy coalescing, constant/push folding, and dead-op pruning.
+//! - Dependency-DAG list scheduling with FMA+ADD dual-issue, same-cycle `T`
+//!   forwarding, cross-tuple `T0`/`T1` forwarding, and dead register-write
+//!   elision.
+//! - Multi-tuple clauses ending in messages (`LD_VAR`, `TEXS_2D`, `ATEST`,
+//!   `LD_ATTR`, `LEA_ATTR`), minimal dynamic scoreboard waits across slots
+//!   `0..=5`, and `td` (`terminate_discarded_threads`) on post-LOD fragment
+//!   clauses.
+use super::super::{
+    ADD_NOP, Alu, Bitwise, DiscardComparison, FMA_NOP, FloatCmp, GraphicsOp, PREFETCH_PADDING,
+};
+use crate::Error;
+
+/// Result of scheduling and encoding one shader stage.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Encoded {
+    pub returns: [usize; 8],
+    pub tuples: usize,
+    pub clauses: usize,
+    pub wait_6: bool,
+    pub wait_7: bool,
+    /// When `Some(n)`, `blocks[0]`'s initial smooth `Interpolate` was promoted
+    /// to RSD `Message Preload 1` (`LD_VAR` varying 0, FP32, `n` components into `r0..r{n}`).
+    pub ld_var_preload: Option<u8>,
+    /// True when the shader uses cross-lane quad operations (`CLPER_OLD`) and
+    /// needs RSD `QUAD_HELPERS` enabled.
+    pub has_quad_helpers: bool,
+    /// True when the scheduled stage touches `r16..=r47` and requires Bifrost
+    /// 64-register-per-thread mode (`0 << 12` in RSD Properties).
+    pub wide_regs: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Src {
+    Reg(u8),
+    Push(u8),
+    Lit(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pipe {
+    FmaOnly,
+    AddOnly,
+    Either,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShiftBitOp {
+    And,
+    Or,
+    Xor,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AluKind {
+    Fma,
+    FNma,
+    FMul,
+    FmaV2F16,
+    FMulV2F16,
+    IMul,
+    Bitwise(Bitwise),
+    BitwiseEquiv,
+    ShiftBitwise { right: bool, op: ShiftBitOp },
+    FAbs,
+    FCompare(FloatCmp),
+    FSelect,
+    FCondSelect(FloatCmp),
+    ClampIndex,
+    FAdd,
+    FSub,
+    FAddV2F16,
+    Move,
+    FMin,
+    FMax,
+    IAdd,
+    ISub,
+    Floor,
+    RoundEven,
+    Reciprocal,
+    ReciprocalSqrt,
+    SinTable,
+    CosTable,
+    IntegerToFloat { signed: bool },
+    U8ToF32,
+    FloatToInt { signed: bool, round: u8 },
+    FloatToIntNearest,
+    FExp,
+    FrexpeLog,
+    FAddLScale,
+    FLogD,
+    LaneId,
+    ClperOld,
+}
+
+impl AluKind {
+    fn pipe(self) -> Pipe {
+        use AluKind::*;
+        match self {
+            Fma
+            | FNma
+            | FMul
+            | FmaV2F16
+            | FMulV2F16
+            | IMul
+            | Bitwise(_)
+            | BitwiseEquiv
+            | ShiftBitwise { .. }
+            | FCompare(_)
+            | FSelect
+            | FCondSelect(_)
+            | ClampIndex
+            | FAddLScale
+            | LaneId => Pipe::FmaOnly,
+            FAdd | FSub | FAddV2F16 | FAbs | Move | Floor | RoundEven | FrexpeLog => Pipe::Either,
+            FMin
+            | FMax
+            | IAdd
+            | ISub
+            | Reciprocal
+            | ReciprocalSqrt
+            | SinTable
+            | CosTable
+            | IntegerToFloat { .. }
+            | U8ToF32
+            | FloatToInt { .. }
+            | FloatToIntNearest
+            | FExp
+            | FLogD
+            | ClperOld => Pipe::AddOnly,
+        }
+    }
+
+    fn can_fma(self) -> bool {
+        self.pipe() != Pipe::AddOnly
+    }
+
+    fn can_add(self) -> bool {
+        self.pipe() != Pipe::FmaOnly
+    }
+
+    /// Whether this op on the ADD pipe may read same-cycle `T` (selector 3).
+    fn allows_stage_t(self) -> bool {
+        use AluKind::*;
+        self.can_add()
+            && !matches!(
+                self,
+                Reciprocal | ReciprocalSqrt | SinTable | CosTable | FExp | FLogD | ClperOld
+            )
+    }
+
+    fn supports_clamp(self) -> bool {
+        use AluKind::*;
+        matches!(self, Fma | FNma | FMul | FAdd | FSub | FAbs | FMin | FMax)
+    }
+
+    fn supports_abs(self) -> bool {
+        use AluKind::*;
+        matches!(self, Fma | FNma | FMul | FAdd | FSub | FMin | FMax)
+    }
+
+    /// Whether this op on the FMA pipe may encode `Src::Lit(0)` as free zero selector `3`.
+    fn fma_zero_sel3(self) -> bool {
+        use AluKind::*;
+        matches!(
+            self,
+            Fma | FNma
+                | FMul
+                | FAdd
+                | FSub
+                | Bitwise(_)
+                | BitwiseEquiv
+                | ShiftBitwise { .. }
+                | FCompare(_)
+                | FSelect
+                | FCondSelect(_)
+                | ClampIndex
+        )
+    }
+
+    fn accepts_fau(self) -> bool {
+        use AluKind::*;
+        matches!(
+            self,
+            Fma | FNma
+                | FMul
+                | FmaV2F16
+                | FMulV2F16
+                | FAdd
+                | FSub
+                | FAddV2F16
+                | Move
+                | FMin
+                | FMax
+                | IAdd
+                | ISub
+                | IMul
+                | Bitwise(_)
+                | BitwiseEquiv
+                | ShiftBitwise { .. }
+                | FAbs
+                | FCompare(_)
+                | FSelect
+                | FCondSelect(_)
+                | ClampIndex
+                | FAddLScale
+        )
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct AluInst {
+    dst: u8,
+    kind: AluKind,
+    srcs: [Src; 4],
+    nsrcs: u8,
+    /// Bifrost clamp modifier (`0` = none, `1` = `clamp_0_inf`, `3` = `clamp_0_1`).
+    clamp: u8,
+    /// Per-source `abs` modifier bitmask (bit `k` sets `abs` on `srcs[k]`).
+    abs: u8,
+}
+
+#[inline]
+const fn is_work_reg(r: u8) -> bool {
+    r <= 60
+}
+
+impl AluInst {
+    fn srcs(&self) -> &[Src] {
+        &self.srcs[..usize::from(self.nsrcs)]
+    }
+
+    fn srcs_mut(&mut self) -> &mut [Src] {
+        &mut self.srcs[..usize::from(self.nsrcs)]
+    }
+
+    fn reg_mask(&self) -> u64 {
+        let mut m = 0u64;
+        for &s in self.srcs() {
+            if let Src::Reg(r) = s
+                && r < 64
+            {
+                m |= 1u64 << r;
+            }
+        }
+        m
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MsgKind {
+    Attribute(u8),
+    AttributeInto {
+        index: u8,
+        dst_base: u8,
+    },
+    VaryingAddress(u8),
+    StoreVarying(u8),
+    StoreIdvsPosition,
+    Interpolate,
+    InterpolateClip(u8),
+    InterpolateFlat(u8),
+    InterpolateInto {
+        slot: u8,
+        dst_base: u8,
+        flat: bool,
+    },
+    PointCoord,
+    Sample2D(u8),
+    Sample2DInto {
+        unit: u8,
+        dst_base: u8,
+        uv: [u8; 2],
+        skip: bool,
+    },
+    Texc {
+        dst_base: u8,
+        uv: [u8; 2],
+        desc_reg: u8,
+        sr_count: u8,
+        implicit_lod: bool,
+    },
+    Sample2DF16 {
+        unit: u8,
+        dst_pair: u8,
+        uv: [u8; 2],
+        skip: bool,
+    },
+    LoadUniform {
+        quad: bool,
+        dst_base: u8,
+        addr_lo: u8,
+        hi_word: u8,
+    },
+    SampleDepth,
+    Discard {
+        cmp: DiscardComparison,
+        left: u8,
+        right: u8,
+    },
+    AlphaTest,
+    AlphaTestF16 {
+        src: u8,
+        hi: bool,
+    },
+    EmitDepth(u8),
+    Blend(u8),
+    BlendF16(u8),
+    BranchZ {
+        cond: u8,
+        invert: bool,
+        target: u16,
+    },
+    Jump {
+        target: u16,
+    },
+}
+
+impl MsgKind {
+    fn message_type(self) -> u64 {
+        use MsgKind::*;
+        match self {
+            Attribute(_) | AttributeInto { .. } | VaryingAddress(_) => 2,
+            Interpolate
+            | InterpolateClip(_)
+            | InterpolateFlat(_)
+            | InterpolateInto { .. }
+            | PointCoord => 1,
+            Sample2D(_) | Sample2DInto { .. } | Sample2DF16 { .. } | Texc { .. } | SampleDepth => 3,
+            LoadUniform { .. } => 5,
+            StoreVarying(_) | StoreIdvsPosition => 6,
+            AlphaTest | AlphaTestF16 { .. } => 13,
+            EmitDepth(_) => 12,
+            Blend(_) | BlendF16(_) => 9,
+            Discard { .. } | BranchZ { .. } | Jump { .. } => 0,
+        }
+    }
+
+    fn staging_register(self) -> u64 {
+        use MsgKind::*;
+        match self {
+            Attribute(_) | Interpolate | InterpolateClip(_) | InterpolateFlat(_) | PointCoord => 8,
+            AttributeInto { dst_base, .. }
+            | InterpolateInto { dst_base, .. }
+            | Sample2DInto { dst_base, .. }
+            | Texc { dst_base, .. }
+            | LoadUniform { dst_base, .. } => u64::from(dst_base),
+            VaryingAddress(_) | SampleDepth => 4,
+            Sample2D(_)
+            | StoreVarying(_)
+            | StoreIdvsPosition
+            | Discard { .. }
+            | Blend(_)
+            | BlendF16(_)
+            | BranchZ { .. }
+            | Jump { .. } => 0,
+            Sample2DF16 { dst_pair, .. } => u64::from(dst_pair),
+            AlphaTest | AlphaTestF16 { .. } | EmitDepth(_) => 60,
+        }
+    }
+
+    /// Work registers (`r0..r15`, `r48..r60`) read synchronously or via staging.
+    fn read_mask(self) -> u64 {
+        use MsgKind::*;
+        match self {
+            Sample2D(_) | SampleDepth => (1u64 << 8) | (1u64 << 9),
+            Sample2DInto { uv, .. } | Sample2DF16 { uv, .. } => (1u64 << uv[0]) | (1u64 << uv[1]),
+            Texc {
+                dst_base,
+                uv,
+                desc_reg,
+                sr_count,
+                ..
+            } => {
+                let sr = if sr_count == 0 {
+                    0
+                } else {
+                    ((1u64 << sr_count) - 1) << dst_base
+                };
+                (1u64 << uv[0]) | (1u64 << uv[1]) | (1u64 << desc_reg) | sr
+            }
+            LoadUniform { addr_lo, .. } => 1u64 << addr_lo,
+            StoreVarying(n) => ((1u64 << n) - 1) | (1u64 << 4) | (1u64 << 5) | (1u64 << 6),
+            StoreIdvsPosition => 0x000f | (1u64 << 4) | (1u64 << 58) | (1u64 << 59),
+            Discard { left, right, .. } => (1u64 << left) | (1u64 << right),
+            BranchZ { cond, .. } => 1u64 << cond,
+            Jump { .. } => 0,
+            AlphaTest => 1u64 << 3,
+            AlphaTestF16 { src, .. } => 1u64 << src,
+            EmitDepth(z) => 1u64 << z,
+            Blend(_) => 0x000f,
+            BlendF16(_) => 0x0003,
+            _ => 0,
+        }
+    }
+
+    /// Work registers (`r0..r15`, `r48..r60`) written asynchronously via staging.
+    fn async_write_mask(self) -> u64 {
+        use MsgKind::*;
+        match self {
+            Attribute(_) | Interpolate | InterpolateClip(_) | InterpolateFlat(_) => 0x0f00,
+            AttributeInto { dst_base, .. }
+            | InterpolateInto { dst_base, .. }
+            | Sample2DInto { dst_base, .. }
+            | Texc { dst_base, .. } => 0xfu64 << dst_base,
+            LoadUniform { quad, dst_base, .. } => {
+                if quad {
+                    0xfu64 << dst_base
+                } else {
+                    1u64 << dst_base
+                }
+            }
+            PointCoord => 0x0300,
+            VaryingAddress(_) => 0x0070,
+            Sample2D(_) => 0x000f,
+            Sample2DF16 { dst_pair, .. } => 3u64 << dst_pair,
+            SampleDepth => 0x00f0,
+            _ => 0,
+        }
+    }
+
+    /// Work registers (`r0..r15`, `r48..r60`) read asynchronously via staging.
+    fn async_read_mask(self) -> u64 {
+        use MsgKind::*;
+        match self {
+            StoreVarying(n) => (1u64 << n) - 1,
+            StoreIdvsPosition => 0x000f,
+            Blend(_) => 0x000f,
+            BlendF16(_) => 0x0003,
+            Texc {
+                dst_base, sr_count, ..
+            } if sr_count > 0 => ((1u64 << sr_count) - 1) << dst_base,
+            _ => 0,
+        }
+    }
+
+    /// Regular ADD register write encoded into the clause ring.
+    fn reg_write(self) -> Option<u8> {
+        match self {
+            MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } => Some(60),
+            MsgKind::Blend(_) | MsgKind::BlendF16(_) => Some(48),
+            _ => None,
+        }
+    }
+
+    /// Must occupy a standalone 1-tuple clause (staging read cannot overlap N-2).
+    fn standalone(self) -> bool {
+        matches!(
+            self,
+            MsgKind::StoreVarying(_)
+                | MsgKind::StoreIdvsPosition
+                | MsgKind::Discard { .. }
+                | MsgKind::EmitDepth(_)
+                | MsgKind::Blend(_)
+                | MsgKind::BlendF16(_)
+                | MsgKind::BranchZ { .. }
+                | MsgKind::Jump { .. }
+                | MsgKind::Texc { sr_count: 1.., .. }
+        )
+    }
+
+    fn is_implicit_lod_tex(self) -> bool {
+        matches!(
+            self,
+            MsgKind::Sample2D(_)
+                | MsgKind::Sample2DInto { .. }
+                | MsgKind::Sample2DF16 { .. }
+                | MsgKind::Texc {
+                    implicit_lod: true,
+                    ..
+                }
+        )
+    }
+}
+
+enum Lowered {
+    Alu(AluInst),
+    Msg(MsgKind),
+    Label(u16),
+}
+
+fn lower_alu(dst: u8, op: Alu, replace: Option<(u8, Src)>) -> Option<AluInst> {
+    if !is_work_reg(dst) {
+        return None;
+    }
+    let map = |r: u8| -> Option<Src> {
+        if !is_work_reg(r) {
+            return None;
+        }
+        if let Some((from, to)) = replace
+            && r == from
+        {
+            Some(to)
+        } else {
+            Some(Src::Reg(r))
+        }
+    };
+    let z = Src::Reg(0);
+    let (kind, srcs, nsrcs) = match op {
+        Alu::Fma(a, b, c) => (AluKind::Fma, [map(a)?, map(b)?, map(c)?, z], 3),
+        Alu::FMul(a, b) => (AluKind::FMul, [map(a)?, map(b)?, z, z], 2),
+        Alu::FAdd(a, b) => (AluKind::FAdd, [map(a)?, map(b)?, z, z], 2),
+        Alu::FSub(a, b) => (AluKind::FSub, [map(a)?, map(b)?, z, z], 2),
+        Alu::FMin(a, b) => (AluKind::FMin, [map(a)?, map(b)?, z, z], 2),
+        Alu::FMax(a, b) => (AluKind::FMax, [map(a)?, map(b)?, z, z], 2),
+        Alu::Add(a, b) => (AluKind::IAdd, [map(a)?, map(b)?, z, z], 2),
+        Alu::Sub(a, b) => (AluKind::ISub, [map(a)?, map(b)?, z, z], 2),
+        Alu::Mul(a, b) => (AluKind::IMul, [map(a)?, map(b)?, z, z], 2),
+        Alu::Bitwise { left, right, op } => {
+            (AluKind::Bitwise(op), [map(left)?, map(right)?, z, z], 2)
+        }
+        Alu::Floor(a) => (AluKind::Floor, [map(a)?, z, z, z], 1),
+        Alu::RoundEven(a) => (AluKind::RoundEven, [map(a)?, z, z, z], 1),
+        Alu::Reciprocal(a) => (AluKind::Reciprocal, [map(a)?, z, z, z], 1),
+        Alu::ReciprocalSqrt(a) => (AluKind::ReciprocalSqrt, [map(a)?, z, z, z], 1),
+        Alu::SinTable(a) => (AluKind::SinTable, [map(a)?, z, z, z], 1),
+        Alu::CosTable(a) => (AluKind::CosTable, [map(a)?, z, z, z], 1),
+        Alu::IntegerToFloat { src, signed } => {
+            (AluKind::IntegerToFloat { signed }, [map(src)?, z, z, z], 1)
+        }
+        Alu::FloatToInt { src, signed } => (
+            AluKind::FloatToInt { signed, round: 3 },
+            [map(src)?, z, z, z],
+            1,
+        ),
+        Alu::FloatToIntNearest(a) => (AluKind::FloatToIntNearest, [map(a)?, z, z, z], 1),
+        Alu::FExp { fixed, scaled } => (AluKind::FExp, [map(fixed)?, map(scaled)?, z, z], 2),
+        Alu::FrexpeLog(a) => (AluKind::FrexpeLog, [map(a)?, z, z, z], 1),
+        Alu::FAddLScale(a, b) => (AluKind::FAddLScale, [map(a)?, map(b)?, z, z], 2),
+        Alu::FLogD(a) => (AluKind::FLogD, [map(a)?, z, z, z], 1),
+        Alu::FAbs(a) => (AluKind::FAbs, [map(a)?, z, z, z], 1),
+        Alu::FCompare(cmp, a, b) => {
+            if matches!(replace, Some((_, Src::Push(_)))) {
+                return None;
+            }
+            (
+                AluKind::FCompare(cmp),
+                [map(a)?, map(b)?, Src::Lit(1.0f32.to_bits()), z],
+                3,
+            )
+        }
+        Alu::FSelect { cond, yes, no } => {
+            (AluKind::FSelect, [map(cond)?, map(yes)?, map(no)?, z], 3)
+        }
+        Alu::ClampIndex { src, limit } => {
+            if matches!(replace, Some((_, Src::Push(_)))) {
+                return None;
+            }
+            (AluKind::ClampIndex, [map(src)?, Src::Lit(limit), z, z], 2)
+        }
+        Alu::LaneId => (AluKind::LaneId, [z; 4], 0),
+        Alu::ClperOld { data, lane } => (AluKind::ClperOld, [map(data)?, map(lane)?, z, z], 2),
+        Alu::Uniform(_) | Alu::GlobalInvocationX => return None,
+    };
+    Some(AluInst {
+        dst,
+        kind,
+        srcs,
+        nsrcs,
+        clamp: 0,
+        abs: 0,
+    })
+}
+
+fn lower_op(op: GraphicsOp) -> Option<Lowered> {
+    use GraphicsOp::*;
+    let z = Src::Reg(0);
+    Some(match op {
+        Move { dst, src } if is_work_reg(dst) && (is_work_reg(src) || matches!(src, 61 | 62)) => {
+            Lowered::Alu(AluInst {
+                dst,
+                kind: AluKind::Move,
+                srcs: [Src::Reg(src), z, z, z],
+                nsrcs: 1,
+                clamp: 0,
+                abs: 0,
+            })
+        }
+        Push { dst, word } if is_work_reg(dst) && word < 64 => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::Move,
+            srcs: [Src::Push(word), z, z, z],
+            nsrcs: 1,
+            clamp: 0,
+            abs: 0,
+        }),
+        Literal { dst, bits } if is_work_reg(dst) => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::Move,
+            srcs: [Src::Lit(bits), z, z, z],
+            nsrcs: 1,
+            clamp: 0,
+            abs: 0,
+        }),
+        Tint { lane, word } if lane < 4 && word < 64 => Lowered::Alu(AluInst {
+            dst: lane,
+            kind: AluKind::FMul,
+            srcs: [Src::Reg(lane), Src::Push(word), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        }),
+        Viewport(axis) if axis < 3 => Lowered::Alu(AluInst {
+            dst: axis,
+            kind: AluKind::Fma,
+            srcs: [
+                Src::Reg(axis),
+                Src::Push(2 * axis),
+                Src::Push(2 * axis + 1),
+                z,
+            ],
+            nsrcs: 3,
+            clamp: 0,
+            abs: 0,
+        }),
+        FmaPair { dst, src, pair } if is_work_reg(dst) && is_work_reg(src) && pair < 32 => {
+            Lowered::Alu(AluInst {
+                dst,
+                kind: AluKind::Fma,
+                srcs: [
+                    Src::Reg(src),
+                    Src::Push(2 * pair),
+                    Src::Push(2 * pair + 1),
+                    z,
+                ],
+                nsrcs: 3,
+                clamp: 0,
+                abs: 0,
+            })
+        }
+        FmaLiterals { dst, src, mul, add } if is_work_reg(dst) && is_work_reg(src) => {
+            Lowered::Alu(AluInst {
+                dst,
+                kind: AluKind::Fma,
+                srcs: [Src::Reg(src), Src::Lit(mul), Src::Lit(add), z],
+                nsrcs: 3,
+                clamp: 0,
+                abs: 0,
+            })
+        }
+        NegativeProduct { dst, inputs }
+            if is_work_reg(dst) && inputs.iter().all(|&r| is_work_reg(r)) =>
+        {
+            Lowered::Alu(AluInst {
+                dst,
+                kind: AluKind::FNma,
+                srcs: [
+                    Src::Reg(inputs[0]),
+                    Src::Reg(inputs[1]),
+                    Src::Reg(inputs[2]),
+                    z,
+                ],
+                nsrcs: 3,
+                clamp: 0,
+                abs: 0,
+            })
+        }
+        Arithmetic { dst, op } => Lowered::Alu(lower_alu(dst, op, None)?),
+        ArithmeticPush { dst, op, src, word } if word < 64 => {
+            Lowered::Alu(lower_alu(dst, op, Some((src, Src::Push(word))))?)
+        }
+        ArithmeticLiteral { dst, op, src, bits } => {
+            Lowered::Alu(lower_alu(dst, op, Some((src, Src::Lit(bits))))?)
+        }
+        Attribute => Lowered::Msg(MsgKind::Attribute(0)),
+        AttributeAt(i) if i < 16 => Lowered::Msg(MsgKind::Attribute(i)),
+        AttributeInto { index, dst_base } if index < 16 && dst_base <= 56 => {
+            Lowered::Msg(MsgKind::AttributeInto { index, dst_base })
+        }
+        VaryingAddress(i) if i < 16 => Lowered::Msg(MsgKind::VaryingAddress(i)),
+        StoreVarying => Lowered::Msg(MsgKind::StoreVarying(4)),
+        StoreVaryingN(n) if (1..=4).contains(&n) => Lowered::Msg(MsgKind::StoreVarying(n)),
+        StoreIdvsPosition => Lowered::Msg(MsgKind::StoreIdvsPosition),
+        Interpolate => Lowered::Msg(MsgKind::Interpolate),
+        InterpolateClip(s) if s < 3 => Lowered::Msg(MsgKind::InterpolateClip(s)),
+        InterpolateFlat(s) if s < 3 => Lowered::Msg(MsgKind::InterpolateFlat(s)),
+        InterpolateInto {
+            slot,
+            dst_base,
+            flat,
+        } if slot < 3 && dst_base <= 56 => Lowered::Msg(MsgKind::InterpolateInto {
+            slot,
+            dst_base,
+            flat,
+        }),
+        PointCoord => Lowered::Msg(MsgKind::PointCoord),
+        Sample2D => Lowered::Msg(MsgKind::Sample2D(0)),
+        Sample2DAt(i) if i < 8 => Lowered::Msg(MsgKind::Sample2D(i)),
+        Sample2DInto {
+            unit,
+            dst_base,
+            uv,
+            skip,
+        } if unit < 8 && dst_base <= 56 && is_work_reg(uv[0]) && is_work_reg(uv[1]) => {
+            Lowered::Msg(MsgKind::Sample2DInto {
+                unit,
+                dst_base,
+                uv,
+                skip,
+            })
+        }
+        Texc {
+            dst_base,
+            uv,
+            desc_reg,
+            sr_count,
+            implicit_lod,
+        } if dst_base <= 56
+            && is_work_reg(uv[0])
+            && is_work_reg(uv[1])
+            && is_work_reg(desc_reg)
+            && sr_count <= 4 =>
+        {
+            Lowered::Msg(MsgKind::Texc {
+                dst_base,
+                uv,
+                desc_reg,
+                sr_count,
+                implicit_lod,
+            })
+        }
+        Sample2DF16 {
+            unit,
+            dst_pair,
+            uv,
+            skip,
+        } if unit < 8 && dst_pair <= 14 && uv[0] < 16 && uv[1] < 16 => {
+            Lowered::Msg(MsgKind::Sample2DF16 {
+                unit,
+                dst_pair,
+                uv,
+                skip,
+            })
+        }
+        LoadUniform {
+            quad,
+            dst_base,
+            addr_lo,
+            hi_word,
+        } if is_work_reg(addr_lo)
+            && hi_word < 64
+            && if quad {
+                dst_base <= 56
+            } else {
+                is_work_reg(dst_base) && dst_base != 60
+            } =>
+        {
+            Lowered::Msg(MsgKind::LoadUniform {
+                quad,
+                dst_base,
+                addr_lo,
+                hi_word,
+            })
+        }
+        FMulV2F16Push { dst, src, word } if dst < 16 && src < 16 && word < 64 => {
+            Lowered::Alu(AluInst {
+                dst,
+                kind: AluKind::FMulV2F16,
+                srcs: [Src::Reg(src), Src::Push(word), z, z],
+                nsrcs: 2,
+                clamp: 0,
+                abs: 0,
+            })
+        }
+        FAddV2F16 { dst, a, b } if dst < 16 && a < 16 && b < 16 => Lowered::Alu(AluInst {
+            dst,
+            kind: AluKind::FAddV2F16,
+            srcs: [Src::Reg(a), Src::Reg(b), z, z],
+            nsrcs: 2,
+            clamp: 0,
+            abs: 0,
+        }),
+        FmaV2F16Literals { dst, src, mul, add } if dst < 16 && src < 16 => {
+            if add == 0x8000_8000 {
+                Lowered::Alu(AluInst {
+                    dst,
+                    kind: AluKind::FMulV2F16,
+                    srcs: [Src::Reg(src), Src::Lit(mul), z, z],
+                    nsrcs: 2,
+                    clamp: 0,
+                    abs: 0,
+                })
+            } else {
+                Lowered::Alu(AluInst {
+                    dst,
+                    kind: AluKind::FmaV2F16,
+                    srcs: [Src::Reg(src), Src::Lit(mul), Src::Lit(add), z],
+                    nsrcs: 3,
+                    clamp: 0,
+                    abs: 0,
+                })
+            }
+        }
+        SampleDepth => Lowered::Msg(MsgKind::SampleDepth),
+        Discard(cmp, left, right) if is_work_reg(left) && is_work_reg(right) => {
+            Lowered::Msg(MsgKind::Discard { cmp, left, right })
+        }
+        AlphaTest => Lowered::Msg(MsgKind::AlphaTest),
+        AlphaTestF16 { src, hi } if src < 16 => Lowered::Msg(MsgKind::AlphaTestF16 { src, hi }),
+        EmitDepth(z) if z < 60 => Lowered::Msg(MsgKind::EmitDepth(z)),
+        Blend => Lowered::Msg(MsgKind::Blend(0)),
+        BlendTarget(s) if s < 8 => Lowered::Msg(MsgKind::Blend(s)),
+        BlendTargetF16(s) if s < 8 => Lowered::Msg(MsgKind::BlendF16(s)),
+        Label(id) => Lowered::Label(id),
+        BranchIfZero {
+            cond,
+            invert,
+            target,
+        } if is_work_reg(cond) => Lowered::Msg(MsgKind::BranchZ {
+            cond,
+            invert,
+            target,
+        }),
+        Jump { target } => Lowered::Msg(MsgKind::Jump { target }),
+        _ => return None,
+    })
+}
+
+struct Block {
+    labels: Vec<u16>,
+    alu: Vec<AluInst>,
+    tail: Option<MsgKind>,
+    live_out: u64,
+}
+
+fn can_fold_src_into(inst: &AluInst, replacement: Src) -> bool {
+    if !inst.kind.accepts_fau() {
+        return false;
+    }
+    let free_zero = inst.kind.pipe() == Pipe::FmaOnly && inst.kind.fma_zero_sel3();
+    // Single FAU source per instruction: check compatibility with any existing Push/Lit.
+    let mut existing_push_pair: Option<u8> = None;
+    let mut existing_lits = [0u32; 2];
+    let mut lit_count = 0usize;
+    for &s in inst.srcs() {
+        match s {
+            Src::Push(w) => {
+                let p = w / 2;
+                if existing_push_pair.is_some_and(|e| e != p) {
+                    return false;
+                }
+                existing_push_pair = Some(p);
+            }
+            Src::Lit(0) if free_zero => {}
+            Src::Lit(b) => {
+                if !existing_lits[..lit_count].contains(&b) {
+                    if lit_count >= 2 {
+                        return false;
+                    }
+                    existing_lits[lit_count] = b;
+                    lit_count += 1;
+                }
+            }
+            Src::Reg(_) => {}
+        }
+    }
+    match replacement {
+        Src::Push(w) => lit_count == 0 && existing_push_pair.is_none_or(|p| p == w / 2),
+        Src::Lit(0) if free_zero => true,
+        Src::Lit(b) => {
+            existing_push_pair.is_none()
+                && (existing_lits[..lit_count].contains(&b) || lit_count < 2)
+        }
+        Src::Reg(_) => true,
+    }
+}
+
+fn can_fuse_cond_select(srcs: [Src; 4]) -> bool {
+    // At most 3 distinct registers across `[a, b, yes, no]` (and `a, b` are <= 2).
+    let mut regs = [0u8; 3];
+    let mut nregs = 0usize;
+    let mut push_pair: Option<u8> = None;
+    let mut lits = [0u32; 2];
+    let mut nlits = 0usize;
+    for s in srcs {
+        match s {
+            Src::Reg(r) => {
+                if !regs[..nregs].contains(&r) {
+                    if nregs >= 3 {
+                        return false;
+                    }
+                    regs[nregs] = r;
+                    nregs += 1;
+                }
+            }
+            Src::Push(w) => {
+                let p = w / 2;
+                if nlits != 0 || push_pair.is_some_and(|e| e != p) {
+                    return false;
+                }
+                push_pair = Some(p);
+            }
+            Src::Lit(0) => {} // Free zero selector 3 on FMA CSEL.
+            Src::Lit(b) => {
+                if push_pair.is_some() {
+                    return false;
+                }
+                if !lits[..nlits].contains(&b) {
+                    if nlits >= 2 {
+                        return false;
+                    }
+                    lits[nlits] = b;
+                    nlits += 1;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Peephole-optimize a single basic block of ALU instructions without altering
+/// any live-out register values.
+fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
+    // 1. Remove trivial self-moves.
+    ops.retain(|inst| !(inst.kind == AluKind::Move && inst.srcs[0] == Src::Reg(inst.dst)));
+
+    // 2. Fold Push/Lit moves directly into consumer ALU instructions (single-use
+    // or multi-use when every consumer accepts the FAU source).
+    let mut i = 0;
+    while i < ops.len() {
+        if ops[i].kind == AluKind::Move && !matches!(ops[i].srcs[0], Src::Reg(_)) {
+            let reg = ops[i].dst;
+            let val = ops[i].srcs[0];
+            let mut consumers = Vec::new();
+            let mut all_ok = true;
+            let mut overwritten = false;
+            for (j, next) in ops.iter().enumerate().skip(i + 1) {
+                if next.reg_mask() & (1 << reg) != 0 {
+                    if !can_fold_src_into(next, val) {
+                        all_ok = false;
+                        break;
+                    }
+                    consumers.push(j);
+                }
+                if next.dst == reg {
+                    overwritten = true;
+                    break;
+                }
+            }
+            if all_ok && !consumers.is_empty() && (overwritten || (live_out & (1 << reg)) == 0) {
+                for j in consumers {
+                    for s in ops[j].srcs_mut() {
+                        if *s == Src::Reg(reg) {
+                            *s = val;
+                        }
+                    }
+                }
+                ops.remove(i);
+                continue;
+            }
+        }
+        i += 1;
+    }
+
+    // 2a. Forward copy-propagate `Move(d <- s)` so `FCompare -> FSelect` fusion
+    // sees the true compare/value sources instead of intermediate copy temps.
+    for i in 0..ops.len() {
+        if ops[i].kind != AluKind::Move {
+            continue;
+        }
+        let Src::Reg(s) = ops[i].srcs[0] else {
+            continue;
+        };
+        let d = ops[i].dst;
+        if !is_work_reg(s) || s == d {
+            continue;
+        }
+        for next in ops.iter_mut().skip(i + 1) {
+            for src in next.srcs_mut() {
+                if *src == Src::Reg(d) {
+                    *src = Src::Reg(s);
+                }
+            }
+            if next.dst == d || next.dst == s {
+                break;
+            }
+        }
+    }
+
+    // 2b. Fuse `FCompare(cmp, a, b)` -> `FSelect(c, yes, no)` into single-op
+    // `FCondSelect(cmp, a, b, yes, no)` and `FCompare(cmp, a, b)` -> `FMul(c, k)`
+    // (for finite literal `k`) into `FCondSelect(cmp, a, b, k, 0.0)`.
+    for i in 0..ops.len() {
+        let AluKind::FCompare(cmp) = ops[i].kind else {
+            continue;
+        };
+        let c = ops[i].dst;
+        let a = ops[i].srcs[0];
+        let b = ops[i].srcs[1];
+        let ab_mask = match a {
+            Src::Reg(r) => 1u64 << r,
+            _ => 0,
+        } | match b {
+            Src::Reg(r) => 1u64 << r,
+            _ => 0,
+        };
+        let mut consumers: Vec<(usize, Src, Src)> = Vec::new();
+        let mut ok = true;
+        let mut overwritten = false;
+        for (j, next) in ops.iter().enumerate().skip(i + 1) {
+            if next.reg_mask() & (1 << c) != 0 {
+                if next.kind == AluKind::FSelect
+                    && next.srcs[0] == Src::Reg(c)
+                    && next.srcs[1] != Src::Reg(c)
+                    && next.srcs[2] != Src::Reg(c)
+                    && can_fuse_cond_select([a, b, next.srcs[1], next.srcs[2]])
+                {
+                    consumers.push((j, next.srcs[1], next.srcs[2]));
+                } else if next.kind == AluKind::FMul
+                    && next.clamp == 0
+                    && next.abs == 0
+                    && ((next.srcs[0] == Src::Reg(c)
+                        && matches!(next.srcs[1], Src::Lit(bits) if f32::from_bits(bits).is_finite()))
+                        || (next.srcs[1] == Src::Reg(c)
+                            && matches!(next.srcs[0], Src::Lit(bits) if f32::from_bits(bits).is_finite())))
+                {
+                    let k = if next.srcs[0] == Src::Reg(c) {
+                        next.srcs[1]
+                    } else {
+                        next.srcs[0]
+                    };
+                    if can_fuse_cond_select([a, b, k, Src::Lit(0)]) {
+                        consumers.push((j, k, Src::Lit(0)));
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if next.dst == c {
+                overwritten = true;
+                break;
+            }
+            if (ab_mask & (1u64 << next.dst)) != 0 {
+                let later_use = ops[j + 1..]
+                    .iter()
+                    .take_while(|x| x.dst != c)
+                    .any(|x| x.reg_mask() & (1 << c) != 0)
+                    || (!ops[j + 1..].iter().any(|x| x.dst == c) && (live_out & (1 << c)) != 0);
+                if later_use {
+                    ok = false;
+                } else {
+                    overwritten = true;
+                }
+                break;
+            }
+        }
+        if ok && !consumers.is_empty() && (overwritten || (live_out & (1 << c)) == 0) {
+            for (j, yes, no) in consumers {
+                ops[j].kind = AluKind::FCondSelect(cmp);
+                ops[j].srcs = [a, b, yes, no];
+                ops[j].nsrcs = 4;
+            }
+        }
+    }
+
+    // 2b2. Fuse `Bitwise(Shl | Shr, val, shift)` -> sole consumer
+    // `Bitwise(And | Or | Xor, shifted, other)` into a single 3-source
+    // `ShiftBitwise { right, op }`.
+    for i in 0..ops.len() {
+        let right = match ops[i].kind {
+            AluKind::Bitwise(Bitwise::Shl) => false,
+            AluKind::Bitwise(Bitwise::Shr) => true,
+            _ => continue,
+        };
+        let r = ops[i].dst;
+        let val = ops[i].srcs[0];
+        let shift = ops[i].srcs[1];
+        let vs_mask = match val {
+            Src::Reg(x) => 1u64 << x,
+            _ => 0,
+        } | match shift {
+            Src::Reg(x) => 1u64 << x,
+            _ => 0,
+        };
+        let mut single: Option<usize> = None;
+        let mut ok = true;
+        let mut overwritten = false;
+        for (j, next) in ops.iter().enumerate().skip(i + 1) {
+            if next.reg_mask() & (1 << r) != 0 {
+                if single.is_some() {
+                    ok = false;
+                    break;
+                }
+                single = Some(j);
+            }
+            if next.dst == r {
+                overwritten = true;
+                break;
+            }
+            if single.is_none() && (vs_mask & (1u64 << next.dst)) != 0 {
+                ok = false;
+                break;
+            }
+        }
+        if ok
+            && (overwritten || (live_out & (1 << r)) == 0)
+            && let Some(j) = single
+            && let AluKind::Bitwise(bw) = ops[j].kind
+            && let Some(op) = match bw {
+                Bitwise::And => Some(ShiftBitOp::And),
+                Bitwise::Or => Some(ShiftBitOp::Or),
+                Bitwise::Xor => Some(ShiftBitOp::Xor),
+                _ => None,
+            }
+            && (ops[j].srcs[0] == Src::Reg(r) || ops[j].srcs[1] == Src::Reg(r))
+            && ops[j].srcs[0] != ops[j].srcs[1]
+        {
+            let other = if ops[j].srcs[0] == Src::Reg(r) {
+                ops[j].srcs[1]
+            } else {
+                ops[j].srcs[0]
+            };
+            if can_fuse_cond_select([val, other, shift, Src::Lit(0)]) {
+                ops[j].kind = AluKind::ShiftBitwise { right, op };
+                ops[j].srcs = [val, other, shift, Src::Reg(0)];
+                ops[j].nsrcs = 3;
+            }
+        }
+    }
+
+    // 2b2a. Fuse `Bitwise(Xor, x, u32::MAX)` -> consumer `Bitwise(Xor, a, r)`
+    // into `BitwiseEquiv(a, x)` (`LSHIFT_XOR.i32.not`, `0x327000`).
+    for i in 0..ops.len() {
+        if ops[i].kind != AluKind::Bitwise(Bitwise::Xor) {
+            continue;
+        }
+        let x = if ops[i].srcs[1] == Src::Lit(u32::MAX) {
+            ops[i].srcs[0]
+        } else if ops[i].srcs[0] == Src::Lit(u32::MAX) {
+            ops[i].srcs[1]
+        } else {
+            continue;
+        };
+        let Src::Reg(xr) = x else {
+            continue;
+        };
+        let r = ops[i].dst;
+        for next in ops.iter_mut().skip(i + 1) {
+            if next.reg_mask() & (1 << r) != 0
+                && next.kind == AluKind::Bitwise(Bitwise::Xor)
+                && (next.srcs[0] == Src::Reg(r) || next.srcs[1] == Src::Reg(r))
+            {
+                let other = if next.srcs[0] == Src::Reg(r) {
+                    next.srcs[1]
+                } else {
+                    next.srcs[0]
+                };
+                if matches!(other, Src::Reg(o) if o != r) {
+                    next.kind = AluKind::BitwiseEquiv;
+                    next.srcs[0] = other;
+                    next.srcs[1] = x;
+                }
+            }
+            if next.dst == r || next.dst == xr {
+                break;
+            }
+        }
+    }
+
+    // 2b2b. Fuse `Bitwise(And, x, 0xFF)` -> consumer `IntegerToFloat { signed: false }(r)`
+    // into `U8ToF32(x)` (`0x3cb88 | s0` on the ADD pipe).
+    for i in 0..ops.len() {
+        if ops[i].kind != AluKind::Bitwise(Bitwise::And) {
+            continue;
+        }
+        let x = if ops[i].srcs[1] == Src::Lit(0xFF) {
+            ops[i].srcs[0]
+        } else if ops[i].srcs[0] == Src::Lit(0xFF) {
+            ops[i].srcs[1]
+        } else {
+            continue;
+        };
+        let Src::Reg(xr) = x else {
+            continue;
+        };
+        let r = ops[i].dst;
+        for next in ops.iter_mut().skip(i + 1) {
+            if next.kind == (AluKind::IntegerToFloat { signed: false })
+                && next.srcs[0] == Src::Reg(r)
+            {
+                next.kind = AluKind::U8ToF32;
+                next.srcs[0] = x;
+            }
+            if next.dst == r || next.dst == xr {
+                break;
+            }
+        }
+    }
+
+    // 2b3. Fold `FAbs(x)` (no clamp) into consumer source `.abs` modifiers
+    // when all consumers support `.abs` and `x` is not overwritten in between.
+    for i in 0..ops.len() {
+        if ops[i].kind != AluKind::FAbs || ops[i].clamp != 0 {
+            continue;
+        }
+        let r = ops[i].dst;
+        let x = ops[i].srcs[0];
+        let Src::Reg(xr) = x else {
+            continue;
+        };
+        let mut consumers: Vec<usize> = Vec::new();
+        let mut ok = true;
+        let mut overwritten = false;
+        for (j, next) in ops.iter().enumerate().skip(i + 1) {
+            if next.reg_mask() & (1 << r) != 0 {
+                if !next.kind.supports_abs() {
+                    ok = false;
+                    break;
+                }
+                consumers.push(j);
+            }
+            if next.dst == r {
+                overwritten = true;
+                break;
+            }
+            if next.dst == xr {
+                let later_use = ops[j + 1..]
+                    .iter()
+                    .take_while(|inst| inst.dst != r)
+                    .any(|inst| inst.reg_mask() & (1 << r) != 0)
+                    || (!ops[j + 1..].iter().any(|inst| inst.dst == r)
+                        && (live_out & (1 << r)) != 0);
+                if later_use {
+                    ok = false;
+                } else {
+                    overwritten = true;
+                }
+                break;
+            }
+        }
+        if ok && !consumers.is_empty() && (overwritten || (live_out & (1 << r)) == 0) {
+            for j in consumers {
+                let n = usize::from(ops[j].nsrcs);
+                for k in 0..n {
+                    if ops[j].srcs[k] == Src::Reg(r) {
+                        ops[j].srcs[k] = x;
+                        ops[j].abs |= 1 << k;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2b4. Fuse `RoundEven(x)` / `Floor(x)` -> `FloatToInt { signed, round: 3 }`
+    // into hardware rounding mode `0` (`rte`) or `2` (`rtn`).
+    for i in 0..ops.len() {
+        let new_round = match ops[i].kind {
+            AluKind::RoundEven => 0u8,
+            AluKind::Floor => 2u8,
+            _ => continue,
+        };
+        let r = ops[i].dst;
+        let Src::Reg(xr) = ops[i].srcs[0] else {
+            continue;
+        };
+        let mut consumers: Vec<usize> = Vec::new();
+        let mut ok = true;
+        let mut overwritten = false;
+        for (j, next) in ops.iter().enumerate().skip(i + 1) {
+            if next.reg_mask() & (1 << r) != 0 {
+                if matches!(next.kind, AluKind::FloatToInt { round: 3, .. })
+                    && next.srcs[0] == Src::Reg(r)
+                {
+                    consumers.push(j);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if next.dst == r {
+                overwritten = true;
+                break;
+            }
+            if next.dst == xr {
+                let later_use = ops[j + 1..]
+                    .iter()
+                    .take_while(|inst| inst.dst != r)
+                    .any(|inst| inst.reg_mask() & (1 << r) != 0)
+                    || (!ops[j + 1..].iter().any(|inst| inst.dst == r)
+                        && (live_out & (1 << r)) != 0);
+                if later_use {
+                    ok = false;
+                } else {
+                    overwritten = true;
+                }
+                break;
+            }
+        }
+        if ok && !consumers.is_empty() && (overwritten || (live_out & (1 << r)) == 0) {
+            for j in consumers {
+                if let AluKind::FloatToInt { signed, .. } = ops[j].kind {
+                    ops[j].kind = AluKind::FloatToInt {
+                        signed,
+                        round: new_round,
+                    };
+                    ops[j].srcs[0] = Src::Reg(xr);
+                }
+            }
+        }
+    }
+
+    // 2c. Fold `FMax(x, 0.0)` -> `.clamp_0_inf` and `FMin(clamp_0_inf(x), 1.0)`
+    // -> `.clamp_0_1` directly onto `Fma`/`FNma`/`FMul`/`FAdd`/`FSub`/`FMin`/`FMax` producers.
+    for pass in 0..2 {
+        // Forward copy-propagate `Move(d <- s)` so clamp folding sees the true producer.
+        for i in 0..ops.len() {
+            if ops[i].kind != AluKind::Move {
+                continue;
+            }
+            let Src::Reg(s) = ops[i].srcs[0] else {
+                continue;
+            };
+            let d = ops[i].dst;
+            if !is_work_reg(s) || s == d {
+                continue;
+            }
+            for next in ops.iter_mut().skip(i + 1) {
+                for src in next.srcs_mut() {
+                    if *src == Src::Reg(d) {
+                        *src = Src::Reg(s);
+                    }
+                }
+                if next.dst == d || next.dst == s {
+                    break;
+                }
+            }
+        }
+        let mut live = live_out;
+        let mut keep = vec![false; ops.len()];
+        for i in (0..ops.len()).rev() {
+            if (live & (1 << ops[i].dst)) != 0 {
+                keep[i] = true;
+                live = (live & !(1 << ops[i].dst)) | ops[i].reg_mask();
+            }
+        }
+        let mut ki = 0usize;
+        ops.retain(|_| {
+            let k = keep[ki];
+            ki += 1;
+            k
+        });
+        let want_clamp = if pass == 0 { 0u8 } else { 1u8 };
+        let next_clamp = if pass == 0 { 1u8 } else { 3u8 };
+        let want_kind = if pass == 0 {
+            AluKind::FMax
+        } else {
+            AluKind::FMin
+        };
+        let want_lit = if pass == 0 {
+            0.0f32.to_bits()
+        } else {
+            1.0f32.to_bits()
+        };
+        for i in 0..ops.len() {
+            if !ops[i].kind.supports_clamp() || ops[i].clamp != want_clamp {
+                continue;
+            }
+            let r = ops[i].dst;
+            let mut single: Option<usize> = None;
+            let mut multiple = false;
+            let mut overwritten = false;
+            for (j, next) in ops.iter().enumerate().skip(i + 1) {
+                if next.reg_mask() & (1 << r) != 0 {
+                    if single.is_some() {
+                        multiple = true;
+                        break;
+                    }
+                    single = Some(j);
+                }
+                if next.dst == r {
+                    overwritten = true;
+                    break;
+                }
+            }
+            if !multiple
+                && (overwritten || (live_out & (1 << r)) == 0)
+                && let Some(j) = single
+                && ops[j].kind == want_kind
+                && ops[j].abs == 0
+                && ((ops[j].srcs[0] == Src::Reg(r) && ops[j].srcs[1] == Src::Lit(want_lit))
+                    || (ops[j].srcs[1] == Src::Reg(r) && ops[j].srcs[0] == Src::Lit(want_lit)))
+            {
+                ops[i].clamp = next_clamp;
+                ops[j].kind = AluKind::Move;
+                ops[j].srcs = [Src::Reg(r), Src::Reg(0), Src::Reg(0), Src::Reg(0)];
+                ops[j].nsrcs = 1;
+                ops[j].clamp = 0;
+                ops[j].abs = 0;
+            }
+        }
+        // Coalesce standalone `FMax(x, 0.0)` + `FMin(r, 1.0)` (or reversed) when `x`
+        // came from outside the block (or a non-ALU message like `TEXS_2D`) into a
+        // single `FAdd.clamp_0_1(x, -0.0)` on `Pipe::Either` instead of 2 `AddOnly` ops.
+        if pass == 1 {
+            let zero = 0.0f32.to_bits();
+            let one = 1.0f32.to_bits();
+            let neg_zero = (-0.0f32).to_bits();
+            let match_const = |op: &AluInst, kind: AluKind, lit: u32| -> Option<u8> {
+                if op.kind != kind || op.clamp != 0 || op.abs != 0 {
+                    return None;
+                }
+                match (op.srcs[0], op.srcs[1]) {
+                    (Src::Reg(r), Src::Lit(l)) | (Src::Lit(l), Src::Reg(r)) if l == lit => Some(r),
+                    _ => None,
+                }
+            };
+            for i in 0..ops.len() {
+                let (x, second_kind, second_lit) =
+                    if let Some(x) = match_const(&ops[i], AluKind::FMax, zero) {
+                        (x, AluKind::FMin, one)
+                    } else if let Some(x) = match_const(&ops[i], AluKind::FMin, one) {
+                        (x, AluKind::FMax, zero)
+                    } else {
+                        continue;
+                    };
+                let r = ops[i].dst;
+                let mut single: Option<usize> = None;
+                let mut multiple = false;
+                let mut overwritten = false;
+                for (j, next) in ops.iter().enumerate().skip(i + 1) {
+                    if next.reg_mask() & (1 << r) != 0 {
+                        if single.is_some() {
+                            multiple = true;
+                            break;
+                        }
+                        single = Some(j);
+                    }
+                    if next.dst == r {
+                        overwritten = true;
+                        break;
+                    }
+                }
+                if !multiple
+                    && (overwritten || (live_out & (1 << r)) == 0)
+                    && let Some(j) = single
+                    && match_const(&ops[j], second_kind, second_lit) == Some(r)
+                {
+                    ops[i].kind = AluKind::FAdd;
+                    ops[i].srcs = [Src::Reg(x), Src::Lit(neg_zero), Src::Reg(0), Src::Reg(0)];
+                    ops[i].nsrcs = 2;
+                    ops[i].clamp = 3;
+                    ops[i].abs = 0;
+                    ops[j].kind = AluKind::Move;
+                    ops[j].srcs = [Src::Reg(r), Src::Reg(0), Src::Reg(0), Src::Reg(0)];
+                    ops[j].nsrcs = 1;
+                    ops[j].clamp = 0;
+                    ops[j].abs = 0;
+                }
+            }
+        }
+        // Coalesce `Move(d <- r)` produced by pass 0 so pass 1 sees the updated producer.
+        ops.retain(|inst| !(inst.kind == AluKind::Move && inst.srcs[0] == Src::Reg(inst.dst)));
+        let n = ops.len();
+        if n > 1 {
+            let mut live_after = vec![0u64; n];
+            let mut live = live_out;
+            for idx in (0..n).rev() {
+                live_after[idx] = live;
+                live = (live & !(1 << ops[idx].dst)) | ops[idx].reg_mask();
+            }
+            let mut m = 1;
+            while m < ops.len() {
+                if ops[m].kind == AluKind::Move
+                    && let Src::Reg(t) = ops[m].srcs[0]
+                    && t != ops[m].dst
+                    && (live_after[m] & (1 << t)) == 0
+                {
+                    let d = ops[m].dst;
+                    let mut producer = None;
+                    let mut ok = true;
+                    for k in (0..m).rev() {
+                        if ops[k].dst == t {
+                            producer = Some(k);
+                            break;
+                        }
+                        if ops[k].dst == d || (ops[k].reg_mask() & ((1 << t) | (1 << d))) != 0 {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok && let Some(k) = producer {
+                        ops[k].dst = d;
+                        ops.remove(m);
+                        live_after.remove(m);
+                        continue;
+                    }
+                }
+                m += 1;
+            }
+        }
+    }
+
+    // 3. Dead-move coalescing: if `k` writes `t` and a later `m` is `Move(d <- t)`
+    // with no intervening read/write of `d` or `t`, and `t` is dead after `m`,
+    // retarget `k` directly to `d` and delete `m`.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        let n = ops.len();
+        if n == 0 {
+            break;
+        }
+        // Compute live_after[idx] backwards.
+        let mut live_after = vec![0u64; n];
+        let mut live = live_out;
+        for idx in (0..n).rev() {
+            live_after[idx] = live;
+            live = (live & !(1 << ops[idx].dst)) | ops[idx].reg_mask();
+        }
+        for m in 1..n {
+            if ops[m].kind != AluKind::Move {
+                continue;
+            }
+            let Src::Reg(t) = ops[m].srcs[0] else {
+                continue;
+            };
+            let d = ops[m].dst;
+            if t == d || (live_after[m] & (1 << t)) != 0 {
+                continue;
+            }
+            // Find the immediately preceding writer `k` of `t`. If `d` is written or
+            // `t` is read strictly between `k` and `m`, we cannot coalesce directly.
+            // If only `d` is *read* between `k` and `m`, we can still sink `k` right
+            // before `m` (when `k`'s source registers are not overwritten in `k..m`)
+            // and retarget it directly to `d`, eliminating back-edge loop moves.
+            let mut producer = None;
+            let mut d_read_between = false;
+            let mut written_between = 0u64;
+            let mut ok = true;
+            for k in (0..m).rev() {
+                if ops[k].dst == t {
+                    // `k` itself may read `d` (fine, reads happen before write).
+                    if !d_read_between || (ops[k].reg_mask() & written_between) == 0 {
+                        producer = Some(k);
+                    }
+                    break;
+                }
+                if ops[k].dst == d || (ops[k].reg_mask() & (1 << t)) != 0 {
+                    ok = false;
+                    break;
+                }
+                if (ops[k].reg_mask() & (1 << d)) != 0 {
+                    d_read_between = true;
+                }
+                written_between |= 1u64 << ops[k].dst;
+            }
+            if ok && let Some(k) = producer {
+                if d_read_between {
+                    let mut inst = ops.remove(k);
+                    inst.dst = d;
+                    ops[m - 1] = inst;
+                } else {
+                    ops[k].dst = d;
+                    ops.remove(m);
+                }
+                changed = true;
+                break;
+            }
+        }
+    }
+
+    // 4. Prune dead ALU instructions.
+    let mut live = live_out;
+    let mut keep = vec![false; ops.len()];
+    for i in (0..ops.len()).rev() {
+        if (live & (1 << ops[i].dst)) != 0 {
+            keep[i] = true;
+            live = (live & !(1 << ops[i].dst)) | ops[i].reg_mask();
+        }
+    }
+    let mut idx = 0;
+    ops.retain(|_| {
+        let k = keep[idx];
+        idx += 1;
+        k
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Bifrost v7 Clause-Level Constant & Tuple Representation
+// ---------------------------------------------------------------------------
+
+/// Maps embedded constant index `0..6` to its FAU upper nibble (`disassemble.c`).
+const CONST_FAU_BASE: [u8; 6] = [0x40, 0x50, 0x60, 0x70, 0x20, 0x30];
+
+/// Max 64-bit embedded constant slots per clause length `1..=8`.
+/// Monotonically capped at 5 for `n >= 5` so stopping a clause at any length
+/// never exceeds format capacity.
+fn max_const_slots(n_tuples: usize) -> usize {
+    match n_tuples {
+        1 | 2 => 2,
+        3 => 3,
+        4 => 4,
+        5..=8 => 5,
+        _ => 0,
+    }
+}
+
+fn ec0_packed(n_tuples: usize) -> bool {
+    matches!(n_tuples, 3 | 5 | 6 | 8)
+}
+
+#[derive(Clone, Debug, Default)]
+struct ConstPool {
+    slots: Vec<(u32, Option<u32>)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FauUse {
+    None,
+    Zero,
+    Uniform(u8),      // pair index 0..32 -> FAU 0x80 + pair
+    ConstSlot(usize), // slot index in ConstPool
+    Special(u8),      // e.g. 0 (LD_VAR), 5 (ATEST), 8+slot (BLEND)
+}
+
+impl ConstPool {
+    /// Allocate 1 or 2 FP32 literals into a single 64-bit constant slot.
+    /// Returns `(slot_index, lane_of_a, lane_of_b)` where lane is `4` (lo) or `5` (hi).
+    fn try_alloc(&mut self, a: u32, b: Option<u32>, limit: usize) -> Option<(usize, u32, u32)> {
+        if let Some(b) = b {
+            if a == b {
+                let (slot, lane, _) = self.try_alloc(a, None, limit)?;
+                return Some((slot, lane, lane));
+            }
+            // Existing slot containing both a and b?
+            for (i, &(lo, hi)) in self.slots.iter().enumerate() {
+                if hi == Some(b) && lo == a {
+                    return Some((i, 4, 5));
+                }
+                if hi == Some(a) && lo == b {
+                    return Some((i, 5, 4));
+                }
+            }
+            // Half-full slot containing a or b?
+            for (i, slot) in self.slots.iter_mut().enumerate() {
+                if slot.1.is_none() {
+                    if slot.0 == a {
+                        slot.1 = Some(b);
+                        return Some((i, 4, 5));
+                    }
+                    if slot.0 == b {
+                        slot.1 = Some(a);
+                        return Some((i, 5, 4));
+                    }
+                }
+            }
+            if self.slots.len() >= limit {
+                return None;
+            }
+            let idx = self.slots.len();
+            self.slots.push((a, Some(b)));
+            Some((idx, 4, 5))
+        } else {
+            for (i, &(lo, hi)) in self.slots.iter().enumerate() {
+                if lo == a {
+                    return Some((i, 4, 4));
+                }
+                if hi == Some(a) {
+                    return Some((i, 5, 5));
+                }
+            }
+            for (i, slot) in self.slots.iter_mut().enumerate() {
+                if slot.1.is_none() {
+                    slot.1 = Some(a);
+                    return Some((i, 5, 5));
+                }
+            }
+            if self.slots.len() >= limit {
+                return None;
+            }
+            let idx = self.slots.len();
+            self.slots.push((a, None));
+            Some((idx, 4, 4))
+        }
+    }
+
+    /// Finalize 64-bit constant words and resolve format-12 `m1` modifiers.
+    /// Returns `(words, count, slot_remap)` where `slot_remap[old]` is the
+    /// final constant index to encode into `CONST_FAU_BASE[...]`.
+    fn finalize(&self, n_tuples: usize) -> ([u64; 6], usize, [usize; 6]) {
+        let mut words = [0u64; 6];
+        let mut remap = [0, 1, 2, 3, 4, 5];
+        let count = self.slots.len();
+        for (i, &(lo, hi)) in self.slots.iter().enumerate() {
+            words[i] = u64::from(lo) | (u64::from(hi.unwrap_or(0)) << 32);
+        }
+        let start = usize::from(ec0_packed(n_tuples));
+        let mut i = start;
+        while i < count {
+            let last = i + 1 == count;
+            let a1 = words[i] >> 60;
+            let b1 = words[i + 1] >> 60;
+            let m1 = (16 + a1 - b1) & 0xf;
+            if (1..8).contains(&m1) {
+                if last {
+                    words[i + 1] |= words[i] & 0xf000_0000_0000_0000;
+                } else {
+                    words.swap(i, i + 1);
+                    remap.swap(i, i + 1);
+                }
+            }
+            i += 2;
+        }
+        // Build inverse mapping: old_slot -> new_slot.
+        let mut inv = [0usize; 6];
+        for (new_idx, &old_idx) in remap.iter().enumerate() {
+            inv[old_idx] = new_idx;
+        }
+        (words, count, inv)
+    }
+}
+
+/// Physical source resolved for an FMA or ADD operand before final register-port numbering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolvedSrc {
+    Reg(u8),
+    /// Fixed selector: 3 (`T` or FMA zero), 4 (`FAU.lo`), 5 (`FAU.hi`), 6 (`T0`), 7 (`T1`).
+    Sel(u32),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum SlotOp {
+    Alu {
+        kind: AluKind,
+        srcs: [ResolvedSrc; 4],
+        nsrcs: u8,
+        clamp: u8,
+        abs: u8,
+    },
+    Msg(MsgKind, [ResolvedSrc; 3]),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ScheduledTuple {
+    fma: Option<SlotOp>,
+    add: Option<SlotOp>,
+    fau: FauUse,
+    /// Logical destination registers written by `[FMA, ADD]` (used for `T0`/`T1`).
+    logical_wr: [Option<u8>; 2],
+    /// Physical register writes committed by `[FMA, ADD]` (may be `None` when elided!).
+    phys_wr: [Option<u8>; 2],
+    /// Original ALU index in the block (for undo / dead-write elision).
+    alu_ids: [Option<usize>; 2],
+}
+
+type ResolvedPair = (
+    FauUse,
+    ConstPool,
+    Option<[ResolvedSrc; 4]>,
+    Option<[ResolvedSrc; 4]>,
+);
+
+/// Resolve FAU/literal sources for `(fma, add)` into a single shared `FauUse`,
+/// mutating a cloned `ConstPool` only on success.
+fn resolve_fau_and_srcs(
+    fma: Option<&AluInst>,
+    add: Option<&AluInst>,
+    consts: &ConstPool,
+    const_limit: usize,
+) -> Option<ResolvedPair> {
+    let mut push_pair: Option<u8> = None;
+    let mut lits = [0u32; 2];
+    let mut n_lits = 0usize;
+
+    let mut inspect = |inst: &AluInst, is_fma: bool| -> Option<()> {
+        let free_zero = is_fma && inst.kind.fma_zero_sel3();
+        for &s in inst.srcs() {
+            match s {
+                Src::Push(w) => {
+                    let p = w / 2;
+                    if push_pair.is_some_and(|e| e != p) || n_lits != 0 {
+                        return None;
+                    }
+                    push_pair = Some(p);
+                }
+                Src::Lit(0) if free_zero => {}
+                Src::Lit(bits) => {
+                    if push_pair.is_some() {
+                        return None;
+                    }
+                    if !lits[..n_lits].contains(&bits) {
+                        if n_lits >= 2 {
+                            return None;
+                        }
+                        lits[n_lits] = bits;
+                        n_lits += 1;
+                    }
+                }
+                Src::Reg(_) => {}
+            }
+        }
+        Some(())
+    };
+
+    if let Some(f) = fma {
+        inspect(f, true)?;
+    }
+    if let Some(a) = add {
+        inspect(a, false)?;
+    }
+
+    let wants_lane_id = fma.is_some_and(|f| f.kind == AluKind::LaneId);
+    if wants_lane_id && (push_pair.is_some() || n_lits != 0) {
+        return None;
+    }
+
+    let mut next_consts = consts.clone();
+    let (fau, lit_sels) = if wants_lane_id {
+        (FauUse::Special(1), [0u32; 2])
+    } else if let Some(pair) = push_pair {
+        (FauUse::Uniform(pair), [0u32; 2])
+    } else if n_lits == 1 && lits[0] == 0 {
+        // 0.0 / 0x0000_0000 is free via FAU zero (`0x00`, sel 4).
+        (FauUse::Zero, [4, 4])
+    } else if n_lits > 0 {
+        let b = (n_lits == 2).then_some(lits[1]);
+        let (slot, sa, sb) = next_consts.try_alloc(lits[0], b, const_limit)?;
+        (FauUse::ConstSlot(slot), [sa, sb])
+    } else {
+        (FauUse::None, [0u32; 2])
+    };
+
+    let map_inst = |inst: &AluInst, is_fma: bool| -> [ResolvedSrc; 4] {
+        let free_zero = is_fma && inst.kind.fma_zero_sel3();
+        let mut out = [ResolvedSrc::Reg(0); 4];
+        for (idx, &s) in inst.srcs().iter().enumerate() {
+            out[idx] = match s {
+                Src::Reg(r) => ResolvedSrc::Reg(r),
+                Src::Push(w) => ResolvedSrc::Sel(4 + u32::from(w & 1)),
+                Src::Lit(0) if free_zero => ResolvedSrc::Sel(3),
+                Src::Lit(bits) => {
+                    if bits == lits[0] {
+                        ResolvedSrc::Sel(lit_sels[0])
+                    } else {
+                        ResolvedSrc::Sel(lit_sels[1])
+                    }
+                }
+            };
+        }
+        out
+    };
+
+    Some((
+        fau,
+        next_consts,
+        fma.map(|f| map_inst(f, true)),
+        add.map(|a| map_inst(a, false)),
+    ))
+}
+
+/// Apply cross-tuple `T0`/`T1` passthrough substitution for registers produced
+/// by the immediately preceding tuple in the same clause.
+fn apply_prev_passthrough(
+    srcs: &mut [ResolvedSrc],
+    prev_logical: [Option<u8>; 2],
+    forbid_reg: Option<u8>,
+) -> bool {
+    for s in srcs.iter_mut() {
+        if let ResolvedSrc::Reg(r) = *s {
+            // Check ADD (T1 = 7) first, then FMA (T0 = 6).
+            if prev_logical[1] == Some(r) {
+                if forbid_reg == Some(r) {
+                    return false;
+                }
+                *s = ResolvedSrc::Sel(7);
+            } else if prev_logical[0] == Some(r) {
+                if forbid_reg == Some(r) {
+                    return false;
+                }
+                *s = ResolvedSrc::Sel(6);
+            }
+        }
+    }
+    true
+}
+
+/// Check and encode the 35-bit register block + 23-bit FMA + 20-bit ADD into a
+/// 78-bit Bifrost v7 tuple. Returns `None` if read/write port constraints cannot
+/// be satisfied.
+fn pack_tuple_bits(
+    tuple: &ScheduledTuple,
+    prev_phys: [Option<u8>; 2],
+    first: bool,
+    fau_byte: u8,
+) -> Option<u128> {
+    // Last-tuple writes (encoded in `first == true`) cannot write both FMA and ADD.
+    if first && prev_phys[0].is_some() && prev_phys[1].is_some() {
+        return None;
+    }
+
+    // Collect distinct register reads, partitioning into:
+    // - `must_01`: FMA src0/src1 (hardware mask 0xfb forbids port 2!)
+    // - `any_port`: FMA src2 and all ADD sources (may use port 0, 1, or 2)
+    let mut must_01 = [0u8; 3];
+    let mut n01 = 0usize;
+    let mut any_port = [0u8; 5];
+    let mut nany = 0usize;
+
+    let mut push_01 = |r: u8| -> Option<()> {
+        if !must_01[..n01].contains(&r) {
+            if n01 >= 2 {
+                return None;
+            }
+            must_01[n01] = r;
+            n01 += 1;
+        }
+        Some(())
+    };
+    let mut push_any = |r: u8| {
+        if !any_port[..nany].contains(&r) {
+            any_port[nany] = r;
+            nany += 1;
+        }
+    };
+
+    if let Some(SlotOp::Alu { srcs, nsrcs, .. }) = tuple.fma {
+        for (i, &s) in srcs[..usize::from(nsrcs)].iter().enumerate() {
+            if let ResolvedSrc::Reg(r) = s {
+                if i < 2 {
+                    push_01(r)?;
+                } else {
+                    push_any(r);
+                }
+            }
+        }
+    }
+    if let Some(add) = tuple.add {
+        let slice = match add {
+            SlotOp::Alu {
+                ref srcs, nsrcs, ..
+            } => &srcs[..usize::from(nsrcs)],
+            SlotOp::Msg(msg, ref srcs) => match msg {
+                MsgKind::Attribute(_)
+                | MsgKind::AttributeInto { .. }
+                | MsgKind::VaryingAddress(_) => &srcs[..2],
+                MsgKind::StoreVarying(_)
+                | MsgKind::StoreIdvsPosition
+                | MsgKind::Texc { .. }
+                | MsgKind::EmitDepth(_) => &srcs[..3],
+                MsgKind::Sample2D(_)
+                | MsgKind::Sample2DInto { .. }
+                | MsgKind::Sample2DF16 { .. }
+                | MsgKind::LoadUniform { .. }
+                | MsgKind::SampleDepth
+                | MsgKind::Discard { .. }
+                | MsgKind::AlphaTest
+                | MsgKind::AlphaTestF16 { .. } => &srcs[..2],
+                MsgKind::Blend(_) | MsgKind::BlendF16(_) => &srcs[..1],
+                MsgKind::BranchZ { .. } => &srcs[..1],
+                MsgKind::Jump { .. } => &srcs[..0],
+                MsgKind::Interpolate
+                | MsgKind::InterpolateClip(_)
+                | MsgKind::InterpolateFlat(_)
+                | MsgKind::InterpolateInto { .. }
+                | MsgKind::PointCoord => &srcs[..0],
+            },
+        };
+        for &s in slice {
+            if let ResolvedSrc::Reg(r) = s {
+                push_any(r);
+            }
+        }
+    }
+
+    // Build final `reads[0..nreads]` where `reads[0..min(2)]` hold all `must_01`
+    // registers, and `reads[2]` (if present) is strictly from `any_port \ must_01`.
+    let mut reads = [0u8; 3];
+    let mut nreads = 0usize;
+    for &r in &must_01[..n01] {
+        reads[nreads] = r;
+        nreads += 1;
+    }
+    for &r in &any_port[..nany] {
+        if !reads[..nreads].contains(&r) {
+            if nreads >= 3 {
+                return None;
+            }
+            reads[nreads] = r;
+            nreads += 1;
+        }
+    }
+
+    // Cannot use port 2 for reading when prev wrote BOTH FMA and ADD.
+    if nreads == 3 && prev_phys[0].is_some() && prev_phys[1].is_some() {
+        return None;
+    }
+
+    // If `!first`, `nreads == 3`, and `prev_phys` has 1 write `w`, Bifrost forbids
+    // `r2 == r3`. If `reads[2] == w`, try swapping `reads[2]` with `reads[0]` or
+    // `reads[1]` if the swapped reg isn't in `must_01`.
+    if !first && nreads == 3 {
+        let single_w = match prev_phys {
+            [Some(w), None] | [None, Some(w)] => Some(w),
+            _ => None,
+        };
+        if let Some(w) = single_w
+            && reads[2] == w
+        {
+            if !must_01[..n01].contains(&reads[0]) {
+                reads.swap(0, 2);
+            } else if !must_01[..n01].contains(&reads[1]) {
+                reads.swap(1, 2);
+            } else {
+                return None;
+            }
+        }
+    }
+
+    // Bifrost requires `slot[0] < slot[1]` when both are enabled (for the 63-x trick).
+    if nreads >= 2 && reads[1] < reads[0] {
+        reads.swap(0, 1);
+    }
+
+    // Compute 4-bit `ctrl`, `r2`, `r3` matching `bi_pack_registers` in Mesa 26.2.8.
+    let (ctrl, r2, r3): (u128, u8, u8) = match (first, nreads == 3, prev_phys) {
+        (true, false, [None, None]) => (8, 0, 0), // IDLE_1 = 16 -> ctrl=8
+        (true, true, [None, None]) => (12, reads[2], reads[2]), // R_I = 20 -> ctrl=12
+        (true, false, [Some(f), None]) => (9, f, f), // I_W_FMA = 17 -> ctrl=9
+        (true, false, [None, Some(a)]) => (13, a, a), // I_W_ADD = 21 -> ctrl=13
+        (true, true, [Some(f), None]) => (3, reads[2], f), // R_W_FMA = 3 -> ctrl=3
+        (true, true, [None, Some(a)]) => (6, reads[2], a), // R_W_ADD = 6 -> ctrl=6
+        (false, false, [None, None]) => (11, 0, 0), // IDLE = 27 -> ctrl=11
+        (false, true, [None, None]) => (4, reads[2], reads[2]), // R_I = 20 -> ctrl=4
+        (false, false, [Some(f), None]) => (1, f, f), // I_W_FMA = 17 -> ctrl=1
+        (false, false, [None, Some(a)]) => (5, a, a), // I_W_ADD = 21 -> ctrl=5
+        (false, true, [Some(f), None]) if reads[2] != f => (3, reads[2], f),
+        (false, true, [None, Some(a)]) if reads[2] != a => (6, reads[2], a),
+        (false, false, [Some(f), Some(a)]) if f != a => (15, f, a), // W_W_ADD = 15 -> ctrl=15
+        _ => return None,
+    };
+
+    // Pack ports 0/1 with the 63-x inversion for high registers (`r32..r63`).
+    let port01 = if nreads >= 2 {
+        let (mut p0, mut p1) = (reads[0], reads[1]);
+        if p0 > 31 {
+            p0 = 63 - p0;
+            p1 = 63 - p1;
+        }
+        (u128::from(p0) << 20) | (u128::from(p1) << 25) | (ctrl << 31)
+    } else if nreads == 1 {
+        let p0 = reads[0];
+        let r0 = u128::from(p0 & 31);
+        let r1 = (ctrl << 2) | u128::from(p0 >> 5);
+        (r0 << 20) | (r1 << 25)
+    } else {
+        let r1 = (ctrl << 2) | 2;
+        r1 << 25
+    };
+
+    let reg_block = u128::from(fau_byte) | (u128::from(r3) << 8) | (u128::from(r2) << 14) | port01;
+
+    let sel_of = |s: ResolvedSrc| -> u32 {
+        match s {
+            ResolvedSrc::Sel(v) => v,
+            ResolvedSrc::Reg(r) => reads[..nreads]
+                .iter()
+                .position(|&x| x == r)
+                .expect("read register must be assigned a port")
+                as u32,
+        }
+    };
+
+    // Encode 23-bit FMA slot.
+    let fma_bits: u32 = match tuple.fma {
+        None => FMA_NOP,
+        Some(SlotOp::Alu {
+            kind,
+            srcs,
+            nsrcs,
+            clamp,
+            abs,
+        }) => {
+            let s0 = if nsrcs > 0 { sel_of(srcs[0]) } else { 0 };
+            let s1 = if nsrcs > 1 { sel_of(srcs[1]) } else { 0 };
+            let s2 = if nsrcs > 2 { sel_of(srcs[2]) } else { 0 };
+            let s3 = if nsrcs > 3 { sel_of(srcs[3]) } else { 0 };
+            let cbits = u32::from(clamp) << 15;
+            let abs0 = u32::from(abs & 1);
+            let abs1 = u32::from((abs >> 1) & 1);
+            let abs2 = u32::from((abs >> 2) & 1);
+            match kind {
+                AluKind::Fma => {
+                    cbits | (abs0 << 12) | (abs1 << 19) | (abs2 << 20) | s0 | (s1 << 3) | (s2 << 6)
+                }
+                AluKind::FNma => {
+                    cbits
+                        | (abs0 << 12)
+                        | (abs1 << 19)
+                        | (abs2 << 20)
+                        | s0
+                        | (s1 << 3)
+                        | (s2 << 6)
+                        | (1 << 17)
+                }
+                AluKind::FMul => {
+                    cbits | (abs0 << 12) | (abs1 << 19) | 0x040000 | (3 << 6) | s0 | (s1 << 3)
+                }
+                AluKind::FmaV2F16 => {
+                    0x400000 | (2 << 9) | (2 << 11) | (2 << 19) | s0 | (s1 << 3) | (s2 << 6)
+                }
+                AluKind::FMulV2F16 => {
+                    0x400000
+                        | (2 << 9)
+                        | (2 << 11)
+                        | (2 << 19)
+                        | (1 << 18)
+                        | (3 << 6)
+                        | s0
+                        | (s1 << 3)
+                }
+                AluKind::FAdd => cbits | (abs0 << 12) | (abs1 << 6) | 0x2c0000 | s0 | (s1 << 3),
+                AluKind::FSub => cbits | (abs0 << 12) | (abs1 << 6) | 0x2c0100 | s0 | (s1 << 3),
+                AluKind::FAddV2F16 => 0x6c0000 | (2 << 9) | (2 << 11) | s0 | (s1 << 3),
+                AluKind::Move => 0x701968 | s0,
+                AluKind::Floor => 0x70c428 | s0,
+                AluKind::RoundEven => 0x70c028 | s0,
+                AluKind::FrexpeLog => 0x701e28 | s0,
+                AluKind::FAddLScale => 0x70f400 | s0 | (s1 << 3),
+                AluKind::IMul => 0x73c0c0 | s0 | (s1 << 3),
+                AluKind::Bitwise(bw) => match bw {
+                    Bitwise::AShr => 0x335018 | s0 | (s1 << 6),
+                    Bitwise::Shl => 0x317000 | s0 | (3 << 3) | (s1 << 6),
+                    Bitwise::Shr => 0x307000 | s0 | (3 << 3) | (s1 << 6),
+                    Bitwise::And => 0x319000 | s0 | (s1 << 3) | (3 << 6),
+                    Bitwise::Or => 0x317000 | s0 | (s1 << 3) | (3 << 6),
+                    Bitwise::Xor => 0x325000 | s0 | (s1 << 3) | (3 << 6),
+                },
+                AluKind::BitwiseEquiv => 0x327000 | s0 | (s1 << 3) | (3 << 6),
+                AluKind::ShiftBitwise { right, op } => {
+                    let base = match (right, op) {
+                        (false, ShiftBitOp::And) => 0x319000,
+                        (false, ShiftBitOp::Or) => 0x317000,
+                        (false, ShiftBitOp::Xor) => 0x325000,
+                        (true, ShiftBitOp::And) => 0x309000,
+                        (true, ShiftBitOp::Or) => 0x307000,
+                        (true, ShiftBitOp::Xor) => 0x321000,
+                    };
+                    base | s0 | (s1 << 3) | (s2 << 6)
+                }
+                AluKind::FAbs => cbits | 0x2c0000 | s0 | (3 << 3) | (1 << 8) | (1 << 12),
+                AluKind::FCompare(cmp) => {
+                    0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (3 << 9)
+                }
+                AluKind::FSelect => 0x2e1000 | s0 | (3 << 3) | (s1 << 6) | (s2 << 9),
+                AluKind::FCondSelect(cmp) => {
+                    0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (s3 << 9)
+                }
+                AluKind::ClampIndex => 0x2e7000 | s0 | (s1 << 3) | (3 << 6) | (s0 << 9),
+                AluKind::LaneId => 0x70196c,
+                _ => return None,
+            }
+        }
+        Some(SlotOp::Msg(..)) => return None,
+    };
+
+    // Encode 20-bit ADD slot.
+    let add_bits: u32 = match tuple.add {
+        None => ADD_NOP,
+        Some(SlotOp::Alu {
+            kind,
+            srcs,
+            nsrcs,
+            clamp,
+            abs,
+        }) => {
+            let s0 = if nsrcs > 0 { sel_of(srcs[0]) } else { 0 };
+            let s1 = if nsrcs > 1 { sel_of(srcs[1]) } else { 0 };
+            let cbits = u32::from(clamp) << 11;
+            let abs0 = u32::from(abs & 1);
+            let abs1 = u32::from((abs >> 1) & 1);
+            match kind {
+                AluKind::FAdd => cbits | (abs0 << 15) | (abs1 << 6) | 0x20000 | s0 | (s1 << 3),
+                AluKind::FSub => cbits | (abs0 << 15) | (abs1 << 6) | 0x20100 | s0 | (s1 << 3),
+                AluKind::FAddV2F16 => 0xa0000 | (2 << 9) | (2 << 11) | s0 | (s1 << 3),
+                AluKind::FAbs => cbits | 0x10000 | s0 | (s0 << 3) | (1 << 6) | (1 << 15),
+                AluKind::Move => 0x3d968 | s0,
+                AluKind::FMax => cbits | (abs0 << 15) | (abs1 << 6) | s0 | (s1 << 3),
+                AluKind::FMin => cbits | (abs0 << 15) | (abs1 << 6) | 0x10000 | s0 | (s1 << 3),
+                AluKind::IAdd => 0xbc600 | s0 | (s1 << 3),
+                AluKind::ISub => 0xbd600 | s0 | (s1 << 3),
+                AluKind::Floor => 0x3ec28 | s0,
+                AluKind::RoundEven => 0x3e828 | s0,
+                AluKind::Reciprocal => 0x66000 | s0,
+                AluKind::ReciprocalSqrt => 0x66100 | s0,
+                AluKind::SinTable => 0x67a80 | s0,
+                AluKind::CosTable => 0x67a88 | s0,
+                AluKind::IntegerToFloat { signed } => (if signed { 0x3cbc0 } else { 0x3cbc8 }) | s0,
+                AluKind::U8ToF32 => 0x3cb88 | s0,
+                AluKind::FloatToInt { signed, round } => {
+                    (if signed { 0x3c980 } else { 0x3c988 }) | (u32::from(round) << 4) | s0
+                }
+                AluKind::FloatToIntNearest => 0x3c980 | s0,
+                AluKind::FExp => 0x66ac0 | s0 | (s1 << 3),
+                AluKind::FrexpeLog => 0x3de28 | s0,
+                AluKind::FLogD => 0x66340 | s0,
+                AluKind::ClperOld => 0x3f0c0 | s0 | (s1 << 3),
+                _ => return None,
+            }
+        }
+        Some(SlotOp::Msg(msg, srcs)) => match msg {
+            MsgKind::Attribute(idx) | MsgKind::AttributeInto { index: idx, .. } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                0x43800 | s0 | (s1 << 3) | (u32::from(idx) << 6)
+            }
+            MsgKind::VaryingAddress(idx) => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                0xc0800 | s0 | (s1 << 3) | (u32::from(idx) << 6)
+            }
+            MsgKind::StoreVarying(n) => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                let s2 = sel_of(srcs[2]);
+                0xc9800 | s0 | (s1 << 3) | (s2 << 6) | (u32::from(n - 1) << 9)
+            }
+            MsgKind::StoreIdvsPosition => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                let s2 = sel_of(srcs[2]);
+                0xc9800 | s0 | (s1 << 3) | (s2 << 6) | (3 << 9)
+            }
+            MsgKind::Interpolate => 0x50304,
+            MsgKind::InterpolateClip(slot) => 0x50304 | (u32::from(slot) << 3),
+            MsgKind::InterpolateFlat(slot) => 0x53b03 | (u32::from(slot) << 3),
+            MsgKind::InterpolateInto { slot, flat, .. } => {
+                (if flat { 0x53b03 } else { 0x50304 }) | (u32::from(slot) << 3)
+            }
+            MsgKind::PointCoord => 0x528a4,
+            MsgKind::Sample2D(idx) => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                0x58000 | s0 | (s1 << 3) | (u32::from(idx) << 6) | (u32::from(idx) << 10)
+            }
+            MsgKind::Sample2DInto {
+                unit: idx, skip, ..
+            } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                0x58000
+                    | s0
+                    | (s1 << 3)
+                    | (u32::from(idx) << 6)
+                    | (u32::from(skip) << 9)
+                    | (u32::from(idx) << 10)
+            }
+            MsgKind::Texc { .. } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                let s2 = sel_of(srcs[2]);
+                0xd7000 | s0 | (s1 << 3) | (s2 << 6)
+            }
+            MsgKind::LoadUniform { quad, .. } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                (if quad { 0x61040 } else { 0x60c40 }) | s0 | (s1 << 3)
+            }
+            MsgKind::Sample2DF16 { unit, skip, .. } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                0xd8000
+                    | s0
+                    | (s1 << 3)
+                    | (u32::from(unit) << 6)
+                    | (u32::from(skip) << 9)
+                    | (u32::from(unit) << 10)
+            }
+            MsgKind::SampleDepth => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                0x5a040 | s0 | (s1 << 3)
+            }
+            MsgKind::Discard { cmp, .. } => {
+                let s0 = sel_of(srcs[0]);
+                let s1 = sel_of(srcs[1]);
+                let compare = match cmp {
+                    DiscardComparison::Equal => 0,
+                    DiscardComparison::NotEqual => 1,
+                    DiscardComparison::Less => 2,
+                    DiscardComparison::LessEqual => 3,
+                };
+                0xc8c00 | (compare << 6) | s0 | (s1 << 3)
+            }
+            MsgKind::AlphaTest => {
+                let s0 = sel_of(srcs[0]); // r60 coverage
+                let s1 = sel_of(srcs[1]); // r3 alpha (or T0/T1)
+                0xc8f40 | s0 | (s1 << 3)
+            }
+            MsgKind::AlphaTestF16 { hi, .. } => {
+                let s0 = sel_of(srcs[0]); // r60 coverage
+                let s1 = sel_of(srcs[1]); // FP16 reg (or T0/T1)
+                let widen = if hi { 3u32 } else { 2u32 };
+                0xc8f00 | (widen << 6) | s0 | (s1 << 3)
+            }
+            MsgKind::EmitDepth(_) => {
+                let s0 = sel_of(srcs[0]); // depth (f32)
+                let s1 = sel_of(srcs[1]); // unused stencil slot (z-only)
+                let s2 = sel_of(srcs[2]); // r60 coverage
+                0xd7c00 | s0 | (s1 << 3) | (s2 << 6)
+            }
+            MsgKind::Blend(_) | MsgKind::BlendF16(_) => {
+                let s0 = sel_of(srcs[0]); // r60 coverage
+                0xca960 | s0
+            }
+            MsgKind::BranchZ { invert, .. } => {
+                let s0 = sel_of(srcs[0]);
+                (if invert { 0x6f800 } else { 0x6f808 }) | s0 | (5 << 6)
+            }
+            MsgKind::Jump { .. } => 0x6fe34 | (5 << 6),
+        },
+    };
+
+    Some(reg_block | (u128::from(fma_bits) << 35) | (u128::from(add_bits) << 58))
+}
+
+// ---------------------------------------------------------------------------
+// Bifrost v7 Exact 1..=8-Tuple Format Packer (`bifrost.h` / `bi_pack.c`)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Sub {
+    Lit(u8),
+    Upper(usize),
+    Upper23,
+    Upper56,
+    Tuple(usize),
+    Header,
+    Const,
+    M,
+    Z,
+    Res,
+}
+
+#[derive(Clone, Copy)]
+struct FormatDesc {
+    format: u8,
+    t1: Sub,
+    t2: Sub,
+    t3: Sub,
+    s0_s3: Sub,
+    s4: Sub,
+    s5_s6: Sub,
+    s7: Sub,
+}
+
+const FORMATS: [FormatDesc; 14] = {
+    use Sub::*;
+    [
+        FormatDesc {
+            format: 0,
+            t1: Lit(0),
+            t2: Lit(5),
+            t3: Upper(0),
+            s0_s3: Tuple(0),
+            s4: Tuple(0),
+            s5_s6: Header,
+            s7: Header,
+        },
+        FormatDesc {
+            format: 0,
+            t1: Z,
+            t2: Lit(1),
+            t3: Upper(0),
+            s0_s3: Tuple(0),
+            s4: Tuple(0),
+            s5_s6: Header,
+            s7: Header,
+        },
+        FormatDesc {
+            format: 1,
+            t1: Z,
+            t2: Lit(0),
+            t3: Lit(3),
+            s0_s3: Tuple(1),
+            s4: Tuple(1),
+            s5_s6: Res,
+            s7: Upper(1),
+        },
+        FormatDesc {
+            format: 2,
+            t1: Lit(0),
+            t2: Lit(4),
+            t3: Upper(1),
+            s0_s3: Tuple(1),
+            s4: Tuple(1),
+            s5_s6: Tuple(2),
+            s7: Tuple(2),
+        },
+        FormatDesc {
+            format: 3,
+            t1: Z,
+            t2: Lit(0),
+            t3: Lit(4),
+            s0_s3: Const,
+            s4: M,
+            s5_s6: Tuple(2),
+            s7: Upper(2),
+        },
+        FormatDesc {
+            format: 4,
+            t1: Lit(0),
+            t2: Lit(0),
+            t3: Lit(1),
+            s0_s3: Tuple(3),
+            s4: Tuple(3),
+            s5_s6: Tuple(2),
+            s7: Upper23,
+        },
+        FormatDesc {
+            format: 4,
+            t1: Z,
+            t2: Lit(0),
+            t3: Lit(5),
+            s0_s3: Tuple(3),
+            s4: Tuple(3),
+            s5_s6: Tuple(2),
+            s7: Upper23,
+        },
+        FormatDesc {
+            format: 5,
+            t1: Lit(2),
+            t2: Upper(3),
+            t3: Upper(2),
+            s0_s3: Tuple(3),
+            s4: Tuple(3),
+            s5_s6: Tuple(2),
+            s7: Const,
+        },
+        FormatDesc {
+            format: 6,
+            t1: Z,
+            t2: Lit(2),
+            t3: Upper(4),
+            s0_s3: Tuple(4),
+            s4: Tuple(4),
+            s5_s6: Const,
+            s7: Const,
+        },
+        FormatDesc {
+            format: 7,
+            t1: Lit(1),
+            t2: Lit(4),
+            t3: Upper(4),
+            s0_s3: Tuple(4),
+            s4: Tuple(4),
+            s5_s6: Tuple(5),
+            s7: Tuple(5),
+        },
+        FormatDesc {
+            format: 8,
+            t1: Z,
+            t2: Lit(0),
+            t3: Lit(6),
+            s0_s3: Const,
+            s4: M,
+            s5_s6: Tuple(5),
+            s7: Upper(5),
+        },
+        FormatDesc {
+            format: 9,
+            t1: Z,
+            t2: Lit(0),
+            t3: Lit(7),
+            s0_s3: Tuple(6),
+            s4: Tuple(6),
+            s5_s6: Tuple(5),
+            s7: Upper56,
+        },
+        FormatDesc {
+            format: 10,
+            t1: Lit(3),
+            t2: Upper(6),
+            t3: Upper(5),
+            s0_s3: Tuple(6),
+            s4: Tuple(6),
+            s5_s6: Tuple(5),
+            s7: Const,
+        },
+        FormatDesc {
+            format: 11,
+            t1: Z,
+            t2: Lit(3),
+            t3: Upper(7),
+            s0_s3: Tuple(7),
+            s4: Tuple(7),
+            s5_s6: Const,
+            s7: Const,
+        },
+    ]
+};
+
+const FORMAT_INDICES: [&[usize]; 8] = [
+    &[1],
+    &[0, 2],
+    &[0, 3, 4],
+    &[0, 3, 6],
+    &[0, 3, 7, 8],
+    &[0, 3, 5, 9, 10],
+    &[0, 3, 5, 9, 11],
+    &[0, 3, 5, 9, 12, 13],
+];
+
+const CONST_POS: [[u8; 3]; 8] = [
+    [0, 0, 0],
+    [1, 0, 0],
+    [3, 0, 0],
+    [2, 5, 0],
+    [4, 8, 0],
+    [7, 11, 14],
+    [6, 10, 13],
+    [9, 12, 0],
+];
+
+fn emit_clause_bytes(
+    tuples: &[u128],
+    header: u64,
+    consts: &[u64; 6],
+    const_count: usize,
+    out: &mut Vec<u8>,
+) {
+    let n = tuples.len();
+    debug_assert!((1..=8).contains(&n));
+    let packed_ec0 = ec0_packed(n);
+    let effective_consts = if packed_ec0 {
+        const_count.max(1)
+    } else {
+        const_count
+    };
+    let extra_consts = effective_consts - usize::from(packed_ec0);
+    let const_quads = extra_consts.div_ceil(2);
+    let z = const_quads == 0;
+    let ec0 = consts[0] >> 4;
+
+    let upper = |idx: usize| -> u128 { (tuples[idx] >> 75) & 7 };
+    let tag_lu = |sub: Sub| -> u128 {
+        match sub {
+            Sub::Lit(v) => u128::from(v),
+            Sub::Upper(i) => upper(i),
+            _ => unreachable!(),
+        }
+    };
+    let sub15 = |sub: Sub, fmt: u8, tuple_word: u32| -> u128 {
+        match sub {
+            Sub::Header => u128::from((header >> 30) & 0x7fff),
+            Sub::M => 0,
+            Sub::Const => {
+                if fmt == 5 || fmt == 10 {
+                    u128::from(ec0 & 0x7fff)
+                } else {
+                    u128::from((ec0 >> 45) & 0x7fff)
+                }
+            }
+            Sub::Upper23 => (upper(2) << 12) | (upper(3) << 9),
+            Sub::Upper56 => (upper(5) << 12) | (upper(6) << 9),
+            Sub::Upper(i) => upper(i) << 12,
+            Sub::Tuple(i) => (tuples[i] >> (tuple_word * 15)) & 0x7fff,
+            _ => unreachable!(),
+        }
+    };
+
+    for &fidx in FORMAT_INDICES[n - 1] {
+        let f = FORMATS[fidx];
+        let t1 = match f.t1 {
+            Sub::Z => u128::from(z),
+            Sub::Lit(v) => u128::from(v),
+            _ => unreachable!(),
+        };
+        let sync = tag_lu(f.t3) | (tag_lu(f.t2) << 3) | (t1 << 6);
+        let s0_s3: u128 = match f.s0_s3 {
+            Sub::Const => u128::from(ec0 & ((1u64 << 60) - 1)),
+            Sub::Tuple(i) => tuples[i] & ((1u128 << 60) - 1),
+            _ => unreachable!(),
+        };
+        let s4 = sub15(f.s4, f.format, 4);
+        let s5_s6: u128 = match f.s5_s6 {
+            Sub::Header => u128::from(header & 0x3fff_ffff),
+            Sub::Res => 0,
+            Sub::Const => u128::from((ec0 >> 15) & 0x3fff_ffff),
+            Sub::Tuple(i) => {
+                let shift = if f.format == 2 || f.format == 7 {
+                    0
+                } else {
+                    45
+                };
+                (tuples[i] >> shift) & 0x3fff_ffff
+            }
+            _ => unreachable!(),
+        };
+        let s7 = sub15(f.s7, f.format, 2);
+
+        let word = sync | (s0_s3 << 8) | (s4 << 68) | (s5_s6 << 83) | (s7 << 113);
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+
+    for (q, &cpos) in CONST_POS[n - 1].iter().enumerate().take(const_quads) {
+        let base = (q << 1) + usize::from(packed_ec0);
+        let more = q + 1 < const_quads;
+        let tag: u128 = if more { 0b0011 } else { 0b0111 };
+        let pos = u128::from(cpos);
+        let imm1 = u128::from(consts[base] >> 4);
+        let imm2 = u128::from(consts[base + 1] >> 4);
+        let quad = pos | (tag << 4) | (imm1 << 8) | (imm2 << 68);
+        out.extend_from_slice(&quad.to_le_bytes());
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dependency-DAG Block Scheduler
+// ---------------------------------------------------------------------------
+
+struct Clause {
+    labels: Vec<u16>,
+    tuples: Vec<ScheduledTuple>,
+    consts: ConstPool,
+    msg: Option<MsgKind>,
+    /// Work registers (`r0..r15`, `r48..r60`) read synchronously by any tuple in this clause.
+    sync_reads: u64,
+    /// Work registers (`r0..r15`, `r48..r60`) written synchronously by any tuple in this clause.
+    sync_writes: u64,
+}
+
+impl Clause {
+    fn new() -> Self {
+        Self {
+            labels: Vec::new(),
+            tuples: Vec::with_capacity(8),
+            consts: ConstPool::default(),
+            msg: None,
+            sync_reads: 0,
+            sync_writes: 0,
+        }
+    }
+}
+
+fn clause_quadwords(n_tuples: usize, const_count: usize) -> usize {
+    let instr_quads = n_tuples
+        - if n_tuples >= 7 {
+            2
+        } else if n_tuples >= 4 {
+            1
+        } else {
+            0
+        };
+    let packed_ec0 = ec0_packed(n_tuples);
+    let eff = if packed_ec0 {
+        const_count.max(1)
+    } else {
+        const_count
+    };
+    let const_quads = (eff - usize::from(packed_ec0)).div_ceil(2);
+    instr_quads + const_quads
+}
+
+fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<ScheduledTuple> {
+    let (mut srcs, fau) = match msg {
+        MsgKind::Attribute(_) | MsgKind::AttributeInto { .. } | MsgKind::VaryingAddress(_) => (
+            [
+                ResolvedSrc::Reg(61),
+                ResolvedSrc::Reg(62),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::StoreVarying(_) => (
+            [
+                ResolvedSrc::Reg(4),
+                ResolvedSrc::Reg(5),
+                ResolvedSrc::Reg(6),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::StoreIdvsPosition => (
+            [
+                ResolvedSrc::Reg(58),
+                ResolvedSrc::Reg(59),
+                ResolvedSrc::Reg(4),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::Interpolate
+        | MsgKind::InterpolateClip(_)
+        | MsgKind::InterpolateFlat(_)
+        | MsgKind::InterpolateInto { .. }
+        | MsgKind::PointCoord => ([ResolvedSrc::Reg(0); 3], FauUse::Special(0)),
+        MsgKind::Sample2D(_) | MsgKind::SampleDepth => (
+            [
+                ResolvedSrc::Reg(8),
+                ResolvedSrc::Reg(9),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::Discard { left, right, .. } => (
+            [
+                ResolvedSrc::Reg(left),
+                ResolvedSrc::Reg(right),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::Sample2DInto { uv, .. } | MsgKind::Sample2DF16 { uv, .. } => (
+            [
+                ResolvedSrc::Reg(uv[0]),
+                ResolvedSrc::Reg(uv[1]),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::Texc { uv, desc_reg, .. } => (
+            [
+                ResolvedSrc::Reg(uv[0]),
+                ResolvedSrc::Reg(uv[1]),
+                ResolvedSrc::Reg(desc_reg),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::LoadUniform {
+            addr_lo, hi_word, ..
+        } => (
+            [
+                ResolvedSrc::Reg(addr_lo),
+                ResolvedSrc::Sel(4 + u32::from(hi_word & 1)),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::Uniform(hi_word / 2),
+        ),
+        MsgKind::AlphaTest => (
+            [
+                ResolvedSrc::Reg(60),
+                ResolvedSrc::Reg(3),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::Special(5),
+        ),
+        MsgKind::AlphaTestF16 { src, .. } => (
+            [
+                ResolvedSrc::Reg(60),
+                ResolvedSrc::Reg(src),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::Special(5),
+        ),
+        MsgKind::EmitDepth(z) => (
+            [
+                ResolvedSrc::Reg(z),
+                ResolvedSrc::Reg(z),
+                ResolvedSrc::Reg(60),
+            ],
+            FauUse::None,
+        ),
+        MsgKind::Blend(slot) | MsgKind::BlendF16(slot) => (
+            [
+                ResolvedSrc::Reg(60),
+                ResolvedSrc::Reg(0),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::Special(8 + slot),
+        ),
+        MsgKind::BranchZ { cond, .. } => (
+            [
+                ResolvedSrc::Reg(cond),
+                ResolvedSrc::Sel(5),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::ConstSlot(0),
+        ),
+        MsgKind::Jump { .. } => (
+            [
+                ResolvedSrc::Sel(5),
+                ResolvedSrc::Reg(0),
+                ResolvedSrc::Reg(0),
+            ],
+            FauUse::ConstSlot(0),
+        ),
+    };
+
+    let n = match msg {
+        MsgKind::Sample2D(_)
+        | MsgKind::Sample2DInto { .. }
+        | MsgKind::Sample2DF16 { .. }
+        | MsgKind::SampleDepth
+        | MsgKind::AlphaTest
+        | MsgKind::AlphaTestF16 { .. } => 2,
+        MsgKind::Texc { sr_count: 0, .. } => 3,
+        MsgKind::LoadUniform { .. } | MsgKind::BranchZ { .. } => 1,
+        _ => 0,
+    };
+    if n > 0 && !apply_prev_passthrough(&mut srcs[..n], prev_logical, Some(60)) {
+        return None;
+    }
+
+    let wr = msg.reg_write();
+    Some(ScheduledTuple {
+        fma: None,
+        add: Some(SlotOp::Msg(msg, srcs)),
+        fau,
+        logical_wr: [None, wr],
+        phys_wr: [None, wr],
+        alu_ids: [None, None],
+    })
+}
+
+fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error> {
+    let ops = &block.alu;
+    let m = ops.len();
+    if m == 0 {
+        if let Some(msg) = block.tail {
+            let mut c = Clause::new();
+            let t = build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?;
+            if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
+                c.consts.slots.push((0, Some(0)));
+            }
+            c.tuples.push(t);
+            c.msg = Some(msg);
+            c.sync_reads = msg.read_mask();
+            clauses.push(c);
+        }
+        return Ok(());
+    }
+
+    // Build exact RAW, WAR, WAW DAG on `ops[0..m]`.
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut raw_succs: Vec<Vec<usize>> = vec![Vec::new(); m];
+    let mut has_waw_succ = vec![false; m];
+    let mut in_deg = vec![0u32; m];
+
+    let mut last_write = [None::<usize>; 64];
+    let mut readers_since_write: [Vec<usize>; 64] = std::array::from_fn(|_| Vec::new());
+
+    let mut add_edge = |u: usize, v: usize, is_raw: bool| {
+        if is_raw && !raw_succs[u].contains(&v) {
+            raw_succs[u].push(v);
+        }
+        if !succs[u].contains(&v) {
+            succs[u].push(v);
+            in_deg[v] += 1;
+        }
+    };
+
+    for (i, inst) in ops.iter().enumerate() {
+        let rmask = inst.reg_mask();
+        for r in 0..64usize {
+            if rmask & (1u64 << r) != 0 {
+                if let Some(w) = last_write[r] {
+                    add_edge(w, i, true);
+                }
+                readers_since_write[r].push(i);
+            }
+        }
+        let d = usize::from(inst.dst);
+        for &rd in &readers_since_write[d] {
+            if rd != i {
+                add_edge(rd, i, false);
+            }
+        }
+        if let Some(prev_w) = last_write[d] {
+            has_waw_succ[prev_w] = true;
+            add_edge(prev_w, i, false);
+        }
+        last_write[d] = Some(i);
+        readers_since_write[d].clear();
+    }
+
+    // Backward critical-path heights (boost chains feeding `block.tail` so address
+    // computations become ready early enough to dual-issue with independent ALU ops).
+    let tail_reads = block.tail.map_or(0, MsgKind::read_mask);
+    let mut height = vec![1u32; m];
+    for i in (0..m).rev() {
+        let mut h = if tail_reads & (1u64 << ops[i].dst) != 0 && !has_waw_succ[i] {
+            2
+        } else {
+            0
+        };
+        for &v in &succs[i] {
+            h = h.max(height[v]);
+        }
+        height[i] = h + 1;
+    }
+
+    let mut ready: Vec<usize> = (0..m).filter(|&i| in_deg[i] == 0).collect();
+    let mut scheduled = vec![false; m];
+    let mut remaining = m;
+
+    let mut cur = Clause::new();
+    let mut snaps: Vec<(ConstPool, Option<[Option<u8>; 2]>)> = Vec::with_capacity(8);
+
+    // Helper: check if `u`'s register write is dead once only `sole_reader` consumes it.
+    let is_dead_beyond = |u: usize, sole_reader: Option<usize>| -> bool {
+        let d = ops[u].dst;
+        let has_other_raw = raw_succs[u].iter().any(|&v| Some(v) != sole_reader);
+        if has_other_raw {
+            return false;
+        }
+        if let Some(sr) = sole_reader
+            && ops[sr].dst == d
+        {
+            return true;
+        }
+        has_waw_succ[u] || (block.live_out & (1 << d)) == 0
+    };
+
+    let try_build_tuple = |fma_id: Option<usize>,
+                           add_id: Option<usize>,
+                           stage_t: bool,
+                           elide_fma: bool,
+                           prev_logical: [Option<u8>; 2],
+                           prev_phys: [Option<u8>; 2],
+                           first: bool,
+                           consts: &ConstPool,
+                           const_limit: usize|
+     -> Option<(ScheduledTuple, ConstPool)> {
+        let f_inst = fma_id.map(|i| &ops[i]);
+        let a_inst = add_id.map(|i| &ops[i]);
+        let (fau, next_consts, f_srcs_opt, a_srcs_opt) =
+            resolve_fau_and_srcs(f_inst, a_inst, consts, const_limit)?;
+
+        let f_op = if let (Some(fi), Some(mut fs)) = (f_inst, f_srcs_opt) {
+            if !first
+                && !apply_prev_passthrough(&mut fs[..usize::from(fi.nsrcs)], prev_logical, None)
+            {
+                return None;
+            }
+            Some(SlotOp::Alu {
+                kind: fi.kind,
+                srcs: fs,
+                nsrcs: fi.nsrcs,
+                clamp: fi.clamp,
+                abs: fi.abs,
+            })
+        } else {
+            None
+        };
+
+        let a_op = if let (Some(ai), Some(mut asrcs)) = (a_inst, a_srcs_opt) {
+            if stage_t {
+                let fdst = f_inst.unwrap().dst;
+                let mut t_hits = 0usize;
+                for s in &mut asrcs[..usize::from(ai.nsrcs)] {
+                    if *s == ResolvedSrc::Reg(fdst) {
+                        t_hits += 1;
+                        *s = ResolvedSrc::Sel(3);
+                    }
+                }
+                if t_hits != 1 {
+                    return None;
+                }
+            }
+            if !first
+                && !apply_prev_passthrough(&mut asrcs[..usize::from(ai.nsrcs)], prev_logical, None)
+            {
+                return None;
+            }
+            Some(SlotOp::Alu {
+                kind: ai.kind,
+                srcs: asrcs,
+                nsrcs: ai.nsrcs,
+                clamp: ai.clamp,
+                abs: ai.abs,
+            })
+        } else {
+            None
+        };
+
+        let f_dst = f_inst.map(|x| x.dst);
+        let a_dst = a_inst.map(|x| x.dst);
+        let phys_f = if elide_fma { None } else { f_dst };
+        if let (Some(pf), Some(pa)) = (phys_f, a_dst)
+            && pf == pa
+        {
+            return None;
+        }
+
+        let tuple = ScheduledTuple {
+            fma: f_op,
+            add: a_op,
+            fau,
+            logical_wr: [f_dst, a_dst],
+            phys_wr: [phys_f, a_dst],
+            alu_ids: [fma_id, add_id],
+        };
+        // Validate register port / write-slot encodability immediately.
+        let dummy_fau = match fau {
+            FauUse::None | FauUse::Zero => 0,
+            FauUse::Uniform(p) => 0x80 + p,
+            FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+            FauUse::Special(v) => v,
+        };
+        pack_tuple_bits(&tuple, prev_phys, first, dummy_fau)?;
+        Some((tuple, next_consts))
+    };
+
+    // Undo helper: if closing a clause with 2 physical writes on its last tuple,
+    // pop the ADD op (and if needed the FMA op too, when `add_id` was required to
+    // elide `prev`'s 2nd write) back into `ready` so the last tuple writes <= 1 reg.
+    let undo_last_add = |cur: &mut Clause,
+                         snaps: &mut Vec<(ConstPool, Option<[Option<u8>; 2]>)>,
+                         scheduled: &mut [bool],
+                         in_deg: &mut [u32],
+                         ready: &mut Vec<usize>,
+                         remaining: &mut usize| {
+        let reopen = |id: usize,
+                      scheduled: &mut [bool],
+                      in_deg: &mut [u32],
+                      ready: &mut Vec<usize>,
+                      remaining: &mut usize| {
+            scheduled[id] = false;
+            *remaining += 1;
+            for &v in &succs[id] {
+                if in_deg[v] == 0 {
+                    ready.retain(|&x| x != v);
+                }
+                in_deg[v] += 1;
+            }
+            ready.push(id);
+        };
+        while let Some(last) = cur.tuples.last().copied() {
+            if !(last.phys_wr[0].is_some() && last.phys_wr[1].is_some()) {
+                break;
+            }
+            let add_id = last.alu_ids[1].expect("2-write tuple must have ADD alu id");
+            let fma_id = last.alu_ids[0].expect("2-write tuple must have FMA alu id");
+            reopen(add_id, scheduled, in_deg, ready, remaining);
+
+            cur.tuples.pop();
+            let (base_consts, old_prev_phys) = snaps.pop().unwrap_or_default();
+            if let (Some(prev), Some(old_phys)) = (cur.tuples.last_mut(), old_prev_phys) {
+                prev.phys_wr = old_phys;
+            }
+            let prev_logical = cur.tuples.last().map_or([None, None], |t| t.logical_wr);
+            let mut ep = cur.tuples.last().map_or([None, None], |t| t.phys_wr);
+            if let Some(prev) = cur.tuples.last() {
+                for pipe in 0..2 {
+                    if ep[pipe].is_none() {
+                        continue;
+                    }
+                    let Some(prev_alu) = prev.alu_ids[pipe] else {
+                        continue;
+                    };
+                    let all_consumed_here = raw_succs[prev_alu].iter().all(|&v| v == fma_id);
+                    let overwritten_here = ops[fma_id].dst == ops[prev_alu].dst;
+                    if all_consumed_here
+                        && (overwritten_here
+                            || has_waw_succ[prev_alu]
+                            || (block.live_out & (1 << ops[prev_alu].dst)) == 0)
+                    {
+                        ep[pipe] = None;
+                    }
+                }
+            }
+            let first = cur.tuples.is_empty();
+            let limit = max_const_slots(cur.tuples.len() + 1);
+            if let Some((rebuilt, next_c)) = try_build_tuple(
+                Some(fma_id),
+                None,
+                false,
+                false,
+                prev_logical,
+                ep,
+                first,
+                &base_consts,
+                limit,
+            ) {
+                if let Some(prev) = cur.tuples.last_mut() {
+                    prev.phys_wr = ep;
+                }
+                cur.consts = next_c;
+                cur.tuples.push(rebuilt);
+                snaps.push((base_consts, old_prev_phys));
+                break;
+            }
+            // Re-open `fma_id` too and unwind one tuple (with exact restored `base_consts`).
+            reopen(fma_id, scheduled, in_deg, ready, remaining);
+            cur.consts = base_consts;
+        }
+        // Recompute sync_reads/writes for cur.
+        cur.sync_reads = 0;
+        cur.sync_writes = 0;
+        for t in &cur.tuples {
+            for id in t.alu_ids.into_iter().flatten() {
+                cur.sync_reads |= ops[id].reg_mask();
+                cur.sync_writes |= 1 << ops[id].dst;
+            }
+        }
+    };
+
+    let tail_standalone = block.tail.is_none_or(MsgKind::standalone);
+    'outer: loop {
+        while remaining > 0 {
+            let ti = cur.tuples.len();
+            if ti == 8 {
+                undo_last_add(
+                    &mut cur,
+                    &mut snaps,
+                    &mut scheduled,
+                    &mut in_deg,
+                    &mut ready,
+                    &mut remaining,
+                );
+                clauses.push(cur);
+                cur = Clause::new();
+                snaps.clear();
+                continue;
+            }
+            let first = ti == 0;
+            let prev_logical = cur.tuples.last().map_or([None, None], |t| t.logical_wr);
+            let prev_phys = cur.tuples.last().map_or([None, None], |t| t.phys_wr);
+            let const_limit = max_const_slots(ti + 1);
+
+            // Score ready candidates: prioritize T0/T1 hits, critical-path height,
+            // FMA-only ops, and ops with same-cycle T consumers.
+            let score_op = |id: usize| -> (u32, u32, u32) {
+                let inst = &ops[id];
+                let rmask = inst.reg_mask();
+                let prev_hit = u32::from(
+                    prev_logical[0].is_some_and(|r| rmask & (1 << r) != 0)
+                        || prev_logical[1].is_some_and(|r| rmask & (1 << r) != 0),
+                );
+                let fma_prio = match inst.kind.pipe() {
+                    Pipe::FmaOnly => 2,
+                    Pipe::Either => 1,
+                    Pipe::AddOnly => 0,
+                };
+                (height[id] * 4 + prev_hit * 3, fma_prio, (m - id) as u32)
+            };
+            ready.sort_by_key(|&id| std::cmp::Reverse(score_op(id)));
+
+            // Helper: if `prev` wrote a register whose ONLY remaining consumer is this
+            // tuple (via T0/T1), we can elide `prev`'s physical write right now!
+            let effective_prev_phys =
+                |fma_id: Option<usize>, add_id: Option<usize>| -> [Option<u8>; 2] {
+                    if first {
+                        return [None, None];
+                    }
+                    let prev = cur.tuples.last().unwrap();
+                    let mut ep = prev_phys;
+                    for pipe in 0..2 {
+                        if ep[pipe].is_none() {
+                            continue;
+                        }
+                        let Some(prev_alu) = prev.alu_ids[pipe] else {
+                            continue;
+                        };
+                        // Dead if every RAW successor of `prev_alu` is in `{fma_id, add_id}`
+                        // and `prev_alu.dst` is overwritten later (or not live-out).
+                        let all_consumed_here = raw_succs[prev_alu]
+                            .iter()
+                            .all(|&v| Some(v) == fma_id || Some(v) == add_id);
+                        let overwritten_here = [fma_id, add_id]
+                            .into_iter()
+                            .flatten()
+                            .any(|id| ops[id].dst == ops[prev_alu].dst);
+                        if all_consumed_here
+                            && (overwritten_here
+                                || has_waw_succ[prev_alu]
+                                || (block.live_out & (1 << ops[prev_alu].dst)) == 0)
+                        {
+                            ep[pipe] = None;
+                        }
+                    }
+                    ep
+                };
+
+            // Try building the best valid tuple for slot `ti`.
+            let mut chosen: Option<(ScheduledTuple, ConstPool, [Option<u8>; 2])> = None;
+            let mut chosen_height: u32 = 0;
+
+            // First try picking an FMA-capable primary from `ready`, then pairing an ADD op.
+            for &fma_id in &ready {
+                if !ops[fma_id].kind.can_fma() {
+                    continue;
+                }
+                let mut best_pair: Option<(ScheduledTuple, ConstPool, [Option<u8>; 2])> = None;
+
+                // 1. Try same-cycle `T` forwarding into an ADD consumer!
+                let mut defer_for_stage_t = false;
+                for &cand in &raw_succs[fma_id] {
+                    if scheduled[cand]
+                        || in_deg[cand] != 1
+                        || !succs[fma_id].contains(&cand)
+                        || !ops[cand].kind.allows_stage_t()
+                    {
+                        continue;
+                    }
+                    let elide_fma = is_dead_beyond(fma_id, Some(cand));
+                    let ep = effective_prev_phys(Some(fma_id), Some(cand));
+                    // On tuple 7 (or when finishing the block without a tail), disallow 2 physical writes.
+                    let is_last_possible = ti == 7 || (remaining == 2 && tail_standalone);
+                    if is_last_possible && !elide_fma {
+                        // Close the clause at 7 tuples if `fma_id + cand` would otherwise
+                        // split a same-cycle T pair across a clause boundary!
+                        if ti == 7 && cand != fma_id {
+                            defer_for_stage_t = true;
+                        }
+                        continue;
+                    }
+                    if let Some((t, nc)) = try_build_tuple(
+                        Some(fma_id),
+                        Some(cand),
+                        true,
+                        elide_fma,
+                        prev_logical,
+                        ep,
+                        first,
+                        &cur.consts,
+                        const_limit,
+                    ) {
+                        best_pair = Some((t, nc, ep));
+                        break;
+                    }
+                }
+                if defer_for_stage_t && best_pair.is_none() {
+                    continue;
+                }
+
+                // 2. Otherwise try pairing an independent ready ADD op (`AddOnly` preferred).
+                if best_pair.is_none() && !(ti == 7 || (remaining == 2 && tail_standalone)) {
+                    let mut add_cands: Vec<usize> = ready
+                        .iter()
+                        .copied()
+                        .filter(|&id| id != fma_id && ops[id].kind.can_add())
+                        .collect();
+                    add_cands.sort_by_key(|&id| {
+                        let add_only = u32::from(ops[id].kind.pipe() == Pipe::AddOnly);
+                        std::cmp::Reverse((add_only, height[id]))
+                    });
+                    for add_id in add_cands {
+                        let ep = effective_prev_phys(Some(fma_id), Some(add_id));
+                        if let Some((t, nc)) = try_build_tuple(
+                            Some(fma_id),
+                            Some(add_id),
+                            false,
+                            false,
+                            prev_logical,
+                            ep,
+                            first,
+                            &cur.consts,
+                            const_limit,
+                        ) {
+                            best_pair = Some((t, nc, ep));
+                            break;
+                        }
+                    }
+                }
+
+                // 3. Fallback: FMA-only tuple.
+                if best_pair.is_none() {
+                    let ep = effective_prev_phys(Some(fma_id), None);
+                    if let Some((t, nc)) = try_build_tuple(
+                        Some(fma_id),
+                        None,
+                        false,
+                        false,
+                        prev_logical,
+                        ep,
+                        first,
+                        &cur.consts,
+                        const_limit,
+                    ) {
+                        best_pair = Some((t, nc, ep));
+                    }
+                }
+
+                if let Some(bp) = best_pair {
+                    if bp.0.add.is_some() {
+                        chosen = Some(bp);
+                        break;
+                    }
+                    if chosen.is_none() {
+                        chosen_height = height[fma_id];
+                        chosen = Some(bp);
+                        if ti == 7 || (remaining == 2 && tail_standalone) {
+                            break;
+                        }
+                    }
+                }
+                if chosen.is_some() && height[fma_id] + 2 < chosen_height {
+                    break;
+                }
+            }
+
+            // If no FMA-capable op fit (or only ADD-only ops are ready), pick an ADD-only op.
+            if chosen.is_none() {
+                for &add_id in &ready {
+                    if !ops[add_id].kind.can_add() {
+                        continue;
+                    }
+                    let ep = effective_prev_phys(None, Some(add_id));
+                    if let Some((t, nc)) = try_build_tuple(
+                        None,
+                        Some(add_id),
+                        false,
+                        false,
+                        prev_logical,
+                        ep,
+                        first,
+                        &cur.consts,
+                        const_limit,
+                    ) {
+                        chosen = Some((t, nc, ep));
+                        break;
+                    }
+                }
+            }
+
+            if let Some((tuple, next_consts, ep)) = chosen {
+                snaps.push((cur.consts.clone(), cur.tuples.last().map(|t| t.phys_wr)));
+                if let Some(prev) = cur.tuples.last_mut() {
+                    prev.phys_wr = ep;
+                }
+                for id in tuple.alu_ids.into_iter().flatten() {
+                    scheduled[id] = true;
+                    remaining -= 1;
+                    ready.retain(|&x| x != id);
+                    cur.sync_reads |= ops[id].reg_mask();
+                    cur.sync_writes |= 1 << ops[id].dst;
+                }
+                for id in tuple.alu_ids.into_iter().flatten() {
+                    for &v in &succs[id] {
+                        in_deg[v] -= 1;
+                        if !scheduled[v] && in_deg[v] == 0 {
+                            ready.push(v);
+                        }
+                    }
+                }
+                cur.consts = next_consts;
+                cur.tuples.push(tuple);
+            } else {
+                // Current clause is full (e.g. constant pool or port constraints); close it.
+                if cur.tuples.is_empty() {
+                    return Err(Error::InvalidJob);
+                }
+                undo_last_add(
+                    &mut cur,
+                    &mut snaps,
+                    &mut scheduled,
+                    &mut in_deg,
+                    &mut ready,
+                    &mut remaining,
+                );
+                clauses.push(cur);
+                cur = Clause::new();
+                snaps.clear();
+            }
+        }
+
+        // All ALU ops in the block are scheduled. Attach or emit the tail message.
+        if let Some(msg) = block.tail {
+            let mut attached = false;
+            let is_branch = matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. });
+            // Try co-issuing `msg` in the ADD slot of a trailing FMA-only tuple
+            // when `msg` has no synchronous register write or hazard with it.
+            if !msg.standalone()
+                && !is_branch
+                && msg.reg_write().is_none()
+                && let Some(&last) = cur.tuples.last()
+                && last.fma.is_some()
+                && last.add.is_none()
+                && last.alu_ids[1].is_none()
+                && let Some(fid) = last.alu_ids[0]
+            {
+                let f_dst_mask = 1u64 << ops[fid].dst;
+                let f_rd_mask = ops[fid].reg_mask();
+                let no_hazard = f_dst_mask
+                    & (msg.read_mask() | msg.async_read_mask() | msg.async_write_mask())
+                    == 0
+                    && f_rd_mask & msg.async_write_mask() == 0;
+                if no_hazard {
+                    let n = cur.tuples.len();
+                    let first_if_popped = n == 1;
+                    let pp_logical = if n >= 2 {
+                        cur.tuples[n - 2].logical_wr
+                    } else {
+                        [None, None]
+                    };
+                    let pp_phys = if n >= 2 {
+                        cur.tuples[n - 2].phys_wr
+                    } else {
+                        [None, None]
+                    };
+                    if let Some(mt) = build_msg_tuple(msg, pp_logical) {
+                        let merged_fau = if last.fau == FauUse::None || last.fau == mt.fau {
+                            Some(mt.fau)
+                        } else if mt.fau == FauUse::None {
+                            Some(last.fau)
+                        } else {
+                            None
+                        };
+                        if let Some(fau) = merged_fau {
+                            let merged = ScheduledTuple {
+                                fma: last.fma,
+                                add: mt.add,
+                                fau,
+                                logical_wr: [last.logical_wr[0], None],
+                                phys_wr: [last.phys_wr[0], None],
+                                alu_ids: [Some(fid), None],
+                            };
+                            let fau_of = |f: FauUse| match f {
+                                FauUse::None | FauUse::Zero => 0,
+                                FauUse::Uniform(p) => 0x80 + p,
+                                FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+                                FauUse::Special(v) => v,
+                            };
+                            let fau_b = fau_of(fau);
+                            let ok = if first_if_popped {
+                                pack_tuple_bits(&merged, merged.phys_wr, true, fau_b).is_some()
+                            } else {
+                                let t0 = &cur.tuples[0];
+                                pack_tuple_bits(&merged, pp_phys, false, fau_b).is_some()
+                                    && pack_tuple_bits(t0, merged.phys_wr, true, fau_of(t0.fau))
+                                        .is_some()
+                            };
+                            if ok {
+                                cur.tuples[n - 1] = merged;
+                                cur.msg = Some(msg);
+                                cur.sync_reads |= msg.read_mask();
+                                attached = true;
+                            }
+                        }
+                    }
+                }
+            }
+            // Clause 0 ATEST propagates wait(6) through RSD Renderer Properties (`wait_6`).
+            let can_attach = !attached
+                && (!msg.standalone() || (is_branch && !cur.tuples.is_empty()))
+                && cur.tuples.len() < 8;
+            if can_attach {
+                let first = cur.tuples.is_empty();
+                let next_n = cur.tuples.len() + 1;
+                let prev_logical = cur.tuples.last().map_or([None, None], |t| t.logical_wr);
+                let prev_phys = cur.tuples.last().map_or([None, None], |t| t.phys_wr);
+                let limit = max_const_slots(next_n);
+                let branch_slot = if is_branch {
+                    let start = usize::from(ec0_packed(next_n));
+                    let bs = start
+                        + cur
+                            .consts
+                            .slots
+                            .len()
+                            .saturating_sub(start)
+                            .next_multiple_of(2);
+                    (bs < limit && bs + 1 < 6).then_some(bs)
+                } else {
+                    None
+                };
+                let consts_ok = if is_branch {
+                    branch_slot.is_some()
+                } else {
+                    cur.consts.slots.len() <= limit
+                };
+                if consts_ok && let Some(msg_tuple) = build_msg_tuple(msg, prev_logical) {
+                    let fau_b = if let Some(bs) = branch_slot {
+                        CONST_FAU_BASE[bs]
+                    } else {
+                        match msg_tuple.fau {
+                            FauUse::Special(v) => v,
+                            FauUse::Uniform(p) => 0x80 + p,
+                            _ => 0,
+                        }
+                    };
+                    // Also verify tuple 0 can encode `msg_tuple.phys_wr`!
+                    let t0_ok = if first {
+                        pack_tuple_bits(&msg_tuple, msg_tuple.phys_wr, true, fau_b).is_some()
+                    } else {
+                        let t0 = &cur.tuples[0];
+                        let t0_fau = match t0.fau {
+                            FauUse::None | FauUse::Zero => 0,
+                            FauUse::Uniform(p) => 0x80 + p,
+                            FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+                            FauUse::Special(v) => v,
+                        };
+                        pack_tuple_bits(&msg_tuple, prev_phys, false, fau_b).is_some()
+                            && pack_tuple_bits(t0, msg_tuple.phys_wr, true, t0_fau).is_some()
+                    };
+                    if t0_ok {
+                        if let Some(bs) = branch_slot {
+                            while cur.consts.slots.len() <= bs {
+                                cur.consts.slots.push((0, Some(0)));
+                            }
+                        }
+                        cur.tuples.push(msg_tuple);
+                        cur.msg = Some(msg);
+                        cur.sync_reads |= msg.read_mask();
+                        attached = true;
+                    }
+                }
+            }
+            if !attached {
+                if !cur.tuples.is_empty() {
+                    undo_last_add(
+                        &mut cur,
+                        &mut snaps,
+                        &mut scheduled,
+                        &mut in_deg,
+                        &mut ready,
+                        &mut remaining,
+                    );
+                    clauses.push(cur);
+                    cur = Clause::new();
+                    snaps.clear();
+                    if remaining > 0 {
+                        continue 'outer;
+                    }
+                }
+                let mut mc = Clause::new();
+                let mt = build_msg_tuple(msg, [None, None]).ok_or(Error::InvalidJob)?;
+                if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
+                    mc.consts.slots.push((0, Some(0)));
+                }
+                mc.tuples.push(mt);
+                mc.msg = Some(msg);
+                mc.sync_reads = msg.read_mask();
+                clauses.push(mc);
+                break 'outer;
+            }
+        }
+
+        if !cur.tuples.is_empty() {
+            if block.tail.is_none() {
+                undo_last_add(
+                    &mut cur,
+                    &mut snaps,
+                    &mut scheduled,
+                    &mut in_deg,
+                    &mut ready,
+                    &mut remaining,
+                );
+            }
+            clauses.push(cur);
+            cur = Clause::new();
+            snaps.clear();
+            if remaining > 0 {
+                continue 'outer;
+            }
+        }
+        break 'outer;
+    }
+    debug_assert_eq!(remaining, 0);
+    Ok(())
+}
+
+/// `BLEND` (when backed by a blend shader) may clobber `r0..r15` and link reg `r48`,
+/// while higher work registers (`r16..r47`, `r49..r59`) survive across MRT exports.
+const BLEND_CLOBBER_MASK: u64 = ((1u64 << 16) - 1) | (1u64 << 48);
+
+fn compute_liveness(blocks: &mut [Block], has_cfg: bool) -> Result<(), Error> {
+    if !has_cfg {
+        let mut live_in_next = 0u64;
+        for b in blocks.iter_mut().rev() {
+            let mut live = live_in_next;
+            if let Some(msg) = b.tail {
+                if matches!(msg, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
+                    live &= !BLEND_CLOBBER_MASK;
+                }
+                live &= !msg.async_write_mask();
+                live |= msg.read_mask();
+            }
+            b.live_out = live;
+            for inst in b.alu.iter().rev() {
+                live = (live & !(1 << inst.dst)) | inst.reg_mask();
+            }
+            live_in_next = live;
+        }
+    } else {
+        let mut label_to_block = std::collections::HashMap::<u16, usize>::new();
+        for (bi, b) in blocks.iter().enumerate() {
+            for &lbl in &b.labels {
+                label_to_block.insert(lbl, bi);
+            }
+        }
+        let nb = blocks.len();
+        let mut live_in = vec![0u64; nb];
+        let mut live_out = vec![0u64; nb];
+        loop {
+            let mut changed = false;
+            for bi in (0..nb).rev() {
+                let mut out_mask = 0u64;
+                match blocks[bi].tail {
+                    Some(MsgKind::Jump { target }) => {
+                        let &t = label_to_block.get(&target).ok_or(Error::InvalidJob)?;
+                        out_mask |= live_in[t];
+                    }
+                    Some(MsgKind::BranchZ { target, .. }) => {
+                        if bi + 1 < nb {
+                            out_mask |= live_in[bi + 1];
+                        }
+                        let &t = label_to_block.get(&target).ok_or(Error::InvalidJob)?;
+                        out_mask |= live_in[t];
+                    }
+                    Some(MsgKind::Blend(_) | MsgKind::BlendF16(_)) => {
+                        if bi + 1 < nb {
+                            out_mask |= live_in[bi + 1] & !BLEND_CLOBBER_MASK;
+                        }
+                    }
+                    _ => {
+                        if bi + 1 < nb {
+                            out_mask |= live_in[bi + 1];
+                        }
+                    }
+                }
+                let mut live = out_mask;
+                if let Some(msg) = blocks[bi].tail {
+                    live &= !msg.async_write_mask();
+                    live |= msg.read_mask();
+                }
+                if live_out[bi] != live {
+                    live_out[bi] = live;
+                    changed = true;
+                }
+                for inst in blocks[bi].alu.iter().rev() {
+                    live = (live & !(1 << inst.dst)) | inst.reg_mask();
+                }
+                if live_in[bi] != live {
+                    live_in[bi] = live;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        for (bi, b) in blocks.iter_mut().enumerate() {
+            b.live_out = live_out[bi];
+        }
+    }
+    Ok(())
+}
+
+/// Rename strictly block-local dead temporary definitions that suffer from WAR/WAW
+/// anti-dependencies against earlier instructions in the same block, choosing an
+/// idle narrow register (`r0..15`, `r48..59`) outside `pending_async_w` with an
+/// earlier last-touch index so the list scheduler can dual-issue independent chains.
+fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
+    let m = b.alu.len();
+    if m < 2 {
+        return;
+    }
+    let narrow_pool: u64 = ((1u64 << 16) - 1) | (((1u64 << 12) - 1) << 48);
+    let tail_reads = b.tail.map_or(0, MsgKind::read_mask);
+    let tail_async_w = b.tail.map_or(0, MsgKind::async_write_mask);
+    let forbidden_global = pending_async_w | tail_async_w;
+
+    let mut live_after = vec![0u64; m];
+    let compute_la = |alu: &[AluInst], live_out: u64, out: &mut [u64]| {
+        let mut live = live_out;
+        for j in (0..alu.len()).rev() {
+            out[j] = live;
+            live = (live & !(1u64 << alu[j].dst)) | alu[j].reg_mask();
+        }
+    };
+    compute_la(&b.alu, b.live_out, &mut live_after);
+
+    for i in 0..m {
+        let d = b.alu[i].dst;
+        let d_bit = 1u64 << d;
+        // Find the next redefinition of `d` in this block.
+        let redef = ((i + 1)..m).find(|&j| b.alu[j].dst == d);
+        if redef.is_none() && ((b.live_out | tail_reads) & d_bit) != 0 {
+            continue;
+        }
+        // Only rename if there is a WAR/WAW barrier before `i`, or `d` collides with
+        // `tail_async_w` (which prevents `i`'s consumer from co-issuing with `tail`).
+        let cur_barrier = (0..i)
+            .rev()
+            .find(|&p| b.alu[p].dst == d || (b.alu[p].reg_mask() & d_bit) != 0);
+        let hits_tail_w = (tail_async_w & d_bit) != 0;
+        if cur_barrier.is_none() && !hits_tail_w {
+            continue;
+        }
+        let end_scan = redef.map_or(m, |k| k + 1);
+        let Some(last_use) = ((i + 1)..end_scan)
+            .rev()
+            .find(|&j| (b.alu[j].reg_mask() & d_bit) != 0)
+        else {
+            continue;
+        };
+        // Registers busy anywhere in `[i..=last_use]` or live across `i..=last_use`.
+        let mut busy = forbidden_global | live_after[i] | live_after[last_use] | d_bit;
+        for inst in &b.alu[i..=last_use] {
+            busy |= inst.reg_mask() | (1u64 << inst.dst);
+        }
+        // Keep FP16 instructions' registers in `0..16`; FP32/INT32 ops can use
+        // the full 28-register narrow pool (`r0..15 | r48..59`).
+        let is_f16 = |k: AluKind| {
+            matches!(
+                k,
+                AluKind::FmaV2F16 | AluKind::FMulV2F16 | AluKind::FAddV2F16
+            )
+        };
+        let needs_low = is_f16(b.alu[i].kind)
+            || b.alu[(i + 1)..=last_use]
+                .iter()
+                .any(|u| (u.reg_mask() & d_bit) != 0 && is_f16(u.kind));
+        let pool = if needs_low { 0xffffu64 } else { narrow_pool };
+        let mut cands = pool & !busy;
+        let mut best: Option<(u8, Option<usize>)> = None;
+        while cands != 0 {
+            let r = cands.trailing_zeros() as u8;
+            cands &= cands - 1;
+            let r_bit = 1u64 << r;
+            let cand_barrier = (0..i)
+                .rev()
+                .find(|&p| b.alu[p].dst == r || (b.alu[p].reg_mask() & r_bit) != 0);
+            let improves = if hits_tail_w {
+                cand_barrier <= cur_barrier
+            } else {
+                cand_barrier < cur_barrier
+            };
+            if improves && best.is_none_or(|(_, b_bar)| cand_barrier < b_bar) {
+                best = Some((r, cand_barrier));
+                if cand_barrier.is_none() {
+                    break;
+                }
+            }
+        }
+        if let Some((new_r, _)) = best {
+            b.alu[i].dst = new_r;
+            for inst in &mut b.alu[(i + 1)..=last_use] {
+                for s in inst.srcs_mut() {
+                    if *s == Src::Reg(d) {
+                        *s = Src::Reg(new_r);
+                    }
+                }
+            }
+            compute_la(&b.alu, b.live_out, &mut live_after);
+        }
+    }
+}
+
+fn rename_anti_deps_across_blocks(blocks: &mut [Block], has_cfg: bool) {
+    let mut pending_w = [0u64; 6];
+    let mut next_slot = 0usize;
+    for b in blocks.iter_mut() {
+        if has_cfg && !b.labels.is_empty() {
+            pending_w = [0; 6];
+        }
+        let mut rw = b.tail.map_or(0, |t| {
+            t.read_mask() | t.async_write_mask() | t.reg_write().map_or(0, |r| 1u64 << r)
+        });
+        for inst in &b.alu {
+            rw |= inst.reg_mask() | (1u64 << inst.dst);
+        }
+        for slot in &mut pending_w {
+            if (*slot & rw) != 0 {
+                *slot = 0;
+            }
+        }
+        let mut pending_mask = 0u64;
+        for &slot in &pending_w {
+            pending_mask |= slot;
+        }
+        break_anti_deps_in_block(b, pending_mask);
+        if let Some(msg) = b.tail {
+            match msg {
+                MsgKind::Blend(_)
+                | MsgKind::BlendF16(_)
+                | MsgKind::BranchZ { .. }
+                | MsgKind::Jump { .. } => {
+                    pending_w = [0; 6];
+                }
+                MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } | MsgKind::EmitDepth(_) => {
+                    pending_w[0] = 0;
+                }
+                _ => {
+                    let aw = msg.async_write_mask();
+                    if aw != 0 {
+                        let s = (0..6).find(|&s| pending_w[s] == 0).unwrap_or(next_slot % 6);
+                        next_slot = (s + 1) % 6;
+                        pending_w[s] = aw;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn is_pure_async_load(m: MsgKind) -> bool {
+    matches!(
+        m,
+        MsgKind::LoadUniform { .. }
+            | MsgKind::AttributeInto { .. }
+            | MsgKind::InterpolateInto { .. }
+            | MsgKind::Sample2DInto { .. }
+            | MsgKind::Texc { .. }
+    )
+}
+
+fn block_add_and_fma_counts(b: &Block) -> (usize, usize) {
+    let add_only = b
+        .alu
+        .iter()
+        .filter(|a| a.kind.pipe() == Pipe::AddOnly)
+        .count();
+    let tail_add = usize::from(b.tail.is_some_and(|m| {
+        !m.standalone()
+            && !matches!(m, MsgKind::BranchZ { .. } | MsgKind::Jump { .. })
+            && m.reg_write().is_none()
+    }));
+    let fma_cap = b.alu.iter().filter(|a| a.kind.can_fma()).count();
+    (add_only + tail_add, fma_cap)
+}
+
+/// Sink independent register-only FMA-capable instructions across pure async loads
+/// into subsequent load blocks that have empty FMA slots (e.g. `IAdd + LoadUniform`).
+/// Starts memory loads earlier and folds ALU ops into otherwise-idle FMA pipes.
+fn sink_fma_into_load_blocks(blocks: &mut [Block]) -> bool {
+    let nb = blocks.len();
+    if nb < 2 {
+        return false;
+    }
+    let mut any_moved = false;
+    for _pass in 0..3 {
+        let mut moved_this_pass = false;
+        for k in 0..(nb - 1) {
+            if !blocks[k + 1].labels.is_empty() {
+                continue;
+            }
+            let Some(tail) = blocks[k].tail else {
+                continue;
+            };
+            if !is_pure_async_load(tail) || blocks[k].alu.is_empty() {
+                continue;
+            }
+            let (cur_add, cur_fma) = block_add_and_fma_counts(&blocks[k]);
+            let cur_surplus = cur_fma.saturating_sub(cur_add);
+            if cur_surplus == 0 {
+                continue;
+            }
+            // Count spare FMA slots across the consecutive straight-line load chain starting at `k + 1`.
+            let mut chain_spare = 0usize;
+            for blk in &blocks[(k + 1)..nb] {
+                if !blk.labels.is_empty() {
+                    break;
+                }
+                let (na, nf) = block_add_and_fma_counts(blk);
+                chain_spare += na.saturating_sub(nf);
+                if !blk.tail.is_some_and(is_pure_async_load) {
+                    break;
+                }
+            }
+            let budget = cur_surplus.min(chain_spare);
+            if budget == 0 {
+                continue;
+            }
+
+            let mut blocked_r = tail.read_mask() | tail.async_read_mask();
+            let mut blocked_w = tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+            let mut cand_indices: Vec<usize> = Vec::with_capacity(budget + 4);
+            for i in (0..blocks[k].alu.len()).rev() {
+                let inst = blocks[k].alu[i];
+                let dmask = 1u64 << inst.dst;
+                let rmask = inst.reg_mask();
+                let reg_only_fma =
+                    inst.kind.can_fma() && inst.srcs().iter().all(|s| matches!(s, Src::Reg(_)));
+                if reg_only_fma
+                    && (dmask & (blocked_r | blocked_w)) == 0
+                    && (rmask & blocked_w) == 0
+                {
+                    cand_indices.push(i);
+                } else {
+                    blocked_r |= rmask;
+                    blocked_w |= dmask;
+                }
+            }
+            if cand_indices.is_empty() {
+                continue;
+            }
+            // Restore original order and keep only ops that can actually dual-issue
+            // with a 1-reg ADD op (`<= 2` reg reads, or a 3-reg op whose input comes
+            // via `Sel(6)` from a producer also being sunk), without violating hazards
+            // against any rejected candidate that remains in `blocks[k]`.
+            cand_indices.reverse();
+            let mut chosen = vec![false; cand_indices.len()];
+            let mut n_chosen = 0usize;
+            // First select all `<= 2`-reg ops and `(producer -> 3-reg consumer)` chains.
+            for idx in 0..cand_indices.len() {
+                if n_chosen >= budget {
+                    break;
+                }
+                let inst = blocks[k].alu[cand_indices[idx]];
+                if inst.reg_mask().count_ones() <= 2 {
+                    chosen[idx] = true;
+                    n_chosen += 1;
+                    // Also greedily pull its immediate 3-reg consumer if it fits in `budget`.
+                    let d_bit = 1u64 << inst.dst;
+                    for cidx in (idx + 1)..cand_indices.len() {
+                        if n_chosen >= budget {
+                            break;
+                        }
+                        if chosen[cidx] {
+                            continue;
+                        }
+                        let cinst = blocks[k].alu[cand_indices[cidx]];
+                        if (cinst.reg_mask() & d_bit) != 0 {
+                            chosen[cidx] = true;
+                            n_chosen += 1;
+                            break;
+                        }
+                        if cinst.dst == inst.dst {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Second pass: pick 2-op 3-reg chains `(p -> c)` (saves 1 tuple via `Sel(6)` + `IAdd`).
+            if n_chosen + 2 <= budget {
+                for idx in 0..cand_indices.len() {
+                    if n_chosen + 2 > budget {
+                        break;
+                    }
+                    if chosen[idx] {
+                        continue;
+                    }
+                    let inst = blocks[k].alu[cand_indices[idx]];
+                    let d_bit = 1u64 << inst.dst;
+                    for cidx in (idx + 1)..cand_indices.len() {
+                        if chosen[cidx] {
+                            continue;
+                        }
+                        let cinst = blocks[k].alu[cand_indices[cidx]];
+                        if (cinst.reg_mask() & d_bit) != 0 {
+                            chosen[idx] = true;
+                            chosen[cidx] = true;
+                            n_chosen += 2;
+                            break;
+                        }
+                        if cinst.dst == inst.dst {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Re-verify exact hazard closure backwards: any unchosen candidate stays
+            // in `blocks[k]` and blocks earlier chosen candidates that conflict with it.
+            let mut br = tail.read_mask() | tail.async_read_mask();
+            let mut bw = tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+            let mut ci_pos = cand_indices.len();
+            let mut sink_indices: Vec<usize> = Vec::with_capacity(n_chosen);
+            for i in (0..blocks[k].alu.len()).rev() {
+                let inst = blocks[k].alu[i];
+                let dmask = 1u64 << inst.dst;
+                let rmask = inst.reg_mask();
+                let is_cand = ci_pos > 0 && cand_indices[ci_pos - 1] == i;
+                if is_cand {
+                    ci_pos -= 1;
+                }
+                if is_cand && chosen[ci_pos] && (dmask & (br | bw)) == 0 && (rmask & bw) == 0 {
+                    sink_indices.push(i);
+                } else {
+                    br |= rmask;
+                    bw |= dmask;
+                }
+            }
+            if sink_indices.is_empty() {
+                continue;
+            }
+            sink_indices.reverse(); // restore exact original relative order
+            let mut sunk = Vec::with_capacity(sink_indices.len());
+            let mut keep = Vec::with_capacity(blocks[k].alu.len() - sink_indices.len());
+            let mut si = 0usize;
+            for (i, inst) in blocks[k].alu.drain(..).enumerate() {
+                if si < sink_indices.len() && i == sink_indices[si] {
+                    sunk.push(inst);
+                    si += 1;
+                } else {
+                    keep.push(inst);
+                }
+            }
+            blocks[k].alu = keep;
+            sunk.append(&mut blocks[k + 1].alu);
+            blocks[k + 1].alu = sunk;
+            moved_this_pass = true;
+            any_moved = true;
+        }
+        if !moved_this_pass {
+            break;
+        }
+    }
+    any_moved
+}
+
+/// Hoist independent FMA-capable instructions from ALU-heavy blocks up into
+/// preceding straight-line pure async load blocks that have spare FMA slots
+/// (e.g. `ClampIndex` / `IMul` into earlier `IAdd + LoadUniform` clauses).
+fn hoist_fma_into_prev_load_blocks(blocks: &mut [Block]) -> bool {
+    let nb = blocks.len();
+    if nb < 2 {
+        return false;
+    }
+    let mut any_moved = false;
+    for _pass in 0..3 {
+        let mut moved_this_pass = false;
+        for k in 1..nb {
+            if !blocks[k].labels.is_empty() || blocks[k].alu.is_empty() {
+                continue;
+            }
+            let Some(prev_tail) = blocks[k - 1].tail else {
+                continue;
+            };
+            if !is_pure_async_load(prev_tail) || blocks[k - 1].alu.len() >= 5 {
+                continue;
+            }
+            let (cur_add, cur_fma) = block_add_and_fma_counts(&blocks[k]);
+            let cur_surplus = cur_fma.saturating_sub(cur_add);
+            if cur_surplus == 0 {
+                continue;
+            }
+            let (prev_add, prev_fma) = block_add_and_fma_counts(&blocks[k - 1]);
+            let prev_spare = prev_add.saturating_sub(prev_fma);
+            let max_room = 6usize.saturating_sub(blocks[k - 1].alu.len());
+            let budget = cur_surplus.min(prev_spare).min(max_room);
+            if budget == 0 {
+                continue;
+            }
+            // Count ADD slots in `blocks[k - 1]` that do not already consume a
+            // non-Const FAU bank (e.g. `IAdd(reg, Const)` shares `ConstSlot` with
+            // another 32-bit Const, whereas `LoadUniform` uses `Uniform` FAU).
+            let mut prev_const_slots = blocks[k - 1]
+                .alu
+                .iter()
+                .filter(|a| {
+                    a.kind.pipe() == Pipe::AddOnly
+                        && a.srcs()
+                            .iter()
+                            .all(|s| matches!(s, Src::Reg(_) | Src::Lit(_)))
+                })
+                .count();
+            // Subtract Lit-using FMA ops already sitting in `blocks[k - 1]`.
+            let existing_const_fma = blocks[k - 1]
+                .alu
+                .iter()
+                .filter(|a| a.kind.can_fma() && a.srcs().iter().any(|s| matches!(s, Src::Lit(_))))
+                .count();
+            prev_const_slots = prev_const_slots.saturating_sub(existing_const_fma);
+
+            // Track registers still pending from earlier consecutive async load blocks
+            // preceding `blocks[k - 1]` so hoisting an ALU consumer into `blocks[k - 1]`
+            // never forces `blocks[k - 1]` to stall before issuing its own async load.
+            let mut prior_pending_w = 0u64;
+            let mut p = k - 1;
+            while p > 0 {
+                if !blocks[p].labels.is_empty() {
+                    break;
+                }
+                let Some(pt) = blocks[p - 1].tail else {
+                    break;
+                };
+                if !is_pure_async_load(pt) {
+                    break;
+                }
+                prior_pending_w |= pt.async_write_mask();
+                p -= 1;
+            }
+            for inst in &blocks[k - 1].alu {
+                // Any prior async load already waited on by `blocks[k - 1].alu` is done.
+                if (inst.reg_mask() & prior_pending_w) != 0 {
+                    prior_pending_w = 0;
+                    break;
+                }
+            }
+
+            let tail_r = prev_tail.read_mask() | prev_tail.async_read_mask();
+            let tail_w =
+                prev_tail.async_write_mask() | prev_tail.reg_write().map_or(0, |r| 1u64 << r);
+
+            let mut blocked_r = 0u64;
+            let mut blocked_w = 0u64;
+            let mut hoisted_w = 0u64;
+            let mut hoist_indices: Vec<usize> = Vec::with_capacity(budget);
+            for (i, &inst) in blocks[k].alu.iter().enumerate() {
+                let dmask = 1u64 << inst.dst;
+                let rmask = inst.reg_mask();
+                let uses_const = inst.srcs().iter().any(|s| matches!(s, Src::Lit(_)));
+                let simple_srcs = inst
+                    .srcs()
+                    .iter()
+                    .all(|s| matches!(s, Src::Reg(_) | Src::Lit(_)))
+                    && rmask.count_ones() <= 2;
+                let const_ok = !uses_const || prev_const_slots > 0;
+                // Moving `inst` to the end of `blocks[k - 1].alu` (before `prev_tail`
+                // and before all unhoisted instructions `0..i` in `blocks[k]`):
+                // - must not hazard with `prev_tail` (RAW/WAR/WAW)
+                // - must not hazard with unhoisted prefix `0..i` (RAW/WAR/WAW)
+                // - must not stall on earlier in-flight async loads (`prior_pending_w`)
+                // - if `inst` depends on a previously hoisted op (`hoisted_w`), that op
+                //   already precedes it in `blocks[k - 1].alu`!
+                let can_hoist = hoist_indices.len() < budget
+                    && inst.kind.can_fma()
+                    && simple_srcs
+                    && const_ok
+                    && (rmask & (tail_w | blocked_w | prior_pending_w)) == 0
+                    && (dmask & (tail_r | tail_w | blocked_r | blocked_w | prior_pending_w)) == 0;
+                // Avoid overwriting a register just produced by an earlier hoisted op
+                // if that register is still needed after `inst`? No: `hoisted` preserves
+                // exact relative order of all hoisted ops, and any unhoisted reader
+                // before `i` is already in `blocked_r`!
+                let _ = hoisted_w;
+                if can_hoist {
+                    hoist_indices.push(i);
+                    hoisted_w |= dmask;
+                    if uses_const {
+                        prev_const_slots -= 1;
+                    }
+                } else {
+                    blocked_r |= rmask;
+                    blocked_w |= dmask;
+                }
+            }
+            if hoist_indices.is_empty() {
+                continue;
+            }
+            let mut hoisted = Vec::with_capacity(hoist_indices.len());
+            let mut keep = Vec::with_capacity(blocks[k].alu.len() - hoist_indices.len());
+            let mut hi = 0usize;
+            for (i, inst) in blocks[k].alu.drain(..).enumerate() {
+                if hi < hoist_indices.len() && i == hoist_indices[hi] {
+                    hoisted.push(inst);
+                    hi += 1;
+                } else {
+                    keep.push(inst);
+                }
+            }
+            blocks[k].alu = keep;
+            blocks[k - 1].alu.extend(hoisted);
+            moved_this_pass = true;
+            any_moved = true;
+        }
+        if !moved_this_pass {
+            break;
+        }
+    }
+    any_moved
+}
+
+// ---------------------------------------------------------------------------
+// Public Entry Point
+// ---------------------------------------------------------------------------
+
+/// Schedule and encode `ops` into Bifrost v7 1..=8-tuple clauses.
+///
+/// Returns `Ok(None)` when `ops` contains an unsupported rare instruction
+/// (e.g. `Discard`, `TexelLoad`, `EmitDepthStencil`, `SelectWord`) so the
+/// caller can fall back to the legacy 1-tuple encoder cleanly.
+pub fn encode(
+    ops: &[GraphicsOp],
+    is_fragment: bool,
+    code: &mut Vec<u8>,
+) -> Result<Option<Encoded>, Error> {
+    if ops.is_empty() {
+        return Ok(None);
+    }
+
+    // 1. Lower every GraphicsOp; bail out cleanly on rare ops.
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut cur_labels: Vec<u16> = Vec::new();
+    let mut cur_alu: Vec<AluInst> = Vec::new();
+    let mut has_cfg = false;
+    for &op in ops {
+        let Some(lowered) = lower_op(op) else {
+            return Ok(None);
+        };
+        match lowered {
+            Lowered::Label(id) => {
+                has_cfg = true;
+                if !cur_alu.is_empty() {
+                    blocks.push(Block {
+                        labels: std::mem::take(&mut cur_labels),
+                        alu: std::mem::take(&mut cur_alu),
+                        tail: None,
+                        live_out: 0,
+                    });
+                }
+                cur_labels.push(id);
+            }
+            Lowered::Alu(inst) => cur_alu.push(inst),
+            Lowered::Msg(msg) => {
+                if matches!(msg, MsgKind::BranchZ { .. } | MsgKind::Jump { .. }) {
+                    has_cfg = true;
+                }
+                blocks.push(Block {
+                    labels: std::mem::take(&mut cur_labels),
+                    alu: std::mem::take(&mut cur_alu),
+                    tail: Some(msg),
+                    live_out: 0,
+                });
+            }
+        }
+    }
+    if !cur_alu.is_empty() || !cur_labels.is_empty() {
+        blocks.push(Block {
+            labels: cur_labels,
+            alu: cur_alu,
+            tail: None,
+            live_out: 0,
+        });
+    }
+
+    // 1b. Promote an entry smooth `Interpolate` (varying 0 -> r8..r11) or
+    // `InterpolateInto { slot: 0, flat: false }` (varying 0 -> dst_base..+4) into
+    // RSD `Message Preload 1` (`LD_VAR` varying 0, FP32 -> r0..r{comps}) whenever
+    // renaming base..{base+comps} -> r0..r{comps} has zero register interference.
+    let mut ld_var_preload: Option<u8> = None;
+    let entry_var_base = if is_fragment
+        && blocks.len() >= 2
+        && blocks[0].alu.is_empty()
+        && blocks[0].labels.is_empty()
+    {
+        match blocks[0].tail {
+            Some(MsgKind::Interpolate) if !has_cfg => Some(8u8),
+            Some(MsgKind::InterpolateInto {
+                slot: 0,
+                dst_base,
+                flat: false,
+            }) if !has_cfg || dst_base == 0 => Some(dst_base),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(var_base) = entry_var_base {
+        let mut used = 0u8;
+        let mut written = 0u8;
+        'scan: for b in &blocks[1..] {
+            for inst in &b.alu {
+                for &s in inst.srcs() {
+                    if let Src::Reg(r) = s
+                        && r >= var_base
+                        && r < var_base + 4
+                    {
+                        let bit = 1u8 << (r - var_base);
+                        if written & bit == 0 {
+                            used |= bit;
+                        }
+                    }
+                }
+                if inst.dst >= var_base && inst.dst < var_base + 4 {
+                    written |= 1u8 << (inst.dst - var_base);
+                }
+            }
+            if let Some(tail) = b.tail {
+                let rmask = tail.read_mask();
+                for k in 0..4u8 {
+                    let bit = 1u8 << k;
+                    if written & bit == 0 && (rmask & (1u64 << (var_base + k))) != 0 {
+                        used |= bit;
+                    }
+                }
+                let wmask = tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+                for k in 0..4u8 {
+                    if (wmask & (1u64 << (var_base + k))) != 0 {
+                        written |= 1u8 << k;
+                    }
+                }
+                if matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
+                    break 'scan;
+                }
+            }
+        }
+        let comps = if used != 0 {
+            (8 - used.leading_zeros()) as u8
+        } else {
+            0
+        };
+        if comps > 0 && (var_base == 0 || var_base >= comps) {
+            if var_base == 0 {
+                blocks.remove(0);
+                ld_var_preload = Some(comps);
+            } else {
+                let mut active = (1u8 << comps) - 1;
+                let mut clobbered = 0u8;
+                let mut ok = true;
+                'check: for b in &blocks[1..] {
+                    for inst in &b.alu {
+                        for &s in inst.srcs() {
+                            if let Src::Reg(r) = s
+                                && r >= var_base
+                                && r < var_base + comps
+                            {
+                                let bit = 1u8 << (r - var_base);
+                                if (active & bit) != 0 && (clobbered & bit) != 0 {
+                                    ok = false;
+                                    break 'check;
+                                }
+                            }
+                        }
+                        if inst.dst < comps {
+                            clobbered |= 1u8 << inst.dst;
+                        }
+                        if inst.dst >= var_base && inst.dst < var_base + comps {
+                            active &= !(1u8 << (inst.dst - var_base));
+                        }
+                    }
+                    if let Some(tail) = b.tail {
+                        let tmask = tail.read_mask();
+                        for k in 0..comps {
+                            let bit = 1u8 << k;
+                            if (active & bit) != 0 && (tmask & (1u64 << (var_base + k))) != 0 {
+                                ok = false;
+                                break 'check;
+                            }
+                        }
+                        let wmask =
+                            tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+                        for k in 0..comps {
+                            if (wmask & (1u64 << k)) != 0 {
+                                clobbered |= 1u8 << k;
+                            }
+                            if (wmask & (1u64 << (var_base + k))) != 0 {
+                                active &= !(1u8 << k);
+                            }
+                        }
+                        if matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
+                            active = 0;
+                        }
+                    }
+                }
+                if ok {
+                    let mut active = (1u8 << comps) - 1;
+                    for b in &mut blocks[1..] {
+                        for inst in &mut b.alu {
+                            for s in inst.srcs_mut() {
+                                if let Src::Reg(r) = *s
+                                    && r >= var_base
+                                    && r < var_base + comps
+                                {
+                                    let k = r - var_base;
+                                    if (active & (1u8 << k)) != 0 {
+                                        *s = Src::Reg(k);
+                                    }
+                                }
+                            }
+                            if inst.dst >= var_base && inst.dst < var_base + comps {
+                                active &= !(1u8 << (inst.dst - var_base));
+                            }
+                        }
+                        if let Some(tail) = b.tail {
+                            let wmask =
+                                tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
+                            for k in 0..comps {
+                                if (wmask & (1u64 << (var_base + k))) != 0 {
+                                    active &= !(1u8 << k);
+                                }
+                            }
+                            if matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
+                                active = 0;
+                            }
+                        }
+                    }
+                    blocks.remove(0);
+                    ld_var_preload = Some(comps);
+                }
+            }
+        }
+    }
+
+    // 2. Exact backward inter-block liveness across Bifrost work registers (`r0..60`).
+    let mut reg_used_mask = 0u64;
+    for b in &blocks {
+        for inst in &b.alu {
+            reg_used_mask |= inst.reg_mask() | (1u64 << inst.dst);
+        }
+        if let Some(tail) = b.tail {
+            reg_used_mask |= tail.read_mask()
+                | tail.async_write_mask()
+                | tail.reg_write().map_or(0, |r| 1u64 << r);
+        }
+    }
+    let wide_regs = (reg_used_mask & 0x0000_ffff_ffff_0000) != 0;
+    compute_liveness(&mut blocks, has_cfg)?;
+
+    // 2b. Intra-block peephole optimizations, anti-dependency (WAR) temp renaming,
+    // and cross-block sinking of reg-only FMA ops into subsequent load blocks' empty FMA slots.
+    for b in &mut blocks {
+        peephole_block(b.alu.as_mut(), b.live_out);
+    }
+    rename_anti_deps_across_blocks(&mut blocks, has_cfg);
+    if sink_fma_into_load_blocks(&mut blocks) {
+        compute_liveness(&mut blocks, has_cfg)?;
+        rename_anti_deps_across_blocks(&mut blocks, has_cfg);
+    }
+    if hoist_fma_into_prev_load_blocks(&mut blocks) {
+        compute_liveness(&mut blocks, has_cfg)?;
+        rename_anti_deps_across_blocks(&mut blocks, has_cfg);
+    }
+
+    // 3. DAG-schedule every block into clauses.
+    let mut clauses: Vec<Clause> = Vec::new();
+    let mut pending_labels: Vec<u16> = Vec::new();
+    for b in &mut blocks {
+        pending_labels.extend_from_slice(&b.labels);
+        let start_ci = clauses.len();
+        schedule_block(b, &mut clauses)?;
+        if clauses.len() > start_ci && !pending_labels.is_empty() {
+            clauses[start_ci].labels.append(&mut pending_labels);
+        }
+    }
+    if clauses.is_empty() || !pending_labels.is_empty() {
+        return Ok(None);
+    }
+
+    let mut label_to_clause = std::collections::HashMap::<u16, usize>::new();
+    for (ci, c) in clauses.iter().enumerate() {
+        for &lbl in &c.labels {
+            label_to_clause.insert(lbl, ci);
+        }
+    }
+
+    // 4. Assign scoreboard slots (0..=5), minimal wait masks, and fragment `td`.
+    let n_clauses = clauses.len();
+    let has_clper = |c: &Clause| -> bool {
+        c.tuples.iter().any(|t| {
+            matches!(
+                t.add,
+                Some(SlotOp::Alu {
+                    kind: AluKind::ClperOld,
+                    ..
+                })
+            )
+        })
+    };
+    let has_quad_helpers = is_fragment && clauses.iter().any(has_clper);
+    let mut last_tex = if is_fragment {
+        clauses
+            .iter()
+            .rposition(|c| c.msg.is_some_and(MsgKind::is_implicit_lod_tex) || has_clper(c))
+    } else {
+        None
+    };
+    if has_cfg && let Some(mut lt) = last_tex {
+        // Keep helper lanes alive past any backward branch or branch whose target
+        // can reach an implicit-LOD texture or derivative op.
+        loop {
+            let mut next_lt = lt;
+            for (ci, c) in clauses.iter().enumerate() {
+                if let Some(MsgKind::BranchZ { target, .. } | MsgKind::Jump { target }) = c.msg
+                    && let Some(&tci) = label_to_clause.get(&target)
+                    && tci <= lt
+                    && ci > next_lt
+                {
+                    next_lt = ci;
+                }
+            }
+            if next_lt == lt {
+                break;
+            }
+            lt = next_lt;
+        }
+        last_tex = Some(lt);
+    }
+
+    let mut slot_of = vec![0u64; n_clauses];
+    let mut wait_before = vec![0u8; n_clauses];
+    let mut drain_after = vec![0u8; n_clauses];
+    let mut pending_w = [0u64; 6];
+    let mut pending_r = [0u64; 6];
+    let mut next_slot = 0usize;
+
+    for (ci, c) in clauses.iter().enumerate() {
+        let mut wmask = 0u8;
+        let reads = c.sync_reads;
+        let writes = c.sync_writes | c.msg.map_or(0, MsgKind::async_write_mask);
+        for s in 0..6 {
+            if (pending_w[s] & (reads | writes)) != 0 || (pending_r[s] & writes) != 0 {
+                wmask |= 1 << s;
+                pending_w[s] = 0;
+                pending_r[s] = 0;
+            }
+        }
+        if let Some(msg) = c.msg {
+            match msg {
+                MsgKind::Discard { .. } | MsgKind::BranchZ { .. } | MsgKind::Jump { .. } => {
+                    slot_of[ci] = 0;
+                }
+                MsgKind::AlphaTest | MsgKind::AlphaTestF16 { .. } | MsgKind::EmitDepth(_) => {
+                    // ATEST and ZS_EMIT require ZS wait (slot 6) and run on slot 0.
+                    if pending_w[0] != 0 || pending_r[0] != 0 {
+                        wmask |= 1 << 0;
+                        pending_w[0] = 0;
+                        pending_r[0] = 0;
+                    }
+                    wmask |= 1 << 6;
+                    slot_of[ci] = 0;
+                    pending_w[0] = u64::MAX; // force BLEND (or next op) to wait on ATEST slot 0
+                }
+                MsgKind::Blend(_) | MsgKind::BlendF16(_) => {
+                    // BLEND waits on all pending slots plus ZS (6) & Color (7).
+                    for s in 0..6 {
+                        if pending_w[s] != 0 || pending_r[s] != 0 {
+                            wmask |= 1 << s;
+                            pending_w[s] = 0;
+                            pending_r[s] = 0;
+                        }
+                    }
+                    wmask |= (1 << 6) | (1 << 7);
+                    slot_of[ci] = 0;
+                }
+                _ => {
+                    // Pick an idle slot in 0..=5 (or recycle `next_slot` with a wait).
+                    let slot = (0..6)
+                        .find(|&s| pending_w[s] == 0 && pending_r[s] == 0)
+                        .unwrap_or_else(|| {
+                            let s = next_slot % 6;
+                            wmask |= 1 << s;
+                            pending_w[s] = 0;
+                            pending_r[s] = 0;
+                            s
+                        });
+                    next_slot = (slot + 1) % 6;
+                    slot_of[ci] = slot as u64;
+                    pending_w[slot] = msg.async_write_mask();
+                    pending_r[slot] = msg.async_read_mask();
+                }
+            }
+        }
+        wait_before[ci] = wmask;
+
+        // Across any CFG branch or before falling into a labeled merge/loop header,
+        // drain all pending async scoreboard slots so every branch target starts clean.
+        if has_cfg
+            && (matches!(c.msg, Some(MsgKind::BranchZ { .. } | MsgKind::Jump { .. }))
+                || clauses.get(ci + 1).is_some_and(|n| !n.labels.is_empty()))
+        {
+            let mut dmask = 0u8;
+            for s in 0..6 {
+                if pending_w[s] != 0 || pending_r[s] != 0 {
+                    dmask |= 1 << s;
+                    pending_w[s] = 0;
+                    pending_r[s] = 0;
+                }
+            }
+            drain_after[ci] = dmask;
+        }
+    }
+
+    // 5. Precompute exact clause byte offsets and CFG predecessor counts.
+    let base_code_len = code.len();
+    let mut clause_byte_off = Vec::with_capacity(n_clauses + 1);
+    let mut cursor_bytes = 0usize;
+    for c in &clauses {
+        clause_byte_off.push(cursor_bytes);
+        let q = clause_quadwords(c.tuples.len(), c.consts.slots.len());
+        cursor_bytes += q * 16;
+    }
+    clause_byte_off.push(cursor_bytes);
+
+    let mut pred_count = vec![0usize; n_clauses];
+    for (ci, c) in clauses.iter().enumerate() {
+        match c.msg {
+            Some(MsgKind::Jump { target }) => {
+                let &t = label_to_clause.get(&target).ok_or(Error::InvalidJob)?;
+                pred_count[t] += 1;
+            }
+            Some(MsgKind::BranchZ { target, .. }) => {
+                if ci + 1 < n_clauses {
+                    pred_count[ci + 1] += 1;
+                }
+                let &t = label_to_clause.get(&target).ok_or(Error::InvalidJob)?;
+                pred_count[t] += 1;
+            }
+            _ => {
+                if ci + 1 < n_clauses {
+                    pred_count[ci + 1] += 1;
+                }
+            }
+        }
+    }
+
+    // 6. Bit-pack every clause and record MRT blend return offsets.
+    let mut returns = [0usize; 8];
+    let mut total_tuples = 0usize;
+
+    for (ci, c) in clauses.iter().enumerate() {
+        let (succ1, succ2, is_branch, is_jump, branch_target) = match c.msg {
+            Some(MsgKind::Jump { target }) => {
+                let t = label_to_clause[&target];
+                (Some(t), None, true, true, Some(t))
+            }
+            Some(MsgKind::BranchZ { target, .. }) => {
+                let t = label_to_clause[&target];
+                (
+                    (ci + 1 < n_clauses).then_some(ci + 1),
+                    Some(t),
+                    true,
+                    false,
+                    Some(t),
+                )
+            }
+            _ => (
+                (ci + 1 < n_clauses).then_some(ci + 1),
+                None,
+                false,
+                false,
+                None,
+            ),
+        };
+        let msg_ty = c.msg.map_or(0, MsgKind::message_type);
+        let next_msg_ty = succ1
+            .and_then(|s| clauses[s].msg)
+            .map_or(0, MsgKind::message_type);
+        let stg_reg = c.msg.map_or(0, MsgKind::staging_register);
+        let td = is_fragment && last_tex.is_none_or(|lt| ci > lt);
+
+        let mut header: u64 = (msg_ty << 35) | (slot_of[ci] << 32) | (stg_reg << 18);
+        if td {
+            header |= 1 << 15;
+        }
+        if succ1.is_some() || succ2.is_some() {
+            let reconverge = is_branch || succ1.is_some_and(|s| pred_count[s] > 1);
+            let flow: u64 = if reconverge { 2 } else { 3 };
+            let prefetch: u64 = u64::from(!is_jump && succ1.is_some());
+            let mut dep_wait = drain_after[ci];
+            if let Some(s) = succ1 {
+                dep_wait |= wait_before[s];
+            }
+            if let Some(s) = succ2 {
+                dep_wait |= wait_before[s];
+            }
+            header |=
+                (flow << 11) | (prefetch << 16) | (u64::from(dep_wait) << 24) | (next_msg_ty << 40);
+            let next_needs_sb =
+                |s: usize| matches!(clauses[s].msg, Some(MsgKind::Texc { sr_count: 1.., .. }));
+            if matches!(
+                c.msg,
+                Some(
+                    MsgKind::StoreVarying(_)
+                        | MsgKind::StoreIdvsPosition
+                        | MsgKind::Blend(_)
+                        | MsgKind::BlendF16(_)
+                )
+            ) || succ1.is_some_and(next_needs_sb)
+                || succ2.is_some_and(next_needs_sb)
+            {
+                header |= 1 << 17; // staging_barrier
+            }
+        }
+
+        let n = c.tuples.len();
+        let (mut const_words, mut const_count, remap) = c.consts.finalize(n);
+        let branch_slot = if let Some(target_ci) = branch_target {
+            let bs = c.consts.slots.len() - 1;
+            debug_assert!(bs < 5 && (bs - usize::from(ec0_packed(n))).is_multiple_of(2));
+            let bytes = (clause_byte_off[target_ci] as i32) - (clause_byte_off[ci] as i32);
+            let raw = (bytes as u32) & !0xF000_0000;
+            // Format 12 constant pair with M1 = 4 (`A1 = 4`, `B1 = 0`): E0.hi is PC-relative.
+            const_words[bs] = (u64::from(raw) << 32) | (4u64 << 60);
+            const_words[bs + 1] = 0;
+            const_count = const_count.max(bs + 1);
+            Some(bs)
+        } else {
+            None
+        };
+        let mut packed_tuples = [0u128; 8];
+        for i in 0..n {
+            let prev = if i == 0 { n - 1 } else { i - 1 };
+            let fau_byte = if i + 1 == n
+                && let Some(bs) = branch_slot
+            {
+                CONST_FAU_BASE[bs]
+            } else {
+                match c.tuples[i].fau {
+                    FauUse::None | FauUse::Zero => 0,
+                    FauUse::Uniform(p) => 0x80 + p,
+                    FauUse::ConstSlot(old_k) => {
+                        let k = remap[old_k];
+                        CONST_FAU_BASE[k] | ((const_words[k] & 0xf) as u8)
+                    }
+                    FauUse::Special(v) => v,
+                }
+            };
+            packed_tuples[i] =
+                pack_tuple_bits(&c.tuples[i], c.tuples[prev].phys_wr, i == 0, fau_byte)
+                    .ok_or(Error::InvalidJob)?;
+        }
+
+        emit_clause_bytes(&packed_tuples[..n], header, &const_words, const_count, code);
+        debug_assert_eq!(code.len() - base_code_len, clause_byte_off[ci + 1]);
+        total_tuples += n;
+
+        if let Some(MsgKind::Blend(slot) | MsgKind::BlendF16(slot)) = c.msg
+            && succ1.is_some()
+        {
+            returns[usize::from(slot)] = code.len();
+        }
+    }
+
+    code.resize(code.len() + PREFETCH_PADDING, 0);
+    Ok(Some(Encoded {
+        returns,
+        tuples: total_tuples,
+        clauses: n_clauses,
+        wait_6: (wait_before[0] & (1 << 6)) != 0,
+        wait_7: (wait_before[0] & (1 << 7)) != 0,
+        ld_var_preload,
+        has_quad_helpers,
+        wide_regs,
+    }))
+}

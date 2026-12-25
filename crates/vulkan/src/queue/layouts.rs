@@ -46,32 +46,50 @@ impl Pending {
     }
     pub(super) fn apply(&mut self, t: &Transition) -> Result<()> {
         let image = t.resolve()?;
+        self.apply_image(image, t.mip, t.before, t.after)
+    }
+    pub(super) fn apply_ref(
+        &mut self,
+        image: &Arc<Binding>,
+        mip: u32,
+        before: Option<ImageLayout>,
+        after: Option<ImageLayout>,
+    ) -> Result<()> {
+        self.apply_image(Arc::clone(image), mip, before, after)
+    }
+    fn apply_image(
+        &mut self,
+        image: Arc<Binding>,
+        mip: u32,
+        before: Option<ImageLayout>,
+        after: Option<ImageLayout>,
+    ) -> Result<()> {
         // Validate ownership at submit, never at recording: a reusable
         // command buffer may be recorded before acquiring the image.
         match &image.acquired {
             Some(flag) if !flag.load(Ordering::Acquire) => return Err(Error::InvalidSync),
-            None if t.before == Some(ImageLayout::PRESENT_SRC_KHR)
-                || t.after == Some(ImageLayout::PRESENT_SRC_KHR) =>
+            None if before == Some(ImageLayout::PRESENT_SRC_KHR)
+                || after == Some(ImageLayout::PRESENT_SRC_KHR) =>
             {
                 return Err(Error::InvalidSync);
             }
             _ => (),
         }
-        let id = (Arc::as_ptr(&image) as usize, t.mip);
+        let id = (Arc::as_ptr(&image) as usize, mip);
         self.images.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // The strong reference in each entry prevents pointer reuse.
         let (_, layout) = match self.images.entry(id) {
             std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
             std::collections::hash_map::Entry::Vacant(e) => {
-                let (value, pending) = image.projected.read(&image, t.mip)?;
+                let (value, pending) = image.projected.read(&image, mip)?;
                 self.deferred |= pending;
                 e.insert((image, value))
             }
         };
-        if t.before.is_some_and(|old| old != *layout) {
+        if before.is_some_and(|old| old != *layout) {
             return Err(Error::InvalidSync);
         }
-        if let Some(next) = t.after {
+        if let Some(next) = after {
             *layout = next
         }
         Ok(())

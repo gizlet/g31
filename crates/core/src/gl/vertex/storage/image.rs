@@ -84,7 +84,7 @@ impl Pending {
             return Ok(());
         }
         if let Some((target, output)) = self.write {
-            output.initialized.store(true, Ordering::Release);
+            output.initialized.set_materialized();
             target.publish(output)?;
         }
         Ok(())

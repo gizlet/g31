@@ -74,6 +74,9 @@ pub struct Module<'a> {
 struct Token<'a> {
     text: &'a str,
     line: usize,
+    logical_line: usize,
+    leading_space: bool,
+    spliced_prev: bool,
 }
 
 fn compute_identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
@@ -95,14 +98,56 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
         .map_err(|_| error(1, "token allocation failed"))?;
     let mut b = source.as_bytes();
     let mut line = 1;
+    let mut logical_line = 1;
+    let mut leading_space = false;
+    let mut spliced_prev = false;
     while let Some(&c) = b.first() {
+        if b.starts_with(b"\\\n") {
+            line += 1;
+            if !leading_space {
+                spliced_prev = true;
+            }
+            b = &b[2..];
+            continue;
+        }
+        if b.starts_with(b"\\\r\n") {
+            line += 1;
+            if !leading_space {
+                spliced_prev = true;
+            }
+            b = &b[3..];
+            continue;
+        }
         if c.is_ascii_whitespace() {
-            line += usize::from(c == b'\n');
+            if c == b'\n' {
+                line += 1;
+                logical_line += 1;
+            }
+            leading_space = true;
+            spliced_prev = false;
             b = &b[1..];
             continue;
         }
         if b.starts_with(b"//") {
-            let n = b.iter().position(|&v| v == b'\n').unwrap_or(b.len());
+            let mut n = 2;
+            while n < b.len() {
+                if b[n] == b'\\' && b.get(n + 1) == Some(&b'\n') {
+                    line += 1;
+                    n += 2;
+                    continue;
+                }
+                if b[n] == b'\\' && b.get(n + 1) == Some(&b'\r') && b.get(n + 2) == Some(&b'\n') {
+                    line += 1;
+                    n += 3;
+                    continue;
+                }
+                if b[n] == b'\n' {
+                    break;
+                }
+                n += 1;
+            }
+            leading_space = true;
+            spliced_prev = false;
             b = &b[n..];
             continue;
         }
@@ -113,6 +158,8 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
                 .ok_or(error(line, "unterminated comment"))?
                 + 4;
             line += b[..n].iter().filter(|&&v| v == b'\n').count();
+            leading_space = true;
+            spliced_prev = false;
             b = &b[n..];
             continue;
         }
@@ -138,39 +185,83 @@ fn lex(source: &str) -> Result<Vec<Token<'_>>> {
             if matches!(b.get(end), Some(b'u' | b'U')) {
                 end += 1;
             }
-        } else if c.is_ascii_digit() {
+        } else if c.is_ascii_digit() || (c == b'.' && b.get(1).is_some_and(u8::is_ascii_digit)) {
+            let mut has_dot = c == b'.';
             while b.get(end).is_some_and(u8::is_ascii_digit) {
                 end += 1;
             }
-            if b.get(end) == Some(&b'.') {
+            if !has_dot && b.get(end) == Some(&b'.') {
+                has_dot = true;
                 end += 1;
                 while b.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+            }
+            let mut has_exp = false;
+            if matches!(b.get(end), Some(b'e' | b'E')) {
+                end += 1;
+                if matches!(b.get(end), Some(b'+' | b'-')) {
+                    end += 1;
+                }
+                let digits_start = end;
+                while b.get(end).is_some_and(u8::is_ascii_digit) {
+                    end += 1;
+                }
+                if end == digits_start {
+                    return Err(error(line, "malformed float exponent"));
+                }
+                has_exp = true;
+            }
+            if has_dot || has_exp {
+                if matches!(b.get(end), Some(b'f' | b'F')) {
                     end += 1;
                 }
             } else if matches!(b.get(end), Some(b'u' | b'U')) {
                 end += 1;
             }
+        } else if matches!(b, [b'<', b'<', b'=', ..] | [b'>', b'>', b'=', ..]) {
+            end = 3;
         } else if matches!(
             b,
             [b'<', b'<' | b'=', ..]
                 | [b'>', b'>' | b'=', ..]
-                | [b'+' | b'-' | b'*' | b'/', b'=', ..]
+                | [
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^',
+                    b'=',
+                    ..
+                ]
                 | [b'+', b'+', ..]
+                | [b'-', b'-', ..]
                 | [b'=' | b'!', b'=', ..]
+                | [b'&', b'&', ..]
                 | [b'|', b'|', ..]
         ) {
             end = 2;
-        } else if !b"#(){}[]=,;+*-/.&|^<>".contains(&c) || b.starts_with(b"--") {
+        } else if !b"#(){}[]=,;+*-/.&|^<>?:!%~".contains(&c) {
             return Err(error(line, "unsupported token"));
         }
         if end > 128 {
             return Err(error(line, "token size limit"));
         }
         let text = std::str::from_utf8(&b[..end]).map_err(|_| error(line, "invalid token"))?;
-        tokens.push(Token { text, line });
+        tokens.push(Token {
+            text,
+            line,
+            logical_line,
+            leading_space,
+            spliced_prev,
+        });
+        leading_space = false;
+        spliced_prev = false;
         b = &b[end..];
     }
-    tokens.push(Token { text: "", line });
+    tokens.push(Token {
+        text: "",
+        line,
+        logical_line,
+        leading_space: true,
+        spliced_prev: false,
+    });
     Ok(tokens)
 }
 
@@ -181,6 +272,7 @@ struct Parser<'a> {
     names: Vec<(&'a str, usize)>,
     nodes: Vec<Expr>,
     lines: Vec<usize>,
+    max_nodes: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -301,7 +393,7 @@ impl<'a> Parser<'a> {
         Ok(())
     }
     fn push(&mut self, e: Expr, line: usize) -> Result<usize> {
-        if self.nodes.len() >= MAX_NODES {
+        if self.nodes.len() >= self.max_nodes {
             return Err(error(line, "expression size limit"));
         }
         self.nodes.push(e);
@@ -371,10 +463,18 @@ impl<'a> Parser<'a> {
                 };
                 self.push(negate, t.line)?
             }
-        } else if t.text.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+        } else if t
+            .text
+            .as_bytes()
+            .first()
+            .is_some_and(|c| c.is_ascii_digit() || *c == b'.')
+        {
             let n = self.take()?;
-            let literal = if n.text.contains('.') {
-                let value: f32 = n.text.parse().map_err(|_| error(n.line, "invalid float"))?;
+            let is_hex = n.text.starts_with("0x") || n.text.starts_with("0X");
+            let is_float = !is_hex && (n.text.contains('.') || n.text.contains(['e', 'E']));
+            let literal = if is_float {
+                let s = n.text.strip_suffix(['f', 'F']).unwrap_or(n.text);
+                let value: f32 = s.parse().map_err(|_| error(n.line, "invalid float"))?;
                 if !value.is_finite() {
                     return Err(error(n.line, "float out of range"));
                 }

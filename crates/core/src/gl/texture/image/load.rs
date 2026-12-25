@@ -33,8 +33,10 @@ impl LoadPlan {
         let level = &self.0.previous;
         let plane = match &level.source {
             // No CPU readback or mip materialization. local() keeps the
-            // same BO in one file and imports it across shared contexts.
-            Source::Rendered(plane) => plane.local(device)?,
+            // same BO in one file and imports it across shared contexts;
+            // linear_view() decodes AFBC on demand if this immutable texture
+            // was previously rendered to as an FBO color attachment.
+            Source::Rendered(plane) => plane.local(device)?.linear_view()?,
             Source::Owned(_) => {
                 // One page-charged upload per Level. Only this generation's
                 // cache is locked; shared object and texture locks are free.
@@ -42,7 +44,7 @@ impl LoadPlan {
                     let Source::Owned(pixels) = &level.source else {
                         unreachable!()
                     };
-                    let plane = Plane::texture(device, level.size, &pixels.budget)?;
+                    let plane = Plane::texture_linear(device, level.size, &pixels.budget)?;
                     seed_word(device, level, &plane)?;
                     Ok(plane)
                 })?;

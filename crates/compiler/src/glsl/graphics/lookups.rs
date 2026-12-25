@@ -7,14 +7,57 @@ pub(super) const UV: u8 = 86;
 pub(super) const ALL: u128 = 15 | (0xfff_u128 << 74);
 const LIMIT: usize = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LookupKind {
+    Sample2D,
+    Bias { bias: usize },
+    Lod { lod: usize },
+    Grad { ddx: [usize; 2], ddy: [usize; 2] },
+    Fetch { lod: usize },
+    Array { layer: usize, zero_lod: bool },
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct Lookup {
     pub unit: u8,
     pub uv: [usize; 2],
+    pub kind: LookupKind,
     pub first: usize,
     pub line: usize,
 }
 impl Lookup {
+    pub fn for_each_source(self, mut f: impl FnMut(usize)) {
+        f(self.uv[0]);
+        f(self.uv[1]);
+        match self.kind {
+            LookupKind::Sample2D => {}
+            LookupKind::Bias { bias } => f(bias),
+            LookupKind::Lod { lod } | LookupKind::Fetch { lod } => f(lod),
+            LookupKind::Grad { ddx, ddy } => {
+                f(ddx[0]);
+                f(ddx[1]);
+                f(ddy[0]);
+                f(ddy[1]);
+            }
+            LookupKind::Array { layer, .. } => f(layer),
+        }
+    }
+    pub fn map_sources(&mut self, mut f: impl FnMut(usize) -> usize) {
+        self.uv[0] = f(self.uv[0]);
+        self.uv[1] = f(self.uv[1]);
+        match &mut self.kind {
+            LookupKind::Sample2D => {}
+            LookupKind::Bias { bias } => *bias = f(*bias),
+            LookupKind::Lod { lod } | LookupKind::Fetch { lod } => *lod = f(*lod),
+            LookupKind::Grad { ddx, ddy } => {
+                ddx[0] = f(ddx[0]);
+                ddx[1] = f(ddx[1]);
+                ddy[0] = f(ddy[0]);
+                ddy[1] = f(ddy[1]);
+            }
+            LookupKind::Array { layer, .. } => *layer = f(*layer),
+        }
+    }
     pub fn result(self, i: usize) -> Option<u8> {
         i.checked_sub(self.first)
             .filter(|n| *n < 4)
@@ -92,6 +135,7 @@ impl Reader<'_> {
         self.lookups.push(Lookup {
             unit,
             uv: [coords.idx[0], coords.idx[1]],
+            kind: LookupKind::Sample2D,
             first,
             line,
         });

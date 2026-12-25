@@ -137,7 +137,9 @@ pub enum Format {
     Rg16Unorm,
     R16Snorm,
     Rg16Snorm,
+    Rg16Float,
     Rgba16Float,
+    Z24X8,
     Block(BlockFormat),
 }
 
@@ -194,7 +196,9 @@ impl Format {
             Self::Rg16Unorm => (172, 16),
             Self::R16Snorm => (100, 16),
             Self::Rg16Snorm => (108, 16),
+            Self::Rg16Float => (207, 16),
             Self::Rgba16Float => (223, 0),
+            Self::Z24X8 => (77, 16),
             Self::Block(b) if b.supported(features) => (u32::from(b.feature_bit()), b.order()),
             Self::Block(_) => return Err(Error::InvalidTarget),
         };
@@ -208,7 +212,7 @@ impl Format {
             | Self::Block(EacR11Snorm | EacRg11Snorm | Bc4Snorm | Bc5Snorm) => {
                 channel.clamp(-1., 1.)
             }
-            Self::Rgba16Float => channel,
+            Self::Rg16Float | Self::Rgba16Float => channel,
             _ => channel.clamp(0., 1.),
         }
     }

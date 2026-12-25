@@ -100,6 +100,10 @@ fn fixed_function_blend_matches_factor_equations() {
         Premultiplied,
         Additive,
         AdditiveAlpha,
+        AdditiveOver,
+        SrcAlphaOpaque,
+        AdditiveOpaque,
+        ReplaceAdditiveAlpha,
     ] {
         let b = state(RasterState {
             blend,
@@ -139,6 +143,15 @@ fn fixed_function_blend_matches_factor_equations() {
                     SrcOver | Premultiplied => src + dst * (1. - alpha),
                     Additive => src + dst,
                     AdditiveAlpha => src * alpha + dst,
+                    AdditiveOver if shift == 0 => src * alpha + dst,
+                    AdditiveOver => src + dst,
+                    SrcAlphaOpaque if shift == 0 => src * alpha + dst * (1. - alpha),
+                    SrcAlphaOpaque => src,
+                    AdditiveOpaque if shift == 0 => src + dst,
+                    AdditiveOpaque => src,
+                    ReplaceAdditiveAlpha if shift == 0 => src,
+                    ReplaceAdditiveAlpha => src + dst,
+                    Fixed(..) => unreachable!("named fixed-function cases only"),
                     Logic(_) | Arithmetic(_) | Advanced(_) => {
                         unreachable!("fixed-function cases only")
                     }

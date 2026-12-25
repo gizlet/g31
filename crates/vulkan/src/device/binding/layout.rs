@@ -5,7 +5,7 @@ use vk::ShaderStageFlags as Stage;
 const STATIC: usize = 12;
 pub(super) const DYNAMIC: usize = 8;
 const INLINE: usize = 4;
-const MAX_BINDINGS: usize = 1 + STATIC + DYNAMIC + INLINE;
+const MAX_BINDINGS: usize = 1 + STATIC + DYNAMIC + INLINE + 16;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Slot {
@@ -30,6 +30,9 @@ impl Slot {
     pub fn inline(self) -> bool {
         self.ty == Ty::INLINE_UNIFORM_BLOCK
     }
+    pub fn separate_tex(self) -> bool {
+        matches!(self.ty, Ty::SAMPLED_IMAGE | Ty::SAMPLER)
+    }
     pub fn range(self) -> std::ops::Range<usize> {
         let first = usize::from(self.first);
         let len = usize::from(self.count) / (if self.inline() { 4 } else { 1 });
@@ -37,7 +40,7 @@ impl Slot {
     }
 }
 
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Eq)]
 pub(in crate::device) struct Layout {
     pub device: vk::Device,
     // Existing compute and sampling pipelines reflect a single output
@@ -53,6 +56,40 @@ pub(in crate::device) struct Layout {
     pub(super) charge: pool::Counts,
     pub(super) values: u8,
     pub(super) words: u16,
+}
+impl PartialEq for Layout {
+    fn eq(&self, other: &Self) -> bool {
+        self.device == other.device
+            && self.binding == other.binding
+            && self.late == other.late
+            && self.sampled == other.sampled
+            && self.update_pool == other.update_pool
+            && self.sampler == other.sampler
+            && self.immutable == other.immutable
+            && self.len == other.len
+            && self.charge == other.charge
+            && self.values == other.values
+            && self.words == other.words
+            && self.slots() == other.slots()
+    }
+}
+impl Default for Layout {
+    fn default() -> Self {
+        Self {
+            device: Default::default(),
+            binding: None,
+            late: false,
+            sampled: false,
+            update_pool: false,
+            sampler: Default::default(),
+            immutable: None,
+            slots: [Slot::default(); MAX_BINDINGS],
+            len: 0,
+            charge: Default::default(),
+            values: 0,
+            words: 0,
+        }
+    }
 }
 impl Object for vk::DescriptorSetLayout {
     type Data = Arc<Layout>;
@@ -241,6 +278,7 @@ pub(super) unsafe fn parse_layout(
             let late = match s.ty {
                 Ty::STORAGE_BUFFER | Ty::STORAGE_BUFFER_DYNAMIC => d.update_after_bind,
                 Ty::COMBINED_IMAGE_SAMPLER if d.sampled => d.sampled_update,
+                Ty::SAMPLED_IMAGE | Ty::SAMPLER if d.vk_fast => false,
                 Ty::UNIFORM_BUFFER | Ty::UNIFORM_BUFFER_DYNAMIC => d.uniform_update,
                 Ty::INLINE_UNIFORM_BLOCK if d.inline => d.inline_update,
                 _ => return Err(UNSUPPORTED),
@@ -253,6 +291,13 @@ pub(super) unsafe fn parse_layout(
             }
             if s.inline() {
                 if s.count > 256 || !s.count.is_multiple_of(4) {
+                    return Err(UNSUPPORTED);
+                }
+            } else if s.separate_tex() {
+                if s.count != 1 || s.stages.is_empty() {
+                    return Err(UNSUPPORTED);
+                }
+                if s.ty == Ty::SAMPLER && !b.p_immutable_samplers.is_null() {
                     return Err(UNSUPPORTED);
                 }
             } else if !s.uniform() {

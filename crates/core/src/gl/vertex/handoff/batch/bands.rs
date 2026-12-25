@@ -42,23 +42,32 @@ impl Batch {
         if ops.try_reserve_exact(count).is_err() {
             return Ok(None);
         }
+        let keep_zs = !segments.clone().all(Batch::elides_zs);
         for (index, b) in segments.enumerate() {
             let draws = &b.draws;
-            let Ok(mut commands) =
-                b.layout()
-                    .commands(&b.color, &draws.packets, &[], &draws.images, &expanded)
-            else {
+            let Ok(mut commands) = b.layout_with_zs(keep_zs).commands(
+                &b.color,
+                &draws.packets,
+                &[],
+                &draws.images,
+                &expanded,
+            ) else {
                 return Ok(None);
             };
             if !commands.mrt.is_empty()
                 || commands.ops.len() != draws.triangles
-                || draws.insert_clears(&mut commands.ops).is_err()
+                || draws.insert_clears(&mut commands.ops, !keep_zs).is_err()
             {
                 return Ok(None);
             }
             if index > 0 {
                 // Only the very first clear stays in the framebuffer.
-                ops.push(RenderOp::Clear(b.first));
+                let mut clear = b.first;
+                if !keep_zs {
+                    clear.depth = None;
+                    clear.stencil = None;
+                }
+                ops.push(RenderOp::Clear(clear));
             }
             ops.append(&mut commands.ops);
         }
@@ -73,7 +82,7 @@ impl Batch {
                 self.color.offset,
                 self.first.color,
                 &ops,
-                self.zbuffer(),
+                keep_zs.then(|| self.zbuffer()).flatten(),
                 self.draws.clear_pool,
                 1 + rest.len(),
                 max_rows,

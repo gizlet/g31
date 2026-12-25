@@ -9,7 +9,7 @@ pub(super) enum Builtin {
     Data,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub(super) struct Output<'a> {
     pub name: Option<&'a str>,
     location: Option<u8>,
@@ -18,7 +18,7 @@ pub(super) struct Output<'a> {
     pub value: Option<Value>,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(super) struct Outputs<'a> {
     pub entries: Vec<Output<'a>>,
     pub builtin: Option<Builtin>,

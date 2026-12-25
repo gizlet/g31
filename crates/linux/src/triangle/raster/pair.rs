@@ -21,9 +21,43 @@ impl Device {
             ..first.clone()
         })
     }
+
+    /// Bind 1..=8 ordinary sampled images in linked sampler order.
+    pub fn sample_multi(&self, views: &[&SampledImage]) -> io::Result<SampledImage> {
+        if views.is_empty() || views.len() > g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS {
+            return Err(invalid("expected 1..=8 sampled images"));
+        }
+        if views.len() == 1 {
+            views[0].validate(self)?;
+            return Ok(views[0].clone());
+        }
+        for view in views {
+            if view.second.is_some() || view.attachment_load || !ordinary(view.info) {
+                return Err(invalid("expected ordinary single sampled images"));
+            }
+            view.validate(self)?;
+        }
+        let mut chain = views[views.len() - 1].clone();
+        for &view in views[..views.len() - 1].iter().rev() {
+            chain = SampledImage {
+                second: Some(Arc::new(chain)),
+                ..view.clone()
+            };
+        }
+        Ok(chain)
+    }
 }
 pub(in crate::triangle) fn ordinary(info: TextureInfo) -> bool {
     info.texels().is_none() && !info.plane().is_some_and(|p| p.depth_pair)
+}
+pub(in crate::triangle) fn matches_views(
+    program: &crate::triangle::Program,
+    view_count: usize,
+) -> bool {
+    if program.is_general() {
+        return program.sampler_count() == view_count;
+    }
+    matches(program, view_count == 2) && (view_count <= 2)
 }
 pub(in crate::triangle) fn matches(program: &crate::triangle::Program, second: bool) -> bool {
     program.second_sampler().is_some() == second
@@ -35,6 +69,30 @@ pub(in crate::triangle) fn matches(program: &crate::triangle::Program, second: b
                 && !program.polygon_input()
                 && !program.restores_depth()
                 && program.interpolator_count() <= 2))
+}
+
+pub(in crate::triangle) fn multi_descriptors(
+    views: &[TextureInfo],
+    features: [u64; 4],
+) -> io::Result<Vec<[u8; g31_bifrost::texture::TEXTURE_BYTES]>> {
+    if views.is_empty() || views.len() > g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS {
+        return Err(invalid("expected 1..=8 sampled views"));
+    }
+    let mut out = Vec::with_capacity(views.len());
+    for &v in views {
+        if !ordinary(v) {
+            return Err(invalid("missing ordinary sampler view"));
+        }
+        out.push(v.descriptor_with_features(features)?);
+    }
+    for i in 0..views.len() {
+        for j in i + 1..views.len() {
+            if views[i].mapping.bo() == views[j].mapping.bo() && out[i][64..] != out[j][64..] {
+                return Err(invalid("conflicting mip tables in a single allocation"));
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub(in crate::triangle) fn descriptors(

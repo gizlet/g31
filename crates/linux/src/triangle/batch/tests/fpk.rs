@@ -25,6 +25,7 @@ fn opaque_pairs_and_interleaved_clear_keep_all_jobs_and_depth_updates() {
     let b = pair::trilinear(7);
     let clear = pass::clear_shader().unwrap();
     let target = DepthInfo {
+        layout: crate::StorageLayout::Linear,
         mapping: Mapping {
             handle: 8,
             generation: 8,
@@ -88,9 +89,11 @@ fn opaque_pairs_and_interleaved_clear_keep_all_jobs_and_depth_updates() {
                 }
             }
             plan.forward = Policy::new(true);
-            if depth.is_some() || stencil.is_some() {
-                // A user draw with identical fixed depth state is not an internal clear.
-                assert_eq!(plan.forward_pixels(2), ForwardPixels::Disabled);
+            if depth.is_some() && stencil.is_none() {
+                // Opaque depth draw without clear provenance gets OpaqueDepth, not Clear.
+                assert_eq!(plan.forward_pixels(2), ForwardPixels::OpaqueDepth);
+            } else if stencil.is_some() {
+                assert_eq!(plan.forward_pixels(2), ForwardPixels::BeKilled);
             }
             plan.forward.clear_pair(2).unwrap();
             let mut after = plan.encode(BASE, 0x209).unwrap();
@@ -185,7 +188,7 @@ fn no_permission_leaks_to_queried_passes_alpha_or_unsupported_jobs() {
     plan.forward = Policy::new(true);
     assert_eq!(plan.forward_pixels(0), ForwardPixels::Replace);
     plan.states[1].blend = BlendMode::SrcAlpha;
-    assert_eq!(plan.forward_pixels(1), ForwardPixels::Disabled);
+    assert_eq!(plan.forward_pixels(1), ForwardPixels::BeKilled);
     plan.mode = SampleMode::Resolve4;
     assert_eq!(plan.forward_pixels(0), ForwardPixels::Disabled);
     plan.mode = SampleMode::Single;

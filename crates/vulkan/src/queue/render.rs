@@ -152,8 +152,13 @@ pub(super) struct Clear {
     pub rgba: u32,
 }
 
+use crate::device::graphics::vk_fast;
+
 pub(super) enum Work {
     Graphics(crate::device::graphics::Invocation),
+    VkPass(vk_fast::ResolvedPass),
+    VkBlit(vk_fast::ResolvedBlit),
+    VkCopy(vk_fast::ResolvedCopy),
     Gather(crate::device::graphics::Gather),
     Clear(Clear),
     Compute(crate::device::Invocation),
@@ -164,10 +169,17 @@ pub(super) enum Work {
 }
 
 impl Work {
+    pub(super) fn is_vk_fast(&self) -> bool {
+        matches!(self, Self::VkPass(_) | Self::VkBlit(_) | Self::VkCopy(_))
+    }
+
     pub(super) fn belongs_to(&self, render: &Arc<Render>) -> bool {
         match self {
             Self::Gather(job) => job.belongs_to(render),
             Self::Graphics(target) => target.belongs_to(render),
+            Self::VkPass(pass) => pass.belongs_to(render),
+            Self::VkBlit(blit) => blit.belongs_to(render),
+            Self::VkCopy(copy) => copy.belongs_to(render),
             Self::Clear(clear) => Arc::ptr_eq(render, &clear.image.render),
             Self::Compute(invocation) => invocation.belongs_to(render),
             Self::Address(invocation) => invocation.belongs_to(render),
@@ -189,8 +201,42 @@ struct Active {
 unsafe impl Send for Active {}
 
 impl Active {
-    fn begin(mut work: Work) -> Result<Option<Self>> {
+    fn begin(
+        mut work: Work,
+        submit_id: u64,
+        vk_session: Option<&Arc<vk_fast::Session>>,
+        vk_dirty: &mut bool,
+    ) -> Result<Option<Self>> {
+        match &work {
+            Work::VkPass(pass) => {
+                let s = vk_session.ok_or(Error::DeviceLost)?;
+                pass.execute(s, submit_id)?;
+                *vk_dirty = true;
+                return Ok(None);
+            }
+            Work::VkBlit(blit) => {
+                let s = vk_session.ok_or(Error::DeviceLost)?;
+                blit.execute(s)?;
+                *vk_dirty = true;
+                return Ok(None);
+            }
+            Work::VkCopy(copy) => {
+                let s = vk_session.ok_or(Error::DeviceLost)?;
+                copy.execute(s)?;
+                *vk_dirty = false;
+                return Ok(None);
+            }
+            _ => {
+                if *vk_dirty {
+                    if let Some(s) = vk_session {
+                        s.wait()?;
+                    }
+                    *vk_dirty = false;
+                }
+            }
+        }
         let (api, fence) = match &mut work {
+            Work::VkPass(_) | Work::VkBlit(_) | Work::VkCopy(_) => unreachable!(),
             Work::Gather(job) => job.start()?,
             Work::Graphics(target) => target.start()?,
             Work::Address(dispatch) => match dispatch.start().map_err(|_| Error::DeviceLost)? {
@@ -266,19 +312,24 @@ pub(super) fn execute(
     work: Vec<Work>,
     cancel: g31_execution::Cancellation,
     mut layouts: Option<super::layouts::Commit>,
+    submit_id: u64,
+    vk_session: Option<Arc<vk_fast::Session>>,
 ) -> Result<Poll> {
     let mut rest = work.into_iter();
+    let mut vk_dirty = false;
     cancel.check()?;
     let mut active = match rest.next() {
-        Some(first) => Active::begin(first)?,
+        Some(first) => Active::begin(first, submit_id, vk_session.as_ref(), &mut vk_dirty)?,
         None if layouts.is_some() => None,
         None => return Err(Error::InvalidRange),
     };
     Ok(Box::new(move || {
         // A running fence gets one poll. Synchronous resets and already
         // retired work can progress without a 1 ms sleep per command.
-        // Bound a ready prefix so synchronous work still yields regularly.
-        for _ in 0..64 {
+        // Bound non-Vk steps so legacy synchronous work still yields regularly;
+        // pipelined `Vk*` passes execute through `VkSession` backpressure.
+        let mut non_vk = 0usize;
+        while non_vk < 64 {
             cancel.check()?;
             if let Some(job) = &mut active
                 && !job.complete(&cancel)?
@@ -287,15 +338,23 @@ pub(super) fn execute(
             }
             drop(active.take());
             let Some(next) = rest.next() else {
-                // Contended layout publication retries only this final
-                // step. A completed event or GPU operation never repeats.
+                if vk_dirty {
+                    if let Some(s) = vk_session.as_ref() {
+                        s.wait()?;
+                    }
+                    vk_dirty = false;
+                }
                 return match &mut layouts {
                     Some(commit) => commit.try_finish(),
                     None => Ok(true),
                 };
             };
+            let is_vk = next.is_vk_fast();
             cancel.check()?;
-            active = Active::begin(next)?;
+            active = Active::begin(next, submit_id, vk_session.as_ref(), &mut vk_dirty)?;
+            if !is_vk {
+                non_vk += 1;
+            }
         }
         Ok(false)
     }))

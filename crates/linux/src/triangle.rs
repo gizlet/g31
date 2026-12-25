@@ -66,6 +66,9 @@ fn graph(
         code_bytes: image.code.as_ref().len() as u64,
         texture: None,
         secondary: None,
+        multi_textures: None,
+        multi_table_off: None,
+        ubuf_off: None,
         texel_extent: None,
         fetch: None,
         polygon: None,
@@ -80,6 +83,7 @@ fn graph(
         (0, &image.fragment),
         0,
         output_bytes,
+        crate::StorageLayout::Linear,
         None,
         SampleMode::Single,
         None,
@@ -98,6 +102,9 @@ struct Record<'a> {
     code_bytes: u64,
     texture: Option<raster::TextureInfo>,
     secondary: Option<&'a raster::TextureInfo>,
+    multi_textures: Option<&'a [raster::TextureInfo]>,
+    multi_table_off: Option<u64>,
+    ubuf_off: Option<u64>,
     texel_extent: Option<u32>,
     fetch: Option<vertices::Fetch>,
     polygon: Option<polygon::Fetch>,
@@ -134,7 +141,15 @@ fn vertex_layout(
     {
         return Err(invalid("unsupported vertex color interface"));
     }
-    let (table, data, count) = if program.is_some_and(|p| p.four_attributes().is_some()) {
+    let (table, data, count) = if let Some(p) = program.filter(|p| p.is_general()) {
+        let count = p.general_attributes().len();
+        let data = if count == 4 {
+            triangle::FOUR_VERTICES
+        } else {
+            triangle::EXTENDED_VERTICES
+        };
+        (triangle::EXTENDED_INPUT, data, count)
+    } else if program.is_some_and(|p| p.four_attributes().is_some()) {
         (triangle::EXTENDED_INPUT, triangle::FOUR_VERTICES, 4)
     } else if xyz {
         (
@@ -148,8 +163,9 @@ fn vertex_layout(
     if (ptr(g, 456) >> 32) & 0xffff != count as u64 || g[784..800].iter().any(|&b| b != 0) {
         return Err(invalid("invalid vertex attribute buffer"));
     }
+    let wide_fmt = xyz || program.is_some_and(|p| p.is_general());
     for i in 0..count {
-        let format = (191 << 22) | (u64::from(xyz) << 9);
+        let format = (191 << 22) | (u64::from(wide_fmt) << 9);
         if ptr(g, table + i * 8) != (format | ((i as u64 * 16) << 32)) {
             return Err(invalid("invalid vertex attribute format or offset"));
         }
@@ -167,6 +183,7 @@ fn batch_graph(
     (fragment_offset, f): (u32, &[u8]),
     output_offset: u32,
     output_bytes: u64,
+    color_layout: crate::StorageLayout,
     depth: Option<raster::DepthInfo>,
     mode: SampleMode,
     mrt: Option<&mrt::Frame>,
@@ -216,7 +233,10 @@ fn batch_graph(
     } else {
         batch::packed::heap_bytes(records.iter().map(|r| {
             r.packed.map_or((false, 1), |block| {
-                block.heap_load(r.program.is_some_and(|p| p.four_attributes().is_some()))
+                block.heap_load(
+                    r.program
+                        .is_some_and(|p| p.four_attributes().is_some() || p.is_general()),
+                )
             })
         }))?
     };
@@ -283,47 +303,101 @@ fn batch_graph(
             SampleMode::Layered4 => 3,
             SampleMode::Resolve4 => 1,
         };
+        let color_block = match color_layout {
+            crate::StorageLayout::Linear => 2u32,
+            crate::StorageLayout::UTiled => 1u32,
+            crate::StorageLayout::AfbcColor | crate::StorageLayout::AfbcDepth => 13u32,
+        };
         if word(108) & 0x0038_003f != (samples as u32).ilog2() | samples.pattern() << 3
             || word(192 + extra) != 1 << 26
-            || word(196 + extra) & 0xffff != (writeback << 12) | 0x8299
+            || word(196 + extra) & 0xffff != (writeback << 12) | (color_block << 8) | 0x8099
             || f[256 + extra..] != samples.locations()
         {
             return Err(invalid("inconsistent sample pattern or color writeback"));
         }
-        if !output_offset.is_multiple_of(64)
-            || !pitch.is_multiple_of(64)
-            || pitch < width * 4
-            || pitch * height != output_bytes
-            || ptr(f, 232 + extra) >> 32 != output_bytes
-        {
-            return Err(invalid("mismatched linear attachment pitch or byte span"));
+        if color_layout.is_afbc() {
+            let afbc = g31_bifrost::afbc_tiled_layout([width as u32, height as u32], 4)
+                .map_err(io::Error::other)?;
+            let header = ptr(f, 208 + extra);
+            let body = ptr(f, 224 + extra);
+            if !output_offset.is_multiple_of(4096)
+                || word(216 + extra) != afbc.row_stride
+                || body != header.wrapping_add(u64::from(afbc.body_offset))
+                || u64::from(afbc.total_bytes) != output_bytes
+            {
+                return Err(invalid("mismatched AFBC attachment descriptor"));
+            }
+            second.reference(
+                fb,
+                Address::new(e, u64::from(output_offset), u64::from(afbc.total_bytes)),
+                header,
+            );
+        } else {
+            let pitch_ok = if color_layout.is_utiled() {
+                pitch.is_multiple_of(16 * 64)
+                    && pitch / 16 >= width * 4
+                    && pitch * height.div_ceil(16) == output_bytes
+            } else {
+                pitch.is_multiple_of(64) && pitch >= width * 4 && pitch * height == output_bytes
+            };
+            if !output_offset.is_multiple_of(64)
+                || !pitch_ok
+                || ptr(f, 232 + extra) >> 32 != output_bytes
+            {
+                return Err(invalid("mismatched attachment pitch or byte span"));
+            }
+            second.reference(
+                fb,
+                Address::new(
+                    e,
+                    u64::from(output_offset),
+                    output_bytes * u64::from(mode.color_planes()),
+                ),
+                ptr(f, 224 + extra),
+            );
         }
-        second.reference(
-            fb,
-            Address::new(
-                e,
-                u64::from(output_offset),
-                output_bytes * u64::from(mode.color_planes()),
-            ),
-            ptr(f, 224 + extra),
-        );
     }
     if let Some(z) = depth {
         if [a, b, c, d].contains(&z.mapping.bo()) || writes(z.mapping.bo()) {
             return Err(invalid("aliased depth attachment"));
         }
         let bo = space.insert(z.mapping).map_err(io::Error::other)?;
-        let size = height * u64::from(z.stride);
+        let depth_block = match z.layout {
+            crate::StorageLayout::Linear => 2u32,
+            crate::StorageLayout::UTiled => 1u32,
+            crate::StorageLayout::AfbcColor | crate::StorageLayout::AfbcDepth => 13u32,
+        };
         let layers = if samples == crate::Samples::One { 0 } else { 3 };
-        if word(204) != (1 << 10) | (layers << 8) | (2 << 4) | 5
-            || !z.stride.is_multiple_of(64)
-            || u64::from(z.stride) < width * 4
-            || ptr(f, 216) != ((size << 32) | u64::from(z.stride))
-            || size > u64::from(u32::MAX)
-        {
-            return Err(invalid("D24S8 descriptor stride mismatch"));
+        if word(204) != (1 << 10) | (layers << 8) | (depth_block << 4) | 5 {
+            return Err(invalid("D24S8 descriptor format mismatch"));
         }
-        second.reference(fb, Address::new(bo, 0, size * samples as u64), ptr(f, 208));
+        if z.layout.is_afbc() {
+            let afbc = g31_bifrost::afbc_tiled_layout([width as u32, height as u32], 4)
+                .map_err(io::Error::other)?;
+            let header = ptr(f, 208);
+            let body = ptr(f, 224);
+            if word(216) != afbc.row_stride
+                || body != header.wrapping_add(u64::from(afbc.body_offset))
+            {
+                return Err(invalid("D24S8 AFBC descriptor mismatch"));
+            }
+            second.reference(fb, Address::new(bo, 0, u64::from(afbc.total_bytes)), header);
+        } else {
+            let (row, size) = if z.layout.is_utiled() {
+                let row = u64::from(z.stride) * 16;
+                (row, height.div_ceil(16) * row)
+            } else {
+                (u64::from(z.stride), height * u64::from(z.stride))
+            };
+            if !z.stride.is_multiple_of(64)
+                || u64::from(z.stride) < width * 4
+                || ptr(f, 216) != ((size << 32) | row)
+                || size > u64::from(u32::MAX)
+            {
+                return Err(invalid("D24S8 descriptor stride mismatch"));
+            }
+            second.reference(fb, Address::new(bo, 0, size * samples as u64), ptr(f, 208));
+        }
     }
     let base = records[0].geometry;
     mode.validate_geometry(base).map_err(io::Error::other)?;
@@ -435,7 +509,10 @@ fn batch_graph(
         {
             return Err(invalid("shader varying interface mismatch"));
         }
-        let table = if size_output || program.is_some_and(|p| p.clip_distance_mask() != 0) {
+        let table = if size_output
+            || program.is_some_and(|p| p.clip_distance_mask() != 0)
+            || streams == 3
+        {
             triangle::CLIP_BUFFERS
         } else if smooth {
             triangle::VARYING_BUFFERS
@@ -596,6 +673,75 @@ fn batch_graph(
         }
         if let Some(binding) = buffer {
             binding.reference(record, &mut space, tiler, arena, &mut first, &mut second)?;
+        } else if let (Some(multi), Some(table_off)) =
+            (record.multi_textures, record.multi_table_off)
+        {
+            let count = multi.len();
+            let expected_word = ((count as u32) << 16) | (count as u32);
+            if count == 0
+                || count > g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS
+                || ptr(g, 520) as u32 != expected_word
+            {
+                return Err(invalid("general multi-sampler count mismatch"));
+            }
+            let descriptors = raster::pair::multi_descriptors(multi, texture_features)?;
+            let tex_region = Address::new(a, table_off, 32 * count as u64);
+            let smp_region = Address::new(
+                a,
+                table_off + (g31_bifrost::texture::pair::MULTI_TABLE_BYTES / 2) as u64,
+                32 * count as u64,
+            );
+            first.reference(tiler, tex_region, ptr(g, 352));
+            first.reference(tiler, smp_region, ptr(g, 360));
+            second.indirect(arena, tex_region);
+            second.indirect(arena, smp_region);
+            for (unit, &info) in multi.iter().enumerate() {
+                let m = info.mapping;
+                if [a, b, c, d].contains(&m.bo())
+                    || writes(m.bo())
+                    || depth.is_some_and(|z| z.mapping.bo() == m.bo())
+                {
+                    return Err(invalid("invalid multi-texture binding"));
+                }
+                let bo = space.insert(m).map_err(io::Error::other)?;
+                let surface_count = usize::from(info.levels) * usize::from(info.layers());
+                let level = Address::new(bo, 64, 16 * surface_count as u64);
+                let bytes = &descriptors[unit];
+                let source = if let Some(mapping) = info.separate_storage() {
+                    let source = mapping.bo();
+                    let separated =
+                        disjoint_target && info.separated(dst, output_start..output_end)?;
+                    if [a, b, c, d, bo].contains(&source)
+                        || writes(source) && !separated
+                        || depth.is_some_and(|z| z.mapping.bo() == source)
+                    {
+                        return Err(invalid("texture feedback or aliased output"));
+                    }
+                    space.insert(mapping).map_err(io::Error::other)?
+                } else {
+                    bo
+                };
+                let pointer = ptr(bytes, 16);
+                first.reference(tex_region, level, pointer);
+                second.reference(tex_region, level, pointer);
+                let default_off = match info.source {
+                    raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
+                    raster::TextureSource::UTiled(_) => sampled::UTILED_PIXELS as u64,
+                    _ => sampled::PIXELS as u64,
+                };
+                let mut base = info.plane().map_or(default_off, |p| u64::from(p.offset));
+                for surf in 0..surface_count {
+                    if let Some(external) = info.external(surf) {
+                        base = external.offset.into();
+                    }
+                    let at = 64 + 16 * surf;
+                    let (va, size) = info.mip_span(surf, ptr(bytes, at), ptr(bytes, at + 8))?;
+                    let pixels = Address::new(source, base, size);
+                    first.reference(level, pixels, va);
+                    second.reference(level, pixels, va);
+                    base += size;
+                }
+            }
         } else if program.is_some_and(Program::needs_sampled_image) {
             use g31_bifrost::texture::pair;
             let primary = record
@@ -639,12 +785,14 @@ fn batch_graph(
                 }
                 let bo = space.insert(m).map_err(io::Error::other)?;
                 let paired = info.plane().is_some_and(|p| p.depth_pair);
+                let depth_only_preload =
+                    paired && program.is_some_and(|p| p.fragment_config().message_preload != 0);
                 if program.is_some_and(Program::restores_depth) != paired
                     || paired && depth.is_none()
                     || ptr(g, 520) as u32
                         != if views.is_some() {
                             0x20002
-                        } else if paired {
+                        } else if paired && !depth_only_preload {
                             0x20001
                         } else {
                             0x10001
@@ -658,13 +806,16 @@ fn batch_graph(
                         geo(pair::TEXTURES as u64, 64),
                         geo(pair::SAMPLERS as u64, 64),
                     )
+                } else if depth_only_preload {
+                    (Address::new(bo, 32, 32), Address::new(bo, 64, 32))
                 } else {
                     (
                         Address::new(bo, 0, table_size),
                         Address::new(bo, table_size, 32),
                     )
                 };
-                let level = Address::new(bo, table_size + 32, 16 * u64::from(info.levels));
+                let surface_count = usize::from(info.levels) * usize::from(info.layers());
+                let level = Address::new(bo, table_size + 32, 16 * surface_count as u64);
                 let one;
                 let bytes = if let Some(tables) = &views {
                     &tables[unit]
@@ -686,9 +837,12 @@ fn batch_graph(
                 } else {
                     bo
                 };
-                let offset = info
-                    .plane()
-                    .map_or(sampled::PIXELS as u64, |p| u64::from(p.offset));
+                let default_off = match info.source {
+                    raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
+                    raster::TextureSource::UTiled(_) => sampled::UTILED_PIXELS as u64,
+                    _ => sampled::PIXELS as u64,
+                };
+                let offset = info.plane().map_or(default_off, |p| u64::from(p.offset));
                 if unit == 0 {
                     first.reference(tiler, texture, ptr(g, 352));
                     first.reference(tiler, sampler, ptr(g, 360));
@@ -709,12 +863,12 @@ fn batch_graph(
                 // Both jobs use this immutable table. Check each mip once,
                 // then retain its complete backing range in each graph.
                 let mut base = offset;
-                for mip in 0..usize::from(info.levels) {
-                    if let Some(external) = info.external(mip) {
+                for surf in 0..surface_count {
+                    if let Some(external) = info.external(surf) {
                         base = external.offset.into();
                     }
-                    let at = table_size as usize + 32 + 16 * mip;
-                    let (va, size) = info.mip_span(mip, ptr(bytes, at), ptr(bytes, at + 8))?;
+                    let at = table_size as usize + 32 + 16 * surf;
+                    let (va, size) = info.mip_span(surf, ptr(bytes, at), ptr(bytes, at + 8))?;
                     let pixels = Address::new(source, base, size);
                     first.reference(level, pixels, va);
                     second.reference(level, pixels, va);
@@ -728,6 +882,14 @@ fn batch_graph(
             || ptr(g, 520) as u32 != 0
         {
             return Err(invalid("unexpected texture references"));
+        }
+        if let Some(ubuf_off) = record.ubuf_off
+            && let Some(p) = program
+        {
+            let ubuf_bytes = (p.uniform_words() * 4).next_multiple_of(64) as u64;
+            let ubuf_region = Address::new(a, ubuf_off, ubuf_bytes);
+            first.indirect(vertex, ubuf_region);
+            second.indirect(arena, ubuf_region);
         }
         first.reference(vertex, tiler, v.next);
         if i + 1 < records.len() {

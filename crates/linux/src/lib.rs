@@ -23,6 +23,7 @@ pub use feedback::{MAX_FEEDBACK_VERTICES, Vertex};
 pub use g31_bifrost::Dispatch1D;
 pub use g31_bifrost::Samples;
 pub use g31_bifrost::address::Operation as AddressOperation;
+pub use g31_bifrost::afbc_tiled_layout;
 pub use g31_bifrost::atomic::{Operation as AtomicOperation, Program as AtomicProgram};
 pub use g31_bifrost::ballot::Operation as BallotOperation;
 pub use g31_bifrost::blend::{Advanced, Arithmetic, Channel, Equation, Factor, LogicOp};
@@ -42,14 +43,16 @@ pub use g31_bifrost::triangle::Triangle;
 pub use g31_bifrost::word::Program as ImageWord;
 pub use gather::VertexGather;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
-pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, TextureCharge};
+pub use memory::{Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge};
 pub use records::robust::RobustProgram;
 pub use submit::{Fence, Stage, Status, StreamPermit};
 pub use timing::{ClockReport, SYSTEM_TIMESTAMP_BITS, Timestamp, TimestampGuard};
 pub use triangle::batch::{
-    BatchDraw, BatchPool, HostBatch, IndexedMesh, IndirectBatch, ListDraw, MAX_MESH_PASS_TRIANGLES,
-    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, OpaqueBudget, PreparedLists,
-    TriangleArrays,
+    BatchDraw, BatchPool, GeneralMesh, HostBatch, IndexedMesh, IndirectBatch, ListDraw,
+    ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
+    MAX_PACKED_TRIANGLES, MeshFrame, OpaqueBudget, PackedClearOp, PreparedLists, RawAttrFmt,
+    RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
+    color_preload_program, depth_only_restore_program, depth_restore_program, is_packable_draw,
 };
 pub use triangle::geometry::GeometryOutput;
 pub use triangle::input::{
@@ -62,8 +65,8 @@ pub use triangle::pass::{
 };
 pub use triangle::polygon::Expanded;
 pub use triangle::raster::{
-    BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, texture_bytes,
-    utiled_texture_bytes, validate_mips,
+    BlockSupport, DepthStencil, LinearMip, RasterDraw, SampledImage, afbc_texture_bytes,
+    texture_bytes, utiled_texture_bytes, validate_mips,
 };
 pub use triangle::vertices::{PreparedIndirectGroup, VertexBatch, validate_gles_indirect};
 pub use triangle::{MarkedTriangle, TriangleCode, TriangleTiming};
@@ -126,6 +129,25 @@ struct View {
 pub use g31_execution::BatchEncoder;
 
 #[derive(Debug)]
+struct MeshSlab {
+    buffer: Buffer,
+    used: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewKey {
+    pub(crate) gpu_va: u64,
+    pub(crate) bo_size: u64,
+    pub(crate) offset: u32,
+    pub(crate) size: [u32; 2],
+    pub(crate) stride: u32,
+    pub(crate) format: g31_bifrost::texture::Format,
+    pub(crate) layout: StorageLayout,
+    pub(crate) sampler: g31_bifrost::texture::Sampler,
+    pub(crate) depth_pair: bool,
+}
+
+#[derive(Debug)]
 struct Render {
     fd: File,
     id: u64,
@@ -137,6 +159,15 @@ struct Render {
     // counter across every Device clone of the same render file.
     image_scratch: Arc<std::sync::atomic::AtomicUsize>,
     progress: std::sync::Mutex<Option<Arc<submit::Progress>>>,
+    syncobj_pool: std::sync::Mutex<Vec<u32>>,
+    /// Up to 3 active fragment-chain tips used to gate JS1 submissions onto an
+    /// earlier JS0 completion so Panfrost `mmu->as_count` stays `<= 3` (avoiding
+    /// `panfrost_mmu_as_get` `WARN_ON` while keeping JS0 and JS1 overlapped).
+    slot_gate: submit::SlotGate,
+    mesh_arena: std::sync::Mutex<Vec<MeshSlab>>,
+    linear_scratch: std::sync::Mutex<Option<Buffer>>,
+    linear_pool: std::sync::OnceLock<BatchPool>,
+    view_cache: std::sync::Mutex<Vec<(ViewKey, Buffer)>>,
     lost: std::sync::atomic::AtomicBool,
 }
 
@@ -188,6 +219,12 @@ impl Device {
                         buffers: Default::default(),
                         image_scratch: Default::default(),
                         progress: Default::default(),
+                        syncobj_pool: Default::default(),
+                        slot_gate: Default::default(),
+                        mesh_arena: Default::default(),
+                        linear_scratch: Default::default(),
+                        linear_pool: std::sync::OnceLock::new(),
+                        view_cache: Default::default(),
                         lost: Default::default(),
                     })
                 },
@@ -201,6 +238,16 @@ impl Device {
         let mut view = self.clone();
         view.1.encoder = Some(encoder.clone());
         view
+    }
+
+    /// Dedicated pooled view for internal helper passes (AFBC readback/upload)
+    /// so they get 100% pool hits without evicting the application's BatchPool.
+    pub(crate) fn linear_device(&self) -> Self {
+        let pool = self
+            .0
+            .linear_pool
+            .get_or_init(|| BatchPool::new().with_fast_cache());
+        self.with_batch_pool(pool)
     }
 
     pub fn id(&self) -> u64 {
@@ -220,6 +267,48 @@ impl Device {
             return Err(unsupported("no Panfrost GPU timestamp clock"));
         }
         param(&self.0.fd, 41)
+    }
+
+    /// Sub-allocate an immutable read-only vertex/index buffer from a shared
+    /// 4 MiB write-combined slab BO so multi-mesh frames pin 1–2 slab handles
+    /// instead of dozens of per-mesh GEM BOs in every DRM submit ioctl.
+    pub(crate) fn allocate_mesh_slice(&self, bytes: &[u8]) -> io::Result<(Buffer, u64)> {
+        const SLAB_BYTES: u32 = 4 << 20;
+        const MAX_SLAB_ITEM: usize = 2 << 20;
+        if bytes.is_empty() {
+            return Err(invalid("empty mesh allocation"));
+        }
+        if bytes.len() > MAX_SLAB_ITEM {
+            let size = u32::try_from(bytes.len())
+                .map_err(|_| invalid("general mesh exceeds GPU allocation limit"))?;
+            let bo = self.allocate(size, MemoryKind::Data)?;
+            bo.write(0, bytes)?;
+            return Ok((bo, 0));
+        }
+        let aligned = (bytes.len() as u32).next_multiple_of(64);
+        let (bo, offset) = {
+            let mut slabs = self.0.mesh_arena.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(slab) = slabs
+                .iter_mut()
+                .rev()
+                .find(|s| SLAB_BYTES.saturating_sub(s.used) >= aligned)
+            {
+                let off = u64::from(slab.used);
+                slab.used += aligned;
+                (slab.buffer.clone(), off)
+            } else {
+                drop(slabs);
+                let bo = self.allocate(SLAB_BYTES, MemoryKind::Data)?;
+                let mut slabs = self.0.mesh_arena.lock().unwrap_or_else(|e| e.into_inner());
+                slabs.push(MeshSlab {
+                    buffer: bo.clone(),
+                    used: aligned,
+                });
+                (bo, 0u64)
+            }
+        };
+        bo.write_arena_slice(offset, bytes)?;
+        Ok((bo, offset))
     }
 }
 

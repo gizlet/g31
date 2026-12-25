@@ -30,6 +30,9 @@ impl Default for Coverage {
     }
 }
 impl Coverage {
+    pub(in crate::gl) fn is_full(&self) -> bool {
+        !self.alpha && !self.coverage && !self.masked
+    }
     pub(in crate::gl) fn restore_enable(&mut self, saved: Self) {
         self.enabled = saved.enabled;
         self.alpha = saved.alpha;

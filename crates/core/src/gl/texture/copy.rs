@@ -230,7 +230,9 @@ impl Plan {
             initialize = false;
             Plane::imported(image)?.local(device)?
         } else {
-            let dst = Plane::texture(device, self.size, &self.budget)?;
+            let allow_tiled = !matches!(self.internal, SRGB8 | SRGB8_ALPHA8)
+                && word_type(self.internal).is_none();
+            let dst = Plane::texture_with_layout(device, self.size, &self.budget, allow_tiled)?;
             if let Some(old) = self.preserved(area) {
                 seed(device, old, &dst)?;
                 initialize = false;
@@ -301,21 +303,38 @@ impl Plan {
         *image = Some(Arc::new(Level::new(self.size, self.internal, source)));
         tex.plane_budget = Some(self.budget);
         tex.chain = None;
+        super::super::framebuffer::invalidate_completeness();
         Ok(())
     }
 }
 
 pub(super) fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
     match &old.source {
-        Source::Owned(pixels) => dst
-            .buffer
-            .write_rows(
-                u64::from(dst.offset),
-                dst.stride,
-                old.size[0] * 4,
-                &pixels.bytes,
-            )
-            .map_err(|_| INVALID_OPERATION),
+        Source::Owned(pixels) if dst.buffer.is_afbc() => {
+            let (temp_bo, temp_stride) =
+                device.allocate_color(old.size).map_err(|_| OUT_OF_MEMORY)?;
+            temp_bo
+                .write_rows(0, temp_stride, old.size[0] * 4, &pixels.bytes)
+                .map_err(|_| INVALID_OPERATION)?;
+            let src = g31_linux::ColorAttachment {
+                buffer: &temp_bo,
+                stride: temp_stride,
+                size: old.size,
+                bgra: false,
+            };
+            let target = g31_linux::ColorAttachment {
+                buffer: &dst.buffer,
+                stride: dst.stride,
+                size: dst.size,
+                bgra: dst.bgra(),
+            };
+            device
+                .snapshot_color(src, 0, target)
+                .map_err(|_| INVALID_OPERATION)?
+                .wait(std::time::Duration::from_secs(5))
+                .map_err(|_| 0x507u32)
+        }
+        Source::Owned(pixels) => dst.write_linear_rect([0, 0], old.size, &pixels.bytes),
         Source::Rendered(existing) => {
             let src = existing.local(device)?;
             fn attachment(p: &Plane) -> g31_linux::ColorAttachment<'_> {

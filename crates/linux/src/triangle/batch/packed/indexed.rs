@@ -1,6 +1,7 @@
 //! Frozen dense geometry. Each submitted draw owns an immutable snapshot.
 //! A new VBO generation or VAO change cannot redirect a pending draw.
 use super::*;
+use std::sync::Arc;
 use triangle::native::Layout as Native;
 
 type Row = [[f32; 4]; 2];
@@ -13,6 +14,7 @@ pub struct IndexedMesh {
     vertices: Vec<Row>,
     instances: Vec<Row>,
     indices: Vec<u16>,
+    staged: Arc<[u8]>,
     layout: Native,
     // Template bindings use the first original triangle. The encoded
     // attribute tables are redirected to the private arrays before submit.
@@ -54,10 +56,19 @@ impl IndexedMesh {
             [instances[0][0]; 3],
             [instances[0][1]; 3],
         ];
+        let mut staged = Vec::new();
+        staged
+            .try_reserve_exact(layout.input_bytes())
+            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
+        staged.resize(layout.input_bytes(), 0);
+        layout
+            .write_inputs(&mut staged, &vertices, &instances, &indices)
+            .map_err(io::Error::other)?;
         Ok(Self {
             vertices,
             instances,
             indices,
+            staged: Arc::from(staged),
             layout,
             first,
         })
@@ -74,17 +85,36 @@ impl IndexedMesh {
     pub fn triangles(&self) -> usize {
         self.indices.len() / 3 * self.instances.len()
     }
+    /// GPU output bytes `(positions + varyings)` required per draw invocation.
+    pub fn output_bytes(&self) -> usize {
+        self.layout.output_bytes()
+    }
     /// Unpadded input bytes. Excludes writable results and job headers.
     pub fn bytes(&self) -> usize {
         size_of_val(self.vertices()) + size_of_val(self.instances()) + size_of_val(self.indices())
     }
-    pub(super) fn layout(&self) -> Native {
+    pub(in crate::triangle::batch) fn layout(&self) -> Native {
         self.layout
     }
+    pub(in crate::triangle::batch) fn first_extra(&self) -> &[[[f32; 4]; 3]; 3] {
+        &self.first
+    }
+    pub(in crate::triangle::batch) fn first_points(&self) -> ([[f32; 2]; 3], [f32; 3]) {
+        let v: [_; 3] = std::array::from_fn(|i| self.vertices[usize::from(self.indices[i])][0]);
+        (v.map(|p| [p[0], p[1]]), v.map(|p| p[2]))
+    }
+    pub(super) fn staged_arc(&self) -> Arc<[u8]> {
+        self.staged.clone()
+    }
+    pub(in crate::triangle::batch) fn staged_ref(&self) -> &Arc<[u8]> {
+        &self.staged
+    }
     pub(super) fn write(&self, dst: &mut [u8]) -> io::Result<()> {
-        self.layout
-            .write_inputs(dst, &self.vertices, &self.instances, &self.indices)
-            .map_err(io::Error::other)
+        if dst.len() < self.staged.len() {
+            return Err(invalid("truncated staged mesh destination"));
+        }
+        dst[..self.staged.len()].copy_from_slice(&self.staged);
+        Ok(())
     }
 }
 
@@ -96,6 +126,13 @@ pub enum ListDraw<'a> {
         mesh: &'a IndexedMesh,
         program: &'a Program,
         uniforms: &'a [f32],
+        state: RasterState,
+    },
+    GeneralMesh {
+        mesh: &'a Arc<GeneralMesh>,
+        program: &'a Program,
+        uniforms: &'a [f32],
+        texture: Option<&'a crate::SampledImage>,
         state: RasterState,
     },
 }
@@ -141,16 +178,14 @@ impl<'a> PreparedLists<'a> {
         draws: &[ListDraw<'a>],
         depth: bool,
     ) -> io::Result<Option<Self>> {
-        if draws.is_empty() || draws.len() > MAX_PACKED_DRAWS {
+        if draws.is_empty() || draws.len() > max_packed_draws() {
             return Ok(None);
         }
         let mut counts = [0; MAX_PACKED_DRAWS];
-        let mut groups = Vec::new();
-        groups
-            .try_reserve_exact(draws.len())
-            .map_err(|_| io::Error::from(io::ErrorKind::OutOfMemory))?;
-        for (draw, n) in draws.iter().zip(&mut counts) {
-            groups.push(match draw {
+        let mut groups_stack: [std::mem::MaybeUninit<Group<'_, 'a>>; MAX_PACKED_DRAWS] =
+            [const { std::mem::MaybeUninit::uninit() }; MAX_PACKED_DRAWS];
+        for ((slot, draw), n) in groups_stack.iter_mut().zip(draws).zip(&mut counts) {
+            slot.write(match draw {
                 ListDraw::Arrays(a) => {
                     if !a.valid_shape() {
                         return Err(invalid("inconsistent packed attribute arrays"));
@@ -179,10 +214,42 @@ impl<'a> PreparedLists<'a> {
                         state,
                     })
                 }
+                ListDraw::GeneralMesh {
+                    mesh,
+                    program,
+                    uniforms,
+                    texture,
+                    state,
+                } => {
+                    let ok_prog = if program.is_general() {
+                        program.general_attributes().len() == usize::from(mesh.attrs())
+                    } else {
+                        Inputs::for_program(program) == Some(Inputs::Color) && mesh.attrs() == 3
+                    };
+                    if super::super::strict_audit()
+                        || !compatible(program)
+                        || !ok_prog
+                        || *state != fixed(*state)
+                    {
+                        return Ok(None);
+                    }
+                    *n = mesh.triangles();
+                    Group::GeneralMesh(general::GeneralDraw {
+                        mesh,
+                        program,
+                        uniforms,
+                        texture: *texture,
+                        state,
+                    })
+                }
             });
         }
+        // SAFETY: Group is Copy and the first `draws.len()` entries were initialized above.
+        let groups = unsafe {
+            std::slice::from_raw_parts(groups_stack.as_ptr().cast::<Group<'_, 'a>>(), draws.len())
+        };
         Ok(
-            pack(size, stride, clear, &groups, &counts[..draws.len()], depth)?.map(
+            pack(size, stride, clear, groups, &counts[..draws.len()], depth)?.map(
                 |(draws, lists)| Self {
                     draws,
                     lists,

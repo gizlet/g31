@@ -305,6 +305,7 @@ fn coverage_only_draw_updates_late_zs_after_both_layered_restores() {
     configure(&mut plan, true);
     plan.mode = SampleMode::Layered4;
     plan.depth = Some(DepthInfo {
+        layout: crate::StorageLayout::Linear,
         mapping: mapping(6, 384 * 64 * 4),
         stride: 384,
         depth: 1.,

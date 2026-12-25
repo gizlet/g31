@@ -17,9 +17,20 @@ fn range(image: &Binding, r: vk::ImageSubresourceRange) -> Result<u32> {
         vk::REMAINING_MIP_LEVELS => image.levels(),
         count => r.base_mip_level.checked_add(count).ok_or(INVALID)?,
     };
-    if r.aspect_mask != vk::ImageAspectFlags::COLOR
-        || r.base_array_layer != 0
-        || !matches!(r.layer_count, 1 | vk::REMAINING_ARRAY_LAYERS)
+    let is_depth = image.format == vk::Format::D24_UNORM_S8_UINT;
+    let aspect_ok = if is_depth && image.vk_fast {
+        let ds = vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL;
+        !r.aspect_mask.is_empty() && ds.contains(r.aspect_mask)
+    } else {
+        r.aspect_mask == vk::ImageAspectFlags::COLOR
+    };
+    let layer_end = match r.layer_count {
+        vk::REMAINING_ARRAY_LAYERS => image.array_layers,
+        count => r.base_array_layer.checked_add(count).ok_or(INVALID)?,
+    };
+    if !aspect_ok
+        || r.base_array_layer >= layer_end
+        || layer_end > image.array_layers
         || r.base_mip_level >= end
         || end > image.levels()
     {
@@ -31,13 +42,14 @@ pub(in crate::device) fn selected(mask: u32) -> impl Iterator<Item = u32> {
     (0..u32::BITS - mask.leading_zeros()).filter(move |i| mask & (1 << i) != 0)
 }
 
-fn usage(layout: L) -> Result<U> {
+fn usage(layout: L, vk_fast: bool) -> Result<U> {
     match layout {
         L::GENERAL | L::PRESENT_SRC_KHR => Ok(U::empty()),
         L::SHADER_READ_ONLY_OPTIMAL | L::READ_ONLY_OPTIMAL => Ok(U::SAMPLED),
         L::TRANSFER_SRC_OPTIMAL => Ok(U::TRANSFER_SRC),
         L::TRANSFER_DST_OPTIMAL => Ok(U::TRANSFER_DST),
         L::COLOR_ATTACHMENT_OPTIMAL | L::ATTACHMENT_OPTIMAL => Ok(U::COLOR_ATTACHMENT),
+        L::DEPTH_STENCIL_ATTACHMENT_OPTIMAL if vk_fast => Ok(U::DEPTH_STENCIL_ATTACHMENT),
         _ => Err(UNSUPPORTED),
     }
 }
@@ -75,6 +87,7 @@ pub(super) unsafe fn validate_transition(
     sync2: bool,
 ) -> Result<Transition> {
     let image = unsafe { handle.get()? };
+    let vk_fast = unsafe { device.get()? }.vk_fast;
     if !sync2
         && [old, new]
             .iter()
@@ -87,9 +100,9 @@ pub(super) unsafe fn validate_transition(
     let (flags, before, after) = if sync2 && old == new {
         (U::empty(), None, None)
     } else {
-        let mut flags = usage(new)?;
+        let mut flags = usage(new, vk_fast)?;
         if !matches!(old, L::UNDEFINED | L::PREINITIALIZED) {
-            flags |= usage(old)?;
+            flags |= usage(old, vk_fast)?;
         }
         (flags, (old != L::UNDEFINED).then_some(old), Some(new))
     };
@@ -103,7 +116,8 @@ pub(super) unsafe fn validate_transition(
 }
 
 fn require(d: vk::Device, im: &image::Image, layout: L, access: U) -> Result<&Arc<Binding>> {
-    if layout != L::GENERAL && usage(layout)? != access {
+    let vk_fast = unsafe { d.get()? }.vk_fast;
+    if layout != L::GENERAL && usage(layout, vk_fast)? != access {
         return Err(INVALID);
     }
     im.binding(d, access)
@@ -341,9 +355,77 @@ unsafe fn buffer_copy<const UPLOAD: bool>(
                     B::TRANSFER_DST
                 },
             )?;
+            let block = if i.vk_fast {
+                Block::of_vk(i.format)?
+            } else {
+                Block::of(i.format)?
+            };
+            if i.vk_fast && block.width == 1 && block.height == 1 {
+                let mut mask = 0u32;
+                let mut ops = Vec::with_capacity(regions.len());
+                for r in regions {
+                    let r = r?;
+                    let sub = r.image_subresource;
+                    if sub.aspect_mask != vk::ImageAspectFlags::COLOR
+                        || sub.layer_count == 0
+                        || sub
+                            .base_array_layer
+                            .checked_add(sub.layer_count)
+                            .is_none_or(|e| e > i.array_layers)
+                        || r.image_offset.z != 0
+                        || r.image_extent.depth != 1
+                        || r.image_extent.width == 0
+                        || r.image_extent.height == 0
+                    {
+                        return Err(INVALID);
+                    }
+                    let level = i.level(sub.mip_level)?;
+                    let buf = Plane::buffer(binding.offset, buffer.size, &r, block)?;
+                    let x = u32::try_from(r.image_offset.x).map_err(|_| INVALID)?;
+                    let y = u32::try_from(r.image_offset.y).map_err(|_| INVALID)?;
+                    if x.checked_add(r.image_extent.width)
+                        .is_none_or(|e| e > level.size[0])
+                        || y.checked_add(r.image_extent.height)
+                            .is_none_or(|e| e > level.size[1])
+                    {
+                        return Err(INVALID);
+                    }
+                    let img_h = if r.buffer_image_height == 0 {
+                        r.image_extent.height
+                    } else {
+                        r.buffer_image_height
+                    };
+                    let buf_layer_bytes = buf.pitch * u64::from(img_h);
+                    mask |= 1 << sub.mip_level;
+                    for li in 0..sub.layer_count {
+                        ops.push(graphics::vk_fast::RecordedCopy {
+                            upload: UPLOAD,
+                            bpp: block.bytes as u32,
+                            buffer: Arc::downgrade(binding),
+                            buffer_offset: buf.start + u64::from(li) * buf_layer_bytes,
+                            buffer_row_pitch: buf.pitch as u32,
+                            image: Arc::downgrade(i),
+                            image_offset: i.backing.offset
+                                + level.offset
+                                + u64::from(sub.base_array_layer + li) * i.layer_stride,
+                            image_row_pitch: level.stride as u32,
+                            image_size: level.size,
+                            x,
+                            y,
+                            width: r.image_extent.width,
+                            height: r.image_extent.height,
+                            format: i.format.as_raw() as u32,
+                        });
+                    }
+                }
+                expect_layout(stream, i, mask, layout)?;
+                for op in ops {
+                    stream.vk_copy(op).map_err(error)?;
+                }
+                return Ok(());
+            }
             let mut list = Vec::new();
             let mut mask = 0;
-            let block = Block::of(i.format)?;
             for r in regions {
                 let r = r?;
                 let image = Plane::image(i, r.image_subresource, r.image_offset, r.image_extent)?;

@@ -8,6 +8,7 @@ pub(in crate::gl) struct Upload(Command);
 enum Command {
     Blocks(blocks::Patch, Pixels),
     Define {
+        target: u32,
         i: i32,
         image: Arc<Level>,
     },
@@ -22,7 +23,11 @@ enum Command {
 
 impl Upload {
     pub(super) fn define(i: i32, image: Arc<Level>) -> Self {
-        Self(Command::Define { i, image })
+        Self(Command::Define {
+            target: TARGET,
+            i,
+            image,
+        })
     }
     pub(super) fn compressed(patch: blocks::Patch, data: Pixels) -> Self {
         Self(Command::Blocks(patch, data))
@@ -37,12 +42,25 @@ impl Upload {
         }
     }
     pub fn apply(&self, c: &mut Binding) -> Result<()> {
-        let slot = c.textures.active(TARGET)?.clone();
         match &self.0 {
             Command::Blocks(patch, data) => patch.apply(c, &data.bytes),
-            Command::Define { i, image } => {
+            Command::Define { target, i, image } => {
+                let slot = c.textures.active(*target)?.clone();
                 if lock(&slot).immutable {
                     return Err(INVALID_OPERATION);
+                }
+                if (TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z).contains(target) {
+                    if *i != 0 {
+                        return Ok(());
+                    }
+                    let face = (*target - TEXTURE_CUBE_MAP_POSITIVE_X) as usize;
+                    let mut tex = lock(&slot);
+                    if tex.immutable {
+                        return Err(INVALID_OPERATION);
+                    }
+                    tex.cube_faces[face] = Some(image.clone());
+                    tex.cube_cache = None;
+                    return Ok(());
                 }
                 framebuffer::before_update(c, &slot, *i)?;
                 let mut tex = lock(&slot);
@@ -51,6 +69,7 @@ impl Upload {
                 }
                 *tex.at_mut(*i)? = Some(image.clone());
                 tex.chain = None;
+                framebuffer::invalidate_completeness();
                 Ok(())
             }
             Command::Patch {
@@ -100,7 +119,12 @@ pub(super) unsafe extern "C" fn image(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let slot = c.textures.active(target)?;
+        let slot = match target {
+            TARGET | TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z => {
+                c.textures.active(target)?
+            }
+            _ => return Err(INVALID_ENUM),
+        };
         if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
             return Err(INVALID_VALUE);
         }
@@ -118,15 +142,33 @@ pub(super) unsafe extern "C" fn image(
         if legacy && (c.client != Client::Es || internal != format) {
             return Err(INVALID_OPERATION);
         }
+        let is_half = half_float_bpp(internal).is_some();
+        if (is_half && ty != HALF_FLOAT) || (!is_half && ty == HALF_FLOAT) {
+            return Err(INVALID_OPERATION);
+        }
+        let is_depth = matches!(
+            (internal, format, ty),
+            (DEPTH_COMPONENT | DEPTH16, DEPTH_COMPONENT, U16 | UINT)
+                | (DEPTH24, DEPTH_COMPONENT, UINT)
+                | (DEPTH32F, DEPTH_COMPONENT, FLOAT)
+                | (DEPTH_STENCIL | D24S8, DEPTH_STENCIL, UNSIGNED_INT_24_8)
+                | (D32FS8, DEPTH_STENCIL, FLOAT_32_UNSIGNED_INT_24_8_REV)
+        );
+        if is_depth_format(internal) && !is_depth {
+            return Err(INVALID_OPERATION);
+        }
         let accepted = legacy
             || rgtc.is_some()
             || word_type(internal).is_some()
+            || is_depth
             || matches!(
                 (internal, format),
                 (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
                     | (RGB | RGB8 | SRGB8, RGB)
                     | (RED | R8, RED)
                     | (RG | RG8, RG)
+                    | (RG16F, RG)
+                    | (RGBA16F, RGBA)
             );
         if !accepted
             && !(c.client == Client::Desktop
@@ -138,34 +180,84 @@ pub(super) unsafe extern "C" fn image(
             return Err(INVALID_OPERATION);
         }
         let size = extent(w, h)?;
-        let signed = rgtc.is_some() && ty == 0x1400;
-        let rows = c
-            .textures
-            .unpack
-            .rows(size, format, if signed { U8 } else { ty })?;
         let budget = lock(&c.objects).textures.budget.clone();
         let record = legacy::recording_upload(c);
         if !record && lock(slot).immutable {
             return Err(INVALID_OPERATION);
         }
         let mut bytes = blank(&budget, size, internal).map_err(|_| legacy::upload_oom(c))?;
-        vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
-            if !source.is_null() {
-                // SAFETY: the helper checks a bound unpack buffer, otherwise
-                // the application supplies the validated row layout.
-                unsafe {
-                    rows.copy(
-                        source,
-                        size,
-                        &mut bytes.bytes,
-                        [0; 2],
-                        size[0],
-                        components(internal),
-                    );
+        if is_depth {
+            if !src.is_null() {
+                if vertex::has_unpack(c) {
+                    return Err(INVALID_OPERATION);
+                }
+                let src_bpp = match ty {
+                    U16 => 2usize,
+                    UINT | FLOAT | UNSIGNED_INT_24_8 => 4usize,
+                    FLOAT_32_UNSIGNED_INT_24_8_REV => 8usize,
+                    _ => return Err(INVALID_ENUM),
+                };
+                let [uw, uh] = size.map(|n| n as usize);
+                let pitch = (uw * src_bpp).next_multiple_of(c.textures.unpack.alignment);
+                let total = pitch.checked_mul(uh).ok_or(INVALID_VALUE)?;
+                // SAFETY: caller supplied a depth/depth-stencil upload buffer matching `(w, h, ty)`.
+                let raw = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), total) };
+                for y in 0..uh {
+                    for x in 0..uw {
+                        let s = &raw[y * pitch + x * src_bpp..];
+                        let d = (y * uw + x) * 4;
+                        let packed: u32 = match ty {
+                            U16 => {
+                                let v = u16::from_le_bytes([s[0], s[1]]) as u32;
+                                (v << 8) | (v >> 8)
+                            }
+                            UINT => u32::from_le_bytes([s[0], s[1], s[2], s[3]]) >> 8,
+                            UNSIGNED_INT_24_8 => {
+                                let v = u32::from_le_bytes([s[0], s[1], s[2], s[3]]);
+                                (v >> 8) | ((v & 0xff) << 24)
+                            }
+                            FLOAT | FLOAT_32_UNSIGNED_INT_24_8_REV => {
+                                let f =
+                                    f32::from_le_bytes([s[0], s[1], s[2], s[3]]).clamp(0.0, 1.0);
+                                let z24 = (f * 16_777_215.0).round() as u32;
+                                let st = if ty == FLOAT_32_UNSIGNED_INT_24_8_REV {
+                                    u32::from(s[4])
+                                } else {
+                                    0
+                                };
+                                (z24 & 0x00ff_ffff) | (st << 24)
+                            }
+                            _ => 0,
+                        };
+                        bytes.bytes[d..d + 4].copy_from_slice(&packed.to_le_bytes());
+                    }
                 }
             }
-            Ok(())
-        })?;
+        } else {
+            let signed = rgtc.is_some() && ty == 0x1400;
+            let rows = c
+                .textures
+                .unpack
+                .rows(size, format, if signed { U8 } else { ty })?;
+            vertex::unpack(c, src.expose_provenance(), rows.span, |source| {
+                if !source.is_null() {
+                    // SAFETY: the helper checks a bound unpack buffer, otherwise
+                    // the application supplies the validated row layout.
+                    unsafe {
+                        rows.copy(
+                            source,
+                            size,
+                            &mut bytes.bytes,
+                            [0; 2],
+                            size[0],
+                            components(internal),
+                        );
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        let signed = rgtc.is_some() && ty == 0x1400;
         let source = if let Some(spec) = rgtc {
             Source::Blocks(
                 blocks::rgtc::encode(&mut bytes, spec, size, signed).map_err(|code| {
@@ -180,6 +272,7 @@ pub(super) unsafe extern "C" fn image(
             Source::Owned(bytes)
         };
         let upload = Upload(Command::Define {
+            target,
             i: level,
             image: Arc::new(Level::new(size, internal, source)),
         });
@@ -270,6 +363,7 @@ fn patch(
     let mut tex = lock(&slot);
     let old = tex.at_mut(level)?.as_mut().ok_or(INVALID_OPERATION)?;
     if word_type(old.internal) != rows.integer
+        || half_float_bpp(old.internal).is_some() != rows.half_float
         || (legacy_color(old.internal) || legacy_color(rows.format)) && old.internal != rows.format
     {
         return Err(INVALID_OPERATION);
@@ -322,13 +416,7 @@ fn patch(
             Ok(())
         })?;
         let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
-        let update = |p: &Plane| {
-            let offset =
-                u64::from(p.offset) + u64::from(at[1]) * u64::from(p.stride) + u64::from(at[0]) * 4;
-            p.buffer
-                .write_rows(offset, p.stride, size[0] * 4, &data.bytes)
-                .map_err(|_| INVALID_OPERATION)
-        };
+        let update = |p: &Plane| p.write_linear_rect(at, size, &data.bytes);
         let mut tex = lock(&slot);
         let current = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
         if !Arc::ptr_eq(current, &previous) {
@@ -336,7 +424,11 @@ fn patch(
         }
         // The slot and our local pin are the only two references. No draw
         // can capture a new one under the slot lock during this one write.
-        if Arc::strong_count(&previous) == 2 {
+        let can_in_place = match &previous.source {
+            Source::Rendered(existing) => !existing.buffer.is_afbc(),
+            _ => false,
+        };
+        if Arc::strong_count(&previous) == 2 && can_in_place {
             let Source::Rendered(existing) = &previous.source else {
                 unreachable!()
             };
@@ -345,7 +437,10 @@ fn patch(
             return Ok(());
         }
         drop(tex);
-        let replacement = Plane::texture(device, full, &budget)?;
+        let mut replacement = Plane::texture_linear(device, full, &budget)?;
+        if previous.internal == RG16F {
+            replacement.format = super::super::framebuffer::RG16F_FOURCC;
+        }
         if size != full {
             if word_type(previous.internal).is_some() {
                 image::seed_word(device, &previous, &replacement)?;
@@ -375,7 +470,7 @@ fn patch(
             return Err(INVALID_VALUE);
         }
         if Arc::strong_count(old) > 1 {
-            let mut replacement = Pixels::new(&store.budget, full)?;
+            let mut replacement = blank(&store.budget, full, old.internal)?;
             if size != full {
                 replacement.bytes.copy_from_slice(&store.bytes);
             }
@@ -394,4 +489,190 @@ fn patch(
     })?;
     tex.chain = None;
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe extern "C" fn image_3d(
+    target: u32,
+    level: i32,
+    internal: i32,
+    w: i32,
+    h: i32,
+    depth: i32,
+    border: i32,
+    format: u32,
+    ty: u32,
+    src: *const c_void,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if target != TEXTURE_2D_ARRAY {
+            return Err(INVALID_ENUM);
+        }
+        let slot = c.textures.active(target)?.clone();
+        if !(0..=14).contains(&level)
+            || border != 0
+            || !(0..=15).contains(&depth)
+            || w > 16384 >> level
+            || h > 16384 >> level
+        {
+            return Err(INVALID_VALUE);
+        }
+        let internal = internal as u32;
+        let is_half = half_float_bpp(internal).is_some();
+        if (is_half && ty != HALF_FLOAT) || (!is_half && ty == HALF_FLOAT) {
+            return Err(INVALID_OPERATION);
+        }
+        let accepted = matches!(
+            (internal, format),
+            (RGBA | RGBA8 | SRGB8_ALPHA8, RGBA | BGRA)
+                | (RGB | RGB8 | SRGB8, RGB)
+                | (RED | R8, RED)
+                | (RG | RG8, RG)
+                | (RG16F, RG)
+                | (RGBA16F, RGBA)
+        );
+        if !accepted {
+            return Err(INVALID_OPERATION);
+        }
+        let size = extent(w, h)?;
+        if level != 0 || depth == 0 {
+            return Ok(());
+        }
+        let layers_n = depth as usize;
+        let rows = c.textures.unpack.rows(size, format, ty)?;
+        let slice_bytes = rows
+            .pitch
+            .checked_mul(size[1] as usize)
+            .ok_or(INVALID_VALUE)?;
+        let total_span = if size.contains(&0) {
+            0
+        } else {
+            slice_bytes
+                .checked_mul(layers_n.saturating_sub(1))
+                .and_then(|v| v.checked_add(rows.span))
+                .ok_or(INVALID_VALUE)?
+        };
+        let budget = lock(&c.objects).textures.budget.clone();
+        let mut layers = Vec::with_capacity(layers_n);
+        vertex::unpack(c, src.expose_provenance(), total_span, |source| {
+            for layer in 0..layers_n {
+                let mut bytes = blank(&budget, size, internal)?;
+                if !source.is_null() {
+                    // SAFETY: total_span covers all `layers_n` consecutive slices.
+                    unsafe {
+                        let layer_ptr = source.cast::<u8>().add(layer * slice_bytes).cast();
+                        rows.copy(
+                            layer_ptr,
+                            size,
+                            &mut bytes.bytes,
+                            [0; 2],
+                            size[0],
+                            components(internal),
+                        );
+                    }
+                }
+                layers.push(Arc::new(Level::new(size, internal, Source::Owned(bytes))));
+            }
+            Ok(())
+        })?;
+        let mut tex = lock(&slot);
+        if tex.immutable {
+            return Err(INVALID_OPERATION);
+        }
+        tex.array_layers = Some(Arc::new(ArrayLayers {
+            size,
+            internal,
+            layers,
+            gpu: Mutex::default(),
+        }));
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) unsafe extern "C" fn sub_3d(
+    target: u32,
+    level: i32,
+    x: i32,
+    y: i32,
+    z: i32,
+    w: i32,
+    h: i32,
+    depth: i32,
+    format: u32,
+    ty: u32,
+    src: *const c_void,
+) {
+    current(|c| {
+        if c.legacy.in_begin() {
+            return Err(INVALID_OPERATION);
+        }
+        if target != TEXTURE_2D_ARRAY {
+            return Err(INVALID_ENUM);
+        }
+        if level != 0 || x < 0 || y < 0 || z < 0 || depth < 0 {
+            return Err(INVALID_VALUE);
+        }
+        let size = extent(w, h)?;
+        if size.contains(&0) || depth == 0 {
+            return Ok(());
+        }
+        let rows = c.textures.unpack.rows(size, format, ty)?;
+        let slice_bytes = rows
+            .pitch
+            .checked_mul(size[1] as usize)
+            .ok_or(INVALID_VALUE)?;
+        let d = depth as usize;
+        let total_span = slice_bytes
+            .checked_mul(d.saturating_sub(1))
+            .and_then(|v| v.checked_add(rows.span))
+            .ok_or(INVALID_VALUE)?;
+        let slot = c.textures.active(target)?.clone();
+        let mut tex = lock(&slot);
+        let old = tex.array_layers.as_ref().ok_or(INVALID_OPERATION)?;
+        let full = old.size;
+        let internal = old.internal;
+        let z0 = z as usize;
+        if x as u32 + size[0] > full[0] || y as u32 + size[1] > full[1] || z0 + d > old.layers.len()
+        {
+            return Err(INVALID_VALUE);
+        }
+        let budget = lock(&c.objects).textures.budget.clone();
+        let mut new_layers = old.layers.clone();
+        vertex::unpack(c, src.expose_provenance(), total_span, |source| {
+            if source.is_null() {
+                return Err(INVALID_VALUE);
+            }
+            for i in 0..d {
+                let mut copy = blank(&budget, full, internal)?;
+                if let Source::Owned(prev) = &new_layers[z0 + i].source {
+                    copy.bytes.copy_from_slice(&prev.bytes);
+                }
+                // SAFETY: validated rect and slice span.
+                unsafe {
+                    let layer_ptr = source.cast::<u8>().add(i * slice_bytes).cast();
+                    rows.copy(
+                        layer_ptr,
+                        size,
+                        &mut copy.bytes,
+                        [x as u32, y as u32],
+                        full[0],
+                        components(internal),
+                    );
+                }
+                new_layers[z0 + i] = Arc::new(Level::new(full, internal, Source::Owned(copy)));
+            }
+            Ok(())
+        })?;
+        tex.array_layers = Some(Arc::new(ArrayLayers {
+            size: full,
+            internal,
+            layers: new_layers,
+            gpu: Mutex::default(),
+        }));
+        Ok(())
+    })
 }

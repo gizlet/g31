@@ -133,7 +133,8 @@ fn attr(config: st::Config, on_window: bool, diagnostic: bool, k: i32) -> st::Re
         0x3027 | 0x302f | 0x3034 => NONE as i32,
         0x302a | 0x302c => 16384,
         0x302b => 16384 * 16384,
-        0x303b | 0x303c => 1,
+        0x303b => 0,
+        0x303c => 1,
         0x303f => 0x308e,
         _ => return Err(BAD_ATTRIBUTE),
     })
@@ -384,11 +385,8 @@ extern "C" fn wait_native(engine: i32) -> Bool {
         fail(BAD_PARAMETER, 0)
     }
 }
-extern "C" fn interval(d: P, i: i32) -> Bool {
-    check(display(d, |s| {
-        s.ready()?;
-        if i != 1 { Err(BAD_PARAMETER) } else { Ok(()) }
-    }))
+extern "C" fn interval(d: P, _i: i32) -> Bool {
+    check(display(d, |s| s.ready().map(|_| ())))
 }
 fn unavailable<T: Default>(d: P, reason: i32) -> T {
     accept(display(d, |s| {

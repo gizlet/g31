@@ -5,36 +5,75 @@ use g31_linux::IndexedMesh;
 use std::sync::OnceLock;
 
 pub(super) struct Capture {
-    pub mesh: IndexedMesh,
+    pub mesh: Arc<IndexedMesh>,
     fallback: OnceLock<ExtraStreams>,
+}
+
+fn eligible_program(c: &Binding, state: &Recorded, triangles: usize) -> bool {
+    let p = &state.program;
+    (2..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
+        && !p.reads_primitive_id()
+        && !p.reads_instance_id()
+        && p.clip_distance_mask() == 0
+        && p.flat_mask() == 0
+        && p.flat_integer_attribute().is_none()
+        && p.draw_slots() == [None; 3]
+        && !p.may_discard()
+        && !p.writes_point_size()
+        && !p.reads_point_coord()
+        && p.feedback().is_none()
+        && !p.dual_source()
+        && p.output_mask() == 1
+        && p.sampler().is_none()
+        && c.inputs.queries.can_detach()
+}
+
+pub(super) fn try_cached(
+    c: &Binding,
+    state: &Recorded,
+    index: (usize, usize),
+    count: usize,
+    instances: usize,
+    base_vertex: i32,
+    triangles: usize,
+) -> Result<Option<Capture>> {
+    if !eligible_program(c, state, triangles) {
+        return Ok(None);
+    }
+    let Some(mesh) =
+        c.inputs
+            .vaos
+            .cached_indexed_mesh(state.locations, index, count, instances, base_vertex)?
+    else {
+        return Ok(None);
+    };
+    if mesh.triangles() != triangles {
+        return Ok(None);
+    }
+    let capture = Capture {
+        mesh,
+        fallback: OnceLock::new(),
+    };
+    Ok(c.inputs.indexed_fits(state, &capture).then_some(capture))
 }
 
 pub(super) fn capture(
     c: &Binding,
     state: &Recorded,
     order: &vao::VertexOrder,
+    index: (usize, usize),
+    count: usize,
+    base_vertex: i32,
     triangles: usize,
 ) -> Result<Option<Capture>> {
-    let p = &state.program;
-    if !(2..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
-        || p.reads_primitive_id()
-        || p.reads_instance_id()
-        || p.clip_distance_mask() != 0
-        || p.flat_mask() != 0
-        || p.flat_integer_attribute().is_some()
-        || p.draw_slots() != [None; 3]
-        || p.may_discard()
-        || p.writes_point_size()
-        || p.reads_point_coord()
-        || p.feedback().is_some()
-        || p.dual_source()
-        || p.output_mask() != 1
-        || p.sampler().is_some()
-        || !c.inputs.queries.can_detach()
-    {
+    if !eligible_program(c, state, triangles) {
         return Ok(None);
     }
-    let Some(mesh) = c.inputs.vaos.indexed_mesh(state.locations, order)? else {
+    let Some(mesh) =
+        c.inputs
+            .vaos
+            .indexed_mesh(state.locations, order, index, count, base_vertex)?
+    else {
         return Ok(None);
     };
     if mesh.triangles() != triangles {
@@ -81,6 +120,7 @@ impl Capture {
             flat_integer: None,
             extra: None,
             indexed: Some(Box::new(self)),
+            general_mesh: None,
         };
         enqueue(c, packet)
     }
@@ -110,12 +150,39 @@ impl Capture {
 
 impl Packet {
     pub(super) fn fallback_extra(&self) -> Result<Option<&ExtraStreams>> {
+        if let Some(c) = &self.general_mesh {
+            if self.state.program.is_general() {
+                return c.extra();
+            }
+            return Ok(None);
+        }
         match &self.indexed {
             Some(c) => c.extra().map(Some),
             None => Ok(self.extra.as_ref()),
         }
     }
+    pub(super) fn fallback_uv(&self, v: usize) -> Option<[[f32; 2]; 3]> {
+        if let Some(capture) = &self.general_mesh
+            && !self.state.program.is_general()
+            && self.state.program.uv_attribute().is_some()
+        {
+            return Some(capture.uv(v));
+        }
+        None
+    }
+    pub(super) fn fallback_colors(&self, v: usize) -> Option<[[f32; 4]; 3]> {
+        if let Some(capture) = &self.general_mesh
+            && !self.state.program.is_general()
+            && self.state.program.color_attribute().is_some()
+        {
+            return Some(capture.colors(v));
+        }
+        None
+    }
     pub(super) fn fallback_points(&self, v: usize) -> ([[f32; 2]; 3], Option<[f32; 3]>) {
+        if let Some(capture) = &self.general_mesh {
+            return capture.points(v, self.state.program.position_components());
+        }
         if let Some(capture) = &self.indexed {
             let p = capture.indices(v).map(|i| capture.mesh.vertices()[i][0]);
             (p.map(|[x, y, _, _]| [x, y]), Some(p.map(|v| v[2])))
@@ -124,6 +191,341 @@ impl Packet {
         } else {
             (self.vertices[v], None)
         }
+    }
+    pub(super) fn fallback_position_w(&self, v: usize) -> Option<[f32; 3]> {
+        if let Some(capture) = &self.general_mesh
+            && self.state.program.position_components() == 4
+        {
+            return Some(capture.w(v));
+        }
+        None
+    }
+}
+
+pub(super) struct GeneralCapture {
+    pub mesh: Arc<g31_linux::GeneralMesh>,
+    fallback: OnceLock<ExtraStreams>,
+}
+
+pub(super) fn strict_audit() -> bool {
+    static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *STRICT.get_or_init(|| {
+        std::env::var_os("G31_STRICT_AUDIT").as_deref() == Some(std::ffi::OsStr::new("1"))
+    })
+}
+
+pub(super) fn is_color3(p: &g31_compiler::graphics::Program) -> bool {
+    !p.is_general()
+        && p.four_attributes().is_none()
+        && p.position_components() == 3
+        && p.uv_attribute().is_some()
+        && p.color_attribute().is_some()
+        && p.interpolator_count() == 2
+        && p.needs_sampled_image()
+        && !p.buffer_sampler()
+        && p.sampler_count() == 1
+        && !p.vertex_only()
+        && !p.polygon_input()
+}
+
+fn mesh_attr_count(p: &g31_compiler::graphics::Program) -> Option<u8> {
+    if p.is_general() {
+        let n = p.general_attributes().len();
+        (1..=8).contains(&n).then_some(n as u8)
+    } else if is_color3(p) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
+    let p = &state.program;
+    !cfg!(any(test, debug_assertions))
+        && !strict_audit()
+        && mesh_attr_count(p).is_some()
+        && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
+        && !p.reads_primitive_id()
+        && !p.reads_instance_id()
+        && p.clip_distance_mask() == 0
+        && (p.flat_mask() == 0 || p.is_general())
+        && (!p.may_discard() || p.is_general())
+        && !p.writes_point_size()
+        && !p.reads_point_coord()
+        && p.feedback().is_none()
+        && !p.dual_source()
+        && p.output_mask() == 1
+        && c.inputs.queries.can_detach()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_cached_general(
+    c: &Binding,
+    state: &Recorded,
+    index: Option<(usize, usize)>,
+    first: usize,
+    count: usize,
+    instances: usize,
+    mode: u32,
+    restart: Option<u32>,
+    base_vertex: i32,
+    triangles: usize,
+) -> Result<Option<(GeneralCapture, bool)>> {
+    if !eligible_general(c, state, triangles) {
+        return Ok(None);
+    }
+    let Some(attr_count) = mesh_attr_count(&state.program) else {
+        return Ok(None);
+    };
+    let Some((mesh, static_hit)) = c.inputs.vaos.cached_general_mesh(
+        attr_count,
+        state.all_locations,
+        index,
+        first,
+        count,
+        instances,
+        mode,
+        restart,
+        base_vertex,
+    )?
+    else {
+        return Ok(None);
+    };
+    let tris_ok = if restart.is_some() {
+        mesh.triangles() <= triangles
+    } else {
+        mesh.triangles() == triangles
+    };
+    if !tris_ok {
+        return Ok(None);
+    }
+    let capture = GeneralCapture {
+        mesh,
+        fallback: OnceLock::new(),
+    };
+    Ok(c.inputs
+        .general_mesh_fits(state, &capture)
+        .then_some((capture, static_hit)))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn capture_general(
+    c: &Binding,
+    state: &Recorded,
+    order: &vao::VertexOrder,
+    index: Option<(usize, usize)>,
+    first: usize,
+    count: usize,
+    mode: u32,
+    restart: Option<u32>,
+    base_vertex: i32,
+    triangles: usize,
+) -> Result<Option<GeneralCapture>> {
+    if !eligible_general(c, state, triangles) {
+        return Ok(None);
+    }
+    let Some(attr_count) = mesh_attr_count(&state.program) else {
+        return Ok(None);
+    };
+    let Some(mesh) = c.inputs.vaos.general_mesh(
+        attr_count,
+        state.all_locations,
+        order,
+        index,
+        first,
+        count,
+        mode,
+        restart,
+        base_vertex,
+    )?
+    else {
+        return Ok(None);
+    };
+    if mesh.triangles() != triangles {
+        return Ok(None);
+    }
+    let capture = GeneralCapture {
+        mesh,
+        fallback: OnceLock::new(),
+    };
+    Ok(c.inputs
+        .general_mesh_fits(state, &capture)
+        .then_some(capture))
+}
+
+impl GeneralCapture {
+    pub(super) fn reserved_bytes(&self) -> usize {
+        size_of::<Self>() + self.mesh.bytes()
+    }
+
+    pub(super) fn attr_xy_pair(&self, slot: usize) -> Option<[[[f32; 2]; 3]; 2]> {
+        if self.mesh.triangles() != 2
+            || self.mesh.instances() > 1
+            || slot >= usize::from(self.mesh.attrs())
+        {
+            return None;
+        }
+        let mut tris = [[[0.0f32; 2]; 3]; 2];
+        for (ti, tri) in tris.iter_mut().enumerate() {
+            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            for (k, &v) in verts.iter().enumerate() {
+                let p = self.read_vec4(v, inst, slot);
+                tri[k] = [p[0], p[1]];
+            }
+        }
+        Some(tris)
+    }
+
+    pub(super) fn attr_xyz_pair(&self, slot: usize) -> Option<[[[f32; 3]; 3]; 2]> {
+        if self.mesh.triangles() != 2
+            || self.mesh.instances() > 1
+            || slot >= usize::from(self.mesh.attrs())
+        {
+            return None;
+        }
+        let mut tris = [[[0.0f32; 3]; 3]; 2];
+        for (ti, tri) in tris.iter_mut().enumerate() {
+            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            for (k, &v) in verts.iter().enumerate() {
+                let p = self.read_vec4(v, inst, slot);
+                tri[k] = [p[0], p[1], p[2]];
+            }
+        }
+        Some(tris)
+    }
+
+    pub(super) fn for_each_xyz(
+        &self,
+        slot: usize,
+        max_tris: usize,
+        mut f: impl FnMut([f32; 3]) -> bool,
+    ) -> bool {
+        let tris = self.mesh.triangles();
+        if tris == 0
+            || tris > max_tris
+            || self.mesh.instances() > 1
+            || slot >= usize::from(self.mesh.attrs())
+        {
+            return false;
+        }
+        for ti in 0..tris {
+            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            for &v in &verts {
+                let p = self.read_vec4(v, inst, slot);
+                if !f([p[0], p[1], p[2]]) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    pub(super) fn enqueue(self, c: &mut Binding, state: Recorded, admitted: bool) -> Result<()> {
+        let tris = self.mesh.triangles();
+        let per_instance = tris / self.mesh.instances().max(1);
+        if !admitted {
+            admit(c, tris)?;
+        }
+        let active = c.frames.draw_slots() & state.program.output_mask();
+        let raster = c
+            .raster
+            .for_primitive(c.client, TRIANGLES, false)?
+            .routed(active);
+        if raster.expands() || raster.passes() != 1 {
+            return Err(INVALID_OPERATION);
+        }
+        let packet = Packet {
+            occlusion: None,
+            generated: None,
+            per_instance,
+            edges: polygon::Edges::Uniform(7),
+            blends: raster.blends(),
+            state,
+            raster,
+            uv: None,
+            vertices: Vec::new(),
+            position_z: None,
+            position_w: None,
+            colors: None,
+            flat_integer: None,
+            extra: None,
+            indexed: None,
+            general_mesh: Some(Box::new(self)),
+        };
+        enqueue(c, packet)
+    }
+
+    fn tri_instance_and_vertices(&self, tri: usize) -> (usize, [usize; 3]) {
+        let instances = self.mesh.instances().max(1);
+        let per = self.mesh.triangles() / instances;
+        let inst = tri / per;
+        let local_tri = tri % per;
+        let staged = self.mesh.staged();
+        let verts = if self.mesh.indices_len() > 0 {
+            let layout = self.mesh.layout(0).expect("validated general mesh layout");
+            let idx_base = layout.index_offset();
+            std::array::from_fn(|k| {
+                let off = idx_base + (local_tri * 3 + k) * 2;
+                usize::from(u16::from_le_bytes([staged[off], staged[off + 1]]))
+            })
+        } else {
+            [local_tri * 3, local_tri * 3 + 1, local_tri * 3 + 2]
+        };
+        (inst, verts)
+    }
+
+    fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
+        self.mesh.read_vec4(vertex, inst, slot)
+    }
+
+    fn points(&self, tri: usize, pos_comps: u8) -> ([[f32; 2]; 3], Option<[f32; 3]>) {
+        let (inst, verts) = self.tri_instance_and_vertices(tri);
+        let p = verts.map(|vi| self.read_vec4(vi, inst, 0));
+        let xy = p.map(|v| [v[0], v[1]]);
+        let z = (pos_comps >= 3).then(|| p.map(|v| v[2]));
+        (xy, z)
+    }
+
+    fn w(&self, tri: usize) -> [f32; 3] {
+        let (inst, verts) = self.tri_instance_and_vertices(tri);
+        verts.map(|vi| self.read_vec4(vi, inst, 0)[3])
+    }
+
+    fn uv(&self, tri: usize) -> [[f32; 2]; 3] {
+        let (inst, verts) = self.tri_instance_and_vertices(tri);
+        verts.map(|vi| {
+            let v = self.read_vec4(vi, inst, 1);
+            [v[0], v[1]]
+        })
+    }
+
+    fn colors(&self, tri: usize) -> [[f32; 4]; 3] {
+        let (inst, verts) = self.tri_instance_and_vertices(tri);
+        verts.map(|vi| self.read_vec4(vi, inst, 2))
+    }
+
+    fn extra(&self) -> Result<Option<&ExtraStreams>> {
+        let attrs = usize::from(self.mesh.attrs());
+        if attrs <= 1 {
+            return Ok(None);
+        }
+        if self.fallback.get().is_none() {
+            let tris = self.mesh.triangles();
+            let mut out = Vec::new();
+            out.try_reserve_exact(tris).map_err(|_| OUT_OF_MEMORY)?;
+            for t in 0..tris {
+                let (inst, verts) = self.tri_instance_and_vertices(t);
+                let mut rows = [[[0.0f32; 4]; 3]; 3];
+                for slot in 1..attrs.min(4) {
+                    for (k, &vi) in verts.iter().enumerate() {
+                        rows[slot - 1][k] = self.read_vec4(vi, inst, slot);
+                    }
+                }
+                out.push(rows);
+            }
+            let _ = self.fallback.set(out);
+        }
+        Ok(Some(self.fallback.get().ok_or(INVALID_OPERATION)?))
     }
 }
 

@@ -12,6 +12,7 @@ use std::{
 mod indexed;
 mod indirect;
 mod sampling;
+mod vk_fast;
 
 const TABLE: Graphics = Graphics {
     compile: compile_program::<false>,
@@ -45,12 +46,26 @@ const CLEAR: g31_abi::GraphicsClear = g31_abi::GraphicsClear {
     base: COUNT,
     clear_attachment,
 };
-static SCISSOR: g31_abi::GraphicsScissor = g31_abi::GraphicsScissor {
+const SCISSOR: g31_abi::GraphicsScissor = g31_abi::GraphicsScissor {
     base: CLEAR,
     submit_scissored,
 };
+static VK: g31_abi::GraphicsVk = g31_abi::GraphicsVk {
+    base: SCISSOR,
+    compile_vk: vk_fast::compile_vk,
+    destroy_vk_program: vk_fast::destroy_vk_program,
+    program_vk_info: vk_fast::program_vk_info,
+    create_vk_session: vk_fast::create_vk_session,
+    destroy_vk_session: vk_fast::destroy_vk_session,
+    wait_vk_session: vk_fast::wait_vk_session,
+    submit_vk_pass: vk_fast::submit_vk_pass,
+    blit_vk_image: vk_fast::blit_vk_image,
+    copy_vk_image_buffer: vk_fast::copy_vk_image_buffer,
+    afbc_bytes: vk_fast::afbc_bytes,
+    mark_image_afbc: vk_fast::mark_image_afbc,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&SCISSOR).cast()
+    std::ptr::from_ref(&VK).cast()
 }
 
 unsafe extern "C" fn clear_attachment(

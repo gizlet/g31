@@ -11,11 +11,17 @@ fn utiled_policy_is_frozen_per_draw_and_scoped_to_complete_private_mips() {
         }))
     };
     select(true);
-    for format in [RGB8, SRGB8_ALPHA8] {
+    for format in [RGBA16F, RG16F] {
         named_texture();
         storage(TARGET, 5, format, 17, 9);
         let other = checked_capture();
         assert!(other.chain.is_some() && !other.utiled);
+    }
+    for format in [R8, RG8, RGB8, SRGB8_ALPHA8] {
+        named_texture();
+        storage(TARGET, 5, format, 17, 9);
+        let tiled = checked_capture();
+        assert!(tiled.chain.is_some() && tiled.utiled);
     }
     for internal in [RGBA8, RGBA] {
         named_texture();

@@ -1,0 +1,2701 @@
+//! Structured SPIR-V 1.0+ graphics frontend lowering to canonical GLSL ES 3.00
+//! for `compile_general_shader` + `opt::optimize` + `emit::general::link_general`.
+//!
+//! Keeps zero external dependencies and reuses the entire general Bifrost v7
+//! compiler backend (fast-opt, `GeneralLoop`, dual-issue scheduler, IDVS, `LD_VAR`
+//! preload, and affine fullscreen-clear detection).
+use super::{Program, Result, SamplerKind, Stage, compile_general_shader, emit, error};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+
+/// One combined `(image, sampler)` pair referenced by a linked Vulkan program.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SpirvSampler {
+    pub img_set: u32,
+    pub img_binding: u32,
+    pub smp_set: u32,
+    pub smp_binding: u32,
+    pub has_sampler: bool,
+    pub kind: SamplerKind,
+    pub name: String,
+}
+
+/// One uniform buffer slice to copy from a bound Vulkan descriptor buffer into
+/// the linked `Program`'s flat uniform word array.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SpirvUniformCopy {
+    pub set: u32,
+    pub binding: u32,
+    pub src_word: u32,
+    pub dst_word: u32,
+    pub words: u32,
+}
+
+/// Linked Vulkan graphics program + reflected descriptor bindings.
+#[derive(Debug)]
+pub struct SpirvProgram {
+    pub program: Program,
+    /// Sampler descriptor mappings ordered by `Program::sampler_at(slot)`.
+    pub samplers: Vec<SpirvSampler>,
+    /// Coalesced uniform word copies from Vulkan UBOs into `Program` uniform words.
+    pub uniform_copies: Vec<SpirvUniformCopy>,
+    /// Vertex attribute `(location, hw_stream_index, components, is_int)` list.
+    pub inputs: Vec<(u32, u8, u8, bool)>,
+    /// Optional generated GLSL (empty in release builds; populated by `link_spirv_general_debug`).
+    pub vertex_glsl: String,
+    pub fragment_glsl: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ScalarTy {
+    Void,
+    Bool,
+    Int(u32, bool), // (bits, signed)
+    Float(u32),
+}
+
+#[derive(Clone, Debug)]
+enum Ty {
+    Scalar(ScalarTy),
+    Vec(u32, u32), // (elem_ty_id, count)
+    Mat(u32, u32), // (col_ty_id, cols)
+    Image { dim: u32, arrayed: bool },
+    Sampler,
+    SampledImage,
+    Array { elem: u32, len: u32 },
+    Struct(Vec<u32>),
+    Pointer { pointee: u32 },
+    Func,
+}
+
+#[derive(Clone, Debug)]
+enum ConstVal {
+    Bool(bool),
+    Bits(u32),
+    Composite(Vec<u32>),
+    Null,
+}
+
+#[derive(Clone, Debug)]
+struct GlobalVar {
+    id: u32,
+    pointee: u32,
+    sc: u32,
+    init: Option<u32>,
+}
+
+#[derive(Clone, Debug)]
+struct Insn {
+    op: u16,
+    words: Vec<u32>,
+}
+
+#[derive(Clone, Debug)]
+enum Term {
+    Branch(u32),
+    BranchCond(u32, u32, u32),
+    Kill,
+    Return,
+    ReturnVal(u32),
+    Unreachable,
+}
+
+#[derive(Clone, Debug)]
+struct Block {
+    label: u32,
+    insns: Vec<Insn>,
+    merge_sel: Option<u32>,
+    merge_loop: Option<(u32, u32)>, // (merge, continue)
+    term: Term,
+}
+
+#[derive(Clone, Debug)]
+struct Function {
+    id: u32,
+    params: Vec<(u32, u32)>,              // (ty_id, id)
+    locals: Vec<(u32, u32, Option<u32>)>, // (pointee_ty, id, init)
+    blocks: Vec<Block>,
+    block_idx: HashMap<u32, usize>,
+    entry_label: u32,
+    ret_count: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+struct Decs {
+    builtin: Option<u32>,
+    location: Option<u32>,
+    binding: Option<u32>,
+    set: Option<u32>,
+    flat: bool,
+    block: bool,
+    array_stride: Option<u32>,
+    member_offset: HashMap<u32, u32>,
+    member_builtin: HashMap<u32, u32>,
+    member_matrix_stride: HashMap<u32, u32>,
+}
+
+struct SpvModule {
+    stage: Stage,
+    glsl450: Option<u32>,
+    entry_id: u32,
+    types: HashMap<u32, Ty>,
+    consts: HashMap<u32, (u32, ConstVal)>, // id -> (ty_id, val)
+    globals: Vec<GlobalVar>,
+    global_by_id: HashMap<u32, usize>,
+    funcs: HashMap<u32, Function>,
+    decs: HashMap<u32, Decs>,
+}
+
+fn read_str(words: &[u32]) -> (String, usize) {
+    let mut bytes = Vec::new();
+    for (wi, &w) in words.iter().enumerate() {
+        for b in w.to_le_bytes() {
+            if b == 0 {
+                return (String::from_utf8_lossy(&bytes).into_owned(), wi + 1);
+            }
+            bytes.push(b);
+        }
+    }
+    (String::from_utf8_lossy(&bytes).into_owned(), words.len())
+}
+
+fn fmt_f32(v: f32) -> String {
+    if !v.is_finite() {
+        return format!("uintBitsToFloat({}u)", v.to_bits());
+    }
+    if v == 0.0 {
+        return if v.is_sign_negative() {
+            "(-0.0)".to_string()
+        } else {
+            "0.0".to_string()
+        };
+    }
+    // Use lossless decimal round-trip formatting and ensure a decimal point or exponent.
+    let s = format!("{v:?}");
+    let mut out = if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    };
+    if v.is_sign_negative() {
+        out = format!("({out})");
+    }
+    out
+}
+
+fn fmt_i32(v: i32) -> String {
+    if v == i32::MIN {
+        "(-2147483647 - 1)".to_string()
+    } else if v < 0 {
+        format!("({v})")
+    } else {
+        format!("{v}")
+    }
+}
+
+fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule> {
+    if words.len() < 5 || words[0] != 0x0723_0203 {
+        return Err(error(1, "invalid SPIR-V header"));
+    }
+    let want_model = match stage {
+        Stage::Vertex => 0u32,
+        Stage::Fragment => 4u32,
+    };
+    let mut m = SpvModule {
+        stage,
+        glsl450: None,
+        entry_id: 0,
+        types: HashMap::new(),
+        consts: HashMap::new(),
+        globals: Vec::new(),
+        global_by_id: HashMap::new(),
+        funcs: HashMap::new(),
+        decs: HashMap::new(),
+    };
+    let mut cur_fn: Option<Function> = None;
+    let mut cur_blk: Option<Block> = None;
+    let mut i = 5usize;
+    while i < words.len() {
+        let head = words[i];
+        let wc = (head >> 16) as usize;
+        let op = (head & 0xffff) as u16;
+        if wc == 0 || i + wc > words.len() {
+            return Err(error(i, "truncated SPIR-V instruction"));
+        }
+        let a = &words[i + 1..i + wc];
+        match op {
+            11 if a.len() >= 2 => {
+                // OpExtInstImport
+                let (name, _) = read_str(&a[1..]);
+                if name == "GLSL.std.450" {
+                    m.glsl450 = Some(a[0]);
+                }
+            }
+            15 if a.len() >= 3 => {
+                // OpEntryPoint
+                let (name, _) = read_str(&a[2..]);
+                if a[0] == want_model && name == entry_name {
+                    m.entry_id = a[1];
+                }
+            }
+            71 if a.len() >= 2 => {
+                // OpDecorate
+                let d = m.decs.entry(a[0]).or_default();
+                match a[1] {
+                    2 => d.block = true,
+                    6 if a.len() >= 3 => d.array_stride = Some(a[2]),
+                    11 if a.len() >= 3 => d.builtin = Some(a[2]),
+                    14 => d.flat = true,
+                    30 if a.len() >= 3 => d.location = Some(a[2]),
+                    33 if a.len() >= 3 => d.binding = Some(a[2]),
+                    34 if a.len() >= 3 => d.set = Some(a[2]),
+                    _ => {}
+                }
+            }
+            72 if a.len() >= 3 => {
+                // OpMemberDecorate
+                let d = m.decs.entry(a[0]).or_default();
+                match a[2] {
+                    7 if a.len() >= 4 => {
+                        d.member_matrix_stride.insert(a[1], a[3]);
+                    }
+                    11 if a.len() >= 4 => {
+                        d.member_builtin.insert(a[1], a[3]);
+                    }
+                    35 if a.len() >= 4 => {
+                        d.member_offset.insert(a[1], a[3]);
+                    }
+                    _ => {}
+                }
+            }
+            19 if a.len() == 1 => {
+                m.types.insert(a[0], Ty::Scalar(ScalarTy::Void));
+            }
+            20 if a.len() == 1 => {
+                m.types.insert(a[0], Ty::Scalar(ScalarTy::Bool));
+            }
+            21 if a.len() == 3 => {
+                m.types
+                    .insert(a[0], Ty::Scalar(ScalarTy::Int(a[1], a[2] != 0)));
+            }
+            22 if a.len() == 2 => {
+                m.types.insert(a[0], Ty::Scalar(ScalarTy::Float(a[1])));
+            }
+            23 if a.len() == 3 => {
+                m.types.insert(a[0], Ty::Vec(a[1], a[2]));
+            }
+            24 if a.len() == 3 => {
+                m.types.insert(a[0], Ty::Mat(a[1], a[2]));
+            }
+            25 if a.len() >= 8 => {
+                m.types.insert(
+                    a[0],
+                    Ty::Image {
+                        dim: a[2],
+                        arrayed: a[4] != 0,
+                    },
+                );
+            }
+            26 if a.len() == 1 => {
+                m.types.insert(a[0], Ty::Sampler);
+            }
+            27 if a.len() == 2 => {
+                m.types.insert(a[0], Ty::SampledImage);
+            }
+            28 if a.len() == 3 => {
+                let len = match m.consts.get(&a[2]) {
+                    Some((_, ConstVal::Bits(v))) => *v,
+                    _ => return Err(error(i, "non-constant SPIR-V array length")),
+                };
+                m.types.insert(a[0], Ty::Array { elem: a[1], len });
+            }
+            30 if !a.is_empty() => {
+                m.types.insert(a[0], Ty::Struct(a[1..].to_vec()));
+            }
+            32 if a.len() == 3 => {
+                m.types.insert(a[0], Ty::Pointer { pointee: a[2] });
+            }
+            33 if a.len() >= 2 => {
+                m.types.insert(a[0], Ty::Func);
+            }
+            41 if a.len() == 2 => {
+                m.consts.insert(a[1], (a[0], ConstVal::Bool(true)));
+            }
+            42 if a.len() == 2 => {
+                m.consts.insert(a[1], (a[0], ConstVal::Bool(false)));
+            }
+            43 if a.len() == 3 => {
+                m.consts.insert(a[1], (a[0], ConstVal::Bits(a[2])));
+            }
+            44 if a.len() >= 2 => {
+                m.consts
+                    .insert(a[1], (a[0], ConstVal::Composite(a[2..].to_vec())));
+            }
+            46 if a.len() == 2 => {
+                m.consts.insert(a[1], (a[0], ConstVal::Null));
+            }
+            59 if a.len() >= 3 => {
+                // OpVariable
+                let pointee = match m.types.get(&a[0]) {
+                    Some(Ty::Pointer { pointee, .. }) => *pointee,
+                    _ => return Err(error(i, "OpVariable with non-pointer type")),
+                };
+                let sc = a[2];
+                let init = a.get(3).copied();
+                if let Some(f) = cur_fn.as_mut() {
+                    if sc != 7 {
+                        return Err(error(i, "non-function OpVariable inside function"));
+                    }
+                    f.locals.push((pointee, a[1], init));
+                } else {
+                    let idx = m.globals.len();
+                    m.globals.push(GlobalVar {
+                        id: a[1],
+                        pointee,
+                        sc,
+                        init,
+                    });
+                    m.global_by_id.insert(a[1], idx);
+                }
+            }
+            54 if a.len() == 4 => {
+                // OpFunction
+                if cur_fn.is_some() {
+                    return Err(error(i, "nested OpFunction"));
+                }
+                cur_fn = Some(Function {
+                    id: a[1],
+                    params: Vec::new(),
+                    locals: Vec::new(),
+                    blocks: Vec::new(),
+                    block_idx: HashMap::new(),
+                    entry_label: 0,
+                    ret_count: 0,
+                });
+            }
+            55 if a.len() == 2 => {
+                if let Some(f) = cur_fn.as_mut() {
+                    f.params.push((a[0], a[1]));
+                }
+            }
+            56 => {
+                // OpFunctionEnd
+                if cur_blk.is_some() {
+                    return Err(error(i, "unterminated SPIR-V block"));
+                }
+                let f = cur_fn
+                    .take()
+                    .ok_or_else(|| error(i, "stray OpFunctionEnd"))?;
+                m.funcs.insert(f.id, f);
+            }
+            248 if a.len() == 1 => {
+                // OpLabel
+                if cur_blk.is_some() {
+                    return Err(error(i, "missing block terminator before OpLabel"));
+                }
+                if let Some(f) = cur_fn.as_mut()
+                    && f.entry_label == 0
+                {
+                    f.entry_label = a[0];
+                }
+                cur_blk = Some(Block {
+                    label: a[0],
+                    insns: Vec::new(),
+                    merge_sel: None,
+                    merge_loop: None,
+                    term: Term::Unreachable,
+                });
+            }
+            246 if a.len() >= 3 => {
+                // OpLoopMerge
+                if let Some(b) = cur_blk.as_mut() {
+                    b.merge_loop = Some((a[0], a[1]));
+                }
+            }
+            247 if a.len() >= 2 => {
+                // OpSelectionMerge
+                if let Some(b) = cur_blk.as_mut() {
+                    b.merge_sel = Some(a[0]);
+                }
+            }
+            249 | 250 | 252 | 253 | 254 | 255 => {
+                let mut b = cur_blk
+                    .take()
+                    .ok_or_else(|| error(i, "terminator outside block"))?;
+                let f = cur_fn
+                    .as_mut()
+                    .ok_or_else(|| error(i, "terminator outside function"))?;
+                b.term = match op {
+                    249 if a.len() == 1 => Term::Branch(a[0]),
+                    250 if a.len() >= 3 => Term::BranchCond(a[0], a[1], a[2]),
+                    252 => Term::Kill,
+                    253 => {
+                        f.ret_count += 1;
+                        Term::Return
+                    }
+                    254 if a.len() == 1 => {
+                        f.ret_count += 1;
+                        Term::ReturnVal(a[0])
+                    }
+                    255 => Term::Unreachable,
+                    _ => return Err(error(i, "malformed terminator")),
+                };
+                let idx = f.blocks.len();
+                f.block_idx.insert(b.label, idx);
+                f.blocks.push(b);
+            }
+            // Ignored debug/header/annotation instructions.
+            1..=8 | 10 | 14 | 16 | 17 | 18 | 73 | 74 | 75 | 317 | 318 | 330 => {}
+            _ => {
+                if let Some(b) = cur_blk.as_mut() {
+                    b.insns.push(Insn {
+                        op,
+                        words: a.to_vec(),
+                    });
+                }
+            }
+        }
+        i += wc;
+    }
+    if m.entry_id == 0 || !m.funcs.contains_key(&m.entry_id) {
+        return Err(error(1, "SPIR-V entry point not found"));
+    }
+    Ok(m)
+}
+
+impl SpvModule {
+    fn dec(&self, id: u32) -> Option<&Decs> {
+        self.decs.get(&id)
+    }
+
+    fn const_u32(&self, id: u32) -> Option<u32> {
+        match self.consts.get(&id)? {
+            (_, ConstVal::Bits(v)) => Some(*v),
+            _ => None,
+        }
+    }
+
+    fn type_size_bytes(&self, ty_id: u32) -> Result<u32> {
+        match self.types.get(&ty_id) {
+            Some(Ty::Scalar(ScalarTy::Int(32, _) | ScalarTy::Float(32))) => Ok(4),
+            Some(Ty::Vec(_, n)) => Ok(4 * *n),
+            Some(Ty::Mat(col, c)) => {
+                let cs = self.type_size_bytes(*col)?;
+                Ok(cs.next_multiple_of(16) * *c)
+            }
+            Some(Ty::Array { elem, len }) => {
+                let stride = self
+                    .dec(ty_id)
+                    .and_then(|d| d.array_stride)
+                    .unwrap_or(self.type_size_bytes(*elem)?.next_multiple_of(16));
+                Ok(stride.saturating_mul(*len))
+            }
+            Some(Ty::Struct(fields)) => {
+                let mut end = 0u32;
+                let mut cursor = 0u32;
+                for (fi, &ft) in fields.iter().enumerate() {
+                    let off = self
+                        .dec(ty_id)
+                        .and_then(|d| d.member_offset.get(&(fi as u32)).copied())
+                        .unwrap_or(cursor);
+                    let sz = self.type_size_bytes(ft)?;
+                    end = end.max(off + sz);
+                    cursor = off + sz;
+                }
+                Ok(end)
+            }
+            _ => Err(error(1, "unsupported SPIR-V uniform type size")),
+        }
+    }
+
+    fn glsl_type(&self, ty_id: u32, structs: &mut BTreeMap<u32, String>) -> Result<String> {
+        match self.types.get(&ty_id) {
+            Some(Ty::Scalar(ScalarTy::Void)) => Ok("void".into()),
+            Some(Ty::Scalar(ScalarTy::Bool)) => Ok("bool".into()),
+            Some(Ty::Scalar(ScalarTy::Int(32, true))) => Ok("int".into()),
+            Some(Ty::Scalar(ScalarTy::Int(32, false))) => Ok("uint".into()),
+            Some(Ty::Scalar(ScalarTy::Float(32))) => Ok("float".into()),
+            Some(Ty::Vec(et, n)) => {
+                let prefix = match self.types.get(et) {
+                    Some(Ty::Scalar(ScalarTy::Float(32))) => "",
+                    Some(Ty::Scalar(ScalarTy::Int(32, true))) => "i",
+                    Some(Ty::Scalar(ScalarTy::Int(32, false))) => "u",
+                    Some(Ty::Scalar(ScalarTy::Bool)) => "b",
+                    _ => return Err(error(1, "unsupported vector element type")),
+                };
+                Ok(format!("{prefix}vec{n}"))
+            }
+            Some(Ty::Mat(ct, cols)) => {
+                let rows = match self.types.get(ct) {
+                    Some(Ty::Vec(_, n)) => *n,
+                    _ => return Err(error(1, "unsupported matrix column type")),
+                };
+                if rows == *cols {
+                    Ok(format!("mat{cols}"))
+                } else {
+                    Ok(format!("mat{cols}x{rows}"))
+                }
+            }
+            Some(Ty::Struct(fields)) => {
+                let name = format!("_S{ty_id}");
+                if !structs.contains_key(&ty_id) {
+                    structs.insert(ty_id, String::new());
+                    let mut body = format!("struct {name} {{\n");
+                    for (fi, &ft) in fields.iter().enumerate() {
+                        let decl = self.glsl_var_decl(ft, &format!("_m{fi}"), structs)?;
+                        let _ = writeln!(body, "    {decl};");
+                    }
+                    body.push_str("};\n");
+                    structs.insert(ty_id, body);
+                }
+                Ok(name)
+            }
+            Some(Ty::Array { .. }) => Err(error(1, "array type requires declarator")),
+            _ => Err(error(1, "unsupported SPIR-V type in GLSL")),
+        }
+    }
+
+    fn glsl_var_decl(
+        &self,
+        ty_id: u32,
+        name: &str,
+        structs: &mut BTreeMap<u32, String>,
+    ) -> Result<String> {
+        if let Some(Ty::Array { elem, len }) = self.types.get(&ty_id) {
+            let base = self.glsl_type(*elem, structs)?;
+            Ok(format!("{base} {name}[{len}]"))
+        } else {
+            let base = self.glsl_type(ty_id, structs)?;
+            Ok(format!("{base} {name}"))
+        }
+    }
+
+    fn const_expr(&self, id: u32, structs: &mut BTreeMap<u32, String>) -> Result<String> {
+        let (ty_id, val) = self
+            .consts
+            .get(&id)
+            .ok_or_else(|| error(1, "missing SPIR-V constant"))?;
+        match val {
+            ConstVal::Bool(b) => Ok(if *b { "true" } else { "false" }.into()),
+            ConstVal::Bits(bits) => match self.types.get(ty_id) {
+                Some(Ty::Scalar(ScalarTy::Float(32))) => Ok(fmt_f32(f32::from_bits(*bits))),
+                Some(Ty::Scalar(ScalarTy::Int(32, true))) => Ok(fmt_i32(*bits as i32)),
+                Some(Ty::Scalar(ScalarTy::Int(32, false))) => Ok(format!("{bits}u")),
+                _ => Err(error(1, "unsupported scalar constant type")),
+            },
+            ConstVal::Composite(elems) => {
+                let mut parts = Vec::with_capacity(elems.len());
+                for &e in elems {
+                    parts.push(self.const_expr(e, structs)?);
+                }
+                if let Some(Ty::Array { elem, len }) = self.types.get(ty_id) {
+                    let et = self.glsl_type(*elem, structs)?;
+                    Ok(format!("{et}[{len}]({})", parts.join(", ")))
+                } else {
+                    let t = self.glsl_type(*ty_id, structs)?;
+                    Ok(format!("{t}({})", parts.join(", ")))
+                }
+            }
+            ConstVal::Null => self.zero_expr(*ty_id, structs),
+        }
+    }
+
+    fn zero_expr(&self, ty_id: u32, structs: &mut BTreeMap<u32, String>) -> Result<String> {
+        match self.types.get(&ty_id) {
+            Some(Ty::Scalar(ScalarTy::Bool)) => Ok("false".into()),
+            Some(Ty::Scalar(ScalarTy::Int(32, true))) => Ok("0".into()),
+            Some(Ty::Scalar(ScalarTy::Int(32, false))) => Ok("0u".into()),
+            Some(Ty::Scalar(ScalarTy::Float(32))) => Ok("0.0".into()),
+            Some(Ty::Vec(et, n)) => {
+                let z = self.zero_expr(*et, structs)?;
+                let t = self.glsl_type(ty_id, structs)?;
+                Ok(format!("{t}({})", vec![z; *n as usize].join(", ")))
+            }
+            Some(Ty::Mat(ct, cols)) => {
+                let z = self.zero_expr(*ct, structs)?;
+                let t = self.glsl_type(ty_id, structs)?;
+                Ok(format!("{t}({})", vec![z; *cols as usize].join(", ")))
+            }
+            Some(Ty::Struct(fields)) => {
+                let t = self.glsl_type(ty_id, structs)?;
+                let mut parts = Vec::with_capacity(fields.len());
+                for &ft in fields {
+                    parts.push(self.zero_expr(ft, structs)?);
+                }
+                Ok(format!("{t}({})", parts.join(", ")))
+            }
+            Some(Ty::Array { elem, len }) => {
+                let et = self.glsl_type(*elem, structs)?;
+                let z = self.zero_expr(*elem, structs)?;
+                Ok(format!(
+                    "{et}[{len}]({})",
+                    vec![z; *len as usize].join(", ")
+                ))
+            }
+            _ => Err(error(1, "unsupported zero constant type")),
+        }
+    }
+
+    fn is_per_vertex(&self, ty_id: u32) -> bool {
+        matches!(self.types.get(&ty_id), Some(Ty::Struct(_)))
+            && self
+                .dec(ty_id)
+                .is_some_and(|d| !d.member_builtin.is_empty())
+    }
+
+    fn is_int_or_ivec(&self, ty_id: u32) -> Option<bool> {
+        match self.types.get(&ty_id) {
+            Some(Ty::Scalar(ScalarTy::Int(32, s))) => Some(*s),
+            Some(Ty::Vec(et, _)) => match self.types.get(et) {
+                Some(Ty::Scalar(ScalarTy::Int(32, s))) => Some(*s),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn vec_len(&self, ty_id: u32) -> u32 {
+        match self.types.get(&ty_id) {
+            Some(Ty::Vec(_, n)) => *n,
+            _ => 1,
+        }
+    }
+
+    fn image_kind(&self, ty_id: u32) -> Result<SamplerKind> {
+        match self.types.get(&ty_id) {
+            Some(Ty::Image {
+                dim: 1,
+                arrayed: false,
+            }) => Ok(SamplerKind::Tex2D),
+            Some(Ty::Image {
+                dim: 1,
+                arrayed: true,
+            }) => Ok(SamplerKind::Tex2DArray),
+            Some(Ty::Image {
+                dim: 3,
+                arrayed: false,
+            }) => Ok(SamplerKind::Cube),
+            _ => Err(error(1, "unsupported SPIR-V image dimension")),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct UboPlan {
+    set: u32,
+    binding: u32,
+    total_vec4: u32,
+    /// When the UBO is a single `mat4[N]` (or `matN[N]`) at offset 0.
+    mat_array: Option<(u32, u32)>,
+    /// True when small enough (`<= 12` vec4s) and only indexed statically.
+    use_push: bool,
+    /// Static `vec4` slots actually read (when `use_push`).
+    push_slots: BTreeSet<u32>,
+}
+
+#[derive(Clone, Debug)]
+enum Addr {
+    Expr(String, u32), // (lvalue expr, pointee_ty_id)
+    Ubo {
+        var_id: u32,
+        pointee_ty: u32,
+        base_bytes: u32,
+        dyn_vec4: Vec<String>,
+    },
+    ImageVar {
+        set: u32,
+        binding: u32,
+        kind: SamplerKind,
+    },
+    SamplerVar {
+        set: u32,
+        binding: u32,
+    },
+    PerVertex,
+}
+
+#[derive(Clone, Debug)]
+#[allow(clippy::enum_variant_names)]
+enum Val {
+    Expr(String, u32), // (rvalue expr, ty_id)
+    UboVal {
+        var_id: u32,
+        ty_id: u32,
+        base_bytes: u32,
+        dyn_vec4: Vec<String>,
+    },
+    Addr(Addr),
+    Sampled {
+        img_set: u32,
+        img_binding: u32,
+        smp_set: u32,
+        smp_binding: u32,
+        kind: SamplerKind,
+    },
+    Image {
+        set: u32,
+        binding: u32,
+        kind: SamplerKind,
+    },
+    Sampler {
+        set: u32,
+        binding: u32,
+    },
+}
+
+struct Emitter<'a> {
+    m: &'a SpvModule,
+    structs: BTreeMap<u32, String>,
+    ubo_plans: BTreeMap<u32, UboPlan>, // global var_id -> plan
+    samplers: Vec<SpirvSampler>,
+    sampler_map: HashMap<(u32, u32, u32, u32, bool, u8), usize>,
+    next_call_id: u32,
+    next_tmp: u32,
+    body: String,
+    local_decls: String,
+}
+
+fn kind_tag(k: SamplerKind) -> u8 {
+    match k {
+        SamplerKind::Tex2D => 0,
+        SamplerKind::Tex2DArray => 1,
+        SamplerKind::Cube => 2,
+    }
+}
+
+fn kind_glsl(k: SamplerKind) -> &'static str {
+    match k {
+        SamplerKind::Tex2D => "sampler2D",
+        SamplerKind::Tex2DArray => "sampler2DArray",
+        SamplerKind::Cube => "samplerCube",
+    }
+}
+
+const COMP_CHARS: [char; 4] = ['x', 'y', 'z', 'w'];
+
+impl<'a> Emitter<'a> {
+    fn new(m: &'a SpvModule) -> Result<Self> {
+        let mut ubo_plans = BTreeMap::new();
+        // Scan all functions to detect dynamic indexing into each UBO.
+        let mut ubo_dynamic: HashSet<u32> = HashSet::new();
+        for g in &m.globals {
+            if g.sc == 2 {
+                let d = m.dec(g.id).cloned().unwrap_or_default();
+                let bytes = m.type_size_bytes(g.pointee)?;
+                let total_vec4 = bytes.div_ceil(16).max(1);
+                let mut inner = g.pointee;
+                while let Some(Ty::Struct(fields)) = m.types.get(&inner)
+                    && fields.len() == 1
+                    && m.dec(inner)
+                        .and_then(|dd| dd.member_offset.get(&0).copied())
+                        .unwrap_or(0)
+                        == 0
+                {
+                    inner = fields[0];
+                }
+                let mat_array = if let Some(&Ty::Array { elem, len }) = m.types.get(&inner)
+                    && let Some(&Ty::Mat(ct, cols)) = m.types.get(&elem)
+                    && cols == 4
+                    && matches!(m.types.get(&ct), Some(&Ty::Vec(et, 4)) if matches!(m.types.get(&et), Some(Ty::Scalar(ScalarTy::Float(32)))))
+                    && m.dec(inner).and_then(|dd| dd.array_stride).unwrap_or(64) == 64
+                {
+                    Some((len, cols))
+                } else {
+                    None
+                };
+                ubo_plans.insert(
+                    g.id,
+                    UboPlan {
+                        set: d.set.unwrap_or(0),
+                        binding: d.binding.unwrap_or(0),
+                        total_vec4,
+                        mat_array,
+                        use_push: total_vec4 <= 12 && mat_array.is_none(),
+                        push_slots: BTreeSet::new(),
+                    },
+                );
+            }
+        }
+        // Conservative check for dynamic indices in OpAccessChain targeting a UBO.
+        for f in m.funcs.values() {
+            let mut ptr_to_ubo: HashMap<u32, u32> = HashMap::new();
+            for &id in ubo_plans.keys() {
+                ptr_to_ubo.insert(id, id);
+            }
+            for b in &f.blocks {
+                for ins in &b.insns {
+                    if ins.op == 65 && ins.words.len() >= 3 {
+                        let base = ins.words[2];
+                        if let Some(&ubo_id) = ptr_to_ubo.get(&base) {
+                            ptr_to_ubo.insert(ins.words[1], ubo_id);
+                            for &idx_id in &ins.words[3..] {
+                                if m.const_u32(idx_id).is_none() {
+                                    ubo_dynamic.insert(ubo_id);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for id in ubo_dynamic {
+            if let Some(p) = ubo_plans.get_mut(&id) {
+                p.use_push = false;
+            }
+        }
+        Ok(Self {
+            m,
+            structs: BTreeMap::new(),
+            ubo_plans,
+            samplers: Vec::new(),
+            sampler_map: HashMap::new(),
+            next_call_id: 0,
+            next_tmp: 0,
+            body: String::new(),
+            local_decls: String::new(),
+        })
+    }
+
+    fn get_sampler(
+        &mut self,
+        img_set: u32,
+        img_binding: u32,
+        smp_set: u32,
+        smp_binding: u32,
+        has_sampler: bool,
+        kind: SamplerKind,
+    ) -> String {
+        let key = (
+            img_set,
+            img_binding,
+            smp_set,
+            smp_binding,
+            has_sampler,
+            kind_tag(kind),
+        );
+        if let Some(&idx) = self.sampler_map.get(&key) {
+            return self.samplers[idx].name.clone();
+        }
+        let idx = self.samplers.len();
+        let name = format!("_s{idx}");
+        self.samplers.push(SpirvSampler {
+            img_set,
+            img_binding,
+            smp_set,
+            smp_binding,
+            has_sampler,
+            kind,
+            name: name.clone(),
+        });
+        self.sampler_map.insert(key, idx);
+        name
+    }
+
+    fn ubo_vec4_expr(&mut self, var_id: u32, base_vec4: u32, dyn_vec4: &[String]) -> String {
+        let plan = self.ubo_plans.get_mut(&var_id).expect("ubo plan");
+        if plan.use_push && dyn_vec4.is_empty() {
+            plan.push_slots.insert(base_vec4);
+            format!("_u{}_{}_{}", plan.set, plan.binding, base_vec4)
+        } else {
+            let mut idx = String::new();
+            for d in dyn_vec4 {
+                if !idx.is_empty() {
+                    idx.push_str(" + ");
+                }
+                idx.push_str(d);
+            }
+            if base_vec4 != 0 || idx.is_empty() {
+                if !idx.is_empty() {
+                    let _ = write!(idx, " + {base_vec4}");
+                } else {
+                    let _ = write!(idx, "{base_vec4}");
+                }
+            }
+            format!("_u{}_{}[{idx}]", plan.set, plan.binding)
+        }
+    }
+
+    fn load_ubo(
+        &mut self,
+        var_id: u32,
+        ty_id: u32,
+        base_bytes: u32,
+        dyn_vec4: &[String],
+    ) -> Result<String> {
+        let ty = self
+            .m
+            .types
+            .get(&ty_id)
+            .ok_or_else(|| error(1, "missing UBO field type"))?
+            .clone();
+        match ty {
+            Ty::Scalar(s) => {
+                let v4 = self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4);
+                let c = COMP_CHARS[((base_bytes % 16) / 4) as usize];
+                let raw = format!("{v4}.{c}");
+                Ok(match s {
+                    ScalarTy::Float(32) => raw,
+                    ScalarTy::Int(32, true) => format!("floatBitsToInt({raw})"),
+                    ScalarTy::Int(32, false) => format!("floatBitsToUint({raw})"),
+                    ScalarTy::Bool => format!("(floatBitsToUint({raw}) != 0u)"),
+                    _ => return Err(error(1, "unsupported scalar UBO load")),
+                })
+            }
+            Ty::Vec(et, n) => {
+                let v4 = self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4);
+                let start = ((base_bytes % 16) / 4) as usize;
+                let swiz: String = (start..start + n as usize).map(|k| COMP_CHARS[k]).collect();
+                let raw = if start == 0 && n == 4 {
+                    v4
+                } else {
+                    format!("{v4}.{swiz}")
+                };
+                Ok(match self.m.types.get(&et) {
+                    Some(Ty::Scalar(ScalarTy::Float(32))) => raw,
+                    Some(Ty::Scalar(ScalarTy::Int(32, true))) => {
+                        let comps: Vec<String> = swiz
+                            .chars()
+                            .map(|c| {
+                                format!(
+                                    "floatBitsToInt({}.{})",
+                                    self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4),
+                                    c
+                                )
+                            })
+                            .collect();
+                        format!("ivec{n}({})", comps.join(", "))
+                    }
+                    Some(Ty::Scalar(ScalarTy::Int(32, false))) => {
+                        let comps: Vec<String> = swiz
+                            .chars()
+                            .map(|c| {
+                                format!(
+                                    "floatBitsToUint({}.{})",
+                                    self.ubo_vec4_expr(var_id, base_bytes / 16, dyn_vec4),
+                                    c
+                                )
+                            })
+                            .collect();
+                        format!("uvec{n}({})", comps.join(", "))
+                    }
+                    _ => return Err(error(1, "unsupported vec UBO load")),
+                })
+            }
+            Ty::Mat(ct, cols) => {
+                if let Some(plan) = self.ubo_plans.get(&var_id)
+                    && plan.mat_array.is_some()
+                    && cols == 4
+                    && base_bytes.is_multiple_of(64)
+                {
+                    let (set, binding) = (plan.set, plan.binding);
+                    let mut idx_parts: Vec<String> = Vec::new();
+                    let mut ok = true;
+                    for d in dyn_vec4 {
+                        if let Some(inner) =
+                            d.strip_prefix('(').and_then(|s| s.strip_suffix(" * 4)"))
+                        {
+                            idx_parts.push(inner.to_string());
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        let base_m = base_bytes / 64;
+                        if base_m != 0 || idx_parts.is_empty() {
+                            idx_parts.push(base_m.to_string());
+                        }
+                        return Ok(format!("_u{set}_{binding}[{}]", idx_parts.join(" + ")));
+                    }
+                }
+                let mut parts = Vec::with_capacity(cols as usize);
+                for c in 0..cols {
+                    parts.push(self.load_ubo(var_id, ct, base_bytes + c * 16, dyn_vec4)?);
+                }
+                let mt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                Ok(format!("{mt}({})", parts.join(", ")))
+            }
+            Ty::Struct(fields) => {
+                let mut parts = Vec::with_capacity(fields.len());
+                for (fi, &ft) in fields.iter().enumerate() {
+                    let off = self
+                        .m
+                        .dec(ty_id)
+                        .and_then(|d| d.member_offset.get(&(fi as u32)).copied())
+                        .unwrap_or(0);
+                    parts.push(self.load_ubo(var_id, ft, base_bytes + off, dyn_vec4)?);
+                }
+                let st = self.m.glsl_type(ty_id, &mut self.structs)?;
+                Ok(format!("{st}({})", parts.join(", ")))
+            }
+            _ => Err(error(1, "unsupported aggregate UBO load")),
+        }
+    }
+
+    fn resolve_val(&mut self, id: u32, env: &HashMap<u32, Val>) -> Result<Val> {
+        if let Some(v) = env.get(&id) {
+            return Ok(v.clone());
+        }
+        if let Some((ty_id, _)) = self.m.consts.get(&id) {
+            let expr = self.m.const_expr(id, &mut self.structs)?;
+            return Ok(Val::Expr(expr, *ty_id));
+        }
+        if let Some(&gi) = self.m.global_by_id.get(&id) {
+            let g = &self.m.globals[gi];
+            let d = self.m.dec(g.id).cloned().unwrap_or_default();
+            return Ok(Val::Addr(match g.sc {
+                0 => match self.m.types.get(&g.pointee) {
+                    Some(Ty::Image { .. }) => Addr::ImageVar {
+                        set: d.set.unwrap_or(0),
+                        binding: d.binding.unwrap_or(0),
+                        kind: self.m.image_kind(g.pointee)?,
+                    },
+                    Some(Ty::Sampler) => Addr::SamplerVar {
+                        set: d.set.unwrap_or(0),
+                        binding: d.binding.unwrap_or(0),
+                    },
+                    _ => return Err(error(1, "unsupported UniformConstant global")),
+                },
+                1 => {
+                    if let Some(bi) = d.builtin {
+                        let unsigned = self.m.is_int_or_ivec(g.pointee) == Some(false);
+                        let name: String = match bi {
+                            15 => "gl_FragCoord".into(),
+                            42 if unsigned => "uint(gl_VertexID)".into(),
+                            42 => "gl_VertexID".into(),
+                            43 if unsigned => "uint(gl_InstanceID)".into(),
+                            43 => "gl_InstanceID".into(),
+                            _ => return Err(error(1, "unsupported input BuiltIn")),
+                        };
+                        Addr::Expr(name, g.pointee)
+                    } else if self.m.is_per_vertex(g.pointee) {
+                        Addr::PerVertex
+                    } else {
+                        let loc = d.location.unwrap_or(0);
+                        let name = match self.m.stage {
+                            Stage::Vertex => format!("_a{loc}"),
+                            _ => format!("_v{loc}"),
+                        };
+                        Addr::Expr(name, g.pointee)
+                    }
+                }
+                2 => Addr::Ubo {
+                    var_id: g.id,
+                    pointee_ty: g.pointee,
+                    base_bytes: 0,
+                    dyn_vec4: Vec::new(),
+                },
+                3 => {
+                    if d.builtin == Some(0) {
+                        Addr::Expr("_pos".into(), g.pointee)
+                    } else if self.m.is_per_vertex(g.pointee) {
+                        Addr::PerVertex
+                    } else {
+                        let loc = d.location.unwrap_or(0);
+                        let name = match self.m.stage {
+                            Stage::Vertex => format!("_v{loc}"),
+                            _ => format!("_o{loc}"),
+                        };
+                        Addr::Expr(name, g.pointee)
+                    }
+                }
+                6 => Addr::Expr(format!("_p{}", g.id), g.pointee),
+                _ => return Err(error(1, "unsupported global storage class")),
+            }));
+        }
+        Err(error(1, "unresolved SPIR-V SSA id"))
+    }
+
+    fn val_expr(&mut self, id: u32, env: &HashMap<u32, Val>) -> Result<(String, u32)> {
+        match self.resolve_val(id, env)? {
+            Val::Expr(e, t) => Ok((e, t)),
+            Val::UboVal {
+                var_id,
+                ty_id,
+                base_bytes,
+                dyn_vec4,
+            } => {
+                let e = self.load_ubo(var_id, ty_id, base_bytes, &dyn_vec4)?;
+                Ok((e, ty_id))
+            }
+            _ => Err(error(1, "expected value expression for SPIR-V id")),
+        }
+    }
+
+    fn fresh_tmp(&mut self, prefix: &str) -> String {
+        let id = self.next_tmp;
+        self.next_tmp += 1;
+        format!("_{prefix}{id}")
+    }
+
+    fn emit_init_assign(
+        &mut self,
+        name: &str,
+        ty_id: u32,
+        init_id: u32,
+        indent: &str,
+    ) -> Result<()> {
+        if let Some(Ty::Array { elem, len }) = self.m.types.get(&ty_id).cloned() {
+            match self.m.consts.get(&init_id).cloned() {
+                Some((_, ConstVal::Composite(elems))) => {
+                    for (k, eid) in elems.into_iter().enumerate() {
+                        let iv = self.m.const_expr(eid, &mut self.structs)?;
+                        let _ = writeln!(self.body, "{indent}{name}[{k}] = {iv};");
+                    }
+                }
+                _ => {
+                    let zv = self.m.zero_expr(elem, &mut self.structs)?;
+                    for k in 0..len {
+                        let _ = writeln!(self.body, "{indent}{name}[{k}] = {zv};");
+                    }
+                }
+            }
+        } else {
+            let iv = self.m.const_expr(init_id, &mut self.structs)?;
+            let _ = writeln!(self.body, "{indent}{name} = {iv};");
+        }
+        Ok(())
+    }
+
+    fn emit_call(
+        &mut self,
+        func_id: u32,
+        arg_ids: &[u32],
+        caller_env: &HashMap<u32, Val>,
+        ret_slot: Option<String>,
+        indent: &str,
+        in_loop: bool,
+    ) -> Result<()> {
+        let f = self
+            .m
+            .funcs
+            .get(&func_id)
+            .ok_or_else(|| error(1, "missing SPIR-V function"))?;
+        let call_id = self.next_call_id;
+        self.next_call_id += 1;
+        if call_id > 128 {
+            return Err(error(1, "SPIR-V function call limit exceeded"));
+        }
+        let mut env: HashMap<u32, Val> = HashMap::new();
+        for (&(_, pid), &aid) in f.params.iter().zip(arg_ids) {
+            let v = self.resolve_val(aid, caller_env)?;
+            env.insert(pid, v);
+        }
+        for &(pointee, lid, init) in &f.locals {
+            let name = format!("_l{call_id}_{lid}");
+            let decl = self.m.glsl_var_decl(pointee, &name, &mut self.structs)?;
+            let is_arr = matches!(self.m.types.get(&pointee), Some(Ty::Array { .. }));
+            if in_loop {
+                let _ = writeln!(self.local_decls, "    {decl};");
+                if let Some(init_id) = init {
+                    self.emit_init_assign(&name, pointee, init_id, indent)?;
+                }
+            } else if is_arr {
+                let _ = writeln!(self.body, "{indent}{decl};");
+                if let Some(init_id) = init {
+                    self.emit_init_assign(&name, pointee, init_id, indent)?;
+                }
+            } else if let Some(init_id) = init {
+                let iv = self.m.const_expr(init_id, &mut self.structs)?;
+                let _ = writeln!(self.body, "{indent}{decl} = {iv};");
+            } else {
+                let _ = writeln!(self.body, "{indent}{decl};");
+            }
+            env.insert(lid, Val::Addr(Addr::Expr(name, pointee)));
+        }
+        let is_entry = func_id == self.m.entry_id;
+        let ret_flag = if !is_entry && f.ret_count > 1 {
+            let rf = format!("_rf{call_id}");
+            let _ = writeln!(self.body, "{indent}bool {rf} = false;");
+            Some(rf)
+        } else {
+            None
+        };
+        let mut ctx = Ctx {
+            f,
+            call_id,
+            env,
+            ret_slot,
+            ret_flag,
+            loop_stack: Vec::new(),
+        };
+        self.emit_region(&mut ctx, f.entry_label, None, indent)?;
+        Ok(())
+    }
+
+    fn emit_region(
+        &mut self,
+        ctx: &mut Ctx<'a>,
+        mut label: u32,
+        stop: Option<u32>,
+        indent: &str,
+    ) -> Result<()> {
+        let mut steps = 0usize;
+        while Some(label) != stop {
+            steps += 1;
+            if steps > 4096 {
+                return Err(error(1, "SPIR-V CFG region limit exceeded"));
+            }
+            if let Some(&(l_merge, l_cont)) = ctx.loop_stack.last() {
+                if label == l_merge {
+                    let _ = writeln!(self.body, "{indent}break;");
+                    return Ok(());
+                }
+                if label == l_cont {
+                    // Emit continue block instructions inline before `continue;`.
+                    if let Some(&cidx) = ctx.f.block_idx.get(&l_cont) {
+                        let cblk = &ctx.f.blocks[cidx];
+                        self.emit_block_insns(ctx, cblk, indent)?;
+                    }
+                    let _ = writeln!(self.body, "{indent}continue;");
+                    return Ok(());
+                }
+            }
+            let &bidx = ctx
+                .f
+                .block_idx
+                .get(&label)
+                .ok_or_else(|| error(1, "missing SPIR-V block label"))?;
+            let blk = &ctx.f.blocks[bidx];
+
+            // Structured loop header.
+            if let Some((l_merge, l_cont)) = blk.merge_loop {
+                self.emit_block_insns(ctx, blk, indent)?;
+                let body_lbl = match blk.term {
+                    Term::Branch(t) => t,
+                    _ => return Err(error(1, "expected OpBranch after OpLoopMerge")),
+                };
+                // Check if body starts with `SelMerge [after]; BrCond [exit_cond, brk(Br merge), after]`
+                // where `brk` only branches to `l_merge` and `body` has no side effects.
+                let mut while_cond: Option<String> = None;
+                let mut start_body = body_lbl;
+                if let Some(&bi) = ctx.f.block_idx.get(&body_lbl) {
+                    let bblk = &ctx.f.blocks[bi];
+                    let pure = bblk.insns.iter().all(|ins| {
+                        !matches!(ins.op, 57 | 62 | 87 | 88 | 95 | 207 | 208 | 209 | 252)
+                    });
+                    if pure
+                        && let Some(after) = bblk.merge_sel
+                        && let Term::BranchCond(cid, t_lbl, f_lbl) = bblk.term
+                        && f_lbl == after
+                        && self.is_empty_jump_to(ctx.f, t_lbl, l_merge)
+                        && let Some(cond_str) = self.try_emit_pure_neg_cond(ctx, bblk, cid)?
+                    {
+                        while_cond = Some(cond_str);
+                        start_body = after;
+                    }
+                }
+                let cond_text = while_cond.unwrap_or_else(|| "true".to_string());
+                let _ = writeln!(self.body, "{indent}while ({cond_text}) {{");
+                let inner = format!("{indent}    ");
+                // Sink SPIR-V entry-block locals that are only accessed inside this
+                // single loop and defined at top level before any read.
+                let mut loop_blocks: HashSet<u32> = HashSet::new();
+                let mut work = vec![start_body];
+                while let Some(bl) = work.pop() {
+                    if bl == l_merge || bl == blk.label || !loop_blocks.insert(bl) {
+                        continue;
+                    }
+                    if let Some(&idx) = ctx.f.block_idx.get(&bl) {
+                        let b = &ctx.f.blocks[idx];
+                        match b.term {
+                            Term::Branch(t) => work.push(t),
+                            Term::BranchCond(_, t, f) => {
+                                work.push(t);
+                                work.push(f);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                let mut sunk: Vec<(u32, Val)> = Vec::new();
+                if ctx.loop_stack.is_empty() && blk.merge_loop.is_some() {
+                    for &(pointee, lid, _) in &ctx.f.locals {
+                        if matches!(self.m.types.get(&pointee), Some(Ty::Array { .. })) {
+                            continue;
+                        }
+                        let used_outside = ctx.f.blocks.iter().any(|b| {
+                            !loop_blocks.contains(&b.label)
+                                && b.insns.iter().any(|ins| ins.words.contains(&lid))
+                        });
+                        if used_outside {
+                            continue;
+                        }
+                        let used_in_cond = blk.insns.iter().any(|ins| ins.words.contains(&lid))
+                            || (start_body != body_lbl
+                                && ctx.f.block_idx.get(&body_lbl).is_some_and(|&bi| {
+                                    ctx.f.blocks[bi]
+                                        .insns
+                                        .iter()
+                                        .any(|ins| ins.words.contains(&lid))
+                                }));
+                        if used_in_cond {
+                            continue;
+                        }
+                        // Require an unconditional whole-variable `OpStore` in the loop entry
+                        // spine before any other reference so loop-carried state is never sunk.
+                        let mut stored_first = false;
+                        let mut cur_s = start_body;
+                        'spine: for _ in 0..32 {
+                            let Some(&bi) = ctx.f.block_idx.get(&cur_s) else {
+                                break;
+                            };
+                            let b = &ctx.f.blocks[bi];
+                            for ins in &b.insns {
+                                if ins.op == 62 && ins.words.first() == Some(&lid) {
+                                    stored_first = true;
+                                    break 'spine;
+                                }
+                                if ins.words.contains(&lid) {
+                                    break 'spine;
+                                }
+                            }
+                            if b.merge_sel.is_some() || b.merge_loop.is_some() {
+                                break;
+                            }
+                            match b.term {
+                                Term::Branch(nxt) if nxt != l_merge && nxt != l_cont => cur_s = nxt,
+                                _ => break,
+                            }
+                        }
+                        if stored_first && let Some(prev) = ctx.env.get(&lid).cloned() {
+                            let sname = format!("_sl{}_{}", ctx.call_id, lid);
+                            let decl = self.m.glsl_var_decl(pointee, &sname, &mut self.structs)?;
+                            let _ = writeln!(self.body, "{inner}{decl};");
+                            ctx.env.insert(lid, Val::Addr(Addr::Expr(sname, pointee)));
+                            sunk.push((lid, prev));
+                        }
+                    }
+                }
+                ctx.loop_stack.push((l_merge, l_cont));
+                self.emit_loop_body(ctx, start_body, l_cont, &inner)?;
+                ctx.loop_stack.pop();
+                // Emit continue block at loop tail.
+                if let Some(&cidx) = ctx.f.block_idx.get(&l_cont) {
+                    let cblk = &ctx.f.blocks[cidx];
+                    self.emit_block_insns(ctx, cblk, &inner)?;
+                }
+                for (lid, prev) in sunk {
+                    ctx.env.insert(lid, prev);
+                }
+                let _ = writeln!(self.body, "{indent}}}");
+                label = l_merge;
+                continue;
+            }
+
+            // Emit normal block instructions.
+            self.emit_block_insns(ctx, blk, indent)?;
+
+            // Structured selection merge.
+            if let Some(l_merge) = blk.merge_sel
+                && let Term::BranchCond(cid, t_lbl, f_lbl) = blk.term
+            {
+                let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
+                let inner = format!("{indent}    ");
+                let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
+                self.emit_region(ctx, t_lbl, Some(l_merge), &inner)?;
+                if f_lbl != l_merge {
+                    let _ = writeln!(self.body, "{indent}}} else {{");
+                    self.emit_region(ctx, f_lbl, Some(l_merge), &inner)?;
+                }
+                let _ = writeln!(self.body, "{indent}}}");
+                if let Some(rf) = ctx.ret_flag.clone()
+                    && Some(l_merge) != stop
+                {
+                    let _ = writeln!(self.body, "{indent}if (!{rf}) {{");
+                    let guard_in = format!("{indent}    ");
+                    self.emit_region(ctx, l_merge, stop, &guard_in)?;
+                    let _ = writeln!(self.body, "{indent}}}");
+                    return Ok(());
+                }
+                label = l_merge;
+                continue;
+            }
+
+            match blk.term {
+                Term::Branch(next) => {
+                    label = next;
+                }
+                Term::BranchCond(cid, t_lbl, f_lbl) => {
+                    let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
+                    let inner = format!("{indent}    ");
+                    let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
+                    self.emit_region(ctx, t_lbl, stop, &inner)?;
+                    let _ = writeln!(self.body, "{indent}}} else {{");
+                    self.emit_region(ctx, f_lbl, stop, &inner)?;
+                    let _ = writeln!(self.body, "{indent}}}");
+                    return Ok(());
+                }
+                Term::Kill => {
+                    let _ = writeln!(self.body, "{indent}discard;");
+                    return Ok(());
+                }
+                Term::Return => {
+                    if let Some(rf) = &ctx.ret_flag {
+                        let _ = writeln!(self.body, "{indent}{rf} = true;");
+                    }
+                    return Ok(());
+                }
+                Term::ReturnVal(vid) => {
+                    let (ve, _) = self.val_expr(vid, &ctx.env)?;
+                    if let Some(slot) = &ctx.ret_slot {
+                        let _ = writeln!(self.body, "{indent}{slot} = {ve};");
+                    }
+                    if let Some(rf) = &ctx.ret_flag {
+                        let _ = writeln!(self.body, "{indent}{rf} = true;");
+                    }
+                    return Ok(());
+                }
+                Term::Unreachable => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_loop_body(
+        &mut self,
+        ctx: &mut Ctx<'a>,
+        start: u32,
+        l_cont: u32,
+        indent: &str,
+    ) -> Result<()> {
+        // Same as `emit_region`, stopping cleanly when control reaches `l_cont` at top level.
+        let mut label = start;
+        let mut steps = 0usize;
+        while label != l_cont {
+            steps += 1;
+            if steps > 4096 {
+                return Err(error(1, "SPIR-V loop body limit exceeded"));
+            }
+            if let Some(&(l_merge, _)) = ctx.loop_stack.last()
+                && label == l_merge
+            {
+                let _ = writeln!(self.body, "{indent}break;");
+                return Ok(());
+            }
+            let &bidx = ctx
+                .f
+                .block_idx
+                .get(&label)
+                .ok_or_else(|| error(1, "missing SPIR-V block label in loop"))?;
+            let blk = &ctx.f.blocks[bidx];
+            if blk.merge_loop.is_some() {
+                self.emit_region(ctx, label, Some(l_cont), indent)?;
+                return Ok(());
+            }
+            self.emit_block_insns(ctx, blk, indent)?;
+            if let Some(l_merge) = blk.merge_sel
+                && let Term::BranchCond(cid, t_lbl, f_lbl) = blk.term
+            {
+                let (cond_e, _) = self.val_expr(cid, &ctx.env)?;
+                let inner = format!("{indent}    ");
+                let _ = writeln!(self.body, "{indent}if ({cond_e}) {{");
+                self.emit_region(ctx, t_lbl, Some(l_merge), &inner)?;
+                if f_lbl != l_merge {
+                    let _ = writeln!(self.body, "{indent}}} else {{");
+                    self.emit_region(ctx, f_lbl, Some(l_merge), &inner)?;
+                }
+                let _ = writeln!(self.body, "{indent}}}");
+                label = l_merge;
+                continue;
+            }
+            match blk.term {
+                Term::Branch(next) => label = next,
+                Term::Kill => {
+                    let _ = writeln!(self.body, "{indent}discard;");
+                    return Ok(());
+                }
+                Term::Return => {
+                    if let Some(rf) = &ctx.ret_flag {
+                        let _ = writeln!(self.body, "{indent}{rf} = true;");
+                    }
+                    let _ = writeln!(self.body, "{indent}break;");
+                    return Ok(());
+                }
+                Term::ReturnVal(vid) => {
+                    let (ve, _) = self.val_expr(vid, &ctx.env)?;
+                    if let Some(slot) = &ctx.ret_slot {
+                        let _ = writeln!(self.body, "{indent}{slot} = {ve};");
+                    }
+                    if let Some(rf) = &ctx.ret_flag {
+                        let _ = writeln!(self.body, "{indent}{rf} = true;");
+                    }
+                    let _ = writeln!(self.body, "{indent}break;");
+                    return Ok(());
+                }
+                _ => return Err(error(1, "unstructured branch inside SPIR-V loop")),
+            }
+        }
+        Ok(())
+    }
+
+    fn is_empty_jump_to(&self, f: &Function, mut label: u32, target: u32) -> bool {
+        for _ in 0..8 {
+            if label == target {
+                return true;
+            }
+            let Some(&bi) = f.block_idx.get(&label) else {
+                return false;
+            };
+            let b = &f.blocks[bi];
+            if !b.insns.is_empty() || b.merge_sel.is_some() || b.merge_loop.is_some() {
+                return false;
+            }
+            match b.term {
+                Term::Branch(next) => label = next,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn try_emit_pure_neg_cond(
+        &mut self,
+        ctx: &Ctx<'a>,
+        blk: &Block,
+        cid: u32,
+    ) -> Result<Option<String>> {
+        let mut local: HashMap<u32, String> = HashMap::new();
+        let mut load_var = |id: u32, local: &HashMap<u32, String>| -> Option<String> {
+            if let Some(s) = local.get(&id) {
+                return Some(s.clone());
+            }
+            if let Some(Val::Expr(e, _)) = ctx.env.get(&id) {
+                return Some(e.clone());
+            }
+            if self.m.consts.contains_key(&id) {
+                return self.m.const_expr(id, &mut self.structs).ok();
+            }
+            None
+        };
+        let mut last_cmp: Option<(u16, String, String)> = None;
+        let mut last_not: Option<(u32, u32)> = None;
+        for ins in &blk.insns {
+            match ins.op {
+                61 if ins.words.len() >= 3 => {
+                    let Some(Val::Addr(Addr::Expr(name, _))) = ctx.env.get(&ins.words[2]) else {
+                        return Ok(None);
+                    };
+                    local.insert(ins.words[1], name.clone());
+                }
+                168 if ins.words.len() == 3 => {
+                    let Some(x) = load_var(ins.words[2], &local) else {
+                        return Ok(None);
+                    };
+                    last_not = Some((ins.words[1], ins.words[2]));
+                    local.insert(ins.words[1], format!("(!({x}))"));
+                }
+                172..=191 if ins.words.len() == 4 => {
+                    let (Some(a), Some(b)) = (
+                        load_var(ins.words[2], &local),
+                        load_var(ins.words[3], &local),
+                    ) else {
+                        return Ok(None);
+                    };
+                    if let Some(sym) = cmp_sym(ins.op) {
+                        local.insert(ins.words[1], format!("({a} {sym} {b})"));
+                        last_cmp = Some((ins.op, a, b));
+                    } else {
+                        return Ok(None);
+                    }
+                }
+                _ => return Ok(None),
+            }
+        }
+        // `exit_cond = !(keep_cond)` -> return `keep_cond` directly!
+        if let Some((nid, inner)) = last_not
+            && nid == cid
+            && let Some(keep) = load_var(inner, &local)
+        {
+            return Ok(Some(keep));
+        }
+        // `exit_cond = (a >= b)` -> return `(a < b)` directly!
+        if let Some((op, a, b)) = last_cmp
+            && blk.insns.last().is_some_and(|i| i.words[1] == cid)
+            && let Some(inv) = inv_cmp_sym(op)
+        {
+            return Ok(Some(format!("({a} {inv} {b})")));
+        }
+        Ok(local.get(&cid).map(|s| format!("(!({s}))")))
+    }
+
+    fn emit_block_insns(&mut self, ctx: &mut Ctx<'a>, blk: &Block, indent: &str) -> Result<()> {
+        let in_loop = !ctx.loop_stack.is_empty();
+        for ins in &blk.insns {
+            let w = &ins.words;
+            match ins.op {
+                61 if w.len() >= 3 => {
+                    // OpLoad
+                    let (ty_id, res, ptr_id) = (w[0], w[1], w[2]);
+                    let val = match self.resolve_val(ptr_id, &ctx.env)? {
+                        Val::Addr(Addr::Expr(name, _)) => {
+                            // Snapshot mutable local/global into a temp so later stores don't alias.
+                            if let Some(Ty::Array { .. }) = self.m.types.get(&ty_id) {
+                                Val::Expr(name, ty_id)
+                            } else {
+                                let t = self.fresh_tmp("t");
+                                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                                let _ = writeln!(self.body, "{indent}{dt} {t} = {name};");
+                                Val::Expr(t, ty_id)
+                            }
+                        }
+                        Val::Addr(Addr::Ubo {
+                            var_id,
+                            pointee_ty,
+                            base_bytes,
+                            dyn_vec4,
+                        }) => {
+                            if matches!(
+                                self.m.types.get(&pointee_ty),
+                                Some(Ty::Struct(_) | Ty::Array { .. })
+                            ) {
+                                Val::UboVal {
+                                    var_id,
+                                    ty_id: pointee_ty,
+                                    base_bytes,
+                                    dyn_vec4,
+                                }
+                            } else {
+                                let e = self.load_ubo(var_id, pointee_ty, base_bytes, &dyn_vec4)?;
+                                let t = self.fresh_tmp("t");
+                                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                                let _ = writeln!(self.body, "{indent}{dt} {t} = {e};");
+                                Val::Expr(t, ty_id)
+                            }
+                        }
+                        Val::Addr(Addr::ImageVar { set, binding, kind }) => {
+                            Val::Image { set, binding, kind }
+                        }
+                        Val::Addr(Addr::SamplerVar { set, binding }) => {
+                            Val::Sampler { set, binding }
+                        }
+                        _ => return Err(error(1, "unsupported OpLoad pointer")),
+                    };
+                    ctx.env.insert(res, val);
+                }
+                62 if w.len() >= 2 => {
+                    // OpStore
+                    let (ptr_id, obj_id) = (w[0], w[1]);
+                    let (ve, _) = self.val_expr(obj_id, &ctx.env)?;
+                    match self.resolve_val(ptr_id, &ctx.env)? {
+                        Val::Addr(Addr::Expr(name, _)) => {
+                            let _ = writeln!(self.body, "{indent}{name} = {ve};");
+                        }
+                        _ => return Err(error(1, "unsupported OpStore pointer")),
+                    }
+                }
+                65 if w.len() >= 3 => {
+                    // OpAccessChain
+                    let (res, base_id, idxs) = (w[1], w[2], &w[3..]);
+                    let mut addr = match self.resolve_val(base_id, &ctx.env)? {
+                        Val::Addr(a) => a,
+                        _ => return Err(error(1, "OpAccessChain on non-pointer")),
+                    };
+                    for &idx_id in idxs {
+                        addr = match addr {
+                            Addr::PerVertex => Addr::Expr("_pos".into(), {
+                                // Resolve BuiltIn Position member type.
+                                let res_ty = w[0];
+                                match self.m.types.get(&res_ty) {
+                                    Some(Ty::Pointer { pointee, .. }) => *pointee,
+                                    _ => return Err(error(1, "bad PerVertex pointer")),
+                                }
+                            }),
+                            Addr::Expr(mut base, cur_ty) => match self.m.types.get(&cur_ty) {
+                                Some(Ty::Struct(fields)) => {
+                                    let fi = self
+                                        .m
+                                        .const_u32(idx_id)
+                                        .ok_or_else(|| error(1, "non-const struct index"))?
+                                        as usize;
+                                    let ft = *fields
+                                        .get(fi)
+                                        .ok_or_else(|| error(1, "struct index out of bounds"))?;
+                                    if self
+                                        .m
+                                        .dec(cur_ty)
+                                        .and_then(|d| d.member_builtin.get(&(fi as u32)))
+                                        == Some(&0)
+                                    {
+                                        Addr::Expr("_pos".into(), ft)
+                                    } else {
+                                        let _ = write!(base, "._m{fi}");
+                                        Addr::Expr(base, ft)
+                                    }
+                                }
+                                Some(Ty::Array { elem, .. }) => {
+                                    let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                    let _ = write!(base, "[{ie}]");
+                                    Addr::Expr(base, *elem)
+                                }
+                                Some(Ty::Mat(ct, _)) => {
+                                    let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                    let _ = write!(base, "[{ie}]");
+                                    Addr::Expr(base, *ct)
+                                }
+                                Some(Ty::Vec(et, _)) => {
+                                    if let Some(c) = self.m.const_u32(idx_id) {
+                                        let ch = COMP_CHARS[c as usize];
+                                        let _ = write!(base, ".{ch}");
+                                    } else {
+                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                        let _ = write!(base, "[{ie}]");
+                                    }
+                                    Addr::Expr(base, *et)
+                                }
+                                _ => return Err(error(1, "unsupported OpAccessChain base")),
+                            },
+                            Addr::Ubo {
+                                var_id,
+                                pointee_ty,
+                                mut base_bytes,
+                                mut dyn_vec4,
+                            } => match self.m.types.get(&pointee_ty) {
+                                Some(Ty::Struct(fields)) => {
+                                    let fi = self
+                                        .m
+                                        .const_u32(idx_id)
+                                        .ok_or_else(|| error(1, "non-const UBO struct index"))?;
+                                    let off = self
+                                        .m
+                                        .dec(pointee_ty)
+                                        .and_then(|d| d.member_offset.get(&fi).copied())
+                                        .unwrap_or(0);
+                                    let ft = fields[fi as usize];
+                                    base_bytes += off;
+                                    Addr::Ubo {
+                                        var_id,
+                                        pointee_ty: ft,
+                                        base_bytes,
+                                        dyn_vec4,
+                                    }
+                                }
+                                Some(Ty::Array { elem, .. }) => {
+                                    let stride = self
+                                        .m
+                                        .dec(pointee_ty)
+                                        .and_then(|d| d.array_stride)
+                                        .unwrap_or(16);
+                                    if let Some(c) = self.m.const_u32(idx_id) {
+                                        base_bytes += c * stride;
+                                    } else {
+                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                        let sv = stride / 16;
+                                        if sv == 1 {
+                                            dyn_vec4.push(format!("int({ie})"));
+                                        } else {
+                                            dyn_vec4.push(format!("(int({ie}) * {sv})"));
+                                        }
+                                    }
+                                    Addr::Ubo {
+                                        var_id,
+                                        pointee_ty: *elem,
+                                        base_bytes,
+                                        dyn_vec4,
+                                    }
+                                }
+                                Some(Ty::Mat(ct, _)) => {
+                                    if let Some(c) = self.m.const_u32(idx_id) {
+                                        base_bytes += c * 16;
+                                    } else {
+                                        let (ie, _) = self.val_expr(idx_id, &ctx.env)?;
+                                        dyn_vec4.push(format!("int({ie})"));
+                                    }
+                                    Addr::Ubo {
+                                        var_id,
+                                        pointee_ty: *ct,
+                                        base_bytes,
+                                        dyn_vec4,
+                                    }
+                                }
+                                Some(Ty::Vec(et, _)) => {
+                                    let c = self
+                                        .m
+                                        .const_u32(idx_id)
+                                        .ok_or_else(|| error(1, "dynamic UBO vector lane"))?;
+                                    base_bytes += c * 4;
+                                    Addr::Ubo {
+                                        var_id,
+                                        pointee_ty: *et,
+                                        base_bytes,
+                                        dyn_vec4,
+                                    }
+                                }
+                                _ => return Err(error(1, "unsupported UBO OpAccessChain")),
+                            },
+                            _ => return Err(error(1, "invalid OpAccessChain target")),
+                        };
+                    }
+                    ctx.env.insert(res, Val::Addr(addr));
+                }
+                57 if w.len() >= 3 => {
+                    // OpFunctionCall
+                    let (ret_ty, res, callee, args) = (w[0], w[1], w[2], &w[3..]);
+                    let ret_slot =
+                        if matches!(self.m.types.get(&ret_ty), Some(Ty::Scalar(ScalarTy::Void))) {
+                            None
+                        } else {
+                            let slot = self.fresh_tmp("r");
+                            let decl = self.m.glsl_var_decl(ret_ty, &slot, &mut self.structs)?;
+                            if in_loop {
+                                let _ = writeln!(self.local_decls, "    {decl};");
+                            } else {
+                                let _ = writeln!(self.body, "{indent}{decl};");
+                            }
+                            ctx.env.insert(res, Val::Expr(slot.clone(), ret_ty));
+                            Some(slot)
+                        };
+                    self.emit_call(callee, args, &ctx.env, ret_slot, indent, in_loop)?;
+                }
+                86 if w.len() == 4 => {
+                    // OpSampledImage
+                    let img = self.resolve_val(w[2], &ctx.env)?;
+                    let smp = self.resolve_val(w[3], &ctx.env)?;
+                    match (img, smp) {
+                        (
+                            Val::Image {
+                                set: is,
+                                binding: ib,
+                                kind,
+                            },
+                            Val::Sampler {
+                                set: ss,
+                                binding: sb,
+                            },
+                        ) => {
+                            ctx.env.insert(
+                                w[1],
+                                Val::Sampled {
+                                    img_set: is,
+                                    img_binding: ib,
+                                    smp_set: ss,
+                                    smp_binding: sb,
+                                    kind,
+                                },
+                            );
+                        }
+                        _ => return Err(error(1, "invalid OpSampledImage operands")),
+                    }
+                }
+                87 | 88 if w.len() >= 4 => {
+                    // OpImageSampleImplicitLod / OpImageSampleExplicitLod
+                    let (ty_id, res, si_id, coord_id) = (w[0], w[1], w[2], w[3]);
+                    let sname = match self.resolve_val(si_id, &ctx.env)? {
+                        Val::Sampled {
+                            img_set,
+                            img_binding,
+                            smp_set,
+                            smp_binding,
+                            kind,
+                        } => {
+                            self.get_sampler(img_set, img_binding, smp_set, smp_binding, true, kind)
+                        }
+                        _ => return Err(error(1, "expected OpSampledImage")),
+                    };
+                    let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
+                    let call = if ins.op == 87 {
+                        format!("texture({sname}, {coord})")
+                    } else {
+                        let mask = *w.get(4).unwrap_or(&0);
+                        let mut at = 5usize;
+                        let mut lod = None;
+                        let mut grad = None;
+                        if mask & 0x1 != 0 {
+                            at += 1; // bias
+                        }
+                        if mask & 0x2 != 0 {
+                            lod = w.get(at).copied();
+                            at += 1;
+                        }
+                        if mask & 0x4 != 0 {
+                            let dx = w.get(at).copied();
+                            let dy = w.get(at + 1).copied();
+                            grad = dx.zip(dy);
+                        }
+                        if let Some(lid) = lod {
+                            let (le, _) = self.val_expr(lid, &ctx.env)?;
+                            format!("textureLod({sname}, {coord}, {le})")
+                        } else if let Some((dx, dy)) = grad {
+                            let (dxe, _) = self.val_expr(dx, &ctx.env)?;
+                            let (dye, _) = self.val_expr(dy, &ctx.env)?;
+                            format!("textureGrad({sname}, {coord}, {dxe}, {dye})")
+                        } else {
+                            format!("texture({sname}, {coord})")
+                        }
+                    };
+                    let t = self.fresh_tmp("tx");
+                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let _ = writeln!(self.body, "{indent}{dt} {t} = {call};");
+                    ctx.env.insert(res, Val::Expr(t, ty_id));
+                }
+                95 if w.len() >= 4 => {
+                    // OpImageFetch
+                    let (ty_id, res, img_id, coord_id) = (w[0], w[1], w[2], w[3]);
+                    let sname = match self.resolve_val(img_id, &ctx.env)? {
+                        Val::Image { set, binding, kind } => {
+                            self.get_sampler(set, binding, 0, 0, false, kind)
+                        }
+                        Val::Sampled {
+                            img_set,
+                            img_binding,
+                            smp_set,
+                            smp_binding,
+                            kind,
+                        } => {
+                            self.get_sampler(img_set, img_binding, smp_set, smp_binding, true, kind)
+                        }
+                        _ => return Err(error(1, "expected image in OpImageFetch")),
+                    };
+                    let (coord, _) = self.val_expr(coord_id, &ctx.env)?;
+                    let mask = *w.get(4).unwrap_or(&0);
+                    let lod = if mask & 0x2 != 0
+                        && let Some(&lid) = w.get(5)
+                    {
+                        self.val_expr(lid, &ctx.env)?.0
+                    } else {
+                        "0".into()
+                    };
+                    let t = self.fresh_tmp("tx");
+                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let _ = writeln!(
+                        self.body,
+                        "{indent}{dt} {t} = texelFetch({sname}, {coord}, {lod});"
+                    );
+                    ctx.env.insert(res, Val::Expr(t, ty_id));
+                }
+                81 if w.len() >= 4 => {
+                    // OpCompositeExtract — keep UBO aggregates lazy.
+                    let (ty_id, res) = (w[0], w[1]);
+                    if let Val::UboVal {
+                        var_id,
+                        ty_id: mut ct,
+                        mut base_bytes,
+                        dyn_vec4,
+                    } = self.resolve_val(w[2], &ctx.env)?
+                    {
+                        for &idx in &w[3..] {
+                            match self.m.types.get(&ct).cloned() {
+                                Some(Ty::Struct(fields)) => {
+                                    let off = self
+                                        .m
+                                        .dec(ct)
+                                        .and_then(|d| d.member_offset.get(&idx).copied())
+                                        .unwrap_or(0);
+                                    base_bytes += off;
+                                    ct = fields[idx as usize];
+                                }
+                                Some(Ty::Array { elem, .. }) => {
+                                    let stride =
+                                        self.m.dec(ct).and_then(|d| d.array_stride).unwrap_or(16);
+                                    base_bytes += idx * stride;
+                                    ct = elem;
+                                }
+                                Some(Ty::Mat(col, _)) => {
+                                    base_bytes += idx * 16;
+                                    ct = col;
+                                }
+                                Some(Ty::Vec(et, _)) => {
+                                    base_bytes += idx * 4;
+                                    ct = et;
+                                }
+                                _ => return Err(error(1, "unsupported UBO OpCompositeExtract")),
+                            }
+                        }
+                        if matches!(
+                            self.m.types.get(&ct),
+                            Some(Ty::Struct(_) | Ty::Array { .. })
+                        ) {
+                            ctx.env.insert(
+                                res,
+                                Val::UboVal {
+                                    var_id,
+                                    ty_id: ct,
+                                    base_bytes,
+                                    dyn_vec4,
+                                },
+                            );
+                        } else {
+                            let e = self.load_ubo(var_id, ct, base_bytes, &dyn_vec4)?;
+                            let t = format!("_e{}_{}", ctx.call_id, res);
+                            let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                            let _ = writeln!(self.body, "{indent}{dt} {t} = {e};");
+                            ctx.env.insert(res, Val::Expr(t, ty_id));
+                        }
+                    } else {
+                        let (ty_id, res, expr) = self.emit_value_insn(ins, &ctx.env)?;
+                        if matches!(self.m.types.get(&ty_id), Some(Ty::Array { .. })) {
+                            ctx.env.insert(res, Val::Expr(expr, ty_id));
+                        } else {
+                            let t = format!("_e{}_{}", ctx.call_id, res);
+                            let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                            let _ = writeln!(self.body, "{indent}{dt} {t} = {expr};");
+                            ctx.env.insert(res, Val::Expr(t, ty_id));
+                        }
+                    }
+                }
+                _ => {
+                    let (ty_id, res, expr) = self.emit_value_insn(ins, &ctx.env)?;
+                    // Bind non-trivial/multi-use expressions to a temp so GLSL doesn't re-evaluate.
+                    if matches!(self.m.types.get(&ty_id), Some(Ty::Array { .. }))
+                        || is_inline_const(&expr)
+                    {
+                        ctx.env.insert(res, Val::Expr(expr, ty_id));
+                    } else {
+                        let t = format!("_e{}_{}", ctx.call_id, res);
+                        let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                        let _ = writeln!(self.body, "{indent}{dt} {t} = {expr};");
+                        ctx.env.insert(res, Val::Expr(t, ty_id));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_value_insn(
+        &mut self,
+        ins: &Insn,
+        env: &HashMap<u32, Val>,
+    ) -> Result<(u32, u32, String)> {
+        let w = &ins.words;
+        let (ty_id, res) = (w[0], w[1]);
+        let expr = match ins.op {
+            12 if w.len() >= 4 && Some(w[2]) == self.m.glsl450 => {
+                // OpExtInst GLSL.std.450
+                let ext = w[3];
+                let args: Vec<String> = w[4..]
+                    .iter()
+                    .map(|&a| Ok(self.val_expr(a, env)?.0))
+                    .collect::<Result<_>>()?;
+                match ext {
+                    1 | 2 => format!("floor({} + 0.5)", args[0]),
+                    3 => format!("trunc({})", args[0]),
+                    4 | 5 => format!("abs({})", args[0]),
+                    6 | 7 => format!("sign({})", args[0]),
+                    8 => format!("floor({})", args[0]),
+                    9 => format!("ceil({})", args[0]),
+                    10 => format!("fract({})", args[0]),
+                    11 => format!("radians({})", args[0]),
+                    12 => format!("degrees({})", args[0]),
+                    13 => format!("sin({})", args[0]),
+                    14 => format!("cos({})", args[0]),
+                    15 => format!("tan({})", args[0]),
+                    16 => format!("asin({})", args[0]),
+                    17 => format!("acos({})", args[0]),
+                    18 => format!("atan({})", args[0]),
+                    25 => format!("atan({}, {})", args[0], args[1]),
+                    26 => format!("pow({}, {})", args[0], args[1]),
+                    27 => format!("exp({})", args[0]),
+                    28 => format!("log({})", args[0]),
+                    29 => format!("exp2({})", args[0]),
+                    30 => format!("log2({})", args[0]),
+                    31 => format!("sqrt({})", args[0]),
+                    32 => format!("inversesqrt({})", args[0]),
+                    33 => format!("determinant({})", args[0]),
+                    34 => format!("inverse({})", args[0]),
+                    37..=39 => format!("min({}, {})", args[0], args[1]),
+                    40..=42 => format!("max({}, {})", args[0], args[1]),
+                    43..=45 => format!("clamp({}, {}, {})", args[0], args[1], args[2]),
+                    46 => format!("mix({}, {}, {})", args[0], args[1], args[2]),
+                    48 => format!("step({}, {})", args[0], args[1]),
+                    49 => format!("smoothstep({}, {}, {})", args[0], args[1], args[2]),
+                    55 => {
+                        // PackUnorm4x8 (reuse packUnorm2x16-style round-to-nearest-even via floor+0.5 / round)
+                        let v = &args[0];
+                        format!(
+                            "(uint(round(clamp({v}.x, 0.0, 1.0) * 255.0)) | (uint(round(clamp({v}.y, 0.0, 1.0) * 255.0)) << 8u) | (uint(round(clamp({v}.z, 0.0, 1.0) * 255.0)) << 16u) | (uint(round(clamp({v}.w, 0.0, 1.0) * 255.0)) << 24u))"
+                        )
+                    }
+                    57 => format!("packUnorm2x16({})", args[0]),
+                    64 => {
+                        // UnpackUnorm4x8
+                        let u = &args[0];
+                        format!(
+                            "(vec4(float({u} & 255u), float(({u} >> 8u) & 255u), float(({u} >> 16u) & 255u), float(({u} >> 24u) & 255u)) * 0.003921568859368563)"
+                        )
+                    }
+                    66 => format!("length({})", args[0]),
+                    67 => format!("distance({}, {})", args[0], args[1]),
+                    68 => format!("cross({}, {})", args[0], args[1]),
+                    69 => format!("normalize({})", args[0]),
+                    70 => format!("faceforward({}, {}, {})", args[0], args[1], args[2]),
+                    71 => format!("reflect({}, {})", args[0], args[1]),
+                    72 => format!("refract({}, {}, {})", args[0], args[1], args[2]),
+                    _ => return Err(error(ext as usize, "unsupported GLSL.std.450 opcode")),
+                }
+            }
+            79 if w.len() >= 4 => {
+                // OpVectorShuffle
+                let (v1, t1) = self.val_expr(w[2], env)?;
+                let (v2, _) = self.val_expr(w[3], env)?;
+                let n1 = self.m.vec_len(t1);
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let mut parts = Vec::with_capacity(w.len() - 4);
+                for &idx in &w[4..] {
+                    if idx < n1 {
+                        parts.push(format!("{v1}.{}", COMP_CHARS[idx as usize]));
+                    } else {
+                        parts.push(format!("{v2}.{}", COMP_CHARS[(idx - n1) as usize]));
+                    }
+                }
+                format!("{dt}({})", parts.join(", "))
+            }
+            80 => {
+                // OpCompositeConstruct
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let parts: Vec<String> = w[2..]
+                    .iter()
+                    .map(|&a| Ok(self.val_expr(a, env)?.0))
+                    .collect::<Result<_>>()?;
+                format!("{dt}({})", parts.join(", "))
+            }
+            81 if w.len() >= 4 => {
+                // OpCompositeExtract
+                let (mut cur, mut ct) = self.val_expr(w[2], env)?;
+                for &idx in &w[3..] {
+                    match self.m.types.get(&ct).cloned() {
+                        Some(Ty::Vec(et, _)) => {
+                            let _ = write!(cur, ".{}", COMP_CHARS[idx as usize]);
+                            ct = et;
+                        }
+                        Some(Ty::Mat(col, _)) => {
+                            let _ = write!(cur, "[{idx}]");
+                            ct = col;
+                        }
+                        Some(Ty::Struct(fields)) => {
+                            let _ = write!(cur, "._m{idx}");
+                            ct = fields[idx as usize];
+                        }
+                        Some(Ty::Array { elem, .. }) => {
+                            let _ = write!(cur, "[{idx}]");
+                            ct = elem;
+                        }
+                        _ => return Err(error(1, "unsupported OpCompositeExtract")),
+                    }
+                }
+                cur
+            }
+            109..=112 => {
+                let (x, _) = self.val_expr(w[2], env)?;
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                format!("{dt}({x})")
+            }
+            124 => {
+                // OpBitcast
+                let (x, st) = self.val_expr(w[2], env)?;
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let src_int = self.m.is_int_or_ivec(st);
+                let dst_int = self.m.is_int_or_ivec(ty_id);
+                match (src_int, dst_int) {
+                    (None, Some(false)) => format!("floatBitsToUint({x})"),
+                    (None, Some(true)) => format!("floatBitsToInt({x})"),
+                    (Some(false), None) => format!("uintBitsToFloat({x})"),
+                    (Some(true), None) => format!("intBitsToFloat({x})"),
+                    (Some(_), Some(_)) => format!("{dt}({x})"),
+                    _ => x,
+                }
+            }
+            126 | 127 => {
+                let (x, _) = self.val_expr(w[2], env)?;
+                format!("(-({x}))")
+            }
+            128..=138 | 142 | 144..=146 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                let sym = match ins.op {
+                    128 | 129 => "+",
+                    130 | 131 => "-",
+                    132 | 133 | 142 | 144..=146 => "*",
+                    134..=136 => "/",
+                    137 | 138 => "%",
+                    _ => unreachable!(),
+                };
+                format!("({a} {sym} {b})")
+            }
+            143 => {
+                // OpMatrixTimesScalar
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                let cols = match self.m.types.get(&ty_id) {
+                    Some(Ty::Mat(_, c)) => *c,
+                    _ => 4,
+                };
+                let parts: Vec<String> = (0..cols).map(|c| format!("({a}[{c}] * {b})")).collect();
+                format!("{dt}({})", parts.join(", "))
+            }
+            141 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                format!("mod({a}, {b})")
+            }
+            148 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                format!("dot({a}, {b})")
+            }
+            154 => format!("any({})", self.val_expr(w[2], env)?.0),
+            155 => format!("all({})", self.val_expr(w[2], env)?.0),
+            164 | 165 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                if let (Some(ab), Some(bb)) = (parse_const_bool(&a), parse_const_bool(&b)) {
+                    let r = if ins.op == 164 { ab == bb } else { ab != bb };
+                    if r { "true" } else { "false" }.to_string()
+                } else {
+                    let sym = if ins.op == 164 { "==" } else { "!=" };
+                    format!("({a} {sym} {b})")
+                }
+            }
+            166 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                match (parse_const_bool(&a), parse_const_bool(&b)) {
+                    (Some(true), _) | (_, Some(true)) => "true".to_string(),
+                    (Some(false), _) => b,
+                    (_, Some(false)) => a,
+                    _ => format!("({a} || {b})"),
+                }
+            }
+            167 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                match (parse_const_bool(&a), parse_const_bool(&b)) {
+                    (Some(false), _) | (_, Some(false)) => "false".to_string(),
+                    (Some(true), _) => b,
+                    (_, Some(true)) => a,
+                    _ => format!("({a} && {b})"),
+                }
+            }
+            168 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                match parse_const_bool(&a) {
+                    Some(v) => if !v { "true" } else { "false" }.to_string(),
+                    None => format!("(!({a}))"),
+                }
+            }
+            169 => {
+                // OpSelect (scalar or component-wise vector)
+                let (c, ct) = self.val_expr(w[2], env)?;
+                let (y, _) = self.val_expr(w[3], env)?;
+                let (n, _) = self.val_expr(w[4], env)?;
+                let cl = self.m.vec_len(ct);
+                if cl == 1 {
+                    match parse_const_bool(&c) {
+                        Some(true) => y,
+                        Some(false) => n,
+                        None if y == n => y,
+                        None => format!("({c} ? {y} : {n})"),
+                    }
+                } else {
+                    let dt = self.m.glsl_type(ty_id, &mut self.structs)?;
+                    let parts: Vec<String> = (0..cl as usize)
+                        .map(|k| {
+                            let ch = COMP_CHARS[k];
+                            format!("({c}.{ch} ? {y}.{ch} : {n}.{ch})")
+                        })
+                        .collect();
+                    format!("{dt}({})", parts.join(", "))
+                }
+            }
+            170..=191 => {
+                let (a, at) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                if self.m.vec_len(at) > 1 {
+                    let fn_name = match ins.op {
+                        170 | 180 | 181 => "equal",
+                        171 | 182 | 183 => "notEqual",
+                        172 | 173 | 186 | 187 => "greaterThan",
+                        174 | 175 | 190 | 191 => "greaterThanEqual",
+                        176 | 177 | 184 | 185 => "lessThan",
+                        178 | 179 | 188 | 189 => "lessThanEqual",
+                        _ => unreachable!(),
+                    };
+                    format!("{fn_name}({a}, {b})")
+                } else if (170..=179).contains(&ins.op)
+                    && let (Some(ai), Some(bi)) = (parse_const_i64(&a), parse_const_i64(&b))
+                {
+                    let (as_, bs) = (ai as i32, bi as i32);
+                    let (au, bu) = (ai as u32, bi as u32);
+                    let r = match ins.op {
+                        170 => au == bu,
+                        171 => au != bu,
+                        172 => au > bu,
+                        173 => as_ > bs,
+                        174 => au >= bu,
+                        175 => as_ >= bs,
+                        176 => au < bu,
+                        177 => as_ < bs,
+                        178 => au <= bu,
+                        179 => as_ <= bs,
+                        _ => unreachable!(),
+                    };
+                    if r { "true" } else { "false" }.to_string()
+                } else {
+                    let sym = cmp_sym(ins.op).ok_or_else(|| error(1, "unsupported compare"))?;
+                    format!("({a} {sym} {b})")
+                }
+            }
+            194 => {
+                // OpShiftRightLogical
+                let (a, at) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                if self.m.is_int_or_ivec(at) == Some(true) {
+                    format!("int(uint({a}) >> uint({b}))")
+                } else {
+                    format!("({a} >> uint({b}))")
+                }
+            }
+            195 => {
+                // OpShiftRightArithmetic
+                let (a, at) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                if self.m.is_int_or_ivec(at) == Some(false) {
+                    format!("uint(int({a}) >> uint({b}))")
+                } else {
+                    format!("({a} >> uint({b}))")
+                }
+            }
+            196 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                format!("({a} << uint({b}))")
+            }
+            197..=199 => {
+                let (a, _) = self.val_expr(w[2], env)?;
+                let (b, _) = self.val_expr(w[3], env)?;
+                let sym = match ins.op {
+                    197 => "|",
+                    198 => "^",
+                    199 => "&",
+                    _ => unreachable!(),
+                };
+                format!("({a} {sym} {b})")
+            }
+            200 => {
+                // OpNot
+                let (a, at) = self.val_expr(w[2], env)?;
+                if self.m.is_int_or_ivec(at) == Some(true) {
+                    format!("int(uint({a}) ^ 0xFFFFFFFFu)")
+                } else {
+                    format!("({a} ^ 0xFFFFFFFFu)")
+                }
+            }
+            207 => format!("dFdx({})", self.val_expr(w[2], env)?.0),
+            208 => format!("dFdy({})", self.val_expr(w[2], env)?.0),
+            209 => format!("fwidth({})", self.val_expr(w[2], env)?.0),
+            other => return Err(error(other as usize, "unsupported SPIR-V opcode")),
+        };
+        Ok((ty_id, res, expr))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn finish(
+        mut self,
+    ) -> Result<(
+        String,
+        Vec<SpirvSampler>,
+        BTreeMap<u32, UboPlan>,
+        Vec<(u32, u8, bool)>,
+    )> {
+        // Initialize all Private globals as `main()` locals.
+        let mut priv_decls = String::new();
+        for g in &self.m.globals {
+            if g.sc == 6 {
+                let name = format!("_p{}", g.id);
+                let decl = self.m.glsl_var_decl(g.pointee, &name, &mut self.structs)?;
+                if matches!(self.m.types.get(&g.pointee), Some(Ty::Array { .. })) {
+                    let _ = writeln!(priv_decls, "    {decl};");
+                    if let Some(init_id) = g.init {
+                        let saved = std::mem::take(&mut self.body);
+                        self.emit_init_assign(&name, g.pointee, init_id, "    ")?;
+                        priv_decls.push_str(&self.body);
+                        self.body = saved;
+                    }
+                } else if let Some(init_id) = g.init {
+                    let iv = self.m.const_expr(init_id, &mut self.structs)?;
+                    let _ = writeln!(priv_decls, "    {decl} = {iv};");
+                } else {
+                    let _ = writeln!(priv_decls, "    {decl};");
+                }
+            }
+        }
+        let empty = HashMap::new();
+        self.emit_call(self.m.entry_id, &[], &empty, None, "    ", false)?;
+
+        let mut out = String::new();
+        out.push_str("#version 300 es\nprecision highp float;\nprecision highp int;\n");
+        if self.m.stage == Stage::Fragment {
+            out.push_str("precision highp sampler2D;\nprecision highp sampler2DArray;\nprecision highp samplerCube;\n");
+        }
+        for s in self.structs.values() {
+            out.push_str(s);
+        }
+        // Emit UBO declarations.
+        for plan in self.ubo_plans.values() {
+            if plan.use_push {
+                for &slot in &plan.push_slots {
+                    let _ = writeln!(
+                        out,
+                        "uniform vec4 _u{}_{}_{};",
+                        plan.set, plan.binding, slot
+                    );
+                }
+            } else if let Some((mat_len, mat_cols)) = plan.mat_array {
+                let _ = writeln!(
+                    out,
+                    "layout(std140) uniform _U{}_{} {{ mat{} _u{}_{}[{}]; }};",
+                    plan.set, plan.binding, mat_cols, plan.set, plan.binding, mat_len
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "layout(std140) uniform _U{}_{} {{ vec4 _u{}_{}[{}]; }};",
+                    plan.set, plan.binding, plan.set, plan.binding, plan.total_vec4
+                );
+            }
+        }
+        // Emit sampler declarations.
+        for s in &self.samplers {
+            let _ = writeln!(out, "uniform {} {};", kind_glsl(s.kind), s.name);
+        }
+        // Emit inputs and outputs.
+        let mut inputs = Vec::new();
+        for g in &self.m.globals {
+            let d = self.m.dec(g.id).cloned().unwrap_or_default();
+            if d.builtin.is_some() || self.m.is_per_vertex(g.pointee) {
+                continue;
+            }
+            if g.sc == 1 {
+                let loc = d.location.unwrap_or(0);
+                let flat = if d.flat { "flat " } else { "" };
+                let t = self.m.glsl_type(g.pointee, &mut self.structs)?;
+                let name = match self.m.stage {
+                    Stage::Vertex => {
+                        let comps = self.m.vec_len(g.pointee) as u8;
+                        let is_int = self.m.is_int_or_ivec(g.pointee).is_some();
+                        inputs.push((loc, comps, is_int));
+                        format!("_a{loc}")
+                    }
+                    _ => format!("_v{loc}"),
+                };
+                let _ = writeln!(out, "layout(location = {loc}) {flat}in {t} {name};");
+            } else if g.sc == 3 {
+                let loc = d.location.unwrap_or(0);
+                let flat = if d.flat { "flat " } else { "" };
+                let t = self.m.glsl_type(g.pointee, &mut self.structs)?;
+                let name = match self.m.stage {
+                    Stage::Vertex => format!("_v{loc}"),
+                    _ => format!("_o{loc}"),
+                };
+                let _ = writeln!(out, "layout(location = {loc}) {flat}out {t} {name};");
+            }
+        }
+        out.push_str("void main() {\n");
+        if self.m.stage == Stage::Vertex {
+            out.push_str("    vec4 _pos = vec4(0.0, 0.0, 0.0, 1.0);\n");
+        }
+        out.push_str(&priv_decls);
+        out.push_str(&self.local_decls);
+        out.push_str(&self.body);
+        if self.m.stage == Stage::Vertex {
+            // Map Vulkan clip-space Z [0, w] -> GLES [-w, w] so the shared viewport
+            // depth transform `0.5 * z_ndc + 0.5` yields exact Vulkan [0, 1] depth.
+            out.push_str(
+                "    gl_Position = vec4(_pos.x, _pos.y, _pos.z * 2.0 - _pos.w, _pos.w);\n",
+            );
+        }
+        out.push_str("}\n");
+        inputs.sort_by_key(|&(loc, _, _)| loc);
+        Ok((out, self.samplers, self.ubo_plans, inputs))
+    }
+}
+
+struct Ctx<'a> {
+    f: &'a Function,
+    call_id: u32,
+    env: HashMap<u32, Val>,
+    ret_slot: Option<String>,
+    ret_flag: Option<String>,
+    loop_stack: Vec<(u32, u32)>,
+}
+
+fn parse_const_bool(s: &str) -> Option<bool> {
+    match s.trim() {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_const_i64(s: &str) -> Option<i64> {
+    let mut t = s.trim();
+    while let Some(inner) = t.strip_prefix('(').and_then(|x| x.strip_suffix(')')) {
+        t = inner.trim();
+    }
+    if t == "-2147483647 - 1" {
+        return Some(i64::from(i32::MIN));
+    }
+    let t = t.strip_suffix('u').unwrap_or(t);
+    t.parse::<i64>().ok()
+}
+
+fn is_inline_const(s: &str) -> bool {
+    parse_const_bool(s).is_some() || parse_const_i64(s).is_some()
+}
+
+fn cmp_sym(op: u16) -> Option<&'static str> {
+    Some(match op {
+        170 | 180 | 181 => "==",
+        171 | 182 | 183 => "!=",
+        172 | 173 | 186 | 187 => ">",
+        174 | 175 | 190 | 191 => ">=",
+        176 | 177 | 184 | 185 => "<",
+        178 | 179 | 188 | 189 => "<=",
+        _ => return None,
+    })
+}
+
+fn inv_cmp_sym(op: u16) -> Option<&'static str> {
+    Some(match op {
+        170 | 180 => "!=",
+        171 | 182 => "==",
+        172 | 173 | 186 => "<=",
+        174 | 175 | 190 => "<",
+        176 | 177 | 184 => ">=",
+        178 | 179 | 188 => ">",
+        _ => return None,
+    })
+}
+
+/// Compile and link a general Vulkan SPIR-V 1.0+ vertex/fragment pair through
+/// the general GLSL ES 3.00 optimizing compiler and Bifrost v7 scheduler.
+pub fn link_spirv_general(
+    vertex: &[u32],
+    vertex_entry: &str,
+    fragment: &[u32],
+    fragment_entry: &str,
+) -> Result<SpirvProgram> {
+    let vm = parse_spv(Stage::Vertex, vertex, vertex_entry)?;
+    let fm = parse_spv(Stage::Fragment, fragment, fragment_entry)?;
+    let (vs_glsl, _, _vs_ubos, raw_inputs) = Emitter::new(&vm)?.finish()?;
+    let (fs_glsl, fs_samplers, _fs_ubos, _) = Emitter::new(&fm)?.finish()?;
+
+    let mut vs = compile_general_shader(Stage::Vertex, &vs_glsl)?;
+    let mut fs = compile_general_shader(Stage::Fragment, &fs_glsl)?;
+    vs.enable_fast_opt();
+    fs.enable_fast_opt();
+
+    // Link with all 8 MRT slots enabled so `layout(location = k)` outputs bind cleanly.
+    let program = emit::link_with_indexed_targets(&vs, &fs, 0, &[], 0xff)?;
+
+    // Build uniform copy table from reflected push uniforms (`_u{s}_{b}_{slot}`)
+    // and `std140` uniform block declarations (`_U{s}_{b}`).
+    let mut copies: Vec<SpirvUniformCopy> = Vec::new();
+    for u in program.uniforms() {
+        if let Some(rest) = u.name.strip_prefix("_u") {
+            let mut it = rest.split('_');
+            if let (Some(ss), Some(bs), Some(ks), None) =
+                (it.next(), it.next(), it.next(), it.next())
+                && let (Ok(set), Ok(binding), Ok(slot)) =
+                    (ss.parse::<u32>(), bs.parse::<u32>(), ks.parse::<u32>())
+            {
+                copies.push(SpirvUniformCopy {
+                    set,
+                    binding,
+                    src_word: slot * 4,
+                    dst_word: u32::from(u.word),
+                    words: u32::from(u.components) * u32::from(u.array_len),
+                });
+            }
+        }
+    }
+    let blocks = program.blocks();
+    if !blocks.words.is_empty() {
+        let ubo_base_word = program.uniform_words().saturating_sub(blocks.words.len());
+        let block_sb: Vec<Option<(u32, u32)>> = blocks
+            .blocks
+            .iter()
+            .map(|blk| {
+                let rest = blk.name.strip_prefix("_U")?;
+                let mut it = rest.split('_');
+                let (ss, bs, None) = (it.next()?, it.next()?, it.next()) else {
+                    return None;
+                };
+                Some((ss.parse().ok()?, bs.parse().ok()?))
+            })
+            .collect();
+        for (wi, w) in blocks.words.iter().enumerate() {
+            if let Some(Some((set, binding))) = block_sb.get(w.block) {
+                copies.push(SpirvUniformCopy {
+                    set: *set,
+                    binding: *binding,
+                    src_word: w.offset / 4,
+                    dst_word: (ubo_base_word + wi) as u32,
+                    words: 1,
+                });
+            }
+        }
+    }
+    // Coalesce adjacent copies for the same (set, binding).
+    copies.sort_by_key(|c| (c.set, c.binding, c.dst_word, c.src_word));
+    let mut coalesced: Vec<SpirvUniformCopy> = Vec::with_capacity(copies.len());
+    for c in copies {
+        if let Some(last) = coalesced.last_mut()
+            && last.set == c.set
+            && last.binding == c.binding
+            && last.dst_word + last.words == c.dst_word
+            && last.src_word + last.words == c.src_word
+        {
+            last.words += c.words;
+        } else {
+            coalesced.push(c);
+        }
+    }
+
+    // Order samplers to match `Program::sampler_at(slot)`.
+    let mut ordered_samplers = Vec::with_capacity(program.sampler_count());
+    for slot in 0..program.sampler_count() {
+        let sname = program
+            .sampler_at(slot)
+            .ok_or_else(|| error(1, "missing linked sampler slot"))?;
+        let found = fs_samplers
+            .iter()
+            .find(|s| s.name == sname)
+            .ok_or_else(|| error(1, "unmatched linked SPIR-V sampler"))?
+            .clone();
+        ordered_samplers.push(found);
+    }
+
+    // Map vertex inputs `(location, comps, is_int)` to hardware stream indices.
+    let mut inputs = Vec::new();
+    for (hw_idx, (name, loc_opt, _comps)) in program.general_attributes().iter().enumerate() {
+        let loc = loc_opt
+            .map(u32::from)
+            .or_else(|| name.strip_prefix("_a").and_then(|s| s.parse().ok()))
+            .unwrap_or(hw_idx as u32);
+        let (_, comps, is_int) = raw_inputs
+            .iter()
+            .copied()
+            .find(|&(l, _, _)| l == loc)
+            .unwrap_or((loc, *_comps, false));
+        inputs.push((loc, hw_idx as u8, comps, is_int));
+    }
+
+    Ok(SpirvProgram {
+        program,
+        samplers: ordered_samplers,
+        uniform_copies: coalesced,
+        inputs,
+        vertex_glsl: if cfg!(debug_assertions) {
+            vs_glsl
+        } else {
+            String::new()
+        },
+        fragment_glsl: if cfg!(debug_assertions) {
+            fs_glsl
+        } else {
+            String::new()
+        },
+    })
+}

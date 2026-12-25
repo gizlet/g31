@@ -227,9 +227,11 @@ pub(super) fn submit(
         let state = Recorded {
             program,
             locations: [0, 1, 2, 0],
+            all_locations: [0, 1, 2, 0, 0, 0, 0, 0],
             values,
             texture: Some(image.clone()),
             second_texture: None,
+            extra_textures: Vec::new(),
             texel_extent: None,
         };
         vertex::append_legacy_texture(c, state, vertices)?;
@@ -266,9 +268,11 @@ pub(super) fn submit(
             Recorded {
                 program: binary.clone(),
                 locations: [0, 1, 2, 0],
+                all_locations: [0, 1, 2, 0, 0, 0, 0, 0],
                 values,
                 texture,
                 second_texture: None,
+                extra_textures: Vec::new(),
                 texel_extent: None,
             },
             BASIS,

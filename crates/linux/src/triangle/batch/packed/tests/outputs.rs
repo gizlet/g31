@@ -52,14 +52,21 @@ fn small_lists_and_tightly_spaced_instance_holes_keep_the_bulk_clear() {
         let layout = triangle::native::Layout::new(vertices, 6, 4).unwrap();
         let lists = Lists {
             trace: false,
+            scissored: false,
             blocks: vec![Block {
                 start: GEOMETRY_BYTES,
                 source: 0,
                 vertices: 24,
+                verts_per_prim: 3,
                 inputs: Inputs::Four,
                 native: Some(layout),
+                general_mesh: None,
+                general_inline: false,
             }],
             data: vec![0; layout.input_bytes()],
+            shared: None,
+            external_meshes: Vec::new(),
+            inline_meshes: Vec::new(),
         };
         let bytes = lists.validate(1).unwrap();
         assert_eq!(lists.prefer_sparse_upload(bytes - GEOMETRY_BYTES), sparse);

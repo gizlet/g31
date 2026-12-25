@@ -11,8 +11,9 @@ use super::{
 };
 use std::sync::{
     OnceLock,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
+static NEXT_IMAGE_UID: AtomicU64 = AtomicU64::new(1);
 use vk::{Format as F, ImageLayout as Layout, ImageUsageFlags as Usage};
 
 const ALIGNMENT: u64 = 64;
@@ -27,7 +28,7 @@ const BAD_FORMAT: vk::Result = vk::Result::ERROR_FORMAT_NOT_SUPPORTED;
 
 mod format;
 pub(super) use format::Block;
-pub(crate) use format::{formats, properties, sampled};
+pub(crate) use format::{formats, formats_vk, properties, properties_vk, sampled, sampled_vk};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Level {
@@ -78,6 +79,14 @@ pub(crate) struct Binding {
     pub(crate) stride: u64,
     pub(crate) format: F,
     pub(super) view_format: Option<F>,
+    pub(crate) uid: u64,
+    pub(crate) generation: AtomicU64,
+    pub(crate) array_layers: u32,
+    pub(crate) layer_stride: u64,
+    pub(crate) cube_compatible: bool,
+    pub(crate) vk_fast: bool,
+    pub(crate) afbc: bool,
+    pub(crate) total_bytes: u64,
 }
 impl Binding {
     pub(crate) fn live(&self) -> bool {
@@ -109,12 +118,7 @@ impl Binding {
     }
     pub(crate) fn range(&self) -> std::ops::Range<u64> {
         let start = self.backing.offset;
-        // creation and binding proved that the entire padded data store fits
-        let bytes = self
-            .tail
-            .last()
-            .map_or(self.base_bytes, |(last, _)| last.offset + last.bytes);
-        start..start + bytes
+        start..start + self.total_bytes
     }
 }
 
@@ -130,6 +134,11 @@ pub(super) struct Image {
     stride: u64,
     bytes: u64,
     mip_levels: u32,
+    array_layers: u32,
+    layer_stride: u64,
+    cube_compatible: bool,
+    vk_fast: bool,
+    afbc: bool,
     bound: OnceLock<Arc<Binding>>,
 }
 
@@ -163,6 +172,11 @@ impl Image {
             size: frame.size,
             stride: u64::from(stride),
             mip_levels: 1,
+            array_layers: 1,
+            layer_stride: 0,
+            cube_compatible: false,
+            vk_fast: false,
+            afbc: false,
             bytes: u64::from(stride) * u64::from(frame.size[1]),
             bound: OnceLock::new(),
         };
@@ -173,6 +187,14 @@ impl Image {
             usage,
             format: frame.format,
             view_format: image.view_format,
+            uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(0),
+            array_layers: 1,
+            layer_stride: 0,
+            cube_compatible: false,
+            vk_fast: false,
+            afbc: false,
+            total_bytes: image.bytes,
             size: frame.size,
             stride: image.stride,
             backing: Backing::bind(device, &allocation, 0, image.requirements())?,
@@ -209,7 +231,11 @@ impl Image {
         if self.device != device || self.bound.get().is_some() {
             return Err(INVALID);
         }
-        let block = Block::of(self.format)?;
+        let block = if self.vk_fast {
+            Block::of_vk(self.format)?
+        } else {
+            Block::of(self.format)?
+        };
         let base = Level::new(self.size, 0, block, self.samples);
         let mut level = base;
         let mut tail = Vec::new();
@@ -219,12 +245,27 @@ impl Image {
             level = level.next(block);
             tail.push((level, Mutex::new(self.initial)));
         }
+        let backing = Backing::bind(device, memory, offset, self.requirements())?;
+        let mut afbc_active = false;
+        if self.afbc
+            && offset == 0
+            && let Some(render) = memory.render.as_ref()
+            && let Some(ops) = graphics::vk_table(render)
+        {
+            let is_depth = u32::from(self.format == F::D24_UNORM_S8_UINT);
+            // SAFETY: BO is freshly bound at offset 0 with size >= afbc_bytes.
+            if unsafe { (ops.mark_image_afbc)(memory.bo, self.size[0], self.size[1], is_depth) }
+                == 0
+            {
+                afbc_active = true;
+            }
+        }
         Ok(Arc::new(Binding {
             live: AtomicBool::new(true),
             samples: self.samples,
             acquired: None,
             usage: self.usage,
-            backing: Backing::bind(device, memory, offset, self.requirements())?,
+            backing,
             layout: Mutex::new(self.initial),
             projected: queue::Projections::default(),
             base_bytes: base.bytes,
@@ -233,6 +274,14 @@ impl Image {
             stride: self.stride,
             format: self.format,
             view_format: self.view_format,
+            uid: NEXT_IMAGE_UID.fetch_add(1, Ordering::Relaxed),
+            generation: AtomicU64::new(0),
+            array_layers: self.array_layers,
+            layer_stride: self.layer_stride,
+            cube_compatible: self.cube_compatible,
+            vk_fast: self.vk_fast,
+            afbc: afbc_active,
+            total_bytes: self.bytes,
         }))
     }
 }
@@ -281,6 +330,13 @@ impl Image {
             return Err(INVALID);
         }
         let view_format = unsafe { view_format(info.format, info.p_next)? };
+        let d = unsafe { device.get()? };
+        let vk_fast = d.vk_fast;
+        let max_layers = if vk_fast && info.tiling == vk::ImageTiling::OPTIMAL {
+            15
+        } else {
+            1
+        };
         if info.sharing_mode != vk::SharingMode::EXCLUSIVE
             || !matches!(
                 info.initial_layout,
@@ -288,7 +344,9 @@ impl Image {
             )
             || info.mip_levels == 0
             || info.mip_levels > 1 && info.samples != vk::SampleCountFlags::TYPE_1
-            || info.array_layers != 1
+            || info.array_layers == 0
+            || info.array_layers > max_layers
+            || info.array_layers > 1 && info.samples != vk::SampleCountFlags::TYPE_1
             || !matches!(
                 info.samples,
                 vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4
@@ -296,7 +354,6 @@ impl Image {
         {
             return Err(UNSUPPORTED);
         }
-        let d = unsafe { device.get()? };
         if !d.sampled
             && (!FORMATS.contains(&info.format)
                 || info.usage.contains(Usage::SAMPLED)
@@ -326,34 +383,83 @@ impl Image {
         {
             return Err(BAD_FORMAT);
         }
-        let limits = properties(
-            info.format,
-            info.image_type,
-            info.tiling,
-            info.usage,
-            info.flags,
-            d.max_buffer_size,
-        )?;
+        let limits = if vk_fast {
+            properties_vk(
+                info.format,
+                info.image_type,
+                info.tiling,
+                info.usage,
+                info.flags,
+                d.max_buffer_size,
+            )?
+        } else {
+            properties(
+                info.format,
+                info.image_type,
+                info.tiling,
+                info.usage,
+                info.flags,
+                d.max_buffer_size,
+            )?
+        };
         let vk::Extent3D {
             width,
             height,
             depth,
         } = info.extent;
+        let cube_compatible = info.flags.contains(vk::ImageCreateFlags::CUBE_COMPATIBLE);
         if !limits.sample_counts.contains(info.samples)
             || info.mip_levels > limits.max_mip_levels
+            || info.array_layers > limits.max_array_layers
             || depth != 1
             || !(1..=limits.max_extent.width).contains(&width)
             || !(1..=limits.max_extent.height).contains(&height)
+            || (cube_compatible && (width != height || info.array_layers < 6))
         {
             return Err(BAD_FORMAT);
         }
         if info.mip_levels > width.max(height).ilog2() + 1 {
             return Err(BAD_FORMAT);
         }
-        let block = Block::of(info.format)?;
+        let block = if vk_fast {
+            Block::of_vk(info.format)?
+        } else {
+            Block::of(info.format)?
+        };
         let base = Level::new([width, height], 0, block, info.samples);
         let last = (1..info.mip_levels).fold(base, |level, _| level.next(block));
-        let bytes = last.offset + last.bytes;
+        let single_layer = last.offset + last.bytes;
+        let layer_stride = if info.array_layers > 1 {
+            single_layer
+        } else {
+            0
+        };
+        let mut bytes = single_layer
+            .checked_mul(u64::from(info.array_layers))
+            .ok_or(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)?;
+        let mut afbc = false;
+        if vk_fast
+            && info.tiling == vk::ImageTiling::OPTIMAL
+            && info.samples == vk::SampleCountFlags::TYPE_1
+            && info.mip_levels == 1
+            && info.array_layers == 1
+            && !cube_compatible
+            && info
+                .usage
+                .intersects(Usage::COLOR_ATTACHMENT | Usage::DEPTH_STENCIL_ATTACHMENT)
+            && matches!(
+                info.format,
+                F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::D24_UNORM_S8_UINT
+            )
+            && let Some(render) = d.queue.backend.render.as_ref()
+            && let Some(ops) = graphics::vk_table(render)
+        {
+            let ab = u64::from(unsafe { (ops.afbc_bytes)(width, height) });
+            if ab != 0 {
+                bytes = bytes.max(ab);
+                afbc = true;
+            }
+        }
         if bytes > limits.max_resource_size {
             return Err(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY);
         }
@@ -368,6 +474,11 @@ impl Image {
             size: [width, height],
             stride: base.stride,
             mip_levels: info.mip_levels,
+            array_layers: info.array_layers,
+            layer_stride,
+            cube_compatible,
+            vk_fast,
+            afbc,
             bytes,
             bound: OnceLock::new(),
         })

@@ -478,13 +478,25 @@ pub(super) fn blit(request: g31_abi::blit::Request) {
         if request.mask == 0 {
             return;
         }
-        // Do not retain a context or surface lock while resolving producer
-        // fences, draining compute, and submitting the previous draw pass.
-        if let Err(e) = finish_current() {
-            return (table.record_error)(gl_error(e));
-        }
         let frame = frames(table);
         let zs = request.mask & 0x500 != 0;
+        let can_defer_blit = !cfg!(any(test, debug_assertions))
+            && !zs
+            && (frame.bound)(false)
+            && (frame.bound)(true)
+            && {
+                let context = lock(&current.context);
+                !context.lost
+                    && !context.indirect_pending
+                    && context.poll_draw.is_none()
+                    && context.dependencies.is_empty()
+                    && context.markers.is_empty()
+            };
+        // Do not retain a context or surface lock while resolving producer
+        // fences, draining compute, and submitting the previous draw pass.
+        if !can_defer_blit && let Err(e) = finish_current() {
+            return (table.record_error)(gl_error(e));
+        }
         // SAFETY: the EGL binding pins both surface owners. submit keeps
         // their image leases and depth storage locked until the copy ends.
         let error = unsafe {
@@ -552,16 +564,30 @@ fn poll_query_using(query: &'static g31_abi::GlOcclusion) -> Result<()> {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SubmitMode {
+    Flush,
+    AsyncFlush,
+    Finish,
+    AsyncSwap,
+}
+
 pub fn flush_current() -> Result<()> {
-    submit(false, false)
+    submit(SubmitMode::Flush, false)
+}
+pub fn async_flush_current() -> Result<()> {
+    submit(SubmitMode::AsyncFlush, false)
 }
 pub fn finish_current() -> Result<()> {
-    submit(true, false)
+    submit(SubmitMode::Finish, false)
+}
+fn swap_current() -> Result<()> {
+    submit(SubmitMode::AsyncSwap, false)
 }
 pub(super) fn flush_indirect_current() -> Result<()> {
-    submit(false, true)
+    submit(SubmitMode::Flush, true)
 }
-fn submit(wait: bool, indirect: bool) -> Result<()> {
+fn submit(mode: SubmitMode, indirect: bool) -> Result<()> {
     before_gpu()?;
     CURRENT.with_borrow(|slot| {
         let Some(current) = slot else { return Ok(()) };
@@ -576,14 +602,49 @@ fn submit(wait: bool, indirect: bool) -> Result<()> {
         if indirect && pending {
             context.indirect_pending = true;
         }
+        let fbo = frames(table);
+        let fbo_bound = (fbo.bound)(false);
+        if !cfg!(any(test, debug_assertions))
+            && matches!(mode, SubmitMode::AsyncFlush | SubmitMode::AsyncSwap)
+            && !indirect
+            && !context.indirect_pending
+            && !context.markers.has_blocking()
+            && (fbo_bound
+                || mode == SubmitMode::AsyncSwap
+                || current.draw.as_ref().is_some_and(|s| lock(s).is_native()))
+        {
+            let saved = std::mem::take(&mut context.markers);
+            let switched = context.switch_fbo(g31_abi::FRAME_FLUSH_ASYNC, 0);
+            context.markers = saved;
+            if let Some(result) = switched {
+                if result.is_ok() {
+                    context.markers.settle(Ok(()));
+                } else if result == Err(CONTEXT_LOST) {
+                    context.markers.settle(Err(CONTEXT_LOST));
+                }
+                return result;
+            }
+        }
+        let has_blocking_markers = context.markers.has_blocking();
+        let defer_swap = !cfg!(any(test, debug_assertions))
+            && matches!(mode, SubmitMode::AsyncSwap | SubmitMode::AsyncFlush)
+            && !fbo_bound
+            && !context.indirect_pending
+            && !has_blocking_markers
+            && (mode == SubmitMode::AsyncSwap
+                || current.draw.as_ref().is_some_and(|s| lock(s).is_native()));
         // Compute dispatches submit immediately. Drain them before a render
         // pass or sync marker can signal completion of preceding commands.
-        if (wait || pending || !context.markers.is_empty()) && (table.finish_compute)() != 0 {
+        // For pipelined native swaps/flushes, vertex::surface drains compute/storage
+        // directly while preserving in-flight FBO passes for GPU fs_wait chaining.
+        if !defer_swap
+            && (mode == SubmitMode::Finish || pending || !context.markers.is_empty())
+            && (table.finish_compute)() != 0
+        {
             context.lose();
             return Err(CONTEXT_LOST);
         }
-        let fbo = frames(table);
-        if (fbo.bound)(false) {
+        if fbo_bound {
             context.framebuffer_result((fbo.flush)())?;
         } else if let Some(target) = &current.draw {
             if let Err(e) = lock(target).flush(table, context.indirect_pending) {
@@ -593,6 +654,12 @@ fn submit(wait: bool, indirect: bool) -> Result<()> {
                 return Err(e);
             }
             context.poll_draw = None;
+            // Non-swap flushes and explicit finishes must retire any detached
+            // default-surface pass before returning to readback or sync callers.
+            if !defer_swap && (table.pending)() && (table.finish_compute)() != 0 {
+                context.lose();
+                return Err(CONTEXT_LOST);
+            }
         } else if pending && (table.pending)() {
             // finish_compute can retire a detached user framebuffer.
             // A remaining default pass still requires a draw surface.
@@ -734,7 +801,11 @@ pub fn swap(handle: P, s: P) -> Result<()> {
     if !current {
         return Err(BAD_SURFACE);
     }
-    finish_current()?;
+    if !cfg!(any(test, debug_assertions)) && lock(&surface).is_native() {
+        swap_current()?;
+    } else {
+        finish_current()?;
+    }
     lock(&surface).swap()
 }
 pub fn current<T>(

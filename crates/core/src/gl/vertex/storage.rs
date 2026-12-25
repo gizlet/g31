@@ -20,7 +20,7 @@ pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
 pub(in crate::gl) use indirect::dispatch_indirect;
 use std::{
     ops::Range,
-    sync::{MutexGuard, atomic::AtomicBool},
+    sync::atomic::AtomicBool,
     time::{Duration, Instant},
 };
 
@@ -217,6 +217,7 @@ impl Bytes {
         if self.writes.is_empty() {
             return Ok(());
         }
+        self.flush_overlays();
         // Resolve the prefix through the last overlapping write. This
         // preserves program order for partially overlapping dispatches while
         // independent CPU updates need not wait for another region's BO.
@@ -243,6 +244,7 @@ impl Bytes {
                 return Err(CONTEXT_LOST);
             }
             self.writes.pop_front();
+            self.bump();
         }
         Ok(())
     }
@@ -265,8 +267,18 @@ fn covered(old: &Range<usize>, new: &Range<usize>) -> bool {
     old.start >= new.start && old.end <= new.end
 }
 
-pub(super) fn readable(store: &Store) -> Result<MutexGuard<'_, Bytes>> {
+pub(super) fn readable(store: &Store) -> Result<StoreGuard<'_>> {
     let mut bytes = lock(store);
+    if bytes.mapping.is_some() {
+        return Err(INVALID_OPERATION);
+    }
+    let n = bytes.data.len();
+    bytes.sync_range(0..n)?;
+    Ok(bytes)
+}
+
+pub(super) fn readable_raw(store: &Store) -> Result<StoreGuard<'_>> {
+    let mut bytes = lock_raw(store);
     if bytes.mapping.is_some() {
         return Err(INVALID_OPERATION);
     }
@@ -300,7 +312,15 @@ pub(super) fn raster_ready(c: &mut Binding) -> Result<bool> {
 }
 
 pub(super) fn progress(c: &mut Binding, all: bool) -> Result<()> {
+    if all && super::drain_server_waits(c).is_err() {
+        super::lose(c);
+        return Err(CONTEXT_LOST);
+    }
     super::handoff::ready(c, all)?;
+    progress_storage_only(c, all)
+}
+
+pub(super) fn progress_storage_only(c: &mut Binding, all: bool) -> Result<()> {
     if c.inputs.submission_failed
         || c.inputs.storage.failed.load(Ordering::Acquire)
         || c.frames.device.as_ref().is_some_and(Device::is_lost)

@@ -80,7 +80,8 @@ impl Op {
         regions: impl Iterator<Item = vk::ImageBlit> + Clone,
     ) -> Result {
         let d = unsafe { cmd.get()?.device };
-        if !unsafe { d.get()?.sampled }
+        let logical = unsafe { d.get()? };
+        if !logical.sampled
             || !matches!(self.filter, vk::Filter::NEAREST | vk::Filter::LINEAR)
             || !matches!(self.read, L::GENERAL | L::TRANSFER_SRC_OPTIMAL)
             || !matches!(self.write, L::GENERAL | L::TRANSFER_DST_OPTIMAL)
@@ -89,7 +90,12 @@ impl Op {
         }
         let source = unsafe { self.src.get()?.binding(d, U::TRANSFER_SRC)? };
         let target = unsafe { self.dst.get()?.binding(d, U::TRANSFER_DST)? };
-        if !image::sampled(source.format)
+        let src_ok = if logical.vk_fast {
+            image::sampled_vk(source.format)
+        } else {
+            image::sampled(source.format)
+        };
+        if !src_ok
             || !matches!(target.format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM)
             || source.samples != vk::SampleCountFlags::TYPE_1
             || target.samples != vk::SampleCountFlags::TYPE_1
@@ -99,6 +105,11 @@ impl Op {
         if Arc::ptr_eq(&source.backing.memory, &target.backing.memory) {
             disjoint_levels(source, target, regions.clone())?;
         }
+        let use_vk = logical.vk_fast
+            && matches!(
+                source.format,
+                F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::R16G16_SFLOAT
+            );
         for region in regions {
             let src = corners(source, region.src_subresource, region.src_offsets, false)?;
             let dst = corners(target, region.dst_subresource, region.dst_offsets, true)?;
@@ -106,23 +117,38 @@ impl Op {
             stream
                 .image_layout_at(target, target_mip, Some(self.write), None)
                 .map_err(error)?;
-            stream
-                .graphics(Recorded {
-                    target: Reference::Image(Arc::downgrade(target)),
-                    target_mip,
-                    resolve_src: None,
-                    region: None,
-                    clear: None,
-                    vertices: None,
-                    texture: Some(Texture::Blit {
-                        source: Arc::downgrade(source),
-                        mip: region.src_subresource.mip_level,
-                        layout: self.read,
-                        filter: self.filter,
-                        region: g31_abi::GraphicsBlit { src, dst },
-                    }),
-                })
-                .map_err(error)?;
+            if use_vk {
+                stream
+                    .vk_blit(vk_fast::RecordedBlit {
+                        src: Arc::downgrade(source),
+                        src_mip: region.src_subresource.mip_level,
+                        src_layout: self.read,
+                        dst: Arc::downgrade(target),
+                        dst_mip: target_mip,
+                        src_rect: src,
+                        dst_rect: dst,
+                        filter: u32::from(self.filter == vk::Filter::LINEAR),
+                    })
+                    .map_err(error)?;
+            } else {
+                stream
+                    .graphics(Recorded {
+                        target: Reference::Image(Arc::downgrade(target)),
+                        target_mip,
+                        resolve_src: None,
+                        region: None,
+                        clear: None,
+                        vertices: None,
+                        texture: Some(Texture::Blit {
+                            source: Arc::downgrade(source),
+                            mip: region.src_subresource.mip_level,
+                            layout: self.read,
+                            filter: self.filter,
+                            region: g31_abi::GraphicsBlit { src, dst },
+                        }),
+                    })
+                    .map_err(error)?;
+            }
         }
         Ok(())
     }

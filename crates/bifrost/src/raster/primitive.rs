@@ -211,6 +211,40 @@ impl RasterState {
         Ok(())
     }
 
+    /// Fast scissor-only patch for a cloned Triangles record sharing its
+    /// predecessor's VS_PUSH, RSD, and viewport transform.
+    pub fn patch_scissor(&self, b: &mut [u8; GEOMETRY_BYTES], size: [u32; 2]) {
+        let full = [0, 0, size[0] as i32, size[1] as i32];
+        let vp = self.viewport.unwrap_or(full);
+        let sc = self.scissor.unwrap_or(full);
+        let mut lo = 0u32;
+        let mut hi = 0u32;
+        let mut culled = false;
+        for i in 0..2 {
+            let min = vp[i].max(sc[i]).max(0);
+            let max = vp[i]
+                .saturating_add(vp[i + 2])
+                .min(sc[i].saturating_add(sc[i + 2]))
+                .min(full[i + 2]);
+            if min >= max {
+                culled = true;
+            } else {
+                lo |= (min as u32) << (i * 16);
+                hi |= ((max - 1) as u32) << (i * 16);
+            }
+        }
+        b[320] = (b[320] & !0xe0)
+            | (u8::from(self.front_ccw) << 5)
+            | (u8::from(self.cull_front || culled) << 6)
+            | (u8::from(self.cull_back || culled) << 7);
+        if culled {
+            lo = 0;
+            hi = 0;
+        }
+        word(b, 728, lo);
+        word(b, 732, hi);
+    }
+
     fn patch_window(&self, b: &mut [u8; GEOMETRY_BYTES], size: [u32; 2]) {
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp = self.viewport.unwrap_or(full);

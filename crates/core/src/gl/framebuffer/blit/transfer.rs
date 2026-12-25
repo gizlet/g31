@@ -7,12 +7,7 @@ use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
     RasterState, SampledImage, Sampler, Triangle,
 };
-use std::{
-    fmt::Write,
-    io,
-    sync::{OnceLock, atomic::Ordering},
-    time::Duration,
-};
+use std::{fmt::Write, io, sync::OnceLock, time::Duration};
 
 pub(super) const LOST: u32 = 0x507;
 const NEAREST: Sampler = Sampler::NEAREST;
@@ -63,7 +58,7 @@ fn program(count: usize) -> Result<&'static Program> {
     if let Some(p) = entry.get() {
         return Ok(p);
     }
-    let vertex=graphics::compile_uv_vertex(
+    let mut vertex=graphics::compile_uv_vertex(
         "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}"
     ).map_err(|_|INVALID_OPERATION)?;
     // The blit has no user shader. Pack the selected draw images in
@@ -81,7 +76,11 @@ fn program(count: usize) -> Result<&'static Program> {
         write!(src, "dst{index}=pixel;").map_err(|_| OUT_OF_MEMORY)?;
     }
     src.push('}');
-    let fragment = graphics::compile_sampled_fragment(&src).map_err(|_| INVALID_OPERATION)?;
+    let mut fragment = graphics::compile_sampled_fragment(&src).map_err(|_| INVALID_OPERATION)?;
+    if !cfg!(any(test, debug_assertions)) {
+        vertex.enable_fast_opt();
+        fragment.enable_fast_opt();
+    }
     let p = graphics::link(&vertex, &fragment).map_err(|_| INVALID_OPERATION)?;
     Ok(entry.get_or_init(|| p))
 }
@@ -236,7 +235,12 @@ impl Copy {
             // Desktop GL allows non-overlapping rectangles of one image.
             // An aliased source is already reserved for exclusive access.
             // Preserve its original bytes before any destination is modified.
-            let mut temp = Plane::storage(device, src.size, if reduce { 0 } else { src.samples })?;
+            let mut temp = Plane::storage_for_format(
+                device,
+                src.size,
+                if reduce { 0 } else { src.samples },
+                !depth,
+            )?;
             let a = attachment(&src);
             let b = attachment(&temp);
             let offset = u64::from(src.offset);
@@ -345,6 +349,7 @@ impl Copy {
                 target: attachment(image),
                 offset: image.offset.into(),
                 opaque: image.opaque(),
+                rg16f: image.rg16f(),
                 load,
             });
         }
@@ -359,7 +364,49 @@ impl Copy {
     }
 }
 
+fn materialize_uniform_depth(device: &Device, plane: &Plane) -> Result<()> {
+    let Some((d, s)) = plane.initialized.uniform_clear() else {
+        return Ok(());
+    };
+    let dummy = Plane::storage(device, plane.size, plane.samples)?;
+    let target = attachment(&dummy);
+    let ds = g31_linux::DepthStencil {
+        buffer: &plane.buffer,
+        stride: plane.stride,
+        clear_depth: d,
+        clear_stencil: s,
+    };
+    wait(if plane.samples == 4 {
+        device.render_pass_streamed_msaa4(
+            target,
+            0,
+            ColorLoad::Clear([0; 4]),
+            &[],
+            Some(ds),
+            false,
+            &[],
+        )
+    } else {
+        device.render_pass_at(target, 0, ColorLoad::Clear([0; 4]), &[], Some(ds), &[])
+    })?;
+    plane.initialized.set_materialized();
+    Ok(())
+}
+
 pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>) -> Result<()> {
+    // Materialize a lazily-cleared source depth plane under an exclusive write
+    // lease before acquiring the shared read lease below.
+    if let Some(copy) = &depth
+        && !copy.aliases()
+        && copy.src.initialized.uniform_clear().is_some()
+    {
+        let w = copy.src.buffer.begin_image_write(None).map_err(error)?;
+        if let Err(e) = materialize_uniform_depth(device, &copy.src) {
+            drop(w);
+            return Err(e);
+        }
+        w.complete();
+    }
     let mut groups = [color, depth];
     let mut reads = [None, None];
     for (group, read) in groups.iter().zip(&mut reads) {
@@ -378,6 +425,30 @@ pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>)
             .flat_map(|copy| copy.targets.iter().map(|p| &p.buffer)),
     )
     .map_err(error)?;
+    // Materialize an aliased depth source or a partially overwritten depth
+    // destination while holding its exclusive write lease.
+    if let Some(copy) = &groups[1] {
+        let dst = &copy.targets[0];
+        let full = copy.channels == 15
+            && copy.region.area == [0, 0, dst.size[0] as i32, dst.size[1] as i32];
+        let needs_dst = dst.initialized.uniform_clear().is_some() && !full;
+        let needs_src = copy.aliases() && copy.src.initialized.uniform_clear().is_some();
+        if needs_src && let Err(e) = materialize_uniform_depth(device, &copy.src) {
+            for write in writes {
+                write.complete();
+            }
+            return Err(e);
+        }
+        if needs_dst
+            && !copy.aliases()
+            && let Err(e) = materialize_uniform_depth(device, dst)
+        {
+            for write in writes {
+                write.complete();
+            }
+            return Err(e);
+        }
+    }
     for copy in groups.iter_mut().flatten() {
         if let Err(e) = copy.prepare(device) {
             // None of the destinations has been written yet.
@@ -401,7 +472,7 @@ pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>)
         issued += copy.targets.len();
     }
     if let Some(depth) = &groups[1] {
-        depth.targets[0].initialized.store(true, Ordering::Release);
+        depth.targets[0].initialized.set_materialized();
     }
     for write in writes {
         write.complete();

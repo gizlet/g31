@@ -129,33 +129,28 @@ fn precision_guards_and_block_reflection_share_the_selected_definitions() {
 }
 
 #[test]
-fn malformed_unsupported_and_recursive_directives_never_reach_codegen() {
+fn malformed_and_conflicting_directives_never_reach_codegen() {
     for (line, body) in [
-        (2, "#define X"),
         (2, "#define"),
         (2, "#define 123 X"),
-        (2, "#define SCALE 1.0"),
-        (2, "#define LOOK(a) a"),
-        (2, "#define LOOK a b"),
-        (2, "#define A A"),
         (2, "#define A ## B"),
         (2, "#define GL_ES renamed"),
         (2, "#define __LINE__ token"),
-        (2, "#define A __FILE__"),
-        (2, "#define A GL_FRAGMENT_PRECISION_HIGH"),
-        (2, "#define gl_Output x"),
         (2, "#define defined x"),
-        (2, "#undef X"),
+        (2, "#undef"),
+        (2, "#undef GL_ES"),
+        (2, "#undef __FOO__"),
+        (2, "#undef defined"),
+        (2, "#undef A B"),
+        (2, "#define F(a, a) a"),
+        (2, "#define F(a b"),
         (2, "#include other"),
-        (2, "#if 0\n#endif"),
         (2, "#version 330 core"),
         (2, "uniform float x; #define X x"),
-        (2, "// ignored \\\n#define X x"),
-        (2, "#define A\nb"),
-        (3, "#define A B\n#define B C"),
-        (3, "#define B C\n#define A B"),
+        (2, "#extension GL_EXT_nonexistent : require"),
+        (2, "#error boom"),
+        (2, "#if 1 / 0\n#endif"),
         (3, "#define A B\n#define A C"),
-        (3, "#define A B\n#define B A"),
     ] {
         let source = format!("#version 330 core\n{body}\nout vec4 c;void main(){{c=vec4(1.);}}");
         assert_eq!(
@@ -164,4 +159,119 @@ fn malformed_unsupported_and_recursive_directives_never_reach_codegen() {
             "{body}"
         );
     }
+    // Valid GLSL preprocessor constructs: empty, numeric, function-like, multi-token,
+    // nested, self-referential (blue-paint), #undef, #if/#elif, gl_* macro, spliced comment.
+    for body in [
+        "#",
+        "#define X",
+        "#define SCALE 1.0",
+        "#define LOOK(a) a",
+        "#define LOOK a b",
+        "#define A A",
+        "#define A B\n#define B C",
+        "#define B C\n#define A B",
+        "#define A B\n#define B A",
+        "#define gl_VertexIndex gl_VertexID",
+        "#undef UNDEFINED_NAME",
+        "#if 0\n#error skipped\n#elif 1 + 1 == 2\n#define OK 1\n#endif",
+        "#if 0 && (1 / 0)\n#endif",
+        "// ignored \\\n#define BAD(",
+    ] {
+        let source = format!("#version 330 core\n{body}\nout vec4 c;void main(){{c=vec4(1.);}}");
+        assert!(compile_shader(Stage::Fragment, &source).is_ok(), "{body}");
+    }
+}
+
+#[test]
+fn full_preprocessor_and_general_shader_features_compile() {
+    use g31_compiler::graphics::compile_general_shader;
+    let vs_src = "#version 310 es\n\
+        #define gl_VertexIndex gl_VertexID\n\
+        #define mul(x, y) ((x) * (y))\n\
+        #define splat3(x) vec3(x)\n\
+        layout(location = 0) in vec3 pos;\n\
+        uniform mat4 mvp;\n\
+        uniform uint u_flags;\n\
+        out vec4 v_c0;\n\
+        out vec3 v_c1;\n\
+        out float v_fog;\n\
+        out vec3 v_uv;\n\
+        void main() {\n\
+            vec4 outPos = mul(vec4(pos, 1.0), mvp);\n\
+            gl_Position = outPos;\n\
+            gl_Position.z = gl_Position.z * 2.0 - gl_Position.w;\n\
+            v_c0 = vec4(splat3(float((u_flags >> 1u) & 3u)), 1.0);\n\
+            v_c1 = splat3(0.5);\n\
+            v_fog = 0.25;\n\
+            v_uv = vec3(pos.xy, 1.0);\n\
+        }\n";
+    let fs_src = "#version 310 es\n\
+        #extension GL_EXT_nonexistent_probe : warn\n\
+        #extension GL_EXT_nonexistent_probe_dis : disable\n\
+        precision highp float;\n\
+        #\n\
+        #define DISCARD discard\n\
+        #define EMPTY\n\
+        #define EMPTY_FN(a, b)\n\
+        #define ZERO() 1.0\n\
+        #define DBL(x) ((x) + (x))\n\
+        #define APPLY DBL\n\
+        #define OBJ_SP (x)\n\
+        #define FN_NOSP(x) ((x) * 2.0)\n\
+        #define SECOND(a, b) (b)\n\
+        #define TOK_PART 0.5\n\
+        #define SPLICE(a, b) \\\n\
+            ((a) + \\\n\
+             (b))\n\
+        #if defined(GL_ES) && __VERSION__ == 310 && __LINE__ > 0 && defined(__FILE__)\n\
+        #define VER_OK 1\n\
+        #endif\n\
+        #if (1 << 3) == 8 && (0xF0 & 0x3C) == 0x30 && (010 == 8) && !defined(MISSING)\n\
+        #define EXPR_OK 1\n\
+        #else\n\
+        #error bad expr\n\
+        #endif\n\
+        float self_fn(float v) { return v + 1.0; }\n\
+        #define self_fn(v) (self_fn((v) * 2.0) + 3.0)\n\
+        uniform sampler2D tex;\n\
+        uniform uint u_ref;\n\
+        uniform uint u_mask;\n\
+        in vec4 v_c0;\n\
+        in vec3 v_c1;\n\
+        in float v_fog;\n\
+        in vec3 v_uv;\n\
+        out vec4 fragColor;\n\
+        void main() {\n\
+            EMPTY_FN(1.0, 2.0)\n\
+            float x = 2.0;\n\
+            float FN_NOSP_V = OBJ_SP + FN_NOSP(3.0) + APPLY(4.0) + EMPTY ZERO();\n\
+            float s = SECOND(vec3(1.0, 2.0, max(3.0, 4.0)), SPLICE(TOK_\\\nPART, self_fn(1.0)));\n\
+            #define TMP 10.0\n\
+            #undef TMP\n\
+            float TMP = float(VER_OK + EXPR_OK);\n\
+            vec4 t = texture(tex, v_uv.xy);\n\
+            if ((u_ref & u_mask) == 0u && t.r < 0.0) { DISCARD; }\n\
+            fragColor = vec4(v_c0.rgb + v_c1 + vec3(FN_NOSP_V + TMP + v_fog + s), t.a);\n\
+        }\n";
+    let vs = compile_general_shader(Stage::Vertex, vs_src).expect("vs");
+    let fs = compile_general_shader(Stage::Fragment, fs_src).expect("fs");
+    let prog = link(&vs, &fs).expect("link");
+    assert_eq!(
+        prog.uniforms()
+            .iter()
+            .filter(|u| u.name == "u_flags")
+            .count(),
+        1
+    );
+    assert_eq!(
+        prog.uniforms().iter().filter(|u| u.name == "u_ref").count(),
+        1
+    );
+    assert_eq!(
+        prog.uniforms()
+            .iter()
+            .filter(|u| u.name == "u_mask")
+            .count(),
+        1
+    );
 }

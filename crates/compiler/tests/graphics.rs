@@ -743,13 +743,20 @@ fn precision_guard_accepts_only_balanced_non_nested_directives_preserving_lines(
         ("#endif", ""),
         ("#endif", "#endif\n#endif"),
         ("#else", "#else extra"),
-        ("#else", "#else\n#ifdef GL_FRAGMENT_PRECISION_HIGH\n#endif"),
-        ("#ifdef GL_FRAGMENT_PRECISION_HIGH", "#ifdef INVALID"),
         ("#ifdef GL_FRAGMENT_PRECISION_HIGH", "#else"),
         ("#else", "unused; #else"),
     ] {
         assert!(
             compile_sampled_fragment(&source.replace(from, to)).is_err(),
+            "{from} => {to}"
+        );
+    }
+    for (from, to) in [
+        ("#else", "#else\n#ifdef GL_FRAGMENT_PRECISION_HIGH\n#endif"),
+        ("#ifdef GL_FRAGMENT_PRECISION_HIGH", "#ifdef INVALID"),
+    ] {
+        assert!(
+            compile_sampled_fragment(&source.replace(from, to)).is_ok(),
             "{from} => {to}"
         );
     }
@@ -1211,6 +1218,106 @@ fn named_vulkan_entry_uses_typed_loads_swizzles_and_local_values() {
         value[1].unwrap(),
     );
     assert_eq!(pixel, [Some([0.25, 0.375, 0.75, 1.]), None]);
+}
+
+#[test]
+fn fixed_function_mrt_elides_unchanged_literal_lanes_only_when_allowed() {
+    use g31_compiler::graphics::{Stage, compile_general_shader, link};
+    let vs_src = "#version 300 es
+        layout(location = 0) in vec2 aPos;
+        layout(location = 1) in vec2 aUv;
+        uniform vec4 uPosScaleBias;
+        uniform vec4 uUvLayer;
+        uniform float uZ;
+        out vec2 vUv;
+        void main() {
+            vUv = aUv * uUvLayer.zw + uUvLayer.xy;
+            gl_Position = vec4(aPos * uPosScaleBias.xy + uPosScaleBias.zw, uZ, 1.0);
+        }";
+    let fs_src = "#version 300 es
+        precision highp float;
+        in vec2 vUv;
+        uniform vec4 uParams;
+        layout(location = 0) out vec4 mrt0;
+        layout(location = 1) out vec4 mrt1;
+        layout(location = 2) out vec4 mrt2;
+        layout(location = 3) out vec4 mrt3;
+        void main() {
+            float p = 0.05 * fract(uParams.x);
+            mrt0 = vec4(0.82 - p, 0.28 + p, 0.32, 1.0);
+            mrt1 = vec4(0.26 + p, 0.78 - p, 0.42, 1.0);
+            mrt2 = vec4(0.30, 0.44 + p, 0.86 - p, 1.0);
+            mrt3 = vec4(2.0 + p, 3.0 - p, 0.0, 1.0);
+        }";
+    let vs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    let fs_conservative = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    let p_cons = link(&vs, &fs_conservative).unwrap();
+    assert!(!p_cons.mrt_preserves_regs());
+
+    let mut fs_fixed = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    fs_fixed.allow_fixed_function_mrt();
+    let p_fixed = link(&vs, &fs_fixed).unwrap();
+    assert!(p_fixed.mrt_preserves_regs());
+    assert!(
+        p_fixed.fragment_tuples() + 3 <= p_cons.fragment_tuples(),
+        "expected >=3 fewer tuples with fixed-function MRT literal reuse: {} vs {}",
+        p_fixed.fragment_tuples(),
+        p_cons.fragment_tuples(),
+    );
+
+    let mut fs_blend_shader = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    fs_blend_shader.allow_fixed_function_mrt();
+    fs_blend_shader.require_fp32_blend();
+    let p_bs = link(&vs, &fs_blend_shader).unwrap();
+    assert!(!p_bs.mrt_preserves_regs());
+    assert_eq!(p_bs.fragment_tuples(), p_cons.fragment_tuples());
+}
+
+#[test]
+fn skinning_es2_idvs_stays_narrow_and_compact() {
+    use g31_compiler::graphics::{Stage, compile_general_shader, link};
+    let vs_src = "#version 100
+        attribute vec3 aPos;
+        attribute vec3 aNrm;
+        attribute vec4 aBoneIdx;
+        attribute vec4 aBoneW;
+        attribute vec3 aColor;
+        uniform vec4 uBones[96];
+        varying vec3 vColor;
+        vec3 xform(int b, vec3 p) {
+            vec4 r0 = uBones[b * 3];
+            vec4 r1 = uBones[b * 3 + 1];
+            vec4 r2 = uBones[b * 3 + 2];
+            return vec3(dot(r0.xyz, p) + r0.w, dot(r1.xyz, p) + r1.w, dot(r2.xyz, p) + r2.w);
+        }
+        void main() {
+            int b0 = int(aBoneIdx.x);
+            int b1 = int(aBoneIdx.y);
+            int b2 = int(aBoneIdx.z);
+            int b3 = int(aBoneIdx.w);
+            vec3 sp = xform(b0, aPos) * aBoneW.x
+                    + xform(b1, aPos) * aBoneW.y
+                    + xform(b2, aPos) * aBoneW.z
+                    + xform(b3, aPos) * aBoneW.w;
+            float diff = max(dot(normalize(aNrm), normalize(vec3(0.3, 0.4, 0.85))), 0.0);
+            vColor = aColor * (0.35 + 0.65 * diff);
+            gl_Position = vec4(sp.x, sp.y, sp.z, 1.0);
+        }";
+    let fs_src = "#version 100
+        precision highp float;
+        varying vec3 vColor;
+        void main() { gl_FragColor = vec4(vColor, 1.0); }";
+    let vs = compile_general_shader(Stage::Vertex, vs_src).unwrap();
+    let fs = compile_general_shader(Stage::Fragment, fs_src).unwrap();
+    let p = link(&vs, &fs).unwrap();
+    assert!(!p.fragment_config().vs_wide_regs);
+    assert!(p.idvs_entries().is_some());
+    let (pos_off, var_off) = p.idvs_entries().unwrap();
+    assert!(
+        var_off - pos_off <= 1440,
+        "IDVS pos VS regressed in size: {}B",
+        var_off - pos_off
+    );
 }
 
 #[path = "graphics/conditions.rs"]

@@ -97,6 +97,15 @@ impl FeedbackProgram {
                     return Err(error(1, "texel buffer only valid in fragment shader"));
                 }
                 Push::Uniform(i) => values[i as usize].to_bits(),
+                Push::UniformF16Pair(lo, hi) => {
+                    pack_v2f16(values[lo as usize], values[hi as usize])
+                }
+                Push::UniformBufferLo
+                | Push::UniformBufferHi
+                | Push::FragCoordYScale
+                | Push::FragCoordYBias => {
+                    return Err(error(1, "uniform buffer in vertex feedback unsupported"));
+                }
                 Push::AlphaReference => return Err(error(1, "fragment alpha in vertex feedback")),
                 Push::Block(_) => return Err(error(1, "unresolved feedback block word")),
                 // The first three register pairs remain reserved but no
@@ -123,6 +132,15 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         code: Vec::new(),
         fragment_entry: 0,
         fragment_tuples: 0,
+        fast_scheduled: false,
+        fragment_config: Default::default(),
+        idvs_entries: None,
+        idvs_wide: (false, false),
+        uniform_guards: Vec::new(),
+        vs_spec_uniform: None,
+        mrt_preserves_regs: false,
+        push_flags: super::PushFlags::default(),
+        id: super::next_program_id(),
         fragment_schedule: Default::default(),
         reused_literals: 0,
         saved_sample_words: 0,
@@ -136,8 +154,16 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         attribute: owned(pos.name)?,
         attribute_active: false,
         attributes: Vec::new(),
+        general_attributes: Vec::new(),
+        general_streams: 0,
+        samplers: Vec::new(),
+        sampler_kinds: Vec::new(),
+        ubuf_vertex_uniforms: Vec::new(),
+        ubuf_fragment_uniforms: Vec::new(),
         position_width: pos.width as u8,
         direct_clip_xy: false,
+        affine_pos2d: None,
+        linear_pos3d: None,
         locations: v.locations,
         color: None,
         targets: Vec::new(),
@@ -154,12 +180,14 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         depth_restore: false,
         clip_mask: 0,
         user_discard: false,
+        quad_helpers: false,
         point_size: false,
         point_coord: false,
         flat_mask: 0,
         capture: None,
         polygon: None,
         polygon_input: false,
+        raster_validated: std::sync::atomic::AtomicBool::new(false),
     })
 }
 

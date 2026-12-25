@@ -217,7 +217,8 @@ fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 3]>) -> 
         },
         header: if indirect.is_some() {
             g31_abi::Header::new(
-                original().header.features & !(g31_abi::GRAPHICS_CLEAR | g31_abi::GRAPHICS_SCISSOR),
+                original().header.features
+                    & !(g31_abi::GRAPHICS_CLEAR | g31_abi::GRAPHICS_SCISSOR | g31_abi::GRAPHICS_VK),
             )
         } else if indexed {
             g31_abi::Header::new(
@@ -225,7 +226,8 @@ fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 3]>) -> 
                     & !(g31_abi::GRAPHICS_INDIRECT
                         | g31_abi::GRAPHICS_COUNT
                         | g31_abi::GRAPHICS_CLEAR
-                        | g31_abi::GRAPHICS_SCISSOR),
+                        | g31_abi::GRAPHICS_SCISSOR
+                        | g31_abi::GRAPHICS_VK),
             )
         } else {
             g31_abi::Header::new(
@@ -235,7 +237,8 @@ fn host(log: Log, enabled: bool, indexed: bool, indirect: Option<[bool; 3]>) -> 
                         | g31_abi::GRAPHICS_INDIRECT
                         | g31_abi::GRAPHICS_COUNT
                         | g31_abi::GRAPHICS_CLEAR
-                        | g31_abi::GRAPHICS_SCISSOR),
+                        | g31_abi::GRAPHICS_SCISSOR
+                        | g31_abi::GRAPHICS_VK),
             )
         },
         fence_status: poll,

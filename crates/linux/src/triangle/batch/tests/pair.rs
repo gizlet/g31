@@ -122,6 +122,7 @@ fn plane(d: &Device, id: u32) -> SampledImage {
             source: TextureSource::Plane(Plane {
                 mapping: texels.mapping(),
                 depth_pair: false,
+                layout: crate::StorageLayout::Linear,
                 stride: 64,
                 offset: 0,
                 format: Format::Rgba8,

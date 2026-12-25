@@ -602,12 +602,23 @@ impl Chain {
 enum Space<'a> {
     Borrowed(&'a AddressSpace),
     Shared(Arc<AddressSpace>),
+    Direct { file: u64, reservations: Vec<u64> },
 }
-impl Space<'_> {
-    fn get(&self) -> &AddressSpace {
+
+pub enum Reservations<'a> {
+    Space {
+        space: &'a AddressSpace,
+        handles: std::slice::Iter<'a, u32>,
+    },
+    Direct(std::slice::Iter<'a, u64>),
+}
+
+impl Iterator for Reservations<'_> {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
         match self {
-            Self::Borrowed(space) => space,
-            Self::Shared(space) => space,
+            Self::Space { space, handles } => handles.next().map(|h| space.objects[h].reservation),
+            Self::Direct(iter) => iter.next().copied(),
         }
     }
 }
@@ -625,9 +636,78 @@ pub struct CheckedChain<'a> {
     sizes: Vec<u64>,
 }
 
+impl CheckedChain<'static> {
+    /// Construct a validated chain directly from trusted stage BO mappings.
+    /// Deduplicates and sorts by handle, verifying alignment, file ownership
+    /// and valid Panfrost GPU VA ranges without traversing a full edge graph.
+    pub fn from_mappings(
+        file: u64,
+        jc: u64,
+        cycle_count: bool,
+        mappings: &[Mapping],
+    ) -> Result<Self, Error> {
+        if !jc.is_multiple_of(64) {
+            return Err(Error::InvalidAlignment);
+        }
+        if mappings.is_empty() {
+            return Err(Error::UncoveredAddress);
+        }
+        let mut sorted: Vec<Mapping> = Vec::with_capacity(mappings.len());
+        for &m in mappings {
+            if m.file != file {
+                return Err(Error::ForeignFile);
+            }
+            let end = m.gpu_va.checked_add(m.size).ok_or(Error::InvalidRange)?;
+            if m.gpu_va < 32 << 20 || end > 1 << 32 || m.size == 0 || m.handle == 0 {
+                return Err(Error::InvalidRange);
+            }
+            sorted.push(m);
+        }
+        sorted.sort_unstable_by_key(|m| m.handle);
+        let mut write = 0usize;
+        for read in 0..sorted.len() {
+            if write > 0 && sorted[write - 1].handle == sorted[read].handle {
+                if sorted[write - 1] != sorted[read] {
+                    return Err(Error::MappingConflict);
+                }
+                continue;
+            }
+            sorted[write] = sorted[read];
+            write += 1;
+        }
+        sorted.truncate(write);
+        let n = sorted.len();
+        let mut handles = Vec::with_capacity(n);
+        let mut generations = Vec::with_capacity(n);
+        let mut gpu_vas = Vec::with_capacity(n);
+        let mut sizes = Vec::with_capacity(n);
+        let mut reservations = Vec::with_capacity(n);
+        for m in sorted {
+            handles.push(m.handle);
+            generations.push(m.generation);
+            gpu_vas.push(m.gpu_va);
+            sizes.push(m.size);
+            reservations.push(m.reservation);
+        }
+        Ok(Self {
+            space: Space::Direct { file, reservations },
+            jc,
+            cycle_count,
+            handles,
+            generations,
+            gpu_vas,
+            sizes,
+        })
+    }
+}
+
 impl CheckedChain<'_> {
     pub fn file(&self) -> u64 {
-        self.space.get().file
+        match &self.space {
+            Space::Borrowed(space) => space.file,
+            Space::Shared(space) => space.file,
+            Space::Direct { file, .. } => *file,
+        }
     }
     pub fn jc(&self) -> u64 {
         self.jc
@@ -664,10 +744,18 @@ impl CheckedChain<'_> {
         Ok(())
     }
 
-    pub fn reservations(&self) -> impl Iterator<Item = u64> + '_ {
-        self.handles
-            .iter()
-            .map(|handle| self.space.get().objects[handle].reservation)
+    pub fn reservations(&self) -> Reservations<'_> {
+        match &self.space {
+            Space::Borrowed(space) => Reservations::Space {
+                space,
+                handles: self.handles.iter(),
+            },
+            Space::Shared(space) => Reservations::Space {
+                space,
+                handles: self.handles.iter(),
+            },
+            Space::Direct { reservations, .. } => Reservations::Direct(reservations.iter()),
+        }
     }
 }
 

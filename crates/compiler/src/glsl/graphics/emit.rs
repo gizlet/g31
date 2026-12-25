@@ -3,12 +3,13 @@ use super::{
     BLOCK_INPUT, COLOR_INPUT, DRAW_INPUT, POINT_INPUT, PRIMITIVE_INPUT, Result, Shader, Stage,
     Value, error, reserve,
 };
-use super::{Builtin, Interpolation, Language, blocks, targets::Slots};
+use super::{Builtin, Interpolation, Language, SamplerKind, blocks, targets::Slots};
 use crate::Expr;
 use std::sync::Arc;
 mod alpha;
 pub use alpha::AlphaTest;
 mod feedback;
+mod general;
 mod geometry;
 mod inputs;
 mod joint;
@@ -20,19 +21,81 @@ pub use feedback::{FeedbackOutput, FeedbackProgram, FeedbackVarying, link_with_f
 use g31_bifrost::isa::{Alu, GraphicsOp as Op, PREFETCH_PADDING};
 pub use polygon::PolygonProgram;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UniformGuard {
+    /// Linked word offset in the caller's packed numeric uniform slice.
+    pub word: u16,
+    /// Fragment `Expr::Input` push slot (`4..=59`).
+    pub slot: u8,
+    /// `FloatCmp as u8` (`0=Eq, 1=Gt, 2=Ge, 3=IEq, 4=SGt, 5=SGe, 6=UGt, 7=UGe`).
+    pub cmp: u8,
+    /// Raw 32-bit literal operand bits.
+    pub rhs_bits: u32,
+    /// True when the literal is the LHS (`rhs <cmp> uniform`).
+    pub rhs_on_left: bool,
+}
+
+impl UniformGuard {
+    #[inline]
+    pub fn eval(self, val: f32) -> bool {
+        let (a_bits, b_bits) = if self.rhs_on_left {
+            (self.rhs_bits, val.to_bits())
+        } else {
+            (val.to_bits(), self.rhs_bits)
+        };
+        match self.cmp {
+            0 => f32::from_bits(a_bits) == f32::from_bits(b_bits),
+            1 => f32::from_bits(a_bits) > f32::from_bits(b_bits),
+            2 => f32::from_bits(a_bits) >= f32::from_bits(b_bits),
+            3 => a_bits == b_bits,
+            4 => (a_bits as i32) > (b_bits as i32),
+            5 => (a_bits as i32) >= (b_bits as i32),
+            6 => a_bits > b_bits,
+            7 => a_bits >= b_bits,
+            _ => false,
+        }
+    }
+}
+
+/// Scalar integer vertex-stage control uniform (e.g. ubershader feature/light
+/// bitmask) eligible for runtime specialization via exact constant folding.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VsSpecUniform {
+    /// Linked word offset in the caller's packed numeric uniform slice.
+    pub word: u16,
+    /// Vertex-stage `general_uniforms` index.
+    pub vs_uniform_idx: u16,
+    /// True for `uint` (`Type::U32`), false for `int` (`Type::I32`).
+    pub unsigned: bool,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Uniform {
     pub name: String,
     /// A scalar or vector occupies 1..=4 words. A column-major mat4
     /// occupies 16 consecutive words and a single GL uniform location.
     pub components: u8,
-    /// Uniform offset in the caller's packed f32 input slice.
-    pub word: u8,
+    /// Array element count (`1` for non-array uniforms, `> 1` for uniform arrays).
+    pub array_len: u16,
+    /// Uniform offset in the caller's packed 32-bit word input slice.
+    pub word: u16,
+    /// Element scalar type (`Float`, `Int`, or `Uint`).
+    pub scalar: super::blocks::Scalar,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Push {
-    Uniform(u8),
+    Uniform(u16),
+    /// Two FP32 uniform components packed into one `v2f16` push word (lo, hi).
+    UniformF16Pair(u16, u16),
+    /// Low 32 bits of the draw's uniform buffer GPU virtual address.
+    UniformBufferLo,
+    /// High 32 bits of the draw's uniform buffer GPU virtual address.
+    UniformBufferHi,
+    /// `gl_FragCoord.y` window scale (`1.0` for FBO, `-1.0` when `flip_y`).
+    FragCoordYScale,
+    /// `gl_FragCoord.y` window bias (`0.5` for FBO, `height - 0.5` when `flip_y`).
+    FragCoordYBias,
     // Stage-local word until both raster and capture have allocated
     // ordinary uniforms. The final link replaces every such entry.
     Block(usize),
@@ -66,6 +129,336 @@ struct BufferPush {
     flat: Option<(u32, u32)>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum AffineTerm {
+    Const(f32),
+    Uniform(u16),
+    ScaleBias(u16, f32, f32),
+}
+
+impl AffineTerm {
+    pub fn eval(self, values: &[f32]) -> Option<f32> {
+        let v = match self {
+            Self::Const(c) => c,
+            Self::Uniform(word) => *values.get(usize::from(word))?,
+            Self::ScaleBias(word, s, b) => (*values.get(usize::from(word))?) * s + b,
+        };
+        v.is_finite().then_some(v)
+    }
+}
+
+/// Exact affine relationship between a single vertex attribute's `(x, y)` and
+/// clip-space `gl_Position.xy / gl_Position.w` when `gl_Position.w` is a
+/// positive compile-time constant and `gl_Position.z` is spatially constant.
+#[derive(Clone, Copy, Debug)]
+pub struct AffinePos2D {
+    pub attr: u8,
+    pub sx: AffineTerm,
+    pub bx: AffineTerm,
+    pub sy: AffineTerm,
+    pub by: AffineTerm,
+    pub z: AffineTerm,
+    pub inv_w: f32,
+}
+
+impl AffinePos2D {
+    pub fn z_in_clip(self, values: &[f32]) -> bool {
+        self.z
+            .eval(values)
+            .is_some_and(|z| (z * self.inv_w).abs() <= 1.0 + 1e-5)
+    }
+    pub fn eval(self, xy: [f32; 2], values: &[f32]) -> Option<[f32; 2]> {
+        let sx = self.sx.eval(values)?;
+        let bx = self.bx.eval(values)?;
+        let sy = self.sy.eval(values)?;
+        let by = self.by.eval(values)?;
+        let x = (xy[0] * sx + bx) * self.inv_w;
+        let y = (xy[1] * sy + by) * self.inv_w;
+        (x.is_finite() && y.is_finite()).then_some([x, y])
+    }
+}
+
+/// Exact affine relationship between a single vertex attribute's `(x, y, z, 1)`
+/// and clip-space `gl_Position` (e.g. `mvp * vec4(vertexPosition, 1.0)`),
+/// supporting general ortho/perspective matrices checked per draw.
+#[derive(Clone, Copy, Debug)]
+pub struct LinearPos3D {
+    pub attr: u8,
+    pub rows: [[AffineTerm; 4]; 4],
+}
+
+impl LinearPos3D {
+    pub fn eval_ndc(self, xyz: [f32; 3], values: &[f32]) -> Option<[f32; 3]> {
+        let mut out = [0.0f32; 4];
+        for (r, row) in self.rows.iter().enumerate() {
+            let mut sum = 0.0f32;
+            for (c, &term) in row.iter().enumerate() {
+                let k = term.eval(values)?;
+                let v = if c < 3 { xyz[c] } else { 1.0 };
+                sum += k * v;
+            }
+            out[r] = sum;
+        }
+        let w = out[3];
+        if !w.is_finite() || w <= 1e-6 {
+            return None;
+        }
+        let inv_w = 1.0 / w;
+        let ndc = [out[0] * inv_w, out[1] * inv_w, out[2] * inv_w];
+        (ndc[0].is_finite() && ndc[1].is_finite() && ndc[2].is_finite()).then_some(ndc)
+    }
+}
+
+pub(super) fn detect_linear_pos3d_with(
+    vertex: &Shader<'_>,
+    term_of: &impl Fn(usize) -> Option<AffineTerm>,
+    attr_of: &impl Fn(usize) -> Option<(u8, u8)>,
+) -> Option<LinearPos3D> {
+    if vertex.main.len < 4 {
+        return None;
+    }
+    fn negate_term(t: AffineTerm) -> AffineTerm {
+        match t {
+            AffineTerm::Const(c) => AffineTerm::Const(-c),
+            AffineTerm::Uniform(w) => AffineTerm::ScaleBias(w, -1.0, 0.0),
+            AffineTerm::ScaleBias(w, s, b) => AffineTerm::ScaleBias(w, -s, -b),
+        }
+    }
+    fn accum(
+        nodes: &[Expr],
+        idx: usize,
+        neg: bool,
+        term_of: &impl Fn(usize) -> Option<AffineTerm>,
+        attr_of: &impl Fn(usize) -> Option<(u8, u8)>,
+        attr: &mut Option<u8>,
+        coeff: &mut [Option<AffineTerm>; 4],
+    ) -> bool {
+        let mut set_slot = |slot: usize, t: AffineTerm| -> bool {
+            let t = if neg { negate_term(t) } else { t };
+            if coeff[slot].is_some() {
+                if let (Some(AffineTerm::Const(a)), AffineTerm::Const(b)) = (coeff[slot], t)
+                    && (a + b).is_finite()
+                {
+                    coeff[slot] = Some(AffineTerm::Const(a + b));
+                    return true;
+                }
+                return false;
+            }
+            coeff[slot] = Some(t);
+            true
+        };
+        if let Some(t) = term_of(idx) {
+            return set_slot(3, t);
+        }
+        if let Some((hw, lane)) = attr_of(idx) {
+            if lane >= 3 || (*attr).is_some_and(|a| a != hw) {
+                return false;
+            }
+            *attr = Some(hw);
+            return set_slot(usize::from(lane), AffineTerm::Const(1.0));
+        }
+        match *nodes.get(idx).unwrap_or(&Expr::GlobalInvocationX) {
+            Expr::FAdd(a, b) => {
+                accum(nodes, a, neg, term_of, attr_of, attr, coeff)
+                    && accum(nodes, b, neg, term_of, attr_of, attr, coeff)
+            }
+            Expr::FSub(a, b) => {
+                accum(nodes, a, neg, term_of, attr_of, attr, coeff)
+                    && accum(nodes, b, !neg, term_of, attr_of, attr, coeff)
+            }
+            Expr::FMul(a, b) => {
+                let pair = attr_of(a)
+                    .and_then(|al| term_of(b).map(|t| (al, t)))
+                    .or_else(|| attr_of(b).and_then(|al| term_of(a).map(|t| (al, t))));
+                if let Some(((hw, lane), t)) = pair {
+                    if lane >= 3 || (*attr).is_some_and(|a| a != hw) {
+                        return false;
+                    }
+                    *attr = Some(hw);
+                    set_slot(usize::from(lane), t)
+                } else {
+                    false
+                }
+            }
+            Expr::Fma(a, b, c) => {
+                let pair = attr_of(a)
+                    .and_then(|al| term_of(b).map(|t| (al, t)))
+                    .or_else(|| attr_of(b).and_then(|al| term_of(a).map(|t| (al, t))));
+                let Some(((hw, lane), t)) = pair else {
+                    return false;
+                };
+                if lane >= 3 || (*attr).is_some_and(|a| a != hw) {
+                    return false;
+                }
+                *attr = Some(hw);
+                set_slot(usize::from(lane), t)
+                    && accum(nodes, c, neg, term_of, attr_of, attr, coeff)
+            }
+            Expr::FNma(a, b, c) => {
+                let pair = attr_of(a)
+                    .and_then(|al| term_of(b).map(|t| (al, t)))
+                    .or_else(|| attr_of(b).and_then(|al| term_of(a).map(|t| (al, t))));
+                let Some(((hw, lane), t)) = pair else {
+                    return false;
+                };
+                if lane >= 3 || (*attr).is_some_and(|a| a != hw) {
+                    return false;
+                }
+                *attr = Some(hw);
+                set_slot(usize::from(lane), negate_term(t))
+                    && accum(nodes, c, neg, term_of, attr_of, attr, coeff)
+            }
+            _ => false,
+        }
+    }
+    let mut attr = None;
+    let mut rows = [[AffineTerm::Const(0.0); 4]; 4];
+    for r in 0..4 {
+        let mut coeff = [None; 4];
+        if !accum(
+            &vertex.nodes,
+            vertex.main.idx[r],
+            false,
+            term_of,
+            attr_of,
+            &mut attr,
+            &mut coeff,
+        ) {
+            return None;
+        }
+        for c in 0..4 {
+            rows[r][c] = coeff[c].unwrap_or(AffineTerm::Const(0.0));
+        }
+    }
+    Some(LinearPos3D { attr: attr?, rows })
+}
+
+pub(super) fn detect_affine_pos2d_with(
+    vertex: &Shader<'_>,
+    term_of: impl Fn(usize) -> Option<AffineTerm>,
+    attr_of: impl Fn(usize) -> Option<(u8, u8)>,
+) -> Option<AffinePos2D> {
+    if vertex.main.len < 4 {
+        return None;
+    }
+    let pos = vertex.main.idx;
+    let w = match vertex.nodes.get(pos[3])? {
+        Expr::Literal(crate::Type::F32, bits) => f32::from_bits(*bits),
+        _ => return None,
+    };
+    if !w.is_finite() || w <= 0.0 {
+        return None;
+    }
+    let parse_scaled = |idx: usize| -> Option<(u8, u8, AffineTerm)> {
+        if let Some((hw, lane)) = attr_of(idx) {
+            return Some((hw, lane, AffineTerm::Const(1.0)));
+        }
+        if let Expr::FMul(a, b) = *vertex.nodes.get(idx)? {
+            if let (Some((hw, lane)), Some(s)) = (attr_of(a), term_of(b)) {
+                return Some((hw, lane, s));
+            }
+            if let (Some(s), Some((hw, lane))) = (term_of(a), attr_of(b)) {
+                return Some((hw, lane, s));
+            }
+        }
+        None
+    };
+    let parse_affine = |idx: usize| -> Option<(u8, u8, AffineTerm, AffineTerm)> {
+        if let Some((hw, lane, s)) = parse_scaled(idx) {
+            return Some((hw, lane, s, AffineTerm::Const(0.0)));
+        }
+        match *vertex.nodes.get(idx)? {
+            Expr::FAdd(a, b) => {
+                if let (Some((hw, lane, s)), Some(bias)) = (parse_scaled(a), term_of(b)) {
+                    return Some((hw, lane, s, bias));
+                }
+                if let (Some(bias), Some((hw, lane, s))) = (term_of(a), parse_scaled(b)) {
+                    return Some((hw, lane, s, bias));
+                }
+            }
+            Expr::FSub(a, b) => {
+                if let (Some((hw, lane, s)), Some(AffineTerm::Const(bias))) =
+                    (parse_scaled(a), term_of(b))
+                {
+                    return Some((hw, lane, s, AffineTerm::Const(-bias)));
+                }
+            }
+            Expr::Fma(a, b, c) => {
+                let bias = term_of(c)?;
+                if let (Some((hw, lane)), Some(s)) = (attr_of(a), term_of(b)) {
+                    return Some((hw, lane, s, bias));
+                }
+                if let (Some(s), Some((hw, lane))) = (term_of(a), attr_of(b)) {
+                    return Some((hw, lane, s, bias));
+                }
+            }
+            _ => {}
+        }
+        None
+    };
+    let (ax, lx, sx, bx) = parse_affine(pos[0])?;
+    let (ay, ly, sy, by) = parse_affine(pos[1])?;
+    let z = term_of(pos[2]).or_else(|| {
+        if let Some(&Expr::Fma(a, b, c)) = vertex.nodes.get(pos[2])
+            && let (Some(AffineTerm::Const(s)), Some(AffineTerm::Const(bias))) =
+                (term_of(b), term_of(c))
+            && let Some(AffineTerm::Uniform(word)) = term_of(a)
+        {
+            return Some(AffineTerm::ScaleBias(word, s, bias));
+        }
+        None
+    })?;
+    if ax != ay || lx != 0 || ly != 1 {
+        return None;
+    }
+    Some(AffinePos2D {
+        attr: ax,
+        sx,
+        bx,
+        sy,
+        by,
+        z,
+        inv_w: 1.0 / w,
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct PushFlags {
+    uses_uniform_buffer: bool,
+    reads_primitive_id: bool,
+    reads_instance_id: bool,
+    buffer_sampler: bool,
+    extent_slot: Option<u8>,
+    draw_slots: [Option<u8>; 3],
+}
+
+impl PushFlags {
+    fn from_pushes(vertex_push: &[Push], fragment_push: &[Push]) -> Self {
+        Self {
+            uses_uniform_buffer: vertex_push.contains(&Push::UniformBufferLo)
+                || fragment_push.contains(&Push::UniformBufferLo),
+            reads_primitive_id: fragment_push.contains(&Push::PrimitiveId),
+            reads_instance_id: vertex_push.contains(&Push::InstanceId)
+                || fragment_push
+                    .iter()
+                    .any(|p| matches!(p, Push::FlatInstance(_))),
+            buffer_sampler: fragment_push
+                .iter()
+                .any(|p| matches!(p, Push::TexelCount | Push::TexelExtent)),
+            extent_slot: fragment_push
+                .iter()
+                .position(|p| *p == Push::TexelExtent)
+                .map(|i| i as u8),
+            draw_slots: std::array::from_fn(|i| {
+                vertex_push
+                    .iter()
+                    .position(|slot| *slot == Push::Draw(i as u8))
+                    .map(|j| j as u8)
+            }),
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct Program {
     code: Vec<u8>,
@@ -86,8 +479,16 @@ pub struct Program {
     attribute: String,
     attribute_active: bool,
     attributes: Vec<(String, Option<u8>)>,
+    general_attributes: Vec<(String, Option<u8>, u8)>,
+    general_streams: u8,
+    samplers: Vec<String>,
+    sampler_kinds: Vec<SamplerKind>,
+    ubuf_vertex_uniforms: Vec<usize>,
+    ubuf_fragment_uniforms: Vec<usize>,
     position_width: u8,
     direct_clip_xy: bool,
+    affine_pos2d: Option<AffinePos2D>,
+    linear_pos3d: Option<LinearPos3D>,
     locations: [Option<u8>; 3],
     color: Option<String>,
     targets: Vec<(u8, u8, String)>,
@@ -104,15 +505,71 @@ pub struct Program {
     depth_restore: bool,
     clip_mask: u8,
     user_discard: bool,
+    quad_helpers: bool,
     point_size: bool,
     flat_mask: u8,
     point_coord: bool,
     capture: Option<FeedbackProgram>,
     polygon: Option<Box<polygon::Recipe>>,
     polygon_input: bool,
+    fast_scheduled: bool,
+    fragment_config: g31_bifrost::raster::FragmentConfig,
+    /// Optional Bifrost v7 IDVS `(position_entry, varying_entry)` byte offsets
+    /// appended after the fragment stage inside `code`.
+    idvs_entries: Option<(usize, usize)>,
+    /// Independent 64-register-per-thread flags `(position_wide, varying_wide)`
+    /// for IDVS `VS + 16` primary (`13:12`) and secondary (`15:14`) fields.
+    idvs_wide: (bool, bool),
+    raster_validated: std::sync::atomic::AtomicBool,
+    uniform_guards: Vec<UniformGuard>,
+    vs_spec_uniform: Option<VsSpecUniform>,
+    mrt_preserves_regs: bool,
+    push_flags: PushFlags,
+    id: u64,
+}
+
+pub(super) fn next_program_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 impl Program {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+    pub fn fast_scheduled(&self) -> bool {
+        self.fast_scheduled
+    }
+    pub fn mrt_preserves_regs(&self) -> bool {
+        self.mrt_preserves_regs
+    }
+    pub fn uniform_guards(&self) -> &[UniformGuard] {
+        &self.uniform_guards
+    }
+    pub fn vs_spec_uniform(&self) -> Option<VsSpecUniform> {
+        self.vs_spec_uniform
+    }
+    pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
+        self.fragment_config
+    }
+    pub fn idvs_entries(&self) -> Option<(usize, usize)> {
+        self.idvs_entries
+    }
+    pub fn idvs_wide(&self) -> (bool, bool) {
+        self.idvs_wide
+    }
+    /// Exclusive end byte offset of the fragment stage (including its prefetch tail).
+    pub fn fragment_end(&self) -> usize {
+        self.idvs_entries.map_or(self.code.len(), |(pos, _)| pos)
+    }
+    pub fn raster_validated(&self) -> bool {
+        self.raster_validated
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+    pub fn mark_raster_validated(&self) {
+        self.raster_validated
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
     /// Both stages, each with its own prefetch window. VS starts at 0.
     pub fn code(&self) -> &[u8] {
         if let Some(f) = self.feedback().filter(|_| self.vertex_only()) {
@@ -165,8 +622,16 @@ impl Program {
             return stage == Stage::Fragment
                 && self.sampler_at(index - self.uniforms.len()).is_some();
         };
-        let words = uniform.word..uniform.word + uniform.components;
+        let total = u16::from(uniform.components).saturating_mul(uniform.array_len);
+        let words = uniform.word..uniform.word.saturating_add(total);
         if stage == Stage::Vertex && usize::from(uniform.word) < self.captured_inputs {
+            return true;
+        }
+        let ubuf_list = match stage {
+            Stage::Vertex => &self.ubuf_vertex_uniforms,
+            Stage::Fragment => &self.ubuf_fragment_uniforms,
+        };
+        if ubuf_list.contains(&index) {
             return true;
         }
         let slots = match stage {
@@ -181,7 +646,11 @@ impl Program {
                     .into_iter()
                     .flat_map(|f| f.push.iter()),
             )
-            .any(|slot| matches!(slot,Push::Uniform(i) if words.contains(i)))
+            .any(|slot| match *slot {
+                Push::Uniform(i) => words.contains(&i),
+                Push::UniformF16Pair(a, b) => words.contains(&a) || words.contains(&b),
+                _ => false,
+            })
     }
     pub fn uniform_words(&self) -> usize {
         self.words
@@ -204,6 +673,27 @@ impl Program {
     pub fn four_attributes(&self) -> Option<&[(String, Option<u8>)]> {
         (!self.attributes.is_empty()).then_some(&self.attributes)
     }
+    /// General-profile active attributes `(name, explicit_location, width)` in hardware slot order.
+    pub fn general_attributes(&self) -> &[(String, Option<u8>, u8)] {
+        &self.general_attributes
+    }
+    /// Whether this program was linked via the general 28-register backend.
+    pub fn is_general(&self) -> bool {
+        !self.general_attributes.is_empty()
+    }
+    /// Number of active varying streams exported by a general-profile program (0..=3).
+    pub fn general_streams(&self) -> u8 {
+        self.general_streams
+    }
+    /// Whether either stage loads uniforms from the draw's uniform buffer (`LOAD.i32`/`LOAD.i128`).
+    #[inline]
+    fn refresh_push_flags(&mut self) {
+        self.push_flags = PushFlags::from_pushes(&self.vertex_push, &self.fragment_push);
+    }
+
+    pub fn uses_uniform_buffer(&self) -> bool {
+        self.push_flags.uses_uniform_buffer
+    }
     pub fn position_components(&self) -> u8 {
         self.position_width
     }
@@ -212,6 +702,12 @@ impl Program {
     /// to follow the extent of their source attributes.
     pub fn direct_clip_xy(&self) -> bool {
         self.direct_clip_xy
+    }
+    pub fn affine_pos2d(&self) -> Option<AffinePos2D> {
+        self.affine_pos2d
+    }
+    pub fn linear_pos3d(&self) -> Option<LinearPos3D> {
+        self.linear_pos3d
     }
     pub fn color_attribute(&self) -> Option<&str> {
         self.color.as_deref()
@@ -267,6 +763,9 @@ impl Program {
         self.second_sampler.as_deref()
     }
     pub fn sampler_at(&self, slot: usize) -> Option<&str> {
+        if !self.samplers.is_empty() {
+            return self.samplers.get(slot).map(String::as_str);
+        }
         match slot {
             0 => self.sampler(),
             1 => self.second_sampler(),
@@ -274,7 +773,16 @@ impl Program {
         }
     }
     pub fn sampler_count(&self) -> usize {
+        if !self.samplers.is_empty() {
+            return self.samplers.len();
+        }
         usize::from(self.sampler.is_some()) + usize::from(self.second_sampler.is_some())
+    }
+    pub fn sampler_kind(&self, slot: usize) -> SamplerKind {
+        self.sampler_kinds
+            .get(slot)
+            .copied()
+            .unwrap_or(SamplerKind::Tex2D)
     }
     pub fn sampler(&self) -> Option<&str> {
         self.sampler.as_deref()
@@ -296,6 +804,10 @@ impl Program {
     pub fn writes_point_size(&self) -> bool {
         self.point_size
     }
+    /// A fragment shader writes `gl_FragDepth` via `ZS_EMIT` (force-late depth).
+    pub fn writes_depth(&self) -> bool {
+        self.fragment_config.writes_depth
+    }
     /// LD_VAR_SPECIAL reads the hardware point coordinate, with no extra
     /// interpolation descriptor or vertex output.
     pub fn reads_point_coord(&self) -> bool {
@@ -314,7 +826,15 @@ impl Program {
     pub fn may_discard(&self) -> bool {
         self.clip_mask != 0 || self.user_discard
     }
+    /// True when the fragment shader executes quad-level operations (`CLPER_OLD`
+    /// for `dFdx`/`dFdy`/`fwidth`) that require 2x2 helper threads to stay alive.
+    pub fn uses_quad_helpers(&self) -> bool {
+        self.quad_helpers
+    }
     pub fn interpolator_count(&self) -> usize {
+        if self.is_general() {
+            return usize::from(self.general_streams);
+        }
         usize::from(self.varying.is_some())
             + usize::from(self.color.is_some())
             + (self.clip_mask.count_ones() as usize).div_ceil(4)
@@ -327,15 +847,13 @@ impl Program {
     }
 
     /// Only a live fragment use requests the application primitive number.
+    #[inline]
     pub fn reads_primitive_id(&self) -> bool {
-        self.fragment_push.contains(&Push::PrimitiveId)
+        self.push_flags.reads_primitive_id
     }
+    #[inline]
     pub fn reads_instance_id(&self) -> bool {
-        self.vertex_push.contains(&Push::InstanceId)
-            || self
-                .fragment_push
-                .iter()
-                .any(|p| matches!(p, Push::FlatInstance(_)))
+        self.push_flags.reads_instance_id
     }
     /// This signed scalar is supplied as a per-primitive raw word. It
     /// does not consume a position, UV or color attribute stream.
@@ -390,15 +908,15 @@ impl Program {
             Class::Uint => 0x8dd8,  // GL_UNSIGNED_INT_SAMPLER_BUFFER
         })
     }
+    #[inline]
     pub fn buffer_sampler(&self) -> bool {
-        self.fragment_push
-            .iter()
-            .any(|p| matches!(p, Push::TexelCount | Push::TexelExtent))
+        self.push_flags.buffer_sampler
     }
     /// The sampler remains active for GL reflection and unit assignment.
     /// Only the draw-time count is required by the physical program.
+    #[inline]
     pub fn size_only(&self) -> bool {
-        self.fragment_push.contains(&Push::TexelExtent)
+        self.push_flags.extent_slot.is_some()
     }
     /// Keep a size-only draw on the ordinary view path for comparison.
     /// This changes how the existing count is supplied. The instructions,
@@ -406,19 +924,19 @@ impl Program {
     pub fn require_texel_storage(&mut self) {
         if let Some(slot) = self.extent_slot() {
             self.fragment_push[usize::from(slot)] = Push::TexelCount;
+            self.refresh_push_flags();
             if let Some(recipe) = self.polygon.as_mut() {
                 recipe.require_texel_storage();
             }
         }
     }
+    #[inline]
     pub fn needs_sampled_image(&self) -> bool {
         self.sampler.is_some() && !self.size_only()
     }
+    #[inline]
     pub fn extent_slot(&self) -> Option<u8> {
-        self.fragment_push
-            .iter()
-            .position(|p| *p == Push::TexelExtent)
-            .map(|i| i as u8)
+        self.push_flags.extent_slot
     }
     /// Use a count captured from the bound view. A live fetch always
     /// requires the descriptor-backed path including its bounds check.
@@ -511,13 +1029,9 @@ impl Program {
     }
     /// Stage-local word offsets in BaseVertex, BaseInstance, DrawIndex order.
     /// An unused field has no storage. These are distinct from literals.
+    #[inline]
     pub fn draw_slots(&self) -> [Option<u8>; 3] {
-        std::array::from_fn(|i| {
-            self.vertex_push
-                .iter()
-                .position(|slot| *slot == Push::Draw(i as u8))
-                .map(|j| j as u8)
-        })
+        self.push_flags.draw_slots
     }
     pub fn push_for_draw(&self, viewport: [u32; 2], params: DrawParameters) -> Result<Vec<u32>> {
         self.resolve_push(Stage::Vertex, viewport, &[], None, Some(params), None)
@@ -551,6 +1065,14 @@ impl Program {
         for s in slots {
             data.push(match *s {
                 Push::Uniform(i) => values[usize::from(i)].to_bits(),
+                Push::UniformF16Pair(lo, hi) => {
+                    pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
+                }
+                Push::UniformBufferLo | Push::UniformBufferHi => {
+                    return Err(error(1, "uniform buffer address required"));
+                }
+                Push::FragCoordYScale => 1.0f32.to_bits(),
+                Push::FragCoordYBias => 0.5f32.to_bits(),
                 Push::AlphaReference => return Err(error(1, "unresolved alpha reference")),
                 Push::Block(_) => return Err(error(1, "unresolved block word")),
                 Push::PrimitiveId => {
@@ -584,6 +1106,145 @@ impl Program {
         }
         Ok(data)
     }
+
+    pub fn has_fast_push(&self) -> bool {
+        let ok = |s: &Push| {
+            matches!(
+                s,
+                Push::Uniform(_)
+                    | Push::UniformF16Pair(_, _)
+                    | Push::UniformBufferLo
+                    | Push::UniformBufferHi
+                    | Push::FragCoordYScale
+                    | Push::FragCoordYBias
+                    | Push::Literal(_)
+                    | Push::Viewport(_)
+                    | Push::Depth
+            )
+        };
+        !self.vertex_only() && self.vertex_push.iter().all(ok) && self.fragment_push.iter().all(ok)
+    }
+
+    /// Zero-allocation uniform push resolution into a caller-supplied 64-word
+    /// stack buffer for ordinary raster passes without per-primitive/draw IDs.
+    pub fn push_into(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        out: &mut [u32; 64],
+    ) -> Result<usize> {
+        self.push_into_with_ubuf(stage, viewport, values, 0, out)
+    }
+
+    /// Zero-allocation push resolution supplying the GPU virtual address of the
+    /// uploaded uniform buffer (`ubuf_va`) for shaders using `LOAD.i32`/`LOAD.i128`.
+    pub fn push_into_with_ubuf(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        ubuf_va: u64,
+        out: &mut [u32; 64],
+    ) -> Result<usize> {
+        if self.vertex_only() || values.len() != self.words {
+            return Err(error(1, "uniform data size mismatch"));
+        }
+        if viewport.iter().any(|n| !(1..=65536).contains(n)) {
+            return Err(error(1, "invalid viewport"));
+        }
+        let slots = match stage {
+            Stage::Vertex => &self.vertex_push,
+            Stage::Fragment => &self.fragment_push,
+        };
+        let padded = slots.len().next_multiple_of(2);
+        if padded > out.len() {
+            return Err(error(1, "push bank overflow"));
+        }
+        for (dst, s) in out[..slots.len()].iter_mut().zip(slots) {
+            *dst = match *s {
+                Push::Uniform(i) => values[usize::from(i)].to_bits(),
+                Push::UniformF16Pair(lo, hi) => {
+                    pack_v2f16(values[usize::from(lo)], values[usize::from(hi)])
+                }
+                Push::UniformBufferLo => ubuf_va as u32,
+                Push::UniformBufferHi => (ubuf_va >> 32) as u32,
+                Push::FragCoordYScale => 1.0f32.to_bits(),
+                Push::FragCoordYBias => 0.5f32.to_bits(),
+                Push::Literal(bits) => bits,
+                Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
+                Push::Depth => 0.5f32.to_bits(),
+                Push::AlphaReference
+                | Push::Block(_)
+                | Push::PrimitiveId
+                | Push::InstanceId
+                | Push::TexelCount
+                | Push::TexelExtent
+                | Push::FlatInteger
+                | Push::FlatInstance(_)
+                | Push::Draw(_) => return Err(error(1, "unsupported fast push slot")),
+            };
+        }
+        if padded > slots.len() {
+            out[slots.len()] = 0;
+        }
+        Ok(padded)
+    }
+
+    pub fn push_with_ubuf(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        ubuf_va: u64,
+    ) -> Result<Vec<u32>> {
+        let mut buf = [0u32; 64];
+        let n = self.push_into_with_ubuf(stage, viewport, values, ubuf_va, &mut buf)?;
+        Ok(buf[..n].to_vec())
+    }
+}
+
+pub(super) fn f32_to_f16(v: f32) -> u16 {
+    let bits = v.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x7fffff;
+    if exp == 0xff {
+        return sign
+            | 0x7c00
+            | if mant != 0 {
+                0x0200 | ((mant >> 13) as u16)
+            } else {
+                0
+            };
+    }
+    let exp16 = exp - 127 + 15;
+    if exp16 >= 31 {
+        return sign | 0x7c00;
+    }
+    if exp16 <= 0 {
+        if exp16 < -10 {
+            return sign;
+        }
+        let m = (mant | 0x800000) >> (1 - exp16);
+        let rounded = (m + 0x0fff + ((m >> 13) & 1)) >> 13;
+        return sign | (rounded as u16);
+    }
+    let rounded = mant + 0x0fff + ((mant >> 13) & 1);
+    if rounded >= 0x800000 {
+        let e = exp16 + 1;
+        if e >= 31 {
+            sign | 0x7c00
+        } else {
+            sign | ((e as u16) << 10)
+        }
+    } else {
+        sign | ((exp16 as u16) << 10) | ((rounded >> 13) as u16)
+    }
+}
+
+pub(super) fn pack_v2f16(lo: f32, hi: f32) -> u32 {
+    u32::from(f32_to_f16(lo)) | (u32::from(f32_to_f16(hi)) << 16)
 }
 
 fn owned(name: &str) -> Result<String> {
@@ -605,6 +1266,8 @@ struct Emitter<'a> {
     primitive_slot: Option<u8>,
     draw_slots: [Option<u8>; 3],
     point_coord: bool,
+    preload_override: Option<u16>,
+    fp16_blend: bool,
 }
 
 impl Emitter<'_> {
@@ -625,6 +1288,9 @@ impl Emitter<'_> {
             n
         } else {
             if self.slots.len() >= 64 {
+                if self.shader.fast_opt && self.shader.stage == Stage::Fragment {
+                    return Ok(Op::Literal { dst, bits });
+                }
                 return Err(error(line, "push constant limit"));
             }
             self.slots.push(literal);
@@ -775,6 +1441,10 @@ impl Emitter<'_> {
                     word: self.uniform_map[usize::from(slot - 4)],
                 },
                 Expr::Literal(_, bits) => self.literal(dst, bits, line)?,
+                Expr::FNma(a, b, c) => Op::NegativeProduct {
+                    dst,
+                    inputs: [r(a), r(b), r(c)],
+                },
                 _ => Op::Arithmetic {
                     dst,
                     op: joint::arithmetic(e, r, line)?,
@@ -825,6 +1495,31 @@ impl Emitter<'_> {
         }
         let start = self.instructions.len();
         let words = self.slots.len();
+        if self.shader.fast_opt {
+            let joint_ok = self.pack_joint(value).is_ok();
+            let joint_len = self.instructions.len() - start;
+            if !joint_ok {
+                self.instructions.truncate(start);
+                self.slots.truncate(words);
+                return self.pack_separate(value);
+            }
+            // For small outputs (e.g. passthrough VS), pack_separate avoids
+            // parallel-copy moves by writing directly into r0..3.
+            if joint_len <= 16 {
+                let joint_ops = self.instructions.split_off(start);
+                let joint_slots = self.slots.split_off(words);
+                if self.pack_separate(value).is_ok()
+                    && self.instructions.len() - start < joint_ops.len()
+                {
+                    return Ok(());
+                }
+                self.instructions.truncate(start);
+                self.slots.truncate(words);
+                self.instructions.extend_from_slice(&joint_ops);
+                self.slots.extend_from_slice(&joint_slots);
+            }
+            return Ok(());
+        }
         match self.pack_separate(value) {
             Err(err) if matches!(err.reason, Self::SCALAR_LIMIT | Self::CLAUSE_LIMIT) => {
                 self.instructions.truncate(start);
@@ -1016,18 +1711,104 @@ impl Emitter<'_> {
             return Ok(false);
         }
         let nodes = &self.shader.nodes;
+        let can_var_tex_fp16 = self.shader.fast_opt
+            && !self.shader.disable_fp16_blend
+            && !self.shader.sample_point
+            && self.shader.color_varying.is_none()
+            && self.shader.alpha_test.is_none()
+            && self.instructions.is_empty()
+            && !self
+                .shader
+                .input
+                .is_some_and(|d| d.interpolation == Interpolation::Flat);
+        if can_var_tex_fp16
+            && (0..4).all(|i| nodes[value.idx[i]] == Expr::Input(crate::Type::F32, i as u8))
+        {
+            self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                0, 0, true, true, false,
+            ));
+            self.fp16_blend = true;
+            self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+            self.emit(Op::BlendTargetF16(0))?;
+            return Ok(true);
+        }
         let mut words = [0; 4];
         for (i, word) in words.iter_mut().enumerate() {
             let Expr::FMul(left, right) = nodes[value.idx[i]] else {
                 return Ok(false);
             };
-            if nodes[left] != Expr::Input(crate::Type::F32, i as u8) {
+            let texel = Expr::Input(crate::Type::F32, i as u8);
+            let uniform = if nodes[left] == texel {
+                nodes[right]
+            } else if self.shader.fast_opt && nodes[right] == texel {
+                nodes[left]
+            } else {
                 return Ok(false);
-            }
-            let Expr::Input(crate::Type::F32, slot @ 4..=59) = nodes[right] else {
+            };
+            let Expr::Input(crate::Type::F32, slot @ 4..=59) = uniform else {
                 return Ok(false);
             };
             *word = self.uniform_map[usize::from(slot - 4)];
+        }
+        if self.shader.fast_opt
+            && !self.shader.disable_fp16_blend
+            && !self.shader.sample_point
+            && self.shader.color_varying.is_none()
+            && self.shader.alpha_test.is_none()
+            && !self
+                .shader
+                .input
+                .is_some_and(|d| d.interpolation == Interpolation::Flat)
+        {
+            let mut uwords = [0u16; 4];
+            let mut all_uniform = true;
+            for (dst, &slot) in uwords.iter_mut().zip(&words) {
+                match self.slots.get(usize::from(slot)) {
+                    Some(&Push::Uniform(u)) => *dst = u,
+                    _ => {
+                        all_uniform = false;
+                        break;
+                    }
+                }
+            }
+            if all_uniform {
+                let base = if self.slots.len() == 4 && words == [0, 1, 2, 3] {
+                    self.slots.clear();
+                    self.slots.push(Push::UniformF16Pair(uwords[0], uwords[1]));
+                    self.slots.push(Push::UniformF16Pair(uwords[2], uwords[3]));
+                    0u8
+                } else if self.slots.len() + (self.slots.len() % 2) + 2 <= 64 {
+                    if !self.slots.len().is_multiple_of(2) {
+                        self.slots.push(Push::Literal(0));
+                    }
+                    let b = self.slots.len() as u8;
+                    self.slots.push(Push::UniformF16Pair(uwords[0], uwords[1]));
+                    self.slots.push(Push::UniformF16Pair(uwords[2], uwords[3]));
+                    b
+                } else {
+                    all_uniform = false;
+                    0
+                };
+                if all_uniform {
+                    self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
+                        0, 0, true, true, false,
+                    ));
+                    self.fp16_blend = true;
+                    self.emit(Op::FMulV2F16Push {
+                        dst: 0,
+                        src: 0,
+                        word: base,
+                    })?;
+                    self.emit(Op::FMulV2F16Push {
+                        dst: 1,
+                        src: 1,
+                        word: base + 1,
+                    })?;
+                    self.emit(Op::AlphaTestF16 { src: 1, hi: true })?;
+                    self.emit(Op::BlendTargetF16(0))?;
+                    return Ok(true);
+                }
+            }
         }
         self.fragment_inputs(15, true)?;
         for (i, word) in words.into_iter().enumerate() {
@@ -1416,16 +2197,18 @@ fn prepare<'a>(
             if *words + u.width > 112 {
                 return Err(error(u.line, "linked uniform limit"));
             }
-            let word = *words as u8;
+            let word = *words as u16;
             uniforms.push(Uniform {
                 name: owned(u.name)?,
                 components: u.width as u8,
+                array_len: 1,
                 word,
+                scalar: super::blocks::Scalar::Float,
             });
             *words += u.width;
             word
         };
-        slots.extend((0..u.width as u8).map(|i| Push::Uniform(start + i)));
+        slots.extend((0..u.width as u16).map(|i| Push::Uniform(start + i)));
     }
     for (slot, &id) in shader.block_nodes.iter().enumerate() {
         if nodes[id] {
@@ -1460,6 +2243,8 @@ fn prepare<'a>(
         draw_slots,
         cuts: Default::default(),
         point_coord,
+        preload_override: None,
+        fp16_blend: false,
         slots,
         uniform_map,
         instructions: reserve(4096).map_err(oom)?,
@@ -1577,6 +2362,9 @@ struct StageCode {
     cuts: polygon::Cuts,
     push: Vec<Push>,
     returns: [usize; 8],
+    scheduled_tuples: Option<usize>,
+    fragment_config: g31_bifrost::raster::FragmentConfig,
+    idvs: Option<(Vec<u8>, usize)>,
 }
 
 fn build(
@@ -1606,16 +2394,38 @@ fn build(
     if let Some(test) = shader.alpha_test {
         emitter.alpha_test(test, colors)?;
     }
-    if shader.mesh_alu
+    let mut idvs = None;
+    if (shader.mesh_alu || (shader.fast_opt && shader.stage == Stage::Vertex))
         && clip == 0
         && let Some(value) = varying.value
     {
         emitter.compact_mesh(value);
+        if let Some((pos_ops, var_ops)) = emitter.idvs_split(value) {
+            let mut idvs_code = Vec::new();
+            let pos_ok =
+                g31_bifrost::isa::schedule::general::encode(&pos_ops, false, &mut idvs_code)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            let var_rel = idvs_code.len();
+            let var_ok = pos_ok
+                && g31_bifrost::isa::schedule::general::encode(&var_ops, false, &mut idvs_code)
+                    .ok()
+                    .flatten()
+                    .is_some();
+            if var_ok {
+                idvs = Some((idvs_code, var_rel));
+            }
+        }
     }
-    if shader.stage == Stage::Vertex && emitter.instructions.iter().any(|op| op.is_extended()) {
+    if shader.stage == Stage::Vertex
+        && !shader.fast_opt
+        && emitter.instructions.iter().any(|op| op.is_extended())
+    {
         return Err(error(1, "embedded literals require a fragment stage"));
     }
     let reused_literals = if shader.stage == Stage::Fragment
+        && !shader.fast_opt
         && shader.fragment_alu.reuse_literals
         && shader.language != Language::Spirv
         && shader.outputs.entries.len() == 1
@@ -1644,10 +2454,46 @@ fn build(
     } else {
         0
     };
+    let mut scheduled_tuples = None;
+    let mut fragment_config = g31_bifrost::raster::FragmentConfig {
+        message_preload: emitter.preload_override.unwrap_or(0),
+        wait_6: false,
+        wait_7: false,
+        fp16_blend: emitter.fp16_blend,
+        ..Default::default()
+    };
+    let returns = if shader.fast_opt
+        && shader.language != Language::Spirv
+        && let Ok(Some(enc)) = g31_bifrost::isa::schedule::general::encode(
+            &emitter.instructions,
+            shader.stage == Stage::Fragment,
+            code,
+        ) {
+        scheduled_tuples = Some(enc.tuples);
+        if shader.stage == Stage::Fragment {
+            fragment_config.wait_6 = enc.wait_6;
+            fragment_config.wait_7 = enc.wait_7;
+            if fragment_config.message_preload == 0
+                && let Some(comps) = enc.ld_var_preload
+            {
+                fragment_config.message_preload =
+                    g31_bifrost::raster::FragmentConfig::ld_var(0, false, comps);
+            }
+        }
+        enc.returns
+    } else {
+        if shader.stage == Stage::Vertex && emitter.instructions.iter().any(|op| op.is_extended()) {
+            return Err(error(1, "embedded literals require a fragment stage"));
+        }
+        encode_ops(&emitter.instructions, code)?
+    };
     Ok(StageCode {
         saved_sample_words,
         reused_literals,
-        returns: encode_ops(&emitter.instructions, code)?,
+        returns,
+        scheduled_tuples,
+        fragment_config,
+        idvs,
         cuts: emitter.cuts,
         ops: emitter.instructions,
         push: emitter.slots,
@@ -1752,6 +2598,9 @@ fn link_bound(
     if vertex.language != fragment.language {
         return Err(error(1, "language version mismatch"));
     }
+    if vertex.general || fragment.general {
+        return general::link_general(vertex, fragment, mask, enabled, binding);
+    }
     if mask & !vertex.clip_outputs() != 0 {
         return Err(error(1, "enabled clip distance has no vertex output"));
     }
@@ -1759,6 +2608,10 @@ fn link_bound(
     if vertex.main.len != 4 {
         return Err(error(1, "missing raster position"));
     }
+    let opt_vs = super::opt::optimize(vertex);
+    let vertex = opt_vs.as_ref().unwrap_or(vertex);
+    let opt_fs = super::opt::optimize(fragment);
+    let fragment = opt_fs.as_ref().unwrap_or(fragment);
     for input in [fragment.input, fragment.color_varying]
         .into_iter()
         .flatten()
@@ -1941,8 +2794,48 @@ fn link_bound(
             Expr::Literal(crate::Type::F32, 0),
             Expr::Literal(crate::Type::F32, 1f32.to_bits()),
         ]);
+    let term_of = |idx: usize| match *vertex.nodes.get(idx)? {
+        Expr::Literal(crate::Type::F32, bits) => {
+            let f = f32::from_bits(bits);
+            f.is_finite().then_some(AffineTerm::Const(f))
+        }
+        Expr::Input(_, slot @ 4..=59) => {
+            let target = usize::from(slot - 4);
+            let mut cursor = 0usize;
+            for u in &vertex.uniforms {
+                let start = cursor;
+                cursor += u.width;
+                if target >= start && target < cursor {
+                    let linked = uniforms.iter().find(|old| old.name == u.name)?;
+                    let word = linked.word + (target - start) as u16;
+                    return Some(AffineTerm::Uniform(word));
+                }
+            }
+            None
+        }
+        _ => None,
+    };
+    let affine_pos2d = (mask == 0 && position.width >= 2 && vertex.attributes.is_empty())
+        .then(|| {
+            detect_affine_pos2d_with(vertex, term_of, |idx| match *vertex.nodes.get(idx)? {
+                Expr::Input(crate::Type::F32, lane @ 0..=1) => Some((0, lane)),
+                _ => None,
+            })
+        })
+        .flatten();
+    let linear_pos3d = (mask == 0 && position.width >= 2 && vertex.attributes.is_empty())
+        .then(|| {
+            let attr_of = |idx: usize| match *vertex.nodes.get(idx)? {
+                Expr::Input(crate::Type::F32, lane @ 0..=2) => Some((0, lane)),
+                _ => None,
+            };
+            detect_linear_pos3d_with(vertex, &term_of, &attr_of)
+        })
+        .flatten();
+    let fast_scheduled = vs.scheduled_tuples.is_some() || fs.scheduled_tuples.is_some();
     let mut fragment_schedule = Default::default();
-    if fragment.fragment_alu.port_schedule
+    if fs.scheduled_tuples.is_none()
+        && fragment.fragment_alu.port_schedule
         && fragment.alpha_test.is_none()
         && fragment.language != Language::Spirv
         && fragment.discards.is_empty()
@@ -1962,14 +2855,34 @@ fn link_bound(
         code.truncate(end - 16 * fragment_schedule.saved_words());
         code.resize(code.len() + PREFETCH_PADDING, 0);
     }
+    let idvs_entries = if let Some((idvs_bytes, var_rel)) = vs.idvs {
+        let pos_entry = code.len();
+        let var_entry = pos_entry + var_rel;
+        code.extend_from_slice(&idvs_bytes);
+        Some((pos_entry, var_entry))
+    } else {
+        None
+    };
+    let push_flags = PushFlags::from_pushes(&vs.push, &fs.push);
     Ok(Program {
         code,
         depth_restore: false,
         user_discard: fragment.alpha_test.is_some() || !fragment.discards.is_empty(),
+        quad_helpers: false,
         capture: None,
         polygon: (vertex.language != Language::Spirv && attributes.is_empty())
             .then(|| Box::new(polygon::Recipe::new(vs.ops, vs.cuts, fs.cuts.fragment_body))),
         polygon_input: false,
+        fast_scheduled,
+        fragment_config: fs.fragment_config,
+        idvs_entries,
+        idvs_wide: (false, false),
+        raster_validated: std::sync::atomic::AtomicBool::new(false),
+        uniform_guards: Vec::new(),
+        vs_spec_uniform: None,
+        mrt_preserves_regs: false,
+        push_flags,
+        id: next_program_id(),
         clip_mask: mask,
         point_size: vertex.point_size.is_some(),
         flat_mask: u8::from(
@@ -1984,7 +2897,9 @@ fn link_bound(
         ) << 1),
         point_coord: fragment.sample_point || (fragment_live >> POINT_INPUT) & 3 != 0,
         fragment_entry,
-        fragment_tuples: fs.ops.len() - fragment_schedule.saved_tuples,
+        fragment_tuples: fs
+            .scheduled_tuples
+            .unwrap_or_else(|| fs.ops.len() - fragment_schedule.saved_tuples),
         fragment_schedule,
         reused_literals: fs.reused_literals,
         saved_sample_words: fs.saved_sample_words,
@@ -2003,8 +2918,16 @@ fn link_bound(
         attribute_active: !attributes.is_empty()
             || live_inputs(vertex, interpolant.value) & ((1 << position.width) - 1) != 0,
         attributes,
+        general_attributes: Vec::new(),
+        general_streams: 0,
+        samplers: Vec::new(),
+        sampler_kinds: Vec::new(),
+        ubuf_vertex_uniforms: Vec::new(),
+        ubuf_fragment_uniforms: Vec::new(),
         position_width: position.width as u8,
         direct_clip_xy,
+        affine_pos2d,
+        linear_pos3d,
         locations: vertex.locations,
         color,
         uv: vertex
@@ -2030,13 +2953,34 @@ fn link_bound(
 /// byte through A, the Z24X8 view returns normalized depth directly.
 /// This shader exports only depth and stencil. It cannot write color.
 pub fn depth_restore() -> Result<Program> {
-    let vs = super::compile_shader(
-        Stage::Vertex,
-        include_str!("../../../tests/shaders/sampled.vert"),
-    )?;
+    depth_restore_inner(false)
+}
+
+/// Full D24S8 depth+stencil restore program taking explicit `(position, coords)`
+/// vertex attributes so it matches the packed `Inputs::Quad` list path.
+pub fn depth_restore_uv() -> Result<Program> {
+    depth_restore_inner(true)
+}
+
+fn depth_restore_inner(with_uv: bool) -> Result<Program> {
+    let mut vs = if with_uv {
+        super::compile_uv_vertex(
+            "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
+        )?
+    } else {
+        super::compile_shader(
+            Stage::Vertex,
+            include_str!("../../../tests/shaders/sampled.vert"),
+        )?
+    };
+    if with_uv {
+        vs.enable_fast_opt();
+    }
     let fs = super::compile_sampled_fragment(include_str!("../../../tests/shaders/sampled.frag"))?;
     let mut program = link(&vs, &fs)?;
     program.code.truncate(program.fragment_entry);
+    program.idvs_entries = None;
+    program.idvs_wide = (false, false);
     let instructions = [
         Op::Interpolate,
         Op::Sample2D,
@@ -2067,10 +3011,81 @@ pub fn depth_restore() -> Result<Program> {
     program
         .fragment_push
         .push(Push::Literal(255.0f32.to_bits()));
+    program.refresh_push_flags();
     program.targets.clear();
     program.output_mask = 0;
     program.depth_restore = true;
     program.polygon = None;
+    Ok(program)
+}
+
+/// Depth-only D24S8 restore program for passes that keep depth without reading
+/// stencil or writing depth/stencil back. Skips the RGBA8 stencil sample and
+/// float-to-u8 conversion, emitting only `Interpolate`, `SampleDepth`,
+/// `AlphaTest`, and `EmitDepthStencil`.
+pub fn depth_only_restore() -> Result<Program> {
+    depth_only_restore_inner(false)
+}
+
+/// Depth-only D24S8 restore program taking explicit `(position, coords)` vertex
+/// attributes so it matches the packed `Inputs::Quad` list path.
+pub fn depth_only_restore_uv() -> Result<Program> {
+    depth_only_restore_inner(true)
+}
+
+fn depth_only_restore_inner(with_uv: bool) -> Result<Program> {
+    let mut vs = if with_uv {
+        super::compile_uv_vertex(
+            "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
+        )?
+    } else {
+        super::compile_shader(
+            Stage::Vertex,
+            include_str!("../../../tests/shaders/sampled.vert"),
+        )?
+    };
+    vs.enable_fast_opt();
+    let fs = super::compile_sampled_fragment(include_str!("../../../tests/shaders/sampled.frag"))?;
+    let mut program = link(&vs, &fs)?;
+    program.code.truncate(program.fragment_entry);
+    program.idvs_entries = None;
+    program.idvs_wide = (false, false);
+    let preload_depth = with_uv;
+    let instructions_preload = [Op::AlphaTest, Op::EmitDepthOnly];
+    let instructions_legacy = [
+        Op::Interpolate,
+        Op::SampleDepth,
+        Op::AlphaTest,
+        Op::EmitDepthStencil,
+    ];
+    let instructions: &[Op] = if preload_depth {
+        &instructions_preload
+    } else {
+        &instructions_legacy
+    };
+    program
+        .code
+        .try_reserve_exact(instructions.len() * 16 + PREFETCH_PADDING)
+        .map_err(|_| error(1, "out of memory"))?;
+    for (i, op) in instructions.iter().enumerate() {
+        program.code.extend_from_slice(
+            &op.encode(instructions.get(i + 1).copied())
+                .map_err(|_| error(1, "invalid depth-only restore clause"))?,
+        );
+    }
+    program
+        .code
+        .resize(program.code.len() + PREFETCH_PADDING, 0);
+    program.fragment_tuples = instructions.len();
+    program.targets.clear();
+    program.output_mask = 0;
+    program.depth_restore = true;
+    program.polygon = None;
+    if preload_depth {
+        program.fragment_config.message_preload =
+            g31_bifrost::raster::FragmentConfig::var_tex(0, 0, false, true, true);
+        program.fragment_config.wait_6 = true;
+    }
     Ok(program)
 }
 

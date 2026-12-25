@@ -217,6 +217,7 @@ impl Device {
         pin: Option<Arc<RenderWrite>>,
     ) -> io::Result<(Buffer, Fence)> {
         let target = self.allocate(bytes, MemoryKind::Data)?;
+        target.set_storage_layout(buffer.storage_layout());
         let copied = self.blit(
             BufferTransfer::Copy {
                 buffer,

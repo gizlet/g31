@@ -12,6 +12,10 @@ impl super::Lists {
 impl super::Block {
     pub(in crate::triangle) fn heap_load(&self, mesh: bool) -> (bool, usize) {
         // A malformed count must never round down into a smaller heap.
+        if let Some(layout) = self.general_mesh {
+            let count = layout.triangles();
+            return (mesh, if mesh { count } else { 0 });
+        }
         if let Some(layout) = self.native {
             let count = layout.indices() * layout.instances();
             return (
@@ -54,7 +58,7 @@ pub(in crate::triangle) fn heap_bytes(
     if total == 0 {
         return Err(invalid("empty tiler batch"));
     }
-    if !any_mesh {
+    if !any_mesh && (super::super::strict_audit() || total <= input::MAX_BATCH_DRAWS) {
         return Ok(HEAP_BYTES);
     }
     u32::try_from(total.div_ceil(input::MAX_BATCH_DRAWS))

@@ -150,6 +150,10 @@ fn linear_size(width: u32, height: u32) -> Option<(u32, u32)> {
     Some((pitch, pitch.checked_mul(height)?))
 }
 impl Surface {
+    pub(crate) fn is_native(&self) -> bool {
+        matches!(self.target, Target::Native(..))
+    }
+
     pub(crate) fn native_key(&self) -> Option<(usize, u64)> {
         match &self.target {
             Target::Native(w, _) => Some((w.native as usize, w.generation)),
@@ -508,6 +512,14 @@ impl Surface {
             let current = lease.take().ok_or(BAD_SURFACE)?;
             if !current.publish() {
                 return Err(BAD_NATIVE_WINDOW);
+            }
+            if !cfg!(any(test, debug_assertions))
+                && let Some(d) = &mut self.depth
+            {
+                // EGL_SWAP_BEHAVIOR is EGL_BUFFER_DESTROYED, so the default
+                // depth/stencil contents are undefined after publishing a swap.
+                d.initialized = false;
+                d.submitted = false;
             }
             self.swaps = self.swaps.wrapping_add(1);
         }

@@ -11,8 +11,7 @@ pub use opaque::OpaqueBudget;
 // subdivision so a smaller tuple count cannot disable long-job protection.
 fn fragment_cost(p: &Program) -> usize {
     let words = p
-        .code()
-        .len()
+        .fragment_end()
         .saturating_sub(p.fragment_entry())
         .saturating_sub(g31_bifrost::isa::PREFETCH_PADDING)
         / 16;
@@ -21,6 +20,29 @@ fn fragment_cost(p: &Program) -> usize {
         .saturating_add(p.saved_sample_words())
         .saturating_add(p.fragment_schedule().saved_words())
         .max(p.fragment_tuples())
+}
+
+fn clear_batch_budget() -> u64 {
+    if strict_audit() {
+        ROW_BUDGET
+    } else {
+        // Release clear-separated passes enable hardware FPK so occluded
+        // earlier frames are killed inside the tile buffer; allow coalescing
+        // up to 24 frames/FBO cleanly into one JS0 pass without splitting.
+        1 << 22
+    }
+}
+
+fn clear_fragment_cost(p: &Program) -> usize {
+    if !strict_audit() && p.fast_scheduled() {
+        return (p
+            .fragment_end()
+            .saturating_sub(p.fragment_entry())
+            .saturating_sub(g31_bifrost::isa::PREFETCH_PADDING)
+            / 16)
+            .max(1);
+    }
+    fragment_cost(p)
 }
 
 impl Device {
@@ -33,7 +55,7 @@ impl Device {
         clears: usize,
     ) -> bool {
         let cost =
-            |p: &Program| (fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64;
+            |p: &Program| (clear_fragment_cost(p) + g31_bifrost::isa::PREFETCH_PADDING / 16) as u64;
         let mut total = 0u64;
         if clears != 0 {
             let Ok(shader) = super::super::pass::clear_shader() else {
@@ -51,7 +73,7 @@ impl Device {
         total != 0
             && size.into_iter().fold(total, |n, extent| {
                 n.saturating_mul(u64::from(extent.div_ceil(16)))
-            }) <= ROW_BUDGET
+            }) <= clear_batch_budget()
     }
 
     /// Conservatively count full-coverage primitives before choosing a submit
@@ -68,10 +90,15 @@ impl Device {
             longest = longest.max(n);
             total = total.saturating_add(n.saturating_mul(count as u64));
         }
-        longest >= 1024
+        let (min_longest, budget) = if strict_audit() {
+            (1024, ROW_BUDGET)
+        } else {
+            (4096, 1 << 22)
+        };
+        longest >= min_longest
             && size.into_iter().fold(total, |n, extent| {
                 n.saturating_mul(u64::from(extent.div_ceil(16)))
-            }) > ROW_BUDGET
+            }) > budget
     }
 
     /// Try one complete pass. Only a pre-submit decline returns Ok(None).
@@ -152,6 +179,14 @@ impl Device {
             commands.push(cmd);
         }
         let mut plan = Plan::new(&commands)?;
+        plan.color_layout = dst.buffer.storage_layout();
+        if plan.color_layout.is_afbc() {
+            plan.output_bytes = u64::from(
+                g31_bifrost::afbc_tiled_layout(dst.size, 4)
+                    .map_err(io::Error::other)?
+                    .total_bytes,
+            );
+        }
         plan.depth = depth.map(DepthInfo::from);
         plan.output_offset = offset;
         for (state, op) in plan.states.iter_mut().zip(ops) {
@@ -208,6 +243,7 @@ fn schedule(size: [u32; 2], ops: &[RenderOp<'_>], force: bool) -> io::Result<Opt
             || p.writes_point_size()
             || p.clip_distance_mask() != 0
             || p.restores_depth()
+            || p.writes_depth()
             || p.vertex_only()
             || p.may_discard()
             || blends::single(&d.state)[0].is_some_and(|c| c.needs_shader())
@@ -266,7 +302,7 @@ fn partition(
     features: u64,
 ) -> io::Result<Partition> {
     let [geometry, fragment, code, heap, dst] = mappings;
-    let packet = plan.encode(
+    let mut packet = plan.encode(
         Addresses {
             geometry: geometry.gpu_va,
             fragment: fragment.gpu_va,
@@ -307,7 +343,7 @@ fn partition(
         jobs.push(space.check_shared(&second).map_err(io::Error::other)?);
     }
     Ok(Partition {
-        draws: packet.draws,
+        draws: std::mem::take(&mut packet.draws),
         fragments,
         vertex: vertex.ok_or(invalid("empty fragment schedule"))?,
         jobs,
@@ -453,6 +489,105 @@ impl Device {
             heap,
             cache,
         } = pool::acquire_tiled(self, plan, bands.jobs(), ordered.is_some())?;
+        let textures = ordered.unwrap_or_default();
+        if !strict_audit() {
+            let mut packet = plan.encode(
+                Addresses {
+                    geometry: geometry.gpu_va(),
+                    fragment: fragment.gpu_va(),
+                    code: code.gpu_va(),
+                    heap: heap.gpu_va(),
+                    target: dst.gpu_va(),
+                },
+                self.info().tiler_features,
+            )?;
+            let stride = plan.fragment_bytes();
+            let len = stride * bands.jobs() as usize;
+            if len as u64 > fragment.size() {
+                return Err(invalid("short partition storage"));
+            }
+            let mut fragments = Vec::new();
+            fragments.try_reserve_exact(len).map_err(io::Error::other)?;
+            let mut vt_bos: Vec<&Buffer> = vec![&geometry, &code, &heap];
+            unique_bos(&mut vt_bos);
+            let vt_maps: Vec<Mapping> = vt_bos.iter().map(|b| b.mapping()).collect();
+            let vertex = CheckedChain::from_mappings(self.id(), geometry.gpu_va(), false, &vt_maps)
+                .map_err(io::Error::other)?;
+            let mut fs_bos: Vec<&Buffer> =
+                Vec::with_capacity(5 + usize::from(depth.is_some()) + textures.len());
+            fs_bos.push(&geometry);
+            fs_bos.push(&fragment);
+            fs_bos.push(&code);
+            fs_bos.push(&heap);
+            fs_bos.push(dst);
+            if let Some(z) = depth {
+                fs_bos.push(z);
+            }
+            fs_bos.extend_from_slice(textures);
+            unique_bos(&mut fs_bos);
+            let fs_maps: Vec<Mapping> = fs_bos.iter().map(|b| b.mapping()).collect();
+            let mut jobs = Vec::with_capacity(bands.jobs() as usize);
+            for i in 0..bands.jobs() {
+                let offset = fragments.len();
+                let gpu = fragment
+                    .gpu_va()
+                    .checked_add(offset as u64)
+                    .ok_or(invalid("partition address overflow"))?;
+                fragments.extend_from_slice(&packet.fragment[..stride]);
+                let f = &mut fragments[offset..];
+                bands
+                    .bind_at(i, fragment.gpu_va(), gpu, f)
+                    .map_err(io::Error::other)?;
+                jobs.push(
+                    CheckedChain::from_mappings(self.id(), gpu, false, &fs_maps)
+                        .map_err(io::Error::other)?,
+                );
+            }
+            let sealed = Partition {
+                draws: std::mem::take(&mut packet.draws),
+                fragments,
+                vertex,
+                jobs,
+            };
+            let finish = sealed.issue(
+                || self.reserve_job(),
+                || {
+                    geometry.write(0, sealed.draws.as_flattened())?;
+                    fragment.write(0, &sealed.fragments)?;
+                    if !cache.code_hit() {
+                        plan.write_code(&code)?;
+                    }
+                    Ok(())
+                },
+                |proof, ticket, prior| match prior {
+                    None => self.submit_reserved(
+                        proof,
+                        &vt_bos,
+                        &[],
+                        Stage::VertexTiler,
+                        ImageUse::None,
+                        Some(ticket),
+                    ),
+                    Some(ready) => self.submit_reserved(
+                        proof,
+                        &fs_bos,
+                        &[ready],
+                        Stage::Fragment,
+                        ImageUse::Fragment {
+                            samples: SampleReads::default(),
+                            writer: None,
+                        },
+                        Some(ticket),
+                    ),
+                },
+            )?;
+            cache.publish(&geometry, &fragment, code, heap, &finish);
+            return Ok(super::super::Submitted {
+                geometry,
+                fragment,
+                finish,
+            });
+        }
         let sealed = partition(
             plan,
             bands,
@@ -469,7 +604,6 @@ impl Device {
         ];
         let fixed = &fixed[..5 + usize::from(depth.is_some())];
         let mut sampled = Vec::new();
-        let textures = ordered.unwrap_or_default();
         let vertex_end = 3 + textures.len();
         let pins = if textures.is_empty() {
             fixed
@@ -490,8 +624,8 @@ impl Device {
             || {
                 geometry.write(0, sealed.draws.as_flattened())?;
                 fragment.write(0, &sealed.fragments)?;
-                if !cache.hit() {
-                    code.write(0, &plan.code)?;
+                if !cache.code_hit() {
+                    plan.write_code(&code)?;
                 }
                 Ok(())
             },

@@ -518,6 +518,7 @@ fn parser(source: &str) -> Result<Parser<'_>> {
         nodes: reserve(budget).map_err(alloc)?,
         names: reserve(budget).map_err(alloc)?,
         lines: reserve(budget).map_err(alloc)?,
+        max_nodes: MAX_NODES,
     };
     p.version()?;
     Ok(p)

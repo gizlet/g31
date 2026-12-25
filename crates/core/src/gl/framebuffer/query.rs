@@ -45,8 +45,12 @@ fn bits(format: u32) -> Result<[u32; 6]> {
         0x8227 | 0x822b => [8, 8, 0, 0, 0, 0],
         0x1907 | RGB8 | SRGB8 => [8, 8, 8, 0, 0, 0],
         texture::R32I | texture::R32UI => [32, 0, 0, 0, 0, 0],
+        texture::RG16F => [16, 16, 0, 0, 0, 0],
+        texture::RGBA16F => [16, 16, 16, 16, 0, 0],
         RGBA | RGBA8 | SRGB8_ALPHA8 => [8, 8, 8, 8, 0, 0],
+        DEPTH16 => [0, 0, 0, 0, 16, 0],
         DEPTH24 => [0, 0, 0, 0, 24, 0],
+        STENCIL8 => [0, 0, 0, 0, 0, 8],
         D24S8 => [0, 0, 0, 0, 24, 8],
         _ => return Err(INVALID_OPERATION),
     })
@@ -81,23 +85,24 @@ impl Attached {
     }
 
     fn at(frame: &Frame, point: u32) -> Result<Option<Self>> {
+        let from_att = |att: &Attachment| match att {
+            Attachment::Buffer(b) => Self::buffer(b),
+            Attachment::Texture(t, level) => Self {
+                kind: TEXTURE,
+                name: texture::name(t),
+                format: texture::info(t, *level).map_or(0, |(_, format)| format),
+                level: *level as u32,
+            },
+        };
         Ok(match point {
             COLOR0..=COLOR7 => frame.colors[(point - COLOR0) as usize]
                 .as_ref()
-                .map(|color| match color {
-                    Attachment::Buffer(b) => Self::buffer(b),
-                    Attachment::Texture(t, level) => Self {
-                        kind: TEXTURE,
-                        name: texture::name(t),
-                        format: texture::info(t, *level).map_or(0, |(_, format)| format),
-                        level: *level as u32,
-                    },
-                }),
-            DEPTH => frame.depth.as_ref().map(Self::buffer),
-            STENCIL => frame.stencil.as_ref().map(Self::buffer),
+                .map(from_att),
+            DEPTH => frame.depth.as_ref().map(from_att),
+            STENCIL => frame.stencil.as_ref().map(from_att),
             DEPTH_STENCIL => match (&frame.depth, &frame.stencil) {
                 (None, None) => None,
-                (Some(d), Some(s)) if Arc::ptr_eq(d, s) => Some(Self::buffer(d)),
+                (Some(d), Some(s)) if d.same_image(s) => Some(from_att(d)),
                 _ => return Err(INVALID_OPERATION),
             },
             COLOR8..=COLOR31 => return Err(INVALID_OPERATION),
@@ -139,6 +144,7 @@ fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
         RED_SIZE..=STENCIL_SIZE => bits(image.format)?[(pname - RED_SIZE) as usize],
         COMPONENT_TYPE if image.format == texture::R32I => 0x1404,
         COMPONENT_TYPE if image.format == texture::R32UI => 0x1405,
+        COMPONENT_TYPE if matches!(image.format, texture::RG16F | texture::RGBA16F) => 0x1406,
         COMPONENT_TYPE if point == DEPTH_STENCIL => return Err(INVALID_OPERATION),
         COMPONENT_TYPE => {
             if image.format == 0 {

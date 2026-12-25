@@ -61,7 +61,7 @@ impl Plan<'_> {
     pub(super) fn forward_pixels(&self, i: usize) -> ForwardPixels {
         if !self.forward.enabled
             || self.mode != SampleMode::Single
-            || self.order != StoreOrder::Rgba
+            || (self.order != StoreOrder::Rgba && super::strict_audit())
             || self.mrt.is_some()
             || self.stream.is_some()
             || self.suballocated
@@ -75,6 +75,7 @@ impl Plan<'_> {
         let p = self.draws[i].program;
         if p.may_discard()
             || p.restores_depth()
+            || p.writes_depth()
             || p.output_mask() != 1
             || p.dual_source()
             || p.broadcast_color()

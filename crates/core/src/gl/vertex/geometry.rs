@@ -198,6 +198,7 @@ pub(super) fn prepare<'a>(
         .map_err(|_| OUT_OF_MEMORY)?;
     let packet = Packet {
         indexed: None,
+        general_mesh: None,
         extra: None,
         occlusion: c.inputs.queries.occlusion(),
         generated: Some(Box::new(Generated {

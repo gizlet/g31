@@ -1,0 +1,5515 @@
+//! General 28-register Bifrost v7 emitter and linker for `Profile::General`.
+//!
+//! Supports 1..=4 vertex attributes of arbitrary width, 0..=3 smooth/flat
+//! varyings (with subset varying matching between VS and FS), 0..=4 `sampler2D`
+//! uniforms with up to 8 texture lookups, uniform arrays (`LOAD.i128` +
+//! `ClampIndex`), uniform push overflow (`LOAD.i32`), `FCompare`, `FSelect`,
+//! `FloatToInt`, and direct encoding through `general::encode`.
+use super::*;
+use crate::Type;
+use crate::glsl::graphics::{
+    ATTRIBUTE_BASE, SamplerKind,
+    general::{
+        GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE,
+        GENERAL_LOOKUP_END, GENERAL_LOOP_OUT_BASE, GENERAL_UBO_TAG, GENERAL_VARYING_BASE,
+        GENERAL_VERTEX_ID, GeneralUniform, MAX_GENERAL_FS_VARYINGS, MAX_GENERAL_LOOKUPS,
+        MAX_GENERAL_LOOPS, MAX_LOOP_LANES,
+    },
+    lookups,
+};
+use g31_bifrost::isa::schedule::general as sched;
+
+/// 28 work registers (`r0..r15`, `r48..r59`); `r60` is reserved for `ATEST`.
+const POOL: [u8; 28] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
+    58, 59,
+];
+
+/// 60 work registers (`r0..r59`) for Bifrost v7 64-register-per-thread fallback.
+const POOL_60: [u8; 60] = [
+    0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25,
+    26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+    50, 51, 52, 53, 54, 55, 56, 57, 58, 59,
+];
+
+/// Valid `dst_base` starting registers for 4-register async loads (`AttributeInto`,
+/// `InterpolateInto`, `Sample2DInto`, `LoadUniform { quad: true }`).
+const QUAD_BASES: [u8; 22] = [
+    48, 52, 56, 0, 4, 8, 12, 49, 50, 51, 53, 54, 55, 1, 2, 3, 5, 6, 7, 9, 10, 11,
+];
+
+/// Valid `dst_base` starting registers for 4-register async loads in 64-register mode
+/// (15 4-aligned bases first, preferring high registers to keep `r0..r15` open).
+const QUAD_BASES_60: [u8; 57] = [
+    48, 52, 56, 44, 40, 36, 32, 28, 24, 20, 16, 0, 4, 8, 12, 49, 50, 51, 53, 54, 55, 45, 46, 47,
+    41, 42, 43, 37, 38, 39, 33, 34, 35, 29, 30, 31, 25, 26, 27, 21, 22, 23, 17, 18, 19, 13, 14, 15,
+    1, 2, 3, 5, 6, 7, 9, 10, 11,
+];
+
+const TEMP_SENTINEL: usize = usize::MAX;
+
+/// Match `idx = (raw * stride) + row_off` where `stride` is `2..=4` and
+/// `row_off < stride`, returning `(raw, scaled, cast_inner, mul_node, stride, row_off, is_add)`.
+#[allow(clippy::type_complexity)]
+fn decompose_strided_vec4_index(
+    nodes: &[Expr],
+    idx: usize,
+) -> Option<(usize, usize, Option<usize>, usize, u16, usize, bool)> {
+    let (scaled, row_off, is_add) = match nodes[idx] {
+        Expr::IAdd(a, b) | Expr::SAdd(a, b) => match (nodes[a], nodes[b]) {
+            (_, Expr::Literal(_, k)) if k < 4 => (a, k as usize, true),
+            (Expr::Literal(_, k), _) if k < 4 => (b, k as usize, true),
+            _ => (idx, 0, false),
+        },
+        _ => (idx, 0, false),
+    };
+    let (cast_inner, mul_node) = match nodes[scaled] {
+        Expr::ToSigned(inner) | Expr::ToUnsigned(inner) => (Some(inner), inner),
+        _ => (None, scaled),
+    };
+    let (raw, stride) = match nodes[mul_node] {
+        Expr::IMul(a, b) | Expr::SMul(a, b) => match (nodes[a], nodes[b]) {
+            (_, Expr::Literal(_, m)) if (2..=4).contains(&m) => (a, m as u16),
+            (Expr::Literal(_, m), _) if (2..=4).contains(&m) => (b, m as u16),
+            _ => return None,
+        },
+        Expr::Bitwise(g31_bifrost::isa::Bitwise::Shl, a, b) => match nodes[b] {
+            Expr::Literal(_, s) if (1..=2).contains(&s) => (a, 1u16 << s),
+            _ => return None,
+        },
+        Expr::IAdd(a, b) | Expr::SAdd(a, b) if a == b => (a, 2u16),
+        _ => return None,
+    };
+    if row_off >= usize::from(stride) {
+        return None;
+    }
+    Some((raw, scaled, cast_inner, mul_node, stride, row_off, is_add))
+}
+
+/// Resolve a static-offset `Expr::UniformLoad` (no dynamic index, or a constant
+/// literal array index) to its linked uniform buffer word offset.
+fn static_uniform_linked_word(
+    shader: &Shader<'_>,
+    uniform_linked_word: &[u16],
+    ubo_linked_word: &[u16],
+    expr: Expr,
+) -> Option<u16> {
+    let Expr::UniformLoad {
+        base_word,
+        dynamic_index,
+        stride_words,
+        lane,
+        array_len,
+    } = expr
+    else {
+        return None;
+    };
+    let static_elem_off: u32 = match dynamic_index {
+        None => 0,
+        Some(idx_node) => match shader.nodes[idx_node] {
+            Expr::Literal(_, k) => {
+                let elem = if k >= u32::from(array_len) { 0 } else { k };
+                elem * u32::from(stride_words)
+            }
+            _ => return None,
+        },
+    };
+    let base = if base_word >= GENERAL_UBO_TAG {
+        *ubo_linked_word.get(usize::from(base_word - GENERAL_UBO_TAG))?
+    } else {
+        *uniform_linked_word.get(usize::from(base_word))?
+    };
+    u16::try_from(u32::from(base) + static_elem_off + u32::from(lane)).ok()
+}
+
+struct GenEmitter<'a> {
+    shader: &'a Shader<'a>,
+    ops: Vec<Op>,
+    slots: Vec<Push>,
+    /// Stage-local `Expr::Input(_, 4..58)` push slot -> index in `self.slots`.
+    push_map: [u8; 56],
+    /// Sorted `(linked_word, push_slot)` for static `UniformLoad` words promoted into FAU push.
+    promoted_push: Vec<(u16, u8)>,
+    /// Stage-local `general_uniforms` index -> linked `Program` word offset.
+    uniform_linked_word: Vec<u16>,
+    /// Stage-local `general_ubo_members` index -> linked `Program` word offset.
+    ubo_linked_word: Vec<u16>,
+    /// Stage-local `general_uniforms` index -> whether read from uniform buffer.
+    ubuf_slots: Option<(u8, u8)>, // (lo_slot, hi_slot)
+    /// For VS: declared attr index -> hardware attr index (0..8).
+    attr_hw_slot: Vec<Option<u8>>,
+    /// For FS: declared varying index -> (hardware varying slot 0..3, lane offset 0..4).
+    var_loc: Vec<Option<(u8, u8)>>,
+    /// For FS: whether hardware varying slot `s` is flat-interpolated.
+    var_slot_flat: [bool; 3],
+    /// For FS: lookup index -> compacted sampler unit (0..4).
+    lookup_unit: Vec<Option<u8>>,
+    live_nodes: Vec<bool>,
+    rem_uses: Vec<u32>,
+    node_reg: Vec<Option<u8>>,
+    owner: [Option<usize>; 64],
+    reserved_mask: u64,
+    /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
+    frag_coord_y_slot: Option<u8>,
+    attr_done: [bool; 8],
+    var_done: [bool; 3],
+    lookup_done: [bool; MAX_GENERAL_LOOKUPS],
+    /// Dead-lane register bits for in-flight texture lookups (cleared when any
+    /// live lane of lookup `k` is materialized, avoiding WAW scoreboard stalls).
+    pending_tex_dead: [u64; MAX_GENERAL_LOOKUPS],
+    loop_done: [bool; MAX_GENERAL_LOOPS],
+    next_label: u16,
+    in_loop: bool,
+    point_coord_loaded: bool,
+    tex_skip_mask: u32,
+    quad_hint: Option<u8>,
+    wide_regs: bool,
+    r03_lits: [Option<u32>; 4],
+    mrt_reused_lit: bool,
+}
+
+#[derive(Clone, Debug)]
+struct PackedVarying {
+    interpolation: Interpolation,
+    lanes: Vec<usize>,
+}
+
+impl<'a> GenEmitter<'a> {
+    #[inline]
+    fn pool(&self) -> &'static [u8] {
+        if self.wide_regs { &POOL_60 } else { &POOL }
+    }
+
+    #[inline]
+    fn quad_bases(&self) -> &'static [u8] {
+        if self.wide_regs {
+            &QUAD_BASES_60
+        } else {
+            &QUAD_BASES
+        }
+    }
+
+    #[inline]
+    fn aligned_quad_count(&self) -> usize {
+        if self.wide_regs { 15 } else { 7 }
+    }
+
+    #[inline]
+    fn pending_dead_mask(&self) -> u64 {
+        let mut m = 0u64;
+        for &bits in &self.pending_tex_dead {
+            m |= bits;
+        }
+        m
+    }
+
+    fn emit(&mut self, op: Op) -> Result<()> {
+        if self.ops.len() >= 16384 {
+            return Err(error(1, "general shader instruction limit"));
+        }
+        match op {
+            Op::Literal { dst, bits } if dst < 4 => {
+                self.r03_lits[usize::from(dst)] = Some(bits);
+            }
+            Op::Blend | Op::BlendTarget(_) | Op::BlendTargetF16(_) => {
+                if !self.shader.fixed_function_mrt {
+                    self.r03_lits = [None; 4];
+                }
+            }
+            Op::AlphaTest
+            | Op::AlphaTestF16 { .. }
+            | Op::EmitDepth(_)
+            | Op::EmitDepthOnly
+            | Op::EmitDepthStencil
+            | Op::Discard(..)
+            | Op::DiscardNegative(_)
+            | Op::VaryingAddress(_)
+            | Op::StoreVarying
+            | Op::StoreVaryingN(_)
+            | Op::StoreIdvsPosition => {}
+            Op::Literal { dst, .. }
+            | Op::Move { dst, .. }
+            | Op::Push { dst, .. }
+            | Op::SignedPush { dst, .. }
+            | Op::SelectWord { dst, .. }
+            | Op::Arithmetic { dst, .. }
+            | Op::ArithmeticPush { dst, .. }
+            | Op::ArithmeticLiteral { dst, .. }
+            | Op::FmaLiterals { dst, .. }
+            | Op::NegativeProduct { dst, .. }
+            | Op::FmaPair { dst, .. }
+            | Op::FMulV2F16Push { dst, .. }
+            | Op::FAddV2F16 { dst, .. }
+            | Op::FmaV2F16Literals { dst, .. } => {
+                if dst < 4 {
+                    self.r03_lits[usize::from(dst)] = None;
+                }
+            }
+            Op::AttributeInto { dst_base, .. }
+            | Op::InterpolateInto { dst_base, .. }
+            | Op::Sample2DInto { dst_base, .. }
+            | Op::Texc { dst_base, .. } => {
+                for k in 0..4u8 {
+                    let r = dst_base.saturating_add(k);
+                    if r < 4 {
+                        self.r03_lits[usize::from(r)] = None;
+                    }
+                }
+            }
+            Op::LoadUniform { quad, dst_base, .. } => {
+                let cnt = if quad { 4u8 } else { 1u8 };
+                for k in 0..cnt {
+                    let r = dst_base.saturating_add(k);
+                    if r < 4 {
+                        self.r03_lits[usize::from(r)] = None;
+                    }
+                }
+            }
+            Op::Sample2DF16 { dst_pair, .. } => {
+                for k in 0..2u8 {
+                    let r = dst_pair.saturating_add(k);
+                    if r < 4 {
+                        self.r03_lits[usize::from(r)] = None;
+                    }
+                }
+            }
+            _ => {
+                self.r03_lits = [None; 4];
+            }
+        }
+        self.ops.push(op);
+        Ok(())
+    }
+
+    fn alloc_label(&mut self) -> u16 {
+        let id = self.next_label;
+        self.next_label = self.next_label.wrapping_add(1);
+        id
+    }
+
+    fn move_nodes_to_regs(&mut self, nodes: &[usize], dst_regs: &[u8], line: usize) -> Result<()> {
+        self.move_nodes_to_regs_opts(nodes, dst_regs, false, line)
+    }
+
+    fn move_nodes_to_regs_opts(
+        &mut self,
+        nodes: &[usize],
+        dst_regs: &[u8],
+        reuse_r03_lits: bool,
+        line: usize,
+    ) -> Result<()> {
+        #[derive(Clone, Copy)]
+        enum SrcVal {
+            Reg(u8),
+            Lit(u32),
+            Push(u8),
+        }
+        let mut vals = Vec::with_capacity(nodes.len());
+        for &n in nodes {
+            let v = match self.shader.nodes[n] {
+                Expr::Literal(_, bits) => SrcVal::Lit(bits),
+                Expr::Input(_, slot @ 4..=59) => SrcVal::Push(self.push_map[usize::from(slot - 4)]),
+                _ => {
+                    let r = self.node_reg[n]
+                        .ok_or(error(line, "branch/loop value missing register"))?;
+                    SrcVal::Reg(r)
+                }
+            };
+            vals.push(v);
+        }
+        let mut reg_moves: Vec<(u8, u8)> = Vec::new();
+        for (&dst, &v) in dst_regs.iter().zip(&vals) {
+            if let SrcVal::Reg(src) = v
+                && src != dst
+            {
+                reg_moves.push((dst, src));
+            }
+        }
+        while !reg_moves.is_empty() {
+            if let Some(pos) = reg_moves
+                .iter()
+                .position(|&(d, _)| !reg_moves.iter().any(|&(_, s)| s == d))
+            {
+                let (dst, src) = reg_moves.swap_remove(pos);
+                self.emit(Op::Move { dst, src })?;
+            } else {
+                let mut busy = 0u64;
+                for &(d, s) in &reg_moves {
+                    busy |= (1u64 << d) | (1u64 << s);
+                }
+                let tmp = self.alloc_temp(busy, line)?;
+                let (_, src) = reg_moves[0];
+                self.emit(Op::Move { dst: tmp, src })?;
+                for &mut (_, ref mut s) in &mut reg_moves {
+                    if *s == src {
+                        *s = tmp;
+                    }
+                }
+                self.free_temp(tmp);
+            }
+        }
+        for (&dst, &v) in dst_regs.iter().zip(&vals) {
+            match v {
+                SrcVal::Lit(bits) => {
+                    if reuse_r03_lits && dst < 4 && self.r03_lits[usize::from(dst)] == Some(bits) {
+                        self.mrt_reused_lit = true;
+                    } else {
+                        self.emit(Op::Literal { dst, bits })?;
+                    }
+                }
+                SrcVal::Push(word) => self.emit(Op::Push { dst, word })?,
+                SrcVal::Reg(_) => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_loop(&mut self, lid: usize) -> Result<()> {
+        self.loop_done[lid] = true;
+        let lp = &self.shader.general_loops[lid];
+        let line = lp.line;
+        let n = self.shader.nodes.len();
+
+        // Keep only loop-carried phis that are marked live by `mark_general_live_roots`
+        // (dead temporary phis would waste registers, back-edge moves, and block
+        // loop-internal `FSelect` short-circuiting).
+        let live_idx: Vec<usize> = (0..lp.phis.len())
+            .filter(|&j| self.live_nodes[lp.phis[j]])
+            .collect();
+        let live_init: Vec<usize> = live_idx.iter().map(|&j| lp.init[j]).collect();
+        let live_phis: Vec<usize> = live_idx.iter().map(|&j| lp.phis[j]).collect();
+        let live_next: Vec<usize> = live_idx.iter().map(|&j| lp.next[j]).collect();
+        let live_outs: Vec<usize> = live_idx.iter().map(|&j| lp.outs[j]).collect();
+
+        // Mark every SSA node that transitively depends on `live_phis` (`in_loop`).
+        let mut in_loop = vec![false; n];
+        for &p in &live_phis {
+            in_loop[p] = true;
+        }
+        for i in 0..n {
+            if !in_loop[i] && self.shader.nodes[i].sources().any(|s| in_loop[s]) {
+                in_loop[i] = true;
+            }
+        }
+
+        // Collect all loop-body roots and hoist every loop-invariant operand before `L_head`.
+        let mut body_roots = Vec::with_capacity(live_next.len() + 2);
+        body_roots.push(lp.cond);
+        body_roots.extend_from_slice(&live_next);
+        if let Some(b) = lp.broken {
+            body_roots.push(b);
+        }
+        let mut body_need = vec![false; n];
+        for &r in &body_roots {
+            if r < n {
+                body_need[r] = true;
+            }
+        }
+        for i in (0..n).rev() {
+            if body_need[i] && in_loop[i] {
+                for s in self.shader.nodes[i].sources() {
+                    body_need[s] = true;
+                }
+            }
+        }
+        let mut pre_targets: Vec<usize> = live_init.clone();
+        let mut inv_uses = vec![0u32; n];
+        for &r in &body_roots {
+            if r < n && !in_loop[r] {
+                pre_targets.push(r);
+                inv_uses[r] += 1;
+            }
+        }
+        for i in 0..n {
+            if body_need[i] && in_loop[i] {
+                for s in self.shader.nodes[i].sources() {
+                    if !in_loop[s] {
+                        pre_targets.push(s);
+                        inv_uses[s] += 1;
+                    }
+                }
+            }
+        }
+        self.eval_phase(&pre_targets)?;
+
+        // Allocate dedicated loop-carried registers and initialize them from `live_init`.
+        let m = live_phis.len();
+        let mut loop_regs = Vec::with_capacity(m);
+        let mut loop_regs_mask = 0u64;
+        for _ in 0..m {
+            let r = self.alloc_temp(loop_regs_mask, line)?;
+            loop_regs.push(r);
+            loop_regs_mask |= 1u64 << r;
+        }
+        self.move_nodes_to_regs(&live_init, &loop_regs, line)?;
+        for &init_n in &live_init {
+            if !self.is_remat(self.shader.nodes[init_n]) {
+                self.dec_use(init_n);
+            }
+        }
+
+        // Pin all currently live pre-loop registers + `loop_regs` across the loop body
+        // so loop invariants stay intact across every iteration.
+        let mut inv_live_mask = loop_regs_mask;
+        for &r in self.pool() {
+            if let Some(u) = self.owner[usize::from(r)]
+                && u != TEMP_SENTINEL
+            {
+                inv_live_mask |= 1u64 << r;
+            }
+        }
+        let saved_reserved = self.reserved_mask;
+        let saved_owner = self.owner;
+        let saved_node_reg = self.node_reg.clone();
+        let saved_rem_uses = self.rem_uses.clone();
+
+        self.reserved_mask |= inv_live_mask;
+        for &r in self.pool() {
+            if let Some(u) = self.owner[usize::from(r)]
+                && u != TEMP_SENTINEL
+            {
+                self.rem_uses[u] = u32::MAX / 2;
+            }
+        }
+        for (j, &phi_n) in live_phis.iter().enumerate() {
+            let r = loop_regs[j];
+            self.owner[usize::from(r)] = Some(phi_n);
+            self.node_reg[phi_n] = Some(r);
+            self.rem_uses[phi_n] = u32::MAX / 2;
+        }
+
+        let l_body = self.alloc_label();
+        let l_check = self.alloc_label();
+        let l_exit = self.alloc_label();
+        // Loop rotation: jump once to the condition check at the bottom so each
+        // loop iteration ends with a single conditional back-edge `BRANCHZ.ne`
+        // (eliminating the per-iteration unconditional `JUMP`).
+        self.emit(Op::Jump { target: l_check })?;
+        self.emit(Op::Label(l_body))?;
+        let prev_in_loop = self.in_loop;
+        self.in_loop = true;
+
+        // Evaluate early-break exit before the loop body when safe so `broken`
+        // short-circuits immediately without executing the rest of the iteration
+        // (and leaves any shared induction expressions live in registers).
+        if lp.early_break
+            && let Some(b) = lp.broken
+        {
+            self.eval_phase(&[b])?;
+            let (rb, tb) = self.materialize(b, 0)?;
+            self.emit(Op::BranchIfZero {
+                cond: rb,
+                invert: true,
+                target: l_exit,
+            })?;
+            if tb {
+                self.free_temp(rb);
+            } else if !self.is_remat(self.shader.nodes[b]) {
+                self.dec_use(b);
+            }
+        }
+
+        // Evaluate `live_next` + optional `lp.broken` inside the loop body.
+        let mut iter_targets = live_next.clone();
+        if !lp.early_break
+            && let Some(b) = lp.broken
+        {
+            iter_targets.push(b);
+        }
+        self.eval_phase(&iter_targets)?;
+
+        let brk_reg = if !lp.early_break
+            && let Some(b) = lp.broken
+        {
+            let (rb, tb) = self.materialize(b, loop_regs_mask)?;
+            if (loop_regs_mask & (1u64 << rb)) != 0 {
+                let t = self.alloc_temp(loop_regs_mask, line)?;
+                self.emit(Op::Move { dst: t, src: rb })?;
+                if tb {
+                    self.free_temp(rb);
+                }
+                Some((t, true))
+            } else {
+                Some((rb, tb))
+            }
+        } else {
+            None
+        };
+
+        self.move_nodes_to_regs(&live_next, &loop_regs, line)?;
+
+        if let Some((rb, tb)) = brk_reg {
+            self.emit(Op::BranchIfZero {
+                cond: rb,
+                invert: true,
+                target: l_exit,
+            })?;
+            if tb {
+                self.free_temp(rb);
+            }
+        }
+
+        // Reset temporary `in_loop` register state before `L_check` (which is also
+        // entered directly from the pre-loop `Jump { target: l_check }`).
+        self.owner = saved_owner;
+        self.node_reg = saved_node_reg.clone();
+        self.rem_uses = saved_rem_uses.clone();
+        for &r in self.pool() {
+            if let Some(u) = self.owner[usize::from(r)]
+                && u != TEMP_SENTINEL
+            {
+                self.rem_uses[u] = u32::MAX / 2;
+            }
+        }
+        for (j, &phi_n) in live_phis.iter().enumerate() {
+            let r = loop_regs[j];
+            self.owner[usize::from(r)] = Some(phi_n);
+            self.node_reg[phi_n] = Some(r);
+            self.rem_uses[phi_n] = u32::MAX / 2;
+        }
+
+        self.emit(Op::Label(l_check))?;
+        self.eval_phase(&[lp.cond])?;
+        let (rc, tc) = self.materialize(lp.cond, 0)?;
+        self.emit(Op::BranchIfZero {
+            cond: rc,
+            invert: true,
+            target: l_body,
+        })?;
+        if tc {
+            self.free_temp(rc);
+        } else if !self.is_remat(self.shader.nodes[lp.cond]) {
+            self.dec_use(lp.cond);
+        }
+        self.emit(Op::Label(l_exit))?;
+        self.in_loop = prev_in_loop;
+
+        // Restore pre-loop allocator state, retire loop-only invariants, and bind `lp.outs`.
+        self.reserved_mask = saved_reserved;
+        self.owner = saved_owner;
+        self.node_reg = saved_node_reg;
+        self.rem_uses = saved_rem_uses;
+        for &r in &loop_regs {
+            self.free_temp(r);
+        }
+        for (u, &cnt) in inv_uses.iter().enumerate() {
+            if cnt > 0 && !self.is_remat(self.shader.nodes[u]) {
+                for _ in 0..cnt {
+                    self.dec_use(u);
+                }
+            }
+        }
+        for (j, &out_n) in live_outs.iter().enumerate() {
+            if self.rem_uses[out_n] > 0 {
+                self.bind_node(out_n, loop_regs[j]);
+            }
+        }
+        Ok(())
+    }
+
+    fn compute_node_lookups(&self, need: &[bool]) -> Vec<u32> {
+        let n = self.shader.nodes.len();
+        let mut lks = vec![0u32; n];
+        for (i, &e) in self.shader.nodes.iter().enumerate() {
+            if !need[i] || self.node_reg[i].is_some() {
+                continue;
+            }
+            if let Expr::Input(_, slot) = e
+                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+            {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                if k < self.shader.lookups.len() && !self.lookup_done[k] {
+                    lks[i] = 1u32 << k;
+                }
+            } else {
+                let mut m = 0u32;
+                for s in e.sources() {
+                    m |= lks[s];
+                }
+                lks[i] = m;
+            }
+        }
+        lks
+    }
+
+    fn emit_branch_target(
+        &mut self,
+        vals: &[usize],
+        dst_regs: &[u8],
+        live_after_mask: u64,
+        l_join: u16,
+        force_split: bool,
+        line: usize,
+    ) -> Result<()> {
+        let mut shared_cond: Option<usize> = None;
+        let mut can_split = true;
+        for &v in vals {
+            if let Expr::FSelect { cond, .. } = self.shader.nodes[v] {
+                if let Some(prev) = shared_cond {
+                    if prev != cond {
+                        can_split = false;
+                        break;
+                    }
+                } else {
+                    shared_cond = Some(cond);
+                }
+            }
+        }
+        if can_split && let Some(cond) = shared_cond {
+            let n = self.shader.nodes.len();
+            let mut sub_need = vec![false; n];
+            for &v in vals {
+                if self.node_reg[v].is_none() {
+                    sub_need[v] = true;
+                }
+            }
+            for i in (0..n).rev() {
+                if sub_need[i] && self.node_reg[i].is_none() {
+                    for s in self.shader.nodes[i].sources() {
+                        if self.node_reg[s].is_none() {
+                            sub_need[s] = true;
+                        }
+                    }
+                }
+            }
+            let lks = self.compute_node_lookups(&sub_need);
+            if lks[cond] == 0 {
+                let mut yes_vals = Vec::with_capacity(vals.len());
+                let mut no_vals = Vec::with_capacity(vals.len());
+                let mut y_lks = 0u32;
+                let mut n_lks = 0u32;
+                for &v in vals {
+                    if let Expr::FSelect { cond: c, yes, no } = self.shader.nodes[v]
+                        && c == cond
+                    {
+                        yes_vals.push(yes);
+                        no_vals.push(no);
+                        y_lks |= lks[yes];
+                        n_lks |= lks[no];
+                    } else {
+                        yes_vals.push(v);
+                        no_vals.push(v);
+                    }
+                }
+                if force_split || (y_lks ^ n_lks) != 0 {
+                    self.eval_phase(&[cond])?;
+                    let (rc, tc) = self.materialize(cond, live_after_mask)?;
+                    let l_else = self.alloc_label();
+                    self.emit(Op::BranchIfZero {
+                        cond: rc,
+                        invert: false,
+                        target: l_else,
+                    })?;
+                    if tc {
+                        self.free_temp(rc);
+                    } else if !self.is_remat(self.shader.nodes[cond]) {
+                        self.dec_use(cond);
+                    }
+
+                    let snap_node_reg = self.node_reg.clone();
+                    let snap_owner = self.owner;
+                    let snap_rem_uses = self.rem_uses.clone();
+                    let snap_lookup_done = self.lookup_done;
+                    let snap_var_done = self.var_done;
+                    let snap_point_coord = self.point_coord_loaded;
+                    let snap_reserved = self.reserved_mask;
+
+                    self.reserved_mask |= live_after_mask;
+                    self.emit_branch_target(
+                        &yes_vals,
+                        dst_regs,
+                        live_after_mask,
+                        l_join,
+                        false,
+                        line,
+                    )?;
+                    self.emit(Op::Jump { target: l_join })?;
+
+                    self.node_reg = snap_node_reg;
+                    self.owner = snap_owner;
+                    self.rem_uses = snap_rem_uses;
+                    self.lookup_done = snap_lookup_done;
+                    self.var_done = snap_var_done;
+                    self.point_coord_loaded = snap_point_coord;
+                    self.reserved_mask = snap_reserved | live_after_mask;
+                    self.emit(Op::Label(l_else))?;
+                    self.emit_branch_target(
+                        &no_vals,
+                        dst_regs,
+                        live_after_mask,
+                        l_join,
+                        false,
+                        line,
+                    )?;
+                    return Ok(());
+                }
+            }
+        }
+
+        if let Some(&base) = dst_regs.first()
+            && self.quad_bases().contains(&base)
+            && !vals.is_empty()
+            && vals.len() <= 4
+            && vals.len() == dst_regs.len()
+            && dst_regs
+                .iter()
+                .enumerate()
+                .all(|(k, &r)| usize::from(r) == usize::from(base) + k)
+            && ((0xfu64 << base) & (self.reserved_mask | self.pending_dead_mask())) == 0
+            && (0..4).all(|j| self.owner[usize::from(base + j)] != Some(TEMP_SENTINEL))
+            && let Expr::Input(_, first_slot) = self.shader.nodes[vals[0]]
+            && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&first_slot)
+            && (first_slot - GENERAL_LOOKUP_BASE).is_multiple_of(4)
+        {
+            let k = usize::from(first_slot - GENERAL_LOOKUP_BASE) / 4;
+            if k < self.shader.lookups.len()
+                && !self.lookup_done[k]
+                && matches!(self.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
+                && vals.iter().enumerate().all(|(pos, &v)| {
+                    matches!(self.shader.nodes[v], Expr::Input(_, s) if s == first_slot + pos as u8)
+                })
+                && let Some(unit) = self.lookup_unit[k]
+                && let (Some(ru), Some(rv)) = (
+                    self.node_reg[self.shader.lookups[k].uv[0]],
+                    self.node_reg[self.shader.lookups[k].uv[1]],
+                )
+            {
+                // Leaf branch directly yields lanes 0..vals.len() of a single `Sample2D`
+                // into a quad that is dead past the merge; `TEXS.2D` reads `uv`
+                // synchronously before writing `dst_base`, eliminating branch-end moves.
+                self.lookup_done[k] = true;
+                self.emit(Op::Sample2DInto {
+                    unit,
+                    dst_base: base,
+                    uv: [ru, rv],
+                    skip: (self.tex_skip_mask & (1u32 << k)) != 0,
+                })?;
+                for j in 0..4u8 {
+                    let r = usize::from(base + j);
+                    if let Some(old) = self.owner[r].take()
+                        && old != TEMP_SENTINEL
+                    {
+                        self.node_reg[old] = None;
+                    }
+                }
+                return Ok(());
+            }
+        }
+
+        let prev_hint = self.quad_hint;
+        if let Some(&base) = dst_regs.first()
+            && self.quad_bases().contains(&base)
+            && dst_regs
+                .iter()
+                .enumerate()
+                .all(|(k, &r)| usize::from(r) == usize::from(base) + k)
+        {
+            self.quad_hint = Some(base);
+        }
+        let res = self.eval_phase(vals);
+        self.quad_hint = prev_hint;
+        res?;
+        self.move_nodes_to_regs(vals, dst_regs, line)?;
+        Ok(())
+    }
+
+    fn try_emit_branching_selects(&mut self, targets: &[usize], need: &[bool]) -> Result<bool> {
+        let n = self.shader.nodes.len();
+        let lks = self.compute_node_lookups(need);
+
+        // Prefer the texture-guarding `FSelect` that skips the most exclusive
+        // lookups while sharing the fewest lookups between its two arms (so
+        // inner conditional sample blocks like `warp`/`aberr` split before an
+        // outer optional sample like `paper` hoists all of them unconditionally).
+        let mut pivot: Option<(usize, usize, bool)> = None;
+        let mut best_score: Option<(u32, u32, usize)> = None;
+        let mut seen_conds: Vec<usize> = Vec::new();
+        for i in (0..n).rev() {
+            if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                continue;
+            }
+            if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i]
+                && lks[cond] == 0
+                && (lks[yes] ^ lks[no]) != 0
+                && !seen_conds.contains(&cond)
+            {
+                seen_conds.push(cond);
+                let mut g_cnt = 0usize;
+                let mut gy = 0u32;
+                let mut gn = 0u32;
+                for j in 0..n {
+                    if need[j]
+                        && self.node_reg[j].is_none()
+                        && self.rem_uses[j] > 0
+                        && let Expr::FSelect {
+                            cond: c,
+                            yes: y,
+                            no: nn,
+                        } = self.shader.nodes[j]
+                        && c == cond
+                        && (lks[y] ^ lks[nn]) != 0
+                    {
+                        g_cnt += 1;
+                        gy |= lks[y];
+                        gn |= lks[nn];
+                    }
+                }
+                let excl_cnt = (gy ^ gn).count_ones();
+                if g_cnt == 0 || g_cnt > 4 || excl_cnt == 0 {
+                    continue;
+                }
+                let shared_cnt = (gy & gn).count_ones();
+                // Maximize excl_cnt, minimize shared_cnt, break ties by highest i.
+                let score = (excl_cnt, u32::MAX - shared_cnt, i);
+                if best_score.is_none_or(|b| score > b) {
+                    best_score = Some(score);
+                    pivot = Some((i, cond, true));
+                }
+            }
+        }
+        // In fragment shaders (outside loops), lower a uniform-condition `FSelect`
+        // that guards a dynamic `UniformLoad` (with a cheap <= 2-op alternate arm)
+        // so uniform early-outs skip index arithmetic and `LOAD.i128` memory reads.
+        if pivot.is_none() && self.shader.stage == Stage::Fragment && !self.in_loop {
+            let mut is_uniform = vec![false; n];
+            let mut has_dyn_uload = vec![false; n];
+            for (k, &ek) in self.shader.nodes.iter().enumerate() {
+                has_dyn_uload[k] = matches!(
+                    ek,
+                    Expr::UniformLoad {
+                        dynamic_index: Some(_),
+                        ..
+                    }
+                ) || ek.sources().any(|s| has_dyn_uload[s]);
+                is_uniform[k] = match ek {
+                    Expr::Literal(..) => true,
+                    Expr::Input(_, slot) => (4..=59).contains(&slot),
+                    Expr::UniformLoad { dynamic_index, .. } => {
+                        dynamic_index.is_none_or(|d| is_uniform[d])
+                    }
+                    Expr::GlobalInvocationX | Expr::LaneId | Expr::ClperOld(..) => false,
+                    _ => ek.sources().all(|s| is_uniform[s]),
+                };
+            }
+            for i in (0..n).rev() {
+                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    continue;
+                }
+                if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i]
+                    && lks[cond] == 0
+                    && is_uniform[cond]
+                    && (has_dyn_uload[yes] ^ has_dyn_uload[no])
+                {
+                    let cheap = if has_dyn_uload[yes] { no } else { yes };
+                    let mut rc = vec![false; n];
+                    rc[cheap] = true;
+                    let mut cnt = 0usize;
+                    for k in (0..n).rev() {
+                        if rc[k] && self.node_reg[k].is_none() {
+                            let ek = self.shader.nodes[k];
+                            if !self.is_remat(ek) && !matches!(ek, Expr::Input(..)) {
+                                cnt += 1;
+                                if cnt > 2 {
+                                    break;
+                                }
+                            }
+                            for s in ek.sources() {
+                                if self.node_reg[s].is_none() {
+                                    rc[s] = true;
+                                }
+                            }
+                        }
+                    }
+                    if cnt <= 2 {
+                        pivot = Some((i, cond, false));
+                        break;
+                    }
+                }
+            }
+        }
+        // Inside loops, also short-circuit `FSelect` with one cheap side (<= 2 ops)
+        // and one heavy exclusive ALU side (>= 6 ops, e.g. `c_mid && (i % 3 == cell_mod3)`).
+        if pivot.is_none() && self.in_loop {
+            for i in 0..n {
+                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    continue;
+                }
+                if let Expr::FSelect { cond, yes, no } = self.shader.nodes[i] {
+                    // Only split inside a loop on a condition that is already materialized
+                    // (e.g. a hoisted loop-invariant) so we never evaluate and discard an
+                    // expensive condition before the branch only to recompute it after merge.
+                    if self.node_reg[cond].is_none() {
+                        continue;
+                    }
+                    let mut ry = vec![false; n];
+                    let mut rn = vec![false; n];
+                    ry[yes] = true;
+                    rn[no] = true;
+                    for r in [&mut ry, &mut rn] {
+                        for k in (0..n).rev() {
+                            if r[k] && self.node_reg[k].is_none() {
+                                for s in self.shader.nodes[k].sources() {
+                                    if self.node_reg[s].is_none() {
+                                        r[s] = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut out_need = vec![false; n];
+                    for &t in targets {
+                        if t < n && t != i && self.node_reg[t].is_none() {
+                            out_need[t] = true;
+                        }
+                    }
+                    for k in (0..n).rev() {
+                        if out_need[k] && self.node_reg[k].is_none() {
+                            for s in self.shader.nodes[k].sources() {
+                                if s != i && self.node_reg[s].is_none() {
+                                    out_need[s] = true;
+                                }
+                            }
+                        }
+                    }
+                    let count_excl = |a: &[bool], b: &[bool]| -> usize {
+                        (0..n)
+                            .filter(|&k| {
+                                a[k] && !b[k]
+                                    && !out_need[k]
+                                    && self.node_reg[k].is_none()
+                                    && !self.is_remat(self.shader.nodes[k])
+                                    && !matches!(self.shader.nodes[k], Expr::Input(..))
+                            })
+                            .count()
+                    };
+                    let cy = count_excl(&ry, &rn);
+                    let cn = count_excl(&rn, &ry);
+                    if (cy >= 5 && cn <= 1) || (cn >= 5 && cy <= 1) {
+                        pivot = Some((i, cond, false));
+                        break;
+                    }
+                }
+            }
+        }
+        let Some((_, cond, is_tex_pivot)) = pivot else {
+            return Ok(false);
+        };
+
+        let mut group = Vec::new();
+        for i in 0..n {
+            if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                continue;
+            }
+            if let Expr::FSelect { cond: c, yes, no } = self.shader.nodes[i]
+                && c == cond
+                && (!is_tex_pivot || (lks[yes] ^ lks[no]) != 0)
+            {
+                group.push(i);
+            }
+        }
+        if group.is_empty() || group.len() > 4 {
+            return Ok(false);
+        }
+
+        let mut in_group = vec![false; n];
+        for &g in &group {
+            in_group[g] = true;
+        }
+
+        let mut all_y = 0u32;
+        let mut all_n = 0u32;
+        for &g in &group {
+            if let Expr::FSelect { yes, no, .. } = self.shader.nodes[g] {
+                all_y |= lks[yes];
+                all_n |= lks[no];
+            }
+        }
+        let excl = all_y ^ all_n;
+        if is_tex_pivot && excl == 0 {
+            return Ok(false);
+        }
+
+        let mut outside_need = vec![false; n];
+        for &t in targets {
+            if t < n && !in_group[t] {
+                outside_need[t] = true;
+            }
+        }
+        loop {
+            for i in (0..n).rev() {
+                if outside_need[i] && self.node_reg[i].is_none() {
+                    for s in self.shader.nodes[i].sources() {
+                        if !in_group[s] {
+                            outside_need[s] = true;
+                        }
+                    }
+                }
+            }
+            let mut added = false;
+            for i in 0..n {
+                if outside_need[i]
+                    && self.node_reg[i].is_none()
+                    && let Expr::Input(_, slot) = self.shader.nodes[i]
+                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+                {
+                    let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                    if k < self.shader.lookups.len() && !self.lookup_done[k] {
+                        self.shader.lookups[k].for_each_source(|s| {
+                            if !in_group[s] && !outside_need[s] {
+                                outside_need[s] = true;
+                                added = true;
+                            }
+                        });
+                    }
+                }
+            }
+            if !added {
+                break;
+            }
+        }
+        for i in 0..n {
+            if outside_need[i]
+                && let Expr::Input(_, slot) = self.shader.nodes[i]
+                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+            {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                if (excl & (1u32 << k)) != 0 {
+                    return Ok(false);
+                }
+            }
+        }
+
+        // Hoist shared pure subexpressions used by BOTH `yes` and `no` (e.g. `luv`, `idx`, `band`)
+        // plus any lookup shared by both branches ONCE before the ladder.
+        let mut reach_y = vec![false; n];
+        let mut reach_n = vec![false; n];
+        for &g in &group {
+            if let Expr::FSelect { yes, no, .. } = self.shader.nodes[g] {
+                reach_y[yes] = true;
+                reach_n[no] = true;
+            }
+        }
+        for reach in [&mut reach_y, &mut reach_n] {
+            for i in (0..n).rev() {
+                if reach[i] && self.node_reg[i].is_none() {
+                    for s in self.shader.nodes[i].sources() {
+                        reach[s] = true;
+                    }
+                    if let Expr::Input(_, slot) = self.shader.nodes[i]
+                        && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+                    {
+                        let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                        if k < self.shader.lookups.len() {
+                            self.shader.lookups[k].for_each_source(|s| reach[s] = true);
+                        }
+                    }
+                }
+            }
+        }
+        let mut hoist = Vec::new();
+        for i in 0..n {
+            if reach_y[i]
+                && reach_n[i]
+                && lks[i] == 0
+                && self.node_reg[i].is_none()
+                && !self.is_remat(self.shader.nodes[i])
+                && !matches!(
+                    self.shader.nodes[i],
+                    Expr::Input(..) | Expr::FCompare(..) | Expr::FSelect { .. }
+                )
+            {
+                hoist.push(i);
+            }
+        }
+        let shared_lks = all_y & all_n;
+        if shared_lks != 0 {
+            for (i, node) in self.shader.nodes.iter().enumerate().take(n) {
+                if let Expr::Input(_, slot) = *node
+                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+                {
+                    let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                    if (shared_lks & (1u32 << k)) != 0 {
+                        hoist.push(i);
+                    }
+                }
+            }
+        }
+        if !hoist.is_empty() {
+            self.eval_phase(&hoist)?;
+        }
+
+        let mut live_after_mask = self.reserved_mask;
+        for &r in self.pool() {
+            if let Some(u) = self.owner[usize::from(r)]
+                && (u == TEMP_SENTINEL
+                    || outside_need[u]
+                    || (self.reserved_mask & (1u64 << r)) != 0)
+            {
+                live_after_mask |= 1u64 << r;
+            }
+        }
+
+        let mut dst_regs = Vec::with_capacity(group.len());
+        let mut dst_mask = 0u64;
+        for _ in 0..group.len() {
+            let r = self
+                .pool()
+                .iter()
+                .copied()
+                .find(|&r| ((live_after_mask | self.reserved_mask | dst_mask) & (1u64 << r)) == 0)
+                .ok_or(error(1, "no destination registers for conditional branch"))?;
+            dst_regs.push(r);
+            dst_mask |= 1u64 << r;
+        }
+
+        let pre_owner = self.owner;
+        let pre_node_reg = self.node_reg.clone();
+        let pre_reserved = self.reserved_mask;
+        let pre_var_done = self.var_done;
+        let pre_attr_done = self.attr_done;
+        let pre_point_coord = self.point_coord_loaded;
+        let pre_lookup_done = self.lookup_done;
+        let pre_pending_dead = self.pending_tex_dead;
+        let l_join = self.alloc_label();
+
+        self.emit_branch_target(&group, &dst_regs, live_after_mask, l_join, true, 1)?;
+        self.emit(Op::Label(l_join))?;
+
+        self.reserved_mask = pre_reserved;
+        self.var_done = pre_var_done;
+        self.attr_done = pre_attr_done;
+        self.point_coord_loaded = pre_point_coord;
+        self.lookup_done = pre_lookup_done;
+        self.pending_tex_dead = pre_pending_dead;
+        self.owner = [None; 64];
+        self.node_reg = vec![None; n];
+        for &r in self.pool() {
+            if (live_after_mask & (1u64 << r)) != 0
+                && let Some(u) = pre_owner[usize::from(r)]
+            {
+                self.owner[usize::from(r)] = Some(u);
+                if u != TEMP_SENTINEL {
+                    self.node_reg[u] = pre_node_reg[u];
+                }
+            }
+        }
+        for k in 0..self.shader.lookups.len() {
+            if (excl & (1u32 << k)) != 0 {
+                self.lookup_done[k] = true;
+            }
+        }
+        for (&g, &r) in group.iter().zip(&dst_regs) {
+            self.bind_node(g, r);
+        }
+        Ok(true)
+    }
+
+    fn alloc_reg(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
+        let avoid = avoid_mask | self.reserved_mask;
+        let dead = self.pending_dead_mask();
+        // Prefer high registers (r48..r59) then r7..r15 then r0..r6 so r0..r6 stay
+        // open for VaryingAddress / StoreVarying / BlendTarget as often as possible.
+        // Within that order, prefer registers inside an already-partially-occupied
+        // 4-aligned quad (e.g. r56..57 when IDVS reserves r58..59, or the dead `.w`
+        // lane of a vec3 attr) so intact 4-aligned quads stay available for vec4
+        // `LoadUniform`/`Sample2DInto`/`AttributeInto` without eviction moves.
+        let quad_partial = |r: u8| -> bool {
+            let base = usize::from(r & !3);
+            (base..base + 4)
+                .any(|q| self.owner[q].is_some() || (self.reserved_mask & (1u64 << q)) != 0)
+        };
+        if dead != 0 {
+            let strict = avoid | dead;
+            for &r in self.pool().iter().rev() {
+                if self.owner[usize::from(r)].is_none()
+                    && (strict & (1u64 << r)) == 0
+                    && quad_partial(r)
+                {
+                    return Ok(r);
+                }
+            }
+            for &r in self.pool().iter().rev() {
+                if self.owner[usize::from(r)].is_none() && (strict & (1u64 << r)) == 0 {
+                    return Ok(r);
+                }
+            }
+        }
+        for &r in self.pool().iter().rev() {
+            if self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0 && quad_partial(r)
+            {
+                return Ok(r);
+            }
+        }
+        for &r in self.pool().iter().rev() {
+            if self.owner[usize::from(r)].is_none() && (avoid & (1u64 << r)) == 0 {
+                return Ok(r);
+            }
+        }
+        Err(error(
+            line,
+            if self.wide_regs {
+                "register pressure exceeds 60-register general limit"
+            } else {
+                "register pressure exceeds 28-register general limit"
+            },
+        ))
+    }
+
+    fn alloc_temp(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
+        let r = self.alloc_reg(avoid_mask, line)?;
+        self.owner[usize::from(r)] = Some(TEMP_SENTINEL);
+        Ok(r)
+    }
+
+    fn free_temp(&mut self, r: u8) {
+        if self.owner[usize::from(r)] == Some(TEMP_SENTINEL) {
+            self.owner[usize::from(r)] = None;
+        }
+    }
+
+    fn bind_node(&mut self, node: usize, reg: u8) {
+        debug_assert!(self.owner[usize::from(reg)].is_none());
+        self.owner[usize::from(reg)] = Some(node);
+        self.node_reg[node] = Some(reg);
+    }
+
+    fn free_node(&mut self, node: usize) {
+        if let Some(r) = self.node_reg[node].take()
+            && self.owner[usize::from(r)] == Some(node)
+        {
+            self.owner[usize::from(r)] = None;
+        }
+    }
+
+    fn dec_use(&mut self, node: usize) {
+        if self.rem_uses[node] > 0 {
+            self.rem_uses[node] -= 1;
+            if self.rem_uses[node] == 0 {
+                self.free_node(node);
+            }
+        }
+    }
+
+    /// Relocate any live SSA node currently occupying a register in `mask`
+    /// to a free register outside `mask | pinned`.
+    fn vacate_mask(&mut self, mask: u64, pinned: u64, line: usize) -> Result<()> {
+        let avoid = mask | pinned | self.reserved_mask;
+        for &r in self.pool() {
+            if (mask & (1u64 << r)) == 0 {
+                continue;
+            }
+            match self.owner[usize::from(r)] {
+                None => {}
+                Some(TEMP_SENTINEL) => {
+                    return Err(error(line, "cannot vacate pinned temporary register"));
+                }
+                Some(node) => {
+                    let dst = self.alloc_reg(avoid, line)?;
+                    self.emit(Op::Move { dst, src: r })?;
+                    self.owner[usize::from(r)] = None;
+                    self.owner[usize::from(dst)] = Some(node);
+                    self.node_reg[node] = Some(dst);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocate 4 consecutive registers starting at a valid Bifrost staging base,
+    /// vacating at most a few live SSA values if no contiguous 4-reg gap exists.
+    fn alloc_quad(&mut self, pinned: u64, line: usize) -> Result<u8> {
+        let pinned = pinned | self.reserved_mask;
+        if let Some(base) = self.quad_hint
+            && ((0xfu64 << base) & pinned) == 0
+            && (0..4).all(|k| self.owner[usize::from(base + k)].is_none())
+        {
+            return Ok(base);
+        }
+        // Fast path: find an already-free 4-reg block (preferring blocks that do
+        // not overlap dead lanes of still-in-flight texture lookups).
+        let dead = self.pending_dead_mask();
+        if dead != 0 {
+            let strict = pinned | dead;
+            for &base in self.quad_bases() {
+                let mask = 0xfu64 << base;
+                if (mask & strict) != 0 {
+                    continue;
+                }
+                if (0..4).all(|k| self.owner[usize::from(base + k)].is_none()) {
+                    return Ok(base);
+                }
+            }
+        }
+        for &base in self.quad_bases() {
+            let mask = 0xfu64 << base;
+            if (mask & pinned) != 0 {
+                continue;
+            }
+            if (0..4).all(|k| self.owner[usize::from(base + k)].is_none()) {
+                return Ok(base);
+            }
+        }
+        // Fallback: choose the block with fewest occupied non-temp regs and vacate them.
+        let mut best: Option<(u8, usize)> = None;
+        for &base in self.quad_bases() {
+            let mask = 0xfu64 << base;
+            if (mask & pinned) != 0 {
+                continue;
+            }
+            if (0..4).any(|k| self.owner[usize::from(base + k)] == Some(TEMP_SENTINEL)) {
+                continue;
+            }
+            let busy = (0..4)
+                .filter(|&k| self.owner[usize::from(base + k)].is_some())
+                .count();
+            if best.is_none_or(|(_, b)| busy < b) {
+                best = Some((base, busy));
+            }
+        }
+        let (base, _) = best.ok_or(error(line, "no 4-register block available"))?;
+        self.vacate_mask(0xfu64 << base, pinned, line)?;
+        Ok(base)
+    }
+
+    fn emit_attr(&mut self, decl_idx: usize, pinned: u64, line: usize) -> Result<()> {
+        self.attr_done[decl_idx] = true;
+        let hw_idx = self.attr_hw_slot[decl_idx].ok_or(error(line, "inactive vertex attribute"))?;
+        let base = usize::from(ATTRIBUTE_BASE) + 4 * decl_idx;
+        let mut lanes = [None; 4];
+        for (i, &expr) in self.shader.nodes.iter().enumerate() {
+            if self.live_nodes[i]
+                && self.rem_uses[i] > 0
+                && let Expr::Input(_, slot) = expr
+            {
+                let s = usize::from(slot);
+                if s >= base && s < base + 4 {
+                    lanes[s - base] = Some(i);
+                }
+            }
+        }
+        let dst_base = self.alloc_quad(pinned, line)?;
+        self.emit(Op::AttributeInto {
+            index: hw_idx,
+            dst_base,
+        })?;
+        for (l, node_opt) in lanes.into_iter().enumerate() {
+            if let Some(n) = node_opt {
+                self.bind_node(n, dst_base + l as u8);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_varying_slot(&mut self, hw_slot: u8, pinned: u64, line: usize) -> Result<()> {
+        self.var_done[usize::from(hw_slot)] = true;
+        let flat = self.var_slot_flat[usize::from(hw_slot)];
+        let mut lanes = [None; 4];
+        for (i, &expr) in self.shader.nodes.iter().enumerate() {
+            if self.live_nodes[i]
+                && self.rem_uses[i] > 0
+                && let Expr::Input(_, slot) = expr
+                && (GENERAL_VARYING_BASE
+                    ..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
+                    .contains(&slot)
+            {
+                let decl_idx = usize::from(slot - GENERAL_VARYING_BASE) / 4;
+                let local_lane = usize::from(slot - GENERAL_VARYING_BASE) % 4;
+                if let Some((s, lane_off)) = self.var_loc.get(decl_idx).copied().flatten()
+                    && s == hw_slot
+                    && usize::from(lane_off) + local_lane < 4
+                {
+                    lanes[usize::from(lane_off) + local_lane] = Some(i);
+                }
+            }
+        }
+        let dst_base = if hw_slot == 0
+            && !flat
+            && self.ops.is_empty()
+            && ((0xfu64 & (pinned | self.reserved_mask)) == 0)
+            && (0..4).all(|k| self.owner[k].is_none())
+        {
+            0
+        } else {
+            self.alloc_quad(pinned, line)?
+        };
+        self.emit(Op::InterpolateInto {
+            slot: hw_slot,
+            dst_base,
+            flat,
+        })?;
+        for (l, node_opt) in lanes.into_iter().enumerate() {
+            if let Some(n) = node_opt {
+                self.bind_node(n, dst_base + l as u8);
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_point_coord(&mut self, pinned: u64, line: usize) -> Result<()> {
+        self.point_coord_loaded = true;
+        let mut pc_lanes = [None; 2];
+        for (i, &expr) in self.shader.nodes.iter().enumerate() {
+            if self.live_nodes[i]
+                && self.rem_uses[i] > 0
+                && let Expr::Input(_, slot) = expr
+                && (POINT_INPUT..POINT_INPUT + 2).contains(&slot)
+            {
+                pc_lanes[usize::from(slot - POINT_INPUT)] = Some(i);
+            }
+        }
+        self.vacate_mask((1 << 8) | (1 << 9), pinned, line)?;
+        self.emit(Op::PointCoord)?;
+        for (l, node_opt) in pc_lanes.into_iter().enumerate() {
+            if let Some(n) = node_opt {
+                self.bind_node(n, 8 + l as u8);
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluate all not-yet-computed SSA nodes reachable from `targets` in
+    /// ascending SSA order to minimize register live-range overlap.
+    fn eval_phase(&mut self, targets: &[usize]) -> Result<()> {
+        let n = self.shader.nodes.len();
+        'restart: loop {
+            let mut need = vec![false; n];
+            for &t in targets {
+                if t < n && self.node_reg[t].is_none() {
+                    need[t] = true;
+                }
+            }
+            let mut need_lookup = [false; MAX_GENERAL_LOOKUPS];
+            let mut need_loop = [false; MAX_GENERAL_LOOPS];
+            loop {
+                for i in (0..n).rev() {
+                    if need[i] && self.node_reg[i].is_none() {
+                        for s in self.shader.nodes[i].sources() {
+                            if self.node_reg[s].is_none() {
+                                need[s] = true;
+                            }
+                        }
+                    }
+                }
+                let mut added = false;
+                for (i, &e) in self.shader.nodes.iter().enumerate() {
+                    if need[i]
+                        && self.node_reg[i].is_none()
+                        && let Expr::Input(_, slot) = e
+                    {
+                        if self.shader.stage == Stage::Fragment
+                            && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+                        {
+                            let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                            if k < self.shader.lookups.len()
+                                && !self.lookup_done[k]
+                                && !need_lookup[k]
+                            {
+                                need_lookup[k] = true;
+                                self.shader.lookups[k].for_each_source(|s| {
+                                    if self.node_reg[s].is_none() {
+                                        need[s] = true;
+                                    }
+                                });
+                                added = true;
+                            }
+                        } else if slot >= GENERAL_LOOP_OUT_BASE
+                            && slot
+                                < GENERAL_LOOP_OUT_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8
+                        {
+                            let lid = usize::from(slot - GENERAL_LOOP_OUT_BASE) / MAX_LOOP_LANES;
+                            if lid < self.shader.general_loops.len()
+                                && !self.loop_done[lid]
+                                && !need_loop[lid]
+                            {
+                                need_loop[lid] = true;
+                                added = true;
+                            }
+                        }
+                    }
+                }
+                if !added {
+                    break;
+                }
+            }
+            // Emit any needed `GeneralLoop` in program order before evaluating post-loop nodes.
+            for (lid, &want) in need_loop.iter().enumerate() {
+                if want && !self.loop_done[lid] {
+                    self.emit_loop(lid)?;
+                    continue 'restart;
+                }
+            }
+            // Lower conditional texture / uniform-gated dynamic-UBO `FSelect` trees
+            // (or heavy loop-internal branches) to `BRANCHZ`.
+            let has_dyn_uload = self.shader.stage == Stage::Fragment
+                && !self.in_loop
+                && need.iter().enumerate().any(|(i, &w)| {
+                    w && self.node_reg[i].is_none()
+                        && matches!(
+                            self.shader.nodes[i],
+                            Expr::UniformLoad {
+                                dynamic_index: Some(_),
+                                ..
+                            }
+                        )
+                });
+            if ((self.shader.stage == Stage::Fragment
+                && (need_lookup.iter().any(|&b| b) || has_dyn_uload))
+                || self.in_loop)
+                && self.try_emit_branching_selects(targets, &need)?
+            {
+                continue 'restart;
+            }
+            // Pre-issue concurrent vertex attribute loads when register pressure is low
+            // so Bifrost hardware overlaps all LD_ATTR messages across scoreboard slots.
+            if self.shader.stage == Stage::Vertex {
+                let mut attr_need = [false; 8];
+                let mut attr_lanes = 0usize;
+                for (i, &e) in self.shader.nodes.iter().enumerate() {
+                    if need[i]
+                        && self.node_reg[i].is_none()
+                        && self.rem_uses[i] > 0
+                        && let Expr::Input(_, slot) = e
+                        && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+                    {
+                        let d = usize::from(slot - ATTRIBUTE_BASE) / 4;
+                        if d < 8 && !self.attr_done[d] {
+                            attr_need[d] = true;
+                            attr_lanes += 1;
+                        }
+                    }
+                }
+                let attr_count = attr_need.iter().filter(|&&b| b).count();
+                if attr_count >= 2 && attr_lanes <= 14 {
+                    for (d, &want) in attr_need.iter().enumerate() {
+                        if want && !self.attr_done[d] {
+                            self.emit_attr(d, 0, 1)?;
+                        }
+                    }
+                }
+            }
+            // Pre-compute lookup dependence so fragment shaders can pre-issue
+            // independent `Sample2D` lookups in concurrent waves of 4 (matching
+            // scoreboard slots 0..3) both before consumption starts and whenever
+            // the stream reaches the next un-emitted lookup wave.
+            let mut dep_lookup: Vec<bool> = Vec::new();
+            let preissue_tex_wave = |this: &mut Self,
+                                     need_lookup: &[bool],
+                                     dep_lookup: &[bool],
+                                     start_k: usize|
+             -> Result<()> {
+                // When a phase has >= 4 independent `Sample2D` lookups spanning >= 2
+                // distinct sampler units, issue them in same-unit waves of at most 2
+                // (reducing the first pair before issuing the second) to avoid L1
+                // texture cache thrashing across units on Mali-G31.
+                let mut total_indep = 0usize;
+                let mut unit_mask = 0u32;
+                for (k, &want) in need_lookup.iter().enumerate() {
+                    if want
+                        && matches!(this.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
+                        && !dep_lookup[this.shader.lookups[k].uv[0]]
+                        && !dep_lookup[this.shader.lookups[k].uv[1]]
+                    {
+                        total_indep += 1;
+                        if let Some(u) = this.lookup_unit[k]
+                            && u < 32
+                        {
+                            unit_mask |= 1u32 << u;
+                        }
+                    }
+                }
+                let split_by_unit = total_indep >= 4 && unit_mask.count_ones() >= 2;
+                let wave_cap = if split_by_unit { 2 } else { 5 };
+                let mut batch = [0usize; 5];
+                let mut batch_len = 0usize;
+                let mut first_unit: Option<u8> = None;
+                for (k, &want) in need_lookup.iter().enumerate().skip(start_k) {
+                    if want
+                        && !this.lookup_done[k]
+                        && batch_len < wave_cap
+                        && matches!(this.shader.lookups[k].kind, lookups::LookupKind::Sample2D)
+                        && !dep_lookup[this.shader.lookups[k].uv[0]]
+                        && !dep_lookup[this.shader.lookups[k].uv[1]]
+                    {
+                        let u = this.lookup_unit[k];
+                        if split_by_unit && batch_len > 0 && first_unit.is_some() && u != first_unit
+                        {
+                            break;
+                        }
+                        if first_unit.is_none() {
+                            first_unit = u;
+                        }
+                        batch[batch_len] = k;
+                        batch_len += 1;
+                    }
+                }
+                if batch_len < 2 {
+                    return Ok(());
+                }
+                // Evaluate each lookup's UV subexpressions and issue it immediately
+                // so each UV calculation fuses into its own TEXS_2D clause.
+                let n = this.shader.nodes.len();
+                for &k in &batch[..batch_len] {
+                    if this.lookup_done[k] {
+                        continue;
+                    }
+                    let [u, v] = this.shader.lookups[k].uv;
+                    let mut one_need = vec![false; n];
+                    if this.node_reg[u].is_none() && this.rem_uses[u] > 0 {
+                        one_need[u] = true;
+                    }
+                    if this.node_reg[v].is_none() && this.rem_uses[v] > 0 {
+                        one_need[v] = true;
+                    }
+                    for i in (0..n).rev() {
+                        if one_need[i] && this.node_reg[i].is_none() {
+                            for s in this.shader.nodes[i].sources() {
+                                if this.node_reg[s].is_none() && this.rem_uses[s] > 0 {
+                                    one_need[s] = true;
+                                }
+                            }
+                        }
+                    }
+                    for i in 0..n {
+                        if !one_need[i] || this.node_reg[i].is_some() || this.rem_uses[i] == 0 {
+                            continue;
+                        }
+                        let e = this.shader.nodes[i];
+                        if this.is_remat(e)
+                            || matches!(e, Expr::Input(..) | Expr::UniformLoad { .. })
+                        {
+                            continue;
+                        }
+                        let (r, is_temp) = this.materialize(i, 0)?;
+                        if is_temp {
+                            this.free_temp(r);
+                        }
+                    }
+                    this.emit_lookup(k, 0)?;
+                }
+                Ok(())
+            };
+            if self.shader.stage == Stage::Fragment
+                && need_lookup.iter().filter(|&&b| b).count() >= 2
+            {
+                dep_lookup = vec![false; n];
+                for (i, &e) in self.shader.nodes.iter().enumerate() {
+                    if let Expr::Input(_, slot) = e
+                        && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+                    {
+                        dep_lookup[i] = true;
+                    } else if e.sources().any(|s| dep_lookup[s]) {
+                        dep_lookup[i] = true;
+                    }
+                }
+                preissue_tex_wave(self, &need_lookup, &dep_lookup, 0)?;
+            }
+            // Mark pure condition nodes used solely as `FSelect.cond` so long
+            // `if/else if` ladders materialize each condition right before its
+            // consuming `FSelect` rather than pinning all N conditions at once.
+            let mut only_select_cond = vec![true; n];
+            let mut has_select_cond_use = vec![false; n];
+            for (i, &e) in self.shader.nodes.iter().enumerate() {
+                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    continue;
+                }
+                match e {
+                    Expr::FSelect { cond, yes, no } => {
+                        has_select_cond_use[cond] = true;
+                        only_select_cond[yes] = false;
+                        only_select_cond[no] = false;
+                    }
+                    _ => {
+                        for s in e.sources() {
+                            only_select_cond[s] = false;
+                        }
+                    }
+                }
+            }
+            // Also defer `UniformLoad.dynamic_index` expressions (and their
+            // `decompose_strided_vec4_index` chains) when used exclusively by
+            // `UniformLoad` nodes so `emit_uniform_load` can share a single
+            // clamped base address across all rows of a strided vec4 table.
+            let mut uload_only = vec![false; n];
+            for (i, &e) in self.shader.nodes.iter().enumerate() {
+                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    continue;
+                }
+                if let Expr::UniformLoad {
+                    dynamic_index: Some(d),
+                    ..
+                } = e
+                {
+                    uload_only[d] = true;
+                    if let Some((_, sc, cast_in, mul_n, _, _, _)) =
+                        decompose_strided_vec4_index(&self.shader.nodes, d)
+                    {
+                        uload_only[sc] = true;
+                        if let Some(c) = cast_in {
+                            uload_only[c] = true;
+                        }
+                        uload_only[mul_n] = true;
+                    }
+                }
+            }
+            for (i, &e) in self.shader.nodes.iter().enumerate() {
+                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    continue;
+                }
+                if matches!(e, Expr::UniformLoad { .. }) || uload_only[i] {
+                    continue;
+                }
+                for s in e.sources() {
+                    uload_only[s] = false;
+                }
+            }
+            // Defer UV-only subexpressions of un-emitted lookups so later lookups'
+            // UVs do not pin registers before earlier in-flight lookups are consumed.
+            let mut uv_only = vec![false; n];
+            if !dep_lookup.is_empty() {
+                let mut stack = Vec::new();
+                for (k, &want) in need_lookup.iter().enumerate() {
+                    if want && !self.lookup_done[k] {
+                        for u in self.shader.lookups[k].uv {
+                            if u < n && !uv_only[u] && self.node_reg[u].is_none() {
+                                uv_only[u] = true;
+                                stack.push(u);
+                            }
+                        }
+                    }
+                }
+                while let Some(id) = stack.pop() {
+                    for s in self.shader.nodes[id].sources() {
+                        if s < n && need[s] && !uv_only[s] && self.node_reg[s].is_none() {
+                            uv_only[s] = true;
+                            stack.push(s);
+                        }
+                    }
+                }
+                let mut non_uv = vec![false; n];
+                let mut nstack = Vec::new();
+                for &t in targets {
+                    if t < n && !non_uv[t] {
+                        non_uv[t] = true;
+                        nstack.push(t);
+                    }
+                }
+                for (k, &want) in need_lookup.iter().enumerate() {
+                    if want && !self.lookup_done[k] {
+                        self.shader.lookups[k].for_each_source(|s| {
+                            if !self.shader.lookups[k].uv.contains(&s) && s < n && !non_uv[s] {
+                                non_uv[s] = true;
+                                nstack.push(s);
+                            }
+                        });
+                    }
+                }
+                while let Some(id) = nstack.pop() {
+                    if let Expr::Input(_, slot) = self.shader.nodes[id]
+                        && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+                    {
+                        continue;
+                    }
+                    for s in self.shader.nodes[id].sources() {
+                        if s < n && need[s] && !non_uv[s] {
+                            non_uv[s] = true;
+                            nstack.push(s);
+                        }
+                    }
+                }
+                for i in 0..n {
+                    if non_uv[i] {
+                        uv_only[i] = false;
+                    }
+                }
+            }
+            for &t in targets {
+                if t < n {
+                    only_select_cond[t] = false;
+                    uload_only[t] = false;
+                    uv_only[t] = false;
+                }
+            }
+            for k in 0..self.shader.lookups.len() {
+                if need_lookup[k] {
+                    self.shader.lookups[k].for_each_source(|s| {
+                        only_select_cond[s] = false;
+                        uload_only[s] = false;
+                    });
+                }
+            }
+            for i in 0..n {
+                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    continue;
+                }
+                let e = self.shader.nodes[i];
+                if self.is_remat(e)
+                    || matches!(
+                        e,
+                        Expr::Input(..) | Expr::UniformLoad { .. } | Expr::FCompare(..)
+                    )
+                    || (has_select_cond_use[i] && only_select_cond[i])
+                    || uload_only[i]
+                    || uv_only[i]
+                {
+                    // Keep inputs, uniform-buffer loads, and select conditions lazy
+                    // until their first consumer so they do not pin registers across
+                    // the entire shader.
+                    continue;
+                }
+                if !dep_lookup.is_empty() {
+                    let mut next_k = None;
+                    for s in e.sources() {
+                        if let Expr::Input(_, slot) = self.shader.nodes[s]
+                            && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+                        {
+                            let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                            if !self.lookup_done[k] && next_k.is_none_or(|cur| k < cur) {
+                                next_k = Some(k);
+                            }
+                        }
+                    }
+                    if let Some(k) = next_k {
+                        preissue_tex_wave(self, &need_lookup, &dep_lookup, k)?;
+                    }
+                }
+                let (r, is_temp) = self.materialize(i, 0)?;
+                if is_temp {
+                    self.free_temp(r);
+                }
+                if !dep_lookup.is_empty() {
+                    let dead = self.pending_dead_mask();
+                    let has_free_quad = self
+                        .quad_bases()
+                        .iter()
+                        .take(self.aligned_quad_count())
+                        .any(|&b| {
+                            let qm = 0xfu64 << b;
+                            (qm & (self.reserved_mask | dead)) == 0
+                                && (0..4).all(|off| self.owner[usize::from(b + off)].is_none())
+                        });
+                    let multi_unit_4 = {
+                        let mut cnt = 0usize;
+                        let mut um = 0u32;
+                        for (k, &want) in need_lookup.iter().enumerate() {
+                            if want
+                                && matches!(
+                                    self.shader.lookups[k].kind,
+                                    lookups::LookupKind::Sample2D
+                                )
+                                && !dep_lookup[self.shader.lookups[k].uv[0]]
+                                && !dep_lookup[self.shader.lookups[k].uv[1]]
+                            {
+                                cnt += 1;
+                                if let Some(u) = self.lookup_unit[k]
+                                    && u < 32
+                                {
+                                    um |= 1u32 << u;
+                                }
+                            }
+                        }
+                        cnt >= 4 && um.count_ones() >= 2
+                    };
+                    if has_free_quad
+                        && !multi_unit_4
+                        && let Some((next_u, _)) =
+                            need_lookup.iter().enumerate().find(|&(k, &want)| {
+                                want && !self.lookup_done[k]
+                                    && matches!(
+                                        self.shader.lookups[k].kind,
+                                        lookups::LookupKind::Sample2D
+                                    )
+                                    && !dep_lookup[self.shader.lookups[k].uv[0]]
+                                    && !dep_lookup[self.shader.lookups[k].uv[1]]
+                            })
+                    {
+                        self.emit_lookup(next_u, 0)?;
+                    }
+                }
+            }
+            // Ensure any still-live target that itself is a bare input/static-load is materialized.
+            for &t in targets {
+                if t < n
+                    && self.rem_uses[t] > 0
+                    && self.node_reg[t].is_none()
+                    && !self.is_remat(self.shader.nodes[t])
+                {
+                    let (r, is_temp) = self.materialize(t, 0)?;
+                    if is_temp {
+                        self.free_temp(r);
+                    }
+                }
+            }
+            break 'restart;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn promoted_slot_for_word(&self, word: u16) -> Option<u8> {
+        self.promoted_push
+            .binary_search_by_key(&word, |&(w, _)| w)
+            .ok()
+            .map(|i| self.promoted_push[i].1)
+    }
+
+    #[inline]
+    fn promoted_push_slot(&self, expr: Expr) -> Option<u8> {
+        if self.promoted_push.is_empty() {
+            return None;
+        }
+        let w = static_uniform_linked_word(
+            self.shader,
+            &self.uniform_linked_word,
+            &self.ubo_linked_word,
+            expr,
+        )?;
+        self.promoted_slot_for_word(w)
+    }
+
+    fn is_remat(&self, expr: Expr) -> bool {
+        matches!(expr, Expr::Literal(..) | Expr::Input(_, 4..=59))
+            || self.promoted_push_slot(expr).is_some()
+    }
+
+    /// Materialize `node` into a register. Returns `(reg, is_temp)`.
+    /// Temp registers (for rematerialized literals/FAU push words) must be
+    /// freed by the caller via `free_temp` immediately after emitting the consumer.
+    fn materialize(&mut self, node: usize, pinned: u64) -> Result<(u8, bool)> {
+        if let Some(r) = self.node_reg[node] {
+            if let Expr::Input(_, slot) = self.shader.nodes[node]
+                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+            {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                if k < self.pending_tex_dead.len() {
+                    self.pending_tex_dead[k] = 0;
+                }
+            }
+            return Ok((r, false));
+        }
+        let expr = self.shader.nodes[node];
+        let line = self.shader.lines[node];
+        match expr {
+            Expr::Literal(_, bits) => {
+                let r = self.alloc_temp(pinned, line)?;
+                self.emit(Op::Literal { dst: r, bits })?;
+                Ok((r, true))
+            }
+            Expr::Input(_, slot @ 4..=59) => {
+                let word = self.push_map[usize::from(slot - 4)];
+                let r = self.alloc_temp(pinned, line)?;
+                self.emit(Op::Push { dst: r, word })?;
+                Ok((r, true))
+            }
+            Expr::Input(_, slot)
+                if self.shader.stage == Stage::Vertex
+                    && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot) =>
+            {
+                let decl_idx = usize::from(slot - ATTRIBUTE_BASE) / 4;
+                if !self.attr_done[decl_idx] {
+                    self.emit_attr(decl_idx, pinned, line)?;
+                }
+                let r = self.node_reg[node]
+                    .ok_or(error(line, "vertex attribute lane missing after load"))?;
+                Ok((r, false))
+            }
+            Expr::Input(_, slot)
+                if self.shader.stage == Stage::Fragment
+                    && (GENERAL_VARYING_BASE
+                        ..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
+                        .contains(&slot) =>
+            {
+                let decl_idx = usize::from(slot - GENERAL_VARYING_BASE) / 4;
+                let (hw_slot, _) = self
+                    .var_loc
+                    .get(decl_idx)
+                    .copied()
+                    .flatten()
+                    .ok_or(error(line, "inactive fragment varying"))?;
+                if !self.var_done[usize::from(hw_slot)] {
+                    self.emit_varying_slot(hw_slot, pinned, line)?;
+                }
+                let r = self.node_reg[node].ok_or(error(
+                    line,
+                    "fragment varying lane missing after interpolate",
+                ))?;
+                Ok((r, false))
+            }
+            Expr::Input(_, slot)
+                if self.shader.stage == Stage::Fragment
+                    && (POINT_INPUT..POINT_INPUT + 2).contains(&slot) =>
+            {
+                if !self.point_coord_loaded {
+                    self.emit_point_coord(pinned, line)?;
+                }
+                let r = self.node_reg[node].ok_or(error(line, "gl_PointCoord lane missing"))?;
+                Ok((r, false))
+            }
+            Expr::Input(_, GENERAL_FRAG_COORD_X) if self.shader.stage == Stage::Fragment => {
+                let mask = self.alloc_temp(pinned, line)?;
+                self.emit(Op::Literal {
+                    dst: mask,
+                    bits: 0xFFFF,
+                })?;
+                let xi = self.alloc_temp(pinned | (1u64 << mask), line)?;
+                self.emit(Op::Arithmetic {
+                    dst: xi,
+                    op: Alu::Bitwise {
+                        left: 59,
+                        right: mask,
+                        op: g31_bifrost::isa::Bitwise::And,
+                    },
+                })?;
+                self.free_temp(mask);
+                self.emit(Op::Arithmetic {
+                    dst: xi,
+                    op: Alu::IntegerToFloat {
+                        src: xi,
+                        signed: false,
+                    },
+                })?;
+                let half = self.alloc_temp(pinned | (1u64 << xi), line)?;
+                self.emit(Op::Literal {
+                    dst: half,
+                    bits: 0.5f32.to_bits(),
+                })?;
+                let dst = self.alloc_reg(pinned | (1u64 << xi) | (1u64 << half), line)?;
+                self.emit(Op::Arithmetic {
+                    dst,
+                    op: Alu::FAdd(xi, half),
+                })?;
+                self.free_temp(half);
+                self.free_temp(xi);
+                self.bind_node(node, dst);
+                Ok((dst, false))
+            }
+            Expr::Floor(inner)
+                if self.shader.stage == Stage::Fragment
+                    && self.node_reg[inner].is_none()
+                    && matches!(
+                        self.shader.nodes[inner],
+                        Expr::Input(_, GENERAL_FRAG_COORD_X)
+                    ) =>
+            {
+                let mask = self.alloc_temp(pinned, line)?;
+                self.emit(Op::Literal {
+                    dst: mask,
+                    bits: 0xffff,
+                })?;
+                let dst = self.alloc_reg(pinned | (1u64 << mask), line)?;
+                self.emit(Op::Arithmetic {
+                    dst,
+                    op: Alu::Bitwise {
+                        left: 59,
+                        right: mask,
+                        op: g31_bifrost::isa::Bitwise::And,
+                    },
+                })?;
+                self.free_temp(mask);
+                self.emit(Op::Arithmetic {
+                    dst,
+                    op: Alu::IntegerToFloat {
+                        src: dst,
+                        signed: false,
+                    },
+                })?;
+                self.dec_use(inner);
+                self.bind_node(node, dst);
+                Ok((dst, false))
+            }
+            Expr::Input(_, GENERAL_FRAG_COORD_Y) if self.shader.stage == Stage::Fragment => {
+                let y_slot = self
+                    .frag_coord_y_slot
+                    .ok_or(error(line, "missing gl_FragCoord.y push slots"))?;
+                let s16 = self.alloc_temp(pinned, line)?;
+                self.emit(Op::Literal { dst: s16, bits: 16 })?;
+                let yi = self.alloc_temp(pinned | (1u64 << s16), line)?;
+                self.emit(Op::Arithmetic {
+                    dst: yi,
+                    op: Alu::Bitwise {
+                        left: 59,
+                        right: s16,
+                        op: g31_bifrost::isa::Bitwise::Shr,
+                    },
+                })?;
+                self.free_temp(s16);
+                self.emit(Op::Arithmetic {
+                    dst: yi,
+                    op: Alu::IntegerToFloat {
+                        src: yi,
+                        signed: false,
+                    },
+                })?;
+                let scale = self.alloc_temp(pinned | (1u64 << yi), line)?;
+                self.emit(Op::Push {
+                    dst: scale,
+                    word: y_slot,
+                })?;
+                let bias = self.alloc_temp(pinned | (1u64 << yi) | (1u64 << scale), line)?;
+                self.emit(Op::Push {
+                    dst: bias,
+                    word: y_slot + 1,
+                })?;
+                let dst = self.alloc_reg(
+                    pinned | (1u64 << yi) | (1u64 << scale) | (1u64 << bias),
+                    line,
+                )?;
+                self.emit(Op::Arithmetic {
+                    dst,
+                    op: Alu::Fma(yi, scale, bias),
+                })?;
+                self.free_temp(bias);
+                self.free_temp(scale);
+                self.free_temp(yi);
+                self.bind_node(node, dst);
+                Ok((dst, false))
+            }
+            Expr::Input(_, GENERAL_VERTEX_ID) if self.shader.stage == Stage::Vertex => {
+                let dst = self.alloc_reg(pinned, line)?;
+                self.emit(Op::Move { dst, src: 61 })?;
+                self.bind_node(node, dst);
+                Ok((dst, false))
+            }
+            Expr::Input(_, GENERAL_INSTANCE_ID) if self.shader.stage == Stage::Vertex => {
+                let dst = self.alloc_reg(pinned, line)?;
+                self.emit(Op::Move { dst, src: 62 })?;
+                self.bind_node(node, dst);
+                Ok((dst, false))
+            }
+            Expr::Input(_, slot)
+                if self.shader.stage == Stage::Fragment
+                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) =>
+            {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                if !self.lookup_done[k] {
+                    self.emit_lookup(k, pinned)?;
+                }
+                let r = self.node_reg[node]
+                    .ok_or(error(line, "texture lookup lane missing after sample"))?;
+                Ok((r, false))
+            }
+            Expr::UniformLoad {
+                base_word,
+                dynamic_index,
+                stride_words,
+                lane,
+                array_len,
+            } => {
+                if let Some(word) = self.promoted_push_slot(expr) {
+                    let r = self.alloc_temp(pinned, line)?;
+                    self.emit(Op::Push { dst: r, word })?;
+                    return Ok((r, true));
+                }
+                self.emit_uniform_load(
+                    node,
+                    base_word,
+                    dynamic_index,
+                    stride_words,
+                    lane,
+                    array_len,
+                    pinned,
+                    line,
+                )?;
+                let r = self.node_reg[node]
+                    .ok_or(error(line, "uniform buffer lane missing after load"))?;
+                Ok((r, false))
+            }
+            _ => {
+                self.eval_alu_node(node, pinned)?;
+                let r = self.node_reg[node].ok_or(error(line, "node missing after eval"))?;
+                Ok((r, false))
+            }
+        }
+    }
+
+    fn emit_lookup(&mut self, k: usize, pinned: u64) -> Result<()> {
+        self.lookup_done[k] = true;
+        let lookup = self.shader.lookups[k];
+        let unit = self.lookup_unit[k].ok_or(error(lookup.line, "inactive texture lookup"))?;
+        let u_bits = u32::from(unit) | (u32::from(unit) << 4);
+        // Reserve one free aligned quad while computing UV operands if enough
+        // free registers exist outside it, so UV temps do not split the quad.
+        let dead = self.pending_dead_mask();
+        let reserved_quad_mask =
+            if self.node_reg[lookup.uv[0]].is_none() || self.node_reg[lookup.uv[1]].is_none() {
+                self.quad_bases()
+                    .iter()
+                    .take(self.aligned_quad_count())
+                    .copied()
+                    .find_map(|b| {
+                        let qm = 0xfu64 << b;
+                        if (qm & (pinned | self.reserved_mask | dead)) == 0
+                            && (0..4).all(|off| self.owner[usize::from(b + off)].is_none())
+                        {
+                            let outside_free = self
+                                .pool()
+                                .iter()
+                                .filter(|&&r| {
+                                    ((qm | pinned | self.reserved_mask | dead) & (1u64 << r)) == 0
+                                        && self.owner[usize::from(r)].is_none()
+                                })
+                                .count();
+                            (outside_free >= 4).then_some(qm)
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+        let uv_pin = pinned | reserved_quad_mask;
+        let (ru, tu) = self.materialize(lookup.uv[0], uv_pin)?;
+        let pin_u = pinned | (1u64 << ru);
+        let (rv, tv) = self.materialize(lookup.uv[1], uv_pin | (1u64 << ru))?;
+        let pin_uv = pin_u | (1u64 << rv);
+        let dst_base = match lookup.kind {
+            lookups::LookupKind::Sample2D => {
+                let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
+                self.emit(Op::Sample2DInto {
+                    unit,
+                    dst_base,
+                    uv: [ru, rv],
+                    skip: (self.tex_skip_mask & (1u32 << k)) != 0,
+                })?;
+                dst_base
+            }
+            lookups::LookupKind::Bias { bias } | lookups::LookupKind::Lod { lod: bias } => {
+                let is_bias = matches!(lookup.kind, lookups::LookupKind::Bias { .. });
+                let desc = (if is_bias { 0xf458_7800 } else { 0xf448_7800 }) | u_bits;
+                if let Expr::Literal(Type::F32, bits) = self.shader.nodes[bias] {
+                    self.dec_use(bias);
+                    let fixed88 = ((f32::from_bits(bits).clamp(-16.0, 16.0) * 256.0).round() as i32
+                        as u32)
+                        & 0xffff;
+                    let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
+                    self.emit(Op::Literal {
+                        dst: dst_base,
+                        bits: fixed88,
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: desc,
+                    })?;
+                    self.emit(Op::Texc {
+                        dst_base,
+                        uv: [ru, rv],
+                        desc_reg: dst_base + 1,
+                        sr_count: 1,
+                        implicit_lod: is_bias,
+                    })?;
+                    dst_base
+                } else {
+                    let (rlod, tlod) = self.materialize(bias, pin_uv)?;
+                    let pin_all = pin_uv | (1u64 << rlod);
+                    let dst_base = self.alloc_quad(pin_all, lookup.line)?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: (-16.0f32).to_bits(),
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::FMax(rlod, dst_base + 1),
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: 16.0f32.to_bits(),
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::FMin(dst_base, dst_base + 1),
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: 256.0f32.to_bits(),
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::FMul(dst_base, dst_base + 1),
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::FloatToInt {
+                            src: dst_base,
+                            signed: true,
+                        },
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: 0xffff,
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::Bitwise {
+                            left: dst_base,
+                            right: dst_base + 1,
+                            op: g31_bifrost::isa::Bitwise::And,
+                        },
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: desc,
+                    })?;
+                    self.emit(Op::Texc {
+                        dst_base,
+                        uv: [ru, rv],
+                        desc_reg: dst_base + 1,
+                        sr_count: 1,
+                        implicit_lod: is_bias,
+                    })?;
+                    if tlod {
+                        self.free_temp(rlod);
+                    } else {
+                        self.dec_use(bias);
+                    }
+                    dst_base
+                }
+            }
+            lookups::LookupKind::Grad { ddx, ddy } => {
+                let (rdx0, tdx0) = self.materialize(ddx[0], pin_uv)?;
+                let p1 = pin_uv | (1u64 << rdx0);
+                let (rdx1, tdx1) = self.materialize(ddx[1], p1)?;
+                let p2 = p1 | (1u64 << rdx1);
+                let (rdy0, tdy0) = self.materialize(ddy[0], p2)?;
+                let p3 = p2 | (1u64 << rdy0);
+                let (rdy1, tdy1) = self.materialize(ddy[1], p3)?;
+                let p4 = p3 | (1u64 << rdy1);
+                let dst_base = self.alloc_quad(p4, lookup.line)?;
+                self.emit(Op::Move {
+                    dst: dst_base,
+                    src: rdy0,
+                })?;
+                self.emit(Op::Move {
+                    dst: dst_base + 1,
+                    src: rdy1,
+                })?;
+                self.emit(Op::Literal {
+                    dst: dst_base + 2,
+                    bits: 0xf409_c800 | u_bits,
+                })?;
+                self.emit(Op::Texc {
+                    dst_base,
+                    uv: [rdx0, rdx1],
+                    desc_reg: dst_base + 2,
+                    sr_count: 2,
+                    implicit_lod: false,
+                })?;
+                self.emit(Op::Literal {
+                    dst: dst_base + 1,
+                    bits: 0xf448_7800 | u_bits,
+                })?;
+                self.emit(Op::Texc {
+                    dst_base,
+                    uv: [ru, rv],
+                    desc_reg: dst_base + 1,
+                    sr_count: 1,
+                    implicit_lod: false,
+                })?;
+                for (r, tmp, nid) in [
+                    (rdx0, tdx0, ddx[0]),
+                    (rdx1, tdx1, ddx[1]),
+                    (rdy0, tdy0, ddy[0]),
+                    (rdy1, tdy1, ddy[1]),
+                ] {
+                    if tmp {
+                        self.free_temp(r);
+                    } else {
+                        self.dec_use(nid);
+                    }
+                }
+                dst_base
+            }
+            lookups::LookupKind::Fetch { lod } => {
+                let desc = 0xf418_6800 | u_bits;
+                if let Expr::Literal(Type::I32 | Type::U32, w) = self.shader.nodes[lod] {
+                    self.dec_use(lod);
+                    let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
+                    self.emit(Op::Literal {
+                        dst: dst_base,
+                        bits: w.wrapping_shl(8),
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: desc,
+                    })?;
+                    self.emit(Op::Texc {
+                        dst_base,
+                        uv: [ru, rv],
+                        desc_reg: dst_base + 1,
+                        sr_count: 1,
+                        implicit_lod: false,
+                    })?;
+                    dst_base
+                } else {
+                    let (rlod, tlod) = self.materialize(lod, pin_uv)?;
+                    let pin_all = pin_uv | (1u64 << rlod);
+                    let dst_base = self.alloc_quad(pin_all, lookup.line)?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: 8,
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::Bitwise {
+                            left: rlod,
+                            right: dst_base + 1,
+                            op: g31_bifrost::isa::Bitwise::Shl,
+                        },
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: desc,
+                    })?;
+                    self.emit(Op::Texc {
+                        dst_base,
+                        uv: [ru, rv],
+                        desc_reg: dst_base + 1,
+                        sr_count: 1,
+                        implicit_lod: false,
+                    })?;
+                    if tlod {
+                        self.free_temp(rlod);
+                    } else {
+                        self.dec_use(lod);
+                    }
+                    dst_base
+                }
+            }
+            lookups::LookupKind::Array { layer, zero_lod } => {
+                let desc = (if zero_lod { 0xf46a_7800 } else { 0xf47a_7800 }) | u_bits;
+                if let Expr::Literal(Type::F32, bits) = self.shader.nodes[layer] {
+                    self.dec_use(layer);
+                    let idx = (f32::from_bits(bits).max(0.0) + 0.5) as u32;
+                    let dst_base = self.alloc_quad(pin_uv, lookup.line)?;
+                    self.emit(Op::Literal {
+                        dst: dst_base,
+                        bits: idx,
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: desc,
+                    })?;
+                    self.emit(Op::Texc {
+                        dst_base,
+                        uv: [ru, rv],
+                        desc_reg: dst_base + 1,
+                        sr_count: 1,
+                        implicit_lod: !zero_lod,
+                    })?;
+                    dst_base
+                } else {
+                    let (rlayer, tlayer) = self.materialize(layer, pin_uv)?;
+                    let pin_all = pin_uv | (1u64 << rlayer);
+                    let dst_base = self.alloc_quad(pin_all, lookup.line)?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: 0.5f32.to_bits(),
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::FAdd(rlayer, dst_base + 1),
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: 0.0f32.to_bits(),
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::FMax(dst_base, dst_base + 1),
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: dst_base,
+                        op: Alu::FloatToInt {
+                            src: dst_base,
+                            signed: false,
+                        },
+                    })?;
+                    self.emit(Op::Literal {
+                        dst: dst_base + 1,
+                        bits: desc,
+                    })?;
+                    self.emit(Op::Texc {
+                        dst_base,
+                        uv: [ru, rv],
+                        desc_reg: dst_base + 1,
+                        sr_count: 1,
+                        implicit_lod: !zero_lod,
+                    })?;
+                    if tlayer {
+                        self.free_temp(rlayer);
+                    } else {
+                        self.dec_use(layer);
+                    }
+                    dst_base
+                }
+            }
+        };
+        if tu {
+            self.free_temp(ru);
+        } else {
+            self.dec_use(lookup.uv[0]);
+        }
+        if tv {
+            self.free_temp(rv);
+        } else {
+            self.dec_use(lookup.uv[1]);
+        }
+        // Bind all live lanes of lookup `k` and record dead lanes to avoid WAW stalls.
+        let base_slot = GENERAL_LOOKUP_BASE + 4 * k as u8;
+        let mut live_lanes_mask = 0u8;
+        for (i, &e) in self.shader.nodes.iter().enumerate() {
+            if self.live_nodes[i]
+                && self.rem_uses[i] > 0
+                && let Expr::Input(_, s) = e
+                && s >= base_slot
+                && s < base_slot + 4
+            {
+                let lane = s - base_slot;
+                self.bind_node(i, dst_base + lane);
+                live_lanes_mask |= 1u8 << lane;
+            }
+        }
+        let mut dead_bits = 0u64;
+        for lane in 0..4u8 {
+            if (live_lanes_mask & (1u8 << lane)) == 0 {
+                dead_bits |= 1u64 << (dst_base + lane);
+            }
+        }
+        self.pending_tex_dead[k] = dead_bits;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_uniform_load(
+        &mut self,
+        node: usize,
+        u_idx: u16,
+        dynamic_index: Option<usize>,
+        stride_words: u8,
+        lane: u8,
+        array_len: u16,
+        pinned: u64,
+        line: usize,
+    ) -> Result<()> {
+        let (ubuf_lo_slot, ubuf_hi_slot) = self
+            .ubuf_slots
+            .ok_or(error(line, "missing uniform buffer push slots"))?;
+        let linked_word = if u_idx >= GENERAL_UBO_TAG {
+            self.ubo_linked_word[usize::from(u_idx - GENERAL_UBO_TAG)]
+        } else {
+            self.uniform_linked_word[usize::from(u_idx)]
+        };
+
+        let mut static_elem_off: u32 = 0;
+        let dynamic_index = match dynamic_index {
+            Some(idx_node) => {
+                if let Expr::Literal(_, k) = self.shader.nodes[idx_node] {
+                    let elem = if k >= u32::from(array_len) { 0 } else { k };
+                    static_elem_off = elem * u32::from(stride_words);
+                    None
+                } else {
+                    Some(idx_node)
+                }
+            }
+            None => None,
+        };
+
+        if let Some(idx_node) = dynamic_index {
+            // For mat4 arrays (`stride_words == 16`), share the base address
+            // `(clamped << 6) + ubuf_lo + base0` across all live columns when
+            // enough free registers exist to hold the loaded lanes without spilling.
+            if stride_words == 16 {
+                let mut cols = [[None::<usize>; 4]; 4];
+                let mut col_counts = [0usize; 4];
+                for (i, &e) in self.shader.nodes.iter().enumerate() {
+                    if self.live_nodes[i]
+                        && self.rem_uses[i] > 0
+                        && self.node_reg[i].is_none()
+                        && let Expr::UniformLoad {
+                            base_word: b,
+                            dynamic_index: d,
+                            stride_words: s,
+                            lane: l,
+                            array_len: a,
+                        } = e
+                        && b == u_idx
+                        && d == Some(idx_node)
+                        && s == 16
+                        && a == array_len
+                        && l < 16
+                    {
+                        cols[usize::from(l / 4)][usize::from(l % 4)] = Some(i);
+                        col_counts[usize::from(l / 4)] += 1;
+                    }
+                }
+                let live_cols = col_counts.iter().filter(|&&c| c > 0).count();
+                let total_lanes: usize = col_counts.iter().sum();
+                let free_regs = self
+                    .pool()
+                    .iter()
+                    .filter(|&&r| {
+                        (self.reserved_mask & (1u64 << r)) == 0
+                            && self.owner[usize::from(r)].is_none()
+                    })
+                    .count();
+                if live_cols > 1 && free_regs >= total_lanes + 6 {
+                    let (idx_reg, idx_temp) = self.materialize(idx_node, pinned)?;
+                    let pin_idx = pinned | (1u64 << idx_reg);
+                    let provably_in_bounds = matches!(
+                        self.shader.nodes[idx_node],
+                        Expr::Bitwise(g31_bifrost::isa::Bitwise::And, a, b)
+                            if matches!(self.shader.nodes[a], Expr::Literal(_, m) if m < u32::from(array_len))
+                                || matches!(self.shader.nodes[b], Expr::Literal(_, m) if m < u32::from(array_len))
+                    );
+                    let (clamped, clamped_is_temp) = if provably_in_bounds {
+                        (idx_reg, false)
+                    } else {
+                        let c = self.alloc_temp(pin_idx, line)?;
+                        self.emit(Op::Arithmetic {
+                            dst: c,
+                            op: Alu::ClampIndex {
+                                src: idx_reg,
+                                limit: u32::from(array_len),
+                            },
+                        })?;
+                        (c, true)
+                    };
+                    let pin_c = pinned | (1u64 << clamped);
+                    let sh = self.alloc_temp(pin_c, line)?;
+                    let mat_base = if clamped_is_temp {
+                        clamped
+                    } else {
+                        self.alloc_temp(pin_c | (1u64 << sh), line)?
+                    };
+                    self.emit(Op::Literal { dst: sh, bits: 6 })?;
+                    self.emit(Op::Arithmetic {
+                        dst: mat_base,
+                        op: Alu::Bitwise {
+                            left: clamped,
+                            right: sh,
+                            op: g31_bifrost::isa::Bitwise::Shl,
+                        },
+                    })?;
+                    self.free_temp(sh);
+                    let base0 = u32::from(linked_word) * 4;
+                    if base0 != 0 {
+                        let off_reg = self.alloc_temp(pinned | (1u64 << mat_base), line)?;
+                        self.emit(Op::Literal {
+                            dst: off_reg,
+                            bits: base0,
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: mat_base,
+                            op: Alu::Add(mat_base, off_reg),
+                        })?;
+                        self.free_temp(off_reg);
+                    }
+                    let lo_reg = self.alloc_temp(pinned | (1u64 << mat_base), line)?;
+                    self.emit(Op::Push {
+                        dst: lo_reg,
+                        word: ubuf_lo_slot,
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: mat_base,
+                        op: Alu::Add(mat_base, lo_reg),
+                    })?;
+                    self.free_temp(lo_reg);
+
+                    let mut pin_loaded = pinned | (1u64 << mat_base);
+                    for (col, lanes) in cols.into_iter().enumerate() {
+                        if col_counts[col] == 0 {
+                            continue;
+                        }
+                        let (addr_c, addr_is_temp) = if col == 0 {
+                            (mat_base, false)
+                        } else {
+                            let off = self.alloc_temp(pin_loaded, line)?;
+                            self.emit(Op::Literal {
+                                dst: off,
+                                bits: (col as u32) * 16,
+                            })?;
+                            let ac = self.alloc_temp(pin_loaded | (1u64 << off), line)?;
+                            self.emit(Op::Arithmetic {
+                                dst: ac,
+                                op: Alu::Add(mat_base, off),
+                            })?;
+                            self.free_temp(off);
+                            (ac, true)
+                        };
+                        let quad = col_counts[col] > 1;
+                        if quad {
+                            let dst_base = self.alloc_quad(pin_loaded | (1u64 << addr_c), line)?;
+                            self.emit(Op::LoadUniform {
+                                quad: true,
+                                dst_base,
+                                addr_lo: addr_c,
+                                hi_word: ubuf_hi_slot,
+                            })?;
+                            for (l, n_opt) in lanes.into_iter().enumerate() {
+                                if let Some(n) = n_opt {
+                                    let r = dst_base + l as u8;
+                                    self.bind_node(n, r);
+                                    pin_loaded |= 1u64 << r;
+                                }
+                            }
+                        } else {
+                            let (l, n) = lanes
+                                .into_iter()
+                                .enumerate()
+                                .find_map(|(l, o)| o.map(|n| (l, n)))
+                                .unwrap();
+                            let addr_lane = if l == 0 {
+                                addr_c
+                            } else {
+                                let loff = self.alloc_temp(pin_loaded | (1u64 << addr_c), line)?;
+                                self.emit(Op::Literal {
+                                    dst: loff,
+                                    bits: (l as u32) * 4,
+                                })?;
+                                let al = self.alloc_temp(
+                                    pin_loaded | (1u64 << addr_c) | (1u64 << loff),
+                                    line,
+                                )?;
+                                self.emit(Op::Arithmetic {
+                                    dst: al,
+                                    op: Alu::Add(addr_c, loff),
+                                })?;
+                                self.free_temp(loff);
+                                if addr_is_temp {
+                                    self.free_temp(addr_c);
+                                }
+                                al
+                            };
+                            let dst = self.alloc_reg(pin_loaded | (1u64 << addr_lane), line)?;
+                            self.emit(Op::LoadUniform {
+                                quad: false,
+                                dst_base: dst,
+                                addr_lo: addr_lane,
+                                hi_word: ubuf_hi_slot,
+                            })?;
+                            if l != 0 {
+                                self.free_temp(addr_lane);
+                            } else if addr_is_temp {
+                                self.free_temp(addr_c);
+                            }
+                            self.bind_node(n, dst);
+                            pin_loaded |= 1u64 << dst;
+                            continue;
+                        }
+                        if addr_is_temp {
+                            self.free_temp(addr_c);
+                        }
+                    }
+                    self.free_temp(mat_base);
+                    if idx_temp {
+                        self.free_temp(idx_reg);
+                    } else {
+                        for _ in 0..total_lanes {
+                            self.dec_use(idx_node);
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+
+            // For strided vec4 arrays (`u[b * s + k]`, `s` in `2..=4`, `k < s`,
+            // `array_len % s == 0`, e.g. 4x3 bone palettes and rigged-part tables),
+            // clamp `b` once to `array_len / s` and share `b * (s * 16) + ubuf_lo + base0`
+            // across all live rows when enough free registers remain.
+            if stride_words == 4
+                && let Some((raw_idx, scaled_node, cast_inner, mul_node, stride, _, _)) =
+                    decompose_strided_vec4_index(&self.shader.nodes, idx_node)
+                && array_len >= stride
+                && array_len.is_multiple_of(stride)
+                && self.node_reg[scaled_node].is_none()
+                && cast_inner.is_none_or(|c| self.node_reg[c].is_none())
+                && self.node_reg[mul_node].is_none()
+            {
+                let mut rows = [[None::<usize>; 4]; 4];
+                let mut row_counts = [0usize; 4];
+                let mut row_idx = [None::<(usize, bool)>; 4];
+                for (i, &e) in self.shader.nodes.iter().enumerate() {
+                    if self.live_nodes[i]
+                        && self.rem_uses[i] > 0
+                        && self.node_reg[i].is_none()
+                        && let Expr::UniformLoad {
+                            base_word: b,
+                            dynamic_index: Some(d),
+                            stride_words: 4,
+                            lane: l,
+                            array_len: a,
+                        } = e
+                        && b == u_idx
+                        && a == array_len
+                        && l < 4
+                        && self.node_reg[d].is_none()
+                        && let Some((r, sc, _, _, st, roff, is_add)) =
+                            decompose_strided_vec4_index(&self.shader.nodes, d)
+                        && r == raw_idx
+                        && sc == scaled_node
+                        && st == stride
+                        && row_idx[roff].is_none_or(|(prev_d, _)| prev_d == d)
+                    {
+                        rows[roff][usize::from(l)] = Some(i);
+                        row_counts[roff] += 1;
+                        row_idx[roff] = Some((d, is_add));
+                    }
+                }
+                let live_rows = row_counts.iter().filter(|&&c| c > 0).count();
+                let total_lanes: usize = row_counts.iter().sum();
+                let free_regs = self
+                    .pool()
+                    .iter()
+                    .filter(|&&r| {
+                        (self.reserved_mask & (1u64 << r)) == 0
+                            && self.owner[usize::from(r)].is_none()
+                    })
+                    .count();
+                if live_rows > 1 && free_regs > total_lanes {
+                    let limit = u32::from(array_len / stride);
+                    let (raw_reg, raw_temp) = self.materialize(raw_idx, pinned)?;
+                    let pin_raw = pinned | (1u64 << raw_reg);
+                    let provably_in_bounds = matches!(
+                        self.shader.nodes[raw_idx],
+                        Expr::Bitwise(g31_bifrost::isa::Bitwise::And, a, b)
+                            if matches!(self.shader.nodes[a], Expr::Literal(_, m) if m < limit)
+                                || matches!(self.shader.nodes[b], Expr::Literal(_, m) if m < limit)
+                    );
+                    let (clamped, clamped_is_temp) = if provably_in_bounds {
+                        (raw_reg, false)
+                    } else {
+                        let c = self.alloc_temp(pin_raw, line)?;
+                        self.emit(Op::Arithmetic {
+                            dst: c,
+                            op: Alu::ClampIndex {
+                                src: raw_reg,
+                                limit,
+                            },
+                        })?;
+                        (c, true)
+                    };
+                    let pin_c = pinned | (1u64 << clamped);
+                    let stride_bytes = u32::from(stride) * 16;
+                    let step_reg = self.alloc_temp(pin_c, line)?;
+                    let mat_base = if clamped_is_temp {
+                        clamped
+                    } else {
+                        self.alloc_temp(pin_c | (1u64 << step_reg), line)?
+                    };
+                    if stride_bytes.is_power_of_two() {
+                        self.emit(Op::Literal {
+                            dst: step_reg,
+                            bits: stride_bytes.trailing_zeros(),
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: mat_base,
+                            op: Alu::Bitwise {
+                                left: clamped,
+                                right: step_reg,
+                                op: g31_bifrost::isa::Bitwise::Shl,
+                            },
+                        })?;
+                    } else {
+                        self.emit(Op::Literal {
+                            dst: step_reg,
+                            bits: stride_bytes,
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: mat_base,
+                            op: Alu::Mul(clamped, step_reg),
+                        })?;
+                    }
+                    self.free_temp(step_reg);
+                    if raw_temp {
+                        self.free_temp(raw_reg);
+                    }
+                    // Release bypassed intermediate index uses before `alloc_quad`
+                    // so `raw_idx`'s register is immediately reclaimable if dead.
+                    let dec_dead = |this: &mut Self, n: usize| -> bool {
+                        if this.rem_uses[n] == 0 {
+                            return false;
+                        }
+                        this.rem_uses[n] -= 1;
+                        if this.rem_uses[n] == 0 {
+                            if this.node_reg[n].is_some() {
+                                this.free_node(n);
+                                return false;
+                            }
+                            return true;
+                        }
+                        false
+                    };
+                    let mut scaled_dropped = false;
+                    for (roff, &cnt) in row_counts.iter().enumerate() {
+                        if cnt == 0 {
+                            continue;
+                        }
+                        let (d, is_add) = row_idx[roff].unwrap();
+                        if is_add {
+                            for _ in 0..cnt {
+                                if dec_dead(self, d) && dec_dead(self, scaled_node) {
+                                    scaled_dropped = true;
+                                }
+                            }
+                        } else {
+                            for _ in 0..cnt {
+                                if dec_dead(self, scaled_node) {
+                                    scaled_dropped = true;
+                                }
+                            }
+                        }
+                    }
+                    if scaled_dropped && cast_inner.is_none_or(|c| dec_dead(self, c)) {
+                        let mul_expr = self.shader.nodes[mul_node];
+                        for s in mul_expr.sources() {
+                            self.dec_use(s);
+                        }
+                    }
+                    let base0 = u32::from(linked_word) * 4;
+                    if base0 != 0 {
+                        let off_reg = self.alloc_temp(pinned | (1u64 << mat_base), line)?;
+                        self.emit(Op::Literal {
+                            dst: off_reg,
+                            bits: base0,
+                        })?;
+                        self.emit(Op::Arithmetic {
+                            dst: mat_base,
+                            op: Alu::Add(mat_base, off_reg),
+                        })?;
+                        self.free_temp(off_reg);
+                    }
+                    let lo_reg = self.alloc_temp(pinned | (1u64 << mat_base), line)?;
+                    self.emit(Op::Push {
+                        dst: lo_reg,
+                        word: ubuf_lo_slot,
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: mat_base,
+                        op: Alu::Add(mat_base, lo_reg),
+                    })?;
+                    self.free_temp(lo_reg);
+
+                    let mut pin_loaded = pinned | (1u64 << mat_base);
+                    let mut cur_row: usize = 0;
+                    for (row, lanes) in rows.into_iter().enumerate() {
+                        if row_counts[row] == 0 {
+                            continue;
+                        }
+                        if row != cur_row {
+                            let off = self.alloc_temp(pin_loaded, line)?;
+                            self.emit(Op::Literal {
+                                dst: off,
+                                bits: ((row - cur_row) as u32) * 16,
+                            })?;
+                            self.emit(Op::Arithmetic {
+                                dst: mat_base,
+                                op: Alu::Add(mat_base, off),
+                            })?;
+                            self.free_temp(off);
+                            cur_row = row;
+                        }
+                        let (addr_r, addr_is_temp) = (mat_base, false);
+                        if row_counts[row] > 1 {
+                            let dst_base = self.alloc_quad(pin_loaded | (1u64 << addr_r), line)?;
+                            self.emit(Op::LoadUniform {
+                                quad: true,
+                                dst_base,
+                                addr_lo: addr_r,
+                                hi_word: ubuf_hi_slot,
+                            })?;
+                            for (l, n_opt) in lanes.into_iter().enumerate() {
+                                if let Some(n) = n_opt {
+                                    let r = dst_base + l as u8;
+                                    self.bind_node(n, r);
+                                    pin_loaded |= 1u64 << r;
+                                }
+                            }
+                        } else {
+                            let (l, n) = lanes
+                                .into_iter()
+                                .enumerate()
+                                .find_map(|(l, o)| o.map(|n| (l, n)))
+                                .unwrap();
+                            let addr_lane = if l == 0 {
+                                addr_r
+                            } else {
+                                let loff = self.alloc_temp(pin_loaded | (1u64 << addr_r), line)?;
+                                self.emit(Op::Literal {
+                                    dst: loff,
+                                    bits: (l as u32) * 4,
+                                })?;
+                                let al = self.alloc_temp(
+                                    pin_loaded | (1u64 << addr_r) | (1u64 << loff),
+                                    line,
+                                )?;
+                                self.emit(Op::Arithmetic {
+                                    dst: al,
+                                    op: Alu::Add(addr_r, loff),
+                                })?;
+                                self.free_temp(loff);
+                                if addr_is_temp {
+                                    self.free_temp(addr_r);
+                                }
+                                al
+                            };
+                            let dst = self.alloc_reg(pin_loaded | (1u64 << addr_lane), line)?;
+                            self.emit(Op::LoadUniform {
+                                quad: false,
+                                dst_base: dst,
+                                addr_lo: addr_lane,
+                                hi_word: ubuf_hi_slot,
+                            })?;
+                            if l != 0 {
+                                self.free_temp(addr_lane);
+                            } else if addr_is_temp {
+                                self.free_temp(addr_r);
+                            }
+                            self.bind_node(n, dst);
+                            pin_loaded |= 1u64 << dst;
+                            continue;
+                        }
+                        if addr_is_temp {
+                            self.free_temp(addr_r);
+                        }
+                    }
+                    self.free_temp(mat_base);
+                    return Ok(());
+                }
+            }
+
+            // Check whether multiple lanes in the same 4-word aligned column/vec4 are live.
+            let col_base = lane & !3;
+            let mut group = [None; 4];
+            let mut group_count = 0usize;
+            if stride_words == 4 || stride_words == 16 {
+                for (i, &e) in self.shader.nodes.iter().enumerate() {
+                    if self.live_nodes[i]
+                        && self.rem_uses[i] > 0
+                        && self.node_reg[i].is_none()
+                        && let Expr::UniformLoad {
+                            base_word: b,
+                            dynamic_index: d,
+                            stride_words: s,
+                            lane: l,
+                            array_len: a,
+                        } = e
+                        && b == u_idx
+                        && d == Some(idx_node)
+                        && s == stride_words
+                        && a == array_len
+                        && l >= col_base
+                        && l < col_base + 4
+                    {
+                        group[usize::from(l - col_base)] = Some(i);
+                        group_count += 1;
+                    }
+                }
+            }
+            let quad = (stride_words == 4 || stride_words == 16) && group_count > 1;
+            let (idx_reg, idx_temp) = self.materialize(idx_node, pinned)?;
+            let pin_idx = pinned | (1u64 << idx_reg);
+
+            // Skip hardware ClampIndex when the index is already bit-masked below `array_len`.
+            let provably_in_bounds = matches!(
+                self.shader.nodes[idx_node],
+                Expr::Bitwise(g31_bifrost::isa::Bitwise::And, a, b)
+                    if matches!(self.shader.nodes[a], Expr::Literal(_, m) if m < u32::from(array_len))
+                        || matches!(self.shader.nodes[b], Expr::Literal(_, m) if m < u32::from(array_len))
+            );
+            let (clamped, clamped_is_temp) = if provably_in_bounds {
+                (idx_reg, false)
+            } else {
+                let c = self.alloc_temp(pin_idx, line)?;
+                self.emit(Op::Arithmetic {
+                    dst: c,
+                    op: Alu::ClampIndex {
+                        src: idx_reg,
+                        limit: u32::from(array_len),
+                    },
+                })?;
+                (c, true)
+            };
+            let pin_c = pinned | (1u64 << clamped);
+
+            // byte_off = clamped * (stride_words * 4), using Shl for power-of-two strides.
+            let stride_bytes = u32::from(stride_words) * 4;
+            let stride_reg = self.alloc_temp(pin_c, line)?;
+            let addr_lo = self.alloc_temp(pin_c | (1u64 << stride_reg), line)?;
+            if stride_bytes.is_power_of_two() {
+                self.emit(Op::Literal {
+                    dst: stride_reg,
+                    bits: stride_bytes.trailing_zeros(),
+                })?;
+                self.emit(Op::Arithmetic {
+                    dst: addr_lo,
+                    op: Alu::Bitwise {
+                        left: clamped,
+                        right: stride_reg,
+                        op: g31_bifrost::isa::Bitwise::Shl,
+                    },
+                })?;
+            } else {
+                self.emit(Op::Literal {
+                    dst: stride_reg,
+                    bits: stride_bytes,
+                })?;
+                self.emit(Op::Arithmetic {
+                    dst: addr_lo,
+                    op: Alu::Mul(clamped, stride_reg),
+                })?;
+            }
+            self.free_temp(stride_reg);
+            if clamped_is_temp {
+                self.free_temp(clamped);
+            }
+
+            let lane_off = if quad { col_base } else { lane };
+            let base_bytes = (u32::from(linked_word) + u32::from(lane_off)) * 4;
+            if base_bytes != 0 {
+                let off_reg = self.alloc_temp(pinned | (1u64 << addr_lo), line)?;
+                self.emit(Op::Literal {
+                    dst: off_reg,
+                    bits: base_bytes,
+                })?;
+                self.emit(Op::Arithmetic {
+                    dst: addr_lo,
+                    op: Alu::Add(addr_lo, off_reg),
+                })?;
+                self.free_temp(off_reg);
+            }
+            let lo_reg = self.alloc_temp(pinned | (1u64 << addr_lo), line)?;
+            self.emit(Op::Push {
+                dst: lo_reg,
+                word: ubuf_lo_slot,
+            })?;
+            self.emit(Op::Arithmetic {
+                dst: addr_lo,
+                op: Alu::Add(addr_lo, lo_reg),
+            })?;
+            self.free_temp(lo_reg);
+
+            if quad {
+                let dst_base = self.alloc_quad(pinned | (1u64 << addr_lo), line)?;
+                self.emit(Op::LoadUniform {
+                    quad: true,
+                    dst_base,
+                    addr_lo,
+                    hi_word: ubuf_hi_slot,
+                })?;
+                self.free_temp(addr_lo);
+                if idx_temp {
+                    self.free_temp(idx_reg);
+                } else {
+                    for _ in 0..group_count {
+                        self.dec_use(idx_node);
+                    }
+                }
+                for (l, n_opt) in group.into_iter().enumerate() {
+                    if let Some(n) = n_opt {
+                        self.bind_node(n, dst_base + l as u8);
+                    }
+                }
+            } else {
+                let dst = self.alloc_reg(pinned | (1u64 << addr_lo), line)?;
+                self.emit(Op::LoadUniform {
+                    quad: false,
+                    dst_base: dst,
+                    addr_lo,
+                    hi_word: ubuf_hi_slot,
+                })?;
+                self.free_temp(addr_lo);
+                if idx_temp {
+                    self.free_temp(idx_reg);
+                } else {
+                    self.dec_use(idx_node);
+                }
+                self.bind_node(node, dst);
+            }
+            return Ok(());
+        }
+
+        // Static offset load (uniform push overflow / static array / static UBO):
+        // Vectorize 16-byte-aligned 4-word chunks into hardware `LOAD.i128` (`quad: true`)
+        // and share incremented `addr_lo` across consecutive chunks of the same matrix/object
+        // when register headroom permits.
+        let word_u32 = u32::from(linked_word) + static_elem_off + u32::from(lane);
+        let word = word_u32 as u16;
+        let chunk_word = word & !3;
+        let dead = self.pending_dead_mask();
+        let free_regs = self
+            .pool()
+            .iter()
+            .filter(|&&r| {
+                ((pinned | self.reserved_mask | dead) & (1u64 << r)) == 0
+                    && self.owner[usize::from(r)].is_none()
+            })
+            .count();
+
+        // Collect all live, unmaterialized, non-promoted static chunks for the same
+        // uniform/element (e.g. up to 4 columns of a `mat4` bone/view matrix).
+        let mut same_chunks: Vec<(u16, [Option<usize>; 4], usize)> = Vec::new();
+        {
+            let mut add_node = |cw: u16, lane_idx: usize, nid: usize| {
+                if let Some((_, arr, cnt)) = same_chunks.iter_mut().find(|(c, _, _)| *c == cw) {
+                    if arr[lane_idx].is_none() {
+                        arr[lane_idx] = Some(nid);
+                        *cnt += 1;
+                    }
+                } else {
+                    let mut arr = [None; 4];
+                    arr[lane_idx] = Some(nid);
+                    same_chunks.push((cw, arr, 1));
+                }
+            };
+            add_node(chunk_word, usize::from(word & 3), node);
+            for (i, &e) in self.shader.nodes.iter().enumerate() {
+                if i == node
+                    || !self.live_nodes[i]
+                    || self.rem_uses[i] == 0
+                    || self.node_reg[i].is_some()
+                {
+                    continue;
+                }
+                if let Expr::UniformLoad {
+                    base_word: b,
+                    dynamic_index: d,
+                    stride_words: s,
+                    array_len: a,
+                    ..
+                } = e
+                    && b == u_idx
+                    && s == stride_words
+                    && a == array_len
+                    && let Some(w) = static_uniform_linked_word(
+                        self.shader,
+                        &self.uniform_linked_word,
+                        &self.ubo_linked_word,
+                        e,
+                    )
+                    && self.promoted_slot_for_word(w).is_none()
+                {
+                    let elem_ok = match d {
+                        None => static_elem_off == 0,
+                        Some(di) => match self.shader.nodes[di] {
+                            Expr::Literal(_, k) => {
+                                let elem = if k >= u32::from(a) { 0 } else { k };
+                                elem * u32::from(s) == static_elem_off
+                            }
+                            _ => false,
+                        },
+                    };
+                    if elem_ok {
+                        add_node(w & !3, usize::from(w & 3), i);
+                    }
+                }
+            }
+            same_chunks.sort_by_key(|&(cw, _, _)| cw);
+        }
+
+        let total_same_lanes: usize = same_chunks.iter().map(|&(_, _, c)| c).sum();
+        if same_chunks.len() > 1 && same_chunks.len() <= 4 && free_regs >= total_same_lanes + 8 {
+            let first_bytes = u32::from(same_chunks[0].0) * 4;
+            let addr_lo = self.alloc_temp(pinned, line)?;
+            if first_bytes == 0 {
+                self.emit(Op::Push {
+                    dst: addr_lo,
+                    word: ubuf_lo_slot,
+                })?;
+            } else {
+                self.emit(Op::Literal {
+                    dst: addr_lo,
+                    bits: first_bytes,
+                })?;
+                let lo_reg = self.alloc_temp(pinned | (1u64 << addr_lo), line)?;
+                self.emit(Op::Push {
+                    dst: lo_reg,
+                    word: ubuf_lo_slot,
+                })?;
+                self.emit(Op::Arithmetic {
+                    dst: addr_lo,
+                    op: Alu::Add(addr_lo, lo_reg),
+                })?;
+                self.free_temp(lo_reg);
+            }
+            let mut pin_loaded = pinned | (1u64 << addr_lo);
+            let mut prev_cw = same_chunks[0].0;
+            for (ci, (cw, group, cnt)) in same_chunks.into_iter().enumerate() {
+                if ci > 0 {
+                    let delta = u32::from(cw - prev_cw) * 4;
+                    let off = self.alloc_temp(pin_loaded, line)?;
+                    self.emit(Op::Literal {
+                        dst: off,
+                        bits: delta,
+                    })?;
+                    self.emit(Op::Arithmetic {
+                        dst: addr_lo,
+                        op: Alu::Add(addr_lo, off),
+                    })?;
+                    self.free_temp(off);
+                    prev_cw = cw;
+                }
+                if cnt > 1
+                    && let Ok(dst_base) = self.alloc_quad(pin_loaded, line)
+                {
+                    self.emit(Op::LoadUniform {
+                        quad: true,
+                        dst_base,
+                        addr_lo,
+                        hi_word: ubuf_hi_slot,
+                    })?;
+                    for (l, n_opt) in group.into_iter().enumerate() {
+                        if let Some(n) = n_opt {
+                            let r = dst_base + l as u8;
+                            self.bind_node(n, r);
+                            pin_loaded |= 1u64 << r;
+                        }
+                    }
+                } else {
+                    for (l, n_opt) in group.into_iter().enumerate() {
+                        let Some(n) = n_opt else { continue };
+                        let (addr_lane, lane_is_temp) = if l == 0 {
+                            (addr_lo, false)
+                        } else {
+                            let loff = self.alloc_temp(pin_loaded, line)?;
+                            self.emit(Op::Literal {
+                                dst: loff,
+                                bits: (l as u32) * 4,
+                            })?;
+                            let al = self.alloc_temp(pin_loaded | (1u64 << loff), line)?;
+                            self.emit(Op::Arithmetic {
+                                dst: al,
+                                op: Alu::Add(addr_lo, loff),
+                            })?;
+                            self.free_temp(loff);
+                            (al, true)
+                        };
+                        let dst = self.alloc_reg(pin_loaded | (1u64 << addr_lane), line)?;
+                        self.emit(Op::LoadUniform {
+                            quad: false,
+                            dst_base: dst,
+                            addr_lo: addr_lane,
+                            hi_word: ubuf_hi_slot,
+                        })?;
+                        if lane_is_temp {
+                            self.free_temp(addr_lane);
+                        }
+                        self.bind_node(n, dst);
+                        pin_loaded |= 1u64 << dst;
+                    }
+                }
+            }
+            self.free_temp(addr_lo);
+            return Ok(());
+        }
+
+        // Single 16-byte chunk vectorized `LOAD.i128` (prefer same uniform first; when
+        // registers are comfortable, also coalesce adjacent uniforms sharing the chunk).
+        let mut group = same_chunks
+            .into_iter()
+            .find(|&(cw, _, _)| cw == chunk_word)
+            .map(|(_, arr, _)| arr)
+            .unwrap_or_else(|| {
+                let mut arr = [None; 4];
+                arr[usize::from(word & 3)] = Some(node);
+                arr
+            });
+        if free_regs >= 8 && group.iter().any(Option::is_none) {
+            for (i, &e) in self.shader.nodes.iter().enumerate() {
+                if !self.live_nodes[i] || self.rem_uses[i] == 0 || self.node_reg[i].is_some() {
+                    continue;
+                }
+                if let Some(w) = static_uniform_linked_word(
+                    self.shader,
+                    &self.uniform_linked_word,
+                    &self.ubo_linked_word,
+                    e,
+                ) && (w & !3) == chunk_word
+                    && self.promoted_slot_for_word(w).is_none()
+                {
+                    let l = usize::from(w & 3);
+                    if group[l].is_none() {
+                        group[l] = Some(i);
+                    }
+                }
+            }
+        }
+        let group_count = group.iter().filter(|x| x.is_some()).count();
+        let min_quad_free = if chunk_word == 0 { 5 } else { 6 };
+        if group_count > 1
+            && free_regs >= min_quad_free
+            && let Ok(dst_base) = self.alloc_quad(pinned, line)
+        {
+            let quad_mask = 0xfu64 << dst_base;
+            let chunk_bytes = u32::from(chunk_word) * 4;
+            let addr_lo = self.alloc_temp(pinned | quad_mask, line)?;
+            if chunk_bytes == 0 {
+                self.emit(Op::Push {
+                    dst: addr_lo,
+                    word: ubuf_lo_slot,
+                })?;
+            } else {
+                self.emit(Op::Literal {
+                    dst: addr_lo,
+                    bits: chunk_bytes,
+                })?;
+                let lo_reg = self.alloc_temp(pinned | quad_mask | (1u64 << addr_lo), line)?;
+                self.emit(Op::Push {
+                    dst: lo_reg,
+                    word: ubuf_lo_slot,
+                })?;
+                self.emit(Op::Arithmetic {
+                    dst: addr_lo,
+                    op: Alu::Add(addr_lo, lo_reg),
+                })?;
+                self.free_temp(lo_reg);
+            }
+            self.emit(Op::LoadUniform {
+                quad: true,
+                dst_base,
+                addr_lo,
+                hi_word: ubuf_hi_slot,
+            })?;
+            self.free_temp(addr_lo);
+            for (l, n_opt) in group.into_iter().enumerate() {
+                if let Some(n) = n_opt {
+                    self.bind_node(n, dst_base + l as u8);
+                }
+            }
+            return Ok(());
+        }
+
+        // Scalar fallback -> LOAD.i32
+        let offset_bytes = word_u32 * 4;
+        let addr_lo = self.alloc_temp(pinned, line)?;
+        if offset_bytes == 0 {
+            self.emit(Op::Push {
+                dst: addr_lo,
+                word: ubuf_lo_slot,
+            })?;
+        } else {
+            self.emit(Op::Literal {
+                dst: addr_lo,
+                bits: offset_bytes,
+            })?;
+            let lo_reg = self.alloc_temp(pinned | (1u64 << addr_lo), line)?;
+            self.emit(Op::Push {
+                dst: lo_reg,
+                word: ubuf_lo_slot,
+            })?;
+            self.emit(Op::Arithmetic {
+                dst: addr_lo,
+                op: Alu::Add(addr_lo, lo_reg),
+            })?;
+            self.free_temp(lo_reg);
+        }
+        let dst = self.alloc_reg(pinned | (1u64 << addr_lo), line)?;
+        self.emit(Op::LoadUniform {
+            quad: false,
+            dst_base: dst,
+            addr_lo,
+            hi_word: ubuf_hi_slot,
+        })?;
+        self.free_temp(addr_lo);
+        self.bind_node(node, dst);
+        Ok(())
+    }
+
+    fn eval_alu_node(&mut self, node: usize, pinned: u64) -> Result<()> {
+        let expr = self.shader.nodes[node];
+        let line = self.shader.lines[node];
+        let mut srcs = [0usize; 3];
+        let mut nsrcs = 0usize;
+        for s in expr.sources() {
+            srcs[nsrcs] = s;
+            nsrcs += 1;
+        }
+        let mut regs = [0u8; 3];
+        let mut temps = [false; 3];
+        let mut cur_pin = pinned;
+        for k in 0..nsrcs {
+            // Reuse already-materialized reg if same source appears twice in this op.
+            if let Some(prev) = (0..k).find(|&p| srcs[p] == srcs[k]) {
+                regs[k] = regs[prev];
+                temps[k] = false; // only free once (at `prev`)
+            } else {
+                let (r, is_t) = self.materialize(srcs[k], cur_pin)?;
+                regs[k] = r;
+                temps[k] = is_t;
+                cur_pin |= 1u64 << r;
+            }
+        }
+
+        // Release temp regs after emit; pick `dst` outside `cur_pin` (or reuse a dying non-temp src).
+        let dst = match self.alloc_reg(cur_pin, line) {
+            Ok(r) => r,
+            Err(_) => {
+                // If all 28 regs are occupied, reuse a source register whose last use is here.
+                let mut reuse = None;
+                for k in 0..nsrcs {
+                    let s = srcs[k];
+                    let occ = srcs[..nsrcs].iter().filter(|&&x| x == s).count() as u32;
+                    if !temps[k]
+                        && !self.is_remat(self.shader.nodes[s])
+                        && self.rem_uses[s] == occ
+                        && ((pinned | self.reserved_mask) & (1u64 << regs[k])) == 0
+                    {
+                        reuse = Some((regs[k], s));
+                        break;
+                    }
+                }
+                let (r, dying) = reuse.ok_or(error(
+                    line,
+                    if self.wide_regs {
+                        "register pressure exceeds 60-register limit"
+                    } else {
+                        "register pressure exceeds 28-register limit"
+                    },
+                ))?;
+                // Pre-free dying source so `bind_node` owns `r` cleanly.
+                self.owner[usize::from(r)] = None;
+                self.node_reg[dying] = None;
+                r
+            }
+        };
+
+        let lookup_reg = |target: usize| -> u8 {
+            for k in 0..nsrcs {
+                if srcs[k] == target {
+                    return regs[k];
+                }
+            }
+            unreachable!("source must be in srcs")
+        };
+
+        match expr {
+            Expr::FNma(a, b, c) => {
+                self.emit(Op::NegativeProduct {
+                    dst,
+                    inputs: [lookup_reg(a), lookup_reg(b), lookup_reg(c)],
+                })?;
+            }
+            Expr::ToSigned(x) | Expr::ToUnsigned(x) => {
+                let src = lookup_reg(x);
+                if dst != src {
+                    self.emit(Op::Move { dst, src })?;
+                }
+            }
+            _ => {
+                let op = joint::arithmetic(expr, lookup_reg, line)?;
+                self.emit(Op::Arithmetic { dst, op })?;
+            }
+        }
+
+        for k in 0..nsrcs {
+            if temps[k] {
+                self.free_temp(regs[k]);
+            }
+        }
+        for &s in &srcs[..nsrcs] {
+            if !self.is_remat(self.shader.nodes[s]) {
+                self.dec_use(s);
+            }
+        }
+        self.bind_node(node, dst);
+        Ok(())
+    }
+
+    /// Place `values[0..count]` into `r0..r(count-1)` (and zero-fill `count..4`
+    /// if `fill_four`), vacating `vacate_regs` of all unrelated live SSA nodes.
+    fn place_outputs(
+        &mut self,
+        values: &[usize],
+        fill_four: bool,
+        vacate_regs: u64,
+        line: usize,
+    ) -> Result<()> {
+        self.place_outputs_opts(values, fill_four, vacate_regs, false, line)
+    }
+
+    fn place_outputs_opts(
+        &mut self,
+        values: &[usize],
+        fill_four: bool,
+        vacate_regs: u64,
+        reuse_r03_lits: bool,
+        line: usize,
+    ) -> Result<()> {
+        // Evaluate all needed nodes in ascending SSA order before relocating outputs.
+        self.eval_phase(values)?;
+        // Only vacate `vacate_regs` lanes that lie outside `0..out_len` or hold an
+        // SSA value that remains live *after* this export; dead/in-place lanes are
+        // placed directly via cycle-safe `move_nodes_to_regs` with zero round-trips.
+        let out_len = if fill_four { 4 } else { values.len() };
+        let out_mask = if out_len >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << out_len) - 1
+        };
+        let mut need_vacate = vacate_regs & !out_mask;
+        for r in 0..out_len {
+            if let Some(owner) = self.owner[r] {
+                let used_here = values.iter().filter(|&&v| v == owner).count() as u32;
+                if self.rem_uses[owner] > used_here {
+                    need_vacate |= 1u64 << r;
+                }
+            }
+        }
+        self.vacate_mask(need_vacate, 0, line)?;
+        let dst_regs = [0u8, 1, 2, 3];
+        self.move_nodes_to_regs_opts(values, &dst_regs[..values.len()], reuse_r03_lits, line)?;
+        for &n in values {
+            if !self.is_remat(self.shader.nodes[n]) {
+                self.dec_use(n);
+            }
+        }
+        if fill_four {
+            for lane in values.len()..4 {
+                if reuse_r03_lits && self.r03_lits[lane] == Some(0) {
+                    self.mrt_reused_lit = true;
+                } else {
+                    self.emit(Op::Literal {
+                        dst: lane as u8,
+                        bits: 0,
+                    })?;
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn mark_general_live_roots(
+    shader: &Shader<'_>,
+    include_pos: bool,
+    packed_vs_varyings: &[PackedVarying],
+    include_point_size: bool,
+) -> (Vec<bool>, Vec<bool>, Vec<u32>) {
+    let n = shader.nodes.len();
+    let mut live = vec![false; n];
+    let mut roots = Vec::new();
+    if shader.stage == Stage::Vertex {
+        if include_pos {
+            roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
+        }
+        for v in packed_vs_varyings {
+            roots.extend_from_slice(&v.lanes);
+        }
+        if include_point_size && let Some(ps) = shader.point_size {
+            roots.push(ps);
+        }
+    } else {
+        for v in shader.outputs.values() {
+            roots.extend_from_slice(&v.idx[..v.len]);
+        }
+        for d in &shader.discards {
+            roots.push(d.left);
+            roots.push(d.right);
+        }
+        if let Some(z) = shader.frag_depth {
+            roots.push(z);
+        }
+    }
+    for &r in &roots {
+        if r < n {
+            live[r] = true;
+        }
+    }
+    let mut live_lookups = vec![false; shader.lookups.len()];
+    let mut live_loops = vec![false; shader.general_loops.len()];
+    let mut live_phi_bits = vec![0u64; shader.general_loops.len()];
+    loop {
+        for i in (0..n).rev() {
+            if live[i] {
+                for s in shader.nodes[i].sources() {
+                    if !live[s] {
+                        live[s] = true;
+                    }
+                }
+            }
+        }
+        let mut added = false;
+        for (i, &e) in shader.nodes.iter().enumerate() {
+            if live[i]
+                && let Expr::Input(_, slot) = e
+            {
+                if shader.stage == Stage::Fragment
+                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+                {
+                    let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                    if k < live_lookups.len() && !live_lookups[k] {
+                        live_lookups[k] = true;
+                        shader.lookups[k].for_each_source(|s| live[s] = true);
+                        added = true;
+                    }
+                } else if slot >= GENERAL_LOOP_OUT_BASE
+                    && slot < GENERAL_LOOP_OUT_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8
+                {
+                    let rel = usize::from(slot - GENERAL_LOOP_OUT_BASE);
+                    let lid = rel / MAX_LOOP_LANES;
+                    if lid < live_loops.len() {
+                        let lp = &shader.general_loops[lid];
+                        if !live_loops[lid] {
+                            live_loops[lid] = true;
+                            live[lp.cond] = true;
+                            if let Some(b) = lp.broken {
+                                live[b] = true;
+                            }
+                            added = true;
+                        }
+                        if let Some(j) = lp.outs.iter().position(|&o| o == i)
+                            && (live_phi_bits[lid] & (1u64 << j)) == 0
+                        {
+                            live_phi_bits[lid] |= 1u64 << j;
+                            live[lp.init[j]] = true;
+                            live[lp.phis[j]] = true;
+                            live[lp.next[j]] = true;
+                            added = true;
+                        }
+                    }
+                }
+            }
+        }
+        for (lid, &active) in live_loops.iter().enumerate() {
+            if active {
+                let lp = &shader.general_loops[lid];
+                for j in 0..lp.phis.len() {
+                    if live[lp.phis[j]] && (live_phi_bits[lid] & (1u64 << j)) == 0 {
+                        live_phi_bits[lid] |= 1u64 << j;
+                        live[lp.init[j]] = true;
+                        live[lp.next[j]] = true;
+                        added = true;
+                    }
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    let mut rem_uses = vec![0u32; n];
+    for &r in &roots {
+        if r < n {
+            rem_uses[r] += 1;
+        }
+    }
+    for i in 0..n {
+        if live[i] {
+            for s in shader.nodes[i].sources() {
+                rem_uses[s] += 1;
+            }
+        }
+    }
+    for (k, &active) in live_lookups.iter().enumerate() {
+        if active {
+            shader.lookups[k].for_each_source(|s| rem_uses[s] += 1);
+        }
+    }
+    for (lid, &active) in live_loops.iter().enumerate() {
+        if active {
+            let lp = &shader.general_loops[lid];
+            let bits = live_phi_bits[lid];
+            for (j, (&init_n, &next_n)) in lp.init.iter().zip(&lp.next).enumerate() {
+                if (bits & (1u64 << j)) != 0 {
+                    rem_uses[init_n] += 1;
+                    rem_uses[next_n] += 1;
+                }
+            }
+            rem_uses[lp.cond] += 1;
+            if let Some(b) = lp.broken {
+                rem_uses[b] += 1;
+            }
+        }
+    }
+    (live, live_lookups, rem_uses)
+}
+
+fn allocate_linked_uniform(
+    u: GeneralUniform<'_>,
+    uniforms: &mut Vec<Uniform>,
+    words: &mut usize,
+) -> Result<(usize, u16)> {
+    let scalar = match u.class {
+        super::super::Class::Float => super::super::blocks::Scalar::Float,
+        super::super::Class::Sint => super::super::blocks::Scalar::Int,
+        super::super::Class::Uint => super::super::blocks::Scalar::Uint,
+    };
+    if let Some((idx, old)) = uniforms
+        .iter()
+        .enumerate()
+        .find(|(_, old)| old.name == u.name)
+    {
+        if usize::from(old.components) != u.width
+            || usize::from(old.array_len) != u.array_len
+            || old.scalar != scalar
+        {
+            return Err(error(u.line, "uniform type differs between stages"));
+        }
+        return Ok((idx, old.word));
+    }
+    // Align vec4/mat4 arrays and static-overflow vec4/mat4 uniforms to a 4-word
+    // (16-byte) boundary for hardware LOAD.i128.
+    if (u.array_len > 1 || u.push_slot.is_none()) && (u.width == 4 || u.width == 16) {
+        *words = words.next_multiple_of(4);
+    }
+    let total = u
+        .width
+        .checked_mul(u.array_len)
+        .ok_or(error(u.line, "uniform size overflow"))?;
+    if *words + total > usize::from(u16::MAX) {
+        return Err(error(u.line, "linked uniform buffer word limit"));
+    }
+    let word = *words as u16;
+    let idx = uniforms.len();
+    uniforms.push(Uniform {
+        name: owned(u.name)?,
+        components: u.width as u8,
+        array_len: u.array_len as u16,
+        word,
+        scalar,
+    });
+    *words += total;
+    Ok((idx, word))
+}
+
+struct StageUniformPlan {
+    live_push_slots: [bool; 56],
+    uniform_linked_word: Vec<u16>,
+    needs_ubuf: bool,
+    needs_frag_pos: bool,
+    needs_frag_y: bool,
+}
+
+fn plan_stage_uniforms(
+    shader: &Shader<'_>,
+    live_nodes: &[bool],
+    uniforms: &mut Vec<Uniform>,
+    words: &mut usize,
+    ubuf_used_uniforms: &mut Vec<usize>,
+) -> Result<StageUniformPlan> {
+    let mut live_push_slots = [false; 56];
+    let mut live_ubuf_uniform = vec![false; shader.general_uniforms.len()];
+    let mut needs_ubuf = false;
+    let mut needs_frag_pos = false;
+    let mut needs_frag_y = false;
+    for (i, &e) in shader.nodes.iter().enumerate() {
+        if !live_nodes[i] {
+            continue;
+        }
+        match e {
+            Expr::Input(_, slot @ 4..=59) => {
+                live_push_slots[usize::from(slot - 4)] = true;
+            }
+            Expr::Input(_, GENERAL_FRAG_COORD_X) if shader.stage == Stage::Fragment => {
+                needs_frag_pos = true;
+            }
+            Expr::Input(_, GENERAL_FRAG_COORD_Y) if shader.stage == Stage::Fragment => {
+                needs_frag_pos = true;
+                needs_frag_y = true;
+            }
+            Expr::UniformLoad { base_word, .. } => {
+                if base_word < GENERAL_UBO_TAG {
+                    live_ubuf_uniform[usize::from(base_word)] = true;
+                }
+                needs_ubuf = true;
+            }
+            _ => {}
+        }
+    }
+
+    let mut uniform_linked_word = vec![0u16; shader.general_uniforms.len()];
+    for (u_idx, &u) in shader.general_uniforms.iter().enumerate() {
+        if let Some(first_slot) = u.push_slot {
+            let start_off = usize::from(first_slot - 4);
+            let any_live = (0..u.width).any(|k| live_push_slots[start_off + k]);
+            if !any_live {
+                continue;
+            }
+            let (_, linked_word) = allocate_linked_uniform(u, uniforms, words)?;
+            uniform_linked_word[u_idx] = linked_word;
+        } else if live_ubuf_uniform[u_idx] {
+            let (linked_idx, linked_word) = allocate_linked_uniform(u, uniforms, words)?;
+            uniform_linked_word[u_idx] = linked_word;
+            if !ubuf_used_uniforms.contains(&linked_idx) {
+                ubuf_used_uniforms.push(linked_idx);
+            }
+        }
+    }
+    Ok(StageUniformPlan {
+        live_push_slots,
+        uniform_linked_word,
+        needs_ubuf,
+        needs_frag_pos,
+        needs_frag_y,
+    })
+}
+
+struct StageBuilt {
+    push: Vec<Push>,
+    push_map: [u8; 56],
+    promoted_push: Vec<(u16, u8)>,
+    tuples: usize,
+    fragment_config: g31_bifrost::raster::FragmentConfig,
+    returns: [usize; 8],
+    quad_helpers: bool,
+    wide_regs: bool,
+    mrt_reused_lit: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_general_stage(
+    shader: &Shader<'_>,
+    plan: StageUniformPlan,
+    ubo_linked_word: Vec<u16>,
+    packed_vs_varyings: &[PackedVarying],
+    fs_var_loc: &[Option<(u8, u8)>],
+    fs_var_slot_flat: [bool; 3],
+    vs_attr_hw_slot: &[Option<u8>],
+    lookup_unit: &[Option<u8>],
+    live_nodes: Vec<bool>,
+    rem_uses: Vec<u32>,
+    colors: Slots,
+    code: &mut Vec<u8>,
+) -> Result<StageBuilt> {
+    let mut slots = Vec::with_capacity(64);
+    if shader.stage == Stage::Vertex {
+        for axis in 0..2 {
+            slots.extend([Push::Viewport(axis); 2]);
+        }
+        slots.extend([Push::Depth; 2]);
+    }
+
+    let mut push_map = [0u8; 56];
+    for (u_idx, &u) in shader.general_uniforms.iter().enumerate() {
+        if let Some(first_slot) = u.push_slot {
+            let start_off = usize::from(first_slot - 4);
+            let linked_word = plan.uniform_linked_word[u_idx];
+            for k in 0..u.width {
+                if plan.live_push_slots[start_off + k] {
+                    if slots.len() >= 64 {
+                        return Err(error(u.line, "push uniform bank limit"));
+                    }
+                    push_map[start_off + k] = slots.len() as u8;
+                    slots.push(Push::Uniform(linked_word + k as u16));
+                }
+            }
+        }
+    }
+
+    // Promote static-offset `Expr::UniformLoad` words (overflow uniforms, constant-indexed
+    // arrays, static UBO fields) into unused FAU push slots so they become zero-load FAU reads.
+    let frag_y_reserve = if plan.needs_frag_y { 3 } else { 0 };
+    let mut promoted_push: Vec<(u16, u8)> = Vec::new();
+    let mut still_needs_ubuf = false;
+    if plan.needs_ubuf {
+        let pos_live = if shader.stage == Stage::Vertex {
+            let (pl, _, _) = mark_general_live_roots(shader, true, &[], false);
+            pl
+        } else {
+            Vec::new()
+        };
+        let mut has_dynamic = false;
+        let mut static_words: Vec<(u16, u32, u32, bool)> = Vec::new(); // (word, total_uses, max_uses, in_pos)
+        for (i, &e) in shader.nodes.iter().enumerate() {
+            if !live_nodes[i] {
+                continue;
+            }
+            if matches!(e, Expr::UniformLoad { .. }) {
+                if let Some(w) = static_uniform_linked_word(
+                    shader,
+                    &plan.uniform_linked_word,
+                    &ubo_linked_word,
+                    e,
+                ) {
+                    let uses = rem_uses[i];
+                    let in_p = pos_live.get(i).copied().unwrap_or(false);
+                    if let Some(ent) = static_words.iter_mut().find(|x| x.0 == w) {
+                        ent.1 = ent.1.saturating_add(uses);
+                        ent.2 = ent.2.max(uses);
+                        ent.3 |= in_p;
+                    } else {
+                        static_words.push((w, uses, uses, in_p));
+                    }
+                } else {
+                    has_dynamic = true;
+                }
+            }
+        }
+        static_words.sort_by_key(|x| x.0);
+
+        if !has_dynamic && slots.len() + static_words.len() + frag_y_reserve <= 64 {
+            // Every static UniformLoad fits directly in FAU push slots -> zero ubuf needed!
+            for (w, _, _, _) in static_words {
+                let s = slots.len() as u8;
+                slots.push(Push::Uniform(w));
+                promoted_push.push((w, s));
+            }
+        } else {
+            still_needs_ubuf = has_dynamic || !static_words.is_empty();
+            let mut budget = 64usize.saturating_sub(slots.len() + 2 + frag_y_reserve);
+            if budget > 0 && !static_words.is_empty() {
+                // Group into 16-byte chunks so each promoted chunk eliminates a full LOAD.i128.
+                struct ChunkCand {
+                    chunk: u16,
+                    words: Vec<u16>,
+                    total_uses: u32,
+                    max_uses: u32,
+                    any_in_pos: bool,
+                }
+                let mut chunks: Vec<ChunkCand> = Vec::new();
+                for (w, uses, mu, in_p) in &static_words {
+                    let cw = *w & !3;
+                    if let Some(c) = chunks.last_mut().filter(|c| c.chunk == cw) {
+                        c.words.push(*w);
+                        c.total_uses = c.total_uses.saturating_add(*uses);
+                        c.max_uses = c.max_uses.max(*mu);
+                        c.any_in_pos |= *in_p;
+                    } else {
+                        chunks.push(ChunkCand {
+                            chunk: cw,
+                            words: vec![*w],
+                            total_uses: *uses,
+                            max_uses: *mu,
+                            any_in_pos: *in_p,
+                        });
+                    }
+                }
+                chunks.sort_by(|a, b| {
+                    b.any_in_pos
+                        .cmp(&a.any_in_pos)
+                        .then_with(|| (b.max_uses > 1).cmp(&(a.max_uses > 1)))
+                        .then_with(|| {
+                            let sa = u64::from(a.total_uses) * 4 / a.words.len() as u64;
+                            let sb = u64::from(b.total_uses) * 4 / b.words.len() as u64;
+                            sb.cmp(&sa)
+                        })
+                        .then_with(|| a.chunk.cmp(&b.chunk))
+                });
+                for c in chunks {
+                    let clen = c.words.len();
+                    if clen <= budget {
+                        for w in c.words {
+                            let s = slots.len() as u8;
+                            slots.push(Push::Uniform(w));
+                            promoted_push.push((w, s));
+                        }
+                        budget -= clen;
+                    }
+                }
+                promoted_push.sort_by_key(|&(w, _)| w);
+            }
+            if !has_dynamic && promoted_push.len() == static_words.len() {
+                still_needs_ubuf = false;
+            }
+        }
+    }
+
+    let ubuf_slots = if still_needs_ubuf {
+        if slots.len() + 2 > 64 {
+            return Err(error(1, "no push room for uniform buffer address"));
+        }
+        let lo = slots.len() as u8;
+        slots.push(Push::UniformBufferLo);
+        let hi = slots.len() as u8;
+        slots.push(Push::UniformBufferHi);
+        Some((lo, hi))
+    } else {
+        None
+    };
+
+    let frag_coord_y_slot = if plan.needs_frag_y {
+        if slots.len() % 2 == 1 && slots.len() + 3 <= 64 {
+            // Align `(y_scale, y_bias)` to one 64-bit FAU uniform slot so the
+            // FMA computing `gl_FragCoord.y` reads both without an extra `Move`.
+            slots.push(Push::FragCoordYScale);
+        }
+        if slots.len() + 2 > 64 {
+            return Err(error(1, "no push room for gl_FragCoord.y transform"));
+        }
+        let s = slots.len() as u8;
+        slots.push(Push::FragCoordYScale);
+        slots.push(Push::FragCoordYBias);
+        Some(s)
+    } else {
+        None
+    };
+
+    let n = shader.nodes.len();
+    let tex_skip_mask = if shader.stage == Stage::Fragment
+        && shader.discards.is_empty()
+        && shader.general_loops.is_empty()
+        && !shader.nodes.iter().any(|e| matches!(e, Expr::ClperOld(..)))
+    {
+        let mut lks = vec![0u32; n];
+        for (i, &e) in shader.nodes.iter().enumerate() {
+            if let Expr::Input(_, slot) = e
+                && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
+            {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                if k < shader.lookups.len() {
+                    lks[i] = 1u32 << k;
+                }
+            } else {
+                let mut m = 0u32;
+                for s in e.sources() {
+                    m |= lks[s];
+                }
+                lks[i] = m;
+            }
+        }
+        let mut dep_uv = 0u32;
+        for lk in &shader.lookups {
+            if matches!(lk.kind, lookups::LookupKind::Sample2D) {
+                dep_uv |= lks[lk.uv[0]] | lks[lk.uv[1]];
+            }
+        }
+        let all = if shader.lookups.len() >= 32 {
+            u32::MAX
+        } else {
+            (1u32 << shader.lookups.len()) - 1
+        };
+        all & !dep_uv
+    } else {
+        0
+    };
+    let mut last_reg_err = None;
+    let code_start = code.len();
+    for (wide_regs, joint_varyings) in [(false, false), (true, false), (true, true)] {
+        if joint_varyings && (shader.stage != Stage::Vertex || packed_vs_varyings.len() <= 1) {
+            continue;
+        }
+        code.truncate(code_start);
+        let mut emitter = GenEmitter {
+            shader,
+            ops: Vec::with_capacity(512),
+            slots: slots.clone(),
+            push_map,
+            promoted_push: promoted_push.clone(),
+            uniform_linked_word: plan.uniform_linked_word.clone(),
+            ubo_linked_word: ubo_linked_word.clone(),
+            ubuf_slots,
+            attr_hw_slot: vs_attr_hw_slot.to_vec(),
+            var_loc: fs_var_loc.to_vec(),
+            var_slot_flat: fs_var_slot_flat,
+            lookup_unit: lookup_unit.to_vec(),
+            live_nodes: live_nodes.clone(),
+            rem_uses: rem_uses.clone(),
+            node_reg: vec![None; n],
+            owner: [None; 64],
+            reserved_mask: if plan.needs_frag_pos { 1u64 << 59 } else { 0 },
+            frag_coord_y_slot,
+            attr_done: [false; 8],
+            var_done: [false; 3],
+            lookup_done: [false; MAX_GENERAL_LOOKUPS],
+            pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
+            loop_done: [false; MAX_GENERAL_LOOPS],
+            next_label: 0,
+            in_loop: false,
+            point_coord_loaded: false,
+            tex_skip_mask,
+            quad_hint: None,
+            wide_regs,
+            r03_lits: [None; 4],
+            mrt_reused_lit: false,
+        };
+
+        let emit_res: Result<()> = (|| {
+            if shader.stage == Stage::Vertex {
+                if joint_varyings {
+                    let all_lanes: Vec<usize> = packed_vs_varyings
+                        .iter()
+                        .flat_map(|pv| pv.lanes.iter().copied())
+                        .collect();
+                    emitter.eval_phase(&all_lanes)?;
+                }
+                // Export all packed varyings into slots 1..=streams
+                for (i, pv) in packed_vs_varyings.iter().enumerate() {
+                    emitter.place_outputs(&pv.lanes, true, 0x7f, 1)?;
+                    emitter.emit(Op::VaryingAddress((i + 1) as u8))?;
+                    emitter.emit(Op::StoreVarying)?;
+                }
+                if let Some(ps) = shader.point_size {
+                    emitter.place_outputs(&[ps], false, 0x7f, 1)?;
+                    clamp_point(&mut emitter.ops, &mut emitter.slots)?;
+                    let ps_slot = (1 + packed_vs_varyings.len()) as u8;
+                    emitter.emit(Op::VaryingAddress(ps_slot))?;
+                    emitter.emit(Op::StoreVaryingN(1))?;
+                }
+                // Export gl_Position into slot 0 (use inline literals for perspective bounds
+                // so push bank stays full-capacity for uniforms).
+                let pos = shader.main;
+                emitter.place_outputs(&pos.idx[..4], false, 0x7f, 1)?;
+                let perspective =
+                    shader.nodes[pos.idx[3]] != Expr::Literal(crate::Type::F32, 1f32.to_bits());
+                if perspective {
+                    emitter.emit(Op::Arithmetic {
+                        dst: 3,
+                        op: Alu::Reciprocal(3),
+                    })?;
+                    emitter.emit(Op::Literal {
+                        dst: 4,
+                        bits: (-32768f32).to_bits(),
+                    })?;
+                    emitter.emit(Op::Arithmetic {
+                        dst: 3,
+                        op: Alu::FMax(3, 4),
+                    })?;
+                    emitter.emit(Op::Literal {
+                        dst: 4,
+                        bits: 32768f32.to_bits(),
+                    })?;
+                    emitter.emit(Op::Arithmetic {
+                        dst: 3,
+                        op: Alu::FMin(3, 4),
+                    })?;
+                    for axis in 0..3 {
+                        emitter.emit(Op::Arithmetic {
+                            dst: axis,
+                            op: Alu::FMul(axis, 3),
+                        })?;
+                    }
+                }
+                for axis in 0..3 {
+                    emitter.emit(Op::Viewport(axis))?;
+                }
+                emitter.emit(Op::VaryingAddress(0))?;
+                emitter.emit(Op::StoreVarying)?;
+            } else {
+                // Fragment stage: pre-issue smooth varying slot 0 into r0..r3 while ops
+                // are empty so `general::encode` promotes it to hardware `Message Preload 1`.
+                if !fs_var_slot_flat[0] {
+                    let has_slot0 = shader.nodes.iter().enumerate().any(|(i, &e)| {
+                        emitter.live_nodes[i]
+                            && emitter.rem_uses[i] > 0
+                            && matches!(e, Expr::Input(_, slot) if (GENERAL_VARYING_BASE..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4).contains(&slot)
+                                && fs_var_loc.get(usize::from(slot - GENERAL_VARYING_BASE) / 4).copied().flatten().is_some_and(|(s, _)| s == 0))
+                    });
+                    if has_slot0 {
+                        emitter.emit_varying_slot(0, 0, 1)?;
+                    }
+                }
+                // Hoist up to one hot scalar push uniform paired repeatedly with literals
+                // (`Fma`/`FMul`/`FAdd`/`FSub`) into a register so consumers avoid FAU collisions.
+                if shader.general_loops.is_empty() && emitter.pool().len() >= 16 {
+                    let mut best: Option<(usize, u8, usize)> = None;
+                    for (i, &e) in shader.nodes.iter().enumerate() {
+                        if let Expr::Input(_, slot @ 4..=59) = e
+                            && emitter.live_nodes[i]
+                            && emitter.node_reg[i].is_none()
+                        {
+                            let mut hits = 0usize;
+                            for (j, &u) in shader.nodes.iter().enumerate() {
+                                if !emitter.live_nodes[j] {
+                                    continue;
+                                }
+                                let paired = match u {
+                                    Expr::Fma(a, b, c) => {
+                                        (a == i || b == i || c == i)
+                                            && [a, b, c].iter().any(|&s| {
+                                                matches!(shader.nodes[s], Expr::Literal(..))
+                                            })
+                                    }
+                                    Expr::FMul(a, b) | Expr::FAdd(a, b) | Expr::FSub(a, b) => {
+                                        (a == i || b == i)
+                                            && [a, b].iter().any(|&s| {
+                                                matches!(shader.nodes[s], Expr::Literal(..))
+                                            })
+                                    }
+                                    _ => false,
+                                };
+                                if paired {
+                                    hits += 1;
+                                }
+                            }
+                            if hits >= 3 && best.is_none_or(|(_, _, bh)| hits > bh) {
+                                best = Some((i, slot, hits));
+                            }
+                        }
+                    }
+                    if let Some((node, slot, _)) = best {
+                        let free_regs = emitter
+                            .pool()
+                            .iter()
+                            .filter(|&&r| {
+                                (emitter.reserved_mask & (1u64 << r)) == 0
+                                    && emitter.owner[usize::from(r)].is_none()
+                            })
+                            .count();
+                        if free_regs >= 16
+                            && let Ok(r) = emitter.alloc_reg(0, shader.lines[node])
+                        {
+                            let word = emitter.push_map[usize::from(slot - 4)];
+                            emitter.emit(Op::Push { dst: r, word })?;
+                            emitter.bind_node(node, r);
+                        }
+                    }
+                }
+                if !shader.discards.is_empty() {
+                    let mut d_roots = Vec::with_capacity(shader.discards.len() * 2);
+                    for d in &shader.discards {
+                        d_roots.push(d.left);
+                        d_roots.push(d.right);
+                    }
+                    emitter.eval_phase(&d_roots)?;
+                    for d in &shader.discards {
+                        let (rl, tl) = emitter.materialize(d.left, 0)?;
+                        let (rr, tr) = emitter.materialize(d.right, 1u64 << rl)?;
+                        emitter.emit(Op::Discard(d.cmp, rl, rr))?;
+                        if tl {
+                            emitter.free_temp(rl);
+                        } else if !emitter.is_remat(shader.nodes[d.left]) {
+                            emitter.dec_use(d.left);
+                        }
+                        if tr {
+                            emitter.free_temp(rr);
+                        } else if !emitter.is_remat(shader.nodes[d.right]) {
+                            emitter.dec_use(d.right);
+                        }
+                    }
+                }
+                let targets: Vec<(u8, usize)> = colors.iter().collect();
+                if targets.is_empty() && shader.discards.is_empty() && shader.frag_depth.is_none() {
+                    return Err(error(1, "missing fragment color export"));
+                }
+                if let Some(z) = shader.frag_depth {
+                    emitter.eval_phase(&[z])?;
+                }
+                if targets.is_empty()
+                    && let Some(z) = shader.frag_depth
+                {
+                    let (rz, tz) = emitter.materialize(z, 1u64 << 3)?;
+                    emitter.emit(Op::Literal {
+                        dst: 3,
+                        bits: 1.0f32.to_bits(),
+                    })?;
+                    emitter.emit(Op::AlphaTest)?;
+                    emitter.emit(Op::EmitDepth(rz))?;
+                    if tz {
+                        emitter.free_temp(rz);
+                    } else if !emitter.is_remat(shader.nodes[z]) {
+                        emitter.dec_use(z);
+                    }
+                }
+                for (idx, (slot, entry_i)) in targets.iter().enumerate() {
+                    let val = shader.outputs.entries[*entry_i]
+                        .value
+                        .ok_or(error(1, "unassigned fragment output"))?;
+                    emitter.place_outputs_opts(
+                        &val.idx[..val.len],
+                        true,
+                        0x0f,
+                        idx > 0 && shader.fixed_function_mrt,
+                        1,
+                    )?;
+                    if idx == 0 {
+                        emitter.emit(Op::AlphaTest)?;
+                        if let Some(z) = shader.frag_depth {
+                            let (rz, tz) = emitter.materialize(z, 0x0f)?;
+                            emitter.emit(Op::EmitDepth(rz))?;
+                            if tz {
+                                emitter.free_temp(rz);
+                            } else if !emitter.is_remat(shader.nodes[z]) {
+                                emitter.dec_use(z);
+                            }
+                        }
+                    }
+                    emitter.emit(Op::BlendTarget(*slot))?;
+                }
+            }
+            Ok(())
+        })();
+        if let Err(err) = emit_res {
+            if err.reason.contains("register") {
+                last_reg_err = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+
+        let enc = sched::encode(&emitter.ops, shader.stage == Stage::Fragment, code)
+            .map_err(|_| error(1, "general Bifrost encoding failed"))?
+            .ok_or(error(
+                1,
+                "general Bifrost scheduling rejected instruction sequence",
+            ))?;
+
+        let frag_cfg = if shader.stage == Stage::Fragment {
+            let message_preload = enc.ld_var_preload.map_or(0, |comps| {
+                g31_bifrost::raster::FragmentConfig::ld_var(0, false, comps)
+            });
+            g31_bifrost::raster::FragmentConfig {
+                message_preload,
+                wait_6: enc.wait_6,
+                wait_7: enc.wait_7,
+                fp16_blend: false,
+                preload_frag_pos: plan.needs_frag_pos,
+                frag_coord_y_slot,
+                vs_wide_regs: false,
+                fs_wide_regs: enc.wide_regs,
+                writes_depth: shader.frag_depth.is_some(),
+            }
+        } else {
+            Default::default()
+        };
+
+        return Ok(StageBuilt {
+            push: emitter.slots,
+            push_map: emitter.push_map,
+            promoted_push: emitter.promoted_push,
+            tuples: enc.tuples,
+            fragment_config: frag_cfg,
+            returns: enc.returns,
+            quad_helpers: enc.has_quad_helpers,
+            wide_regs: enc.wide_regs,
+            mrt_reused_lit: emitter.mrt_reused_lit,
+        });
+    }
+    Err(last_reg_err.unwrap_or_else(|| error(1, "register pressure exceeds 60-register limit")))
+}
+
+/// Emit split Bifrost v7 IDVS Position + Varying vertex shaders sharing the
+/// unified VS push-uniform layout and attribute slots. Each sub-stage chooses
+/// 32-reg (`wide=false`) when it fits, falling back independently to 64-reg.
+#[allow(clippy::too_many_arguments)]
+fn build_general_idvs(
+    vertex: &Shader<'_>,
+    push_map: [u8; 56],
+    promoted_push: &[(u16, u8)],
+    uniform_linked_word: &[u16],
+    ubo_linked_word: &[u16],
+    ubuf_slots: Option<(u8, u8)>,
+    vs_attr_hw_slot: &[Option<u8>],
+    packed_vs_varyings: &[PackedVarying],
+    code: &mut Vec<u8>,
+) -> Option<(usize, usize, bool, bool)> {
+    let start = code.len();
+    let n = vertex.nodes.len();
+
+    // 1. Position VS (primary): only gl_Position, r58..r59 reserved for IDVS pos addr.
+    let (pos_live_base, _, pos_rem_base) = mark_general_live_roots(vertex, true, &[], false);
+    let mut pos_result: Option<(usize, bool)> = None;
+    for try_wide in [false, true] {
+        code.truncate(start);
+        let mut pos_em = GenEmitter {
+            shader: vertex,
+            ops: Vec::with_capacity(256),
+            slots: Vec::new(),
+            push_map,
+            promoted_push: promoted_push.to_vec(),
+            uniform_linked_word: uniform_linked_word.to_vec(),
+            ubo_linked_word: ubo_linked_word.to_vec(),
+            ubuf_slots,
+            attr_hw_slot: vs_attr_hw_slot.to_vec(),
+            var_loc: Vec::new(),
+            var_slot_flat: [false; 3],
+            lookup_unit: Vec::new(),
+            live_nodes: pos_live_base.clone(),
+            rem_uses: pos_rem_base.clone(),
+            node_reg: vec![None; n],
+            owner: [None; 64],
+            reserved_mask: (1u64 << 58) | (1u64 << 59),
+            frag_coord_y_slot: None,
+            attr_done: [false; 8],
+            var_done: [false; 3],
+            lookup_done: [false; MAX_GENERAL_LOOKUPS],
+            pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
+            loop_done: [false; MAX_GENERAL_LOOPS],
+            next_label: 0,
+            in_loop: false,
+            point_coord_loaded: false,
+            tex_skip_mask: 0,
+            quad_hint: None,
+            wide_regs: try_wide,
+            r03_lits: [None; 4],
+            mrt_reused_lit: false,
+        };
+        let pos = vertex.main;
+        if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
+            continue;
+        }
+        let perspective =
+            vertex.nodes[pos.idx[3]] != Expr::Literal(crate::Type::F32, 1f32.to_bits());
+        let mut pos_ok = true;
+        if perspective {
+            let seq = [
+                Op::Arithmetic {
+                    dst: 3,
+                    op: Alu::Reciprocal(3),
+                },
+                Op::Literal {
+                    dst: 4,
+                    bits: (-32768f32).to_bits(),
+                },
+                Op::Arithmetic {
+                    dst: 3,
+                    op: Alu::FMax(3, 4),
+                },
+                Op::Literal {
+                    dst: 4,
+                    bits: 32768f32.to_bits(),
+                },
+                Op::Arithmetic {
+                    dst: 3,
+                    op: Alu::FMin(3, 4),
+                },
+                Op::Arithmetic {
+                    dst: 0,
+                    op: Alu::FMul(0, 3),
+                },
+                Op::Arithmetic {
+                    dst: 1,
+                    op: Alu::FMul(1, 3),
+                },
+                Op::Arithmetic {
+                    dst: 2,
+                    op: Alu::FMul(2, 3),
+                },
+            ];
+            for op in seq {
+                if pos_em.emit(op).is_err() {
+                    pos_ok = false;
+                    break;
+                }
+            }
+        }
+        if !pos_ok {
+            continue;
+        }
+        for axis in 0..3 {
+            if pos_em.emit(Op::Viewport(axis)).is_err() {
+                pos_ok = false;
+                break;
+            }
+        }
+        if !pos_ok
+            || pos_em
+                .emit(Op::Literal {
+                    dst: 4,
+                    bits: 0x0105_e000,
+                })
+                .is_err()
+            || pos_em.emit(Op::StoreIdvsPosition).is_err()
+        {
+            continue;
+        }
+        let pos_entry = code.len();
+        if let Some(enc) = sched::encode(&pos_em.ops, false, code).ok().flatten() {
+            pos_result = Some((pos_entry, enc.wide_regs));
+            break;
+        }
+    }
+    let Some((pos_entry, pos_wide)) = pos_result else {
+        code.truncate(start);
+        return None;
+    };
+
+    // 2. Varying VS (secondary): only packed varyings, r58..r59 free.
+    let var_start = code.len();
+    let (var_live_base, _, var_rem_base) =
+        mark_general_live_roots(vertex, false, packed_vs_varyings, false);
+    let mut var_result: Option<(usize, bool)> = None;
+    for try_wide in [false, true] {
+        code.truncate(var_start);
+        let mut var_em = GenEmitter {
+            shader: vertex,
+            ops: Vec::with_capacity(256),
+            slots: Vec::new(),
+            push_map,
+            promoted_push: promoted_push.to_vec(),
+            uniform_linked_word: uniform_linked_word.to_vec(),
+            ubo_linked_word: ubo_linked_word.to_vec(),
+            ubuf_slots,
+            attr_hw_slot: vs_attr_hw_slot.to_vec(),
+            var_loc: Vec::new(),
+            var_slot_flat: [false; 3],
+            lookup_unit: Vec::new(),
+            live_nodes: var_live_base.clone(),
+            rem_uses: var_rem_base.clone(),
+            node_reg: vec![None; n],
+            owner: [None; 64],
+            reserved_mask: 0,
+            frag_coord_y_slot: None,
+            attr_done: [false; 8],
+            var_done: [false; 3],
+            lookup_done: [false; MAX_GENERAL_LOOKUPS],
+            pending_tex_dead: [0; MAX_GENERAL_LOOKUPS],
+            loop_done: [false; MAX_GENERAL_LOOPS],
+            next_label: 0,
+            in_loop: false,
+            point_coord_loaded: false,
+            tex_skip_mask: 0,
+            quad_hint: None,
+            wide_regs: try_wide,
+            r03_lits: [None; 4],
+            mrt_reused_lit: false,
+        };
+        let mut var_ok = true;
+        for (i, pv) in packed_vs_varyings.iter().enumerate() {
+            if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
+                || var_em.emit(Op::VaryingAddress((i + 1) as u8)).is_err()
+                || var_em.emit(Op::StoreVarying).is_err()
+            {
+                var_ok = false;
+                break;
+            }
+        }
+        if !var_ok {
+            continue;
+        }
+        let var_entry = code.len();
+        if let Some(enc) = sched::encode(&var_em.ops, false, code).ok().flatten() {
+            var_result = Some((var_entry, enc.wide_regs));
+            break;
+        }
+    }
+    let Some((var_entry, var_wide)) = var_result else {
+        code.truncate(start);
+        return None;
+    };
+    Some((pos_entry, var_entry, pos_wide, var_wide))
+}
+
+fn detect_linear_pos3d(
+    vertex: &Shader<'_>,
+    vs_plan: &StageUniformPlan,
+    vs_attr_hw_slot: &[Option<u8>],
+) -> Option<super::LinearPos3D> {
+    use super::AffineTerm;
+    let term_of = |idx: usize| match *vertex.nodes.get(idx)? {
+        Expr::Literal(crate::Type::F32, bits) => {
+            let f = f32::from_bits(bits);
+            f.is_finite().then_some(AffineTerm::Const(f))
+        }
+        Expr::Input(_, slot @ 4..=59) => {
+            for (u_idx, &u) in vertex.general_uniforms.iter().enumerate() {
+                if let Some(first) = u.push_slot
+                    && slot >= first
+                    && usize::from(slot - first) < u.width
+                {
+                    let word = vs_plan.uniform_linked_word[u_idx] + u16::from(slot - first);
+                    return Some(AffineTerm::Uniform(word));
+                }
+            }
+            None
+        }
+        Expr::UniformLoad {
+            base_word,
+            dynamic_index: None,
+            lane,
+            ..
+        } => {
+            if base_word & GENERAL_UBO_TAG == 0 {
+                let u_idx = usize::from(base_word);
+                let base = *vs_plan.uniform_linked_word.get(u_idx)?;
+                Some(AffineTerm::Uniform(base + u16::from(lane)))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    let attr_of = |idx: usize| {
+        if let Expr::Input(_, slot) = *vertex.nodes.get(idx)?
+            && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+        {
+            let rel = slot - ATTRIBUTE_BASE;
+            let k = usize::from(rel / 4);
+            let lane = rel % 4;
+            let hw = (*vs_attr_hw_slot.get(k)?)?;
+            return Some((hw, lane));
+        }
+        None
+    };
+    super::detect_linear_pos3d_with(vertex, &term_of, &attr_of)
+}
+
+fn detect_affine_pos2d(
+    vertex: &Shader<'_>,
+    vs_plan: &StageUniformPlan,
+    vs_attr_hw_slot: &[Option<u8>],
+) -> Option<super::AffinePos2D> {
+    use super::AffineTerm;
+    super::detect_affine_pos2d_with(
+        vertex,
+        |idx| match *vertex.nodes.get(idx)? {
+            Expr::Literal(crate::Type::F32, bits) => {
+                let f = f32::from_bits(bits);
+                f.is_finite().then_some(AffineTerm::Const(f))
+            }
+            Expr::Input(_, slot @ 4..=59) => {
+                for (u_idx, &u) in vertex.general_uniforms.iter().enumerate() {
+                    if let Some(first) = u.push_slot
+                        && slot >= first
+                        && usize::from(slot - first) < u.width
+                    {
+                        let word = vs_plan.uniform_linked_word[u_idx] + u16::from(slot - first);
+                        return Some(AffineTerm::Uniform(word));
+                    }
+                }
+                None
+            }
+            _ => None,
+        },
+        |idx| {
+            if let Expr::Input(_, slot) = *vertex.nodes.get(idx)?
+                && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+            {
+                let rel = slot - ATTRIBUTE_BASE;
+                let k = usize::from(rel / 4);
+                let lane = rel % 4;
+                let hw = (*vs_attr_hw_slot.get(k)?)?;
+                return Some((hw, lane));
+            }
+            None
+        },
+    )
+}
+
+fn detect_uniform_guards(
+    fragment: &Shader<'_>,
+    fs_live: &[bool],
+    fs_plan: &StageUniformPlan,
+) -> Vec<super::UniformGuard> {
+    let n = fragment.nodes.len();
+    let mut lks = vec![0u64; n];
+    let mut has_dyn = vec![false; n];
+    for (i, &e) in fragment.nodes.iter().enumerate() {
+        let mut m = 0u64;
+        let mut d = false;
+        match e {
+            Expr::Input(_, slot) if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) => {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
+                if k < 64 {
+                    m |= 1u64 << k;
+                }
+            }
+            Expr::UniformLoad {
+                dynamic_index: Some(_),
+                ..
+            } => d = true,
+            _ => {}
+        }
+        for s in e.sources() {
+            if s < n {
+                m |= lks[s];
+                d |= has_dyn[s];
+            }
+        }
+        lks[i] = m;
+        has_dyn[i] = d;
+    }
+    let word_of_slot = |slot: u8| -> Option<u16> {
+        for (u_idx, &u) in fragment.general_uniforms.iter().enumerate() {
+            if let Some(first) = u.push_slot
+                && slot >= first
+                && usize::from(slot - first) < u.width
+            {
+                return Some(fs_plan.uniform_linked_word[u_idx] + u16::from(slot - first));
+            }
+        }
+        None
+    };
+    let mut guards: Vec<super::UniformGuard> = Vec::new();
+    let visit_cond = |root: usize, guards: &mut Vec<super::UniformGuard>| {
+        let mut stack = vec![root];
+        let mut steps = 0usize;
+        while let Some(id) = stack.pop() {
+            if guards.len() >= 6 || steps >= 32 || id >= n {
+                break;
+            }
+            steps += 1;
+            match fragment.nodes[id] {
+                Expr::FCompare(cmp, a, b) => {
+                    let matched = match (
+                        fragment.nodes.get(a).copied(),
+                        fragment.nodes.get(b).copied(),
+                    ) {
+                        (Some(Expr::Input(_, slot @ 4..=59)), Some(Expr::Literal(_, bits))) => {
+                            Some((slot, bits, false))
+                        }
+                        (Some(Expr::Literal(_, bits)), Some(Expr::Input(_, slot @ 4..=59))) => {
+                            Some((slot, bits, true))
+                        }
+                        _ => None,
+                    };
+                    if let Some((slot, rhs_bits, rhs_on_left)) = matched
+                        && let Some(word) = word_of_slot(slot)
+                    {
+                        let g = super::UniformGuard {
+                            word,
+                            slot,
+                            cmp: cmp as u8,
+                            rhs_bits,
+                            rhs_on_left,
+                        };
+                        if !guards.contains(&g) {
+                            guards.push(g);
+                        }
+                    }
+                }
+                Expr::FMin(a, b) | Expr::FMax(a, b) | Expr::FMul(a, b) => {
+                    stack.push(b);
+                    stack.push(a);
+                }
+                Expr::FSub(one, inner) if matches!(fragment.nodes.get(one), Some(&Expr::Literal(crate::Type::F32, bits)) if f32::from_bits(bits) == 1.0) =>
+                {
+                    stack.push(inner);
+                }
+                Expr::FSelect { cond, yes, no } => {
+                    stack.push(no);
+                    stack.push(yes);
+                    stack.push(cond);
+                }
+                _ => {}
+            }
+        }
+    };
+    for (i, &e) in fragment.nodes.iter().enumerate() {
+        if !fs_live[i] {
+            continue;
+        }
+        if let Expr::FSelect { cond, yes, no } = e
+            && lks[cond] == 0
+            && !has_dyn[cond]
+            && ((lks[yes] ^ lks[no]) != 0 || (has_dyn[yes] ^ has_dyn[no]))
+        {
+            visit_cond(cond, &mut guards);
+            if guards.len() >= 6 {
+                break;
+            }
+        }
+    }
+    guards
+}
+
+/// Detect a scalar `uint`/`int` vertex-stage control uniform (e.g. an
+/// ubershader feature/light bitmask) that gates multiple live `FSelect` nodes
+/// solely through integer/bitwise/compare/boolean expressions.
+fn detect_vs_spec_uniform(
+    vertex: &Shader<'_>,
+    vs_live: &[bool],
+    vs_plan: &StageUniformPlan,
+) -> Option<super::VsSpecUniform> {
+    use super::super::Class;
+    let n = vertex.nodes.len();
+    if n < 64 {
+        return None;
+    }
+    let mut cands: Vec<(usize, Option<u8>, bool)> = Vec::new();
+    for (u_idx, &u) in vertex.general_uniforms.iter().enumerate() {
+        if u.width == 1
+            && u.array_len == 1
+            && matches!(u.class, Class::Uint | Class::Sint)
+            && cands.len() < 16
+        {
+            cands.push((u_idx, u.push_slot, u.class == Class::Uint));
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+    let mut pure = vec![0u16; n];
+    let mut tainted = vec![false; n];
+    for (i, &e) in vertex.nodes.iter().enumerate() {
+        match e {
+            Expr::Literal(..) => {}
+            Expr::Input(_, slot @ 4..=59) => {
+                if let Some(k) = cands.iter().position(|&(_, ps, _)| ps == Some(slot)) {
+                    pure[i] = 1u16 << k;
+                } else {
+                    tainted[i] = true;
+                }
+            }
+            Expr::UniformLoad {
+                base_word,
+                dynamic_index: None,
+                lane: 0,
+                ..
+            } if base_word < GENERAL_UBO_TAG => {
+                if let Some(k) = cands
+                    .iter()
+                    .position(|&(ui, _, _)| ui == usize::from(base_word))
+                {
+                    pure[i] = 1u16 << k;
+                } else {
+                    tainted[i] = true;
+                }
+            }
+            Expr::Bitwise(_, a, b)
+            | Expr::IAdd(a, b)
+            | Expr::ISub(a, b)
+            | Expr::IMul(a, b)
+            | Expr::SAdd(a, b)
+            | Expr::SSub(a, b)
+            | Expr::SMul(a, b)
+            | Expr::FCompare(_, a, b)
+            | Expr::FAdd(a, b)
+            | Expr::FSub(a, b)
+            | Expr::FMul(a, b)
+            | Expr::FMin(a, b)
+            | Expr::FMax(a, b) => {
+                pure[i] = pure[a] | pure[b];
+                tainted[i] = tainted[a] || tainted[b];
+            }
+            Expr::FSelect { cond, yes, no } => {
+                pure[i] = pure[cond] | pure[yes] | pure[no];
+                tainted[i] = tainted[cond] || tainted[yes] || tainted[no];
+            }
+            _ => {
+                tainted[i] = true;
+            }
+        }
+    }
+    let mut hits = [0u32; 16];
+    for (i, &e) in vertex.nodes.iter().enumerate() {
+        if !vs_live[i] {
+            continue;
+        }
+        if let Expr::FSelect { cond, yes, no } = e
+            && yes != no
+            && !tainted[cond]
+            && pure[cond].count_ones() == 1
+        {
+            let k = pure[cond].trailing_zeros() as usize;
+            hits[k] = hits[k].saturating_add(1);
+        }
+    }
+    let (best_k, &best_hits) = hits[..cands.len()]
+        .iter()
+        .enumerate()
+        .max_by_key(|&(_, h)| *h)?;
+    if best_hits < 4 {
+        return None;
+    }
+    let (u_idx, _, unsigned) = cands[best_k];
+    Some(super::VsSpecUniform {
+        word: vs_plan.uniform_linked_word[u_idx],
+        vs_uniform_idx: u_idx as u16,
+        unsigned,
+    })
+}
+
+pub(super) fn link_general(
+    vertex: &Shader<'_>,
+    fragment: &Shader<'_>,
+    mask: u8,
+    enabled: u8,
+    binding: impl Fn(&str) -> Option<(u32, u32)>,
+) -> Result<Program> {
+    if !vertex.general || !fragment.general {
+        return Err(error(1, "both stages must use general profile"));
+    }
+    if mask != 0 {
+        return Err(error(1, "clip distances unsupported on general path"));
+    }
+    let mut opt_vs = crate::glsl::graphics::opt::optimize(vertex);
+    let vs_const_specs = &vertex.vs_const_specs;
+    let is_vs_specialized = !vs_const_specs.is_empty();
+    let opt_vs2;
+    let vertex = if is_vs_specialized && let Some(ref mut vs_mut) = opt_vs {
+        let mut sub_any = false;
+        for &(u_idx, unsigned, bits) in vs_const_specs {
+            if let Some(u) = vs_mut.general_uniforms.get(usize::from(u_idx)).copied() {
+                let lit = Expr::Literal(
+                    if unsigned {
+                        crate::Type::U32
+                    } else {
+                        crate::Type::I32
+                    },
+                    bits,
+                );
+                for node in &mut vs_mut.nodes {
+                    match *node {
+                        Expr::Input(_, slot) if u.push_slot == Some(slot) => {
+                            *node = lit;
+                            sub_any = true;
+                        }
+                        Expr::UniformLoad {
+                            base_word,
+                            dynamic_index: None,
+                            lane: 0,
+                            ..
+                        } if base_word == u_idx => {
+                            *node = lit;
+                            sub_any = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        if sub_any {
+            opt_vs2 = crate::glsl::graphics::opt::optimize(vs_mut);
+            opt_vs2.as_ref().unwrap_or(vs_mut)
+        } else {
+            vs_mut as &Shader<'_>
+        }
+    } else {
+        opt_vs.as_ref().unwrap_or(vertex)
+    };
+    let mut opt_fs = crate::glsl::graphics::opt::optimize(fragment);
+    let guard_specs = &fragment.uniform_guard_specs;
+    let is_specialized = !guard_specs.is_empty();
+    let opt_fs2;
+    let fragment = if is_specialized && let Some(ref mut fs_mut) = opt_fs {
+        let mut sub_any = false;
+        let len = fs_mut.nodes.len();
+        for i in 0..len {
+            if let Expr::FCompare(cmp, a, b) = fs_mut.nodes[i] {
+                let matched = match (fs_mut.nodes.get(a).copied(), fs_mut.nodes.get(b).copied()) {
+                    (Some(Expr::Input(_, slot @ 4..=59)), Some(Expr::Literal(_, bits))) => {
+                        Some((slot, bits, false))
+                    }
+                    (Some(Expr::Literal(_, bits)), Some(Expr::Input(_, slot @ 4..=59))) => {
+                        Some((slot, bits, true))
+                    }
+                    _ => None,
+                };
+                if let Some((slot, rhs_bits, rhs_on_left)) = matched
+                    && let Some(&(_, _, _, _, taken)) =
+                        guard_specs.iter().find(|&&(s, c, r, rol, _)| {
+                            s == slot && c == cmp as u8 && r == rhs_bits && rol == rhs_on_left
+                        })
+                {
+                    fs_mut.nodes[i] = Expr::Literal(
+                        crate::Type::F32,
+                        if taken {
+                            1.0f32.to_bits()
+                        } else {
+                            0.0f32.to_bits()
+                        },
+                    );
+                    sub_any = true;
+                }
+            }
+        }
+        if sub_any {
+            opt_fs2 = crate::glsl::graphics::opt::optimize(fs_mut);
+            opt_fs2.as_ref().unwrap_or(fs_mut)
+        } else {
+            fs_mut as &Shader<'_>
+        }
+    } else {
+        opt_fs.as_ref().unwrap_or(fragment)
+    };
+
+    // 1. Validate cross-stage uniform name compatibility.
+    for vu in &vertex.general_uniforms {
+        if fragment.general_samplers.iter().any(|(n, _)| *n == vu.name) {
+            return Err(error(vu.line, "sampler/uniform name collision"));
+        }
+        if let Some(fu) = fragment.general_uniforms.iter().find(|u| u.name == vu.name)
+            && (fu.width != vu.width || fu.array_len != vu.array_len)
+        {
+            return Err(error(fu.line, "uniform type differs between stages"));
+        }
+    }
+
+    // 2. Resolve fragment outputs.
+    let broadcast = matches!(fragment.language, Language::Desktop(_))
+        && fragment.outputs.builtin == Some(Builtin::Color);
+    let mut colors = fragment.outputs.resolve(binding)?;
+    if colors.mask() == 0 && fragment.discards.is_empty() && fragment.frag_depth.is_none() {
+        return Err(error(1, "missing fragment output"));
+    }
+    if broadcast && enabled != 0 {
+        colors.primary = std::array::from_fn(|i| (enabled & (1 << i) != 0).then_some(0));
+    }
+    let mut targets = reserve(8).map_err(|_| error(1, "out of memory"))?;
+    for (location, i) in colors.iter() {
+        if let Some(name) = fragment.outputs.entries[i].name {
+            targets.push((location, 0, owned(name)?));
+        }
+    }
+
+    // 3. Fragment liveness -> active varyings & active samplers.
+    let (fs_live, fs_live_lookups, fs_rem_uses) =
+        mark_general_live_roots(fragment, false, &[], false);
+    let mut fs_var_live = vec![false; fragment.general_varyings_in.len()];
+    let mut fs_point_coord = false;
+    for (i, &e) in fragment.nodes.iter().enumerate() {
+        if !fs_live[i] {
+            continue;
+        }
+        if let Expr::Input(_, slot) = e {
+            if (GENERAL_VARYING_BASE..GENERAL_VARYING_BASE + (MAX_GENERAL_FS_VARYINGS as u8) * 4)
+                .contains(&slot)
+            {
+                let k = usize::from(slot - GENERAL_VARYING_BASE) / 4;
+                if k < fs_var_live.len() {
+                    fs_var_live[k] = true;
+                }
+            } else if (POINT_INPUT..POINT_INPUT + 2).contains(&slot) {
+                fs_point_coord = true;
+            }
+        }
+    }
+
+    // Match active FS varyings to VS outputs and pack sub-vec4 varyings of matching
+    // interpolation into shared 4-lane hardware slots (e.g. vec3 + float -> 1 vec4).
+    let mut fs_var_loc: Vec<Option<(u8, u8)>> = vec![None; fragment.general_varyings_in.len()];
+    let mut packed_vs_varyings: Vec<PackedVarying> = Vec::new();
+    let mut fs_var_slot_flat = [false; 3];
+    let mut first_varying_name: Option<String> = None;
+    let mut flat_mask: u8 = 0;
+    for (k, &(decl, cls)) in fragment.general_varyings_in.iter().enumerate() {
+        if !fs_var_live[k] {
+            continue;
+        }
+        let Some((vs_decl, vs_cls, vs_val)) = vertex
+            .general_varyings_out
+            .iter()
+            .find(|(d, _, _)| d.name == decl.name)
+        else {
+            return Err(error(decl.line, "fragment varying has no vertex producer"));
+        };
+        if vs_decl.width != decl.width
+            || *vs_cls != cls
+            || !decl
+                .interpolation
+                .matches(vs_decl.interpolation, vertex.language)
+        {
+            return Err(error(decl.line, "varying type or interpolation mismatch"));
+        }
+        let val = vs_val.ok_or(error(decl.line, "vertex varying was never assigned"))?;
+        if first_varying_name.is_none() {
+            first_varying_name = Some(owned(decl.name)?);
+        }
+        if let Some((slot_idx, pv)) = packed_vs_varyings
+            .iter_mut()
+            .enumerate()
+            .find(|(_, pv)| pv.interpolation == decl.interpolation && pv.lanes.len() + val.len <= 4)
+        {
+            let lane_off = pv.lanes.len() as u8;
+            pv.lanes.extend_from_slice(&val.idx[..val.len]);
+            fs_var_loc[k] = Some((slot_idx as u8, lane_off));
+        } else {
+            let hw_slot = packed_vs_varyings.len() as u8;
+            if hw_slot >= 3 {
+                return Err(error(decl.line, "more than 3 active varyings unsupported"));
+            }
+            if decl.interpolation == Interpolation::Flat {
+                flat_mask |= 1 << hw_slot;
+                fs_var_slot_flat[usize::from(hw_slot)] = true;
+            }
+            fs_var_loc[k] = Some((hw_slot, 0));
+            packed_vs_varyings.push(PackedVarying {
+                interpolation: decl.interpolation,
+                lanes: val.idx[..val.len].to_vec(),
+            });
+        }
+    }
+
+    // Compact live samplers (0..=4) in declaration order.
+    let mut used_sampler = vec![false; fragment.general_samplers.len()];
+    for (k, &active) in fs_live_lookups.iter().enumerate() {
+        if active {
+            used_sampler[usize::from(fragment.lookups[k].unit)] = true;
+        }
+    }
+    let mut samplers: Vec<String> = Vec::new();
+    let mut sampler_kinds: Vec<SamplerKind> = Vec::new();
+    let mut sampler_remap = vec![None; fragment.general_samplers.len()];
+    for (i, &(name, kind)) in fragment.general_samplers.iter().enumerate() {
+        if used_sampler[i] {
+            sampler_remap[i] = Some(samplers.len() as u8);
+            samplers.push(owned(name)?);
+            sampler_kinds.push(kind);
+        }
+    }
+    let mut lookup_unit = vec![None; fragment.lookups.len()];
+    for (k, &active) in fs_live_lookups.iter().enumerate() {
+        if active {
+            lookup_unit[k] = sampler_remap[usize::from(fragment.lookups[k].unit)];
+        }
+    }
+
+    // 4. Vertex liveness -> compact live attributes (1..=8).
+    let (vs_live, _, vs_rem_uses) =
+        mark_general_live_roots(vertex, true, &packed_vs_varyings, true);
+    let mut vs_attr_live = vec![false; vertex.general_attrs.len()];
+    for (i, &e) in vertex.nodes.iter().enumerate() {
+        if !vs_live[i] {
+            continue;
+        }
+        if let Expr::Input(_, slot) = e
+            && (ATTRIBUTE_BASE..ATTRIBUTE_BASE + 32).contains(&slot)
+        {
+            let k = usize::from(slot - ATTRIBUTE_BASE) / 4;
+            if k < vs_attr_live.len() {
+                vs_attr_live[k] = true;
+            }
+        }
+    }
+    if !vs_attr_live.iter().any(|&b| b) && !vs_attr_live.is_empty() {
+        vs_attr_live[0] = true;
+    }
+    let mut vs_attr_hw_slot = vec![None; vertex.general_attrs.len()];
+    let mut general_attributes: Vec<(String, Option<u8>, u8)> = Vec::new();
+    for (k, &(decl, loc)) in vertex.general_attrs.iter().enumerate() {
+        if !vs_attr_live[k] {
+            continue;
+        }
+        let hw = general_attributes.len() as u8;
+        if hw >= 8 {
+            return Err(error(
+                decl.line,
+                "more than 8 live vertex attributes unsupported",
+            ));
+        }
+        vs_attr_hw_slot[k] = Some(hw);
+        general_attributes.push((owned(decl.name)?, loc, decl.width as u8));
+    }
+
+    // 5. Allocate default uniforms first, then link std140 UBO blocks at 16-byte boundary.
+    let mut code = Vec::new();
+    let mut uniforms = Vec::new();
+    let mut words = 0usize;
+    let mut ubuf_vertex_uniforms = Vec::new();
+    let mut ubuf_fragment_uniforms = Vec::new();
+
+    let vs_plan = plan_stage_uniforms(
+        vertex,
+        &vs_live,
+        &mut uniforms,
+        &mut words,
+        &mut ubuf_vertex_uniforms,
+    )?;
+    let fs_plan = plan_stage_uniforms(
+        fragment,
+        &fs_live,
+        &mut uniforms,
+        &mut words,
+        &mut ubuf_fragment_uniforms,
+    )?;
+
+    let mut blocks = if vertex.blocks.has_blocks() || fragment.blocks.has_blocks() {
+        blocks::Interface::link(&vertex.blocks, &fragment.blocks)?
+    } else {
+        blocks::Interface::default()
+    };
+    let mut vs_ubo_linked_word = vec![0u16; vertex.general_ubo_members.len()];
+    let mut fs_ubo_linked_word = vec![0u16; fragment.general_ubo_members.len()];
+    if !blocks.blocks.is_empty() {
+        let mut block_active = vec![(false, false); blocks.blocks.len()];
+        let find_linked_block =
+            |linked: &[blocks::Block], stage: &Shader<'_>, local_block: usize| -> Option<usize> {
+                let name = stage.blocks.block_name(local_block)?;
+                linked.iter().position(|b| b.name == name)
+            };
+        for (i, &e) in vertex.nodes.iter().enumerate() {
+            if vs_live[i]
+                && let Expr::UniformLoad { base_word, .. } = e
+                && base_word >= GENERAL_UBO_TAG
+            {
+                let m = &vertex.general_ubo_members[usize::from(base_word - GENERAL_UBO_TAG)];
+                if let Some(bi) = find_linked_block(&blocks.blocks, vertex, m.block) {
+                    block_active[bi].0 = true;
+                }
+            }
+        }
+        for (i, &e) in fragment.nodes.iter().enumerate() {
+            if fs_live[i]
+                && let Expr::UniformLoad { base_word, .. } = e
+                && base_word >= GENERAL_UBO_TAG
+            {
+                let m = &fragment.general_ubo_members[usize::from(base_word - GENERAL_UBO_TAG)];
+                if let Some(bi) = find_linked_block(&blocks.blocks, fragment, m.block) {
+                    block_active[bi].1 = true;
+                }
+            }
+        }
+        if block_active.iter().any(|&(v, f)| v || f) {
+            words = words.next_multiple_of(4);
+            let ubo_base_word = words;
+            let block_starts = blocks.register_general_block_words(&block_active);
+            words = words
+                .checked_add(blocks.words.len())
+                .ok_or(error(1, "linked UBO word limit"))?;
+            if words > usize::from(u16::MAX) {
+                return Err(error(1, "linked uniform buffer word limit"));
+            }
+            for (m_idx, m) in vertex.general_ubo_members.iter().enumerate() {
+                if let Some(bi) = find_linked_block(&blocks.blocks, vertex, m.block)
+                    && let Some(start) = block_starts[bi]
+                {
+                    vs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word_offset;
+                }
+            }
+            for (m_idx, m) in fragment.general_ubo_members.iter().enumerate() {
+                if let Some(bi) = find_linked_block(&blocks.blocks, fragment, m.block)
+                    && let Some(start) = block_starts[bi]
+                {
+                    fs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word_offset;
+                }
+            }
+        }
+    }
+
+    let uniform_guards = if fragment.fast_opt
+        && !is_specialized
+        && fragment.general_loops.is_empty()
+        && fragment.language != Language::Spirv
+        && blocks.blocks.is_empty()
+    {
+        detect_uniform_guards(fragment, &fs_live, &fs_plan)
+    } else {
+        Vec::new()
+    };
+    let vs_spec_cand = if vertex.fast_opt
+        && !is_vs_specialized
+        && vertex.general_loops.is_empty()
+        && vertex.language != Language::Spirv
+        && blocks.blocks.is_empty()
+    {
+        detect_vs_spec_uniform(vertex, &vs_live, &vs_plan)
+    } else {
+        None
+    };
+    let affine_pos2d = detect_affine_pos2d(vertex, &vs_plan, &vs_attr_hw_slot);
+    let linear_pos3d = detect_linear_pos3d(vertex, &vs_plan, &vs_attr_hw_slot);
+    // 6. Emit VS and FS machine code.
+    let want_idvs_meta =
+        vertex.fast_opt && !packed_vs_varyings.is_empty() && vertex.point_size.is_none();
+    let idvs_uni_words = if want_idvs_meta {
+        vs_plan.uniform_linked_word.clone()
+    } else {
+        Vec::new()
+    };
+    let idvs_ubo_words = if want_idvs_meta {
+        vs_ubo_linked_word.clone()
+    } else {
+        Vec::new()
+    };
+    let vs_built = build_general_stage(
+        vertex,
+        vs_plan,
+        vs_ubo_linked_word,
+        &packed_vs_varyings,
+        &[],
+        [false; 3],
+        &vs_attr_hw_slot,
+        &[],
+        vs_live,
+        vs_rem_uses,
+        colors,
+        &mut code,
+    )?;
+
+    let fragment_entry = code.len();
+    let mut fs_built = build_general_stage(
+        fragment,
+        fs_plan,
+        fs_ubo_linked_word,
+        &[],
+        &fs_var_loc,
+        fs_var_slot_flat,
+        &[],
+        &lookup_unit,
+        fs_live,
+        fs_rem_uses,
+        colors,
+        &mut code,
+    )?;
+    fs_built.fragment_config.vs_wide_regs = vs_built.wide_regs;
+
+    let (idvs_entries, idvs_wide) = if want_idvs_meta {
+        let ubuf_slots = vs_built
+            .push
+            .iter()
+            .position(|p| *p == Push::UniformBufferLo)
+            .and_then(|lo| {
+                let hi = vs_built
+                    .push
+                    .iter()
+                    .position(|p| *p == Push::UniformBufferHi)?;
+                Some((lo as u8, hi as u8))
+            });
+        match build_general_idvs(
+            vertex,
+            vs_built.push_map,
+            &vs_built.promoted_push,
+            &idvs_uni_words,
+            &idvs_ubo_words,
+            ubuf_slots,
+            &vs_attr_hw_slot,
+            &packed_vs_varyings,
+            &mut code,
+        ) {
+            Some((pos, var, pw, vw)) => (Some((pos, var)), (pw, vw)),
+            None => (None, (false, false)),
+        }
+    } else {
+        (None, (false, false))
+    };
+
+    let (first_attr_name, first_attr_width) = general_attributes
+        .first()
+        .map(|(n, _, w)| (n.clone(), *w))
+        .ok_or(error(1, "missing vertex attribute"))?;
+    let sampler0 = samplers.first().cloned();
+    let sampler1 = samplers.get(1).cloned();
+    let general_streams = packed_vs_varyings.len() as u8;
+
+    let push_flags = super::PushFlags::from_pushes(&vs_built.push, &fs_built.push);
+    Ok(Program {
+        code,
+        fragment_entry,
+        fragment_tuples: fs_built.tuples,
+        fragment_schedule: Default::default(),
+        reused_literals: 0,
+        saved_sample_words: 0,
+        uniforms,
+        blocks: Arc::new(blocks),
+        words,
+        vertex_push: vs_built.push,
+        captured_inputs: 0,
+        fragment_push: fs_built.push,
+        flat_integer: None,
+        attribute: first_attr_name,
+        attribute_active: true,
+        attributes: Vec::new(),
+        general_attributes,
+        general_streams,
+        samplers,
+        sampler_kinds,
+        ubuf_vertex_uniforms,
+        ubuf_fragment_uniforms,
+        position_width: first_attr_width,
+        direct_clip_xy: false,
+        affine_pos2d,
+        linear_pos3d,
+        locations: [None; 3],
+        color: None,
+        targets,
+        blend_returns: fs_built.returns,
+        output_mask: colors.mask(),
+        broadcast,
+        advanced: fragment.outputs.advanced,
+        varying: first_varying_name,
+        sampler: sampler0,
+        second_sampler: sampler1,
+        buffer_class: None,
+        sampled_binding: None,
+        uv: None,
+        depth_restore: false,
+        clip_mask: 0,
+        user_discard: !fragment.discards.is_empty(),
+        quad_helpers: fs_built.quad_helpers,
+        point_size: vertex.point_size.is_some(),
+        flat_mask,
+        point_coord: fs_point_coord,
+        capture: None,
+        polygon: None,
+        polygon_input: false,
+        fast_scheduled: true,
+        fragment_config: fs_built.fragment_config,
+        idvs_entries,
+        idvs_wide,
+        raster_validated: std::sync::atomic::AtomicBool::new(false),
+        uniform_guards,
+        vs_spec_uniform: vs_spec_cand.filter(|_| vs_built.wide_regs || fragment_entry >= 2048),
+        mrt_preserves_regs: fs_built.mrt_reused_lit,
+        push_flags,
+        id: next_program_id(),
+    })
+}

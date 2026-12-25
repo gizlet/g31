@@ -91,6 +91,7 @@ impl Declarations {
             names: Vec::new(),
             nodes: Vec::new(),
             lines: Vec::new(),
+            max_nodes: super::super::MAX_NODES,
         };
         let end = self.words.len();
         let result = self.operand(&mut p)?;

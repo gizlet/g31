@@ -34,6 +34,18 @@ impl Default for Sampling {
     }
 }
 impl Sampling {
+    #[inline]
+    pub(super) fn same_key(&self, other: &Self) -> bool {
+        self.min == other.min
+            && self.mag == other.mag
+            && self.wrap == other.wrap
+            && self.min_lod.to_bits() == other.min_lod.to_bits()
+            && self.max_lod.to_bits() == other.max_lod.to_bits()
+            && self.bias.to_bits() == other.bias.to_bits()
+            && self.compare == other.compare
+            && self.function == other.function
+            && self.border.same_key(other.border)
+    }
     pub(super) fn integer_complete(&self) -> bool {
         self.mag == NEAREST && matches!(self.min, NEAREST | 0x2700)
     }
@@ -116,6 +128,7 @@ impl Sampling {
             max_lod: self.max_lod,
             bias: self.bias,
             border: self.border.normalized(),
+            swizzle: [0, 1, 2, 3],
         })
     }
 }

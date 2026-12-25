@@ -261,6 +261,7 @@ impl Recipe {
         project(&mut ops, &mut push, true)?;
         encode_ops(&ops, &mut out.code)?;
         out.vertex_push = push;
+        out.refresh_push_flags();
         out.fragment_entry = out.code.len();
         out.fragment_schedule = p.fragment_schedule.clone();
         out.fragment_tuples = p
@@ -320,12 +321,23 @@ fn metadata(p: &Program) -> Result<Program> {
             name: owned(&u.name)?,
             word: u.word,
             components: u.components,
+            array_len: u.array_len,
+            scalar: u.scalar,
         });
     }
     Ok(Program {
         code: Vec::new(),
         fragment_entry: 0,
         fragment_tuples: 0,
+        fast_scheduled: false,
+        fragment_config: Default::default(),
+        idvs_entries: None,
+        idvs_wide: (false, false),
+        uniform_guards: Vec::new(),
+        vs_spec_uniform: None,
+        mrt_preserves_regs: false,
+        push_flags: super::PushFlags::default(),
+        id: super::next_program_id(),
         fragment_schedule: Default::default(),
         reused_literals: 0,
         saved_sample_words: 0,
@@ -339,8 +351,16 @@ fn metadata(p: &Program) -> Result<Program> {
         attribute: String::new(),
         attribute_active: false,
         attributes: Vec::new(),
+        general_attributes: Vec::new(),
+        general_streams: 0,
+        samplers: Vec::new(),
+        sampler_kinds: Vec::new(),
+        ubuf_vertex_uniforms: Vec::new(),
+        ubuf_fragment_uniforms: Vec::new(),
         position_width: 4,
         direct_clip_xy: false,
+        affine_pos2d: None,
+        linear_pos3d: None,
         locations: [None; 3],
         color: None,
         targets: Vec::new(),
@@ -357,11 +377,13 @@ fn metadata(p: &Program) -> Result<Program> {
         depth_restore: false,
         clip_mask: 0,
         user_discard: false,
+        quad_helpers: false,
         point_size: false,
         point_coord: false,
         flat_mask: 0,
         capture: None,
         polygon: None,
         polygon_input: false,
+        raster_validated: std::sync::atomic::AtomicBool::new(false),
     })
 }
