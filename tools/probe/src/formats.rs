@@ -98,6 +98,7 @@ mod tests {
             tiler_features: 0,
             thread_tls_alloc: 0,
             max_threads: 0,
+            afbc_features: 0,
             coherent: false,
             coherency: Coherency::Unknown,
             syncobj: false,

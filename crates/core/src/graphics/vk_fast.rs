@@ -6350,7 +6350,7 @@ pub(super) unsafe extern "C" fn mark_image_afbc(
         return -1;
     };
     let buf = unsafe { &*bo.cast::<Buffer>() };
-    if buf.size() < u64::from(layout.total_bytes) {
+    if !buf.owner_device().info().has_afbc() || buf.size() < u64::from(layout.total_bytes) {
         return -1;
     }
     buf.set_storage_layout(if depth != 0 {

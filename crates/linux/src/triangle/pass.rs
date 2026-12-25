@@ -457,6 +457,9 @@ impl Device {
 
     /// Allocate a private single-sample 32-bit plane backed by Bifrost v7 AFBC Tiled storage.
     pub fn allocate_color_afbc(&self, size: [u32; 2], ytr: bool) -> io::Result<(Buffer, u32)> {
+        if !self.info().has_afbc() {
+            return Err(crate::unsupported("GPU does not support AFBC"));
+        }
         let (_, stride) = color_layout(size)?;
         let afbc = g31_bifrost::afbc_tiled_layout(size, 4).map_err(io::Error::other)?;
         let buffer = self.allocate(afbc.total_bytes, MemoryKind::Data)?;
@@ -542,6 +545,9 @@ impl Device {
         budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         limit: usize,
     ) -> io::Result<(Buffer, u32)> {
+        if !self.info().has_afbc() {
+            return Err(crate::unsupported("GPU does not support AFBC"));
+        }
         let (_, stride) = color_layout(size)?;
         let afbc = g31_bifrost::afbc_tiled_layout(size, 4).map_err(io::Error::other)?;
         let charge =

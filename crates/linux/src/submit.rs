@@ -3553,6 +3553,7 @@ pub(crate) mod faults {
                 tiler_features: 0,
                 thread_tls_alloc: 0,
                 max_threads: 0,
+                afbc_features: 0,
                 coherent: false,
                 coherency: Coherency::None,
                 syncobj: true,

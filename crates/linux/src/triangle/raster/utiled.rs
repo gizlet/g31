@@ -179,6 +179,9 @@ impl Device {
         params: SamplerParams,
         charge: &Arc<TextureCharge>,
     ) -> io::Result<SampledImage> {
+        if !self.info().has_afbc() {
+            return Err(crate::unsupported("GPU does not support AFBC"));
+        }
         upload::available(self.info(), Format::Rgba8, false, sampler)?;
         params
             .validate()

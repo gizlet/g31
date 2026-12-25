@@ -114,6 +114,7 @@ pub struct DeviceInfo {
     pub tiler_features: u64,
     pub thread_tls_alloc: u64,
     pub max_threads: u64,
+    pub afbc_features: u64,
     pub coherent: bool,
     pub coherency: Coherency,
     pub syncobj: bool,
@@ -407,6 +408,13 @@ impl DeviceInfo {
     pub fn shader_span(&self) -> u32 {
         u64::BITS - self.shader_present.leading_zeros()
     }
+    /// True when the silicon implements AFBC compression/decompression.
+    /// Bifrost `GPU_AFBC_FEATURES` (`DRM_PANFROST_PARAM_AFBC_FEATURES`) is `0`
+    /// when AFBC is present (e.g. RK3326) and non-zero (e.g. `0x10001` on
+    /// Allwinner H616/H700) when AFBC blocks are fused off.
+    pub fn has_afbc(&self) -> bool {
+        self.afbc_features == 0
+    }
 
     fn query(fd: &File) -> io::Result<Self> {
         let mut name = [0u8; 64];
@@ -471,6 +479,7 @@ impl DeviceInfo {
             tiler_features: param(fd, 10)?,
             thread_tls_alloc: param(fd, 39)?,
             max_threads: param(fd, 14)?,
+            afbc_features: param(fd, 40).unwrap_or(0),
             coherent: matches!(coherency, Coherency::AceLite | Coherency::Ace),
             coherency,
             syncobj,
@@ -507,5 +516,16 @@ mod tests {
     #[test]
     fn non_render_file_is_rejected() {
         assert!(Device::open("/dev/null").is_err());
+    }
+
+    #[test]
+    fn afbc_capability_requires_zero_afbc_features() {
+        let mut info = submit::faults::fixture().info().clone();
+        info.afbc_features = 0;
+        assert!(info.has_afbc());
+        for disabled in [0x1, 0x1_0000, 0x1_0001] {
+            info.afbc_features = disabled;
+            assert!(!info.has_afbc());
+        }
     }
 }
