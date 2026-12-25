@@ -3,6 +3,7 @@
 //! on a context. Uniform words are copied before recording work.
 use super::compute::ComputeProgram;
 pub(super) mod blocks;
+mod disk_cache;
 mod patches;
 use g31_compiler::glsl::tessellation;
 use g31_compiler::graphics::{self, Language, Program, Stage};
@@ -272,7 +273,7 @@ impl Geometry {
     }
 }
 struct Stages {
-    program: Program,
+    program: Arc<Program>,
     sources: [Arc<str>; 2],
     geometry: Option<Arc<Geometry>>,
 }
@@ -315,6 +316,85 @@ struct Executable {
 type SpecEntry = ((u8, u32, u32), Option<SpecVariant>);
 type SpecMruEntry = (u64, (u8, u32, u32), Option<SpecVariant>);
 const SPEC_MRU_SLOTS: usize = 16;
+const SPEC_VARIANTS_CAP: usize = 64;
+const VARIANTS_CAP: usize = 32;
+const PROGRAM_MEMO_CAP: usize = 256;
+
+type ProgramMemoEntry = ([u8; 32], Arc<Program>);
+
+static PROGRAM_MEMO: std::sync::LazyLock<Mutex<Vec<ProgramMemoEntry>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+fn program_memo_get(key: [u8; 32]) -> Option<Arc<Program>> {
+    let mut memo = lock(&*PROGRAM_MEMO);
+    let idx = memo.iter().position(|(k, _)| *k == key)?;
+    let entry = memo.remove(idx);
+    let hit = entry.1.clone();
+    memo.push(entry);
+    Some(hit)
+}
+
+fn program_memo_insert(key: [u8; 32], program: Arc<Program>) {
+    let mut memo = lock(&*PROGRAM_MEMO);
+    if let Some(idx) = memo.iter().position(|(k, _)| *k == key) {
+        memo.remove(idx);
+    } else if memo.len() >= PROGRAM_MEMO_CAP {
+        memo.remove(0);
+    }
+    memo.push((key, program));
+}
+
+#[inline]
+fn link_options_flags(options: &Binding) -> u32 {
+    u32::from(options.client == Client::Desktop)
+        | (u32::from(options.compatibility) << 1)
+        | (u32::from(options.staged_discard) << 2)
+        | (u32::from(options.staged_tint) << 3)
+        | (u32::from(options.mesh_alu) << 4)
+        | (u32::from(options.fast_opt) << 5)
+        | (u32::from(options.fragment_alu.dual_alu) << 6)
+        | (u32::from(options.fragment_alu.fau_pairs) << 7)
+        | (u32::from(options.fragment_alu.const_fold) << 8)
+        | (u32::from(options.sample_alu.reuse) << 9)
+        | (u32::from(options.sample_alu.direct_export) << 10)
+}
+
+fn program_cache_key(
+    options: &Binding,
+    vs: &str,
+    fs: &str,
+    outputs: &[(&str, u32, u32)],
+    feedback: &[&str],
+    separate: bool,
+    full_texel_extent: bool,
+) -> [u8; 32] {
+    let mut h = disk_cache::Hasher::new();
+    h.update(&disk_cache::compiler_fingerprint());
+    let flags = link_options_flags(options)
+        | (u32::from(separate) << 16)
+        | (u32::from(full_texel_extent) << 17);
+    h.update(&flags.to_le_bytes());
+    h.update_str(vs);
+    h.update_str(fs);
+    let mut sorted_outputs: Vec<(&str, u32, u32)> = outputs.to_vec();
+    sorted_outputs.sort_unstable();
+    h.update(&(sorted_outputs.len() as u32).to_le_bytes());
+    for (name, slot, index) in sorted_outputs {
+        h.update(&slot.to_le_bytes());
+        h.update(&index.to_le_bytes());
+        h.update_str(name);
+    }
+    h.update(&(feedback.len() as u32).to_le_bytes());
+    for name in feedback {
+        h.update_str(name);
+    }
+    if options.trig.is_some() {
+        h.update(&[1]);
+    } else {
+        h.update(&[0]);
+    }
+    h.finalize()
+}
 
 #[inline]
 fn spec_mru_slot(exec_id: u64, key: (u8, u32, u32)) -> usize {
@@ -376,8 +456,11 @@ impl Executable {
             fp32_blend,
         };
         let mut v = lock(&self.variants);
-        if let Some((_, program)) = v.iter().find(|(m, _)| *m == key) {
-            return Ok(program.clone());
+        if let Some(idx) = v.iter().position(|(m, _)| *m == key) {
+            let entry = v.remove(idx);
+            let program = entry.1.clone();
+            v.push(entry);
+            return Ok(program);
         }
         let mut vs = compile_stage(Stage::Vertex, &self.sources[0], self.needs_compatibility)
             .map_err(|_| INVALID_OPERATION)?;
@@ -477,7 +560,7 @@ impl Executable {
         }
         let compiled = Arc::new(compiled);
         // Bound cached code independently of the number of outstanding draws.
-        if v.len() == 16 {
+        if v.len() >= VARIANTS_CAP {
             v.remove(0);
         }
         v.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
@@ -487,20 +570,21 @@ impl Executable {
 }
 impl Executable {
     fn try_cached_specialize(&self, key: (u8, u32, u32)) -> Option<Option<SpecVariant>> {
-        let cache = lock(&self.spec_variants);
-        cache
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, entry)| entry.clone())
+        let mut cache = lock(&self.spec_variants);
+        let idx = cache.iter().position(|(k, _)| *k == key)?;
+        let entry = cache.remove(idx);
+        let result = entry.1.clone();
+        cache.push(entry);
+        Some(result)
     }
     fn specialize(&self, key: (u8, u32, u32)) -> Option<SpecVariant> {
         {
-            let cache = lock(&self.spec_variants);
-            if let Some((_, entry)) = cache.iter().find(|(k, _)| *k == key) {
-                return entry.clone();
-            }
-            if cache.len() >= 24 {
-                return None;
+            let mut cache = lock(&self.spec_variants);
+            if let Some(idx) = cache.iter().position(|(k, _)| *k == key) {
+                let entry = cache.remove(idx);
+                let result = entry.1.clone();
+                cache.push(entry);
+                return result;
             }
         }
         let (spec_mask, vs_bits, fs_bits) = key;
@@ -603,8 +687,14 @@ impl Executable {
         };
         let built = build();
         let mut cache = lock(&self.spec_variants);
-        if let Some((_, entry)) = cache.iter().find(|(k, _)| *k == key) {
-            return entry.clone();
+        if let Some(idx) = cache.iter().position(|(k, _)| *k == key) {
+            let entry = cache.remove(idx);
+            let result = entry.1.clone();
+            cache.push(entry);
+            return result;
+        }
+        if cache.len() >= SPEC_VARIANTS_CAP {
+            cache.remove(0);
         }
         cache.push((key, built.clone()));
         built
@@ -1133,7 +1223,7 @@ impl Objects {
             }
             .map_err(|d| d.to_string())?;
             return Ok(Stages {
-                program,
+                program: Arc::new(program),
                 sources: [a, b],
                 geometry: Some(Arc::new(Geometry {
                     shader,
@@ -1142,11 +1232,53 @@ impl Objects {
                 })),
             });
         }
+        let output_req = self.programs[&p].outputs.requests()?;
+        let fb_names = feedback.names()?;
+        let vs_src = ids
+            .iter()
+            .map(|s| &self.shaders[s])
+            .find(|s| s.stage == ShaderKind::Graphics(Stage::Vertex))
+            .and_then(|s| s.compiled.clone());
+        let fs_src = ids
+            .iter()
+            .map(|s| &self.shaders[s])
+            .find(|s| s.stage == ShaderKind::Graphics(Stage::Fragment))
+            .and_then(|s| s.compiled.clone());
+        let is_relink = self.programs[&p].executable.is_some();
+        let full_texel_extent = std::env::var_os("G31_GL_TEXEL_EXTENT").as_deref()
+            == Some(std::ffi::OsStr::new("full"));
+        let cache_key = if !is_relink
+            && let Some(ref va) = vs_src
+            && (ids.len() == 1 || fs_src.is_some())
+        {
+            let fb_str = fs_src.as_deref().unwrap_or("");
+            let key = program_cache_key(
+                options,
+                va,
+                fb_str,
+                &output_req,
+                &fb_names,
+                feedback.separate,
+                full_texel_extent,
+            );
+            if let Some(hit) = program_memo_get(key) {
+                return Ok(Stages {
+                    program: hit,
+                    sources: [va.clone(), fs_src.unwrap_or_else(|| Arc::from(""))],
+                    geometry: None,
+                });
+            }
+            Some((
+                key,
+                va.clone(),
+                fs_src.clone().unwrap_or_else(|| Arc::from("")),
+            ))
+        } else {
+            None
+        };
         let fragment = (ids.len() == 2)
             .then(|| stage(Stage::Fragment))
             .transpose()?;
-        let output_req = self.programs[&p].outputs.requests()?;
-        let fb_names = feedback.names()?;
         let linked = if let Some((ref frag, ref b)) = fragment
             && (vertex.is_general() || frag.is_general())
             && fb_names.is_empty()
@@ -1183,10 +1315,27 @@ impl Objects {
                 }
             })
         };
-        linked.map(|program| Stages {
-            program,
-            sources: [a, fragment.map_or_else(|| Arc::from(""), |(_, b)| b)],
-            geometry: None,
+        linked.map(|mut program| {
+            if program.size_only() && full_texel_extent {
+                program.require_texel_storage();
+            }
+            let program = Arc::new(program);
+            if let Some((key, vs_s, fs_s)) = cache_key {
+                program_memo_insert(key, program.clone());
+                if let Some(disk) = disk_cache::default_cache() {
+                    let flags = link_options_flags(options)
+                        | (u32::from(feedback.separate) << 16)
+                        | (u32::from(full_texel_extent) << 17);
+                    let manifest =
+                        disk_cache::encode_manifest(&vs_s, &fs_s, flags, &output_req, &fb_names);
+                    let _ = disk.write_entry(key, &manifest);
+                }
+            }
+            Stages {
+                program,
+                sources: [a, fragment.map_or_else(|| Arc::from(""), |(_, b)| b)],
+                geometry: None,
+            }
         })
     }
 }
@@ -1737,18 +1886,12 @@ impl Binding {
         match result {
             Ok((
                 Stages {
-                    mut program,
+                    program,
                     sources,
                     geometry,
                 },
                 locations,
             )) => {
-                if program.size_only()
-                    && std::env::var_os("G31_GL_TEXEL_EXTENT").as_deref()
-                        == Some(std::ffi::OsStr::new("full"))
-                {
-                    program.require_texel_storage();
-                }
                 let gather = blocks::Gather::plan(&program)?;
                 let mut bindings = [0; blocks::COMBINED];
                 for (dst, b) in bindings.iter_mut().zip(&program.blocks().blocks) {
@@ -1796,7 +1939,7 @@ impl Binding {
                     fragment_alu: self.fragment_alu,
                     sample_alu: self.sample_alu,
                     trig: self.trig.clone(),
-                    program: Arc::new(program),
+                    program,
                     uniform_fast,
                     sampler_count,
                     locations: [locations[0], locations[1], locations[2], locations[3]],
@@ -3142,5 +3285,59 @@ mod tests {
         assert!(matches!(r3.values, SmallValues::Heap(_)));
         assert_eq!(r3.values.as_slice()[0].to_bits(), (-0.0f32).to_bits());
         assert_eq!(r1.values.as_slice()[0].to_bits(), 0.0f32.to_bits());
+    }
+
+    #[test]
+    fn program_memo_reuses_identical_compiled_program_across_links() {
+        let mut c = Binding::new(Client::Es, Group::default());
+        let make = |c: &mut Binding| -> (u32, Arc<Program>) {
+            let mut t = lock(&c.objects);
+            let p = t.new_program().unwrap();
+            for (stage, src) in [(Stage::Vertex, VS), (Stage::Fragment, FS)] {
+                let s = t.new_shader(stage).unwrap();
+                let sh = t.shader_mut(s).unwrap();
+                sh.source = Arc::from(src);
+                sh.compile(Client::Es);
+                assert!(sh.compiled());
+                t.attach(p, s, Client::Es).unwrap();
+                t.delete_shader(s).unwrap();
+            }
+            drop(t);
+            c.link(p).unwrap();
+            c.use_program(p).unwrap();
+            let prog = c.record().unwrap().program.clone();
+            (p, prog)
+        };
+        let (_p1, prog1) = make(&mut c);
+        let (_p2, prog2) = make(&mut c);
+        assert!(Arc::ptr_eq(&prog1, &prog2));
+        assert_eq!(prog1.code(), prog2.code());
+    }
+
+    #[test]
+    fn spec_variants_cap_is_64_with_lru_eviction() {
+        assert_eq!(SPEC_VARIANTS_CAP, 64);
+        assert_eq!(VARIANTS_CAP, 32);
+        let (c, _, _, _) = installed();
+        let exe = c.bound.as_ref().unwrap().1.graphics().unwrap();
+        {
+            let mut cache = lock(&exe.spec_variants);
+            for i in 0..SPEC_VARIANTS_CAP as u32 {
+                cache.push(((0, i, 0), None));
+            }
+        }
+        // Touch key 0 so it becomes MRU; key 1 is now LRU.
+        assert!(exe.try_cached_specialize((0, 0, 0)).is_some());
+        {
+            let mut cache = lock(&exe.spec_variants);
+            assert_eq!(cache.len(), SPEC_VARIANTS_CAP);
+            assert_eq!(cache.first().unwrap().0, (0, 1, 0));
+            assert_eq!(cache.last().unwrap().0, (0, 0, 0));
+            cache.remove(0);
+            cache.push(((0, 999, 0), None));
+        }
+        assert!(exe.try_cached_specialize((0, 1, 0)).is_none());
+        assert!(exe.try_cached_specialize((0, 0, 0)).is_some());
+        assert!(exe.try_cached_specialize((0, 999, 0)).is_some());
     }
 }

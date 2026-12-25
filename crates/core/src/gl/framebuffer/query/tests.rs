@@ -277,7 +277,10 @@ fn texture_metadata_remains_available_without_claiming_renderability() {
             );
             assert_eq!(
                 check(FBO),
-                if matches!(format, RGBA8 | RGBA | 0x1907) {
+                if matches!(
+                    format,
+                    RGBA8 | RGBA | 0x1907 | 0x8229 | 0x822b | SRGB8_ALPHA8
+                ) {
                     COMPLETE
                 } else {
                     INCOMPLETE

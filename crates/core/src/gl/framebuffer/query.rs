@@ -48,8 +48,18 @@ fn bits(format: u32) -> Result<[u32; 6]> {
         RGBA4 => [4, 4, 4, 4, 0, 0],
         RGB5_A1 => [5, 5, 5, 1, 0, 0],
         texture::R32I | texture::R32UI => [32, 0, 0, 0, 0, 0],
+        texture::R16F => [16, 0, 0, 0, 0, 0],
         texture::RG16F => [16, 16, 0, 0, 0, 0],
         texture::RGBA16F => [16, 16, 16, 16, 0, 0],
+        texture::R32F => [32, 0, 0, 0, 0, 0],
+        texture::RG32F => [32, 32, 0, 0, 0, 0],
+        texture::RGB32F => [32, 32, 32, 0, 0, 0],
+        texture::RGBA32F => [32, 32, 32, 32, 0, 0],
+        texture::RGB10_A2 => [10, 10, 10, 2, 0, 0],
+        texture::R11F_G11F_B10F => [11, 11, 10, 0, 0, 0],
+        texture::R8_SNORM => [8, 0, 0, 0, 0, 0],
+        texture::RG8_SNORM => [8, 8, 0, 0, 0, 0],
+        texture::RGBA8_SNORM => [8, 8, 8, 8, 0, 0],
         RGBA | RGBA8 | SRGB8_ALPHA8 => [8, 8, 8, 8, 0, 0],
         DEPTH16 => [0, 0, 0, 0, 16, 0],
         DEPTH24 => [0, 0, 0, 0, 24, 0],
@@ -147,7 +157,29 @@ fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
         RED_SIZE..=STENCIL_SIZE => bits(image.format)?[(pname - RED_SIZE) as usize],
         COMPONENT_TYPE if image.format == texture::R32I => 0x1404,
         COMPONENT_TYPE if image.format == texture::R32UI => 0x1405,
-        COMPONENT_TYPE if matches!(image.format, texture::RG16F | texture::RGBA16F) => 0x1406,
+        COMPONENT_TYPE
+            if matches!(
+                image.format,
+                texture::R16F
+                    | texture::RG16F
+                    | texture::RGBA16F
+                    | texture::R32F
+                    | texture::RG32F
+                    | texture::RGB32F
+                    | texture::RGBA32F
+                    | texture::R11F_G11F_B10F
+            ) =>
+        {
+            0x1406
+        }
+        COMPONENT_TYPE
+            if matches!(
+                image.format,
+                texture::R8_SNORM | texture::RG8_SNORM | texture::RGBA8_SNORM
+            ) =>
+        {
+            0x8f9c // GL_SIGNED_NORMALIZED
+        }
         COMPONENT_TYPE if point == DEPTH_STENCIL => return Err(INVALID_OPERATION),
         COMPONENT_TYPE => {
             if image.format == 0 {

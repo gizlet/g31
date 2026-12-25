@@ -232,7 +232,7 @@ impl Active {
             Work::VkCopy(copy) => {
                 let s = vk_session.ok_or(Error::DeviceLost)?;
                 copy.execute(s)?;
-                *vk_dirty = false;
+                *vk_dirty = true;
                 return Ok(None);
             }
             _ => {
@@ -355,7 +355,7 @@ pub(super) fn execute_vk_inline(
             }
             Work::VkCopy(copy) => {
                 copy.execute(vk_session)?;
-                vk_dirty = false;
+                vk_dirty = true;
             }
             _ => unreachable!(),
         }

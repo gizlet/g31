@@ -137,6 +137,7 @@ fn checked(
         0,
         N,
         crate::StorageLayout::Linear,
+        [crate::TargetFormat::Rgba8; 8],
         None,
         true,
         SampleMode::Single,

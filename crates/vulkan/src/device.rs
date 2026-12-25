@@ -222,6 +222,7 @@ struct Logical {
     maintenance4: bool,
     gpu_id: u32,
     programs: cache::Programs,
+    pub(super) vk_fast_cache: cache::VkFastCache,
     revision: u32,
     max_buffer_size: u64,
     queue: Queue,
@@ -378,6 +379,7 @@ impl Logical {
             maintenance4: false,
             gpu_id: 0,
             programs: cache::Programs::default(),
+            vk_fast_cache: cache::VkFastCache::default(),
             revision: 0,
             sampled_update: false,
             etc2: sampled,
@@ -551,6 +553,20 @@ pub(super) unsafe extern "system" fn open(
         logical.revision = physical.revision;
         if physical.gpu_id != 0 {
             logical.programs = cache::Programs::with_disk(&logical, physical.application);
+            if let Some(ops) = logical
+                .queue
+                .backend
+                .render
+                .as_ref()
+                .and_then(|r| r.api.graphics_vk())
+            {
+                logical.vk_fast_cache = cache::VkFastCache::with_disk(
+                    physical.gpu_id,
+                    physical.revision,
+                    physical.application,
+                    ops,
+                );
+            }
         }
         logical.sampled_update = enabled.sampled_update;
         logical.etc2 = enabled.etc2;

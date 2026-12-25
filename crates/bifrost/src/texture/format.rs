@@ -129,16 +129,30 @@ impl BlockFormat {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Format {
+    R8Unorm,
+    Rg8Unorm,
+    R8Snorm,
+    Rg8Snorm,
+    Rgba8Snorm,
+    Rgb565,
+    Rgba4444,
     Rgba8,
     Bgra8,
     Rgbx8,
     Bgrx8,
+    Rgb10A2Unorm,
+    R11fG11fB10f,
     R16Unorm,
     Rg16Unorm,
     R16Snorm,
     Rg16Snorm,
+    R16Float,
     Rg16Float,
     Rgba16Float,
+    R32Float,
+    Rg32Float,
+    Rgb32Float,
+    Rgba32Float,
     Z16,
     Z24X8,
     Block(BlockFormat),
@@ -154,8 +168,18 @@ impl Format {
     pub const fn block_bytes(self) -> u32 {
         match self {
             Self::Block(b) => b.block_bytes(),
-            Self::R16Unorm | Self::R16Snorm | Self::Z16 => 2,
-            Self::Rgba16Float => 8,
+            Self::R8Unorm | Self::R8Snorm => 1,
+            Self::Rg8Unorm
+            | Self::Rg8Snorm
+            | Self::Rgb565
+            | Self::Rgba4444
+            | Self::R16Unorm
+            | Self::R16Snorm
+            | Self::R16Float
+            | Self::Z16 => 2,
+            Self::Rgba16Float | Self::Rg32Float => 8,
+            Self::Rgb32Float => 12,
+            Self::Rgba32Float => 16,
             _ => 4,
         }
     }
@@ -189,16 +213,30 @@ impl Format {
             return Err(Error::InvalidTarget);
         }
         let (index, order) = match self {
+            Self::R8Unorm => (163, 16),
+            Self::Rg8Unorm => (171, 16),
+            Self::R8Snorm => (99, 16),
+            Self::Rg8Snorm => (107, 16),
+            Self::Rgba8Snorm => (123, 0),
+            Self::Rgb565 => (64, 20),
+            Self::Rgba4444 => (186, 12),
             Self::Rgba8 => (187, 0),
             Self::Bgra8 => (187, 4),
             Self::Rgbx8 => (187, 16),
             Self::Bgrx8 => (187, 20),
+            Self::Rgb10A2Unorm => (67, 0),
+            Self::R11fG11fB10f => (89, 16),
             Self::R16Unorm => (164, 16),
             Self::Rg16Unorm => (172, 16),
             Self::R16Snorm => (100, 16),
             Self::Rg16Snorm => (108, 16),
+            Self::R16Float => (199, 16),
             Self::Rg16Float => (207, 16),
             Self::Rgba16Float => (223, 0),
+            Self::R32Float => (167, 16),
+            Self::Rg32Float => (175, 16),
+            Self::Rgb32Float => (183, 16),
+            Self::Rgba32Float => (191, 0),
             Self::Z16 => (75, 0),
             Self::Z24X8 => (77, 16),
             Self::Block(b) if b.supported(features) => (u32::from(b.feature_bit()), b.order()),
@@ -209,13 +247,58 @@ impl Format {
     pub(super) fn border(self, channel: f32) -> f32 {
         use BlockFormat::*;
         match self {
-            Self::R16Snorm
+            Self::R8Snorm
+            | Self::Rg8Snorm
+            | Self::Rgba8Snorm
+            | Self::R16Snorm
             | Self::Rg16Snorm
             | Self::Block(EacR11Snorm | EacRg11Snorm | Bc4Snorm | Bc5Snorm) => {
                 channel.clamp(-1., 1.)
             }
-            Self::Rg16Float | Self::Rgba16Float => channel,
+            Self::R11fG11fB10f
+            | Self::R16Float
+            | Self::Rg16Float
+            | Self::Rgba16Float
+            | Self::R32Float
+            | Self::Rg32Float
+            | Self::Rgb32Float
+            | Self::Rgba32Float => channel,
             _ => channel.clamp(0., 1.),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extended_and_compact_v7_xml_texture_encodings() {
+        let cases = [
+            (Format::R8Unorm, 1, 163, 16),
+            (Format::Rg8Unorm, 2, 171, 16),
+            (Format::R8Snorm, 1, 99, 16),
+            (Format::Rg8Snorm, 2, 107, 16),
+            (Format::Rgba8Snorm, 4, 123, 0),
+            (Format::Rgb10A2Unorm, 4, 67, 0),
+            (Format::R11fG11fB10f, 4, 89, 16),
+            (Format::R16Float, 2, 199, 16),
+            (Format::Rg16Float, 4, 207, 16),
+            (Format::Rgba16Float, 8, 223, 0),
+            (Format::R32Float, 4, 167, 16),
+            (Format::Rg32Float, 8, 175, 16),
+            (Format::Rgb32Float, 12, 183, 16),
+            (Format::Rgba32Float, 16, 191, 0),
+        ];
+        for (fmt, bpp, index, order) in cases {
+            assert_eq!(fmt.block_bytes(), bpp);
+            let encoded = fmt.pixel_format(false, [0; 4]).unwrap();
+            assert_eq!(encoded, order | (index << 12));
+            assert!(!fmt.valid(true));
+        }
+        assert_eq!(
+            Format::Rgba8.pixel_format(true, [0; 4]).unwrap(),
+            (187 << 12) | (1 << 20)
+        );
     }
 }

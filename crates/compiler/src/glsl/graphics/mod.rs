@@ -1191,7 +1191,11 @@ impl<'a> Reader<'a> {
         {
             return Ok(size);
         }
-        if class == Class::Float && n == 1 && self.p.eat("gl_InstanceID") {
+        if self.profile != Profile::General
+            && class == Class::Float
+            && n == 1
+            && self.p.eat("gl_InstanceID")
+        {
             if self.stage != Stage::Vertex
                 || !matches!(
                     self.language,

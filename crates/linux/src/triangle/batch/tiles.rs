@@ -226,6 +226,7 @@ impl Device {
         }
         let mut plan = Plan::new(&commands)?;
         plan.color_layout = dst.buffer.storage_layout();
+        plan.target_formats[0] = dst.buffer.target_format();
         if plan.color_layout.is_afbc() {
             plan.output_bytes = u64::from(
                 g31_bifrost::afbc_tiled_layout(dst.size, 4)

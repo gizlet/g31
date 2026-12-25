@@ -357,7 +357,8 @@ fn packed_quad_packet(p: &Packet) -> bool {
         && !prog.restores_depth()
         && !prog.writes_depth()
         && !prog.reads_tile()
-        && !prog.reads_instance_id()
+        && !prog.fragment_reads_instance_id()
+        && (!prog.reads_instance_id() || prog.hw_instance_id())
         && !prog.reads_primitive_id()
         && prog.flat_integer_attribute().is_none()
         && prog.draw_slots() == [None; 3]
@@ -756,7 +757,8 @@ fn try_append_mesh(
         || prog.output_mask() != 1
         || prog.needs_sampled_image()
         || prog.may_discard()
-        || prog.reads_instance_id()
+        || prog.fragment_reads_instance_id()
+        || (prog.reads_instance_id() && !prog.hw_instance_id())
         || prog.reads_primitive_id()
         || prog.clip_distance_mask() != 0
         || prog.writes_point_size()

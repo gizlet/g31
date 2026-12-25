@@ -14,7 +14,9 @@ impl Block {
     pub(in crate::device) fn of_vk(format: F) -> Result<Self> {
         let (width, height, bytes) = match format {
             F::R8_UNORM => (1, 1, 1),
-            F::R8G8_UNORM | F::D16_UNORM => (1, 1, 2),
+            F::R8G8_UNORM | F::R5G6B5_UNORM_PACK16 | F::R4G4B4A4_UNORM_PACK16 | F::D16_UNORM => {
+                (1, 1, 2)
+            }
             F::A8B8G8R8_UNORM_PACK32 | F::R16G16_SFLOAT | F::D24_UNORM_S8_UINT => (1, 1, 4),
             F::R16G16B16A16_SFLOAT => (1, 1, 8),
             _ => return Self::of(format),
@@ -95,6 +97,8 @@ pub(crate) fn sampled_vk(format: F) -> bool {
             format,
             F::R8_UNORM
                 | F::R8G8_UNORM
+                | F::R5G6B5_UNORM_PACK16
+                | F::R4G4B4A4_UNORM_PACK16
                 | F::A8B8G8R8_UNORM_PACK32
                 | F::R16G16_SFLOAT
                 | F::R16G16B16A16_SFLOAT
@@ -114,6 +118,10 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
         F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM => {
             result.optimal_tiling_features |= Feature::COLOR_ATTACHMENT_BLEND;
         }
+        F::R8G8B8A8_SRGB => {
+            result.optimal_tiling_features |=
+                Feature::COLOR_ATTACHMENT | Feature::COLOR_ATTACHMENT_BLEND | Feature::BLIT_DST;
+        }
         F::A8B8G8R8_UNORM_PACK32 => {
             result.linear_tiling_features |= sample | Feature::COLOR_ATTACHMENT | Feature::BLIT_DST;
             result.optimal_tiling_features |= sample
@@ -121,7 +129,16 @@ pub(crate) fn formats_vk(format: F, volume: bool, d16: bool) -> vk::FormatProper
                 | Feature::COLOR_ATTACHMENT_BLEND
                 | Feature::BLIT_DST;
         }
-        F::R8_UNORM | F::R8G8_UNORM | F::R16G16B16A16_SFLOAT => {
+        F::R8_UNORM | F::R8G8_UNORM | F::R5G6B5_UNORM_PACK16 => {
+            result.optimal_tiling_features |= sample
+                | Feature::COLOR_ATTACHMENT
+                | Feature::COLOR_ATTACHMENT_BLEND
+                | Feature::BLIT_DST;
+        }
+        F::R4G4B4A4_UNORM_PACK16 => {
+            result.optimal_tiling_features |= sample;
+        }
+        F::R16G16B16A16_SFLOAT => {
             result.optimal_tiling_features |= sample;
         }
         F::R16G16_SFLOAT => {

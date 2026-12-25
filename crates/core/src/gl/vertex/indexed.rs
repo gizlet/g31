@@ -13,7 +13,8 @@ fn eligible_program(c: &Binding, state: &Recorded, triangles: usize) -> bool {
     let p = &state.program;
     (2..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
         && !p.reads_primitive_id()
-        && !p.reads_instance_id()
+        && !p.fragment_reads_instance_id()
+        && (!p.reads_instance_id() || p.hw_instance_id())
         && p.clip_distance_mask() == 0
         && p.flat_mask() == 0
         && p.flat_integer_attribute().is_none()
@@ -249,7 +250,8 @@ pub(super) fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) 
         && !strict_audit()
         && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
         && !p.reads_primitive_id()
-        && !p.reads_instance_id()
+        && !p.fragment_reads_instance_id()
+        && (!p.reads_instance_id() || p.hw_instance_id())
         && p.clip_distance_mask() == 0
         && (p.flat_mask() == 0 || p.is_general())
         && (!p.may_discard() || p.is_general())

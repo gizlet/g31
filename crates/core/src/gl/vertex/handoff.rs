@@ -16,7 +16,7 @@ const MAX_INFLIGHT: usize = 4;
 /// their write leases via GPU WAR/RAW `fs_wait` chaining (e.g. multi-pass bloom).
 /// Same-FBO chains stay capped at `MAX_INFLIGHT` (4) to avoid Panfrost JS1 queue
 /// starvation/timeouts on heavy geometry rings.
-const MAX_CHAINED_INFLIGHT: usize = 16;
+const MAX_CHAINED_INFLIGHT: usize = 36;
 
 /// Small inline set/list of reservation IDs (<=4 inline, zero heap allocation).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1449,10 +1449,6 @@ fn may_use_fast_pass(work: &FboWork) -> bool {
         && work.pending.len().saturating_add(work.clears.len()) <= 3
         && work.dst.samples == 0
         && work.server_waits.len() <= 4
-        && work
-            .pending
-            .iter()
-            .all(|p| p.state.extra_textures.is_empty())
 }
 
 fn prepare_fbo_work(
@@ -4186,10 +4182,202 @@ impl Queue {
     }
 }
 
+pub(in crate::gl) struct PendingGlMip {
+    pub(in crate::gl) device: Device,
+    pub(in crate::gl) bo: g31_linux::Buffer,
+    pub(in crate::gl) base_size: [u32; 2],
+    pub(in crate::gl) mips: Vec<g31_linux::LinearMip>,
+    pub(in crate::gl) max: usize,
+    pub(in crate::gl) format: g31_linux::MipFormat,
+    pub(in crate::gl) res: u64,
+    pub(in crate::gl) writer: g31_linux::ImageWrite,
+    pub(in crate::gl) waits: Vec<g31_linux::Fence>,
+}
+
+#[derive(Default)]
+pub(super) struct PendingMips(std::sync::Mutex<Vec<PendingGlMip>>);
+
+impl PendingMips {
+    fn is_empty(&self) -> bool {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+    }
+
+    fn has_res(&self, res: u64) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .any(|m| m.res == res)
+    }
+
+    fn take(&self) -> Vec<PendingGlMip> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(|e| e.into_inner()))
+    }
+}
+
+struct MipBatchSubmitted {
+    fence: g31_linux::Fence,
+    owned_writes: Vec<g31_linux::ImageWrite>,
+    res_ids: Vec<u64>,
+    dev_id: u64,
+    keep_waits: Vec<Vec<g31_linux::Fence>>,
+}
+
+fn submit_mip_batch_bfs(
+    batch_pool: Option<&g31_linux::BatchPool>,
+    batch: Vec<PendingGlMip>,
+) -> std::result::Result<MipBatchSubmitted, Vec<g31_linux::ImageWrite>> {
+    let dev0 = batch[0].device.clone();
+    let dev_id = dev0.id();
+    let pooled = batch_pool.map(|p| dev0.with_batch_pool(p));
+    let dev = pooled.as_ref().unwrap_or(&dev0);
+
+    let max_depth = batch.iter().map(|m| m.max).max().unwrap_or(0);
+    let total_steps: usize = batch.iter().map(|m| m.max).sum();
+    let mut owned_writes: Vec<g31_linux::ImageWrite> = Vec::with_capacity(batch.len());
+    let mut res_ids: Vec<u64> = Vec::with_capacity(batch.len());
+    let mut meta = Vec::with_capacity(batch.len());
+    for m in batch {
+        owned_writes.push(m.writer);
+        res_ids.push(m.res);
+        meta.push((m.bo, m.base_size, m.mips, m.max, m.format, m.waits));
+    }
+    let mut steps: Vec<g31_linux::MipStep<'_>> = Vec::with_capacity(total_steps);
+    for depth in 0..max_depth {
+        let mut first_in_level = true;
+        for (bo, base_size, mips, max, format, _) in &meta {
+            if depth < *max {
+                let next = [
+                    (base_size[0] >> (depth + 1)).max(1),
+                    (base_size[1] >> (depth + 1)).max(1),
+                ];
+                steps.push(g31_linux::MipStep {
+                    src: bo,
+                    src_offset: u64::from(mips[depth].offset),
+                    src_stride: mips[depth].row_pitch,
+                    dst: bo,
+                    dst_offset: u64::from(mips[depth + 1].offset),
+                    dst_stride: mips[depth + 1].row_pitch,
+                    dst_size: next,
+                    format: *format,
+                    dep_prev: depth > 0 && first_in_level,
+                });
+                first_in_level = false;
+            }
+        }
+    }
+    let mut wait_fences: Vec<&g31_linux::Fence> = Vec::with_capacity(meta.len() * 2);
+    for (_, _, _, _, _, waits) in &meta {
+        for f in waits {
+            if !wait_fences.iter().any(|w| w.id() == f.id()) {
+                wait_fences.push(f);
+            }
+        }
+    }
+    match dev.downsample_mips(&steps, &wait_fences, &owned_writes) {
+        Ok(fence) => {
+            let keep_waits = meta.into_iter().map(|(_, _, _, _, _, w)| w).collect();
+            Ok(MipBatchSubmitted {
+                fence,
+                owned_writes,
+                res_ids,
+                dev_id,
+                keep_waits,
+            })
+        }
+        Err(_) => Err(owned_writes),
+    }
+}
+
+pub(in crate::gl) fn queue_compute_mip(c: &mut Binding, mip: PendingGlMip) -> Result<()> {
+    let conflict = {
+        let g = c
+            .inputs
+            .pending_gl_mips
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        g.len() >= 4
+            || g.iter()
+                .any(|m| m.res == mip.res || m.device.id() != mip.device.id())
+    };
+    if conflict {
+        flush_pending_gl_mips(c)?;
+    }
+    c.inputs
+        .pending_gl_mips
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(mip);
+    Ok(())
+}
+
+pub(in crate::gl) fn flush_pending_gl_mips(c: &mut Binding) -> Result<()> {
+    let batch = c.inputs.pending_gl_mips.take();
+    if batch.is_empty() {
+        return Ok(());
+    }
+    if lost(c) {
+        return Err(0x507);
+    }
+    match submit_mip_batch_bfs(c.batch_pool.as_ref(), batch) {
+        Ok(MipBatchSubmitted {
+            fence,
+            owned_writes,
+            res_ids,
+            dev_id,
+            keep_waits,
+        }) => {
+            let slot = new_write_slot(Some(owned_writes));
+            let (token, done) = gpu_draw::Running::pair();
+            let release = slot.clone();
+            fence.on_complete(move |ok| {
+                release_write_slot(&release, ok);
+                drop(keep_waits);
+                done(ok);
+            });
+            for &id in &res_ids {
+                c.inputs.record_fbo_output(id);
+            }
+            let mut extra_outputs = SmallIds::new();
+            for &id in &res_ids[1..] {
+                extra_outputs.push(id);
+            }
+            c.inputs.detached.push(Pass {
+                token,
+                outputs: Some(Outputs {
+                    file: dev_id,
+                    color: res_ids[0],
+                    depth: None,
+                }),
+                extra_outputs,
+                fence: Some(fence),
+                write_slot: Some(slot),
+                held_slot: None,
+                worker: None,
+                extra_held: SmallIds::new(),
+                reads: SmallIds::new(),
+                leases_transferred: false,
+                deferred_write: false,
+                held_deferred_steal: false,
+                superseded: false,
+            });
+            Ok(())
+        }
+        Err(_writers) => {
+            lose(c);
+            Err(0x507)
+        }
+    }
+}
+
 /// These passes have left their framebuffers. They do not belong to the
 /// current attachment's dirty mask or participate in its discard logic.
 pub(in crate::gl) fn pending(c: &Binding) -> bool {
-    c.inputs.open_batches.pending() || !c.inputs.detached.is_empty()
+    c.inputs.open_batches.pending()
+        || !c.inputs.detached.is_empty()
+        || !c.inputs.pending_gl_mips.is_empty()
 }
 
 fn advance(c: &mut Binding, count: usize) -> Result<()> {
@@ -4203,6 +4391,8 @@ fn advance(c: &mut Binding, count: usize) -> Result<()> {
 pub(in crate::gl) fn ready(c: &mut Binding, wait: bool) -> Result<bool> {
     if wait {
         dispatch_batches(c)?;
+    } else if !c.inputs.pending_gl_mips.is_empty() {
+        flush_pending_gl_mips(c)?;
     }
     if pending(c) {
         let count = if wait { c.inputs.detached.len() } else { 0 };
@@ -4256,6 +4446,90 @@ pub(in crate::gl) fn can_publish_compute(c: &Binding, device: &Device, plane: &P
         && plane.buffer.private_image()
 }
 
+/// True if any pending draw or in-flight detached pass reads or writes `res`.
+pub(in crate::gl) fn has_live_reference(c: &Binding, res: u64) -> bool {
+    if c.inputs.pending_gl_mips.has_res(res) {
+        return true;
+    }
+    if c.inputs.pending.iter().any(|p| {
+        p.state
+            .texture
+            .iter()
+            .chain(p.state.second_texture.as_deref())
+            .chain(p.state.extra_textures.iter())
+            .any(|s| s.gpu_reservation() == Some(res))
+    }) {
+        return true;
+    }
+    c.inputs.detached.0.iter().any(|p| {
+        p.reads.contains(&res)
+            || p.outputs
+                .is_some_and(|o| o.color == res || o.depth == Some(res))
+            || p.extra_outputs.contains(&res)
+            || p.extra_held.contains(&res)
+    })
+}
+
+/// Steal the active exclusive write lease and GPU producer fence(s) for `plane`
+/// from the detached-pass queue so `glGenerateMipmap` can chain directly onto
+/// the producing FBO pass without a CPU stall.
+pub(in crate::gl) fn steal_mip_writer(
+    c: &mut Binding,
+    device: &Device,
+    plane: &Plane,
+) -> Option<(g31_linux::ImageWrite, Vec<g31_linux::Fence>)> {
+    if !can_publish_compute(c, device, plane) {
+        return None;
+    }
+    let res = plane.buffer.mapping().reservation;
+    if c.inputs.pending_gl_mips.has_res(res) && flush_pending_gl_mips(c).is_err() {
+        return None;
+    }
+    let out = Outputs {
+        file: device.id(),
+        color: res,
+        depth: None,
+    };
+    let prev_idx = c
+        .inputs
+        .detached
+        .0
+        .iter()
+        .rposition(|p| !p.leases_transferred && p.outputs_equal(out, &[]))?;
+    // Earlier passes (e.g. previous frame's composite reader) already precede
+    // `prev_idx` via WAR `fs_wait`; only reject a reader queued AFTER `prev_idx`.
+    if c.inputs
+        .detached
+        .0
+        .iter()
+        .skip(prev_idx + 1)
+        .any(|p| p.reads.contains(&res))
+    {
+        return None;
+    }
+    let mut ch = c
+        .inputs
+        .detached
+        .steal_chain_with_depth_at(prev_idx, out, &[], None)?;
+    let mut waits = Vec::with_capacity(ch.fs_waits.len());
+    for w in &ch.fs_waits {
+        let Ok(f) = w.resolve() else {
+            return None;
+        };
+        waits.push(f);
+    }
+    if ch.resolve_deferred_war().is_err() || ch.resolve_deferred_reads().is_err() {
+        return None;
+    }
+    let mut leases = ch.take_target_leases();
+    let pos = leases.iter().position(|w| w.owns(&plane.buffer))?;
+    let writer = leases.swap_remove(pos);
+    for extra in leases {
+        extra.complete();
+    }
+    Some((writer, waits))
+}
+
 /// Register an accepted compute image store as an in-flight producer. Its
 /// destination is already published; the exclusive write lease lives in
 /// the pass's `WriteSlot`. A GPU consumer steals it with an `fs_wait` on
@@ -4280,6 +4554,8 @@ pub(in crate::gl) fn push_compute_write(
         drop(keep);
         done(ok);
     });
+    c.inputs
+        .record_fbo_output(plane.buffer.mapping().reservation);
     c.inputs.detached.push(Pass {
         token,
         outputs: Some(Outputs {
@@ -4342,6 +4618,29 @@ pub(in crate::gl) fn before_sample(c: &Binding, unit: i32) -> Result<()> {
 pub(in crate::gl) fn wait_mip_sync(c: &Binding) -> Result<()> {
     if lost(c) {
         return Err(0x507);
+    }
+    let batch = c.inputs.pending_gl_mips.take();
+    if !batch.is_empty() {
+        match submit_mip_batch_bfs(c.batch_pool.as_ref(), batch) {
+            Ok(MipBatchSubmitted {
+                fence,
+                owned_writes,
+                keep_waits,
+                ..
+            }) => {
+                let res = fence.wait(std::time::Duration::from_secs(5));
+                drop(keep_waits);
+                match res {
+                    Ok(()) => {
+                        for w in owned_writes {
+                            w.complete();
+                        }
+                    }
+                    Err(_) => return Err(0x507),
+                }
+            }
+            Err(_) => return Err(0x507),
+        }
     }
     c.inputs.open_batches.finish()?;
     c.inputs.detached.wait_all().map_err(|_| 0x507u32)?;
@@ -4516,6 +4815,9 @@ pub(in crate::gl) fn submit_switch(
     depth: Option<&Plane>,
     next: u32,
 ) -> i32 {
+    if !c.inputs.pending_gl_mips.is_empty() && flush_pending_gl_mips(c).is_err() {
+        return -1;
+    }
     let release = !cfg!(any(test, debug_assertions));
     let shadow = release && depth.is_some() && !c.inputs.clears.is_empty() && depth_only_draw(c);
     try_promote_leading_clear(c, colors, false, depth.is_some(), false);
@@ -4644,6 +4946,22 @@ pub(in crate::gl) fn submit_switch(
         || c.inputs.reset_zs
         || elide_zs
         || (release && depth.is_some_and(|z| z.initialized.is_materialized()));
+    let collapse_bonus = if !feedback
+        && matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
+        && !sampled_ids.is_empty()
+    {
+        c.inputs
+            .detached
+            .0
+            .iter()
+            .filter(|p| {
+                !p.leases_transferred && p.outputs.is_some_and(|o| sampled_ids.contains(&o.color))
+            })
+            .count()
+            .min(4)
+    } else {
+        0
+    };
     let mut chained: Option<ChainedWrite> = None;
     if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
         && !feedback
@@ -4652,13 +4970,21 @@ pub(in crate::gl) fn submit_switch(
         && depth_chainable
     {
         if c.inputs.detached.can_chain_same_fbo(out, &extra_outputs) {
-            if c.inputs.detached.needs_drain(cap, MAX_CHAINED_INFLIGHT) && advance(c, 1).is_err() {
+            if c.inputs
+                .detached
+                .needs_drain(cap + collapse_bonus, MAX_CHAINED_INFLIGHT)
+                && advance(c, 1).is_err()
+            {
                 return -1;
             }
             chained = c.inputs.detached.steal_chain(out, &extra_outputs);
         } else if let Some(mut holder_idx) = c.inputs.detached.find_war_holder(out, &extra_outputs)
         {
-            if c.inputs.detached.needs_drain(cap, MAX_CHAINED_INFLIGHT) {
+            // Multi-FBO pipelines (e.g. 4 independent render targets + 1 composite
+            // holder) transiently have >4 distinct active targets while draining
+            // `holder`'s `extra_held` via WAR chaining.
+            let war_cap = cap.max(8);
+            if c.inputs.detached.needs_drain(war_cap, MAX_CHAINED_INFLIGHT) {
                 if advance(c, 1).is_err() {
                     return -1;
                 }
@@ -4704,10 +5030,10 @@ pub(in crate::gl) fn submit_switch(
         }
     }
     if chained.is_none() {
-        let prefix = c
-            .inputs
-            .detached
-            .prefix_capped_mrt(outputs, &extra_outputs, cap);
+        let prefix =
+            c.inputs
+                .detached
+                .prefix_capped_mrt(outputs, &extra_outputs, cap + collapse_bonus);
         if advance(c, prefix).is_err() {
             return -1;
         }
@@ -4853,6 +5179,9 @@ pub(in crate::gl) fn submit_switch(
             reads.push(id);
         }
     }
+    if let Some(o) = outputs {
+        c.inputs.record_fbo_output(o.color);
+    }
     c.inputs.detached.push(Pass {
         token,
         outputs,
@@ -4940,7 +5269,6 @@ fn try_submit_offload(
     let mut any_writes_zs_or_stencil = false;
     let mut any_depth_bias = false;
     let mut any_large_shader = false;
-    let mut any_extra_textures = false;
     let mut all_frozen = may_cont;
     let mut shader_bytes = 0usize;
     let mut ops = 0usize;
@@ -5127,7 +5455,6 @@ fn try_submit_offload(
             push_sampled(s);
         }
         if !p.state.extra_textures.is_empty() {
-            any_extra_textures = true;
             for s in &p.state.extra_textures {
                 push_sampled(s);
             }
@@ -5276,13 +5603,29 @@ fn try_submit_offload(
     } else {
         MAX_CHAINED_INFLIGHT
     };
+    let collapse_bonus = if !sampled_ids.is_empty() {
+        c.inputs
+            .detached
+            .0
+            .iter()
+            .filter(|p| {
+                !p.leases_transferred && p.outputs.is_some_and(|o| sampled_ids.contains(&o.color))
+            })
+            .count()
+            .min(4)
+    } else {
+        0
+    };
     match c
         .inputs
         .detached
         .classify_target(eff_outputs, &[], eff_depth_buf.is_some())
     {
         TargetChain::SameFbo(owner_idx) => {
-            let drained = c.inputs.detached.needs_drain(active_cap, chained_cap);
+            let drained = c
+                .inputs
+                .detached
+                .needs_drain(active_cap + collapse_bonus, chained_cap);
             if drained && advance(c, 1).is_err() {
                 return Some(-1);
             }
@@ -5316,7 +5659,8 @@ fn try_submit_offload(
             }
         }
         TargetChain::WarHolder(mut holder_idx) => {
-            if c.inputs.detached.needs_drain(active_cap, chained_cap) {
+            let war_cap = active_cap.max(8);
+            if c.inputs.detached.needs_drain(war_cap, chained_cap) {
                 if advance(c, 1).is_err() {
                     return Some(-1);
                 }
@@ -5355,10 +5699,12 @@ fn try_submit_offload(
         TargetChain::None => {}
     }
     if chained.is_none() && deferred_war.is_none() {
-        let prefix =
-            c.inputs
-                .detached
-                .prefix_capped_limit(Some(eff_outputs), &[], active_cap, chained_cap);
+        let prefix = c.inputs.detached.prefix_capped_limit(
+            Some(eff_outputs),
+            &[],
+            active_cap + collapse_bonus,
+            chained_cap,
+        );
         if advance(c, prefix).is_err() {
             return Some(-1);
         }
@@ -5413,7 +5759,7 @@ fn try_submit_offload(
     // subsequent pass writing the same FBO can WAR-chain instead of stalling
     // on `ImageRead` retirement while gated on a server-wait fence.
     if !sampled_ids.is_empty()
-        && sampled_ids.len() <= 4
+        && sampled_ids.len() <= 8
         && sampled_ids
             .iter()
             .any(|id| !extra_held.contains(id) && !deferred_skip_ids.contains(id))
@@ -5501,10 +5847,8 @@ fn try_submit_offload(
             .detached
             .1
             .expects_color(c.frames.draw_name(), next);
-    let fast_lane_eligible = pending.len() <= 3
-        && pending.len().saturating_add(clears.len()) <= 3
-        && dst.samples == 0
-        && !any_extra_textures;
+    let fast_lane_eligible =
+        pending.len() <= 3 && pending.len().saturating_add(clears.len()) <= 3 && dst.samples == 0;
     let lane = if mt_heavy {
         pick_least_loaded_lane()
     } else if fast_lane_eligible && fast_streak_active() {
@@ -6067,6 +6411,9 @@ pub(super) fn submit_default_async(
     colors: &Colors,
     depth: Option<&Plane>,
 ) -> Option<i32> {
+    if !c.inputs.pending_gl_mips.is_empty() && flush_pending_gl_mips(c).is_err() {
+        return Some(-1);
+    }
     if cfg!(any(test, debug_assertions))
         || c.fbo_handoff == Mode::Off
         || c.trace_lists
@@ -6276,25 +6623,6 @@ fn submit_default_async_single(
     } else {
         MAX_CHAINED_INFLIGHT + 4
     };
-    let mut target_chain: Option<ChainedWrite> = None;
-    if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
-        && c.inputs.detached.can_chain_same_fbo(next_outputs, &[])
-    {
-        if c.inputs.detached.needs_drain(active_cap, chained_cap) && advance(c, 1).is_err() {
-            return Some(-1);
-        }
-        target_chain = c.inputs.detached.steal_chain(next_outputs, &[]);
-    }
-    let prefix = if target_chain.is_none() {
-        c.inputs
-            .detached
-            .prefix_capped_limit(Some(next_outputs), &[], active_cap, chained_cap)
-    } else {
-        0
-    };
-    if prefix > 0 && advance(c, prefix).is_err() {
-        return Some(-1);
-    }
     let mut sampled_ids = Vec::new();
     for p in &c.inputs.pending {
         for s in [p.state.texture.as_ref(), p.state.second_texture.as_deref()]
@@ -6308,6 +6636,45 @@ fn submit_default_async_single(
                 sampled_ids.push(id);
             }
         }
+    }
+    let collapse_bonus = if !sampled_ids.is_empty() {
+        c.inputs
+            .detached
+            .0
+            .iter()
+            .filter(|p| {
+                !p.leases_transferred && p.outputs.is_some_and(|o| sampled_ids.contains(&o.color))
+            })
+            .count()
+            .min(4)
+    } else {
+        0
+    };
+    let mut target_chain: Option<ChainedWrite> = None;
+    if matches!(c.fbo_handoff, Mode::Pair | Mode::Batch)
+        && c.inputs.detached.can_chain_same_fbo(next_outputs, &[])
+    {
+        if c.inputs
+            .detached
+            .needs_drain(active_cap + collapse_bonus, chained_cap)
+            && advance(c, 1).is_err()
+        {
+            return Some(-1);
+        }
+        target_chain = c.inputs.detached.steal_chain(next_outputs, &[]);
+    }
+    let prefix = if target_chain.is_none() {
+        c.inputs.detached.prefix_capped_limit(
+            Some(next_outputs),
+            &[],
+            active_cap + collapse_bonus,
+            chained_cap,
+        )
+    } else {
+        0
+    };
+    if prefix > 0 && advance(c, prefix).is_err() {
+        return Some(-1);
     }
     let (mut chained, mut extra_held) = if !c.inputs.detached.is_empty() && !sampled_ids.is_empty()
     {
@@ -6587,6 +6954,9 @@ pub(in crate::gl) fn prior_fbo(c: &mut Binding) -> Result<()> {
 }
 
 pub(in crate::gl) fn dispatch_batches(c: &mut Binding) -> Result<()> {
+    if !c.inputs.pending_gl_mips.is_empty() {
+        flush_pending_gl_mips(c)?;
+    }
     if lost(c) {
         c.inputs.detached.1.cancel();
     }

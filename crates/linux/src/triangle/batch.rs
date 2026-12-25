@@ -13,11 +13,11 @@ pub(super) mod packed;
 pub use fast_pass::PreparedFastSubmit;
 pub use packed::compatible as is_packable_program;
 pub use packed::{
-    DirectBuf, GeneralMesh, IndexedMesh, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES,
-    MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt,
-    RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays, clear_quad_program,
-    color_preload_program, depth_only_restore_program, depth_restore_program, is_packable_draw,
-    is_packable_draw_state,
+    DirectBuf, GeneralMesh, IndexType, IndexedMesh, ListDraw, ListSubmitOpts, MAX_DIRECT_BUFFERS,
+    MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
+    PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
+    clear_quad_program, color_preload_program, decode_raw_attr_bits, depth_only_restore_program,
+    depth_restore_program, f16_to_f32, is_packable_draw, is_packable_draw_state,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -154,6 +154,7 @@ struct Plan<'a> {
     states: Vec<RasterState>,
     extra: Vec<Option<g31_bifrost::triangle::ExtraAttributes<'a>>>,
     color_layout: crate::StorageLayout,
+    target_formats: [crate::TargetFormat; 8],
     depth: Option<DepthInfo>,
     store_zs: bool,
     allow_crc: bool,
@@ -553,6 +554,7 @@ impl<'a> Plan<'a> {
             states,
             extra: Vec::new(),
             color_layout: crate::StorageLayout::Linear,
+            target_formats: [crate::TargetFormat::Rgba8; 8],
             depth: None,
             store_zs: true,
             allow_crc: true,
@@ -855,7 +857,7 @@ impl<'a> Plan<'a> {
                 && self.mrt.is_none()
                 && self.stream.is_none()
                 && self.queries.buffers().len() == 0
-                && !item.program.reads_instance_id()
+                && !item.program.fragment_reads_instance_id()
                 && !item.program.writes_point_size()
                 && let Some((prev_idx, exact_fs)) = (0..i)
                     .rev()
@@ -864,6 +866,8 @@ impl<'a> Plan<'a> {
                         ((draws[p][16] >> 1) & 0x7f) != g31_bifrost::JobType::IndexedVertex as u8
                             && std::ptr::eq(item.program, self.draws[p].program)
                             && item.triangle.size == self.draws[p].triangle.size
+                            && (!item.program.reads_instance_id()
+                                || self.states[p].instance_id == state.instance_id)
                             && prev_mesh.is_some_and(|m| m.instances > 1) == cur_inst
                             && (!prev_mesh.is_some_and(|m| m.compact.is_some()) || cur_is_compact)
                             && self.forward_pixels(i) == self.forward_pixels(p)
@@ -880,6 +884,8 @@ impl<'a> Plan<'a> {
                                         != g31_bifrost::JobType::IndexedVertex as u8
                                         && std::ptr::eq(item.program, self.draws[p].program)
                                         && item.triangle.size == self.draws[p].triangle.size
+                                        && (!item.program.reads_instance_id()
+                                            || self.states[p].instance_id == state.instance_id)
                                         && prev_mesh.is_some_and(|m| m.instances > 1) == cur_inst
                                         && (!prev_mesh.is_some_and(|m| m.compact.is_some())
                                             || cur_is_compact)
@@ -943,11 +949,12 @@ impl<'a> Plan<'a> {
                     let mut vs_buf = [0u32; 64];
                     let mut fs_buf = [0u32; 64];
                     let vs_len = program
-                        .push_into_with_ubuf(
+                        .push_into_with_ubuf_for_instance(
                             ShaderStage::Vertex,
                             item.triangle.size,
                             item.uniforms,
                             ubuf_va,
+                            state.instance_id,
                             &mut vs_buf,
                         )
                         .map_err(io::Error::other)?;
@@ -976,10 +983,11 @@ impl<'a> Plan<'a> {
                     let mut vs_buf = [0u32; 64];
                     let mut fs_buf = [0u32; 64];
                     let vs_len = program
-                        .push_into(
+                        .push_into_for_instance(
                             ShaderStage::Vertex,
                             item.triangle.size,
                             item.uniforms,
+                            state.instance_id,
                             &mut vs_buf,
                         )
                         .map_err(io::Error::other)?;
@@ -1240,7 +1248,7 @@ impl<'a> Plan<'a> {
             let vs_vec;
             let fs_vec;
             let simple_push = state.texel_extent.is_none()
-                && !program.reads_instance_id()
+                && !program.fragment_reads_instance_id()
                 && texels.is_none()
                 && state.primitive_id == 0
                 && program.has_fast_push();
@@ -1249,11 +1257,12 @@ impl<'a> Plan<'a> {
                 let (vl, fl) = if program.uses_uniform_buffer() {
                     (
                         program
-                            .push_into_with_ubuf(
+                            .push_into_with_ubuf_for_instance(
                                 ShaderStage::Vertex,
                                 item.triangle.size,
                                 item.uniforms,
                                 ubuf_va,
+                                state.instance_id,
                                 &mut vs_stack,
                             )
                             .map_err(io::Error::other)?,
@@ -1270,10 +1279,11 @@ impl<'a> Plan<'a> {
                 } else {
                     (
                         program
-                            .push_into(
+                            .push_into_for_instance(
                                 ShaderStage::Vertex,
                                 item.triangle.size,
                                 item.uniforms,
+                                state.instance_id,
                                 &mut vs_stack,
                             )
                             .map_err(io::Error::other)?,
@@ -1303,6 +1313,20 @@ impl<'a> Plan<'a> {
                             .map_err(io::Error::other);
                     }
                     if stage == ShaderStage::Vertex && program.reads_instance_id() {
+                        if program.uses_uniform_buffer() {
+                            let mut buf = [0u32; 64];
+                            let n = program
+                                .push_into_with_ubuf_for_instance(
+                                    ShaderStage::Vertex,
+                                    item.triangle.size,
+                                    item.uniforms,
+                                    ubuf_va,
+                                    state.instance_id,
+                                    &mut buf,
+                                )
+                                .map_err(io::Error::other)?;
+                            return Ok(buf[..n].to_vec());
+                        }
                         return program
                             .push_for_instance(item.triangle.size, item.uniforms, state.instance_id)
                             .map_err(io::Error::other);
@@ -1373,36 +1397,49 @@ impl<'a> Plan<'a> {
                 ..addresses
             };
             let geom: &mut [u8; GEOMETRY_BYTES] = if i == 0 {
-                let instance = item
-                    .triangle
-                    .encode_linked_with_heap(
-                        draw_addrs, features, stages, self.order, self.mode, heap_bytes,
+                draws.push([0u8; GEOMETRY_BYTES]);
+                let slot = draws.last_mut().unwrap();
+                item.triangle
+                    .encode_linked_geometry_into(
+                        slot,
+                        draw_addrs,
+                        features,
+                        stages,
+                        self.mode,
+                        heap_bytes,
+                        !strict_audit(),
                     )
                     .map_err(io::Error::other)?;
                 let part = &mut fragment[..self.fragment_bytes()];
                 if let Some(mrt) = self.mrt {
-                    mrt.frame.encode(addresses, self.depth, self.mode, part)?;
+                    mrt.frame.encode_with_formats(
+                        addresses,
+                        self.depth,
+                        self.mode,
+                        &self.target_formats,
+                        part,
+                    )?;
                 } else if let Some(depth) = self.depth {
-                    depth.frame_with_store(
+                    depth.frame_with_store_format(
                         item.triangle,
                         self.order,
                         self.mode,
                         self.color_layout,
+                        self.target_formats[0],
                         addresses,
                         part,
                         self.store_zs,
                     )?;
-                } else if self.color_layout != crate::StorageLayout::Linear {
-                    super::raster::encode_color_frame(
+                } else {
+                    super::raster::encode_color_frame_format(
                         item.triangle,
                         self.order,
                         self.mode,
                         self.color_layout,
+                        self.target_formats[0],
                         addresses,
                         part,
                     )?;
-                } else {
-                    part.copy_from_slice(&instance.fragment);
                 }
                 if let Some([tx0, ty0, tx1, ty1]) = self.tile_bounds
                     && self.mrt.is_none()
@@ -1416,8 +1453,7 @@ impl<'a> Plan<'a> {
                     )
                     .map_err(io::Error::other)?;
                 }
-                draws.push(instance.geometry);
-                draws.last_mut().unwrap()
+                slot
             } else {
                 draws.push([0u8; GEOMETRY_BYTES]);
                 let slot = draws.last_mut().unwrap();
@@ -1482,13 +1518,13 @@ impl<'a> Plan<'a> {
                     ));
                 }
                 state
-                    .apply_mrt_linked_formats(
+                    .apply_mrt_linked_target_formats(
                         geom,
                         item.triangle.size,
                         self.depth.is_some(),
                         &routes[..mrt.frame.count],
                         &links,
-                        mrt.frame.rg16f_mask(),
+                        &self.target_formats,
                     )
                     .map_err(io::Error::other)?;
             } else {
@@ -1496,7 +1532,13 @@ impl<'a> Plan<'a> {
                     return Err(invalid("multiple shader outputs require MRT routing"));
                 }
                 state
-                    .apply_linked(geom, item.triangle.size, self.depth.is_some(), &links)
+                    .apply_linked_target_format(
+                        geom,
+                        item.triangle.size,
+                        self.depth.is_some(),
+                        &links,
+                        self.target_formats[0],
+                    )
                     .map_err(io::Error::other)?;
             }
             if program.is_general() {
@@ -1664,8 +1706,13 @@ impl<'a> Plan<'a> {
                 )?;
             }
             let fpk = self.forward_pixels(i);
-            fpk.apply_shader(&state, geom, quad_helpers(program))
-                .map_err(io::Error::other)?;
+            fpk.apply_shader_target_format(
+                &state,
+                geom,
+                quad_helpers(program),
+                self.target_formats[0],
+            )
+            .map_err(io::Error::other)?;
             if !strict_audit() && fpk != g31_bifrost::raster::ForwardPixels::Disabled {
                 let p = u32::from_le_bytes(
                     geom[triangle::FS + 16..triangle::FS + 20]
@@ -1946,6 +1993,7 @@ impl<'a> Plan<'a> {
             viewport: Option<[i32; 4]>,
             depth_range: [u32; 2],
             flip_y: bool,
+            instance_id: u32,
         }
         let mut prev_ubuf: Option<(*const f32, usize, u64)> = None;
         let mut prev_ubuf_push: Option<(UbufPushKey, usize, usize)> = None;
@@ -2118,7 +2166,7 @@ impl<'a> Plan<'a> {
             if i > 0
                 && !draw_uses_tls
                 && item.program.is_general()
-                && !item.program.reads_instance_id()
+                && !item.program.fragment_reads_instance_id()
                 && !item.program.writes_point_size()
                 && let Some((tpl_pos, prev_idx, exact_fs)) = (last_tpl_hit < tpl_len)
                     .then(|| {
@@ -2128,6 +2176,8 @@ impl<'a> Plan<'a> {
                             && k.fpk == cur_fpk
                             && k.instanced == cur_inst
                             && k.idvs_ok == wants_idvs
+                            && (!item.program.reads_instance_id()
+                                || self.states[k.idx].instance_id == state.instance_id)
                             && (!k.is_compact || cur_is_compact)
                             && same_fixed_state(&self.states[k.idx], &state))
                         .then_some((last_tpl_hit, k.idx, true))
@@ -2144,6 +2194,8 @@ impl<'a> Plan<'a> {
                                     && k.fpk == cur_fpk
                                     && k.instanced == cur_inst
                                     && k.idvs_ok == wants_idvs
+                                    && (!item.program.reads_instance_id()
+                                        || self.states[k.idx].instance_id == state.instance_id)
                                     && (!k.is_compact || cur_is_compact)
                                     && same_fixed_state(&self.states[k.idx], &state)
                             })
@@ -2160,6 +2212,8 @@ impl<'a> Plan<'a> {
                                         && k.size == item.triangle.size
                                         && k.instanced == cur_inst
                                         && k.idvs_ok == wants_idvs
+                                        && (!item.program.reads_instance_id()
+                                            || self.states[k.idx].instance_id == state.instance_id)
                                         && (!k.is_compact || cur_is_compact)
                                         && same_base_state(&self.states[k.idx], &state)
                                         && !g31_bifrost::raster::ColorState {
@@ -2253,6 +2307,7 @@ impl<'a> Plan<'a> {
                             state.depth_range[1].to_bits(),
                         ],
                         flip_y: state.flip_y,
+                        instance_id: state.instance_id,
                     };
                     if let Some((pk, pvs, pfs)) = prev_ubuf_push
                         && pk == ubuf_key
@@ -2261,11 +2316,12 @@ impl<'a> Plan<'a> {
                         fs_push_len = pfs;
                     } else {
                         vs_push_len = program
-                            .push_into_with_ubuf(
+                            .push_into_with_ubuf_for_instance(
                                 ShaderStage::Vertex,
                                 item.triangle.size,
                                 item.uniforms,
                                 ubuf_va,
+                                state.instance_id,
                                 &mut vs_stack,
                             )
                             .map_err(io::Error::other)?;
@@ -2297,10 +2353,11 @@ impl<'a> Plan<'a> {
                 } else if item.uniforms != self.draws[prev_idx].uniforms {
                     prev_ubuf_push = None;
                     vs_push_len = program
-                        .push_into(
+                        .push_into_for_instance(
                             ShaderStage::Vertex,
                             item.triangle.size,
                             item.uniforms,
+                            state.instance_id,
                             &mut vs_stack,
                         )
                         .map_err(io::Error::other)?;
@@ -2435,7 +2492,11 @@ impl<'a> Plan<'a> {
                 }
                 if let Some(m) = cur_mesh {
                     if m.instances > 1 || m.direct.is_some() {
-                        let vd_len = if m.instances > 1 { 192 } else { 64 };
+                        let vd_len = if m.instances > 1 {
+                            192
+                        } else {
+                            m.direct.map_or(64, |d| (usize::from(d.count) + 1) * 16)
+                        };
                         dst_slice[base_off + triangle::VARYING_DATA
                             ..base_off + triangle::VARYING_DATA + vd_len]
                             .copy_from_slice(
@@ -2673,7 +2734,11 @@ impl<'a> Plan<'a> {
                 }
                 if let Some(m) = cur_mesh {
                     if m.instances > 1 || m.direct.is_some() {
-                        let vd_len = if m.instances > 1 { 192 } else { 64 };
+                        let vd_len = if m.instances > 1 {
+                            192
+                        } else {
+                            m.direct.map_or(64, |d| (usize::from(d.count) + 1) * 16)
+                        };
                         dst_slice[base_off + triangle::VARYING_DATA
                             ..base_off + triangle::VARYING_DATA + vd_len]
                             .copy_from_slice(
@@ -2783,7 +2848,7 @@ impl<'a> Plan<'a> {
             let vs_vec;
             let fs_vec;
             let simple_push = state.texel_extent.is_none()
-                && !program.reads_instance_id()
+                && !program.fragment_reads_instance_id()
                 && texels.is_none()
                 && state.primitive_id == 0
                 && program.has_fast_push();
@@ -2792,11 +2857,12 @@ impl<'a> Plan<'a> {
                 let (vl, fl) = if program.uses_uniform_buffer() {
                     (
                         program
-                            .push_into_with_ubuf(
+                            .push_into_with_ubuf_for_instance(
                                 ShaderStage::Vertex,
                                 item.triangle.size,
                                 item.uniforms,
                                 ubuf_va,
+                                state.instance_id,
                                 &mut vs_stack,
                             )
                             .map_err(io::Error::other)?,
@@ -2813,10 +2879,11 @@ impl<'a> Plan<'a> {
                 } else {
                     (
                         program
-                            .push_into(
+                            .push_into_for_instance(
                                 ShaderStage::Vertex,
                                 item.triangle.size,
                                 item.uniforms,
+                                state.instance_id,
                                 &mut vs_stack,
                             )
                             .map_err(io::Error::other)?,
@@ -2846,6 +2913,20 @@ impl<'a> Plan<'a> {
                             .map_err(io::Error::other);
                     }
                     if stage == ShaderStage::Vertex && program.reads_instance_id() {
+                        if program.uses_uniform_buffer() {
+                            let mut buf = [0u32; 64];
+                            let n = program
+                                .push_into_with_ubuf_for_instance(
+                                    ShaderStage::Vertex,
+                                    item.triangle.size,
+                                    item.uniforms,
+                                    ubuf_va,
+                                    state.instance_id,
+                                    &mut buf,
+                                )
+                                .map_err(io::Error::other)?;
+                            return Ok(buf[..n].to_vec());
+                        }
                         return program
                             .push_for_instance(item.triangle.size, item.uniforms, state.instance_id)
                             .map_err(io::Error::other);
@@ -2931,22 +3012,24 @@ impl<'a> Plan<'a> {
                     self.output_bytes * u64::from(self.mode.color_planes())
                 };
                 if let Some(depth) = self.depth {
-                    depth.frame_with_store_bytes(
+                    depth.frame_with_store_bytes_format(
                         item.triangle,
                         self.order,
                         self.mode,
                         self.color_layout,
+                        self.target_formats[0],
                         color_bytes,
                         addresses,
                         part,
                         self.store_zs,
                     )?;
                 } else {
-                    super::raster::encode_color_frame_bytes(
+                    super::raster::encode_color_frame_bytes_format(
                         item.triangle,
                         self.order,
                         self.mode,
                         self.color_layout,
+                        self.target_formats[0],
                         color_bytes,
                         addresses,
                         part,
@@ -3002,11 +3085,23 @@ impl<'a> Plan<'a> {
             }
             if strict_audit() {
                 state
-                    .apply_linked(geom, item.triangle.size, self.depth.is_some(), &links)
+                    .apply_linked_target_format(
+                        geom,
+                        item.triangle.size,
+                        self.depth.is_some(),
+                        &links,
+                        self.target_formats[0],
+                    )
                     .map_err(io::Error::other)?;
             } else {
                 state
-                    .apply_linked_trusted(geom, item.triangle.size, self.depth.is_some(), &links)
+                    .apply_linked_trusted_target_format(
+                        geom,
+                        item.triangle.size,
+                        self.depth.is_some(),
+                        &links,
+                        self.target_formats[0],
+                    )
                     .map_err(io::Error::other)?;
             }
             if program.is_general() {
@@ -3112,8 +3207,13 @@ impl<'a> Plan<'a> {
                 None
             };
             let fpk = self.forward_pixels(i);
-            fpk.apply_shader(&state, geom, quad_helpers(program))
-                .map_err(io::Error::other)?;
+            fpk.apply_shader_target_format(
+                &state,
+                geom,
+                quad_helpers(program),
+                self.target_formats[0],
+            )
+            .map_err(io::Error::other)?;
             if fpk != g31_bifrost::raster::ForwardPixels::Disabled {
                 let p = u32::from_le_bytes(
                     geom[triangle::FS + 16..triangle::FS + 20]
@@ -3294,11 +3394,11 @@ impl<'a> Plan<'a> {
                     .checked_add(offset.into())
                     .ok_or_else(|| invalid("invalid indirect VS push VA"))?;
                 self.states[i]
-                    .validate_mrt_storage(
+                    .validate_mrt_storage_formats(
                         geometry,
                         &mrt.routes[i][..mrt.frame.count],
                         &links,
-                        mrt.frame.rg16f_mask(),
+                        &self.target_formats,
                         Some(push),
                         self.tls_for(i, mappings[0])?,
                     )
@@ -3313,25 +3413,30 @@ impl<'a> Plan<'a> {
                     .map_err(io::Error::other)?;
             } else if let Some(mrt) = self.mrt {
                 self.states[i]
-                    .validate_mrt_storage(
+                    .validate_mrt_storage_formats(
                         geometry,
                         &mrt.routes[i][..mrt.frame.count],
                         &links,
-                        mrt.frame.rg16f_mask(),
+                        &self.target_formats,
                         None,
                         self.tls_for(i, mappings[0])?,
                     )
                     .map_err(io::Error::other)?;
             } else {
                 self.states[i]
-                    .validate_linked_with_config(geometry, &links, program.fragment_config())
+                    .validate_linked_with_config_target_format(
+                        geometry,
+                        &links,
+                        program.fragment_config(),
+                        self.target_formats[0],
+                    )
                     .map_err(io::Error::other)?;
             }
             self.states[i]
                 .validate_samples(geometry, self.mode)
                 .map_err(io::Error::other)?;
             self.forward_pixels(i)
-                .validate_shader_with_config(
+                .validate_shader_with_config_target_format(
                     &self.states[i],
                     geometry,
                     self.mode,
@@ -3339,6 +3444,7 @@ impl<'a> Plan<'a> {
                     program.restores_depth(),
                     quad_helpers(program),
                     program.fragment_config(),
+                    self.target_formats[0],
                 )
                 .map_err(io::Error::other)?;
             let packed = self.list(i)?;
@@ -3392,6 +3498,7 @@ impl<'a> Plan<'a> {
             self.output_offset,
             self.output_bytes,
             self.color_layout,
+            self.target_formats,
             self.depth,
             self.store_zs,
             self.mode,
@@ -3679,6 +3786,11 @@ impl Device {
         }
         plan.texture_features = self.info().texture_features;
         plan.color_layout = dst.storage_layout();
+        if let Some(mrt) = plan.mrt {
+            plan.target_formats = mrt.frame.target_formats_for(dst, &mrt.extra);
+        } else {
+            plan.target_formats[0] = dst.target_format();
+        }
         if plan.color_layout.is_afbc() && !draws.is_empty() {
             plan.output_bytes = u64::from(
                 g31_bifrost::afbc_tiled_layout(draws[0].draw.triangle.size, 4)

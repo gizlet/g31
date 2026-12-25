@@ -303,6 +303,17 @@ impl Buffer {
         *self.0.image.reservation.get_or_init(|| self.generation())
     }
 
+    /// Returns the reservation ID if this image has ever been registered as a
+    /// tracked GPU write output, without mutating the `OnceLock`.
+    pub fn image_reservation(&self) -> Option<u64> {
+        self.0.image.reservation.get().copied()
+    }
+
+    /// True when no active GPU reader or writer lease is held on this image.
+    pub fn is_image_idle(&self) -> bool {
+        self.0.image.state.load(Ordering::Acquire) == 0
+    }
+
     /// Terminal status only. A live producer can still complete normally,
     /// so metadata and acquire-fence setup may proceed while it is active.
     pub fn image_failed(&self) -> bool {

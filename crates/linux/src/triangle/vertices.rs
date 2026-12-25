@@ -245,7 +245,11 @@ fn output_span(
     mode: SampleMode,
 ) -> io::Result<std::ops::Range<u64>> {
     let start = u64::from(offset);
-    let bytes = super::pass::footprint(dst.size, dst.stride)?;
+    let bytes = super::pass::plane_bytes(
+        dst.size,
+        dst.stride,
+        dst.buffer.target_format().bytes_per_pixel(),
+    )?;
     let end = start + u64::from(bytes) * u64::from(mode.color_planes());
     if end > dst.buffer.size() {
         return Err(invalid("vertex draw writeback exceeds destination"));

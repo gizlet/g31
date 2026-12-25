@@ -265,8 +265,8 @@ impl Queue {
             let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
             let inline_vk = commit.is_none()
                 && self.vk_session.is_some()
-                && batch.work.iter().all(Work::is_vk_fast)
-                && matches!(batch.work.last(), Some(Work::VkCopy(_)));
+                && !batch.work.is_empty()
+                && batch.work.iter().all(Work::is_vk_fast);
             let mut work = Some(batch.work);
             let mut inline_ticket = None;
             if inline_vk {
@@ -392,12 +392,12 @@ impl Batch {
                 }
                 Op::VkBlit(blit) => {
                     let resolved = blit.resolve()?;
-                    self.layouts.apply(&layouts::Transition::new(
+                    self.layouts.apply_ref(
                         &resolved.src,
                         resolved.src_mip,
                         Some(resolved.src_layout),
                         None,
-                    ))?;
+                    )?;
                     if let Some(Work::VkBlit(prev)) = self.work.last_mut()
                         && prev.try_merge(&resolved)
                     {

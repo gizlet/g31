@@ -11,7 +11,7 @@ fn complete_fifteen_level_layout_checks_every_rounded_row_and_srgb_usage() {
         for srgb in [false, true] {
             let caps = info.texture_support(format, srgb);
             assert!(caps.sampled && caps.filterable);
-            assert_eq!(caps.renderable, !srgb);
+            assert!(caps.renderable);
             assert!(!caps.storage);
         }
         let mut end = 64u32;

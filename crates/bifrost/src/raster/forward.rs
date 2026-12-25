@@ -89,6 +89,7 @@ impl ForwardPixels {
         s: &RasterState,
         b: &[u8; GEOMETRY_BYTES],
         fp16_blend: bool,
+        fmt: TargetFormat,
     ) -> Result<(), Error> {
         let get = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let mut expected_blend = match self {
@@ -96,8 +97,8 @@ impl ForwardPixels {
                 blend: s.blend,
                 mask: s.color_mask,
             }
-            .descriptor(0, false)?,
-            _ => ColorState::default().descriptor(0, false)?,
+            .linked_target_format(0, false, 0, None, fmt)?,
+            _ => ColorState::default().linked_target_format(0, false, 0, None, fmt)?,
         };
         if fp16_blend && matches!(expected_blend[2] & 3, 1 | 2) {
             expected_blend[3] &= !(7 << 24);
@@ -131,10 +132,18 @@ impl ForwardPixels {
         Ok(())
     }
     pub fn apply(self, s: &RasterState, b: &mut [u8; GEOMETRY_BYTES]) -> Result<(), Error> {
+        self.apply_target_format(s, b, TargetFormat::Rgba8)
+    }
+    pub fn apply_target_format(
+        self,
+        s: &RasterState,
+        b: &mut [u8; GEOMETRY_BYTES],
+        fmt: TargetFormat,
+    ) -> Result<(), Error> {
         if self == Self::Disabled {
             return Ok(());
         }
-        self.check(s, b, false)?;
+        self.check(s, b, false, fmt)?;
         if b[FS + 16..FS + 20] != FIXED_FRAGMENT.to_le_bytes() {
             return Err(Error::InvalidJob);
         }
@@ -149,7 +158,16 @@ impl ForwardPixels {
         b: &mut [u8; GEOMETRY_BYTES],
         helpers: bool,
     ) -> Result<(), Error> {
-        self.apply(s, b)?;
+        self.apply_shader_target_format(s, b, helpers, TargetFormat::Rgba8)
+    }
+    pub fn apply_shader_target_format(
+        self,
+        s: &RasterState,
+        b: &mut [u8; GEOMETRY_BYTES],
+        helpers: bool,
+        fmt: TargetFormat,
+    ) -> Result<(), Error> {
+        self.apply_target_format(s, b, fmt)?;
         if helpers {
             let p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap());
             word(b, FS + 16, p | QUAD_HELPERS);
@@ -202,6 +220,30 @@ impl ForwardPixels {
         helpers: bool,
         cfg: FragmentConfig,
     ) -> Result<(), Error> {
+        self.validate_shader_with_config_target_format(
+            s,
+            b,
+            mode,
+            discard,
+            restore,
+            helpers,
+            cfg,
+            TargetFormat::Rgba8,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_shader_with_config_target_format(
+        self,
+        s: &RasterState,
+        b: &[u8; GEOMETRY_BYTES],
+        mode: SampleMode,
+        discard: bool,
+        restore: bool,
+        helpers: bool,
+        cfg: FragmentConfig,
+        fmt: TargetFormat,
+    ) -> Result<(), Error> {
         if self == Self::Disabled {
             return s.validate_properties(b, mode, discard, restore, helpers, cfg);
         }
@@ -220,6 +262,6 @@ impl ForwardPixels {
         {
             return Err(Error::InvalidJob);
         }
-        self.check(s, b, cfg.fp16_blend)
+        self.check(s, b, cfg.fp16_blend, fmt)
     }
 }

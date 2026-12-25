@@ -1272,3 +1272,485 @@ fn primitive_budget_counts_point_line_and_triangle_vertices_by_width() {
         assert_eq!(b.heap_load(false), (false, 0));
     }
 }
+
+#[test]
+fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
+    use g31_compiler::graphics::{compile_general_shader, compile_shader, link};
+    use std::sync::Arc;
+    let terrain_vs = compile_general_shader(
+        ShaderStage::Vertex,
+        "#version 300 es
+        layout(location=0) in vec3 pos;
+        layout(location=1) in vec2 uv;
+        out vec2 v_uv;
+        void main() { gl_Position = vec4(pos, 1.0); v_uv = uv; }",
+    )
+    .unwrap();
+    let terrain_fs = compile_general_shader(
+        ShaderStage::Fragment,
+        "#version 300 es
+        precision highp float;
+        in vec2 v_uv;
+        out vec4 frag;
+        void main() { frag = vec4(v_uv, 0.0, 1.0); }",
+    )
+    .unwrap();
+    let terrain_prog = link(&terrain_vs, &terrain_fs).unwrap();
+
+    // Instanced shader reading gl_InstanceID (general VS lowers gl_InstanceID to hardware r62).
+    let box_vs = compile_general_shader(
+        ShaderStage::Vertex,
+        "#version 300 es
+        layout(location=0) in vec3 pos;
+        uniform vec4 u_offset;
+        void main() {
+            float iid = float(gl_InstanceID);
+            gl_Position = vec4(pos + u_offset.xyz * iid, 1.0);
+        }",
+    )
+    .unwrap();
+    let box_fs = compile_general_shader(
+        ShaderStage::Fragment,
+        "#version 300 es
+        precision highp float;
+        out vec4 frag;
+        void main() { frag = vec4(1.0, 0.5, 0.25, 1.0); }",
+    )
+    .unwrap();
+    let box_prog = link(&box_vs, &box_fs).unwrap();
+    assert!(box_prog.hw_instance_id());
+    assert!(!box_prog.fragment_reads_instance_id());
+    assert!(compatible(&terrain_prog));
+    assert!(compatible(&box_prog));
+
+    // Also verify a legacy fast_opt VS reading gl_InstanceID lowers to r62 + push and packs.
+    let mut legacy_vs = compile_shader(
+        ShaderStage::Vertex,
+        "#version 300 es
+        in vec3 position;
+        out vec2 v_uv;
+        void main() { gl_Position = vec4(position.x + float(gl_InstanceID), position.y, position.z, 1.0); v_uv = position.xy; }",
+    )
+    .unwrap();
+    legacy_vs.enable_fast_opt();
+    let legacy_fs = compile_shader(
+        ShaderStage::Fragment,
+        "#version 300 es
+        precision highp float;
+        in vec2 v_uv;
+        out vec4 frag;
+        void main() { frag = vec4(v_uv, 0.25, 1.0); }",
+    )
+    .unwrap();
+    let legacy_prog = link(&legacy_vs, &legacy_fs).unwrap();
+    assert!(legacy_prog.hw_instance_id());
+    assert!(!legacy_prog.fragment_reads_instance_id());
+    assert!(compatible(&legacy_prog));
+
+    // Build 20,000-triangle terrain GeneralMesh + 24-instance * 12-tri BOX_VS GeneralMesh.
+    let terrain_tris = 20_000usize;
+    let terrain_verts = terrain_tris * 3;
+    let (t_stride, _, t_bytes) = GeneralMesh::staged_layout(terrain_verts, 0, 2).unwrap();
+    assert_eq!(t_stride, 32);
+    let terrain_mesh = Arc::new(
+        GeneralMesh::new(
+            terrain_verts,
+            2,
+            0,
+            vec![0u8; t_bytes],
+            [[[0.0; 4]; 3]; 8],
+            true,
+        )
+        .unwrap(),
+    );
+    let box_tris_per_inst = 12usize;
+    let box_verts = box_tris_per_inst * 3;
+    let box_instances = 24usize;
+    let (_, _, _, _, b_bytes) =
+        GeneralMesh::staged_layout_instanced(box_verts, 0, box_instances, 1, 0).unwrap();
+    let box_mesh = Arc::new(
+        GeneralMesh::new_instanced(
+            box_verts,
+            box_instances,
+            1,
+            0,
+            0,
+            vec![0u8; b_bytes],
+            [[[0.0; 4]; 3]; 8],
+            true,
+        )
+        .unwrap(),
+    );
+
+    let terrain_u = vec![0.0f32; terrain_prog.uniform_words()];
+    let box_u = vec![0.0f32; box_prog.uniform_words()];
+    let t_state = RasterState::default();
+    let b_state = RasterState::default();
+    let t_inputs = Inputs::for_program(&terrain_prog).unwrap();
+    let b_inputs = Inputs::for_program(&box_prog).unwrap();
+    let t_layout = terrain_mesh.draw_layout(t_inputs).unwrap();
+    let b_layout = box_mesh.draw_layout(b_inputs).unwrap();
+    let mut end = GEOMETRY_BYTES * 2;
+    let t_block = Block {
+        start: end,
+        source: 0,
+        inputs: t_inputs,
+        vertices: 20_000 * 3,
+        verts_per_prim: 3,
+        native: None,
+        general_mesh: Some(t_layout),
+        general_inline: true,
+    };
+    end += t_block.bytes().unwrap();
+    let b_block = Block {
+        start: end,
+        source: 0,
+        inputs: b_inputs,
+        vertices: box_tris_per_inst * box_instances * 3,
+        verts_per_prim: 3,
+        native: None,
+        general_mesh: Some(b_layout),
+        general_inline: true,
+    };
+    end += b_block.bytes().unwrap();
+    assert!(20_000 + box_tris_per_inst * box_instances <= MAX_MESH_PASS_TRIANGLES);
+    assert!(end <= LIMIT);
+    let r_draws = [
+        general::GeneralDraw {
+            mesh: &terrain_mesh,
+            program: &terrain_prog,
+            uniforms: &terrain_u,
+            texture: None,
+            state: &t_state,
+        }
+        .head([64, 64], 256),
+        general::GeneralDraw {
+            mesh: &box_mesh,
+            program: &box_prog,
+            uniforms: &box_u,
+            texture: None,
+            state: &b_state,
+        }
+        .head([64, 64], 256),
+    ];
+    let lists = Lists {
+        trace: false,
+        scissored: false,
+        blocks: vec![t_block, b_block],
+        data: Vec::new(),
+        shared: None,
+        external_meshes: Vec::new(),
+        inline_meshes: vec![Some(terrain_mesh.clone()), Some(box_mesh.clone())],
+    };
+    let commands: Vec<_> = r_draws.iter().map(|d| d.draw).collect();
+    let mut plan = Plan::new(&commands).unwrap();
+    plan.states = r_draws.iter().map(|d| d.state).collect();
+    plan.packed = Some(&lists);
+    plan.link_blends().unwrap();
+    plan.materialize_code().unwrap();
+    let aux = plan.aux_bytes(end);
+    let mut geom = vec![0u8; end + aux];
+    let mut frame = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
+    plan.encode_packed_into_slice(&mut geom, &mut frame, VA, 0x809, &[], &lists, end, aux > 0)
+        .expect("terrain + gl_InstanceID instanced draw must encode in 1 single packed pass");
+    assert_eq!(lists.blocks.len(), 2);
+    assert_eq!(lists.blocks[0].general_mesh.unwrap().triangles(), 20_000);
+    assert_eq!(lists.blocks[1].general_mesh.unwrap().triangles(), 24 * 12);
+    assert_eq!(lists.blocks[1].general_mesh.unwrap().instances, 24);
+    // Verify box draw encodes instanced invocation (35 | (23 << 6)) in the same pass.
+    let inv = u32::from_le_bytes(
+        geom[GEOMETRY_BYTES + 32..GEOMETRY_BYTES + 36]
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(inv, (36 - 1) | ((24 - 1) << 6));
+}
+
+#[test]
+fn u32_index_4vbo_soa_instanced_and_vulkan_direct_mesh() {
+    let device = crate::submit::faults::fixture();
+    let mut bos: [Option<Buffer>; 8] = Default::default();
+    for (i, slot) in bos.iter_mut().enumerate().take(5) {
+        *slot = Some(Buffer::batch_fixture(
+            &device,
+            20 + i as u32,
+            crate::MemoryKind::Data,
+            4096,
+        ));
+    }
+    // Write 4 distinct SoA attribute streams + U32 index buffer (5 separate BOs).
+    let pos_bytes: Vec<u8> = [
+        [0.0f32, 0.0, 0.0],
+        [1.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0],
+        [1.0, 1.0, 0.0],
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(f32::to_le_bytes)
+    .collect();
+    let half_bytes: Vec<u8> = std::iter::repeat_n([0x3c00u16, 0x4000, 0x4200, 0x3c00], 4) // 1, 2, 3, 1
+        .flatten()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let sscaled_bytes: Vec<u8> = std::iter::repeat_n([-10i16, 20, -30, 40], 4)
+        .flatten()
+        .flat_map(i16::to_le_bytes)
+        .collect();
+    let inst_bytes: Vec<u8> = [
+        [10.0f32, 0.0, 0.0, 1.0],
+        [20.0, 0.0, 0.0, 1.0],
+        [30.0, 0.0, 0.0, 1.0],
+        [40.0, 0.0, 0.0, 1.0],
+    ]
+    .into_iter()
+    .flatten()
+    .flat_map(f32::to_le_bytes)
+    .collect();
+    let idx_bytes: Vec<u8> = [0u32, 1, 2, 2, 1, 3]
+        .into_iter()
+        .flat_map(u32::to_le_bytes)
+        .collect();
+    // Verify decode_raw_attr_bits on all 4 SoA formats (F32_3, F16_4, I16S4, F32_4).
+    assert_eq!(
+        decode_raw_attr_bits(RawAttrFmt::F32_3, &pos_bytes[12..24]).map(f32::from_bits),
+        [1.0, 0.0, 0.0, 1.0]
+    );
+    assert_eq!(
+        decode_raw_attr_bits(RawAttrFmt::F16_4, &half_bytes[0..8]).map(f32::from_bits),
+        [1.0, 2.0, 3.0, 1.0]
+    );
+    assert_eq!(
+        decode_raw_attr_bits(RawAttrFmt::I16S4, &sscaled_bytes[0..8]).map(f32::from_bits),
+        [-10.0, 20.0, -30.0, 40.0]
+    );
+    assert_eq!(
+        decode_raw_attr_bits(RawAttrFmt::F32_4, &inst_bytes[32..48]).map(f32::from_bits),
+        [30.0, 0.0, 0.0, 1.0]
+    );
+    let _ = &idx_bytes;
+
+    let attrs = [
+        RawAttrSpec {
+            fmt: RawAttrFmt::F32_3,
+            buf_idx: 0,
+            offset: 0,
+            stride: 12,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::F16_4,
+            buf_idx: 1,
+            offset: 0,
+            stride: 8,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::I16S4,
+            buf_idx: 2,
+            offset: 0,
+            stride: 8,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::F32_4,
+            buf_idx: 3,
+            offset: 0,
+            stride: 16,
+        },
+    ];
+    let buf_slots = [
+        (
+            1,
+            DirectBuf {
+                offset: 0,
+                stride: 12,
+                bytes: 4 * 12,
+            },
+        ),
+        (
+            2,
+            DirectBuf {
+                offset: 0,
+                stride: 8,
+                bytes: 4 * 8,
+            },
+        ),
+        (
+            3,
+            DirectBuf {
+                offset: 0,
+                stride: 8,
+                bytes: 4 * 8,
+            },
+        ),
+        (
+            4,
+            DirectBuf {
+                offset: 0,
+                stride: 16,
+                bytes: 4 * 16,
+            },
+        ),
+        (
+            0,
+            DirectBuf {
+                offset: 0,
+                stride: 0,
+                bytes: 0,
+            },
+        ),
+        (
+            0,
+            DirectBuf {
+                offset: 0,
+                stride: 0,
+                bytes: 0,
+            },
+        ),
+    ];
+    let mesh = GeneralMesh::new_direct_dedup_ext(
+        &device,
+        bos,
+        5,
+        Some((0, 0, 6, IndexType::U32)),
+        buf_slots,
+        [0, 0, 0, 1, 0, 0],
+        4,
+        &attrs,
+        4,
+        4,
+        None,
+    )
+    .unwrap();
+    assert!(mesh.is_direct());
+    assert_eq!(mesh.index_type(), IndexType::U32);
+    assert_eq!(mesh.instances(), 4);
+    assert_eq!(mesh.triangles(), 2 * 4);
+    assert_eq!(
+        mesh.extra_gpu_bos().iter().filter(|b| b.is_some()).count(),
+        4
+    );
+    let layout = mesh.layout(0).unwrap();
+    let mut rec = [0u8; GEOMETRY_BYTES];
+    layout.bind_split_fast(&mut rec, 0x1000_0000, 0x2000_0000, 0x3000_0000);
+    assert_eq!(rec[233] & 3, IndexType::U32.hw_code());
+    let table = g31_bifrost::triangle::VARYING_DATA;
+    // Buffers 0..3 are per-vertex (1D Modulus = 3); buffer 3 is instanced div=1 (POT eff=4 -> mode 2).
+    for i in 0..3 {
+        assert_eq!(
+            u64::from_le_bytes(rec[table + 32 * i..table + 32 * i + 8].try_into().unwrap()) & 0x3f,
+            3
+        );
+    }
+    assert_eq!(
+        u64::from_le_bytes(rec[table + 32 * 3..table + 32 * 3 + 8].try_into().unwrap()) & 0x3f,
+        2
+    );
+    // Hardware indexes 32-byte Attribute Buffer slots in 16-byte units (0, 2, 4, 6).
+    for s in 0..4 {
+        let w0 = u32::from_le_bytes(
+            rec[g31_bifrost::triangle::EXTENDED_INPUT + 8 * s
+                ..g31_bifrost::triangle::EXTENDED_INPUT + 8 * s + 4]
+                .try_into()
+                .unwrap(),
+        );
+        assert_eq!(w0 & 0x1ff, (s as u32) * 2);
+    }
+}
+
+#[test]
+fn rustcraft_12byte_raw_mesh_zero_unpack_compact() {
+    // Rustcraft vertex layout: GL_SHORT×3 @ 0, GL_UNSIGNED_BYTE×2 @ 6, GL_UNSIGNED_BYTE×4 @ 8, stride 12.
+    let mut vbo = Vec::new();
+    for i in 0..4i16 {
+        vbo.extend_from_slice(&(i * 10 - 5).to_le_bytes());
+        vbo.extend_from_slice(&(i * 3).to_le_bytes());
+        vbo.extend_from_slice(&(-i * 2).to_le_bytes());
+        vbo.extend_from_slice(&[(i as u8) * 10, (i as u8) * 20]);
+        vbo.extend_from_slice(&[255, (i as u8) * 40, 128, 200]);
+    }
+    let attrs = [
+        RawAttrSpec {
+            fmt: RawAttrFmt::I16S3,
+            buf_idx: 0,
+            offset: 0,
+            stride: 12,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::U8S2,
+            buf_idx: 0,
+            offset: 6,
+            stride: 12,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::U8S4,
+            buf_idx: 0,
+            offset: 8,
+            stride: 12,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        },
+        RawAttrSpec {
+            fmt: RawAttrFmt::Const([0; 4]),
+            buf_idx: 0,
+            offset: 0,
+            stride: 0,
+        },
+    ];
+    let mut raw = RawMesh {
+        bufs: vec![RawBuf::Owned(vbo.clone())],
+        raw_indices: RawBuf::Owned(
+            [0u16, 1, 2, 2, 1, 3]
+                .into_iter()
+                .flat_map(u16::to_le_bytes)
+                .collect(),
+        ),
+        min_id: 0,
+        unique: Vec::new(),
+        attrs,
+        n_attrs: 3,
+        n_verts: 4,
+        indices_len: 6,
+        index_offset: 0,
+        input_bytes: 0,
+        compact: None,
+    };
+    assert!(raw.enable_compact());
+    let compact = raw.compact.unwrap();
+    assert_eq!(compact.stride, 12);
+    assert_eq!(
+        compact.formats[..3],
+        [
+            triangle::list::AttrFormat::Rgb16Sint,
+            triangle::list::AttrFormat::Rg8Uint,
+            triangle::list::AttrFormat::Rgba8Uint,
+        ]
+    );
+    assert_eq!(compact.offsets[..3], [0, 6, 8]);
+    assert_eq!(compact.class_masks(3), (0b001, 0b110));
+    let mesh = GeneralMesh::new_raw_with_mode(raw, [[[0.0; 4]; 3]; 8], false).unwrap();
+    assert_eq!(&mesh.staged()[..vbo.len()], vbo.as_slice());
+    assert_eq!(mesh.read_vec4(1, 0, 0), [5.0, 3.0, -2.0, 1.0]);
+    assert_eq!(mesh.read_vec4(1, 0, 1), [10.0, 20.0, 0.0, 1.0]);
+    assert_eq!(mesh.read_vec4(1, 0, 2), [255.0, 40.0, 128.0, 200.0]);
+}

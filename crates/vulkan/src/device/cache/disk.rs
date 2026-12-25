@@ -37,13 +37,13 @@ fn uid() -> libc::uid_t {
     unsafe { libc::geteuid() }
 }
 
-fn namespace(app: [u8; 32]) -> io::Result<CString> {
+fn namespace(salt: &[u8], app: [u8; 32]) -> io::Result<CString> {
     // Never accept an application-selected cache for elevated execution.
     // SAFETY: these queries have no arguments or side effects.
     let (real, gid, egid) = unsafe { (libc::getuid(), libc::getgid(), libc::getegid()) };
     require(real == uid() && gid == egid)?;
     let mut hash = Sha256::new()
-        .chain_update(b"g31-vulkan-v1\0")
+        .chain_update(salt)
         .chain_update(real.to_le_bytes())
         .chain_update(gid.to_le_bytes())
         .chain_update(app);
@@ -174,14 +174,34 @@ fn unlink(dir: &File, name: &CStr) -> io::Result<()> {
 
 impl Disk {
     pub(super) fn open(uuid: [u8; 16], app: [u8; 32]) -> Option<Self> {
-        let path = env::var_os("XDG_CACHE_HOME")?;
-        Self::at(Path::new(&path), uuid, app).ok()
+        Self::open_sub(DRIVER, b"g31-vulkan-v1\0", uuid, app)
     }
 
+    pub(super) fn open_sub(
+        driver: &CStr,
+        salt: &[u8],
+        uuid: [u8; 16],
+        app: [u8; 32],
+    ) -> Option<Self> {
+        let path = env::var_os("XDG_CACHE_HOME")?;
+        Self::at_sub(Path::new(&path), driver, salt, uuid, app).ok()
+    }
+
+    #[cfg(test)]
     fn at(path: &Path, uuid: [u8; 16], app: [u8; 32]) -> io::Result<Self> {
-        let ns = namespace(app)?;
+        Self::at_sub(path, DRIVER, b"g31-vulkan-v1\0", uuid, app)
+    }
+
+    pub(super) fn at_sub(
+        path: &Path,
+        driver: &CStr,
+        salt: &[u8],
+        uuid: [u8; 16],
+        app: [u8; 32],
+    ) -> io::Result<Self> {
+        let ns = namespace(salt, app)?;
         let root = cache_root(path)?;
-        let dir = child(&child(&root, DRIVER)?, &ns)?;
+        let dir = child(&child(&root, driver)?, &ns)?;
         let name = CString::new(format!("{:032x}.bin", u128::from_be_bytes(uuid))).unwrap();
         Ok(Self { dir, name })
     }

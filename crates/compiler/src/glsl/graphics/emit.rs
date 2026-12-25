@@ -484,6 +484,7 @@ enum FastPushOp {
     UbufHi { dst: u8 },
     Literal { dst: u8, bits: u32 },
     Viewport { dst: u8, axis: u8 },
+    InstanceId { dst: u8 },
 }
 
 fn compile_fast_push(slots: &[Push], words: usize) -> Option<(Vec<FastPushOp>, u8)> {
@@ -546,10 +547,10 @@ fn compile_fast_push(slots: &[Push], words: usize) -> Option<(Vec<FastPushOp>, u
                 }
                 ops.push(FastPushOp::Viewport { dst, axis });
             }
+            Push::InstanceId => ops.push(FastPushOp::InstanceId { dst }),
             Push::AlphaReference
             | Push::Block(_)
             | Push::PrimitiveId
-            | Push::InstanceId
             | Push::TexelCount
             | Push::TexelExtent
             | Push::FlatInteger
@@ -571,6 +572,7 @@ struct PushFlags {
     uses_uniform_buffer: bool,
     reads_primitive_id: bool,
     reads_instance_id: bool,
+    fragment_reads_instance_id: bool,
     buffer_sampler: bool,
     extent_slot: Option<u8>,
     draw_slots: [Option<u8>; 3],
@@ -580,14 +582,16 @@ struct PushFlags {
 
 impl PushFlags {
     fn from_pushes(vertex_push: &[Push], fragment_push: &[Push], words: usize) -> Self {
+        let fragment_reads_instance_id = fragment_push
+            .iter()
+            .any(|p| matches!(p, Push::FlatInstance(_)));
         Self {
             uses_uniform_buffer: vertex_push.contains(&Push::UniformBufferLo)
                 || fragment_push.contains(&Push::UniformBufferLo),
             reads_primitive_id: fragment_push.contains(&Push::PrimitiveId),
             reads_instance_id: vertex_push.contains(&Push::InstanceId)
-                || fragment_push
-                    .iter()
-                    .any(|p| matches!(p, Push::FlatInstance(_))),
+                || fragment_reads_instance_id,
+            fragment_reads_instance_id,
             buffer_sampler: fragment_push
                 .iter()
                 .any(|p| matches!(p, Push::TexelCount | Push::TexelExtent)),
@@ -1019,6 +1023,16 @@ impl Program {
     pub fn reads_instance_id(&self) -> bool {
         self.push_flags.reads_instance_id
     }
+    /// True when the fragment stage reads `Push::FlatInstance` (requires per-instance push).
+    #[inline]
+    pub fn fragment_reads_instance_id(&self) -> bool {
+        self.push_flags.fragment_reads_instance_id
+    }
+    /// True when vertex `gl_InstanceID` reads hardware `r62` (+ optional base offset in push).
+    #[inline]
+    pub fn hw_instance_id(&self) -> bool {
+        self.is_general() || (self.fast_scheduled && !self.push_flags.fragment_reads_instance_id)
+    }
     /// This signed scalar is supplied as a per-primitive raw word. It
     /// does not consume a position, UV or color attribute stream.
     pub fn flat_integer_attribute(&self) -> Option<&str> {
@@ -1289,7 +1303,41 @@ impl Program {
         values: &[f32],
         out: &mut [u32; 64],
     ) -> Result<usize> {
-        self.push_into_with_ubuf(stage, viewport, values, 0, out)
+        self.push_into_inner(stage, viewport, values, 0, None, out)
+    }
+
+    /// Zero-allocation push resolution supplying a GL instance ordinal
+    /// (`Push::InstanceId`), e.g. `0` for hardware-instanced passes or the
+    /// per-instance base ordinal for split draws.
+    pub fn push_into_for_instance(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        instance: u32,
+        out: &mut [u32; 64],
+    ) -> Result<usize> {
+        if instance > i32::MAX as u32 {
+            return Err(error(1, "instance ordinal outside signed GL range"));
+        }
+        self.push_into_inner(stage, viewport, values, 0, Some(instance), out)
+    }
+
+    /// Zero-allocation push resolution supplying both the uniform buffer GPU
+    /// address (`ubuf_va`) and a GL instance ordinal (`Push::InstanceId`).
+    pub fn push_into_with_ubuf_for_instance(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        ubuf_va: u64,
+        instance: u32,
+        out: &mut [u32; 64],
+    ) -> Result<usize> {
+        if instance > i32::MAX as u32 {
+            return Err(error(1, "instance ordinal outside signed GL range"));
+        }
+        self.push_into_inner(stage, viewport, values, ubuf_va, Some(instance), out)
     }
 
     /// Zero-allocation push resolution supplying the GPU virtual address of the
@@ -1300,6 +1348,18 @@ impl Program {
         viewport: [u32; 2],
         values: &[f32],
         ubuf_va: u64,
+        out: &mut [u32; 64],
+    ) -> Result<usize> {
+        self.push_into_inner(stage, viewport, values, ubuf_va, None, out)
+    }
+
+    fn push_into_inner(
+        &self,
+        stage: Stage,
+        viewport: [u32; 2],
+        values: &[f32],
+        ubuf_va: u64,
+        instance: Option<u32>,
         out: &mut [u32; 64],
     ) -> Result<usize> {
         if self.vertex_only() || values.len() != self.words {
@@ -1344,6 +1404,10 @@ impl Program {
                         out[usize::from(dst)] =
                             (viewport[usize::from(axis)] as f32 * 0.5).to_bits();
                     }
+                    FastPushOp::InstanceId { dst } => {
+                        out[usize::from(dst)] =
+                            instance.ok_or(error(1, "unsupported fast push slot"))?;
+                    }
                 }
             }
             return Ok(usize::from(*padded));
@@ -1372,10 +1436,10 @@ impl Program {
                 Push::Literal(bits) => bits,
                 Push::Viewport(axis) => (viewport[usize::from(axis)] as f32 * 0.5).to_bits(),
                 Push::Depth => 0.5f32.to_bits(),
+                Push::InstanceId => instance.ok_or(error(1, "unsupported fast push slot"))?,
                 Push::AlphaReference
                 | Push::Block(_)
                 | Push::PrimitiveId
-                | Push::InstanceId
                 | Push::TexelCount
                 | Push::TexelExtent
                 | Push::FlatInteger
@@ -1608,15 +1672,39 @@ impl Emitter<'_> {
                         .position(|p| matches!(p, Push::TexelCount | Push::TexelExtent))
                         .ok_or(error(line, "unbound texel size"))? as u8,
                 },
-                Expr::Input(_, super::INSTANCE_INPUT) => Op::SignedPush {
-                    dst,
-                    word: self
+                Expr::Input(_, super::INSTANCE_INPUT) => {
+                    let word = self
                         .slots
                         .iter()
                         .position(|s| *s == Push::InstanceId)
                         .ok_or(error(line, "unbound GL instance ordinal"))?
-                        as u8,
-                },
+                        as u8;
+                    if self.shader.fast_opt
+                        && self.shader.stage == Stage::Vertex
+                        && self.shader.language != Language::Spirv
+                    {
+                        let avail = free & !(1 << dst);
+                        if avail == 0 {
+                            return Err(error(line, Self::SCALAR_LIMIT));
+                        }
+                        let tmp = avail.trailing_zeros() as u8;
+                        self.emit(Op::Move { dst: tmp, src: 62 })?;
+                        self.emit(Op::Push { dst, word })?;
+                        self.emit(Op::Arithmetic {
+                            dst,
+                            op: Alu::Add(dst, tmp),
+                        })?;
+                        Op::Arithmetic {
+                            dst,
+                            op: Alu::IntegerToFloat {
+                                src: dst,
+                                signed: true,
+                            },
+                        }
+                    } else {
+                        Op::SignedPush { dst, word }
+                    }
+                }
                 Expr::Input(_, super::TABLE_INPUT) => {
                     self.table(i, dst, free & !(1 << dst), line)?
                 }

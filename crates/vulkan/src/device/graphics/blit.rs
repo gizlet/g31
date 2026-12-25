@@ -95,8 +95,23 @@ impl Op {
         } else {
             image::sampled(source.format)
         };
+        let dst_ok = if logical.vk_fast {
+            matches!(
+                target.format,
+                F::R8_UNORM
+                    | F::R8G8_UNORM
+                    | F::R5G6B5_UNORM_PACK16
+                    | F::R8G8B8A8_UNORM
+                    | F::R8G8B8A8_SRGB
+                    | F::B8G8R8A8_UNORM
+                    | F::A8B8G8R8_UNORM_PACK32
+                    | F::R16G16_SFLOAT
+            )
+        } else {
+            matches!(target.format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM)
+        };
         if !src_ok
-            || !matches!(target.format, F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM)
+            || !dst_ok
             || source.samples != vk::SampleCountFlags::TYPE_1
             || target.samples != vk::SampleCountFlags::TYPE_1
         {
@@ -108,7 +123,14 @@ impl Op {
         let use_vk = logical.vk_fast
             && matches!(
                 source.format,
-                F::R8G8B8A8_UNORM | F::B8G8R8A8_UNORM | F::R16G16_SFLOAT
+                F::R8_UNORM
+                    | F::R8G8_UNORM
+                    | F::R5G6B5_UNORM_PACK16
+                    | F::R8G8B8A8_UNORM
+                    | F::R8G8B8A8_SRGB
+                    | F::B8G8R8A8_UNORM
+                    | F::A8B8G8R8_UNORM_PACK32
+                    | F::R16G16_SFLOAT
             );
         for region in regions {
             let src = corners(source, region.src_subresource, region.src_offsets, false)?;

@@ -112,6 +112,7 @@ struct FastPlan<'a> {
     output_bytes: u64,
     output_offset: u32,
     color_layout: crate::StorageLayout,
+    target_format: crate::TargetFormat,
     order: StoreOrder,
     clear: [u8; 4],
     size: [u32; 2],
@@ -338,11 +339,14 @@ fn encode_multi_tex(
 ) -> io::Result<()> {
     if program.is_general() {
         let off = tex_table_off.ok_or_else(|| invalid("missing general sampler table slot"))?;
-        let mut infos = [tex.info; 2];
+        let mut infos = [tex.info; g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS];
+        let mut count = 0usize;
         for (slot, v) in infos.iter_mut().zip(tex.views()) {
             *slot = v.info;
+            count += 1;
         }
-        let descs = super::super::raster::pair::multi_descriptors(&infos, texture_features)?;
+        let descs =
+            super::super::raster::pair::multi_descriptors(&infos[..count], texture_features)?;
         let table =
             g31_bifrost::texture::pair::encode_multi_table(&descs).map_err(io::Error::other)?;
         dst_slice[off..off + g31_bifrost::texture::pair::MULTI_TABLE_BYTES].copy_from_slice(&table);
@@ -549,6 +553,7 @@ impl<'a> FastPlan<'a> {
             return Ok(None);
         }
         let color_layout = dst.buffer.storage_layout();
+        let target_format = dst.buffer.target_format();
         let output_bytes = if color_layout.is_afbc() {
             u64::from(
                 g31_bifrost::afbc_tiled_layout(size, 4)
@@ -740,11 +745,16 @@ impl<'a> FastPlan<'a> {
                 return Ok(None);
             }
             if let Some(tex) = texture {
-                if !(1..=2).contains(&view_count) || tex.info.texels().is_some() {
+                let max_views = if program.is_general() {
+                    g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS
+                } else {
+                    2
+                };
+                if !(1..=max_views).contains(&view_count) || tex.info.texels().is_some() {
                     return Ok(None);
                 }
                 tex.validate(device)?;
-                if view_count == 2 {
+                if view_count >= 2 {
                     if tex
                         .views()
                         .any(|v| v.attachment_load || !super::super::raster::pair::ordinary(v.info))
@@ -931,6 +941,7 @@ impl<'a> FastPlan<'a> {
             output_bytes,
             output_offset: offset,
             color_layout,
+            target_format,
             order: if dst.bgra {
                 StoreOrder::Bgra
             } else {
@@ -985,7 +996,13 @@ impl<'a> FastPlan<'a> {
                 .checked_add(d.code_off)
                 .ok_or_else(|| invalid("code address overflow"))?;
             let vl = program
-                .push_into(ShaderStage::Vertex, self.size, d.uniforms, &mut vs_stack)
+                .push_into_for_instance(
+                    ShaderStage::Vertex,
+                    self.size,
+                    d.uniforms,
+                    state.instance_id,
+                    &mut vs_stack,
+                )
                 .map_err(io::Error::other)?;
             let fl = program
                 .push_into(ShaderStage::Fragment, self.size, d.uniforms, &mut fs_stack)
@@ -1029,22 +1046,24 @@ impl<'a> FastPlan<'a> {
             if i == 0 {
                 let part = &mut frag_buf[..self.frag_bytes];
                 if let Some(depth) = self.depth {
-                    depth.frame_with_store_bytes(
+                    depth.frame_with_store_bytes_format(
                         tri,
                         self.order,
                         SampleMode::Single,
                         self.color_layout,
+                        self.target_format,
                         self.output_bytes,
                         addresses,
                         part,
                         self.store_zs,
                     )?;
                 } else {
-                    super::super::raster::encode_color_frame_bytes(
+                    super::super::raster::encode_color_frame_bytes_format(
                         tri,
                         self.order,
                         SampleMode::Single,
                         self.color_layout,
+                        self.target_format,
                         self.output_bytes,
                         addresses,
                         part,
@@ -1144,7 +1163,13 @@ impl<'a> FastPlan<'a> {
                 EMPTY_LINKS
             };
             head_state
-                .apply_linked_trusted(&mut rec, self.size, self.depth.is_some(), &links)
+                .apply_linked_trusted_target_format(
+                    &mut rec,
+                    self.size,
+                    self.depth.is_some(),
+                    &links,
+                    self.target_format,
+                )
                 .map_err(io::Error::other)?;
             if program.is_general() {
                 triangle::bind_general_input_table(
@@ -1184,8 +1209,13 @@ impl<'a> FastPlan<'a> {
             }
             let fpk =
                 forward::forward_pixels_single(self.forward_pixels, program, &head_state, false);
-            fpk.apply_shader(&head_state, &mut rec, quad_helpers(program))
-                .map_err(io::Error::other)?;
+            fpk.apply_shader_target_format(
+                &head_state,
+                &mut rec,
+                quad_helpers(program),
+                self.target_format,
+            )
+            .map_err(io::Error::other)?;
             if fpk != ForwardPixels::Disabled {
                 let p = u32::from_le_bytes(
                     rec[triangle::FS + 16..triangle::FS + 20]

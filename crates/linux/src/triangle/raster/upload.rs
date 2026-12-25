@@ -157,7 +157,16 @@ impl DeviceInfo {
         BlockSupport {
             sampled: native,
             filterable: native,
-            renderable: native && !srgb && matches!(format, Format::Rgba8 | Format::Bgra8),
+            renderable: native
+                && match format {
+                    Format::Rgba8 | Format::Bgra8 => true,
+                    Format::R8Unorm
+                    | Format::Rg8Unorm
+                    | Format::Rgb565
+                    | Format::Rg16Float
+                    | Format::Rgba16Float => !srgb,
+                    _ => false,
+                },
             storage: false,
         }
     }
