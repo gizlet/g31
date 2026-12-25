@@ -315,6 +315,7 @@ impl Plane {
     ) -> Result<Self> {
         let target_fmt = target_format_for_gl(internal);
         let can_afbc = allow_compressed
+            && device.info().has_afbc()
             && afbc_eligible(size, 0)
             && matches!(
                 target_fmt,
@@ -389,7 +390,9 @@ impl Plane {
         is_color: bool,
     ) -> Result<Self> {
         let (buffer, stride) = match samples {
-            0 if afbc_eligible(size, 0) => device.allocate_color_afbc(size, is_color),
+            0 if device.info().has_afbc() && afbc_eligible(size, 0) => {
+                device.allocate_color_afbc(size, is_color)
+            }
             0 => device.allocate_color(size),
             4 => device.allocate_color_msaa4(size),
             _ => return Err(INVALID_OPERATION),
