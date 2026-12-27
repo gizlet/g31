@@ -68,6 +68,7 @@ impl ForwardPixels {
                     || t.pass != StencilOp::Replace
                     || t.fail != StencilOp::Keep
                     || t.depth_fail != StencilOp::Keep
+                    || s.stencil_back.is_some_and(|back| back != t)
             })
         {
             return Self::Disabled;
@@ -109,18 +110,24 @@ impl ForwardPixels {
         });
         let depth =
             CLIP_DEPTH | 0xffff | ((test.compare as u32) << 24) | (u32::from(test.write) << 27);
-        let mask = s
+        // The back face has its own write mask and descriptor, and follows
+        // the front face when the draw does not separate them.
+        let mask = s.stencil.map_or(0, |front| {
+            let back = s.stencil_back.unwrap_or(front);
+            (1 << 16) | u32::from(front.write_mask) | (u32::from(back.write_mask) << 8)
+        });
+        let stencil_f = s.stencil.map_or(0, StencilTest::descriptor);
+        let stencil_b = s
             .stencil
-            .map_or(0, |st| (1 << 16) | (u32::from(st.write_mask) * 0x101));
-        let stencil = s.stencil.map_or(0, StencilTest::descriptor);
+            .map_or(0, |front| s.stencil_back.unwrap_or(front).descriptor());
         if self != Self::for_state(s, self == Self::Clear)
             || sample_pattern(b) != 0
             || get(DRAW) & MASK != 0
             || b[POINTER..POINTER + 8] != [0; 8]
             || get(FS + 32) != depth
             || get(FS + 36) != mask
-            || get(FS + 40) != stencil
-            || get(FS + 44) != stencil
+            || get(FS + 40) != stencil_f
+            || get(FS + 44) != stencil_b
             || get(FS + 48) & (1 << 13) != 0
             || expected_blend
                 .iter()

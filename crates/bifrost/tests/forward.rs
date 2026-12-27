@@ -2,7 +2,10 @@
 use g31_bifrost::{
     isa,
     occlusion::Counter,
-    raster::{BlendMode, Compare, DepthTest, ForwardPixels, Primitive, RasterState, StencilOp},
+    raster::{
+        BlendMode, Compare, DepthTest, ForwardPixels, Primitive, RasterState, StencilOp,
+        StencilTest,
+    },
     triangle::{Addresses, GEOMETRY_BYTES, SampleMode, Stages, StoreOrder, Triangle},
 };
 
@@ -217,4 +220,74 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
         ..state
     };
     assert_eq!(ForwardPixels::for_state(&masked, true), Disabled);
+}
+
+#[test]
+fn each_face_keeps_its_own_stencil_state() {
+    use ForwardPixels::{BeKilled, Clear, Disabled};
+    let front = StencilTest {
+        compare: Compare::Always,
+        reference: 1,
+        compare_mask: 255,
+        write_mask: 0x0f,
+        fail: StencilOp::Keep,
+        depth_fail: StencilOp::Keep,
+        pass: StencilOp::IncrementWrap,
+    };
+    let back = StencilTest {
+        compare: Compare::Less,
+        reference: 2,
+        write_mask: 0xf0,
+        pass: StencilOp::DecrementWrap,
+        ..front
+    };
+    let shared = RasterState {
+        stencil: Some(front),
+        ..Default::default()
+    };
+    let split = RasterState {
+        stencil_back: Some(back),
+        ..shared
+    };
+    assert_eq!(ForwardPixels::for_state(&split, false), BeKilled);
+    let mut data = record(&split, SampleMode::Single, false);
+    BeKilled.apply(&split, &mut data).unwrap();
+    BeKilled
+        .validate(&split, &data, SampleMode::Single, false, false)
+        .unwrap();
+    assert_eq!(
+        u32::from_le_bytes(data[548..552].try_into().unwrap()),
+        0x1f00f
+    );
+    assert_ne!(data[552..556], data[556..560]);
+
+    // Descriptors of one state never pass for the other.
+    let mut mirrored = record(&shared, SampleMode::Single, false);
+    assert!(BeKilled.apply(&split, &mut mirrored).is_err());
+    assert!(BeKilled.apply(&shared, &mut mirrored).is_ok());
+
+    // A clear replaces both faces with one value, or it may not kill.
+    let clear = StencilTest {
+        write_mask: 255,
+        pass: StencilOp::Replace,
+        ..front
+    };
+    for (stencil_back, expected) in [
+        (None, Clear),
+        (Some(clear), Clear),
+        (
+            Some(StencilTest {
+                reference: 2,
+                ..clear
+            }),
+            Disabled,
+        ),
+    ] {
+        let state = RasterState {
+            stencil: Some(clear),
+            stencil_back,
+            ..Default::default()
+        };
+        assert_eq!(ForwardPixels::for_state(&state, true), expected);
+    }
 }
