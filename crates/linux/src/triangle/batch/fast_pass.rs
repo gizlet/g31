@@ -48,6 +48,12 @@ struct FastDraw<'a> {
 }
 
 const MAX_FAST_DRAWS: usize = 3;
+/// Longest buffer list of the fragment job.
+const MAX_FS_BUFFERS: usize = 20;
+/// Longest buffer list of the vertex job.
+const MAX_VT_BUFFERS: usize = 16;
+/// Most separate images (render targets, external images) a pass samples.
+const MAX_SAMPLED_PLANES: usize = 6;
 const PRE_FRAME_CODE_ID: u64 = u64::MAX - 1;
 
 struct CachedPreFrameShader {
@@ -475,7 +481,7 @@ fn apply_crc_cold(
     stride: u32,
     clear: [u8; 4],
     depth_key: (u64, u32, u8),
-    fs_stack: &mut [u32; 20],
+    fs_stack: &mut [u32; MAX_FS_BUFFERS],
     fs_len: &mut usize,
     fs_buffers: &mut Vec<Buffer>,
 ) -> io::Result<(Buffer, (u64, u32, u8))> {
@@ -520,6 +526,204 @@ fn sort_dedup_buffers(bufs: &mut Vec<Buffer>) {
         }
     }
     bufs.dedup_by_key(|b| b.handle());
+}
+
+/// Distinct GEM handles. Zero is never a handle and marks a taken slot.
+struct Handles<const N: usize> {
+    list: [u32; N],
+    len: usize,
+}
+
+impl<const N: usize> Handles<N> {
+    /// Starts with `len` slots taken by buffers that are not known yet.
+    fn after(len: usize) -> Self {
+        Self { list: [0; N], len }
+    }
+
+    /// False when the list is full and does not have `handle`.
+    fn add(&mut self, handle: u32) -> bool {
+        if !self.list[..self.len].contains(&handle) {
+            let Some(slot) = self.list.get_mut(self.len) else {
+                return false;
+            };
+            *slot = handle;
+            self.len += 1;
+        }
+        true
+    }
+}
+
+/// Whether the fixed-size lists of [`BufferLists`] can hold every buffer of
+/// the pass. One that needs more takes the general path.
+#[inline]
+fn buffers_fit(
+    pre_frame: Option<&super::super::raster::SampledImage>,
+    draws: &[Option<FastDraw<'_>>],
+    depth: bool,
+) -> bool {
+    // Geometry, fragment, code, heap and colour. Depth adds its own buffer,
+    // and `apply_crc_cold` may add the CRC table of the colour buffer.
+    let mut fs = Handles::<MAX_FS_BUFFERS>::after(if depth { 7 } else { 5 });
+    let mut planes: [Option<&Buffer>; MAX_SAMPLED_PLANES] = [None; MAX_SAMPLED_PLANES];
+    let textures = draws.iter().flatten().filter_map(|d| d.texture);
+    for view in pre_frame
+        .into_iter()
+        .chain(textures)
+        .flat_map(|t| t.views())
+    {
+        if !fs.add(view.buffer.handle())
+            || view.source.as_ref().is_some_and(|s| !fs.add(s.handle()))
+        {
+            return false;
+        }
+        if let Some(plane) = view.sampled_plane()
+            && !planes.iter().flatten().any(|old| old.shares_image(plane))
+        {
+            let Some(free) = planes.iter_mut().find(|p| p.is_none()) else {
+                return false;
+            };
+            *free = Some(plane);
+        }
+    }
+    // Geometry, code and heap, then the main buffer of each mesh. A staged
+    // mesh may not have been uploaded yet, so its handle is not known.
+    let meshes = || {
+        draws.iter().flatten().filter_map(|d| match &d.kind {
+            DrawKind::Mesh {
+                mesh,
+                inline: false,
+                ..
+            } => Some(mesh),
+            _ => None,
+        })
+    };
+    let mut vt = Handles::<MAX_VT_BUFFERS>::after(3 + meshes().count());
+    meshes().all(|mesh| {
+        mesh.extra_gpu_bos()
+            .iter()
+            .flatten()
+            .all(|bo| vt.add(bo.handle()))
+    })
+}
+
+/// GPU buffers of the meshes that a pass does not inline.
+#[derive(Default)]
+struct MeshBuffers {
+    vas: [Option<u64>; MAX_FAST_DRAWS],
+    main: [Option<Buffer>; MAX_FAST_DRAWS],
+    extra: Vec<Buffer>,
+}
+
+/// Buffers of both jobs of a pass.
+struct BufferLists<'a> {
+    vt_handles: [u32; MAX_VT_BUFFERS],
+    vt_len: usize,
+    fs_stack: [u32; MAX_FS_BUFFERS],
+    fs_len: usize,
+    /// Everything the pass keeps alive, mesh buffers included.
+    fs_buffers: Vec<Buffer>,
+    sampled_planes: [&'a Buffer; MAX_SAMPLED_PLANES],
+    sampled_len: usize,
+}
+
+impl FastPlan<'_> {
+    #[inline]
+    fn mesh_buffers(&self, device: &Device) -> io::Result<MeshBuffers> {
+        let mut meshes = MeshBuffers::default();
+        for (i, draw) in self.draws.iter().enumerate() {
+            if let Some(d) = draw
+                && let DrawKind::Mesh {
+                    mesh,
+                    inline: false,
+                    ..
+                } = &d.kind
+            {
+                let (bo, off) = mesh.gpu_slice(device)?;
+                meshes.vas[i] = Some(bo.gpu_va() + off);
+                meshes.main[i] = Some(bo);
+                meshes
+                    .extra
+                    .extend(mesh.extra_gpu_bos().iter().flatten().cloned());
+            }
+        }
+        Ok(meshes)
+    }
+
+    /// Collect the buffers of both jobs. `scratch` is geometry, fragment,
+    /// code and heap. `buffers_fit` has turned away a pass with too many.
+    #[inline]
+    fn buffer_lists<'b>(
+        &'b self,
+        scratch: [&Buffer; 4],
+        dst: &'b Buffer,
+        depth: Option<&Buffer>,
+        meshes: MeshBuffers,
+    ) -> BufferLists<'b> {
+        // Minimal VT handles on stack (no sort needed for panfrost submit).
+        let [geometry, _, code, heap] = scratch;
+        let mut vt_handles = [0u32; MAX_VT_BUFFERS];
+        let mut vt_len = 0usize;
+        for bo in [geometry, code, heap]
+            .into_iter()
+            .chain(meshes.main.iter().flatten())
+            .chain(&meshes.extra)
+        {
+            let h = bo.handle();
+            if !vt_handles[..vt_len].contains(&h) {
+                vt_handles[vt_len] = h;
+                vt_len += 1;
+            }
+        }
+
+        // Sorted/deduped FS buffers (sort required for AB-BA bo.lock() order).
+        let mut fs_buffers: Vec<Buffer> = crate::submit::take_buffer_vec(18);
+        fs_buffers.extend(scratch.into_iter().cloned());
+        fs_buffers.push(dst.clone());
+        fs_buffers.extend(depth.cloned());
+        let mut sampled_planes = [dst; MAX_SAMPLED_PLANES];
+        let mut sampled_len = 0usize;
+        let textures = self.draws.iter().flatten().filter_map(|d| d.texture);
+        for view in self
+            .pre_frame
+            .map(|pf| pf.tex)
+            .into_iter()
+            .chain(textures)
+            .flat_map(|t| t.views())
+        {
+            fs_buffers.push(view.buffer.clone());
+            fs_buffers.extend(view.source.clone());
+            if let Some(plane) = view.sampled_plane()
+                && !sampled_planes[..sampled_len]
+                    .iter()
+                    .any(|old| old.shares_image(plane))
+            {
+                sampled_planes[sampled_len] = plane;
+                sampled_len += 1;
+            }
+        }
+        sort_dedup_buffers(&mut fs_buffers);
+        let fs_len = fs_buffers.len();
+        let mut fs_stack = [0u32; MAX_FS_BUFFERS];
+        for (slot, bo) in fs_stack[..fs_len].iter_mut().zip(&fs_buffers) {
+            *slot = bo.handle();
+        }
+        for bo in meshes.main.into_iter().flatten().chain(meshes.extra) {
+            let h = bo.handle();
+            let pos = fs_buffers.partition_point(|b| b.handle() < h);
+            if fs_buffers.get(pos).is_none_or(|b| b.handle() != h) {
+                fs_buffers.insert(pos, bo);
+            }
+        }
+        BufferLists {
+            vt_handles,
+            vt_len,
+            fs_stack,
+            fs_len,
+            fs_buffers,
+            sampled_planes,
+            sampled_len,
+        }
+    }
 }
 
 impl<'a> FastPlan<'a> {
@@ -790,7 +994,9 @@ impl<'a> FastPlan<'a> {
                 depth_pair,
             });
         }
-        if total_tris > packed::MAX_MESH_PASS_TRIANGLES {
+        if total_tris > packed::MAX_MESH_PASS_TRIANGLES
+            || !buffers_fit(pre_frame_tex, &parsed[..draws.len()], depth.is_some())
+        {
             return Ok(None);
         }
         // Reserve aux slots for general 2-sampler tables (matching Plan::aux_bytes).
@@ -1392,9 +1598,9 @@ pub struct PreparedFastSubmit {
     cache: pool::OwnedCache,
     fs_buffers: Vec<Buffer>,
     crc: Option<Box<PreparedCrc>>,
-    vt_handles: [u32; 16],
-    fs_stack: [u32; 20],
-    sampled_handles: [u32; 6],
+    vt_handles: [u32; MAX_VT_BUFFERS],
+    fs_stack: [u32; MAX_FS_BUFFERS],
+    sampled_handles: [u32; MAX_SAMPLED_PLANES],
     dst_idx: u8,
     vt_len: u8,
     fs_len: u8,
@@ -1441,7 +1647,7 @@ impl PreparedFastSubmit {
         };
         let sampled_len = usize::from(self.sampled_len);
         let placeholder = &self.fs_buffers[0];
-        let mut sampled_refs: [&Buffer; 6] = [placeholder; 6];
+        let mut sampled_refs: [&Buffer; MAX_SAMPLED_PLANES] = [placeholder; MAX_SAMPLED_PLANES];
         for (slot, &h) in sampled_refs
             .iter_mut()
             .zip(&self.sampled_handles[..sampled_len])
@@ -1588,25 +1794,7 @@ impl Device {
         )?;
         let cache = cache.into_owned();
 
-        let mut mesh_bos: [Option<Buffer>; MAX_FAST_DRAWS] = [None, None, None];
-        let mut extra_mesh_bos: Vec<Buffer> = Vec::new();
-        let mut mesh_vas: [Option<u64>; MAX_FAST_DRAWS] = [None, None, None];
-        for i in 0..plan.count {
-            if let Some(d) = &plan.draws[i]
-                && let DrawKind::Mesh {
-                    mesh,
-                    inline: false,
-                    ..
-                } = &d.kind
-            {
-                let (bo, off) = mesh.gpu_slice(self)?;
-                mesh_vas[i] = Some(bo.gpu_va() + off);
-                mesh_bos[i] = Some(bo);
-                for extra in mesh.extra_gpu_bos().iter().flatten() {
-                    extra_mesh_bos.push(extra.clone());
-                }
-            }
-        }
+        let meshes = plan.mesh_buffers(self)?;
 
         let mut frag_buf = [0u8; 576];
         let mut encode_err: Option<io::Error> = None;
@@ -1620,7 +1808,7 @@ impl Device {
         let tiler_features = self.info().tiler_features;
         geometry.initialize_data(plan.geom_bytes, |dst_slice| {
             if let Err(e) =
-                plan.encode_into_slice(dst_slice, &mut frag_buf, addrs, tiler_features, mesh_vas)
+                plan.encode_into_slice(dst_slice, &mut frag_buf, addrs, tiler_features, meshes.vas)
             {
                 encode_err = Some(e);
             }
@@ -1650,74 +1838,26 @@ impl Device {
             .then_some((z.buffer.reservation_id(), d.depth.to_bits(), d.stencil))
         });
 
-        // Build minimal VT handles on stack (no sort needed for panfrost submit).
-        let mut vt_handles = [0u32; 16];
-        let (gh, ch, hh) = (geometry.handle(), code.handle(), heap.handle());
-        vt_handles[0] = gh;
-        let mut vt_len = 1usize;
-        if ch != gh {
-            vt_handles[vt_len] = ch;
-            vt_len += 1;
-        }
-        if hh != gh && hh != ch {
-            vt_handles[vt_len] = hh;
-            vt_len += 1;
-        }
-        for bo in mesh_bos.iter().flatten().chain(extra_mesh_bos.iter()) {
-            let h = bo.handle();
-            if !vt_handles[..vt_len].contains(&h) && vt_len < vt_handles.len() {
-                vt_handles[vt_len] = h;
-                vt_len += 1;
-            }
-        }
-
-        // Build sorted/deduped FS buffers (sort required for AB-BA bo.lock() order).
-        let mut fs_buffers: Vec<Buffer> = crate::submit::take_buffer_vec(18);
-        fs_buffers.push(geometry.clone());
-        fs_buffers.push(fragment.clone());
-        fs_buffers.push(code.clone());
-        fs_buffers.push(heap.clone());
-        fs_buffers.push(dst.buffer.clone());
-        if let Some(z) = depth {
-            fs_buffers.push(z.buffer.clone());
-        }
-        let mut sampled_planes: [&Buffer; 6] = [dst.buffer; 6];
-        let mut sampled_handles = [0u32; 6];
-        let mut sampled_len = 0usize;
-        for tex in plan.pre_frame.map(|pf| pf.tex).into_iter().chain(
-            plan.draws
-                .iter()
-                .take(plan.count)
-                .filter_map(|d| d.as_ref().and_then(|d| d.texture)),
-        ) {
-            for view in tex.views() {
-                fs_buffers.push(view.buffer.clone());
-                if let Some(src) = &view.source {
-                    fs_buffers.push(src.clone());
-                }
-                if let Some(plane) = view.sampled_plane()
-                    && !sampled_planes[..sampled_len]
-                        .iter()
-                        .any(|old| old.shares_image(plane))
-                {
-                    sampled_planes[sampled_len] = plane;
-                    sampled_handles[sampled_len] = plane.handle();
-                    sampled_len += 1;
-                }
-            }
-        }
-        sort_dedup_buffers(&mut fs_buffers);
-        let mut fs_stack = [0u32; 20];
-        for (slot, bo) in fs_stack.iter_mut().zip(&fs_buffers) {
-            *slot = bo.handle();
-        }
-        let fs_len = fs_buffers.len();
-        for bo in mesh_bos.into_iter().flatten().chain(extra_mesh_bos) {
-            let h = bo.handle();
-            let pos = fs_buffers.partition_point(|b| b.handle() < h);
-            if fs_buffers.get(pos).is_none_or(|b| b.handle() != h) {
-                fs_buffers.insert(pos, bo);
-            }
+        let BufferLists {
+            vt_handles,
+            vt_len,
+            fs_stack,
+            fs_len,
+            fs_buffers,
+            sampled_planes,
+            sampled_len,
+        } = plan.buffer_lists(
+            [&geometry, &fragment, &code, &heap],
+            dst.buffer,
+            depth.map(|z| z.buffer),
+            meshes,
+        );
+        let mut sampled_handles = [0u32; MAX_SAMPLED_PLANES];
+        for (slot, plane) in sampled_handles
+            .iter_mut()
+            .zip(&sampled_planes[..sampled_len])
+        {
+            *slot = plane.handle();
         }
 
         let dst_handle = dst.buffer.handle();
@@ -1809,25 +1949,7 @@ impl Device {
             |bytes, kind| self.allocate(bytes, kind),
         )?;
 
-        let mut mesh_bos: [Option<Buffer>; MAX_FAST_DRAWS] = [None, None, None];
-        let mut extra_mesh_bos: Vec<Buffer> = Vec::new();
-        let mut mesh_vas: [Option<u64>; MAX_FAST_DRAWS] = [None, None, None];
-        for i in 0..plan.count {
-            if let Some(d) = &plan.draws[i]
-                && let DrawKind::Mesh {
-                    mesh,
-                    inline: false,
-                    ..
-                } = &d.kind
-            {
-                let (bo, off) = mesh.gpu_slice(self)?;
-                mesh_vas[i] = Some(bo.gpu_va() + off);
-                mesh_bos[i] = Some(bo);
-                for extra in mesh.extra_gpu_bos().iter().flatten() {
-                    extra_mesh_bos.push(extra.clone());
-                }
-            }
-        }
+        let meshes = plan.mesh_buffers(self)?;
 
         let mut frag_buf = [0u8; 576];
         let mut encode_err: Option<io::Error> = None;
@@ -1841,7 +1963,7 @@ impl Device {
         let tiler_features = self.info().tiler_features;
         geometry.initialize_data(plan.geom_bytes, |dst_slice| {
             if let Err(e) =
-                plan.encode_into_slice(dst_slice, &mut frag_buf, addrs, tiler_features, mesh_vas)
+                plan.encode_into_slice(dst_slice, &mut frag_buf, addrs, tiler_features, meshes.vas)
             {
                 encode_err = Some(e);
             }
@@ -1871,71 +1993,20 @@ impl Device {
             .then_some((z.buffer.reservation_id(), d.depth.to_bits(), d.stencil))
         });
 
-        let mut vt_handles = [0u32; 16];
-        let (gh, ch, hh) = (geometry.handle(), code.handle(), heap.handle());
-        vt_handles[0] = gh;
-        let mut vt_len = 1usize;
-        if ch != gh {
-            vt_handles[vt_len] = ch;
-            vt_len += 1;
-        }
-        if hh != gh && hh != ch {
-            vt_handles[vt_len] = hh;
-            vt_len += 1;
-        }
-        for bo in mesh_bos.iter().flatten().chain(extra_mesh_bos.iter()) {
-            let h = bo.handle();
-            if !vt_handles[..vt_len].contains(&h) && vt_len < vt_handles.len() {
-                vt_handles[vt_len] = h;
-                vt_len += 1;
-            }
-        }
-
-        let mut fs_buffers: Vec<Buffer> = crate::submit::take_buffer_vec(18);
-        fs_buffers.push(geometry.clone());
-        fs_buffers.push(fragment.clone());
-        fs_buffers.push(code.clone());
-        fs_buffers.push(heap.clone());
-        fs_buffers.push(dst.buffer.clone());
-        if let Some(z) = depth {
-            fs_buffers.push(z.buffer.clone());
-        }
-        let mut sampled_planes: [&Buffer; 6] = [dst.buffer; 6];
-        let mut sampled_len = 0usize;
-        for tex in plan.pre_frame.map(|pf| pf.tex).into_iter().chain(
-            plan.draws
-                .iter()
-                .take(plan.count)
-                .filter_map(|d| d.as_ref().and_then(|d| d.texture)),
-        ) {
-            for view in tex.views() {
-                fs_buffers.push(view.buffer.clone());
-                if let Some(src) = &view.source {
-                    fs_buffers.push(src.clone());
-                }
-                if let Some(plane) = view.sampled_plane()
-                    && !sampled_planes[..sampled_len]
-                        .iter()
-                        .any(|old| old.shares_image(plane))
-                {
-                    sampled_planes[sampled_len] = plane;
-                    sampled_len += 1;
-                }
-            }
-        }
-        sort_dedup_buffers(&mut fs_buffers);
-        let mut fs_stack = [0u32; 20];
-        for (slot, bo) in fs_stack.iter_mut().zip(&fs_buffers) {
-            *slot = bo.handle();
-        }
-        let mut fs_len = fs_buffers.len();
-        for bo in mesh_bos.into_iter().flatten().chain(extra_mesh_bos) {
-            let h = bo.handle();
-            let pos = fs_buffers.partition_point(|b| b.handle() < h);
-            if fs_buffers.get(pos).is_none_or(|b| b.handle() != h) {
-                fs_buffers.insert(pos, bo);
-            }
-        }
+        let BufferLists {
+            vt_handles,
+            vt_len,
+            mut fs_stack,
+            mut fs_len,
+            mut fs_buffers,
+            sampled_planes,
+            sampled_len,
+        } = plan.buffer_lists(
+            [&geometry, &fragment, &code, &heap],
+            dst.buffer,
+            depth.map(|z| z.buffer),
+            meshes,
+        );
 
         if crc_key.is_none() {
             fragment.write(0, &frag_buf[..plan.frag_bytes])?;
@@ -2962,6 +3033,257 @@ mod tests {
                 [None, Some(0x0700_0000), None],
             )
             .unwrap();
+    }
+
+    fn general_program(vs: &str, fs: &str) -> Program {
+        use g31_compiler::graphics::{Stage, compile_general_shader, link};
+        link(
+            &compile_general_shader(Stage::Vertex, vs).unwrap(),
+            &compile_general_shader(Stage::Fragment, fs).unwrap(),
+        )
+        .unwrap()
+    }
+
+    /// `n` chained textures. A render target is a descriptor and an image of
+    /// its own, any other texture a single buffer.
+    fn textures(device: &Device, first: u32, n: u32, render_targets: bool) -> SampledImage {
+        let mut next = None;
+        for i in (first..first + n).rev() {
+            let view = Buffer::retirement_fixture_at(device, 2000 + i);
+            let source = render_targets.then(|| Buffer::retirement_fixture_at(device, 1000 + i));
+            let mut info = TextureInfo::probe(view.mapping());
+            if let Some(image) = &source {
+                info.source = TextureSource::Plane(Plane {
+                    layout: crate::StorageLayout::Linear,
+                    depth_pair: false,
+                    mapping: image.mapping(),
+                    offset: 0,
+                    stride: 256,
+                    format: Format::Rgba8,
+                });
+            }
+            next = Some(std::sync::Arc::new(SampledImage {
+                second: next.take(),
+                source,
+                info,
+                buffer: view,
+                attachment_load: false,
+            }));
+        }
+        std::sync::Arc::unwrap_or_clone(next.unwrap())
+    }
+
+    /// A mesh read straight from `buffers`: indices, then one per attribute.
+    fn direct_mesh(device: &Device, buffers: &[Buffer]) -> std::sync::Arc<packed::GeneralMesh> {
+        let mut bos: [Option<Buffer>; 8] = Default::default();
+        for (slot, bo) in bos.iter_mut().zip(buffers) {
+            *slot = Some(bo.clone());
+        }
+        let vertices = packed::DirectBuf {
+            offset: 0,
+            stride: 16,
+            bytes: 64,
+        };
+        let attributes: Vec<_> = (1..buffers.len())
+            .map(|i| packed::RawAttrSpec {
+                fmt: packed::RawAttrFmt::F32_4,
+                buf_idx: i as u8 - 1,
+                offset: 0,
+                stride: 16,
+            })
+            .collect();
+        std::sync::Arc::new(
+            packed::GeneralMesh::new_direct_dedup_ext(
+                device,
+                bos,
+                buffers.len(),
+                Some((0, 0, 6, packed::IndexType::U16)),
+                std::array::from_fn(|i| (i as u8 + 1, vertices)),
+                [0; packed::MAX_DIRECT_BUFFERS],
+                attributes.len(),
+                &attributes,
+                4,
+                1,
+                None,
+            )
+            .unwrap(),
+        )
+    }
+
+    /// Sorted buffers of the vertex job, of the fragment job, and all that
+    /// the pass keeps alive. None when the small pass declines `draws`.
+    fn job_buffers(
+        device: &Device,
+        draws: &[packed::ListDraw<'_>],
+        depth: bool,
+    ) -> Option<[Vec<u32>; 3]> {
+        let [target, zs, geometry, fragment, code, heap]: [Buffer; 6] = std::array::from_fn(|i| {
+            Buffer::batch_fixture(device, 10 + i as u32, MemoryKind::Data, 64 * 64 * 4)
+        });
+        let dst = ColorAttachment {
+            buffer: &target,
+            size: [64, 64],
+            stride: 256,
+            bgra: false,
+        };
+        let depth = depth.then_some(DepthStencil {
+            format: DepthFormat::D24S8,
+            offset: 0,
+            buffer: &zs,
+            stride: 256,
+            clear_depth: 1.0,
+            clear_stencil: 0,
+        });
+        let plan = FastPlan::try_build(
+            device,
+            [64, 64],
+            256,
+            [0; 4],
+            draws,
+            dst,
+            0,
+            depth,
+            packed::ListSubmitOpts::default(),
+            true,
+        )
+        .unwrap()?;
+        let meshes = plan.mesh_buffers(device).unwrap();
+        let lists = plan.buffer_lists(
+            [&geometry, &fragment, &code, &heap],
+            dst.buffer,
+            depth.map(|z| z.buffer),
+            meshes,
+        );
+        let mut jobs = [
+            lists.vt_handles[..lists.vt_len].to_vec(),
+            lists.fs_stack[..lists.fs_len].to_vec(),
+            lists.fs_buffers.iter().map(Buffer::handle).collect(),
+        ];
+        jobs.iter_mut().for_each(|j| j.sort_unstable());
+        Some(jobs)
+    }
+
+    #[test]
+    fn small_pass_lists_every_buffer_or_declines() {
+        let points = [[[-1.0, -1.0], [3.0, -1.0], [-1.0, 3.0]]; 2];
+        let extra = [[[[0.0, 0.0, 0.0, 1.0]; 3]; 3]; 2];
+        for (draws, per_draw, targets, depth, taken) in [
+            (1, 6, true, false, true),
+            (1, 7, true, false, false),
+            (1, 8, true, false, false),
+            (3, 2, true, false, true),
+            (3, 3, true, false, false),
+            (3, 5, false, false, true),
+            (3, 6, false, false, false),
+            (3, 4, false, true, true),
+            (3, 5, false, true, false),
+        ] {
+            let device = faults::fixture().with_forward_pixel_kill();
+            let mut fs = String::from(
+                "#version 300 es\nprecision highp float;\nin vec2 v_uv;\nout vec4 color;\n",
+            );
+            for i in 0..per_draw {
+                fs += &format!("uniform highp sampler2D t{i};\n");
+            }
+            fs += "void main() {\n    vec4 c = vec4(0.0);\n";
+            for i in 0..per_draw {
+                fs += &format!("    c += texture(t{i}, v_uv);\n");
+            }
+            fs += "    color = c;\n}\n";
+            let program = general_program(
+                "#version 300 es\nin vec2 pos;\nin vec2 uv;\nout vec2 v_uv;\nvoid main() {\n    v_uv = uv;\n    gl_Position = vec4(pos, 0.0, 1.0);\n}\n",
+                &fs,
+            );
+            let images: Vec<_> = (0..draws)
+                .map(|d| textures(&device, 100 * d, per_draw, targets))
+                .collect();
+            let list: Vec<_> = images
+                .iter()
+                .map(|image| {
+                    packed::ListDraw::Arrays(packed::TriangleArrays {
+                        program: &program,
+                        uniforms: &[],
+                        texture: Some(image),
+                        state: RasterState::default(),
+                        per_instance: 2,
+                        points: &points,
+                        z: None,
+                        uv: None,
+                        colors: None,
+                        extra: Some(&extra),
+                    })
+                })
+                .collect();
+            let mut want = vec![10, 12, 13, 14, 15];
+            want.extend(depth.then_some(11));
+            for i in (0..draws).flat_map(|d| (0..per_draw).map(move |i| 100 * d + i)) {
+                want.push(2000 + i);
+                want.extend(targets.then_some(1000 + i));
+            }
+            want.sort_unstable();
+            assert_eq!(
+                job_buffers(&device, &list, depth),
+                taken.then(|| [vec![12, 14, 15], want.clone(), want]),
+                "{draws} draws, {per_draw} textures each, render targets {targets}, depth {depth}"
+            );
+        }
+
+        for (draws, attributes, shared, taken) in [
+            (3, 3, false, true),
+            (3, 4, false, false),
+            (2, 5, false, true),
+            (2, 6, false, false),
+            (3, 6, true, true),
+        ] {
+            let device = faults::fixture().with_forward_pixel_kill();
+            let mut vs = String::from("#version 300 es\n");
+            for i in 0..attributes {
+                vs += &format!("layout(location = {i}) in vec4 a{i};\n");
+            }
+            vs += "void main() {\n    gl_Position = a0";
+            for i in 1..attributes {
+                vs += &format!(" + a{i}");
+            }
+            vs += ";\n}\n";
+            let program = general_program(
+                &vs,
+                "#version 300 es\nprecision highp float;\nout vec4 color;\nvoid main() { color = vec4(1.0); }\n",
+            );
+            let sets: Vec<Vec<Buffer>> = (0..if shared { 1 } else { draws })
+                .map(|d| {
+                    (0..=attributes)
+                        .map(|i| {
+                            let handle = 100 * (d + 1) + i;
+                            Buffer::batch_fixture(&device, handle, MemoryKind::Data, 4096)
+                        })
+                        .collect()
+                })
+                .collect();
+            let meshes: Vec<_> = (0..draws as usize)
+                .map(|d| direct_mesh(&device, &sets[d % sets.len()]))
+                .collect();
+            let list: Vec<_> = meshes
+                .iter()
+                .map(|mesh| packed::ListDraw::GeneralMesh {
+                    mesh,
+                    program: &program,
+                    uniforms: &[],
+                    texture: None,
+                    state: RasterState::default(),
+                })
+                .collect();
+            let of_meshes: Vec<u32> = sets.iter().flatten().map(Buffer::handle).collect();
+            let fs = vec![10, 12, 13, 14, 15];
+            assert_eq!(
+                job_buffers(&device, &list, false),
+                taken.then(|| [
+                    [vec![12, 14, 15], of_meshes.clone()].concat(),
+                    fs.clone(),
+                    [fs, of_meshes].concat(),
+                ]),
+                "{draws} meshes, {attributes} attributes each, shared {shared}"
+            );
+        }
     }
 
     #[test]
