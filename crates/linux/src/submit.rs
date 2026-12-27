@@ -134,7 +134,32 @@ fn combine(states: impl IntoIterator<Item = Status>) -> Status {
     result
 }
 
+/// Whether the fence behind a sync_file has signaled, without blocking.
+///
+/// Ask this before FILE_INFO, which makes the kernel build the names of the
+/// fences even while they are pending. Linux 7.1.2 runs into a BUG
+/// (`fence_to_crtc` in drm_crtc.c) when a CRTC fence signals at that moment,
+/// and kills the thread that asked. An imported sync_file can hold such a
+/// fence. poll() does not use the names.
+fn signaled(fd: &OwnedFd) -> io::Result<bool> {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one live descriptor and one writable pollfd.
+    match unsafe { libc::poll(&mut p, 1, 0) } {
+        -1 => Err(io::Error::last_os_error()),
+        0 => Ok(false),
+        _ if p.revents == libc::POLLIN => Ok(true),
+        _ => Err(io::Error::other("invalid sync_file event")),
+    }
+}
+
 fn read_sync_file(fd: &OwnedFd) -> io::Result<Status> {
+    if !signaled(fd)? {
+        return Ok(Status::Active);
+    }
     let mut info = drm::FileInfo::default();
     drm::FILE_INFO.call(fd, &mut info)?;
     let top = Status::parse(info.status)?;
@@ -3372,6 +3397,16 @@ impl Fence {
 mod tests {
     use super::*;
     use g31_execution::{Address, AddressSpace, Chain};
+
+    #[test]
+    fn a_pending_sync_file_is_not_asked_for_its_status() {
+        // A socket accepts poll() like a sync_file, but no FILE_INFO.
+        let (file, mut peer) = UnixStream::pair().unwrap();
+        let file = OwnedFd::from(file);
+        assert_eq!(read_sync_file(&file).unwrap(), Status::Active);
+        std::io::Write::write_all(&mut peer, &[1]).unwrap();
+        assert!(read_sync_file(&file).is_err());
+    }
 
     #[test]
     fn verify_terminal_status_for_every_input() {

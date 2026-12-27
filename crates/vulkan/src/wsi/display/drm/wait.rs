@@ -47,6 +47,25 @@ fn wait(
     }
 }
 
+/// One look at the fence, without blocking.
+///
+/// The kernel builds the fence's name for every status request. Linux 7.1.2
+/// runs into a BUG (`fence_to_crtc` in drm_crtc.c) when a CRTC fence signals
+/// at that moment, and kills the thread that asked. poll() does not use the
+/// name, so the status is read only after it has reported the signal.
+fn peek(
+    poll: impl FnOnce(i32) -> io::Result<i16>,
+    status: impl FnOnce() -> io::Result<i32>,
+) -> io::Result<bool> {
+    match poll(0) {
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => Ok(false),
+        Err(e) => Err(e),
+        Ok(0) => Ok(false),
+        Ok(libc::POLLIN) => ready(status()),
+        Ok(_) => Err(invalid()),
+    }
+}
+
 impl Flip {
     fn status(&self) -> io::Result<i32> {
         let mut info = SyncInfo::default();
@@ -55,29 +74,27 @@ impl Flip {
         Ok(info.status)
     }
 
+    fn poll(&self, ms: i32) -> io::Result<i16> {
+        let mut p = libc::pollfd {
+            fd: self.0.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one live sync_file and one writable pollfd.
+        match unsafe { libc::poll(&mut p, 1, ms) } {
+            -1 => Err(io::Error::last_os_error()),
+            0 => Ok(0),
+            _ => Ok(p.revents),
+        }
+    }
+
     pub fn ready(&self) -> io::Result<bool> {
-        ready(self.status())
+        peek(|ms| self.poll(ms), || self.status())
     }
 
     /// Only explicit release may block. Never poll the DRM file.
     pub fn wait(&self) -> io::Result<()> {
-        wait(
-            Instant::now,
-            |ms| {
-                let mut p = libc::pollfd {
-                    fd: self.0.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
-                // SAFETY: one live sync_file and one writable pollfd.
-                match unsafe { libc::poll(&mut p, 1, ms) } {
-                    -1 => Err(io::Error::last_os_error()),
-                    0 => Ok(0),
-                    _ => Ok(p.revents),
-                }
-            },
-            || self.status(),
-        )
+        wait(Instant::now, |ms| self.poll(ms), || self.status())
     }
 }
 
@@ -133,6 +150,23 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(waits, [1000, 750, 500, 250]);
+    }
+
+    #[test]
+    fn a_pending_flip_is_not_asked_for_its_status() {
+        for event in [Ok(0), Err(io::Error::from_raw_os_error(libc::EINTR))] {
+            let look = |ms: i32| {
+                assert_eq!(ms, 0);
+                event
+            };
+            assert!(!peek(look, || unreachable!()).unwrap());
+        }
+        assert!(peek(|_| Ok(libc::POLLIN), || Ok(1)).unwrap());
+        let error = peek(|_| Ok(libc::POLLIN), || Ok(-libc::EIO)).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::EIO));
+        for event in [libc::POLLERR, libc::POLLIN | libc::POLLERR] {
+            assert!(peek(|_| Ok(event), || unreachable!()).is_err());
+        }
     }
 
     #[test]

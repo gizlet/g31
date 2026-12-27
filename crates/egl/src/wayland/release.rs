@@ -38,6 +38,29 @@ impl Gate {
     }
 }
 
+/// Whether the fence has signaled, without blocking.
+///
+/// The kernel builds the fence's name for every status request. Linux 7.1.2
+/// runs into a BUG (`fence_to_crtc` in drm_crtc.c) when a CRTC fence signals
+/// at that moment, and kills the thread that asked. A compositor can release
+/// a scanned-out buffer with such a fence. poll() does not use the name.
+fn signaled(fd: &OwnedFd) -> Result<bool, Error> {
+    let mut p = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: one live descriptor and one writable pollfd.
+    match unsafe { libc::poll(&mut p, 1, 0) } {
+        0 => Ok(false),
+        1 if p.revents == libc::POLLIN => Ok(true),
+        -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {
+            Ok(false)
+        }
+        _ => Err(Error::UnsupportedSync),
+    }
+}
+
 pub(super) fn status(fd: &OwnedFd) -> Result<bool, Error> {
     #[repr(C)]
     #[derive(Default)]
@@ -50,6 +73,9 @@ pub(super) fn status(fd: &OwnedFd) -> Result<bool, Error> {
         members: u64,
     }
     const _: () = assert!(size_of::<Info>() == 56);
+    if !signaled(fd)? {
+        return Ok(false);
+    }
     if !cfg!(target_os = "linux") {
         return Err(Error::UnsupportedSync);
     }
@@ -73,6 +99,17 @@ pub(super) fn status(fd: &OwnedFd) -> Result<bool, Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pending_release_is_not_asked_for_its_status() {
+        // A socket accepts poll() like a sync_file, but no status request.
+        let (fence, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fence = OwnedFd::from(fence);
+        assert!(matches!(status(&fence), Ok(false)));
+        std::io::Write::write_all(&mut peer, &[1]).unwrap();
+        assert!(status(&fence).is_err());
+    }
+
     #[test]
     fn release_is_specific_to_the_protocol_and_fence() {
         let mut gate = Gate::Explicit;
