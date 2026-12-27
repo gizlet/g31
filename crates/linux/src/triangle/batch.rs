@@ -807,6 +807,7 @@ impl<'a> Plan<'a> {
                     && b.primitive == g31_bifrost::raster::Primitive::Triangles
                     && a.primitive_id == b.primitive_id
                     && a.instance_id == b.instance_id
+                    && a.first_provoking == b.first_provoking
                     && a.viewport == b.viewport
                     && a.flip_y == b.flip_y
                     && a.depth_range == b.depth_range
@@ -926,6 +927,7 @@ impl<'a> Plan<'a> {
                             fpk,
                             quad_helpers(program),
                             program.fragment_config(),
+                            self.target_formats[0],
                         )
                         .map_err(io::Error::other)?;
                 }
@@ -1137,6 +1139,7 @@ impl<'a> Plan<'a> {
                             fpk,
                             quad_helpers(item.program),
                             item.program.fragment_config(),
+                            self.target_formats[0],
                         )
                         .map_err(io::Error::other)?;
                 }
@@ -2120,6 +2123,7 @@ impl<'a> Plan<'a> {
                     && b.primitive == g31_bifrost::raster::Primitive::Triangles
                     && a.primitive_id == b.primitive_id
                     && a.instance_id == b.instance_id
+                    && a.first_provoking == b.first_provoking
                     && a.viewport == b.viewport
                     && a.flip_y == b.flip_y
                     && a.depth_range == b.depth_range
@@ -2268,6 +2272,7 @@ impl<'a> Plan<'a> {
                             fpk,
                             quad_helpers(program),
                             program.fragment_config(),
+                            self.target_formats[0],
                         )
                         .map_err(io::Error::other)?;
                 }
@@ -2634,6 +2639,7 @@ impl<'a> Plan<'a> {
                             fpk,
                             quad_helpers(item.program),
                             item.program.fragment_config(),
+                            self.target_formats[0],
                         )
                         .map_err(io::Error::other)?;
                 }
@@ -7020,6 +7026,147 @@ mod tests {
                 read_vs_window(draw_idx),
                 expected,
                 "draw {draw_idx} must preserve flip_y, viewport, and depth_range in VS_PUSH[0..6]"
+            );
+        }
+    }
+
+    /// A draw that reuses an earlier record must end up with the state a
+    /// fresh record has, whatever format the pass renders to.
+    #[test]
+    fn encode_packed_clone_matches_a_fresh_record() {
+        use g31_bifrost::raster::{BlendMode, TargetFormat};
+        use g31_compiler::graphics::{
+            Stage, compile_general_shader, compile_shader, compile_uv_vertex, link,
+        };
+        const FRAGMENT: &str = "#version 300 es
+             precision highp float;
+             in vec2 v_uv;
+             out vec4 color;
+             void main() { color = vec4(v_uv, 0.0, 1.0); }";
+        let general = link(
+            &compile_general_shader(
+                Stage::Vertex,
+                "#version 300 es
+                 layout(location = 0) in vec2 pos;
+                 layout(location = 1) in vec2 uv;
+                 out vec2 v_uv;
+                 void main() { v_uv = uv; gl_Position = vec4(pos, 0.0, 1.0); }",
+            )
+            .unwrap(),
+            &compile_general_shader(Stage::Fragment, FRAGMENT).unwrap(),
+        )
+        .unwrap();
+        let fixed = link(
+            &compile_uv_vertex(
+                "#version 300 es
+                 in vec2 pos;
+                 in vec2 uv;
+                 out vec2 v_uv;
+                 void main() { v_uv = uv; gl_Position = vec4(pos, 0.0, 1.0); }",
+            )
+            .unwrap(),
+            &compile_shader(Stage::Fragment, FRAGMENT).unwrap(),
+        )
+        .unwrap();
+        assert!(general.is_general() && !fixed.is_general());
+
+        let points = [[[-0.5f32, -0.5], [0.5, -0.5], [0.0, 0.5]]; 2];
+        let uv = [[[0.0f32, 0.0], [1.0, 0.0], [0.5, 1.0]]; 2];
+        let extra = [[[[0.0f32, 0.0, 0.0, 1.0]; 3]; 3]; 2];
+        let encode = |program: &Program, states: &[RasterState], format: TargetFormat| {
+            let draws: Vec<ListDraw<'_>> = states
+                .iter()
+                .map(|&state| {
+                    ListDraw::Arrays(TriangleArrays {
+                        program,
+                        uniforms: &[],
+                        state,
+                        texture: None,
+                        per_instance: 2,
+                        points: &points,
+                        z: None,
+                        uv: (!program.is_general()).then_some(&uv[..]),
+                        colors: None,
+                        extra: program.is_general().then_some(&extra[..]),
+                    })
+                })
+                .collect();
+            let (rasters, lists) =
+                packed::PreparedLists::prepare_draws([1024, 768], 8192, [0; 4], &draws, false)
+                    .unwrap()
+                    .unwrap()
+                    .into_parts();
+            let cmds: Vec<BatchDraw<'_>> = rasters.iter().map(|r| r.draw).collect();
+            let mut plan = Plan::new_for_rasters(&cmds, &rasters).unwrap();
+            plan.packed = Some(&lists);
+            plan.extra = rasters.iter().map(|r| r.extra).collect();
+            plan.target_formats[0] = format;
+            let base_bytes = lists.validate(plan.draws.len()).unwrap();
+            let aux_bytes = plan.aux_bytes(base_bytes);
+            let mut geometry = vec![0u8; base_bytes + aux_bytes];
+            let mut fragment = vec![0u8; plan.fragment_bytes()];
+            let (clones, _) = plan
+                .encode_packed_into_slice_tls(
+                    &mut geometry,
+                    &mut fragment,
+                    BASE,
+                    0x809,
+                    &vec![None; plan.draws.len()],
+                    &lists,
+                    base_bytes,
+                    aux_bytes > 0,
+                    None,
+                )
+                .unwrap();
+            // Primitive flags, then fragment properties to stencil, then blend.
+            let last = (plan.draws.len() - 1) * GEOMETRY_BYTES;
+            let word =
+                |at: usize| u32::from_le_bytes(geometry[last + at..][..4].try_into().unwrap());
+            let state: Vec<u32> = [232, 320]
+                .into_iter()
+                .chain((triangle::FS + 16..triangle::FS + 48).step_by(4))
+                .chain((triangle::FS + 64..triangle::FS + 80).step_by(4))
+                .map(word)
+                .collect();
+            (clones, state)
+        };
+
+        let replace = RasterState::default();
+        let alpha = RasterState {
+            blend: BlendMode::SrcAlpha,
+            ..replace
+        };
+        let other_vertex = RasterState {
+            first_provoking: !replace.first_provoking,
+            ..replace
+        };
+        for program in [&general, &fixed] {
+            for format in [
+                TargetFormat::Rgba8,
+                TargetFormat::R8,
+                TargetFormat::Rg8,
+                TargetFormat::Srgb8Alpha8,
+                TargetFormat::Rg16Float,
+                TargetFormat::Rgba16Float,
+                TargetFormat::Rgb565,
+            ] {
+                let (clones, reused) = encode(program, &[replace, alpha], format);
+                assert_eq!(clones, 1, "{format:?}: the second draw reuses the first");
+                let (_, fresh) = encode(program, &[alpha], format);
+                assert_eq!(
+                    reused,
+                    fresh,
+                    "{format:?}, general {}",
+                    program.is_general()
+                );
+            }
+            let (_, second) = encode(program, &[replace, other_vertex], TargetFormat::Rgba8);
+            let (_, fresh) = encode(program, &[other_vertex], TargetFormat::Rgba8);
+            assert_eq!(
+                second,
+                fresh,
+                "provoking vertex, general {}",
+                program.is_general()
             );
         }
     }

@@ -1331,14 +1331,6 @@ impl RasterState {
     ) -> Result<(), Error> {
         self.apply_linked(b, size, has_zs, &[None; 8])
     }
-    fn single(
-        self,
-        b: &[u8; GEOMETRY_BYTES],
-        four: bool,
-        links: &Links,
-    ) -> Result<[u32; 4], Error> {
-        self.single_target_format(b, four, links, TargetFormat::Rgba8)
-    }
     fn single_target_format(
         self,
         b: &[u8; GEOMETRY_BYTES],
@@ -1423,6 +1415,7 @@ impl RasterState {
     /// Repoint a cloned single-target draw record to its own FS RSD at
     /// `dst_gpu + FS` and update only the fragment depth/stencil/blend/FPK words
     /// when cloning across depth, stencil, blend, color_mask, or FPK state changes.
+    /// `fmt` is the format of the target this pass renders to.
     #[allow(clippy::too_many_arguments)]
     pub fn reapply_cloned_fs(
         self,
@@ -1432,9 +1425,10 @@ impl RasterState {
         fpk: ForwardPixels,
         helpers: bool,
         cfg: FragmentConfig,
+        fmt: TargetFormat,
     ) -> Result<(), Error> {
         double(b, 376, dst_gpu + FS as u64);
-        let desc = self.single(b, false, &[None; 8])?;
+        let desc = self.single_target_format(b, false, &[None; 8], fmt)?;
         for (i, v) in desc.into_iter().enumerate() {
             word(b, BLENDS + 4 * i, v);
         }
@@ -1464,7 +1458,7 @@ impl RasterState {
             FIXED_FRAGMENT
         };
         word(b, FS + 16, base_props);
-        fpk.apply_shader(&self, b, helpers)?;
+        fpk.apply_shader_target_format(&self, b, helpers, fmt)?;
         if fpk != ForwardPixels::Disabled {
             let p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap());
             let patched = match fpk {
@@ -1732,8 +1726,20 @@ mod trusted_tests {
                 ..Default::default()
             },
         ];
-        for src in states {
-            for dst in states {
+        let formats = [
+            TargetFormat::Rgba8,
+            TargetFormat::R8,
+            TargetFormat::Rg8,
+            TargetFormat::Srgb8Alpha8,
+            TargetFormat::Rg16Float,
+            TargetFormat::Rgba16Float,
+            TargetFormat::Rgb565,
+        ];
+        for fmt in formats {
+            for (src, dst) in states
+                .iter()
+                .flat_map(|a| states.iter().map(move |b| (*a, *b)))
+            {
                 let mut ref_buf = [0u8; GEOMETRY_BYTES];
                 let mut cloned = [0u8; GEOMETRY_BYTES];
                 for buf in [&mut ref_buf, &mut cloned] {
@@ -1755,14 +1761,30 @@ mod trusted_tests {
                     .unwrap();
                 }
                 let src_fpk = ForwardPixels::for_state(&src, false);
-                src.apply_linked_trusted(&mut cloned, [128, 96], true, &[None; 8])
+                src.apply_linked_trusted_target_format(
+                    &mut cloned,
+                    [128, 96],
+                    true,
+                    &[None; 8],
+                    fmt,
+                )
+                .unwrap();
+                src_fpk
+                    .apply_shader_target_format(&src, &mut cloned, false, fmt)
                     .unwrap();
-                src_fpk.apply_shader(&src, &mut cloned, false).unwrap();
 
                 let dst_fpk = ForwardPixels::for_state(&dst, false);
-                dst.apply_linked_trusted(&mut ref_buf, [128, 96], true, &[None; 8])
+                dst.apply_linked_trusted_target_format(
+                    &mut ref_buf,
+                    [128, 96],
+                    true,
+                    &[None; 8],
+                    fmt,
+                )
+                .unwrap();
+                dst_fpk
+                    .apply_shader_target_format(&dst, &mut ref_buf, false, fmt)
                     .unwrap();
-                dst_fpk.apply_shader(&dst, &mut ref_buf, false).unwrap();
                 if dst_fpk != ForwardPixels::Disabled {
                     let p = u32::from_le_bytes(ref_buf[FS + 16..FS + 20].try_into().unwrap());
                     let patched = match dst_fpk {
@@ -1789,9 +1811,10 @@ mod trusted_tests {
                     dst_fpk,
                     false,
                     FragmentConfig::default(),
+                    fmt,
                 )
                 .unwrap();
-                assert_eq!(cloned, ref_buf);
+                assert_eq!(cloned, ref_buf, "{fmt:?}");
                 dst.validate_samples(&cloned, SampleMode::Single).unwrap();
             }
         }
