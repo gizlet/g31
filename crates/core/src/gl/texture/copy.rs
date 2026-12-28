@@ -224,8 +224,7 @@ impl Plan {
 
     fn stage(&self, device: &Device, area: Rect) -> Result<Job> {
         // Default RGBX/BGRX buffers have already been validated by the
-        // surface owner. They are valid read sources even though an RGB
-        // texture is not a renderable texture attachment in this profile.
+        // surface owner.
         let src = match &self.read.image.source {
             Source::Rendered(p) => p.local(device)?,
             _ => image_plane(&self.read.image, device, false)?,

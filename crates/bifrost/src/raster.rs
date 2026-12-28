@@ -626,7 +626,7 @@ impl TargetFormat {
             Self::Srgb8Alpha8 => ((237 << 12) | (1 << 20), 1 << 10),
             // Bifrost v7 (`pan_format.c` `MALI_BLEND_PU_R5G6B5A0`): undithered
             // `R5G6B5_PU` (227) with `RGB1` swizzle (16) into `R5G6B5A0` TIB.
-            Self::Rgb565 => ((227 << 12) | 16, 0),
+            Self::Rgb565 => ((227 << 12) | RGB1, 0),
             Self::Rg16Float => (207 << 12, 0),
             Self::Rgba16Float => (223 << 12, 0),
         }
@@ -649,6 +649,8 @@ impl Default for ColorState {
 }
 
 const BLENDS: usize = FS + 64;
+/// `RGB Component Order` of a format without alpha.
+const RGB1: u32 = 16;
 const OFF: [u32; 4] = [0, 0, 3, 0];
 const _: () =
     assert!(BLENDS + 16 * MAX_COLORS == 704 && MRT_TLS.is_multiple_of(64) && MRT_TLS + 32 <= 960);
@@ -733,7 +735,12 @@ impl ColorState {
         // The tile color is always logical RGBA. Plane order is applied
         // only by the corresponding JS0 writeback descriptor.
         let load = self.blend != BlendMode::Replace || self.mask != 15;
-        let (mem_fmt, srgb_bit) = fmt.blend_mem_format_and_srgb();
+        let (mut mem_fmt, srgb_bit) = fmt.blend_mem_format_and_srgb();
+        if load && mem_fmt & 0xff == RGB1 {
+            // Only an opaque draw may name this component order. The blend
+            // unit drops the draw otherwise. Mesa uses RGBA here as well.
+            mem_fmt &= !0xff;
+        }
         let const_bits = match self.blend {
             BlendMode::FixedConst(_, _, c) => u32::from(c) << 16,
             _ => 0,
@@ -1825,6 +1832,25 @@ mod trusted_tests {
                 assert_eq!(cloned, ref_buf, "{fmt:?}");
                 dst.validate_samples(&cloned, SampleMode::Single).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn only_an_opaque_draw_names_the_order_without_alpha() {
+        let words = |blend, mask| {
+            ColorState { blend, mask }
+                .linked_target_format(0, false, 0, None, TargetFormat::Rgb565)
+                .unwrap()
+        };
+        let memory = 227 << 12 | 1 << 24;
+        assert_eq!(words(BlendMode::Replace, 15)[3], memory | RGB1);
+        for (blend, mask) in [
+            (BlendMode::SrcOver, 15),
+            (BlendMode::Additive, 15),
+            (BlendMode::SrcAlpha, 7),
+            (BlendMode::Replace, 7),
+        ] {
+            assert_eq!(words(blend, mask)[3], memory, "{blend:?} {mask}");
         }
     }
 

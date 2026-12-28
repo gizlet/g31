@@ -188,7 +188,8 @@ pub enum Color {
     /// Clear bytes are always supplied in logical r,g,b,a order.
     Rgba8([u8; 4]),
     Bgra8([u8; 4]),
-    /// Linear RGBA8 tile buffer encoded to sRGB on writeback (FBD `sRGB` bit).
+    /// Linear bytes for an sRGB target. Its tile buffer holds encoded colors:
+    /// the blend unit encodes what is drawn, but nothing encodes a clear.
     Srgb8Alpha8([u8; 4]),
     /// Single-channel 8-bit UNORM writeback (v7 `Color Format::R8` = 16).
     R8(u8),
@@ -210,6 +211,16 @@ pub struct Target {
     /// Resolve normalized samples to one plane. Otherwise write each
     /// sample into its own plane, separated by the surface stride.
     pub resolve: bool,
+}
+
+fn srgb_encode(linear: u8) -> u8 {
+    let c = f32::from(linear) / 255.0;
+    let c = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (c * 255.0).round() as u8
 }
 
 impl Color {
@@ -238,7 +249,9 @@ impl Color {
         const RGBA: u32 = 0x688;
         const BGRA: u32 = 0x60a;
         match self {
-            Self::Rgba8(bytes) | Self::Srgb8Alpha8(bytes) => {
+            Self::Rgba8(bytes) => (1, 19, RGBA, [u32::from_le_bytes(bytes); 4]),
+            Self::Srgb8Alpha8([r, g, b, a]) => {
+                let bytes = [srgb_encode(r), srgb_encode(g), srgb_encode(b), a];
                 (1, 19, RGBA, [u32::from_le_bytes(bytes); 4])
             }
             Self::Bgra8(bytes) => (1, 19, BGRA, [u32::from_le_bytes(bytes); 4]),
@@ -948,6 +961,13 @@ mod tests {
             let expected = [1 << 9 | 1 << 11 | srgb, 0xf012_2122, 1 | 3 << 3, memory];
             assert_eq!(blend, expected, "{format:?}");
         }
+    }
+
+    #[test]
+    fn an_srgb_target_is_cleared_to_the_encoded_color() {
+        let word = |bytes| Color::Srgb8Alpha8(bytes).fields().3[0].to_le_bytes();
+        assert_eq!(word([51, 153, 102, 51]), [124, 203, 170, 51]);
+        assert_eq!(word([0, 1, 255, 255]), [0, 13, 255, 255]);
     }
 
     #[test]

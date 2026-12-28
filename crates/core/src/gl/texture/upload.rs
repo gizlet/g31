@@ -179,14 +179,18 @@ pub(super) unsafe extern "C" fn image(
         }
         let is_half = half_float_bpp(internal).is_some();
         let is_ext = is_extended_format(internal);
-        if (is_half && ty != HALF_FLOAT) || (!is_half && ty == HALF_FLOAT) {
+        let is_depth = depth_type_matches(internal, format, ty);
+        // Raw formats have their own table.
+        if !is_ext && !is_depth && is_half != matches!(ty, HALF_FLOAT | FLOAT) {
             return Err(INVALID_OPERATION);
         }
-        let is_depth = depth_type_matches(internal, format, ty);
         if is_depth_format(internal) && !is_depth {
             return Err(INVALID_OPERATION);
         }
-        let ext_accepted = raw_layout(internal) == Some((format, ty));
+        let ext_accepted = raw_client_bpp(internal, format, ty).is_some();
+        if is_ext && !ext_accepted {
+            return Err(INVALID_OPERATION);
+        }
         let accepted = legacy
             || rgtc.is_some()
             || word_type(internal).is_some()
@@ -1098,7 +1102,7 @@ pub(super) unsafe extern "C" fn image_3d(
         }
         let internal = internal as u32;
         let is_half = half_float_bpp(internal).is_some();
-        if (is_half && ty != HALF_FLOAT) || (!is_half && ty == HALF_FLOAT) {
+        if is_half != matches!(ty, HALF_FLOAT | FLOAT) {
             return Err(INVALID_OPERATION);
         }
         let accepted = matches!(

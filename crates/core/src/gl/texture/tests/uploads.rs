@@ -490,3 +490,93 @@ fn updates_of_another_type_are_refused() {
         assert_eq!(host_texels(&host_level(0)), before, "{internal:#x}");
     }
 }
+
+#[test]
+fn floats_become_half_and_packed_floats() {
+    let _ctx = Session::open();
+    pixel_store(0x0cf5, 1);
+    let floats = [0.5f32, -2.0, 1.0 / 3.0, 1e6, 2.0, 1.0, 0.25, 0.0];
+    let half = [0x3800u16, 0xc000, 0x3555, 0x7c00, 0x4000, 0x3c00, 0x3400, 0];
+    let bytes = |n: usize| {
+        half[..n]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    // Two texels of each format. The packed one has no sign and no infinity.
+    let packed: Vec<u8> = [0x380 | 0x1aa << 22, 0x7bf | 0x400 << 11 | 0x1e0 << 22]
+        .iter()
+        .flat_map(|v: &u32| v.to_le_bytes())
+        .collect();
+    for (internal, format, stored) in [
+        (R16F, RED, bytes(2)),
+        (RG16F, RG, bytes(4)),
+        (RGBA16F, RGBA, bytes(8)),
+        (R11F_G11F_B10F, RGB, packed),
+    ] {
+        bind(TARGET, named_texture());
+        // SAFETY: two tightly packed texels, no unpack buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                internal as i32,
+                2,
+                1,
+                0,
+                format,
+                FLOAT,
+                floats.as_ptr().cast(),
+            );
+        }
+        expect(0);
+        assert_eq!(host_texels(&host_level(0)), stored, "{internal:#x}");
+        let one = &floats[..stored.len() / 2 / 2];
+        let texel = stored.len() / 2;
+        // SAFETY: as above, one texel.
+        unsafe { sub(TARGET, 0, 1, 0, 1, 1, format, FLOAT, one.as_ptr().cast()) };
+        expect(0);
+        let level = host_level(0);
+        assert_eq!(host_texels(&level)[..texel], stored[..texel]);
+        assert_eq!(host_texels(&level)[texel..], stored[..texel]);
+    }
+    for (internal, format) in [(RGBA8, RGBA), (RGB10_A2, RGBA), (R8_SNORM, RED)] {
+        bind(TARGET, named_texture());
+        // SAFETY: refused before the pointer is read.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                internal as i32,
+                1,
+                1,
+                0,
+                format,
+                FLOAT,
+                floats.as_ptr().cast(),
+            );
+        }
+        expect(INVALID_OPERATION);
+    }
+}
+
+#[test]
+fn half_floats_round_to_the_nearest_value() {
+    for (value, half) in [
+        (1.0f32, 0x3c00u16),
+        (0.1, 0x2e66),
+        (1.0 + 1.0 / 2048.0, 0x3c00),
+        (1.0 + 3.0 / 2048.0, 0x3c02),
+        (65504.0, 0x7bff),
+        (65519.0, 0x7bff),
+        (65520.0, 0x7c00),
+        (f32::NEG_INFINITY, 0xfc00),
+        (5.960_464_5e-8, 0x0001),
+        (2.0e-8, 0),
+        (6.103_515_6e-5, 0x0400),
+        (-6.1e-5, 0x83ff),
+    ] {
+        assert_eq!(f32_to_f16(value), half, "{value}");
+    }
+    assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+}

@@ -230,7 +230,7 @@ impl Level {
             && ((self.channels() == 4 && !is_extended_format(self.internal))
                 || matches!(
                     self.internal,
-                    R8 | RG8 | RGB | RGB565 | SRGB8_ALPHA8 | RG16F | RGBA16F
+                    R8 | RG8 | RGB | RGB8 | RGB565 | SRGB8_ALPHA8 | RG16F | RGBA16F
                 )
                 || matches!(self.source, Source::External(_)))
     }
@@ -269,6 +269,18 @@ fn raw_layout(internal: u32) -> Option<(u32, u32)> {
         RGBA8_SNORM => (RGBA, BYTE),
         _ => return None,
     })
+}
+/// Bytes per client texel if a raw format takes this client format and type.
+fn raw_client_bpp(internal: u32, format: u32, ty: u32) -> Option<usize> {
+    let (stored_format, stored_type) = raw_layout(internal)?;
+    let floats = components(internal) as usize;
+    match ty {
+        _ if format != stored_format => None,
+        _ if ty == stored_type => native_bpp(internal),
+        HALF_FLOAT if internal == R11F_G11F_B10F => Some(2 * floats),
+        FLOAT if matches!(internal, R16F | R11F_G11F_B10F) => Some(4 * floats),
+        _ => None,
+    }
 }
 pub(super) fn is_extended_format(internal: u32) -> bool {
     raw_layout(internal).is_some()
@@ -1962,9 +1974,12 @@ struct Rows {
     row_bytes: usize,
     format: u32,
     integer: Option<u32>,
+    /// These rows are for a level of half floats.
     half_float: bool,
+    /// Type of the client's floats if the level stores smaller ones.
+    convert: Option<u32>,
     packed16: Option<u32>,
-    /// The level format whose texels these rows hold exactly as stored.
+    /// The raw format of the level that these rows are for.
     raw: Option<u32>,
 }
 /// Client depth/depth-stencil formats accepted for a sized or unsized depth
@@ -2038,6 +2053,7 @@ impl Unpack {
             format,
             integer: None,
             half_float: false,
+            convert: None,
             packed16: None,
             raw: None,
         })
@@ -2077,12 +2093,11 @@ impl Unpack {
         ))
     }
 
-    /// Rows for a level of a format that is stored as uploaded.
+    /// Rows for a level of a raw format.
     fn raw_rows(self, size: [u32; 2], internal: u32, format: u32, ty: u32) -> Result<Rows> {
-        if raw_layout(internal) != Some((format, ty)) {
-            return Err(INVALID_OPERATION);
-        }
-        let bpp = native_bpp(internal).ok_or(INVALID_ENUM)?;
+        let (_, stored_type) = raw_layout(internal).ok_or(INVALID_ENUM)?;
+        native_bpp(internal).ok_or(INVALID_ENUM)?;
+        let bpp = raw_client_bpp(internal, format, ty).ok_or(INVALID_OPERATION)?;
         let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
         Ok(Rows {
             span,
@@ -2091,14 +2106,15 @@ impl Unpack {
             row_bytes,
             format,
             integer: None,
-            half_float: ty == HALF_FLOAT,
+            half_float: half_float_bpp(internal).is_some(),
+            convert: (ty != stored_type).then_some(ty),
             packed16: None,
             raw: Some(internal),
         })
     }
 
     fn rows(self, size: [u32; 2], format: u32, ty: u32) -> Result<Rows> {
-        let half_float = ty == HALF_FLOAT;
+        let half_float = matches!(ty, HALF_FLOAT | FLOAT);
         let packed16 = match (format, ty) {
             (RGB, UNSIGNED_SHORT_5_6_5) => Some(UNSIGNED_SHORT_5_6_5),
             (RGBA, UNSIGNED_SHORT_4_4_4_4) => Some(UNSIGNED_SHORT_4_4_4_4),
@@ -2113,13 +2129,14 @@ impl Unpack {
         let bpp = if packed16.is_some() {
             2
         } else if half_float {
-            match format {
-                RED => 2,
-                RG => 4,
-                RGB => 6,
-                RGBA => 8,
+            let floats = match format {
+                RED => 1,
+                RG => 2,
+                RGB => 3,
+                RGBA => 4,
                 _ => return Err(INVALID_ENUM),
-            }
+            };
+            if ty == FLOAT { 4 * floats } else { 2 * floats }
         } else {
             match format {
                 RED_INTEGER | RGBA | BGRA => 4,
@@ -2138,13 +2155,15 @@ impl Unpack {
             format,
             integer: (format == RED_INTEGER).then_some(ty),
             half_float,
+            convert: (ty == FLOAT).then_some(ty),
             packed16,
             raw: None,
         })
     }
 }
 impl Rows {
-    /// Copy tight rows of raw texels (float, snorm, packed 10:10:10:2 / 11:11:10F).
+    /// Copy tight rows of raw texels (float, snorm, packed 10:10:10:2 / 11:11:10F),
+    /// or convert floats to them.
     /// SAFETY: caller guarantees `base` has the validated unpack span.
     unsafe fn copy_raw(
         &self,
@@ -2158,14 +2177,40 @@ impl Rows {
             return;
         }
         let w = size[0] as usize;
-        let bpp = self.row_bytes / w;
+        let client_bpp = self.row_bytes / w;
+        let internal = self.raw.unwrap_or(0);
+        let bpp = native_bpp(internal).unwrap_or(client_bpp);
         for y in 0..size[1] as usize {
             let from = self.start + y * self.pitch;
             let offset = bpp * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
+            let output = &mut dst[offset..offset + bpp * w];
             // SAFETY: checked end arithmetic, caller guarantees active rows.
             let row =
                 unsafe { std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes) };
-            dst[offset..offset + bpp * w].copy_from_slice(row);
+            let Some(ty) = self.convert else {
+                output.copy_from_slice(row);
+                continue;
+            };
+            for (texel, out) in row
+                .chunks_exact(client_bpp)
+                .zip(output.chunks_exact_mut(bpp))
+            {
+                let mut color = [0.0; 3];
+                if ty == FLOAT {
+                    for (v, &bytes) in color.iter_mut().zip(texel.as_chunks().0) {
+                        *v = f32::from_le_bytes(bytes);
+                    }
+                } else {
+                    for (v, &bytes) in color.iter_mut().zip(texel.as_chunks().0) {
+                        *v = f16_to_f32(u16::from_le_bytes(bytes));
+                    }
+                }
+                if internal == R16F {
+                    out.copy_from_slice(&f32_to_f16(color[0]).to_le_bytes());
+                } else {
+                    out.copy_from_slice(&pack_r11g11b10f(color).to_le_bytes());
+                }
+            }
         }
     }
 
@@ -2238,6 +2283,21 @@ impl Rows {
                 let row = unsafe {
                     std::slice::from_raw_parts(base.cast::<u8>().add(from), self.row_bytes)
                 };
+                if self.convert == Some(FLOAT) {
+                    for (texel, out) in row
+                        .chunks_exact(src_bpp)
+                        .zip(output.chunks_exact_mut(dst_bpp))
+                    {
+                        let mut color = [0, 0, 0, 0x3c00];
+                        for (v, &bytes) in color.iter_mut().zip(texel.as_chunks().0) {
+                            *v = f32_to_f16(f32::from_le_bytes(bytes));
+                        }
+                        for (bytes, v) in out.as_chunks_mut().0.iter_mut().zip(color) {
+                            *bytes = v.to_le_bytes();
+                        }
+                    }
+                    continue;
+                }
                 if src_bpp == dst_bpp {
                     output.copy_from_slice(row);
                     continue;
@@ -3328,23 +3388,34 @@ fn f16_to_f32(h: u16) -> f32 {
     f32::from_bits(bits)
 }
 
+/// The nearest half float, or the even one of two.
 fn f32_to_f16(v: f32) -> u16 {
-    let bits = v.to_bits();
-    let sign = ((bits >> 16) & 0x8000) as u16;
-    let exp = ((bits >> 23) & 0xff) as i32 - 127;
-    let mant = bits & 0x007f_ffff;
-    if exp > 15 {
-        sign | 0x7c00
-    } else if exp < -14 {
-        if exp < -24 {
-            sign
-        } else {
-            let shift = (-14 - exp) as u32;
-            sign | (((mant | 0x0080_0000) >> (shift + 13)) as u16)
+    let sign = (v.to_bits() >> 16) as u16 & 0x8000;
+    let size = v.to_bits() & 0x7fff_ffff;
+    sign | match size {
+        0x7f80_0001.. => 0x7e00,
+        // 65536 and above.
+        0x4780_0000.. => 0x7c00,
+        // Below the smallest normal value, count in steps of 2^-24.
+        ..0x3880_0000 => (v.abs() * 16_777_216.0).round_ties_even() as u16,
+        _ => {
+            let rebased = size - (112 << 23);
+            ((rebased + 0xfff + (rebased >> 13 & 1)) >> 13) as u16
         }
-    } else {
-        sign | (((exp + 15) as u16) << 10) | ((mant >> 13) as u16)
     }
+}
+
+/// Unsigned floats with 6, 6 and 5 bits of fraction. Too large values become
+/// the largest one, as in Mesa.
+fn pack_r11g11b10f(color: [f32; 3]) -> u32 {
+    let [r, g, b] = color.map(|v| {
+        if v.is_nan() || v == f32::INFINITY {
+            u32::from(f32_to_f16(v))
+        } else {
+            u32::from(f32_to_f16(v.max(0.0)).min(0x7bff))
+        }
+    });
+    r >> 4 | (g >> 4) << 11 | (b >> 5) << 22
 }
 
 fn gpu_downsample_shader() -> Result<&'static g31_compiler::graphics::Program> {

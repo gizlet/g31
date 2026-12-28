@@ -2373,6 +2373,10 @@ mod tests {
         for (internal, format, ty, expected) in [
             (R8, 0x1903, 0x1401, COMPLETE),
             (RG8, 0x8227, 0x1401, COMPLETE),
+            (RGB8, 0x1907, 0x1401, COMPLETE),
+            (RGB565, 0x1907, 0x1401, COMPLETE),
+            (RGBA4, 0x1908, 0x1401, COMPLETE),
+            (RGB5_A1, 0x1908, 0x1401, COMPLETE),
             (SRGB8_ALPHA8, 0x1908, 0x1401, COMPLETE),
             (texture::RGBA16F, 0x1908, 0x140b, COMPLETE),
             (0x8c41, 0x1907, 0x1401, INCOMPLETE), // SRGB8 is not color-renderable
