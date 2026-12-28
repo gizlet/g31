@@ -781,7 +781,7 @@ fn try_append_mesh(
     let aspects = c.frames.aspects();
     let layout = stream::Layout {
         multi: false,
-        opaque: color.opaque(),
+        opaque: color.lacks_alpha(),
         flip_y: false,
         attached: depth.is_some(),
         has_depth: depth.is_some() && aspects.0,

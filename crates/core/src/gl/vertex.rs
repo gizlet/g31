@@ -4220,7 +4220,7 @@ fn submit_bound_with(
     };
     let layout = stream::Layout {
         multi,
-        opaque: dst.opaque(),
+        opaque: dst.lacks_alpha(),
         flip_y,
         attached: attached && !elide_zs,
         has_depth: has_depth && !elide_zs,

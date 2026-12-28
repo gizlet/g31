@@ -101,6 +101,25 @@ pub(super) fn gl_for_fourcc(fourcc: u32) -> u32 {
         _ => RGBA8,
     }
 }
+fn lacks_alpha(fourcc: u32) -> bool {
+    matches!(
+        fourcc,
+        R8_FOURCC | RG8_FOURCC | RGB565_FOURCC | RG16F_FOURCC
+    ) || matches!(&fourcc.to_le_bytes(), b"XR24" | b"XB24")
+}
+#[test]
+fn only_formats_with_alpha_feed_it_to_blending() {
+    for format in [R8, RG8, RGB565, RGB8, texture::RGB, texture::RG16F] {
+        assert!(lacks_alpha(fourcc_for_gl(format)), "{format:#x}");
+    }
+    for format in [RGBA4, RGBA8, SRGB8_ALPHA8, texture::RGBA16F] {
+        assert!(!lacks_alpha(fourcc_for_gl(format)), "{format:#x}");
+    }
+    // The window surface comes with or without alpha.
+    let window = |code: &[u8; 4]| lacks_alpha(u32::from_le_bytes(*code));
+    assert!(window(b"XR24"));
+    assert!(!window(b"AR24"));
+}
 /// The format to sample plane `from` in when its texels are drawn into plane
 /// `to` and must keep their stored values.
 pub(super) fn copy_view(from: u32, to: u32) -> u32 {
@@ -655,6 +674,10 @@ impl Plane {
     }
     pub fn opaque(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"XR24" | b"XB24")
+    }
+    /// Blending has to read one as the alpha of this target.
+    pub fn lacks_alpha(&self) -> bool {
+        lacks_alpha(self.format)
     }
     pub fn bgra(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"AR24" | b"XR24")

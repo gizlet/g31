@@ -5255,7 +5255,7 @@ fn try_submit_offload(
     let attached = depth.is_some();
     let pre_layout = stream::Layout {
         multi: false,
-        opaque: dst.opaque(),
+        opaque: dst.lacks_alpha(),
         flip_y: false,
         attached,
         has_depth,
@@ -5531,7 +5531,7 @@ fn try_submit_offload(
     }
     let layout = stream::Layout {
         multi: false,
-        opaque: dst.opaque(),
+        opaque: dst.lacks_alpha(),
         flip_y: false,
         attached: attached && !elide_zs,
         has_depth: has_depth && !elide_zs,
@@ -6126,7 +6126,7 @@ fn try_submit_mrt_offload(
     let (has_depth, has_stencil) = c.frames.aspects();
     let layout = stream::Layout {
         multi: true,
-        opaque: dst.opaque(),
+        opaque: dst.lacks_alpha(),
         flip_y: false,
         attached: depth.is_some() && !elide_zs,
         has_depth: has_depth && !elide_zs,

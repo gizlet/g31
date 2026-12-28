@@ -546,6 +546,7 @@ use g31_linux::{
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub multi: bool,
+    /// The only color target has no alpha.
     pub opaque: bool,
     pub flip_y: bool,
     pub attached: bool,

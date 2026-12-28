@@ -92,7 +92,8 @@ impl Layout {
         if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
             return Err(Error::InvalidExtent);
         }
-        if !matches!(cpp, 1 | 2 | 4 | 8 | 16) {
+        // Only a sampled RGB32F image has twelve bytes.
+        if !matches!(cpp, 1 | 2 | 4 | 8 | 12 | 16) {
             return Err(Error::InvalidTarget);
         }
         let (block, pitch, rows, scale) = match self {
@@ -961,6 +962,14 @@ mod tests {
             let expected = [1 << 9 | 1 << 11 | srgb, 0xf012_2122, 1 | 3 << 3, memory];
             assert_eq!(blend, expected, "{format:?}");
         }
+    }
+
+    #[test]
+    fn texels_of_twelve_bytes_keep_the_row_alignment() {
+        let row = |pitch| Layout::Linear { pitch }.checked(10, 4, 12);
+        assert_eq!(row(128), Ok((2, 128, 512)));
+        assert_eq!(row(120), Err(Error::InvalidStride));
+        assert_eq!(row(64), Err(Error::InvalidStride));
     }
 
     #[test]
