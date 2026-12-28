@@ -18,6 +18,7 @@ enum Command {
         image: Arc<Level>,
     },
     Patch {
+        target: u32,
         i: i32,
         at: [u32; 2],
         size: [u32; 2],
@@ -29,12 +30,8 @@ enum Command {
 }
 
 impl Upload {
-    pub(super) fn define(i: i32, image: Arc<Level>) -> Self {
-        Self(Command::Define {
-            target: TARGET,
-            i,
-            image,
-        })
+    pub(super) fn define(target: u32, i: i32, image: Arc<Level>) -> Self {
+        Self(Command::Define { target, i, image })
     }
     pub(super) fn compressed(patch: blocks::Patch, data: Pixels) -> Self {
         Self(Command::Blocks(patch, data))
@@ -52,22 +49,9 @@ impl Upload {
         match &self.0 {
             Command::Blocks(patch, data) => patch.apply(c, &data.bytes),
             Command::Define { target, i, image } => {
-                let slot = c.textures.active(*target)?.clone();
+                let slot = c.textures.image_target(*target)?.clone();
                 if lock(&slot).immutable {
                     return Err(INVALID_OPERATION);
-                }
-                if (TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z).contains(target) {
-                    if *i != 0 {
-                        return Ok(());
-                    }
-                    let face = (*target - TEXTURE_CUBE_MAP_POSITIVE_X) as usize;
-                    let mut tex = lock(&slot);
-                    if tex.immutable {
-                        return Err(INVALID_OPERATION);
-                    }
-                    tex.cube_faces[face] = Some(image.clone());
-                    tex.cube_cache = None;
-                    return Ok(());
                 }
                 framebuffer::before_orphan(c, &slot, Some(*i))?;
                 let mut tex = lock(&slot);
@@ -106,6 +90,7 @@ impl Upload {
                 Ok(())
             }
             Command::Patch {
+                target,
                 i,
                 at,
                 size,
@@ -115,7 +100,8 @@ impl Upload {
             } => {
                 let ty = if *half_float { HALF_FLOAT } else { U8 };
                 let rows = Unpack::default().rows(*size, RGBA, ty)?;
-                patch(c, *i, *at, *size, rows, Input::Saved(&data.bytes, *signed))
+                let input = Input::Saved(&data.bytes, *signed);
+                patch(c, *target, *i, *at, *size, rows, input)
             }
         }
     }
@@ -154,12 +140,7 @@ pub(super) unsafe extern "C" fn image(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let slot = match target {
-            TARGET | TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z => {
-                c.textures.active(target)?
-            }
-            _ => return Err(INVALID_ENUM),
-        };
+        let slot = c.textures.image_target(target)?;
         if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
             return Err(INVALID_VALUE);
         }
@@ -215,6 +196,9 @@ pub(super) unsafe extern "C" fn image(
             return Err(INVALID_OPERATION);
         }
         let size = extent(w, h)?;
+        if is_face(target) && w != h {
+            return Err(INVALID_VALUE);
+        }
         let budget = lock(&c.objects).textures.budget.clone();
         let record = legacy::recording_upload(c);
         if !record && lock(slot).immutable {
@@ -227,7 +211,6 @@ pub(super) unsafe extern "C" fn image(
             .checked_mul(size[1] as usize)
             .and_then(|px| px.checked_mul(4));
         if !record
-            && target == TARGET
             && !is_depth
             && rgtc.is_none()
             && !is_half
@@ -448,13 +431,13 @@ pub(super) unsafe extern "C" fn sub(
         let recording = legacy::recording_upload(c);
         // A list looks its level up at replay, so it can only record texels
         // that convert to whatever format the level has by then.
-        let raw = lock(c.textures.active(target)?)
+        let raw = lock(c.textures.image_target(target)?)
             .at(level as usize)
             .map(|old| old.internal)
             .filter(|&internal| !recording && is_extended_format(internal));
         if let Some(internal) = raw {
             let rows = c.textures.unpack.raw_rows(size, internal, format, ty)?;
-            return patch(c, level, at, size, rows, Input::Client(src, false));
+            return patch(c, target, level, at, size, rows, Input::Client(src, false));
         }
         let signed = ty == 0x1400 && c.client == Client::Desktop;
         let rows = c
@@ -479,6 +462,7 @@ pub(super) unsafe extern "C" fn sub(
             return legacy::upload(
                 c,
                 Arc::new(Upload(Command::Patch {
+                    target,
                     i: level,
                     at,
                     size,
@@ -488,7 +472,7 @@ pub(super) unsafe extern "C" fn sub(
                 })),
             );
         }
-        patch(c, level, at, size, rows, Input::Client(src, signed))
+        patch(c, target, level, at, size, rows, Input::Client(src, signed))
     })
 }
 
@@ -509,7 +493,7 @@ fn depth_sub(
     src: *const c_void,
 ) -> Result<()> {
     let rows = c.textures.unpack.depth_rows(size, format, ty)?;
-    let slot = c.textures.active(target)?.clone();
+    let slot = c.textures.image_target(target)?.clone();
     {
         let tex = lock(&slot);
         let old = tex.at(level as usize).ok_or(INVALID_OPERATION)?;
@@ -644,13 +628,14 @@ fn depth_sub(
 
 fn patch(
     c: &mut Binding,
+    target: u32,
     level: i32,
     at: [u32; 2],
     size: [u32; 2],
     rows: Rows,
     input: Input<'_>,
 ) -> Result<()> {
-    let slot = c.textures.active(TARGET)?.clone();
+    let slot = c.textures.image_target(target)?.clone();
     framebuffer::before_update(c, &slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
     let mut tex = lock(&slot);

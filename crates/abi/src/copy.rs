@@ -20,7 +20,8 @@ impl Request {
     /// Check arguments before acquiring a default image. Source coordinates
     /// can be negative. Only the intersection with that image may be read.
     pub fn validate(&self) -> Result<(), u32> {
-        if self.target != 0x0de1 {
+        // GL_TEXTURE_2D or one face of the cube map.
+        if !matches!(self.target, 0x0de1 | 0x8515..=0x851a) {
             return Err(0x500);
         }
         if !(0..=14).contains(&self.level) || self.border != 0 {
@@ -61,7 +62,12 @@ mod tests {
         for level in [-1, 15, i32::MAX] {
             assert_eq!(Request { level, ..req }.validate(), Err(0x501));
         }
-        assert_eq!(Request { target: 0, ..req }.validate(), Err(0x500));
+        for target in 0x8515..=0x851a {
+            assert_eq!(Request { target, ..req }.validate(), Ok(()));
+        }
+        for target in [0, 0x8513, 0x8514, 0x851b] {
+            assert_eq!(Request { target, ..req }.validate(), Err(0x500));
+        }
         assert_eq!(Request { internal: 1, ..req }.validate(), Err(0x502));
     }
 }

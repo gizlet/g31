@@ -222,6 +222,7 @@ pub(in crate::gl::texture) fn update(
     };
     drop(data);
     Patch {
+        target: TARGET,
         i: 0,
         internal: old.internal,
         at,

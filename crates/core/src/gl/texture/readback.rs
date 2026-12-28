@@ -19,7 +19,7 @@ pub(super) unsafe extern "C" fn get_image(
         if c.client != Client::Desktop || c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let texture = c.textures.active(target)?;
+        let texture = c.textures.image_target(target)?;
         if !(0..=14).contains(&index) {
             return Err(INVALID_VALUE);
         }

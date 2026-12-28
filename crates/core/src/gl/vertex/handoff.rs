@@ -4608,8 +4608,18 @@ pub(in crate::gl) fn queue_before_dispatch(c: &mut Binding) -> Result<()> {
 
 /// Texture selection can materialize a mip chain during draw recording,
 /// before the next submission. Never wait while holding a texture lock.
-pub(in crate::gl) fn before_sample(c: &Binding, unit: i32) -> Result<()> {
-    if pending(c) && c.textures.needs_mip_sync(unit) {
+pub(in crate::gl) fn before_sample(
+    c: &Binding,
+    unit: i32,
+    kind: g31_compiler::graphics::SamplerKind,
+) -> Result<()> {
+    use g31_compiler::graphics::SamplerKind;
+    let reads_back = match kind {
+        SamplerKind::Tex2D | SamplerKind::Tex2DShadow => c.textures.needs_mip_sync(unit),
+        SamplerKind::Cube => c.textures.needs_cube_sync(unit),
+        SamplerKind::Tex2DArray | SamplerKind::Tex3D => false,
+    };
+    if reads_back && pending(c) {
         wait_mip_sync(c)?;
     }
     Ok(())

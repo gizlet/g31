@@ -296,6 +296,26 @@ pub(super) fn native_bpp(internal: u32) -> Option<usize> {
         _ => None,
     }
 }
+/// How the GPU samples the texels of a host level.
+fn host_format(internal: u32) -> g31_linux::TextureFormat {
+    use g31_linux::TextureFormat as F;
+    match internal {
+        R16F => F::R16Float,
+        RG16F => F::Rg16Float,
+        RGBA16F => F::Rgba16Float,
+        R32F => F::R32Float,
+        RG32F => F::Rg32Float,
+        RGB32F => F::Rgb32Float,
+        RGBA32F => F::Rgba32Float,
+        RGB10_A2 => F::Rgb10A2Unorm,
+        R11F_G11F_B10F => F::R11fG11fB10f,
+        R8_SNORM => F::R8Snorm,
+        RG8_SNORM => F::Rg8Snorm,
+        RGBA8_SNORM => F::Rgba8Snorm,
+        _ if is_depth_format(internal) => F::Z24X8,
+        _ => F::Rgba8,
+    }
+}
 pub(super) fn is_depth_format(internal: u32) -> bool {
     matches!(
         internal,
@@ -667,24 +687,36 @@ impl Sample {
     ) -> std::io::Result<blocks::gpu::View<SampledImage>> {
         if let Some(arr) = &self.array {
             let page = device.info().page_size;
-            let fmt = match arr.internal {
-                RGBA16F => g31_linux::TextureFormat::Rgba16Float,
-                RG16F => g31_linux::TextureFormat::Rg16Float,
-                _ => g31_linux::TextureFormat::Rgba8,
+            let block = arr.layers[0].block();
+            let fmt = match block {
+                Some(spec) => {
+                    let caps = device.info().block_support(spec.format, spec.srgb);
+                    blocks::gpu::select(spec, self.sampler, caps)?
+                }
+                None => host_format(arr.internal),
             };
-            let srgb = matches!(arr.internal, SRGB8 | SRGB8_ALPHA8);
+            let srgb = arr.layers[0].srgb();
             return lock(&arr.gpu).resolve(
                 (device.id(), Some(fmt), false),
                 page,
                 self.sampler,
                 self.params,
                 || {
+                    let mut decoded = Vec::new();
+                    if let Some(spec) = block
+                        && fmt != g31_linux::TextureFormat::Block(spec.format)
+                    {
+                        for layer in &arr.layers {
+                            decoded.push(blocks::gpu::decode(spec, fmt, layer)?);
+                        }
+                    }
                     let mut slices = Vec::with_capacity(arr.layers.len());
-                    for layer in &arr.layers {
-                        let Source::Owned(p) = &layer.source else {
-                            return Err(std::io::ErrorKind::Unsupported.into());
-                        };
-                        slices.push(p.bytes.as_slice());
+                    for (i, layer) in arr.layers.iter().enumerate() {
+                        slices.push(match (&layer.source, decoded.get(i)) {
+                            (_, Some(bytes)) => bytes.as_slice(),
+                            (Source::Owned(p) | Source::Blocks(p), None) => p.bytes.as_slice(),
+                            _ => return Err(std::io::ErrorKind::Unsupported.into()),
+                        });
                     }
                     let upload = if arr.volume {
                         Device::upload_volume_with_format
@@ -798,27 +830,13 @@ impl Sample {
                     };
                     *dst = &data.bytes;
                 }
-                if let Some(gpu_fmt) = match level.internal {
-                    R16F => Some(g31_linux::TextureFormat::R16Float),
-                    RG16F => Some(g31_linux::TextureFormat::Rg16Float),
-                    RGBA16F => Some(g31_linux::TextureFormat::Rgba16Float),
-                    R32F => Some(g31_linux::TextureFormat::R32Float),
-                    RG32F => Some(g31_linux::TextureFormat::Rg32Float),
-                    RGB32F => Some(g31_linux::TextureFormat::Rgb32Float),
-                    RGBA32F => Some(g31_linux::TextureFormat::Rgba32Float),
-                    RGB10_A2 => Some(g31_linux::TextureFormat::Rgb10A2Unorm),
-                    R11F_G11F_B10F => Some(g31_linux::TextureFormat::R11fG11fB10f),
-                    R8_SNORM => Some(g31_linux::TextureFormat::R8Snorm),
-                    RG8_SNORM => Some(g31_linux::TextureFormat::Rg8Snorm),
-                    RGBA8_SNORM => Some(g31_linux::TextureFormat::Rgba8Snorm),
-                    _ => None,
-                } {
+                if native_bpp(level.internal).is_some() {
                     return device.upload_levels_with_format(
                         level.size,
                         &src[..levels.len()],
                         self.sampler,
                         self.params,
-                        gpu_fmt,
+                        host_format(level.internal),
                         false,
                     );
                 }
@@ -1043,12 +1061,33 @@ pub(super) struct Texture {
     level: Option<Arc<Level>>,
     higher: [Option<Arc<Level>>; 14],
     chain: Option<Arc<Mips>>,
-    cube_faces: [Option<Arc<Level>>; 6],
+    /// Set on a cube map. It has no levels of its own.
+    faces: Option<Faces>,
+    /// Set on a face of a cube map: the target that selects it.
+    face: Option<u32>,
     cube_cache: Option<Arc<ArrayLayers>>,
     array_layers: Option<Arc<ArrayLayers>>,
     immutable: bool,
     sub_updates: u32,
     cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, bool, Sample)>,
+}
+/// The images of a cube map in the order of their targets. Each is a 2D texture
+/// that no texture name refers to, so everything that works on a level of a 2D
+/// texture works on a face as well.
+type Faces = Arc<[Slot; 6]>;
+
+fn cube_faces(name: u32) -> Faces {
+    Arc::new(std::array::from_fn(|i| {
+        Arc::new(Mutex::new(Texture {
+            name,
+            target: TARGET,
+            face: Some(TEXTURE_CUBE_MAP_POSITIVE_X + i as u32),
+            ..Default::default()
+        }))
+    }))
+}
+fn is_face(target: u32) -> bool {
+    (TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z).contains(&target)
 }
 fn mip_extent(base: [u32; 2], index: usize) -> [u32; 2] {
     base.map(|n| (n >> index).max(1))
@@ -1088,7 +1127,9 @@ impl Texture {
     }
 
     fn immutable_levels(&self) -> usize {
-        if self.immutable {
+        if let Some(faces) = &self.faces {
+            lock(&faces[0]).immutable_levels()
+        } else if self.immutable {
             1 + self.higher.iter().take_while(|l| l.is_some()).count()
         } else {
             0
@@ -1315,34 +1356,60 @@ impl Texture {
         Ok(Some(sample))
     }
 
+    /// The first level of a cube map face in host memory. A rendered face is
+    /// read back after each pass. `chain` keeps the copy, because every write
+    /// to a level drops that.
+    fn host_face(&mut self) -> Result<Option<Arc<Level>>> {
+        let Some(level) = self.level.clone() else {
+            return Ok(None);
+        };
+        if word_type(level.internal).is_some() {
+            return Err(INVALID_OPERATION);
+        }
+        if matches!(level.source, Source::Owned(_) | Source::Blocks(_)) {
+            return Ok(Some(level));
+        }
+        if let Some(copy) = &self.chain {
+            return Ok(Some(copy.levels[0].clone()));
+        }
+        let copy = self.materialize(&level)?;
+        self.chain = Some(Arc::new(Mips {
+            first: 0,
+            levels: vec![copy.clone()],
+            gpu: Mutex::default(),
+        }));
+        Ok(Some(copy))
+    }
+
     fn snapshot_cube(
         &mut self,
+        faces: &[Slot; 6],
         override_state: Option<sampler::Sampling>,
     ) -> Result<Option<Sample>> {
         let sampling = override_state.unwrap_or(self.params.sampling);
-        let Some(first) = self.cube_faces[0].as_ref() else {
-            return Ok(None);
-        };
-        if first.size.contains(&0) || first.size[0] != first.size[1] {
-            return Ok(None);
-        }
-        for face in &self.cube_faces[1..] {
-            let Some(f) = face.as_ref() else {
+        let mut layers: Vec<Arc<Level>> = Vec::with_capacity(6);
+        for face in faces {
+            let Some(level) = lock(face).host_face()? else {
                 return Ok(None);
             };
-            if f.size != first.size || f.internal != first.internal {
+            let fits = match layers.first() {
+                Some(first) => level.size == first.size && level.internal == first.internal,
+                None => level.size[0] == level.size[1] && level.size[0] != 0,
+            };
+            if !fits {
                 return Ok(None);
             }
+            layers.push(level);
         }
-        if self.cube_cache.is_none() {
-            let mut layers = Vec::with_capacity(6);
-            for face in &self.cube_faces {
-                layers.push(face.clone().unwrap());
-            }
+        let current = self
+            .cube_cache
+            .as_ref()
+            .is_some_and(|c| c.layers.iter().zip(&layers).all(|(a, b)| Arc::ptr_eq(a, b)));
+        if !current {
             self.cube_cache = Some(Arc::new(ArrayLayers {
                 volume: false,
-                size: first.size,
-                internal: first.internal,
+                size: layers[0].size,
+                internal: layers[0].internal,
                 layers,
                 gpu: Mutex::default(),
             }));
@@ -1403,6 +1470,23 @@ impl Texture {
 pub(super) type Slot = Arc<Mutex<Texture>>;
 pub(super) fn name(slot: &Slot) -> u32 {
     lock(slot).name
+}
+/// The target that selects this face of a cube map.
+pub(super) fn face(slot: &Slot) -> Option<u32> {
+    lock(slot).face
+}
+/// The image that an attachment call names by a texture and an image target.
+pub(super) fn attached_image(slot: Slot, target: u32) -> Result<Slot> {
+    let texture = lock(&slot);
+    let image = match &texture.faces {
+        Some(faces) if is_face(target) => {
+            faces[(target - TEXTURE_CUBE_MAP_POSITIVE_X) as usize].clone()
+        }
+        None if target == TARGET && matches!(texture.target, 0 | TARGET) => slot.clone(),
+        _ => return Err(INVALID_OPERATION),
+    };
+    drop(texture);
+    Ok(image)
 }
 pub(super) fn attachment_level(slot: &Slot, level: i32, client: Client) -> Result<()> {
     if !(0..=14).contains(&level) {
@@ -2558,11 +2642,13 @@ pub(super) struct Units {
     black: std::sync::OnceLock<Arc<Level>>,
     default_texture: Slot,
     default_cube: Slot,
+    default_faces: Faces,
     default_array: Slot,
     default_volume: Slot,
     volumes: [Option<Slot>; UNITS],
     textures: [Option<Slot>; UNITS],
     cubes: [Option<Slot>; UNITS],
+    cube_faces: [Option<Faces>; UNITS],
     arrays: [Option<Slot>; UNITS],
     buffers: [Option<Slot>; UNITS],
     default_buffer: std::sync::OnceLock<Slot>,
@@ -2578,6 +2664,9 @@ impl Units {
     fn cube_unit(&self, i: usize) -> &Slot {
         self.cubes[i].as_ref().unwrap_or(&self.default_cube)
     }
+    fn faces(&self, i: usize) -> &Faces {
+        self.cube_faces[i].as_ref().unwrap_or(&self.default_faces)
+    }
     fn array_unit(&self, i: usize) -> &Slot {
         self.arrays[i].as_ref().unwrap_or(&self.default_array)
     }
@@ -2585,21 +2674,39 @@ impl Units {
         self.volumes[i].as_ref().unwrap_or(&self.default_volume)
     }
     fn sampling_target(&self, target: u32) -> Result<&Slot> {
-        if target == TEXTURE_3D {
-            Ok(self.volume_unit(self.active))
-        } else {
+        match target {
+            TEXTURE_3D => Ok(self.volume_unit(self.active)),
+            _ if is_face(target) => Err(INVALID_ENUM),
+            _ => self.active(target),
+        }
+    }
+    /// The texture whose levels an image target selects.
+    fn image_target(&self, target: u32) -> Result<&Slot> {
+        if target == TARGET || is_face(target) {
             self.active(target)
+        } else {
+            Err(INVALID_ENUM)
         }
     }
     pub(in crate::gl) fn active(&self, target: u32) -> Result<&Slot> {
         match target {
             TARGET => Ok(self.unit(self.active)),
-            TEXTURE_CUBE_MAP | TEXTURE_CUBE_MAP_POSITIVE_X..=TEXTURE_CUBE_MAP_NEGATIVE_Z => {
-                Ok(self.cube_unit(self.active))
+            TEXTURE_CUBE_MAP => Ok(self.cube_unit(self.active)),
+            _ if is_face(target) => {
+                Ok(&self.faces(self.active)[(target - TEXTURE_CUBE_MAP_POSITIVE_X) as usize])
             }
             TEXTURE_2D_ARRAY => Ok(self.array_unit(self.active)),
             _ => Err(INVALID_ENUM),
         }
+    }
+    /// True only when capturing the cube map at `index` will read back a face
+    /// that was rendered to.
+    pub(super) fn needs_cube_sync(&self, index: i32) -> bool {
+        (0..UNITS as i32).contains(&index)
+            && self.faces(index as usize).iter().any(|face| {
+                let t = lock(face);
+                t.chain.is_none() && t.at(0).is_some_and(|l| l.source.buffer().is_some())
+            })
     }
     /// True only when capturing `index` will read back a GPU-rendered level on
     /// the CPU to assemble a mipmap chain. Single-level sampling defers sync to
@@ -2886,7 +2993,7 @@ impl Units {
                 };
                 let mut texture = lock(slot);
                 let snap = if kind == SamplerKind::Cube {
-                    texture.snapshot_cube(state)?
+                    texture.snapshot_cube(self.faces(index as usize), state)?
                 } else {
                     texture.snapshot_array(state)?
                 };
@@ -2958,8 +3065,11 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
             let key = unsafe { ptr.add(i).read() };
             if let Some(Some(tex)) = objects.textures.names.remove(&key) {
                 deleted_any = true;
-                c.frames.forget_texture(&tex);
-                c.textures.forget_image(&tex);
+                let faces = lock(&tex).faces.clone();
+                for slot in std::iter::once(&tex).chain(faces.iter().flat_map(|f| f.iter())) {
+                    c.frames.forget_texture(slot);
+                    c.textures.forget_image(slot);
+                }
                 for slot in &mut c.textures.buffers {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
@@ -2977,6 +3087,7 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                 for (unit, slot) in c.textures.cubes.iter_mut().enumerate() {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
+                        c.textures.cube_faces[unit] = None;
                         c.textures.cube_ids[unit] = 0;
                     }
                 }
@@ -3128,6 +3239,10 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
         return Ok(());
     }
     if target == TEXTURE_CUBE_MAP {
+        c.textures.cube_faces[c.textures.active] = tex.as_ref().map(|tex| {
+            let mut tex = lock(tex);
+            tex.faces.get_or_insert_with(|| cube_faces(id)).clone()
+        });
         c.textures.cubes[c.textures.active] = tex;
         c.textures.cube_ids[c.textures.active] = id;
         return Ok(());
@@ -3251,9 +3366,16 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
+        if !matches!(target, TARGET | TEXTURE_CUBE_MAP) {
+            return Err(INVALID_ENUM);
+        }
         let slot = c.textures.active(target)?.clone();
-        if c.textures.ids[c.textures.active] == 0 || lock(&slot).immutable {
-            return Err(INVALID_OPERATION);
+        {
+            // The default texture has no name.
+            let tex = lock(&slot);
+            if tex.name == 0 || tex.immutable {
+                return Err(INVALID_OPERATION);
+            }
         }
         let compressed = blocks::supported(c.client, format);
         if compressed.is_none()
@@ -3262,6 +3384,9 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
                 format,
                 R8 | RG8
                     | RGB8
+                    | RGB565
+                    | RGBA4
+                    | RGB5_A1
                     | RGBA8
                     | SRGB8
                     | SRGB8_ALPHA8
@@ -3294,29 +3419,45 @@ extern "C" fn storage(target: u32, levels: i32, format: u32, w: i32, h: i32) {
         if levels as usize > levels_for(size) {
             return Err(INVALID_OPERATION);
         }
-        super::framebuffer::before_orphan(c, &slot, None)?;
-        let budget = lock(&c.objects).textures.budget.clone();
-        let mut tex = lock(&slot);
-        if tex.immutable {
-            return Err(INVALID_OPERATION);
-        }
-        // Commit the immutable store only after every allocation succeeded.
-        let mut next = Texture {
-            name: tex.name,
-            params: tex.params,
-            immutable: true,
-            ..Default::default()
+        let images = if target == TEXTURE_CUBE_MAP {
+            if w != h {
+                return Err(INVALID_VALUE);
+            }
+            c.textures.faces(c.textures.active).to_vec()
+        } else {
+            vec![slot.clone()]
         };
-        for i in 0..levels {
-            let shape = mip_extent(size, i as usize);
-            let source = if let Some(spec) = compressed {
-                Source::Blocks(Pixels::allocate(&budget, spec.bytes(shape)?)?)
-            } else {
-                Source::Owned(blank(&budget, shape, format)?)
+        let budget = lock(&c.objects).textures.budget.clone();
+        // Commit the immutable store only after every allocation succeeded.
+        let mut stores = Vec::with_capacity(images.len());
+        for image in &images {
+            super::framebuffer::before_orphan(c, image, None)?;
+            let mut next = Texture {
+                immutable: true,
+                ..Default::default()
             };
-            *next.at_mut(i)? = Some(Arc::new(Level::new(shape, format, source)));
+            for i in 0..levels {
+                let shape = mip_extent(size, i as usize);
+                let source = if let Some(spec) = compressed {
+                    Source::Blocks(Pixels::allocate(&budget, spec.bytes(shape)?)?)
+                } else {
+                    Source::Owned(blank(&budget, shape, format)?)
+                };
+                *next.at_mut(i)? = Some(Arc::new(Level::new(shape, format, source)));
+            }
+            stores.push(next);
         }
-        *tex = next;
+        for (image, next) in images.iter().zip(stores) {
+            let mut tex = lock(image);
+            *tex = Texture {
+                name: tex.name,
+                target: tex.target,
+                face: tex.face,
+                params: tex.params,
+                ..next
+            };
+        }
+        lock(&slot).immutable = true;
         super::framebuffer::invalidate_completeness();
         Ok(())
     })
@@ -4026,168 +4167,178 @@ extern "C" fn generate_mipmap(target: u32) {
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
+        if target == TEXTURE_CUBE_MAP {
+            let faces = c.textures.faces(c.textures.active).clone();
+            return faces.iter().try_for_each(|face| fill_mipmaps(c, face));
+        }
+        if is_face(target) {
+            return Err(INVALID_ENUM);
+        }
         let texture = c.textures.active(target)?.clone();
-        let (first, max, base, immutable, existing_budget) = {
-            let tex = lock(&texture);
-            let (first, last) = tex.window();
-            let base = tex.at(first).ok_or(INVALID_OPERATION)?.clone();
-            if word_type(base.internal).is_some()
-                || (base.block().is_some() && c.client == Client::Es)
-                || (is_extended_format(base.internal) && half_float_bpp(base.internal).is_none())
-            {
-                return Err(INVALID_OPERATION);
-            }
-            let max = levels_for(base.size)
-                .saturating_sub(1)
-                .min(last.saturating_sub(first));
-            if max == 0 {
-                return Ok(());
-            }
-            (first, max, base, tex.immutable, tex.plane_budget.clone())
-        };
-        let gpu_eligible = gpu_mip_tex_format(base.internal).is_some()
-            && base.size[0].is_power_of_two()
-            && base.size[1].is_power_of_two()
-            && matches!(
-                &base.source,
-                Source::Rendered(p) if p.samples == 0 && !p.bgra() && !p.buffer.is_afbc()
-            )
-            && c.frames.device.is_some()
-            && existing_budget.is_some();
-        let stolen = if gpu_eligible {
-            super::framebuffer::flush_for_async_mipmap(c, &texture)?;
-            let Source::Rendered(plane) = &base.source else {
-                unreachable!()
-            };
-            let device = c.frames.device.as_ref().unwrap().clone();
-            if let Some(s) = super::vertex::handoff::steal_mip_writer(c, &device, plane) {
-                Some(s)
-            } else {
-                super::vertex::handoff::join_writers(
-                    c,
-                    Some(plane.buffer.mapping().reservation),
-                    false,
-                )?;
-                None
-            }
-        } else {
-            super::framebuffer::before_generate_mipmap(c, &texture, first as i32)?;
-            None
-        };
-        // Fast GPU downsample path when the base level was just rendered on the GPU
-        // (avoids a full GPU -> CPU -> GPU round-trip and reuses a single mip-pyramid BO).
-        let gpu_generated = if gpu_eligible
-            && let Source::Rendered(plane) = &base.source
-            && let Some(device) = c.frames.device.clone()
-            && let Some(budget) = existing_budget.as_ref()
+        fill_mipmaps(c, &texture)
+    })
+}
+fn fill_mipmaps(c: &mut Binding, texture: &Slot) -> Result<()> {
+    let (first, max, base, immutable, existing_budget) = {
+        let tex = lock(texture);
+        let (first, last) = tex.window();
+        let base = tex.at(first).ok_or(INVALID_OPERATION)?.clone();
+        if word_type(base.internal).is_some()
+            || (base.block().is_some() && c.client == Client::Es)
+            || (is_extended_format(base.internal) && half_float_bpp(base.internal).is_none())
         {
-            let count = if immutable {
-                let tex = lock(&texture);
-                tex.higher
-                    .iter()
-                    .skip(first)
-                    .take(max)
-                    .take_while(|s| s.is_some())
-                    .count()
-            } else {
-                max
-            };
-            if count > 0 {
-                generate_mips_gpu(
-                    c,
-                    &device,
-                    plane,
-                    base.size,
-                    base.internal,
-                    count,
-                    budget,
-                    stolen,
-                )
-                .ok()
-            } else {
-                if let Some((w, _)) = stolen {
-                    w.complete();
-                }
-                Some((None, Vec::new()))
-            }
+            return Err(INVALID_OPERATION);
+        }
+        let max = levels_for(base.size)
+            .saturating_sub(1)
+            .min(last.saturating_sub(first));
+        if max == 0 {
+            return Ok(());
+        }
+        (first, max, base, tex.immutable, tex.plane_budget.clone())
+    };
+    let gpu_eligible = gpu_mip_tex_format(base.internal).is_some()
+        && base.size[0].is_power_of_two()
+        && base.size[1].is_power_of_two()
+        && matches!(
+            &base.source,
+            Source::Rendered(p) if p.samples == 0 && !p.bgra() && !p.buffer.is_afbc()
+        )
+        && c.frames.device.is_some()
+        && existing_budget.is_some();
+    let stolen = if gpu_eligible {
+        super::framebuffer::flush_for_async_mipmap(c, texture)?;
+        let Source::Rendered(plane) = &base.source else {
+            unreachable!()
+        };
+        let device = c.frames.device.as_ref().unwrap().clone();
+        if let Some(s) = super::vertex::handoff::steal_mip_writer(c, &device, plane) {
+            Some(s)
+        } else {
+            super::vertex::handoff::join_writers(
+                c,
+                Some(plane.buffer.mapping().reservation),
+                false,
+            )?;
+            None
+        }
+    } else {
+        super::framebuffer::before_generate_mipmap(c, texture, first as i32)?;
+        None
+    };
+    // Fast GPU downsample path when the base level was just rendered on the GPU
+    // (avoids a full GPU -> CPU -> GPU round-trip and reuses a single mip-pyramid BO).
+    let gpu_generated = if gpu_eligible
+        && let Source::Rendered(plane) = &base.source
+        && let Some(device) = c.frames.device.clone()
+        && let Some(budget) = existing_budget.as_ref()
+    {
+        let count = if immutable {
+            let tex = lock(texture);
+            tex.higher
+                .iter()
+                .skip(first)
+                .take(max)
+                .take_while(|s| s.is_some())
+                .count()
+        } else {
+            max
+        };
+        if count > 0 {
+            generate_mips_gpu(
+                c,
+                &device,
+                plane,
+                base.size,
+                base.internal,
+                count,
+                budget,
+                stolen,
+            )
+            .ok()
         } else {
             if let Some((w, _)) = stolen {
                 w.complete();
             }
-            None
+            Some((None, Vec::new()))
+        }
+    } else {
+        if let Some((w, _)) = stolen {
+            w.complete();
+        }
+        None
+    };
+    let mut tex = lock(texture);
+    if let Some((replaced_base, generated)) = gpu_generated {
+        let layout_unchanged = replaced_base.is_none()
+            && tex
+                .higher
+                .iter()
+                .skip(first)
+                .take(generated.len())
+                .zip(&generated)
+                .all(|(slot, p)| {
+                    slot.as_ref().is_some_and(|lvl| {
+                        lvl.size == p.size
+                            && lvl.internal == base.internal
+                            && matches!(
+                                &lvl.source,
+                                Source::Rendered(ep)
+                                    if ep.buffer.mapping().reservation
+                                        == p.buffer.mapping().reservation
+                                        && ep.offset == p.offset
+                                        && ep.stride == p.stride
+                            )
+                    })
+                });
+        if !layout_unchanged {
+            if let Some(new_base) = replaced_base {
+                let new_lvl = Arc::new(Level::new(
+                    base.size,
+                    base.internal,
+                    Source::Rendered(new_base),
+                ));
+                if first == 0 {
+                    tex.level = Some(new_lvl);
+                } else if let Some(slot) = tex.higher.get_mut(first - 1) {
+                    *slot = Some(new_lvl);
+                }
+            }
+            let mut levels = tex.higher.clone();
+            for (slot, p) in levels.iter_mut().skip(first).zip(generated) {
+                *slot = Some(Arc::new(Level::new(
+                    p.size,
+                    base.internal,
+                    Source::Rendered(p),
+                )));
+            }
+            tex.higher = levels;
+            tex.chain = None;
+            tex.cached_sample = None;
+            bump_slot_mutation(Arc::as_ptr(texture) as usize);
+            super::framebuffer::invalidate_completeness();
+        }
+        return Ok(());
+    }
+    let mut levels = tex.higher.clone();
+    let mut previous = tex.materialize(&base)?;
+    for slot in levels.iter_mut().skip(first).take(max) {
+        if tex.immutable && slot.is_none() {
+            break;
+        }
+        previous = if previous.block().is_some() {
+            blocks::rgtc::mip(&previous)?
+        } else {
+            shrink(&previous)?
         };
-        let mut tex = lock(&texture);
-        if let Some((replaced_base, generated)) = gpu_generated {
-            let layout_unchanged = replaced_base.is_none()
-                && tex
-                    .higher
-                    .iter()
-                    .skip(first)
-                    .take(generated.len())
-                    .zip(&generated)
-                    .all(|(slot, p)| {
-                        slot.as_ref().is_some_and(|lvl| {
-                            lvl.size == p.size
-                                && lvl.internal == base.internal
-                                && matches!(
-                                    &lvl.source,
-                                    Source::Rendered(ep)
-                                        if ep.buffer.mapping().reservation
-                                            == p.buffer.mapping().reservation
-                                            && ep.offset == p.offset
-                                            && ep.stride == p.stride
-                                )
-                        })
-                    });
-            if !layout_unchanged {
-                if let Some(new_base) = replaced_base {
-                    let new_lvl = Arc::new(Level::new(
-                        base.size,
-                        base.internal,
-                        Source::Rendered(new_base),
-                    ));
-                    if first == 0 {
-                        tex.level = Some(new_lvl);
-                    } else if let Some(slot) = tex.higher.get_mut(first - 1) {
-                        *slot = Some(new_lvl);
-                    }
-                }
-                let mut levels = tex.higher.clone();
-                for (slot, p) in levels.iter_mut().skip(first).zip(generated) {
-                    *slot = Some(Arc::new(Level::new(
-                        p.size,
-                        base.internal,
-                        Source::Rendered(p),
-                    )));
-                }
-                tex.higher = levels;
-                tex.chain = None;
-                tex.cached_sample = None;
-                bump_slot_mutation(Arc::as_ptr(&texture) as usize);
-                super::framebuffer::invalidate_completeness();
-            }
-            return Ok(());
-        }
-        let mut levels = tex.higher.clone();
-        let mut previous = tex.materialize(&base)?;
-        for slot in levels.iter_mut().skip(first).take(max) {
-            if tex.immutable && slot.is_none() {
-                break;
-            }
-            previous = if previous.block().is_some() {
-                blocks::rgtc::mip(&previous)?
-            } else {
-                shrink(&previous)?
-            };
-            *slot = Some(previous.clone());
-        }
-        tex.higher = levels;
-        tex.chain = None;
-        tex.cached_sample = None;
-        bump_slot_mutation(Arc::as_ptr(&texture) as usize);
-        super::framebuffer::invalidate_completeness();
-        Ok(())
-    })
+        *slot = Some(previous.clone());
+    }
+    tex.higher = levels;
+    tex.chain = None;
+    tex.cached_sample = None;
+    bump_slot_mutation(Arc::as_ptr(texture) as usize);
+    super::framebuffer::invalidate_completeness();
+    Ok(())
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
@@ -4219,6 +4370,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
 #[cfg(test)]
 mod tests {
     mod application;
+    mod cube;
     mod mip_budget;
     mod samplers;
     mod uploads;

@@ -88,12 +88,15 @@ pub(in crate::gl) struct Plan {
 impl Plan {
     pub fn new(c: &Binding, req: Request, read: Read) -> Result<Self> {
         req.validate()?;
-        let slot = c.textures.active(req.target)?.clone();
+        let slot = c.textures.image_target(req.target)?.clone();
         let (immutable, previous) = {
             let tex = lock(&slot);
             (tex.immutable, tex.at(req.level as usize).cloned())
         };
         let extent = [req.rect[2] as u32, req.rect[3] as u32];
+        if is_face(req.target) && !req.sub && extent[0] != extent[1] {
+            return Err(INVALID_VALUE);
+        }
         let (size, internal) = if req.sub {
             let old = previous.as_ref().ok_or(INVALID_OPERATION)?;
             // Legacy luminance and alpha do not use the contiguous

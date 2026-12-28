@@ -553,7 +553,11 @@ impl Execution {
                     while pending != 0 {
                         let unit = pending.trailing_zeros();
                         pending &= pending - 1;
-                        if let Err(e) = super::vertex::handoff::before_sample(c, unit as i32) {
+                        if let Err(e) = super::vertex::handoff::before_sample(
+                            c,
+                            unit as i32,
+                            g31_compiler::graphics::SamplerKind::Tex2D,
+                        ) {
                             super::vertex::lose(c);
                             self.error.get_or_insert(e);
                             return;

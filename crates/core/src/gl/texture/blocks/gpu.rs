@@ -48,6 +48,30 @@ pub(in crate::gl::texture) fn select(
     }
 }
 
+/// The texels of one image in the format that `select` chose instead.
+pub(in crate::gl::texture) fn decode(
+    spec: Spec,
+    format: TextureFormat,
+    image: &Level,
+) -> io::Result<Vec<u8>> {
+    let Source::Blocks(blocks) = &image.source else {
+        return Err(INVALID.into());
+    };
+    let mut texels = vec![0; format.level_bytes(image.size).map_err(|_| INVALID)?];
+    let actual = g31_blocks::decode(
+        spec.format,
+        spec.srgb,
+        image.size,
+        &blocks.bytes,
+        &mut texels,
+    )
+    .map_err(|_| INVALID)?;
+    if actual != format {
+        return Err(INVALID.into());
+    }
+    Ok(texels)
+}
+
 pub(in crate::gl::texture) fn upload<T>(
     levels: &[Arc<Level>],
     format: TextureFormat,

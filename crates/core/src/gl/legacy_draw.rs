@@ -201,7 +201,11 @@ pub(super) fn submit(
     let reference = alpha.map(|_| c.legacy.alpha.reference);
     let sample = stage
         .map(|unit| {
-            super::vertex::handoff::before_sample(c, unit as i32)?;
+            super::vertex::handoff::before_sample(
+                c,
+                unit as i32,
+                g31_compiler::graphics::SamplerKind::Tex2D,
+            )?;
             c.textures.selected(unit as i32)
         })
         .transpose()?

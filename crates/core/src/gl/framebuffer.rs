@@ -2041,10 +2041,8 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
             // Detaching ignores both the texture target and level.
             None
         } else {
-            if kind != TEXTURE_2D {
-                return Err(INVALID_OPERATION);
-            }
             let tex = lock(&c.objects).textures.lookup(id)?;
+            let tex = texture::attached_image(tex, kind)?;
             texture::attachment_level(&tex, level, c.client)?;
             Some(Attachment::Texture(tex, level))
         };

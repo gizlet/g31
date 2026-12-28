@@ -380,3 +380,47 @@ fn errors_preserve_outputs_and_do_not_invent_default_surface_state() {
         assert_eq!((gl.error)(), INVALID_VALUE);
     }
 }
+
+#[test]
+fn a_cube_map_face_is_a_color_attachment() {
+    const CUBE: u32 = 0x8513;
+    const POSITIVE_X: u32 = 0x8515;
+    for client in [ES, CORE, LEGACY] {
+        let gl = Gl::open(client, None);
+        let [fb] = names::<true, 1>();
+        bind(FBO, fb);
+        let mut textures = [0; 2];
+        // SAFETY: two writable names.
+        unsafe { (gl.gen_texture)(2, textures.as_mut_ptr()) };
+        let [cube, flat] = textures;
+        (gl.bind_texture)(TEXTURE_2D, flat);
+        (gl.bind_texture)(CUBE, cube);
+        for face in POSITIVE_X..POSITIVE_X + 6 {
+            // SAFETY: no PBO is bound. Null requests unspecified texels.
+            unsafe {
+                (gl.image)(face, 0, RGBA8 as i32, 4, 4, 0, RGBA, 0x1401, null());
+            }
+            attach_texture(FBO, COLOR0, face, cube, 0);
+            assert_eq!((gl.error)(), 0);
+            assert_eq!(check(FBO), COMPLETE);
+            assert_eq!(gl.fb(FBO, COLOR0, OBJECT_TYPE), Ok(TEXTURE));
+            assert_eq!(gl.fb(FBO, COLOR0, OBJECT_NAME), Ok(cube));
+            assert_eq!(gl.fb(FBO, COLOR0, CUBE_FACE), Ok(face));
+        }
+        // The target has to fit the texture.
+        attach_texture(FBO, COLOR0, TEXTURE_2D, cube, 0);
+        assert_eq!((gl.error)(), INVALID_OPERATION);
+        attach_texture(FBO, COLOR0, POSITIVE_X, flat, 0);
+        assert_eq!((gl.error)(), INVALID_OPERATION);
+        assert_eq!(gl.fb(FBO, COLOR0, OBJECT_NAME), Ok(cube));
+        // Deleting the cube map detaches its faces.
+        // SAFETY: the PFN has the signature of glDeleteTextures. One readable name.
+        unsafe {
+            let delete = ((*table()).get_proc)(c"glDeleteTextures".as_ptr());
+            std::mem::transmute::<*const c_void, unsafe extern "C" fn(i32, *const u32)>(delete)(
+                1, &cube,
+            );
+        }
+        assert_eq!(gl.fb(FBO, COLOR0, OBJECT_TYPE), Ok(0));
+    }
+}

@@ -155,12 +155,15 @@ pub(super) unsafe extern "C" fn image(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let slot = c.textures.active(target)?;
+        let slot = c.textures.image_target(target)?;
         let spec = supported(c.client, internal).ok_or(INVALID_ENUM)?;
         if !(0..=14).contains(&i) || border != 0 || w > 16384 >> i || h > 16384 >> i {
             return Err(INVALID_VALUE);
         }
         let size = extent(w, h)?;
+        if is_face(target) && w != h {
+            return Err(INVALID_VALUE);
+        }
         let len = bytes(spec, size, n)?;
         let recording = legacy::recording_upload(c);
         if !recording && lock(slot).immutable {
@@ -179,7 +182,7 @@ pub(super) unsafe extern "C" fn image(
             Ok(())
         })?;
         let level = Arc::new(Level::new(size, internal, Source::Blocks(store)));
-        let upload = Upload::define(i, level);
+        let upload = Upload::define(target, i, level);
         if recording {
             legacy::upload(c, Arc::new(upload))
         } else {
@@ -190,6 +193,7 @@ pub(super) unsafe extern "C" fn image(
 
 #[derive(Clone, Copy)]
 pub(super) struct Patch {
+    target: u32,
     i: i32,
     internal: u32,
     at: [u32; 2],
@@ -214,7 +218,7 @@ impl Patch {
         Ok(())
     }
     pub fn apply(self, c: &mut Binding, data: &[u8]) -> Result<()> {
-        let slot = c.textures.active(TARGET)?.clone();
+        let slot = c.textures.image_target(self.target)?.clone();
         let spec = supported(c.client, self.internal).ok_or(INVALID_ENUM)?;
         framebuffer::before_update(c, &slot, self.i)?;
         let mut tex = lock(&slot);
@@ -281,13 +285,14 @@ pub(super) unsafe extern "C" fn sub(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let slot = c.textures.active(target)?;
+        let slot = c.textures.image_target(target)?;
         if !(0..=14).contains(&i) || x < 0 || y < 0 {
             return Err(INVALID_VALUE);
         }
         let fmt = supported(c.client, internal).ok_or(INVALID_ENUM)?;
         let size = extent(w, h)?;
         let patch = Patch {
+            target,
             i,
             at: [x as u32, y as u32],
             size,
@@ -327,7 +332,7 @@ pub(super) unsafe extern "C" fn readback(target: u32, index: i32, dst: *mut c_vo
         if c.client != Client::Desktop || c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let slot = c.textures.active(target)?;
+        let slot = c.textures.image_target(target)?;
         if !(0..=14).contains(&index) {
             return Err(INVALID_VALUE);
         }
