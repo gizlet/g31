@@ -13,6 +13,7 @@ mod parameter;
 pub(super) mod readback;
 mod sampler;
 mod srgb;
+pub(super) mod texels;
 use super::framebuffer::{Plane, synchronize};
 use super::{dispatch::current, objects::*};
 use crate::interop::{self, Image};
@@ -67,12 +68,12 @@ const UINT: u32 = 0x1405;
 const R8: u32 = 0x8229;
 const RG8: u32 = 0x822b;
 const RGB8: u32 = 0x8051;
-const SRGB8: u32 = 0x8c41;
+pub(super) const SRGB8: u32 = 0x8c41;
 const SRGB8_ALPHA8: u32 = 0x8c43;
 const ALPHA: u32 = 0x1906;
 const LUMINANCE: u32 = 0x1909;
 const LUMINANCE_ALPHA: u32 = 0x190a;
-const RGB: u32 = 0x1907;
+pub(super) const RGB: u32 = 0x1907;
 const BGRA: u32 = 0x80e1;
 const RED: u32 = 0x1903;
 const RG: u32 = 0x8227;
@@ -117,9 +118,14 @@ struct Pixels {
 }
 impl Pixels {
     fn new(budget: &Arc<AtomicUsize>, size: [u32; 2]) -> Result<Self> {
+        Self::level(budget, size, RGBA8)
+    }
+    /// Storage for a whole level. Texels take four bytes unless the format
+    /// has a size of its own.
+    fn level(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Self> {
         let len = (size[0] as usize)
             .checked_mul(size[1] as usize)
-            .and_then(|v| v.checked_mul(4))
+            .and_then(|v| v.checked_mul(native_bpp(internal).unwrap_or(4)))
             .ok_or(OUT_OF_MEMORY)?;
         Self::allocate(budget, len)
     }
@@ -191,6 +197,15 @@ impl Level {
     fn srgb(&self) -> bool {
         matches!(self.internal, SRGB8 | SRGB8_ALPHA8) || self.block().is_some_and(|info| info.srgb)
     }
+    /// RGBA8 storage of a color without alpha. A pass leaves the fourth byte
+    /// undefined, so it has to read as one. Raw formats have no spare byte.
+    fn opaque(&self) -> bool {
+        self.channels() < 4
+            && !matches!(self.internal, ALPHA | LUMINANCE_ALPHA)
+            && native_bpp(self.internal).is_none()
+            && word_type(self.internal).is_none()
+            && !is_depth_format(self.internal)
+    }
     fn color_attachment(&self) -> bool {
         word_type(self.internal).is_some() || self.renderable()
     }
@@ -237,20 +252,26 @@ pub(super) fn half_float_bpp(internal: u32) -> Option<usize> {
         _ => None,
     }
 }
+/// The one client format and type taken by each format whose texels are
+/// stored as uploaded. RGB8_SNORM has no storage yet, see `native_bpp`.
+fn raw_layout(internal: u32) -> Option<(u32, u32)> {
+    Some(match internal {
+        R16F => (RED, HALF_FLOAT),
+        R32F => (RED, FLOAT),
+        RG32F => (RG, FLOAT),
+        RGB32F => (RGB, FLOAT),
+        RGBA32F => (RGBA, FLOAT),
+        RGB10_A2 => (RGBA, UNSIGNED_INT_2_10_10_10_REV),
+        R11F_G11F_B10F => (RGB, UNSIGNED_INT_10F_11F_11F_REV),
+        R8_SNORM => (RED, BYTE),
+        RG8_SNORM => (RG, BYTE),
+        RGB8_SNORM => (RGB, BYTE),
+        RGBA8_SNORM => (RGBA, BYTE),
+        _ => return None,
+    })
+}
 pub(super) fn is_extended_format(internal: u32) -> bool {
-    matches!(
-        internal,
-        R16F | R32F
-            | RG32F
-            | RGB32F
-            | RGBA32F
-            | RGB10_A2
-            | R11F_G11F_B10F
-            | R8_SNORM
-            | RG8_SNORM
-            | RGB8_SNORM
-            | RGBA8_SNORM
-    )
+    raw_layout(internal).is_some()
 }
 pub(super) fn native_bpp(internal: u32) -> Option<usize> {
     match internal {
@@ -261,14 +282,6 @@ pub(super) fn native_bpp(internal: u32) -> Option<usize> {
         RGB32F => Some(12),
         RGBA32F => Some(16),
         _ => None,
-    }
-}
-pub(super) fn plane_bpp(internal: u32) -> usize {
-    match internal {
-        R8 => 1,
-        RG8 => 2,
-        RGBA16F => 8,
-        _ => 4,
     }
 }
 pub(super) fn is_depth_format(internal: u32) -> bool {
@@ -300,18 +313,10 @@ fn components(format: u32) -> u32 {
     }
 }
 fn blank(budget: &Arc<AtomicUsize>, size: [u32; 2], internal: u32) -> Result<Pixels> {
-    if let Some(bpp) = native_bpp(internal) {
-        let len = (size[0] as usize)
-            .checked_mul(size[1] as usize)
-            .and_then(|v| v.checked_mul(bpp))
-            .ok_or(OUT_OF_MEMORY)?;
-        let mut pixels = Pixels::allocate(budget, len)?;
-        pixels.written = false;
-        return Ok(pixels);
-    }
-    let mut pixels = Pixels::new(budget, size)?;
+    let mut pixels = Pixels::level(budget, size, internal)?;
     pixels.written = false;
-    if word_type(internal).is_none()
+    if native_bpp(internal).is_none()
+        && word_type(internal).is_none()
         && !is_depth_format(internal)
         && components(internal) < 4
         && !matches!(internal, ALPHA | LUMINANCE_ALPHA)
@@ -1143,9 +1148,7 @@ impl Texture {
             plane.bpp(),
             plane.format,
             plane.bgra(),
-            word_type(image.internal).is_none()
-                && !is_depth_format(image.internal)
-                && image.channels() < 4,
+            image.opaque(),
             |offset, dst| plane.read_linear(offset, dst),
         )?;
         Ok(Arc::new(Level::new(
@@ -1643,6 +1646,22 @@ pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sampl
     }))
 }
 
+/// Whether a new plane for a level may be compressed. Image units access
+/// integer words in place, and sRGB planes stay linear.
+fn allow_tiled(internal: u32) -> bool {
+    !matches!(internal, SRGB8 | SRGB8_ALPHA8 | R8 | RG8 | RG16F | RGBA16F)
+        && word_type(internal).is_none()
+}
+#[test]
+fn integer_and_srgb_levels_never_move_to_a_compressed_plane() {
+    for internal in [R32I, R32UI, SRGB8, SRGB8_ALPHA8] {
+        assert!(!allow_tiled(internal), "{internal:#x}");
+    }
+    for internal in [RGBA, RGBA8, RGB8, RGBA4] {
+        assert!(allow_tiled(internal), "{internal:#x}");
+    }
+}
+
 fn image_plane(old: &Level, device: &Device, has_mips: bool) -> Result<Plane> {
     if !old.renderable() || old.size.contains(&0) {
         return Err(INVALID_OPERATION);
@@ -1666,29 +1685,19 @@ fn image_plane(old: &Level, device: &Device, has_mips: bool) -> Result<Plane> {
                         MAX_STORAGE,
                     )
                     .map_err(|_| OUT_OF_MEMORY)?;
-                let format = if matches!(old.internal, RGB | RGB8) {
-                    u32::from_le_bytes(*b"XB24")
-                } else {
-                    super::framebuffer::fourcc_for_gl(old.internal)
-                };
+                let format = super::framebuffer::fourcc_for_gl(old.internal);
                 let plane =
                     Plane::mip_slice(old.size, mips[0].offset, buffer, mips[0].row_pitch, format);
                 copy::seed(device, old, &plane)?;
                 return Ok(plane);
             }
-            let allow_tiled = !old.srgb()
-                && !matches!(old.internal, R8 | RG8 | RG16F | RGBA16F)
-                && word_type(old.internal).is_none();
-            let mut plane = Plane::texture_for_format(
+            let plane = Plane::texture_for_format(
                 device,
                 old.size,
                 old.internal,
                 &store.budget,
-                allow_tiled,
+                allow_tiled(old.internal),
             )?;
-            if matches!(old.internal, RGB | RGB8) {
-                plane.format = u32::from_le_bytes(*b"XB24");
-            }
             copy::seed(device, old, &plane)?;
             Ok(plane)
         }
@@ -1955,6 +1964,8 @@ struct Rows {
     integer: Option<u32>,
     half_float: bool,
     packed16: Option<u32>,
+    /// The level format whose texels these rows hold exactly as stored.
+    raw: Option<u32>,
 }
 /// Client depth/depth-stencil formats accepted for a sized or unsized depth
 /// image, as for TexImage. Both TexImage and TexSubImage use this table.
@@ -2028,6 +2039,7 @@ impl Unpack {
             integer: None,
             half_float: false,
             packed16: None,
+            raw: None,
         })
     }
 
@@ -2065,7 +2077,12 @@ impl Unpack {
         ))
     }
 
-    fn raw_rows(self, size: [u32; 2], format: u32, ty: u32, bpp: usize) -> Result<Rows> {
+    /// Rows for a level of a format that is stored as uploaded.
+    fn raw_rows(self, size: [u32; 2], internal: u32, format: u32, ty: u32) -> Result<Rows> {
+        if raw_layout(internal) != Some((format, ty)) {
+            return Err(INVALID_OPERATION);
+        }
+        let bpp = native_bpp(internal).ok_or(INVALID_ENUM)?;
         let (span, start, pitch, row_bytes) = self.layout(size, bpp)?;
         Ok(Rows {
             span,
@@ -2076,6 +2093,7 @@ impl Unpack {
             integer: None,
             half_float: ty == HALF_FLOAT,
             packed16: None,
+            raw: Some(internal),
         })
     }
 
@@ -2121,6 +2139,7 @@ impl Unpack {
             integer: (format == RED_INTEGER).then_some(ty),
             half_float,
             packed16,
+            raw: None,
         })
     }
 }
@@ -2134,12 +2153,12 @@ impl Rows {
         dst: &mut [u8],
         at: [u32; 2],
         dst_width: u32,
-        bpp: usize,
     ) {
         if size.contains(&0) {
             return;
         }
         let w = size[0] as usize;
+        let bpp = self.row_bytes / w;
         for y in 0..size[1] as usize {
             let from = self.start + y * self.pitch;
             let offset = bpp * ((at[1] as usize + y) * dst_width as usize + at[0] as usize);
@@ -2196,9 +2215,19 @@ impl Rows {
         if size.contains(&0) {
             return;
         }
+        if self.raw.is_some() {
+            // SAFETY: the contract of this function is the same.
+            unsafe { self.copy_raw(base, size, dst, at, dst_width) };
+            return;
+        }
         let w = size[0] as usize;
         if self.half_float {
-            let dst_bpp = if channels == 2 { 4usize } else { 8usize };
+            // The texel sizes of R16F, RG16F and RGBA16F in `native_bpp`.
+            let dst_bpp = match channels {
+                1 => 2,
+                2 => 4,
+                _ => 8,
+            };
             let src_bpp = self.row_bytes / w;
             let one_f16 = 0x3c00u16.to_le_bytes();
             for y in 0..size[1] as usize {

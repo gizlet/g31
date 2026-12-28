@@ -26,7 +26,7 @@ impl Read {
     }
 
     pub fn plane(plane: Plane, top_down: bool) -> Self {
-        let internal = if plane.opaque() { RGB8 } else { RGBA8 };
+        let internal = super::super::framebuffer::gl_for_fourcc(plane.format);
         let image = Arc::new(Level::new(plane.size, internal, Source::Rendered(plane)));
         Self { image, top_down }
     }
@@ -97,8 +97,13 @@ impl Plan {
         let (size, internal) = if req.sub {
             let old = previous.as_ref().ok_or(INVALID_OPERATION)?;
             // Legacy luminance and alpha do not use the contiguous
-            // red-first mask assumed by this framebuffer transfer.
-            if old.block().is_some() || legacy_color(old.internal) {
+            // red-first mask assumed by this framebuffer transfer. Depth
+            // and the formats kept as uploaded cannot store its colors.
+            if old.block().is_some()
+                || legacy_color(old.internal)
+                || is_depth_format(old.internal)
+                || is_extended_format(old.internal)
+            {
                 return Err(INVALID_OPERATION);
             }
             if (0..2).any(|i| req.dst[i] as u32 + extent[i] > old.size[i]) {
@@ -190,13 +195,18 @@ impl Plan {
             return Ok(out);
         }
         let count = components(self.internal) as usize;
-        let row = area.size[0] as usize * 4;
+        let width = area.size[0] as usize;
+        let halves = [self.read.image.internal, self.internal].map(half_float_bpp);
+        let [src_bpp, dst_bpp] = halves.map(|bpp| bpp.unwrap_or(4));
         for i in 0..area.size[1] {
-            let source = ((area.src[1] + i) * self.read.image.size[0] + area.src[0]) as usize * 4;
-            let target = ((area.dst[1] + i) * self.size[0] + area.dst[0]) as usize * 4;
-            let from = &src.bytes[source..source + row];
-            let to = &mut out.bytes[target..target + row];
-            if count == 4 {
+            let source =
+                ((area.src[1] + i) * self.read.image.size[0] + area.src[0]) as usize * src_bpp;
+            let target = ((area.dst[1] + i) * self.size[0] + area.dst[0]) as usize * dst_bpp;
+            let from = &src.bytes[source..source + width * src_bpp];
+            let to = &mut out.bytes[target..target + width * dst_bpp];
+            if halves[0] != halves[1] {
+                convert(from, self.read.image.internal, to, self.internal);
+            } else if count == 4 || halves[0].is_some() {
                 to.copy_from_slice(from);
             } else {
                 for (dst, src) in to
@@ -231,9 +241,12 @@ impl Plan {
             initialize = false;
             Plane::imported(image)?.local(device)?
         } else {
-            let allow_tiled = !matches!(self.internal, SRGB8 | SRGB8_ALPHA8)
-                && word_type(self.internal).is_none();
-            let dst = Plane::texture_with_layout(device, self.size, &self.budget, allow_tiled)?;
+            // An sRGB level takes the stored bytes as they are. Its plane
+            // starts to encode colors after this copy, see `execute`.
+            let srgb = matches!(self.internal, SRGB8 | SRGB8_ALPHA8);
+            let layout = if srgb { RGBA8 } else { self.internal };
+            let tiled = allow_tiled(self.internal);
+            let dst = Plane::texture_for_format(device, self.size, layout, &self.budget, tiled)?;
             if let Some(old) = self.preserved(area) {
                 seed(device, old, &dst)?;
                 initialize = false;
@@ -281,7 +294,11 @@ impl Plan {
                     {
                         return Ok(());
                     }
-                    Source::Rendered(dst)
+                    Source::Rendered(if self.internal == SRGB8_ALPHA8 {
+                        dst.into_srgb()
+                    } else {
+                        dst
+                    })
                 }
             }
         };
@@ -309,7 +326,35 @@ impl Plan {
     }
 }
 
+/// Store one row of colors in a level whose components have another type.
+/// Only a half-float level keeps values outside [0, 1].
+pub(super) fn convert(from: &[u8], source: u32, to: &mut [u8], internal: u32) {
+    let bpp = |format| half_float_bpp(format).unwrap_or(4);
+    let count = components(internal) as usize;
+    let texels = from.chunks_exact(bpp(source));
+    for (src, dst) in texels.zip(to.chunks_exact_mut(bpp(internal))) {
+        let mut color = [0.0, 0.0, 0.0, 1.0];
+        if half_float_bpp(source).is_some() {
+            for (value, bits) in color.iter_mut().zip(src.as_chunks::<2>().0) {
+                *value = f16_to_f32(u16::from_le_bytes(*bits));
+            }
+        } else {
+            color = std::array::from_fn(|i| f32::from(src[i]) / 255.0);
+        }
+        if half_float_bpp(internal).is_some() {
+            for (bits, value) in dst.as_chunks_mut::<2>().0.iter_mut().zip(color) {
+                *bits = f32_to_f16(value).to_le_bytes();
+            }
+        } else {
+            for (byte, value) in dst[..count].iter_mut().zip(color) {
+                *byte = (value.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
+            }
+        }
+    }
+}
+
 pub(super) fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
+    let view = |from| super::super::framebuffer::copy_view(from, dst.format).to_le_bytes();
     match &old.source {
         Source::Owned(pixels) if dst.buffer.is_afbc() => {
             let (temp_bo, temp_stride) =
@@ -330,33 +375,13 @@ pub(super) fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
                 bgra: dst.bgra(),
             };
             device
-                .snapshot_color(src, 0, target)
+                .snapshot_color(src, 0, view(u32::from_le_bytes(*b"AB24")), target)
                 .map_err(|_| INVALID_OPERATION)?
                 .wait(std::time::Duration::from_secs(5))
                 .map_err(|_| 0x507u32)
         }
         Source::Owned(pixels) => {
-            let bpp = dst.bpp();
-            if bpp == 1 && pixels.bytes.len() == (old.size[0] as usize) * (old.size[1] as usize) * 4
-            {
-                let mut packed =
-                    Vec::with_capacity((old.size[0] as usize) * (old.size[1] as usize));
-                for p in pixels.bytes.as_chunks::<4>().0 {
-                    packed.push(p[0]);
-                }
-                dst.write_linear_rect([0, 0], old.size, &packed)
-            } else if bpp == 2
-                && pixels.bytes.len() == (old.size[0] as usize) * (old.size[1] as usize) * 4
-            {
-                let mut packed =
-                    Vec::with_capacity((old.size[0] as usize) * (old.size[1] as usize) * 2);
-                for p in pixels.bytes.as_chunks::<4>().0 {
-                    packed.extend_from_slice(&p[..2]);
-                }
-                dst.write_linear_rect([0, 0], old.size, &packed)
-            } else {
-                dst.write_linear_rect([0, 0], old.size, &pixels.bytes)
-            }
+            dst.write_linear_rect([0, 0], old.size, &texels::pack(dst.format, &pixels.bytes))
         }
         Source::Rendered(existing) => {
             let src = existing.local(device)?;
@@ -369,7 +394,12 @@ pub(super) fn seed(device: &Device, old: &Level, dst: &Plane) -> Result<()> {
                 }
             }
             device
-                .snapshot_color(attachment(&src), src.offset, attachment(dst))
+                .snapshot_color(
+                    attachment(&src),
+                    src.offset,
+                    view(src.format),
+                    attachment(dst),
+                )
                 .map_err(|_| INVALID_OPERATION)?
                 .wait(std::time::Duration::from_secs(5))
                 .map_err(|_| 0x507u32)

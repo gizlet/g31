@@ -209,3 +209,88 @@ fn failed_allocation_stale_generation_and_invalid_regions_never_replace_the_targ
     assert_eq!(budget.swap(0, Ordering::AcqRel), MAX_STORAGE);
     assert!(Arc::ptr_eq(lock(&slot).at(1).unwrap(), &new));
 }
+
+fn stored(size: [u32; 2], internal: u32, bytes: &[u8]) -> Arc<Level> {
+    let mut p = blank(&Arc::default(), size, internal).unwrap();
+    p.bytes.copy_from_slice(bytes);
+    Arc::new(Level::new(size, internal, Source::Owned(p)))
+}
+
+/// Copy the lower-left texel of `from` over the last texel of a 2x2 level.
+fn copy_one(internal: u32, old: &[u8], from: Arc<Level>) -> Result<Vec<u8>> {
+    let c = Binding::new(Client::Es, Group::default());
+    let slot = c.textures.active(TARGET).unwrap().clone();
+    let before = stored([2, 2], internal, old);
+    *lock(&slot).at_mut(1).unwrap() = Some(before.clone());
+    let req = Request {
+        rect: [0, 0, 1, 1],
+        dst: [1, 1],
+        internal: 0,
+        sub: true,
+        ..request()
+    };
+    let source = Read {
+        image: from,
+        top_down: false,
+    };
+    let result = Plan::new(&c, req, source).and_then(run);
+    let after = lock(&slot).at(1).unwrap().clone();
+    assert_eq!(bytes(&before), old);
+    result.map(|()| bytes(&after).to_vec())
+}
+
+#[test]
+fn copies_convert_between_normalized_and_half_float_levels() {
+    let half = |v: [f32; 4]| v.map(|v| f32_to_f16(v).to_le_bytes());
+    let normalized = || stored([1, 1], RGBA8, &[255, 0, 51, 255]);
+    let float = || stored([1, 1], RGBA16F, half([0.5, 4.0, -1.0, 1.0]).as_flattened());
+
+    let got = copy_one(RGBA16F, &[7; 32], normalized()).unwrap();
+    assert_eq!(got[..24], [7; 24]);
+    assert_eq!(got[24..28], *half([1.0, 0.0, 0.0, 0.0])[..2].as_flattened());
+    let blue = f16_to_f32(u16::from_le_bytes([got[28], got[29]]));
+    assert!((blue - 0.2).abs() < 0.001, "{blue}");
+    assert_eq!(got[30..], half([1.0; 4])[0]);
+
+    let got = copy_one(RG16F, &[7; 16], normalized()).unwrap();
+    assert_eq!(got[..12], [7; 12]);
+    assert_eq!(got[12..], *half([1.0, 0.0, 0.0, 0.0])[..2].as_flattened());
+
+    // Values outside [0, 1] survive only in a half-float destination.
+    let got = copy_one(RGBA16F, &[7; 32], float()).unwrap();
+    assert_eq!(got[..24], [7; 24]);
+    assert_eq!(got[24..], *half([0.5, 4.0, -1.0, 1.0]).as_flattened());
+    let got = copy_one(RGBA8, &[7; 16], float()).unwrap();
+    assert_eq!(got[..12], [7; 12]);
+    assert_eq!(got[12..], [128, 255, 0, 255]);
+    let got = copy_one(R8, &[7; 16], float()).unwrap();
+    assert_eq!(got[..12], [7; 12]);
+    assert_eq!(got[12..], [128, 7, 7, 7]);
+}
+
+#[test]
+fn copies_refuse_levels_that_cannot_store_framebuffer_colors() {
+    for (internal, texel) in [
+        (R16F, 2),
+        (R32F, 4),
+        (RG32F, 8),
+        (RGB32F, 12),
+        (RGBA32F, 16),
+        (RGB10_A2, 4),
+        (R11F_G11F_B10F, 4),
+        (R8_SNORM, 1),
+        (RG8_SNORM, 2),
+        (RGBA8_SNORM, 4),
+        (DEPTH16, 4),
+        (DEPTH24, 4),
+        (D24S8, 4),
+    ] {
+        let result = std::panic::catch_unwind(|| {
+            copy_one(internal, &vec![7; 4 * texel], image([4, 3], RGBA8, 1))
+        });
+        match result {
+            Ok(result) => assert_eq!(result, Err(INVALID_OPERATION), "{internal:#x}"),
+            Err(_) => panic!("{internal:#x} wrote outside its level"),
+        }
+    }
+}

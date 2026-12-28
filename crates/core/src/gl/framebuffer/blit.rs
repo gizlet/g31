@@ -798,6 +798,25 @@ pub(super) fn try_enqueue_tex_copy_pre(
     Ok(false)
 }
 
+/// glCopyImageSubData accepts two color formats when they are the same or
+/// belong to one view class. It moves bits, so a copy between floats and
+/// normalized values has to reinterpret its source.
+fn reinterprets(src: u32, dst: u32) -> Result<bool> {
+    // A view class holds the formats of one texel size. The packed 16-bit
+    // formats and the compressed ones belong to none of these.
+    let class = |format| match format {
+        R8 => Some(1),
+        RG8 => Some(2),
+        RGB8 | texture::SRGB8 | texture::RGB8_SNORM => Some(3),
+        RGBA8 | SRGB8_ALPHA8 | texture::R32I | texture::R32UI => Some(4),
+        _ => texture::native_bpp(format),
+    };
+    if src != dst && (class(src).is_none() || class(src) != class(dst)) {
+        return Err(INVALID_OPERATION);
+    }
+    Ok((src == texture::RG16F) != (dst == texture::RG16F))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn copy_image_inner(
     c: &mut Binding,
@@ -850,6 +869,7 @@ fn copy_image_inner(
     if src_depth != dst_depth {
         return Err(INVALID_OPERATION);
     }
+    let reinterpret = !src_depth && reinterprets(src_fmt, dst_fmt)?;
     let in_bounds = |x: i32, y: i32, z: i32, w: i32, h: i32, d: i32, size: [u32; 2]| {
         z == 0
             && (d == 0 || d == 1)
@@ -952,7 +972,10 @@ fn copy_image_inner(
             }
         }
     };
-    let copy = Copy::new(src_plane, vec![dst_plane], region, src_depth, 15, false)?;
+    let mut copy = Copy::new(src_plane, vec![dst_plane], region, src_depth, 15, false)?;
+    if reinterpret {
+        copy = copy.keep_bits()?;
+    }
     if src_depth {
         transfer::execute(d, None, Some(copy))
     } else {
@@ -994,6 +1017,26 @@ pub(super) extern "C" fn copy_image(
 mod tests {
     use super::*;
     const FULL: [i32; 4] = [0, 0, 16, 16];
+    #[test]
+    fn image_copies_accept_the_formats_of_one_view_class() {
+        for (a, b, expected) in [
+            (RGBA8, RGBA8, Ok(false)),
+            (RGBA8, SRGB8_ALPHA8, Ok(false)),
+            (RGBA8, texture::R32UI, Ok(false)),
+            (RGBA8, texture::RGB10_A2, Ok(false)),
+            (RGBA8, texture::RG16F, Ok(true)),
+            (texture::RG16F, texture::RG16F, Ok(false)),
+            (RGB8, texture::SRGB8, Ok(false)),
+            (RGB565, RGB565, Ok(false)),
+            (RGB8, RGBA8, Err(INVALID_OPERATION)),
+            (RGB565, RG8, Err(INVALID_OPERATION)),
+            (RGB565, RGBA4, Err(INVALID_OPERATION)),
+            (R8, RG8, Err(INVALID_OPERATION)),
+        ] {
+            assert_eq!(reinterprets(a, b), expected, "{a:#x} -> {b:#x}");
+            assert_eq!(reinterprets(b, a), expected, "{b:#x} -> {a:#x}");
+        }
+    }
     fn operation() -> Request {
         Request {
             src: FULL,

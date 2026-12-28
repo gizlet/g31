@@ -83,7 +83,64 @@ pub(super) fn fourcc_for_gl(format: u32) -> u32 {
         SRGB8_ALPHA8 => SRGB8_ALPHA8_FOURCC,
         texture::RG16F => RG16F_FOURCC,
         texture::RGBA16F => RGBA16F_FOURCC,
+        RGB8 | texture::RGB => u32::from_le_bytes(*b"XB24"),
         _ => u32::from_le_bytes(*b"AB24"),
+    }
+}
+/// The sized format that describes the channels of a plane.
+pub(super) fn gl_for_fourcc(fourcc: u32) -> u32 {
+    match fourcc {
+        R8_FOURCC => R8,
+        RG8_FOURCC => RG8,
+        RGB565_FOURCC => RGB565,
+        RGBA4_FOURCC => RGBA4,
+        SRGB8_ALPHA8_FOURCC => SRGB8_ALPHA8,
+        RG16F_FOURCC => texture::RG16F,
+        RGBA16F_FOURCC => texture::RGBA16F,
+        _ if matches!(&fourcc.to_le_bytes(), b"XR24" | b"XB24") => RGB8,
+        _ => RGBA8,
+    }
+}
+/// The format to sample plane `from` in when its texels are drawn into plane
+/// `to` and must keep their stored values.
+pub(super) fn copy_view(from: u32, to: u32) -> u32 {
+    const PLAIN: u32 = u32::from_le_bytes(*b"AB24");
+    match (from, to) {
+        // An sRGB target encodes what it receives, so decode for it alone.
+        (PLAIN, SRGB8_ALPHA8_FOURCC) => SRGB8_ALPHA8_FOURCC,
+        (SRGB8_ALPHA8_FOURCC, SRGB8_ALPHA8_FOURCC) => from,
+        (SRGB8_ALPHA8_FOURCC, _) => PLAIN,
+        // No target packs four bits per channel. Its plane is written as
+        // RG8, which moves both bytes of a texel unchanged.
+        (RGBA4_FOURCC, RGBA4_FOURCC) => RG8_FOURCC,
+        // Packed depth and stencil move as four plain bytes.
+        (Z24X8_FOURCC, _) => PLAIN,
+        _ => from,
+    }
+}
+#[test]
+fn plane_copies_sample_the_source_format_and_keep_encoded_bytes() {
+    let view = |from: &[u8; 4], to: &[u8; 4]| {
+        copy_view(u32::from_le_bytes(*from), u32::from_le_bytes(*to)).to_le_bytes()
+    };
+    for same in [
+        b"AB24", b"XB24", b"AR24", b"XR24", b"SB24", b"R8  ", b"GR88", b"RG16",
+    ] {
+        assert_eq!(&view(same, same), same);
+    }
+    for half in [b"RF16", b"AB4H"] {
+        assert_eq!(&view(half, half), half);
+        assert_eq!(&view(half, b"AB24"), half);
+        assert_eq!(&view(b"AB24", half), b"AB24");
+    }
+    assert_eq!(&view(b"SB24", b"AB24"), b"AB24");
+    assert_eq!(&view(b"AB24", b"SB24"), b"SB24");
+    assert_eq!(&view(b"RA44", b"RA44"), b"GR88");
+    assert_eq!(&view(b"RA44", b"AB24"), b"RA44");
+    assert_eq!(&view(b"XB24", b"RG16"), b"XB24");
+    // Sampled as depth, the texels would arrive as colors.
+    for to in [*b"AB24", Z24X8_FOURCC.to_le_bytes()] {
+        assert_eq!(&view(&Z24X8_FOURCC.to_le_bytes(), &to), b"AB24");
     }
 }
 const DEPTH16: u32 = 0x81a5;
@@ -587,6 +644,14 @@ impl Plane {
             },
             shifted,
         ))
+    }
+    /// Make later draws encode their colors. The plane is private to the
+    /// caller and its texels already hold sRGB bytes.
+    pub fn into_srgb(mut self) -> Self {
+        self.buffer
+            .set_target_format(g31_linux::TargetFormat::Srgb8Alpha8);
+        self.format = SRGB8_ALPHA8_FOURCC;
+        self
     }
     pub fn opaque(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"XR24" | b"XB24")
@@ -1721,7 +1786,11 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         {
             return Ok(());
         }
-        unsafe { super::pack::read(c, request, source, |at, row| view.read_linear(at, row)) }
+        let format = gl_for_fourcc(plane.format);
+        let (source, rows) =
+            texture::texels::rgba8_rows(format, source, |at, row| view.read_linear(at, row));
+        // SAFETY: the conversion leaves the destination contract as it is.
+        unsafe { super::pack::read(c, request, source, rows) }
     })
 }
 unsafe extern "C" fn generate<const FRAME: bool>(n: i32, out: *mut u32) {
