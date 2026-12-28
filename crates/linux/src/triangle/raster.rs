@@ -373,41 +373,6 @@ impl DepthInfo {
         })
     }
 
-    pub fn frame(
-        self,
-        draw: Triangle,
-        order: StoreOrder,
-        mode: SampleMode,
-        color_layout: crate::StorageLayout,
-        a: g31_bifrost::triangle::Addresses,
-        out: &mut [u8],
-    ) -> io::Result<()> {
-        self.frame_with_store(draw, order, mode, color_layout, a, out, true)
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn frame_with_store(
-        self,
-        draw: Triangle,
-        order: StoreOrder,
-        mode: SampleMode,
-        color_layout: crate::StorageLayout,
-        a: g31_bifrost::triangle::Addresses,
-        out: &mut [u8],
-        store_zs: bool,
-    ) -> io::Result<()> {
-        self.frame_with_store_format(
-            draw,
-            order,
-            mode,
-            color_layout,
-            crate::TargetFormat::Rgba8,
-            a,
-            out,
-            store_zs,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub fn frame_with_store_format(
         self,

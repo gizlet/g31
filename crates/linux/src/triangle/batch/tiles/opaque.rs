@@ -4,9 +4,9 @@
 use super::*;
 mod bands;
 mod corners;
-use crate::triangle::{pass, sampled};
+use crate::triangle::{pass, raster::color_for_target, sampled};
 pub use bands::OpaqueBands;
-use g31_bifrost::{ClearPass, Color, Surface, Target, raster::ForwardPixels};
+use g31_bifrost::{ClearPass, Surface, Target, raster::ForwardPixels};
 
 /// Let T be the window-space triangle, in units of 16x16 tiles. If all
 /// three vertices are inside a W by H rectangle, T has area <= WH/2
@@ -264,7 +264,7 @@ impl Plan<'_> {
                 bytes: self.output_bytes,
                 layout: self.color_layout.to_bifrost(draw.stride),
             },
-            clear: Color::Rgba8(draw.clear),
+            clear: color_for_target(self.order, draw.clear, self.target_formats[0]),
             resolve: SampleMode::Single.resolve(),
         };
         let depth = self

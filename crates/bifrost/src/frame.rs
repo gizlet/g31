@@ -690,6 +690,7 @@ pub fn pre_frame_color_shader() -> Result<PreFrameColorShader, Error> {
 /// Encode the 832-byte Bifrost v7 `Pre Frame 0` wallpaper color-preload block
 /// at `base_va` (64-byte aligned). `tex_va` points to a 32-byte Bifrost v7
 /// texture descriptor and `sampler_va` points to its 32-byte sampler descriptor.
+/// `format` is the format of the render target.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_pre_frame_color(
     out: &mut [u8; PRE_FRAME_BYTES],
@@ -700,6 +701,7 @@ pub fn encode_pre_frame_color(
     wait_7: bool,
     tex_va: u64,
     sampler_va: u64,
+    format: crate::raster::TargetFormat,
 ) -> Result<(), Error> {
     if !(1..=65536).contains(&extent[0]) || !(1..=65536).contains(&extent[1]) {
         return Err(Error::InvalidExtent);
@@ -780,11 +782,12 @@ pub fn encode_pre_frame_color(
     // Message Preload 1: VAR_TEX varying 0, texture/sampler 0, FP16, skip=true.
     let preload = crate::raster::FragmentConfig::var_tex(0, 0, true, true, false);
     out[RSD_OFF + 60..RSD_OFF + 62].copy_from_slice(&preload.to_le_bytes());
-    // Fixed-function Replace FP16 -> RGBA8 blend descriptor for RT0.
-    word(out, RSD_OFF + 64, (1 << 9) | (1 << 11));
-    word(out, RSD_OFF + 68, 0xf012_2122);
-    word(out, RSD_OFF + 72, 1 | (3 << 3));
-    word(out, RSD_OFF + 76, 237 << 12);
+    // Fixed-function Replace blend descriptor for RT0, from FP16 to the
+    // format of the target.
+    let blend = crate::raster::ColorState::preload(format)?;
+    for (i, value) in blend.into_iter().enumerate() {
+        word(out, RSD_OFF + 64 + i * 4, value);
+    }
     // Viewport covering full attachment (0,0)..(W-1,H-1).
     word(out, VP_OFF, f32::NEG_INFINITY.to_bits());
     word(out, VP_OFF + 4, f32::NEG_INFINITY.to_bits());
@@ -858,6 +861,7 @@ mod tests {
             sh.wait_7,
             0x0600_0000,
             0x0600_0020,
+            crate::raster::TargetFormat::Rgba8,
         )
         .unwrap();
         let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
@@ -904,6 +908,43 @@ mod tests {
         assert_eq!(u32at(&frame, 64), 2);
         assert_eq!(u64at(&frame, 88), 0x0400_0000);
         assert_eq!(u32at(&frame, 196) & (1 << 31), 0);
+    }
+
+    #[test]
+    fn color_preload_writes_the_format_of_its_target() {
+        use crate::raster::TargetFormat as F;
+        for (format, memory, srgb) in [
+            (F::Rgba8, 237 << 12, 0),
+            (F::R8, 237 << 12, 0),
+            (F::Rg8, 237 << 12, 0),
+            (F::Srgb8Alpha8, 237 << 12 | 1 << 20, 1 << 10),
+            (F::Rgb565, 227 << 12 | 16, 0),
+            (F::Rg16Float, 207 << 12, 0),
+            (F::Rgba16Float, 223 << 12, 0),
+        ] {
+            let mut pf = [0u8; PRE_FRAME_BYTES];
+            let (base, code, tex) = (0x0400_0000, 0x0500_0000, 0x0600_0000);
+            encode_pre_frame_color(
+                &mut pf,
+                base,
+                [64, 64],
+                code,
+                false,
+                false,
+                tex,
+                tex + 32,
+                format,
+            )
+            .unwrap();
+            let blend: Vec<u32> = pf[512 + 64..512 + 80]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_le_bytes(b))
+                .collect();
+            let expected = [1 << 9 | 1 << 11 | srgb, 0xf012_2122, 1 | 3 << 3, memory];
+            assert_eq!(blend, expected, "{format:?}");
+        }
     }
 
     #[test]

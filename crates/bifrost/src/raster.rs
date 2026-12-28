@@ -664,6 +664,14 @@ impl ColorState {
     pub fn descriptor(self, target: u8, alpha_to_one: bool) -> Result<[u32; 4], Error> {
         self.linked(target, alpha_to_one, 0, None)
     }
+    /// The descriptor of an ordinary opaque draw to target 0, for a shader that
+    /// returns its color in half floats.
+    pub(crate) fn preload(fmt: TargetFormat) -> Result<[u32; 4], Error> {
+        const REGISTER_F32: u32 = 1 << 24;
+        let mut words = Self::default().linked_target_format(0, false, 0, None, fmt)?;
+        words[3] &= !REGISTER_F32;
+        Ok(words)
+    }
     fn linked(
         self,
         target: u8,

@@ -4714,6 +4714,7 @@ impl Device {
                                 mesh_len: shared.len(),
                                 size: draw.triangle.size,
                                 stride: draw.triangle.stride,
+                                target_format: plan.target_formats[0],
                                 has_depth: depth.is_some(),
                                 fpk: plan.forward_pixels(0)
                                     != g31_bifrost::raster::ForwardPixels::Disabled,

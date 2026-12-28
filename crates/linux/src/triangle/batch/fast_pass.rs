@@ -1297,8 +1297,15 @@ impl<'a> FastPlan<'a> {
                         .try_into()
                         .unwrap();
                     g31_bifrost::encode_pre_frame_color(
-                        pf_slice, pf_va, self.size, shader_va, pf.wait_6, pf.wait_7, tex_va,
+                        pf_slice,
+                        pf_va,
+                        self.size,
+                        shader_va,
+                        pf.wait_6,
+                        pf.wait_7,
+                        tex_va,
                         sampler_va,
+                        self.target_format,
                     )
                     .map_err(io::Error::other)?;
                     g31_bifrost::apply_pre_frame_color(part, pf_va).map_err(io::Error::other)?;
