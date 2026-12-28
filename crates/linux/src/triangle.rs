@@ -1271,6 +1271,8 @@ impl Device {
         if dst.is_heap() || dst.file_id() != self.id() || dst.size() < output_bytes {
             return Err(invalid("invalid triangle destination"));
         }
+        // This pass takes no write lease.
+        dst.invalidate_crc();
         let geometry = self.allocate(GEOMETRY_BYTES as u32, MemoryKind::Data)?;
         let fragment = self.allocate(CLEAR_BYTES as u32, MemoryKind::Data)?;
         let code_bytes = linked.map_or(GRAPHICS_CODE_BYTES, |(p, _)| p.code().len());

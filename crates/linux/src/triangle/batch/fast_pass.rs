@@ -471,35 +471,18 @@ fn upload_code_cold(
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn apply_crc_cold(
+fn bind_checksums(
     device: &Device,
-    dst_buf: &Buffer,
+    checksums: &Checksums,
     fragment: &Buffer,
-    frag_buf: &mut [u8],
-    size: [u32; 2],
-    stride: u32,
-    clear: [u8; 4],
-    depth_key: (u64, u32, u8),
+    frame: &mut [u8],
     fs_stack: &mut [u32; MAX_FS_BUFFERS],
     fs_len: &mut usize,
     fs_buffers: &mut Vec<Buffer>,
-) -> io::Result<(Buffer, (u64, u32, u8))> {
-    let (bo, row_stride, read) = dst_buf.acquire_crc(device, size, stride, Some(depth_key))?;
-    g31_bifrost::apply_crc(
-        frag_buf,
-        size,
-        g31_bifrost::Color::Rgba8(clear),
-        g31_bifrost::Crc {
-            gpu: bo.gpu_va(),
-            row_stride,
-            bytes: bo.size(),
-            read,
-        },
-    )
-    .map_err(io::Error::other)?;
-    fragment.write(0, frag_buf)?;
-    let ch = bo.handle();
+) -> io::Result<()> {
+    let table = checksums.bind(device, frame)?;
+    fragment.write(0, frame)?;
+    let ch = table.handle();
     if !fs_stack[..*fs_len].contains(&ch) {
         let pos = fs_stack[..*fs_len].partition_point(|&h| h < ch);
         fs_stack.copy_within(pos..*fs_len, pos + 1);
@@ -508,9 +491,9 @@ fn apply_crc_cold(
     }
     let pos = fs_buffers.partition_point(|b| b.handle() < ch);
     if fs_buffers.get(pos).is_none_or(|b| b.handle() != ch) {
-        fs_buffers.insert(pos, bo.clone());
+        fs_buffers.insert(pos, table);
     }
-    Ok((bo, depth_key))
+    Ok(())
 }
 
 /// Tiny insertion sort + in-place dedup by GEM handle for 5..12 FS BOs.
@@ -562,7 +545,7 @@ fn buffers_fit(
     depth: bool,
 ) -> bool {
     // Geometry, fragment, code, heap and colour. Depth adds its own buffer,
-    // and `apply_crc_cold` may add the CRC table of the colour buffer.
+    // and `bind_checksums` may add the CRC table of the colour buffer.
     let mut fs = Handles::<MAX_FS_BUFFERS>::after(if depth { 7 } else { 5 });
     let mut planes: [Option<&Buffer>; MAX_SAMPLED_PLANES] = [None; MAX_SAMPLED_PLANES];
     let textures = draws.iter().flatten().filter_map(|d| d.texture);
@@ -627,6 +610,25 @@ struct BufferLists<'a> {
 }
 
 impl FastPlan<'_> {
+    /// The checksums of this pass if it keeps any. It has to clear and store
+    /// all of the color image and have a depth image.
+    fn checksums(&self, dst: ColorAttachment<'_>) -> Option<Checksums> {
+        if !crc_enabled()
+            || self.depth.is_none()
+            || !self.allow_crc
+            || !self.store_zs
+            || self.order != StoreOrder::Rgba
+        {
+            return None;
+        }
+        let color = ColorAttachment {
+            size: self.size,
+            stride: self.stride,
+            ..dst
+        };
+        Checksums::new(color, self.target_format, self.output_offset, self.clear)
+    }
+
     #[inline]
     fn mesh_buffers(&self, device: &Device) -> io::Result<MeshBuffers> {
         let mut meshes = MeshBuffers::default();
@@ -1588,11 +1590,7 @@ impl<'a> FastPlan<'a> {
 /// `PANFROST_SUBMIT` ioctls (allowing parallel encoder workers to hand off to
 /// a single ordered submitter thread).
 struct PreparedCrc {
-    dst_buf: Buffer,
-    depth_key: (u64, u32, u8),
-    size: [u32; 2],
-    stride: u32,
-    clear: [u8; 4],
+    checksums: Checksums,
     frag_bytes: u16,
     frag_buf: [u8; 576],
 }
@@ -1608,7 +1606,9 @@ pub struct PreparedFastSubmit {
     vt_handles: [u32; MAX_VT_BUFFERS],
     fs_stack: [u32; MAX_FS_BUFFERS],
     sampled_handles: [u32; MAX_SAMPLED_PLANES],
-    dst_idx: u8,
+    /// Where the color and depth images are in `fs_buffers`. Without depth,
+    /// both are the color image.
+    written: [u8; 2],
     vt_len: u8,
     fs_len: u8,
     sampled_len: u8,
@@ -1633,24 +1633,20 @@ impl PreparedFastSubmit {
             None => Vec::new(),
         };
         let mut fs_len = usize::from(self.fs_len);
-        let (crc_binding, crc_dst) = if let Some(mut crc) = self.crc.take() {
-            let binding = apply_crc_cold(
+        let checksums = if let Some(mut crc) = self.crc.take() {
+            bind_checksums(
                 device,
-                &crc.dst_buf,
+                &crc.checksums,
                 &self.fragment,
                 &mut crc.frag_buf[..usize::from(crc.frag_bytes)],
-                crc.size,
-                crc.stride,
-                crc.clear,
-                crc.depth_key,
                 &mut self.fs_stack,
                 &mut fs_len,
                 &mut self.fs_buffers,
             )?;
-            (Some(binding), Some(crc.dst_buf))
+            Some(crc.checksums)
         } else {
-            self.fs_buffers[usize::from(self.dst_idx)].invalidate_crc();
-            (None, None)
+            drop_checksums(self.written.map(|i| &self.fs_buffers[usize::from(i)]));
+            None
         };
         let sampled_len = usize::from(self.sampled_len);
         let placeholder = &self.fs_buffers[0];
@@ -1709,13 +1705,11 @@ impl PreparedFastSubmit {
             samples,
             inputs,
             fs_waits_slice,
-            crc_binding.is_some(),
+            checksums.is_some(),
         )?;
         drop(deferred_guard);
-        if let Some((_, depth_key)) = &crc_binding
-            && let Some(dst_buf) = crc_dst.as_ref()
-        {
-            dst_buf.mark_crc_submitted(Some(*depth_key), &finish);
+        if let Some(checksums) = &checksums {
+            checksums.submitted(&finish);
             crate::submit::run_submitted_hook(&finish);
         }
         self.cache.publish(
@@ -1832,18 +1826,7 @@ impl Device {
             )?;
         }
 
-        let crc_key = depth.and_then(|z| {
-            let d = plan.depth?;
-            (d.format == crate::DepthFormat::D24S8
-                && d.offset == 0
-                && crc_enabled()
-                && plan.allow_crc
-                && plan.store_zs
-                && plan.order == StoreOrder::Rgba
-                && plan.output_offset == 0
-                && dst.buffer.crc_eligible())
-            .then_some((z.buffer.reservation_id(), d.depth.to_bits(), d.stencil))
-        });
+        let checksums = plan.checksums(dst);
 
         let BufferLists {
             vt_handles,
@@ -1867,17 +1850,11 @@ impl Device {
             *slot = plane.handle();
         }
 
-        let dst_handle = dst.buffer.handle();
-        let dst_idx = fs_buffers
-            .partition_point(|b| b.handle() < dst_handle)
-            .min(u8::MAX as usize) as u8;
-        let crc = if let Some(depth_key) = crc_key {
+        let written = [dst.buffer, depth.map_or(dst.buffer, |z| z.buffer)]
+            .map(|image| fs_buffers.partition_point(|b| b.handle() < image.handle()) as u8);
+        let crc = if let Some(checksums) = checksums {
             Some(Box::new(PreparedCrc {
-                dst_buf: dst.buffer.clone(),
-                depth_key,
-                size: plan.size,
-                stride: plan.stride,
-                clear: plan.clear,
+                checksums,
                 frag_bytes: plan.frag_bytes as u16,
                 frag_buf,
             }))
@@ -1897,7 +1874,7 @@ impl Device {
             vt_handles,
             fs_stack,
             sampled_handles,
-            dst_idx,
+            written,
             vt_len: vt_len as u8,
             fs_len: fs_len as u8,
             sampled_len: sampled_len as u8,
@@ -1987,18 +1964,7 @@ impl Device {
             )?;
         }
 
-        let crc_key = depth.and_then(|z| {
-            let d = plan.depth?;
-            (d.format == crate::DepthFormat::D24S8
-                && d.offset == 0
-                && crc_enabled()
-                && plan.allow_crc
-                && plan.store_zs
-                && plan.order == StoreOrder::Rgba
-                && plan.output_offset == 0
-                && dst.buffer.crc_eligible())
-            .then_some((z.buffer.reservation_id(), d.depth.to_bits(), d.stencil))
-        });
+        let checksums = plan.checksums(dst);
 
         let BufferLists {
             vt_handles,
@@ -2015,31 +1981,26 @@ impl Device {
             meshes,
         );
 
-        if crc_key.is_none() {
+        if checksums.is_none() {
             fragment.write(0, &frag_buf[..plan.frag_bytes])?;
         }
         let deferred_waits = match fs_wait_fn {
             Some(resolve) => resolve()?,
             None => Vec::new(),
         };
-        let crc_binding = if let Some(depth_key) = crc_key {
-            Some(apply_crc_cold(
+        if let Some(checksums) = &checksums {
+            bind_checksums(
                 self,
-                dst.buffer,
+                checksums,
                 &fragment,
                 &mut frag_buf[..plan.frag_bytes],
-                plan.size,
-                plan.stride,
-                plan.clear,
-                depth_key,
                 &mut fs_stack,
                 &mut fs_len,
                 &mut fs_buffers,
-            )?)
+            )?;
         } else {
-            dst.buffer.invalidate_crc();
-            None
-        };
+            drop_checksums(std::iter::once(dst.buffer).chain(depth.map(|z| z.buffer)));
+        }
         let deferred_guard = deferred_owned.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
         let samples = SampleReads::acquire_except_extra(
@@ -2083,11 +2044,11 @@ impl Device {
             samples,
             inputs,
             fs_waits_slice,
-            crc_binding.is_some(),
+            checksums.is_some(),
         )?;
         drop(deferred_guard);
-        if let Some((_, depth_key)) = &crc_binding {
-            dst.buffer.mark_crc_submitted(Some(*depth_key), &finish);
+        if let Some(checksums) = &checksums {
+            checksums.submitted(&finish);
             crate::submit::run_submitted_hook(&finish);
         }
         cache.publish(&geometry, &fragment, code, heap, &finish);

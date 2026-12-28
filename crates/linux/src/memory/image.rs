@@ -1,7 +1,7 @@
 //! Image validity follows a live BO, including PRIME aliases in other
 //! render files in this process. This is separate from kernel fences and
 //! acquire/release. Readers never block on a GL writer while holding locks.
-use super::{Buffer, Device, MemoryKind};
+use super::{Buffer, Device, MemoryKind, StorageLayout};
 use std::{
     collections::HashMap,
     fs::File,
@@ -11,7 +11,7 @@ use std::{
         unix::fs::MetadataExt,
     },
     sync::{
-        Arc, LazyLock, Mutex, OnceLock, Weak,
+        Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
 };
@@ -35,25 +35,37 @@ struct Pin {
     _file: Arc<File>,
 }
 
-#[derive(Debug)]
-struct CrcSlot {
-    device_id: u64,
-    extent: [u32; 2],
-    stride: u32,
-    row_stride: u32,
-    bo: Buffer,
+/// How a pass with tile checksums stored its color image. The GPU compares
+/// tiles as they were drawn, so a table tells nothing about memory that was
+/// written in another shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CrcShape {
+    pub size: [u32; 2],
+    pub stride: u32,
+    pub bgra: bool,
+    pub format: crate::TargetFormat,
+    pub layout: StorageLayout,
 }
 
+#[derive(Debug)]
+struct CrcTable {
+    bo: Buffer,
+    shape: CrcShape,
+}
+
+/// Tile checksums of a color image. The GPU skips the color of a tile that
+/// matches them. It writes the depth of every tile, as tests on an R36MAX2
+/// show, so the depth image plays no part here.
 #[derive(Debug, Default)]
 struct CrcState {
-    slot: Option<CrcSlot>,
-    /// Last depth attachment identity + `(clear_depth.to_bits(), clear_stencil)`
-    /// recorded by a CRC pass, so changing depth target or clear value forces
-    /// a fresh writeback pass (`read = false`).
-    depth_key: Option<(u64, u32, u8)>,
+    table: Option<CrcTable>,
+    /// The pass that filled the table was the last to write the image.
     valid: bool,
-    pending_prev: bool,
-    epoch: u64,
+    /// A writer took the image since that pass. It may be the next pass with
+    /// checksums. When yet another one follows, it was not.
+    leased: bool,
+    /// The client can write the memory at any time.
+    mapped: bool,
 }
 
 #[derive(Debug, Default)]
@@ -182,12 +194,27 @@ impl Access {
         }
         Ok(read)
     }
+    fn crc(&self) -> MutexGuard<'_, CrcState> {
+        self.crc.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn invalidate_crc(&self) {
-        let mut s = self.crc.lock().unwrap_or_else(|e| e.into_inner());
+        self.crc().valid = false;
+    }
+
+    fn lease_crc(&self) {
+        let mut s = self.crc();
+        if s.leased {
+            s.valid = false;
+        }
+        s.leased = true;
+    }
+
+    /// Client stores through a mapping take no write lease.
+    pub(super) fn set_client_mapped(&self, mapped: bool) {
+        let mut s = self.crc();
+        s.mapped = mapped;
         s.valid = false;
-        s.pending_prev = false;
-        s.depth_key = None;
-        s.epoch = s.epoch.wrapping_add(1);
     }
 
     pub(super) fn host_write(self: &Arc<Self>) -> io::Result<ImageWrite> {
@@ -209,14 +236,8 @@ impl Access {
             self.state.store(0, Ordering::Release);
             return Err(e);
         }
-        {
-            let mut s = self.crc.lock().unwrap_or_else(|e| e.into_inner());
-            s.pending_prev = s.valid;
-            s.valid = false;
-            s.epoch = s.epoch.wrapping_add(1);
-        }
-        if let Some(other) = depth {
-            other.invalidate_crc();
+        for plane in depth.into_iter().chain([self]) {
+            plane.lease_crc();
         }
         Ok(ImageWrite {
             color: self.clone(),
@@ -345,91 +366,224 @@ impl Buffer {
         self.0.image.write(depth.map(|buffer| &buffer.0.image))
     }
 
-    pub(crate) fn crc_eligible(&self) -> bool {
-        self.private_image()
-    }
     /// Neither imported nor exported via PRIME. Shared GL contexts must
     /// still separately account for their common texture namespace.
     pub fn private_image(&self) -> bool {
         !self.is_imported() && self.0.image.pin.get().is_none()
     }
 
-    /// Drop any cached CRC validity so the next CRC pass performs a full
-    /// writeback and repopulates its CRC buffer.
+    /// Something other than a pass with tile checksums writes this image under
+    /// a lease that is already held.
     pub(crate) fn invalidate_crc(&self) {
         self.0.image.invalidate_crc();
     }
 
-    /// Lazily allocate (or reuse) the private CRC BO attached to this color
-    /// image and return `(crc_bo, row_stride, read_enable)`.
+    /// The table of tile checksums for the next pass into this image, its row
+    /// stride, and whether the GPU may skip tiles that match it. It may only
+    /// if the last write was a pass of this shape that filled the table.
     pub(crate) fn acquire_crc(
         &self,
         device: &Device,
-        extent: [u32; 2],
-        stride: u32,
-        depth_key: Option<(u64, u32, u8)>,
-    ) -> io::Result<(Buffer, u32, bool)> {
-        let (row_stride, size) = g31_bifrost::crc_layout(extent).map_err(io::Error::other)?;
+        shape: CrcShape,
+    ) -> io::Result<(Self, u32, bool)> {
+        let (row_stride, size) = g31_bifrost::crc_layout(shape.size).map_err(io::Error::other)?;
         {
-            let mut s = self.0.image.crc.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slot) = &s.slot
-                && slot.device_id == device.id()
-                && slot.extent == extent
-                && slot.stride == stride
+            let mut guard = self.0.image.crc();
+            let CrcState { table, valid, .. } = &mut *guard;
+            if let Some(table) = table
+                && table.bo.file_id() == device.id()
+                && table.shape.size == shape.size
             {
-                let read = (s.valid || s.pending_prev) && s.depth_key == depth_key;
-                let bo = slot.bo.clone();
-                let rs = slot.row_stride;
-                if !read {
-                    s.valid = false;
-                    s.pending_prev = false;
-                }
-                return Ok((bo, rs, read));
+                *valid &= table.shape == shape;
+                table.shape = shape;
+                return Ok((table.bo.clone(), row_stride, *valid));
             }
         }
         let bo = device.allocate(size, MemoryKind::Data)?;
-        let mut s = self.0.image.crc.lock().unwrap_or_else(|e| e.into_inner());
-        s.slot = Some(CrcSlot {
-            device_id: device.id(),
-            extent,
-            stride,
-            row_stride,
-            bo: bo.clone(),
-        });
-        s.depth_key = None;
+        let mut s = self.0.image.crc();
         s.valid = false;
-        s.pending_prev = false;
-        s.epoch = s.epoch.wrapping_add(1);
+        s.table = Some(CrcTable {
+            bo: bo.clone(),
+            shape,
+        });
         Ok((bo, row_stride, false))
     }
 
-    /// Record that a full-frame CRC write pass for `depth_key` was accepted by
-    /// Panfrost. Invalidates CRC if the fence finishes with an error.
-    pub(crate) fn mark_crc_submitted(
-        &self,
-        depth_key: Option<(u64, u32, u8)>,
-        finish: &crate::Fence,
-    ) {
-        let access = self.0.image.clone();
+    /// The kernel accepted a pass that writes this image and its table of tile
+    /// checksums.
+    pub(crate) fn mark_crc_submitted(&self, finish: &crate::Fence) {
+        let image = self.0.image.clone();
         {
-            let mut s = access.crc.lock().unwrap_or_else(|e| e.into_inner());
-            s.valid = true;
-            s.pending_prev = true;
-            s.depth_key = depth_key;
-            s.epoch = s.epoch.wrapping_add(1);
+            let mut s = image.crc();
+            s.valid = !s.mapped;
+            s.leased = false;
         }
         finish.on_complete(move |ok| {
             if !ok {
-                access.invalidate_crc();
+                image.invalidate_crc();
             }
         });
     }
 }
 
 #[cfg(test)]
+impl Buffer {
+    /// A table for tile checksums. The inert test device cannot allocate one.
+    pub(crate) fn crc_fixture(&self, table: Self, shape: CrcShape) {
+        self.0.image.crc().table = Some(CrcTable { bo: table, shape });
+    }
+
+    /// Whether the last write was a pass that filled the tile checksums.
+    pub(crate) fn has_valid_crc(&self) -> bool {
+        self.0.image.crc().valid
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use crate::submit::{
+        Status,
+        faults::{fixture, test_fence},
+    };
     use std::os::fd::AsRawFd;
+
+    const SHAPE: CrcShape = CrcShape {
+        size: [64; 2],
+        stride: 256,
+        bgra: false,
+        format: crate::TargetFormat::Rgba8,
+        layout: StorageLayout::Linear,
+    };
+
+    fn lease(image: &Buffer) -> ImageWrite {
+        image.begin_image_write(None).unwrap()
+    }
+
+    fn checksum_image(d: &Device) -> Buffer {
+        let image = Buffer::retirement_fixture_at(d, 1);
+        let table = Buffer::batch_fixture(d, 2, MemoryKind::Data, 4096);
+        image.crc_fixture(table, SHAPE);
+        image
+    }
+
+    /// A pass with tile checksums under a lease that the caller holds. Returns
+    /// whether the GPU may skip tiles that did not change.
+    fn crc_pass(d: &Device, color: &Buffer, shape: CrcShape) -> bool {
+        let (_, _, read) = color.acquire_crc(d, shape).unwrap();
+        color.mark_crc_submitted(&test_fence(d, Status::Success));
+        read
+    }
+
+    fn leased_crc_pass(d: &Device, color: &Buffer, shape: CrcShape) -> bool {
+        let lease = lease(color);
+        let read = crc_pass(d, color, shape);
+        lease.complete();
+        read
+    }
+
+    #[test]
+    fn tile_checksums_end_with_any_other_write() {
+        let d = fixture();
+        let color = checksum_image(&d);
+        let pass = || leased_crc_pass(&d, &color, SHAPE);
+        assert!(!pass());
+        assert!(pass());
+        let writes: [(&str, &dyn Fn()); 4] = [
+            ("another job", &|| lease(&color).complete()),
+            ("the CPU", &|| drop(color.0.image.host_write().unwrap())),
+            ("a client mapping", &|| {
+                color.0.image.set_client_mapped(true);
+                color.0.image.set_client_mapped(false);
+            }),
+            ("a failed pass", &|| {
+                let lease = lease(&color);
+                assert!(color.acquire_crc(&d, SHAPE).unwrap().2);
+                color.mark_crc_submitted(&test_fence(&d, Status::Failed(libc::EIO)));
+                lease.complete();
+            }),
+        ];
+        for (name, write) in writes {
+            assert!(pass(), "before {name}");
+            write();
+            assert!(!pass(), "right after {name}");
+            assert!(pass(), "later than {name}");
+        }
+    }
+
+    #[test]
+    fn tile_checksums_last_over_passes_under_one_lease() {
+        let d = fixture();
+        let color = checksum_image(&d);
+        let lease = lease(&color);
+        let pass = || crc_pass(&d, &color, SHAPE);
+        assert!(!pass());
+        assert!(pass());
+        assert!(pass());
+        color.invalidate_crc();
+        assert!(!pass());
+        assert!(pass());
+        // Nothing was stored in a shape whose first pass was not submitted.
+        let shape = CrcShape {
+            stride: 320,
+            ..SHAPE
+        };
+        for _ in 0..2 {
+            assert!(!color.acquire_crc(&d, shape).unwrap().2);
+        }
+        lease.complete();
+    }
+
+    #[test]
+    fn tile_checksums_hold_for_one_shape_only() {
+        let d = fixture();
+        let color = checksum_image(&d);
+        let pass = |shape| leased_crc_pass(&d, &color, shape);
+        assert!(!pass(SHAPE));
+        for shape in [
+            CrcShape {
+                stride: 320,
+                ..SHAPE
+            },
+            CrcShape {
+                bgra: true,
+                ..SHAPE
+            },
+            CrcShape {
+                format: crate::TargetFormat::Srgb8Alpha8,
+                ..SHAPE
+            },
+            CrcShape {
+                layout: StorageLayout::AfbcColor,
+                ..SHAPE
+            },
+        ] {
+            assert!(!pass(shape), "{shape:?}");
+            assert!(pass(shape), "{shape:?}");
+            assert!(!pass(SHAPE), "after {shape:?}");
+        }
+        // Another size needs another table, and this device allocates none.
+        let size = CrcShape {
+            size: [128, 64],
+            ..SHAPE
+        };
+        assert!(color.acquire_crc(&d, size).is_err());
+    }
+
+    #[test]
+    fn an_image_mapped_by_the_client_keeps_no_tile_checksums() {
+        let d = fixture();
+        let color = checksum_image(&d);
+        let pass = || leased_crc_pass(&d, &color, SHAPE);
+        assert!(!pass());
+        assert!(pass());
+        color.0.image.set_client_mapped(true);
+        assert!(!pass());
+        assert!(!pass());
+        color.0.image.set_client_mapped(false);
+        assert!(!pass());
+        assert!(pass());
+    }
 
     #[test]
     fn publish_only_after_final_success_or_invalidate_both_planes() {

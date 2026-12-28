@@ -1175,6 +1175,29 @@ impl BatchPool {
     }
 }
 
+/// Give the frame of a pass that clears its color image tile checksums, and
+/// return them with their table. Without checksums, drop those that the images
+/// had.
+fn bind_checksums(
+    device: &Device,
+    dst: crate::ColorAttachment<'_>,
+    offset: u32,
+    clear: [u8; 4],
+    depth: Option<DepthStencil<'_>>,
+    frame: &mut [u8],
+) -> io::Result<Option<(Checksums, Buffer)>> {
+    let format = dst.buffer.target_format();
+    if super::crc_enabled()
+        && depth.is_some()
+        && let Some(checksums) = Checksums::new(dst, format, offset, clear)
+    {
+        let table = checksums.bind(device, frame)?;
+        return Ok(Some((checksums, table)));
+    }
+    drop_checksums(std::iter::once(dst.buffer).chain(depth.map(|d| d.buffer)));
+    Ok(None)
+}
+
 /// Write the frame descriptor of a single-sample pass, in the format of its
 /// color target.
 fn encode_frame(
@@ -1586,38 +1609,8 @@ impl Device {
         };
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
         encode_frame(dst, depth, initial_clear, addrs, &mut frag[..frag_bytes])?;
-        let last_clear = frames[k - 1].clear;
-        let crc_binding = if let Some(d) = depth
-            && d.offset == 0
-            && super::crc_enabled()
-            && offset == 0
-            && dst.buffer.crc_eligible()
-        {
-            let depth_key = (
-                d.buffer.reservation_id(),
-                last_clear.depth.unwrap_or(d.clear_depth).to_bits(),
-                last_clear.stencil.map_or(d.clear_stencil, |(v, _)| v),
-            );
-            let (bo, row_stride, read) =
-                dst.buffer
-                    .acquire_crc(self, dst.size, dst.stride, Some(depth_key))?;
-            g31_bifrost::apply_crc(
-                &mut frag[..frag_bytes],
-                dst.size,
-                g31_bifrost::Color::Rgba8(last_clear.color),
-                g31_bifrost::Crc {
-                    gpu: bo.gpu_va(),
-                    row_stride,
-                    bytes: bo.size(),
-                    read,
-                },
-            )
-            .map_err(io::Error::other)?;
-            Some((bo, depth_key))
-        } else {
-            dst.buffer.invalidate_crc();
-            None
-        };
+        let frame = &mut frag[..frag_bytes];
+        let crc = bind_checksums(self, dst, offset, initial_clear, depth, frame)?;
         fragment.write(0, &frag[..frag_bytes])?;
 
         let mut vt_handles = [geometry.handle(), code.handle(), heap.handle()];
@@ -1638,8 +1631,8 @@ impl Device {
         if let Some(d) = depth {
             fs_buffers.push(d.buffer.clone());
         }
-        if let Some((crc_bo, _)) = &crc_binding {
-            fs_buffers.push(crc_bo.clone());
+        if let Some((_, table)) = &crc {
+            fs_buffers.push(table.clone());
         }
         fs_buffers.sort_unstable_by_key(Buffer::handle);
         fs_buffers.dedup_by_key(|b| b.handle());
@@ -1657,8 +1650,8 @@ impl Device {
             SampleReads::default(),
             fs_wait,
         )?;
-        if let Some((_, depth_key)) = &crc_binding {
-            dst.buffer.mark_crc_submitted(Some(*depth_key), &finish);
+        if let Some((checksums, _)) = &crc {
+            checksums.submitted(&finish);
         }
         if let Some(fast) = fast {
             FastCache::insert(
@@ -2309,7 +2302,7 @@ impl Device {
         };
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
         encode_frame(dst, depth, initial, addrs, &mut frag[..frag_bytes])?;
-        dst.buffer.invalidate_crc();
+        drop_checksums(std::iter::once(dst.buffer).chain(depth.map(|d| d.buffer)));
         fragment.write(0, &frag[..frag_bytes])?;
 
         let samples = SampleReads::acquire(&sampled_planes)?;
@@ -2494,37 +2487,8 @@ impl Device {
         };
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
         encode_frame(dst, depth, clear, addrs, &mut frag[..slot.fragment_bytes])?;
-        let crc_binding = if let Some(d) = depth
-            && d.offset == 0
-            && super::crc_enabled()
-            && offset == 0
-            && dst.buffer.crc_eligible()
-        {
-            let depth_key = (
-                d.buffer.reservation_id(),
-                d.clear_depth.to_bits(),
-                d.clear_stencil,
-            );
-            let (bo, row_stride, read) =
-                dst.buffer
-                    .acquire_crc(self, dst.size, dst.stride, Some(depth_key))?;
-            g31_bifrost::apply_crc(
-                &mut frag[..slot.fragment_bytes],
-                dst.size,
-                g31_bifrost::Color::Rgba8(clear),
-                g31_bifrost::Crc {
-                    gpu: bo.gpu_va(),
-                    row_stride,
-                    bytes: bo.size(),
-                    read,
-                },
-            )
-            .map_err(io::Error::other)?;
-            Some((bo, depth_key))
-        } else {
-            dst.buffer.invalidate_crc();
-            None
-        };
+        let frame = &mut frag[..slot.fragment_bytes];
+        let crc = bind_checksums(self, dst, offset, clear, depth, frame)?;
         slot.fragment.write(0, &frag[..slot.fragment_bytes])?;
         let mut fs_buffers = Vec::with_capacity(7);
         fs_buffers.push(slot.geometry.clone());
@@ -2535,8 +2499,8 @@ impl Device {
         if let Some(d) = depth {
             fs_buffers.push(d.buffer.clone());
         }
-        if let Some((crc_bo, _)) = &crc_binding {
-            fs_buffers.push(crc_bo.clone());
+        if let Some((_, table)) = &crc {
+            fs_buffers.push(table.clone());
         }
         fs_buffers.sort_unstable_by_key(Buffer::handle);
         fs_buffers.dedup_by_key(|b| b.handle());
@@ -2554,8 +2518,8 @@ impl Device {
             SampleReads::default(),
             fs_wait,
         )?;
-        if let Some((_, depth_key)) = &crc_binding {
-            dst.buffer.mark_crc_submitted(Some(*depth_key), &finish);
+        if let Some((checksums, _)) = &crc {
+            checksums.submitted(&finish);
         }
         slot.finish = finish.clone();
         FastCache::insert_baked(fast, slot);

@@ -2,6 +2,7 @@
 //! All allocation, validation and relocation finishes before the first ioctl
 //! that can execute work. Only tilers serialize on the shared polygon list.
 pub(super) mod blends;
+mod checksums;
 mod draw;
 pub use draw::IndirectBatch;
 mod fast_pass;
@@ -56,6 +57,7 @@ use super::{
 };
 use crate::RasterState;
 use crate::submit::{ImageUse, SampleReads};
+use checksums::{Checksums, drop_checksums};
 use g31_execution::{AddressSpace, BatchDispatch, Chain, CheckedChain};
 use std::io;
 use triangle::{SampleMode, StoreOrder};
@@ -3987,7 +3989,6 @@ impl Device {
             let rows = budget
                 .rows()
                 .ok_or_else(|| invalid("invalid retained row budget"))?;
-            dst.invalidate_crc();
             return self.submit_bands(&plan, rows, dst, &textures, depth.map(|v| v.buffer));
         }
         self.execute(
@@ -4181,21 +4182,7 @@ impl Device {
             if let Some(e) = encode_err {
                 return Err(e);
             }
-            // The existing CRC key describes a packed D24S8 clear. A Z16
-            // plane at the same allocation cannot reuse that history.
-            let crc_key = depth.and_then(|z| {
-                let d = plan.depth?;
-                (d.format == crate::DepthFormat::D24S8
-                    && d.offset == 0
-                    && crc_enabled()
-                    && plan.allow_crc
-                    && plan.store_zs
-                    && plan.order == StoreOrder::Rgba
-                    && plan.mode == SampleMode::Single
-                    && plan.output_offset == 0
-                    && dst.crc_eligible())
-                .then_some((z.reservation_id(), d.depth.to_bits(), d.stencil))
-            });
+            let checksums = plan.checksums(dst, depth);
             if !cache.code_hit() {
                 plan.write_code(&code)?;
             }
@@ -4295,40 +4282,26 @@ impl Device {
             }
             // Upload fragment FBD before blocking on deferred waits when CRC
             // cannot patch it, overlapping the WC write with the previous lane.
-            if crc_key.is_none() {
+            if checksums.is_none() {
                 fragment.write(0, &frag_buf[..plan.fragment_bytes()])?;
             }
             let deferred_waits = match plan.fs_wait_fn {
                 Some(resolve) => resolve()?,
                 None => Vec::new(),
             };
-            // Evaluate CRC validity after deferred waits resolve so an earlier
-            // worker lane's `invalidate_crc()` / `mark_crc_submitted()` on `dst`
-            // is strictly visible before this pass bakes `read_enable` into FBD.
-            let crc_binding = if let Some(depth_key) = crc_key {
-                let head = plan.draws[0].triangle;
-                let (bo, row_stride, read) =
-                    dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
-                g31_bifrost::apply_crc(
-                    &mut frag_buf[..plan.fragment_bytes()],
-                    head.size,
-                    g31_bifrost::Color::Rgba8(head.clear),
-                    g31_bifrost::Crc {
-                        gpu: bo.gpu_va(),
-                        row_stride,
-                        bytes: bo.size(),
-                        read,
-                    },
-                )
-                .map_err(io::Error::other)?;
-                fragment.write(0, &frag_buf[..plan.fragment_bytes()])?;
-                Some((bo, depth_key))
+            // Look at the checksums only now. After the deferred waits, the
+            // passes before this one have recorded what they wrote.
+            let crc_table = if let Some(checksums) = &checksums {
+                let frame = &mut frag_buf[..plan.fragment_bytes()];
+                let table = checksums.bind(self, frame)?;
+                fragment.write(0, frame)?;
+                Some(table)
             } else {
-                dst.invalidate_crc();
+                drop_checksums(plan.written(dst, depth));
                 None
             };
             let mut added_crc = false;
-            if let Some((crc_bo, _)) = &crc_binding {
+            if let Some(crc_bo) = &crc_table {
                 let ch = crc_bo.handle();
                 if fs_vec.is_empty() {
                     if !fs_stack[..fs_len].contains(&ch) {
@@ -4387,11 +4360,11 @@ impl Device {
                 samples,
                 inputs,
                 fs_waits_slice,
-                crc_binding.is_some(),
+                crc_table.is_some(),
             )?;
             drop(deferred_guard);
-            if let Some((_, depth_key)) = &crc_binding {
-                dst.mark_crc_submitted(Some(*depth_key), &finish);
+            if let Some(checksums) = &checksums {
+                checksums.submitted(&finish);
                 crate::submit::run_submitted_hook(&finish);
             }
             cache.publish(&geometry, &fragment, code, heap, &finish);
@@ -4426,22 +4399,7 @@ impl Device {
             plan.bind_tls(&mut image, mappings[0])?;
         }
         if fast_path {
-            // The existing CRC key describes a packed D24S8 clear. A Z16
-            // plane at the same allocation cannot reuse that history.
-            let crc_key = depth.and_then(|z| {
-                let d = plan.depth?;
-                (d.format == crate::DepthFormat::D24S8
-                    && d.offset == 0
-                    && crc_enabled()
-                    && plan.allow_crc
-                    && plan.store_zs
-                    && plan.order == StoreOrder::Rgba
-                    && plan.mode == SampleMode::Single
-                    && plan.output_offset == 0
-                    && plan.mrt.is_none()
-                    && dst.crc_eligible())
-                .then_some((z.reservation_id(), d.depth.to_bits(), d.stencil))
-            });
+            let checksums = plan.checksums(dst, depth);
             if !cache.code_hit() {
                 plan.write_code(&code)?;
             }
@@ -4465,7 +4423,7 @@ impl Device {
                     geometry.write(image.aux_base as u64, &image.aux)?;
                 }
             }
-            if crc_key.is_none() {
+            if checksums.is_none() {
                 fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
             }
             let can_pair_early = inputs.len() <= 4
@@ -4580,29 +4538,16 @@ impl Device {
                     Some(resolve) => resolve()?,
                     None => Vec::new(),
                 };
-                let crc_binding = if let Some(depth_key) = crc_key {
-                    let head = plan.draws[0].triangle;
-                    let (bo, row_stride, read) =
-                        dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
-                    g31_bifrost::apply_crc(
-                        &mut image.fragment[..plan.fragment_bytes()],
-                        head.size,
-                        g31_bifrost::Color::Rgba8(head.clear),
-                        g31_bifrost::Crc {
-                            gpu: bo.gpu_va(),
-                            row_stride,
-                            bytes: bo.size(),
-                            read,
-                        },
-                    )
-                    .map_err(io::Error::other)?;
-                    fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
-                    Some((bo, depth_key))
+                let crc_table = if let Some(checksums) = &checksums {
+                    let frame = &mut image.fragment[..plan.fragment_bytes()];
+                    let table = checksums.bind(self, frame)?;
+                    fragment.write(0, frame)?;
+                    Some(table)
                 } else {
-                    dst.invalidate_crc();
+                    drop_checksums(plan.written(dst, depth));
                     None
                 };
-                if let Some((crc_bo, _)) = &crc_binding {
+                if let Some(crc_bo) = &crc_table {
                     let ch = crc_bo.handle();
                     if fs_vec.is_empty() {
                         if !fs_stack[..fs_len].contains(&ch) {
@@ -4653,10 +4598,10 @@ impl Device {
                     samples,
                     inputs,
                     &fs_waits,
-                    crc_binding.is_some(),
+                    crc_table.is_some(),
                 )?;
-                if let Some((_, depth_key)) = &crc_binding {
-                    dst.mark_crc_submitted(Some(*depth_key), &finish);
+                if let Some(checksums) = &checksums {
+                    checksums.submitted(&finish);
                     crate::submit::run_submitted_hook(&finish);
                 }
                 let baked = if cache.has_fast()
@@ -4759,26 +4704,13 @@ impl Device {
             } else {
                 None
             };
-            let crc_binding = if let Some(depth_key) = crc_key {
-                let head = plan.draws[0].triangle;
-                let (bo, row_stride, read) =
-                    dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
-                g31_bifrost::apply_crc(
-                    &mut image.fragment[..plan.fragment_bytes()],
-                    head.size,
-                    g31_bifrost::Color::Rgba8(head.clear),
-                    g31_bifrost::Crc {
-                        gpu: bo.gpu_va(),
-                        row_stride,
-                        bytes: bo.size(),
-                        read,
-                    },
-                )
-                .map_err(io::Error::other)?;
-                fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
-                Some((bo, depth_key))
+            let crc_table = if let Some(checksums) = &checksums {
+                let frame = &mut image.fragment[..plan.fragment_bytes()];
+                let table = checksums.bind(self, frame)?;
+                fragment.write(0, frame)?;
+                Some(table)
             } else {
-                dst.invalidate_crc();
+                drop_checksums(plan.written(dst, depth));
                 None
             };
             let samples = {
@@ -4864,7 +4796,7 @@ impl Device {
             if let Some(z) = depth {
                 fs_bos.push(z);
             }
-            if let Some((crc_bo, _)) = &crc_binding {
+            if let Some(crc_bo) = &crc_table {
                 fs_bos.push(crc_bo);
             }
             fs_bos.extend_from_slice(textures);
@@ -4912,8 +4844,8 @@ impl Device {
                     writer: None,
                 },
             )?;
-            if let Some((_, depth_key)) = &crc_binding {
-                dst.mark_crc_submitted(Some(*depth_key), &finish);
+            if let Some(checksums) = &checksums {
+                checksums.submitted(&finish);
             }
             claims.publish(&finish);
             if let (Some(trace), Some(middle)) = (markers, split) {
@@ -4926,7 +4858,6 @@ impl Device {
                 finish,
             });
         }
-        dst.invalidate_crc();
         let graph = plan.graph(&image, mappings)?;
         let assembled = verify::dispatch(
             self.1.encoder.as_ref(),
@@ -4995,6 +4926,7 @@ impl Device {
             let BatchDispatch::Direct(assembled) = assembled else {
                 return Err(invalid("indirect draw requires its original graph"));
             };
+            drop_checksums([dst]);
             let graphics = draw::Graphics::new(assembled, &all, samples, writer)?;
             let finish = request.submit(
                 self,
@@ -5142,6 +5074,7 @@ impl Device {
         };
         fragment_inputs.extend_from_slice(plan.fs_waits);
         fragment_inputs.extend(deferred_waits.iter());
+        drop_checksums(plan.written(dst, depth));
         let finish = self.submit_inner(&fs, &all, &fragment_inputs, Stage::Fragment, usage)?;
         claims.publish(&finish);
         if let (Some(trace), Some(middle)) = (markers, split) {

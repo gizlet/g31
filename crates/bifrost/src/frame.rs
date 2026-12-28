@@ -580,22 +580,25 @@ pub fn crc_layout(extent: [u32; 2]) -> Result<(u32, u32), Error> {
     Ok((row_stride, size))
 }
 
-/// Bifrost v7 Empty Tile Elimination sentinel CRC hash for a single cleared
-/// render target (RT0). Bit 63 is 0 (hardware sets bit 63 for non-empty tiles)
-/// and bit 62 is 1 so zero-initialized CRC buffers never match.
-pub fn crc_clear_color(clear: Color) -> u64 {
-    const PRIMES: [u64; 4] = [16381, 16369, 16363, 16361];
-    let (_, _, _, lanes) = clear.fields();
-    let mut hash = 0u64;
-    for (prime, lane) in PRIMES.into_iter().zip(lanes) {
-        hash ^= prime * u64::from(lane);
+/// Checksum of a tile without geometry, for a single render target (RT0). The
+/// GPU stores it as given and skips such a tile when the table already holds
+/// the same value, so no two clear colors may share one. Formats of up to four
+/// bytes repeat one word in all lanes, and that word fits as it is.
+///
+/// Bit 63 is 0 (the GPU sets it for tiles with geometry) and bit 62 is 1, so
+/// that a zeroed table never matches.
+pub fn crc_clear_color(clear: Color) -> Result<u64, Error> {
+    if clear.cpp() > 4 {
+        return Err(Error::InvalidTarget);
     }
-    (1u64 << 62) | ((hash & ((1u64 << 46) - 1)) << 16)
+    let (_, _, _, [word, ..]) = clear.fields();
+    Ok((1 << 62) | (u64::from(word) << 16))
 }
 
 /// Patch an encoded single-RT depth FBD (`length >= 576`, `Has ZS CRC Extension`
 /// set) to enable v7 CRC Transaction Elimination and Empty Tile Elimination.
 pub fn apply_crc(frame: &mut [u8], extent: [u32; 2], clear: Color, crc: Crc) -> Result<(), Error> {
+    let empty_tile = crc_clear_color(clear)?;
     let (row_stride, size) = crc_layout(extent)?;
     if crc.row_stride != row_stride || crc.bytes < u64::from(size) {
         return Err(Error::InvalidStride);
@@ -618,7 +621,7 @@ pub fn apply_crc(frame: &mut [u8], extent: [u32; 2], clear: Color, crc: Crc) -> 
     word(frame, BASE + 8, crc.row_stride);
     let w3 = u32::from_le_bytes(frame[BASE + 12..BASE + 16].try_into().unwrap());
     word(frame, BASE + 12, w3 & !(7 << 11));
-    double(frame, BASE + 48, crc_clear_color(clear));
+    double(frame, BASE + 48, empty_tile);
     Ok(())
 }
 
@@ -948,14 +951,32 @@ mod tests {
     }
 
     #[test]
-    fn crc_clear_color_sets_bit62_clears_bit63_and_differs_by_color() {
-        let a = crc_clear_color(Color::Rgba8([0, 0, 0, 0]));
-        let b = crc_clear_color(Color::Rgba8([104, 138, 170, 255]));
-        assert_eq!(a >> 62, 1);
-        assert_eq!(b >> 62, 1);
-        assert_eq!(a & 0xffff, 0);
-        assert_eq!(b & 0xffff, 0);
-        assert_ne!(a, b);
+    fn empty_tile_checksums_tell_all_clear_colors_apart() {
+        let value = |word: u32| crc_clear_color(Color::Rgba8(word.to_le_bytes())).unwrap();
+        // Each pair shared a value while the checksum was a hash.
+        assert_ne!(value(0xff0b_ee2a), value(0xff0b_eeaa));
+        assert_ne!(value(0x0000_0001), value(0x0000_2499));
+        for clear in [
+            Color::Rgba8([1, 2, 3, 4]),
+            Color::Bgra8([1, 2, 3, 4]),
+            Color::Srgb8Alpha8([1, 2, 3, 4]),
+            Color::R8(9),
+            Color::Rg8([9, 8]),
+            Color::Rgb565([90, 80, 70, 60]),
+            Color::Raw32(0x1234_5678),
+        ] {
+            let value = crc_clear_color(clear).unwrap();
+            assert_eq!(value >> 62, 1);
+            assert_eq!(value & 0xffff, 0);
+            assert_eq!([(value >> 16) as u32; 4], clear.fields().3, "{clear:?}");
+        }
+        for clear in [
+            Color::Rgba16Float([7; 4]),
+            Color::Raw64([7; 2]),
+            Color::Raw128([7; 4]),
+        ] {
+            assert!(crc_clear_color(clear).is_err(), "{clear:?}");
+        }
     }
 
     #[test]
@@ -1052,7 +1073,7 @@ mod tests {
         assert_eq!(&buf[204..224], &zs_before[..]);
         assert_eq!(
             u64::from_le_bytes(buf[240..248].try_into().unwrap()),
-            crc_clear_color(color.clear)
+            crc_clear_color(color.clear).unwrap()
         );
     }
 

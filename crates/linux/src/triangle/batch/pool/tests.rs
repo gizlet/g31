@@ -914,3 +914,32 @@ fn a_recorded_draw_is_replayed_only_in_the_format_it_was_recorded_for() {
     }
     assert!(FastCache::take_baked(&cache, &d, &key).is_some());
 }
+
+#[test]
+fn a_pooled_pass_without_checksums_drops_the_old_ones() {
+    let d = fixture();
+    let [color, depth] =
+        [10, 11].map(|i| Buffer::batch_fixture(&d, i, MemoryKind::Data, 32 * 32 * 4));
+    let dst = crate::ColorAttachment {
+        buffer: &color,
+        size: [32; 2],
+        stride: 128,
+        bgra: false,
+    };
+    let zs = DepthStencil {
+        format: crate::DepthFormat::D24S8,
+        buffer: &depth,
+        offset: 0,
+        stride: 128,
+        clear_depth: 1.,
+        clear_stencil: 0,
+    };
+    for image in [&color, &depth] {
+        image.mark_crc_submitted(&test_fence(&d, Status::Success));
+        assert!(image.has_valid_crc());
+    }
+    let mut frame = [0; CLEAR_BYTES + 64];
+    let bound = bind_checksums(&d, dst, 0, [0; 4], Some(zs), &mut frame).unwrap();
+    assert!(bound.is_none());
+    assert!(!color.has_valid_crc() && !depth.has_valid_crc());
+}

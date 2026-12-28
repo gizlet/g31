@@ -3,6 +3,7 @@
 mod image;
 mod rows;
 use super::{Device, Render, drm, invalid, next_id, unsupported};
+pub(crate) use image::CrcShape;
 pub use image::{ImageRead, ImageWrite};
 use std::{
     collections::HashMap,
@@ -1001,6 +1002,7 @@ impl Buffer {
         // SAFETY: the whole requested byte range lies inside this mapping.
         let ptr = unsafe { mapping.ptr.as_ptr().add(offset as usize) };
         *guard = Some(mapping);
+        self.0.image.set_client_mapped(true);
         memory_barrier();
         Ok(ptr)
     }
@@ -1008,11 +1010,9 @@ impl Buffer {
     /// No pointer from map_client may be used concurrently or afterwards.
     pub unsafe fn unmap_client(&self) {
         memory_barrier();
-        self.0
-            .client_map
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .take();
+        let mut map = self.0.client_map.lock().unwrap_or_else(|p| p.into_inner());
+        map.take();
+        self.0.image.set_client_mapped(false);
     }
 
     pub fn export(&self) -> io::Result<OwnedFd> {

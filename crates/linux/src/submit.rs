@@ -2757,6 +2757,8 @@ impl Device {
         }
         for &w in writers {
             if owned_writes.iter().any(|ow| ow.owns(w)) {
+                // The next pass with tile checksums may run under this lease.
+                w.invalidate_crc();
                 continue;
             }
             match w.begin_image_write(None) {
