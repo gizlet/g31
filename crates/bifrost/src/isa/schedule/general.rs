@@ -3361,6 +3361,11 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
             {
                 return None;
             }
+            // CLPER_OLD reads the data of another lane from its registers. It
+            // cannot see a value that has not been written to one yet.
+            if ai.kind == AluKind::ClperOld && !matches!(asrcs[0], ResolvedSrc::Reg(_)) {
+                return None;
+            }
             Some(SlotOp::Alu {
                 kind: ai.kind,
                 srcs: asrcs,
@@ -5454,6 +5459,48 @@ mod tests {
             .is_none()
         );
         assert!(code.is_empty());
+    }
+
+    #[test]
+    fn another_lane_reads_its_data_from_a_register() {
+        let op = |dst, op| lower_alu(dst, op, None).unwrap();
+        // The difference between two lanes, of a value that the instruction
+        // right before may have computed.
+        for before in 0..6 {
+            let mut alu: Vec<_> = (0..before)
+                .map(|i| op(20 + i, Alu::FMul(4 + i, 5)))
+                .collect();
+            alu.extend([
+                op(8, Alu::LaneId),
+                op(9, Alu::FloatToIntNearest(4)),
+                op(1, Alu::Fma(4, 5, 6)),
+                op(2, Alu::ClperOld { data: 1, lane: 8 }),
+                op(3, Alu::ClperOld { data: 1, lane: 9 }),
+                op(0, Alu::FSub(2, 3)),
+            ]);
+            let mut clauses = Vec::new();
+            let block = Block {
+                labels: Vec::new(),
+                alu,
+                tail: None,
+                live_out: 1 | 0x3f << 20,
+            };
+            schedule_block(&block, &mut clauses).unwrap();
+            let data = |tuple: &ScheduledTuple| match &tuple.add {
+                Some(SlotOp::Alu {
+                    kind: AluKind::ClperOld,
+                    srcs,
+                    ..
+                }) => Some(srcs[0]),
+                _ => None,
+            };
+            let found: Vec<_> = clauses
+                .iter()
+                .flat_map(|c| &c.tuples)
+                .filter_map(data)
+                .collect();
+            assert_eq!(found, [ResolvedSrc::Reg(1); 2], "{before}");
+        }
     }
 
     #[test]
