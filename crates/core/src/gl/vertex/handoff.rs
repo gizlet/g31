@@ -693,7 +693,6 @@ struct FboWork {
     clear_rgba: [u8; 4],
     clear_depth: f32,
     clear_stencil: u8,
-    depth_publish: super::super::framebuffer::DepthPublish,
     layout: stream::Layout,
     rasters: Vec<g31_linux::RasterState>,
     pending: Vec<Packet>,
@@ -724,7 +723,6 @@ struct MrtWork {
     clear: Option<u32>,
     clear_depth: f32,
     clear_stencil: u8,
-    depth_publish: super::super::framebuffer::DepthPublish,
     layout: stream::Layout,
     pending: Vec<Packet>,
     clears: Vec<stream::Clear>,
@@ -1825,8 +1823,6 @@ fn complete_fbo_work(
     match res {
         Ok((fence, reads)) => {
             let FboWork {
-                depth,
-                depth_publish,
                 pending,
                 rasters,
                 write_slot,
@@ -1840,12 +1836,8 @@ fn complete_fbo_work(
             let slot_cb = write_slot;
             let held_cb = held_slot;
             let pass_fence = fence.clone();
-            let initialized = depth.map(|p| p.initialized);
             worker_slot.finish_if_building(WorkerState::Submitted { fence: pass_fence });
             fence.on_complete(move |ok| {
-                if ok && let Some(z) = initialized {
-                    z.publish(depth_publish);
-                }
                 release_write_slot(&slot_cb, ok);
                 if let Some(s) = &held_cb {
                     release_write_slot(s, ok);
@@ -2840,8 +2832,6 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         match execute_mrt_work(&work) {
                             Ok((fence, reads)) => {
                                 let MrtWork {
-                                    depth,
-                                    depth_publish,
                                     pending,
                                     write_slot,
                                     held_slot,
@@ -2852,14 +2842,10 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                 let slot_cb = write_slot;
                                 let held_cb = held_slot;
                                 let pass_fence = fence.clone();
-                                let initialized = depth.map(|p| p.initialized);
                                 worker_slot.finish_if_building(WorkerState::Submitted {
                                     fence: pass_fence,
                                 });
                                 fence.on_complete(move |ok| {
-                                    if ok && let Some(z) = initialized {
-                                        z.publish(depth_publish);
-                                    }
                                     release_write_slot(&slot_cb, ok);
                                     if let Some(s) = &held_cb {
                                         release_write_slot(s, ok);
@@ -4625,6 +4611,29 @@ pub(in crate::gl) fn before_sample(
     Ok(())
 }
 
+/// Passes may only have remembered the value that they cleared a depth texture
+/// to. Store it before a shader reads the texture. From now on they store the
+/// clears of this texture themselves.
+pub(in crate::gl) fn before_depth_sample(
+    c: &Binding,
+    sample: &crate::gl::texture::Sample,
+) -> Result<()> {
+    let Some(plane) = sample.depth_plane() else {
+        return Ok(());
+    };
+    plane.initialized.set_sampled();
+    if c.fbo_handoff == Mode::Batch {
+        // The passes in open batches are not submitted yet.
+        c.inputs.open_batches.finish()?;
+    }
+    if plane.initialized.uniform_clear().is_none() {
+        return Ok(());
+    }
+    wait_mip_sync(c)?;
+    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+    crate::gl::framebuffer::store_cleared_depth(device, plane)
+}
+
 pub(in crate::gl) fn wait_mip_sync(c: &Binding) -> Result<()> {
     if lost(c) {
         return Err(0x507);
@@ -4830,7 +4839,7 @@ pub(in crate::gl) fn submit_switch(
     }
     let release = !cfg!(any(test, debug_assertions));
     let shadow = release && depth.is_some() && !c.inputs.clears.is_empty() && depth_only_draw(c);
-    try_promote_leading_clear(c, colors, false, depth.is_some(), false);
+    try_promote_leading_clear(c, colors, false, depth);
     if shadow {
         if !c.inputs.reset_zs || !c.inputs.clears.is_empty() {
             return g31_abi::FRAME_DECLINED;
@@ -4918,12 +4927,13 @@ pub(in crate::gl) fn submit_switch(
     } else {
         2
     };
-    // A four-sample pass always stores its depth planes.
-    let no_zs_use = release
-        && !msaa
-        && depth.is_some_and(|p| !p.buffer.is_imported())
-        && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
-    let elide_zs = release && depth.is_some() && no_zs_use;
+    let cleared =
+        c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
+    let leave_out_zs = release.then(|| {
+        let samples = if msaa { 4 } else { 0 };
+        c.inputs.leaves_out_zs(samples, depth, cleared)
+    });
+    let elide_zs = leave_out_zs == Some(true);
     let eff_pair = if release {
         local_outputs_all(c, device, colors, depth, elide_zs)
     } else {
@@ -5112,7 +5122,16 @@ pub(in crate::gl) fn submit_switch(
         lose(c);
         return -1;
     }
-    let mut job = match submit_bound_with(c, device, colors, depth, false, false, &mut chained) {
+    let mut job = match submit_bound_with(
+        c,
+        device,
+        colors,
+        depth,
+        leave_out_zs,
+        false,
+        false,
+        &mut chained,
+    ) {
         Ok(job) => job,
         Err(OUT_OF_MEMORY) => return g31_abi::NO_MEMORY,
         Err(0x507) => {
@@ -5136,7 +5155,16 @@ pub(in crate::gl) fn submit_switch(
             return -1;
         }
         let mut none = None;
-        job = match submit_bound_with(c, device, colors, depth, false, false, &mut none) {
+        job = match submit_bound_with(
+            c,
+            device,
+            colors,
+            depth,
+            leave_out_zs,
+            false,
+            false,
+            &mut none,
+        ) {
             Ok(job) => job,
             Err(OUT_OF_MEMORY) => return g31_abi::NO_MEMORY,
             Err(0x507) => {
@@ -5152,11 +5180,10 @@ pub(in crate::gl) fn submit_switch(
         fence,
         write,
         held,
-        depth_publish,
         _reads,
     } = job
     else {
-        return job.wait(depth, || lose(c));
+        return job.wait(|| lose(c));
     };
     let (token, done) = gpu_draw::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
@@ -5166,16 +5193,8 @@ pub(in crate::gl) fn submit_switch(
     let held_slot: Option<WriteSlot> = (!held.is_empty()).then(|| new_write_slot(Some(held)));
     let slot_cb = write_slot.clone();
     let held_cb = held_slot.clone();
-    let initialized = if elide_zs {
-        None
-    } else {
-        depth.map(|p| p.initialized.clone())
-    };
     let pass_fence = fence.clone();
     fence.on_complete(move |ok| {
-        if ok && let Some(z) = initialized {
-            z.publish(depth_publish);
-        }
         release_write_slot(&slot_cb, ok);
         if let Some(s) = &held_cb {
             release_write_slot(s, ok);
@@ -5478,12 +5497,11 @@ fn try_submit_offload(
         Some(v) => v,
         None => &sampled_inline[..sampled_inline_len],
     };
-    let no_zs_use = dst.samples == 0
-        && depth.is_some_and(|p| !p.buffer.is_imported())
-        && !clears_touch_zs
-        && !any_uses_zs;
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
+    let no_zs_use = !clears_touch_zs
+        && !any_uses_zs
+        && depth.is_some_and(|p| p.can_be_left_out(effective_reset_zs));
     let prior_materialized = depth.is_some_and(|p| p.initialized.is_materialized());
     let restore_zs = depth.is_some()
         && !effective_reset_zs
@@ -5835,6 +5853,7 @@ fn try_submit_offload(
         clear_rgba[3] = 255;
     }
     let discard_zs = c.inputs.discard_zs;
+    let dirties_stencil = c.inputs.dirties_stencil();
     let bytes = c.inputs.packet_bytes();
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
@@ -5900,7 +5919,6 @@ fn try_submit_offload(
         clear_rgba,
         clear_depth,
         clear_stencil,
-        depth_publish,
         layout,
         rasters,
         pending,
@@ -5955,6 +5973,9 @@ fn try_submit_offload(
     if !ok {
         lose(c);
         return Some(-1);
+    }
+    if let Some(z) = depth {
+        z.initialized.publish(depth_publish, dirties_stencil);
     }
     let mut reads = SmallIds::new();
     for &id in sampled_ids {
@@ -6113,11 +6134,11 @@ fn try_submit_mrt_offload(
         Some(v) => v,
         None => &sampled_inline[..sampled_inline_len],
     };
-    let no_zs_use =
-        depth.is_some_and(|p| !p.buffer.is_imported()) && !clears_touch_zs && !any_uses_zs;
-    let elide_zs = depth.is_some() && no_zs_use;
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
+    let elide_zs = !clears_touch_zs
+        && !any_uses_zs
+        && depth.is_some_and(|p| p.can_be_left_out(effective_reset_zs));
     let prior_materialized = depth.is_some_and(|p| p.initialized.is_materialized());
     let restore = depth.is_some() && !effective_reset_zs && !elide_zs;
     if restore && !prior_materialized {
@@ -6336,6 +6357,7 @@ fn try_submit_mrt_offload(
             .clone()
     };
     let clear = c.inputs.clear;
+    let dirties_stencil = c.inputs.dirties_stencil();
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
@@ -6361,7 +6383,6 @@ fn try_submit_mrt_offload(
         clear,
         clear_depth,
         clear_stencil,
-        depth_publish,
         layout,
         pending,
         clears,
@@ -6379,6 +6400,9 @@ fn try_submit_mrt_offload(
     if tx.send(WorkerMsg::SubmitMrt(Box::new(work))).is_err() {
         lose(c);
         return Some(-1);
+    }
+    if let Some(z) = depth {
+        z.initialized.publish(depth_publish, dirties_stencil);
     }
     let mut reads = SmallIds::new();
     for &id in sampled_ids {
@@ -6451,8 +6475,7 @@ pub(super) fn submit_default_async(
     if dst.samples != 0 || !valid_target(device, dst) {
         return None;
     }
-    let zs_prior_dead = depth.is_some_and(|p| !p.initialized.is_materialized());
-    super::try_promote_leading_clear(c, colors, true, depth.is_some(), zs_prior_dead);
+    super::try_promote_leading_clear(c, colors, true, depth);
     super::try_promote_fullscreen_clear(c, colors);
     let strict = indexed::strict_audit();
     if c.inputs.pending.is_empty()
@@ -6540,8 +6563,6 @@ pub(super) fn submit_default_async(
                 .map(|(idx, st, mask, rgba)| (idx.saturating_sub(draw_base), st, mask, rgba))
                 .collect();
             let chunk_clear_cnt = chunk_clears.len();
-            let chunk_uses_zs = chunk_clears.iter().any(|cl| cl.2 & 0x500 != 0)
-                || chunk_pending.iter().any(|p| p.raster.uses_zs());
 
             c.inputs.pending = chunk_pending;
             c.inputs.clears = chunk_clears;
@@ -6566,15 +6587,6 @@ pub(super) fn submit_default_async(
             if rc != 0 {
                 return Some(rc);
             }
-            // Mark depth materialized on CPU immediately after an async chunk
-            // that actually rendered to ZS, so the chained next chunk restores
-            // depth rather than assuming an uninitialized depth buffer.
-            if let Some(d) = depth
-                && c.frames.default_zs_clear.is_none()
-                && (chunk_uses_zs || (first_chunk && saved_reset_zs))
-            {
-                d.initialized.set_materialized();
-            }
             draw_base += take_draws;
             first_chunk = false;
         }
@@ -6591,8 +6603,7 @@ fn submit_default_async_single(
     end_frame: bool,
 ) -> Option<i32> {
     let dst = colors[0].as_ref()?;
-    let zs_prior_dead = depth.is_some_and(|p| !p.initialized.is_materialized());
-    super::try_promote_leading_clear(c, colors, true, depth.is_some(), zs_prior_dead);
+    super::try_promote_leading_clear(c, colors, true, depth);
     if c.inputs.pending.len() > 1 {
         super::try_promote_fullscreen_clear(c, colors);
     }
@@ -6608,9 +6619,8 @@ fn submit_default_async_single(
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
-    let will_elide_zs = depth.is_some_and(|p| !p.buffer.is_imported())
-        && !c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0)
-        && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
+    // No shader reads this plane. Whether it is cleared makes no difference.
+    let will_elide_zs = c.inputs.leaves_out_zs(dst.samples, depth, false);
     let next_outputs = Outputs {
         file: device.id(),
         color: dst.buffer.mapping().reservation,
@@ -6779,7 +6789,17 @@ fn submit_default_async_single(
         lose(c);
         return Some(-1);
     }
-    let mut job = match submit_bound_with(c, device, colors, depth, true, false, &mut chained) {
+    let leave_out_zs = Some(will_elide_zs);
+    let mut job = match submit_bound_with(
+        c,
+        device,
+        colors,
+        depth,
+        leave_out_zs,
+        true,
+        false,
+        &mut chained,
+    ) {
         Ok(job) => job,
         Err(OUT_OF_MEMORY) => {
             if deferred_ids_handle.is_some() {
@@ -6823,7 +6843,16 @@ fn submit_default_async_single(
         }
         held.clear();
         let mut none = None;
-        job = match submit_bound_with(c, device, colors, depth, true, false, &mut none) {
+        job = match submit_bound_with(
+            c,
+            device,
+            colors,
+            depth,
+            leave_out_zs,
+            true,
+            false,
+            &mut none,
+        ) {
             Ok(job) => job,
             Err(OUT_OF_MEMORY) => return Some(g31_abi::NO_MEMORY),
             Err(0x507) => {
@@ -6837,7 +6866,6 @@ fn submit_default_async_single(
         fence,
         write,
         held: held_leases_vec,
-        depth_publish,
         _reads,
     } = job
     else {
@@ -6846,7 +6874,7 @@ fn submit_default_async_single(
             let len = c.inputs.detached.len();
             let _ = advance(c, len);
         }
-        return Some(job.wait(depth, || lose(c)));
+        return Some(job.wait(|| lose(c)));
     };
     let (token, done) = gpu_draw::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
@@ -6857,16 +6885,8 @@ fn submit_default_async_single(
         (!held_leases_vec.is_empty()).then(|| new_write_slot(Some(held_leases_vec)));
     let slot_cb = write_slot.clone();
     let held_cb = held_slot.clone();
-    let initialized = if will_elide_zs {
-        None
-    } else {
-        depth.map(|p| p.initialized.clone())
-    };
     let pass_fence = fence.clone();
     fence.on_complete(move |ok| {
-        if ok && let Some(z) = initialized {
-            z.publish(depth_publish);
-        }
         release_write_slot(&slot_cb, ok);
         if let Some(s) = &held_cb {
             release_write_slot(s, ok);

@@ -210,6 +210,9 @@ pub(super) fn submit(
         })
         .transpose()?
         .flatten();
+    if let Some(sample) = &sample {
+        super::vertex::handoff::before_depth_sample(c, sample)?;
+    }
     if mode == 4
         // Keep the established small path for an isolated quad.
         && count > 2

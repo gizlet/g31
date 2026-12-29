@@ -8,7 +8,12 @@ use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
     RasterState, SampledImage, Sampler, Triangle,
 };
-use std::{fmt::Write, io, sync::OnceLock, time::Duration};
+use std::{
+    fmt::Write,
+    io,
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
 
 pub(super) const LOST: u32 = 0x507;
 const NEAREST: Sampler = Sampler::NEAREST;
@@ -436,19 +441,35 @@ fn materialize_uniform_depth(device: &Device, plane: &Plane) -> Result<()> {
     Ok(())
 }
 
+/// Write the value of a clear to memory that passes only remembered.
+pub(in crate::gl) fn store_cleared_depth(device: &Device, plane: &Plane) -> Result<()> {
+    if plane.initialized.uniform_clear().is_none() {
+        return Ok(());
+    }
+    // This context has no pass on the plane, but another one may have.
+    let start = Instant::now();
+    let lease = loop {
+        match plane.buffer.begin_image_write(None) {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && start.elapsed() < Duration::from_secs(5) =>
+            {
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            other => break other.map_err(error)?,
+        }
+    };
+    materialize_uniform_depth(device, plane)?;
+    lease.complete();
+    Ok(())
+}
+
 pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>) -> Result<()> {
-    // Materialize a lazily-cleared source depth plane under an exclusive write
-    // lease before acquiring the shared read lease below.
+    // The exclusive write lease ends before the shared read lease below.
     if let Some(copy) = &depth
         && !copy.aliases()
-        && copy.src.initialized.uniform_clear().is_some()
     {
-        let w = copy.src.buffer.begin_image_write(None).map_err(error)?;
-        if let Err(e) = materialize_uniform_depth(device, &copy.src) {
-            drop(w);
-            return Err(e);
-        }
-        w.complete();
+        store_cleared_depth(device, &copy.src)?;
     }
     let mut groups = [color, depth];
     let mut reads = [None, None];

@@ -184,6 +184,7 @@ const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
 pub(super) use blit::copy::{copy_fbo, direct as direct_copy};
+pub(super) use blit::store_cleared_depth;
 static API: g31_abi::FrameHandoff = g31_abi::FrameHandoff {
     base: g31_abi::FrameReplay {
         base: g31_abi::FrameCopy {
@@ -212,10 +213,15 @@ pub(super) extern "C" fn table() -> *const FrameApi {
 /// Tracks whether a depth/stencil attachment's backing BO is uninitialized,
 /// holds materialized pixel data, or logically holds a uniform clear value
 /// whose DRAM writeback was elided because no draw touched depth or stencil.
+///
+/// This is the state after every pass that was submitted so far. Whoever
+/// submits a pass updates it at once: the next pass decides what to load
+/// long before this one completes.
 #[derive(Default)]
 pub(super) struct DepthState {
     state: std::sync::atomic::AtomicU64,
     stencil_dirty: std::sync::atomic::AtomicBool,
+    sampled: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -233,7 +239,22 @@ impl DepthState {
         Self {
             state: std::sync::atomic::AtomicU64::new(u64::from(materialized)),
             stencil_dirty: std::sync::atomic::AtomicBool::new(materialized),
+            sampled: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    /// No pass has written or cleared the plane.
+    pub(super) fn is_undefined(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+    /// Shaders read this plane.
+    pub(super) fn set_sampled(&self) {
+        self.sampled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    /// Later passes only need to know the value of a clear, but shaders need
+    /// it in memory.
+    fn must_store_clears(&self) -> bool {
+        self.sampled.load(std::sync::atomic::Ordering::Acquire)
     }
     pub(super) fn is_materialized(&self) -> bool {
         self.state.load(std::sync::atomic::Ordering::Acquire) == Self::MATERIALIZED
@@ -265,11 +286,17 @@ impl DepthState {
         let v = Self::UNIFORM_TAG | (u64::from(stencil) << 8) | (u64::from(depth.to_bits()) << 32);
         self.state.store(v, std::sync::atomic::Ordering::Release);
     }
-    pub(super) fn publish(&self, state: DepthPublish) {
+    /// Record what a pass that was just submitted leaves behind.
+    /// `stencil` means that it may leave something other than zero there. A
+    /// new texture has no state yet when its first draws are recorded.
+    pub(super) fn publish(&self, state: DepthPublish, stencil: bool) {
         match state {
             DepthPublish::Materialized => self.set_materialized(),
             DepthPublish::UniformClear(d, s) => self.set_uniform_clear(d, s),
             DepthPublish::Keep => (),
+        }
+        if stencil {
+            self.set_stencil_dirty(true);
         }
     }
 }
@@ -283,6 +310,13 @@ pub(super) struct Plane {
     pub size: [u32; 2],
     pub format: u32,
     pub initialized: Arc<DepthState>,
+}
+impl Plane {
+    /// Whether a pass that does not use depth or stencil can leave out this
+    /// plane. A `cleared` plane has one value everywhere.
+    pub(super) fn can_be_left_out(&self, cleared: bool) -> bool {
+        !self.buffer.is_imported() && !(cleared && self.initialized.must_store_clears())
+    }
 }
 fn afbc_eligible(size: [u32; 2], samples: u32) -> bool {
     samples == 0 && size[0] >= 64 && size[1] >= 64
@@ -1319,18 +1353,6 @@ impl Bindings {
                 .as_ref()
                 .is_some_and(|z| !z.buffer.is_imported() && z.initialized.stencil_known_zero())
     }
-    pub(super) fn draw_depth_state(&self) -> Option<Arc<DepthState>> {
-        if self.draw == 0 {
-            None
-        } else {
-            self.frame(DRAW)
-                .ok()?
-                .depth
-                .as_ref()
-                .or_else(|| self.frame(DRAW).ok()?.stencil.as_ref())
-                .and_then(Attachment::depth_state)
-        }
-    }
     pub(super) fn draw_color_size(&self) -> Option<[u32; 2]> {
         if self.draw == 0 {
             None
@@ -1698,27 +1720,10 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, mode: ChangeM
     flush_current(c)
 }
 /// Split only a private offscreen pass admitted by the existing transition
-/// path. Wait for publication of the stored depth/stencil before the next
-/// draw can decide which planes to reload. A decline preserves the queue.
+/// path. A decline preserves the queue.
 pub(super) fn finish_mesh_prefix(c: &mut Binding) -> Result<()> {
-    let (touched_zs, reset_zs, clear_depth, clear_stencil, discard_zs, strict) =
-        vertex::prefix_zs_info(c);
     match handoff::flush_draw_async(c)? {
         g31_abi::FRAME_DECLINED => Ok(()),
-        0 => {
-            if !cfg!(any(test, debug_assertions)) && !strict && !discard_zs {
-                if let Some(z) = c.frames.draw_depth_state() {
-                    if touched_zs {
-                        z.set_materialized();
-                    } else if reset_zs {
-                        z.set_uniform_clear(clear_depth, clear_stencil);
-                    }
-                }
-                Ok(())
-            } else {
-                vertex::handoff::join(c)
-            }
-        }
         status => flush_result(status),
     }
 }
@@ -2221,6 +2226,24 @@ mod tests {
         z.set_stencil_dirty(false);
         assert!(z.stencil_known_zero());
         assert!(!DepthState::new(true).stencil_known_zero());
+    }
+    #[test]
+    fn each_submitted_pass_replaces_the_state_before_it() {
+        let z = DepthState::default();
+        assert!(z.is_undefined() && !z.is_stencil_dirty());
+        // The draws of a first pass find no state that they could mark.
+        z.publish(DepthPublish::Materialized, true);
+        assert!(z.is_materialized() && z.is_stencil_dirty());
+        z.publish(DepthPublish::UniformClear(0.25, 7), false);
+        for _ in 0..2 {
+            assert_eq!(z.uniform_clear(), Some((0.25, 7)));
+            assert!(!z.is_materialized() && !z.is_undefined());
+            z.publish(DepthPublish::Keep, false);
+        }
+        assert!(!z.must_store_clears());
+        z.set_sampled();
+        z.publish(DepthPublish::UniformClear(1., 0), false);
+        assert!(z.must_store_clears());
     }
     #[test]
     fn packed_storage_does_not_enable_the_missing_aspect() {

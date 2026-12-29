@@ -7,6 +7,7 @@ mod mip;
 mod transfer;
 use super::{region::Region, *};
 use g31_abi::blit::{Request, Target};
+pub(in crate::gl) use transfer::store_cleared_depth;
 use transfer::{Copy, LOST};
 
 const COLOR: u32 = 0x4000;

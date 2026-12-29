@@ -2292,6 +2292,29 @@ impl Binding {
     pub(super) fn record_discard(&self) -> Result<Recorded> {
         self.capture(true)
     }
+    /// The texture of one sampler, as the draw sees it.
+    fn capture_unit(
+        &self,
+        unit: i32,
+        kind: g31_compiler::graphics::SamplerKind,
+    ) -> Result<super::texture::Sample> {
+        use super::vertex::handoff;
+        let sample = if kind == g31_compiler::graphics::SamplerKind::Tex2D {
+            let pending = handoff::pending(self);
+            match self.textures.capture_tex2d_or_sync(unit, pending)? {
+                Some(sample) => sample,
+                None => {
+                    handoff::wait_mip_sync(self)?;
+                    self.textures.capture(unit)?
+                }
+            }
+        } else {
+            handoff::before_sample(self, unit, kind)?;
+            self.textures.capture_kind(unit, kind)?
+        };
+        handoff::before_depth_sample(self, &sample)?;
+        Ok(sample)
+    }
     fn capture(&self, discard: bool) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
@@ -2343,20 +2366,6 @@ impl Binding {
                 };
                 (v, src.samplers)
             };
-            let capture_unit = |unit: i32,
-                                kind: g31_compiler::graphics::SamplerKind|
-             -> Result<super::texture::Sample> {
-                if kind == g31_compiler::graphics::SamplerKind::Tex2D {
-                    let pend = super::vertex::handoff::pending(self);
-                    if let Some(sample) = self.textures.capture_tex2d_or_sync(unit, pend)? {
-                        return Ok(sample);
-                    }
-                    super::vertex::handoff::wait_mip_sync(self)?;
-                    return self.textures.capture(unit);
-                }
-                super::vertex::handoff::before_sample(self, unit, kind)?;
-                self.textures.capture_kind(unit, kind)
-            };
             let (texture, texel_extent) = if scount == 0 {
                 (None, None)
             } else if program.size_only() {
@@ -2370,17 +2379,16 @@ impl Binding {
                     let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
                     super::texture::capture_texels(self, samplers[0], class)?
                 } else {
-                    capture_unit(samplers[0], program.sampler_kind(0))?
+                    self.capture_unit(samplers[0], program.sampler_kind(0))?
                 };
                 (Some(image), None)
             } else {
                 return Err(INVALID_OPERATION);
             };
             let second_texture = if scount >= 2 {
-                Some(Box::new(capture_unit(
-                    samplers[1],
-                    program.sampler_kind(1),
-                )?))
+                Some(Box::new(
+                    self.capture_unit(samplers[1], program.sampler_kind(1))?,
+                ))
             } else {
                 None
             };
@@ -2390,7 +2398,7 @@ impl Binding {
                     .try_reserve_exact(scount - 2)
                     .map_err(|_| OUT_OF_MEMORY)?;
                 for (offset, &unit) in samplers[2..scount].iter().enumerate() {
-                    extra_textures.push(capture_unit(unit, program.sampler_kind(2 + offset))?);
+                    extra_textures.push(self.capture_unit(unit, program.sampler_kind(2 + offset))?);
                 }
             }
             return Ok(Recorded {
@@ -2694,20 +2702,6 @@ impl Binding {
                 .ok_or(INVALID_OPERATION)?
                 .copy_from_slice(&self.legacy.model_view_projection());
         }
-        let capture_unit = |unit: i32,
-                            kind: g31_compiler::graphics::SamplerKind|
-         -> Result<super::texture::Sample> {
-            if kind == g31_compiler::graphics::SamplerKind::Tex2D {
-                let pend = super::vertex::handoff::pending(self);
-                if let Some(sample) = self.textures.capture_tex2d_or_sync(unit, pend)? {
-                    return Ok(sample);
-                }
-                super::vertex::handoff::wait_mip_sync(self)?;
-                return self.textures.capture(unit);
-            }
-            super::vertex::handoff::before_sample(self, unit, kind)?;
-            self.textures.capture_kind(unit, kind)
-        };
         let (texture, texel_extent) = if discard || program.sampler().is_none() {
             (None, None)
         } else if program.size_only() {
@@ -2721,7 +2715,7 @@ impl Binding {
                 let class = program.buffer_sampler_class().ok_or(INVALID_OPERATION)?;
                 super::texture::capture_texels(self, sampler, class)?
             } else {
-                capture_unit(sampler, program.sampler_kind(0))?
+                self.capture_unit(sampler, program.sampler_kind(0))?
             };
             (Some(image), None)
         } else {
@@ -2730,14 +2724,14 @@ impl Binding {
         // Capture both levels and sampler parameters at the same draw
         // boundary. Later active-unit and uniform changes cannot redirect it.
         let second_texture = if !discard && program.sampler_count() >= 2 {
-            Some(Box::new(capture_unit(other, program.sampler_kind(1))?))
+            Some(Box::new(self.capture_unit(other, program.sampler_kind(1))?))
         } else {
             None
         };
         let mut extra_textures = Vec::new();
         if !discard && program.sampler_count() > 2 {
             for (offset, &unit) in samplers[2..program.sampler_count()].iter().enumerate() {
-                extra_textures.push(capture_unit(unit, program.sampler_kind(2 + offset))?);
+                extra_textures.push(self.capture_unit(unit, program.sampler_kind(2 + offset))?);
             }
         }
         Ok(Recorded {

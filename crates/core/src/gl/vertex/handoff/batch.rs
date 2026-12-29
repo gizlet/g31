@@ -121,12 +121,17 @@ impl MeshLane {
         let (token, done) = gpu_draw::Running::pair();
         let write_slot: WriteSlot = super::new_write_slot(Some(self.write));
         let slot_cb = write_slot.clone();
-        let initialized = self.depth.as_ref().map(|p| p.initialized.clone());
+        if let Some(z) = &self.depth {
+            let stencil = self.state.stencil.is_some()
+                || self
+                    .frames
+                    .last()
+                    .is_some_and(|(clear, _)| clear.stencil.is_some_and(|(v, _)| v != 0));
+            z.initialized
+                .publish(crate::gl::framebuffer::DepthPublish::Materialized, stencil);
+        }
         let pass_fence = fence.clone();
         fence.on_complete(move |ok| {
-            if ok && let Some(z) = initialized {
-                z.publish(crate::gl::framebuffer::DepthPublish::Materialized);
-            }
             super::release_write_slot(&slot_cb, ok);
             done(ok);
         });
@@ -604,15 +609,23 @@ struct Batch {
     device: Device,
     color: Plane,
     depth: Option<Plane>,
+    /// The clears of the depth plane need not be stored. Decided once, because
+    /// a worker encodes the batch.
+    keeps_no_clear: bool,
     first: RectClear,
     draws: Draws,
 }
 impl Batch {
     fn elides_zs(&self) -> bool {
-        self.depth
-            .as_ref()
-            .is_some_and(|z| !z.buffer.is_imported() && z.samples == 0)
-            && self.draws.packets.iter().all(|p| !p.raster.uses_zs())
+        self.keeps_no_clear && self.draws.packets.iter().all(|p| !p.raster.uses_zs())
+    }
+
+    fn dirties_stencil(&self) -> bool {
+        let clears = self.draws.clears.iter().map(|(_, c)| c);
+        self.draws.packets.iter().any(|p| p.raster.uses_stencil())
+            || clears
+                .chain([&self.first])
+                .any(|c| c.stencil.is_some_and(|(v, _)| v != 0))
     }
 
     fn depth_publish(&self) -> crate::gl::framebuffer::DepthPublish {
@@ -1125,6 +1138,7 @@ pub(super) fn append(
             device,
             color: color.clone(),
             depth: depth.cloned(),
+            keeps_no_clear: depth.is_some_and(|z| z.samples == 0 && z.can_be_left_out(true)),
             first: clear,
             draws: fresh,
         };

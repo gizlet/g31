@@ -487,6 +487,14 @@ impl Sample {
     pub(super) fn same_host_key(&self, other: &Self) -> bool {
         self.same_single_key(other) && self.host_snapshot()
     }
+    /// The plane of a depth texture that passes have rendered to.
+    #[inline]
+    pub(super) fn depth_plane(&self) -> Option<&Plane> {
+        match &self.level.source {
+            Source::Rendered(plane) if is_depth_format(self.level.internal) => Some(plane),
+            _ => None,
+        }
+    }
     fn tiled_upload(
         &self,
         device: &Device,
@@ -1187,6 +1195,20 @@ impl Texture {
             Source::Rendered(plane) => plane.clone(),
             Source::External(external) => Plane::imported(external)?,
         };
+        // Passes may only have remembered what they cleared a level to.
+        if is_depth_format(image.internal)
+            && let Some((d, s)) = plane.initialized.uniform_clear()
+        {
+            let budget = self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?;
+            let mut pixels = Pixels::level(budget, plane.size, image.internal)?;
+            let word = packed_depth_clear(d, s).to_le_bytes();
+            pixels.bytes.as_chunks_mut::<4>().0.fill(word);
+            return Ok(Arc::new(Level::new(
+                image.size,
+                image.internal,
+                Source::Owned(pixels),
+            )));
+        }
         // A submitted render pass has retired before a mip chain can be
         // generated or sampled. Prevent shared writers across the entire
         // read and charge the resulting shadow to the share group.

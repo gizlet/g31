@@ -1574,8 +1574,7 @@ pub(super) fn try_promote_leading_clear(
     c: &mut Binding,
     colors: &super::framebuffer::Colors,
     flip_y: bool,
-    has_depth_plane: bool,
-    zs_prior_dead: bool,
+    depth: Option<&super::framebuffer::Plane>,
 ) {
     if cfg!(any(test, debug_assertions))
         || c.inputs.clears.is_empty()
@@ -1598,7 +1597,7 @@ pub(super) fn try_promote_leading_clear(
     let zs_attached = if flip_y {
         c.frames.default_zs
     } else {
-        has_depth_plane
+        depth.is_some()
     };
     let (has_depth, has_stencil) = c.frames.aspects();
     let full_zs_view = c.frames.full_zs_view();
@@ -1622,51 +1621,32 @@ pub(super) fn try_promote_leading_clear(
                 rem &= !0x400;
             }
             let zs_mask = rem & 0x500;
-            if zs_mask != 0 && full_zs_view {
-                let clears_depth = zs_mask & 0x100 != 0 && state.depth_write();
-                let clears_stencil = zs_mask & 0x400 != 0 && state.stencil_write_mask() == 0xff;
+            let whole_bytes = zs_mask & 0x400 == 0 || state.stencil_write_mask() == 0xff;
+            if zs_mask != 0 && full_zs_view && whole_bytes {
+                // The pass can start with one value everywhere if that is
+                // also known for the aspect that this clear leaves alone.
+                let before = if c.inputs.reset_zs {
+                    Some((c.inputs.depth, c.inputs.stencil))
+                } else {
+                    uniform_zs(c, depth, flip_y)
+                };
                 let (d_val, s_val) = state.ds_clear();
-                if (!has_depth || clears_depth) && (!has_stencil || clears_stencil) {
+                let new_depth = if zs_mask & 0x100 != 0 || !has_depth {
+                    Some(d_val)
+                } else {
+                    before.map(|(d, _)| d)
+                };
+                let new_stencil = if zs_mask & 0x400 != 0 || !has_stencil {
+                    Some(s_val)
+                } else {
+                    let clean = || c.frames.stencil_clean().then_some(0);
+                    before.map(|(_, s)| s).or_else(clean)
+                };
+                if let (Some(d), Some(s)) = (new_depth, new_stencil) {
                     c.inputs.reset_zs = true;
-                    c.inputs.depth = d_val;
-                    c.inputs.stencil = s_val;
+                    c.inputs.depth = d;
+                    c.inputs.stencil = s;
                     rem &= !0x500;
-                } else if has_depth
-                    && has_stencil
-                    && clears_depth
-                    && zs_mask & 0x400 == 0
-                    && (c.frames.stencil_clean() || zs_prior_dead)
-                {
-                    c.inputs.reset_zs = true;
-                    c.inputs.depth = d_val;
-                    c.inputs.stencil = 0;
-                    rem &= !0x500;
-                } else if has_depth
-                    && has_stencil
-                    && clears_stencil
-                    && zs_mask & 0x100 == 0
-                    && zs_prior_dead
-                {
-                    c.inputs.reset_zs = true;
-                    c.inputs.depth = 1.0;
-                    c.inputs.stencil = s_val;
-                    rem &= !0x500;
-                } else if has_depth
-                    && has_stencil
-                    && clears_depth
-                    && zs_mask & 0x400 == 0
-                    && c.inputs.reset_zs
-                {
-                    c.inputs.depth = d_val;
-                    rem &= !0x100;
-                } else if has_depth
-                    && has_stencil
-                    && clears_stencil
-                    && zs_mask & 0x100 == 0
-                    && c.inputs.reset_zs
-                {
-                    c.inputs.stencil = s_val;
-                    rem &= !0x400;
                 }
             }
         }
@@ -2938,6 +2918,29 @@ pub(super) fn clear_bound(
     c.inputs.push_clear(state, mask, rgba)
 }
 impl Inputs {
+    /// Whether the recorded pass can do without its depth plane, because
+    /// nothing in it tests, writes or partly clears depth or stencil. With
+    /// `cleared`, the plane has the same value everywhere.
+    fn leaves_out_zs(
+        &self,
+        samples: u32,
+        depth: Option<&super::framebuffer::Plane>,
+        cleared: bool,
+    ) -> bool {
+        // A four-sample pass always stores its planes.
+        samples == 0
+            && depth.is_some_and(|z| z.can_be_left_out(cleared))
+            && !self.clears.iter().any(|cl| cl.2 & 0x500 != 0)
+            && self.pending.iter().all(|p| !p.raster.uses_zs())
+    }
+
+    /// Whether the recorded pass can leave stencil values other than zero.
+    fn dirties_stencil(&self) -> bool {
+        self.reset_zs && self.stencil != 0
+            || self.clears.iter().any(|cl| cl.2 & 0x400 != 0)
+            || self.pending.iter().any(|p| p.raster.uses_stencil())
+    }
+
     fn has_work(&self) -> bool {
         // EGL, GLX and FBO flushes use !pending() as a success shortcut.
         // A failed prefix must keep blocking that shortcut until teardown.
@@ -3111,18 +3114,6 @@ pub(super) fn written_slots(c: &Binding) -> u8 {
         .fold(c.inputs.pending_written_slots, |bits, (_, s, _, _)| {
             bits | s.written()
         })
-}
-pub(super) fn prefix_zs_info(c: &Binding) -> (bool, bool, f32, u8, bool, bool) {
-    let touched_zs = c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0)
-        || c.inputs.pending.iter().any(|p| p.raster.uses_zs());
-    (
-        touched_zs,
-        c.inputs.reset_zs,
-        c.inputs.depth,
-        c.inputs.stencil,
-        c.inputs.discard_zs,
-        indexed::strict_audit(),
-    )
 }
 pub(super) fn pending_indirect(c: &Binding) -> bool {
     c.inputs.gpu_draw.is_some()
@@ -3324,7 +3315,6 @@ enum Flush {
         fence: g31_linux::Fence,
         write: Vec<g31_linux::ImageWrite>,
         held: Vec<g31_linux::ImageWrite>,
-        depth_publish: super::framebuffer::DepthPublish,
         _reads: Vec<Option<super::texture::Prepared>>,
     },
 }
@@ -3332,7 +3322,7 @@ enum Flush {
 impl Flush {
     // Keep both destination and sampled leases live through the last fence.
     // The retirement worker only needs the Linux device and its BOs.
-    fn wait(self, depth: Option<&super::framebuffer::Plane>, lost: impl FnOnce()) -> i32 {
+    fn wait(self, lost: impl FnOnce()) -> i32 {
         match self {
             Self::Rejected(code) => code,
             Self::Streaming(stream) => {
@@ -3355,15 +3345,11 @@ impl Flush {
                 fence,
                 write,
                 held,
-                depth_publish,
                 _reads,
             } => {
                 if fence.wait(std::time::Duration::from_secs(5)).is_err() {
                     lost();
                     return -1;
-                }
-                if let Some(zs) = depth {
-                    zs.initialized.publish(depth_publish)
                 }
                 for lease in write {
                     lease.complete()
@@ -3423,7 +3409,7 @@ pub(super) fn flush_target_mode(
         None => return g31_abi::INVALID_LAYOUT,
     };
     // The public API releases the binding lock before the terminal wait.
-    job.wait(depth, || {
+    job.wait(|| {
         current(|c| {
             c.inputs.submission_failed = true;
             Ok(())
@@ -3451,7 +3437,7 @@ pub(super) fn flush_bound(
         return g31_abi::INVALID_LAYOUT;
     }
     match submit_bound(c, device, colors, depth, flip_y, false) {
-        Ok(job) => job.wait(depth, || c.inputs.submission_failed = true),
+        Ok(job) => job.wait(|| c.inputs.submission_failed = true),
         Err(OUT_OF_MEMORY) => g31_abi::NO_MEMORY,
         Err(_) => g31_abi::INVALID_LAYOUT,
     }
@@ -3966,21 +3952,40 @@ fn submit_bound(
     deferred: bool,
 ) -> Result<Flush> {
     let mut none = None;
-    submit_bound_with(c, device, colors, depth, flip_y, deferred, &mut none)
+    submit_bound_with(c, device, colors, depth, None, flip_y, deferred, &mut none)
 }
 
+/// The depth and stencil that the plane has everywhere before the next pass,
+/// or any value if it is still undefined.
+fn uniform_zs(
+    c: &Binding,
+    depth: Option<&super::framebuffer::Plane>,
+    window: bool,
+) -> Option<(f32, u8)> {
+    if window && c.frames.default_zs_clear.is_some() {
+        return c.frames.default_zs_clear;
+    }
+    let state = &depth?.initialized;
+    state
+        .uniform_clear()
+        .or_else(|| state.is_undefined().then_some((1.0, 0)))
+}
+
+/// `leave_out_zs` is the caller's decision on `Inputs::leaves_out_zs`, if it
+/// had to make one before.
+#[allow(clippy::too_many_arguments)]
 fn submit_bound_with(
     c: &mut Binding,
     device: &g31_linux::Device,
     colors: &super::framebuffer::Colors,
     depth: Option<&super::framebuffer::Plane>,
+    leave_out_zs: Option<bool>,
     flip_y: bool,
     deferred: bool,
     chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
     use g31_linux::{ColorLoad, MrtColor};
-    let zs_prior_dead = flip_y && depth.is_some_and(|p| !p.initialized.is_materialized());
-    try_promote_leading_clear(c, colors, flip_y, depth.is_some(), zs_prior_dead);
+    try_promote_leading_clear(c, colors, flip_y, depth);
     try_promote_fullscreen_clear(c, colors);
     let dst = colors.iter().flatten().next().ok_or(INVALID_OPERATION)?;
     let count = colors
@@ -4091,10 +4096,8 @@ fn submit_bound_with(
         )
     };
     let clears_touch_zs = i.clears.iter().any(|cl| cl.2 & 0x500 != 0);
-    let no_zs_use = dst.samples == 0
-        && !clears_touch_zs
-        && depth.is_some_and(|p| !p.buffer.is_imported())
-        && i.pending.iter().all(|p| !p.raster.uses_zs());
+    let no_zs_use =
+        leave_out_zs.unwrap_or_else(|| i.leaves_out_zs(dst.samples, depth, effective_reset_zs));
     let elide_reset_zs =
         (!flip_y || !cfg!(any(test, debug_assertions))) && effective_reset_zs && no_zs_use;
     let elide_untouched_zs = !cfg!(any(test, debug_assertions)) && !effective_reset_zs && no_zs_use;
@@ -4118,6 +4121,7 @@ fn submit_bound_with(
     } else {
         super::framebuffer::DepthPublish::Materialized
     };
+    let dirties_stencil = i.dirties_stencil();
     let mut last_host: Option<(&super::texture::Sample, usize)> = None;
     for packet in &i.pending {
         if let Some(generation) = packet.occlusion.as_ref()
@@ -4308,6 +4312,9 @@ fn submit_bound_with(
                 Ok(Some(fence)) => {
                     drop(expanded);
                     i.submitted(true);
+                    if let Some(z) = plane {
+                        z.initialized.publish(depth_publish, dirties_stencil);
+                    }
                     let write = chained
                         .as_mut()
                         .filter(|ch| ch.has_target_leases())
@@ -4319,7 +4326,6 @@ fn submit_bound_with(
                         fence,
                         write,
                         held,
-                        depth_publish,
                         _reads: images,
                     });
                 }
@@ -4501,7 +4507,7 @@ fn submit_bound_with(
             write,
             colors: colors.clone(),
             depth: if elide_zs { None } else { plane.cloned() },
-            depth_state: plane.map(|p| (p.initialized.clone(), depth_publish)),
+            depth_state: plane.map(|p| (p.initialized.clone(), depth_publish, dirties_stencil)),
             zs: (clear_depth, clear_stencil),
             count,
             layout,
@@ -4824,6 +4830,11 @@ fn submit_bound_with(
             c.inputs.record_fbo_output(d.buffer.mapping().reservation);
         }
     }
+    if submitted.is_ok()
+        && let Some(z) = plane
+    {
+        z.initialized.publish(depth_publish, dirties_stencil);
+    }
     if submitted.is_ok() && flip_y {
         if elide_reset_zs {
             c.frames.default_zs_clear = Some((clear_depth, clear_stencil));
@@ -4844,7 +4855,6 @@ fn submit_bound_with(
             fence,
             write,
             held,
-            depth_publish,
             _reads: images,
         },
         Err(_) => Flush::Rejected(-1),
@@ -5015,7 +5025,7 @@ mod tests {
             assert_eq!(clear_mask(0x4000, 0x0102_0304), 0);
             assert!(current(|c| {
                 assert!(has_work(c));
-                let code = Flush::Rejected(g31_abi::BUSY).wait(None, || {
+                let code = Flush::Rejected(g31_abi::BUSY).wait(|| {
                     c.inputs.submission_failed = true;
                 });
                 assert_eq!(code, g31_abi::BUSY);
@@ -5040,6 +5050,7 @@ mod tests {
             assert_eq!(clear_mask(0x4500, 0xff11_2233), 0);
             assert!(pending());
             assert!(current(|c| Ok(c.inputs.reset_zs)));
+            assert!(!current(|c| Ok(c.inputs.dirties_stencil())));
             let enable: extern "C" fn(u32) =
                 std::mem::transmute((t.get_proc)(c"glEnable".as_ptr()));
             let scissor: extern "C" fn(i32, i32, i32, i32) =
@@ -5050,6 +5061,8 @@ mod tests {
             scissor(4, 8, 1, 2);
             assert_eq!(clear_mask(0x500, 0), 0);
             current(|c| {
+                assert!(c.inputs.dirties_stencil());
+                assert!(!c.inputs.leaves_out_zs(0, None, true));
                 assert_eq!(c.inputs.clears.len(), 2);
                 let (_, ref state, mask, color) = c.inputs.clears[0];
                 let first = state.rect_clear(48, true, true, mask, color)?;
