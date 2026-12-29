@@ -1024,9 +1024,8 @@ impl Device {
                 }
             }
         };
-        let mut forward = super::batch::forward::Policy::new(
-            self.1.forward_pixels && matches!(load, ColorLoad::Clear(_)) && external.is_none(),
-        );
+        let mut forward =
+            super::batch::forward::Policy::new(self.1.forward_pixels && external.is_none());
         forward.bound_work = !matches!(work, Work::Ordinary);
         if let Work::Bands(budget) = work {
             forward.bands = Some(budget);

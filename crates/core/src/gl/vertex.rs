@@ -4627,14 +4627,8 @@ fn try_submit_bound(
     // The pool belongs to this context, not its share group. Only pass
     // the view to an entire packed submission. Ordered fallback and
     // deferred continuations still use the original device.
-    let forward = (c.forward_pixels
-        && !multi
-        && dst.samples == 0
-        && !i.observed()
-        && !restore
-        && !keep_color
-        && i.clears.is_empty())
-    .then(|| device.with_forward_pixel_kill());
+    let forward = (c.forward_pixels && !multi && dst.samples == 0 && !i.observed())
+        .then(|| device.with_forward_pixel_kill());
     let device = forward.as_ref().unwrap_or(device);
     let pooled = c
         .batch_pool

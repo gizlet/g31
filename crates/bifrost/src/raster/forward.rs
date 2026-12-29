@@ -1,5 +1,6 @@
 //! v7 RENDERER_PROPERTIES bits 19 and 20 describe two independent
-//! permissions. Neither changes the depth source or Z/S update timing.
+//! permissions. Bits 21 to 24 say when the depth and stencil test may stop a
+//! fragment and when its values are stored.
 use super::*;
 use crate::occlusion::{DRAW, MASK, POINTER};
 
@@ -12,9 +13,13 @@ pub enum ForwardPixels {
     /// Opaque depth-tested draw (full RGBA replace, no stencil). On Bifrost v7
     /// hardware early-Z gates FPK so both kill and be-killed are safe.
     OpaqueDepth,
-    /// Pure fragment shader with fixed-function blend (or stencil): cannot
-    /// kill earlier pixels, but can be killed by a later opaque or clear draw.
+    /// Pure fragment shader with fixed-function blend, stencil or a partial
+    /// color mask: cannot kill earlier pixels, but can be killed by a later
+    /// opaque or clear draw.
     BeKilled,
+    /// Pure fragment shader that may discard. It can be killed like the one
+    /// above. Its test runs first unless the draw stores depth or stencil.
+    Discard,
     /// A full color clear can overwrite earlier pure pixels. Its own
     /// fixed-function depth/stencil writes must always take place.
     Clear,
@@ -23,8 +28,9 @@ impl ForwardPixels {
     /// The caller must separately establish the shader's purity, exact
     /// target routing, absence of queries and provenance of clear records.
     pub fn for_state(s: &RasterState, clear: bool) -> Self {
+        // Without any color the descriptor has a form of its own.
         if s.primitive != Primitive::Triangles
-            || s.color_mask != 15
+            || !(1..=15).contains(&s.color_mask)
             || s.sample_mask != u16::MAX
             || s.alpha_to_one
             || s.alpha_to_coverage
@@ -34,26 +40,22 @@ impl ForwardPixels {
             return Self::Disabled;
         }
         if !clear {
-            if s.blend == BlendMode::Replace {
-                return if s.depth.is_none() && s.stencil.is_none() {
-                    Self::Replace
-                } else if s.stencil.is_none() {
-                    Self::OpaqueDepth
-                } else {
-                    Self::BeKilled
-                };
-            }
             let color = ColorState {
                 blend: s.blend,
                 mask: s.color_mask,
             };
-            return if !color.needs_shader() {
-                Self::BeKilled
-            } else {
+            return if color.needs_shader() {
                 Self::Disabled
+            } else if color != ColorState::default() || s.stencil.is_some() {
+                Self::BeKilled
+            } else if s.depth.is_some() {
+                Self::OpaqueDepth
+            } else {
+                Self::Replace
             };
         }
-        if s.blend != BlendMode::Replace
+        if s.color_mask != 15
+            || s.blend != BlendMode::Replace
             || s.scissor.is_some()
             || s.viewport.is_some()
             || s.cull_front
@@ -75,13 +77,38 @@ impl ForwardPixels {
         }
         Self::Clear
     }
-    fn bits(self) -> u32 {
-        match self {
-            Self::Disabled => 0,
-            Self::Replace | Self::OpaqueDepth => 3 << 19,
-            Self::BeKilled => 1 << 20,
-            Self::Clear => 1 << 19,
+    /// Like `for_state`, for a draw whose shader may discard.
+    pub fn for_discard(s: &RasterState) -> Self {
+        match Self::for_state(s, false) {
+            Self::Disabled => Self::Disabled,
+            _ => Self::Discard,
         }
+    }
+    /// The renderer properties that belong to this policy.
+    fn properties(self, s: &RasterState) -> u32 {
+        FIXED_FRAGMENT
+            | match self {
+                Self::Disabled => 0,
+                Self::Replace | Self::OpaqueDepth => 3 << 19,
+                Self::BeKilled => 1 << 20,
+                Self::Clear => 1 << 19,
+                // What it stores has to wait for the shader. An early test
+                // would then wait for every earlier fragment of its pixel.
+                // On a G31 that cost terrain with cut-outs a third of its
+                // speed, so the test comes late as well.
+                Self::Discard => {
+                    COVERAGE
+                        | (1 << 20)
+                        | if s.stencil.is_some() || s.depth.is_some_and(|z| z.write) {
+                            FORCE_LATE
+                        } else if s.depth.is_some() {
+                            0
+                        } else {
+                            // Every fragment passes, in any order.
+                            WEAK_EARLY
+                        }
+                }
+            }
     }
     // Verify every field used to authorize this optimization, including
     // fixed Z/S state, disabled counters, coverage and destination reads.
@@ -94,7 +121,7 @@ impl ForwardPixels {
     ) -> Result<(), Error> {
         let get = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let mut expected_blend = match self {
-            Self::BeKilled => ColorState {
+            Self::BeKilled | Self::Discard => ColorState {
                 blend: s.blend,
                 mask: s.color_mask,
             }
@@ -120,7 +147,11 @@ impl ForwardPixels {
         let stencil_b = s
             .stencil
             .map_or(0, |front| s.stencil_back.unwrap_or(front).descriptor());
-        if self != Self::for_state(s, self == Self::Clear)
+        let policy = match self {
+            Self::Discard => Self::for_discard(s),
+            _ => Self::for_state(s, self == Self::Clear),
+        };
+        if self != policy
             || sample_pattern(b) != 0
             || get(DRAW) & MASK != 0
             || b[POINTER..POINTER + 8] != [0; 8]
@@ -151,10 +182,14 @@ impl ForwardPixels {
             return Ok(());
         }
         self.check(s, b, false, fmt)?;
-        if b[FS + 16..FS + 20] != FIXED_FRAGMENT.to_le_bytes() {
+        let before = match self {
+            Self::Discard => FIXED_FRAGMENT | COVERAGE | FORCE_LATE,
+            _ => FIXED_FRAGMENT,
+        };
+        if b[FS + 16..FS + 20] != before.to_le_bytes() {
             return Err(Error::InvalidJob);
         }
-        word(b, FS + 16, FIXED_FRAGMENT | self.bits());
+        word(b, FS + 16, self.properties(s));
         Ok(())
     }
     /// Apply the shader's derivative requirement after all coverage and
@@ -254,8 +289,7 @@ impl ForwardPixels {
         if self == Self::Disabled {
             return s.validate_properties(b, mode, discard, restore, helpers, cfg);
         }
-        let mut expected = FIXED_FRAGMENT
-            | self.bits()
+        let mut expected = self.properties(s)
             | if helpers { QUAD_HELPERS } else { 0 }
             | (u32::from(cfg.wait_6) << 30)
             | (u32::from(cfg.wait_7) << 31);
@@ -263,7 +297,7 @@ impl ForwardPixels {
             expected &= !(3 << 12);
         }
         if mode != SampleMode::Single
-            || discard
+            || discard != (self == Self::Discard)
             || restore
             || b[FS + 16..FS + 20] != expected.to_le_bytes()
         {

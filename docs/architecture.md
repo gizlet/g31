@@ -676,13 +676,17 @@ on its immediate predecessor. A failed submit cannot replay the stream
 or publish partial results to the cache. The original tiled path for
 unrelated long shaders keeps its own admission rules.
 
-The independent diagnostic `G31_GL_FPK=1` selects a device view that
+`G31_GL_FPK=1`, the default of release builds, selects a device view that
 can enable [forward pixel kill](../crates/bifrost/src/raster/forward.rs)
-on a single RGBA target. Eligible opaque replacements can both cover and
-be covered. A full explicit clear can cover earlier pixels but remains
-live for depth/stencil writes. The final descriptor check enforces the
-selected permissions. Masked writes, blending, shader discard, queries
-and multisampling do not receive these permissions. Each draw remains
+on a single color target: the GPU drops a fragment that waits for its shader
+once a later one is certain to cover it. The state of each draw decides, in
+every pass, also where the pass keeps its old picture or contains clears.
+Opaque replacements can both cover and be covered. Blended and masked draws,
+stencil tests and shaders that discard can only be covered. Blend shaders,
+shaders that write depth, queries, several targets and multisampling receive
+no permission. A covered draw still stores its depth and stencil, which
+the `hidden-*` [checks on a board](../tests/device/README.md) verify. The
+final descriptor check enforces the selected permissions. Each draw remains
 in the command stream regardless of this setting.
 
 The packaged [EGL board example](../crates/egl/tests/board.c) checks
@@ -1405,10 +1409,14 @@ and stencil testing. Polygon expansion removes its own clip comparisons
 while retaining user discard.
 
 The [raster state](../crates/bifrost/src/raster.rs) marks coverage changes
-and forces late depth and stencil processing for fragment discard. The
-submission checks compare the recorded properties with the linked variant,
-including after indirect argument patching. Clear and attachment restoration
-jobs retain their own coverage and depth rules.
+and forces late depth and stencil processing for fragment discard. With
+[forward pixel kill](../crates/bifrost/src/raster/forward.rs) the test runs
+before the shader if the draw stores neither depth nor stencil. Otherwise it
+stays late: an early test would wait for the late store of every earlier
+fragment of its pixel, and terrain with cut-outs ran at 0.64 of its speed on
+a G31. The submission checks compare the recorded properties with the linked
+variant, including after indirect argument patching. Clear and attachment
+restoration jobs retain their own coverage and depth rules.
 
 ### Comparing direct and staged texels
 

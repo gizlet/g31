@@ -105,11 +105,15 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
         assert_eq!(ForwardPixels::for_state(&s, false), Disabled);
         assert_eq!(ForwardPixels::for_state(&s, true), Disabled);
     };
-    for mask in 0..15 {
-        classify(RasterState {
-            color_mask: mask,
-            ..base
-        })
+    classify(RasterState {
+        color_mask: 0,
+        ..base
+    });
+    for color_mask in 1..15 {
+        // The channels that stay belong to an earlier draw.
+        let s = RasterState { color_mask, ..base };
+        assert_eq!(ForwardPixels::for_state(&s, false), BeKilled);
+        assert_eq!(ForwardPixels::for_state(&s, true), Disabled);
     }
     for blend in [
         BlendMode::SrcAlpha,
@@ -220,6 +224,64 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
         ..state
     };
     assert_eq!(ForwardPixels::for_state(&masked, true), Disabled);
+}
+
+#[test]
+fn a_shader_that_discards_is_tested_early_only_if_it_stores_nothing() {
+    use ForwardPixels::{Discard, Replace};
+    let base = RasterState::default();
+    let depth = |write| RasterState {
+        depth: Some(DepthTest {
+            compare: Compare::Less,
+            write,
+        }),
+        ..base
+    };
+    let stencil = RasterState {
+        stencil: RasterState::depth_restore().stencil,
+        ..base
+    };
+    let blended = RasterState {
+        blend: BlendMode::SrcAlpha,
+        ..depth(true)
+    };
+    // It can be killed (bit 20) in every case, and never kills (bit 19).
+    for (state, bits) in [
+        (base, 2 << 21 | 2 << 23),
+        (depth(false), 0),
+        (depth(true), 3 << 21 | 3 << 23),
+        (blended, 3 << 21 | 3 << 23),
+        (stencil, 3 << 21 | 3 << 23),
+    ] {
+        assert_eq!(ForwardPixels::for_discard(&state), Discard);
+        let mut data = record(&state, SampleMode::Single, true);
+        let late = data;
+        Discard.apply(&state, &mut data).unwrap();
+        let word = |b: &[u8]| u32::from_le_bytes(b[528..532].try_into().unwrap());
+        assert_eq!(word(&late), 0x1e1_2200);
+        assert_eq!(word(&data), 0x11_2200 | bits);
+        assert_eq!(data[532..], late[532..]);
+        let valid = |policy: ForwardPixels, b, discard| {
+            policy
+                .validate(&state, b, SampleMode::Single, discard, false)
+                .is_ok()
+        };
+        assert!(valid(Discard, &data, true));
+        assert!(!valid(Discard, &data, false));
+        assert!(!valid(Discard, &late, true));
+        assert!(!valid(Replace, &data, true));
+        // Only for a record that was made for such a shader.
+        let mut solid = record(&state, SampleMode::Single, false);
+        assert!(Discard.apply(&state, &mut solid).is_err());
+    }
+    let covered = RasterState {
+        alpha_to_coverage: true,
+        ..base
+    };
+    assert_eq!(
+        ForwardPixels::for_discard(&covered),
+        ForwardPixels::Disabled
+    );
 }
 
 #[test]

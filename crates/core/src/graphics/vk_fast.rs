@@ -4865,16 +4865,7 @@ fn submit_pass_inner(
             })
     };
 
-    let any_blend_or_mask = prepared.iter().any(|p| {
-        p.shader.may_discard()
-            || (0..color_count)
-                .any(|i| p.blends[i] != BlendMode::Replace || (p.masks[i] & 0xf) != 0xf)
-    });
-    let pooled = if !any_blend_or_mask {
-        &session.pooled_fpk
-    } else {
-        &session.pooled
-    };
+    let pooled = &session.pooled_fpk;
     let owned_writes = &st.active_writes;
     let mut extra_fences: Vec<Fence> = Vec::new();
 

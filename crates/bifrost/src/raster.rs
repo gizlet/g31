@@ -25,6 +25,7 @@ pub(crate) const FIXED_FRAGMENT: u32 = (2 << 8) | (2 << 12);
 const QUAD_HELPERS: u32 = 1 << 11;
 const COVERAGE: u32 = 1 << 16;
 const FORCE_LATE: u32 = (3 << 21) | (3 << 23);
+const WEAK_EARLY: u32 = (2 << 21) | (2 << 23);
 const DEPTH_WRITE_FRAGMENT: u32 = (3 << 8) | (2 << 12) | FORCE_LATE;
 const RESTORE_FRAGMENT: u32 = (3 << 8) | (2 << 12) | FORCE_LATE | (1 << 28);
 

@@ -698,6 +698,80 @@ static void opaque_blend(int i) { // a format without alpha always blends with o
     check_blended(&t, 2, "after blending with the alpha of the target");
 }
 
+// Draws that hide each other: opaque ones with every alpha, ones that discard,
+// and ones that write some channels only.
+static void hidden(int arg) {
+    static struct target t;
+    static const color clear_blue = {.2f, .4f, .8f, 0}, clear_red = {.8f, .4f, .2f, 0}, clear_green = {.4f, .8f, .4f, 0};
+    int keeps = arg % 2, depth = arg / 2 % 2;
+    if (!make(&t, arg / 4, depth_buffer())) return;
+    GLuint holes = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform vec4 color;\nout vec4 o;\n"
+                                    "void main() { if (int(gl_FragCoord.x) % 4 == 0) discard; o = color; }\n");
+    clear(&t, D, 1);
+    if (depth) glEnable(GL_DEPTH_TEST);
+    if (keeps) { // a pass of its own before the one that is checked
+        rect(&t, 0, 0, 24, H, 0.9f, C);
+        glFlush();
+    }
+    rect(&t, 0, 0, W, 40, 0.8f, A);
+    rect(&t, 4, 4, 60, 36, 0.7f, clear_blue);
+    glUseProgram(holes);
+    glUniform4fv(glGetUniformLocation(holes, "color"), 1, B);
+    draw_rect(holes, 8, 8, 56, 60, 0.6f);
+    for (int x = 8; x < 56; x++)
+        if (x % 4) put(&t, x, 8, x + 1, 60, B);
+    rect(&t, 16, 12, 32, 64, 0.5f, clear_red); // over the holes
+    rect(&t, 40, 0, 44, 64, 0.65f, clear_green); // behind the draw with holes, if there is depth
+    if (depth)
+        for (int x = 40; x < 44; x++)
+            if (x % 4) put(&t, x, 8, x + 1, 60, B);
+    if (t.f->type != GL_FLOAT) { // color masks have their own checks
+        glColorMask(1, 0, 1, 0);
+        flat(A, 20, 0, 28, 30, 0.4f);
+        glColorMask(1, 1, 1, 1);
+        for (int y = 0; y < 30; y++)
+            for (int x = 20; x < 28; x++) t.want[y][x][0] = A[0], t.want[y][x][2] = A[2];
+    }
+    rect(&t, 24, 20, 36, 26, 0.3f, C);
+    glDisable(GL_DEPTH_TEST);
+    check(&t, "after draws that hide each other");
+}
+
+// A draw that may discard stores its depth, even where an opaque draw without
+// a depth test covers it before the GPU has got to it.
+static void hidden_depth(int stencil) {
+    static struct target t;
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    GLuint busy = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform vec4 color;\nout vec4 o;\n"
+                                   "void main() { float s = color.r; for (int i = 0; i < 64; i++) s = fract(s * 1.7 + 0.1);\n"
+                                   "  if (int(gl_FragCoord.x) % 4 == 0 || s > 2.0) discard; o = color; }\n");
+    for (int round = 0; round < 8 && !failures; round++) {
+        const float *c = palette[round % 3];
+        clear(&t, D, 1);
+        glEnable(GL_DEPTH_TEST);
+        if (stencil) {
+            glEnable(GL_STENCIL_TEST);
+            glStencilFunc(GL_ALWAYS, 1, 255);
+            glStencilOp(GL_KEEP, GL_KEEP, GL_REPLACE);
+        }
+        glUseProgram(busy);
+        glUniform4fv(glGetUniformLocation(busy, "color"), 1, D);
+        // The last one is the closest. The others keep the GPU busy.
+        for (int i = 0; i <= 12; i++) draw_rect(busy, 0, 0, W, H, i < 12 ? 0.95f : 0.2f);
+        glDisable(GL_DEPTH_TEST);
+        glStencilOp(GL_KEEP, GL_KEEP, GL_KEEP);
+        rect(&t, 0, 0, W, H, 0, c); // opaque, over everything
+        glEnable(GL_DEPTH_TEST);
+        if (stencil) glStencilFunc(GL_EQUAL, 0, 255), glDepthFunc(GL_ALWAYS);
+        flat(palette[round % 3 + 1], 0, 0, W, H, 0.5f); // only seen through the holes
+        for (int x = 0; x < W; x += 4) put(&t, x, 0, x + 1, H, palette[round % 3 + 1]);
+        glDepthFunc(GL_LEQUAL);
+        glDisable(GL_DEPTH_TEST);
+        glDisable(GL_STENCIL_TEST);
+        check(&t, stencil ? "behind the stencil of covered draws" : "behind the depth of covered draws");
+    }
+}
+
 static void stored(int i) { // glTexStorage2D
     static struct target t;
     t.f = &formats[i];
@@ -1985,6 +2059,7 @@ int main(int argc, char **argv) {
         add(mesh, i, "mesh-%s", f);
         add(stored, i, "storage-%s", f);
         add(opaque_blend, i, "opaque-%s", f);
+        for (int j = 0; j < 4; j++) add(hidden, 4 * i + j, "hidden-%s%s%s", f, j & 2 ? "-depth" : "", j & 1 ? "-keep" : "");
         add(two_targets, i, "mrt2-%s", f);
         add(cube_upload, i, "cube-upload-%s", f);
         add(cube_storage, i, "cube-storage-%s", f);
@@ -2019,6 +2094,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 2 * WINDOWS; i++) add(window_depth, i, "window-%s-%d", windows[i / 2], i % 2);
     for (int i = 0; i < 8; i++)
         add(crowd, i, "crowd-%s%s%s", i & 1 ? "window" : "fbo", i & 2 ? "-busy" : "", i & 4 ? "-leaves" : "");
+    add(hidden_depth, 0, "hidden-depth");
+    add(hidden_depth, 1, "hidden-stencil");
     add(layers, 1, "layers-one");
     add(layers, 3, "layers-three");
     add(layers, 150, "layers-many");

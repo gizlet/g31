@@ -15,6 +15,10 @@ read-rgb10a2
 readrb-rgb10a2
 copy-rgb10a2
 switch-rgb10a2
+hidden-rgb10a2
+hidden-rgb10a2-keep
+hidden-rgb10a2-depth
+hidden-rgb10a2-depth-keep
 blend-rgb10a2-alpha
 blend-rgb10a2-keepalpha
 blend-rgb10a2-premult

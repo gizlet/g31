@@ -5611,7 +5611,6 @@ fn try_submit_offload(
     let worker_slot = WorkerSlot::new();
     let has_deferred_war = deferred_war.is_some();
     let write_slot: WriteSlot = new_write_slot(write);
-    let no_clears = clears.is_empty();
     let Ok(server_waits) = super::active_server_waits(c, device.id()) else {
         release_write_slot(&write_slot, false);
         if let Some(s) = &held_slot {
@@ -5657,7 +5656,7 @@ fn try_submit_offload(
     let work = FboWork {
         device: device.clone(),
         pool: work_pool,
-        forward_pixels: c.forward_pixels && !keep_color && !restore_zs && no_clears,
+        forward_pixels: c.forward_pixels,
         dst: dst.clone(),
         depth: depth.cloned(),
         elide_zs,
