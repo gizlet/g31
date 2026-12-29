@@ -64,7 +64,7 @@ impl<'a> HostBatch<'a> {
             self.packet.draws.len() as u64 * GEOMETRY_BYTES as u64,
             4096,
             self.plan.code.len().max(4096).next_power_of_two() as u64,
-            u64::from(HEAP_BYTES),
+            u64::from(self.plan.heap_bytes()?),
             self.plan.output_bytes,
         ];
         let mappings = std::array::from_fn(|i| Mapping {
