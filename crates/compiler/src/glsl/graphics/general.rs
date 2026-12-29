@@ -9,7 +9,14 @@
 //! overflow via `Expr::UniformLoad`, vertex attributes, smooth/flat float & integer
 //! varyings, and `sampler2D` lookups.
 use super::*;
+use crate::glsl::Token;
 use g31_bifrost::isa::{Bitwise, DiscardComparison, FloatCmp};
+
+mod loops;
+pub(super) use loops::Tried;
+#[cfg(test)]
+mod tests;
+mod values;
 
 /// Raised node budget for complex unrolled/predicated general shaders.
 pub(super) const MAX_GENERAL_NODES: usize = 16384;
@@ -20,25 +27,22 @@ pub(super) const MAX_GENERAL_NODES: usize = 16384;
 pub(super) const GENERAL_VARYING_BASE: u8 = 4 + MAX_GENERAL_FS_PUSH_WORDS as u8;
 pub(super) const GENERAL_LOOKUP_BASE: u8 = GENERAL_VARYING_BASE + MAX_GENERAL_FS_VARYINGS as u8 * 4;
 pub(super) const MAX_GENERAL_LOOKUPS: usize = 22;
+const TOO_MANY_LOOKUPS: &str = "too many unique texture lookups";
 pub(super) const GENERAL_LOOKUP_END: u8 = GENERAL_LOOKUP_BASE + (MAX_GENERAL_LOOKUPS as u8) * 4;
 pub(super) const GENERAL_FRAG_COORD_X: u8 = GENERAL_LOOKUP_END;
 pub(super) const GENERAL_FRAG_COORD_Y: u8 = GENERAL_LOOKUP_END + 1;
 pub(super) const GENERAL_VERTEX_ID: u8 = GENERAL_LOOKUP_END + 2;
 pub(super) const GENERAL_INSTANCE_ID: u8 = GENERAL_LOOKUP_END + 3;
 pub(super) const GENERAL_TILE_BASE: u8 = GENERAL_LOOKUP_END + 4;
-pub(super) const MAX_GENERAL_LOOPS: usize = 3;
-pub(super) const MAX_LOOP_LANES: usize = 12;
+pub(super) const MAX_GENERAL_LOOPS: usize = 8;
+/// Values that all loops of a shader together carry from one iteration to the
+/// next. Each one has a slot in the loop and a slot for its final value.
+pub(super) const MAX_LOOP_LANES: usize = 36;
 pub(super) const GENERAL_LOOP_VAR_BASE: u8 = GENERAL_TILE_BASE + 4;
-pub(super) const GENERAL_LOOP_OUT_BASE: u8 =
-    GENERAL_LOOP_VAR_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8;
-// Speculative parsing is non-nested. The final loop's outputs do not
-// exist until all its temporary phis have been remapped to permanent
-// inputs or original SSA nodes. Reuse those slots during parsing only.
-const GENERAL_LOOP_TMP_BASE: u8 =
-    GENERAL_LOOP_OUT_BASE + ((MAX_GENERAL_LOOPS - 1) * MAX_LOOP_LANES) as u8;
-const MAX_LOOP_TMP_LANES: usize = 256usize - GENERAL_LOOP_TMP_BASE as usize;
-const _: () =
-    assert!(MAX_LOOP_TMP_LANES >= MAX_LOOP_LANES && MAX_GENERAL_LOOKUPS <= u32::BITS as usize);
+pub(super) const GENERAL_LOOP_OUT_BASE: u8 = GENERAL_LOOP_VAR_BASE + MAX_LOOP_LANES as u8;
+/// Any carried value of a loop that is still being parsed.
+pub(super) const GENERAL_LOOP_PLACEHOLDER: u8 = GENERAL_LOOP_OUT_BASE + MAX_LOOP_LANES as u8;
+const _: () = assert!(MAX_GENERAL_LOOKUPS <= u32::BITS as usize);
 
 #[derive(Clone, Debug)]
 pub(super) struct GeneralLoop {
@@ -49,8 +53,14 @@ pub(super) struct GeneralLoop {
     pub broken: Option<usize>,
     pub early_break: bool,
     pub outs: Vec<usize>,
+    /// Number of its first slot. The loops are in the order of their slots.
+    pub first_lane: u8,
     pub line: usize,
 }
+/// The attribute that carries the vertex number of OpenGL.
+pub const VERTEX_ID: &str = "gl_VertexID";
+/// Stands in for the attributes of a vertex shader that reads none.
+pub const NO_ATTRIBUTE: &str = "gl_";
 pub(super) const MAX_GENERAL_SAMPLERS: usize = 8;
 pub(super) const MAX_GENERAL_VS_ATTRS: usize = 8;
 pub(super) const MAX_GENERAL_FS_VARYINGS: usize = 5;
@@ -139,8 +149,10 @@ pub(super) struct CtrlFlow {
     pub continued: Option<usize>,
     /// Inside a function / main: predicate for threads that executed `return` (`1.0` = returned).
     pub returned: Option<usize>,
-    /// True inside a `for` or `while` body.
+    /// True inside a loop body.
     pub in_loop: bool,
+    /// True inside a `switch`, where `broken` belongs to that statement.
+    pub in_switch: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -151,7 +163,7 @@ enum CallLValue {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    compile_tokens(stage, lex(source)?, 1024)
+    compile_tokens(stage, lex(source)?, 1024, false)
 }
 
 /// The SPIR-V translator names individual SSA values and snapshots loads.
@@ -159,13 +171,14 @@ pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> 
 /// larger internal representation under the same general SSA node bound.
 pub(super) fn compile_translated(stage: Stage, source: &str) -> Result<Shader<'_>> {
     let tokens = super::super::lex_bounded(source, 512 * 1024, 128 * 1024)?;
-    compile_tokens(stage, tokens, 8192)
+    compile_tokens(stage, tokens, 8192, true)
 }
 
 fn compile_tokens<'a>(
     stage: Stage,
     tokens: Vec<super::super::Token<'a>>,
     max_names: usize,
+    translated: bool,
 ) -> Result<Shader<'a>> {
     let (p, language, ext_blend_func_extended) = preamble_tokens(stage, tokens, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
@@ -173,6 +186,7 @@ fn compile_tokens<'a>(
         p,
         stage,
         language,
+        translated,
         default_precision,
         names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
         uniforms: Vec::new(),
@@ -217,6 +231,8 @@ fn compile_tokens<'a>(
         cf: CtrlFlow::default(),
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),
+        real_loops: 0,
+        tried_loops: Vec::new(),
         globals_len: 0,
         ext_blend_func_extended,
     }
@@ -321,6 +337,42 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
+    /// Index of an attribute that the shader does not declare.
+    fn hidden_attribute(&mut self, name: &'a str, line: usize) -> Result<usize> {
+        if let Some(k) = self.general_attrs.iter().position(|(d, _)| d.name == name) {
+            return Ok(k);
+        }
+        if self.general_attrs.len() >= MAX_GENERAL_VS_ATTRS {
+            return Err(error(line, "too many vertex attributes"));
+        }
+        let decl = Decl {
+            interpolation: Interpolation::Implicit,
+            name,
+            width: 1,
+            line,
+        };
+        self.general_attrs.push((decl, None));
+        Ok(self.general_attrs.len() - 1)
+    }
+
+    /// The draw paths of OpenGL renumber vertices, so the number comes as an
+    /// attribute. Those of Vulkan keep the numbers of the hardware.
+    fn vertex_id(&mut self, line: usize) -> Result<usize> {
+        if self.translated {
+            return self.p.push(Expr::Input(Type::U32, GENERAL_VERTEX_ID), line);
+        }
+        let k = self.hidden_attribute(VERTEX_ID, line)?;
+        let slot = ATTRIBUTE_BASE + 4 * k as u8;
+        let input = self.p.push(Expr::Input(Type::F32, slot), line)?;
+        self.p.push(
+            Expr::FloatToInt {
+                input,
+                signed: true,
+            },
+            line,
+        )
+    }
+
     // ---- Predicated control-flow helpers ----
 
     pub(super) fn const_bool(&self, node: usize) -> Option<bool> {
@@ -392,7 +444,12 @@ impl<'a> Reader<'a> {
                         _ => unreachable!(),
                     });
                 }
-                None
+                let (a, b) = (self.const_f32(a)?, self.const_f32(b)?);
+                Some(match cmp {
+                    FloatCmp::Eq => a == b,
+                    FloatCmp::Gt => a > b,
+                    _ => a >= b,
+                })
             }
             _ => None,
         }
@@ -619,7 +676,7 @@ impl<'a> Reader<'a> {
         self.p.expect(")")?;
         self.p.expect("{")?;
 
-        let mut iterations = 128u32;
+        let mut iterations = loops::MAX_COPIES;
         let varyings_out = std::mem::take(&mut self.general_varyings_out);
         let mut out = MainOutputs {
             main: None,
@@ -636,13 +693,19 @@ impl<'a> Reader<'a> {
             return Err(error(tail.line, "extra tokens after main"));
         }
 
+        if !vertex && self.outputs.values().next().is_none() {
+            let zero = self.p.push(Expr::Literal(Type::F32, 0), tail.line)?;
+            let mut black = Value::floats(4, 1);
+            black.idx[..4].fill(zero);
+            self.outputs.without_color(black, tail.line)?;
+        }
         let main = out
             .main
             .or_else(|| self.outputs.values().next())
-            .or_else(|| (!out.discards.is_empty()).then_some(Value::floats(0, 1)))
             .ok_or(error(tail.line, "missing shader output"))?;
         if vertex && self.general_attrs.is_empty() {
-            return Err(error(tail.line, "missing vertex attribute"));
+            // The draw paths fetch at least one attribute.
+            self.hidden_attribute(NO_ATTRIBUTE, tail.line)?;
         }
 
         let first_attr = self.general_attrs.first().map(|(d, _)| *d);
@@ -1088,14 +1151,7 @@ impl<'a> Reader<'a> {
         }
         if self.p.eat("if") {
             self.p.expect("(")?;
-            let mut paren = 1usize;
-            while paren > 0 {
-                match self.p.take()?.text {
-                    "(" => paren += 1,
-                    ")" => paren -= 1,
-                    _ => {}
-                }
-            }
+            self.skip_past(")")?;
             self.skip_statement_or_block()?;
             if self.p.eat("else") {
                 self.skip_statement_or_block()?;
@@ -1104,15 +1160,18 @@ impl<'a> Reader<'a> {
         }
         if self.p.eat("for") || self.p.eat("while") {
             self.p.expect("(")?;
-            let mut paren = 1usize;
-            while paren > 0 {
-                match self.p.take()?.text {
-                    "(" => paren += 1,
-                    ")" => paren -= 1,
-                    _ => {}
-                }
-            }
+            self.skip_past(")")?;
             return self.skip_statement_or_block();
+        }
+        if self.p.eat("switch") {
+            self.p.expect("(")?;
+            self.skip_past(")")?;
+            self.p.expect("{")?;
+            return self.skip_braces(line);
+        }
+        if self.p.eat("do") {
+            self.skip_statement_or_block()?;
+            self.p.expect("while")?;
         }
         while self.p.take()?.text != ";" {}
         Ok(())
@@ -1180,17 +1239,14 @@ impl<'a> Reader<'a> {
             return Ok(());
         }
         if self.p.eat("{") {
-            let scope = self.names.len();
-            let arr_scope = self.local_arrays.len();
+            let scope = self.scope();
             self.general_block(iterations, out, ret, depth + 1)?;
-            self.general_locals[scope..self.names.len()].fill(false);
-            self.names.truncate(scope);
-            self.local_arrays.truncate(arr_scope);
+            self.close_scope(scope);
             return Ok(());
         }
         if self.p.eat("break") {
-            if !self.cf.in_loop {
-                return Err(error(t.line, "break outside loop"));
+            if !self.cf.in_loop && !self.cf.in_switch {
+                return Err(error(t.line, "break outside loop or switch"));
             }
             self.p.expect(";")?;
             let act = match self.cf.active {
@@ -1270,6 +1326,12 @@ impl<'a> Reader<'a> {
         if self.p.eat("while") {
             return self.general_while(iterations, out, ret, depth, t.line);
         }
+        if self.p.eat("do") {
+            return self.general_do(iterations, out, ret, depth, t.line);
+        }
+        if self.p.eat("switch") {
+            return self.general_switch(iterations, out, ret, depth, t.line);
+        }
         if self.p.eat("if") {
             return self.general_if(iterations, out, ret, depth, t.line);
         }
@@ -1282,20 +1344,10 @@ impl<'a> Reader<'a> {
         }
         // Prefix `++x;` / `--x;` statement
         if matches!(t.text, "++" | "--") {
-            let inc = t.text == "++";
             self.p.take()?;
             let name = self.p.take()?;
-            let Some(index) = self
-                .names
-                .iter()
-                .rposition(|(n, _)| *n == name.text)
-                .filter(|&i| self.general_locals[i])
-            else {
-                return Err(error(name.line, "++/-- requires a mutable local"));
-            };
-            let lhs = self.names[index].1;
-            let next = self.step_local(lhs, inc, t.line)?;
-            self.names[index].1 = self.predicate_value(lhs, next, t.line)?;
+            let index = self.mutable_local(name)?;
+            self.step_variable(index, t.text == "++", t.line)?;
             self.p.expect(";")?;
             return Ok(());
         }
@@ -1377,7 +1429,7 @@ impl<'a> Reader<'a> {
                                 && e.name.is_none()
                                 && e.index == 1)
                     })
-                    .and_then(|e| e.value);
+                    .and_then(|e| Some(e.declared(e.value?)));
                 let cur = if let Some(v) = existing {
                     v
                 } else if op.text == "="
@@ -1396,7 +1448,9 @@ impl<'a> Reader<'a> {
                         .push(Expr::Literal(Type::F32, 1.0f32.to_bits()), target.line)?;
                     let mut v = Value::floats(4, 1);
                     v.idx[..4].copy_from_slice(&[z, z, z, one]);
-                    v
+                    let output = self.outputs.entries.iter();
+                    let mut named = output.filter(|e| e.name == Some(target.text));
+                    named.next().map_or(v, |e| e.declared(v))
                 } else {
                     return Err(error(
                         target.line,
@@ -1466,9 +1520,19 @@ impl<'a> Reader<'a> {
         rhs: Value,
         line: usize,
     ) -> Result<()> {
-        if rhs.len != 4 || rhs.columns != 1 {
-            return Err(error(line, "fragment output must be vec4"));
+        let mut rhs = rhs;
+        let declared = self.outputs.entries.iter().find(|e| e.name == Some(name));
+        if rhs.columns != 1 || rhs.len != declared.map_or(4, |e| e.width) {
+            return Err(error(line, "fragment output has a different type"));
         }
+        // Components that the shader does not have read as (0, 0, 0, 1).
+        for lane in rhs.len..4 {
+            let missing = if lane == 3 { 1.0f32 } else { 0.0 };
+            rhs.idx[lane] = self
+                .p
+                .push(Expr::Literal(Type::F32, missing.to_bits()), line)?;
+        }
+        rhs.len = 4;
         if name == "gl_FragColor" && !self.language.modern() {
             if let Some(idx) = self
                 .outputs
@@ -1665,14 +1729,9 @@ impl<'a> Reader<'a> {
         Ok(true)
     }
 
-    fn loop_bound(&mut self, line: usize) -> Result<i32> {
-        let negative = self.p.eat("-");
-        let magnitude = i64::from(self.p.decimal()?);
-        i32::try_from(if negative { -magnitude } else { magnitude })
-            .map_err(|_| error(line, "loop bound exceeds signed int range"))
-    }
-
-    fn general_for(
+    /// Labels only select where to enter the statements: a section without
+    /// `break` continues with the next one.
+    fn general_switch(
         &mut self,
         iterations: &mut u32,
         mut out: Option<&mut MainOutputs<'a>>,
@@ -1681,817 +1740,68 @@ impl<'a> Reader<'a> {
         line: usize,
     ) -> Result<()> {
         self.p.expect("(")?;
-        self.p.expect("int")?;
-        let name = self.language.identifier(&mut self.p)?;
-        self.p.expect("=")?;
-        let start = self.loop_bound(line)?;
-        self.p.expect(";")?;
-        let bad = error(line, "expected a bounded ascending int loop");
-        if self.p.take()?.text != name {
-            return Err(bad);
-        }
-        let inclusive = self.p.eat("<=");
-        if !inclusive {
-            self.p.expect("<")?;
-        }
-        let end = self
-            .loop_bound(line)?
-            .checked_add(i32::from(inclusive))
-            .ok_or(bad)?;
-        if end < start {
-            return Err(bad);
-        }
-        let span = end.abs_diff(start);
-        *iterations = iterations
-            .checked_sub(span)
-            .ok_or(error(line, "loop iteration limit"))?;
-        self.p.expect(";")?;
-        let prefix = self.p.eat("++");
-        if self.p.take()?.text != name {
-            return Err(bad);
-        }
-        let step = if prefix || self.p.eat("++") {
-            1u32
-        } else if self.p.eat("+=") {
-            self.p.decimal()?
-        } else {
-            return Err(bad);
-        };
-        if step == 0 || step > i32::MAX as u32 {
-            return Err(bad);
-        }
-        // An ascending counter must still be representable at the first
-        // failing comparison, including the final step over a non-unit tail.
-        let trips = span.div_ceil(step);
-        if trips
-            .checked_mul(step)
-            .and_then(|n| start.checked_add_unsigned(n))
-            .is_none()
-        {
-            return Err(bad);
-        }
+        let selector = self.general_expr(0, depth + 1)?;
         self.p.expect(")")?;
-        let braced = self.p.eat("{");
-        let body = self.p.at;
-        let scope = self.names.len();
-        let arr_scope = self.local_arrays.len();
-        let index = Decl {
-            name,
-            width: 1,
-            line,
-            interpolation: Interpolation::Implicit,
-        };
-        if start >= end {
-            if braced {
-                self.skip_braces(line)?;
+        if selector.len != 1 || selector.class == Class::Float {
+            return Err(error(line, "switch requires a scalar integer"));
+        }
+        self.p.expect("{")?;
+        let open = self.p.at;
+        self.skip_braces(line)?;
+        let after = self.p.at;
+
+        // `default` needs to know that no other label matches.
+        let mut labels: Vec<(usize, Option<usize>)> = Vec::new();
+        let mut matched = None;
+        self.p.at = open;
+        while self.p.at < after - 1 {
+            let t = self.p.current();
+            if self.p.eat("case") {
+                let value = self.general_expr(0, depth + 1)?;
+                self.p.expect(":")?;
+                let hit = self.general_compare("==", selector, value, t.line)?.idx[0];
+                matched = self.or_pred(matched, hit, t.line)?;
+                labels.push((self.p.at, Some(hit)));
+            } else if self.p.eat("default") {
+                self.p.expect(":")?;
+                labels.push((self.p.at, None));
             } else {
                 self.skip_statement_or_block()?;
             }
-            return Ok(());
         }
-
-        // For long ascending loops with runtime `break`/`continue`, or large
-        // counted loops whose unrolled body would bloat the 4 KB L1 I-cache,
-        // emit a real hardware `BRANCHZ` loop (`GeneralLoop`).
-        if self.cf.active.is_none()
-            && self.path_conds.is_empty()
-            && !self.cf.in_loop
-            && self.general_loops.len() < MAX_GENERAL_LOOPS
-            && trips >= 6
-        {
-            let save_scan = self.p.at;
-            if braced {
-                self.skip_braces(line)?;
-            } else {
-                self.skip_statement_or_block()?;
-            }
-            let after_pos = self.p.at;
-            self.p.at = save_scan;
-            let has_jump = self.p.tokens[save_scan..after_pos]
-                .iter()
-                .any(|t| matches!(t.text, "break" | "continue"));
-            let body_tokens = after_pos.saturating_sub(save_scan);
-            let want_loop = (has_jump && span > 8)
-                || (!has_jump && body_tokens.saturating_mul(trips as usize) >= 350);
-            if want_loop
-                && self
-                    .try_general_loop(
-                        Some((index, start, end, step)),
-                        None,
-                        body,
-                        after_pos,
-                        braced,
-                        iterations,
-                        out.as_deref_mut(),
-                        ret,
-                        depth,
-                        line,
-                    )?
-                    .is_some()
-            {
-                return Ok(());
-            }
-        }
-
-        let outer_cf = self.cf;
-        let mut loop_broken: Option<usize> = None;
-        let mut end_pos = body;
-        let mut k = start;
-        while k < end {
-            if loop_broken.is_some_and(|b| self.const_bool(b) == Some(true)) {
-                break;
-            }
-            self.p.at = body;
-            self.cf.in_loop = true;
-            self.cf.broken = loop_broken;
-            self.cf.continued = None;
-            self.recompute_active(outer_cf.active, line)?;
-            let mut v = Value::single(self.p.push(Expr::Literal(Type::U32, k as u32), line)?);
-            v.class = Class::Sint;
-            self.define(index, v)?;
-            if braced {
-                self.general_block(iterations, out.as_deref_mut(), ret, depth + 1)?;
-            } else {
-                self.general_stmt(iterations, out.as_deref_mut(), ret, depth + 1)?;
-            }
-            end_pos = self.p.at;
-            loop_broken = self.cf.broken;
-            self.general_locals[scope..self.names.len()].fill(false);
-            self.names.truncate(scope);
-            self.local_arrays.truncate(arr_scope);
-            k += step as i32;
-        }
-        if end_pos == body {
-            self.p.at = body;
-            if braced {
-                self.skip_braces(line)?;
-            } else {
-                self.skip_statement_or_block()?;
-            }
-        } else {
-            self.p.at = end_pos;
-        }
-        let after_returned = self.cf.returned;
-        self.cf = outer_cf;
-        self.cf.returned = after_returned;
-        self.recompute_active(outer_cf.active, line)?;
-        Ok(())
-    }
-
-    fn general_while(
-        &mut self,
-        iterations: &mut u32,
-        mut out: Option<&mut MainOutputs<'a>>,
-        ret: &mut Option<Value>,
-        depth: usize,
-        line: usize,
-    ) -> Result<()> {
-        const MAX_WHILE_UNROLL: u32 = 32;
-        self.p.expect("(")?;
-        let cond_pos = self.p.at;
-        // Skip past condition `)` to locate the loop body start.
-        let mut paren = 1usize;
-        while paren > 0 {
-            match self.p.take()?.text {
-                "(" => paren += 1,
-                ")" => paren -= 1,
-                _ => {}
-            }
-        }
-        let braced = self.p.eat("{");
-        let body_pos = self.p.at;
-        if braced {
-            self.skip_braces(line)?;
-        } else {
-            self.skip_statement_or_block()?;
-        }
-        let after_pos = self.p.at;
-
-        // Speculatively unroll simple constant-trip `while` loops (such as SPIR-V
-        // lowered counted `for` loops) when the loop finishes within `MAX_WHILE_UNROLL`
-        // compile-time-constant trips and its post-fold runtime node count stays small,
-        // so loop-index-only math (`sin`/`cos`/scale/phase) constant-folds cleanly.
-        let body_toks = &self.p.tokens[body_pos..after_pos];
-        if self.cf.active.is_none()
-            && self.path_conds.is_empty()
-            && !self.cf.in_loop
-            && !body_toks.iter().any(|t| {
-                matches!(
-                    t.text,
-                    "break"
-                        | "continue"
-                        | "for"
-                        | "while"
-                        | "discard"
-                        | "texture"
-                        | "texture2D"
-                        | "textureLod"
-                        | "texelFetch"
-                )
-            })
-        {
-            const MAX_UNROLL_RUNTIME_NODES: usize = 2400;
-            let snap_nodes = self.p.nodes.len();
-            let snap_lines = self.p.lines.len();
-            let snap_p_names = self.p.names.len();
-            let snap_names = self.names.clone();
-            let snap_locals = self.general_locals.clone();
-            let snap_arrays = self.local_arrays.clone();
-            let snap_cf = self.cf;
-            let snap_iter = *iterations;
-            let snap_out = out.as_ref().map(|o| (**o).clone());
-            let snap_ret = *ret;
-            let snap_out_vals = self.general_out_values.clone();
-            let snap_lookups = self.lookups.len();
-            let snap_loops = self.general_loops.len();
-            let snap_trig = self.trig_ops.len();
-            let snap_block_nodes = self.block_nodes.len();
-            let snap_path_conds = self.path_conds.len();
-            let snap_tmp_bounds = self.loop_tmp_bounds.len();
-            let scope = self.names.len();
-            let arr_scope = self.local_arrays.len();
-            let mut ok_const = false;
-            for _ in 0..=MAX_WHILE_UNROLL {
-                if self.p.nodes.len().saturating_sub(snap_nodes) > 8192 {
-                    break;
-                }
-                self.cf.in_loop = true;
-                self.cf.broken = None;
-                self.cf.continued = None;
-                self.cf.active = None;
-                self.p.at = cond_pos;
-                let Ok(cond) = self.general_expr(0, depth + 1) else {
-                    break;
-                };
-                if self.p.expect(")").is_err()
-                    || cond.len != 1
-                    || cond.columns != 1
-                    || cond.class != Class::Float
-                {
-                    break;
-                }
-                match self.const_bool(cond.idx[0]) {
-                    Some(false) => {
-                        ok_const = true;
-                        break;
-                    }
-                    Some(true) => {}
-                    None => break,
-                }
-                let Some(rem) = iterations.checked_sub(1) else {
-                    break;
-                };
-                *iterations = rem;
-                self.p.at = body_pos;
-                let step = if braced {
-                    self.general_block(iterations, out.as_deref_mut(), ret, depth + 1)
-                } else {
-                    self.general_stmt(iterations, out.as_deref_mut(), ret, depth + 1)
-                };
-                if step.is_err() || self.cf.broken.is_some() || self.cf.returned.is_some() {
-                    break;
-                }
-                self.general_locals[scope..self.names.len()].fill(false);
-                self.names.truncate(scope);
-                self.local_arrays.truncate(arr_scope);
-            }
-            if ok_const {
-                let total = self.p.nodes.len();
-                let mut is_const = vec![false; total];
-                for (k, &ek) in self.p.nodes.iter().enumerate() {
-                    is_const[k] = match ek {
-                        Expr::Literal(..) => true,
-                        Expr::Input(..)
-                        | Expr::UniformLoad { .. }
-                        | Expr::GlobalInvocationX
-                        | Expr::LaneId
-                        | Expr::ClperOld(..) => false,
-                        _ => ek.sources().all(|s| is_const[s]),
-                    };
-                }
-                let runtime_added = (snap_nodes..total).filter(|&k| !is_const[k]).count();
-                if runtime_added <= MAX_UNROLL_RUNTIME_NODES {
-                    self.p.at = after_pos;
-                    self.cf = snap_cf;
-                    self.recompute_active(snap_cf.active, line)?;
-                    return Ok(());
-                }
-            }
-            self.p.nodes.truncate(snap_nodes);
-            self.p.lines.truncate(snap_lines);
-            self.p.names.truncate(snap_p_names);
-            self.names = snap_names;
-            self.general_locals = snap_locals;
-            self.local_arrays = snap_arrays;
-            self.cf = snap_cf;
-            *iterations = snap_iter;
-            if let (Some(dst), Some(src)) = (out.as_deref_mut(), snap_out) {
-                *dst = src;
-            }
-            *ret = snap_ret;
-            self.general_out_values = snap_out_vals;
-            self.lookups.truncate(snap_lookups);
-            self.general_loops.truncate(snap_loops);
-            self.trig_ops.truncate(snap_trig);
-            self.block_nodes.truncate(snap_block_nodes);
-            self.path_conds.truncate(snap_path_conds);
-            self.loop_tmp_bounds.truncate(snap_tmp_bounds);
-        }
-
-        if self.cf.active.is_none()
-            && self.path_conds.is_empty()
-            && !self.cf.in_loop
-            && self.general_loops.len() < MAX_GENERAL_LOOPS
-            && self
-                .try_general_loop(
-                    None,
-                    Some(cond_pos),
-                    body_pos,
-                    after_pos,
-                    braced,
-                    iterations,
-                    out.as_deref_mut(),
-                    ret,
-                    depth,
-                    line,
-                )?
-                .is_some()
-        {
-            return Ok(());
-        }
-
-        let scope = self.names.len();
-        let arr_scope = self.local_arrays.len();
-        let outer_cf = self.cf;
-        let mut loop_broken: Option<usize> = None;
-
-        for _ in 0..MAX_WHILE_UNROLL {
-            if loop_broken.is_some_and(|b| self.const_bool(b) == Some(true)) {
-                break;
-            }
-            *iterations = iterations
-                .checked_sub(1)
-                .ok_or(error(line, "loop iteration limit"))?;
-            self.cf.in_loop = true;
-            self.cf.broken = loop_broken;
-            self.cf.continued = None;
-            self.recompute_active(outer_cf.active, line)?;
-            if self.is_dead() {
-                break;
-            }
-            self.p.at = cond_pos;
-            let cond = self.general_expr(0, depth + 1)?;
-            self.p.expect(")")?;
-            if cond.len != 1 || cond.columns != 1 || cond.class != Class::Float {
-                return Err(error(line, "while condition must be a scalar boolean"));
-            }
-            if self.const_bool(cond.idx[0]) == Some(false) {
-                break;
-            }
-            let not_c = self.not_pred(cond.idx[0], line)?;
-            loop_broken = self.or_pred(loop_broken, not_c, line)?;
-            self.cf.broken = loop_broken;
-            self.recompute_active(outer_cf.active, line)?;
-            if self.is_dead() {
-                break;
-            }
-            self.p.at = body_pos;
-            if braced {
-                self.general_block(iterations, out.as_deref_mut(), ret, depth + 1)?;
-            } else {
-                self.general_stmt(iterations, out.as_deref_mut(), ret, depth + 1)?;
-            }
-            loop_broken = self.cf.broken;
-            self.general_locals[scope..self.names.len()].fill(false);
-            self.names.truncate(scope);
-            self.local_arrays.truncate(arr_scope);
-        }
-
-        self.p.at = after_pos;
-        let after_returned = self.cf.returned;
-        self.cf = outer_cf;
-        self.cf.returned = after_returned;
-        self.recompute_active(outer_cf.active, line)?;
-        Ok(())
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn try_general_loop(
-        &mut self,
-        for_spec: Option<(Decl<'a>, i32, i32, u32)>,
-        while_cond_pos: Option<usize>,
-        body_pos: usize,
-        after_pos: usize,
-        braced: bool,
-        iterations: &mut u32,
-        mut out: Option<&mut MainOutputs<'a>>,
-        ret: &mut Option<Value>,
-        depth: usize,
-        line: usize,
-    ) -> Result<Option<()>> {
-        let scope = self.names.len();
-        let arr_scope = self.local_arrays.len();
-
-        // Collect mutable outer scalar lanes that may be written inside the loop
-        // body (leaving read-only outer locals as direct SSA references so large
-        // constant/input matrices do not exhaust `MAX_LOOP_TMP_LANES`).
-        let body_toks = &self.p.tokens[body_pos..after_pos];
-        let is_assign_op = |t: &str| {
-            matches!(
-                t,
-                "=" | "+="
-                    | "-="
-                    | "*="
-                    | "/="
-                    | "%="
-                    | "&="
-                    | "|="
-                    | "^="
-                    | "<<="
-                    | ">>="
-                    | "++"
-                    | "--"
-            )
-        };
-        let is_maybe_written = |name: &str| -> bool {
-            for (ti, tok) in body_toks.iter().enumerate() {
-                if tok.text != name {
-                    continue;
-                }
-                if ti > 0 && matches!(body_toks[ti - 1].text, "++" | "--") {
-                    return true;
-                }
-                let mut k = ti + 1;
-                while k < body_toks.len() {
-                    if body_toks[k].text == "." && k + 1 < body_toks.len() {
-                        k += 2;
-                    } else if body_toks[k].text == "[" {
-                        let mut d = 1usize;
-                        k += 1;
-                        while k < body_toks.len() && d > 0 {
-                            if body_toks[k].text == "[" {
-                                d += 1;
-                            } else if body_toks[k].text == "]" {
-                                d -= 1;
-                            }
-                            k += 1;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                if k < body_toks.len() && is_assign_op(body_toks[k].text) {
-                    return true;
-                }
-            }
-            false
-        };
-        let mut is_tracked = vec![false; scope];
-        #[allow(clippy::type_complexity)]
-        let mut tracked: Vec<(Option<(usize, usize)>, usize, Type, usize)> = Vec::new();
-        // (var_slot_opt, orig_init_node, expr_ty, tmp_phi_node)
-        let mut total_lanes = usize::from(for_spec.is_some());
-        for idx in 0..scope {
-            if self.general_locals[idx] && is_maybe_written(self.names[idx].0) {
-                is_tracked[idx] = true;
-                total_lanes += self.names[idx].1.len;
-            }
-        }
-        if total_lanes == 0 || total_lanes > MAX_LOOP_TMP_LANES {
-            return Ok(None);
-        }
-
-        // Save full rollback snapshot before speculative single-iteration parse.
-        let saved_at = self.p.at;
-        let saved_nodes_len = self.p.nodes.len();
-        let saved_lines_len = self.p.lines.len();
-        let saved_names = self.names.clone();
-        let saved_lookups_len = self.lookups.len();
-        let saved_loops_len = self.general_loops.len();
-        let saved_arrs: Vec<Vec<Value>> =
-            self.local_arrays.iter().map(|a| a.elems.clone()).collect();
-        let saved_out_main = out.as_ref().and_then(|o| o.main);
-        let saved_out_vars: Vec<Option<Value>> = out
-            .as_ref()
-            .map(|o| o.varyings_out.iter().map(|(_, _, v)| *v).collect())
-            .unwrap_or_default();
-        let saved_discards_len = out.as_ref().map_or(0, |o| o.discards.len());
-        let saved_fs_outs: Vec<Option<Value>> =
-            self.outputs.entries.iter().map(|e| e.value).collect();
-        let saved_cf = self.cf;
-        let saved_iters = *iterations;
-        let saved_ret = *ret;
-        let saved_bounds = self.loop_tmp_bounds.clone();
-
-        let rollback = |this: &mut Self,
-                        out: &mut Option<&mut MainOutputs<'a>>,
-                        ret: &mut Option<Value>,
-                        iterations: &mut u32| {
-            this.p.at = saved_at;
-            this.p.nodes.truncate(saved_nodes_len);
-            this.p.lines.truncate(saved_lines_len);
-            this.general_locals[scope..this.names.len()].fill(false);
-            this.names.clone_from(&saved_names);
-            this.lookups.truncate(saved_lookups_len);
-            this.general_loops.truncate(saved_loops_len);
-            this.local_arrays.truncate(arr_scope);
-            for (i, elems) in saved_arrs.iter().enumerate() {
-                this.local_arrays[i].elems.clone_from(elems);
-            }
-            if let Some(o) = out.as_deref_mut() {
-                o.main = saved_out_main;
-                for (slot, &val) in o.varyings_out.iter_mut().zip(&saved_out_vars) {
-                    slot.2 = val;
-                }
-                o.discards.truncate(saved_discards_len);
-            }
-            for (entry, &val) in this.outputs.entries.iter_mut().zip(&saved_fs_outs) {
-                entry.value = val;
-            }
-            this.cf = saved_cf;
-            *iterations = saved_iters;
-            *ret = saved_ret;
-            this.loop_tmp_bounds.clone_from(&saved_bounds);
-        };
-
-        // Push `for` initial value before `node_start` so it is outside the loop body.
-        let for_init_node = if let Some((_, start, _, _)) = for_spec {
-            Some(self.p.push(Expr::Literal(Type::U32, start as u32), line)?)
-        } else {
-            None
-        };
-        let node_start = self.p.nodes.len();
-
-        let mut tmp_k = 0u8;
-        let mut for_phi = None;
-        if let Some((index, _, _, _)) = for_spec {
-            let init_n = for_init_node.unwrap();
-            let phi_n = self
+        let none = match matched {
+            Some(hit) => self.not_pred(hit, line)?,
+            None => self
                 .p
-                .push(Expr::Input(Type::I32, GENERAL_LOOP_TMP_BASE + tmp_k), line)?;
-            tmp_k += 1;
-            tracked.push((None, init_n, Type::I32, phi_n));
-            for_phi = Some((index, phi_n));
-        }
-
-        for idx in 0..scope {
-            if !is_tracked[idx] {
-                continue;
-            }
-            let len = self.names[idx].1.len;
-            for lane in 0..len {
-                let orig = self.names[idx].1.idx[lane];
-                let ty = self.p.nodes[orig].ty();
-                let phi_n = self
-                    .p
-                    .push(Expr::Input(ty, GENERAL_LOOP_TMP_BASE + tmp_k), line)?;
-                tmp_k += 1;
-                tracked.push((Some((idx, lane)), orig, ty, phi_n));
-                self.names[idx].1.idx[lane] = phi_n;
-            }
-        }
-
-        if let Some((index, phi_n)) = for_phi {
-            let mut v = Value::single(phi_n);
-            v.class = Class::Sint;
-            self.define(index, v)?;
-        }
-
-        // Parse loop condition once against phi nodes.
-        let cond_id = if let Some((_, _, end, _)) = for_spec {
-            let phi_i = for_phi.unwrap().1;
-            let end_lit = self.p.push(Expr::Literal(Type::U32, end as u32), line)?;
-            self.p
-                .push(Expr::FCompare(FloatCmp::SGt, end_lit, phi_i), line)?
-        } else {
-            self.p.at = while_cond_pos.unwrap();
-            let cond = match self.general_expr(0, depth + 1) {
-                Ok(c) => c,
-                Err(_) => {
-                    rollback(self, &mut out, ret, iterations);
-                    return Ok(None);
-                }
-            };
-            if self.p.expect(")").is_err()
-                || cond.len != 1
-                || cond.columns != 1
-                || cond.class != Class::Float
-            {
-                rollback(self, &mut out, ret, iterations);
-                return Ok(None);
-            }
-            cond.idx[0]
+                .push(Expr::Literal(Type::F32, 1.0f32.to_bits()), line)?,
         };
 
-        // Supply conservative induction-variable bounds during body parsing.
-        // For `while (i < bound)`, verify post-parse that `i` is monotonically
-        // non-decreasing from `phi_i` across every path in the body.
-        let mut verified_while_inc: Option<usize> = None;
-        if let Some((_, start, end, _)) = for_spec {
-            if end > start {
-                self.loop_tmp_bounds.push((
-                    GENERAL_LOOP_TMP_BASE,
-                    i64::from(start),
-                    i64::from(end - 1),
-                ));
-            }
-        } else if let Expr::FCompare(FloatCmp::SGt, bound, lhs) = self.p.nodes[cond_id]
-            && let Expr::Input(Type::I32 | Type::U32, slot) = self.p.nodes[lhs]
-            && slot >= GENERAL_LOOP_TMP_BASE
-            && let Some(&(_, init_n, _, _)) = tracked.iter().find(|t| t.3 == lhs)
-            && let Expr::Literal(Type::I32 | Type::U32, init_w) = self.p.nodes[init_n]
-            && (init_w as i32) >= 0
-        {
-            let (_, bh) =
-                super::buffer::int_bounds_with(&self.p.nodes, bound, 16, &self.loop_tmp_bounds);
-            let lo = i64::from(init_w as i32);
-            if bh <= (1 << 20) {
-                self.loop_tmp_bounds
-                    .push((slot, lo, bh.saturating_sub(1).max(lo)));
-                verified_while_inc = Some(lhs);
+        let outer = self.cf;
+        let scope = self.scope();
+        self.cf.broken = None;
+        self.cf.in_switch = true;
+        let mut entered = None;
+        for (at, hit) in labels {
+            entered = self.or_pred(entered, hit.unwrap_or(none), line)?;
+            let base = self.and_pred(outer.active, entered, line)?;
+            self.recompute_active(base, line)?;
+            self.p.at = at;
+            while !matches!(self.p.current().text, "case" | "default" | "}") {
+                if self.is_dead() {
+                    self.skip_statement_or_block()?;
+                } else {
+                    self.general_stmt(iterations, out.as_deref_mut(), ret, depth + 1)?;
+                }
             }
         }
-
-        // Parse ONE body iteration cleanly.
+        self.close_scope(scope);
+        self.p.at = after;
         self.cf = CtrlFlow {
-            in_loop: true,
-            broken: None,
-            continued: None,
-            returned: None,
-            active: None,
+            continued: self.cf.continued,
+            returned: self.cf.returned,
+            ..outer
         };
-        self.p.at = body_pos;
-        let body_res = if braced {
-            self.general_block(iterations, out.as_deref_mut(), ret, depth + 1)
-        } else {
-            self.general_stmt(iterations, out.as_deref_mut(), ret, depth + 1)
-        };
-        self.loop_tmp_bounds.clone_from(&saved_bounds);
-        if body_res.is_err() {
-            rollback(self, &mut out, ret, iterations);
-            return Ok(None);
-        }
-
-        let broken = self.cf.broken;
-        let returned = self.cf.returned;
-        let arrs_changed = self.local_arrays.len() != arr_scope
-            || self.local_arrays.iter().zip(&saved_arrs).any(|(a, prev)| {
-                a.elems.len() != prev.len()
-                    || a.elems
-                        .iter()
-                        .zip(prev)
-                        .any(|(x, y)| x.idx[..x.len] != y.idx[..y.len])
-            });
-        let opt_val_eq = |a: Option<Value>, b: Option<Value>| match (a, b) {
-            (None, None) => true,
-            (Some(x), Some(y)) => x.len == y.len && x.idx[..x.len] == y.idx[..y.len],
-            _ => false,
-        };
-        let outs_changed = out.as_ref().is_some_and(|o| {
-            !opt_val_eq(o.main, saved_out_main)
-                || o.discards.len() != saved_discards_len
-                || o.varyings_out
-                    .iter()
-                    .zip(&saved_out_vars)
-                    .any(|(cur, prev)| !opt_val_eq(cur.2, *prev))
-        }) || self
-            .outputs
-            .entries
-            .iter()
-            .zip(&saved_fs_outs)
-            .any(|(cur, prev)| !opt_val_eq(cur.value, *prev));
-
-        let untracked_changed = (0..scope).any(|idx| {
-            self.general_locals[idx] && !is_tracked[idx] && {
-                let len = saved_names[idx].1.len;
-                self.names[idx].1.len != len
-                    || self.names[idx].1.idx[..len] != saved_names[idx].1.idx[..len]
-            }
-        });
-        if let Some(phi_n) = verified_while_inc {
-            let after_n = tracked
-                .iter()
-                .find(|t| t.3 == phi_n)
-                .and_then(|t| t.0)
-                .map(|(idx, lane)| self.names[idx].1.idx[lane]);
-            fn is_monotone_inc(nodes: &[Expr], id: usize, phi: usize, depth: u8) -> bool {
-                if id == phi {
-                    return true;
-                }
-                if depth == 0 {
-                    return false;
-                }
-                match nodes.get(id).copied() {
-                    Some(Expr::SAdd(a, b) | Expr::IAdd(a, b)) => {
-                        (is_monotone_inc(nodes, a, phi, depth - 1)
-                            && matches!(nodes.get(b), Some(&Expr::Literal(Type::I32 | Type::U32, w)) if (w as i32) >= 0 && (w as i32) <= 1024))
-                            || (is_monotone_inc(nodes, b, phi, depth - 1)
-                                && matches!(nodes.get(a), Some(&Expr::Literal(Type::I32 | Type::U32, w)) if (w as i32) >= 0 && (w as i32) <= 1024))
-                    }
-                    Some(Expr::FSelect { yes, no, .. }) => {
-                        is_monotone_inc(nodes, yes, phi, depth - 1)
-                            && is_monotone_inc(nodes, no, phi, depth - 1)
-                    }
-                    _ => false,
-                }
-            }
-            if !after_n.is_some_and(|a| is_monotone_inc(&self.p.nodes, a, phi_n, 12)) {
-                rollback(self, &mut out, ret, iterations);
-                return Ok(None);
-            }
-        }
-        if returned.is_some()
-            || self.lookups.len() != saved_lookups_len
-            || self.general_loops.len() != saved_loops_len
-            || arrs_changed
-            || outs_changed
-            || untracked_changed
-        {
-            rollback(self, &mut out, ret, iterations);
-            return Ok(None);
-        }
-
-        // Clean up loop-local variables (including `for` counter).
-        self.general_locals[scope..self.names.len()].fill(false);
-        self.names.truncate(scope);
-        self.local_arrays.truncate(arr_scope);
-
-        // Identify actually-modified lanes.
-        #[allow(clippy::type_complexity)]
-        let mut modified: Vec<(Option<(usize, usize)>, usize, Type, usize, usize)> = Vec::new();
-        #[allow(clippy::type_complexity)]
-        let mut unmodified: Vec<(Option<(usize, usize)>, usize, usize)> = Vec::new();
-        for &(var_opt, orig_init, ty, tmp_phi) in &tracked {
-            let after_id = if let Some((idx, lane)) = var_opt {
-                self.names[idx].1.idx[lane]
-            } else {
-                let (_, _, _, step) = for_spec.unwrap();
-                let step_lit = self.p.push(Expr::Literal(Type::U32, step), line)?;
-                self.p.push(Expr::SAdd(tmp_phi, step_lit), line)?
-            };
-            if after_id != tmp_phi {
-                modified.push((var_opt, orig_init, ty, tmp_phi, after_id));
-            } else {
-                unmodified.push((var_opt, orig_init, tmp_phi));
-            }
-        }
-
-        if modified.is_empty() || modified.len() > MAX_LOOP_LANES {
-            rollback(self, &mut out, ret, iterations);
-            return Ok(None);
-        }
-
-        // Compact phi slots and replace unmodified temp phis with original pre-loop SSA nodes.
-        let loop_id = self.general_loops.len() as u8;
-        let mut remap: Vec<usize> = (0..self.p.nodes.len()).collect();
-        for &(var_opt, orig_init, tmp_phi) in &unmodified {
-            remap[tmp_phi] = orig_init;
-            if let Some((idx, lane)) = var_opt {
-                self.names[idx].1.idx[lane] = orig_init;
-            }
-        }
-
-        let mut init = Vec::with_capacity(modified.len());
-        let mut phis = Vec::with_capacity(modified.len());
-        let mut next = Vec::with_capacity(modified.len());
-        let mut outs = Vec::with_capacity(modified.len());
-
-        for (j, &(_, orig_init, ty, tmp_phi, _)) in modified.iter().enumerate() {
-            let phi_slot = GENERAL_LOOP_VAR_BASE + loop_id * (MAX_LOOP_LANES as u8) + j as u8;
-            self.p.nodes[tmp_phi] = Expr::Input(ty, phi_slot);
-            init.push(orig_init);
-            phis.push(tmp_phi);
-        }
-
-        for idx in node_start..self.p.nodes.len() {
-            self.p.nodes[idx] = self.p.nodes[idx].remap(&remap);
-        }
-
-        let final_cond = remap[cond_id];
-        let final_broken = broken.map(|b| remap[b]);
-        for (j, &(var_opt, _, ty, _, after_id)) in modified.iter().enumerate() {
-            next.push(remap[after_id]);
-            let out_slot = GENERAL_LOOP_OUT_BASE + loop_id * (MAX_LOOP_LANES as u8) + j as u8;
-            let out_node = self.p.push(Expr::Input(ty, out_slot), line)?;
-            outs.push(out_node);
-            if let Some((idx, lane)) = var_opt {
-                self.names[idx].1.idx[lane] = out_node;
-            }
-        }
-
-        self.general_loops.push(GeneralLoop {
-            init,
-            phis,
-            cond: final_cond,
-            next,
-            broken: final_broken,
-            early_break: false,
-            outs,
-            line,
-        });
-        self.p.at = after_pos;
-        self.cf = saved_cf;
-        Ok(Some(()))
+        self.recompute_active(outer.active, line)
     }
 
     fn general_if(
@@ -2573,164 +1883,12 @@ impl<'a> Reader<'a> {
             let not_c = self.not_pred(cond.idx[0], line)?;
             self.cf.active = self.and_pred(before_cf.active, Some(not_c), line)?;
             self.exec_branch(iterations, Some(out), ret, depth + 1)?;
-            self.cf.active = before_cf.active;
+            // Threads can have left through the `else` branch.
+            self.recompute_active(before_cf.active, line)?;
             return Ok(());
         }
 
-        // Runtime predicated if / else: snapshot outer locals, local arrays, outputs, and CtrlFlow.
-        let cond_id = cond.idx[0];
-        let outer_len = self.names.len();
-        let outer_arr_len = self.local_arrays.len();
-        let before_cf = self.cf;
-        let before: Vec<Value> = self.names[..outer_len].iter().map(|(_, v)| *v).collect();
-        let before_arrs: Vec<Vec<Value>> = self.local_arrays[..outer_arr_len]
-            .iter()
-            .map(|a| a.elems.clone())
-            .collect();
-        let before_ret = *ret;
-        let before_out_main = out.as_ref().and_then(|o| o.main);
-        let before_out_depth = out.as_ref().and_then(|o| o.frag_depth);
-        let before_out_vars: Vec<Option<Value>> = out
-            .as_ref()
-            .map(|o| o.varyings_out.iter().map(|(_, _, v)| *v).collect())
-            .unwrap_or_default();
-        let before_fs_outs: Vec<Option<Value>> =
-            self.outputs.entries.iter().map(|e| e.value).collect();
-
-        // Execute THEN branch. Enclosing `general_if` merges locals, arrays,
-        // return values, outputs, and exit predicates with `cond_id`, so we
-        // keep `self.cf.active = before_cf.active` and record `cond_id` in
-        // `path_conds` solely for side-effecting `discard`.
-        self.path_conds.push((cond_id, true));
-        let then_res = self.exec_branch(iterations, out.as_deref_mut(), ret, depth + 1);
-        self.path_conds.pop();
-        then_res?;
-        let then_cf = self.cf;
-        let then_vals: Vec<Value> = self.names[..outer_len].iter().map(|(_, v)| *v).collect();
-        let then_arrs: Vec<Vec<Value>> = self.local_arrays[..outer_arr_len]
-            .iter()
-            .map(|a| a.elems.clone())
-            .collect();
-        let then_ret = *ret;
-        let then_out_main = out.as_ref().and_then(|o| o.main);
-        let then_out_depth = out.as_ref().and_then(|o| o.frag_depth);
-        let then_out_vars: Vec<Option<Value>> = out
-            .as_ref()
-            .map(|o| o.varyings_out.iter().map(|(_, _, v)| *v).collect())
-            .unwrap_or_default();
-        let then_fs_outs: Vec<Option<Value>> =
-            self.outputs.entries.iter().map(|e| e.value).collect();
-
-        self.general_locals[outer_len..self.names.len()].fill(false);
-        self.names.truncate(outer_len);
-        self.local_arrays.truncate(outer_arr_len);
-
-        // Restore pre-if state for ELSE branch.
-        self.cf = before_cf;
-        for (i, val) in before.iter().enumerate() {
-            self.names[i].1 = *val;
-        }
-        for (i, elems) in before_arrs.iter().enumerate() {
-            self.local_arrays[i].elems.clone_from(elems);
-        }
-        *ret = before_ret;
-        if let Some(o) = out.as_deref_mut() {
-            o.main = before_out_main;
-            o.frag_depth = before_out_depth;
-            for (slot, val) in o.varyings_out.iter_mut().zip(&before_out_vars) {
-                slot.2 = *val;
-            }
-        }
-        for (i, entry) in self.outputs.entries.iter_mut().enumerate() {
-            entry.value = before_fs_outs.get(i).copied().flatten();
-        }
-
-        let (
-            else_cf,
-            else_vals,
-            else_arrs,
-            else_ret,
-            else_out_main,
-            else_out_depth,
-            else_out_vars,
-            else_fs_outs,
-        ) = if self.p.eat("else") {
-            self.path_conds.push((cond_id, false));
-            let else_res = self.exec_branch(iterations, out.as_deref_mut(), ret, depth + 1);
-            self.path_conds.pop();
-            else_res?;
-            let ecf = self.cf;
-            let ev: Vec<Value> = self.names[..outer_len].iter().map(|(_, v)| *v).collect();
-            let ea: Vec<Vec<Value>> = self.local_arrays[..outer_arr_len]
-                .iter()
-                .map(|a| a.elems.clone())
-                .collect();
-            let eret = *ret;
-            let em = out.as_ref().and_then(|o| o.main);
-            let ed = out.as_ref().and_then(|o| o.frag_depth);
-            let evars: Vec<Option<Value>> = out
-                .as_ref()
-                .map(|o| o.varyings_out.iter().map(|(_, _, v)| *v).collect())
-                .unwrap_or_default();
-            let efs: Vec<Option<Value>> = self.outputs.entries.iter().map(|e| e.value).collect();
-            self.general_locals[outer_len..self.names.len()].fill(false);
-            self.names.truncate(outer_len);
-            self.local_arrays.truncate(outer_arr_len);
-            (ecf, ev, ea, eret, em, ed, evars, efs)
-        } else {
-            (
-                before_cf,
-                before,
-                before_arrs,
-                before_ret,
-                before_out_main,
-                before_out_depth,
-                before_out_vars,
-                before_fs_outs,
-            )
-        };
-
-        // Merge all locals (float, int, uint, struct), local arrays, return value, and outputs.
-        for i in 0..outer_len {
-            let (merged, diff) = self.merge_value(cond_id, then_vals[i], else_vals[i], line)?;
-            if diff {
-                self.names[i].1 = merged;
-            }
-        }
-        for i in 0..outer_arr_len {
-            for k in 0..then_arrs[i].len() {
-                let (merged, diff) =
-                    self.merge_value(cond_id, then_arrs[i][k], else_arrs[i][k], line)?;
-                if diff {
-                    self.local_arrays[i].elems[k] = merged;
-                }
-            }
-        }
-        *ret = self.merge_opt_value(cond_id, then_ret, else_ret, line)?;
-        if let Some(o) = out {
-            o.main = self.merge_opt_value(cond_id, then_out_main, else_out_main, line)?;
-            o.frag_depth = self.merge_opt_value(cond_id, then_out_depth, else_out_depth, line)?;
-            for (idx, (_, _, slot)) in o.varyings_out.iter_mut().enumerate() {
-                *slot =
-                    self.merge_opt_value(cond_id, then_out_vars[idx], else_out_vars[idx], line)?;
-            }
-        }
-        let n_fs = self.outputs.entries.len();
-        for idx in 0..n_fs {
-            let tv = then_fs_outs.get(idx).copied().flatten();
-            let ev = else_fs_outs.get(idx).copied().flatten();
-            self.outputs.entries[idx].value = self.merge_opt_value(cond_id, tv, ev, line)?;
-        }
-
-        // Merge control-flow exit predicates and recompute remaining `active`.
-        self.cf.in_loop = before_cf.in_loop;
-        self.cf.broken = self.merge_opt_pred(cond_id, then_cf.broken, else_cf.broken, line)?;
-        self.cf.continued =
-            self.merge_opt_pred(cond_id, then_cf.continued, else_cf.continued, line)?;
-        self.cf.returned =
-            self.merge_opt_pred(cond_id, then_cf.returned, else_cf.returned, line)?;
-        self.recompute_active(before_cf.active, line)?;
-        Ok(())
+        self.both_arms(cond.idx[0], iterations, out, ret, depth, line)
     }
 
     fn merge_opt_value(
@@ -2758,12 +1916,9 @@ impl<'a> Reader<'a> {
         depth: usize,
     ) -> Result<()> {
         if self.p.eat("{") {
-            let scope = self.names.len();
-            let arr_scope = self.local_arrays.len();
+            let scope = self.scope();
             self.general_block(iterations, out, ret, depth)?;
-            self.general_locals[scope..self.names.len()].fill(false);
-            self.names.truncate(scope);
-            self.local_arrays.truncate(arr_scope);
+            self.close_scope(scope);
             Ok(())
         } else {
             self.general_stmt(iterations, out, ret, depth)
@@ -2961,6 +2116,11 @@ impl<'a> Reader<'a> {
                 )?;
             }
             out
+        } else if matches!(t.text, "++" | "--") {
+            self.p.take()?;
+            let name = self.p.take()?;
+            let index = self.mutable_local(name)?;
+            self.step_variable(index, t.text == "++", t.line)?
         } else if t.text == "+" {
             self.p.take()?;
             self.general_unary(depth + 1)?
@@ -2991,6 +2151,19 @@ impl<'a> Reader<'a> {
             let v = self.general_expr(0, depth + 1)?;
             self.p.expect(")")?;
             v
+        } else if self
+            .p
+            .tokens
+            .get(self.p.at + 1)
+            .is_some_and(|n| matches!(n.text, "++" | "--"))
+        {
+            // The value is the one from before the step.
+            self.p.take()?;
+            let index = self.mutable_local(t)?;
+            let old = self.names[index].1;
+            let step = self.p.take()?;
+            self.step_variable(index, step.text == "++", t.line)?;
+            old
         } else {
             self.general_primary(depth)?
         };
@@ -3064,6 +2237,22 @@ impl<'a> Reader<'a> {
             }
         }
         Ok(val)
+    }
+
+    fn mutable_local(&self, name: Token<'a>) -> Result<usize> {
+        self.names
+            .iter()
+            .rposition(|(n, _)| *n == name.text)
+            .filter(|&i| self.general_locals[i])
+            .ok_or(error(name.line, "++/-- requires a mutable local"))
+    }
+
+    /// Add or subtract one and return the new value.
+    fn step_variable(&mut self, index: usize, up: bool, line: usize) -> Result<Value> {
+        let old = self.names[index].1;
+        let next = self.step_local(old, up, line)?;
+        self.names[index].1 = self.predicate_value(old, next, line)?;
+        Ok(next)
     }
 
     fn matrix_constructor(&mut self, dim: usize, depth: usize, line: usize) -> Result<Value> {
@@ -3240,6 +2429,7 @@ impl<'a> Reader<'a> {
                 _ => 1,
             };
             let mut out = Value::floats(u.width, cols);
+            out.class = u.class;
             for (lane, dst) in out.idx.iter_mut().enumerate().take(u.width) {
                 *dst = self.p.push(
                     Expr::UniformLoad {
@@ -3319,11 +2509,8 @@ impl<'a> Reader<'a> {
                     .push(Expr::Literal(Type::F32, 1.0f32.to_bits()), t.line)?;
                 v
             }
-            "gl_VertexID" if self.stage == Stage::Vertex => {
-                let mut v = Value::single(
-                    self.p
-                        .push(Expr::Input(Type::U32, GENERAL_VERTEX_ID), t.line)?,
-                );
+            VERTEX_ID if self.stage == Stage::Vertex => {
+                let mut v = Value::single(self.vertex_id(t.line)?);
                 v.class = Class::Sint;
                 v
             }
@@ -3422,7 +2609,7 @@ impl<'a> Reader<'a> {
                                         && e.name.is_none()
                                         && e.index == 1)
                             })
-                            .and_then(|e| e.value)
+                            .and_then(|e| Some(e.declared(e.value?)))
                     }
                 })
                 .ok_or(error(
@@ -3564,6 +2751,9 @@ impl<'a> Reader<'a> {
         self.names
             .extend_from_slice(&saved_names[..self.globals_len]);
         self.general_locals.fill(false);
+        // A loop in the helper must know which threads do not call it.
+        self.path_conds
+            .extend(saved_cf.active.map(|active| (active, true)));
         self.cf = CtrlFlow::default();
         for (param, val) in helper.params.iter().zip(arg_vals) {
             self.define(
@@ -3578,7 +2768,7 @@ impl<'a> Reader<'a> {
             self.general_locals[self.names.len() - 1] = true;
         }
         self.p.at = helper.body_start;
-        let mut iter_budget = 128u32;
+        let mut iter_budget = loops::MAX_COPIES;
         let mut ret = None;
         let res = self.general_block(&mut iter_budget, None, &mut ret, depth + 1);
         let writebacks: Vec<(CallLValue, Value)> = if res.is_ok() {
@@ -3594,6 +2784,9 @@ impl<'a> Reader<'a> {
         self.general_locals = saved_locals;
         self.local_arrays = saved_arrays;
         self.cf = saved_cf;
+        if saved_cf.active.is_some() {
+            self.path_conds.pop();
+        }
         self.p.at = saved_at;
         res?;
 
@@ -3625,14 +2818,29 @@ impl<'a> Reader<'a> {
     }
 
     fn const_f32(&self, node: usize) -> Option<f32> {
-        match self.p.nodes[node] {
-            Expr::Literal(Type::F32, b) => Some(f32::from_bits(b)),
-            Expr::FSub(a, b) => Some(self.const_f32(a)? - self.const_f32(b)?),
-            Expr::FAdd(a, b) => Some(self.const_f32(a)? + self.const_f32(b)?),
-            Expr::FMul(a, b) => Some(self.const_f32(a)? * self.const_f32(b)?),
-            Expr::FAbs(a) => Some(self.const_f32(a)?.abs()),
-            _ => None,
-        }
+        self.eval_const_f32(node, &mut 64)
+    }
+
+    /// `fuel` bounds the work on expressions that share their operands.
+    fn eval_const_f32(&self, node: usize, fuel: &mut u32) -> Option<f32> {
+        *fuel = fuel.checked_sub(1)?;
+        Some(match self.p.nodes[node] {
+            Expr::Literal(Type::F32, b) => f32::from_bits(b),
+            Expr::FSub(a, b) => self.eval_const_f32(a, fuel)? - self.eval_const_f32(b, fuel)?,
+            Expr::FAdd(a, b) => self.eval_const_f32(a, fuel)? + self.eval_const_f32(b, fuel)?,
+            Expr::FMul(a, b) => self.eval_const_f32(a, fuel)? * self.eval_const_f32(b, fuel)?,
+            Expr::FAbs(a) => self.eval_const_f32(a, fuel)?.abs(),
+            // The hardware reciprocal is exact for powers of two only.
+            Expr::Reciprocal(a) => {
+                let v = self.eval_const_f32(a, fuel)?;
+                (v.is_normal() && v.to_bits() << 9 == 0).then_some(v.recip())?
+            }
+            Expr::IntegerToFloat { input, signed } => {
+                let v = self.eval_const_u32(input, 0)?;
+                if signed { v as i32 as f32 } else { v as f32 }
+            }
+            _ => return None,
+        })
     }
 
     fn project_cube_coords(&mut self, dir: [usize; 3], line: usize) -> Result<([usize; 2], usize)> {
@@ -3862,7 +3070,7 @@ impl<'a> Reader<'a> {
         }
         let idx = self.lookups.len();
         if idx >= MAX_GENERAL_LOOKUPS {
-            return Err(error(line, "too many unique texture lookups"));
+            return Err(error(line, TOO_MANY_LOOKUPS));
         }
         let base = GENERAL_LOOKUP_BASE + 4 * idx as u8;
         let first = self.p.nodes.len();

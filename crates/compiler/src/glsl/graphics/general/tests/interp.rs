@@ -1,0 +1,308 @@
+//! Evaluates the expression graph of a general shader for one pixel or
+//! vertex, before or after optimization. Loops run the way `emit_loop` lays
+//! them out. The code generator is not covered.
+use super::super::*;
+use std::collections::HashMap;
+
+/// What one invocation reads.
+#[derive(Default)]
+pub(super) struct Env {
+    /// Raw words of uniforms, varyings and attributes.
+    pub named: HashMap<&'static str, Vec<u32>>,
+    /// Integer position of the pixel.
+    pub pixel: [u32; 2],
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct Outcome {
+    /// Raw words of all outputs, or None after `discard`.
+    pub values: Option<Vec<u32>>,
+}
+
+/// Size of the test texture in both directions.
+pub(super) const TEXELS: i32 = 16;
+/// Its content as bytes.
+pub(super) fn texel(x: i32, y: i32) -> [u8; 4] {
+    let (x, y) = (x.rem_euclid(TEXELS), y.rem_euclid(TEXELS));
+    [
+        ((x * 7 + y * 13) % 32) as u8,
+        (x ^ y) as u8,
+        (x * 16 + y) as u8,
+        255,
+    ]
+}
+
+struct Machine<'s, 'a> {
+    shader: &'s Shader<'a>,
+    env: &'s Env,
+    /// Values of the current loop iteration, or outside of loops.
+    known: Vec<Option<u32>>,
+    outs: Vec<Option<Vec<u32>>>,
+    /// Carried values of the loops that run, innermost last.
+    carried: Vec<(usize, Vec<u32>)>,
+}
+
+fn f(word: u32) -> f32 {
+    f32::from_bits(word)
+}
+
+impl Machine<'_, '_> {
+    fn named(&self, name: &str, word: usize) -> u32 {
+        let words = self.env.named.get(name);
+        *words
+            .unwrap_or_else(|| panic!("no value for {name}"))
+            .get(word)
+            .unwrap_or_else(|| panic!("{name} has no word {word}"))
+    }
+
+    fn input(&mut self, slot: u8) -> u32 {
+        let shader = self.shader;
+        for u in &shader.general_uniforms {
+            if let Some(first) = u.push_slot
+                && (first..first + u.width as u8).contains(&slot)
+            {
+                return self.named(u.name, usize::from(slot - first));
+            }
+        }
+        match (shader.stage, slot) {
+            (Stage::Vertex, ATTRIBUTE_BASE..=111) => {
+                let k = usize::from(slot - ATTRIBUTE_BASE);
+                self.named(shader.general_attrs[k / 4].0.name, k % 4)
+            }
+            (Stage::Fragment, GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE) => {
+                let k = usize::from(slot - GENERAL_VARYING_BASE);
+                self.named(shader.general_varyings_in[k / 4].0.name, k % 4)
+            }
+            (Stage::Fragment, GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END) => {
+                let k = usize::from(slot - GENERAL_LOOKUP_BASE);
+                self.sample(k / 4)[k % 4]
+            }
+            (_, GENERAL_FRAG_COORD_X) => (self.env.pixel[0] as f32 + 0.5).to_bits(),
+            (_, GENERAL_FRAG_COORD_Y) => (self.env.pixel[1] as f32 + 0.5).to_bits(),
+            (_, GENERAL_LOOP_VAR_BASE..GENERAL_LOOP_OUT_BASE) => {
+                let mut running = self.carried.iter().rev();
+                let lane = running.find_map(|(id, values)| {
+                    let lane = self.lane(*id, slot, |l| &l.phis)?;
+                    Some(values[lane])
+                });
+                lane.expect("carried value outside its loop")
+            }
+            (_, GENERAL_LOOP_OUT_BASE..GENERAL_LOOP_PLACEHOLDER) => {
+                let id = shader.loop_of(Expr::Input(Type::F32, slot)).unwrap();
+                if self.outs[id].is_none() {
+                    let values = self.run(id);
+                    self.outs[id] = Some(values);
+                }
+                let lane = self.lane(id, slot, |l| &l.outs).unwrap();
+                self.outs[id].as_ref().unwrap()[lane]
+            }
+            _ => panic!("input slot {slot} is not modelled"),
+        }
+    }
+
+    fn lane(
+        &self,
+        id: usize,
+        slot: u8,
+        nodes: impl Fn(&GeneralLoop) -> &Vec<usize>,
+    ) -> Option<usize> {
+        nodes(&self.shader.general_loops[id])
+            .iter()
+            .position(|&n| matches!(self.shader.nodes[n], Expr::Input(_, s) if s == slot))
+    }
+
+    fn sample(&mut self, k: usize) -> [u32; 4] {
+        let lookup = self.shader.lookups[k];
+        let [u, v] = lookup.uv.map(|n| self.node(n));
+        let at = match lookup.kind {
+            lookups::LookupKind::Sample2D | lookups::LookupKind::Lod { .. } => {
+                [u, v].map(|w| (f(w) * TEXELS as f32).floor() as i32)
+            }
+            lookups::LookupKind::Fetch { layer: None, .. } => [u as i32, v as i32],
+            kind => panic!("{kind:?} is not modelled"),
+        };
+        texel(at[0], at[1]).map(|b| (f32::from(b) / 255.0).to_bits())
+    }
+
+    fn run(&mut self, id: usize) -> Vec<u32> {
+        let l = self.shader.general_loops[id].clone();
+        let mut values: Vec<u32> = l.init.iter().map(|&n| self.node(n)).collect();
+        let outside = (self.known.clone(), self.outs.clone());
+        for trip in 0.. {
+            assert!(trip < 10_000, "a loop does not end");
+            self.known.fill(None);
+            self.outs.clone_from(&outside.1);
+            self.carried.push((id, values.clone()));
+            let broken = |m: &mut Self| l.broken.is_some_and(|b| f(m.node(b)) > 0.0);
+            if f(self.node(l.cond)) <= 0.0 || (l.early_break && broken(self)) {
+                self.carried.pop();
+                break;
+            }
+            values = l.next.iter().map(|&n| self.node(n)).collect();
+            let last = !l.early_break && broken(self);
+            self.carried.pop();
+            if last {
+                break;
+            }
+        }
+        (self.known, self.outs) = outside;
+        values
+    }
+
+    fn node(&mut self, id: usize) -> u32 {
+        if let Some(word) = self.known[id] {
+            return word;
+        }
+        let truth = |v: bool| f32::from(u8::from(v)).to_bits();
+        let word = match self.shader.nodes[id] {
+            Expr::Input(_, slot) => self.input(slot),
+            Expr::Literal(_, w) => w,
+            Expr::IAdd(a, b) | Expr::SAdd(a, b) => self.node(a).wrapping_add(self.node(b)),
+            Expr::ISub(a, b) | Expr::SSub(a, b) => self.node(a).wrapping_sub(self.node(b)),
+            Expr::IMul(a, b) | Expr::SMul(a, b) => self.node(a).wrapping_mul(self.node(b)),
+            Expr::ToSigned(a) | Expr::ToUnsigned(a) => self.node(a),
+            Expr::Bitwise(op, a, b) => {
+                let (a, b) = (self.node(a), self.node(b));
+                match op {
+                    Bitwise::And => a & b,
+                    Bitwise::Or => a | b,
+                    Bitwise::Xor => a ^ b,
+                    Bitwise::Shl => a << (b & 31),
+                    Bitwise::Shr => a >> (b & 31),
+                    Bitwise::AShr => ((a as i32) >> (b & 31)) as u32,
+                }
+            }
+            Expr::IntegerToFloat { input, signed } => {
+                let v = self.node(input);
+                if signed { v as i32 as f32 } else { v as f32 }.to_bits()
+            }
+            Expr::FloatToInt { input, signed } => {
+                let v = f(self.node(input));
+                if signed { v as i32 as u32 } else { v as u32 }
+            }
+            Expr::FAdd(a, b) => (f(self.node(a)) + f(self.node(b))).to_bits(),
+            Expr::FSub(a, b) => (f(self.node(a)) - f(self.node(b))).to_bits(),
+            Expr::FMul(a, b) => (f(self.node(a)) * f(self.node(b))).to_bits(),
+            Expr::FMin(a, b) => f(self.node(a)).min(f(self.node(b))).to_bits(),
+            Expr::FMax(a, b) => f(self.node(a)).max(f(self.node(b))).to_bits(),
+            Expr::Fma(a, b, c) => f(self.node(a))
+                .mul_add(f(self.node(b)), f(self.node(c)))
+                .to_bits(),
+            Expr::FNma(a, b, c) => (-f(self.node(a)))
+                .mul_add(f(self.node(b)), f(self.node(c)))
+                .to_bits(),
+            Expr::FAbs(a) => f(self.node(a)).abs().to_bits(),
+            Expr::Floor(a) => f(self.node(a)).floor().to_bits(),
+            Expr::RoundEven(a) => f(self.node(a)).round_ties_even().to_bits(),
+            Expr::Reciprocal(a) => f(self.node(a)).recip().to_bits(),
+            Expr::FloatToIntNearest(a) => f(self.node(a)).round_ties_even() as i32 as u32,
+            Expr::SinTable(a) => table(self.node(a)).sin().to_bits(),
+            Expr::CosTable(a) => table(self.node(a)).cos().to_bits(),
+            Expr::ClampIndex { input, limit } => {
+                Some(self.node(input)).filter(|v| *v < limit).unwrap_or(0)
+            }
+            Expr::UniformLoad {
+                base_word,
+                dynamic_index,
+                lane,
+                ..
+            } => {
+                let u = self.shader.general_uniforms[usize::from(base_word)];
+                let element = dynamic_index.map_or(0, |i| self.node(i) as usize);
+                self.named(u.name, element * u.width + usize::from(lane))
+            }
+            Expr::FCompare(cmp, a, b) => {
+                let (a, b) = (self.node(a), self.node(b));
+                truth(match cmp {
+                    FloatCmp::Eq => f(a) == f(b),
+                    FloatCmp::Gt => f(a) > f(b),
+                    FloatCmp::Ge => f(a) >= f(b),
+                    FloatCmp::IEq => a == b,
+                    FloatCmp::SGt => a as i32 > b as i32,
+                    FloatCmp::SGe => a as i32 >= b as i32,
+                    FloatCmp::UGt => a > b,
+                    FloatCmp::UGe => a >= b,
+                })
+            }
+            Expr::FSelect { cond, yes, no } => {
+                let taken = f(self.node(cond)) > 0.0;
+                self.node(if taken { yes } else { no })
+            }
+            node => panic!("{node:?} is not modelled"),
+        };
+        self.known[id] = Some(word);
+        word
+    }
+}
+
+/// The table holds a full turn in 64 steps.
+fn table(index: u32) -> f32 {
+    (index & 63) as f32 * std::f32::consts::PI / 32.0
+}
+
+pub(super) fn run(shader: &Shader<'_>, env: &Env) -> Outcome {
+    let mut m = Machine {
+        shader,
+        env,
+        known: vec![None; shader.nodes.len()],
+        outs: vec![None; shader.general_loops.len()],
+        carried: Vec::new(),
+    };
+    for d in &shader.discards {
+        let (a, b) = (f(m.node(d.left)), f(m.node(d.right)));
+        let hit = match d.cmp {
+            DiscardComparison::Equal => a == b,
+            DiscardComparison::NotEqual => a != b,
+            DiscardComparison::Less => a < b,
+            DiscardComparison::LessEqual => a <= b,
+        };
+        if hit {
+            return Outcome { values: None };
+        }
+    }
+    let mut roots = Vec::new();
+    if shader.stage == Stage::Vertex {
+        roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
+        for (_, _, value) in &shader.general_varyings_out {
+            roots.extend(value.iter().flat_map(|v| v.idx[..v.len].to_vec()));
+        }
+        roots.extend(shader.point_size);
+    } else {
+        for value in shader.outputs.values() {
+            roots.extend_from_slice(&value.idx[..value.len]);
+        }
+        roots.extend(shader.frag_depth);
+    }
+    Outcome {
+        values: Some(roots.into_iter().map(|n| m.node(n)).collect()),
+    }
+}
+
+/// Compile, and check that optimization keeps the meaning for all of `envs`.
+/// Returns the outputs as floats.
+pub(super) fn outputs(stage: Stage, source: &str, envs: &[Env]) -> Vec<Option<Vec<f32>>> {
+    let shader =
+        compile_general_shader(stage, source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+    // The optimizer gives up on some large shaders.
+    let optimized = opt::optimize(&shader);
+    let floats = |o: Outcome| {
+        o.values
+            .map(|v| v.into_iter().map(f32::from_bits).collect::<Vec<_>>())
+    };
+    envs.iter()
+        .map(|env| {
+            let plain = floats(run(&shader, env));
+            let fast = floats(run(optimized.as_ref().unwrap_or(&shader), env));
+            let close = match (&plain, &fast) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a
+                    .iter()
+                    .zip(b)
+                    .all(|(a, b)| (a - b).abs() <= 1e-4 * a.abs().max(1.0)),
+                _ => false,
+            };
+            assert!(close, "optimizer: {plain:?} became {fast:?}\n{source}");
+            plain
+        })
+        .collect()
+}

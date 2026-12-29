@@ -3609,18 +3609,7 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
         if !early || shader.nodes.len() + 32 > max_nodes {
             continue;
         }
-        let nn = shader.nodes.len();
-        let mut in_loop = vec![false; nn];
-        for &p in &phis {
-            if p < nn {
-                in_loop[p] = true;
-            }
-        }
-        for i in 0..nn {
-            if !in_loop[i] && shader.nodes[i].sources().any(|s| s < nn && in_loop[s]) {
-                in_loop[i] = true;
-            }
-        }
+        let in_loop = shader.changes_with(&phis);
         let is_lit_f32 = |nodes: &[Expr], id: usize, v: f32| matches!(nodes.get(id), Some(&Expr::Literal(Type::F32, bits)) if f32::from_bits(bits) == v);
         let is_lit_u32 = |nodes: &[Expr], id: usize, v: u32| matches!(nodes.get(id), Some(&Expr::Literal(Type::U32 | Type::I32, bits)) if bits == v);
         // Match `phi < lim` (signed int or float, including `float(int_phi) < lim` handled via disjuncts).

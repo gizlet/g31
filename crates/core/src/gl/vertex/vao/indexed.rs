@@ -236,6 +236,12 @@ pub(super) struct CachedMesh {
     mesh: Arc<IndexedMesh>,
 }
 
+/// A shader that reads the number of the vertex needs it for each vertex.
+/// The meshes that keep the application's vertices do not have it.
+fn reads_number(locations: &[u8]) -> bool {
+    locations.contains(&(VERTEX_NUMBER as u8))
+}
+
 fn rows(count: usize) -> Result<Vec<Row>> {
     let mut rows = Vec::new();
     rows.try_reserve_exact(count).map_err(|_| OUT_OF_MEMORY)?;
@@ -493,7 +499,7 @@ impl Arrays {
         range_hint: Option<(u32, u32)>,
     ) -> Result<Option<CachedGeneralHit>> {
         let n_attrs = usize::from(attr_count);
-        if !(1..=8).contains(&n_attrs) || instances == 0 {
+        if !(1..=8).contains(&n_attrs) || instances == 0 || reads_number(&loc[..n_attrs]) {
             return Ok(None);
         }
         let array = self.unmapped_attributes()?;
@@ -1413,6 +1419,7 @@ impl Arrays {
         const STATIC_DRAW: u32 = 0x88e4;
         let n_attrs = usize::from(attr_count);
         if !(1..=8).contains(&n_attrs)
+            || reads_number(&loc[..n_attrs])
             || order.width != 3
             || order.instances == 0
             || !order.boundary.is_empty()
@@ -1679,65 +1686,115 @@ impl Arrays {
         &self,
         attr_count: u8,
         loc: [u8; 8],
+        order: &mut VertexOrder,
+    ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
+        let instances = std::mem::replace(&mut order.instances, 1);
+        // SAFETY: the caller's promise, for the vertices of one instance.
+        let mesh = unsafe { self.gather_mesh(attr_count, loc, order, instances) };
+        order.instances = instances;
+        mesh
+    }
+
+    /// `order` lists the vertices of one instance. The mesh keeps instances
+    /// apart, because the shader may read their number.
+    unsafe fn gather_mesh(
+        &self,
+        attr_count: u8,
+        loc: [u8; 8],
         order: &VertexOrder,
+        instances: usize,
     ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
         let n_attrs = usize::from(attr_count);
-        let n_tris = (order.indices.len() / 3).saturating_mul(order.instances);
-        let n_verts = n_tris.saturating_mul(3);
+        let n_verts = order.indices.len();
         if !(1..=8).contains(&n_attrs)
             || order.width != 3
-            || n_tris == 0
-            || n_tris > g31_linux::MAX_MESH_PASS_TRIANGLES
+            || n_verts == 0
+            || (n_verts / 3)
+                .checked_mul(instances)
+                .is_none_or(|n| n > g31_linux::MAX_MESH_PASS_TRIANGLES)
         {
             return Ok(None);
         }
-        let Ok((stride, _, _, _, input_bytes)) =
-            g31_linux::GeneralMesh::staged_layout_instanced(n_verts, 0, 1, attr_count, 0)
+        let array = self.active()?;
+        let mut inst_mask = 0u8;
+        if instances > 1 {
+            for (slot, &location) in loc[..n_attrs].iter().enumerate() {
+                let attr = array.attrs.get(usize::from(location));
+                if attr.is_some_and(|a| a.enabled && a.divisor != 0) {
+                    inst_mask |= 1 << slot;
+                }
+            }
+        }
+        let Ok((v_stride, i_stride, i_off, _, input_bytes)) =
+            g31_linux::GeneralMesh::staged_layout_instanced(
+                n_verts, 0, instances, attr_count, inst_mask,
+            )
         else {
             return Ok(None);
         };
         let mut staged =
             g31_linux::GeneralMesh::take_staged_buf(input_bytes).map_err(|_| OUT_OF_MEMORY)?;
         staged.resize(input_bytes, 0);
-        let array = self.active()?;
+        // One record per instance, for the attributes that advance with it.
+        let per_instance = VertexOrder {
+            width: 3,
+            rotate: Vec::new(),
+            boundary: Vec::new(),
+            indices: vec![0; 3],
+            instances,
+        };
         let mut first_tri = [[[0.0f32; 4]; 3]; 8];
+        let mut slots = [0usize; 2];
         for slot in 0..n_attrs {
             let location = usize::from(loc[slot]);
-            let attr = array.attrs.get(location).ok_or(INVALID_VALUE)?;
-            if attr.enabled && attr.integer {
+            let instanced = inst_mask & (1 << slot) != 0;
+            let lane = slots[usize::from(instanced)] * 16;
+            slots[usize::from(instanced)] += 1;
+            let rows = if instanced { &per_instance } else { order };
+            let mut put = |row: usize, corner: usize, words: [u32; 4]| {
+                let at = if !instanced {
+                    (row * 3 + corner) * v_stride
+                } else if corner == 0 {
+                    i_off + row * i_stride
+                } else {
+                    return;
+                } + lane;
+                for (dst, w) in staged[at..at + 16]
+                    .as_chunks_mut::<4>()
+                    .0
+                    .iter_mut()
+                    .zip(words)
+                {
+                    *dst = w.to_le_bytes();
+                }
+            };
+            let attr = array.attrs.get(location);
+            if attr.is_some_and(|a| a.enabled && a.integer) {
                 // SAFETY: caller pins client streams for the duration of this draw.
-                let rows = unsafe { self.gather_integer::<4>(location, order, false)? };
-                for (ti, tri) in rows.iter().enumerate() {
-                    for (vi, words) in tri.iter().enumerate() {
-                        let at = (ti * 3 + vi) * stride + slot * 16;
-                        for (lane, w) in words.iter().enumerate() {
-                            staged[at + lane * 4..at + lane * 4 + 4]
-                                .copy_from_slice(&w.to_le_bytes());
-                        }
+                let rows = unsafe { self.gather_integer::<4>(location, rows, false)? };
+                for (row, tri) in rows.iter().enumerate() {
+                    for (corner, &words) in tri.iter().enumerate() {
+                        put(row, corner, words);
                     }
                 }
             } else {
-                let mut ti = 0usize;
+                let mut row = 0usize;
                 // SAFETY: caller pins client streams for the duration of this draw.
                 unsafe {
-                    self.gather_with(location, false, order, |tri| {
-                        if ti == 0 {
+                    self.gather_with(location, false, rows, |tri| {
+                        if row == 0 {
                             first_tri[slot] = tri;
                         }
-                        for (vi, vec4) in tri.iter().enumerate() {
-                            let at = (ti * 3 + vi) * stride + slot * 16;
-                            for (lane, f) in vec4.iter().enumerate() {
-                                staged[at + lane * 4..at + lane * 4 + 4]
-                                    .copy_from_slice(&f.to_le_bytes());
-                            }
+                        for (corner, vec4) in tri.iter().enumerate() {
+                            put(row, corner, vec4.map(f32::to_bits));
                         }
-                        ti += 1;
+                        row += 1;
                     })?;
                 }
             }
         }
         match g31_linux::GeneralMesh::new_instanced(
-            n_verts, 1, attr_count, 0, 0, staged, first_tri, true,
+            n_verts, instances, attr_count, inst_mask, 0, staged, first_tri, true,
         ) {
             Ok(mesh) => Ok(Some(Arc::new(mesh))),
             Err(_) => Ok(None),

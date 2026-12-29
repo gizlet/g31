@@ -4319,6 +4319,9 @@ fn submit_pass_inner(
             blends[i] = map_blend(d.blends[i], d.blend_constants);
             masks[i] = d.blends[i].mask & 0xf;
         }
+        if prog.inner.program.written_colors() == 0 {
+            masks = [0; 8];
+        }
         let vp = [
             d.viewport[0].round() as i32,
             d.viewport[1].round() as i32,

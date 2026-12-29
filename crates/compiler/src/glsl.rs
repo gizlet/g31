@@ -269,6 +269,8 @@ fn lex_bounded(source: &str, max_source: usize, max_tokens: usize) -> Result<Vec
     Ok(tokens)
 }
 
+const TOO_MANY_NODES: &str = "expression size limit";
+
 struct Parser<'a> {
     tokens: Vec<Token<'a>>,
     at: usize,
@@ -398,7 +400,7 @@ impl<'a> Parser<'a> {
     }
     fn push(&mut self, e: Expr, line: usize) -> Result<usize> {
         if self.nodes.len() >= self.max_nodes {
-            return Err(error(line, "expression size limit"));
+            return Err(error(line, TOO_MANY_NODES));
         }
         self.nodes.push(e);
         self.lines.push(line);

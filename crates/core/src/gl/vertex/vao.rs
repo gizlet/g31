@@ -144,6 +144,11 @@ impl Default for Arrays {
     }
 }
 
+/// What an attribute at `VERTEX_NUMBER` reads.
+fn vertex_number(index: usize) -> [f32; 4] {
+    [index as f32, 0., 0., 1.]
+}
+
 impl Arrays {
     pub fn active(&self) -> Result<&Array> {
         if self.bound == 0 {
@@ -441,9 +446,22 @@ impl Arrays {
         location: usize,
         conventional_position: bool,
         order: &VertexOrder,
-        convert: impl FnMut([[f32; 4]; 3]) -> T,
+        mut convert: impl FnMut([[f32; 4]; 3]) -> T,
     ) -> Result<Vec<T>> {
         let array = self.active()?;
+        if location == VERTEX_NUMBER {
+            let mut out = Vec::new();
+            out.try_reserve_exact(order.indices.len() / order.width * order.instances)
+                .map_err(|_| OUT_OF_MEMORY)?;
+            for (_, ids) in order.rows() {
+                let mut tri = [[0.; 4]; 3];
+                for (dst, &id) in tri.iter_mut().zip(ids) {
+                    *dst = vertex_number(id);
+                }
+                out.push(convert(tri));
+            }
+            return Ok(out);
+        }
         let generic = array.attrs.get(location).ok_or(INVALID_VALUE)?;
         let attr = if conventional_position && !generic.enabled {
             array
@@ -842,6 +860,14 @@ impl Arrays {
         ];
         for (stream, (name, loc)) in inputs.into_iter().zip(record.locations).enumerate() {
             let Some(name) = name else { continue };
+            if usize::from(loc) == VERTEX_NUMBER {
+                for block in out.chunks_mut(order.indices.len()) {
+                    for (vertex, &index) in block.iter_mut().zip(&order.indices) {
+                        vertex.position = vertex_number(index);
+                    }
+                }
+                continue;
+            }
             let attr = &array.attrs[loc as usize];
             let attr = if name == g31_compiler::graphics::COMPAT_VERTEX && !attr.enabled {
                 array

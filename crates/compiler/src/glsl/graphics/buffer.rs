@@ -701,7 +701,7 @@ pub(super) fn float_bounds_with(
     nodes: &[Expr],
     idx: usize,
     depth: u8,
-    hints: &[(u8, i64, i64)],
+    hints: &[(usize, i64, i64)],
 ) -> (f64, f64) {
     const ANY: (f64, f64) = (f64::NEG_INFINITY, f64::INFINITY);
     if depth == 0 {
@@ -860,7 +860,7 @@ pub(super) fn int_bounds_with(
     nodes: &[Expr],
     idx: usize,
     depth: u8,
-    hints: &[(u8, i64, i64)],
+    hints: &[(usize, i64, i64)],
 ) -> (i64, i64) {
     use g31_bifrost::isa::{Bitwise, FloatCmp};
     const MIN: i64 = i32::MIN as i64;
@@ -880,8 +880,8 @@ pub(super) fn int_bounds_with(
         }
     };
     match expr {
-        Expr::Input(Type::I32 | Type::U32, slot) => {
-            if let Some(&(_, lo, hi)) = hints.iter().find(|&&(s, _, _)| s == slot) {
+        Expr::Input(Type::I32 | Type::U32, _) => {
+            if let Some(&(_, lo, hi)) = hints.iter().find(|h| h.0 == idx) {
                 (lo, hi)
             } else {
                 (MIN, MAX)

@@ -847,7 +847,8 @@ impl Link {
             .graphics()?;
         Ok(super::interface::attributes(&executable.program)
             .find(|a| a.name.as_bytes() == name)
-            .map(|a| executable.all_locations[a.index] as i32))
+            .map(|a| executable.all_locations[a.index] as i32)
+            .filter(|&slot| slot != super::VERTEX_NUMBER as i32))
     }
     pub(super) fn uniform_value(&self, location: i32) -> Result<UniformValue> {
         let binary = self.executable.as_ref().ok_or(INVALID_OPERATION)?;

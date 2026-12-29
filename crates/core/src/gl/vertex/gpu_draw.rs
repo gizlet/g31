@@ -58,7 +58,7 @@ impl Packet {
         }
     }
     pub(super) fn written_slots(&self) -> u8 {
-        self.fixed.program.output_mask()
+        self.fixed.program.written_colors()
     }
 }
 
@@ -123,7 +123,7 @@ fn record(c: &mut Binding, mode: u32, ty: Option<u32>, offset: usize) -> Result<
     {
         return Err(INVALID_OPERATION);
     }
-    let outputs = draw.program.output_mask();
+    let outputs = draw.program.written_colors();
     let fixed = Fixed {
         occlusion: c.inputs.queries.occlusion(),
         program: draw.program.clone(),

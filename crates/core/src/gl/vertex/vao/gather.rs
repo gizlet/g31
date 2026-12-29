@@ -352,3 +352,36 @@ fn adjacent_faces_reuse_only_matching_indices_and_keep_two_output_rows() {
     assert_eq!(after[0][0], [9., 12.]);
     assert_eq!(after[3][0], after[0][0]);
 }
+
+#[test]
+fn a_gathered_mesh_keeps_its_instances_apart() {
+    let mut arrays = Arrays::default();
+    let paint = attribute(2);
+    let colors: Vec<u8> = (0..12).flat_map(|v| (v as f32).to_le_bytes()).collect();
+    lock(paint.buffer.as_ref().unwrap()).data = colors;
+    arrays.zero.attrs[5] = paint;
+    // A constant, the number of the vertex, and one value for two instances.
+    let loc = [3, VERTEX_NUMBER as u8, 5, 0, 0, 0, 0, 0];
+    let mut order = order(3, vec![7, 9, 8, 9, 7, 300], 5);
+    // SAFETY: nothing reads client memory.
+    let mesh = unsafe { arrays.general_mesh_from_gather(3, loc, &mut order) };
+    let mesh = mesh.unwrap().unwrap();
+    assert_eq!(order.instances, 5);
+    assert_eq!((mesh.instances(), mesh.triangles()), (5, 10));
+    for instance in 0..5 {
+        for (vertex, number) in [7., 9., 8., 9., 7., 300.].into_iter().enumerate() {
+            let read = |slot| mesh.read_vec4(vertex, instance, slot);
+            assert_eq!(read(0), [0., 0., 0., 1.]);
+            assert_eq!(read(1), [number, 0., 0., 1.]);
+            let first = (instance / 2 * 4) as f32;
+            assert_eq!(read(2), [first, first + 1., first + 2., first + 3.]);
+        }
+    }
+    // The paths that keep the application's vertices cannot number them.
+    let order = VertexOrder {
+        instances: 1,
+        ..order
+    };
+    let kept = arrays.general_mesh(3, loc, &order, None, 0, 6, TRIANGLES, None, 0);
+    assert!(kept.unwrap().is_none());
+}

@@ -1,7 +1,7 @@
 //! GL attribute locations belong to an executable, independently of the
 //! dense attribute indices used in the GPU descriptor table.
-use super::{MAX_ATTRIBS, objects::*};
-use g31_compiler::graphics::Program;
+use super::{MAX_ATTRIBS, VERTEX_NUMBER, objects::*};
+use g31_compiler::graphics::{NO_ATTRIBUTE, Program, VERTEX_ID};
 use std::collections::HashMap;
 
 #[derive(Default)]
@@ -44,9 +44,16 @@ impl Bindings {
             [position, uv, color, flat, None, None, None, None]
         };
         let mut used = [false; MAX_ATTRIBS];
+        if program.is_general() {
+            for (loc, (name, _, _)) in assigned.iter_mut().zip(program.general_attributes()) {
+                if matches!(name.as_str(), NO_ATTRIBUTE | VERTEX_ID) {
+                    *loc = Some(VERTEX_NUMBER as u8);
+                }
+            }
+        }
         // Ignore inactive names. Reserve all active explicit locations and
         // API bindings before choosing a slot for any automatic assignment.
-        for input in attributes(program) {
+        for input in attributes(program).filter(|a| a.name != VERTEX_ID) {
             let loc = &mut assigned[input.index];
             *loc = loc.or_else(|| self.0.get(input.name.as_bytes()).copied());
             if let Some(slot) = *loc {
@@ -97,11 +104,13 @@ pub(super) fn attributes(p: &Program) -> impl Iterator<Item = Variable<'_>> {
     let attrs: [Option<Variable<'_>>; 8] = if p.is_general() {
         let general = p.general_attributes();
         std::array::from_fn(|i| {
-            general.get(i).map(|(name, _, width)| Variable {
-                name,
-                ty: float_type(*width),
-                index: i,
-            })
+            let (name, _, width) = general.get(i)?;
+            let ty = match name.as_str() {
+                NO_ATTRIBUTE => return None,
+                VERTEX_ID => 0x1404,
+                _ => float_type(*width),
+            };
+            Some(Variable { name, ty, index: i })
         })
     } else if let Some(extra) = p.four_attributes() {
         std::array::from_fn(|i| {

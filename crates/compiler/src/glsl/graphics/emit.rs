@@ -10,6 +10,8 @@ mod alpha;
 pub use alpha::AlphaTest;
 mod feedback;
 mod general;
+#[cfg(test)]
+pub(super) use general::VERSIONS;
 mod geometry;
 mod inputs;
 mod joint;
@@ -132,7 +134,7 @@ pub struct Uniform {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Push {
+pub(super) enum Push {
     Uniform(u16),
     /// Two FP32 uniform components packed into one `v2f16` push word (lo, hi).
     UniformF16Pair(u16, u16),
@@ -647,6 +649,7 @@ pub struct Program {
     targets: Vec<(u8, u8, String)>,
     blend_returns: [usize; 8],
     output_mask: u8,
+    colorless: bool,
     dual_source: bool,
     broadcast: bool,
     advanced: super::targets::BlendSupport,
@@ -908,6 +911,11 @@ impl Program {
     }
     pub fn output_mask(&self) -> u8 {
         self.output_mask
+    }
+    /// The color targets that a draw may change. A shader that writes no
+    /// color still has one output, for the coverage of its fragments.
+    pub fn written_colors(&self) -> u8 {
+        if self.colorless { 0 } else { self.output_mask }
     }
     /// Shader-side declaration only. Raster state and routing must also
     /// permit the equation at the point that the draw is recorded.
@@ -3509,6 +3517,7 @@ fn link_bound(
         targets,
         blend_returns: fs.returns,
         output_mask: colors.mask(),
+        colorless: false,
         dual_source: colors.secondary.is_some(),
         broadcast,
         advanced: fragment.outputs.advanced,

@@ -97,7 +97,7 @@ impl Capture {
     }
     pub(super) fn enqueue(self, c: &mut Binding, state: Recorded) -> Result<()> {
         admit(c, self.mesh.triangles())?;
-        let active = c.frames.draw_slots() & state.program.output_mask();
+        let active = c.frames.draw_slots() & state.program.written_colors();
         let raster = c
             .raster
             .capture_triangles(state.program.dual_source(), active);
@@ -538,7 +538,7 @@ impl GeneralCapture {
     ) -> Result<()> {
         let tris = self.mesh.triangles();
         let per_instance = tris / self.mesh.instances().max(1);
-        let active = draw_slots & state.program.output_mask();
+        let active = draw_slots & state.program.written_colors();
         let raster = c
             .raster
             .capture_triangles(state.program.dual_source(), active);
@@ -576,7 +576,7 @@ impl GeneralCapture {
         if !admitted {
             admit(c, tris)?;
         }
-        let active = c.frames.draw_slots() & state.program.output_mask();
+        let active = c.frames.draw_slots() & state.program.written_colors();
         let raster = c
             .raster
             .capture_triangles(state.program.dual_source(), active);

@@ -24,7 +24,7 @@ pub(super) mod query;
 mod storage;
 mod stream;
 mod vao;
-use super::{MAX_ATTRIBS, dispatch::current, objects::*};
+use super::{MAX_ATTRIBS, VERTEX_NUMBER, dispatch::current, objects::*};
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::Handle;
 use std::{
@@ -1373,7 +1373,7 @@ fn append(
     {
         return Err(INVALID_OPERATION);
     }
-    let active = c.frames.draw_slots() & state.program.output_mask();
+    let active = c.frames.draw_slots() & state.program.written_colors();
     let raster = c
         .raster
         .for_primitive(c.client, class, state.program.writes_point_size())?
@@ -2491,7 +2491,7 @@ impl Draw {
             && let Some(mesh) = unsafe {
                 c.inputs
                     .vaos
-                    .general_mesh_from_gather(attr_count, state.all_locations, &order)?
+                    .general_mesh_from_gather(attr_count, state.all_locations, &mut order)?
             }
             && let Some((capture, _next)) = indexed::GeneralCapture::checked(c, &state, mesh)
         {
