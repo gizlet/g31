@@ -312,8 +312,57 @@ struct DirectMeshCacheKey {
     first_instance: u32,
 }
 
+/// Values by the hash of their key, the most recently used first. They are
+/// large, so only pointers move.
+struct Recent<T> {
+    list: Vec<(u64, Box<T>)>,
+    cap: usize,
+}
+
+impl<T> Recent<T> {
+    const fn new(cap: usize) -> Self {
+        Self {
+            list: Vec::new(),
+            cap,
+        }
+    }
+
+    fn find(&self, hash: u64, is: impl Fn(&T) -> bool) -> Option<usize> {
+        self.list.iter().position(|(h, v)| *h == hash && is(v))
+    }
+
+    fn get(&self, at: usize) -> &T {
+        &self.list[at].1
+    }
+
+    /// Move a value to the front.
+    fn touch(&mut self, at: usize) -> &mut T {
+        self.list[..=at].rotate_right(1);
+        &mut self.list[0].1
+    }
+
+    fn insert(&mut self, hash: u64, value: T) {
+        self.list.truncate(self.cap - 1);
+        self.list.insert(0, (hash, Box::new(value)));
+    }
+
+    fn remove(&mut self, at: usize) {
+        self.list.remove(at);
+    }
+
+    fn clear(&mut self) {
+        self.list.clear();
+    }
+}
+
+/// Uniform data that the last draws have read.
+struct UniformBlock {
+    buffer: u64,
+    offset: u64,
+    bytes: Vec<u8>,
+}
+
 struct CachedDirectMesh {
-    key_hash: u64,
     key: DirectMeshCacheKey,
     mesh: Arc<GeneralMesh>,
     ib_snap: [u8; 64],
@@ -420,7 +469,6 @@ struct MeshSnapshot {
 }
 
 struct CachedMesh {
-    key_hash: u64,
     key: MeshKey,
     mesh: Arc<GeneralMesh>,
     /// Derived from the same validated vertex snapshot as the cached mesh.
@@ -527,11 +575,13 @@ struct SessionState {
     multi_tex_cache: Vec<CachedMultiTex>,
     multi_view_cache: Vec<CachedMultiView>,
     rt_view_cache: FastMap<RtViewKey, CachedRtView>,
-    direct_mesh_cache: Vec<CachedDirectMesh>,
-    mesh_cache: Vec<CachedMesh>,
+    direct_mesh_cache: Recent<CachedDirectMesh>,
+    mesh_cache: Recent<CachedMesh>,
     mesh_seen: VecDeque<u64>,
     /// How often commands other than draws may have written to buffers.
     buffer_changes: u64,
+    /// Valid until the next of these changes, the oldest is replaced first.
+    uniform_blocks: VecDeque<UniformBlock>,
     /// The floats 0, 1, 2, ... for shaders that read the number of the vertex.
     numbers: Option<Buffer>,
     scratch: Vec<u8>,
@@ -566,13 +616,6 @@ impl SessionState {
         let bo = device.allocate(bytes.len() as u32, MemoryKind::Data)?;
         bo.write(0, &bytes)?;
         Ok(self.numbers.insert(bo).clone())
-    }
-
-    fn keep_mesh(&mut self, mesh: CachedMesh) {
-        if self.mesh_cache.len() >= MESH_CACHE_CAP {
-            self.mesh_cache.pop();
-        }
-        self.mesh_cache.insert(0, mesh);
     }
 
     fn depth_only_target(&mut self, device: &Device, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
@@ -764,6 +807,37 @@ impl SessionState {
             }
             result => result,
         }
+    }
+
+    /// Draws often share a block of uniforms, and the CPU reads the memory of
+    /// the GPU slowly.
+    fn read_uniforms(&mut self, bo: &Buffer, offset: u64, dst: &mut [u8]) -> io::Result<()> {
+        const BLOCKS: usize = 8;
+        const MOST: usize = 1024;
+        let buffer = bo.generation();
+        let known = self
+            .uniform_blocks
+            .iter()
+            .find(|b| b.offset == offset && b.buffer == buffer && b.bytes.len() >= dst.len());
+        if let Some(block) = known {
+            dst.copy_from_slice(&block.bytes[..dst.len()]);
+            return Ok(());
+        }
+        self.read_bo(bo, offset, dst)?;
+        if dst.len() <= MOST {
+            let mut bytes = match self.uniform_blocks.len() {
+                BLOCKS => self.uniform_blocks.pop_front().unwrap().bytes,
+                _ => Vec::with_capacity(MOST),
+            };
+            bytes.clear();
+            bytes.extend_from_slice(dst);
+            self.uniform_blocks.push_back(UniformBlock {
+                buffer,
+                offset,
+                bytes,
+            });
+        }
+        Ok(())
     }
 
     fn read_scratch(&mut self, bo: &Buffer, off: u64, len: usize) -> io::Result<&[u8]> {
@@ -2227,7 +2301,7 @@ fn build_uniforms(
             .min(bo.size().saturating_sub(bound.offset) as usize);
         let mut stack_buf = [0u8; 256];
         if to_read > 0 {
-            st.read_bo(bo, bound.offset, &mut stack_buf[..to_read])?;
+            st.read_uniforms(bo, bound.offset, &mut stack_buf[..to_read])?;
         }
         for copy in &prog.inner.uniform_copies {
             for w in 0..copy.words as usize {
@@ -2265,7 +2339,7 @@ fn build_uniforms(
             scratch.clear();
             scratch.resize(max_b, 0);
             if to_read > 0 {
-                st.read_bo(bo, bound.offset, &mut scratch[..to_read])?;
+                st.read_uniforms(bo, bound.offset, &mut scratch[..to_read])?;
             }
             for copy in &prog.inner.uniform_copies {
                 for w in 0..copy.words as usize {
@@ -2302,7 +2376,7 @@ fn build_uniforms(
             let start = scratch.len();
             scratch.resize(start + max_b, 0);
             if to_read > 0 {
-                st.read_bo(bo, bound.offset, &mut scratch[start..start + to_read])?;
+                st.read_uniforms(bo, bound.offset, &mut scratch[start..start + to_read])?;
             }
             slices.push((set, binding, start, max_b));
         }
@@ -2875,13 +2949,12 @@ fn direct_mesh(
     let cache_hash = direct_mesh_cache_hash(&cache_key);
     if let Some(pos) = st
         .direct_mesh_cache
-        .iter()
-        .position(|e| e.key_hash == cache_hash && e.key == cache_key)
+        .find(cache_hash, |e| e.key == cache_key)
     {
         let valid = if !indexed {
             true
         } else {
-            let snap_len = usize::from(st.direct_mesh_cache[pos].ib_snap_len);
+            let snap_len = usize::from(st.direct_mesh_cache.get(pos).ib_snap_len);
             if snap_len == 0 {
                 false
             } else {
@@ -2889,14 +2962,11 @@ fn direct_mesh(
                 let start = draw.ib_offset + u64::from(draw.first) * index_type.byte_width() as u64;
                 let mut cur = [0u8; 64];
                 st.read_bo(ib_bo, start, &mut cur[..snap_len]).is_ok()
-                    && cur[..snap_len] == st.direct_mesh_cache[pos].ib_snap[..snap_len]
+                    && cur[..snap_len] == st.direct_mesh_cache.get(pos).ib_snap[..snap_len]
             }
         };
         if valid {
-            if pos != 0 {
-                st.direct_mesh_cache[..=pos].rotate_right(1);
-            }
-            return Ok(Some(st.direct_mesh_cache[0].mesh.clone()));
+            return Ok(Some(st.direct_mesh_cache.touch(pos).mesh.clone()));
         } else {
             st.direct_mesh_cache.remove(pos);
         }
@@ -3086,13 +3156,9 @@ fn direct_mesh(
         Ok(mesh) => {
             let mesh = Arc::new(mesh);
             if cacheable {
-                if st.direct_mesh_cache.len() >= DIRECT_MESH_CACHE_CAP {
-                    st.direct_mesh_cache.pop();
-                }
                 st.direct_mesh_cache.insert(
-                    0,
+                    cache_hash,
                     CachedDirectMesh {
-                        key_hash: cache_hash,
                         key: cache_key,
                         mesh: mesh.clone(),
                         ib_snap,
@@ -3380,20 +3446,13 @@ fn build_or_get_mesh(
     let key_hash = mesh_key_hash(&key);
     let epoch = (submit_id, st.buffer_changes);
     let mut evicted_dynamic = false;
-    if let Some(pos) = st
-        .mesh_cache
-        .iter()
-        .position(|e| e.key_hash == key_hash && e.key == key)
-    {
-        let entry = &st.mesh_cache[pos];
+    if let Some(pos) = st.mesh_cache.find(key_hash, |e| e.key == key) {
+        let entry = st.mesh_cache.get(pos);
         let valid = entry.snapshot.epoch == epoch
             || validate_snapshot(draw, &entry.snapshot, &mut st.scratch, &st.active_writes);
         if valid {
-            st.mesh_cache[pos].snapshot.epoch = epoch;
-            if pos != 0 {
-                st.mesh_cache[..=pos].rotate_right(1);
-            }
-            let e = &st.mesh_cache[0];
+            let e = st.mesh_cache.touch(pos);
+            e.snapshot.epoch = epoch;
             return Ok(Some((e.mesh.clone(), e.coverage)));
         } else {
             st.mesh_cache.remove(pos);
@@ -3599,13 +3658,15 @@ fn build_or_get_mesh(
             {
                 let mesh = Arc::new(mesh);
                 if cacheable {
-                    st.keep_mesh(CachedMesh {
+                    st.mesh_cache.insert(
                         key_hash,
-                        key,
-                        mesh: mesh.clone(),
-                        coverage,
-                        snapshot,
-                    });
+                        CachedMesh {
+                            key,
+                            mesh: mesh.clone(),
+                            coverage,
+                            snapshot,
+                        },
+                    );
                 }
                 return Ok(Some((mesh, coverage)));
             }
@@ -3727,13 +3788,15 @@ fn build_or_get_mesh(
         !cacheable,
     )?);
     if cacheable {
-        st.keep_mesh(CachedMesh {
+        st.mesh_cache.insert(
             key_hash,
-            key,
-            mesh: mesh.clone(),
-            coverage,
-            snapshot,
-        });
+            CachedMesh {
+                key,
+                mesh: mesh.clone(),
+                coverage,
+                snapshot,
+            },
+        );
     }
     Ok(Some((mesh, coverage)))
 }
@@ -6347,10 +6410,11 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             multi_tex_cache: Vec::new(),
             multi_view_cache: Vec::with_capacity(64),
             rt_view_cache: FastMap::with_capacity_and_hasher(RT_VIEW_CACHE_CAP, Default::default()),
-            direct_mesh_cache: Vec::with_capacity(DIRECT_MESH_CACHE_CAP),
-            mesh_cache: Vec::new(),
+            direct_mesh_cache: Recent::new(DIRECT_MESH_CACHE_CAP),
+            mesh_cache: Recent::new(MESH_CACHE_CAP),
             mesh_seen: VecDeque::with_capacity(MESH_CACHE_CAP),
             buffer_changes: 0,
+            uniform_blocks: VecDeque::new(),
             numbers: None,
             scratch: Vec::new(),
         }),

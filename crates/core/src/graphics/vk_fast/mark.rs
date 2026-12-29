@@ -18,6 +18,7 @@ impl SessionState {
     pub(super) fn buffers_changed(&mut self) {
         self.buffer_changes += 1;
         self.staged.clear();
+        self.uniform_blocks.clear();
     }
 
     /// Forget what has ended, and give back the images that nothing in flight
