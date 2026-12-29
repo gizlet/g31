@@ -447,8 +447,7 @@ the submitted fence without reserving another hardware job. The
 [context](../crates/core/src/gl/vertex/handoff.rs) holds sampled leases
 and write ownership through completion. In mode `1`, each submission
 joins its predecessor. An availability poll can retry without marking
-a default surface as submitted. Failed completion leaves the writer
-invalid and reports context loss.
+a default surface as submitted.
 
 `G31_GL_FBO_HANDOFF=2` selects paired mode explicitly. Draw recording
 can overlap worker preparation and GPU execution. The queue compares
@@ -457,8 +456,7 @@ When an earlier pass wrote the sampled texture, the consumer can acquire
 its lease and attach the producer fence to the fragment job. A later
 writer must also account for outstanding readers. Unresolved ownership
 conflicts drain the required prefix. A bounded queue limits both active
-writers and chained jobs. Explicit finishes join outstanding passes and
-report any failed predecessor.
+writers and chained jobs. Explicit finishes join outstanding passes.
 
 This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
@@ -484,6 +482,33 @@ The split preserves draw boundaries and the 64 MiB tiler heap limit.
 A pre-submit decline leaves the recorded draws on the original path.
 Observed draws, restart indices, pending server waits, inline clears,
 forced tile rows and audited lists retain their existing handling.
+
+### When a pass or a job fails
+
+A worker submits a pass after the GL call has returned, so it cannot hand
+an error back. [It tries again](../crates/core/src/gl/vertex/handoff/attempt.rs)
+while something is only in the way for a moment: an image that is in use,
+or memory that finished passes keep for later ones. A pass that still cannot
+be submitted is left out and its images keep what they show. The next pass
+goes ahead.
+
+The kernel ends a job that faults or runs for more than half a second, and
+[goes on](../crates/linux/src/submit.rs) with the next one. The picture of
+that job is incomplete. Jobs whose result is checked or read by a later job
+report the failure instead. Only ENODEV and EIO mean that the GPU connection
+is gone, and only then is the context or the Vulkan device lost. Waits do not
+count [the time](../crates/linux/src/countdown.rs) for which the process was
+stopped.
+
+Neither API can say why a draw is missing. The driver therefore writes
+[a message](../crates/linux/src/report.rs) to the error stream that starts
+with `g31:` and names the reason, usually with its place in the source. Each
+text appears once, and one process writes at most 64 of them.
+
+Contexts that share an image do not wait for each other when one draws it and
+the other samples it. The kernel orders the jobs on the buffer, and GL asks
+the application for a fence where the order matters. Two contexts that draw
+the same image take turns.
 
 ### Coverage and texture reuse
 
@@ -1218,7 +1243,8 @@ and SRGB8_ALPHA8 from a linear source. Both profiles can update those
 existing sRGB levels. Stored bytes are preserved through the copy. Sampling
 a resulting sRGB level decodes RGB once and leaves alpha unchanged. A
 multisampled read FBO requires an explicit resolve first. Compressed and depth
-copies and cube faces are outside this path.
+copies are outside this path. A face of a cube map is a 2D texture of its own
+and takes the same path.
 
 The [GLES integer path](../crates/core/src/gl/texture/copy/word.rs) reads a
 single-channel R32I or R32UI framebuffer attachment. CopyTexImage2D needs
@@ -1680,7 +1706,7 @@ cyclic rotation of first-vertex triangle feedback. The G31 test checks
 the original order.
 
 Device checks remain necessary for edge coverage and depth precision.
-Vulkan currently accepts triangle lists only.
+The strict Vulkan path accepts triangle lists only.
 
 ## Range-restricted indexed draws
 

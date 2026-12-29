@@ -176,6 +176,9 @@ ICD exposes platform extensions only in explicit diagnostic mode.
 
 - [Architecture and packaging](docs/architecture.md) covers ownership,
   shared-library boundaries, target layout and integration.
+- [Checks on a board](tests/device/README.md) draw with OpenGL ES and Vulkan
+  on real hardware and compare the pixels. `cargo xtask build-checks` builds
+  them. Run them after a change to submission, formats or shaders.
 - [Bifrost vectors](crates/bifrost/tests/v7/README.md) and
   [shader fixtures](crates/compiler/tests/shaders/README.md) describe
   hardware-independent checks.

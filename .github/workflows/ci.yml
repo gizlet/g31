@@ -143,6 +143,8 @@ jobs:
       # on a device.
       - name: Test the release build
         run: cargo test --offline --locked --release --workspace
+      - name: Build the hardware checks
+        run: cargo xtask build-checks
       - name: Check staged fragment paths and individual triangle jobs
         env:
           G31_GL_DISCARD: staged
