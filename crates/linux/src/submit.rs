@@ -943,20 +943,14 @@ pub(super) enum ImageUse<'a> {
 pub(super) struct SampleReads(Vec<crate::ImageRead>);
 impl SampleReads {
     pub(super) fn acquire(planes: &[&Buffer]) -> io::Result<Self> {
-        Self::acquire_except(planes, &[])
+        Self::acquire_with(planes, &[], &[], Buffer::image_read)
     }
 
-    pub(super) fn acquire_except(
-        planes: &[&Buffer],
-        owned_writes: &[crate::ImageWrite],
-    ) -> io::Result<Self> {
-        Self::acquire_except_extra(planes, owned_writes, &[])
-    }
-
-    pub(super) fn acquire_except_extra(
+    fn acquire_with(
         planes: &[&Buffer],
         owned_writes: &[crate::ImageWrite],
         extra_owned: &[crate::ImageWrite],
+        read: fn(&Buffer) -> io::Result<crate::ImageRead>,
     ) -> io::Result<Self> {
         let mut reads = Self::default();
         reads
@@ -971,9 +965,35 @@ impl SampleReads {
             {
                 continue;
             }
-            reads.0.push(plane.image_read()?);
+            reads.0.push(read(plane)?);
         }
         Ok(reads)
+    }
+}
+
+impl Device {
+    /// A view for a caller that holds a read lease on every image that its
+    /// passes sample, until they are done. It has settled the order of its own
+    /// passes, so a writer that is still there belongs to another context.
+    pub fn with_leased_samples(&self) -> Self {
+        let mut view = self.clone();
+        view.1.leased_samples = true;
+        view
+    }
+
+    /// Reserve what a pass samples, apart from images that the caller writes.
+    pub(super) fn sample_reads(
+        &self,
+        planes: &[&Buffer],
+        owned_writes: &[crate::ImageWrite],
+        extra_owned: &[crate::ImageWrite],
+    ) -> io::Result<SampleReads> {
+        let read = if self.1.leased_samples {
+            Buffer::image_read_shared
+        } else {
+            Buffer::image_read
+        };
+        SampleReads::acquire_with(planes, owned_writes, extra_owned, read)
     }
 }
 
@@ -4221,6 +4241,23 @@ pub(crate) mod faults {
         drop(b.begin_image_write(None).unwrap());
         assert!(SampleReads::acquire(&[&a, &b]).is_err());
         a.begin_image_write(None).unwrap().complete();
+    }
+
+    #[test]
+    fn leased_samples_are_read_next_to_a_writer_of_another_context() {
+        let d = fixture();
+        let a = Buffer::retirement_fixture(&d);
+        let leased = d.with_leased_samples();
+        let write = a.begin_image_write(None).unwrap();
+        let refused = d.sample_reads(&[&a], &[], &[]);
+        assert!(matches!(refused, Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        let reads = leased.sample_reads(&[&a], &[], &[]).unwrap();
+        write.complete();
+        assert!(a.begin_image_write(None).is_err());
+        drop(reads);
+        // An image whose last pass failed is still refused.
+        drop(a.begin_image_write(None).unwrap());
+        assert!(leased.sample_reads(&[&a], &[], &[]).is_err());
     }
 
     #[test]

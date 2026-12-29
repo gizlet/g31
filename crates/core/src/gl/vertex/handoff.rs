@@ -11,6 +11,7 @@ use std::time::Duration;
 mod attempt;
 mod batch;
 mod continuation;
+pub(in crate::gl) mod others;
 pub(super) use attempt::refused;
 pub(super) use batch::OpenBatches;
 
@@ -511,6 +512,9 @@ impl WorkerSlot {
     #[inline]
     fn parked(&self) -> bool {
         self.tag.load(std::sync::atomic::Ordering::Acquire) == WORKER_PARKED
+    }
+    fn is_building(&self) -> bool {
+        self.tag.load(std::sync::atomic::Ordering::Acquire) == WORKER_BUILDING
     }
     pub(super) fn wait_submitted(&self) -> Option<g31_linux::Fence> {
         let tag = self.tag.load(std::sync::atomic::Ordering::Acquire);
@@ -2729,6 +2733,14 @@ struct Outputs {
     depth: Option<u64>,
 }
 impl Outputs {
+    /// Every image that the pass writes, with those of further targets.
+    fn written(self, extra: &[u64]) -> SmallIds {
+        let mut ids = SmallIds::new();
+        ids.push(self.color);
+        self.depth.into_iter().for_each(|id| ids.push(id));
+        ids.extend_from_slice(extra);
+        ids
+    }
     fn independent(self, other: Self) -> bool {
         self.file == other.file
             && self.color != other.color
@@ -5372,6 +5384,8 @@ fn try_submit_offload(
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
+    let written = eff_outputs.written(&[]);
+    others::settle(Some(c.owner), sampled_ids, &written);
     let mut chained = None;
     let mut deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])> = None;
     let mut deferred_war_wait: Option<WaitSource> = None;
@@ -5609,6 +5623,7 @@ fn try_submit_offload(
     c.inputs.submitted(true);
     let (token, done) = gpu_draw::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
+    others::list(c, &worker_slot, sampled_ids, written);
     let has_deferred_war = deferred_war.is_some();
     let write_slot: WriteSlot = new_write_slot(write);
     let Ok(server_waits) = super::active_server_waits(c, device.id()) else {
@@ -5934,6 +5949,8 @@ fn try_submit_mrt_offload(
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
+    let written = eff_outputs.written(&extra_outputs);
+    others::settle(Some(c.owner), sampled_ids, &written);
     let mt_heavy = mt_app_heavy();
     let active_cap = if mt_heavy && !indexed::strict_audit() {
         32
@@ -6104,6 +6121,7 @@ fn try_submit_mrt_offload(
     c.inputs.submitted(true);
     let (token, done) = gpu_draw::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
+    others::list(c, &worker_slot, sampled_ids, written);
     let has_deferred_war = deferred_war.is_some();
     let write_slot: WriteSlot = new_write_slot(write);
     let Ok(server_waits) = super::active_server_waits(c, device.id()) else {

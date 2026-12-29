@@ -1342,6 +1342,7 @@ impl Objects {
 }
 pub type Group = Arc<Mutex<Objects>>;
 pub struct Binding {
+    pub(super) owner: super::vertex::handoff::others::Owner,
     pub(super) legacy: super::legacy::State,
     pub(super) compatibility: bool,
     pub(super) batch_encoder: Option<g31_linux::BatchEncoder>,
@@ -1732,6 +1733,7 @@ impl Drop for Recorded {
 impl Binding {
     pub fn new(client: Client, objects: Group) -> Self {
         Self {
+            owner: super::vertex::handoff::others::Owner::new(),
             legacy: Default::default(),
             compatibility: false,
             batch_encoder: None,

@@ -2067,7 +2067,7 @@ static void stopped(int seconds) { // the process stands still while it waits fo
 
 // Two contexts take turns on one thread. The first one samples what the GPU
 // is still drawing for the second one when that leaves.
-static void turns(int how) { // 0: one after the other, 1: with no context in between, 2: the second one is destroyed
+static void turns(int how) { // 0: one after the other, 1: with no context in between, 2: the second one is destroyed, 3: nobody looks before the end
     static const EGLint want[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
     static const float corners[] = {-1, -1, 3, -1, -1, 3};
     static struct target from, t;
@@ -2080,9 +2080,10 @@ static void turns(int how) { // 0: one after the other, 1: with no context in be
                           "#version 300 es\nprecision highp float;\nuniform vec4 color;\nout vec4 o;\n"
                           "void main() { float s = color.r; for (int i = 0; i < 64; i++) s = fract(s * 1.7 + 0.1);\n"
                           "  o = color + vec4(s > 2.0 ? 1.0 : 0.0); }\n");
+    clear(&t, D, -1);
     glFinish();
-    for (int n = 0; n < 40 && !failures; n++) {
-        const color c = {n / 40.f, 1 - n / 40.f, (n & 7) / 7.f, 1};
+    for (int n = 0; n < (how == 3 ? 64 : 40) && !failures; n++) {
+        const color c = {n / 64.f, 1 - n / 64.f, (n & 7) / 7.f, 1};
         if (!second) {
             second = eglCreateContext(d, EGL_NO_CONFIG_KHR, first, want);
             if (!second) fail("no shared context, EGL error 0x%x", eglGetError());
@@ -2100,6 +2101,12 @@ static void turns(int how) { // 0: one after the other, 1: with no context in be
             glUseProgram(busy);
         } else if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, second)) fail("eglMakeCurrent gives 0x%x", eglGetError());
         glUniform4fv(glGetUniformLocation(busy, "color"), 1, c);
+        if (how == 3) { // much to prepare, little to draw
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(0, 0, 4, 4);
+            for (int i = 0; i < 300; i++) glDrawArrays(GL_TRIANGLES, 0, 3);
+            glDisable(GL_SCISSOR_TEST);
+        }
         for (int i = 0; i < 30; i++) glDrawArrays(GL_TRIANGLES, 0, 3);
         GLsync drawn = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
         no_error("the second context");
@@ -2107,13 +2114,21 @@ static void turns(int how) { // 0: one after the other, 1: with no context in be
         if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, first)) fail("eglMakeCurrent gives 0x%x", eglGetError());
         if (how == 2) eglDestroyContext(d, second), second = EGL_NO_CONTEXT;
         glWaitSync(drawn, 0, GL_TIMEOUT_IGNORED);
-        clear(&t, D, -1);
         glBindTexture(GL_TEXTURE_2D, from.tex);
-        draw_rect(show, 0, 0, W, H, 0);
-        put(&t, 0, 0, W, H, c);
-        check(&t, "what the other context drew");
+        if (how == 3) {
+            int x = n % 8 * 8, y = n / 8 * 8;
+            glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+            draw_rect(show, x, y, x + 8, y + 8, 0);
+            put(&t, x, y, x + 8, y + 8, c);
+        } else {
+            clear(&t, D, -1);
+            draw_rect(show, 0, 0, W, H, 0);
+            put(&t, 0, 0, W, H, c);
+            check(&t, "what the other context drew");
+        }
         glDeleteSync(drawn);
     }
+    check(&t, "what the other context drew in all rounds");
 }
 
 struct sharing {
@@ -2173,8 +2188,14 @@ static void shared_texture(int finish) { // another context draws into the textu
         clear(&t, D, -1);
         glBindTexture(GL_TEXTURE_2D, from.tex);
         draw_rect(p, 0, 0, W, H, 0);
+        flat(palette[n % 4], 0, 0, 8, 8, 0);
         if (finish) glFinish();
         else glFlush();
+        if (n % 8 == 7) { // no pass may be missing
+            unsigned char got[4];
+            glReadPixels(4, 4, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+            if (abs(got[0] - (int)lroundf(palette[n % 4][0] * 255)) > 1) fail("the pass of frame %d is missing", n);
+        }
         no_error("sampling the shared texture");
     }
     s.stop = 1;
@@ -2296,6 +2317,7 @@ int main(int argc, char **argv) {
     add(turns, 0, "turns-direct");
     add(turns, 1, "turns-release");
     add(turns, 2, "turns-destroy");
+    add(turns, 3, "turns-many");
     add(shared_texture, 0, "hard-shared");
     add(shared_texture, 1, "hard-shared-finish");
     return run_checks(argc, argv, start, end);

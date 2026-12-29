@@ -3287,6 +3287,7 @@ unsafe fn surface(
             });
             let mut colors: super::framebuffer::Colors = Default::default();
             colors[0] = Some(target);
+            let device = &device.with_leased_samples();
             if let Some(Some(rc)) = current(|c| {
                 if c.inputs.copy_target.is_some()
                     && let Err(e) = flush_copy_target(c, false)
@@ -3351,6 +3352,7 @@ unsafe fn surface(
         });
     let mut colors: super::framebuffer::Colors = Default::default();
     colors[0] = Some(target);
+    let device = &device.with_leased_samples();
     flush_target_mode(device, &colors, depth.as_ref(), true, wait)
 }
 enum Flush {
@@ -4248,6 +4250,21 @@ fn try_submit_bound(
         .chain((!elide_zs).then_some(plane).flatten())
     {
         covered.push(p.buffer.mapping().reservation);
+    }
+    if handoff::others::listed() {
+        let reads: Vec<u64> = i
+            .pending
+            .iter()
+            .flat_map(|p| {
+                let state = &p.state;
+                let first = state.texture.iter();
+                first
+                    .chain(state.second_texture.as_deref())
+                    .chain(&state.extra_textures)
+            })
+            .filter_map(super::texture::Sample::gpu_reservation)
+            .collect();
+        handoff::others::settle(Some(c.owner), &reads, &covered);
     }
     for packet in &i.pending {
         if let Some(generation) = packet.occlusion.as_ref()

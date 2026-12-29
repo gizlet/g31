@@ -119,7 +119,7 @@ pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {
         if let Some(previous) = &data.binding.frames.device {
             return previous.id() == device.id();
         }
-        data.binding.frames.device = Some(device.clone());
+        data.binding.frames.device = Some(device.with_leased_samples());
         return true;
     }
     if *owner == Some(std::thread::current().id()) {
@@ -133,7 +133,7 @@ pub(super) unsafe extern "C" fn associate(ctx: Handle, device: Handle) -> bool {
         let ok = if let Some(previous) = &data.binding.frames.device {
             previous.id() == device.id()
         } else {
-            data.binding.frames.device = Some(device.clone());
+            data.binding.frames.device = Some(device.with_leased_samples());
             true
         };
         CURRENT_STATE.set(ptr);

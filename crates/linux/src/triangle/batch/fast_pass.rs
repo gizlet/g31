@@ -1660,11 +1660,8 @@ impl PreparedFastSubmit {
         }
         let deferred_guard = deferred_owned.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
-        let samples = SampleReads::acquire_except_extra(
-            &sampled_refs[..sampled_len],
-            owned_writes,
-            extra_owned,
-        )?;
+        let samples =
+            device.sample_reads(&sampled_refs[..sampled_len], owned_writes, extra_owned)?;
         let mut fs_waits_stack: [std::mem::MaybeUninit<&Fence>; 12] =
             [const { std::mem::MaybeUninit::uninit() }; 12];
         let fs_waits_heap: Vec<&Fence>;
@@ -1999,11 +1996,8 @@ impl Device {
         }
         let deferred_guard = deferred_owned.map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
         let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
-        let samples = SampleReads::acquire_except_extra(
-            &sampled_planes[..sampled_len],
-            owned_writes,
-            extra_owned,
-        )?;
+        let samples =
+            self.sample_reads(&sampled_planes[..sampled_len], owned_writes, extra_owned)?;
         let mut fs_waits_stack: [std::mem::MaybeUninit<&Fence>; 12] =
             [const { std::mem::MaybeUninit::uninit() }; 12];
         let fs_waits_heap: Vec<&Fence>;

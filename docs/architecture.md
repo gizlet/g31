@@ -530,10 +530,14 @@ Neither API can say why a draw is missing. The driver therefore writes
 with `g31:` and names the reason, usually with its place in the source. Each
 text appears once, and one process writes at most 64 of them.
 
-Contexts that share an image do not wait for each other when one draws it and
-the other samples it. The kernel orders the jobs on the buffer, and GL asks
-the application for a fence where the order matters. Two contexts that draw
-the same image take turns.
+Contexts that share an image do not wait for the GPU when one draws it and
+the other samples it, because the kernel runs jobs on one buffer in the order
+of their submission. A worker may still be preparing a pass, though. Such
+passes are [listed](../crates/core/src/gl/vertex/handoff/others.rs) with their
+images as soon as their context shares objects, and a pass of another context
+that uses the same image waits until they have been submitted. A program that
+switches between two contexts on one thread relies on this order. Two contexts
+that draw the same image take turns.
 
 ### Coverage and texture reuse
 

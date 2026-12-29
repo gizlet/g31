@@ -2311,7 +2311,7 @@ impl Device {
         drop_checksums(std::iter::once(dst.buffer).chain(depth.map(|d| d.buffer)));
         fragment.write(0, &frag[..frag_bytes])?;
 
-        let samples = SampleReads::acquire(&sampled_planes)?;
+        let samples = self.sample_reads(&sampled_planes, &[], &[])?;
         let mut vt_handles = [geometry.handle(), code.handle(), heap.handle()];
         vt_handles.sort_unstable();
         let mut vt_len = 1usize;

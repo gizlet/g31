@@ -4360,11 +4360,8 @@ impl Device {
                 .deferred_owned
                 .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
-            let samples = SampleReads::acquire_except_extra(
-                &plan.sampled_planes,
-                plan.owned_writes,
-                extra_owned,
-            )?;
+            let samples =
+                self.sample_reads(&plan.sampled_planes, plan.owned_writes, extra_owned)?;
             let fs_waits_vec: Vec<&Fence>;
             let fs_waits_slice: &[&Fence] = if deferred_waits.is_empty() {
                 plan.fs_waits
@@ -4603,7 +4600,7 @@ impl Device {
                     let dg = plan
                         .deferred_owned
                         .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                    SampleReads::acquire_except_extra(
+                    self.sample_reads(
                         &plan.sampled_planes,
                         plan.owned_writes,
                         dg.as_deref().map_or(&[][..], Vec::as_slice),
@@ -4741,7 +4738,7 @@ impl Device {
                 let dg = plan
                     .deferred_owned
                     .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                SampleReads::acquire_except_extra(
+                self.sample_reads(
                     &plan.sampled_planes,
                     plan.owned_writes,
                     dg.as_deref().map_or(&[][..], Vec::as_slice),
@@ -4919,7 +4916,7 @@ impl Device {
             let dg = plan
                 .deferred_owned
                 .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-            SampleReads::acquire_except_extra(
+            self.sample_reads(
                 &plan.sampled_planes,
                 plan.owned_writes,
                 dg.as_deref().map_or(&[][..], Vec::as_slice),

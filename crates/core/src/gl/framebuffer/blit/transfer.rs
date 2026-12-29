@@ -3,6 +3,7 @@
 //! the caller's draw image. A depth/stencil reduction chooses sample zero.
 use super::super::{RGBA4_FOURCC, copy_view, gl_for_fourcc};
 use super::{Device, INVALID_OPERATION, OUT_OF_MEMORY, Plane, Region, Result};
+use crate::gl::vertex::handoff::others;
 use g31_compiler::graphics::{self, Program};
 use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
@@ -462,6 +463,11 @@ pub(in crate::gl) fn store_cleared_depth(device: &Device, plane: &Plane) -> Resu
 }
 
 pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>) -> Result<()> {
+    for copy in color.iter().chain(&depth) {
+        let id = |plane: &Plane| plane.buffer.mapping().reservation;
+        let written: Vec<u64> = copy.targets.iter().map(id).collect();
+        others::settle(None, &[id(&copy.src)], &written);
+    }
     // The exclusive write lease ends before the shared read lease below.
     if let Some(copy) = &depth
         && !copy.aliases()
