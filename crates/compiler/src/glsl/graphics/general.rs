@@ -161,6 +161,18 @@ enum CallLValue {
     ArrayElem(usize, usize),
 }
 
+/// One name of a declaration outside of all functions.
+struct Interface<'a> {
+    decl: Decl<'a>,
+    class: Class,
+    array_len: usize,
+    is_in: bool,
+    is_out: bool,
+    is_inout: bool,
+    location: Option<u32>,
+    index: u8,
+}
+
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
     compile_tokens(stage, lex(source)?, 1024, false)
@@ -849,20 +861,24 @@ impl<'a> Reader<'a> {
         let Some((class, width, columns, struct_id)) = self.resolve_type(ty.text) else {
             return Err(error(line, "unsupported const type"));
         };
-        let name = self.language.identifier(&mut self.p)?;
-        self.p.expect("=")?;
-        let val = self.general_expr(0, 0)?;
-        let val = self.coerce_value(val, class, width, columns, struct_id, line)?;
-        self.p.expect(";")?;
-        self.define(
-            Decl {
-                interpolation: Interpolation::Implicit,
-                name,
-                width,
-                line,
-            },
-            val,
-        )
+        loop {
+            let name = self.language.identifier(&mut self.p)?;
+            self.p.expect("=")?;
+            let val = self.general_expr(0, 0)?;
+            let val = self.coerce_value(val, class, width, columns, struct_id, line)?;
+            self.define(
+                Decl {
+                    interpolation: Interpolation::Implicit,
+                    name,
+                    width,
+                    line,
+                },
+                val,
+            )?;
+            if !self.p.eat(",") {
+                return self.p.expect(";");
+            }
+        }
     }
 
     fn eat_precision(&mut self) -> bool {
@@ -905,17 +921,21 @@ impl<'a> Reader<'a> {
             if is_in || is_out {
                 return Err(error(line, "sampler must be uniform"));
             }
-            let name = self.language.identifier(&mut self.p)?;
-            self.p.expect(";")?;
-            if self.general_samplers.len() >= MAX_GENERAL_SAMPLERS {
-                return Err(error(line, "too many sampler uniforms"));
+            loop {
+                let name = self.language.identifier(&mut self.p)?;
+                if self.general_samplers.len() >= MAX_GENERAL_SAMPLERS {
+                    return Err(error(line, "too many sampler uniforms"));
+                }
+                if self.general_samplers.iter().any(|(n, _)| *n == name)
+                    || self.lookup(name).is_some()
+                {
+                    return Err(error(line, "duplicate sampler declaration"));
+                }
+                self.general_samplers.push((name, kind));
+                if !self.p.eat(",") {
+                    return self.p.expect(";");
+                }
             }
-            if self.general_samplers.iter().any(|(n, _)| *n == name) || self.lookup(name).is_some()
-            {
-                return Err(error(line, "duplicate sampler declaration"));
-            }
-            self.general_samplers.push((name, kind));
-            return Ok(());
         }
         let Some((class, width, _columns)) = parse_type_spec(ty.text) else {
             return Err(error(line, "unsupported declaration type"));
@@ -923,25 +943,60 @@ impl<'a> Reader<'a> {
         if !prec && !self.default_precision && class == Class::Float {
             return Err(error(line, "expected explicit floating-point precision"));
         }
-        let name = self.language.identifier(&mut self.p)?;
-        let array_len = if self.p.eat("[") {
-            let n = self.p.decimal()? as usize;
-            if n == 0 || n > 4096 {
-                return Err(error(line, "unsupported uniform array length"));
+        loop {
+            let name = self.language.identifier(&mut self.p)?;
+            let array_len = if self.p.eat("[") {
+                let n = self.p.decimal()? as usize;
+                if n == 0 || n > 4096 {
+                    return Err(error(line, "unsupported uniform array length"));
+                }
+                self.p.expect("]")?;
+                n
+            } else {
+                1
+            };
+            let item = Interface {
+                decl: Decl {
+                    interpolation,
+                    name,
+                    width,
+                    line,
+                },
+                class,
+                array_len,
+                is_in,
+                is_out,
+                is_inout,
+                location,
+                index,
+            };
+            self.general_interface(item, vertex)?;
+            if !self.p.eat(",") {
+                return self.p.expect(";");
             }
-            self.p.expect("]")?;
-            n
-        } else {
-            1
-        };
-        self.p.expect(";")?;
+            if location.is_some() {
+                return Err(error(line, "one location for several names"));
+            }
+        }
+    }
 
-        let decl = Decl {
+    fn general_interface(&mut self, item: Interface<'a>, vertex: bool) -> Result<()> {
+        let Interface {
+            decl,
+            class,
+            array_len,
+            is_in,
+            is_out,
+            is_inout,
+            location,
+            index,
+        } = item;
+        let Decl {
             interpolation,
             name,
             width,
             line,
-        };
+        } = decl;
         if !is_in && !is_out {
             if self.general_uniforms.iter().any(|u| u.name == name)
                 || self.general_samplers.iter().any(|(n, _)| *n == name)

@@ -491,6 +491,40 @@ fn outputs_may_have_fewer_components_or_be_missing() {
 }
 
 #[test]
+fn one_declaration_can_have_several_names() {
+    let source = "#version 300 es
+        precision highp float;
+        in vec2 uv, other;
+        uniform float k, list[2], last;
+        uniform sampler2D tex, second;
+        const float A = 2.0, B = A * 4.0;
+        out vec4 color;
+        void main() {
+            float t = texelFetch(second, ivec2(0), 0).r + texelFetch(tex, ivec2(0), 0).r;
+            color = vec4(uv.x + other.y, k + last + t, list[1], A + B);
+        }";
+    let mut env = env(0.5, 0);
+    let floats = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect();
+    env.named.insert("other", floats(&[3.0, 4.0]));
+    env.named.insert("list", floats(&[8.0, 9.0]));
+    env.named.insert("last", floats(&[20.0]));
+    let found = outputs(Stage::Fragment, source, &[env]);
+    assert_eq!(found, [Some(vec![4.25, 20.5, 9.0, 10.0])]);
+    for wrong in [
+        "uniform sampler2D a, a; void main() {}",
+        "uniform float a, b,; void main() {}",
+        "layout(location = 0) out vec4 a, b; void main() {}",
+        "const float A = 1.0, B; void main() {}",
+    ] {
+        let source = format!("#version 300 es\nprecision highp float; {wrong}");
+        assert!(
+            compile_general_shader(Stage::Fragment, &source).is_err(),
+            "{wrong}"
+        );
+    }
+}
+
+#[test]
 fn a_vertex_shader_needs_no_attributes() {
     let empty = "#version 300 es\nvoid main() {}";
     let source = "#version 300 es
