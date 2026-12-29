@@ -1,5 +1,5 @@
 //! Optional cache for bounded compilation inputs. All names below the
-//! caller-owned XDG directory are generated here. Relative operations stay
+//! user's own XDG directory are generated here. Relative operations stay
 //! anchored to open directory handles, including replacement and eviction.
 use super::blob::MAX;
 #[cfg(test)]
@@ -97,17 +97,16 @@ fn child(dir: &File, name: &CStr) -> io::Result<File> {
     Ok(sub)
 }
 
+/// Open the folder of the user. The folders above it belong to the system. An
+/// app may be allowed to search them only, and a link may be among them, both
+/// of which is so on Gizlet OS.
 fn cache_root(path: &Path) -> io::Result<File> {
-    let mut parts = path.components();
-    require(parts.next() == Some(Component::RootDir) && parts.clone().next().is_some())?;
-    let mut dir = open_at(libc::AT_FDCWD, c"/", DIR)?;
-    for part in parts {
-        let Component::Normal(part) = part else {
-            return Err(ErrorKind::InvalidInput.into());
-        };
-        let name = CString::new(part.as_bytes())?;
-        dir = open_at(dir.as_raw_fd(), &name, DIR)?;
-    }
+    let parts = path.components();
+    let plain = |p| matches!(p, Component::RootDir | Component::Normal(_));
+    require(path.is_absolute() && path.file_name().is_some() && parts.clone().all(plain))?;
+    // Without a slash at the end, a link in the last place is not followed.
+    let name = CString::new(parts.as_path().as_os_str().as_bytes())?;
+    let dir = open_at(libc::AT_FDCWD, &name, DIR)?;
     let meta = dir.metadata()?;
     require(meta.uid() == uid() && meta.mode() & 0o022 == 0)?;
     Ok(dir)

@@ -679,6 +679,9 @@ can prewarm its internal cache for pipelines created without a Vulkan
 cache handle. The [file layer](../crates/vulkan/src/device/cache/disk.rs)
 separates applications using executable path, user and group, Vulkan
 application and engine metadata, and available Flatpak or Steam IDs.
+The folder has to belong to the user and be closed to others. The way to it
+may lead through links and through folders that the user cannot list, as on
+Gizlet OS.
 It keeps four generations per application under `g31-vulkan`. Shutdown
 writes a temporary file, synchronizes it and atomically replaces the old
 generation. Missing directories, read-only storage, write contention
