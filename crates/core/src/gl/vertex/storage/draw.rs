@@ -207,7 +207,7 @@ pub(in crate::gl::vertex) fn draw_inputs(
     let result = upload::freeze(c, offset, width);
     if matches!(result, Err(CONTEXT_LOST)) {
         c.inputs.storage.failed.store(true, Ordering::Release);
-        c.inputs.submission_failed = true;
+        super::super::lose(c);
     }
     result
 }

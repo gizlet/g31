@@ -421,13 +421,14 @@ impl Flight {
     }
 }
 
+#[track_caller]
 fn fail(c: &mut Binding) -> i32 {
     if let Some(old) = c.inputs.flight.take() {
         for q in old.generations {
             q.mark_failed();
         }
     }
-    c.inputs.submission_failed = true;
+    lose(c);
     -1
 }
 

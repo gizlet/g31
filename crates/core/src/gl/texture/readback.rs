@@ -70,7 +70,7 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
     };
     let _pin = plane
         .as_ref()
-        .map(|p| p.buffer.image_read())
+        .map(|p| p.buffer.image_read_waiting())
         .transpose()
         .map_err(|_| INVALID_OPERATION)?;
     let dev = super::super::framebuffer::pooled_device(c);

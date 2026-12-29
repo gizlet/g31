@@ -8,12 +8,7 @@ use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
     RasterState, SampledImage, Sampler, Triangle,
 };
-use std::{
-    fmt::Write,
-    io,
-    sync::OnceLock,
-    time::{Duration, Instant},
-};
+use std::{fmt::Write, io, sync::OnceLock, time::Duration};
 
 pub(super) const LOST: u32 = 0x507;
 const NEAREST: Sampler = Sampler::NEAREST;
@@ -447,18 +442,7 @@ pub(in crate::gl) fn store_cleared_depth(device: &Device, plane: &Plane) -> Resu
         return Ok(());
     }
     // This context has no pass on the plane, but another one may have.
-    let start = Instant::now();
-    let lease = loop {
-        match plane.buffer.begin_image_write(None) {
-            Err(e)
-                if e.kind() == io::ErrorKind::WouldBlock
-                    && start.elapsed() < Duration::from_secs(5) =>
-            {
-                std::thread::sleep(Duration::from_micros(100));
-            }
-            other => break other.map_err(error)?,
-        }
-    };
+    let lease = plane.buffer.image_write_waiting().map_err(error)?;
     materialize_uniform_depth(device, plane)?;
     lease.complete();
     Ok(())
@@ -477,12 +461,12 @@ pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>)
         if let Some(copy) = group
             && !copy.aliases()
         {
-            *read = Some(copy.src.buffer.image_read().map_err(error)?);
+            *read = Some(copy.src.buffer.image_read_shared().map_err(error)?);
         }
     }
     // Reserve every destination before submitting even a private snapshot.
     // acquire_writes rolls back its accepted prefix on a busy alias.
-    let writes = super::acquire_writes(
+    let writes = super::acquire_writes_waiting(
         groups
             .iter()
             .flatten()

@@ -234,13 +234,6 @@ impl Running {
         Self::pair()
     }
 
-    fn result(value: Option<bool>) -> io::Result<bool> {
-        match value {
-            Some(false) => Err(io::Error::other("graphics pass failed")),
-            other => Ok(other.is_some()),
-        }
-    }
-
     pub(super) fn poll(&self) -> io::Result<bool> {
         match self.0.state.load(Ordering::Acquire) {
             0 => Ok(false),
@@ -265,25 +258,17 @@ impl Running {
                 Err(io::Error::other("graphics pass failed"))
             };
         }
-        let guard = self
-            .0
-            .done
-            .lock()
-            .map_err(|_| io::Error::other("interrupted graphics completion"))?;
-        let (value, _) = self
-            .0
-            .wake
-            .wait_timeout_while(guard, timeout, |v| {
-                v.is_none() && self.0.state.load(Ordering::Acquire) == 0
-            })
-            .map_err(|_| io::Error::other("interrupted graphics wait"))?;
+        let mut left = g31_linux::Countdown::new(timeout);
+        let mut done = self.0.done.lock().unwrap_or_else(|e| e.into_inner());
+        // `complete` sets the state before it wakes anyone.
+        while self.0.state.load(Ordering::Acquire) == 0 {
+            match left.step(|time| self.0.wake.wait_timeout(done, time)) {
+                Some(next) => done = next.unwrap_or_else(|e| e.into_inner()).0,
+                None => break,
+            }
+        }
         self.0.waiters.fetch_sub(1, Ordering::Release);
-        let final_state = self.0.state.load(Ordering::Acquire);
-        if final_state == 1 {
-            Ok(())
-        } else if final_state == 2 {
-            Err(io::Error::other("graphics pass failed"))
-        } else if Self::result(*value)? {
+        if self.poll()? {
             Ok(())
         } else {
             Err(io::ErrorKind::TimedOut.into())

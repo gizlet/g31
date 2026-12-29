@@ -62,7 +62,7 @@ fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
         }
         let result = f(c);
         if matches!(result, Err(0x0507)) {
-            c.inputs.submission_failed = true;
+            lose(c);
         }
         result
     })
@@ -3077,11 +3077,43 @@ impl Inputs {
         self.has_occlusion
     }
 
+    #[track_caller]
+    fn lose(&mut self) {
+        give_up(&mut self.submission_failed);
+    }
+
+    /// Go on without the recorded pass, which cannot be submitted. Its images
+    /// keep what they show. Without a device nothing can go on.
+    #[track_caller]
+    fn leave_out(
+        &mut self,
+        device: &g31_linux::Device,
+        error: &std::io::Error,
+        write: Vec<g31_linux::ImageWrite>,
+        chained: Option<ChainedWrite>,
+    ) -> Flush {
+        let settled = chained.is_none_or(|earlier| earlier.finish_sync().is_ok());
+        if device.is_lost() || !settled {
+            g31_linux::report(format_args!("a pass failed: {error}"));
+            self.submitted(false);
+            return Flush::Rejected(-1);
+        }
+        g31_linux::report(format_args!("a pass is left out: {error}"));
+        for lease in write {
+            lease.complete();
+        }
+        self.gpu_draw = None;
+        self.submitted(true);
+        Flush::Rejected(0)
+    }
+
+    #[track_caller]
     fn submitted(&mut self, success: bool) {
         if !success {
             for q in self.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
                 q.mark_failed();
             }
+            self.lose();
         }
         self.discard_packets();
         self.clear = None;
@@ -3091,7 +3123,6 @@ impl Inputs {
         self.load_dirty = false;
         self.reset_zs = false;
         self.discard_zs = false;
-        self.submission_failed |= !success;
     }
 }
 /// Inactive images can be sampled or busy in another context. Do not
@@ -3124,8 +3155,23 @@ pub(super) fn has_work(c: &Binding) -> bool {
 pub(super) fn has_flight_or_server_waits(c: &Binding) -> bool {
     c.inputs.flight.is_some() || !c.inputs.server_waits.is_empty()
 }
+/// Give up a context through its `submission_failed`: nothing that it draws
+/// from now on is shown. OpenGL cannot say why, so name the place that
+/// decided it.
+#[track_caller]
+fn give_up(failed: &mut bool) {
+    if !std::mem::replace(failed, true) {
+        let at = std::panic::Location::caller();
+        g31_linux::report(format_args!(
+            "OpenGL context lost at {}:{}",
+            at.file(),
+            at.line()
+        ));
+    }
+}
+#[track_caller]
 pub(super) fn lose(c: &mut Binding) {
-    c.inputs.submission_failed = true;
+    c.inputs.lose();
 }
 pub(super) fn lost(c: &Binding) -> bool {
     c.inputs.submission_failed
@@ -3411,7 +3457,7 @@ pub(super) fn flush_target_mode(
     // The public API releases the binding lock before the terminal wait.
     job.wait(|| {
         current(|c| {
-            c.inputs.submission_failed = true;
+            lose(c);
             Ok(())
         })
     })
@@ -3437,7 +3483,7 @@ pub(super) fn flush_bound(
         return g31_abi::INVALID_LAYOUT;
     }
     match submit_bound(c, device, colors, depth, flip_y, false) {
-        Ok(job) => job.wait(|| c.inputs.submission_failed = true),
+        Ok(job) => job.wait(|| lose(c)),
         Err(OUT_OF_MEMORY) => g31_abi::NO_MEMORY,
         Err(_) => g31_abi::INVALID_LAYOUT,
     }
@@ -3984,6 +4030,62 @@ fn submit_bound_with(
     deferred: bool,
     chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
+    let attempt = |c: &mut Binding, chained: &mut Option<ChainedWrite>| {
+        try_submit_bound(
+            c,
+            device,
+            colors,
+            depth,
+            leave_out_zs,
+            flip_y,
+            deferred,
+            chained,
+        )
+    };
+    // The caller waits for the passes of this context and tries again, unless
+    // there are none.
+    let alone = c.inputs.detached.is_empty();
+    let refusal = |result: &Result<Flush>| match *result {
+        Ok(Flush::Rejected(g31_abi::BUSY)) => {
+            alone.then(|| std::io::Error::other("another context uses one of its images"))
+        }
+        Err(0x507) | Ok(Flush::Rejected(0 | -1)) => None,
+        Err(code) => Some(handoff::refused(code)),
+        Ok(Flush::Rejected(g31_abi::NO_MEMORY)) => Some(handoff::refused(OUT_OF_MEMORY)),
+        Ok(Flush::Rejected(_)) => Some(handoff::refused(INVALID_OPERATION)),
+        Ok(_) => None,
+    };
+    let mut result = attempt(c, chained);
+    // Storage that finished passes keep for later ones can be in the way.
+    if refusal(&result).is_some_and(|e| g31_linux::out_of_memory(&e))
+        && c.batch_pool
+            .as_ref()
+            .is_some_and(g31_linux::BatchPool::purge)
+    {
+        result = attempt(c, chained);
+    }
+    match refusal(&result) {
+        // The commands are still recorded. They would fail in the same way
+        // the next time, and with them everything that follows.
+        Some(error) if !deferred => {
+            Ok(c.inputs
+                .leave_out(device, &error, Vec::new(), chained.take()))
+        }
+        _ => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_submit_bound(
+    c: &mut Binding,
+    device: &g31_linux::Device,
+    colors: &super::framebuffer::Colors,
+    depth: Option<&super::framebuffer::Plane>,
+    leave_out_zs: Option<bool>,
+    flip_y: bool,
+    deferred: bool,
+    chained: &mut Option<ChainedWrite>,
+) -> Result<Flush> {
     use g31_linux::{ColorLoad, MrtColor};
     try_promote_leading_clear(c, colors, flip_y, depth);
     try_promote_fullscreen_clear(c, colors);
@@ -4123,12 +4225,20 @@ fn submit_bound_with(
     };
     let dirties_stencil = i.dirties_stencil();
     let mut last_host: Option<(&super::texture::Sample, usize)> = None;
+    // Without a pass of this context in flight, what is in the way belongs to
+    // another one.
+    let alone = !deferred && i.detached.is_empty();
+    let others = if alone {
+        super::texture::Others::Join
+    } else {
+        super::texture::Others::Report
+    };
     for packet in &i.pending {
         if let Some(generation) = packet.occlusion.as_ref()
             && let Err(code) = generation.report(device)
         {
             if code == 0x507 {
-                i.submission_failed = true;
+                i.lose();
                 return Ok(Flush::Rejected(-1));
             }
             return Err(code);
@@ -4154,12 +4264,13 @@ fn submit_bound_with(
             .texture
             .as_ref()
             .map(|s| {
-                s.prepare_draw_all_skip(
+                s.prepare_draw_all(
                     device,
                     packet.state.second_texture.as_deref(),
                     &packet.state.extra_textures,
                     owned_writes,
                     skip_ids,
+                    others,
                 )
             })
             .transpose()
@@ -4175,10 +4286,7 @@ fn submit_bound_with(
                 }
                 images.push(t);
             }
-            Err(e)
-                if (deferred || !i.detached.is_empty())
-                    && e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // A sampled shared image may still have a writer. No
                 // command has escaped and the exact packet can retry.
                 return Ok(Flush::Rejected(g31_abi::BUSY));
@@ -4194,11 +4302,23 @@ fn submit_bound_with(
             }
         }
     }
+    let acquire = || {
+        let buffers = colors
+            .iter()
+            .flatten()
+            .map(|p| &p.buffer)
+            .chain((!elide_zs).then_some(plane).flatten().map(|z| &z.buffer));
+        if alone {
+            super::framebuffer::acquire_writes_waiting(buffers)
+        } else {
+            super::framebuffer::acquire_writes(buffers)
+        }
+    };
     let permit = if deferred {
         match device.reserve_stream() {
             Ok(value) => Some(if multi { value } else { value.single_target() }),
             Err(_) if device.is_lost() => {
-                i.submission_failed = true;
+                i.lose();
                 return Ok(Flush::Rejected(-1));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -4217,7 +4337,7 @@ fn submit_bound_with(
     let expanded = match prepared {
         Ok(sources) => sources,
         Err(0x507) => {
-            i.submission_failed = true;
+            i.lose();
             return Ok(Flush::Rejected(-1));
         }
         Err(e) => return Err(e),
@@ -4276,12 +4396,7 @@ fn submit_bound_with(
             let write = if chained.is_some() {
                 Vec::new()
             } else {
-                let buffers = colors
-                    .iter()
-                    .flatten()
-                    .map(|p| &p.buffer)
-                    .chain((!elide_zs).then_some(plane).flatten().map(|z| &z.buffer));
-                match super::framebuffer::acquire_writes(buffers) {
+                match acquire() {
                     Ok(write) => write,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         return Ok(Flush::Rejected(g31_abi::BUSY));
@@ -4336,10 +4451,9 @@ fn submit_bound_with(
                         lease.complete();
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     drop(expanded);
-                    i.submitted(false);
-                    return Ok(Flush::Rejected(-1));
+                    return Ok(i.leave_out(device, &e, write, chained.take()));
                 }
             }
         }
@@ -4468,18 +4582,13 @@ fn submit_bound_with(
         && let Some(prev) = chained.take()
         && prev.finish_sync().is_err()
     {
-        i.submission_failed = true;
+        i.lose();
         return Err(0x507);
     }
     let write = if same_target_chain {
         Vec::new()
     } else {
-        let buffers = colors
-            .iter()
-            .flatten()
-            .map(|p| &p.buffer)
-            .chain((!elide_zs).then_some(plane).flatten().map(|z| &z.buffer));
-        match super::framebuffer::acquire_writes(buffers) {
+        match acquire() {
             Ok(write) => write,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 return Ok(Flush::Rejected(g31_abi::BUSY));
@@ -4814,28 +4923,25 @@ fn submit_bound_with(
     drop(expanded);
     // A submitted or uncertain batch must never be replayed. Earlier
     // allocation/validation errors leave the recorded commands intact.
-    if !cfg!(any(test, debug_assertions))
-        && flip_y
-        && !deferred
-        && submitted.is_ok()
-        && !i.pending.is_empty()
-    {
+    let fence = match submitted {
+        Ok(fence) => fence,
+        Err(e) => return Ok(i.leave_out(device, &e, write, chained.take())),
+    };
+    if !cfg!(any(test, debug_assertions)) && flip_y && !deferred && !i.pending.is_empty() {
         let old = std::mem::take(&mut i.pending);
         handoff::offload_drop(old);
     }
-    i.submitted(submitted.is_ok());
-    if submitted.is_ok() && !flip_y {
+    i.submitted(true);
+    if !flip_y {
         c.inputs.record_fbo_output(dst.buffer.mapping().reservation);
         if let Some(d) = depth {
             c.inputs.record_fbo_output(d.buffer.mapping().reservation);
         }
     }
-    if submitted.is_ok()
-        && let Some(z) = plane
-    {
+    if let Some(z) = plane {
         z.initialized.publish(depth_publish, dirties_stencil);
     }
-    if submitted.is_ok() && flip_y {
+    if flip_y {
         if elide_reset_zs {
             c.frames.default_zs_clear = Some((clear_depth, clear_stencil));
         } else if ds.is_some() {
@@ -4844,20 +4950,15 @@ fn submit_bound_with(
     }
     let mut write = write;
     let mut held = Vec::new();
-    if submitted.is_ok()
-        && let Some(mut ch) = chained.take()
-    {
+    if let Some(mut ch) = chained.take() {
         write.extend(ch.take_target_leases());
         held.extend(ch.take_read_leases());
     }
-    Ok(match submitted {
-        Ok(fence) => Flush::Active {
-            fence,
-            write,
-            held,
-            _reads: images,
-        },
-        Err(_) => Flush::Rejected(-1),
+    Ok(Flush::Active {
+        fence,
+        write,
+        held,
+        _reads: images,
     })
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {

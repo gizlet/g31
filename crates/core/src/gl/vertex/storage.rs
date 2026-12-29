@@ -357,11 +357,13 @@ pub(super) fn progress_storage_only(c: &mut Binding, all: bool) -> Result<()> {
         || c.inputs.storage.poll(all).is_err()
         || all && c.inputs.queries.finish_timers().is_err()
     {
-        c.inputs.submission_failed = true;
+        super::lose(c);
         return Err(CONTEXT_LOST);
     }
-    c.inputs.storage.images.poll(all).inspect_err(|err| {
-        c.inputs.submission_failed |= *err == CONTEXT_LOST;
+    c.inputs.storage.images.poll(all).inspect_err(|&err| {
+        if err == CONTEXT_LOST {
+            super::give_up(&mut c.inputs.submission_failed);
+        }
     })
 }
 
@@ -749,7 +751,7 @@ pub(in crate::gl) fn dispatch(
         .iter()
         .any(|w| w.failed.load(Ordering::Acquire))
     {
-        c.inputs.submission_failed = true;
+        super::give_up(&mut c.inputs.submission_failed);
         return Err(CONTEXT_LOST);
     }
     let capacity = bytes.data.len();
@@ -783,7 +785,9 @@ pub(in crate::gl) fn dispatch(
     };
     let output = device.allocate(len as u32, MemoryKind::Data).map_err(|e| {
         let code = classify(device, e);
-        c.inputs.submission_failed |= code == CONTEXT_LOST;
+        if code == CONTEXT_LOST {
+            super::give_up(&mut c.inputs.submission_failed);
+        }
         code
     })?;
     // Each dispatch owns a new destination. No GEM buffer with an
@@ -804,7 +808,9 @@ pub(in crate::gl) fn dispatch(
     };
     let fence = result.map_err(|e| {
         let code = classify(device, e);
-        c.inputs.submission_failed |= code == CONTEXT_LOST;
+        if code == CONTEXT_LOST {
+            super::give_up(&mut c.inputs.submission_failed);
+        }
         code
     })?;
     let write = Arc::new(Write {

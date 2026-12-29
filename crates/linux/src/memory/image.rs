@@ -2,6 +2,7 @@
 //! render files in this process. This is separate from kernel fences and
 //! acquire/release. Readers never block on a GL writer while holding locks.
 use super::{Buffer, Device, MemoryKind, StorageLayout};
+use crate::Countdown;
 use std::{
     collections::HashMap,
     fs::File,
@@ -14,6 +15,7 @@ use std::{
         Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak,
         atomic::{AtomicU64, AtomicUsize, Ordering},
     },
+    time::Duration,
 };
 
 // A writer sets this flag. While it is set, the low bits count GPU readers
@@ -21,6 +23,21 @@ use std::{
 // when the writer completes, and a later writer still waits for them.
 const WRITING: usize = 1 << (usize::BITS - 2);
 const FAILED: usize = usize::MAX;
+
+/// How long to wait for a pass of another context. The kernel ends a job
+/// after half a second.
+const OTHERS: Duration = Duration::from_secs(1);
+const POLL: Duration = Duration::from_micros(100);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Mode {
+    Read,
+    /// Next to a writer.
+    SharedRead,
+    Write,
+    /// Next to readers.
+    SharedWrite,
+}
 
 type Key = (u64, u64);
 type Aliases = HashMap<Key, Weak<Access>>;
@@ -147,16 +164,14 @@ impl Access {
         Ok(())
     }
 
-    fn acquire(self: &Arc<Self>, write: bool) -> io::Result<()> {
+    fn acquire(self: &Arc<Self>, mode: Mode) -> io::Result<()> {
         self.state
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                if write {
-                    (n == 0).then_some(WRITING)
-                } else if n < WRITING - 1 {
-                    Some(n + 1)
-                } else {
-                    None
-                }
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| match mode {
+                Mode::Read if n < WRITING - 1 => Some(n + 1),
+                Mode::SharedRead if n != FAILED && n & !WRITING < WRITING - 1 => Some(n + 1),
+                Mode::Write if n == 0 => Some(WRITING),
+                Mode::SharedWrite if n & WRITING == 0 => Some(n | WRITING),
+                _ => None,
             })
             .map(|_| ())
             .map_err(|n| {
@@ -168,7 +183,7 @@ impl Access {
             })
     }
     fn read(self: &Arc<Self>) -> io::Result<ImageRead> {
-        self.acquire(false)?;
+        self.acquire(Mode::Read)?;
         Ok(ImageRead(self.clone()))
     }
 
@@ -218,7 +233,7 @@ impl Access {
     }
 
     pub(super) fn host_write(self: &Arc<Self>) -> io::Result<ImageWrite> {
-        self.acquire(true)?;
+        self.acquire(Mode::Write)?;
         self.invalidate_crc();
         // The old contents are still valid if range checks, WAIT_BO,
         // mapping or the initial cache acquisition fail before copying.
@@ -229,9 +244,9 @@ impl Access {
         })
     }
     fn write(self: &Arc<Self>, depth: Option<&Arc<Self>>) -> io::Result<ImageWrite> {
-        self.acquire(true)?;
+        self.acquire(Mode::Write)?;
         if let Some(other) = depth
-            && let Err(e) = other.acquire(true)
+            && let Err(e) = other.acquire(Mode::Write)
         {
             self.state.store(0, Ordering::Release);
             return Err(e);
@@ -244,6 +259,31 @@ impl Access {
             depth: depth.cloned(),
             completed: false,
         })
+    }
+
+    fn write_shared(self: &Arc<Self>) -> io::Result<ImageWrite> {
+        self.acquire(Mode::SharedWrite)?;
+        self.lease_crc();
+        Ok(ImageWrite {
+            color: self.clone(),
+            depth: None,
+            completed: false,
+        })
+    }
+}
+
+/// Try `attempt` again while another context is in the way.
+fn wait_for_others<T>(mut attempt: impl FnMut() -> io::Result<T>) -> io::Result<T> {
+    let mut left = Countdown::new(OTHERS);
+    loop {
+        match attempt() {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && left
+                        .step(|time| std::thread::sleep(time.min(POLL)))
+                        .is_some() => {}
+            result => return result,
+        }
     }
 }
 
@@ -349,6 +389,37 @@ impl Buffer {
 
     pub fn image_read(&self) -> io::Result<ImageRead> {
         self.0.image.read()
+    }
+
+    /// Let a GPU job read this image next to a pass that writes it.
+    ///
+    /// Only for a context that has no pass of its own on the image. Without a
+    /// fence between two contexts OpenGL leaves open which picture the job
+    /// sees, and with one the kernel has the jobs in the right order.
+    pub fn image_read_shared(&self) -> io::Result<ImageRead> {
+        self.0.image.acquire(Mode::SharedRead)?;
+        Ok(ImageRead(self.0.image.clone()))
+    }
+
+    /// Let the CPU read this image, for a context that has no pass of its own
+    /// on it. A pass of another context gets the time to end.
+    pub fn image_read_waiting(&self) -> io::Result<ImageRead> {
+        match wait_for_others(|| self.image_read()) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => self.image_read_shared(),
+            result => result,
+        }
+    }
+
+    /// Let a GPU job write this image next to jobs of other contexts that read
+    /// it. Only for a context that has no pass of its own on the image.
+    pub fn image_write_shared(&self) -> io::Result<ImageWrite> {
+        self.0.image.write_shared()
+    }
+
+    /// The same, and give a pass of another context that writes the image the
+    /// time to end.
+    pub fn image_write_waiting(&self) -> io::Result<ImageWrite> {
+        wait_for_others(|| self.image_write_shared())
     }
     /// A read lease for a GPU job that has `writer` among its in_syncs.
     /// Without a live tagged writer this is exactly `image_read`.
@@ -645,6 +716,42 @@ mod tests {
         drop(r1);
         assert!(a.private_idle());
         a.write(None).unwrap().complete();
+    }
+
+    #[test]
+    fn contexts_that_share_an_image_do_not_block_each_other() {
+        let image = Buffer::retirement_fixture_at(&fixture(), 1);
+        let state = || image.0.image.state.load(Ordering::SeqCst);
+        // A reader joins a writer and outlives it.
+        let write = image.begin_image_write(None).unwrap();
+        assert!(image.image_read().is_err());
+        let read = image.image_read_shared().unwrap();
+        write.complete();
+        assert_eq!(state(), 1);
+        // A writer joins a reader. The next writer waits for the first one,
+        // but not for the reader.
+        assert!(image.begin_image_write(None).is_err());
+        let write = image.image_write_waiting().unwrap();
+        assert!(image.image_write_shared().is_err());
+        std::thread::scope(|scope| {
+            let next = scope.spawn(|| image.image_write_waiting());
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!next.is_finished());
+            write.complete();
+            next.join().unwrap().unwrap().complete();
+        });
+        drop(read);
+        assert_eq!(state(), 0);
+        // The CPU does not wait for ever.
+        let write = image.begin_image_write(None).unwrap();
+        let read = image.image_read_waiting().unwrap();
+        // Nobody joins a failed image.
+        drop(write);
+        drop(read);
+        for result in [image.image_read_shared(), image.image_read_waiting()] {
+            assert_ne!(result.err().unwrap().kind(), io::ErrorKind::WouldBlock);
+        }
+        assert!(image.image_write_waiting().is_err());
     }
 
     #[test]

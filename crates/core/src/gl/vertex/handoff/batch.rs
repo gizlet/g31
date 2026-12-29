@@ -1102,6 +1102,9 @@ pub(super) fn append(
                     device,
                     packet.state.second_texture.as_deref(),
                     &packet.state.extra_textures,
+                    &[],
+                    &[],
+                    Others::Report,
                 )
             })
             .transpose();

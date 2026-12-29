@@ -68,7 +68,10 @@ impl LoadPlan {
         {
             return Err(INVALID_OPERATION);
         }
-        let read = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
+        let read = plane
+            .buffer
+            .image_read_shared()
+            .map_err(|_| INVALID_OPERATION)?;
         if device.is_lost() {
             return Err(0x507);
         }

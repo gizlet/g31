@@ -390,6 +390,16 @@ struct Mips {
     levels: Vec<Arc<Level>>,
     gpu: Mutex<Cache>,
 }
+/// What to do about a sampled image that a pass still writes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Others {
+    /// Report it. The pass may belong to this context, which has to wait.
+    Report,
+    /// Read next to it. All passes of this context are accounted for, so it
+    /// belongs to another one.
+    Join,
+}
+
 /// Hold a shared source through submission and the terminal fragment wait.
 /// A descriptor cache entry itself must not keep a permanent read lease.
 pub(super) struct Prepared {
@@ -584,11 +594,12 @@ impl Sample {
         (ptr.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 55) & 511
     }
 
-    pub(super) fn prepare_except_skip(
+    fn prepare_one(
         &self,
         device: &Device,
         owned_writes: &[g31_linux::ImageWrite],
         skip_ids: &[u64],
+        others: Others,
     ) -> std::io::Result<Prepared> {
         // The same level can be recorded before another context fails
         // to finish writing it. Recheck even on a descriptor cache hit.
@@ -602,7 +613,10 @@ impl Sample {
                 !owned_writes.iter().any(|w| w.owns(b))
                     && !skip_ids.contains(&b.mapping().reservation)
             })
-            .map(|b| b.image_read())
+            .map(|b| match others {
+                Others::Report => b.image_read(),
+                Others::Join => b.image_read_shared(),
+            })
             .transpose()?;
         let view = self.descriptor(device)?;
         Ok(Prepared {
@@ -617,39 +631,18 @@ impl Sample {
         device: &Device,
         second: Option<&Self>,
         extras: &[Self],
-    ) -> std::io::Result<Prepared> {
-        self.prepare_draw_all_except(device, second, extras, &[])
-    }
-
-    pub(super) fn prepare_draw_all_except(
-        &self,
-        device: &Device,
-        second: Option<&Self>,
-        extras: &[Self],
-        owned_writes: &[g31_linux::ImageWrite],
-    ) -> std::io::Result<Prepared> {
-        self.prepare_draw_all_skip(device, second, extras, owned_writes, &[])
-    }
-
-    pub(super) fn prepare_draw_all_skip(
-        &self,
-        device: &Device,
-        second: Option<&Self>,
-        extras: &[Self],
         owned_writes: &[g31_linux::ImageWrite],
         skip_ids: &[u64],
+        others: Others,
     ) -> std::io::Result<Prepared> {
-        let mut first = self.prepare_except_skip(device, owned_writes, skip_ids)?;
+        let mut first = self.prepare_one(device, owned_writes, skip_ids, others)?;
         if second.is_none() && extras.is_empty() {
             return Ok(first);
         }
         let mut preps: Vec<Prepared> =
             Vec::with_capacity(1 + usize::from(second.is_some()) + extras.len());
-        if let Some(s) = second {
-            preps.push(s.prepare_except_skip(device, owned_writes, skip_ids)?);
-        }
-        for e in extras {
-            preps.push(e.prepare_except_skip(device, owned_writes, skip_ids)?);
+        for s in second.into_iter().chain(extras) {
+            preps.push(s.prepare_one(device, owned_writes, skip_ids, others)?);
         }
         if preps.len() == 1 {
             first.image = device.sample_pair(&first.image, &preps[0].image)?;
@@ -1212,7 +1205,10 @@ impl Texture {
         // A submitted render pass has retired before a mip chain can be
         // generated or sampled. Prevent shared writers across the entire
         // read and charge the resulting shadow to the share group.
-        let _pin = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
+        let _pin = plane
+            .buffer
+            .image_read_waiting()
+            .map_err(|_| INVALID_OPERATION)?;
         let plane = plane.linear_view()?;
         let budget = self.plane_budget.as_ref().ok_or(INVALID_OPERATION)?;
         let pixels = readback::copy_plane_fourcc(
@@ -3772,7 +3768,7 @@ fn generate_mips_gpu(
     let (writer, initial_waits) = match (in_place, stolen) {
         (true, Some((w, waits))) => (w, waits),
         _ => (
-            bo.begin_image_write(None).map_err(|_| INVALID_OPERATION)?,
+            bo.image_write_waiting().map_err(|_| INVALID_OPERATION)?,
             Vec::new(),
         ),
     };
@@ -3956,7 +3952,7 @@ fn generate_mips_gpu(
     let _src_pin = if replaced_base.is_some() {
         let pin = src_base
             .buffer
-            .image_read()
+            .image_read_shared()
             .map_err(|_| INVALID_OPERATION)?;
         let sampled = cached_mip_source_view(
             device,

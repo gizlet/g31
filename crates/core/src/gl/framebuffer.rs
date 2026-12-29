@@ -850,12 +850,27 @@ fn utiled_morton(lx: u32, ly: u32) -> usize {
 pub(super) fn acquire_writes<'a>(
     buffers: impl Iterator<Item = &'a Buffer>,
 ) -> std::io::Result<Vec<g31_linux::ImageWrite>> {
+    acquire_with(buffers, |b| b.begin_image_write(None))
+}
+
+/// The same for a context that has no pass of its own on the images. What is
+/// in the way then belongs to another one.
+pub(super) fn acquire_writes_waiting<'a>(
+    buffers: impl Iterator<Item = &'a Buffer>,
+) -> std::io::Result<Vec<g31_linux::ImageWrite>> {
+    acquire_with(buffers, Buffer::image_write_waiting)
+}
+
+fn acquire_with<'a>(
+    buffers: impl Iterator<Item = &'a Buffer>,
+    acquire: impl Fn(&Buffer) -> std::io::Result<g31_linux::ImageWrite>,
+) -> std::io::Result<Vec<g31_linux::ImageWrite>> {
     let mut leases = Vec::new();
     leases
         .try_reserve_exact(9)
         .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     for b in buffers {
-        match b.begin_image_write(None) {
+        match acquire(b) {
             Ok(lease) => leases.push(lease),
             Err(e) => {
                 for lease in leases {
@@ -1797,7 +1812,10 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         if plane.samples != 0 {
             return Err(INVALID_OPERATION);
         }
-        let _read = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
+        let _read = plane
+            .buffer
+            .image_read_waiting()
+            .map_err(|_| INVALID_OPERATION)?;
         let dev = pooled_device(c);
         let (view, rect) = plane.read_rect(dev.as_ref(), request.rect)?;
         let request = g31_abi::pixel::Request { rect, ..request };

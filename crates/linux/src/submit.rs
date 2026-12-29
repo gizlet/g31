@@ -1,6 +1,8 @@
 //! Each accepted ioctl has a unique binary syncobj. A single per-device
 //! thread observes sync_file results even if nobody waits or submits again.
-use super::{Buffer, Device, Render, drm, invalid, memory, next_id, unsupported};
+use super::{
+    Buffer, Device, Render, countdown::Countdown, drm, invalid, memory, next_id, unsupported,
+};
 use g31_execution::{CheckedChain, Mapping};
 #[cfg(not(target_os = "linux"))]
 use std::io::Write;
@@ -20,6 +22,8 @@ use std::{io::Read, os::unix::net::UnixStream};
 
 const MAX_PENDING: usize = 128;
 const SYNC_FILE: u32 = 1;
+/// Limit of a wait for the GPU. The kernel ends a job after half a second.
+const TIMEOUT: Duration = Duration::from_secs(5);
 mod credits;
 mod staged;
 mod streams;
@@ -134,6 +138,27 @@ fn combine(states: impl IntoIterator<Item = Status>) -> Status {
     result
 }
 
+/// The kernel ends a job that faults or runs for too long, and goes on with
+/// the next one. Its picture is incomplete, but the device still works: the
+/// program can go on, as it does on other drivers. Only a device that is
+/// gone reports one of the other two codes.
+fn tolerate(status: Status) -> Status {
+    match status {
+        Status::Failed(code) if !matches!(code, libc::ENODEV | libc::EIO) => {
+            let cause = if code == libc::ECANCELED {
+                "was ended by the kernel"
+            } else {
+                "faulted"
+            };
+            crate::report(format_args!(
+                "a GPU job {cause}, its picture is incomplete (error {code}, see the kernel log)"
+            ));
+            Status::Success
+        }
+        _ => status,
+    }
+}
+
 /// Whether the fence behind a sync_file has signaled, without blocking.
 ///
 /// Ask this before FILE_INFO, which makes the kernel build the names of the
@@ -181,6 +206,17 @@ fn read_sync_file(fd: &OwnedFd) -> io::Result<Status> {
         result = combine([result, Status::parse(member.status)?]);
     }
     Ok(result)
+}
+
+/// Queue a job. A signal can end the wait for the lock of a buffer. Nothing
+/// is queued then, so ask again.
+fn issue(render: &Render, job: &mut drm::Submit) -> io::Result<()> {
+    loop {
+        match drm::SUBMIT.call(&render.fd, job) {
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
 const SYNCOBJ_POOL_LIMIT: usize = 64;
@@ -657,7 +693,7 @@ impl Fence {
                 self.0.fetch_sub(1, Ordering::Release);
             }
         }
-        let start = Instant::now();
+        let mut left = Countdown::new(timeout);
         let mut guard = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
         let _waiter = if guard.status == Status::Active {
             self.0.render.waiters.fetch_add(1, Ordering::Acquire);
@@ -668,14 +704,9 @@ impl Fence {
             None
         };
         while guard.status == Status::Active {
-            let remaining = timeout.saturating_sub(start.elapsed());
-            if remaining.is_zero() {
-                return Err(io::ErrorKind::TimedOut.into());
-            }
-            guard = self
-                .0
-                .wake
-                .wait_timeout(guard, remaining)
+            guard = left
+                .step(|time| self.0.wake.wait_timeout(guard, time))
+                .ok_or(io::ErrorKind::TimedOut)?
                 .unwrap_or_else(|e| e.into_inner())
                 .0;
         }
@@ -740,7 +771,7 @@ impl Drop for Permit {
 pub(super) struct Reservation {
     permit: Permit,
     fence: Fence,
-    spare: OwnedFd,
+    spare: Option<OwnedFd>,
 }
 
 impl Reservation {
@@ -748,7 +779,16 @@ impl Reservation {
         Ok(Self {
             permit,
             fence: Fence::create(device, false)?,
-            spare: device.0.fd.as_fd().try_clone_to_owned()?,
+            spare: Some(device.0.fd.as_fd().try_clone_to_owned()?),
+        })
+    }
+
+    /// For a job that can also retire without a descriptor.
+    fn plain(device: &Device, permit: Permit) -> io::Result<Self> {
+        Ok(Self {
+            permit,
+            fence: Fence::create(device, false)?,
+            spare: None,
         })
     }
 
@@ -760,7 +800,7 @@ impl Reservation {
         Ok([prepare(head)?, prepare(tail)?])
     }
 
-    fn pending(self, deps: Vec<Fence>, buffers: Vec<Buffer>) -> (Pending, OwnedFd) {
+    fn pending(self, deps: Vec<Fence>, buffers: Vec<Buffer>) -> (Pending, Option<OwnedFd>) {
         let pending = Pending {
             _permit: self.permit,
             trace: None,
@@ -1160,7 +1200,30 @@ struct Pending {
 
 impl Pending {
     fn advance(&mut self) -> bool {
-        self.advance_with(Fence::export, read_sync_file, Fence::stopped)
+        // A second job reads what this one wrote, or a check will. Neither
+        // may use an incomplete result. A trace is to show the failure.
+        let strict =
+            self.leases.check.is_some() || self.leases.draw.is_some() || self.trace.is_some();
+        let render = &self.fence.0.render;
+        if !strict
+            && self.observed == Status::Active
+            && self.export_attempts > 0
+            && self.file.is_none()
+            && !self.buffers.is_empty()
+            && !render.lost.load(Ordering::Acquire)
+        {
+            // The program has no file descriptor left to read the result
+            // with. The kernel still tells when the job has ended.
+            if !self.fence.stopped() {
+                return false;
+            }
+            self.observed = Status::Success;
+        }
+        let observe = |file: &OwnedFd| {
+            let status = read_sync_file(file)?;
+            Ok(if strict { status } else { tolerate(status) })
+        };
+        self.advance_with(Fence::export, observe, Fence::stopped)
     }
 
     // Keep the same admission, propagation and retirement logic in the
@@ -2541,7 +2604,8 @@ impl Device {
                 status.result()?;
             } else if !in_syncs[..in_count].contains(&f.0.handle) {
                 if in_count >= in_syncs.len() {
-                    return Err(invalid("too many transfer wait fences"));
+                    f.wait(TIMEOUT)?;
+                    continue;
                 }
                 in_syncs[in_count] = f.0.handle;
                 in_count += 1;
@@ -2569,8 +2633,8 @@ impl Device {
             *slot = bo.handle();
         }
         let progress = self.progress()?;
-        let reservation = Reservation::one(self, progress.take()?)?;
-        let (mut pending, spare) = reservation.pending(deps, buffers);
+        let reservation = Reservation::plain(self, progress.take_waiting()?)?;
+        let (mut pending, _) = reservation.pending(deps, buffers);
         let fence = pending.fence.clone();
         let mut req = drm::Submit {
             jc,
@@ -2607,14 +2671,13 @@ impl Device {
             bo.mark_submitted();
         }
         memory::memory_barrier();
-        if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
+        if let Err(error) = issue(&self.0, &mut req) {
             std::mem::take(&mut pending.leases).release(true);
             return Err(error);
         }
         pending.leases.accepted();
         pending.fence.0.deferred.store(false, Ordering::Release);
         drop(locks);
-        drop(spare);
         pending.file = None;
         pending.fast_retire = !cfg!(any(test, debug_assertions));
         progress.enqueue_quiet(pending)?;
@@ -2658,7 +2721,8 @@ impl Device {
                 status.result()?;
             } else if !in_syncs[..in_count].contains(&f.0.handle) {
                 if in_count >= in_syncs.len() {
-                    return Err(invalid("too many compute batch wait fences"));
+                    f.wait(TIMEOUT)?;
+                    continue;
                 }
                 in_syncs[in_count] = f.0.handle;
                 in_count += 1;
@@ -2695,8 +2759,8 @@ impl Device {
         };
 
         let progress = self.progress()?;
-        let reservation = Reservation::one(self, progress.take()?)?;
-        let (mut pending, spare) = reservation.pending(deps, buffers);
+        let reservation = Reservation::plain(self, progress.take_waiting()?)?;
+        let (mut pending, _) = reservation.pending(deps, buffers);
         let fence = pending.fence.clone();
         let mut req = drm::Submit {
             jc,
@@ -2775,7 +2839,7 @@ impl Device {
             bo.mark_submitted();
         }
         memory::memory_barrier();
-        if let Err(error) = drm::SUBMIT.call(&self.0.fd, &mut req) {
+        if let Err(error) = issue(&self.0, &mut req) {
             std::mem::take(&mut pending.leases).release(true);
             return Err(error);
         }
@@ -2783,7 +2847,6 @@ impl Device {
         pending.fence.0.deferred.store(false, Ordering::Release);
         drop((stack_locks, heap_locks));
         drop(heap_handles);
-        drop(spare);
         pending.file = None;
         pending.fast_retire = !cfg!(any(test, debug_assertions));
         progress.enqueue_quiet(pending)?;
@@ -2889,7 +2952,8 @@ impl Device {
                 status.result()?;
             } else if !vt_in_syncs[..vt_in_count].contains(&prev.0.handle) {
                 if vt_in_count + 1 >= vt_in_syncs.len() {
-                    return Err(invalid("too many vertex wait fences"));
+                    prev.wait(TIMEOUT)?;
+                    continue;
                 }
                 vt_in_syncs[vt_in_count] = prev.0.handle;
                 vt_in_count += 1;
@@ -2920,7 +2984,8 @@ impl Device {
                     }
                 } else if !fs_in_syncs[fs_sync_start..fs_in_count].contains(&prev.0.handle) {
                     if fs_in_count >= fs_in_syncs.len() {
-                        return Err(invalid("too many fragment wait fences"));
+                        prev.wait(TIMEOUT)?;
+                        continue;
                     }
                     fs_in_syncs[fs_in_count] = prev.0.handle;
                     fs_in_count += 1;
@@ -2930,7 +2995,7 @@ impl Device {
         }
         let fs_in_count = fs_in_count as u32;
         let progress = self.progress()?;
-        let permit = progress.take()?;
+        let permit = progress.take_waiting()?;
         let vt_sync = if implicit_vt_fs {
             0
         } else {
@@ -3054,13 +3119,13 @@ impl Device {
             vt_req.in_syncs = vt_in_syncs.as_ptr() as u64;
             vt_req.in_sync_count = vt_in_count as u32;
         }
-        if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut vt_req) {
+        if let Err(e) = issue(&self.0, &mut vt_req) {
             self.0.slot_gate.abort(gate_dep);
             drop((stack_locks, heap_locks));
             release_syncobj(&self.0, vt_sync, true);
             return Err(e);
         }
-        if let Err(e) = drm::SUBMIT.call(&self.0.fd, &mut fs_req) {
+        if let Err(e) = issue(&self.0, &mut fs_req) {
             self.0.slot_gate.abort(None);
             drop(gate_dep);
             drop((stack_locks, heap_locks));
@@ -3308,7 +3373,7 @@ impl Device {
         } else {
             None
         };
-        let mut submit = || drm::SUBMIT.call(&self.0.fd, &mut req);
+        let mut submit = || issue(&self.0, &mut req);
         let result = if let Some(trace) = trace {
             let (result, ticket) = trace.issue(submit);
             pending.trace = ticket;
@@ -3426,6 +3491,23 @@ mod tests {
         assert_eq!(combine([Success, Success]), Success);
         assert!(Unknown.result().is_err());
         assert_eq!(error.result().unwrap_err().raw_os_error(), Some(libc::EIO));
+    }
+
+    #[test]
+    fn a_failed_job_costs_its_picture_but_not_the_device() {
+        use Status::*;
+        for code in [libc::EINVAL, libc::ECANCELED, libc::ETIMEDOUT] {
+            assert_eq!(tolerate(Failed(code)), Success);
+        }
+        for status in [
+            Active,
+            Success,
+            Unknown,
+            Failed(libc::ENODEV),
+            Failed(libc::EIO),
+        ] {
+            assert_eq!(tolerate(status), status);
+        }
     }
 
     #[test]
@@ -3693,6 +3775,22 @@ pub(crate) mod faults {
     }
 
     #[test]
+    fn a_submission_waits_until_a_full_queue_has_room() {
+        let (service, _jobs) = manual_service(&fixture());
+        let mut held: Vec<_> = (0..MAX_PENDING).map(|_| service.take().unwrap()).collect();
+        // The service's own thread is the one that would make room.
+        let own = service.take_waiting().unwrap_err();
+        assert_eq!(own.kind(), io::ErrorKind::WouldBlock);
+        std::thread::scope(|scope| {
+            let waiting = scope.spawn(|| service.take_waiting().is_ok());
+            std::thread::sleep(Duration::from_millis(20));
+            assert!(!waiting.is_finished());
+            held.pop();
+            assert!(waiting.join().unwrap());
+        });
+    }
+
+    #[test]
     fn four_sample_pass_rejects_short_foreign_aliased_and_failed_storage_before_submit() {
         use crate::{ColorAttachment, ColorLoad, DepthStencil};
         let device = fixture();
@@ -3831,7 +3929,7 @@ pub(crate) mod faults {
             let ticket = Reservation {
                 permit: Permit::take(&service.count).unwrap(),
                 fence: test_fence(&d, Status::Active),
-                spare: d.0.fd.as_fd().try_clone_to_owned().unwrap(),
+                spare: Some(d.0.fd.as_fd().try_clone_to_owned().unwrap()),
             };
             let controls = [
                 Buffer::retirement_fixture_at(&d, 10),
