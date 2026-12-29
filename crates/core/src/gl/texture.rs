@@ -1150,6 +1150,14 @@ impl Texture {
             (base, max)
         }
     }
+    /// Whether a draw has used this level as it is now. That draw uploads it,
+    /// or will do so in a worker, and shares it until then.
+    fn has_been_drawn(&self, level: usize) -> bool {
+        let uploaded = |cache: &Mutex<Cache>| lock(cache).key.is_some();
+        self.at(level)
+            .is_some_and(|l| Arc::strong_count(l) > 1 || uploaded(&l.gpu))
+            || self.chain.as_ref().is_some_and(|mips| uploaded(&mips.gpu))
+    }
     fn is_shared_rendered_mips(&self, first: usize, n: usize) -> bool {
         if n <= 1 {
             return false;

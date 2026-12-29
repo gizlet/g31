@@ -35,6 +35,7 @@
     X(glCompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(glCopyTexSubImage2D, COPYTEXSUBIMAGE2D) \
     X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glDeleteSync, DELETESYNC) \
     X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
+    X(glDrawArraysIndirect, DRAWARRAYSINDIRECT) \
     X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
     X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) \
     X(glFenceSync, FENCESYNC) X(glFinish, FINISH) X(glFlush, FLUSH) \
@@ -248,9 +249,8 @@ static void rect(struct target *t, int x0, int y0, int x1, int y1, float z, cons
     put(t, x0, y0, x1, y1, c);
 }
 
-static void upload(struct target *t, int x0, int y0, int x1, int y1, const color c) {
-    const struct format *f = t->f;
-    int n = (x1 - x0) * (y1 - y0), k = 0;
+static void *texels(const struct format *f, int n, const color c) { // n of the same color
+    int k = 0;
     void *data = malloc(n * 16);
     for (int i = 0; i < n; i++) {
         if (f->type == GL_UNSIGNED_INT_2_10_10_10_REV) {
@@ -265,6 +265,11 @@ static void upload(struct target *t, int x0, int y0, int x1, int y1, const color
             }
         }
     }
+    return data;
+}
+static void upload(struct target *t, int x0, int y0, int x1, int y1, const color c) {
+    const struct format *f = t->f;
+    void *data = texels(f, (x1 - x0) * (y1 - y0), c);
     glBindTexture(kind_of(t), t->tex);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexSubImage2D(image_of(t), 0, x0, y0, x1 - x0, y1 - y0, f->format, f->type, data);
@@ -1501,6 +1506,109 @@ static void window_depth(int arg) { // the window keeps depth and stencil while 
     check_window(&t, 0, "the window");
 }
 
+// Small changes of a large texture, while the GPU still draws with its earlier contents.
+static void patches(int arg) { // 1: also between the draws of one pass, 2: draws to the window
+    enum { SIDE = 256 };
+    static struct target t[3];
+    static unsigned char have[SIDE][SIDE]; // colors of the palette
+    int late = arg & 1, in_window = arg >> 1 & 1;
+    const struct format *f = &formats[arg / 4];
+    unsigned seed = 1;
+    for (int i = 0; i < 3; i++)
+        if (!(in_window ? window(&t[i]) : make(&t[i], RGBA8, 0))) return;
+    GLuint tex, p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform vec2 from;\nout vec4 o;\n"
+                                     "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy + from), 0); }\n");
+    void *data[4], *all = texels(f, SIDE * SIDE, palette[0]);
+    for (int i = 0; i < 4; i++) data[i] = texels(f, 48 * 32, palette[i]);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, f->internal, SIDE, SIDE, 0, f->format, f->type, all);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    no_error("creating the texture");
+    memset(have, 0, sizeof have);
+    for (int n = 0; n < 30 && !failures; n++) {
+        struct target *to = &t[n % 3];
+        int fx = n * 37 % (SIDE - W), fy = n * 53 % (SIDE - H);
+        clear(to, D, -1);
+        for (int half = 0; half < 2; half++) {
+            for (int i = 0; i < (half ? late : 3); i++) {
+                seed = seed * 1103515245 + 12345;
+                int c = (n + i + half) % 4, w = 8 + (seed >> 8 & 31), h = 8 + (seed >> 16 & 15);
+                int x = i ? (seed >> 12) % (SIDE - w) : fx + 10 + n % 16, y = i ? (seed >> 20) % (SIDE - h) : fy + 5; // the first one is seen
+                glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, f->format, f->type, data[c]);
+                for (int k = 0; k < h; k++) memset(&have[y + k][x], c, w);
+            }
+            int x0 = half * W / 2, x1 = x0 + W / 2;
+            glBindTexture(GL_TEXTURE_2D, tex);
+            glUseProgram(p);
+            glUniform2f(glGetUniformLocation(p, "from"), fx, fy);
+            draw_rect(p, x0, 0, x1, H, 0);
+            for (int y = 0; y < H; y++)
+                for (int x = x0; x < x1; x++)
+                    for (int k = 0; k < 4; k++) to->want[y][x][k] = k < f->parts ? palette[have[y + fy][x + fx]][k] : k == 3;
+        }
+        no_error("the updates");
+        if (in_window) check_window(to, f->tol, "the window after updates");
+        else if (n % 3 == 2) {
+            for (int i = 0; i < 3; i++) check_blended(&t[i], f->tol, "after updates");
+            glBindTexture(GL_TEXTURE_2D, tex);
+        } else glFlush();
+    }
+}
+
+// The same, and the next command is an indirect draw into another image.
+static void patch_then_indirect(int arg) {
+    (void)arg;
+    enum { SIDE = 256 };
+    static struct target shown, other;
+    static const float left[] = {-1, -1, 0, -1, -1, 1, -1, 1, 0, -1, 0, 1};
+    static const GLuint call[] = {6, 1, 0, 0};
+    const struct format *f = &formats[RGBA8];
+    if (!make(&shown, RGBA8, 0) || !make(&other, RGBA8, 0)) return;
+    GLuint tex, vao, b[2];
+    GLuint show = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nout vec4 o;\n"
+                                   "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), 0); }\n");
+    GLuint plain = program("#version 310 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n",
+                           "#version 310 es\nprecision highp float;\nlayout(location = 0) out vec4 o;\nvoid main() { o = vec4(0.4, 0.8, 0.2, 1.0); }\n");
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof left, left, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    glEnableVertexAttribArray(0);
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, b[1]);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof call, call, GL_STATIC_DRAW);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glTexImage2D(GL_TEXTURE_2D, 0, f->internal, SIDE, SIDE, 0, f->format, f->type, texels(f, SIDE * SIDE, A));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    const float *patch = A;
+    for (int n = 0; n < 24 && !failures; n++) {
+        clear(&shown, D, -1);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        draw_rect(show, 0, 0, W, H, 0);
+        put(&shown, 0, 0, W, H, A);
+        put(&shown, 8, 8, 24, 24, patch);
+        clear(&other, B, -1);
+        patch = palette[1 + n % 3];
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 8, 8, 16, 16, f->format, f->type, texels(f, 16 * 16, patch));
+        no_error("the update");
+        glUseProgram(plain);
+        glBindVertexArray(vao);
+        glDrawArraysIndirect(GL_TRIANGLES, 0);
+        no_error("the indirect draw");
+        put(&other, 0, 0, W / 2, H, C);
+        if (n % 4 < 2) continue; // and without a look in between
+        check(&other, "the indirect draw");
+        check(&shown, "the texture");
+    }
+}
+
 // Copies between images of any format, with glBlitFramebuffer.
 enum { B_FROM, B_INTO, B_SAME, B_UPLOAD, B_BUFFER, B_WINDOW, B_WINDOW_BUFFER, BLITS };
 static const char *const blits[] = {"blitfrom-%s",   "blitinto-%s",        "blitsame-%s",         "blitupload-%s",
@@ -2335,6 +2443,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4 * KEEPS * DEPTHS; i++)
         add(kept_depth, i, "depthkeep-%s-%s-%d", keeps[i / 4 / DEPTHS], depths[i / 4 % DEPTHS], i % 4);
     for (int i = 0; i < 2 * WINDOWS; i++) add(window_depth, i, "window-%s-%d", windows[i / 2], i % 2);
+    for (int i = 0; i < 4 * FORMATS; i++) add(patches, i, "patches-%s%s%s", formats[i / 4].name, i & 1 ? "-late" : "", i & 2 ? "-window" : "");
+    add(patch_then_indirect, 0, "patches-indirect");
     for (int i = 0; i < BLITS * FORMATS; i++) add(blit_format, i, blits[i % BLITS], formats[i / BLITS].name);
     for (int i = 0; i < 8; i++)
         add(between_levels, i, "%slevels-%s%s", i & 4 ? "draw" : "blit", i & 2 ? "up" : "down", i & 1 ? "-mipmap" : "");

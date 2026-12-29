@@ -1260,6 +1260,27 @@ framebuffer color readback. sRGB texture uploads do not
 enable rendering to sRGB attachments. Attachment queries inspect user
 framebuffers and reject unsupported default framebuffer queries.
 
+### Changing a part of a texture
+
+A draw keeps the texels that it was recorded with. A texture whose texels lie
+in host memory is therefore copied as a whole when it changes after a draw, and
+uploaded again. This is slow for a large texture that changes all the time,
+such as a cache of glyphs. The second change after a draw makes the
+[upload path](../crates/core/src/gl/texture/upload.rs) move a texture of at
+least 64 KiB without mipmaps into memory of the GPU. From then on only the
+texels that change are written. A texture that is filled piece by piece before
+its first draw stays in host memory and gets the tiled layout.
+
+While draws or passes in flight still read the texture, the new texels are
+drawn into it, in a pass of their own. The recorded pass of the framebuffer
+[stands aside](../crates/core/src/gl/vertex.rs) for that and goes on with the
+next draw. If it has sampled the texture, or draws to it, it is submitted
+first. The pass of a window cannot be split. In that case, and for formats that
+cannot be drawn to, the texture gets new storage with a copy of its texels.
+
+Passes in flight also hold levels that have been replaced since. An allocation
+that exceeds the texture budget waits for these passes and is tried again.
+
 ### Framebuffer copies to textures
 
 The [copy path](../crates/core/src/gl/framebuffer/blit/copy.rs) resolves

@@ -2786,6 +2786,10 @@ impl Pass {
                 .map(|slot| WaitSource::Pending(slot.clone()))
         }
     }
+    /// Whether the pass draws the image `id`, samples it or holds a lease on it.
+    fn uses(&self, id: u64) -> bool {
+        self.outputs_contain(id) || self.reads.contains(&id) || self.extra_held.contains(&id)
+    }
     fn outputs_contain(&self, id: u64) -> bool {
         self.outputs
             .is_some_and(|o| o.color == id || o.depth == Some(id))
@@ -4201,28 +4205,37 @@ pub(in crate::gl) fn can_publish_compute(c: &Binding, device: &Device, plane: &P
         && plane.buffer.private_image()
 }
 
-/// True if any pending draw or in-flight detached pass reads or writes `res`.
-pub(in crate::gl) fn has_live_reference(c: &Binding, res: u64) -> bool {
-    if c.inputs.pending_gl_mips.has_res(res) {
-        return true;
-    }
-    if c.inputs.pending.iter().any(|p| {
+/// Whether a draw that is recorded, but not submitted, samples `res`.
+pub(in crate::gl) fn is_recorded(c: &Binding, res: u64) -> bool {
+    let aside = c.inputs.aside.iter().flat_map(|r| &r.pending);
+    c.inputs.pending.iter().chain(aside).any(|p| {
         p.state
             .texture
             .iter()
             .chain(p.state.second_texture.as_deref())
             .chain(p.state.extra_textures.iter())
             .any(|s| s.gpu_reservation() == Some(res))
-    }) {
-        return true;
-    }
-    c.inputs.detached.0.iter().any(|p| {
-        p.reads.contains(&res)
-            || p.outputs
-                .is_some_and(|o| o.color == res || o.depth == Some(res))
-            || p.extra_outputs.contains(&res)
-            || p.extra_held.contains(&res)
     })
+}
+
+/// True if any pending draw or in-flight detached pass reads or writes `res`.
+pub(in crate::gl) fn has_live_reference(c: &Binding, res: u64) -> bool {
+    c.inputs.pending_gl_mips.has_res(res)
+        || is_recorded(c, res)
+        || c.inputs.detached.0.iter().any(|p| p.uses(res))
+}
+
+/// Wait until no pass in flight uses `res`.
+pub(in crate::gl) fn settle_image(c: &mut Binding, res: u64) -> Result<()> {
+    if !pending(c) {
+        return Ok(());
+    }
+    dispatch_batches(c)?;
+    let passes = &c.inputs.detached.0;
+    let last = passes
+        .iter()
+        .rposition(|p| p.outputs.is_none() || p.uses(res));
+    last.map_or(Ok(()), |i| advance(c, i + 1))
 }
 
 /// Steal the active exclusive write lease and GPU producer fence(s) for `plane`

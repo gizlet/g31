@@ -125,6 +125,23 @@ impl Input<'_> {
         }
     }
 }
+/// Storage for a new level. Passes in flight keep the levels that they
+/// sample, so it can take their end to make room.
+fn blank_level(
+    c: &mut Binding,
+    budget: &Arc<AtomicUsize>,
+    size: [u32; 2],
+    internal: u32,
+) -> Result<Pixels> {
+    match blank(budget, size, internal) {
+        Err(OUT_OF_MEMORY) if vertex::handoff::pending(c) => {
+            vertex::handoff::join(c)?;
+            blank(budget, size, internal)
+        }
+        result => result,
+    }
+    .map_err(|_| legacy::upload_oom(c))
+}
 pub(super) unsafe extern "C" fn image(
     target: u32,
     level: i32,
@@ -140,7 +157,7 @@ pub(super) unsafe extern "C" fn image(
         if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let slot = c.textures.image_target(target)?;
+        let slot = c.textures.image_target(target)?.clone();
         if !(0..=14).contains(&level) || border != 0 || w > 16384 >> level || h > 16384 >> level {
             return Err(INVALID_VALUE);
         }
@@ -201,7 +218,7 @@ pub(super) unsafe extern "C" fn image(
         }
         let budget = lock(&c.objects).textures.budget.clone();
         let record = legacy::recording_upload(c);
-        if !record && lock(slot).immutable {
+        if !record && lock(&slot).immutable {
             return Err(INVALID_OPERATION);
         }
         // Fast path for small (<= 64 KiB) host 2D uploads (such as dynamic
@@ -279,8 +296,7 @@ pub(super) unsafe extern "C" fn image(
                 if same_existing {
                     return Ok(());
                 }
-                let mut bytes =
-                    blank(&budget, size, internal).map_err(|_| legacy::upload_oom(c))?;
+                let mut bytes = blank_level(c, &budget, size, internal)?;
                 if unpacked_non_null {
                     bytes.written = true;
                     SMALL_TEX_SCRATCH.with_borrow(|scratch| {
@@ -319,7 +335,7 @@ pub(super) unsafe extern "C" fn image(
                 return Ok(());
             }
         }
-        let mut bytes = blank(&budget, size, internal).map_err(|_| legacy::upload_oom(c))?;
+        let mut bytes = blank_level(c, &budget, size, internal)?;
         if is_depth {
             if !src.is_null() {
                 bytes.written = true;
@@ -626,6 +642,91 @@ fn depth_sub(
     Ok(())
 }
 
+/// From this size on, a texture that changes between draws stays in memory
+/// of the GPU, and small changes are written there.
+const LARGE: usize = 64 << 10;
+
+/// Write a part of a texture that the GPU still reads. Instead of waiting for
+/// that, record a draw into the texture, behind the passes that read it.
+/// Returns false if the caller has to write the texels.
+fn patch_by_draw(
+    c: &mut Binding,
+    slot: &Slot,
+    level: i32,
+    at: [u32; 2],
+    size: [u32; 2],
+    rows: &Rows,
+    input: &Input<'_>,
+) -> Result<bool> {
+    let plain = matches!(input, Input::Saved(_, false) | Input::Client(_, false))
+        && !rows.half_float
+        && rows.integer.is_none()
+        && rows.raw.is_none()
+        && !legacy_color(rows.format);
+    if cfg!(any(test, debug_assertions)) || !plain || size.contains(&0) {
+        return Ok(false);
+    }
+    let (internal, id) = {
+        let tex = lock(slot);
+        let Some(old) = tex.at(level as usize) else {
+            return Ok(false);
+        };
+        let Source::Rendered(plane) = &old.source else {
+            return Ok(false);
+        };
+        let inside = |i: usize| {
+            at[i]
+                .checked_add(size[i])
+                .is_some_and(|end| end <= old.size[i])
+        };
+        if !matches!(old.internal, R8 | RG8 | RGB565 | RGB | RGB8 | RGBA | RGBA8)
+            || plane.samples != 0
+            || plane.format == framebuffer::RGBA4_FOURCC
+            || size == old.size
+            || !inside(0)
+            || !inside(1)
+        {
+            return Ok(false);
+        }
+        let id = plane.buffer.mapping().reservation;
+        if plane.buffer.is_image_idle()
+            && !vertex::handoff::has_live_reference(c, id)
+            && !framebuffer::is_copy_target(c, slot, level)
+        {
+            return Ok(false);
+        }
+        (old.internal, id)
+    };
+    if !framebuffer::prepare_patch(c, slot, level, id)? {
+        return Ok(false);
+    }
+    let budget = lock(&c.objects).textures.budget.clone();
+    let mut data = Pixels::level(&budget, size, internal)?;
+    input.access(c, rows.span, |source| {
+        if source.is_null() {
+            return Err(INVALID_VALUE);
+        }
+        // SAFETY: the checked unpack span is live through this call.
+        unsafe {
+            rows.copy(
+                source,
+                size,
+                &mut data.bytes,
+                [0; 2],
+                size[0],
+                components(internal),
+            );
+        }
+        Ok(())
+    })?;
+    let texels = Arc::new(Level::new(size, internal, Source::Owned(data)));
+    let sample = Sample::from_inner(plain_sample(texels, false));
+    framebuffer::record_patch(c, slot, level, sample, at, size)?;
+    lock(slot).chain = None;
+    bump_slot_mutation(Arc::as_ptr(slot) as usize);
+    Ok(true)
+}
+
 fn patch(
     c: &mut Binding,
     target: u32,
@@ -635,10 +736,33 @@ fn patch(
     rows: Rows,
     input: Input<'_>,
 ) -> Result<()> {
+    match patch_level(c, target, level, at, size, &rows, &input) {
+        // Passes in flight keep what they sample, also if it has been replaced.
+        Err(OUT_OF_MEMORY) if vertex::handoff::pending(c) => {
+            vertex::handoff::join(c)?;
+            patch_level(c, target, level, at, size, &rows, &input)
+        }
+        result => result,
+    }
+}
+
+fn patch_level(
+    c: &mut Binding,
+    target: u32,
+    level: i32,
+    at: [u32; 2],
+    size: [u32; 2],
+    rows: &Rows,
+    input: &Input<'_>,
+) -> Result<()> {
     let slot = c.textures.image_target(target)?.clone();
+    if patch_by_draw(c, &slot, level, at, size, rows, input)? {
+        return Ok(());
+    }
     framebuffer::before_update(c, &slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
     let mut tex = lock(&slot);
+    let drawn = tex.has_been_drawn(level as usize);
     let old = tex
         .at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?
         .as_mut()
@@ -657,7 +781,7 @@ fn patch(
         return Err(INVALID_OPERATION);
     }
     let signed = match input {
-        Input::Saved(_, s) | Input::Client(_, s) => s,
+        Input::Saved(_, s) | Input::Client(_, s) => *s,
     };
     if old.block().is_some() {
         if c.client != Client::Desktop {
@@ -707,6 +831,17 @@ fn patch(
             None
         };
         drop(tex);
+        // Passes in flight may still read the plane. Waiting for them takes
+        // less than a copy of all its texels, which comes after them as well.
+        if size != full
+            && let Source::Rendered(existing) = &previous.source
+            && !existing.buffer.is_afbc()
+        {
+            let id = existing.buffer.mapping().reservation;
+            if !vertex::handoff::is_recorded(c, id) {
+                vertex::handoff::settle_image(c, id)?;
+            }
+        }
         let prev_in_place = match &previous.source {
             Source::Rendered(existing) => {
                 !existing.buffer.is_afbc()
@@ -931,15 +1066,22 @@ fn patch(
         }
         Ok(())
     })?;
-    tex.sub_updates = tex.sub_updates.saturating_add(1);
+    // Only a change after a draw tells that the texture keeps changing. Many
+    // are filled piece by piece before the first draw.
+    if drawn {
+        tex.sub_updates = tex.sub_updates.saturating_add(1);
+    }
     let promote_dynamic = tex.sub_updates >= 2
         && level == 0
-        && size == full
         && tex.higher[0].is_none()
-        && matches!(
-            tex.level.as_ref().map(|l| l.internal),
-            Some(R8 | RG8 | RGB565 | RGBA4 | RGBA | RGBA8)
-        )
+        && tex.level.as_ref().is_some_and(|l| {
+            let large = matches!(&l.source, Source::Owned(p) if p.bytes.len() >= LARGE);
+            match l.internal {
+                R8 | RG8 | RGB565 | RGBA4 | RGBA | RGBA8 => size == full || large,
+                RGB | RGB8 => large,
+                _ => false,
+            }
+        })
         && c.frames.device.is_some();
     if promote_dynamic
         && let Some(device) = c.frames.device.as_ref()

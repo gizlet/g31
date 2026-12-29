@@ -44,6 +44,7 @@ The results say nothing about conformance and do not count as evidence for
 | `types-*` | Upload formats without a conversion |
 | `cube-level*` | `textureLod` on a cube map is refused, and only level 0 is sampled |
 | `copybits-rg16f-rgba8` | Copies between half-float and 8-bit textures |
+| `patches-indirect` | `glDrawArraysIndirect` loses the context |
 | `vid-indirect*`, `iid-indirect` | Indirect draws with general graphics pipelines |
 | `push` | Push constants in graphics pipelines |
 | `inputs-six-mrt` | More than four vertex inputs with several color targets |

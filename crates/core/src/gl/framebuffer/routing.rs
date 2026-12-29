@@ -193,6 +193,7 @@ fn update(c: &mut Binding, modes: &[u32]) -> Result<()> {
     } else {
         let old = c.frames.frame(DRAW)?.routes;
         let new = old.with_draw(c.client, modes)?;
+        vertex::flush_copy_target(c, true)?;
         if vertex::has_work(c) {
             let f = c.frames.frame(DRAW)?;
             let prior = vertex::written_slots(c);

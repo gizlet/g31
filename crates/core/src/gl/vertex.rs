@@ -772,6 +772,9 @@ pub(super) struct Inputs {
     barriers: Vec<usize>,
     /// Optional off-FBO `glCopyImageSubData` destination coalescing into `pending`.
     pub(super) copy_target: Option<(super::texture::Slot, i32)>,
+    /// What was recorded for the bound framebuffer when draws into
+    /// `copy_target` began that have to come before it.
+    aside: Option<Box<Recording>>,
     /// Small cache of verified fullscreen coverage results for static `GeneralMesh`
     /// grids (e.g. tessellated Producer/Ring quads) under `direct_clip_xy`.
     fullscreen_grid_cache: Vec<FullscreenGridEntry>,
@@ -781,6 +784,56 @@ pub(super) struct Inputs {
     /// Per-lane shared-`FastCache` sibling pools used when multi-threaded apps
     /// spill offscreen passes across dynamically balanced worker lanes `[0, 2, 3]`.
     fbo_mt_pools: [Option<g31_linux::BatchPool>; 4],
+}
+/// The draws and clears of a pass that has not been submitted.
+#[derive(Default)]
+struct Recording {
+    budget: budget::Usage,
+    clear: Option<u32>,
+    load_dirty: bool,
+    reset_zs: bool,
+    discard_zs: bool,
+    clears: Vec<(usize, super::raster::State, u32, [u8; 4])>,
+    depth: f32,
+    stencil: u8,
+    pending: Vec<Packet>,
+    has_wide_general: bool,
+    pending_written_slots: u8,
+    has_logic_or_advanced_blend: bool,
+    has_occlusion: bool,
+    has_mesh: bool,
+    pipeline_splits: u8,
+    pipeline_split_fbo: u32,
+}
+impl Inputs {
+    /// Exchange what is recorded. Indirect draws and barriers cannot wait, see
+    /// `can_defer_blit`.
+    fn swap_recording(&mut self, r: &mut Recording) {
+        use std::mem::swap;
+        debug_assert!(self.gpu_draw.is_none() && self.barriers.is_empty());
+        swap(&mut self.budget, &mut r.budget);
+        swap(&mut self.clear, &mut r.clear);
+        swap(&mut self.load_dirty, &mut r.load_dirty);
+        swap(&mut self.reset_zs, &mut r.reset_zs);
+        swap(&mut self.discard_zs, &mut r.discard_zs);
+        swap(&mut self.clears, &mut r.clears);
+        swap(&mut self.depth, &mut r.depth);
+        swap(&mut self.stencil, &mut r.stencil);
+        swap(&mut self.pending, &mut r.pending);
+        swap(&mut self.has_wide_general, &mut r.has_wide_general);
+        swap(
+            &mut self.pending_written_slots,
+            &mut r.pending_written_slots,
+        );
+        swap(
+            &mut self.has_logic_or_advanced_blend,
+            &mut r.has_logic_or_advanced_blend,
+        );
+        swap(&mut self.has_occlusion, &mut r.has_occlusion);
+        swap(&mut self.has_mesh, &mut r.has_mesh);
+        swap(&mut self.pipeline_splits, &mut r.pipeline_splits);
+        swap(&mut self.pipeline_split_fbo, &mut r.pipeline_split_fbo);
+    }
 }
 struct FullscreenGridEntry {
     mesh: std::sync::Weak<g31_linux::GeneralMesh>,
@@ -1246,10 +1299,35 @@ fn admit_blit(c: &Binding, n: usize) -> Result<()> {
     }
     c.inputs.budget.check_count(n)
 }
+/// Record draws into `level` of a texture. What is recorded already goes on
+/// afterwards, and must not depend on the order.
+pub(super) fn begin_copy_target(c: &mut Binding, slot: super::texture::Slot, level: i32) {
+    debug_assert!(c.inputs.copy_target.is_none() && c.inputs.aside.is_none());
+    if c.inputs.has_work() {
+        let mut aside = Box::<Recording>::default();
+        c.inputs.swap_recording(&mut aside);
+        c.inputs.aside = Some(aside);
+    }
+    c.inputs.copy_target = Some((slot, level));
+}
 pub(super) fn flush_copy_target(c: &mut Binding, async_ok: bool) -> Result<()> {
     let Some((slot, level)) = c.inputs.copy_target.take() else {
         return Ok(());
     };
+    let result = submit_copy_target(c, slot, level, async_ok);
+    if let Some(mut aside) = c.inputs.aside.take() {
+        // Whatever became of the draws into the texture, they are gone.
+        c.inputs.discard_packets();
+        c.inputs.swap_recording(&mut aside);
+    }
+    result
+}
+fn submit_copy_target(
+    c: &mut Binding,
+    slot: super::texture::Slot,
+    level: i32,
+    async_ok: bool,
+) -> Result<()> {
     if !c.inputs.has_work() {
         return Ok(());
     }
@@ -2941,6 +3019,13 @@ impl Inputs {
             || self.pending.iter().any(|p| p.raster.uses_stencil())
     }
 
+    pub(super) fn pending_draws(&self) -> usize {
+        self.pending.len()
+    }
+    /// Whether the pass of the framebuffer waits behind `copy_target`.
+    pub(super) fn has_aside(&self) -> bool {
+        self.aside.is_some()
+    }
     fn has_work(&self) -> bool {
         // EGL, GLX and FBO flushes use !pending() as a success shortcut.
         // A failed prefix must keep blocking that shortcut until teardown.

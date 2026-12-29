@@ -81,12 +81,14 @@ pub(super) fn flush_draw_async(c: &mut Binding) -> Result<i32> {
 }
 fn flush_to(c: &mut Binding, next: u32) -> Result<i32> {
     if c.inputs.copy_target.is_some() {
-        return match vertex::flush_copy_target(c, true) {
-            Ok(()) => Ok(0),
-            Err(0x507) => Ok(-1),
-            Err(OUT_OF_MEMORY) => Ok(NO_MEMORY),
-            Err(_) => Ok(DECLINE),
-        };
+        match vertex::flush_copy_target(c, true) {
+            // What was recorded for the framebuffer may stand behind it.
+            Ok(()) if vertex::has_work(c) => (),
+            Ok(()) => return Ok(0),
+            Err(0x507) => return Ok(-1),
+            Err(OUT_OF_MEMORY) => return Ok(NO_MEMORY),
+            Err(_) => return Ok(DECLINE),
+        }
     }
     if !vertex::handoff::eligible(c) {
         return Ok(DECLINE);

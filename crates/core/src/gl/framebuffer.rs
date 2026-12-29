@@ -184,7 +184,7 @@ const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
 pub(super) use blit::copy::{copy_fbo, direct as direct_copy};
-pub(super) use blit::store_cleared_depth;
+pub(super) use blit::{is_copy_target, prepare_patch, record_patch, store_cleared_depth};
 static API: g31_abi::FrameHandoff = g31_abi::FrameHandoff {
     base: g31_abi::FrameReplay {
         base: g31_abi::FrameCopy {
@@ -1719,12 +1719,14 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, mode: ChangeM
         ChangeMode::ReadBase => None,
         _ => level,
     };
-    if c.inputs
+    let same = c
+        .inputs
         .copy_target
         .as_ref()
-        .is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && flush_level.is_none_or(|n| n == *i))
-    {
-        vertex::flush_copy_target(c, false)?;
+        .is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && flush_level.is_none_or(|n| n == *i));
+    // Draws that stand behind another copy have to be visible below.
+    if same || c.inputs.has_aside() {
+        vertex::flush_copy_target(c, !same)?;
     }
     match mode {
         ChangeMode::Replace => {}
@@ -1743,19 +1745,21 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, mode: ChangeM
             }
         }
     }
-    if !vertex::has_work(c) || c.frames.draw == 0 {
-        return Ok(());
+    if vertex::has_work(c) && draws_to(c, slot, flush_level)? {
+        flush_current(c)?;
     }
-    if !{
-        let f = c.frames.frame(DRAW)?;
-        f.colors
-            .iter()
-            .chain([&f.depth, &f.stencil])
-            .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && flush_level.is_none_or(|n| n == *i)))
-    } {
-        return Ok(());
+    Ok(())
+}
+/// Whether the texture is attached to the framebuffer that draws go to.
+fn draws_to(c: &Binding, slot: &Slot, level: Option<i32>) -> Result<bool> {
+    if c.frames.draw == 0 {
+        return Ok(false);
     }
-    flush_current(c)
+    let f = c.frames.frame(DRAW)?;
+    Ok(f.colors
+        .iter()
+        .chain([&f.depth, &f.stencil])
+        .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i))))
 }
 /// Split only a private offscreen pass admitted by the existing transition
 /// path. A decline preserves the queue.
@@ -1769,6 +1773,10 @@ pub(super) fn finish_mesh_prefix(c: &mut Binding) -> Result<()> {
 fn flush_current(c: &mut Binding) -> Result<()> {
     if vertex::lost(c) {
         return Err(0x507);
+    }
+    vertex::flush_copy_target(c, true)?;
+    if !vertex::has_work(c) {
+        return Ok(());
     }
     let (device, out) = c.frames.resolve(vertex::written_slots(c))?;
     flush_result(vertex::flush_bound(

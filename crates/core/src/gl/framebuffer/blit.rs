@@ -768,11 +768,11 @@ pub(super) fn try_enqueue_tex_copy_pre(
     if c.frames.device.is_none() {
         return Ok(false);
     }
-    let same_copy_target = c
-        .inputs
-        .copy_target
-        .as_ref()
-        .is_some_and(|(s, l)| Arc::ptr_eq(s, &dst_slot) && *l == dl);
+    // Draws that stand behind the open copy may belong before this one.
+    if c.inputs.has_aside() {
+        vertex::flush_copy_target(c, true)?;
+    }
+    let same_copy_target = is_copy_target(c, &dst_slot, dl);
     // When `src_is_read_fbo` and `read == draw`, `src_slot` is attached to the
     // draw FBO, so `bound_as_draw0` (which requires `!f.colors.contains(src)`)
     // is guaranteed false without a HashMap lookup or `f.samples()` scan.
@@ -849,6 +849,71 @@ pub(super) fn try_enqueue_tex_copy_pre(
         }
     }
     Ok(false)
+}
+
+pub(in crate::gl) fn is_copy_target(c: &Binding, slot: &Slot, level: i32) -> bool {
+    let target = c.inputs.copy_target.as_ref();
+    target.is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && *i == level)
+}
+
+/// Whether draws into `level` can be recorded now, behind every pass that
+/// uses its image `id`. Submits what is recorded already if that depends on
+/// the present contents.
+pub(in crate::gl) fn prepare_patch(
+    c: &mut Binding,
+    slot: &Slot,
+    level: i32,
+    id: u64,
+) -> Result<bool> {
+    if c.fbo_handoff == vertex::handoff::Mode::Off
+        || c.frames.device.is_none()
+        || !vertex::can_defer_blit(c)
+    {
+        return Ok(false);
+    }
+    // A long list of patches has to start on its way as well.
+    if !is_copy_target(c, slot, level) || c.inputs.pending_draws() >= 256 {
+        vertex::flush_copy_target(c, true)?;
+    }
+    let depends = |c: &Binding| -> Result<bool> {
+        Ok(vertex::handoff::is_recorded(c, id) || super::draws_to(c, slot, Some(level))?)
+    };
+    if c.inputs.copy_target.is_none() && vertex::has_work(c) && depends(c)? {
+        if c.frames.draw == 0 {
+            // The pass of a window belongs to the vendor.
+            return Ok(false);
+        }
+        match handoff::flush_draw_async(c)? {
+            0 => (),
+            -1 => return Err(LOST),
+            g31_abi::NO_MEMORY => return Err(OUT_OF_MEMORY),
+            _ => return Ok(false),
+        }
+    }
+    vertex::handoff::storage_ready(c)
+}
+
+/// Draw `sample` over a part of `level`, after `prepare_patch`.
+pub(in crate::gl) fn record_patch(
+    c: &mut Binding,
+    slot: &Slot,
+    level: i32,
+    sample: texture::Sample,
+    at: [u32; 2],
+    size: [u32; 2],
+) -> Result<()> {
+    let program = deferred_blit_program()?;
+    if c.inputs.copy_target.is_none() {
+        vertex::begin_copy_target(c, slot.clone(), level);
+    }
+    let area = [at[0], at[1], size[0], size[1]].map(|v| v as i32);
+    let whole = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
+    let result = vertex::enqueue_blit_quad(c, program, sample, area, whole, false);
+    // The pass of the framebuffer must not stay behind a copy without draws.
+    if result.is_err() && c.inputs.pending_draws() == 0 {
+        vertex::flush_copy_target(c, true)?;
+    }
+    result
 }
 
 /// glCopyImageSubData accepts two color formats when they are the same or
