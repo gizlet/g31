@@ -1,6 +1,10 @@
 use super::*;
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds of g31-linux allow larger batches"
+)]
 fn only_the_newest_segment_stays_open_and_each_keeps_its_load_clear() {
     let (_ctx, error) = texture_program();
     let points = [

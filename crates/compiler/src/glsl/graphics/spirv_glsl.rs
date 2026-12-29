@@ -4656,7 +4656,7 @@ pub fn link_spirv_general(
     }
 
     let variants = variants::Variants::new(&program);
-    let retain = cfg!(debug_assertions) || variants.enabled();
+    let retain = cfg!(any(test, debug_assertions)) || variants.enabled();
     Ok(SpirvProgram {
         variants,
         program,

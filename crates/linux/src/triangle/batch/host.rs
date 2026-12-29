@@ -39,6 +39,9 @@ impl<'a> HostBatch<'a> {
         }
         plan.states.copy_from_slice(states);
         plan.link_blends()?;
+        // The graph check decodes the linked code. Release builds copy it
+        // straight into the buffer of a submission, and there is none here.
+        plan.materialize_code()?;
         let packet = plan.encode(BASE, 0x809)?;
         Ok(Self { plan, packet })
     }

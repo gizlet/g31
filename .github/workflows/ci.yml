@@ -139,10 +139,10 @@ jobs:
         run: cargo xtask fetch
       - run: cargo xtask verify
       - run: cargo clippy --workspace --offline --locked --all-targets -- -D warnings
-      - name: Check grids, packed vertex streams, draw slots, RGBA8 jobs and SSBO atomics in the v7 instruction model
-        run: |
-          cargo test --offline --locked --release -p g31-bifrost --test indirect --test gather --test draw_indirect --test image --test atomic --test blit --test triangle_list
-          cargo test --offline --locked --release -p g31-compiler --test image_store --test scalar --test atomic --test graphics --test graphics_aliases
+      # Release builds take other branches in many places, and only those run
+      # on a device.
+      - name: Test the release build
+        run: cargo test --offline --locked --release --workspace
       - name: Check staged fragment paths and individual triangle jobs
         env:
           G31_GL_DISCARD: staged
