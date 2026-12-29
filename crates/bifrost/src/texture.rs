@@ -306,7 +306,16 @@ impl Texture2D<'_> {
             return Err(Error::InvalidTarget);
         }
         let mut image = [0; TEXTURE_BYTES];
-        let format = self.format.pixel_format(self.srgb, features)?;
+        // V7 reads compressed images in the orders RGBA and RGB1 only. The
+        // swizzle can swap red and blue, and it applies to the border too
+        // (Mesa pan_texture_afbc_reswizzle).
+        let compressed = matches!(self.mips[0].layout, Layout::AfbcTiled { .. });
+        let (texel, swapped) = match self.format {
+            Format::Bgra8 if compressed => (Format::Rgba8, true),
+            Format::Bgrx8 if compressed => (Format::Rgbx8, true),
+            format => (format, false),
+        };
+        let format = texel.pixel_format(self.srgb, features)?;
         let [bw, bh] = self.format.dimensions();
         let tag = self.format.surface_tag();
         word(&mut image, 0, 2 | (dim << 4) | (format << 10));
@@ -374,10 +383,11 @@ impl Texture2D<'_> {
             word(&mut image, at + 8, row);
             word(&mut image, at + 12, step);
         }
-        let swiz_word = u32::from(swizzle[0])
-            | (u32::from(swizzle[1]) << 3)
-            | (u32::from(swizzle[2]) << 6)
-            | (u32::from(swizzle[3]) << 9);
+        let [r, g, b, a] = swizzle.map(|channel| match channel {
+            0 | 2 if swapped => 2 - u32::from(channel),
+            channel => u32::from(channel),
+        });
+        let swiz_word = r | (g << 3) | (b << 6) | (a << 9);
         word(
             &mut image,
             8,
@@ -417,7 +427,11 @@ impl Texture2D<'_> {
             // Linear and U-tiled textures use the hardware component order
             // in the format and an identity post-swizzle. The sampler takes
             // logical channels, even when the pixel bytes are stored BGRA.
-            for (i, channel) in params.border.into_iter().enumerate() {
+            let mut border = params.border;
+            if swapped {
+                border.swap(0, 2);
+            }
+            for (i, channel) in border.into_iter().enumerate() {
                 word(
                     &mut image,
                     48 + 4 * i,
