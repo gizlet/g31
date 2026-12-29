@@ -27,19 +27,34 @@ struct Info {
 
 impl Info {
     // Shared attachments can be redefined without changing dimensions.
-    // Retain the selected image's logical channel count as well.
-    fn check_color(self, opaque: bool) -> Result<()> {
-        let actual = if opaque { RGB8 } else { RGBA8 };
-        if self.color != actual {
-            return Err(INVALID_FRAMEBUFFER);
+    // The plane must still store the format that was validated.
+    fn check_color(self, fourcc: u32) -> Result<()> {
+        let stored = gl_for_fourcc(fourcc);
+        // An upload can keep the four bits per channel that no target has.
+        if stored == gl_for_fourcc(fourcc_for_gl(self.color)) || stored == self.color {
+            Ok(())
+        } else {
+            Err(INVALID_FRAMEBUFFER)
         }
-        Ok(())
+    }
+}
+
+/// The sized format of an image. Unsized ones store eight bits per channel.
+fn sized(format: u32) -> u32 {
+    match format {
+        0x1908 => RGBA8,
+        texture::RGB => RGB8,
+        other => other,
     }
 }
 
 enum Side<'a> {
     Object(&'a Frame),
-    Default { color: Plane, depth: Option<Plane> },
+    Default {
+        color: Plane,
+        depth: Option<Plane>,
+        top_down: bool,
+    },
 }
 impl<'a> Side<'a> {
     /// # Safety
@@ -92,6 +107,7 @@ impl<'a> Side<'a> {
             } else {
                 Some(plane(target.depth, (w * 4).next_multiple_of(64), D24S8)?)
             },
+            top_down: true,
         })
     }
     fn attachment(f: &Frame, slot: Option<usize>) -> Option<&Attachment> {
@@ -114,25 +130,29 @@ impl<'a> Side<'a> {
                 Ok(Info {
                     size,
                     samples,
-                    color: if color == 0x1908 { RGBA8 } else { color },
+                    color: sized(color),
                     depth: f.depth.as_ref().map_or(0, Attachment::zs_format),
                     stencil: f.stencil.is_some(),
                     top_down: false,
                 })
             }
-            Self::Default { color, depth } => Ok(Info {
+            Self::Default {
+                color,
+                depth,
+                top_down,
+            } => Ok(Info {
                 size: color.size,
                 samples: 0,
                 color: if color.opaque() { RGB8 } else { RGBA8 },
                 depth: if depth.is_some() { D24S8 } else { 0 },
                 stencil: depth.is_some(),
-                top_down: true,
+                top_down: *top_down,
             }),
         }
     }
     fn plane(&self, d: &Device, zs: bool, slot: Option<usize>, info: Info) -> Result<Plane> {
         let mut p = match self {
-            Self::Default { color, depth } => {
+            Self::Default { color, depth, .. } => {
                 if zs {
                     depth.as_ref().ok_or(INVALID_FRAMEBUFFER)?
                 } else {
@@ -163,7 +183,7 @@ impl<'a> Side<'a> {
             // pass restore already uses this lossless raw-byte view.
             p.format = u32::from_le_bytes(*b"AB24");
         } else {
-            info.check_color(p.opaque())?;
+            info.check_color(p.format)?;
         }
         Ok(p)
     }
@@ -321,12 +341,21 @@ fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_
                 continue;
             }
             let b = destination.plane(d, depth, Some(index), Info { color, ..dst })?;
-            if a.buffer.handle() == b.buffer.handle() && c.client == Client::Es {
+            // The levels of one texture can share a buffer.
+            if a.buffer.handle() == b.buffer.handle()
+                && a.offset == b.offset
+                && c.client == Client::Es
+            {
                 return Err(INVALID_OPERATION);
             }
             targets.push(b);
         }
-        Copy::new(a, targets, region, depth, channels, linear)
+        let copy = Copy::new(a, targets, region, depth, channels, linear)?;
+        Ok(if converts_srgb(c.client) {
+            copy.decode_srgb()
+        } else {
+            copy
+        })
     };
     let rgba = (slots != 0).then(|| prepare(false, 15)).transpose()?;
     let packed = (zs != 0).then(|| prepare(true, zs)).transpose()?;
@@ -334,6 +363,12 @@ fn perform(c: &Binding, request: Request, source: Side<'_>, destination: Side<'_
     Ok((if slots != 0 { COLOR } else { 0 })
         | (if zs & 7 != 0 { Z } else { 0 })
         | (if zs & 8 != 0 { S } else { 0 }))
+}
+
+/// OpenGL ES converts the colors of a blit from and to sRGB. OpenGL copies
+/// their bytes unless GL_FRAMEBUFFER_SRGB is enabled, which it never is here.
+fn converts_srgb(client: Client) -> bool {
+    client == Client::Es
 }
 
 #[cold]
@@ -385,11 +420,20 @@ fn full_resolve(request: Request, s: &Selection) -> bool {
         && s.dst.color == RGBA8
 }
 
-fn try_defer_color_blit(c: &mut Binding, r: Request) -> Result<Option<u32>> {
+/// Record the blit as a draw into the pass of its destination, a framebuffer
+/// object or the default framebuffer that `window` describes.
+///
+/// # Safety
+/// See `Side::select` for `window`.
+unsafe fn try_defer_color_blit(
+    c: &mut Binding,
+    r: Request,
+    window: *const Target,
+) -> Result<Option<u32>> {
     if cfg!(any(test, debug_assertions))
         || c.fbo_handoff == vertex::handoff::Mode::Off
         || c.frames.read == 0
-        || c.frames.draw == 0
+        || c.frames.draw == 0 && window.is_null()
         || c.frames.read == c.frames.draw
         || r.mask & (Z | S) != 0
         || !vertex::can_defer_blit(c)
@@ -397,8 +441,14 @@ fn try_defer_color_blit(c: &mut Binding, r: Request) -> Result<Option<u32>> {
         return Ok(None);
     }
     let (selection, src_sample, dst_size) = {
+        // SAFETY: the read side is a framebuffer object. The caller pins the
+        // window while its size and format are read.
         let src = unsafe { Side::select(&c.frames, READ, std::ptr::null()) }?;
-        let dst = unsafe { Side::select(&c.frames, DRAW, std::ptr::null()) }?;
+        let mut dst = unsafe { Side::select(&c.frames, DRAW, window) }?;
+        if let Side::Default { top_down, .. } = &mut dst {
+            // Draws use the coordinates of GL. The pass turns them over.
+            *top_down = false;
+        }
         let Some(sel) = select(c, r, &src, &dst)? else {
             return Ok(Some(0));
         };
@@ -442,12 +492,13 @@ fn try_defer_color_blit(c: &mut Binding, r: Request) -> Result<Option<u32>> {
             vertex::enqueue_resolve(c, program, layers, plane.size)?;
             return Ok(Some(COLOR));
         }
+        let srgb = [sel.src.color, sel.dst.color].contains(&SRGB8_ALPHA8);
         if sel.zs != 0
             || sel.slots != 1
             || sel.src.samples != 0
             || sel.dst.samples != 0
-            || sel.src.color != RGBA8
-            || sel.dst.color != RGBA8
+            // A draw always converts.
+            || srgb && !converts_srgb(c.client)
             || src.same_image(&dst, Some(0))
         {
             return Ok(None);
@@ -455,17 +506,15 @@ fn try_defer_color_blit(c: &mut Binding, r: Request) -> Result<Option<u32>> {
         let Side::Object(rf) = src else {
             return Ok(None);
         };
-        let Side::Object(df) = dst else {
-            return Ok(None);
-        };
-        if !matches!(df.draw_attachment(0), Some(Attachment::Texture(slot, level)) if texture::local_target(slot, *level))
+        if let Side::Object(df) = dst
+            && !df.draw_attachment(0).is_some_and(Attachment::is_local)
         {
             return Ok(None);
         }
-        let Some(Attachment::Texture(src_slot, src_level)) = rf.read_attachment() else {
+        let (Some(device), Some(from)) = (&c.frames.device, rf.read_attachment()) else {
             return Ok(None);
         };
-        let Some(sample) = texture::blit_sample(src_slot, *src_level, sel.linear) else {
+        let Some(sample) = from.sample(device, sel.linear, c.textures.utiled) else {
             return Ok(None);
         };
         let dst_size = sel.dst.size;
@@ -516,8 +565,16 @@ pub(super) unsafe extern "C" fn invoke(
         if c.inputs.copy_target.is_some() {
             vertex::flush_copy_target(c, false)?;
         }
-        if let Some(mask) = try_defer_color_blit(c, r)? {
+        // SAFETY: the vendor pins the window through return.
+        if let Some(mask) = unsafe { try_defer_color_blit(c, r, draw) }? {
             return Ok(mask);
+        }
+        if c.frames.draw == 0
+            && c.frames.read != 0
+            && (vertex::has_work(c) || vertex::handoff::pending(c))
+        {
+            // Only the vendor can flush the pass of a window. It comes back.
+            return Err(g31_abi::FRAME_DECLINED as u32);
         }
         vertex::handoff::prior(c)?;
         vertex::handoff::join(c)?;
@@ -766,15 +823,10 @@ pub(super) fn try_enqueue_tex_copy_pre(
         }
     }
     if can_enqueue {
-        let mut src_sample = match pre_sample {
+        let src_sample = match pre_sample {
             Some(s) => Some(s),
-            None => texture::blit_sample(src_slot, sl, false),
+            None => texture::blit_sample(src_slot, sl, false, c.textures.utiled),
         };
-        if src_sample.is_none() && texture::local_target(src_slot, sl) {
-            let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
-            let _ = texture::render_target(src_slot, sl, device)?;
-            src_sample = texture::blit_sample(src_slot, sl, false);
-        }
         if let Some(sample) = src_sample
             && vertex::handoff::storage_ready(c)?
         {
@@ -1179,11 +1231,56 @@ mod tests {
             let region = Region::clip(request, rgb.size, rgba.size, top_down, false, None).unwrap();
             assert_eq!(region.uv[0][1], if top_down { 1. } else { 0. });
             assert_eq!(region.uv[3][1], if top_down { 0. } else { 1. });
-            rgb.check_color(true).unwrap();
-            rgba.check_color(false).unwrap();
-            assert_eq!(rgb.check_color(false), Err(INVALID_FRAMEBUFFER));
-            assert_eq!(rgba.check_color(true), Err(INVALID_FRAMEBUFFER));
+            for code in [b"XR24", b"XB24"].map(|c| u32::from_le_bytes(*c)) {
+                rgb.check_color(code).unwrap();
+                assert_eq!(rgba.check_color(code), Err(INVALID_FRAMEBUFFER));
+            }
+            for code in [b"AR24", b"AB24"].map(|c| u32::from_le_bytes(*c)) {
+                rgba.check_color(code).unwrap();
+                assert_eq!(rgb.check_color(code), Err(INVALID_FRAMEBUFFER));
+            }
         }
+    }
+    #[test]
+    fn a_blit_accepts_the_planes_of_every_color_format() {
+        let formats = [
+            0x1908,
+            texture::RGB,
+            RGBA8,
+            RGB8,
+            R8,
+            RG8,
+            RGB565,
+            RGBA4,
+            RGB5_A1,
+            SRGB8_ALPHA8,
+            texture::RG16F,
+            texture::RGBA16F,
+        ];
+        for format in formats {
+            let info = Info {
+                color: sized(format),
+                ..image(0)
+            };
+            info.check_color(fourcc_for_gl(format)).unwrap();
+            for other in formats {
+                // These three keep eight bits for each of their channels.
+                let plain = |f| matches!(sized(f), RGBA8 | RGBA4 | RGB5_A1);
+                let same = sized(other) == sized(format) || plain(other) && plain(format);
+                assert_eq!(
+                    info.check_color(fourcc_for_gl(other)).is_ok(),
+                    same,
+                    "{format:#x} stored as {other:#x}"
+                );
+            }
+        }
+        // An uploaded texture can also keep its four bits per channel.
+        let packed = Info {
+            color: RGBA4,
+            ..image(0)
+        };
+        packed.check_color(super::super::RGBA4_FOURCC).unwrap();
+        assert!(image(0).check_color(super::super::RGBA4_FOURCC).is_err());
     }
     #[test]
     fn packed_depth_and_stencil_have_independent_write_masks() {

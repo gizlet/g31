@@ -418,20 +418,27 @@ static void readback(int i) { // glReadPixels straight from the texture
     compare(&t, got, 1, 0, "read back");
 }
 
+static int make_buffer(struct target *t, int format) { // a renderbuffer in place of the texture
+    GLuint r;
+    t->f = &formats[format];
+    glGenRenderbuffers(1, &r);
+    glBindRenderbuffer(GL_RENDERBUFFER, r);
+    glRenderbufferStorage(GL_RENDERBUFFER, t->f->internal, W, H);
+    int refused = glGetError() != 0;
+    glGenFramebuffers(1, &t->fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, r);
+    if (!refused && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) return 1;
+    if (t->f->renders == 1) fail("%s cannot be rendered to", t->f->name);
+    else skip("cannot be rendered to");
+    return 0;
+}
+
 static void renderbuffer(int i) { // the same from a renderbuffer
     static struct target t;
     static unsigned char got[H][W][4];
-    GLuint r;
-    t.f = &formats[i];
-    if (t.f->renders != 1) skip("no byte read-back for this format");
-    glGenRenderbuffers(1, &r);
-    glBindRenderbuffer(GL_RENDERBUFFER, r);
-    glRenderbufferStorage(GL_RENDERBUFFER, t.f->internal, W, H);
-    glGenFramebuffers(1, &t.fbo);
-    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
-    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, r);
-    if (glCheckFramebufferStatus(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
-        return fail("%s cannot be rendered to", t.f->name);
+    if (formats[i].renders != 1) skip("no byte read-back for this format");
+    if (!make_buffer(&t, i)) return;
     clear(&t, A, -1);
     rect(&t, 10, 10, 50, 40, 0, B);
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
@@ -1384,13 +1391,13 @@ static int window(struct target *t) { // a pbuffer takes the same path as a wind
     t->fbo = 0;
     return 1;
 }
-static void check_window(struct target *t, const char *when) {
+static void check_window(struct target *t, int extra, const char *when) {
     static unsigned char got[H][W][4];
     glBindFramebuffer(GL_FRAMEBUFFER, t->fbo);
     memset(got, 0x77, sizeof got);
     glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, got);
     no_error(when);
-    compare(t, got, 0, 0, when);
+    compare(t, got, 0, extra, when);
 }
 
 enum { W_DEPTH, W_LATE, W_STENCIL, W_STENCIL_SWITCH, W_STENCIL_OLD, W_CLEARONLY, WINDOWS };
@@ -1432,7 +1439,41 @@ static void window_depth(int arg) { // the window keeps depth and stencil while 
         if (how == W_DEPTH) put(&t, 0, 0, W / 2, H, B);
     }
     glDisable(GL_DEPTH_TEST);
-    check_window(&t, "the window");
+    check_window(&t, 0, "the window");
+}
+
+// Copies between images of any format, with glBlitFramebuffer.
+enum { B_FROM, B_INTO, B_SAME, B_UPLOAD, B_BUFFER, B_WINDOW, B_WINDOW_BUFFER, BLITS };
+static const char *const blits[] = {"blitfrom-%s",   "blitinto-%s",        "blitsame-%s",         "blitupload-%s",
+                                    "blitbuffer-%s", "blitwindow-from-%s", "blitwindow-buffer-%s"};
+static void blit_format(int arg) { // the format is that of the source, or for B_INTO of the target
+    static struct target from, t;
+    int i = arg / BLITS, how = arg % BLITS;
+    int source = how == B_INTO ? RGBA8 : i, in_window = how == B_WINDOW || how == B_WINDOW_BUFFER;
+    if (in_window ? !window(&t) : !make(&t, how == B_INTO || how == B_SAME ? i : RGBA8, 0)) return;
+    if (how == B_BUFFER || how == B_WINDOW_BUFFER ? !make_buffer(&from, source) : !make(&from, source, 0)) return;
+    if (how == B_UPLOAD) {
+        upload(&from, 0, 0, W, H, A);
+        upload(&from, 0, 0, 24, 16, B);
+        upload(&from, 40, 48, W, H, C);
+    } else {
+        clear(&from, A, -1);
+        rect(&from, 0, 0, 24, 16, 0, B);
+        rect(&from, 40, 48, W, H, 0, C);
+    }
+    clear(&t, D, -1);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, from.fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+    glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    glBlitFramebuffer(2, 2, 22, 14, 8, 20, 48, 44, GL_COLOR_BUFFER_BIT, GL_LINEAR); // all of one color
+    no_error("glBlitFramebuffer");
+    memcpy(t.want, from.want, sizeof t.want);
+    put(&t, 8, 20, 48, 44, B);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++)
+            for (int k = from.f->parts; k < 4; k++) t.want[y][x][k] = k == 3;
+    if (in_window) check_window(&t, from.f->tol, "after copies to the window");
+    else check_blended(&t, from.f->tol, "after the copies");
 }
 
 // Fill one level of a texture from another one, as in a chain of bloom passes.
@@ -1490,6 +1531,49 @@ static void between_levels(int how) { // 1: the levels come from glGenerateMipma
     }
 }
 
+// Copies from a texture to the window, between other draws of the same frame.
+static void blit_window(int how) { // 1: the last draw on the window uses depth, 2: scissored, 4: enlarged and turned over, 8: a source with another format
+    static struct target from, t;
+    if (!make(&from, how & 8 ? SRGB : RGBA8, 0) || !window(&t)) return;
+    for (int n = 0; n < 6 && !failures; n++) {
+        const float *a = palette[n % 4], *b = palette[(n + 1) % 4], *c = palette[(n + 2) % 4];
+        clear(&from, a, -1);
+        rect(&from, 0, 0, 24, 16, 0, b);
+        rect(&from, 40, 48, W, H, 0, c);
+        clear(&t, D, 1);
+        rect(&t, 4, 4, 30, 60, 0, b);
+        if (n & 1) glFlush(); // the window has a pass in flight
+        int size = how & 4 ? 32 : W;
+        int x0 = 0, y0 = 0, x1 = W, y1 = H;
+        if (how & 2) {
+            glEnable(GL_SCISSOR_TEST);
+            glScissor(x0 = 10, y0 = 6, 40, 50);
+            x1 = 50, y1 = 56;
+        }
+        glBindFramebuffer(GL_READ_FRAMEBUFFER, from.fbo);
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+        if (how & 4) glBlitFramebuffer(0, 0, size, size, W, H, 0, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        else glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, n & 2 ? GL_LINEAR : GL_NEAREST);
+        no_error("glBlitFramebuffer");
+        glDisable(GL_SCISSOR_TEST);
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++) {
+                int sx = how & 4 ? (W - 1 - x) / 2 : x, sy = how & 4 ? (H - 1 - y) / 2 : y;
+                memcpy(t.want[y][x], from.want[sy][sx], sizeof(color));
+            }
+        if (how & 1) {
+            glEnable(GL_DEPTH_TEST);
+            rect(&t, 20, 20, 44, 44, 0.5f, C);
+            flat(A, 30, 30, 60, 60, 0.75f); // only seen where it is not behind the last one
+            for (int y = 30; y < 60; y++)
+                for (int x = 30; x < 60; x++)
+                    if (x >= 44 || y >= 44) memcpy(t.want[y][x], A, sizeof A);
+            glDisable(GL_DEPTH_TEST);
+        }
+        check_window(&t, from.f->tol - 1, "after a copy to the window");
+    }
+}
+
 static void crowd(int arg) { // more draws than fit in one job, against a depth buffer in software
     static struct target t, other;
     static float depth[H][W];
@@ -1532,7 +1616,7 @@ static void crowd(int arg) { // more draws than fit in one job, against a depth 
         }
     }
     glDisable(GL_DEPTH_TEST);
-    if (in_window) check_window(&t, "after many draws");
+    if (in_window) check_window(&t, 0, "after many draws");
     else check(&t, "after many draws");
 }
 
@@ -2171,8 +2255,11 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 4 * KEEPS * DEPTHS; i++)
         add(kept_depth, i, "depthkeep-%s-%s-%d", keeps[i / 4 / DEPTHS], depths[i / 4 % DEPTHS], i % 4);
     for (int i = 0; i < 2 * WINDOWS; i++) add(window_depth, i, "window-%s-%d", windows[i / 2], i % 2);
+    for (int i = 0; i < BLITS * FORMATS; i++) add(blit_format, i, blits[i % BLITS], formats[i / BLITS].name);
     for (int i = 0; i < 8; i++)
         add(between_levels, i, "%slevels-%s%s", i & 4 ? "draw" : "blit", i & 2 ? "up" : "down", i & 1 ? "-mipmap" : "");
+    for (int i = 0; i < 16; i++)
+        add(blit_window, i, "blitwindow%s%s%s%s", i & 1 ? "-depth" : "", i & 2 ? "-scissor" : "", i & 4 ? "-turned" : "", i & 8 ? "-srgb" : "");
     for (int i = 0; i < 8; i++)
         add(crowd, i, "crowd-%s%s%s", i & 1 ? "window" : "fbo", i & 2 ? "-busy" : "", i & 4 ? "-leaves" : "");
     add(own_image, 0, "own-color");

@@ -506,10 +506,12 @@ pub(super) fn blit(request: g31_abi::blit::Request) {
         }
         let frame = frames(table);
         let zs = request.mask & 0x500 != 0;
+        // From a framebuffer object the core can record the copy as a draw,
+        // also for the window.
         let can_defer_blit = !cfg!(any(test, debug_assertions))
             && !zs
-            && (frame.bound)(false)
             && (frame.bound)(true)
+            && ((frame.bound)(false) || current.draw.is_some())
             && {
                 let context = lock(&current.context);
                 !context.lost
@@ -525,7 +527,7 @@ pub(super) fn blit(request: g31_abi::blit::Request) {
         }
         // SAFETY: the EGL binding pins both surface owners. submit keeps
         // their image leases and depth storage locked until the copy ends.
-        let error = unsafe {
+        let copy = || unsafe {
             g31_abi::blit::submit(
                 frame,
                 request,
@@ -535,6 +537,13 @@ pub(super) fn blit(request: g31_abi::blit::Request) {
                 |surface| surface.blit_complete(zs),
             )
         };
+        let mut error = copy();
+        if error == g31_abi::FRAME_DECLINED as u32 {
+            if let Err(e) = finish_current() {
+                return (table.record_error)(gl_error(e));
+            }
+            error = copy();
+        }
         if error == 0x507 {
             lock(&current.context).lose();
             if !(frame.bound)(false)

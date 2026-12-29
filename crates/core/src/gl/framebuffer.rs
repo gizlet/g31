@@ -936,6 +936,29 @@ impl Attachment {
             }
         }
     }
+    /// The image as a draw can sample it for a blit, or `None` if only the
+    /// direct copy can read it.
+    fn sample(&self, device: &Device, linear: bool, allow_utiled: bool) -> Option<texture::Sample> {
+        match self {
+            Self::Texture(tex, level) => texture::blit_sample(tex, *level, linear, allow_utiled),
+            Self::Buffer(buf) => {
+                let b = lock(buf);
+                let plane = b.plane.as_ref()?.local(device).ok()?;
+                (b.samples == 0 && plane.buffer.private_image())
+                    .then(|| texture::plane_sample(plane, b.format, linear))
+            }
+        }
+    }
+    /// Only this process writes the image, so its passes can be recorded.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Texture(tex, level) => texture::local_target(tex, *level),
+            Self::Buffer(buf) => lock(buf)
+                .plane
+                .as_ref()
+                .is_none_or(|plane| plane.buffer.private_image()),
+        }
+    }
     fn resolve_depth(&self, device: &Device) -> Result<Plane> {
         match self {
             Self::Texture(tex, level) => texture::depth_target(tex, *level, device),

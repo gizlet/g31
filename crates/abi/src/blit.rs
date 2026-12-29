@@ -45,6 +45,9 @@ pub struct Target {
 /// Preserve default depth/stencil only when modified by a successful
 /// copy. The completion closure runs while that image is still pinned.
 ///
+/// `FRAME_DECLINED` means that nothing has happened, because the default
+/// framebuffer has a pass that the vendor has to finish first.
+///
 /// # Safety
 /// The owner must supply handles belonging to this resident core and
 /// keep them valid while the corresponding mutex is held.

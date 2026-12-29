@@ -1603,28 +1603,12 @@ pub(super) fn copy_src_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], Optio
         return None;
     }
     let size = image.size;
-    let sample = if !image.srgb()
-        && let Source::Rendered(plane) = &image.source
+    let sample = if let Source::Rendered(plane) = &image.source
         && plane.samples == 0
         && !plane.opaque()
         && !plane.bgra()
-        && !plane.rg16f()
     {
-        Some(Sample::from_inner(SampleInner {
-            utiled: false,
-            texels: None,
-            level: image.clone(),
-            chain: None,
-            array: None,
-            sampler: Sampler {
-                min: g31_linux::Filter::Nearest,
-                mag: g31_linux::Filter::Nearest,
-                wrap: [Wrap::Clamp, Wrap::Clamp],
-                ..Sampler::NEAREST
-            },
-            params: SamplerParams::default(),
-            cached_host: None,
-        }))
+        Some(Sample::from_inner(plain_sample(image.clone(), false)))
     } else {
         None
     };
@@ -1713,51 +1697,60 @@ pub(super) fn cpu_copy_subrect(
 pub(super) fn color_layer(mut plane: Plane, offset: u32) -> Sample {
     plane.samples = 0;
     plane.offset = offset;
-    Sample::from_inner(SampleInner {
-        utiled: false,
-        texels: None,
-        level: Arc::new(Level::new(plane.size, RGBA8, Source::Rendered(plane))),
-        chain: None,
-        array: None,
-        sampler: Sampler::NEAREST,
-        params: SamplerParams::default(),
-        cached_host: None,
-    })
+    plane_sample(plane, RGBA8, false)
 }
 
-pub(super) fn blit_sample(slot: &Slot, level: i32, linear: bool) -> Option<Sample> {
-    let tex = lock(slot);
-    let image = tex.at(level as usize)?.clone();
-    drop(tex);
-    if image.srgb() || !matches!(image.internal, RGBA | RGBA8) {
-        return None;
-    }
-    let Source::Rendered(plane) = &image.source else {
-        return None;
-    };
-    if plane.samples != 0 || plane.opaque() || plane.bgra() || plane.rg16f() {
-        return None;
-    }
+/// Sample a rendered image that belongs to no texture.
+pub(super) fn plane_sample(plane: Plane, internal: u32, linear: bool) -> Sample {
+    let level = Level::new(plane.size, internal, Source::Rendered(plane));
+    Sample::from_inner(plain_sample(Arc::new(level), linear))
+}
+
+/// Sample one level as it is, without the parameters of its texture.
+fn plain_sample(level: Arc<Level>, linear: bool) -> SampleInner {
     let filter = if linear {
         g31_linux::Filter::Linear
     } else {
         g31_linux::Filter::Nearest
     };
-    Some(Sample::from_inner(SampleInner {
+    SampleInner {
         utiled: false,
         texels: None,
-        level: image,
+        level,
         chain: None,
         array: None,
         sampler: Sampler {
             min: filter,
             mag: filter,
-            wrap: [Wrap::Clamp, Wrap::Clamp],
             ..Sampler::NEAREST
         },
         params: SamplerParams::default(),
         cached_host: None,
-    }))
+    }
+}
+
+/// The source of a blit as a draw samples it. An image of another process is
+/// left to the direct copy, which waits for its owner.
+pub(super) fn blit_sample(
+    slot: &Slot,
+    level: i32,
+    linear: bool,
+    allow_utiled: bool,
+) -> Option<Sample> {
+    let tex = lock(slot);
+    let image = tex.at(level as usize)?.clone();
+    let local = match &image.source {
+        Source::Rendered(plane) => plane.samples == 0 && !plane.buffer.image_failed(),
+        Source::Owned(_) => true,
+        Source::External(_) | Source::Blocks(_) => false,
+    };
+    if !local || !image.renderable() {
+        return None;
+    }
+    let mut inner = plain_sample(image, linear);
+    // Share the upload with draws that sample the same texture.
+    inner.utiled = allow_utiled && inner.owned_utiled(&tex);
+    Some(Sample::from_inner(inner))
 }
 
 /// Whether a new plane for a level may be compressed. Image units access

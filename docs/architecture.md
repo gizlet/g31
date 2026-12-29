@@ -1328,6 +1328,26 @@ six clamped pixels and ten errors with unchanged destinations. They read
 two llvmpipe vector widths.
 Only an explicit board run can test G31 execution and actual display memory.
 
+### Framebuffer blits
+
+`glBlitFramebuffer` accepts every color format that can be rendered to, as
+its source and as its target. Components that the source lacks read as zero,
+alpha as one. OpenGL ES decodes an sRGB source and encodes for an sRGB
+target. OpenGL copies the stored bytes, because the driver does not have
+`GL_FRAMEBUFFER_SRGB`.
+
+A color blit from one single-sample image to another is
+[recorded as a draw](../crates/core/src/gl/framebuffer/blit.rs) in the pass of
+its target, and the application does not wait for the GPU. The source is a
+texture or a renderbuffer of this process, the target also the window. The
+vendor describes the window with every blit. When the core cannot record one,
+it declines before anything has happened. The vendor then finishes the pass of
+the window and asks again.
+
+Blits of depth or stencil, to several targets, of multisampled images and of
+images from other processes are direct copies, which wait. So are blits whose
+source is the window.
+
 ## Compressed 2D textures
 
 The [GL level store](../crates/core/src/gl/texture/blocks.rs) retains

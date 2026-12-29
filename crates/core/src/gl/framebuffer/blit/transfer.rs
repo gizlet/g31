@@ -1,7 +1,7 @@
 //! All copies use GPU jobs. For a clipped 4 -> 1 color resolve, reduce the
 //! four layers to a private surface first. Only the clipped quad then touches
 //! the caller's draw image. A depth/stencil reduction chooses sample zero.
-use super::super::{copy_view, gl_for_fourcc};
+use super::super::{RGBA4_FOURCC, copy_view, gl_for_fourcc};
 use super::{Device, INVALID_OPERATION, OUT_OF_MEMORY, Plane, Region, Result};
 use g31_compiler::graphics::{self, Program};
 use g31_linux::{
@@ -42,8 +42,11 @@ fn attachment(p: &Plane) -> ColorAttachment<'_> {
 /// What a copy keeps of each texel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Keep {
-    /// The color, converted to the format of the destination.
+    /// The stored values, converted to the format of the destination. Bytes
+    /// that encode sRGB stay as they are.
     Values,
+    /// The color. An sRGB source is decoded and an sRGB target encodes.
+    Colors,
     /// The stored bits, for two color formats of the same texel size.
     Bits,
     /// Packed depth and stencil. Passes move them as four plain bytes.
@@ -55,6 +58,8 @@ enum Keep {
 fn view_format(keep: Keep, from: u32, to: u32) -> u32 {
     match keep {
         Keep::Values | Keep::Depth => copy_view(from, to),
+        Keep::Colors if from == RGBA4_FOURCC => copy_view(from, to),
+        Keep::Colors => from,
         Keep::Bits => to,
     }
 }
@@ -230,6 +235,14 @@ impl Copy {
     /// channels must retain zero RGB and one alpha after a masked draw.
     pub(super) fn initialize_texture(mut self) -> Self {
         self.initialize = Some([0, 0, 0, if self.channels == 15 { 0 } else { 255 }]);
+        self
+    }
+
+    /// Copy colors instead of stored values. Depth is not affected.
+    pub(super) fn decode_srgb(mut self) -> Self {
+        if self.keep == Keep::Values {
+            self.keep = Keep::Colors;
+        }
         self
     }
 
