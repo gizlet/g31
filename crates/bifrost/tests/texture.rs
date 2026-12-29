@@ -42,6 +42,57 @@ fn single_linear_normalized_level() {
     );
 }
 
+#[test]
+fn compressed_bgra_images_are_read_as_rgba_with_a_swizzle() {
+    let encode = |format, layout, params: SamplerParams| {
+        Texture2D {
+            size: [32, 32],
+            format,
+            srgb: false,
+            mips: &[Surface {
+                gpu: 0x0300_0000,
+                bytes: 1 << 20,
+                layout,
+            }],
+        }
+        .encode_with_params(DESC, Sampler::NEAREST, params)
+        .unwrap()
+    };
+    let params = |swizzle, border| SamplerParams {
+        swizzle,
+        border,
+        ..Default::default()
+    };
+    let compressed = Layout::AfbcTiled { ytr: false };
+    let border = [0.1, 0.2, 0.3, 0.4];
+    for (bgra, rgba) in [
+        (Format::Bgra8, Format::Rgba8),
+        (Format::Bgrx8, Format::Rgbx8),
+    ] {
+        // Red and blue change places wherever the application names them, in
+        // the swizzle as well as in the color outside the image.
+        for (logical, stored) in [
+            ([0, 1, 2, 3], [2, 1, 0, 3]),
+            ([2, 2, 0, 5], [0, 0, 2, 5]),
+            ([4, 5, 1, 3], [4, 5, 1, 3]),
+        ] {
+            assert_eq!(
+                encode(bgra, compressed, params(logical, border)),
+                encode(rgba, compressed, params(stored, [0.3, 0.2, 0.1, 0.4])),
+                "{logical:?}"
+            );
+        }
+        // Other layouts have formats for both orders.
+        let linear = Layout::Linear { pitch: 128 };
+        let plain = params([0, 1, 2, 3], border);
+        assert_ne!(encode(bgra, linear, plain), encode(rgba, linear, plain));
+        assert_eq!(
+            encode(bgra, linear, plain)[48..64],
+            encode(rgba, linear, plain)[48..64]
+        );
+    }
+}
+
 fn mip_descriptor(
     format: Format,
     sampler: Sampler,

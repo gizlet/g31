@@ -1,7 +1,9 @@
 //! All copies use GPU jobs. For a clipped 4 -> 1 color resolve, reduce the
 //! four layers to a private surface first. Only the clipped quad then touches
 //! the caller's draw image. A depth/stencil reduction chooses sample zero.
+use super::super::{RGBA4_FOURCC, copy_view, gl_for_fourcc};
 use super::{Device, INVALID_OPERATION, OUT_OF_MEMORY, Plane, Region, Result};
+use crate::gl::vertex::handoff::others;
 use g31_compiler::graphics::{self, Program};
 use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
@@ -38,16 +40,29 @@ fn attachment(p: &Plane) -> ColorAttachment<'_> {
         bgra: p.bgra(),
     }
 }
-// An opaque plane must sample with the RGB1/BGR1 component order, even
-// when it shares a blit with destinations that have a real alpha channel.
-// Copying into private RGBA storage changes only the physical byte order.
-fn view_format(bgra: bool, opaque: bool) -> u32 {
-    u32::from_le_bytes(match (bgra, opaque) {
-        (false, false) => *b"AB24",
-        (false, true) => *b"XB24",
-        (true, false) => *b"AR24",
-        (true, true) => *b"XR24",
-    })
+/// What a copy keeps of each texel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Keep {
+    /// The stored values, converted to the format of the destination. Bytes
+    /// that encode sRGB stay as they are.
+    Values,
+    /// The color. An sRGB source is decoded and an sRGB target encodes.
+    Colors,
+    /// The stored bits, for two color formats of the same texel size.
+    Bits,
+    /// Packed depth and stencil. Passes move them as four plain bytes.
+    Depth,
+}
+/// The format to sample plane `from` in while drawing into plane `to`. An
+/// opaque plane keeps its RGB1/BGR1 component order, even when it shares a
+/// blit with destinations that have a real alpha channel.
+fn view_format(keep: Keep, from: u32, to: u32) -> u32 {
+    match keep {
+        Keep::Values | Keep::Depth => copy_view(from, to),
+        Keep::Colors if from == RGBA4_FOURCC => copy_view(from, to),
+        Keep::Colors => from,
+        Keep::Bits => to,
+    }
 }
 fn program(count: usize) -> Result<&'static Program> {
     static PROGRAMS: [OnceLock<Program>; 8] = [const { OnceLock::new() }; 8];
@@ -130,7 +145,7 @@ fn route(
 pub(super) struct Copy {
     src: Plane,
     targets: Vec<Plane>,
-    depth: bool,
+    keep: Keep,
     linear: bool,
     region: Region,
     route: Route,
@@ -195,13 +210,19 @@ impl Copy {
             channels,
         )
         .for_views(src.opaque(), dst.opaque(), targets.len());
+        // The direct jobs read each plane in its own format.
+        let route = if depth || copy_view(src.format, dst.format) == src.format {
+            route
+        } else {
+            Route::Draw
+        };
         if route == Route::Draw {
             program(targets.len())?;
         }
         Ok(Self {
             src,
             targets,
-            depth,
+            keep: if depth { Keep::Depth } else { Keep::Values },
             linear,
             region,
             route,
@@ -218,6 +239,29 @@ impl Copy {
         self
     }
 
+    /// Copy colors instead of stored values. Depth is not affected.
+    pub(super) fn decode_srgb(mut self) -> Self {
+        if self.keep == Keep::Values {
+            self.keep = Keep::Colors;
+        }
+        self
+    }
+
+    /// Move the stored bits instead of the colors they stand for. Both
+    /// planes have texels of the same size.
+    pub(super) fn keep_bits(mut self) -> Result<Self> {
+        if self.keep == Keep::Depth
+            || self.targets.len() != 1
+            || self.src.bpp() != self.targets[0].bpp()
+        {
+            return Err(INVALID_OPERATION);
+        }
+        program(1)?;
+        self.keep = Keep::Bits;
+        self.route = Route::Draw;
+        Ok(self)
+    }
+
     fn aliases(&self) -> bool {
         self.targets
             .iter()
@@ -228,19 +272,22 @@ impl Copy {
         let mut src = self.src.clone();
         let dst = &self.targets[0];
         let route = self.route;
-        let depth = self.depth;
+        let depth = self.keep == Keep::Depth;
         let linear = self.linear;
         let reduce = !depth && src.samples == 4 && dst.samples == 0 && route != Route::Resolve;
         if reduce || self.aliases() {
             // Desktop GL allows non-overlapping rectangles of one image.
             // An aliased source is already reserved for exclusive access.
             // Preserve its original bytes before any destination is modified.
-            let mut temp = Plane::storage_for_format(
-                device,
-                src.size,
-                if reduce { 0 } else { src.samples },
-                !depth,
-            )?;
+            // Passes load and store every color plane in its own format, so
+            // a plane of the same format receives the same values.
+            let samples = if reduce { 0 } else { src.samples };
+            let temp = if depth {
+                Plane::storage_for_format(device, src.size, samples, false)?
+            } else {
+                let format = gl_for_fourcc(src.format);
+                Plane::storage_for_gl_format(device, src.size, samples, format)?
+            };
             let a = attachment(&src);
             let b = attachment(&temp);
             let offset = u64::from(src.offset);
@@ -251,11 +298,13 @@ impl Copy {
             } else {
                 device.render_pass_at(b, 0, ColorLoad::FromAt(a, src.offset), &[], None, &[])
             })?;
-            // ColorLoad transfers bytes in canonical RGBA order. Preserve
-            // the original X channel rule when sampling an alias snapshot.
-            temp.format = view_format(false, src.opaque());
             src = temp;
         }
+        if self.keep == Keep::Bits {
+            // A compressed plane can be decoded only in its own format.
+            src = src.linear_view()?;
+        }
+        let format = view_format(self.keep, src.format, dst.format);
         let mut textures = Vec::new();
         if route == Route::Draw {
             let sampler = if linear { LINEAR } else { NEAREST };
@@ -275,7 +324,7 @@ impl Copy {
                         offset,
                         src.size,
                         src.stride,
-                        view_format(src.bgra(), src.opaque()),
+                        format,
                         sampler,
                     )
                     .map_err(error)?;
@@ -401,19 +450,29 @@ fn materialize_uniform_depth(device: &Device, plane: &Plane) -> Result<()> {
     Ok(())
 }
 
+/// Write the value of a clear to memory that passes only remembered.
+pub(in crate::gl) fn store_cleared_depth(device: &Device, plane: &Plane) -> Result<()> {
+    if plane.initialized.uniform_clear().is_none() {
+        return Ok(());
+    }
+    // This context has no pass on the plane, but another one may have.
+    let lease = plane.buffer.image_write_waiting().map_err(error)?;
+    materialize_uniform_depth(device, plane)?;
+    lease.complete();
+    Ok(())
+}
+
 pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>) -> Result<()> {
-    // Materialize a lazily-cleared source depth plane under an exclusive write
-    // lease before acquiring the shared read lease below.
+    for copy in color.iter().chain(&depth) {
+        let id = |plane: &Plane| plane.buffer.mapping().reservation;
+        let written: Vec<u64> = copy.targets.iter().map(id).collect();
+        others::settle(None, &[id(&copy.src)], &written);
+    }
+    // The exclusive write lease ends before the shared read lease below.
     if let Some(copy) = &depth
         && !copy.aliases()
-        && copy.src.initialized.uniform_clear().is_some()
     {
-        let w = copy.src.buffer.begin_image_write(None).map_err(error)?;
-        if let Err(e) = materialize_uniform_depth(device, &copy.src) {
-            drop(w);
-            return Err(e);
-        }
-        w.complete();
+        store_cleared_depth(device, &copy.src)?;
     }
     let mut groups = [color, depth];
     let mut reads = [None, None];
@@ -421,12 +480,12 @@ pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>)
         if let Some(copy) = group
             && !copy.aliases()
         {
-            *read = Some(copy.src.buffer.image_read().map_err(error)?);
+            *read = Some(copy.src.buffer.image_read_shared().map_err(error)?);
         }
     }
     // Reserve every destination before submitting even a private snapshot.
     // acquire_writes rolls back its accepted prefix on a busy alias.
-    let writes = super::acquire_writes(
+    let writes = super::acquire_writes_waiting(
         groups
             .iter()
             .flatten()
@@ -496,6 +555,7 @@ pub(super) fn execute(device: &Device, color: Option<Copy>, depth: Option<Copy>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gl::framebuffer::{Z24X8_FOURCC, fourcc_for_gl};
     fn full() -> Region {
         Region {
             area: [0, 0, 32, 24],
@@ -533,16 +593,20 @@ mod tests {
     }
     #[test]
     fn xrgb_views_and_broadcasts_require_typed_color_conversions() {
-        for (bgra, opaque, direct, snapshot) in [
-            (true, true, b"XR24", b"XB24"),
-            (false, true, b"XB24", b"XB24"),
-            (true, false, b"AR24", b"AB24"),
-            (false, false, b"AB24", b"AB24"),
+        for (opaque, direct, snapshot) in [
+            (true, b"XR24", b"XB24"),
+            (true, b"XB24", b"XB24"),
+            (false, b"AR24", b"AB24"),
+            (false, b"AB24", b"AB24"),
         ] {
-            // The destination's format cannot change the source sampler.
+            // The destination's channels cannot change the source sampler.
             // A snapshot lives in canonical RGBA channel order.
-            assert_eq!(&view_format(bgra, opaque).to_le_bytes(), direct);
-            assert_eq!(&view_format(false, opaque).to_le_bytes(), snapshot);
+            let from = u32::from_le_bytes(*direct);
+            for to in [b"XR24", b"XB24", b"AR24", b"AB24"] {
+                let to = u32::from_le_bytes(*to);
+                assert_eq!(view_format(Keep::Values, from, to), from);
+            }
+            assert_eq!(&fourcc_for_gl(gl_for_fourcc(from)).to_le_bytes(), snapshot);
             for to in [0, 4] {
                 let simple = route(full(), [32, 24], [32, 24], 0, to, false, 15);
                 let ms = route(full(), [32, 24], [32, 24], 4, to, false, 15);
@@ -563,6 +627,25 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+    #[test]
+    fn copies_read_each_plane_format_without_changing_what_they_keep() {
+        let view = |keep, from: &[u8; 4], to: &[u8; 4]| {
+            view_format(keep, u32::from_le_bytes(*from), u32::from_le_bytes(*to)).to_le_bytes()
+        };
+        for same in [b"R8  ", b"GR88", b"RG16", b"SB24", b"RF16", b"AB4H"] {
+            assert_eq!(&view(Keep::Values, same, same), same);
+            assert_eq!(&view(Keep::Bits, same, same), same);
+        }
+        // A color copy converts half floats, a bit copy reinterprets them.
+        assert_eq!(&view(Keep::Values, b"RF16", b"AB24"), b"RF16");
+        assert_eq!(&view(Keep::Bits, b"RF16", b"AB24"), b"AB24");
+        assert_eq!(&view(Keep::Values, b"AB24", b"RF16"), b"AB24");
+        assert_eq!(&view(Keep::Bits, b"AB24", b"RF16"), b"RF16");
+        // Depth textures and renderbuffers mark their planes differently.
+        for depth in [&Z24X8_FOURCC.to_le_bytes(), b"AB24"] {
+            assert_eq!(&view(Keep::Depth, depth, depth), b"AB24");
         }
     }
     #[test]

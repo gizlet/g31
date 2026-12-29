@@ -279,24 +279,25 @@ fn batch_graph(
         return Err(invalid("invalid fragment record offset or size"));
     }
     let pixel = |at, len| Address::new(b, base + at, len);
+    // Reconstruct the footprint from this relocated FBD and the
+    // final expanded command chain, independent of the allocation.
+    let extent = u32::from_le_bytes(f[96..100].try_into().unwrap());
+    let size = [(extent & 0xffff) + 1, (extent >> 16) + 1];
     let heap_bytes = if banded {
         if records.iter().any(|r| r.packed.is_some()) {
             return Err(invalid("packed records in an ordered row pass"));
         }
-        // Reconstruct the footprint from this relocated FBD and the
-        // final expanded command chain, independent of the allocation.
-        let extent = u32::from_le_bytes(f[96..100].try_into().unwrap());
-        let size = [(extent & 0xffff) + 1, (extent >> 16) + 1];
         batch::band_heap_bytes(size, records.len()).ok_or(invalid("invalid row heap footprint"))?
     } else {
-        batch::packed::heap_bytes(records.iter().map(|r| {
+        let loads = records.iter().map(|r| {
             r.packed.map_or((false, 1), |block| {
                 block.heap_load(
                     r.program
                         .is_some_and(|p| p.four_attributes().is_some() || p.is_general()),
                 )
             })
-        }))?
+        });
+        batch::packed::heap_bytes(size, loads)?
     };
     if heap.size != u64::from(heap_bytes) || !heap.gpu_va.is_multiple_of(HEAP_BYTES.into()) {
         return Err(invalid("unexpected heap capacity or alignment"));
@@ -1271,6 +1272,8 @@ impl Device {
         if dst.is_heap() || dst.file_id() != self.id() || dst.size() < output_bytes {
             return Err(invalid("invalid triangle destination"));
         }
+        // This pass takes no write lease.
+        dst.invalidate_crc();
         let geometry = self.allocate(GEOMETRY_BYTES as u32, MemoryKind::Data)?;
         let fragment = self.allocate(CLEAR_BYTES as u32, MemoryKind::Data)?;
         let code_bytes = linked.map_or(GRAPHICS_CODE_BYTES, |(p, _)| p.code().len());

@@ -1,5 +1,8 @@
 //! GL and GLES share core object lifetimes, while each client validates its own language.
 const MAX_ATTRIBS: usize = 16;
+/// The location inside the driver of the attributes that a shader does not
+/// declare. They have the number of the vertex as their value.
+const VERTEX_NUMBER: usize = MAX_ATTRIBS;
 
 #[derive(Default)]
 pub(in crate::gl) struct U32Hasher(u64);

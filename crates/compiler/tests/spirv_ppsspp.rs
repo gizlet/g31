@@ -3,6 +3,16 @@ use g31_compiler::graphics::{
     SamplerKind, Stage, compile_general_shader, link, link_spirv_general,
 };
 
+/// Check the translated source. Release builds do not keep it, and the rest
+/// of each test applies to them as well.
+macro_rules! assert_source {
+    ($($check:tt)+) => {
+        if cfg!(debug_assertions) {
+            assert!($($check)+);
+        }
+    };
+}
+
 struct Spv {
     words: Vec<u32>,
     next_id: u32,
@@ -420,9 +430,9 @@ fn ppsspp_3d_vertex_shader_ubo_mat3x4_and_dynamic_bones() {
     s.op(56, &[]);
 
     let sp = link_spirv_general(&s.finish(), "main", &passthrough_fs(), "main").unwrap();
-    assert!(!sp.vertex_glsl.contains("mat3x4"));
-    assert!(sp.vertex_glsl.contains("struct _M3x4"));
-    assert!(sp.vertex_glsl.contains("dot("));
+    assert_source!(!sp.vertex_glsl.contains("mat3x4"));
+    assert_source!(sp.vertex_glsl.contains("struct _M3x4"));
+    assert_source!(sp.vertex_glsl.contains("dot("));
     assert!(!sp.uniform_copies.is_empty());
 }
 
@@ -646,21 +656,21 @@ fn nonsquare_matrices_all_shapes_row_major_and_ops() {
 
     let sp = link_spirv_general(&passthrough_vs(), "main", &s.finish(), "main").unwrap();
     // RowMajor mat3x4 at offset 0 must gather columns across rows 0..3 (offsets 0, 16, 32, 48).
-    assert!(
+    assert_source!(
         sp.fragment_glsl
             .contains("vec4(_u0_0[0].x, _u0_0[1].x, _u0_0[2].x, _u0_0[3].x)"),
         "expected RowMajor mat3x4 col0 gather, got:\n{}",
         sp.fragment_glsl
     );
     // ColMajor mat3x2 at offset 192 (vec4 slot 12) with MatrixStride 8 packs col0=.xy, col1=.zw, col2=slot13.xy.
-    assert!(
+    assert_source!(
         sp.fragment_glsl
             .contains("_M3x2(_u0_0[12].xy, _u0_0[12].zw, _u0_0[13].xy)"),
         "expected MatrixStride 8 mat3x2 layout, got:\n{}",
         sp.fragment_glsl
     );
     for shape in ["_M3x4", "_M4x3", "_M2x3", "_M2x4", "_M3x2", "_M4x2"] {
-        assert!(
+        assert_source!(
             sp.fragment_glsl.contains(&format!("struct {shape}")),
             "missing {shape}"
         );
@@ -795,13 +805,13 @@ fn spirv_opphi_short_circuit_and_loop_parallel_swap() {
 
     let sp = link_spirv_general(&passthrough_vs(), "main", &s.finish(), "main").unwrap();
     // Parallel copy swap on back-edge MUST allocate temporary `_pt` variables!
-    assert!(
+    assert_source!(
         sp.fragment_glsl.contains("_pt"),
         "expected parallel-copy temp for swapped OpPhi pair, got:\n{}",
         sp.fragment_glsl
     );
     // Short-circuit false edge must emit `else` setting phi to false!
-    assert!(
+    assert_source!(
         sp.fragment_glsl.contains("} else {\n"),
         "expected else branch for short-circuit OpPhi edge, got:\n{}",
         sp.fragment_glsl
@@ -904,12 +914,12 @@ fn spirv_projective_sampling_and_lod_bias() {
     s.op(56, &[]);
 
     let sp = link_spirv_general(&passthrough_vs(), "main", &s.finish(), "main").unwrap();
-    assert!(sp.fragment_glsl.contains(".xy / ("));
-    assert!(sp.fragment_glsl.contains(".z"));
-    assert!(sp.fragment_glsl.contains(".w"));
-    assert!(sp.fragment_glsl.contains("textureLod("));
-    assert!(sp.fragment_glsl.contains("textureGrad("));
-    assert!(sp.fragment_glsl.contains("(-0.5)"));
+    assert_source!(sp.fragment_glsl.contains(".xy / ("));
+    assert_source!(sp.fragment_glsl.contains(".z"));
+    assert_source!(sp.fragment_glsl.contains(".w"));
+    assert_source!(sp.fragment_glsl.contains("textureLod("));
+    assert_source!(sp.fragment_glsl.contains("textureGrad("));
+    assert_source!(sp.fragment_glsl.contains("(-0.5)"));
 }
 
 // ============================================================================
@@ -1032,7 +1042,7 @@ fn spirv_frag_depth_elided_only_for_depth_unchanged_frag_coord_z() {
         !sp1.program.writes_depth(),
         "gl_FragDepth = gl_FragCoord.z under DepthUnchanged must be elided"
     );
-    assert!(!sp1.fragment_glsl.contains("gl_FragDepth ="));
+    assert_source!(!sp1.fragment_glsl.contains("gl_FragDepth ="));
 
     // Same via OpLoad + OpCompositeExtract 2: also elided!
     let sp2 = link_spirv_general(
@@ -1044,7 +1054,7 @@ fn spirv_frag_depth_elided_only_for_depth_unchanged_frag_coord_z() {
     .unwrap();
     assert!(sp2.program.may_discard());
     assert!(!sp2.program.writes_depth());
-    assert!(!sp2.fragment_glsl.contains("gl_FragDepth ="));
+    assert_source!(!sp2.fragment_glsl.contains("gl_FragDepth ="));
 
     // Genuine gl_FragDepth = v.r (e.g. Draw2D depth decode): MUST emit gl_FragDepth write!
     let sp3 = link_spirv_general(
@@ -1055,7 +1065,7 @@ fn spirv_frag_depth_elided_only_for_depth_unchanged_frag_coord_z() {
     )
     .unwrap();
     assert!(sp3.program.writes_depth());
-    assert!(sp3.fragment_glsl.contains("gl_FragDepth ="));
+    assert_source!(sp3.fragment_glsl.contains("gl_FragDepth ="));
 
     // Genuine gl_FragDepth = v.r even if DepthUnchanged is present: still emitted!
     let sp4 = link_spirv_general(
@@ -1066,7 +1076,7 @@ fn spirv_frag_depth_elided_only_for_depth_unchanged_frag_coord_z() {
     )
     .unwrap();
     assert!(sp4.program.writes_depth());
-    assert!(sp4.fragment_glsl.contains("gl_FragDepth ="));
+    assert_source!(sp4.fragment_glsl.contains("gl_FragDepth ="));
 
     // Without DepthUnchanged, gl_FragDepth = gl_FragCoord.z is NOT elided.
     let sp5 = link_spirv_general(
@@ -1176,7 +1186,7 @@ fn spirv_opimage_and_texelfetch_sampler2darray() {
             .iter()
             .any(|x| x.has_sampler && x.img_binding == 2 && x.smp_binding == 2)
     );
-    assert!(sp.fragment_glsl.contains("texelFetch("));
+    assert_source!(sp.fragment_glsl.contains("texelFetch("));
 
     // Also test GLSL direct compilation for dynamic & literal layer/lod on sampler2DArray
     let vs_glsl =
@@ -1329,13 +1339,13 @@ fn spirv_opswitch_multi_literal_fallthrough_and_phi() {
 
     let sp = link_spirv_general(&passthrough_vs(), "main", &s.finish(), "main").unwrap();
     // Multi-literal group (-1, 1, 2) must be combined with ||.
-    assert!(
+    assert_source!(
         sp.fragment_glsl.contains("== (-1)) || (") && sp.fragment_glsl.contains("== 2)"),
         "expected grouped multi-literal condition, got:\n{}",
         sp.fragment_glsl
     );
     // Empty case 5 targeting merge must still have its own `else if (... == 5)` arm before `else`!
-    assert!(
+    assert_source!(
         sp.fragment_glsl.contains("== 5)"),
         "expected case 5 arm before default, got:\n{}",
         sp.fragment_glsl
@@ -1469,7 +1479,7 @@ fn spirv_texture_size_lod_and_array() {
         (0, 2)
     );
     // On Tex2DArray with lod=1, x and y shift by lod=1, while z (layer count) does NOT shift!
-    assert!(
+    assert_source!(
         sp.fragment_glsl
             .contains("ivec3(max(1, int(_ts0_2.x >> uint(1))), max(1, int(_ts0_2.y >> uint(1))), int(_ts0_2.z))"),
         "expected Tex2DArray z layer count unshifted, got:\n{}",
@@ -1863,9 +1873,9 @@ fn spirv_opphi_short_circuit_or_nested_ternary_and_switch_in_loop() {
     s.op(56, &[]);
 
     let sp = link_spirv_general(&passthrough_vs(), "main", &s.finish(), "main").unwrap();
-    assert!(sp.fragment_glsl.contains("== 0u)"));
-    assert!(sp.fragment_glsl.contains("continue;"));
-    assert!(sp.fragment_glsl.contains("break;"));
+    assert_source!(sp.fragment_glsl.contains("== 0u)"));
+    assert_source!(sp.fragment_glsl.contains("continue;"));
+    assert_source!(sp.fragment_glsl.contains("break;"));
 }
 
 #[test]
@@ -1947,7 +1957,7 @@ fn spirv_projective_3d_and_shadow_dref() {
     assert_eq!(sp.samplers.len(), 2);
     assert_eq!(sp.samplers[0].kind, SamplerKind::Tex3D);
     assert_eq!(sp.samplers[1].kind, SamplerKind::Tex2DShadow);
-    assert!(sp.fragment_glsl.contains(".xyz / ("));
+    assert_source!(sp.fragment_glsl.contains(".xyz / ("));
 }
 
 #[test]
@@ -2048,7 +2058,7 @@ fn spirv_int_loop_header_emits_while_condition() {
     s.op(56, &[]);
 
     let sp = link_spirv_general(&passthrough_vs(), "main", &s.finish(), "main").unwrap();
-    assert!(
+    assert_source!(
         sp.fragment_glsl.contains("while (") && !sp.fragment_glsl.contains("while (true)"),
         "expected pure integer while-condition, got:\n{}",
         sp.fragment_glsl

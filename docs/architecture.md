@@ -164,10 +164,20 @@ decline can return to the ordinary path. Both representations use the same
 command validation and buffer lifetime rules.
 
 The [heap budget](../crates/linux/src/triangle/batch/packed/heap.rs)
-reserves 2 MiB of GPU address space per 1,024 primitives, rounded up,
-with a 64 MiB maximum. Both submission and graph validation compute the
-expected length from the lists. Physical residency, binning pressure
-and rendering speed require board measurements.
+reserves GPU address space for the tiler's lists, the larger of two amounts:
+
+- 2 MiB per 1,024 primitives, rounded up, with a 64 MiB maximum.
+- What the lists take if every primitive covers the whole target: for each
+  32×32 pixels 192 bytes, and 16 more per primitive. This is rounded up to
+  2, 4, 8 or 16 MiB.
+
+A list that outgrows its heap ends the job with an out-of-memory fault and
+leaves the picture incomplete. With 2 MiB, a G31 drew 69 of 150 squares over
+a 1024×768 target. The `layers-*` [checks on a board](../tests/device/README.md)
+cover this. The kernel backs a heap in steps of 2 MiB when the GPU first
+writes to them, so unused room costs no memory. In a release build a pass may
+get any retired heap with enough room, the smallest first. Both submission and
+graph validation compute the length from the lists and the size of the target.
 
 Run `cargo test --locked --offline --release -p g31-linux --lib
 mesh_command_profile -- --ignored --nocapture` to compare host command
@@ -439,16 +449,17 @@ accepts transitions between existing local single-sample texture targets
 and back to framebuffer zero. Read-only binds leave the draw target in
 place. A pass that keeps previous pixels may use a nearest preload of the
 old color and, where needed, a depth or stencil restore. A supported
-fully cleared depth texture uses a private masked color plane. Observed
-passes and ineligible draws take the ordered path.
+fully cleared depth texture uses a private masked color plane. Clears inside
+a pass are draws for the worker. A pass that only clears gets a draw of one
+pixel, because a list of draws cannot be empty. Observed passes and ineligible
+draws take the ordered path.
 
 The [completion service](../crates/linux/src/submit/streams.rs) observes
 the submitted fence without reserving another hardware job. The
 [context](../crates/core/src/gl/vertex/handoff.rs) holds sampled leases
 and write ownership through completion. In mode `1`, each submission
 joins its predecessor. An availability poll can retry without marking
-a default surface as submitted. Failed completion leaves the writer
-invalid and reports context loss.
+a default surface as submitted.
 
 `G31_GL_FBO_HANDOFF=2` selects paired mode explicitly. Draw recording
 can overlap worker preparation and GPU execution. The queue compares
@@ -457,8 +468,13 @@ When an earlier pass wrote the sampled texture, the consumer can acquire
 its lease and attach the producer fence to the fragment job. A later
 writer must also account for outstanding readers. Unresolved ownership
 conflicts drain the required prefix. A bounded queue limits both active
-writers and chained jobs. Explicit finishes join outstanding passes and
-report any failed predecessor.
+writers and chained jobs. Explicit finishes join outstanding passes.
+
+A pass can sample an image that it also writes: another level of a texture
+whose levels share a buffer after `glGenerateMipmap`, or the depth buffer that
+its draws are tested against. Such a pass waits for the earlier ones, and its
+own write lease covers the read. A draw that samples the texels it is about
+to replace has no defined result, but it does no harm to the context.
 
 This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
@@ -484,6 +500,46 @@ The split preserves draw boundaries and the 64 MiB tiler heap limit.
 A pre-submit decline leaves the recorded draws on the original path.
 Observed draws, restart indices, pending server waits, inline clears,
 forced tile rows and audited lists retain their existing handling.
+
+### Leaving a context
+
+`eglMakeCurrent` and `eglReleaseThread` [flush](../crates/egl/src/state.rs)
+the context that the thread leaves, and do not wait for the GPU. Passes in
+flight stay with their context and hold the images that they use. The thread
+can go on with another context, or destroy this one with its surface. Flutter
+releases its context after every frame, so a wait here would keep the CPU and
+the GPU from working at the same time. Leaving a pbuffer still waits.
+
+### When a pass or a job fails
+
+A worker submits a pass after the GL call has returned, so it cannot hand
+an error back. [It tries again](../crates/core/src/gl/vertex/handoff/attempt.rs)
+while something is only in the way for a moment: an image that is in use,
+or memory that finished passes keep for later ones. A pass that still cannot
+be submitted is left out and its images keep what they show. The next pass
+goes ahead.
+
+The kernel ends a job that faults or runs for more than half a second, and
+[goes on](../crates/linux/src/submit.rs) with the next one. The picture of
+that job is incomplete. Jobs whose result is checked or read by a later job
+report the failure instead. Only ENODEV and EIO mean that the GPU connection
+is gone, and only then is the context or the Vulkan device lost. Waits do not
+count [the time](../crates/linux/src/countdown.rs) for which the process was
+stopped.
+
+Neither API can say why a draw is missing. The driver therefore writes
+[a message](../crates/linux/src/report.rs) to the error stream that starts
+with `g31:` and names the reason, usually with its place in the source. Each
+text appears once, and one process writes at most 64 of them.
+
+Contexts that share an image do not wait for the GPU when one draws it and
+the other samples it, because the kernel runs jobs on one buffer in the order
+of their submission. A worker may still be preparing a pass, though. Such
+passes are [listed](../crates/core/src/gl/vertex/handoff/others.rs) with their
+images as soon as their context shares objects, and a pass of another context
+that uses the same image waits until they have been submitted. A program that
+switches between two contexts on one thread relies on this order. Two contexts
+that draw the same image take turns.
 
 ### Coverage and texture reuse
 
@@ -632,13 +688,17 @@ on its immediate predecessor. A failed submit cannot replay the stream
 or publish partial results to the cache. The original tiled path for
 unrelated long shaders keeps its own admission rules.
 
-The independent diagnostic `G31_GL_FPK=1` selects a device view that
+`G31_GL_FPK=1`, the default of release builds, selects a device view that
 can enable [forward pixel kill](../crates/bifrost/src/raster/forward.rs)
-on a single RGBA target. Eligible opaque replacements can both cover and
-be covered. A full explicit clear can cover earlier pixels but remains
-live for depth/stencil writes. The final descriptor check enforces the
-selected permissions. Masked writes, blending, shader discard, queries
-and multisampling do not receive these permissions. Each draw remains
+on a single color target: the GPU drops a fragment that waits for its shader
+once a later one is certain to cover it. The state of each draw decides, in
+every pass, also where the pass keeps its old picture or contains clears.
+Opaque replacements can both cover and be covered. Blended and masked draws,
+stencil tests and shaders that discard can only be covered. Blend shaders,
+shaders that write depth, queries, several targets and multisampling receive
+no permission. A covered draw still stores its depth and stencil, which
+the `hidden-*` [checks on a board](../tests/device/README.md) verify. The
+final descriptor check enforces the selected permissions. Each draw remains
 in the command stream regardless of this setting.
 
 The packaged [EGL board example](../crates/egl/tests/board.c) checks
@@ -1200,6 +1260,27 @@ framebuffer color readback. sRGB texture uploads do not
 enable rendering to sRGB attachments. Attachment queries inspect user
 framebuffers and reject unsupported default framebuffer queries.
 
+### Changing a part of a texture
+
+A draw keeps the texels that it was recorded with. A texture whose texels lie
+in host memory is therefore copied as a whole when it changes after a draw, and
+uploaded again. This is slow for a large texture that changes all the time,
+such as a cache of glyphs. The second change after a draw makes the
+[upload path](../crates/core/src/gl/texture/upload.rs) move a texture of at
+least 64 KiB without mipmaps into memory of the GPU. From then on only the
+texels that change are written. A texture that is filled piece by piece before
+its first draw stays in host memory and gets the tiled layout.
+
+While draws or passes in flight still read the texture, the new texels are
+drawn into it, in a pass of their own. The recorded pass of the framebuffer
+[stands aside](../crates/core/src/gl/vertex.rs) for that and goes on with the
+next draw. If it has sampled the texture, or draws to it, it is submitted
+first. The pass of a window cannot be split. In that case, and for formats that
+cannot be drawn to, the texture gets new storage with a copy of its texels.
+
+Passes in flight also hold levels that have been replaced since. An allocation
+that exceeds the texture budget waits for these passes and is tried again.
+
 ### Framebuffer copies to textures
 
 The [copy path](../crates/core/src/gl/framebuffer/blit/copy.rs) resolves
@@ -1218,7 +1299,8 @@ and SRGB8_ALPHA8 from a linear source. Both profiles can update those
 existing sRGB levels. Stored bytes are preserved through the copy. Sampling
 a resulting sRGB level decodes RGB once and leaves alpha unchanged. A
 multisampled read FBO requires an explicit resolve first. Compressed and depth
-copies and cube faces are outside this path.
+copies are outside this path. A face of a cube map is a 2D texture of its own
+and takes the same path.
 
 The [GLES integer path](../crates/core/src/gl/texture/copy/word.rs) reads a
 single-channel R32I or R32UI framebuffer attachment. CopyTexImage2D needs
@@ -1272,6 +1354,26 @@ six clamped pixels and ten errors with unchanged destinations. They read
 180 words across all cases. The software reference runs twice, with the
 two llvmpipe vector widths.
 Only an explicit board run can test G31 execution and actual display memory.
+
+### Framebuffer blits
+
+`glBlitFramebuffer` accepts every color format that can be rendered to, as
+its source and as its target. Components that the source lacks read as zero,
+alpha as one. OpenGL ES decodes an sRGB source and encodes for an sRGB
+target. OpenGL copies the stored bytes, because the driver does not have
+`GL_FRAMEBUFFER_SRGB`.
+
+A color blit from one single-sample image to another is
+[recorded as a draw](../crates/core/src/gl/framebuffer/blit.rs) in the pass of
+its target, and the application does not wait for the GPU. The source is a
+texture or a renderbuffer of this process, the target also the window. The
+vendor describes the window with every blit. When the core cannot record one,
+it declines before anything has happened. The vendor then finishes the pass of
+the window and asks again.
+
+Blits of depth or stencil, to several targets, of multisampled images and of
+images from other processes are direct copies, which wait. So are blits whose
+source is the window.
 
 ## Compressed 2D textures
 
@@ -1360,10 +1462,14 @@ and stencil testing. Polygon expansion removes its own clip comparisons
 while retaining user discard.
 
 The [raster state](../crates/bifrost/src/raster.rs) marks coverage changes
-and forces late depth and stencil processing for fragment discard. The
-submission checks compare the recorded properties with the linked variant,
-including after indirect argument patching. Clear and attachment restoration
-jobs retain their own coverage and depth rules.
+and forces late depth and stencil processing for fragment discard. With
+[forward pixel kill](../crates/bifrost/src/raster/forward.rs) the test runs
+before the shader if the draw stores neither depth nor stencil. Otherwise it
+stays late: an early test would wait for the late store of every earlier
+fragment of its pixel, and terrain with cut-outs ran at 0.64 of its speed on
+a G31. The submission checks compare the recorded properties with the linked
+variant, including after indirect argument patching. Clear and attachment
+restoration jobs retain their own coverage and depth rules.
 
 ### Comparing direct and staged texels
 
@@ -1680,7 +1786,7 @@ cyclic rotation of first-vertex triangle feedback. The G31 test checks
 the original order.
 
 Device checks remain necessary for edge coverage and depth precision.
-Vulkan currently accepts triangle lists only.
+The strict Vulkan path accepts triangle lists only.
 
 ## Range-restricted indexed draws
 

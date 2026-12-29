@@ -2,6 +2,7 @@
 //! All allocation, validation and relocation finishes before the first ioctl
 //! that can execute work. Only tilers serialize on the shared polygon list.
 pub(super) mod blends;
+mod checksums;
 mod draw;
 pub use draw::IndirectBatch;
 mod fast_pass;
@@ -56,6 +57,7 @@ use super::{
 };
 use crate::RasterState;
 use crate::submit::{ImageUse, SampleReads};
+use checksums::{Checksums, drop_checksums};
 use g31_execution::{AddressSpace, BatchDispatch, Chain, CheckedChain};
 use std::io;
 use triangle::{SampleMode, StoreOrder};
@@ -217,6 +219,22 @@ pub(super) fn quad_helpers(p: &Program) -> bool {
     (p.needs_sampled_image() && !p.buffer_sampler()) || p.uses_quad_helpers()
 }
 
+/// A draw as the encoder may see it. A general shader gets its first input
+/// from `bind_general_inputs` afterwards, and that can hold any bits.
+fn template(item: &BatchDraw<'_>, mut state: RasterState) -> (Triangle, RasterState) {
+    let mut triangle = item.triangle;
+    if item.program.is_general() {
+        let lanes = triangle.points.iter_mut().flatten();
+        let lanes = lanes.chain(state.position_z.iter_mut().flatten());
+        for lane in lanes.chain(state.position_w.iter_mut().flatten()) {
+            if !lane.is_finite() {
+                *lane = 0.0;
+            }
+        }
+    }
+    (triangle, state)
+}
+
 pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
     if !super::texel::valid_extent(program, state.texel_extent) {
         return Err(invalid("invalid buffer texture size"));
@@ -252,7 +270,12 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
             "programmable size requires a point with a size export",
         ));
     }
-    state.validate_vertex_inputs().map_err(io::Error::other)?;
+    if program.is_general() {
+        state.validate_vertex_lanes()
+    } else {
+        state.validate_vertex_inputs()
+    }
+    .map_err(io::Error::other)?;
     if program.polygon_input() {
         if state.position_z.is_some()
             || state.position_w.is_some()
@@ -270,11 +293,7 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
             4 => state.position_z.is_some(),
             _ => false,
         };
-        if !pos_ok
-            || state.primitive != crate::Primitive::Triangles
-            || program.polygon_input()
-            || program.clip_distance_mask() != 0
-        {
+        if !pos_ok || program.polygon_input() || program.clip_distance_mask() != 0 {
             return Err(invalid("general vertex bindings and shader do not match"));
         }
         return Ok(());
@@ -363,6 +382,14 @@ impl<'a> Plan<'a> {
         self.textures[index] = Some(src.info);
         Ok(())
     }
+    /// The write lease of a pass covers what it samples from its own images,
+    /// such as another level in the buffer of its target. An audit checks in
+    /// `graph` that the ranges are disjoint.
+    fn release_own_planes(&mut self, dst: &Buffer, depth: Option<&Buffer>) {
+        let mut planes = std::mem::take(&mut self.sampled_planes);
+        planes.retain(|plane| !self.written(dst, depth).any(|own| own.shares_image(plane)));
+        self.sampled_planes = planes;
+    }
     fn general_views(&self, i: usize) -> Option<&[super::raster::TextureInfo]> {
         self.multi_textures
             .get(i)
@@ -406,7 +433,9 @@ impl<'a> Plan<'a> {
                 || t.stride != head.stride
                 || t.clear != head.clear
                 || draw.program.uniform_words() != draw.uniforms.len()
-                || (strict && t.points.iter().flatten().any(|v| !v.is_finite()))
+                || (strict
+                    && !draw.program.is_general()
+                    && t.points.iter().flatten().any(|v| !v.is_finite()))
             {
                 return Err(invalid(
                     "mismatched clear, target, uniform layout or invalid vertex",
@@ -658,27 +687,30 @@ impl<'a> Plan<'a> {
     }
 
     fn heap_bytes(&self) -> io::Result<u32> {
+        let size = self
+            .draws
+            .first()
+            .ok_or_else(|| invalid("pass without a draw"))?
+            .triangle
+            .size;
         if self.forward.bands.is_some() {
-            let first = self
-                .draws
-                .first()
-                .ok_or_else(|| invalid("empty row pass"))?;
-            return band_heap_bytes(first.triangle.size, self.draws.len())
+            return band_heap_bytes(size, self.draws.len())
                 .ok_or_else(|| invalid("row pass exceeds the tiler heap limit"));
         }
         let Some(lists) = self.packed else {
-            return Ok(HEAP_BYTES);
+            return packed::heap_bytes(size, self.draws.iter().map(|_| (false, 1)));
         };
         if lists.blocks.len() != self.draws.len() {
             return Err(invalid("packed heap count mismatch"));
         }
-        packed::heap_bytes(self.draws.iter().zip(&lists.blocks).map(|(draw, block)| {
+        let loads = self.draws.iter().zip(&lists.blocks).map(|(draw, block)| {
             block.heap_load(
                 draw.program.four_attributes().is_some()
                     || draw.program.is_general()
                     || block.general_mesh.is_some(),
             )
-        }))
+        });
+        packed::heap_bytes(size, loads)
     }
 
     fn code_program_ids(&self) -> Option<&[u64]> {
@@ -797,7 +829,7 @@ impl<'a> Plan<'a> {
         }
         let mut fragment = [0; g31_bifrost::MAX_CLEAR_BYTES];
         for (i, item) in self.draws.iter().enumerate() {
-            let state = self.states[i];
+            let (triangle, state) = template(item, self.states[i]);
             let geometry = addresses
                 .geometry
                 .checked_add((i * GEOMETRY_BYTES) as u64)
@@ -807,6 +839,7 @@ impl<'a> Plan<'a> {
                     && b.primitive == g31_bifrost::raster::Primitive::Triangles
                     && a.primitive_id == b.primitive_id
                     && a.instance_id == b.instance_id
+                    && a.first_provoking == b.first_provoking
                     && a.viewport == b.viewport
                     && a.flip_y == b.flip_y
                     && a.depth_range == b.depth_range
@@ -926,6 +959,7 @@ impl<'a> Plan<'a> {
                             fpk,
                             quad_helpers(program),
                             program.fragment_config(),
+                            self.target_formats[0],
                         )
                         .map_err(io::Error::other)?;
                 }
@@ -1137,6 +1171,7 @@ impl<'a> Plan<'a> {
                             fpk,
                             quad_helpers(item.program),
                             item.program.fragment_config(),
+                            self.target_formats[0],
                         )
                         .map_err(io::Error::other)?;
                 }
@@ -1399,7 +1434,7 @@ impl<'a> Plan<'a> {
             let geom: &mut [u8; GEOMETRY_BYTES] = if i == 0 {
                 draws.push([0u8; GEOMETRY_BYTES]);
                 let slot = draws.last_mut().unwrap();
-                item.triangle
+                triangle
                     .encode_linked_geometry_into(
                         slot,
                         draw_addrs,
@@ -1457,7 +1492,7 @@ impl<'a> Plan<'a> {
             } else {
                 draws.push([0u8; GEOMETRY_BYTES]);
                 let slot = draws.last_mut().unwrap();
-                item.triangle
+                triangle
                     .encode_linked_geometry_into(
                         slot,
                         draw_addrs,
@@ -1562,8 +1597,8 @@ impl<'a> Plan<'a> {
                         rows[0][v] = [
                             item.triangle.points[v][0],
                             item.triangle.points[v][1],
-                            state.position_z.map_or(0.0, |z| z[v]),
-                            state.position_w.map_or(1.0, |w| w[v]),
+                            self.states[i].position_z.map_or(0.0, |z| z[v]),
+                            self.states[i].position_w.map_or(1.0, |w| w[v]),
                         ];
                     }
                     if attr_count > 1 {
@@ -2109,7 +2144,7 @@ impl<'a> Plan<'a> {
                 && self.draws[i + 1..(i + 64).min(range_end)]
                     .iter()
                     .any(|d| std::ptr::eq(d.program, item.program));
-            let state = self.states[i];
+            let (triangle, state) = template(item, self.states[i]);
             let base_off = i * GEOMETRY_BYTES;
             let geometry = addresses
                 .geometry
@@ -2120,6 +2155,7 @@ impl<'a> Plan<'a> {
                     && b.primitive == g31_bifrost::raster::Primitive::Triangles
                     && a.primitive_id == b.primitive_id
                     && a.instance_id == b.instance_id
+                    && a.first_provoking == b.first_provoking
                     && a.viewport == b.viewport
                     && a.flip_y == b.flip_y
                     && a.depth_range == b.depth_range
@@ -2268,6 +2304,7 @@ impl<'a> Plan<'a> {
                             fpk,
                             quad_helpers(program),
                             program.fragment_config(),
+                            self.target_formats[0],
                         )
                         .map_err(io::Error::other)?;
                 }
@@ -2634,6 +2671,7 @@ impl<'a> Plan<'a> {
                             fpk,
                             quad_helpers(item.program),
                             item.program.fragment_config(),
+                            self.target_formats[0],
                         )
                         .map_err(io::Error::other)?;
                 }
@@ -2990,7 +3028,7 @@ impl<'a> Plan<'a> {
                 geometry,
                 ..addresses
             };
-            item.triangle
+            triangle
                 .encode_linked_geometry_into_opt(
                     &mut rec,
                     draw_addrs,
@@ -3118,8 +3156,8 @@ impl<'a> Plan<'a> {
                         rows[0][v] = [
                             item.triangle.points[v][0],
                             item.triangle.points[v][1],
-                            state.position_z.map_or(0.0, |z| z[v]),
-                            state.position_w.map_or(1.0, |w| w[v]),
+                            self.states[i].position_z.map_or(0.0, |z| z[v]),
+                            self.states[i].position_w.map_or(1.0, |w| w[v]),
                         ];
                     }
                     if attr_count > 1 {
@@ -3945,13 +3983,7 @@ impl Device {
                 }
             }
         }
-        if plan.suballocated {
-            // A disjoint subresource of the target already belongs to
-            // the exclusive writer. graph() verifies every mip before
-            // the writer may cover those reads in either JM slot.
-            plan.sampled_planes
-                .retain(|source| !source.shares_image(dst));
-        }
+        plan.release_own_planes(dst, depth.map(|z| z.buffer));
         plan.link_blends()?;
         plan.prepare_tls(self.info())?;
         if external.is_some()
@@ -3981,7 +4013,6 @@ impl Device {
             let rows = budget
                 .rows()
                 .ok_or_else(|| invalid("invalid retained row budget"))?;
-            dst.invalidate_crc();
             return self.submit_bands(&plan, rows, dst, &textures, depth.map(|v| v.buffer));
         }
         self.execute(
@@ -4175,21 +4206,7 @@ impl Device {
             if let Some(e) = encode_err {
                 return Err(e);
             }
-            // The existing CRC key describes a packed D24S8 clear. A Z16
-            // plane at the same allocation cannot reuse that history.
-            let crc_key = depth.and_then(|z| {
-                let d = plan.depth?;
-                (d.format == crate::DepthFormat::D24S8
-                    && d.offset == 0
-                    && crc_enabled()
-                    && plan.allow_crc
-                    && plan.store_zs
-                    && plan.order == StoreOrder::Rgba
-                    && plan.mode == SampleMode::Single
-                    && plan.output_offset == 0
-                    && dst.crc_eligible())
-                .then_some((z.reservation_id(), d.depth.to_bits(), d.stencil))
-            });
+            let checksums = plan.checksums(dst, depth);
             if !cache.code_hit() {
                 plan.write_code(&code)?;
             }
@@ -4289,40 +4306,26 @@ impl Device {
             }
             // Upload fragment FBD before blocking on deferred waits when CRC
             // cannot patch it, overlapping the WC write with the previous lane.
-            if crc_key.is_none() {
+            if checksums.is_none() {
                 fragment.write(0, &frag_buf[..plan.fragment_bytes()])?;
             }
             let deferred_waits = match plan.fs_wait_fn {
                 Some(resolve) => resolve()?,
                 None => Vec::new(),
             };
-            // Evaluate CRC validity after deferred waits resolve so an earlier
-            // worker lane's `invalidate_crc()` / `mark_crc_submitted()` on `dst`
-            // is strictly visible before this pass bakes `read_enable` into FBD.
-            let crc_binding = if let Some(depth_key) = crc_key {
-                let head = plan.draws[0].triangle;
-                let (bo, row_stride, read) =
-                    dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
-                g31_bifrost::apply_crc(
-                    &mut frag_buf[..plan.fragment_bytes()],
-                    head.size,
-                    g31_bifrost::Color::Rgba8(head.clear),
-                    g31_bifrost::Crc {
-                        gpu: bo.gpu_va(),
-                        row_stride,
-                        bytes: bo.size(),
-                        read,
-                    },
-                )
-                .map_err(io::Error::other)?;
-                fragment.write(0, &frag_buf[..plan.fragment_bytes()])?;
-                Some((bo, depth_key))
+            // Look at the checksums only now. After the deferred waits, the
+            // passes before this one have recorded what they wrote.
+            let crc_table = if let Some(checksums) = &checksums {
+                let frame = &mut frag_buf[..plan.fragment_bytes()];
+                let table = checksums.bind(self, frame)?;
+                fragment.write(0, frame)?;
+                Some(table)
             } else {
-                dst.invalidate_crc();
+                drop_checksums(plan.written(dst, depth));
                 None
             };
             let mut added_crc = false;
-            if let Some((crc_bo, _)) = &crc_binding {
+            if let Some(crc_bo) = &crc_table {
                 let ch = crc_bo.handle();
                 if fs_vec.is_empty() {
                     if !fs_stack[..fs_len].contains(&ch) {
@@ -4357,11 +4360,8 @@ impl Device {
                 .deferred_owned
                 .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
             let extra_owned = deferred_guard.as_deref().map_or(&[][..], Vec::as_slice);
-            let samples = SampleReads::acquire_except_extra(
-                &plan.sampled_planes,
-                plan.owned_writes,
-                extra_owned,
-            )?;
+            let samples =
+                self.sample_reads(&plan.sampled_planes, plan.owned_writes, extra_owned)?;
             let fs_waits_vec: Vec<&Fence>;
             let fs_waits_slice: &[&Fence] = if deferred_waits.is_empty() {
                 plan.fs_waits
@@ -4381,11 +4381,11 @@ impl Device {
                 samples,
                 inputs,
                 fs_waits_slice,
-                crc_binding.is_some(),
+                crc_table.is_some(),
             )?;
             drop(deferred_guard);
-            if let Some((_, depth_key)) = &crc_binding {
-                dst.mark_crc_submitted(Some(*depth_key), &finish);
+            if let Some(checksums) = &checksums {
+                checksums.submitted(&finish);
                 crate::submit::run_submitted_hook(&finish);
             }
             cache.publish(&geometry, &fragment, code, heap, &finish);
@@ -4420,22 +4420,7 @@ impl Device {
             plan.bind_tls(&mut image, mappings[0])?;
         }
         if fast_path {
-            // The existing CRC key describes a packed D24S8 clear. A Z16
-            // plane at the same allocation cannot reuse that history.
-            let crc_key = depth.and_then(|z| {
-                let d = plan.depth?;
-                (d.format == crate::DepthFormat::D24S8
-                    && d.offset == 0
-                    && crc_enabled()
-                    && plan.allow_crc
-                    && plan.store_zs
-                    && plan.order == StoreOrder::Rgba
-                    && plan.mode == SampleMode::Single
-                    && plan.output_offset == 0
-                    && plan.mrt.is_none()
-                    && dst.crc_eligible())
-                .then_some((z.reservation_id(), d.depth.to_bits(), d.stencil))
-            });
+            let checksums = plan.checksums(dst, depth);
             if !cache.code_hit() {
                 plan.write_code(&code)?;
             }
@@ -4459,7 +4444,7 @@ impl Device {
                     geometry.write(image.aux_base as u64, &image.aux)?;
                 }
             }
-            if crc_key.is_none() {
+            if checksums.is_none() {
                 fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
             }
             let can_pair_early = inputs.len() <= 4
@@ -4574,29 +4559,16 @@ impl Device {
                     Some(resolve) => resolve()?,
                     None => Vec::new(),
                 };
-                let crc_binding = if let Some(depth_key) = crc_key {
-                    let head = plan.draws[0].triangle;
-                    let (bo, row_stride, read) =
-                        dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
-                    g31_bifrost::apply_crc(
-                        &mut image.fragment[..plan.fragment_bytes()],
-                        head.size,
-                        g31_bifrost::Color::Rgba8(head.clear),
-                        g31_bifrost::Crc {
-                            gpu: bo.gpu_va(),
-                            row_stride,
-                            bytes: bo.size(),
-                            read,
-                        },
-                    )
-                    .map_err(io::Error::other)?;
-                    fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
-                    Some((bo, depth_key))
+                let crc_table = if let Some(checksums) = &checksums {
+                    let frame = &mut image.fragment[..plan.fragment_bytes()];
+                    let table = checksums.bind(self, frame)?;
+                    fragment.write(0, frame)?;
+                    Some(table)
                 } else {
-                    dst.invalidate_crc();
+                    drop_checksums(plan.written(dst, depth));
                     None
                 };
-                if let Some((crc_bo, _)) = &crc_binding {
+                if let Some(crc_bo) = &crc_table {
                     let ch = crc_bo.handle();
                     if fs_vec.is_empty() {
                         if !fs_stack[..fs_len].contains(&ch) {
@@ -4628,7 +4600,7 @@ impl Device {
                     let dg = plan
                         .deferred_owned
                         .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                    SampleReads::acquire_except_extra(
+                    self.sample_reads(
                         &plan.sampled_planes,
                         plan.owned_writes,
                         dg.as_deref().map_or(&[][..], Vec::as_slice),
@@ -4647,10 +4619,10 @@ impl Device {
                     samples,
                     inputs,
                     &fs_waits,
-                    crc_binding.is_some(),
+                    crc_table.is_some(),
                 )?;
-                if let Some((_, depth_key)) = &crc_binding {
-                    dst.mark_crc_submitted(Some(*depth_key), &finish);
+                if let Some(checksums) = &checksums {
+                    checksums.submitted(&finish);
                     crate::submit::run_submitted_hook(&finish);
                 }
                 let baked = if cache.has_fast()
@@ -4708,6 +4680,7 @@ impl Device {
                                 mesh_len: shared.len(),
                                 size: draw.triangle.size,
                                 stride: draw.triangle.stride,
+                                target_format: plan.target_formats[0],
                                 has_depth: depth.is_some(),
                                 fpk: plan.forward_pixels(0)
                                     != g31_bifrost::raster::ForwardPixels::Disabled,
@@ -4752,33 +4725,20 @@ impl Device {
             } else {
                 None
             };
-            let crc_binding = if let Some(depth_key) = crc_key {
-                let head = plan.draws[0].triangle;
-                let (bo, row_stride, read) =
-                    dst.acquire_crc(self, head.size, head.stride, Some(depth_key))?;
-                g31_bifrost::apply_crc(
-                    &mut image.fragment[..plan.fragment_bytes()],
-                    head.size,
-                    g31_bifrost::Color::Rgba8(head.clear),
-                    g31_bifrost::Crc {
-                        gpu: bo.gpu_va(),
-                        row_stride,
-                        bytes: bo.size(),
-                        read,
-                    },
-                )
-                .map_err(io::Error::other)?;
-                fragment.write(0, &image.fragment[..plan.fragment_bytes()])?;
-                Some((bo, depth_key))
+            let crc_table = if let Some(checksums) = &checksums {
+                let frame = &mut image.fragment[..plan.fragment_bytes()];
+                let table = checksums.bind(self, frame)?;
+                fragment.write(0, frame)?;
+                Some(table)
             } else {
-                dst.invalidate_crc();
+                drop_checksums(plan.written(dst, depth));
                 None
             };
             let samples = {
                 let dg = plan
                     .deferred_owned
                     .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-                SampleReads::acquire_except_extra(
+                self.sample_reads(
                     &plan.sampled_planes,
                     plan.owned_writes,
                     dg.as_deref().map_or(&[][..], Vec::as_slice),
@@ -4857,7 +4817,7 @@ impl Device {
             if let Some(z) = depth {
                 fs_bos.push(z);
             }
-            if let Some((crc_bo, _)) = &crc_binding {
+            if let Some(crc_bo) = &crc_table {
                 fs_bos.push(crc_bo);
             }
             fs_bos.extend_from_slice(textures);
@@ -4905,8 +4865,8 @@ impl Device {
                     writer: None,
                 },
             )?;
-            if let Some((_, depth_key)) = &crc_binding {
-                dst.mark_crc_submitted(Some(*depth_key), &finish);
+            if let Some(checksums) = &checksums {
+                checksums.submitted(&finish);
             }
             claims.publish(&finish);
             if let (Some(trace), Some(middle)) = (markers, split) {
@@ -4919,7 +4879,6 @@ impl Device {
                 finish,
             });
         }
-        dst.invalidate_crc();
         let graph = plan.graph(&image, mappings)?;
         let assembled = verify::dispatch(
             self.1.encoder.as_ref(),
@@ -4957,7 +4916,7 @@ impl Device {
             let dg = plan
                 .deferred_owned
                 .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()));
-            SampleReads::acquire_except_extra(
+            self.sample_reads(
                 &plan.sampled_planes,
                 plan.owned_writes,
                 dg.as_deref().map_or(&[][..], Vec::as_slice),
@@ -4988,6 +4947,7 @@ impl Device {
             let BatchDispatch::Direct(assembled) = assembled else {
                 return Err(invalid("indirect draw requires its original graph"));
             };
+            drop_checksums([dst]);
             let graphics = draw::Graphics::new(assembled, &all, samples, writer)?;
             let finish = request.submit(
                 self,
@@ -5135,6 +5095,7 @@ impl Device {
         };
         fragment_inputs.extend_from_slice(plan.fs_waits);
         fragment_inputs.extend(deferred_waits.iter());
+        drop_checksums(plan.written(dst, depth));
         let finish = self.submit_inner(&fs, &all, &fragment_inputs, Stage::Fragment, usage)?;
         claims.publish(&finish);
         if let (Some(trace), Some(middle)) = (markers, split) {
@@ -5425,6 +5386,16 @@ mod tests {
         assert!(source.begin_image_write(None).is_err());
         descriptor.begin_image_write(None).unwrap().complete();
         drop(reads);
+        // A pass has reserved the images that it writes already.
+        let target = Buffer::retirement_fixture_at(&device, 5);
+        plan.release_own_planes(&target, None);
+        assert_eq!(plan.sampled_planes.len(), 1);
+        for (color, depth) in [(&source, None), (&target, Some(&source))] {
+            let mut own = Plan::new(&draws).unwrap();
+            own.bind_texture(0, &tex).unwrap();
+            own.release_own_planes(color, depth);
+            assert!(own.sampled_planes.is_empty());
+        }
         source.begin_image_write(None).unwrap().complete();
         assert!(other.sampled_plane().unwrap().shares_image(&source));
     }
@@ -6145,6 +6116,53 @@ mod tests {
         assert!(vertex_bindings(&xyz_program, &plan.states[1]).is_err());
         plan.states[1].position_w = Some([f32::NAN; 3]);
         assert!(vertex_bindings(&program, &plan.states[1]).is_err());
+    }
+
+    #[test]
+    fn general_shaders_draw_points_and_lines_from_any_data() {
+        use g31_compiler::graphics::{Stage, compile_general_shader, link};
+        let fragment = "#version 300 es
+            precision highp float; out vec4 c; void main() { c = vec4(1.0); }";
+        let fragment = compile_general_shader(Stage::Fragment, fragment).unwrap();
+        for inputs in 1..=4 {
+            let mut source = String::from("#version 300 es\nin vec4 a0;");
+            let mut sum = String::from("a0");
+            for i in 1..inputs {
+                source += &format!("in vec4 a{i};");
+                sum += &format!(" + a{i}");
+            }
+            source += &format!("void main() {{ gl_Position = {sum}; gl_PointSize = 4.0; }}");
+            let vertex = compile_general_shader(Stage::Vertex, &source).unwrap();
+            let program = link(&vertex, &fragment).unwrap();
+            for primitive in [
+                crate::Primitive::Points,
+                crate::Primitive::Lines,
+                crate::Primitive::Triangles,
+            ] {
+                let mut state = RasterState {
+                    primitive,
+                    position_z: Some([0.0; 3]),
+                    position_w: Some([1.0; 3]),
+                    ..Default::default()
+                };
+                vertex_bindings(&program, &state).unwrap();
+                // The bits of a negative whole number.
+                state.position_w = Some([f32::from_bits(u32::MAX); 3]);
+                vertex_bindings(&program, &state).unwrap();
+                // The encoder gets a finite value in its place.
+                let mut item = BatchDraw {
+                    program: &program,
+                    triangle: INPUT,
+                    uniforms: &[],
+                };
+                item.triangle.points[1][0] = f32::NAN;
+                let (triangle, shown) = template(&item, state);
+                assert_eq!(triangle.points[1][0], 0.0);
+                assert_eq!(triangle.points[2], INPUT.points[2]);
+                assert_eq!(shown.position_w, Some([0.0; 3]));
+                assert_eq!(shown.position_z, state.position_z);
+            }
+        }
     }
 
     #[test]
@@ -7020,6 +7038,147 @@ mod tests {
                 read_vs_window(draw_idx),
                 expected,
                 "draw {draw_idx} must preserve flip_y, viewport, and depth_range in VS_PUSH[0..6]"
+            );
+        }
+    }
+
+    /// A draw that reuses an earlier record must end up with the state a
+    /// fresh record has, whatever format the pass renders to.
+    #[test]
+    fn encode_packed_clone_matches_a_fresh_record() {
+        use g31_bifrost::raster::{BlendMode, TargetFormat};
+        use g31_compiler::graphics::{
+            Stage, compile_general_shader, compile_shader, compile_uv_vertex, link,
+        };
+        const FRAGMENT: &str = "#version 300 es
+             precision highp float;
+             in vec2 v_uv;
+             out vec4 color;
+             void main() { color = vec4(v_uv, 0.0, 1.0); }";
+        let general = link(
+            &compile_general_shader(
+                Stage::Vertex,
+                "#version 300 es
+                 layout(location = 0) in vec2 pos;
+                 layout(location = 1) in vec2 uv;
+                 out vec2 v_uv;
+                 void main() { v_uv = uv; gl_Position = vec4(pos, 0.0, 1.0); }",
+            )
+            .unwrap(),
+            &compile_general_shader(Stage::Fragment, FRAGMENT).unwrap(),
+        )
+        .unwrap();
+        let fixed = link(
+            &compile_uv_vertex(
+                "#version 300 es
+                 in vec2 pos;
+                 in vec2 uv;
+                 out vec2 v_uv;
+                 void main() { v_uv = uv; gl_Position = vec4(pos, 0.0, 1.0); }",
+            )
+            .unwrap(),
+            &compile_shader(Stage::Fragment, FRAGMENT).unwrap(),
+        )
+        .unwrap();
+        assert!(general.is_general() && !fixed.is_general());
+
+        let points = [[[-0.5f32, -0.5], [0.5, -0.5], [0.0, 0.5]]; 2];
+        let uv = [[[0.0f32, 0.0], [1.0, 0.0], [0.5, 1.0]]; 2];
+        let extra = [[[[0.0f32, 0.0, 0.0, 1.0]; 3]; 3]; 2];
+        let encode = |program: &Program, states: &[RasterState], format: TargetFormat| {
+            let draws: Vec<ListDraw<'_>> = states
+                .iter()
+                .map(|&state| {
+                    ListDraw::Arrays(TriangleArrays {
+                        program,
+                        uniforms: &[],
+                        state,
+                        texture: None,
+                        per_instance: 2,
+                        points: &points,
+                        z: None,
+                        uv: (!program.is_general()).then_some(&uv[..]),
+                        colors: None,
+                        extra: program.is_general().then_some(&extra[..]),
+                    })
+                })
+                .collect();
+            let (rasters, lists) =
+                packed::PreparedLists::prepare_draws([1024, 768], 8192, [0; 4], &draws, false)
+                    .unwrap()
+                    .unwrap()
+                    .into_parts();
+            let cmds: Vec<BatchDraw<'_>> = rasters.iter().map(|r| r.draw).collect();
+            let mut plan = Plan::new_for_rasters(&cmds, &rasters).unwrap();
+            plan.packed = Some(&lists);
+            plan.extra = rasters.iter().map(|r| r.extra).collect();
+            plan.target_formats[0] = format;
+            let base_bytes = lists.validate(plan.draws.len()).unwrap();
+            let aux_bytes = plan.aux_bytes(base_bytes);
+            let mut geometry = vec![0u8; base_bytes + aux_bytes];
+            let mut fragment = vec![0u8; plan.fragment_bytes()];
+            let (clones, _) = plan
+                .encode_packed_into_slice_tls(
+                    &mut geometry,
+                    &mut fragment,
+                    BASE,
+                    0x809,
+                    &vec![None; plan.draws.len()],
+                    &lists,
+                    base_bytes,
+                    aux_bytes > 0,
+                    None,
+                )
+                .unwrap();
+            // Primitive flags, then fragment properties to stencil, then blend.
+            let last = (plan.draws.len() - 1) * GEOMETRY_BYTES;
+            let word =
+                |at: usize| u32::from_le_bytes(geometry[last + at..][..4].try_into().unwrap());
+            let state: Vec<u32> = [232, 320]
+                .into_iter()
+                .chain((triangle::FS + 16..triangle::FS + 48).step_by(4))
+                .chain((triangle::FS + 64..triangle::FS + 80).step_by(4))
+                .map(word)
+                .collect();
+            (clones, state)
+        };
+
+        let replace = RasterState::default();
+        let alpha = RasterState {
+            blend: BlendMode::SrcAlpha,
+            ..replace
+        };
+        let other_vertex = RasterState {
+            first_provoking: !replace.first_provoking,
+            ..replace
+        };
+        for program in [&general, &fixed] {
+            for format in [
+                TargetFormat::Rgba8,
+                TargetFormat::R8,
+                TargetFormat::Rg8,
+                TargetFormat::Srgb8Alpha8,
+                TargetFormat::Rg16Float,
+                TargetFormat::Rgba16Float,
+                TargetFormat::Rgb565,
+            ] {
+                let (clones, reused) = encode(program, &[replace, alpha], format);
+                assert_eq!(clones, 1, "{format:?}: the second draw reuses the first");
+                let (_, fresh) = encode(program, &[alpha], format);
+                assert_eq!(
+                    reused,
+                    fresh,
+                    "{format:?}, general {}",
+                    program.is_general()
+                );
+            }
+            let (_, second) = encode(program, &[replace, other_vertex], TargetFormat::Rgba8);
+            let (_, fresh) = encode(program, &[other_vertex], TargetFormat::Rgba8);
+            assert_eq!(
+                second,
+                fresh,
+                "provoking vertex, general {}",
+                program.is_general()
             );
         }
     }

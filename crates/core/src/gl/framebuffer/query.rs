@@ -83,6 +83,8 @@ impl Renderbuffer {
 struct Attached {
     kind: u32,
     name: u32,
+    /// Target of the cube map face, or 0.
+    face: u32,
     format: u32,
     level: u32,
 }
@@ -92,6 +94,7 @@ impl Attached {
         Self {
             kind: RBO,
             name: b.name,
+            face: 0,
             format: b.image_format(),
             level: 0,
         }
@@ -103,6 +106,7 @@ impl Attached {
             Attachment::Texture(t, level) => Self {
                 kind: TEXTURE,
                 name: texture::name(t),
+                face: texture::face(t).unwrap_or(0),
                 format: texture::info(t, *level).map_or(0, |(_, format)| format),
                 level: *level as u32,
             },
@@ -153,7 +157,8 @@ fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
         OBJECT_TYPE => image.kind,
         OBJECT_NAME => image.name,
         TEXTURE_LEVEL if image.kind == TEXTURE => image.level,
-        CUBE_FACE | TEXTURE_LAYER | LAYERED if image.kind == TEXTURE => 0,
+        CUBE_FACE if image.kind == TEXTURE => image.face,
+        TEXTURE_LAYER | LAYERED if image.kind == TEXTURE => 0,
         RED_SIZE..=STENCIL_SIZE => bits(image.format)?[(pname - RED_SIZE) as usize],
         COMPONENT_TYPE if image.format == texture::R32I => 0x1404,
         COMPONENT_TYPE if image.format == texture::R32UI => 0x1405,

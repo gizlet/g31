@@ -554,6 +554,7 @@ impl Device {
         ordered: Option<&[&Buffer]>,
         depth: Option<&Buffer>,
     ) -> io::Result<super::super::Submitted> {
+        drop_checksums(plan.written(dst, depth));
         let pool::Scratch {
             geometry,
             fragment,

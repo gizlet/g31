@@ -1,5 +1,6 @@
 //! Desktop glGetTexImage selects an absolute image level independently of
 //! the sampler and its base/max window. Read sRGB values in storage space.
+use super::super::framebuffer::gl_for_fourcc;
 use super::*;
 mod compressed;
 use g31_abi::pixel::{Request, Source as Layout};
@@ -18,7 +19,7 @@ pub(super) unsafe extern "C" fn get_image(
         if c.client != Client::Desktop || c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let texture = c.textures.active(target)?;
+        let texture = c.textures.image_target(target)?;
         if !(0..=14).contains(&index) {
             return Err(INVALID_VALUE);
         }
@@ -69,7 +70,7 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
     };
     let _pin = plane
         .as_ref()
-        .map(|p| p.buffer.image_read())
+        .map(|p| p.buffer.image_read_waiting())
         .transpose()
         .map_err(|_| INVALID_OPERATION)?;
     let dev = super::super::framebuffer::pooled_device(c);
@@ -81,50 +82,28 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
         None => (None, request.rect),
     };
     let request = Request { rect, ..request };
-    let src_bpp = level.as_ref().map_or(4, |l| {
-        if view.is_some() {
-            plane_bpp(l.internal)
-        } else {
-            native_bpp(l.internal).unwrap_or(4)
-        }
-    });
+    // Of the levels stored as uploaded, only half floats have a conversion.
+    if level.is_some_and(|l| is_extended_format(l.internal) && half_float_bpp(l.internal).is_none())
+    {
+        return Err(INVALID_OPERATION);
+    }
+    let stored = match (&plane, level) {
+        (Some(p), _) => gl_for_fourcc(p.format),
+        (None, Some(l)) if half_float_bpp(l.internal).is_some() => l.internal,
+        _ => RGBA8,
+    };
     let layout = Layout {
         size: view.as_ref().map_or(size, |v| v.size()),
         top_down: false,
         offset: view.as_ref().map_or(0, |v| v.offset()),
         stride: view
             .as_ref()
-            .map_or(size[0] * src_bpp as u32, |v| v.stride()),
+            .map_or(size[0] * texels::bytes(stored) as u32, |v| v.stride()),
         bgra: view.as_ref().is_some_and(|v| v.bgra()),
-        opaque: level
-            .as_ref()
-            .is_some_and(|l| word_type(l.internal).is_none() && l.channels() < 4),
+        opaque: level.is_some_and(Level::opaque),
     };
     let fetch = |at: u64, row: &mut [u8]| {
         if let Some(v) = &view {
-            if src_bpp == 1 {
-                let n = row.len() / 4;
-                let mut raw = vec![0u8; n];
-                v.read_linear(at, &mut raw)?;
-                for (r, out) in raw.into_iter().zip(row.as_chunks_mut::<4>().0) {
-                    *out = [r, 0, 0, 255];
-                }
-                return Ok(());
-            }
-            if src_bpp == 2 && matches!(level.map(|l| l.internal), Some(RG8)) {
-                let n = row.len() / 4;
-                let mut raw = vec![0u8; n * 2];
-                v.read_linear(at, &mut raw)?;
-                for (rg, out) in raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(row.as_chunks_mut::<4>().0)
-                {
-                    *out = [rg[0], rg[1], 0, 255];
-                }
-                return Ok(());
-            }
             return v.read_linear(at, row);
         }
         let Some(Source::Owned(pixels)) = level.as_ref().map(|v| &v.source) else {
@@ -156,6 +135,8 @@ unsafe fn read_level(c: &Binding, request: Request, level: Option<&Level>) -> Re
     {
         return Ok(());
     }
+    let (layout, fetch) = texels::rgba8_rows(stored, layout, fetch);
+    // SAFETY: the conversion leaves the destination contract as it is.
     unsafe { super::super::pack::read(c, request, layout, fetch) }
 }
 
@@ -215,64 +196,44 @@ pub(super) fn copy_plane_fourcc(
         }
         return Ok(pixels);
     }
+    let stored = gl_for_fourcc(fourcc);
+    if texels::bytes(stored) != src_bpp {
+        return Err(INVALID_OPERATION);
+    }
     let mut raw = vec![0u8; raw_row_len];
-    let dst_row_len = (size[0] as usize) * 4;
-    for (i, row) in pixels.bytes.chunks_exact_mut(dst_row_len).enumerate() {
+    for (i, row) in pixels
+        .bytes
+        .chunks_exact_mut(size[0] as usize * 4)
+        .enumerate()
+    {
         fetch(u64::from(offset) + i as u64 * u64::from(stride), &mut raw)?;
-        match src_bpp {
-            1 => {
-                for (&r, pixel) in raw.iter().zip(row.as_chunks_mut::<4>().0) {
-                    *pixel = [r, 0, 0, 255];
-                }
-            }
-            2 if fourcc == super::super::framebuffer::RGB565_FOURCC => {
-                for (&p, pixel) in raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(row.as_chunks_mut::<4>().0)
-                {
-                    let v = u16::from_le_bytes(p);
-                    let r = ((v >> 11) & 0x1f) as u8;
-                    let g = ((v >> 5) & 0x3f) as u8;
-                    let b = (v & 0x1f) as u8;
-                    *pixel = [
-                        (r << 3) | (r >> 2),
-                        (g << 2) | (g >> 4),
-                        (b << 3) | (b >> 2),
-                        255,
-                    ];
-                }
-            }
-            2 if fourcc == super::super::framebuffer::RGBA4_FOURCC => {
-                for (&p, pixel) in raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(row.as_chunks_mut::<4>().0)
-                {
-                    let v = u16::from_le_bytes(p);
-                    let r = ((v >> 12) & 0xf) as u8;
-                    let g = ((v >> 8) & 0xf) as u8;
-                    let b = ((v >> 4) & 0xf) as u8;
-                    let a = (v & 0xf) as u8;
-                    *pixel = [r * 17, g * 17, b * 17, a * 17];
-                }
-            }
-            2 => {
-                for (rg, pixel) in raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .zip(row.as_chunks_mut::<4>().0)
-                {
-                    *pixel = [rg[0], rg[1], 0, 255];
-                }
-            }
-            _ => return Err(INVALID_OPERATION),
-        }
+        texels::unpack(stored, &raw, row);
     }
     Ok(pixels)
+}
+
+#[test]
+fn only_the_spare_byte_of_rgba8_storage_reads_as_opaque() {
+    let budget = Arc::new(AtomicUsize::new(0));
+    let opaque = |internal| {
+        let pixels = blank(&budget, [1, 1], internal).unwrap();
+        Level::new([1, 1], internal, Source::Owned(pixels)).opaque()
+    };
+    for internal in [R8, RG8, RGB8, RGB565] {
+        assert!(opaque(internal), "{internal:#x}");
+    }
+    // The fourth byte of an RG16F texel is the high half of green.
+    for internal in [
+        RGBA8,
+        ALPHA,
+        LUMINANCE_ALPHA,
+        RG16F,
+        RGBA16F,
+        R32UI,
+        DEPTH24,
+    ] {
+        assert!(!opaque(internal), "{internal:#x}");
+    }
 }
 
 #[test]

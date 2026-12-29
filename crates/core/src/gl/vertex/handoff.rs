@@ -1,13 +1,19 @@
 //! Hand a submitted offscreen pass to the per-file completion service.
 //! A binding can record more CPU packets, but never submits a dependent
 //! pass or publishes a sync marker before the previous result is known.
-use super::super::framebuffer::{Colors, Plane};
+use super::super::framebuffer::{Colors, Plane, acquire_writes, acquire_writes_waiting};
+use super::super::raster::State;
+use super::super::texture::Others;
 use super::*;
 use g31_linux::Device;
 use std::collections::VecDeque;
+use std::io;
 use std::time::Duration;
+mod attempt;
 mod batch;
 mod continuation;
+pub(in crate::gl) mod others;
+pub(super) use attempt::refused;
 pub(super) use batch::OpenBatches;
 
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -282,6 +288,15 @@ enum SmallBufs {
 }
 
 impl SmallBufs {
+    fn iter(&self) -> std::slice::Iter<'_, g31_linux::Buffer> {
+        match self {
+            Self::Empty => [].iter(),
+            Self::One(a) => std::slice::from_ref(a).iter(),
+            Self::Two(ab) => ab.iter(),
+            Self::Heap(v) => v.iter(),
+        }
+    }
+
     fn push(&mut self, buf: g31_linux::Buffer) {
         let taken = std::mem::take(self);
         *self = match taken {
@@ -293,43 +308,6 @@ impl SmallBufs {
                 Self::Heap(v)
             }
         };
-    }
-}
-
-enum SmallBufsIntoIter {
-    Inline([Option<g31_linux::Buffer>; 2], usize),
-    Heap(std::vec::IntoIter<g31_linux::Buffer>),
-}
-
-impl Iterator for SmallBufsIntoIter {
-    type Item = g31_linux::Buffer;
-    fn next(&mut self) -> Option<Self::Item> {
-        match self {
-            Self::Inline(arr, idx) => {
-                while *idx < 2 {
-                    let cur = *idx;
-                    *idx += 1;
-                    if let Some(item) = arr[cur].take() {
-                        return Some(item);
-                    }
-                }
-                None
-            }
-            Self::Heap(it) => it.next(),
-        }
-    }
-}
-
-impl IntoIterator for SmallBufs {
-    type Item = g31_linux::Buffer;
-    type IntoIter = SmallBufsIntoIter;
-    fn into_iter(self) -> Self::IntoIter {
-        match self {
-            Self::Empty => SmallBufsIntoIter::Inline([None, None], 2),
-            Self::One(a) => SmallBufsIntoIter::Inline([Some(a), None], 0),
-            Self::Two([a, b]) => SmallBufsIntoIter::Inline([Some(a), Some(b)], 0),
-            Self::Heap(v) => SmallBufsIntoIter::Heap(v.into_iter()),
-        }
     }
 }
 
@@ -536,6 +514,9 @@ impl WorkerSlot {
     fn parked(&self) -> bool {
         self.tag.load(std::sync::atomic::Ordering::Acquire) == WORKER_PARKED
     }
+    fn is_building(&self) -> bool {
+        self.tag.load(std::sync::atomic::Ordering::Acquire) == WORKER_BUILDING
+    }
     pub(super) fn wait_submitted(&self) -> Option<g31_linux::Fence> {
         let tag = self.tag.load(std::sync::atomic::Ordering::Acquire);
         if tag == WORKER_PARKED || tag == WORKER_FAILED {
@@ -693,7 +674,6 @@ struct FboWork {
     clear_rgba: [u8; 4],
     clear_depth: f32,
     clear_stencil: u8,
-    depth_publish: super::super::framebuffer::DepthPublish,
     layout: stream::Layout,
     rasters: Vec<g31_linux::RasterState>,
     pending: Vec<Packet>,
@@ -724,7 +704,6 @@ struct MrtWork {
     clear: Option<u32>,
     clear_depth: f32,
     clear_stencil: u8,
-    depth_publish: super::super::framebuffer::DepthPublish,
     layout: stream::Layout,
     pending: Vec<Packet>,
     clears: Vec<stream::Clear>,
@@ -1453,7 +1432,7 @@ fn may_use_fast_pass(work: &FboWork) -> bool {
 
 fn prepare_fbo_work(
     work: &FboWork,
-) -> std::result::Result<Option<(PreparedReads, g31_linux::PreparedFastSubmit)>, ()> {
+) -> io::Result<Option<(PreparedReads, g31_linux::PreparedFastSubmit)>> {
     if !may_use_fast_pass(work) {
         return Ok(None);
     }
@@ -1475,21 +1454,21 @@ fn prepare_fbo_work(
                 .texture
                 .as_ref()
                 .map(|s| {
-                    s.prepare_draw_all_skip(
+                    s.prepare_draw_all(
                         &work.device,
                         packet.state.second_texture.as_deref(),
                         &packet.state.extra_textures,
                         owned_writes,
                         &work.deferred_skip_ids,
+                        Others::Join,
                     )
                 })
-                .transpose()
-                .map_err(|_| ())?;
+                .transpose()?;
             PreparedReads::One(prep)
         } else {
             let mut vec: Vec<Option<super::super::texture::Prepared>> = Vec::new();
             if vec.try_reserve_exact(work.pending.len()).is_err() {
-                return Err(());
+                return Err(io::ErrorKind::OutOfMemory.into());
             }
             let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
             for packet in &work.pending {
@@ -1508,16 +1487,16 @@ fn prepare_fbo_work(
                     .texture
                     .as_ref()
                     .map(|s| {
-                        s.prepare_draw_all_skip(
+                        s.prepare_draw_all(
                             &work.device,
                             packet.state.second_texture.as_deref(),
                             &packet.state.extra_textures,
                             owned_writes,
                             &work.deferred_skip_ids,
+                            Others::Join,
                         )
                     })
-                    .transpose()
-                    .map_err(|_| ())?;
+                    .transpose()?;
                 if packet.state.second_texture.is_none()
                     && packet.state.extra_textures.is_empty()
                     && let Some(s) = packet.state.texture.as_ref()
@@ -1544,19 +1523,17 @@ fn prepare_fbo_work(
     };
     let target = stream::color(&work.dst);
     let preload_depth = if work.depth_only_restore || work.full_zs_restore {
-        let d = ds.as_ref().ok_or(())?;
-        Some(
-            work.device
-                .depth_restore_view(d, work.dst.size)
-                .map_err(|_| ())?,
-        )
+        let d = ds
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no depth buffer to load"))?;
+        Some(work.device.depth_restore_view(d, work.dst.size)?)
     } else {
         None
     };
     let prepared_clears = work
         .layout
         .prepare_clears(work.dst.size[1], &work.clears)
-        .map_err(|_| ())?;
+        .map_err(|e| attempt::refused(e))?;
     let tile_clip = if work.keep_color
         && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
         && work.clears.is_empty()
@@ -1583,11 +1560,7 @@ fn prepare_fbo_work(
         };
     let preload_color =
         if work.keep_color && copy_geometry.as_ref().is_none_or(|g| !g.points.is_empty()) {
-            Some(
-                target
-                    .load_view(&work.device, work.dst.offset)
-                    .map_err(|_| ())?,
-            )
+            Some(target.load_view(&work.device, work.dst.offset)?)
         } else {
             None
         };
@@ -1619,7 +1592,7 @@ fn prepare_fbo_work(
             },
             |draws, attached| {
                 if draws.len() > 3 || attached != ds.is_some() {
-                    return Ok(Some(None));
+                    return Ok(Some(Ok(None)));
                 }
                 match pooled.prepare_fast_draws(
                     work.dst.size,
@@ -1631,13 +1604,13 @@ fn prepare_fbo_work(
                     ds,
                     opts,
                 ) {
-                    Ok(Some(prep)) => Ok(Some(Some(prep))),
-                    Ok(None) => Ok(Some(None)),
-                    Err(_) => Err(INVALID_OPERATION),
+                    Ok(prep) => Ok(Some(Ok(prep))),
+                    Err(e) => Ok(Some(Err(e))),
                 }
             },
         )
-        .map_err(|_| ())?
+        .map_err(|e| attempt::refused(e))?
+        .transpose()?
         .flatten();
     Ok(prepared.map(|p| (images, p)))
 }
@@ -1645,7 +1618,7 @@ fn prepare_fbo_work(
 fn finish_fast_fbo_work(
     work: &FboWork,
     prepared: g31_linux::PreparedFastSubmit,
-) -> std::result::Result<g31_linux::Fence, ()> {
+) -> io::Result<g31_linux::Fence> {
     let mut held_guard = work
         .held_slot
         .as_ref()
@@ -1693,87 +1666,7 @@ fn finish_fast_fbo_work(
     } else {
         &ready_heap
     };
-    let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-        let mut out = if has_pending {
-            Vec::with_capacity(work.fs_waits.len())
-        } else {
-            Vec::new()
-        };
-        for w in &work.fs_waits {
-            if w.as_ready().is_none() {
-                out.push(w.resolve()?);
-            }
-        }
-        if let Some((src_slot, targets)) = &work.deferred_war {
-            let mut acquired = {
-                let mut guard = src_slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(leases) = guard.leases.as_mut() {
-                    if !leases.is_empty()
-                        && leases
-                            .iter()
-                            .all(|w| targets.iter().flatten().any(|b| w.owns(b)))
-                    {
-                        guard.leases.take().unwrap_or_default()
-                    } else {
-                        let mut taken = Vec::with_capacity(2);
-                        let mut keep = Vec::with_capacity(leases.len());
-                        for w in leases.drain(..) {
-                            if targets.iter().flatten().any(|b| w.owns(b)) {
-                                taken.push(w);
-                            } else {
-                                keep.push(w);
-                            }
-                        }
-                        if keep.is_empty() {
-                            guard.leases = None;
-                        } else {
-                            *leases = keep;
-                        }
-                        taken
-                    }
-                } else {
-                    Vec::new()
-                }
-            };
-            for b in targets.iter().flatten() {
-                if !acquired.iter().any(|w| w.owns(b)) {
-                    match b.begin_image_write(None) {
-                        Ok(lease) => acquired.push(lease),
-                        Err(e) => {
-                            restore_write_slot(src_slot, acquired);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            work.write_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .leases = Some(acquired);
-        }
-        let pending_reads = work.deferred_reads.take();
-        if !pending_reads.is_empty() {
-            let mut owned = work
-                .deferred_read_owned
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (src_slot, bufs, ids) in pending_reads {
-                let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
-                if retired_ok == Some(false) {
-                    return Err(std::io::Error::other("deferred fbo read producer failed"));
-                }
-                if let Some(leases) = taken {
-                    owned.extend(leases);
-                }
-                for buf in bufs {
-                    if !owned.iter().any(|w| w.owns(&buf)) {
-                        owned.push(buf.begin_image_write(None)?);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    };
+    let resolve_waits = || work.take_over();
     let has_deferred_reads = !work.deferred_skip_ids.is_empty();
     let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
         (has_pending || work.deferred_war.is_some() || has_deferred_reads)
@@ -1813,73 +1706,144 @@ fn finish_fast_fbo_work(
             }
         }
     }
-    let fence = submit_res.map_err(|_| ())?;
+    let fence = submit_res?;
     drop(held_guard);
     Ok(fence)
 }
 
-fn complete_fbo_work(
-    work: FboWork,
-    res: std::result::Result<(g31_linux::Fence, PreparedReads), ()>,
+impl FboWork {
+    fn take_over(&self) -> io::Result<Vec<g31_linux::Fence>> {
+        let writer = self.deferred_war.as_ref();
+        attempt::take_over(
+            &self.fs_waits,
+            writer.map(|(slot, targets)| (slot, targets.iter().flatten())),
+            &self.write_slot,
+            &self.deferred_reads,
+            &self.deferred_read_owned,
+        )
+    }
+
+    /// Submit a pass on the general path, for as long as it makes sense.
+    fn execute(&self) -> io::Result<(g31_linux::Fence, PreparedReads)> {
+        attempt::persist(
+            || !self.device.is_lost() && self.worker_slot.poll_submitted().is_none(),
+            || self.pool.purge(),
+            || execute_fbo_work(self),
+        )
+        .or_else(|e| {
+            let fence = attempt::let_go(
+                &e,
+                &self.device,
+                &self.fs_waits,
+                &self.worker_slot,
+                &self.deferred_read_owned,
+                || self.take_over(),
+            )?;
+            Ok((fence, PreparedReads::Empty))
+        })
+    }
+
+    /// Submit a pass that is already encoded for the fast path.
+    fn finish_fast(
+        &self,
+        prepared: g31_linux::PreparedFastSubmit,
+        images: PreparedReads,
+    ) -> io::Result<(g31_linux::Fence, PreparedReads)> {
+        match finish_fast_fbo_work(self, prepared) {
+            Ok(fence) => Ok((fence, images)),
+            Err(_) => self.execute(),
+        }
+    }
+}
+
+impl MrtWork {
+    fn take_over(&self) -> io::Result<Vec<g31_linux::Fence>> {
+        let writer = self.deferred_war.as_ref();
+        attempt::take_over(
+            &self.fs_waits,
+            writer.map(|(slot, targets)| (slot, targets.iter())),
+            &self.write_slot,
+            &self.deferred_reads,
+            &self.deferred_read_owned,
+        )
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn execute(
+        &self,
+    ) -> io::Result<(
+        g31_linux::Fence,
+        Vec<Option<super::super::texture::Prepared>>,
+    )> {
+        attempt::persist(
+            || !self.device.is_lost() && self.worker_slot.poll_submitted().is_none(),
+            || self.pool.purge(),
+            || execute_mrt_work(self),
+        )
+        .or_else(|e| {
+            let fence = attempt::let_go(
+                &e,
+                &self.device,
+                &self.fs_waits,
+                &self.worker_slot,
+                &self.deferred_read_owned,
+                || self.take_over(),
+            )?;
+            Ok((fence, Vec::new()))
+        })
+    }
+}
+
+/// Tell everyone who waits for a detached pass how it went.
+fn publish(
+    result: io::Result<(g31_linux::Fence, impl Send + 'static)>,
+    write_slot: WriteSlot,
+    held_slot: Option<WriteSlot>,
+    worker_slot: &WorkerSlot,
+    done: gpu_draw::Completion,
 ) {
-    match res {
+    let release = move |ok| {
+        release_write_slot(&write_slot, ok);
+        if let Some(s) = &held_slot {
+            release_write_slot(s, ok);
+        }
+    };
+    match result {
         Ok((fence, reads)) => {
-            let FboWork {
-                depth,
-                depth_publish,
-                pending,
-                rasters,
-                write_slot,
-                held_slot,
-                worker_slot,
-                done,
-                lane,
-                pending_cost,
-                ..
-            } = work;
-            let slot_cb = write_slot;
-            let held_cb = held_slot;
-            let pass_fence = fence.clone();
-            let initialized = depth.map(|p| p.initialized);
-            worker_slot.finish_if_building(WorkerState::Submitted { fence: pass_fence });
+            worker_slot.finish_if_building(WorkerState::Submitted {
+                fence: fence.clone(),
+            });
             fence.on_complete(move |ok| {
-                if ok && let Some(z) = initialized {
-                    z.publish(depth_publish);
-                }
-                release_write_slot(&slot_cb, ok);
-                if let Some(s) = &held_cb {
-                    release_write_slot(s, ok);
-                }
+                release(ok);
                 drop(reads);
                 done.complete(ok);
             });
-            put_pending_buf(pending);
-            put_rasters_buf(rasters);
-            release_lane_load(lane, pending_cost);
         }
-        Err(()) => {
-            let FboWork {
-                pending,
-                rasters,
-                write_slot,
-                held_slot,
-                worker_slot,
-                done,
-                lane,
-                pending_cost,
-                ..
-            } = work;
-            release_write_slot(&write_slot, false);
-            if let Some(s) = &held_slot {
-                release_write_slot(s, false);
-            }
+        Err(e) => {
+            g31_linux::report(format_args!("a pass failed: {e}"));
+            release(false);
             worker_slot.finish(WorkerState::Failed);
             done.complete(false);
-            put_pending_buf(pending);
-            put_rasters_buf(rasters);
-            release_lane_load(lane, pending_cost);
         }
     }
+}
+
+fn complete_fbo_work(work: FboWork, res: io::Result<(g31_linux::Fence, PreparedReads)>) {
+    let FboWork {
+        pending,
+        rasters,
+        write_slot,
+        held_slot,
+        worker_slot,
+        done,
+        lane,
+        pending_cost,
+        ..
+    } = work;
+    publish(res, write_slot, held_slot, &worker_slot, done);
+    put_pending_buf(pending);
+    put_rasters_buf(rasters);
+    release_lane_load(lane, pending_cost);
 }
 
 fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
@@ -1914,13 +1878,13 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                 images,
                                 prepared,
                             } = job.into_inner();
-                            let res = finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
+                            let res = work.finish_fast(prepared, images);
                             complete_fbo_work(work.into_inner(), res);
                             last_work = Some(std::time::Instant::now());
                         }
                         IoctlMsg::DirectFallback { work, .. } => {
                             reset_fast_streak();
-                            let res = execute_fbo_work(&work);
+                            let res = work.execute();
                             complete_fbo_work(work.into_inner(), res);
                             last_work = Some(std::time::Instant::now());
                         }
@@ -1937,12 +1901,11 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                     images,
                                     prepared,
                                 } = job.into_inner();
-                                let res =
-                                    finish_fast_fbo_work(&work, prepared).map(|f| (f, images));
+                                let res = work.finish_fast(prepared, images);
                                 complete_fbo_work(work.into_inner(), res);
                             }
                             IoctlMsg::DirectFallback { work, .. } => {
-                                let res = execute_fbo_work(&work);
+                                let res = work.execute();
                                 complete_fbo_work(work.into_inner(), res);
                             }
                             IoctlMsg::Skip { .. } => {}
@@ -1973,14 +1936,13 @@ fn spawn_ioctl_worker() -> Option<std::sync::mpsc::Sender<IoctlMsg>> {
                                             images,
                                             prepared,
                                         } = job.into_inner();
-                                        let res = finish_fast_fbo_work(&work, prepared)
-                                            .map(|f| (f, images));
+                                        let res = work.finish_fast(prepared, images);
                                         complete_fbo_work(work.into_inner(), res);
                                         last_work = Some(std::time::Instant::now());
                                     }
                                     IoctlMsg::DirectFallback { work, .. } => {
                                         reset_fast_streak();
-                                        let res = execute_fbo_work(&work);
+                                        let res = work.execute();
                                         complete_fbo_work(work.into_inner(), res);
                                         last_work = Some(std::time::Instant::now());
                                     }
@@ -2105,7 +2067,7 @@ fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
     }
 }
 
-fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, PreparedReads), ()> {
+fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedReads)> {
     let mut held_guard = work
         .held_slot
         .as_ref()
@@ -2123,27 +2085,27 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
             .texture
             .as_ref()
             .map(|s| {
-                s.prepare_draw_all_skip(
+                s.prepare_draw_all(
                     &work.device,
                     packet.state.second_texture.as_deref(),
                     &packet.state.extra_textures,
                     owned_writes,
                     &work.deferred_skip_ids,
+                    Others::Join,
                 )
             })
-            .transpose()
-            .map_err(|_| ())?;
+            .transpose()?;
         PreparedReads::One(prep)
     } else if work.pending.len() > 128 {
         #[inline(never)]
         fn prepare_many_reads(
             work: &FboWork,
             owned_writes: &[g31_linux::ImageWrite],
-        ) -> std::result::Result<PreparedReads, ()> {
+        ) -> io::Result<PreparedReads> {
             let mut items: Vec<super::super::texture::Prepared> = Vec::new();
             let mut map: Vec<Option<usize>> = Vec::new();
             if map.try_reserve_exact(work.pending.len()).is_err() {
-                return Err(());
+                return Err(io::ErrorKind::OutOfMemory.into());
             }
             let mut recent: [Option<(&super::super::texture::Sample, usize)>; 512] = [None; 512];
             for packet in &work.pending {
@@ -2164,16 +2126,16 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                     .texture
                     .as_ref()
                     .map(|s| {
-                        s.prepare_draw_all_skip(
+                        s.prepare_draw_all(
                             &work.device,
                             packet.state.second_texture.as_deref(),
                             &packet.state.extra_textures,
                             owned_writes,
                             &work.deferred_skip_ids,
+                            Others::Join,
                         )
                     })
-                    .transpose()
-                    .map_err(|_| ())?;
+                    .transpose()?;
                 if let Some(p) = prep {
                     let idx = items.len();
                     items.push(p);
@@ -2195,7 +2157,7 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
         let mut items: Vec<super::super::texture::Prepared> = Vec::new();
         let mut map: Vec<Option<usize>> = Vec::new();
         if map.try_reserve_exact(work.pending.len()).is_err() {
-            return Err(());
+            return Err(io::ErrorKind::OutOfMemory.into());
         }
         let mut recent: [Option<(&super::super::texture::Sample, usize)>; 16] = [None; 16];
         let mut recent_next = 0usize;
@@ -2216,16 +2178,16 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                 .texture
                 .as_ref()
                 .map(|s| {
-                    s.prepare_draw_all_skip(
+                    s.prepare_draw_all(
                         &work.device,
                         packet.state.second_texture.as_deref(),
                         &packet.state.extra_textures,
                         owned_writes,
                         &work.deferred_skip_ids,
+                        Others::Join,
                     )
                 })
-                .transpose()
-                .map_err(|_| ())?;
+                .transpose()?;
             if let Some(p) = prep {
                 let idx = items.len();
                 items.push(p);
@@ -2257,19 +2219,17 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
     };
     let target = stream::color(&work.dst);
     let preload_depth = if work.depth_only_restore || work.full_zs_restore {
-        let d = ds.as_ref().ok_or(())?;
-        Some(
-            work.device
-                .depth_restore_view(d, work.dst.size)
-                .map_err(|_| ())?,
-        )
+        let d = ds
+            .as_ref()
+            .ok_or_else(|| io::Error::other("no depth buffer to load"))?;
+        Some(work.device.depth_restore_view(d, work.dst.size)?)
     } else {
         None
     };
     let prepared_clears = work
         .layout
         .prepare_clears(work.dst.size[1], &work.clears)
-        .map_err(|_| ())?;
+        .map_err(|e| attempt::refused(e))?;
     let tile_clip = if work.keep_color
         && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
         && work.clears.is_empty()
@@ -2296,11 +2256,7 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
         };
     let preload_color =
         if work.keep_color && copy_geometry.as_ref().is_none_or(|g| !g.points.is_empty()) {
-            Some(
-                target
-                    .load_view(&work.device, work.dst.offset)
-                    .map_err(|_| ())?,
-            )
+            Some(target.load_view(&work.device, work.dst.offset)?)
         } else {
             None
         };
@@ -2344,87 +2300,7 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
     } else {
         &ready_heap
     };
-    let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-        let mut out = if has_pending {
-            Vec::with_capacity(work.fs_waits.len())
-        } else {
-            Vec::new()
-        };
-        for w in &work.fs_waits {
-            if w.as_ready().is_none() {
-                out.push(w.resolve()?);
-            }
-        }
-        if let Some((src_slot, targets)) = &work.deferred_war {
-            let mut acquired = {
-                let mut guard = src_slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(leases) = guard.leases.as_mut() {
-                    if !leases.is_empty()
-                        && leases
-                            .iter()
-                            .all(|w| targets.iter().flatten().any(|b| w.owns(b)))
-                    {
-                        guard.leases.take().unwrap_or_default()
-                    } else {
-                        let mut taken = Vec::with_capacity(2);
-                        let mut keep = Vec::with_capacity(leases.len());
-                        for w in leases.drain(..) {
-                            if targets.iter().flatten().any(|b| w.owns(b)) {
-                                taken.push(w);
-                            } else {
-                                keep.push(w);
-                            }
-                        }
-                        if keep.is_empty() {
-                            guard.leases = None;
-                        } else {
-                            *leases = keep;
-                        }
-                        taken
-                    }
-                } else {
-                    Vec::new()
-                }
-            };
-            for b in targets.iter().flatten() {
-                if !acquired.iter().any(|w| w.owns(b)) {
-                    match b.begin_image_write(None) {
-                        Ok(lease) => acquired.push(lease),
-                        Err(e) => {
-                            restore_write_slot(src_slot, acquired);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            work.write_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .leases = Some(acquired);
-        }
-        let pending_reads = work.deferred_reads.take();
-        if !pending_reads.is_empty() {
-            let mut owned = work
-                .deferred_read_owned
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (src_slot, bufs, ids) in pending_reads {
-                let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
-                if retired_ok == Some(false) {
-                    return Err(std::io::Error::other("deferred fbo read producer failed"));
-                }
-                if let Some(leases) = taken {
-                    owned.extend(leases);
-                }
-                for buf in bufs {
-                    if !owned.iter().any(|w| w.owns(&buf)) {
-                        owned.push(buf.begin_image_write(None)?);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    };
+    let resolve_waits = || work.take_over();
     let has_deferred_reads = !work.deferred_skip_ids.is_empty();
     let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
         (has_pending || work.deferred_war.is_some() || has_deferred_reads)
@@ -2492,22 +2368,16 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                         Err(e) => return Ok(Some(Err(e))),
                     }
                 }
-                let Some(batch) = g31_linux::PreparedLists::prepare_draws(
+                let batch = match g31_linux::PreparedLists::prepare_draws(
                     work.dst.size,
                     work.dst.stride,
                     work.clear_rgba,
                     draws,
                     attached,
-                )
-                .map_err(|e| {
-                    if e.kind() == std::io::ErrorKind::OutOfMemory {
-                        OUT_OF_MEMORY
-                    } else {
-                        INVALID_OPERATION
-                    }
-                })?
-                else {
-                    return Ok(None);
+                ) {
+                    Ok(Some(batch)) => batch,
+                    Ok(None) => return Ok(None),
+                    Err(e) => return Ok(Some(Err(e))),
                 };
                 Ok(Some(pooled.submit_lists_deferred_waits_opts(
                     batch,
@@ -2523,8 +2393,8 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
                 )))
             },
         )
-        .map_err(|_| ())?
-        .ok_or(())?;
+        .map_err(|e| attempt::refused(e))?
+        .ok_or_else(|| io::Error::other("the draws do not fit in one list"))?;
     if has_deferred_reads {
         let mut extra = work
             .deferred_read_owned
@@ -2539,20 +2409,17 @@ fn execute_fbo_work(work: &FboWork) -> std::result::Result<(g31_linux::Fence, Pr
             }
         }
     }
-    let fence = submit_res.map_err(|_| ())?;
+    let fence = submit_res?;
     drop(held_guard);
     Ok((fence, images))
 }
 
 fn execute_mrt_work(
     work: &MrtWork,
-) -> std::result::Result<
-    (
-        g31_linux::Fence,
-        Vec<Option<super::super::texture::Prepared>>,
-    ),
-    (),
-> {
+) -> io::Result<(
+    g31_linux::Fence,
+    Vec<Option<super::super::texture::Prepared>>,
+)> {
     let mut held_guard = work
         .held_slot
         .as_ref()
@@ -2563,7 +2430,7 @@ fn execute_mrt_work(
         .unwrap_or(&[]);
     let mut images: Vec<Option<super::super::texture::Prepared>> = Vec::new();
     if images.try_reserve_exact(work.pending.len()).is_err() {
-        return Err(());
+        return Err(io::ErrorKind::OutOfMemory.into());
     }
     let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
     for packet in &work.pending {
@@ -2582,16 +2449,16 @@ fn execute_mrt_work(
             .texture
             .as_ref()
             .map(|s| {
-                s.prepare_draw_all_skip(
+                s.prepare_draw_all(
                     &work.device,
                     packet.state.second_texture.as_deref(),
                     &packet.state.extra_textures,
                     owned_writes,
                     &work.deferred_skip_ids,
+                    Others::Join,
                 )
             })
-            .transpose()
-            .map_err(|_| ())?;
+            .transpose()?;
         if packet.state.second_texture.is_none()
             && packet.state.extra_textures.is_empty()
             && let Some(s) = packet.state.texture.as_ref()
@@ -2601,12 +2468,17 @@ fn execute_mrt_work(
         }
         images.push(prep);
     }
-    let dst = work.colors.iter().flatten().next().ok_or(())?;
+    let dst = work
+        .colors
+        .iter()
+        .flatten()
+        .next()
+        .ok_or_else(|| io::Error::other("no color target"))?;
     let expanded = polygon::Prepared::default();
     let stream::Commands { mrt, .. } = work
         .layout
         .commands(dst, &work.pending, &work.clears, &images, &expanded)
-        .map_err(|_| ())?;
+        .map_err(|e| attempt::refused(e))?;
     let ds = if work.elide_zs {
         None
     } else {
@@ -2667,90 +2539,7 @@ fn execute_mrt_work(
     } else {
         &ready_heap
     };
-    let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-        let mut out = if has_pending {
-            Vec::with_capacity(work.fs_waits.len())
-        } else {
-            Vec::new()
-        };
-        for w in &work.fs_waits {
-            if w.as_ready().is_none() {
-                out.push(w.resolve()?);
-            }
-        }
-        if let Some((src_slot, targets)) = &work.deferred_war {
-            let mut stolen = {
-                let mut guard = src_slot.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(leases) = guard.leases.as_mut() {
-                    if !leases.is_empty()
-                        && leases.iter().all(|w| targets.iter().any(|b| w.owns(b)))
-                    {
-                        guard.leases.take().unwrap_or_default()
-                    } else {
-                        let mut taken = Vec::with_capacity(targets.len());
-                        let mut keep = Vec::with_capacity(leases.len());
-                        for w in leases.drain(..) {
-                            if targets.iter().any(|b| w.owns(b)) {
-                                taken.push(w);
-                            } else {
-                                keep.push(w);
-                            }
-                        }
-                        if keep.is_empty() {
-                            guard.leases = None;
-                        } else {
-                            *leases = keep;
-                        }
-                        taken
-                    }
-                } else {
-                    Vec::new()
-                }
-            };
-            let mut fresh = Vec::new();
-            for b in targets {
-                if !stolen.iter().any(|w| w.owns(b)) {
-                    match b.begin_image_write(None) {
-                        Ok(lease) => fresh.push(lease),
-                        Err(e) => {
-                            for l in fresh {
-                                l.complete();
-                            }
-                            restore_write_slot(src_slot, stolen);
-                            return Err(e);
-                        }
-                    }
-                }
-            }
-            stolen.extend(fresh);
-            work.write_slot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .leases = Some(stolen);
-        }
-        let pending_reads = work.deferred_reads.take();
-        if !pending_reads.is_empty() {
-            let mut owned = work
-                .deferred_read_owned
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            for (src_slot, bufs, ids) in pending_reads {
-                let (taken, retired_ok) = take_write_slot_ids(&src_slot, &ids);
-                if retired_ok == Some(false) {
-                    return Err(std::io::Error::other("deferred mrt read producer failed"));
-                }
-                if let Some(leases) = taken {
-                    owned.extend(leases);
-                }
-                for buf in bufs {
-                    if !owned.iter().any(|w| w.owns(&buf)) {
-                        owned.push(buf.begin_image_write(None)?);
-                    }
-                }
-            }
-        }
-        Ok(out)
-    };
+    let resolve_waits = || work.take_over();
     let has_deferred_reads = !work.deferred_skip_ids.is_empty();
     let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
         (has_pending || work.deferred_war.is_some() || has_deferred_reads)
@@ -2786,7 +2575,7 @@ fn execute_mrt_work(
             }
         }
     }
-    let fence = submit_res.map_err(|_| ())?;
+    let fence = submit_res?;
     drop(held_guard);
     Ok((fence, images))
 }
@@ -2837,56 +2626,17 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                     WorkerMsg::SubmitMrt(work) => {
                         reset_fast_streak();
                         let work = *work;
-                        match execute_mrt_work(&work) {
-                            Ok((fence, reads)) => {
-                                let MrtWork {
-                                    depth,
-                                    depth_publish,
-                                    pending,
-                                    write_slot,
-                                    held_slot,
-                                    worker_slot,
-                                    done,
-                                    ..
-                                } = work;
-                                let slot_cb = write_slot;
-                                let held_cb = held_slot;
-                                let pass_fence = fence.clone();
-                                let initialized = depth.map(|p| p.initialized);
-                                worker_slot.finish_if_building(WorkerState::Submitted {
-                                    fence: pass_fence,
-                                });
-                                fence.on_complete(move |ok| {
-                                    if ok && let Some(z) = initialized {
-                                        z.publish(depth_publish);
-                                    }
-                                    release_write_slot(&slot_cb, ok);
-                                    if let Some(s) = &held_cb {
-                                        release_write_slot(s, ok);
-                                    }
-                                    drop(reads);
-                                    done.complete(ok);
-                                });
-                                put_pending_buf(pending);
-                            }
-                            Err(()) => {
-                                let MrtWork {
-                                    pending,
-                                    write_slot,
-                                    held_slot,
-                                    worker_slot,
-                                    done,
-                                    ..
-                                } = work;
-                                release_write_slot(&write_slot, false);
-                                if let Some(s) = &held_slot {
-                                    release_write_slot(s, false);
-                                }
-                                worker_slot.finish(WorkerState::Failed);
-                                done.complete(false);
-                                put_pending_buf(pending);
-                            }
-                        }
+                        let res = work.execute();
+                        let MrtWork {
+                            pending,
+                            write_slot,
+                            held_slot,
+                            worker_slot,
+                            done,
+                            ..
+                        } = work;
+                        publish(res, write_slot, held_slot, &worker_slot, done);
+                        put_pending_buf(pending);
                         continue;
                     }
                     WorkerMsg::Submit(work) => {
@@ -2919,17 +2669,15 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                                         guard.sent = true;
                                     }
                                 }
-                                Ok(None) => {
+                                // The general path tries again and explains.
+                                Ok(None) | Err(_) => {
                                     reset_fast_streak();
                                     // Execute non-fast-pass work directly in parallel on w0/w1
                                     // instead of bouncing to g31-ioctl; SeqSkipGuard emits Skip
                                     // after complete_fbo_work publishes this pass's fence so any
                                     // dependent later Fast pass sees it ready immediately.
-                                    let res = execute_fbo_work(&work);
+                                    let res = work.execute();
                                     complete_fbo_work(work.into_inner(), res);
-                                }
-                                Err(()) => {
-                                    complete_fbo_work(work.into_inner(), Err(()));
                                 }
                             }
                             continue;
@@ -2937,7 +2685,7 @@ fn spawn_fbo_worker(lane: usize) -> Option<std::sync::mpsc::Sender<WorkerMsg>> {
                         work.into_inner()
                     }
                 };
-                let res = execute_fbo_work(&work);
+                let res = work.execute();
                 complete_fbo_work(work, res);
             }
         })
@@ -2986,6 +2734,14 @@ struct Outputs {
     depth: Option<u64>,
 }
 impl Outputs {
+    /// Every image that the pass writes, with those of further targets.
+    fn written(self, extra: &[u64]) -> SmallIds {
+        let mut ids = SmallIds::new();
+        ids.push(self.color);
+        self.depth.into_iter().for_each(|id| ids.push(id));
+        ids.extend_from_slice(extra);
+        ids
+    }
     fn independent(self, other: Self) -> bool {
         self.file == other.file
             && self.color != other.color
@@ -3029,6 +2785,10 @@ impl Pass {
                 .filter(|s| !s.parked())
                 .map(|slot| WaitSource::Pending(slot.clone()))
         }
+    }
+    /// Whether the pass draws the image `id`, samples it or holds a lease on it.
+    fn uses(&self, id: u64) -> bool {
+        self.outputs_contain(id) || self.reads.contains(&id) || self.extra_held.contains(&id)
     }
     fn outputs_contain(&self, id: u64) -> bool {
         self.outputs
@@ -4082,7 +3842,6 @@ impl Queue {
     fn wait(&self, count: usize) -> std::io::Result<()> {
         self.1.dispatch()?;
         let full_drain = count >= self.0.len();
-        let start = std::time::Instant::now();
         for pass in self.0.iter().take(count) {
             if pass.token.poll()? {
                 continue;
@@ -4113,7 +3872,7 @@ impl Queue {
             } else {
                 None
             };
-            pass.token.wait(TIMEOUT.saturating_sub(start.elapsed()))?;
+            pass.token.wait(TIMEOUT)?;
         }
         Ok(())
     }
@@ -4446,28 +4205,37 @@ pub(in crate::gl) fn can_publish_compute(c: &Binding, device: &Device, plane: &P
         && plane.buffer.private_image()
 }
 
-/// True if any pending draw or in-flight detached pass reads or writes `res`.
-pub(in crate::gl) fn has_live_reference(c: &Binding, res: u64) -> bool {
-    if c.inputs.pending_gl_mips.has_res(res) {
-        return true;
-    }
-    if c.inputs.pending.iter().any(|p| {
+/// Whether a draw that is recorded, but not submitted, samples `res`.
+pub(in crate::gl) fn is_recorded(c: &Binding, res: u64) -> bool {
+    let aside = c.inputs.aside.iter().flat_map(|r| &r.pending);
+    c.inputs.pending.iter().chain(aside).any(|p| {
         p.state
             .texture
             .iter()
             .chain(p.state.second_texture.as_deref())
             .chain(p.state.extra_textures.iter())
             .any(|s| s.gpu_reservation() == Some(res))
-    }) {
-        return true;
-    }
-    c.inputs.detached.0.iter().any(|p| {
-        p.reads.contains(&res)
-            || p.outputs
-                .is_some_and(|o| o.color == res || o.depth == Some(res))
-            || p.extra_outputs.contains(&res)
-            || p.extra_held.contains(&res)
     })
+}
+
+/// True if any pending draw or in-flight detached pass reads or writes `res`.
+pub(in crate::gl) fn has_live_reference(c: &Binding, res: u64) -> bool {
+    c.inputs.pending_gl_mips.has_res(res)
+        || is_recorded(c, res)
+        || c.inputs.detached.0.iter().any(|p| p.uses(res))
+}
+
+/// Wait until no pass in flight uses `res`.
+pub(in crate::gl) fn settle_image(c: &mut Binding, res: u64) -> Result<()> {
+    if !pending(c) {
+        return Ok(());
+    }
+    dispatch_batches(c)?;
+    let passes = &c.inputs.detached.0;
+    let last = passes
+        .iter()
+        .rposition(|p| p.outputs.is_none() || p.uses(res));
+    last.map_or(Ok(()), |i| advance(c, i + 1))
 }
 
 /// Steal the active exclusive write lease and GPU producer fence(s) for `plane`
@@ -4608,11 +4376,44 @@ pub(in crate::gl) fn queue_before_dispatch(c: &mut Binding) -> Result<()> {
 
 /// Texture selection can materialize a mip chain during draw recording,
 /// before the next submission. Never wait while holding a texture lock.
-pub(in crate::gl) fn before_sample(c: &Binding, unit: i32) -> Result<()> {
-    if pending(c) && c.textures.needs_mip_sync(unit) {
+pub(in crate::gl) fn before_sample(
+    c: &Binding,
+    unit: i32,
+    kind: g31_compiler::graphics::SamplerKind,
+) -> Result<()> {
+    use g31_compiler::graphics::SamplerKind;
+    let reads_back = match kind {
+        SamplerKind::Tex2D | SamplerKind::Tex2DShadow => c.textures.needs_mip_sync(unit),
+        SamplerKind::Cube => c.textures.needs_cube_sync(unit),
+        SamplerKind::Tex2DArray | SamplerKind::Tex3D => false,
+    };
+    if reads_back && pending(c) {
         wait_mip_sync(c)?;
     }
     Ok(())
+}
+
+/// Passes may only have remembered the value that they cleared a depth texture
+/// to. Store it before a shader reads the texture. From now on they store the
+/// clears of this texture themselves.
+pub(in crate::gl) fn before_depth_sample(
+    c: &Binding,
+    sample: &crate::gl::texture::Sample,
+) -> Result<()> {
+    let Some(plane) = sample.depth_plane() else {
+        return Ok(());
+    };
+    plane.initialized.set_sampled();
+    if c.fbo_handoff == Mode::Batch {
+        // The passes in open batches are not submitted yet.
+        c.inputs.open_batches.finish()?;
+    }
+    if plane.initialized.uniform_clear().is_none() {
+        return Ok(());
+    }
+    wait_mip_sync(c)?;
+    let device = c.frames.device.as_ref().ok_or(INVALID_OPERATION)?;
+    crate::gl::framebuffer::store_cleared_depth(device, plane)
 }
 
 pub(in crate::gl) fn wait_mip_sync(c: &Binding) -> Result<()> {
@@ -4754,8 +4555,7 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && i.queries.can_detach()
         && i.gpu_draw.is_none()
         && (i.clear.is_some() || release)
-        && !i.pending.is_empty()
-        && (i.clears.is_empty() || shadow)
+        && (release || !i.pending.is_empty() && i.clears.is_empty())
         && i.barriers.is_empty()
         && (slots == 1 || (release && slots != 0) || shadow)
         && i.pending.iter().all(|p| {
@@ -4820,7 +4620,7 @@ pub(in crate::gl) fn submit_switch(
     }
     let release = !cfg!(any(test, debug_assertions));
     let shadow = release && depth.is_some() && !c.inputs.clears.is_empty() && depth_only_draw(c);
-    try_promote_leading_clear(c, colors, false, depth.is_some(), false);
+    try_promote_leading_clear(c, colors, false, depth);
     if shadow {
         if !c.inputs.reset_zs || !c.inputs.clears.is_empty() {
             return g31_abi::FRAME_DECLINED;
@@ -4833,6 +4633,18 @@ pub(in crate::gl) fn submit_switch(
     let msaa = colors.iter().flatten().any(|p| p.samples != 0);
     if msaa && !msaa_detachable(c, colors, depth) {
         return g31_abi::FRAME_DECLINED;
+    }
+    if c.inputs.pending.is_empty() && c.inputs.clears.is_empty() {
+        // The pass only clears, but a list of draws cannot be empty. Clear
+        // one pixel twice.
+        let Some(color) = c.inputs.clear else {
+            return g31_abi::FRAME_DECLINED;
+        };
+        let pixel = State::for_blit([0, 0, 1, 1], false).routed(c.frames.all_slots());
+        let color = color.to_le_bytes();
+        if c.inputs.push_clear(pixel, 0x4000, color).is_err() {
+            return g31_abi::FRAME_DECLINED;
+        }
     }
     let active_colors: usize = colors.iter().flatten().count();
     let multi_rt = colors[1..].iter().any(Option::is_some);
@@ -4908,12 +4720,13 @@ pub(in crate::gl) fn submit_switch(
     } else {
         2
     };
-    // A four-sample pass always stores its depth planes.
-    let no_zs_use = release
-        && !msaa
-        && depth.is_some_and(|p| !p.buffer.is_imported())
-        && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
-    let elide_zs = release && depth.is_some() && no_zs_use;
+    let cleared =
+        c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
+    let leave_out_zs = release.then(|| {
+        let samples = if msaa { 4 } else { 0 };
+        c.inputs.leaves_out_zs(samples, depth, cleared)
+    });
+    let elide_zs = leave_out_zs == Some(true);
     let eff_pair = if release {
         local_outputs_all(c, device, colors, depth, elide_zs)
     } else {
@@ -5102,7 +4915,16 @@ pub(in crate::gl) fn submit_switch(
         lose(c);
         return -1;
     }
-    let mut job = match submit_bound_with(c, device, colors, depth, false, false, &mut chained) {
+    let mut job = match submit_bound_with(
+        c,
+        device,
+        colors,
+        depth,
+        leave_out_zs,
+        false,
+        false,
+        &mut chained,
+    ) {
         Ok(job) => job,
         Err(OUT_OF_MEMORY) => return g31_abi::NO_MEMORY,
         Err(0x507) => {
@@ -5126,7 +4948,16 @@ pub(in crate::gl) fn submit_switch(
             return -1;
         }
         let mut none = None;
-        job = match submit_bound_with(c, device, colors, depth, false, false, &mut none) {
+        job = match submit_bound_with(
+            c,
+            device,
+            colors,
+            depth,
+            leave_out_zs,
+            false,
+            false,
+            &mut none,
+        ) {
             Ok(job) => job,
             Err(OUT_OF_MEMORY) => return g31_abi::NO_MEMORY,
             Err(0x507) => {
@@ -5142,11 +4973,10 @@ pub(in crate::gl) fn submit_switch(
         fence,
         write,
         held,
-        depth_publish,
         _reads,
     } = job
     else {
-        return job.wait(depth, || lose(c));
+        return job.wait(|| lose(c));
     };
     let (token, done) = gpu_draw::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
@@ -5156,16 +4986,8 @@ pub(in crate::gl) fn submit_switch(
     let held_slot: Option<WriteSlot> = (!held.is_empty()).then(|| new_write_slot(Some(held)));
     let slot_cb = write_slot.clone();
     let held_cb = held_slot.clone();
-    let initialized = if elide_zs {
-        None
-    } else {
-        depth.map(|p| p.initialized.clone())
-    };
     let pass_fence = fence.clone();
     fence.on_complete(move |ok| {
-        if ok && let Some(z) = initialized {
-            z.publish(depth_publish);
-        }
         release_write_slot(&slot_cb, ok);
         if let Some(s) = &held_cb {
             release_write_slot(s, ok);
@@ -5255,7 +5077,7 @@ fn try_submit_offload(
     let attached = depth.is_some();
     let pre_layout = stream::Layout {
         multi: false,
-        opaque: dst.opaque(),
+        opaque: dst.lacks_alpha(),
         flip_y: false,
         attached,
         has_depth,
@@ -5468,12 +5290,11 @@ fn try_submit_offload(
         Some(v) => v,
         None => &sampled_inline[..sampled_inline_len],
     };
-    let no_zs_use = dst.samples == 0
-        && depth.is_some_and(|p| !p.buffer.is_imported())
-        && !clears_touch_zs
-        && !any_uses_zs;
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
+    let no_zs_use = !clears_touch_zs
+        && !any_uses_zs
+        && depth.is_some_and(|p| p.can_be_left_out(effective_reset_zs));
     let prior_materialized = depth.is_some_and(|p| p.initialized.is_materialized());
     let restore_zs = depth.is_some()
         && !effective_reset_zs
@@ -5531,7 +5352,7 @@ fn try_submit_offload(
     }
     let layout = stream::Layout {
         multi: false,
-        opaque: dst.opaque(),
+        opaque: dst.lacks_alpha(),
         flip_y: false,
         attached: attached && !elide_zs,
         has_depth: has_depth && !elide_zs,
@@ -5588,6 +5409,8 @@ fn try_submit_offload(
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
+    let written = eff_outputs.written(&[]);
+    others::settle(Some(c.owner), sampled_ids, &written);
     let mut chained = None;
     let mut deferred_war: Option<(WriteSlot, [Option<g31_linux::Buffer>; 2])> = None;
     let mut deferred_war_wait: Option<WaitSource> = None;
@@ -5721,26 +5544,19 @@ fn try_submit_offload(
     } else if let Some(ws) = deferred_war_wait {
         (None, SmallWaits::One(ws))
     } else {
-        let acquire = |d: Option<&Plane>| {
-            let buffers = std::iter::once(&dst.buffer)
-                .chain((!elide_zs).then_some(d).flatten().map(|z| &z.buffer));
-            super::super::framebuffer::acquire_writes(buffers)
+        let buffers = || {
+            std::iter::once(&dst.buffer)
+                .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
         };
-        let leases = match acquire(depth) {
-            Ok(w) => w,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock && !c.inputs.detached.is_empty() =>
-            {
+        let leases = match acquire_writes(buffers()) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let len = c.inputs.detached.len();
                 if advance(c, len).is_err() {
                     return Some(-1);
                 }
-                match acquire(depth) {
-                    Ok(w) => w,
-                    Err(_) => return None,
-                }
+                acquire_writes_waiting(buffers()).ok()?
             }
-            Err(_) => return None,
+            result => result.ok()?,
         };
         (Some(leases), SmallWaits::Empty)
     };
@@ -5825,15 +5641,16 @@ fn try_submit_offload(
         clear_rgba[3] = 255;
     }
     let discard_zs = c.inputs.discard_zs;
+    let dirties_stencil = c.inputs.dirties_stencil();
     let bytes = c.inputs.packet_bytes();
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
     let (token, done) = gpu_draw::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
+    others::list(c, &worker_slot, sampled_ids, written);
     let has_deferred_war = deferred_war.is_some();
     let write_slot: WriteSlot = new_write_slot(write);
-    let no_clears = clears.is_empty();
     let Ok(server_waits) = super::active_server_waits(c, device.id()) else {
         release_write_slot(&write_slot, false);
         if let Some(s) = &held_slot {
@@ -5879,7 +5696,7 @@ fn try_submit_offload(
     let work = FboWork {
         device: device.clone(),
         pool: work_pool,
-        forward_pixels: c.forward_pixels && !keep_color && !restore_zs && no_clears,
+        forward_pixels: c.forward_pixels,
         dst: dst.clone(),
         depth: depth.cloned(),
         elide_zs,
@@ -5890,7 +5707,6 @@ fn try_submit_offload(
         clear_rgba,
         clear_depth,
         clear_stencil,
-        depth_publish,
         layout,
         rasters,
         pending,
@@ -5945,6 +5761,9 @@ fn try_submit_offload(
     if !ok {
         lose(c);
         return Some(-1);
+    }
+    if let Some(z) = depth {
+        z.initialized.publish(depth_publish, dirties_stencil);
     }
     let mut reads = SmallIds::new();
     for &id in sampled_ids {
@@ -6103,11 +5922,11 @@ fn try_submit_mrt_offload(
         Some(v) => v,
         None => &sampled_inline[..sampled_inline_len],
     };
-    let no_zs_use =
-        depth.is_some_and(|p| !p.buffer.is_imported()) && !clears_touch_zs && !any_uses_zs;
-    let elide_zs = depth.is_some() && no_zs_use;
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
+    let elide_zs = !clears_touch_zs
+        && !any_uses_zs
+        && depth.is_some_and(|p| p.can_be_left_out(effective_reset_zs));
     let prior_materialized = depth.is_some_and(|p| p.initialized.is_materialized());
     let restore = depth.is_some() && !effective_reset_zs && !elide_zs;
     if restore && !prior_materialized {
@@ -6126,7 +5945,7 @@ fn try_submit_mrt_offload(
     let (has_depth, has_stencil) = c.frames.aspects();
     let layout = stream::Layout {
         multi: true,
-        opaque: dst.opaque(),
+        opaque: dst.lacks_alpha(),
         flip_y: false,
         attached: depth.is_some() && !elide_zs,
         has_depth: has_depth && !elide_zs,
@@ -6155,6 +5974,8 @@ fn try_submit_mrt_offload(
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
+    let written = eff_outputs.written(&extra_outputs);
+    others::settle(Some(c.owner), sampled_ids, &written);
     let mt_heavy = mt_app_heavy();
     let active_cap = if mt_heavy && !indexed::strict_audit() {
         32
@@ -6259,29 +6080,22 @@ fn try_submit_mrt_offload(
     } else if let Some(ws) = deferred_war_wait {
         (None, SmallWaits::One(ws))
     } else {
-        let acquire = || {
-            let buffers = colors
+        let buffers = || {
+            colors
                 .iter()
                 .flatten()
                 .map(|p| &p.buffer)
-                .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer));
-            super::super::framebuffer::acquire_writes(buffers)
+                .chain((!elide_zs).then_some(depth).flatten().map(|z| &z.buffer))
         };
-        let leases = match acquire() {
-            Ok(w) => w,
-            Err(e)
-                if e.kind() == std::io::ErrorKind::WouldBlock && !c.inputs.detached.is_empty() =>
-            {
+        let leases = match acquire_writes(buffers()) {
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                 let len = c.inputs.detached.len();
                 if advance(c, len).is_err() {
                     return Some(-1);
                 }
-                match acquire() {
-                    Ok(w) => w,
-                    Err(_) => return None,
-                }
+                acquire_writes_waiting(buffers()).ok()?
             }
-            Err(_) => return None,
+            result => result.ok()?,
         };
         (Some(leases), SmallWaits::Empty)
     };
@@ -6326,11 +6140,13 @@ fn try_submit_mrt_offload(
             .clone()
     };
     let clear = c.inputs.clear;
+    let dirties_stencil = c.inputs.dirties_stencil();
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
     let (token, done) = gpu_draw::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
+    others::list(c, &worker_slot, sampled_ids, written);
     let has_deferred_war = deferred_war.is_some();
     let write_slot: WriteSlot = new_write_slot(write);
     let Ok(server_waits) = super::active_server_waits(c, device.id()) else {
@@ -6351,7 +6167,6 @@ fn try_submit_mrt_offload(
         clear,
         clear_depth,
         clear_stencil,
-        depth_publish,
         layout,
         pending,
         clears,
@@ -6369,6 +6184,9 @@ fn try_submit_mrt_offload(
     if tx.send(WorkerMsg::SubmitMrt(Box::new(work))).is_err() {
         lose(c);
         return Some(-1);
+    }
+    if let Some(z) = depth {
+        z.initialized.publish(depth_publish, dirties_stencil);
     }
     let mut reads = SmallIds::new();
     for &id in sampled_ids {
@@ -6441,8 +6259,7 @@ pub(super) fn submit_default_async(
     if dst.samples != 0 || !valid_target(device, dst) {
         return None;
     }
-    let zs_prior_dead = depth.is_some_and(|p| !p.initialized.is_materialized());
-    super::try_promote_leading_clear(c, colors, true, depth.is_some(), zs_prior_dead);
+    super::try_promote_leading_clear(c, colors, true, depth);
     super::try_promote_fullscreen_clear(c, colors);
     let strict = indexed::strict_audit();
     if c.inputs.pending.is_empty()
@@ -6530,8 +6347,6 @@ pub(super) fn submit_default_async(
                 .map(|(idx, st, mask, rgba)| (idx.saturating_sub(draw_base), st, mask, rgba))
                 .collect();
             let chunk_clear_cnt = chunk_clears.len();
-            let chunk_uses_zs = chunk_clears.iter().any(|cl| cl.2 & 0x500 != 0)
-                || chunk_pending.iter().any(|p| p.raster.uses_zs());
 
             c.inputs.pending = chunk_pending;
             c.inputs.clears = chunk_clears;
@@ -6556,15 +6371,6 @@ pub(super) fn submit_default_async(
             if rc != 0 {
                 return Some(rc);
             }
-            // Mark depth materialized on CPU immediately after an async chunk
-            // that actually rendered to ZS, so the chained next chunk restores
-            // depth rather than assuming an uninitialized depth buffer.
-            if let Some(d) = depth
-                && c.frames.default_zs_clear.is_none()
-                && (chunk_uses_zs || (first_chunk && saved_reset_zs))
-            {
-                d.initialized.set_materialized();
-            }
             draw_base += take_draws;
             first_chunk = false;
         }
@@ -6581,8 +6387,7 @@ fn submit_default_async_single(
     end_frame: bool,
 ) -> Option<i32> {
     let dst = colors[0].as_ref()?;
-    let zs_prior_dead = depth.is_some_and(|p| !p.initialized.is_materialized());
-    super::try_promote_leading_clear(c, colors, true, depth.is_some(), zs_prior_dead);
+    super::try_promote_leading_clear(c, colors, true, depth);
     if c.inputs.pending.len() > 1 {
         super::try_promote_fullscreen_clear(c, colors);
     }
@@ -6598,9 +6403,8 @@ fn submit_default_async_single(
     if !c.inputs.detached.is_empty() && advance(c, 0).is_err() {
         return Some(-1);
     }
-    let will_elide_zs = depth.is_some_and(|p| !p.buffer.is_imported())
-        && !c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0)
-        && c.inputs.pending.iter().all(|p| !p.raster.uses_zs());
+    // No shader reads this plane. Whether it is cleared makes no difference.
+    let will_elide_zs = c.inputs.leaves_out_zs(dst.samples, depth, false);
     let next_outputs = Outputs {
         file: device.id(),
         color: dst.buffer.mapping().reservation,
@@ -6769,7 +6573,17 @@ fn submit_default_async_single(
         lose(c);
         return Some(-1);
     }
-    let mut job = match submit_bound_with(c, device, colors, depth, true, false, &mut chained) {
+    let leave_out_zs = Some(will_elide_zs);
+    let mut job = match submit_bound_with(
+        c,
+        device,
+        colors,
+        depth,
+        leave_out_zs,
+        true,
+        false,
+        &mut chained,
+    ) {
         Ok(job) => job,
         Err(OUT_OF_MEMORY) => {
             if deferred_ids_handle.is_some() {
@@ -6813,7 +6627,16 @@ fn submit_default_async_single(
         }
         held.clear();
         let mut none = None;
-        job = match submit_bound_with(c, device, colors, depth, true, false, &mut none) {
+        job = match submit_bound_with(
+            c,
+            device,
+            colors,
+            depth,
+            leave_out_zs,
+            true,
+            false,
+            &mut none,
+        ) {
             Ok(job) => job,
             Err(OUT_OF_MEMORY) => return Some(g31_abi::NO_MEMORY),
             Err(0x507) => {
@@ -6827,7 +6650,6 @@ fn submit_default_async_single(
         fence,
         write,
         held: held_leases_vec,
-        depth_publish,
         _reads,
     } = job
     else {
@@ -6836,7 +6658,7 @@ fn submit_default_async_single(
             let len = c.inputs.detached.len();
             let _ = advance(c, len);
         }
-        return Some(job.wait(depth, || lose(c)));
+        return Some(job.wait(|| lose(c)));
     };
     let (token, done) = gpu_draw::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
@@ -6847,16 +6669,8 @@ fn submit_default_async_single(
         (!held_leases_vec.is_empty()).then(|| new_write_slot(Some(held_leases_vec)));
     let slot_cb = write_slot.clone();
     let held_cb = held_slot.clone();
-    let initialized = if will_elide_zs {
-        None
-    } else {
-        depth.map(|p| p.initialized.clone())
-    };
     let pass_fence = fence.clone();
     fence.on_complete(move |ok| {
-        if ok && let Some(z) = initialized {
-            z.publish(depth_publish);
-        }
         release_write_slot(&slot_cb, ok);
         if let Some(s) = &held_cb {
             release_write_slot(s, ok);

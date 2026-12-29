@@ -1,0 +1,227 @@
+"""The shaders of vkcheck, written with spv.py. usage: shaders.py OUTPUT"""
+import sys
+from spv import INPUT, OUTPUT, PUSH, UNIFORM, E, Shader, header
+
+VERTEX, INSTANCE, FRAG_COORD = 42, 43, 15
+all_shaders = {}
+
+
+def shader(stage, **more):
+    def add(build):
+        s = Shader(stage, **more)
+        build(s)
+        all_shaders[build.__name__] = s
+        return build
+    return add
+
+
+def square(c):
+    """Corner number 0-5 of two triangles, as (0 or 1, 0 or 1)."""
+    x = c.eq(1).any(c.eq(4)).any(c.eq(5)).pick(1.0, 0.0)
+    y = c.eq(2).any(c.eq(3)).any(c.eq(5)).pick(1.0, 0.0)
+    return x, y
+
+
+def place(s, cell, x, y):
+    """Put a corner of a cell of the four by four grid."""
+    s.set_position(s.vec(((cell % 4).to("float") + x) * 0.5 - 1.0, ((cell // 4 % 4).to("float") + y) * 0.5 - 1.0, 0.5, 1.0))
+
+
+def tint(s, cell):
+    return s.vec((cell % 4).to("float") / 3.0, (cell // 4 % 4).to("float") / 3.0, 1.0, 1.0)
+
+
+@shader("vertex")
+def VID_LIST_VS(s):
+    v = s.builtin("int", VERTEX)
+    place(s, v // 6, *square(v % 6))
+    s.output(("float", 4), 0).store(tint(s, v // 6))
+
+
+@shader("vertex")
+def VID_STRIP_VS(s):
+    v = s.builtin("int", VERTEX)
+    place(s, v // 4, (v % 2).to("float"), (v // 2 % 2).to("float"))
+    s.output(("float", 4), 0).store(tint(s, v // 4))
+
+
+@shader("vertex")
+def VID_FAN_VS(s):
+    v = s.builtin("int", VERTEX)
+    c = v % 4
+    place(s, v // 4, c.eq(1).any(c.eq(2)).pick(1.0, 0.0), (c >= 2).pick(1.0, 0.0))
+    s.output(("float", 4), 0).store(tint(s, v // 4))
+
+
+@shader("vertex")
+def VID_ATTR_VS(s):
+    """The corner comes from a buffer, the cell from the vertex number."""
+    p = s.input(("float", 2), 0)
+    v = s.builtin("int", VERTEX)
+    place(s, v // 6, p.x, p.y)
+    s.output(("float", 4), 0).store(tint(s, v // 6))
+
+
+@shader("vertex")
+def IID_LIST_VS(s):
+    v, i = s.builtin("int", VERTEX), s.builtin("int", INSTANCE)
+    place(s, i, *square(v % 6))
+    s.output(("float", 4), 0).store(tint(s, i))
+
+
+@shader("vertex")
+def IID_ATTR_VS(s):
+    p = s.input(("float", 2), 0)
+    i = s.builtin("int", INSTANCE)
+    place(s, i, p.x, p.y)
+    s.output(("float", 4), 0).store(tint(s, i))
+
+
+@shader("vertex")
+def IID_BOTH_VS(s):
+    """The place comes from a buffer that steps with the instances, the color from the number."""
+    p, w = s.input(("float", 2), 0), s.input("float", 1)
+    i = s.builtin("int", INSTANCE)
+    place(s, w.to("int"), p.x, p.y)
+    s.output(("float", 4), 0).store(tint(s, i))
+
+
+@shader("vertex")
+def RECT_VS(s):
+    """A plain position, with a color for every vertex."""
+    p, c = s.input(("float", 3), 0), s.input(("float", 4), 1)
+    s.set_position(s.vec(p.x, p.y, p.z, 1.0))
+    s.output(("float", 4), 0).store(c)
+
+
+@shader("vertex")
+def POINT_VS(s):
+    p, c = s.input(("float", 3), 0), s.input(("float", 4), 1)
+    s.set_position(s.vec(p.x, p.y, p.z, 1.0))
+    s.set_point_size(1.0)
+    s.output(("float", 4), 0).store(c)
+
+
+@shader("vertex")
+def PUSH_VS(s):
+    """push.rect places a unit square, push.z.x is its depth."""
+    p = s.input(("float", 2), 0)
+    push = s.block("Push", [("float", 4), ("float", 4), ("float", 4)], [0, 16, 32], PUSH)
+    r = s.member(push, 0, ("float", 4)).load()
+    z = s.member(push, 2, ("float", 4)).load()
+    s.set_position(s.vec(r.x + (r.z - r.x) * p.x, r.y + (r.w - r.y) * p.y, z.x, 1.0))
+    s.output(("float", 2), 0).store(p)
+
+
+@shader("fragment")
+def PUSH_FS(s):
+    push = s.block("Push", [("float", 4), ("float", 4), ("float", 4)], [0, 16, 32], PUSH)
+    s.output(("float", 4), 0).store(s.member(push, 1, ("float", 4)).load())
+
+
+@shader("fragment")
+def SAME2_FS(s):
+    c = s.input(("float", 4), 0)
+    s.output(("float", 4), 0).store(c)
+    s.output(("float", 4), 1).store(c)
+
+
+@shader("vertex")
+def PLACE_VS(s):
+    """A square from the buffer, its corner as texture coordinate."""
+    p = s.input(("float", 2), 0)
+    s.set_position(s.vec(p.x * 2.0 - 1.0, p.y * 2.0 - 1.0, 0.5, 1.0))
+    s.output(("float", 2), 0).store(p)
+
+
+@shader("fragment")
+def COLOR_FS(s):
+    s.output(("float", 4), 0).store(s.input(("float", 4), 0))
+
+
+@shader("fragment")
+def COLOR2_FS(s):
+    c = s.input(("float", 4), 0)
+    s.output(("float", 4), 0).store(c)
+    s.output(("float", 4), 1).store(s.vec(c.y, c.x, c.z, c.w))
+
+
+@shader("fragment")
+def UBO_FS(s):
+    b = s.block("Block", [("float", 4)], [0], UNIFORM, 0, 0)
+    s.output(("float", 4), 0).store(s.member(b, 0, ("float", 4)).load())
+
+
+@shader("fragment")
+def TEXTURE_FS(s):
+    t = s.texture(0, 0)
+    s.output(("float", 4), 0).store(s.sample(t, s.input(("float", 2), 0)))
+
+
+@shader("fragment")
+def SPEC_FS(s):
+    r, g, b = s.spec("float", 0.25, 0), s.spec("int", 1, 1), s.spec("bool", False, 2)
+    s.output(("float", 4), 0).store(s.vec(r, g.to("float") / 4.0, b.pick(1.0, 0.0), 1.0))
+
+
+@shader("vertex")
+def SPEC_VS(s):
+    p = s.input(("float", 2), 0)
+    cell = s.spec("int", 0, 3)
+    place(s, cell, p.x, p.y)
+    s.output(("float", 4), 0).store(tint(s, cell))
+
+
+@shader("fragment")
+def SPEC_OP_FS(s):
+    """Constants computed from one specialization constant n: n * 2 + 1, n > 2, and a choice."""
+    n = s.spec("int", 1, 1)
+    odd = s.spec_op("int", 128, s.spec_op("int", 132, n, 2), 1)
+    big = s.spec_op("bool", 173, n, E(s, s.const("int", 2), "int"))
+    pick = s.spec_op("int", 169, big, E(s, s.const("int", 6), "int"), E(s, s.const("int", 3), "int"))
+    s.output(("float", 4), 0).store(s.vec(odd.to("float") / 16.0, pick.to("float") / 8.0, big.pick(1.0, 0.0), 1.0))
+
+
+@shader("vertex")
+def FLAT_VS(s):
+    p, c = s.input(("float", 3), 0), s.input(("float", 4), 1)
+    s.set_position(s.vec(p.x, p.y, p.z, 1.0))
+    s.output(("float", 4), 0, flat=True).store(c)
+
+
+@shader("fragment")
+def FLAT_FS(s):
+    s.output(("float", 4), 0).store(s.input(("float", 4), 0, flat=True))
+
+
+@shader("vertex")
+def INT_VS(s):
+    """Whole numbers of both signs from a buffer, and a float that no draw should mind."""
+    p, n, u, x = s.input(("float", 3), 0), s.input(("int", 2), 1), s.input("uint", 2), s.input("float", 3)
+    s.set_position(s.vec(p.x, p.y, p.z, 1.0))
+    ok = x.eq(x)  # false for NaN
+    s.output(("float", 4), 0).store(s.vec((n.x + 5).to("float") / 8.0, (n.y + 70000).to("float") / 8.0, u.to("float") / 4294967296.0, ok.pick(1.0, 0.5)))
+
+
+@shader("vertex")
+def WIDE_VS(s):
+    """Six inputs, the color is made of the last four."""
+    p = s.input(("float", 3), 0)
+    parts = [s.input("float", k) for k in range(1, 6)]
+    s.set_position(s.vec(p.x, p.y, p.z, 1.0))
+    s.output(("float", 4), 0).store(s.vec(parts[1], parts[2], parts[3], parts[4]))
+
+
+@shader("compute", local=(1, 1, 1))
+def MOVE_CS(s):
+    """Copy entry n of one buffer to the same entry of another."""
+    row = ("runtime", ("float", 4))
+    s.stride(row, 16)
+    a = s.block("From", [row], [0], UNIFORM, 0, 0, buffer=True)
+    b = s.block("To", [row], [0], UNIFORM, 0, 1, buffer=True)
+    n = s.builtin(("uint", 3), 28).x
+    s.element(b, 0, n, ("float", 4)).store(s.element(a, 0, n, ("float", 4)).load())
+
+
+with open(sys.argv[1], "w") as f:
+    f.write(header(all_shaders))

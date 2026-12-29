@@ -39,6 +39,9 @@ impl<'a> HostBatch<'a> {
         }
         plan.states.copy_from_slice(states);
         plan.link_blends()?;
+        // The graph check decodes the linked code. Release builds copy it
+        // straight into the buffer of a submission, and there is none here.
+        plan.materialize_code()?;
         let packet = plan.encode(BASE, 0x809)?;
         Ok(Self { plan, packet })
     }
@@ -61,7 +64,7 @@ impl<'a> HostBatch<'a> {
             self.packet.draws.len() as u64 * GEOMETRY_BYTES as u64,
             4096,
             self.plan.code.len().max(4096).next_power_of_two() as u64,
-            u64::from(HEAP_BYTES),
+            u64::from(self.plan.heap_bytes()?),
             self.plan.output_bytes,
         ];
         let mappings = std::array::from_fn(|i| Mapping {

@@ -85,7 +85,6 @@ pub(super) fn forward_pixels_single(
     clear: bool,
 ) -> ForwardPixels {
     if !enabled
-        || p.may_discard()
         || p.restores_depth()
         || p.writes_depth()
         || p.reads_tile()
@@ -100,5 +99,9 @@ pub(super) fn forward_pixels_single(
     {
         return ForwardPixels::Disabled;
     }
-    ForwardPixels::for_state(state, clear)
+    if p.may_discard() {
+        ForwardPixels::for_discard(state)
+    } else {
+        ForwardPixels::for_state(state, clear)
+    }
 }

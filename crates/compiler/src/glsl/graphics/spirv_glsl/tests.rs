@@ -1,0 +1,281 @@
+//! Whole modules, translated and then evaluated without a GPU.
+use super::super::general::tests::interp::{Env, outputs};
+use super::*;
+
+// Ids that every module here has.
+const MAIN: u32 = 1;
+const VOID: u32 = 2;
+const MAIN_TYPE: u32 = 3;
+const FLOAT: u32 = 4;
+const VEC2: u32 = 5;
+const VEC4: u32 = 6;
+const INT: u32 = 7;
+const IVEC2: u32 = 8;
+const BOOL: u32 = 9;
+const INPUT_POINTER: u32 = 10;
+const OUTPUT_POINTER: u32 = 11;
+const INPUT: u32 = 12;
+const OUTPUT: u32 = 13;
+const ZERO: u32 = 14;
+const LABEL: u32 = 15;
+const VARYING: u32 = 16;
+const VARYING_POINTER: u32 = 17;
+const FREE: u32 = 20;
+
+type Code<'a> = &'a [(u32, &'a [u32])];
+
+fn put(words: &mut Vec<u32>, code: Code) {
+    for &(op, args) in code {
+        words.push(op | (args.len() as u32 + 1) << 16);
+        words.extend(args);
+    }
+}
+
+/// A vertex shader that writes the position and a vec2 at location 0, or a
+/// fragment shader that reads this vec2 and writes a color. `builtin` is the
+/// input of a vertex shader, if it has one.
+fn module(
+    stage: Stage,
+    builtin: Option<u32>,
+    names: Code,
+    constants: Code,
+    body: Code,
+) -> Vec<u32> {
+    let vertex = stage == Stage::Vertex;
+    let mut words = vec![0x0723_0203, 0x0001_0000, 0, 200, 0];
+    let mut entry = vec![if vertex { 0 } else { 4 }, MAIN];
+    entry.extend([u32::from_le_bytes(*b"main"), 0, OUTPUT]);
+    if vertex {
+        entry.push(VARYING);
+    }
+    if !vertex || builtin.is_some() {
+        entry.push(INPUT);
+    }
+    put(&mut words, &[(17, &[1]), (14, &[0, 1]), (15, &entry)]);
+    if vertex {
+        put(
+            &mut words,
+            &[(71, &[OUTPUT, 11, 0]), (71, &[VARYING, 30, 0])],
+        );
+    } else {
+        put(&mut words, &[(16, &[MAIN, 7])]);
+        put(&mut words, &[(71, &[OUTPUT, 30, 0]), (71, &[INPUT, 30, 0])]);
+    }
+    if let Some(kind) = builtin {
+        put(&mut words, &[(71, &[INPUT, 11, kind])]);
+    }
+    put(&mut words, names);
+    put(
+        &mut words,
+        &[
+            (19, &[VOID]),
+            (33, &[MAIN_TYPE, VOID]),
+            (22, &[FLOAT, 32]),
+            (23, &[VEC2, FLOAT, 2]),
+            (23, &[VEC4, FLOAT, 4]),
+            (21, &[INT, 32, 1]),
+            (23, &[IVEC2, INT, 2]),
+            (20, &[BOOL]),
+            (32, &[INPUT_POINTER, 1, if vertex { INT } else { VEC2 }]),
+            (32, &[OUTPUT_POINTER, 3, VEC4]),
+            (32, &[VARYING_POINTER, 3, VEC2]),
+            (59, &[OUTPUT_POINTER, OUTPUT, 3]),
+            (43, &[FLOAT, ZERO, 0]),
+        ],
+    );
+    if vertex {
+        put(&mut words, &[(59, &[VARYING_POINTER, VARYING, 3])]);
+    }
+    if !vertex || builtin.is_some() {
+        put(&mut words, &[(59, &[INPUT_POINTER, INPUT, 1])]);
+    }
+    put(&mut words, constants);
+    put(
+        &mut words,
+        &[(54, &[VOID, MAIN, 0, MAIN_TYPE]), (248, &[LABEL])],
+    );
+    put(&mut words, body);
+    put(&mut words, &[(253, &[]), (56, &[])]);
+    words
+}
+
+/// A vertex shader whose position is its input, or nothing.
+fn vertex(builtin: Option<u32>) -> Vec<u32> {
+    let value: Code = if builtin.is_some() {
+        &[(61, &[INT, 100, INPUT]), (111, &[FLOAT, 101, 100])]
+    } else {
+        &[(83, &[FLOAT, 101, ZERO])]
+    };
+    let mut body = value.to_vec();
+    body.push((80, &[VEC4, 102, 101, ZERO, ZERO, ZERO]));
+    body.push((62, &[OUTPUT, 102]));
+    body.push((80, &[VEC2, 103, 101, 101]));
+    body.push((62, &[VARYING, 103]));
+    module(Stage::Vertex, builtin, &[], &[], &body)
+}
+
+/// The color that a fragment shader gives the components `x` and `y`, which
+/// can be integers or floats.
+fn color(names: Code, constants: Code, body: Code, input: [f32; 2]) -> Vec<f32> {
+    let code = module(Stage::Fragment, None, names, constants, body);
+    let program = link_spirv_general(&vertex(None), "main", &code, "main").unwrap();
+    let source = &program.fragment_glsl;
+    // The translator names the varying after its location.
+    let name = source
+        .lines()
+        .find_map(|l| l.split(" in vec2 ").nth(1)?.strip_suffix(';'))
+        .unwrap();
+    let name: &'static str = name.to_owned().leak();
+    let mut env = Env::default();
+    env.named.insert(name, input.map(f32::to_bits).to_vec());
+    outputs(Stage::Fragment, source, &[env])[0].clone().unwrap()
+}
+
+#[test]
+fn a_signed_modulo_has_the_sign_of_the_divisor() {
+    let first = |body: Code, input| color(&[], &[(43, &[INT, FREE, 4])], body, input)[0];
+    // The divisor is known at run time, or a power of two.
+    for (divisor, y) in [(104, 3.0f32), (104, -3.0), (104, 5.0), (FREE, 4.0)] {
+        for x in [-9.0f32, -8.0, -4.0, -3.0, -1.0, 0.0, 1.0, 3.0, 4.0, 7.0] {
+            let found = first(
+                &[
+                    (61, &[VEC2, 100, INPUT]),
+                    (81, &[FLOAT, 101, 100, 0]),
+                    (81, &[FLOAT, 102, 100, 1]),
+                    (110, &[INT, 103, 101]),
+                    (110, &[INT, 104, 102]),
+                    (139, &[INT, 105, 103, divisor]),
+                    (111, &[FLOAT, 106, 105]),
+                    (80, &[VEC4, 107, 106, ZERO, ZERO, ZERO]),
+                    (62, &[OUTPUT, 107]),
+                ],
+                [x, y],
+            );
+            assert_eq!(found, x - y * (x / y).floor(), "{x} mod {y}");
+        }
+    }
+}
+
+#[test]
+fn a_module_computes_its_constants() {
+    const A: u32 = FREE;
+    const B: u32 = FREE + 1;
+    const V: u32 = FREE + 2;
+    // Constants `A` = 7 and `B` = -2 that an application may replace, the
+    // vector `V` of both, and four results.
+    let constants: Code = &[
+        (50, &[INT, A, 7]),
+        (50, &[INT, B, -2i32 as u32]),
+        (51, &[IVEC2, V, A, B]),
+        (52, &[INT, 30, 139, A, B]),
+        (52, &[IVEC2, 31, 130, V, V]),
+        (52, &[IVEC2, 32, 79, V, 31, 1, 2]),
+        (52, &[INT, 33, 81, 32, 0]),
+        (52, &[BOOL, 34, 177, A, B]),
+        (52, &[INT, 35, 169, 34, A, 33]),
+        (52, &[INT, 36, 132, 35, A]),
+    ];
+    let body: Code = &[
+        (111, &[FLOAT, 101, 30]),
+        (111, &[FLOAT, 102, 33]),
+        (111, &[FLOAT, 103, 35]),
+        (111, &[FLOAT, 104, 36]),
+        (80, &[VEC4, 105, 101, 102, 103, 104]),
+        (62, &[OUTPUT, 105]),
+    ];
+    let names: Code = &[(71, &[A, 1, 0]), (71, &[B, 1, 1])];
+    assert_eq!(
+        color(names, constants, body, [0.0; 2]),
+        [-1.0, -2.0, -2.0, -14.0]
+    );
+}
+
+#[test]
+fn constant_expressions_follow_the_rules_of_the_instructions() {
+    let n = |v: i32| v as u32;
+    for (op, args, result) in [
+        (126, &[n(5)][..], n(-5)),
+        (128, &[n(-1), 2], 1),
+        (134, &[n(-2), 2], 0x7fff_ffff),
+        (135, &[n(-7), 2], n(-3)),
+        (137, &[n(-1), 10], 5),
+        (138, &[n(-7), 3], n(-1)),
+        (139, &[n(-7), 3], 2),
+        (139, &[7, n(-3)], n(-2)),
+        (139, &[n(-6), 3], 0),
+        (194, &[n(-8), 1], 0x7fff_fffc),
+        (195, &[n(-8), 1], n(-4)),
+        (196, &[3, 4], 48),
+        (169, &[0, 4, 9], 9),
+        (169, &[1, 4, 9], 4),
+        (172, &[n(-1), 1], 1),
+        (173, &[n(-1), 1], 0),
+        (164, &[1, 1], 1),
+        (168, &[1], 0),
+        // Undefined results, which must not stop the compiler.
+        (134, &[1, 0], 0),
+        (135, &[n(i32::MIN), n(-1)], 0),
+        (139, &[1, 0], 0),
+        (196, &[1, 32], 0),
+        (195, &[n(-1), 99], n(-1)),
+    ] {
+        assert_eq!(constant_op(op, args), Some(result), "{op} {args:?}");
+    }
+    assert_eq!(constant_op(129, &[0, 0]), None);
+}
+
+#[test]
+fn the_number_of_the_vertex_is_an_input() {
+    let color: Code = &[
+        (80, &[VEC4, 102, ZERO, ZERO, ZERO, ZERO]),
+        (62, &[OUTPUT, 102]),
+    ];
+    let fragment = module(Stage::Fragment, None, &[], &[], color);
+    // VertexIndex, and a shader without any input.
+    for builtin in [Some(42), None] {
+        let code = vertex(builtin);
+        let program = link_spirv_general(&code, "main", &fragment, "main").unwrap();
+        assert_eq!(program.inputs, [(VERTEX_INDEX, 0, 1, false)]);
+        assert!(!program.program.reads_instance_id());
+    }
+    // InstanceIndex comes from the hardware.
+    let program = link_spirv_general(&vertex(Some(43)), "main", &fragment, "main").unwrap();
+    assert!(program.program.reads_instance_id());
+}
+
+#[test]
+fn logical_vector_guards_lower_per_component() {
+    let module = SpvModule {
+        stage: Stage::Fragment,
+        glsl450: None,
+        entry_id: 0,
+        depth_unchanged_entries: HashSet::new(),
+        types: HashMap::from([(1, Ty::Scalar(ScalarTy::Bool)), (2, Ty::Vec(1, 2))]),
+        next_id: 0,
+        globals: Vec::new(),
+        global_by_id: HashMap::new(),
+        decs: HashMap::new(),
+        funcs: HashMap::new(),
+        consts: HashMap::new(),
+    };
+    let env = HashMap::from([
+        (3, Val::Expr("left".into(), 2)),
+        (4, Val::Expr("right".into(), 2)),
+    ]);
+    let mut emitter = Emitter::new(&module).unwrap();
+    for (op, sym) in [(166, "||"), (167, "&&")] {
+        let ins = Insn {
+            op,
+            words: vec![2, 5, 3, 4],
+        };
+        let (_, _, expr) = emitter.emit_value_insn(&ins, &env).unwrap();
+        assert_eq!(
+            expr,
+            format!("bvec2(((left).x {sym} (right).x), ((left).y {sym} (right).y))")
+        );
+        let src = format!(
+            "#version 300 es\nprecision highp float; out vec4 c; void main(){{bvec2 left = bvec2(true,false); bvec2 right = bvec2(false,true); bvec2 result = {expr}; c=vec4(result.x ? 1.0 : 0.0);}}"
+        );
+        super::super::compile_general_shader(Stage::Fragment, &src).unwrap();
+    }
+}

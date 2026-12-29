@@ -421,13 +421,14 @@ impl Flight {
     }
 }
 
+#[track_caller]
 fn fail(c: &mut Binding) -> i32 {
     if let Some(old) = c.inputs.flight.take() {
         for q in old.generations {
             q.mark_failed();
         }
     }
-    c.inputs.submission_failed = true;
+    lose(c);
     -1
 }
 
@@ -546,6 +547,7 @@ use g31_linux::{
 #[derive(Clone, Copy)]
 pub(super) struct Layout {
     pub multi: bool,
+    /// The only color target has no alpha.
     pub opaque: bool,
     pub flip_y: bool,
     pub attached: bool,
@@ -1189,6 +1191,7 @@ pub(super) struct Submission {
     pub depth_state: Option<(
         Arc<super::super::framebuffer::DepthState>,
         super::super::framebuffer::DepthPublish,
+        bool,
     )>,
     pub zs: (f32, u8),
     pub count: usize,
@@ -1234,9 +1237,6 @@ impl Submission {
             move |prior| stream.step(prior),
             move |ok| {
                 if ok {
-                    if let Some((z, state)) = depth_state {
-                        z.publish(state);
-                    }
                     for lease in write {
                         lease.complete();
                     }
@@ -1248,10 +1248,12 @@ impl Submission {
         );
         i.submitted(accepted.is_ok());
         if accepted.is_err() {
-            Flush::Rejected(-1)
-        } else {
-            Flush::Streaming(token)
+            return Flush::Rejected(-1);
         }
+        if let Some((z, state, stencil)) = depth_state {
+            z.publish(state, stencil);
+        }
+        Flush::Streaming(token)
     }
 }
 

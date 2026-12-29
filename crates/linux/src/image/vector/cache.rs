@@ -148,6 +148,29 @@ mod tests {
         .unwrap()
         .into()
     }
+    #[test]
+    fn a_store_under_a_held_lease_drops_the_tile_checksums() {
+        let d = fixture();
+        let [color, words] =
+            [1, 2].map(|i| Buffer::batch_fixture(&d, i, MemoryKind::Data, 64 * 64 * 4));
+        let owner = color.begin_image_write(None).unwrap();
+        color.mark_crc_submitted(&test_fence(&d, crate::Status::Success));
+        assert!(color.has_valid_crc());
+        let grid = ImageStoreGrid::new([1, 1], [1, 1]).unwrap();
+        let image = crate::ImageStoreSource {
+            buffer: &color,
+            offset: 0,
+            size: [64; 2],
+            stride: 256,
+        };
+        // The bindings do not fit this kernel, so nothing is submitted.
+        let stored =
+            d.dispatch_vector_owned(&shader(), grid, &[], (&words, 0, 0), image, &owner, &[]);
+        assert!(stored.is_err());
+        assert!(!color.has_valid_crc());
+        owner.complete();
+    }
+
     fn get(k: &VectorKernel, d: &Device, base: u32, x: u32) -> Resources {
         let plan = k
             .plan(ImageStoreGrid::new([x, 1], k.local()).unwrap(), 1, 4)

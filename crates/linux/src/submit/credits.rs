@@ -4,6 +4,8 @@
 use super::*;
 
 const IDLE: usize = usize::MAX;
+/// Time between two looks at a full queue.
+const RETRY: Duration = Duration::from_micros(200);
 #[derive(Debug)]
 pub(super) struct Credits {
     worker: std::thread::ThreadId,
@@ -65,5 +67,21 @@ impl Progress {
     pub(super) fn take(&self) -> io::Result<Permit> {
         let [one] = self.take_many()?;
         Ok(one)
+    }
+    /// Take a permit, and wait for a job to finish if there is none. This
+    /// service's own thread retires the jobs, so it cannot wait for them.
+    pub(super) fn take_waiting(&self) -> io::Result<Permit> {
+        let mut left = Countdown::new(TIMEOUT);
+        loop {
+            match self.take() {
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && self.credits.worker != std::thread::current().id()
+                        && left
+                            .step(|time| std::thread::sleep(time.min(RETRY)))
+                            .is_some() => {}
+                result => return result,
+            }
+        }
     }
 }

@@ -192,6 +192,10 @@ fn texture_program() -> (capture::Session, extern "C" fn() -> u32) {
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds of g31-linux allow larger batches"
+)]
 fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_stop() {
     let (_ctx, error) = texture_program();
     let points = [
@@ -268,6 +272,10 @@ fn extending_a_frozen_batch_requires_every_triangle_in_clip_and_keeps_the_old_st
 // The CPU schedule keeps independent targets apart. Count every application
 // quad, each in-stream clear and the first load clear of each physical job.
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds of g31-linux allow larger batches"
+)]
 fn repeated_texture_draws_keep_their_clears_and_bound_the_recording_window() {
     let (_ctx, error) = texture_program();
     let points = [
@@ -431,6 +439,10 @@ fn additional_targets_cannot_alias_a_tail_or_exceed_the_original_total_budgets()
 }
 
 #[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "release builds of g31-linux allow larger batches"
+)]
 fn a_full_target_still_causes_an_internal_split_at_the_global_storage_limit() {
     let (_ctx, error) = texture_program();
     let points = [

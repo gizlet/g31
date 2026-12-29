@@ -83,7 +83,83 @@ pub(super) fn fourcc_for_gl(format: u32) -> u32 {
         SRGB8_ALPHA8 => SRGB8_ALPHA8_FOURCC,
         texture::RG16F => RG16F_FOURCC,
         texture::RGBA16F => RGBA16F_FOURCC,
+        RGB8 | texture::RGB => u32::from_le_bytes(*b"XB24"),
         _ => u32::from_le_bytes(*b"AB24"),
+    }
+}
+/// The sized format that describes the channels of a plane.
+pub(super) fn gl_for_fourcc(fourcc: u32) -> u32 {
+    match fourcc {
+        R8_FOURCC => R8,
+        RG8_FOURCC => RG8,
+        RGB565_FOURCC => RGB565,
+        RGBA4_FOURCC => RGBA4,
+        SRGB8_ALPHA8_FOURCC => SRGB8_ALPHA8,
+        RG16F_FOURCC => texture::RG16F,
+        RGBA16F_FOURCC => texture::RGBA16F,
+        _ if matches!(&fourcc.to_le_bytes(), b"XR24" | b"XB24") => RGB8,
+        _ => RGBA8,
+    }
+}
+fn lacks_alpha(fourcc: u32) -> bool {
+    matches!(
+        fourcc,
+        R8_FOURCC | RG8_FOURCC | RGB565_FOURCC | RG16F_FOURCC
+    ) || matches!(&fourcc.to_le_bytes(), b"XR24" | b"XB24")
+}
+#[test]
+fn only_formats_with_alpha_feed_it_to_blending() {
+    for format in [R8, RG8, RGB565, RGB8, texture::RGB, texture::RG16F] {
+        assert!(lacks_alpha(fourcc_for_gl(format)), "{format:#x}");
+    }
+    for format in [RGBA4, RGBA8, SRGB8_ALPHA8, texture::RGBA16F] {
+        assert!(!lacks_alpha(fourcc_for_gl(format)), "{format:#x}");
+    }
+    // The window surface comes with or without alpha.
+    let window = |code: &[u8; 4]| lacks_alpha(u32::from_le_bytes(*code));
+    assert!(window(b"XR24"));
+    assert!(!window(b"AR24"));
+}
+/// The format to sample plane `from` in when its texels are drawn into plane
+/// `to` and must keep their stored values.
+pub(super) fn copy_view(from: u32, to: u32) -> u32 {
+    const PLAIN: u32 = u32::from_le_bytes(*b"AB24");
+    match (from, to) {
+        // An sRGB target encodes what it receives, so decode for it alone.
+        (PLAIN, SRGB8_ALPHA8_FOURCC) => SRGB8_ALPHA8_FOURCC,
+        (SRGB8_ALPHA8_FOURCC, SRGB8_ALPHA8_FOURCC) => from,
+        (SRGB8_ALPHA8_FOURCC, _) => PLAIN,
+        // No target packs four bits per channel. Its plane is written as
+        // RG8, which moves both bytes of a texel unchanged.
+        (RGBA4_FOURCC, RGBA4_FOURCC) => RG8_FOURCC,
+        // Packed depth and stencil move as four plain bytes.
+        (Z24X8_FOURCC, _) => PLAIN,
+        _ => from,
+    }
+}
+#[test]
+fn plane_copies_sample_the_source_format_and_keep_encoded_bytes() {
+    let view = |from: &[u8; 4], to: &[u8; 4]| {
+        copy_view(u32::from_le_bytes(*from), u32::from_le_bytes(*to)).to_le_bytes()
+    };
+    for same in [
+        b"AB24", b"XB24", b"AR24", b"XR24", b"SB24", b"R8  ", b"GR88", b"RG16",
+    ] {
+        assert_eq!(&view(same, same), same);
+    }
+    for half in [b"RF16", b"AB4H"] {
+        assert_eq!(&view(half, half), half);
+        assert_eq!(&view(half, b"AB24"), half);
+        assert_eq!(&view(b"AB24", half), b"AB24");
+    }
+    assert_eq!(&view(b"SB24", b"AB24"), b"AB24");
+    assert_eq!(&view(b"AB24", b"SB24"), b"SB24");
+    assert_eq!(&view(b"RA44", b"RA44"), b"GR88");
+    assert_eq!(&view(b"RA44", b"AB24"), b"RA44");
+    assert_eq!(&view(b"XB24", b"RG16"), b"XB24");
+    // Sampled as depth, the texels would arrive as colors.
+    for to in [*b"AB24", Z24X8_FOURCC.to_le_bytes()] {
+        assert_eq!(&view(&Z24X8_FOURCC.to_le_bytes(), &to), b"AB24");
     }
 }
 const DEPTH16: u32 = 0x81a5;
@@ -108,6 +184,7 @@ const INCOMPLETE_MULTISAMPLE: u32 = 0x8d56;
 const UNSUPPORTED: u32 = 0x8cdd;
 
 pub(super) use blit::copy::{copy_fbo, direct as direct_copy};
+pub(super) use blit::{is_copy_target, prepare_patch, record_patch, store_cleared_depth};
 static API: g31_abi::FrameHandoff = g31_abi::FrameHandoff {
     base: g31_abi::FrameReplay {
         base: g31_abi::FrameCopy {
@@ -136,10 +213,15 @@ pub(super) extern "C" fn table() -> *const FrameApi {
 /// Tracks whether a depth/stencil attachment's backing BO is uninitialized,
 /// holds materialized pixel data, or logically holds a uniform clear value
 /// whose DRAM writeback was elided because no draw touched depth or stencil.
+///
+/// This is the state after every pass that was submitted so far. Whoever
+/// submits a pass updates it at once: the next pass decides what to load
+/// long before this one completes.
 #[derive(Default)]
 pub(super) struct DepthState {
     state: std::sync::atomic::AtomicU64,
     stencil_dirty: std::sync::atomic::AtomicBool,
+    sampled: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -157,7 +239,22 @@ impl DepthState {
         Self {
             state: std::sync::atomic::AtomicU64::new(u64::from(materialized)),
             stencil_dirty: std::sync::atomic::AtomicBool::new(materialized),
+            sampled: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+    /// No pass has written or cleared the plane.
+    pub(super) fn is_undefined(&self) -> bool {
+        self.state.load(std::sync::atomic::Ordering::Acquire) == 0
+    }
+    /// Shaders read this plane.
+    pub(super) fn set_sampled(&self) {
+        self.sampled
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    /// Later passes only need to know the value of a clear, but shaders need
+    /// it in memory.
+    fn must_store_clears(&self) -> bool {
+        self.sampled.load(std::sync::atomic::Ordering::Acquire)
     }
     pub(super) fn is_materialized(&self) -> bool {
         self.state.load(std::sync::atomic::Ordering::Acquire) == Self::MATERIALIZED
@@ -189,11 +286,17 @@ impl DepthState {
         let v = Self::UNIFORM_TAG | (u64::from(stencil) << 8) | (u64::from(depth.to_bits()) << 32);
         self.state.store(v, std::sync::atomic::Ordering::Release);
     }
-    pub(super) fn publish(&self, state: DepthPublish) {
+    /// Record what a pass that was just submitted leaves behind.
+    /// `stencil` means that it may leave something other than zero there. A
+    /// new texture has no state yet when its first draws are recorded.
+    pub(super) fn publish(&self, state: DepthPublish, stencil: bool) {
         match state {
             DepthPublish::Materialized => self.set_materialized(),
             DepthPublish::UniformClear(d, s) => self.set_uniform_clear(d, s),
             DepthPublish::Keep => (),
+        }
+        if stencil {
+            self.set_stencil_dirty(true);
         }
     }
 }
@@ -207,6 +310,13 @@ pub(super) struct Plane {
     pub size: [u32; 2],
     pub format: u32,
     pub initialized: Arc<DepthState>,
+}
+impl Plane {
+    /// Whether a pass that does not use depth or stencil can leave out this
+    /// plane. A `cleared` plane has one value everywhere.
+    pub(super) fn can_be_left_out(&self, cleared: bool) -> bool {
+        !self.buffer.is_imported() && !(cleared && self.initialized.must_store_clears())
+    }
 }
 fn afbc_eligible(size: [u32; 2], samples: u32) -> bool {
     samples == 0 && size[0] >= 64 && size[1] >= 64
@@ -588,8 +698,20 @@ impl Plane {
             shifted,
         ))
     }
+    /// Make later draws encode their colors. The plane is private to the
+    /// caller and its texels already hold sRGB bytes.
+    pub fn into_srgb(mut self) -> Self {
+        self.buffer
+            .set_target_format(g31_linux::TargetFormat::Srgb8Alpha8);
+        self.format = SRGB8_ALPHA8_FOURCC;
+        self
+    }
     pub fn opaque(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"XR24" | b"XB24")
+    }
+    /// Blending has to read one as the alpha of this target.
+    pub fn lacks_alpha(&self) -> bool {
+        lacks_alpha(self.format)
     }
     pub fn bgra(&self) -> bool {
         matches!(&self.format.to_le_bytes(), b"AR24" | b"XR24")
@@ -728,12 +850,27 @@ fn utiled_morton(lx: u32, ly: u32) -> usize {
 pub(super) fn acquire_writes<'a>(
     buffers: impl Iterator<Item = &'a Buffer>,
 ) -> std::io::Result<Vec<g31_linux::ImageWrite>> {
+    acquire_with(buffers, |b| b.begin_image_write(None))
+}
+
+/// The same for a context that has no pass of its own on the images. What is
+/// in the way then belongs to another one.
+pub(super) fn acquire_writes_waiting<'a>(
+    buffers: impl Iterator<Item = &'a Buffer>,
+) -> std::io::Result<Vec<g31_linux::ImageWrite>> {
+    acquire_with(buffers, Buffer::image_write_waiting)
+}
+
+fn acquire_with<'a>(
+    buffers: impl Iterator<Item = &'a Buffer>,
+    acquire: impl Fn(&Buffer) -> std::io::Result<g31_linux::ImageWrite>,
+) -> std::io::Result<Vec<g31_linux::ImageWrite>> {
     let mut leases = Vec::new();
     leases
         .try_reserve_exact(9)
         .map_err(|_| std::io::ErrorKind::OutOfMemory)?;
     for b in buffers {
-        match b.begin_image_write(None) {
+        match acquire(b) {
             Ok(lease) => leases.push(lease),
             Err(e) => {
                 for lease in leases {
@@ -797,6 +934,29 @@ impl Attachment {
                 }
                 b.plane.as_ref().ok_or(INVALID_FRAMEBUFFER)?.local(device)
             }
+        }
+    }
+    /// The image as a draw can sample it for a blit, or `None` if only the
+    /// direct copy can read it.
+    fn sample(&self, device: &Device, linear: bool, allow_utiled: bool) -> Option<texture::Sample> {
+        match self {
+            Self::Texture(tex, level) => texture::blit_sample(tex, *level, linear, allow_utiled),
+            Self::Buffer(buf) => {
+                let b = lock(buf);
+                let plane = b.plane.as_ref()?.local(device).ok()?;
+                (b.samples == 0 && plane.buffer.private_image())
+                    .then(|| texture::plane_sample(plane, b.format, linear))
+            }
+        }
+    }
+    /// Only this process writes the image, so its passes can be recorded.
+    fn is_local(&self) -> bool {
+        match self {
+            Self::Texture(tex, level) => texture::local_target(tex, *level),
+            Self::Buffer(buf) => lock(buf)
+                .plane
+                .as_ref()
+                .is_none_or(|plane| plane.buffer.private_image()),
         }
     }
     fn resolve_depth(&self, device: &Device) -> Result<Plane> {
@@ -1231,18 +1391,6 @@ impl Bindings {
                 .as_ref()
                 .is_some_and(|z| !z.buffer.is_imported() && z.initialized.stencil_known_zero())
     }
-    pub(super) fn draw_depth_state(&self) -> Option<Arc<DepthState>> {
-        if self.draw == 0 {
-            None
-        } else {
-            self.frame(DRAW)
-                .ok()?
-                .depth
-                .as_ref()
-                .or_else(|| self.frame(DRAW).ok()?.stencil.as_ref())
-                .and_then(Attachment::depth_state)
-        }
-    }
     pub(super) fn draw_color_size(&self) -> Option<[u32; 2]> {
         if self.draw == 0 {
             None
@@ -1571,12 +1719,14 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, mode: ChangeM
         ChangeMode::ReadBase => None,
         _ => level,
     };
-    if c.inputs
+    let same = c
+        .inputs
         .copy_target
         .as_ref()
-        .is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && flush_level.is_none_or(|n| n == *i))
-    {
-        vertex::flush_copy_target(c, false)?;
+        .is_some_and(|(t, i)| Arc::ptr_eq(t, slot) && flush_level.is_none_or(|n| n == *i));
+    // Draws that stand behind another copy have to be visible below.
+    if same || c.inputs.has_aside() {
+        vertex::flush_copy_target(c, !same)?;
     }
     match mode {
         ChangeMode::Replace => {}
@@ -1595,42 +1745,27 @@ fn before_change(c: &mut Binding, slot: &Slot, level: Option<i32>, mode: ChangeM
             }
         }
     }
-    if !vertex::has_work(c) || c.frames.draw == 0 {
-        return Ok(());
+    if vertex::has_work(c) && draws_to(c, slot, flush_level)? {
+        flush_current(c)?;
     }
-    if !{
-        let f = c.frames.frame(DRAW)?;
-        f.colors
-            .iter()
-            .chain([&f.depth, &f.stencil])
-            .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && flush_level.is_none_or(|n| n == *i)))
-    } {
-        return Ok(());
+    Ok(())
+}
+/// Whether the texture is attached to the framebuffer that draws go to.
+fn draws_to(c: &Binding, slot: &Slot, level: Option<i32>) -> Result<bool> {
+    if c.frames.draw == 0 {
+        return Ok(false);
     }
-    flush_current(c)
+    let f = c.frames.frame(DRAW)?;
+    Ok(f.colors
+        .iter()
+        .chain([&f.depth, &f.stencil])
+        .any(|a| matches!(a, Some(Attachment::Texture(t, i)) if Arc::ptr_eq(t, slot) && level.is_none_or(|n| n == *i))))
 }
 /// Split only a private offscreen pass admitted by the existing transition
-/// path. Wait for publication of the stored depth/stencil before the next
-/// draw can decide which planes to reload. A decline preserves the queue.
+/// path. A decline preserves the queue.
 pub(super) fn finish_mesh_prefix(c: &mut Binding) -> Result<()> {
-    let (touched_zs, reset_zs, clear_depth, clear_stencil, discard_zs, strict) =
-        vertex::prefix_zs_info(c);
     match handoff::flush_draw_async(c)? {
         g31_abi::FRAME_DECLINED => Ok(()),
-        0 => {
-            if !cfg!(any(test, debug_assertions)) && !strict && !discard_zs {
-                if let Some(z) = c.frames.draw_depth_state() {
-                    if touched_zs {
-                        z.set_materialized();
-                    } else if reset_zs {
-                        z.set_uniform_clear(clear_depth, clear_stencil);
-                    }
-                }
-                Ok(())
-            } else {
-                vertex::handoff::join(c)
-            }
-        }
         status => flush_result(status),
     }
 }
@@ -1638,6 +1773,10 @@ pub(super) fn finish_mesh_prefix(c: &mut Binding) -> Result<()> {
 fn flush_current(c: &mut Binding) -> Result<()> {
     if vertex::lost(c) {
         return Err(0x507);
+    }
+    vertex::flush_copy_target(c, true)?;
+    if !vertex::has_work(c) {
+        return Ok(());
     }
     let (device, out) = c.frames.resolve(vertex::written_slots(c))?;
     flush_result(vertex::flush_bound(
@@ -1704,7 +1843,10 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         if plane.samples != 0 {
             return Err(INVALID_OPERATION);
         }
-        let _read = plane.buffer.image_read().map_err(|_| INVALID_OPERATION)?;
+        let _read = plane
+            .buffer
+            .image_read_waiting()
+            .map_err(|_| INVALID_OPERATION)?;
         let dev = pooled_device(c);
         let (view, rect) = plane.read_rect(dev.as_ref(), request.rect)?;
         let request = g31_abi::pixel::Request { rect, ..request };
@@ -1721,7 +1863,11 @@ unsafe extern "C" fn read(x: i32, y: i32, w: i32, h: i32, format: u32, ty: u32, 
         {
             return Ok(());
         }
-        unsafe { super::pack::read(c, request, source, |at, row| view.read_linear(at, row)) }
+        let format = gl_for_fourcc(plane.format);
+        let (source, rows) =
+            texture::texels::rgba8_rows(format, source, |at, row| view.read_linear(at, row));
+        // SAFETY: the conversion leaves the destination contract as it is.
+        unsafe { super::pack::read(c, request, source, rows) }
     })
 }
 unsafe extern "C" fn generate<const FRAME: bool>(n: i32, out: *mut u32) {
@@ -1949,10 +2095,8 @@ extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, l
             // Detaching ignores both the texture target and level.
             None
         } else {
-            if kind != TEXTURE_2D {
-                return Err(INVALID_OPERATION);
-            }
             let tex = lock(&c.objects).textures.lookup(id)?;
+            let tex = texture::attached_image(tex, kind)?;
             texture::attachment_level(&tex, level, c.client)?;
             Some(Attachment::Texture(tex, level))
         };
@@ -2133,6 +2277,24 @@ mod tests {
         assert!(!DepthState::new(true).stencil_known_zero());
     }
     #[test]
+    fn each_submitted_pass_replaces_the_state_before_it() {
+        let z = DepthState::default();
+        assert!(z.is_undefined() && !z.is_stencil_dirty());
+        // The draws of a first pass find no state that they could mark.
+        z.publish(DepthPublish::Materialized, true);
+        assert!(z.is_materialized() && z.is_stencil_dirty());
+        z.publish(DepthPublish::UniformClear(0.25, 7), false);
+        for _ in 0..2 {
+            assert_eq!(z.uniform_clear(), Some((0.25, 7)));
+            assert!(!z.is_materialized() && !z.is_undefined());
+            z.publish(DepthPublish::Keep, false);
+        }
+        assert!(!z.must_store_clears());
+        z.set_sampled();
+        z.publish(DepthPublish::UniformClear(1., 0), false);
+        assert!(z.must_store_clears());
+    }
+    #[test]
     fn packed_storage_does_not_enable_the_missing_aspect() {
         let mut state = Bindings::default();
         let packed = Arc::new(Mutex::new(Renderbuffer {
@@ -2304,6 +2466,10 @@ mod tests {
         for (internal, format, ty, expected) in [
             (R8, 0x1903, 0x1401, COMPLETE),
             (RG8, 0x8227, 0x1401, COMPLETE),
+            (RGB8, 0x1907, 0x1401, COMPLETE),
+            (RGB565, 0x1907, 0x1401, COMPLETE),
+            (RGBA4, 0x1908, 0x1401, COMPLETE),
+            (RGB5_A1, 0x1908, 0x1401, COMPLETE),
             (SRGB8_ALPHA8, 0x1908, 0x1401, COMPLETE),
             (texture::RGBA16F, 0x1908, 0x140b, COMPLETE),
             (0x8c41, 0x1907, 0x1401, INCOMPLETE), // SRGB8 is not color-renderable

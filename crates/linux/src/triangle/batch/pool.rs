@@ -96,6 +96,7 @@ pub(super) struct BakedKey {
     pub(super) mesh_len: usize,
     pub(super) size: [u32; 2],
     pub(super) stride: u32,
+    pub(super) target_format: crate::TargetFormat,
     pub(super) has_depth: bool,
     pub(super) fpk: bool,
     pub(super) idvs: bool,
@@ -435,7 +436,8 @@ impl FastCache {
         let page = d.info().page_size;
         let geom_max = geom_needed.saturating_mul(4).max(65536);
         let frag_max = frag_needed.saturating_mul(4).max(65536);
-        let heap_max = heap_needed.saturating_mul(2);
+        // Any larger heap will do. It is warm, and the smallest one goes first.
+        let heap_max = u32::MAX;
         let geom_target = geom_exact.max(page).next_multiple_of(page);
         let frag_target = frag_needed.max(page).next_multiple_of(page);
         let heap_target = heap_needed.max(page).next_multiple_of(page);
@@ -635,7 +637,7 @@ impl FastCache {
         d: &Device,
         needed: u32,
     ) -> Option<Buffer> {
-        let max_bytes = needed.saturating_mul(2);
+        let max_bytes = u32::MAX;
         let page = d.info().page_size;
         let exact = needed.max(page).next_multiple_of(page);
         let mut item = if let Some(sh) = shared_heaps {
@@ -1174,6 +1176,78 @@ impl BatchPool {
     }
 }
 
+/// Give the frame of a pass that clears its color image tile checksums, and
+/// return them with their table. Without checksums, drop those that the images
+/// had.
+fn bind_checksums(
+    device: &Device,
+    dst: crate::ColorAttachment<'_>,
+    offset: u32,
+    clear: [u8; 4],
+    depth: Option<DepthStencil<'_>>,
+    frame: &mut [u8],
+) -> io::Result<Option<(Checksums, Buffer)>> {
+    let format = dst.buffer.target_format();
+    if super::crc_enabled()
+        && depth.is_some()
+        && let Some(checksums) = Checksums::new(dst, format, offset, clear)
+    {
+        let table = checksums.bind(device, frame)?;
+        return Ok(Some((checksums, table)));
+    }
+    drop_checksums(std::iter::once(dst.buffer).chain(depth.map(|d| d.buffer)));
+    Ok(None)
+}
+
+/// Write the frame descriptor of a single-sample pass, in the format of its
+/// color target.
+fn encode_frame(
+    dst: crate::ColorAttachment<'_>,
+    depth: Option<DepthStencil<'_>>,
+    clear: [u8; 4],
+    a: Addresses,
+    out: &mut [u8],
+) -> io::Result<()> {
+    let frame = Triangle {
+        size: dst.size,
+        stride: dst.stride,
+        points: [[0.0; 2]; 3],
+        color: [0; 4],
+        clear,
+    };
+    let order = if dst.bgra {
+        StoreOrder::Bgra
+    } else {
+        StoreOrder::Rgba
+    };
+    let mode = SampleMode::Single;
+    let layout = dst.buffer.storage_layout();
+    let format = dst.buffer.target_format();
+    if let Some(d) = depth {
+        DepthInfo::from(d).frame_with_store_format(frame, order, mode, layout, format, a, out, true)
+    } else {
+        crate::triangle::raster::encode_color_frame_format(
+            frame, order, mode, layout, format, a, out,
+        )
+    }
+}
+
+/// Encode one draw record of a single-sample pass. The complete encoder also
+/// builds an RGBA8 frame, and so refuses the row pitch of a narrower target.
+fn encode_record(
+    draw: &Triangle,
+    a: Addresses,
+    features: u64,
+    stages: triangle::Stages<'_, '_>,
+    heap_bytes: u32,
+) -> io::Result<[u8; GEOMETRY_BYTES]> {
+    let mut record = [0; GEOMETRY_BYTES];
+    let mode = SampleMode::Single;
+    draw.encode_linked_geometry_into(&mut record, a, features, stages, mode, heap_bytes, false)
+        .map_err(io::Error::other)?;
+    Ok(record)
+}
+
 impl Device {
     /// Select this cache only for the returned view. Clones of the original
     /// device and clients of other render files do not inherit the policy.
@@ -1266,7 +1340,7 @@ impl Device {
             .map_err(|_| invalid("mesh upload overflow"))?;
         let frag_bytes = CLEAR_BYTES + 64 * usize::from(depth.is_some());
         let heap_bytes = if k == 1 {
-            packed::heap_bytes(std::iter::once((true, mesh.triangles())))?
+            packed::heap_bytes(dst.size, std::iter::once((true, mesh.triangles())))?
         } else if k <= 8 {
             (32u32 << 20).min(triangle::MAX_HEAP_BYTES)
         } else {
@@ -1370,31 +1444,28 @@ impl Device {
                     color: [0; 4],
                     clear: initial_clear,
                 };
-                let mut inst = clear_tri
-                    .encode_linked_with_heap(
-                        Addresses {
-                            geometry: draw_gpu,
-                            fragment: frag_va,
-                            code: code_va + clear_code_off as u64,
-                            heap: heap_va,
-                            target: target_va,
-                        },
-                        features,
-                        triangle::Stages {
-                            code: cp.code(),
-                            fragment_entry: cp.fragment_entry(),
-                            vertex_push: &vs_buf[..vs_len],
-                            fragment_push: &fs_buf[..fs_len],
-                            varying: false,
-                        },
-                        StoreOrder::Rgba,
-                        SampleMode::Single,
-                        heap_bytes,
-                    )
-                    .map_err(io::Error::other)?;
+                let mut inst = encode_record(
+                    &clear_tri,
+                    Addresses {
+                        geometry: draw_gpu,
+                        fragment: frag_va,
+                        code: code_va + clear_code_off as u64,
+                        heap: heap_va,
+                        target: target_va,
+                    },
+                    features,
+                    triangle::Stages {
+                        code: cp.code(),
+                        fragment_entry: cp.fragment_entry(),
+                        vertex_push: &vs_buf[..vs_len],
+                        fragment_push: &fs_buf[..fs_len],
+                        varying: false,
+                    },
+                    heap_bytes,
+                )?;
                 clear_state
                     .apply_linked_target_format(
-                        &mut inst.geometry,
+                        &mut inst,
                         dst.size,
                         depth.is_some(),
                         &mesh_links,
@@ -1410,18 +1481,18 @@ impl Device {
                         // before the FPK queue so later draws see the cleared Z
                         // while obsolete clear color shading is killed by FPK.
                         let p = u32::from_le_bytes(
-                            inst.geometry[triangle::FS + 16..triangle::FS + 20]
+                            inst[triangle::FS + 16..triangle::FS + 20]
                                 .try_into()
                                 .unwrap(),
                         );
                         let weak_early = (1 << 19) | (1 << 20) | (2 << 21) | (2 << 23);
-                        inst.geometry[triangle::FS + 16..triangle::FS + 20]
+                        inst[triangle::FS + 16..triangle::FS + 20]
                             .copy_from_slice(&((p & !(0x3f << 19)) | weak_early).to_le_bytes());
                     } else {
                         g31_bifrost::raster::ForwardPixels::for_state(&clear_state, true)
                             .apply_shader_target_format(
                                 &clear_state,
-                                &mut inst.geometry,
+                                &mut inst,
                                 false,
                                 dst.buffer.target_format(),
                             )
@@ -1430,14 +1501,14 @@ impl Device {
                 }
                 // Set Overdraw alpha0/alpha1 on opaque clear draws.
                 let ms = u32::from_le_bytes(
-                    inst.geometry[triangle::FS + 32..triangle::FS + 36]
+                    inst[triangle::FS + 32..triangle::FS + 36]
                         .try_into()
                         .unwrap(),
                 );
-                inst.geometry[triangle::FS + 32..triangle::FS + 36]
+                inst[triangle::FS + 32..triangle::FS + 36]
                     .copy_from_slice(&(ms | (3 << 22)).to_le_bytes());
-                cp.fragment_config().apply(&mut inst.geometry);
-                records.push(inst.geometry);
+                cp.fragment_config().apply(&mut inst);
+                records.push(inst);
             }
 
             let mesh_rec_idx = 2 * idx;
@@ -1467,46 +1538,43 @@ impl Device {
                 color: [0; 4],
                 clear: initial_clear,
             };
-            let mut inst = mesh_tri
-                .encode_linked_with_heap(
-                    Addresses {
-                        geometry: draw_gpu,
-                        fragment: frag_va,
-                        code: code_va,
-                        heap: heap_va,
-                        target: target_va,
-                    },
-                    features,
-                    triangle::Stages {
-                        code: program.code(),
-                        fragment_entry: program.fragment_entry(),
-                        vertex_push: &vs_buf[..vs_len],
-                        fragment_push: &fs_buf[..fs_len],
-                        varying: true,
-                    },
-                    StoreOrder::Rgba,
-                    SampleMode::Single,
-                    heap_bytes,
-                )
-                .map_err(io::Error::other)?;
+            let mut inst = encode_record(
+                &mesh_tri,
+                Addresses {
+                    geometry: draw_gpu,
+                    fragment: frag_va,
+                    code: code_va,
+                    heap: heap_va,
+                    target: target_va,
+                },
+                features,
+                triangle::Stages {
+                    code: program.code(),
+                    fragment_entry: program.fragment_entry(),
+                    vertex_push: &vs_buf[..vs_len],
+                    fragment_push: &fs_buf[..fs_len],
+                    varying: true,
+                },
+                heap_bytes,
+            )?;
             mesh_state
                 .apply_linked_target_format(
-                    &mut inst.geometry,
+                    &mut inst,
                     dst.size,
                     depth.is_some(),
                     &mesh_links,
                     dst.buffer.target_format(),
                 )
                 .map_err(io::Error::other)?;
-            triangle::bind_four_inputs(&mut inst.geometry, draw_gpu, first_extra)
+            triangle::bind_four_inputs(&mut inst, draw_gpu, first_extra)
                 .map_err(io::Error::other)?;
-            layout.bind_split_fast(&mut inst.geometry, draw_gpu, inputs_va, out_gpu);
+            layout.bind_split_fast(&mut inst, draw_gpu, inputs_va, out_gpu);
             // Match Bifrost v7 64-vertex task split on the vertex job (6 << 26).
-            inst.geometry[40..44].copy_from_slice(&(6u32 << 26).to_le_bytes());
+            inst[40..44].copy_from_slice(&(6u32 << 26).to_le_bytes());
             mesh_fpk
                 .apply_shader_target_format(
                     &mesh_state,
-                    &mut inst.geometry,
+                    &mut inst,
                     false,
                     dst.buffer.target_format(),
                 )
@@ -1515,15 +1583,15 @@ impl Device {
                 && !fixed_state.alpha_to_coverage
             {
                 let ms = u32::from_le_bytes(
-                    inst.geometry[triangle::FS + 32..triangle::FS + 36]
+                    inst[triangle::FS + 32..triangle::FS + 36]
                         .try_into()
                         .unwrap(),
                 );
-                inst.geometry[triangle::FS + 32..triangle::FS + 36]
+                inst[triangle::FS + 32..triangle::FS + 36]
                     .copy_from_slice(&(ms | (3 << 22)).to_le_bytes());
             }
-            program.fragment_config().apply(&mut inst.geometry);
-            records.push(inst.geometry);
+            program.fragment_config().apply(&mut inst);
+            records.push(inst);
         }
 
         triangle::chain_draws(geom_va, &mut records).map_err(io::Error::other)?;
@@ -1540,87 +1608,10 @@ impl Device {
             heap: heap_va,
             target: target_va,
         };
-        let color_layout = dst.buffer.storage_layout();
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
-        if let Some(d) = depth {
-            let tri = Triangle {
-                size: dst.size,
-                stride: dst.stride,
-                points: [[0.0; 2]; 3],
-                color: [0; 4],
-                clear: initial_clear,
-            };
-            DepthInfo::from(d).frame(
-                tri,
-                StoreOrder::Rgba,
-                SampleMode::Single,
-                color_layout,
-                addrs,
-                &mut frag[..frag_bytes],
-            )?;
-        } else {
-            let color = g31_bifrost::Target {
-                surface: g31_bifrost::Surface {
-                    gpu: target_va,
-                    bytes: crate::triangle::raster::surface_bytes(
-                        dst.size,
-                        dst.stride,
-                        SampleMode::Single,
-                        color_layout,
-                    )?,
-                    layout: color_layout.to_bifrost(dst.stride),
-                },
-                clear: g31_bifrost::Color::Rgba8(initial_clear),
-                resolve: false,
-            };
-            let n = g31_bifrost::ClearPass {
-                extent: dst.size,
-                samples: g31_bifrost::Samples::One,
-                colors: &[color],
-                depth: None,
-            }
-            .encode_for_tiler(
-                frag_va,
-                geom_va + triangle::CONTEXT as u64,
-                &mut frag[..frag_bytes],
-            )
-            .map_err(io::Error::other)?;
-            if n != frag_bytes {
-                return Err(invalid("bad coalesced frame length"));
-            }
-        }
-        let last_clear = frames[k - 1].clear;
-        let crc_binding = if let Some(d) = depth
-            && d.offset == 0
-            && super::crc_enabled()
-            && offset == 0
-            && dst.buffer.crc_eligible()
-        {
-            let depth_key = (
-                d.buffer.reservation_id(),
-                last_clear.depth.unwrap_or(d.clear_depth).to_bits(),
-                last_clear.stencil.map_or(d.clear_stencil, |(v, _)| v),
-            );
-            let (bo, row_stride, read) =
-                dst.buffer
-                    .acquire_crc(self, dst.size, dst.stride, Some(depth_key))?;
-            g31_bifrost::apply_crc(
-                &mut frag[..frag_bytes],
-                dst.size,
-                g31_bifrost::Color::Rgba8(last_clear.color),
-                g31_bifrost::Crc {
-                    gpu: bo.gpu_va(),
-                    row_stride,
-                    bytes: bo.size(),
-                    read,
-                },
-            )
-            .map_err(io::Error::other)?;
-            Some((bo, depth_key))
-        } else {
-            dst.buffer.invalidate_crc();
-            None
-        };
+        encode_frame(dst, depth, initial_clear, addrs, &mut frag[..frag_bytes])?;
+        let frame = &mut frag[..frag_bytes];
+        let crc = bind_checksums(self, dst, offset, initial_clear, depth, frame)?;
         fragment.write(0, &frag[..frag_bytes])?;
 
         let mut vt_handles = [geometry.handle(), code.handle(), heap.handle()];
@@ -1641,8 +1632,8 @@ impl Device {
         if let Some(d) = depth {
             fs_buffers.push(d.buffer.clone());
         }
-        if let Some((crc_bo, _)) = &crc_binding {
-            fs_buffers.push(crc_bo.clone());
+        if let Some((_, table)) = &crc {
+            fs_buffers.push(table.clone());
         }
         fs_buffers.sort_unstable_by_key(Buffer::handle);
         fs_buffers.dedup_by_key(|b| b.handle());
@@ -1660,8 +1651,8 @@ impl Device {
             SampleReads::default(),
             fs_wait,
         )?;
-        if let Some((_, depth_key)) = &crc_binding {
-            dst.buffer.mark_crc_submitted(Some(*depth_key), &finish);
+        if let Some((checksums, _)) = &crc {
+            checksums.submitted(&finish);
         }
         if let Some(fast) = fast {
             FastCache::insert(
@@ -1822,8 +1813,14 @@ impl Device {
                                 textures.push(bo);
                             }
                         }
+                        // The write lease of the pass covers its own images.
                         if let Some(plane) = view.sampled_plane()
-                            && !sampled_planes.iter().any(|old| old.shares_image(plane))
+                            && !sampled_planes
+                                .iter()
+                                .copied()
+                                .chain([dst.buffer])
+                                .chain(depth.map(|z| z.buffer))
+                                .any(|old| old.shares_image(plane))
                         {
                             sampled_planes.push(plane);
                         }
@@ -1873,10 +1870,9 @@ impl Device {
         let geom_u32 =
             u32::try_from(arena_cursor).map_err(|_| invalid("packed clear geometry overflow"))?;
         let frag_bytes = CLEAR_BYTES + 64 * usize::from(depth.is_some());
-        let heap_bytes = if total_tris > 128 {
-            (2 * HEAP_BYTES).min(triangle::MAX_HEAP_BYTES)
-        } else {
-            HEAP_BYTES
+        let Ok(heap_bytes) = packed::heap_bytes(dst.size, std::iter::once((true, total_tris)))
+        else {
+            return Ok(None);
         };
 
         let fast = self.1.pool.as_ref().and_then(|p| p.fast.as_ref());
@@ -2026,28 +2022,25 @@ impl Device {
                         color: [0; 4],
                         clear: initial,
                     };
-                    let mut inst = tri
-                        .encode_linked_with_heap(
-                            Addresses {
-                                geometry: draw_gpu,
-                                fragment: frag_va,
-                                code: code_va + code_off,
-                                heap: heap_va,
-                                target: target_va,
-                            },
-                            features,
-                            triangle::Stages {
-                                code: program.code(),
-                                fragment_entry: program.fragment_entry(),
-                                vertex_push: &vs_buf[..vs_len],
-                                fragment_push: &fs_buf[..fs_len],
-                                varying: true,
-                            },
-                            StoreOrder::Rgba,
-                            SampleMode::Single,
-                            heap_bytes,
-                        )
-                        .map_err(io::Error::other)?;
+                    let mut inst = encode_record(
+                        &tri,
+                        Addresses {
+                            geometry: draw_gpu,
+                            fragment: frag_va,
+                            code: code_va + code_off,
+                            heap: heap_va,
+                            target: target_va,
+                        },
+                        features,
+                        triangle::Stages {
+                            code: program.code(),
+                            fragment_entry: program.fragment_entry(),
+                            vertex_push: &vs_buf[..vs_len],
+                            fragment_push: &fs_buf[..fs_len],
+                            varying: true,
+                        },
+                        heap_bytes,
+                    )?;
                     let draw_state = RasterState {
                         uv: Some(uv[0]),
                         colors: None,
@@ -2058,7 +2051,7 @@ impl Device {
                     };
                     draw_state
                         .apply_linked_target_format(
-                            &mut inst.geometry,
+                            &mut inst,
                             dst.size,
                             depth.is_some(),
                             &empty_links,
@@ -2071,24 +2064,24 @@ impl Device {
                             .iter()
                             .find(|(k, _)| *k == key)
                             .ok_or_else(|| invalid("missing dual texture descriptors"))?;
-                        g31_bifrost::texture::pair::bind(&mut inst.geometry, draw_gpu, views)
+                        g31_bifrost::texture::pair::bind(&mut inst, draw_gpu, views)
                             .map_err(io::Error::other)?;
                     } else {
                         let tex_va = texture.info.mapping.gpu_va;
                         let sampler_va = tex_va
                             .checked_add(32)
                             .ok_or_else(|| invalid("sampler pointer overflow"))?;
-                        inst.geometry[352..360].copy_from_slice(&tex_va.to_le_bytes());
-                        inst.geometry[360..368].copy_from_slice(&sampler_va.to_le_bytes());
-                        inst.geometry[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
+                        inst[352..360].copy_from_slice(&tex_va.to_le_bytes());
+                        inst[360..368].copy_from_slice(&sampler_va.to_le_bytes());
+                        inst[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
                     }
-                    layout.bind_fast(&mut inst.geometry, draw_gpu, geom_va + arena_off as u64);
-                    inst.geometry[40..44].copy_from_slice(&(6u32 << 26).to_le_bytes());
+                    layout.bind_fast(&mut inst, draw_gpu, geom_va + arena_off as u64);
+                    inst[40..44].copy_from_slice(&(6u32 << 26).to_le_bytes());
                     if self.1.forward_pixels {
                         let fpk = g31_bifrost::raster::ForwardPixels::for_state(&draw_state, false);
                         fpk.apply_shader_target_format(
                             &draw_state,
-                            &mut inst.geometry,
+                            &mut inst,
                             super::quad_helpers(program),
                             dst.buffer.target_format(),
                         )
@@ -2102,12 +2095,12 @@ impl Device {
                                 && draw_state.stencil.is_none()
                             {
                                 let p = u32::from_le_bytes(
-                                    inst.geometry[triangle::FS + 16..triangle::FS + 20]
+                                    inst[triangle::FS + 16..triangle::FS + 20]
                                         .try_into()
                                         .unwrap(),
                                 );
                                 let weak = (p & !(0xf << 21)) | (2 << 21) | (2 << 23);
-                                inst.geometry[triangle::FS + 16..triangle::FS + 20]
+                                inst[triangle::FS + 16..triangle::FS + 20]
                                     .copy_from_slice(&weak.to_le_bytes());
                             }
                             if matches!(
@@ -2117,24 +2110,24 @@ impl Device {
                             ) && !draw_state.alpha_to_coverage
                             {
                                 let ms = u32::from_le_bytes(
-                                    inst.geometry[triangle::FS + 32..triangle::FS + 36]
+                                    inst[triangle::FS + 32..triangle::FS + 36]
                                         .try_into()
                                         .unwrap(),
                                 );
-                                inst.geometry[triangle::FS + 32..triangle::FS + 36]
+                                inst[triangle::FS + 32..triangle::FS + 36]
                                     .copy_from_slice(&(ms | (3 << 22)).to_le_bytes());
                             }
                         }
                     } else if super::quad_helpers(program) {
                         g31_bifrost::raster::ForwardPixels::Disabled
-                            .apply_shader(&draw_state, &mut inst.geometry, true)
+                            .apply_shader(&draw_state, &mut inst, true)
                             .map_err(io::Error::other)?;
                     }
-                    program.fragment_config().apply(&mut inst.geometry);
+                    program.fragment_config().apply(&mut inst);
                     if quad_tpl.is_none() {
-                        quad_tpl = Some((key, draw_gpu, inst.geometry));
+                        quad_tpl = Some((key, draw_gpu, inst));
                     }
-                    records.push(inst.geometry);
+                    records.push(inst);
                 }
                 (PackedClearOp::Clear(c), None) => {
                     let cp = clear_prog.ok_or_else(|| invalid("missing clear shader"))?;
@@ -2191,31 +2184,28 @@ impl Device {
                         color: [0; 4],
                         clear: initial,
                     };
-                    let mut inst = clear_tri
-                        .encode_linked_with_heap(
-                            Addresses {
-                                geometry: draw_gpu,
-                                fragment: frag_va,
-                                code: code_va + clear_code_off,
-                                heap: heap_va,
-                                target: target_va,
-                            },
-                            features,
-                            triangle::Stages {
-                                code: cp.code(),
-                                fragment_entry: cp.fragment_entry(),
-                                vertex_push: &vs_buf[..vs_len],
-                                fragment_push: &fs_buf[..fs_len],
-                                varying: false,
-                            },
-                            StoreOrder::Rgba,
-                            SampleMode::Single,
-                            heap_bytes,
-                        )
-                        .map_err(io::Error::other)?;
+                    let mut inst = encode_record(
+                        &clear_tri,
+                        Addresses {
+                            geometry: draw_gpu,
+                            fragment: frag_va,
+                            code: code_va + clear_code_off,
+                            heap: heap_va,
+                            target: target_va,
+                        },
+                        features,
+                        triangle::Stages {
+                            code: cp.code(),
+                            fragment_entry: cp.fragment_entry(),
+                            vertex_push: &vs_buf[..vs_len],
+                            fragment_push: &fs_buf[..fs_len],
+                            varying: false,
+                        },
+                        heap_bytes,
+                    )?;
                     clear_state
                         .apply_linked_target_format(
-                            &mut inst.geometry,
+                            &mut inst,
                             dst.size,
                             depth.is_some(),
                             &empty_links,
@@ -2228,18 +2218,18 @@ impl Device {
                             && clear_state.scissor.is_none()
                         {
                             let p = u32::from_le_bytes(
-                                inst.geometry[triangle::FS + 16..triangle::FS + 20]
+                                inst[triangle::FS + 16..triangle::FS + 20]
                                     .try_into()
                                     .unwrap(),
                             );
                             let weak_early = (1 << 19) | (1 << 20) | (2 << 21) | (2 << 23);
-                            inst.geometry[triangle::FS + 16..triangle::FS + 20]
+                            inst[triangle::FS + 16..triangle::FS + 20]
                                 .copy_from_slice(&((p & !(0x3f << 19)) | weak_early).to_le_bytes());
                         } else {
                             g31_bifrost::raster::ForwardPixels::for_state(&clear_state, true)
                                 .apply_shader_target_format(
                                     &clear_state,
-                                    &mut inst.geometry,
+                                    &mut inst,
                                     false,
                                     dst.buffer.target_format(),
                                 )
@@ -2247,17 +2237,17 @@ impl Device {
                         }
                     }
                     let ms = u32::from_le_bytes(
-                        inst.geometry[triangle::FS + 32..triangle::FS + 36]
+                        inst[triangle::FS + 32..triangle::FS + 36]
                             .try_into()
                             .unwrap(),
                     );
-                    inst.geometry[triangle::FS + 32..triangle::FS + 36]
+                    inst[triangle::FS + 32..triangle::FS + 36]
                         .copy_from_slice(&(ms | (3 << 22)).to_le_bytes());
-                    cp.fragment_config().apply(&mut inst.geometry);
+                    cp.fragment_config().apply(&mut inst);
                     if clear_tpl.is_none() {
-                        clear_tpl = Some((clear_state, draw_gpu, inst.geometry));
+                        clear_tpl = Some((clear_state, draw_gpu, inst));
                     }
-                    records.push(inst.geometry);
+                    records.push(inst);
                 }
                 _ => return Err(invalid("mismatched packed clear layout")),
             }
@@ -2316,59 +2306,12 @@ impl Device {
             heap: heap_va,
             target: target_va,
         };
-        let color_layout = dst.buffer.storage_layout();
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
-        if let Some(d) = depth {
-            let tri = Triangle {
-                size: dst.size,
-                stride: dst.stride,
-                points: [[0.0; 2]; 3],
-                color: [0; 4],
-                clear: initial,
-            };
-            DepthInfo::from(d).frame(
-                tri,
-                StoreOrder::Rgba,
-                SampleMode::Single,
-                color_layout,
-                addrs,
-                &mut frag[..frag_bytes],
-            )?;
-        } else {
-            let color = g31_bifrost::Target {
-                surface: g31_bifrost::Surface {
-                    gpu: target_va,
-                    bytes: crate::triangle::raster::surface_bytes(
-                        dst.size,
-                        dst.stride,
-                        SampleMode::Single,
-                        color_layout,
-                    )?,
-                    layout: color_layout.to_bifrost(dst.stride),
-                },
-                clear: g31_bifrost::Color::Rgba8(initial),
-                resolve: false,
-            };
-            let n = g31_bifrost::ClearPass {
-                extent: dst.size,
-                samples: g31_bifrost::Samples::One,
-                colors: &[color],
-                depth: None,
-            }
-            .encode_for_tiler(
-                frag_va,
-                geom_va + triangle::CONTEXT as u64,
-                &mut frag[..frag_bytes],
-            )
-            .map_err(io::Error::other)?;
-            if n != frag_bytes {
-                return Err(invalid("bad packed clear frame length"));
-            }
-        }
-        dst.buffer.invalidate_crc();
+        encode_frame(dst, depth, initial, addrs, &mut frag[..frag_bytes])?;
+        drop_checksums(std::iter::once(dst.buffer).chain(depth.map(|d| d.buffer)));
         fragment.write(0, &frag[..frag_bytes])?;
 
-        let samples = SampleReads::acquire(&sampled_planes)?;
+        let samples = self.sample_reads(&sampled_planes, &[], &[])?;
         let mut vt_handles = [geometry.handle(), code.handle(), heap.handle()];
         vt_handles.sort_unstable();
         let mut vt_len = 1usize;
@@ -2482,6 +2425,7 @@ impl Device {
             mesh_len: staged.len(),
             size: dst.size,
             stride: dst.stride,
+            target_format: dst.buffer.target_format(),
             has_depth: depth.is_some(),
             fpk: self.1.forward_pixels,
             idvs: super::use_idvs(program, state.cull_front || state.cull_back)
@@ -2547,95 +2491,10 @@ impl Device {
             heap: slot.heap.gpu_va(),
             target: target_va,
         };
-        let order = if dst.bgra {
-            StoreOrder::Bgra
-        } else {
-            StoreOrder::Rgba
-        };
-        let color_layout = dst.buffer.storage_layout();
         let mut frag = [0u8; g31_bifrost::MAX_CLEAR_BYTES];
-        if let Some(d) = depth {
-            let tri = Triangle {
-                size: dst.size,
-                stride: dst.stride,
-                points: [[0.0; 2]; 3],
-                color: [0; 4],
-                clear,
-            };
-            DepthInfo::from(d).frame(
-                tri,
-                order,
-                SampleMode::Single,
-                color_layout,
-                addrs,
-                &mut frag[..slot.fragment_bytes],
-            )?;
-        } else {
-            let color = g31_bifrost::Target {
-                surface: g31_bifrost::Surface {
-                    gpu: target_va,
-                    bytes: crate::triangle::raster::surface_bytes(
-                        dst.size,
-                        dst.stride,
-                        SampleMode::Single,
-                        color_layout,
-                    )?,
-                    layout: color_layout.to_bifrost(dst.stride),
-                },
-                clear: if dst.bgra {
-                    g31_bifrost::Color::Bgra8(clear)
-                } else {
-                    g31_bifrost::Color::Rgba8(clear)
-                },
-                resolve: false,
-            };
-            let n = g31_bifrost::ClearPass {
-                extent: dst.size,
-                samples: g31_bifrost::Samples::One,
-                colors: &[color],
-                depth: None,
-            }
-            .encode_for_tiler(
-                addrs.fragment,
-                addrs.geometry + triangle::CONTEXT as u64,
-                &mut frag[..slot.fragment_bytes],
-            )
-            .map_err(io::Error::other)?;
-            if n != slot.fragment_bytes {
-                return Err(invalid("bad baked frame length"));
-            }
-        }
-        let crc_binding = if let Some(d) = depth
-            && d.offset == 0
-            && super::crc_enabled()
-            && offset == 0
-            && dst.buffer.crc_eligible()
-        {
-            let depth_key = (
-                d.buffer.reservation_id(),
-                d.clear_depth.to_bits(),
-                d.clear_stencil,
-            );
-            let (bo, row_stride, read) =
-                dst.buffer
-                    .acquire_crc(self, dst.size, dst.stride, Some(depth_key))?;
-            g31_bifrost::apply_crc(
-                &mut frag[..slot.fragment_bytes],
-                dst.size,
-                g31_bifrost::Color::Rgba8(clear),
-                g31_bifrost::Crc {
-                    gpu: bo.gpu_va(),
-                    row_stride,
-                    bytes: bo.size(),
-                    read,
-                },
-            )
-            .map_err(io::Error::other)?;
-            Some((bo, depth_key))
-        } else {
-            dst.buffer.invalidate_crc();
-            None
-        };
+        encode_frame(dst, depth, clear, addrs, &mut frag[..slot.fragment_bytes])?;
+        let frame = &mut frag[..slot.fragment_bytes];
+        let crc = bind_checksums(self, dst, offset, clear, depth, frame)?;
         slot.fragment.write(0, &frag[..slot.fragment_bytes])?;
         let mut fs_buffers = Vec::with_capacity(7);
         fs_buffers.push(slot.geometry.clone());
@@ -2646,8 +2505,8 @@ impl Device {
         if let Some(d) = depth {
             fs_buffers.push(d.buffer.clone());
         }
-        if let Some((crc_bo, _)) = &crc_binding {
-            fs_buffers.push(crc_bo.clone());
+        if let Some((_, table)) = &crc {
+            fs_buffers.push(table.clone());
         }
         fs_buffers.sort_unstable_by_key(Buffer::handle);
         fs_buffers.dedup_by_key(|b| b.handle());
@@ -2665,8 +2524,8 @@ impl Device {
             SampleReads::default(),
             fs_wait,
         )?;
-        if let Some((_, depth_key)) = &crc_binding {
-            dst.buffer.mark_crc_submitted(Some(*depth_key), &finish);
+        if let Some((checksums, _)) = &crc {
+            checksums.submitted(&finish);
         }
         slot.finish = finish.clone();
         FastCache::insert_baked(fast, slot);
@@ -2851,7 +2710,8 @@ impl BatchPool {
         drop(displaced);
     }
 
-    fn purge(&self) -> bool {
+    /// Give back the storage of finished passes.
+    pub fn purge(&self) -> bool {
         let fast_purged = self.fast.as_deref().is_some_and(FastCache::purge);
         let heaps_purged = self.shared_heaps.as_deref().is_some_and(SharedHeaps::purge);
         let old = {
@@ -3284,6 +3144,13 @@ fn checkout_with<'a>(
             program_ids,
             code_hash,
         );
+        // The storage of earlier passes may be all that is in the way.
+        let mut allocate = |bytes, kind| match allocate(bytes, kind) {
+            Err(e) if crate::out_of_memory(&e) && !device.is_lost() && pool.purge() => {
+                allocate(bytes, kind)
+            }
+            other => other,
+        };
         let (geometry, geom_hit) = match pick.geometry {
             Some(bo) => (bo, true),
             None => (allocate(geom_alloc, MemoryKind::Data)?, false),
@@ -3342,9 +3209,6 @@ fn checkout_with<'a>(
         hit: false,
         code_hit: false,
     };
-    let pressure = |e: &io::Error| {
-        e.kind() == io::ErrorKind::OutOfMemory || e.raw_os_error() == Some(libc::ENOSPC)
-    };
     let mut retry = true;
     if !source.is_empty()
         && let Some(pool) = pool
@@ -3368,7 +3232,7 @@ fn checkout_with<'a>(
                     cache,
                 });
             }
-            Err(e) if pressure(&e) && !device.is_lost() => {
+            Err(e) if crate::out_of_memory(&e) && !device.is_lost() => {
                 // Release both this checkout and other cached VA before
                 // the sole cold retry. Nothing has been encoded or submitted.
                 pool.purge();
@@ -3389,7 +3253,10 @@ fn checkout_with<'a>(
         // A retained batch must not turn temporary memory pressure into a
         // permanent failure. This retry is strictly before either SUBMIT.
         Err(e)
-            if retry && pressure(&e) && pool.is_some_and(BatchPool::purge) && !device.is_lost() =>
+            if retry
+                && crate::out_of_memory(&e)
+                && pool.is_some_and(BatchPool::purge)
+                && !device.is_lost() =>
         {
             fresh()?
         }

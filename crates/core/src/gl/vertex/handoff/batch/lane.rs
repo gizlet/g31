@@ -258,25 +258,17 @@ impl Lane {
         // A single Outputs cannot describe all writers in a longer lane.
         // Force queue.prefix() to wait before allowing a later dependency.
         let outputs = self.rest.is_empty().then_some(self.first.target.outputs);
-        let first_depth = self
-            .first
-            .depth
-            .as_ref()
-            .map(|p| (p.initialized.clone(), self.first.depth_publish()));
-        let mut rest_depths: Vec<(Arc<DepthState>, DepthPublish)> = Vec::new();
-        for b in &self.rest {
-            if let Some(z) = &b.depth {
-                let state = b.depth_publish();
-                if let Some(slot) = rest_depths
-                    .iter_mut()
-                    .find(|(existing, _)| Arc::ptr_eq(existing, &z.initialized))
-                {
-                    slot.1 = state;
-                } else {
-                    rest_depths.push((z.initialized.clone(), state));
-                }
-            }
-        }
+        let depths: Vec<(Arc<DepthState>, DepthPublish, bool)> = self
+            .batches()
+            .filter_map(|b| {
+                let z = b.depth.as_ref()?;
+                Some((
+                    z.initialized.clone(),
+                    b.depth_publish(),
+                    b.dirties_stencil(),
+                ))
+            })
+            .collect();
         let write = self.write;
         drop(self.depth);
         let (token, done) = gpu_draw::Running::pair();
@@ -295,12 +287,6 @@ impl Lane {
                 ),
                 move |ok| {
                     if ok {
-                        if let Some((z, state)) = first_depth {
-                            z.publish(state);
-                        }
-                        for (z, state) in rest_depths {
-                            z.publish(state);
-                        }
                         for lease in write {
                             lease.complete();
                         }
@@ -311,6 +297,9 @@ impl Lane {
                 },
             )
             .map_err(|_| LOST)?;
+        for (z, state, stencil) in depths {
+            z.publish(state, stencil);
+        }
         Ok(Pass {
             token,
             outputs,

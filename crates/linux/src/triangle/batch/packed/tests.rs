@@ -1253,13 +1253,9 @@ fn primitive_budget_counts_point_line_and_triangle_vertices_by_width() {
             assert_eq!(b.primitive_count().unwrap(), n);
             assert_eq!(b.heap_load(false), (false, n));
             let load = [(true, 1025 - n), b.heap_load(false)];
-            assert_eq!(heap_bytes(load.into_iter()).unwrap(), 2 * HEAP_BYTES);
-            assert!(
-                heap_bytes(
-                    [(true, MAX_MESH_PASS_TRIANGLES + 1 - n), b.heap_load(false)].into_iter()
-                )
-                .is_err()
-            );
+            let heap = |load: [_; 2]| heap_bytes([64, 64], load.into_iter());
+            assert_eq!(heap(load).unwrap(), 2 * HEAP_BYTES);
+            assert!(heap([(true, MAX_MESH_PASS_TRIANGLES + 1 - n), b.heap_load(false)]).is_err());
         }
         assert_eq!(
             block(1025 * usize::from(width), width).heap_load(false),
@@ -1320,6 +1316,17 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
     let box_prog = link(&box_vs, &box_fs).unwrap();
     assert!(box_prog.hw_instance_id());
     assert!(!box_prog.fragment_reads_instance_id());
+    // The first instance of a draw comes on top of the hardware's number.
+    let later = RasterState {
+        instance_id: 5,
+        ..Default::default()
+    };
+    assert!(is_fixed_mesh(&later, &box_prog) && !is_fixed(&later));
+    let other = RasterState {
+        primitive_id: 5,
+        ..Default::default()
+    };
+    assert!(!is_fixed_mesh(&other, &box_prog));
     assert!(compatible(&terrain_prog));
     assert!(compatible(&box_prog));
 
@@ -1345,6 +1352,7 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
     let legacy_prog = link(&legacy_vs, &legacy_fs).unwrap();
     assert!(legacy_prog.hw_instance_id());
     assert!(!legacy_prog.fragment_reads_instance_id());
+    assert!(!is_fixed_mesh(&later, &legacy_prog));
     assert!(compatible(&legacy_prog));
 
     // Build 20,000-triangle terrain GeneralMesh + 24-instance * 12-tri BOX_VS GeneralMesh.

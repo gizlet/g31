@@ -635,6 +635,59 @@ fn sibling_pools_share_warm_heaps() {
 }
 
 #[test]
+fn a_pass_takes_the_smallest_idle_heap_with_enough_room() {
+    use crate::triangle::{INPUT, gradient};
+    let d = fixture().with_batch_pool(&BatchPool::new().with_fast_cache());
+    let program = gradient().unwrap();
+    let mut triangle = INPUT;
+    triangle.size = [1024, 768];
+    triangle.stride = 4096;
+    let draw = BatchDraw {
+        program: &program,
+        uniforms: &[1.; 6],
+        triangle,
+    };
+    let mut id = 500;
+    // The size in steps of 2 MiB of the heap for `n` triangles, and whether
+    // it is a new one.
+    let mut take = |n: usize| {
+        let draws = vec![draw; n];
+        let plan = Plan::new(&draws).unwrap();
+        let mut new = false;
+        let job = acquire(&d, &plan, NORMAL.geometry, false, &[], |bytes, kind| {
+            id += 1;
+            new |= kind == MemoryKind::TilerHeap;
+            Ok(Buffer::batch_fixture(&d, id, kind, bytes))
+        })
+        .unwrap();
+        let steps = job.heap.size() / u64::from(HEAP_BYTES);
+        (job, steps, new)
+    };
+    let jobs = [1000, 4, 200, 400].map(&mut take);
+    assert_eq!(
+        jobs.each_ref().map(|j| (j.1, j.2)),
+        [(8, true), (1, true), (2, true), (4, true)]
+    );
+    let give = |job: Scratch<'_>| {
+        let (fence, done) = batch_retirement(&d, &pins(&job), vec![]);
+        store(job, &fence);
+        done(Status::Success);
+    };
+    for (job, ..) in jobs {
+        give(job);
+    }
+    let jobs = [4, 4, 400, 4].map(&mut take);
+    assert_eq!(
+        jobs.each_ref().map(|j| (j.1, j.2)),
+        [(1, false), (2, false), (4, false), (8, false)]
+    );
+    // The other heaps are all in use.
+    let (job, steps, new) = take(200);
+    assert_eq!((steps, new), (2, true));
+    drop((job, jobs));
+}
+
+#[test]
 fn shared_heaps_waits_for_oldest_fence_after_swap_remove() {
     let d = fixture();
     let shared = Mutex::new(SharedHeaps::default());
@@ -768,4 +821,178 @@ fn fork_sibling_isolates_fast_cache_while_fork_sibling_shared_shares_it() {
         base.shared_heaps.as_ref().unwrap(),
         shared.shared_heaps.as_ref().unwrap()
     ));
+}
+
+const ADDRESSES: Addresses = Addresses {
+    geometry: 0x0200_0000,
+    fragment: 0x0300_0000,
+    code: 0x0400_0000,
+    heap: 0x0500_0000,
+    target: 0x0a00_0000,
+};
+
+#[test]
+fn a_pooled_frame_writes_the_format_of_its_target() {
+    use crate::TargetFormat as F;
+    let d = fixture();
+    let color = Buffer::batch_fixture(&d, 10, MemoryKind::Data, 32 * 32 * 8);
+    let depth = Buffer::batch_fixture(&d, 11, MemoryKind::Data, 32 * 32 * 4);
+    let zs = DepthStencil {
+        format: crate::DepthFormat::D24S8,
+        buffer: &depth,
+        offset: 0,
+        stride: 128,
+        clear_depth: 1.,
+        clear_stencil: 0,
+    };
+    // Internal format, writeback format and sRGB bit.
+    for (format, internal, memory, srgb) in [
+        (F::Rgba8, 1, 19, 0),
+        (F::R8, 1, 16, 0),
+        (F::Rg8, 1, 17, 0),
+        (F::Rgb565, 5, 21, 0),
+        (F::Srgb8Alpha8, 1, 19, 1 << 14),
+        (F::Rg16Float, 34, 3, 0),
+        (F::Rgba16Float, 35, 5, 0),
+    ] {
+        color.set_target_format(format);
+        let dst = crate::ColorAttachment {
+            buffer: &color,
+            size: [32; 2],
+            stride: (32 * format.bytes_per_pixel()).next_multiple_of(64),
+            bgra: false,
+        };
+        for (depth, at) in [(None, 192), (Some(zs), 256)] {
+            let mut frame = [0; CLEAR_BYTES + 64];
+            let bytes = CLEAR_BYTES + at - 192;
+            encode_frame(
+                dst,
+                depth,
+                [10, 20, 30, 255],
+                ADDRESSES,
+                &mut frame[..bytes],
+            )
+            .unwrap();
+            let word = |at: usize| u32::from_le_bytes(frame[at..at + 4].try_into().unwrap());
+            let writeback = 1 << 15 | srgb | 2 << 8 | memory << 3 | 1;
+            assert_eq!(word(at), internal << 26, "{format:?}");
+            assert_eq!(word(at + 4) & 0xffff, writeback, "{format:?}");
+        }
+    }
+}
+
+#[test]
+fn a_pooled_record_is_the_same_for_every_row_pitch() {
+    use crate::triangle::{INPUT, gradient};
+    let p = gradient().unwrap();
+    let push = |stage| p.push(stage, [32; 2], &[1.; 6]).unwrap();
+    let (vs, fs) = (push(ShaderStage::Vertex), push(ShaderStage::Fragment));
+    let stages = || triangle::Stages {
+        code: p.code(),
+        fragment_entry: p.fragment_entry(),
+        vertex_push: &vs,
+        fragment_push: &fs,
+        varying: true,
+    };
+    let draw = |stride| Triangle {
+        size: [32; 2],
+        stride,
+        ..INPUT
+    };
+    let mode = SampleMode::Single;
+    let complete = draw(128)
+        .encode_linked_with_heap(
+            ADDRESSES,
+            0x809,
+            stages(),
+            StoreOrder::Rgba,
+            mode,
+            HEAP_BYTES,
+        )
+        .unwrap();
+    // One, four and eight bytes per pixel.
+    for stride in [64, 128, 256] {
+        let record = encode_record(&draw(stride), ADDRESSES, 0x809, stages(), HEAP_BYTES).unwrap();
+        assert!(record == complete.geometry, "stride {stride}");
+    }
+}
+
+#[test]
+fn a_recorded_draw_is_replayed_only_in_the_format_it_was_recorded_for() {
+    use crate::TargetFormat as F;
+    let d = fixture();
+    let mesh: Arc<[u8]> = vec![0; 64].into();
+    let key = BakedKey {
+        program_id: 1,
+        mesh_ptr: mesh.as_ptr() as usize,
+        mesh_len: mesh.len(),
+        size: [32; 2],
+        stride: 128,
+        target_format: F::Rgba8,
+        has_depth: false,
+        fpk: false,
+        idvs: false,
+        state: RasterState::default(),
+    };
+    let bo = |handle, kind, bytes| Buffer::batch_fixture(&d, handle, kind, bytes);
+    let cache = Mutex::new(FastCache::default());
+    FastCache::insert_baked(
+        &cache,
+        BakedIndexed {
+            key,
+            mesh_keep: Arc::downgrade(&mesh),
+            geometry: bo(20, MemoryKind::Data, GEOMETRY_BYTES as u32),
+            fragment: bo(21, MemoryKind::Data, CLEAR_BYTES as u32),
+            code: bo(22, MemoryKind::Code, 4096),
+            heap: bo(23, MemoryKind::TilerHeap, HEAP_BYTES),
+            finish: test_fence(&d, Status::Success),
+            clean_hdr0: [0; 32],
+            clean_hdr1: [0; 32],
+            clean_ctx: [0; 256],
+            vs_push_words: 0,
+            fs_push_words: 0,
+            fragment_bytes: CLEAR_BYTES,
+            geometry_min: GEOMETRY_BYTES as u32,
+            vt_handles: [0; 3],
+            vt_len: 0,
+        },
+    );
+    // Both have the size and row pitch of the recorded target.
+    for target_format in [F::Srgb8Alpha8, F::Rg16Float] {
+        let other = BakedKey {
+            target_format,
+            ..key
+        };
+        assert!(FastCache::take_baked(&cache, &d, &other).is_none());
+    }
+    assert!(FastCache::take_baked(&cache, &d, &key).is_some());
+}
+
+#[test]
+fn a_pooled_pass_without_checksums_drops_the_old_ones() {
+    let d = fixture();
+    let [color, depth] =
+        [10, 11].map(|i| Buffer::batch_fixture(&d, i, MemoryKind::Data, 32 * 32 * 4));
+    let dst = crate::ColorAttachment {
+        buffer: &color,
+        size: [32; 2],
+        stride: 128,
+        bgra: false,
+    };
+    let zs = DepthStencil {
+        format: crate::DepthFormat::D24S8,
+        buffer: &depth,
+        offset: 0,
+        stride: 128,
+        clear_depth: 1.,
+        clear_stencil: 0,
+    };
+    for image in [&color, &depth] {
+        image.mark_crc_submitted(&test_fence(&d, Status::Success));
+        assert!(image.has_valid_crc());
+    }
+    let mut frame = [0; CLEAR_BYTES + 64];
+    let bound = bind_checksums(&d, dst, 0, [0; 4], Some(zs), &mut frame).unwrap();
+    assert!(bound.is_none());
+    assert!(!color.has_valid_crc() && !depth.has_valid_crc());
 }

@@ -2,7 +2,10 @@
 use g31_bifrost::{
     isa,
     occlusion::Counter,
-    raster::{BlendMode, Compare, DepthTest, ForwardPixels, Primitive, RasterState, StencilOp},
+    raster::{
+        BlendMode, Compare, DepthTest, ForwardPixels, Primitive, RasterState, StencilOp,
+        StencilTest,
+    },
     triangle::{Addresses, GEOMETRY_BYTES, SampleMode, Stages, StoreOrder, Triangle},
 };
 
@@ -102,11 +105,15 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
         assert_eq!(ForwardPixels::for_state(&s, false), Disabled);
         assert_eq!(ForwardPixels::for_state(&s, true), Disabled);
     };
-    for mask in 0..15 {
-        classify(RasterState {
-            color_mask: mask,
-            ..base
-        })
+    classify(RasterState {
+        color_mask: 0,
+        ..base
+    });
+    for color_mask in 1..15 {
+        // The channels that stay belong to an earlier draw.
+        let s = RasterState { color_mask, ..base };
+        assert_eq!(ForwardPixels::for_state(&s, false), BeKilled);
+        assert_eq!(ForwardPixels::for_state(&s, true), Disabled);
     }
     for blend in [
         BlendMode::SrcAlpha,
@@ -217,4 +224,132 @@ fn only_unconditional_full_channel_replacements_receive_permissions() {
         ..state
     };
     assert_eq!(ForwardPixels::for_state(&masked, true), Disabled);
+}
+
+#[test]
+fn a_shader_that_discards_is_tested_early_only_if_it_stores_nothing() {
+    use ForwardPixels::{Discard, Replace};
+    let base = RasterState::default();
+    let depth = |write| RasterState {
+        depth: Some(DepthTest {
+            compare: Compare::Less,
+            write,
+        }),
+        ..base
+    };
+    let stencil = RasterState {
+        stencil: RasterState::depth_restore().stencil,
+        ..base
+    };
+    let blended = RasterState {
+        blend: BlendMode::SrcAlpha,
+        ..depth(true)
+    };
+    // It can be killed (bit 20) in every case, and never kills (bit 19).
+    for (state, bits) in [
+        (base, 2 << 21 | 2 << 23),
+        (depth(false), 0),
+        (depth(true), 3 << 21 | 3 << 23),
+        (blended, 3 << 21 | 3 << 23),
+        (stencil, 3 << 21 | 3 << 23),
+    ] {
+        assert_eq!(ForwardPixels::for_discard(&state), Discard);
+        let mut data = record(&state, SampleMode::Single, true);
+        let late = data;
+        Discard.apply(&state, &mut data).unwrap();
+        let word = |b: &[u8]| u32::from_le_bytes(b[528..532].try_into().unwrap());
+        assert_eq!(word(&late), 0x1e1_2200);
+        assert_eq!(word(&data), 0x11_2200 | bits);
+        assert_eq!(data[532..], late[532..]);
+        let valid = |policy: ForwardPixels, b, discard| {
+            policy
+                .validate(&state, b, SampleMode::Single, discard, false)
+                .is_ok()
+        };
+        assert!(valid(Discard, &data, true));
+        assert!(!valid(Discard, &data, false));
+        assert!(!valid(Discard, &late, true));
+        assert!(!valid(Replace, &data, true));
+        // Only for a record that was made for such a shader.
+        let mut solid = record(&state, SampleMode::Single, false);
+        assert!(Discard.apply(&state, &mut solid).is_err());
+    }
+    let covered = RasterState {
+        alpha_to_coverage: true,
+        ..base
+    };
+    assert_eq!(
+        ForwardPixels::for_discard(&covered),
+        ForwardPixels::Disabled
+    );
+}
+
+#[test]
+fn each_face_keeps_its_own_stencil_state() {
+    use ForwardPixels::{BeKilled, Clear, Disabled};
+    let front = StencilTest {
+        compare: Compare::Always,
+        reference: 1,
+        compare_mask: 255,
+        write_mask: 0x0f,
+        fail: StencilOp::Keep,
+        depth_fail: StencilOp::Keep,
+        pass: StencilOp::IncrementWrap,
+    };
+    let back = StencilTest {
+        compare: Compare::Less,
+        reference: 2,
+        write_mask: 0xf0,
+        pass: StencilOp::DecrementWrap,
+        ..front
+    };
+    let shared = RasterState {
+        stencil: Some(front),
+        ..Default::default()
+    };
+    let split = RasterState {
+        stencil_back: Some(back),
+        ..shared
+    };
+    assert_eq!(ForwardPixels::for_state(&split, false), BeKilled);
+    let mut data = record(&split, SampleMode::Single, false);
+    BeKilled.apply(&split, &mut data).unwrap();
+    BeKilled
+        .validate(&split, &data, SampleMode::Single, false, false)
+        .unwrap();
+    assert_eq!(
+        u32::from_le_bytes(data[548..552].try_into().unwrap()),
+        0x1f00f
+    );
+    assert_ne!(data[552..556], data[556..560]);
+
+    // Descriptors of one state never pass for the other.
+    let mut mirrored = record(&shared, SampleMode::Single, false);
+    assert!(BeKilled.apply(&split, &mut mirrored).is_err());
+    assert!(BeKilled.apply(&shared, &mut mirrored).is_ok());
+
+    // A clear replaces both faces with one value, or it may not kill.
+    let clear = StencilTest {
+        write_mask: 255,
+        pass: StencilOp::Replace,
+        ..front
+    };
+    for (stencil_back, expected) in [
+        (None, Clear),
+        (Some(clear), Clear),
+        (
+            Some(StencilTest {
+                reference: 2,
+                ..clear
+            }),
+            Disabled,
+        ),
+    ] {
+        let state = RasterState {
+            stencil: Some(clear),
+            stencil_back,
+            ..Default::default()
+        };
+        assert_eq!(ForwardPixels::for_state(&state, true), expected);
+    }
 }

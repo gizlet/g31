@@ -188,6 +188,11 @@ impl ColorAttachment<'_> {
     pub fn load_view(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
         self.load_view_target_format(device, offset, self.buffer.target_format())
     }
+    /// As `load_view` for a four-byte plane, but every byte is read as it is
+    /// stored: an sRGB plane is not decoded.
+    fn stored_view(&self, device: &Device, offset: u32) -> io::Result<SampledImage> {
+        self.load_view_target_format(device, offset, crate::TargetFormat::Rgba8)
+    }
     pub(super) fn load_view_target_format(
         &self,
         device: &Device,
@@ -565,6 +570,7 @@ impl Device {
         src: ColorAttachment<'_>,
         offset: u32,
     ) -> io::Result<(Buffer, u32)> {
+        let view = src.stored_view(self, offset)?;
         let (buffer, stride) = self.allocate_color(src.size)?;
         let dst = ColorAttachment {
             buffer: &buffer,
@@ -572,7 +578,15 @@ impl Device {
             stride,
             bgra: src.bgra,
         };
-        let fence = self.render_pass(dst, ColorLoad::FromAt(src, offset), &[], None, &[])?;
+        let copy = quad(
+            dst,
+            [0; 4],
+            copy_shader()?,
+            &[],
+            Some(&view),
+            RasterState::default(),
+        );
+        let fence = self.draw_raster_batch(&copy, &buffer, src.bgra, None, &[])?;
         fence.wait(std::time::Duration::from_secs(5))?;
         Ok((buffer, stride))
     }
@@ -595,6 +609,7 @@ impl Device {
         {
             return Err(invalid("invalid linearize_rect sub-rectangle"));
         }
+        let view = src.stored_view(self, offset)?;
         let dst_size = [rw, rh];
         let (bytes, stride) = color_layout(dst_size)?;
         let scratch_kind = if self.info().drm_version[1] >= 6 {
@@ -612,7 +627,6 @@ impl Device {
             Some(bo) if bo.size() >= u64::from(bytes) => bo,
             _ => self.allocate(bytes, scratch_kind)?,
         };
-        let view = src.load_view(self, offset)?;
         let program = copy_uv_shader()?;
         let w = src.size[0] as f32;
         let h = src.size[1] as f32;
@@ -669,12 +683,14 @@ impl Device {
     }
 
     /// Copy a currently readable, single-sample texture to a new private
-    /// color plane before a partial upload. This is an external sample:
-    /// a timeout must not let another context overwrite the source.
+    /// color plane before a partial upload. The source is sampled as `format`
+    /// and the target stores the result in its own format. This is an external
+    /// sample: a timeout must not let another context overwrite the source.
     pub fn snapshot_color(
         &self,
         src: ColorAttachment<'_>,
         offset: u32,
+        format: [u8; 4],
         dst: ColorAttachment<'_>,
     ) -> io::Result<Fence> {
         src.validate(self, offset)?;
@@ -687,7 +703,7 @@ impl Device {
         }
         // Bridge descriptor construction to the batch's own read lease.
         let _read = src.buffer.image_read()?;
-        let view = src.sample_at(self, offset, Sampler::NEAREST)?;
+        let view = src.sample_at_format(self, offset, format, Sampler::NEAREST)?;
         let copy = quad(
             dst,
             [0; 4],
@@ -1008,9 +1024,8 @@ impl Device {
                 }
             }
         };
-        let mut forward = super::batch::forward::Policy::new(
-            self.1.forward_pixels && matches!(load, ColorLoad::Clear(_)) && external.is_none(),
-        );
+        let mut forward =
+            super::batch::forward::Policy::new(self.1.forward_pixels && external.is_none());
         forward.bound_work = !matches!(work, Work::Ordinary);
         if let Work::Bands(budget) = work {
             forward.bands = Some(budget);

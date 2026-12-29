@@ -341,7 +341,7 @@ pub(in crate::gl) fn dispatch_atomic(
     let result = issue(c, slot, Operand::Counter(program), local, request).map(|_| ());
     if result == Err(CONTEXT_LOST) {
         c.inputs.storage.failed.store(true, Ordering::Release);
-        c.inputs.submission_failed = true;
+        super::super::lose(c);
     }
     result
 }

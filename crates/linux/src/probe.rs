@@ -73,6 +73,9 @@ impl Device {
         stage: Stage,
         inputs: &[&Fence],
     ) -> io::Result<Fence> {
+        // This job takes no write lease. The caller may hold one that the next
+        // pass with tile checksums uses too.
+        dst.invalidate_crc();
         let (space, chain) = address_graph(job.mapping(), dst.mapping(), encoded, stage)?;
         let checked = space.check(&chain).map_err(io::Error::other)?;
         job.write(0, encoded)?;

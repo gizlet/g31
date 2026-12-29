@@ -3,6 +3,7 @@
 mod address;
 mod blit;
 mod compute;
+mod countdown;
 mod feedback;
 mod gather;
 mod image;
@@ -11,6 +12,7 @@ mod memory;
 mod mip;
 mod probe;
 mod records;
+mod report;
 mod submit;
 mod tiled;
 mod timing;
@@ -20,6 +22,7 @@ mod uapi;
 mod visibility;
 pub use address::MAX_ADDRESS_BUFFERS;
 pub use blit::{BatchCopy, BufferTransfer};
+pub use countdown::Countdown;
 pub use feedback::{MAX_FEEDBACK_VERTICES, Vertex};
 pub use g31_bifrost::Dispatch1D;
 pub use g31_bifrost::Samples;
@@ -51,6 +54,7 @@ pub use memory::{
 };
 pub use mip::MipStep;
 pub use records::robust::RobustProgram;
+pub use report::{out_of_memory, report};
 pub use submit::{
     Fence, RetireWaitGuard, Stage, Status, StreamPermit, SubmittedHook, set_submitted_hook,
 };
@@ -132,6 +136,7 @@ struct View {
     encoder: Option<BatchEncoder>,
     pool: Option<BatchPool>,
     forward_pixels: bool,
+    leased_samples: bool,
     clip_budget: bool,
     corner_budget: bool,
     trace: Option<Arc<trace::Scope>>,

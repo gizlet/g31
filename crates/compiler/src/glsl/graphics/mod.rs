@@ -25,10 +25,11 @@ pub use emit::{
     link_with_broadcast, link_with_clip_distances, link_with_feedback, link_with_indexed_targets,
     link_with_targets,
 };
-pub use general::compile_general_shader;
+pub use general::{NO_ATTRIBUTE, VERTEX_ID, compile_general_shader};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{
-    SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, link_spirv_general,
+    SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,
+    link_spirv_general,
 };
 use targets::{Builtin, Outputs};
 
@@ -461,7 +462,11 @@ struct Reader<'a> {
     general_locals: Vec<bool>,
     cf: general::CtrlFlow,
     path_conds: Vec<(usize, bool)>,
-    loop_tmp_bounds: Vec<(u8, i64, i64)>,
+    /// Ranges of the counters of loops that are being parsed, by node.
+    loop_tmp_bounds: Vec<(usize, i64, i64)>,
+    /// How many real loops the parser is in.
+    real_loops: usize,
+    tried_loops: Vec<general::Tried>,
     globals_len: usize,
     ext_blend_func_extended: bool,
 }
@@ -1815,6 +1820,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         cf: general::CtrlFlow::default(),
         path_conds: Vec::new(),
         loop_tmp_bounds: Vec::new(),
+        real_loops: 0,
+        tried_loops: Vec::new(),
         globals_len: 0,
         ext_blend_func_extended,
     }

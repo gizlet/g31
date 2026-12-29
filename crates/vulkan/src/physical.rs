@@ -378,7 +378,7 @@ unsafe extern "system" fn properties(
         l.max_framebuffer_layers = 1;
         l.max_viewports = 1;
         l.max_viewport_dimensions = [l.max_image_dimension2_d; 2];
-        l.viewport_bounds_range = [0., l.max_image_dimension2_d as f32];
+        raster_limits(l);
         l.framebuffer_color_sample_counts =
             vk::SampleCountFlags::TYPE_1 | vk::SampleCountFlags::TYPE_4;
         l.standard_sample_locations = vk::TRUE;
@@ -417,12 +417,36 @@ unsafe extern "system" fn properties(
             };
             l.framebuffer_depth_sample_counts = zs_samples;
             l.framebuffer_stencil_sample_counts = zs_samples;
+            l.max_fragment_combined_output_resources = l.max_fragment_output_attachments
+                + l.max_per_stage_descriptor_storage_buffers
+                + l.max_per_stage_descriptor_storage_images;
         }
     }
     l.max_push_constants_size = 248;
     l.min_storage_buffer_offset_alignment = 4;
     l.min_memory_map_alignment = 4096;
     l.non_coherent_atom_size = 1;
+}
+
+/// Limits that follow from the hardware. Applications align to some of them
+/// and divide by others, so none may stay zero.
+fn raster_limits(l: &mut vk::PhysicalDeviceLimits) {
+    // The GPU rounds positions to 1/256 pixel, and has as many steps between
+    // two texels and two mip levels.
+    l.sub_pixel_precision_bits = 8;
+    l.sub_texel_precision_bits = 8;
+    l.mipmap_precision_bits = 8;
+    // A viewport may start outside of the framebuffer.
+    let size = l.max_image_dimension2_d as f32;
+    l.viewport_bounds_range = [-2. * size, 2. * size - 1.];
+    // Without the features largePoints and wideLines.
+    l.point_size_range = [1.; 2];
+    l.line_width_range = [1.; 2];
+    l.discrete_queue_priorities = 2;
+    // A cache line.
+    l.min_texel_buffer_offset_alignment = 64;
+    l.optimal_buffer_copy_offset_alignment = 64;
+    l.optimal_buffer_copy_row_pitch_alignment = 64;
 }
 
 unsafe extern "system" fn format_properties(
@@ -638,6 +662,32 @@ mod tests {
         assert_eq!(f.multi_draw_indirect, 0);
         assert_eq!(f.draw_indirect_first_instance, 0);
         assert_eq!(out.api_version, 0);
+    }
+
+    #[test]
+    fn alignments_and_ranges_meet_the_required_limits() {
+        let mut l = vk::PhysicalDeviceLimits {
+            max_image_dimension2_d: 4096,
+            ..Default::default()
+        };
+        raster_limits(&mut l);
+        for bits in [
+            l.sub_pixel_precision_bits,
+            l.sub_texel_precision_bits,
+            l.mipmap_precision_bits,
+        ] {
+            assert!(bits >= 4);
+        }
+        assert!(l.viewport_bounds_range[0] <= -8192. && l.viewport_bounds_range[1] >= 8191.);
+        assert_eq!((l.point_size_range, l.line_width_range), ([1.; 2], [1.; 2]));
+        assert!(l.discrete_queue_priorities >= 2);
+        for alignment in [
+            l.min_texel_buffer_offset_alignment,
+            l.optimal_buffer_copy_offset_alignment,
+            l.optimal_buffer_copy_row_pitch_alignment,
+        ] {
+            assert!(alignment.is_power_of_two() && alignment <= 256);
+        }
     }
 
     #[test]

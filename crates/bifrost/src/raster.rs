@@ -25,6 +25,7 @@ pub(crate) const FIXED_FRAGMENT: u32 = (2 << 8) | (2 << 12);
 const QUAD_HELPERS: u32 = 1 << 11;
 const COVERAGE: u32 = 1 << 16;
 const FORCE_LATE: u32 = (3 << 21) | (3 << 23);
+const WEAK_EARLY: u32 = (2 << 21) | (2 << 23);
 const DEPTH_WRITE_FRAGMENT: u32 = (3 << 8) | (2 << 12) | FORCE_LATE;
 const RESTORE_FRAGMENT: u32 = (3 << 8) | (2 << 12) | FORCE_LATE | (1 << 28);
 
@@ -626,7 +627,7 @@ impl TargetFormat {
             Self::Srgb8Alpha8 => ((237 << 12) | (1 << 20), 1 << 10),
             // Bifrost v7 (`pan_format.c` `MALI_BLEND_PU_R5G6B5A0`): undithered
             // `R5G6B5_PU` (227) with `RGB1` swizzle (16) into `R5G6B5A0` TIB.
-            Self::Rgb565 => ((227 << 12) | 16, 0),
+            Self::Rgb565 => ((227 << 12) | RGB1, 0),
             Self::Rg16Float => (207 << 12, 0),
             Self::Rgba16Float => (223 << 12, 0),
         }
@@ -649,6 +650,8 @@ impl Default for ColorState {
 }
 
 const BLENDS: usize = FS + 64;
+/// `RGB Component Order` of a format without alpha.
+const RGB1: u32 = 16;
 const OFF: [u32; 4] = [0, 0, 3, 0];
 const _: () =
     assert!(BLENDS + 16 * MAX_COLORS == 704 && MRT_TLS.is_multiple_of(64) && MRT_TLS + 32 <= 960);
@@ -663,6 +666,14 @@ impl ColorState {
     }
     pub fn descriptor(self, target: u8, alpha_to_one: bool) -> Result<[u32; 4], Error> {
         self.linked(target, alpha_to_one, 0, None)
+    }
+    /// The descriptor of an ordinary opaque draw to target 0, for a shader that
+    /// returns its color in half floats.
+    pub(crate) fn preload(fmt: TargetFormat) -> Result<[u32; 4], Error> {
+        const REGISTER_F32: u32 = 1 << 24;
+        let mut words = Self::default().linked_target_format(0, false, 0, None, fmt)?;
+        words[3] &= !REGISTER_F32;
+        Ok(words)
     }
     fn linked(
         self,
@@ -725,7 +736,12 @@ impl ColorState {
         // The tile color is always logical RGBA. Plane order is applied
         // only by the corresponding JS0 writeback descriptor.
         let load = self.blend != BlendMode::Replace || self.mask != 15;
-        let (mem_fmt, srgb_bit) = fmt.blend_mem_format_and_srgb();
+        let (mut mem_fmt, srgb_bit) = fmt.blend_mem_format_and_srgb();
+        if load && mem_fmt & 0xff == RGB1 {
+            // Only an opaque draw may name this component order. The blend
+            // unit drops the draw otherwise. Mesa uses RGBA here as well.
+            mem_fmt &= !0xff;
+        }
         let const_bits = match self.blend {
             BlendMode::FixedConst(_, _, c) => u32::from(c) << 16,
             _ => 0,
@@ -1246,13 +1262,21 @@ impl RasterState {
         if self.uv.iter().flatten().flatten().any(|x| !x.is_finite())
             || self.position_z.iter().flatten().any(|x| !x.is_finite())
             || self.position_w.iter().flatten().any(|x| !x.is_finite())
-            || self.position_w.is_some() && self.position_z.is_none()
             || self
                 .colors
                 .iter()
                 .flatten()
                 .flatten()
                 .any(|x| !x.is_finite())
+        {
+            return Err(Error::InvalidTarget);
+        }
+        self.validate_vertex_lanes()
+    }
+
+    /// The part of `validate_vertex_inputs` that does not look at the values.
+    pub fn validate_vertex_lanes(&self) -> Result<(), Error> {
+        if self.position_w.is_some() && self.position_z.is_none()
             || self.colors.is_some() && (self.position_z.is_none() || self.uv.is_none())
         {
             return Err(Error::InvalidTarget);
@@ -1330,14 +1354,6 @@ impl RasterState {
         has_zs: bool,
     ) -> Result<(), Error> {
         self.apply_linked(b, size, has_zs, &[None; 8])
-    }
-    fn single(
-        self,
-        b: &[u8; GEOMETRY_BYTES],
-        four: bool,
-        links: &Links,
-    ) -> Result<[u32; 4], Error> {
-        self.single_target_format(b, four, links, TargetFormat::Rgba8)
     }
     fn single_target_format(
         self,
@@ -1423,6 +1439,7 @@ impl RasterState {
     /// Repoint a cloned single-target draw record to its own FS RSD at
     /// `dst_gpu + FS` and update only the fragment depth/stencil/blend/FPK words
     /// when cloning across depth, stencil, blend, color_mask, or FPK state changes.
+    /// `fmt` is the format of the target this pass renders to.
     #[allow(clippy::too_many_arguments)]
     pub fn reapply_cloned_fs(
         self,
@@ -1432,9 +1449,10 @@ impl RasterState {
         fpk: ForwardPixels,
         helpers: bool,
         cfg: FragmentConfig,
+        fmt: TargetFormat,
     ) -> Result<(), Error> {
         double(b, 376, dst_gpu + FS as u64);
-        let desc = self.single(b, false, &[None; 8])?;
+        let desc = self.single_target_format(b, false, &[None; 8], fmt)?;
         for (i, v) in desc.into_iter().enumerate() {
             word(b, BLENDS + 4 * i, v);
         }
@@ -1464,7 +1482,7 @@ impl RasterState {
             FIXED_FRAGMENT
         };
         word(b, FS + 16, base_props);
-        fpk.apply_shader(&self, b, helpers)?;
+        fpk.apply_shader_target_format(&self, b, helpers, fmt)?;
         if fpk != ForwardPixels::Disabled {
             let p = u32::from_le_bytes(b[FS + 16..FS + 20].try_into().unwrap());
             let patched = match fpk {
@@ -1732,8 +1750,20 @@ mod trusted_tests {
                 ..Default::default()
             },
         ];
-        for src in states {
-            for dst in states {
+        let formats = [
+            TargetFormat::Rgba8,
+            TargetFormat::R8,
+            TargetFormat::Rg8,
+            TargetFormat::Srgb8Alpha8,
+            TargetFormat::Rg16Float,
+            TargetFormat::Rgba16Float,
+            TargetFormat::Rgb565,
+        ];
+        for fmt in formats {
+            for (src, dst) in states
+                .iter()
+                .flat_map(|a| states.iter().map(move |b| (*a, *b)))
+            {
                 let mut ref_buf = [0u8; GEOMETRY_BYTES];
                 let mut cloned = [0u8; GEOMETRY_BYTES];
                 for buf in [&mut ref_buf, &mut cloned] {
@@ -1755,14 +1785,30 @@ mod trusted_tests {
                     .unwrap();
                 }
                 let src_fpk = ForwardPixels::for_state(&src, false);
-                src.apply_linked_trusted(&mut cloned, [128, 96], true, &[None; 8])
+                src.apply_linked_trusted_target_format(
+                    &mut cloned,
+                    [128, 96],
+                    true,
+                    &[None; 8],
+                    fmt,
+                )
+                .unwrap();
+                src_fpk
+                    .apply_shader_target_format(&src, &mut cloned, false, fmt)
                     .unwrap();
-                src_fpk.apply_shader(&src, &mut cloned, false).unwrap();
 
                 let dst_fpk = ForwardPixels::for_state(&dst, false);
-                dst.apply_linked_trusted(&mut ref_buf, [128, 96], true, &[None; 8])
+                dst.apply_linked_trusted_target_format(
+                    &mut ref_buf,
+                    [128, 96],
+                    true,
+                    &[None; 8],
+                    fmt,
+                )
+                .unwrap();
+                dst_fpk
+                    .apply_shader_target_format(&dst, &mut ref_buf, false, fmt)
                     .unwrap();
-                dst_fpk.apply_shader(&dst, &mut ref_buf, false).unwrap();
                 if dst_fpk != ForwardPixels::Disabled {
                     let p = u32::from_le_bytes(ref_buf[FS + 16..FS + 20].try_into().unwrap());
                     let patched = match dst_fpk {
@@ -1789,11 +1835,31 @@ mod trusted_tests {
                     dst_fpk,
                     false,
                     FragmentConfig::default(),
+                    fmt,
                 )
                 .unwrap();
-                assert_eq!(cloned, ref_buf);
+                assert_eq!(cloned, ref_buf, "{fmt:?}");
                 dst.validate_samples(&cloned, SampleMode::Single).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn only_an_opaque_draw_names_the_order_without_alpha() {
+        let words = |blend, mask| {
+            ColorState { blend, mask }
+                .linked_target_format(0, false, 0, None, TargetFormat::Rgb565)
+                .unwrap()
+        };
+        let memory = 227 << 12 | 1 << 24;
+        assert_eq!(words(BlendMode::Replace, 15)[3], memory | RGB1);
+        for (blend, mask) in [
+            (BlendMode::SrcOver, 15),
+            (BlendMode::Additive, 15),
+            (BlendMode::SrcAlpha, 7),
+            (BlendMode::Replace, 7),
+        ] {
+            assert_eq!(words(blend, mask)[3], memory, "{blend:?} {mask}");
         }
     }
 

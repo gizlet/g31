@@ -14,9 +14,9 @@ use crate::glsl::graphics::{
     ATTRIBUTE_BASE, SamplerKind,
     general::{
         GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE,
-        GENERAL_LOOKUP_END, GENERAL_LOOP_OUT_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
-        GENERAL_VARYING_BASE, GENERAL_VERTEX_ID, GeneralUniform, MAX_GENERAL_FS_VARYINGS,
-        MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_LOOP_LANES,
+        GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
+        GENERAL_VARYING_BASE, GeneralUniform, MAX_GENERAL_FS_VARYINGS, MAX_GENERAL_LOOKUPS,
+        MAX_GENERAL_LOOPS,
     },
     lookups,
 };
@@ -189,6 +189,15 @@ struct GenEmitter<'a> {
     /// so narrow skinning shaders share `ClampIndex + Shl + ubuf_lo` across columns
     /// without needing to hold all 12–16 matrix lanes simultaneously.
     mat_base_cache: Vec<MatBaseEntry>,
+    /// Roots that the code after the current phase needs. A branch must not
+    /// drop their values, and must not sample a texture in one arm only if
+    /// they read it.
+    later: Vec<usize>,
+    /// Selections that enclosing branches replace. What they need in the
+    /// current arm is a target of its own.
+    replaced: Vec<bool>,
+    /// Whether a branch may skip one side of a selection.
+    branches: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -380,9 +389,10 @@ impl<'a> GenEmitter<'a> {
                 let (dst, src) = reg_moves.swap_remove(pos);
                 self.emit(Op::Move { dst, src })?;
             } else {
-                let mut busy = 0u64;
-                for &(d, s) in &reg_moves {
-                    busy |= (1u64 << d) | (1u64 << s);
+                // Some destinations have their final value already.
+                let mut busy = dst_regs.iter().fold(0u64, |mask, &r| mask | (1 << r));
+                for &(_, s) in &reg_moves {
+                    busy |= 1u64 << s;
                 }
                 let tmp = self.alloc_temp(busy, line)?;
                 let (_, src) = reg_moves[0];
@@ -419,6 +429,43 @@ impl<'a> GenEmitter<'a> {
         }
     }
 
+    /// Mark every node that has to be known for `roots`, but nothing behind
+    /// values in registers and those that `stop` names.
+    fn mark_needed(&self, marked: &mut [bool], roots: Vec<usize>, stop: &[bool]) {
+        let mut stack = roots;
+        while let Some(i) = stack.pop() {
+            if i >= marked.len() || std::mem::replace(&mut marked[i], true) {
+                continue;
+            }
+            if self.node_reg[i].is_some() || self.replaced[i] || stop[i] {
+                continue;
+            }
+            let node = self.shader.nodes[i];
+            stack.extend(node.sources());
+            if let Some(lookup) = self.shader.lookup_of(node)
+                && let Expr::Input(_, slot) = node
+                && !self.lookup_done[usize::from(slot - GENERAL_LOOKUP_BASE) / 4]
+            {
+                lookup.for_each_source(|s| stack.push(s));
+            }
+            if let Some(id) = self.shader.loop_of(node)
+                && !self.loop_done[id]
+            {
+                let l = &self.shader.general_loops[id];
+                stack.extend(l.reads(|j| self.live_nodes[l.phis[j]]));
+            }
+        }
+    }
+
+    /// Evaluate `targets` without losing what `then` needs.
+    fn eval_before(&mut self, targets: &[usize], then: &[usize]) -> Result<()> {
+        let known = self.later.len();
+        self.later.extend_from_slice(then);
+        let done = self.eval_phase(targets);
+        self.later.truncate(known);
+        done
+    }
+
     fn emit_loop(&mut self, lid: usize) -> Result<()> {
         self.flush_mat_base_cache();
         self.loop_done[lid] = true;
@@ -438,15 +485,7 @@ impl<'a> GenEmitter<'a> {
         let live_outs: Vec<usize> = live_idx.iter().map(|&j| lp.outs[j]).collect();
 
         // Mark every SSA node that transitively depends on `live_phis` (`in_loop`).
-        let mut in_loop = vec![false; n];
-        for &p in &live_phis {
-            in_loop[p] = true;
-        }
-        for i in 0..n {
-            if !in_loop[i] && self.shader.nodes[i].sources().any(|s| in_loop[s]) {
-                in_loop[i] = true;
-            }
-        }
+        let in_loop = self.shader.changes_with(&live_phis);
 
         // Collect all loop-body roots and hoist every loop-invariant operand before `L_head`.
         let mut body_roots = Vec::with_capacity(live_next.len() + 2);
@@ -461,11 +500,34 @@ impl<'a> GenEmitter<'a> {
                 body_need[r] = true;
             }
         }
-        for i in (0..n).rev() {
-            if body_need[i] && in_loop[i] {
-                for s in self.shader.nodes[i].sources() {
-                    body_need[s] = true;
+        let mut nested = Vec::new();
+        loop {
+            // Coordinates always precede the results of their lookup.
+            for i in (0..n).rev() {
+                if body_need[i] && in_loop[i] {
+                    for s in self.shader.nodes[i].sources() {
+                        body_need[s] = true;
+                    }
+                    if let Some(lookup) = self.shader.lookup_of(self.shader.nodes[i]) {
+                        lookup.for_each_source(|s| body_need[s] = true);
+                    }
                 }
+            }
+            // The body of a nested loop is a part of this one.
+            let known = nested.len();
+            for (id, l) in self.shader.general_loops.iter().enumerate() {
+                if id != lid
+                    && !nested.contains(&id)
+                    && l.outs.iter().any(|&o| in_loop[o] && body_need[o])
+                {
+                    nested.push(id);
+                    for node in l.reads(|j| self.live_nodes[l.phis[j]]) {
+                        body_need[node] = true;
+                    }
+                }
+            }
+            if nested.len() == known {
+                break;
             }
         }
         let mut pre_targets: Vec<usize> = live_init.clone();
@@ -484,6 +546,32 @@ impl<'a> GenEmitter<'a> {
                         inv_uses[s] += 1;
                     }
                 }
+            }
+        }
+        for &id in &nested {
+            let l = &self.shader.general_loops[id];
+            for node in l.reads(|j| self.live_nodes[l.phis[j]]) {
+                if !in_loop[node] {
+                    pre_targets.push(node);
+                    inv_uses[node] += 1;
+                }
+            }
+        }
+        // All results of a lookup share one use of each coordinate.
+        for (k, lookup) in self.shader.lookups.iter().enumerate() {
+            let slots = GENERAL_LOOKUP_BASE + 4 * k as u8;
+            let used = (0..n).any(|i| {
+                body_need[i]
+                    && in_loop[i]
+                    && matches!(self.shader.nodes[i], Expr::Input(_, s) if s & !3 == slots)
+            });
+            if used {
+                lookup.for_each_source(|s| {
+                    if !in_loop[s] {
+                        pre_targets.push(s);
+                        inv_uses[s] += 1;
+                    }
+                });
             }
         }
         self.eval_phase(&pre_targets)?;
@@ -518,6 +606,9 @@ impl<'a> GenEmitter<'a> {
         let saved_owner = self.owner;
         let saved_node_reg = self.node_reg.clone();
         let saved_rem_uses = self.rem_uses.clone();
+        let saved_lookup_done = self.lookup_done;
+        let saved_tex_dead = self.pending_tex_dead;
+        let saved_loop_done = self.loop_done;
 
         self.reserved_mask |= inv_live_mask;
         for &r in self.pool() {
@@ -551,7 +642,7 @@ impl<'a> GenEmitter<'a> {
         if lp.early_break
             && let Some(b) = lp.broken
         {
-            self.eval_phase(&[b])?;
+            self.eval_before(&[b], &live_next)?;
             let (rb, tb) = self.materialize(b, 0)?;
             self.emit(Op::BranchIfZero {
                 cond: rb,
@@ -607,6 +698,9 @@ impl<'a> GenEmitter<'a> {
 
         // Reset temporary `in_loop` register state before `L_check` (which is also
         // entered directly from the pre-loop `Jump { target: l_check }`).
+        self.lookup_done = saved_lookup_done;
+        self.pending_tex_dead = saved_tex_dead;
+        self.loop_done = saved_loop_done;
         self.owner = saved_owner;
         self.node_reg = saved_node_reg.clone();
         self.rem_uses = saved_rem_uses.clone();
@@ -641,6 +735,9 @@ impl<'a> GenEmitter<'a> {
         self.in_loop = prev_in_loop;
 
         // Restore pre-loop allocator state, retire loop-only invariants, and bind `lp.outs`.
+        self.lookup_done = saved_lookup_done;
+        self.pending_tex_dead = saved_tex_dead;
+        self.loop_done = saved_loop_done;
         self.reserved_mask = saved_reserved;
         self.owner = saved_owner;
         self.node_reg = saved_node_reg;
@@ -748,7 +845,7 @@ impl<'a> GenEmitter<'a> {
                     }
                 }
                 if force_split || (y_lks ^ n_lks) != 0 {
-                    self.eval_phase(&[cond])?;
+                    self.eval_before(&[cond], &[&yes_vals[..], &no_vals].concat())?;
                     let (rc, tc) = self.materialize(cond, live_after_mask)?;
                     let l_else = self.alloc_label();
                     self.emit(Op::BranchIfZero {
@@ -866,10 +963,18 @@ impl<'a> GenEmitter<'a> {
         {
             self.quad_hint = Some(base);
         }
+        // The moves below are one more use, also where an arm reads the
+        // selection that this branch replaces.
+        for &v in vals {
+            self.rem_uses[v] = self.rem_uses[v].saturating_add(1);
+        }
         let res = self.eval_phase(vals);
         self.quad_hint = prev_hint;
         res?;
         self.move_nodes_to_regs(vals, dst_regs, line)?;
+        for &v in vals {
+            self.rem_uses[v] -= 1;
+        }
         Ok(())
     }
 
@@ -1172,13 +1277,22 @@ impl<'a> GenEmitter<'a> {
                 group.push(i);
             }
         }
-        if group.is_empty() || group.len() > 4 {
-            return Ok(false);
-        }
-
         let mut in_group = vec![false; n];
         for &g in &group {
             in_group[g] = true;
+        }
+        // Leave out selections that only an arm of the others reads.
+        let mut outside_need = vec![false; n];
+        let roots = targets.iter().chain(&self.later).copied().collect();
+        self.mark_needed(&mut outside_need, roots, &in_group);
+        group.retain(|&g| outside_need[g]);
+        if group.is_empty() || group.len() > 4 {
+            return Ok(false);
+        }
+        in_group.fill(false);
+        for &g in &group {
+            in_group[g] = true;
+            outside_need[g] = false;
         }
 
         let mut all_y = 0u32;
@@ -1194,44 +1308,6 @@ impl<'a> GenEmitter<'a> {
             return Ok(false);
         }
 
-        let mut outside_need = vec![false; n];
-        for &t in targets {
-            if t < n && !in_group[t] {
-                outside_need[t] = true;
-            }
-        }
-        loop {
-            for i in (0..n).rev() {
-                if outside_need[i] && self.node_reg[i].is_none() {
-                    for s in self.shader.nodes[i].sources() {
-                        if !in_group[s] {
-                            outside_need[s] = true;
-                        }
-                    }
-                }
-            }
-            let mut added = false;
-            for i in 0..n {
-                if outside_need[i]
-                    && self.node_reg[i].is_none()
-                    && let Expr::Input(_, slot) = self.shader.nodes[i]
-                    && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
-                {
-                    let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                    if k < self.shader.lookups.len() && !self.lookup_done[k] {
-                        self.shader.lookups[k].for_each_source(|s| {
-                            if !in_group[s] && !outside_need[s] {
-                                outside_need[s] = true;
-                                added = true;
-                            }
-                        });
-                    }
-                }
-            }
-            if !added {
-                break;
-            }
-        }
         for i in 0..n {
             if outside_need[i]
                 && let Expr::Input(_, slot) = self.shader.nodes[i]
@@ -1288,6 +1364,16 @@ impl<'a> GenEmitter<'a> {
                 hoist.push(i);
             }
         }
+        // Its registers are fixed. Loaded in an arm, it could overwrite a value
+        // that is needed after the branch.
+        if self.shader.stage == Stage::Fragment && !self.point_coord_loaded {
+            hoist.extend((0..n).filter(|&i| {
+                (reach_y[i] || reach_n[i])
+                    && self.node_reg[i].is_none()
+                    && matches!(self.shader.nodes[i], Expr::Input(_, slot)
+                        if (POINT_INPUT..POINT_INPUT + 2).contains(&slot))
+            }));
+        }
         let shared_lks = all_y & all_n;
         if shared_lks != 0 {
             for (i, node) in self.shader.nodes.iter().enumerate().take(n) {
@@ -1302,7 +1388,7 @@ impl<'a> GenEmitter<'a> {
             }
         }
         if !hoist.is_empty() {
-            self.eval_phase(&hoist)?;
+            self.eval_before(&hoist, targets)?;
         }
 
         let mut live_after_mask = self.reserved_mask;
@@ -1317,6 +1403,7 @@ impl<'a> GenEmitter<'a> {
             }
         }
 
+        let l_join = self.alloc_label();
         let mut dst_regs = Vec::with_capacity(group.len());
         let mut dst_mask = 0u64;
         for _ in 0..group.len() {
@@ -1340,9 +1427,20 @@ impl<'a> GenEmitter<'a> {
         let pre_tile_loaded = self.tile_loaded;
         let pre_lookup_done = self.lookup_done;
         let pre_pending_dead = self.pending_tex_dead;
-        let l_join = self.alloc_label();
 
+        let known = self.later.len();
+        self.later.extend_from_slice(targets);
+        for &g in &group {
+            self.replaced[g] = true;
+        }
+        // The condition comes first. It may use up a value that the code after
+        // the branch reads again, but must not reuse its register.
+        self.reserved_mask |= live_after_mask;
         self.emit_branch_target(&group, &dst_regs, live_after_mask, l_join, true, 1)?;
+        for &g in &group {
+            self.replaced[g] = false;
+        }
+        self.later.truncate(known);
         self.emit(Op::Label(l_join))?;
 
         self.reserved_mask = pre_reserved;
@@ -1886,18 +1984,12 @@ impl<'a> GenEmitter<'a> {
                                 });
                                 added = true;
                             }
-                        } else if slot >= GENERAL_LOOP_OUT_BASE
-                            && slot
-                                < GENERAL_LOOP_OUT_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8
+                        } else if let Some(lid) = self.shader.loop_of(e)
+                            && !self.loop_done[lid]
+                            && !need_loop[lid]
                         {
-                            let lid = usize::from(slot - GENERAL_LOOP_OUT_BASE) / MAX_LOOP_LANES;
-                            if lid < self.shader.general_loops.len()
-                                && !self.loop_done[lid]
-                                && !need_loop[lid]
-                            {
-                                need_loop[lid] = true;
-                                added = true;
-                            }
+                            need_loop[lid] = true;
+                            added = true;
                         }
                     }
                 }
@@ -1908,7 +2000,10 @@ impl<'a> GenEmitter<'a> {
             // Emit any needed `GeneralLoop` in program order before evaluating post-loop nodes.
             for (lid, &want) in need_loop.iter().enumerate() {
                 if want && !self.loop_done[lid] {
+                    let known = self.later.len();
+                    self.later.extend_from_slice(targets);
                     self.emit_loop(lid)?;
+                    self.later.truncate(known);
                     continue 'restart;
                 }
             }
@@ -1926,10 +2021,11 @@ impl<'a> GenEmitter<'a> {
                             }
                         )
                 });
-            if ((self.shader.stage == Stage::Fragment
-                && (need_lookup.iter().any(|&b| b) || has_dyn_uload))
-                || (self.shader.stage == Stage::Vertex && self.shader.fast_opt)
-                || self.in_loop)
+            if self.branches
+                && ((self.shader.stage == Stage::Fragment
+                    && (need_lookup.iter().any(|&b| b) || has_dyn_uload))
+                    || (self.shader.stage == Stage::Vertex && self.shader.fast_opt)
+                    || self.in_loop)
                 && self.try_emit_branching_selects(targets, &need)?
             {
                 continue 'restart;
@@ -2650,12 +2746,6 @@ impl<'a> GenEmitter<'a> {
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }
-            Expr::Input(_, GENERAL_VERTEX_ID) if self.shader.stage == Stage::Vertex => {
-                let dst = self.alloc_reg(pinned, line)?;
-                self.emit(Op::Move { dst, src: 61 })?;
-                self.bind_node(node, dst);
-                Ok((dst, false))
-            }
             Expr::Input(_, GENERAL_INSTANCE_ID) if self.shader.stage == Stage::Vertex => {
                 let dst = self.alloc_reg(pinned, line)?;
                 self.emit(Op::Move { dst, src: 62 })?;
@@ -2682,6 +2772,9 @@ impl<'a> GenEmitter<'a> {
                 let r = self.node_reg[node]
                     .ok_or(error(line, "texture lookup lane missing after sample"))?;
                 Ok((r, false))
+            }
+            Expr::Input(_, GENERAL_LOOP_VAR_BASE..) => {
+                Err(error(line, "loop value missing register"))
             }
             Expr::Input(_, slot)
                 if self.shader.stage == Stage::Fragment
@@ -4870,12 +4963,8 @@ fn mark_general_live_roots(
                         shader.lookups[k].for_each_source(|s| live[s] = true);
                         added = true;
                     }
-                } else if slot >= GENERAL_LOOP_OUT_BASE
-                    && slot < GENERAL_LOOP_OUT_BASE + (MAX_GENERAL_LOOPS * MAX_LOOP_LANES) as u8
-                {
-                    let rel = usize::from(slot - GENERAL_LOOP_OUT_BASE);
-                    let lid = rel / MAX_LOOP_LANES;
-                    if lid < live_loops.len() {
+                } else if let Some(lid) = shader.loop_of(e) {
+                    {
                         let lp = &shader.general_loops[lid];
                         if !live_loops[lid] {
                             live_loops[lid] = true;
@@ -4999,6 +5088,31 @@ fn allocate_linked_uniform(
     });
     *words += total;
     Ok((idx, word))
+}
+
+/// An encoded shader as instructions. The versions of a vertex shader for only
+/// the position or the varyings have no push constants of their own.
+#[cfg(test)]
+pub(in crate::glsl::graphics) struct Version {
+    pub stage: Stage,
+    pub ops: Vec<Op>,
+    pub slots: Vec<Push>,
+}
+#[cfg(test)]
+thread_local! {
+    pub(in crate::glsl::graphics) static VERSIONS: std::cell::RefCell<Vec<Version>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+#[cfg(test)]
+impl GenEmitter<'_> {
+    fn keep_version(&self) {
+        let version = Version {
+            stage: self.shader.stage,
+            ops: self.ops.clone(),
+            slots: self.slots.clone(),
+        };
+        VERSIONS.with_borrow_mut(|versions| versions.push(version));
+    }
 }
 
 struct StageUniformPlan {
@@ -5689,13 +5803,22 @@ fn build_general_stage(
         && colors.secondary.is_none();
     // Retry narrow allocation on register exhaustion. The wide retry targets
     // spill traffic and only runs after saving a working wide program.
-    for (wide_regs, joint_varyings, compact_alu) in [
-        (false, false, false),
-        (false, false, true),
-        (true, false, false),
-        (true, false, true),
-        (true, true, false),
-    ] {
+    // Values can still get lost where the arms of a branch meet. As the last
+    // resort, evaluate both sides of every selection.
+    let mut branched = false;
+    let attempts = [true, false].into_iter().flat_map(|branches| {
+        [
+            (branches, false, false, false),
+            (branches, false, false, true),
+            (branches, true, false, false),
+            (branches, true, false, true),
+            (branches, true, true, false),
+        ]
+    });
+    for (branches, wide_regs, joint_varyings, compact_alu) in attempts {
+        if !branches && (!branched || fallback.is_some()) {
+            break;
+        }
         if compact_alu && (!can_reorder || (wide_regs && fallback.is_none())) {
             continue;
         }
@@ -5741,6 +5864,9 @@ fn build_general_stage(
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
+            later: Vec::new(),
+            replaced: vec![false; n],
+            branches,
         };
 
         let mut message_preload_2 = 0;
@@ -5876,6 +6002,14 @@ fn build_general_stage(
                         }
                     }
                 }
+                let lanes = |entry: usize| {
+                    let value = shader.outputs.entries[entry].value.as_ref();
+                    value.map_or(&[][..], |v| &v.idx[..v.len])
+                };
+                emitter.later.extend(shader.frag_depth);
+                for entry in colors.primary.into_iter().chain([colors.secondary]) {
+                    emitter.later.extend(entry.map_or(&[][..], lanes));
+                }
                 if !shader.discards.is_empty() {
                     let mut d_roots = Vec::with_capacity(shader.discards.len() * 2);
                     for d in &shader.discards {
@@ -5950,6 +6084,8 @@ fn build_general_stage(
                         src_nodes.push(node);
                         dst_regs.push(4 + lane as u8);
                     }
+                    emitter.later.clear();
+                    emitter.later.extend(shader.frag_depth);
                     emitter.eval_phase(&src_nodes)?;
                     emitter.move_nodes_to_regs(&src_nodes, &dst_regs, 1)?;
                     let prim_len = prim_val.map_or(0, |pv| pv.len.min(4));
@@ -5986,6 +6122,11 @@ fn build_general_stage(
                         let val = shader.outputs.entries[*entry_i]
                             .value
                             .ok_or(error(1, "unassigned fragment output"))?;
+                        emitter.later.clear();
+                        emitter.later.extend(shader.frag_depth.filter(|_| idx == 0));
+                        for &(_, entry) in &targets[idx + 1..] {
+                            emitter.later.extend(lanes(entry));
+                        }
                         emitter.place_outputs_opts(
                             &val.idx[..val.len],
                             true,
@@ -6012,10 +6153,11 @@ fn build_general_stage(
             Ok(())
         })();
         if let Err(err) = emit_res {
+            branched |= emitter.next_label != 0;
             if compact_alu {
                 continue;
             }
-            if err.reason.contains("register") {
+            if err.reason.contains("register") || err.reason.contains("lane missing") {
                 last_reg_err = Some(err);
                 continue;
             }
@@ -6060,6 +6202,8 @@ fn build_general_stage(
             Default::default()
         };
 
+        #[cfg(test)]
+        emitter.keep_version();
         let built = StageBuilt {
             push: emitter.slots,
             push_map: emitter.push_map,
@@ -6168,6 +6312,9 @@ fn build_general_idvs(
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
+            later: Vec::new(),
+            replaced: vec![false; n],
+            branches: true,
         };
         let pos = vertex.main;
         if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
@@ -6240,6 +6387,8 @@ fn build_general_idvs(
         }
         let pos_entry = code.len();
         if let Some(enc) = sched::encode(&pos_em.ops, false, code).ok().flatten() {
+            #[cfg(test)]
+            pos_em.keep_version();
             pos_result = Some((pos_entry, enc.wide_regs));
             break;
         }
@@ -6294,6 +6443,9 @@ fn build_general_idvs(
             r03_lits: [None; 4],
             mrt_reused_lit: false,
             mat_base_cache: Vec::new(),
+            later: Vec::new(),
+            replaced: vec![false; n],
+            branches: true,
         };
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {
@@ -6310,6 +6462,8 @@ fn build_general_idvs(
         }
         let var_entry = code.len();
         if let Some(enc) = sched::encode(&var_em.ops, false, code).ok().flatten() {
+            #[cfg(test)]
+            var_em.keep_version();
             var_result = Some((var_entry, enc.wide_regs));
             break;
         }
@@ -6964,7 +7118,7 @@ pub(super) fn link_general(
     let broadcast = matches!(fragment.language, Language::Desktop(_))
         && fragment.outputs.builtin == Some(Builtin::Color);
     let mut colors = fragment.outputs.resolve(binding)?;
-    if colors.mask() == 0 && fragment.discards.is_empty() && fragment.frag_depth.is_none() {
+    if colors.mask() == 0 {
         return Err(error(1, "missing fragment output"));
     }
     if broadcast && enabled != 0 {
@@ -7363,6 +7517,7 @@ pub(super) fn link_general(
         targets,
         blend_returns: fs_built.returns,
         output_mask: colors.mask(),
+        colorless: fragment.outputs.colorless,
         dual_source: colors.secondary.is_some(),
         broadcast,
         advanced: fragment.outputs.advanced,

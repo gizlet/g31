@@ -1,0 +1,263 @@
+//! Runs the instructions of a linked shader for one vertex or pixel. This
+//! covers register allocation, branches and loops. Scheduling and encoding
+//! come after it.
+use super::interp::{TEXELS, texel};
+use crate::glsl::graphics::emit::Push;
+use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op};
+use std::collections::HashMap;
+
+const DESCRIPTOR: u32 = !0xff;
+const FETCH: u32 = 0xf418_6800;
+/// Position stores need their address, which the hardware puts there.
+const ADDRESS: [(usize, u32); 2] = [(58, 0xadd4_e550), (59, 0xadd4_e551)];
+
+/// What an invocation finds when it starts.
+#[derive(Default)]
+pub(super) struct Start {
+    pub pixel: [u32; 2],
+    pub attributes: Vec<[f32; 4]>,
+    /// Fills registers that the shader has to set before it reads them.
+    pub noise: u32,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub(super) struct Outcome {
+    /// None for a vertex, or after `discard`.
+    pub color: Option<[f32; 4]>,
+    /// Stored vectors by slot, the position in slot 0.
+    pub stored: HashMap<u8, [f32; 4]>,
+}
+
+struct Machine<'a> {
+    regs: [u32; 64],
+    push: &'a [u32],
+    /// A register that reads as this word during one instruction.
+    replaced: Option<(u8, u32)>,
+    memory: HashMap<u16, u32>,
+}
+
+fn f(word: u32) -> f32 {
+    f32::from_bits(word)
+}
+
+/// Push constants for a target that is not flipped, without uniforms.
+pub(super) fn constants(slots: &[Push]) -> Vec<u32> {
+    let word = |(i, slot): (usize, &Push)| match slot {
+        Push::FragCoordYScale => 1f32.to_bits(),
+        Push::FragCoordYBias => 0.5f32.to_bits(),
+        // Pairs of a scale and an offset.
+        Push::Viewport(_) | Push::Depth => [1f32, 0.0][i % 2].to_bits(),
+        slot => panic!("{slot:?} is not modelled"),
+    };
+    slots.iter().enumerate().map(word).collect()
+}
+
+impl Machine<'_> {
+    fn get(&self, reg: u8) -> u32 {
+        match self.replaced {
+            Some((r, word)) if r == reg => word,
+            _ => self.regs[usize::from(reg)],
+        }
+    }
+
+    fn set(&mut self, reg: u8, word: u32) {
+        assert!(reg != 60 && reg < 64, "r{reg} is not a work register");
+        self.regs[usize::from(reg)] = word;
+    }
+
+    fn alu(&self, op: Alu) -> u32 {
+        let i = |r: u8| self.get(r);
+        let v = |r: u8| f(self.get(r));
+        let truth = |t: bool| f32::from(u8::from(t)).to_bits();
+        match op {
+            Alu::Bitwise { left, right, op } => {
+                let (a, b) = (i(left), i(right));
+                match op {
+                    Bitwise::And => a & b,
+                    Bitwise::Or => a | b,
+                    Bitwise::Xor => a ^ b,
+                    Bitwise::Shl => a << (b & 31),
+                    Bitwise::Shr => a >> (b & 31),
+                    Bitwise::AShr => ((a as i32) >> (b & 31)) as u32,
+                }
+            }
+            Alu::IntegerToFloat { src, signed: true } => (i(src) as i32 as f32).to_bits(),
+            Alu::IntegerToFloat { src, .. } => (i(src) as f32).to_bits(),
+            Alu::FloatToInt { src, signed: true } => v(src) as i32 as u32,
+            Alu::FloatToInt { src, .. } => v(src) as u32,
+            Alu::FloatToIntNearest(a) => v(a).round_ties_even() as i32 as u32,
+            Alu::FAbs(a) => v(a).abs().to_bits(),
+            Alu::FCompare(cmp, a, b) => truth(match cmp {
+                FloatCmp::Eq => v(a) == v(b),
+                FloatCmp::Gt => v(a) > v(b),
+                FloatCmp::Ge => v(a) >= v(b),
+                FloatCmp::IEq => i(a) == i(b),
+                FloatCmp::SGt => i(a) as i32 > i(b) as i32,
+                FloatCmp::SGe => i(a) as i32 >= i(b) as i32,
+                FloatCmp::UGt => i(a) > i(b),
+                FloatCmp::UGe => i(a) >= i(b),
+            }),
+            Alu::FSelect { cond, yes, no } => i(if v(cond) > 0.0 { yes } else { no }),
+            Alu::ClampIndex { src, limit } => Some(i(src)).filter(|v| *v < limit).unwrap_or(0),
+            Alu::Uniform(word) => self.push[usize::from(word)],
+            Alu::Add(a, b) => i(a).wrapping_add(i(b)),
+            Alu::Sub(a, b) => i(a).wrapping_sub(i(b)),
+            Alu::Mul(a, b) => i(a).wrapping_mul(i(b)),
+            Alu::FAdd(a, b) => (v(a) + v(b)).to_bits(),
+            Alu::FSub(a, b) => (v(a) - v(b)).to_bits(),
+            Alu::FMul(a, b) => (v(a) * v(b)).to_bits(),
+            Alu::Fma(a, b, c) => v(a).mul_add(v(b), v(c)).to_bits(),
+            Alu::Reciprocal(a) => v(a).recip().to_bits(),
+            Alu::Floor(a) => v(a).floor().to_bits(),
+            Alu::RoundEven(a) => v(a).round_ties_even().to_bits(),
+            Alu::FMin(a, b) => v(a).min(v(b)).to_bits(),
+            Alu::FMax(a, b) => v(a).max(v(b)).to_bits(),
+            op => panic!("{op:?} is not modelled"),
+        }
+    }
+
+    fn sample(&mut self, dst: u8, at: [i32; 2]) {
+        for (lane, byte) in (0..).zip(texel(at[0], at[1])) {
+            self.set(dst + lane, (f32::from(byte) / 255.0).to_bits());
+        }
+    }
+
+    fn vector(&self) -> [f32; 4] {
+        std::array::from_fn(|lane| f(self.regs[lane]))
+    }
+}
+
+pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
+    let noise = |r: usize| start.noise.wrapping_mul(2 * r as u32 + 1);
+    let mut m = Machine {
+        regs: std::array::from_fn(noise),
+        push,
+        replaced: None,
+        memory: HashMap::new(),
+    };
+    let vertex = !start.attributes.is_empty();
+    if vertex {
+        for (r, word) in ADDRESS {
+            m.regs[r] = word;
+        }
+    } else {
+        m.regs[59] = start.pixel[0] | start.pixel[1] << 16;
+    }
+    let labels: HashMap<u16, usize> = ops
+        .iter()
+        .enumerate()
+        .filter_map(|(at, op)| match op {
+            Op::Label(id) => Some((*id, at)),
+            _ => None,
+        })
+        .collect();
+    let mut out = Outcome::default();
+    let mut killed = false;
+    let mut slot = 0;
+    let mut at = 0;
+    for steps in 0.. {
+        assert!(steps < 1_000_000, "a loop does not end");
+        let Some(&op) = ops.get(at) else {
+            break;
+        };
+        at += 1;
+        m.replaced = None;
+        match op {
+            Op::Label(_) | Op::AlphaTest => {}
+            Op::Literal { dst, bits } => m.set(dst, bits),
+            Op::Move { dst, src } => m.set(dst, m.get(src)),
+            Op::Push { dst, word } => m.set(dst, push[usize::from(word)]),
+            Op::Arithmetic { dst, op } => m.set(dst, m.alu(op)),
+            Op::ArithmeticLiteral { dst, op, src, bits } => {
+                m.replaced = Some((src, bits));
+                m.set(dst, m.alu(op));
+            }
+            Op::ArithmeticPush { dst, op, src, word } => {
+                m.replaced = Some((src, push[usize::from(word)]));
+                m.set(dst, m.alu(op));
+            }
+            Op::FmaLiterals { dst, src, mul, add } => {
+                m.set(dst, f(m.get(src)).mul_add(f(mul), f(add)).to_bits());
+            }
+            Op::FmaPair { dst, src, pair } => {
+                let [mul, add] = [0, 1].map(|k| f(push[2 * usize::from(pair) + k]));
+                m.set(dst, f(m.get(src)).mul_add(mul, add).to_bits());
+            }
+            Op::NegativeProduct { dst, inputs } => {
+                let [a, b, c] = inputs.map(|r| f(m.get(r)));
+                m.set(dst, (-a).mul_add(b, c).to_bits());
+            }
+            Op::AttributeInto { index, dst_base } => {
+                for (lane, value) in (0..).zip(start.attributes[usize::from(index)]) {
+                    m.set(dst_base + lane, value.to_bits());
+                }
+            }
+            Op::Viewport(axis) => {
+                let [scale, offset] = [0, 1].map(|k| f(push[2 * usize::from(axis) + k]));
+                m.set(axis, f(m.get(axis)).mul_add(scale, offset).to_bits());
+            }
+            Op::VaryingAddress(to) => {
+                slot = to;
+                for (r, word) in m.regs.iter_mut().enumerate().take(7).skip(4) {
+                    *word = noise(r);
+                }
+            }
+            Op::StoreVarying => {
+                out.stored.insert(slot, m.vector());
+            }
+            Op::StoreIdvsPosition => {
+                for (r, word) in ADDRESS {
+                    assert_eq!(m.regs[r], word, "r{r} is the address");
+                }
+                out.stored.insert(0, m.vector());
+            }
+            Op::Texc {
+                dst_base,
+                uv,
+                desc_reg,
+                sr_count,
+                ..
+            } => {
+                assert_eq!(m.get(desc_reg) & DESCRIPTOR, FETCH);
+                assert_eq!((sr_count, m.get(dst_base)), (1, 0), "level");
+                m.sample(dst_base, uv.map(|r| m.get(r) as i32));
+            }
+            Op::Sample2DInto { dst_base, uv, .. } => {
+                let texel = uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32);
+                m.sample(dst_base, texel);
+            }
+            Op::ThreadLocal { reg, offset, store } => {
+                if store {
+                    m.memory.insert(offset, m.get(reg));
+                } else {
+                    m.set(reg, m.memory[&offset]);
+                }
+            }
+            Op::BranchIfZero {
+                cond,
+                invert,
+                target,
+            } => {
+                if (m.get(cond) == 0) != invert {
+                    at = labels[&target];
+                }
+            }
+            Op::Jump { target } => at = labels[&target],
+            Op::Discard(cmp, a, b) => {
+                let (a, b) = (f(m.get(a)), f(m.get(b)));
+                killed |= match cmp {
+                    DiscardComparison::Equal => a == b,
+                    DiscardComparison::NotEqual => a != b,
+                    DiscardComparison::Less => a < b,
+                    DiscardComparison::LessEqual => a <= b,
+                };
+            }
+            Op::BlendTarget(0) => {
+                out.color = (!killed).then(|| m.vector());
+                break;
+            }
+            op => panic!("{op:?} is not modelled"),
+        }
+    }
+    out
+}

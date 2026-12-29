@@ -694,3 +694,34 @@ fn d16_mrt_restore_masks_all_color_outputs_and_uses_an_independent_plane() {
     packet.draws[0][576] ^= 1;
     assert!(!valid(&plan, &packet, maps));
 }
+
+#[test]
+fn a_pass_lists_every_image_it_writes() {
+    let d = crate::submit::faults::fixture();
+    let [dst, depth, a, b] =
+        [1, 2, 3, 4].map(|i| Buffer::batch_fixture(&d, i, MemoryKind::Data, 4096));
+    let program = sparse();
+    let draws = [BatchDraw {
+        program: &program,
+        uniforms: &[],
+        triangle: INPUT,
+    }];
+    let batch = Batch {
+        frame: Frame {
+            extent: INPUT.size,
+            count: 8,
+            slots: [None; 8],
+        },
+        routes: vec![],
+        extra: vec![&a, &b],
+        polygons: Default::default(),
+    };
+    let mut plan = Plan::new(&draws).unwrap();
+    let written = |plan: &Plan<'_>, depth| -> Vec<u32> {
+        plan.written(&dst, depth).map(Buffer::handle).collect()
+    };
+    assert_eq!(written(&plan, None), [1]);
+    assert_eq!(written(&plan, Some(&depth)), [1, 2]);
+    plan.mrt = Some(&batch);
+    assert_eq!(written(&plan, Some(&depth)), [1, 2, 3, 4]);
+}

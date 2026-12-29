@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::json;
 use std::{
     env,
+    path::Path,
     process::{Command, ExitCode},
 };
 
@@ -48,6 +49,26 @@ fn verify() -> Result<()> {
         "--offline",
         "--locked",
     ]))?;
+    Ok(())
+}
+
+/// Build the programs that check a driver on a board. They load the driver at
+/// run time, so building them takes only the headers.
+fn build_checks() -> Result<()> {
+    let out = Path::new("target/checks");
+    std::fs::create_dir_all(out)?;
+    for name in ["glcheck", "vkcheck"] {
+        let mut cc = Command::new(if build::native() { "cc" } else { "zig" });
+        if !build::native() {
+            cc.args(["cc", "-target", "aarch64-linux-gnu.2.36"]);
+        }
+        run(cc
+            .args(["-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror"])
+            .args(["-isystem", "target/registry/sdk/include"])
+            .arg(format!("tests/device/{name}.c"))
+            .args(["-ldl", "-lm", "-lpthread", "-o"])
+            .arg(out.join(name)))?;
+    }
     Ok(())
 }
 
@@ -119,17 +140,15 @@ fn dispatch(args: &[String]) -> Result<()> {
         [cmd] if cmd == "probe-wsi" => accept::wsi(),
         [cmd] if cmd == "probe-wayland-wire" => accept::wayland_wire(),
         [cmd] if cmd == "probe-glx" => probe_glx(),
+        [cmd] if cmd == "build-checks" => build_checks(),
         [cmd] if cmd == "reproduce" => package::reproduce(),
         [cmd, opt, p] if cmd == "package" && opt == "--manifest" && p == "dist/graphics.json" => {
-            package::package(
-                std::path::Path::new("target/driver/g31"),
-                std::path::Path::new("dist"),
-            )
+            package::package(Path::new("target/driver/g31"), Path::new("dist"))
         }
         [cmd, t, target, r]
             if cmd == "build" && t == "--target" && target == build::TARGET && r == "--release" =>
         {
-            build::build(std::path::Path::new("target/driver")).map(|_| ())
+            build::build(Path::new("target/driver")).map(|_| ())
         }
         [cmd] if cmd == "verify" => verify(),
         _ => bail!(

@@ -13,6 +13,7 @@ pub use batch::{BatchDispatch, BatchEncoder, BatchProof, RenderGraph};
 pub use buffer::{Binding, BufferId, Buffers, Snapshot, Update, UploadStats, atom_range};
 pub use queue::{
     Binary, Cancellation, Device, Point, Poll, QueueStats, Submit, Ticket, Timeline, WaitMode,
+    Waker,
 };
 
 pub use chain::{Address, AddressSpace, Bo, Chain, CheckedChain, Mapping};

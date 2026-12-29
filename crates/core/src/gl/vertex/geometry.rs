@@ -174,7 +174,7 @@ pub(super) fn prepare<'a>(
         .raster
         .for_primitive(c.client, class, geometry.writes_point_size())?
         .with_secondary(state.program.dual_source())
-        .routed(c.frames.draw_slots() & state.program.output_mask());
+        .routed(c.frames.draw_slots() & state.program.written_colors());
     if !discard {
         admit(c, capacity)?;
         if raster.expands() {

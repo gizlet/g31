@@ -72,12 +72,18 @@ const VK_TILE_RESOLVE: g31_abi::GraphicsVkTileResolve = g31_abi::GraphicsVkTileR
     base: VK_MSAA,
     submit_vk_tile_resolve4: vk_fast::submit_vk_tile_resolve4,
 };
-static VK_DEPTH_CLEAR: g31_abi::GraphicsVkDepthClear = g31_abi::GraphicsVkDepthClear {
+const VK_DEPTH_CLEAR: g31_abi::GraphicsVkDepthClear = g31_abi::GraphicsVkDepthClear {
     base: VK_TILE_RESOLVE,
     submit_vk_depth_clears: vk_fast::submit_vk_depth_clears,
 };
+static VK_MARK: g31_abi::GraphicsVkMark = g31_abi::GraphicsVkMark {
+    base: VK_DEPTH_CLEAR,
+    mark_vk_session: vk_fast::mark_vk_session,
+    poll_vk_mark: vk_fast::poll_vk_mark,
+    destroy_vk_mark: vk_fast::destroy_vk_mark,
+};
 pub extern "C" fn table() -> *const Graphics {
-    std::ptr::from_ref(&VK_DEPTH_CLEAR).cast()
+    std::ptr::from_ref(&VK_MARK).cast()
 }
 
 unsafe extern "C" fn clear_attachment(

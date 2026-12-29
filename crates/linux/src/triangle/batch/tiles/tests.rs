@@ -588,3 +588,26 @@ fn scissor_cost_counts_partial_tiles_and_storage_orientation() {
     assert_eq!(scissor_tiles(size, true, Some([0, i32::MIN, 100, 25])), 0);
     assert_eq!(scissor_tiles(size, false, Some([17, 25, 0, 1])), 0);
 }
+
+#[test]
+fn row_bands_drop_the_checksums_of_both_images() {
+    use crate::submit::faults::{fixture, test_fence};
+    let d = fixture();
+    let p = gradient().unwrap();
+    let draws = [BatchDraw {
+        program: &p,
+        uniforms: &[1.; 6],
+        triangle: INPUT,
+    }];
+    let plan = Plan::new(&draws).unwrap();
+    let rows = divide([640, 480], 2 * 4007).unwrap().unwrap();
+    let [color, depth] =
+        [10, 11].map(|i| Buffer::batch_fixture(&d, i, MemoryKind::Data, 64 * 64 * 4));
+    for image in [&color, &depth] {
+        image.mark_crc_submitted(&test_fence(&d, crate::Status::Success));
+        assert!(image.has_valid_crc());
+    }
+    // The inert device has no memory for the pass itself.
+    assert!(d.submit_tiled(&plan, rows, &color, Some(&depth)).is_err());
+    assert!(!color.has_valid_crc() && !depth.has_valid_crc());
+}

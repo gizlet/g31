@@ -127,15 +127,16 @@ impl Queue {
         Ok(changed != 0)
     }
 }
+#[track_caller]
 fn observe<T>(c: &mut Binding, result: Result<T>) -> Result<T> {
     if matches!(result, Err(CONTEXT_LOST)) {
-        c.inputs.submission_failed = true;
+        super::super::lose(c);
     }
     result
 }
 pub(super) fn drain(c: &mut Binding) -> Result<()> {
     if c.inputs.submission_failed || c.frames.device.as_ref().is_some_and(Device::is_lost) {
-        c.inputs.submission_failed = true;
+        super::super::lose(c);
         return Err(CONTEXT_LOST);
     }
     let r = c.inputs.storage.images.poll(true);

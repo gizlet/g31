@@ -1496,6 +1496,13 @@ pub struct GeneralMesh {
     storage: MeshStorage,
 }
 
+/// The first triangle as the encoder may show it until the mesh takes its
+/// place. The data of a program can hold anything, such as whole numbers with
+/// the bits of a NaN.
+fn template(first: &[[[f32; 4]; 3]; 8]) -> [[[f32; 4]; 3]; 8] {
+    first.map(|rows| rows.map(|row| row.map(|v| if v.is_finite() { v } else { 0.0 })))
+}
+
 fn return_staged_buf(mut buf: Vec<u8>) {
     if (STAGED_POOL_MIN_BYTES..=STAGED_POOL_MAX_BYTES).contains(&buf.capacity()) {
         let mut pool = STAGED_POOL.lock().unwrap_or_else(|e| e.into_inner());
@@ -1646,15 +1653,7 @@ impl GeneralMesh {
         if staged.len() != layout.input_bytes() {
             return Err(invalid("general mesh staged byte count mismatch"));
         }
-        if first
-            .iter()
-            .take(usize::from(attrs))
-            .flatten()
-            .flatten()
-            .any(|v| !v.is_finite())
-        {
-            return Err(invalid("nonfinite general mesh template vertex"));
-        }
+        let first = template(&first);
         let first_points = std::array::from_fn(|v| [first[0][v][0], first[0][v][1]]);
         let first_z = std::array::from_fn(|v| first[0][v][2]);
         let first_w = std::array::from_fn(|v| first[0][v][3]);
@@ -1913,14 +1912,7 @@ impl GeneralMesh {
         .map_err(io::Error::other)?;
         let first_head = match first {
             Some(f) => {
-                if f.iter()
-                    .take(n_attrs)
-                    .flatten()
-                    .flatten()
-                    .any(|v| !v.is_finite())
-                {
-                    return Err(invalid("unsupported direct general mesh"));
-                }
+                let f = template(f);
                 Some(Box::new(FirstHead {
                     points: std::array::from_fn(|v| [f[0][v][0], f[0][v][1]]),
                     z: std::array::from_fn(|v| f[0][v][2]),
@@ -2070,15 +2062,7 @@ impl GeneralMesh {
             return Err(invalid("raw general mesh byte layout mismatch"));
         }
         raw.validate()?;
-        if first
-            .iter()
-            .take(usize::from(raw.n_attrs))
-            .flatten()
-            .flatten()
-            .any(|v| !v.is_finite())
-        {
-            return Err(invalid("nonfinite general mesh template vertex"));
-        }
+        let first = template(&first);
         let first_points = std::array::from_fn(|v| [first[0][v][0], first[0][v][1]]);
         let first_z = std::array::from_fn(|v| first[0][v][2]);
         let first_w = std::array::from_fn(|v| first[0][v][3]);

@@ -9,6 +9,7 @@ fn pooled_lists_keep_their_exact_heap_and_replace_every_indexed_input() {
     let p = four();
     // 612 and 615 indices have the same aligned size, but five instances
     // put the two launches on opposite sides of the 1024-triangle limit.
+    // The target is so small that only the number of triangles counts.
     let mut prior = Vec::new();
     let mut small = None;
     let mut next = 8;
@@ -35,7 +36,7 @@ fn pooled_lists_keep_their_exact_heap_and_replace_every_indexed_input() {
         .unwrap();
         let values = vec![i as f32; p.uniform_words()];
         let input = PreparedLists::prepare_draws(
-            [640, 480],
+            [64, 64],
             2560,
             [i as u8; 4],
             &[command(&mesh, &p, &values)],

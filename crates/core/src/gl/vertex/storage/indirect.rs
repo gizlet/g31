@@ -142,8 +142,8 @@ pub(in crate::gl) fn dispatch_indirect(
         device, buffers, &source, command, slot, kernel, words, local,
     );
     if result == Err(CONTEXT_LOST) {
-        c.inputs.submission_failed = true;
         buffers.failed.store(true, Ordering::Release);
+        super::super::lose(c);
     }
     result
 }

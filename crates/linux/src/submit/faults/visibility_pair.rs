@@ -321,7 +321,7 @@ fn reservation_failure_releases_every_permit_syncobj_and_spare_fd() {
             Ok(Reservation {
                 permit,
                 fence,
-                spare: a.into(),
+                spare: Some(a.into()),
             })
         });
         let err = result.err().unwrap();
@@ -356,7 +356,7 @@ fn exactly_two_slots_transfer_independently_to_pending_and_rollback() {
                 Ok(Reservation {
                     permit,
                     fence: test_fence(&d, Status::Active),
-                    spare: d.0.fd.as_fd().try_clone_to_owned()?,
+                    spare: Some(d.0.fd.as_fd().try_clone_to_owned()?),
                 })
             })
             .unwrap()

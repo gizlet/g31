@@ -368,6 +368,7 @@ fn metadata(p: &Program) -> Result<Program> {
         targets: Vec::new(),
         blend_returns: [0; 8],
         output_mask: 0,
+        colorless: false,
         dual_source: false,
         broadcast: false,
         advanced: Default::default(),

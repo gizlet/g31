@@ -278,15 +278,10 @@ impl Deferred {
                 bytes,
                 shader_bytes,
             )
-            && work.depth.as_ref().is_none_or(|z| {
-                work.elide_zs
-                    && z.buffer.private_image()
-                    && matches!(
-                        work.depth_publish,
-                        crate::gl::framebuffer::DepthPublish::Keep
-                            | crate::gl::framebuffer::DepthPublish::UniformClear(_, _)
-                    )
-            })
+            && work
+                .depth
+                .as_ref()
+                .is_none_or(|z| work.elide_zs && z.buffer.private_image())
         {
             work.worker_slot.finish(WorkerState::Parked);
             s.color = Some(Retained {
@@ -816,25 +811,13 @@ pub(super) fn may_save(
                 .as_ref()
                 .is_some_and(|p| p.buffer.private_image())
     } else if super::mt_app_heavy() {
-        work.depth.as_ref().is_none_or(|z| {
-            work.elide_zs
-                && z.buffer.private_image()
-                && matches!(
-                    work.depth_publish,
-                    crate::gl::framebuffer::DepthPublish::Keep
-                        | crate::gl::framebuffer::DepthPublish::UniformClear(_, _)
-                )
-        })
+        work.depth
+            .as_ref()
+            .is_none_or(|z| work.elide_zs && z.buffer.private_image())
     } else {
-        work.depth.as_ref().is_some_and(|z| {
-            work.elide_zs
-                && z.buffer.private_image()
-                && matches!(
-                    work.depth_publish,
-                    crate::gl::framebuffer::DepthPublish::Keep
-                        | crate::gl::framebuffer::DepthPublish::UniformClear(_, _)
-                )
-        })
+        work.depth
+            .as_ref()
+            .is_some_and(|z| work.elide_zs && z.buffer.private_image())
     };
     !work.discard_zs
         && work.clears.is_empty()

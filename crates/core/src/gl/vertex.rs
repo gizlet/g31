@@ -24,7 +24,7 @@ pub(super) mod query;
 mod storage;
 mod stream;
 mod vao;
-use super::{MAX_ATTRIBS, dispatch::current, objects::*};
+use super::{MAX_ATTRIBS, VERTEX_NUMBER, dispatch::current, objects::*};
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::Handle;
 use std::{
@@ -62,7 +62,7 @@ fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
         }
         let result = f(c);
         if matches!(result, Err(0x0507)) {
-            c.inputs.submission_failed = true;
+            lose(c);
         }
         result
     })
@@ -772,6 +772,9 @@ pub(super) struct Inputs {
     barriers: Vec<usize>,
     /// Optional off-FBO `glCopyImageSubData` destination coalescing into `pending`.
     pub(super) copy_target: Option<(super::texture::Slot, i32)>,
+    /// What was recorded for the bound framebuffer when draws into
+    /// `copy_target` began that have to come before it.
+    aside: Option<Box<Recording>>,
     /// Small cache of verified fullscreen coverage results for static `GeneralMesh`
     /// grids (e.g. tessellated Producer/Ring quads) under `direct_clip_xy`.
     fullscreen_grid_cache: Vec<FullscreenGridEntry>,
@@ -781,6 +784,56 @@ pub(super) struct Inputs {
     /// Per-lane shared-`FastCache` sibling pools used when multi-threaded apps
     /// spill offscreen passes across dynamically balanced worker lanes `[0, 2, 3]`.
     fbo_mt_pools: [Option<g31_linux::BatchPool>; 4],
+}
+/// The draws and clears of a pass that has not been submitted.
+#[derive(Default)]
+struct Recording {
+    budget: budget::Usage,
+    clear: Option<u32>,
+    load_dirty: bool,
+    reset_zs: bool,
+    discard_zs: bool,
+    clears: Vec<(usize, super::raster::State, u32, [u8; 4])>,
+    depth: f32,
+    stencil: u8,
+    pending: Vec<Packet>,
+    has_wide_general: bool,
+    pending_written_slots: u8,
+    has_logic_or_advanced_blend: bool,
+    has_occlusion: bool,
+    has_mesh: bool,
+    pipeline_splits: u8,
+    pipeline_split_fbo: u32,
+}
+impl Inputs {
+    /// Exchange what is recorded. Indirect draws and barriers cannot wait, see
+    /// `can_defer_blit`.
+    fn swap_recording(&mut self, r: &mut Recording) {
+        use std::mem::swap;
+        debug_assert!(self.gpu_draw.is_none() && self.barriers.is_empty());
+        swap(&mut self.budget, &mut r.budget);
+        swap(&mut self.clear, &mut r.clear);
+        swap(&mut self.load_dirty, &mut r.load_dirty);
+        swap(&mut self.reset_zs, &mut r.reset_zs);
+        swap(&mut self.discard_zs, &mut r.discard_zs);
+        swap(&mut self.clears, &mut r.clears);
+        swap(&mut self.depth, &mut r.depth);
+        swap(&mut self.stencil, &mut r.stencil);
+        swap(&mut self.pending, &mut r.pending);
+        swap(&mut self.has_wide_general, &mut r.has_wide_general);
+        swap(
+            &mut self.pending_written_slots,
+            &mut r.pending_written_slots,
+        );
+        swap(
+            &mut self.has_logic_or_advanced_blend,
+            &mut r.has_logic_or_advanced_blend,
+        );
+        swap(&mut self.has_occlusion, &mut r.has_occlusion);
+        swap(&mut self.has_mesh, &mut r.has_mesh);
+        swap(&mut self.pipeline_splits, &mut r.pipeline_splits);
+        swap(&mut self.pipeline_split_fbo, &mut r.pipeline_split_fbo);
+    }
 }
 struct FullscreenGridEntry {
     mesh: std::sync::Weak<g31_linux::GeneralMesh>,
@@ -1246,10 +1299,35 @@ fn admit_blit(c: &Binding, n: usize) -> Result<()> {
     }
     c.inputs.budget.check_count(n)
 }
+/// Record draws into `level` of a texture. What is recorded already goes on
+/// afterwards, and must not depend on the order.
+pub(super) fn begin_copy_target(c: &mut Binding, slot: super::texture::Slot, level: i32) {
+    debug_assert!(c.inputs.copy_target.is_none() && c.inputs.aside.is_none());
+    if c.inputs.has_work() {
+        let mut aside = Box::<Recording>::default();
+        c.inputs.swap_recording(&mut aside);
+        c.inputs.aside = Some(aside);
+    }
+    c.inputs.copy_target = Some((slot, level));
+}
 pub(super) fn flush_copy_target(c: &mut Binding, async_ok: bool) -> Result<()> {
     let Some((slot, level)) = c.inputs.copy_target.take() else {
         return Ok(());
     };
+    let result = submit_copy_target(c, slot, level, async_ok);
+    if let Some(mut aside) = c.inputs.aside.take() {
+        // Whatever became of the draws into the texture, they are gone.
+        c.inputs.discard_packets();
+        c.inputs.swap_recording(&mut aside);
+    }
+    result
+}
+fn submit_copy_target(
+    c: &mut Binding,
+    slot: super::texture::Slot,
+    level: i32,
+    async_ok: bool,
+) -> Result<()> {
     if !c.inputs.has_work() {
         return Ok(());
     }
@@ -1373,7 +1451,7 @@ fn append(
     {
         return Err(INVALID_OPERATION);
     }
-    let active = c.frames.draw_slots() & state.program.output_mask();
+    let active = c.frames.draw_slots() & state.program.written_colors();
     let raster = c
         .raster
         .for_primitive(c.client, class, state.program.writes_point_size())?
@@ -1574,8 +1652,7 @@ pub(super) fn try_promote_leading_clear(
     c: &mut Binding,
     colors: &super::framebuffer::Colors,
     flip_y: bool,
-    has_depth_plane: bool,
-    zs_prior_dead: bool,
+    depth: Option<&super::framebuffer::Plane>,
 ) {
     if cfg!(any(test, debug_assertions))
         || c.inputs.clears.is_empty()
@@ -1598,7 +1675,7 @@ pub(super) fn try_promote_leading_clear(
     let zs_attached = if flip_y {
         c.frames.default_zs
     } else {
-        has_depth_plane
+        depth.is_some()
     };
     let (has_depth, has_stencil) = c.frames.aspects();
     let full_zs_view = c.frames.full_zs_view();
@@ -1622,51 +1699,32 @@ pub(super) fn try_promote_leading_clear(
                 rem &= !0x400;
             }
             let zs_mask = rem & 0x500;
-            if zs_mask != 0 && full_zs_view {
-                let clears_depth = zs_mask & 0x100 != 0 && state.depth_write();
-                let clears_stencil = zs_mask & 0x400 != 0 && state.stencil_write_mask() == 0xff;
+            let whole_bytes = zs_mask & 0x400 == 0 || state.stencil_write_mask() == 0xff;
+            if zs_mask != 0 && full_zs_view && whole_bytes {
+                // The pass can start with one value everywhere if that is
+                // also known for the aspect that this clear leaves alone.
+                let before = if c.inputs.reset_zs {
+                    Some((c.inputs.depth, c.inputs.stencil))
+                } else {
+                    uniform_zs(c, depth, flip_y)
+                };
                 let (d_val, s_val) = state.ds_clear();
-                if (!has_depth || clears_depth) && (!has_stencil || clears_stencil) {
+                let new_depth = if zs_mask & 0x100 != 0 || !has_depth {
+                    Some(d_val)
+                } else {
+                    before.map(|(d, _)| d)
+                };
+                let new_stencil = if zs_mask & 0x400 != 0 || !has_stencil {
+                    Some(s_val)
+                } else {
+                    let clean = || c.frames.stencil_clean().then_some(0);
+                    before.map(|(_, s)| s).or_else(clean)
+                };
+                if let (Some(d), Some(s)) = (new_depth, new_stencil) {
                     c.inputs.reset_zs = true;
-                    c.inputs.depth = d_val;
-                    c.inputs.stencil = s_val;
+                    c.inputs.depth = d;
+                    c.inputs.stencil = s;
                     rem &= !0x500;
-                } else if has_depth
-                    && has_stencil
-                    && clears_depth
-                    && zs_mask & 0x400 == 0
-                    && (c.frames.stencil_clean() || zs_prior_dead)
-                {
-                    c.inputs.reset_zs = true;
-                    c.inputs.depth = d_val;
-                    c.inputs.stencil = 0;
-                    rem &= !0x500;
-                } else if has_depth
-                    && has_stencil
-                    && clears_stencil
-                    && zs_mask & 0x100 == 0
-                    && zs_prior_dead
-                {
-                    c.inputs.reset_zs = true;
-                    c.inputs.depth = 1.0;
-                    c.inputs.stencil = s_val;
-                    rem &= !0x500;
-                } else if has_depth
-                    && has_stencil
-                    && clears_depth
-                    && zs_mask & 0x400 == 0
-                    && c.inputs.reset_zs
-                {
-                    c.inputs.depth = d_val;
-                    rem &= !0x100;
-                } else if has_depth
-                    && has_stencil
-                    && clears_stencil
-                    && zs_mask & 0x100 == 0
-                    && c.inputs.reset_zs
-                {
-                    c.inputs.stencil = s_val;
-                    rem &= !0x400;
                 }
             }
         }
@@ -2280,7 +2338,7 @@ impl Draw {
             return Err(INVALID_OPERATION);
         }
         if general
-            && (class != TRIANGLES
+            && (class != TRIANGLES && state.program.general_attributes().len() > 4
                 || geometry.is_some()
                 || c.raster.polygon_mode()
                 || c.inputs.feedback_running())
@@ -2491,7 +2549,7 @@ impl Draw {
             && let Some(mesh) = unsafe {
                 c.inputs
                     .vaos
-                    .general_mesh_from_gather(attr_count, state.all_locations, &order)?
+                    .general_mesh_from_gather(attr_count, state.all_locations, &mut order)?
             }
             && let Some((capture, _next)) = indexed::GeneralCapture::checked(c, &state, mesh)
         {
@@ -2938,6 +2996,36 @@ pub(super) fn clear_bound(
     c.inputs.push_clear(state, mask, rgba)
 }
 impl Inputs {
+    /// Whether the recorded pass can do without its depth plane, because
+    /// nothing in it tests, writes or partly clears depth or stencil. With
+    /// `cleared`, the plane has the same value everywhere.
+    fn leaves_out_zs(
+        &self,
+        samples: u32,
+        depth: Option<&super::framebuffer::Plane>,
+        cleared: bool,
+    ) -> bool {
+        // A four-sample pass always stores its planes.
+        samples == 0
+            && depth.is_some_and(|z| z.can_be_left_out(cleared))
+            && !self.clears.iter().any(|cl| cl.2 & 0x500 != 0)
+            && self.pending.iter().all(|p| !p.raster.uses_zs())
+    }
+
+    /// Whether the recorded pass can leave stencil values other than zero.
+    fn dirties_stencil(&self) -> bool {
+        self.reset_zs && self.stencil != 0
+            || self.clears.iter().any(|cl| cl.2 & 0x400 != 0)
+            || self.pending.iter().any(|p| p.raster.uses_stencil())
+    }
+
+    pub(super) fn pending_draws(&self) -> usize {
+        self.pending.len()
+    }
+    /// Whether the pass of the framebuffer waits behind `copy_target`.
+    pub(super) fn has_aside(&self) -> bool {
+        self.aside.is_some()
+    }
     fn has_work(&self) -> bool {
         // EGL, GLX and FBO flushes use !pending() as a success shortcut.
         // A failed prefix must keep blocking that shortcut until teardown.
@@ -3074,11 +3162,43 @@ impl Inputs {
         self.has_occlusion
     }
 
+    #[track_caller]
+    fn lose(&mut self) {
+        give_up(&mut self.submission_failed);
+    }
+
+    /// Go on without the recorded pass, which cannot be submitted. Its images
+    /// keep what they show. Without a device nothing can go on.
+    #[track_caller]
+    fn leave_out(
+        &mut self,
+        device: &g31_linux::Device,
+        error: &std::io::Error,
+        write: Vec<g31_linux::ImageWrite>,
+        chained: Option<ChainedWrite>,
+    ) -> Flush {
+        let settled = chained.is_none_or(|earlier| earlier.finish_sync().is_ok());
+        if device.is_lost() || !settled {
+            g31_linux::report(format_args!("a pass failed: {error}"));
+            self.submitted(false);
+            return Flush::Rejected(-1);
+        }
+        g31_linux::report(format_args!("a pass is left out: {error}"));
+        for lease in write {
+            lease.complete();
+        }
+        self.gpu_draw = None;
+        self.submitted(true);
+        Flush::Rejected(0)
+    }
+
+    #[track_caller]
     fn submitted(&mut self, success: bool) {
         if !success {
             for q in self.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
                 q.mark_failed();
             }
+            self.lose();
         }
         self.discard_packets();
         self.clear = None;
@@ -3088,7 +3208,6 @@ impl Inputs {
         self.load_dirty = false;
         self.reset_zs = false;
         self.discard_zs = false;
-        self.submission_failed |= !success;
     }
 }
 /// Inactive images can be sampled or busy in another context. Do not
@@ -3112,18 +3231,6 @@ pub(super) fn written_slots(c: &Binding) -> u8 {
             bits | s.written()
         })
 }
-pub(super) fn prefix_zs_info(c: &Binding) -> (bool, bool, f32, u8, bool, bool) {
-    let touched_zs = c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0)
-        || c.inputs.pending.iter().any(|p| p.raster.uses_zs());
-    (
-        touched_zs,
-        c.inputs.reset_zs,
-        c.inputs.depth,
-        c.inputs.stencil,
-        c.inputs.discard_zs,
-        indexed::strict_audit(),
-    )
-}
 pub(super) fn pending_indirect(c: &Binding) -> bool {
     c.inputs.gpu_draw.is_some()
 }
@@ -3133,8 +3240,23 @@ pub(super) fn has_work(c: &Binding) -> bool {
 pub(super) fn has_flight_or_server_waits(c: &Binding) -> bool {
     c.inputs.flight.is_some() || !c.inputs.server_waits.is_empty()
 }
+/// Give up a context through its `submission_failed`: nothing that it draws
+/// from now on is shown. OpenGL cannot say why, so name the place that
+/// decided it.
+#[track_caller]
+fn give_up(failed: &mut bool) {
+    if !std::mem::replace(failed, true) {
+        let at = std::panic::Location::caller();
+        g31_linux::report(format_args!(
+            "OpenGL context lost at {}:{}",
+            at.file(),
+            at.line()
+        ));
+    }
+}
+#[track_caller]
 pub(super) fn lose(c: &mut Binding) {
-    c.inputs.submission_failed = true;
+    c.inputs.lose();
 }
 pub(super) fn lost(c: &Binding) -> bool {
     c.inputs.submission_failed
@@ -3250,6 +3372,7 @@ unsafe fn surface(
             });
             let mut colors: super::framebuffer::Colors = Default::default();
             colors[0] = Some(target);
+            let device = &device.with_leased_samples();
             if let Some(Some(rc)) = current(|c| {
                 if c.inputs.copy_target.is_some()
                     && let Err(e) = flush_copy_target(c, false)
@@ -3314,6 +3437,7 @@ unsafe fn surface(
         });
     let mut colors: super::framebuffer::Colors = Default::default();
     colors[0] = Some(target);
+    let device = &device.with_leased_samples();
     flush_target_mode(device, &colors, depth.as_ref(), true, wait)
 }
 enum Flush {
@@ -3324,7 +3448,6 @@ enum Flush {
         fence: g31_linux::Fence,
         write: Vec<g31_linux::ImageWrite>,
         held: Vec<g31_linux::ImageWrite>,
-        depth_publish: super::framebuffer::DepthPublish,
         _reads: Vec<Option<super::texture::Prepared>>,
     },
 }
@@ -3332,7 +3455,7 @@ enum Flush {
 impl Flush {
     // Keep both destination and sampled leases live through the last fence.
     // The retirement worker only needs the Linux device and its BOs.
-    fn wait(self, depth: Option<&super::framebuffer::Plane>, lost: impl FnOnce()) -> i32 {
+    fn wait(self, lost: impl FnOnce()) -> i32 {
         match self {
             Self::Rejected(code) => code,
             Self::Streaming(stream) => {
@@ -3355,15 +3478,11 @@ impl Flush {
                 fence,
                 write,
                 held,
-                depth_publish,
                 _reads,
             } => {
                 if fence.wait(std::time::Duration::from_secs(5)).is_err() {
                     lost();
                     return -1;
-                }
-                if let Some(zs) = depth {
-                    zs.initialized.publish(depth_publish)
                 }
                 for lease in write {
                     lease.complete()
@@ -3423,9 +3542,9 @@ pub(super) fn flush_target_mode(
         None => return g31_abi::INVALID_LAYOUT,
     };
     // The public API releases the binding lock before the terminal wait.
-    job.wait(depth, || {
+    job.wait(|| {
         current(|c| {
-            c.inputs.submission_failed = true;
+            lose(c);
             Ok(())
         })
     })
@@ -3451,7 +3570,7 @@ pub(super) fn flush_bound(
         return g31_abi::INVALID_LAYOUT;
     }
     match submit_bound(c, device, colors, depth, flip_y, false) {
-        Ok(job) => job.wait(depth, || c.inputs.submission_failed = true),
+        Ok(job) => job.wait(|| lose(c)),
         Err(OUT_OF_MEMORY) => g31_abi::NO_MEMORY,
         Err(_) => g31_abi::INVALID_LAYOUT,
     }
@@ -3966,21 +4085,96 @@ fn submit_bound(
     deferred: bool,
 ) -> Result<Flush> {
     let mut none = None;
-    submit_bound_with(c, device, colors, depth, flip_y, deferred, &mut none)
+    submit_bound_with(c, device, colors, depth, None, flip_y, deferred, &mut none)
 }
 
+/// The depth and stencil that the plane has everywhere before the next pass,
+/// or any value if it is still undefined.
+fn uniform_zs(
+    c: &Binding,
+    depth: Option<&super::framebuffer::Plane>,
+    window: bool,
+) -> Option<(f32, u8)> {
+    if window && c.frames.default_zs_clear.is_some() {
+        return c.frames.default_zs_clear;
+    }
+    let state = &depth?.initialized;
+    state
+        .uniform_clear()
+        .or_else(|| state.is_undefined().then_some((1.0, 0)))
+}
+
+/// `leave_out_zs` is the caller's decision on `Inputs::leaves_out_zs`, if it
+/// had to make one before.
+#[allow(clippy::too_many_arguments)]
 fn submit_bound_with(
     c: &mut Binding,
     device: &g31_linux::Device,
     colors: &super::framebuffer::Colors,
     depth: Option<&super::framebuffer::Plane>,
+    leave_out_zs: Option<bool>,
+    flip_y: bool,
+    deferred: bool,
+    chained: &mut Option<ChainedWrite>,
+) -> Result<Flush> {
+    let attempt = |c: &mut Binding, chained: &mut Option<ChainedWrite>| {
+        try_submit_bound(
+            c,
+            device,
+            colors,
+            depth,
+            leave_out_zs,
+            flip_y,
+            deferred,
+            chained,
+        )
+    };
+    // The caller waits for the passes of this context and tries again, unless
+    // there are none.
+    let alone = c.inputs.detached.is_empty();
+    let refusal = |result: &Result<Flush>| match *result {
+        Ok(Flush::Rejected(g31_abi::BUSY)) => {
+            alone.then(|| std::io::Error::other("another context uses one of its images"))
+        }
+        Err(0x507) | Ok(Flush::Rejected(0 | -1)) => None,
+        Err(code) => Some(handoff::refused(code)),
+        Ok(Flush::Rejected(g31_abi::NO_MEMORY)) => Some(handoff::refused(OUT_OF_MEMORY)),
+        Ok(Flush::Rejected(_)) => Some(handoff::refused(INVALID_OPERATION)),
+        Ok(_) => None,
+    };
+    let mut result = attempt(c, chained);
+    // Storage that finished passes keep for later ones can be in the way.
+    if refusal(&result).is_some_and(|e| g31_linux::out_of_memory(&e))
+        && c.batch_pool
+            .as_ref()
+            .is_some_and(g31_linux::BatchPool::purge)
+    {
+        result = attempt(c, chained);
+    }
+    match refusal(&result) {
+        // The commands are still recorded. They would fail in the same way
+        // the next time, and with them everything that follows.
+        Some(error) if !deferred => {
+            Ok(c.inputs
+                .leave_out(device, &error, Vec::new(), chained.take()))
+        }
+        _ => result,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_submit_bound(
+    c: &mut Binding,
+    device: &g31_linux::Device,
+    colors: &super::framebuffer::Colors,
+    depth: Option<&super::framebuffer::Plane>,
+    leave_out_zs: Option<bool>,
     flip_y: bool,
     deferred: bool,
     chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
     use g31_linux::{ColorLoad, MrtColor};
-    let zs_prior_dead = flip_y && depth.is_some_and(|p| !p.initialized.is_materialized());
-    try_promote_leading_clear(c, colors, flip_y, depth.is_some(), zs_prior_dead);
+    try_promote_leading_clear(c, colors, flip_y, depth);
     try_promote_fullscreen_clear(c, colors);
     let dst = colors.iter().flatten().next().ok_or(INVALID_OPERATION)?;
     let count = colors
@@ -4091,10 +4285,8 @@ fn submit_bound_with(
         )
     };
     let clears_touch_zs = i.clears.iter().any(|cl| cl.2 & 0x500 != 0);
-    let no_zs_use = dst.samples == 0
-        && !clears_touch_zs
-        && depth.is_some_and(|p| !p.buffer.is_imported())
-        && i.pending.iter().all(|p| !p.raster.uses_zs());
+    let no_zs_use =
+        leave_out_zs.unwrap_or_else(|| i.leaves_out_zs(dst.samples, depth, effective_reset_zs));
     let elide_reset_zs =
         (!flip_y || !cfg!(any(test, debug_assertions))) && effective_reset_zs && no_zs_use;
     let elide_untouched_zs = !cfg!(any(test, debug_assertions)) && !effective_reset_zs && no_zs_use;
@@ -4118,21 +4310,58 @@ fn submit_bound_with(
     } else {
         super::framebuffer::DepthPublish::Materialized
     };
+    let dirties_stencil = i.dirties_stencil();
     let mut last_host: Option<(&super::texture::Sample, usize)> = None;
+    // Without a pass of this context in flight, what is in the way belongs to
+    // another one.
+    let alone = !deferred && i.detached.is_empty();
+    let others = if alone {
+        super::texture::Others::Join
+    } else {
+        super::texture::Others::Report
+    };
+    // A pass can sample an image that it also writes, such as another level
+    // of the same texture. The write lease that it takes covers that read.
+    let mut covered = handoff::SmallIds::new();
+    for &id in chained
+        .as_ref()
+        .map_or(&[][..], ChainedWrite::deferred_skip_ids)
+    {
+        covered.push(id);
+    }
+    for p in colors
+        .iter()
+        .flatten()
+        .chain((!elide_zs).then_some(plane).flatten())
+    {
+        covered.push(p.buffer.mapping().reservation);
+    }
+    if handoff::others::listed() {
+        let reads: Vec<u64> = i
+            .pending
+            .iter()
+            .flat_map(|p| {
+                let state = &p.state;
+                let first = state.texture.iter();
+                first
+                    .chain(state.second_texture.as_deref())
+                    .chain(&state.extra_textures)
+            })
+            .filter_map(super::texture::Sample::gpu_reservation)
+            .collect();
+        handoff::others::settle(Some(c.owner), &reads, &covered);
+    }
     for packet in &i.pending {
         if let Some(generation) = packet.occlusion.as_ref()
             && let Err(code) = generation.report(device)
         {
             if code == 0x507 {
-                i.submission_failed = true;
+                i.lose();
                 return Ok(Flush::Rejected(-1));
             }
             return Err(code);
         }
         let owned_writes = chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes);
-        let skip_ids = chained
-            .as_ref()
-            .map_or(&[][..], ChainedWrite::deferred_skip_ids);
         if packet.state.second_texture.is_none()
             && packet.state.extra_textures.is_empty()
             && let Some(s) = packet.state.texture.as_ref()
@@ -4150,12 +4379,13 @@ fn submit_bound_with(
             .texture
             .as_ref()
             .map(|s| {
-                s.prepare_draw_all_skip(
+                s.prepare_draw_all(
                     device,
                     packet.state.second_texture.as_deref(),
                     &packet.state.extra_textures,
                     owned_writes,
-                    skip_ids,
+                    &covered,
+                    others,
                 )
             })
             .transpose()
@@ -4171,10 +4401,7 @@ fn submit_bound_with(
                 }
                 images.push(t);
             }
-            Err(e)
-                if (deferred || !i.detached.is_empty())
-                    && e.kind() == std::io::ErrorKind::WouldBlock =>
-            {
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 // A sampled shared image may still have a writer. No
                 // command has escaped and the exact packet can retry.
                 return Ok(Flush::Rejected(g31_abi::BUSY));
@@ -4190,11 +4417,23 @@ fn submit_bound_with(
             }
         }
     }
+    let acquire = || {
+        let buffers = colors
+            .iter()
+            .flatten()
+            .map(|p| &p.buffer)
+            .chain((!elide_zs).then_some(plane).flatten().map(|z| &z.buffer));
+        if alone {
+            super::framebuffer::acquire_writes_waiting(buffers)
+        } else {
+            super::framebuffer::acquire_writes(buffers)
+        }
+    };
     let permit = if deferred {
         match device.reserve_stream() {
             Ok(value) => Some(if multi { value } else { value.single_target() }),
             Err(_) if device.is_lost() => {
-                i.submission_failed = true;
+                i.lose();
                 return Ok(Flush::Rejected(-1));
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -4213,14 +4452,14 @@ fn submit_bound_with(
     let expanded = match prepared {
         Ok(sources) => sources,
         Err(0x507) => {
-            i.submission_failed = true;
+            i.lose();
             return Ok(Flush::Rejected(-1));
         }
         Err(e) => return Err(e),
     };
     let layout = stream::Layout {
         multi,
-        opaque: dst.opaque(),
+        opaque: dst.lacks_alpha(),
         flip_y,
         attached: attached && !elide_zs,
         has_depth: has_depth && !elide_zs,
@@ -4272,12 +4511,7 @@ fn submit_bound_with(
             let write = if chained.is_some() {
                 Vec::new()
             } else {
-                let buffers = colors
-                    .iter()
-                    .flatten()
-                    .map(|p| &p.buffer)
-                    .chain((!elide_zs).then_some(plane).flatten().map(|z| &z.buffer));
-                match super::framebuffer::acquire_writes(buffers) {
+                match acquire() {
                     Ok(write) => write,
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         return Ok(Flush::Rejected(g31_abi::BUSY));
@@ -4308,6 +4542,9 @@ fn submit_bound_with(
                 Ok(Some(fence)) => {
                     drop(expanded);
                     i.submitted(true);
+                    if let Some(z) = plane {
+                        z.initialized.publish(depth_publish, dirties_stencil);
+                    }
                     let write = chained
                         .as_mut()
                         .filter(|ch| ch.has_target_leases())
@@ -4319,7 +4556,6 @@ fn submit_bound_with(
                         fence,
                         write,
                         held,
-                        depth_publish,
                         _reads: images,
                     });
                 }
@@ -4330,10 +4566,9 @@ fn submit_bound_with(
                         lease.complete();
                     }
                 }
-                Err(_) => {
+                Err(e) => {
                     drop(expanded);
-                    i.submitted(false);
-                    return Ok(Flush::Rejected(-1));
+                    return Ok(i.leave_out(device, &e, write, chained.take()));
                 }
             }
         }
@@ -4462,18 +4697,13 @@ fn submit_bound_with(
         && let Some(prev) = chained.take()
         && prev.finish_sync().is_err()
     {
-        i.submission_failed = true;
+        i.lose();
         return Err(0x507);
     }
     let write = if same_target_chain {
         Vec::new()
     } else {
-        let buffers = colors
-            .iter()
-            .flatten()
-            .map(|p| &p.buffer)
-            .chain((!elide_zs).then_some(plane).flatten().map(|z| &z.buffer));
-        match super::framebuffer::acquire_writes(buffers) {
+        match acquire() {
             Ok(write) => write,
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 return Ok(Flush::Rejected(g31_abi::BUSY));
@@ -4501,7 +4731,7 @@ fn submit_bound_with(
             write,
             colors: colors.clone(),
             depth: if elide_zs { None } else { plane.cloned() },
-            depth_state: plane.map(|p| (p.initialized.clone(), depth_publish)),
+            depth_state: plane.map(|p| (p.initialized.clone(), depth_publish, dirties_stencil)),
             zs: (clear_depth, clear_stencil),
             count,
             layout,
@@ -4512,14 +4742,8 @@ fn submit_bound_with(
     // The pool belongs to this context, not its share group. Only pass
     // the view to an entire packed submission. Ordered fallback and
     // deferred continuations still use the original device.
-    let forward = (c.forward_pixels
-        && !multi
-        && dst.samples == 0
-        && !i.observed()
-        && !restore
-        && !keep_color
-        && i.clears.is_empty())
-    .then(|| device.with_forward_pixel_kill());
+    let forward = (c.forward_pixels && !multi && dst.samples == 0 && !i.observed())
+        .then(|| device.with_forward_pixel_kill());
     let device = forward.as_ref().unwrap_or(device);
     let pooled = c
         .batch_pool
@@ -4808,23 +5032,25 @@ fn submit_bound_with(
     drop(expanded);
     // A submitted or uncertain batch must never be replayed. Earlier
     // allocation/validation errors leave the recorded commands intact.
-    if !cfg!(any(test, debug_assertions))
-        && flip_y
-        && !deferred
-        && submitted.is_ok()
-        && !i.pending.is_empty()
-    {
+    let fence = match submitted {
+        Ok(fence) => fence,
+        Err(e) => return Ok(i.leave_out(device, &e, write, chained.take())),
+    };
+    if !cfg!(any(test, debug_assertions)) && flip_y && !deferred && !i.pending.is_empty() {
         let old = std::mem::take(&mut i.pending);
         handoff::offload_drop(old);
     }
-    i.submitted(submitted.is_ok());
-    if submitted.is_ok() && !flip_y {
+    i.submitted(true);
+    if !flip_y {
         c.inputs.record_fbo_output(dst.buffer.mapping().reservation);
         if let Some(d) = depth {
             c.inputs.record_fbo_output(d.buffer.mapping().reservation);
         }
     }
-    if submitted.is_ok() && flip_y {
+    if let Some(z) = plane {
+        z.initialized.publish(depth_publish, dirties_stencil);
+    }
+    if flip_y {
         if elide_reset_zs {
             c.frames.default_zs_clear = Some((clear_depth, clear_stencil));
         } else if ds.is_some() {
@@ -4833,21 +5059,15 @@ fn submit_bound_with(
     }
     let mut write = write;
     let mut held = Vec::new();
-    if submitted.is_ok()
-        && let Some(mut ch) = chained.take()
-    {
+    if let Some(mut ch) = chained.take() {
         write.extend(ch.take_target_leases());
         held.extend(ch.take_read_leases());
     }
-    Ok(match submitted {
-        Ok(fence) => Flush::Active {
-            fence,
-            write,
-            held,
-            depth_publish,
-            _reads: images,
-        },
-        Err(_) => Flush::Rejected(-1),
+    Ok(Flush::Active {
+        fence,
+        write,
+        held,
+        _reads: images,
     })
 }
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
@@ -5015,7 +5235,7 @@ mod tests {
             assert_eq!(clear_mask(0x4000, 0x0102_0304), 0);
             assert!(current(|c| {
                 assert!(has_work(c));
-                let code = Flush::Rejected(g31_abi::BUSY).wait(None, || {
+                let code = Flush::Rejected(g31_abi::BUSY).wait(|| {
                     c.inputs.submission_failed = true;
                 });
                 assert_eq!(code, g31_abi::BUSY);
@@ -5040,6 +5260,7 @@ mod tests {
             assert_eq!(clear_mask(0x4500, 0xff11_2233), 0);
             assert!(pending());
             assert!(current(|c| Ok(c.inputs.reset_zs)));
+            assert!(!current(|c| Ok(c.inputs.dirties_stencil())));
             let enable: extern "C" fn(u32) =
                 std::mem::transmute((t.get_proc)(c"glEnable".as_ptr()));
             let scissor: extern "C" fn(i32, i32, i32, i32) =
@@ -5050,6 +5271,8 @@ mod tests {
             scissor(4, 8, 1, 2);
             assert_eq!(clear_mask(0x500, 0), 0);
             current(|c| {
+                assert!(c.inputs.dirties_stencil());
+                assert!(!c.inputs.leaves_out_zs(0, None, true));
                 assert_eq!(c.inputs.clears.len(), 2);
                 let (_, ref state, mask, color) = c.inputs.clears[0];
                 let first = state.rect_clear(48, true, true, mask, color)?;

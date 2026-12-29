@@ -246,7 +246,7 @@ fn clear_provenance_cannot_escape_its_own_two_triangles() {
 }
 
 #[test]
-fn shader_discard_and_depth_restore_never_get_a_forward_permission() {
+fn a_shader_that_discards_may_be_killed_and_a_depth_restore_may_not() {
     use g31_compiler::graphics::{compile_shader, depth_restore, link};
     let vs = compile_shader(
         ShaderStage::Vertex,
@@ -261,13 +261,20 @@ fn shader_discard_and_depth_restore_never_get_a_forward_permission() {
         uniforms: &[1.],
     }];
     let mut plan = Plan::new(&draws).unwrap();
-    plan.forward = Policy::new(true);
-    assert_eq!(plan.forward_pixels(0), ForwardPixels::Disabled);
-    let mut data = plan.encode(BASE, 0x209).unwrap();
+    let data = plan.encode(BASE, 0x209).unwrap();
     assert_eq!(ptr(&data.draws[0], 528) as u32, 0x01e12200);
     verify(&plan, &data).unwrap();
-    data.draws[0][530] ^= 8;
+    plan.forward = Policy::new(true);
+    assert_eq!(plan.forward_pixels(0), ForwardPixels::Discard);
     assert!(verify(&plan, &data).is_err());
+    let mut data = plan.encode(BASE, 0x209).unwrap();
+    assert_eq!(ptr(&data.draws[0], 528) as u32, 0x01512200);
+    verify(&plan, &data).unwrap();
+    for bit in 0..32 {
+        data.draws[0][528 + bit / 8] ^= 1 << (bit % 8);
+        assert!(verify(&plan, &data).is_err(), "bit={bit}");
+        data.draws[0][528 + bit / 8] ^= 1 << (bit % 8);
+    }
     let restore = depth_restore().unwrap();
     let raw = crate::triangle::sampled::quad(&restore);
     let mut plan = Plan::new(&raw).unwrap();

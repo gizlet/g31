@@ -105,6 +105,7 @@ fn rejects_unsafe_components_and_keeps_open_directory_pinned() {
     let linked = root.0.join("redirect");
     symlink(&other.0, &linked).unwrap();
     assert!(Disk::at(&linked, UUID, APP).is_err());
+    assert!(Disk::at(&linked.join(""), UUID, APP).is_err());
     let driver = root.0.join("g31-vulkan");
     symlink(&other.0, &driver).unwrap();
     assert!(Disk::at(&root.0, UUID, APP).is_err());
@@ -121,6 +122,29 @@ fn rejects_unsafe_components_and_keeps_open_directory_pinned() {
     disk.write(b"stays here").unwrap();
     assert_eq!(disk.read().unwrap(), b"stays here");
     assert!(fs::read_dir(&other.0).unwrap().next().is_none());
+}
+
+#[test]
+fn folders_above_need_not_be_readable_and_may_be_links() {
+    let root = Root::new();
+    let system = root.0.join("system");
+    let own = system.join("own");
+    for dir in [&system, &own] {
+        DirBuilder::new().mode(0o700).create(dir).unwrap();
+    }
+    let link = root.0.join("data");
+    symlink(&system, &link).unwrap();
+    // Searching is all that the user may do here.
+    mode(&system, 0o100);
+    let results = [own, link.join("own"), link.join("own/")].map(|path| {
+        let disk = Disk::at(&path, UUID, APP)?;
+        disk.write(b"kept")?;
+        Ok::<_, io::Error>(disk.read())
+    });
+    mode(&system, 0o700);
+    for result in results {
+        assert_eq!(result.unwrap().unwrap(), b"kept");
+    }
 }
 
 #[test]

@@ -15,7 +15,17 @@ pub(super) struct Output<'a> {
     location: Option<u8>,
     pub index: u8,
     line: usize,
+    /// Number of components in the shader. The value always has four.
+    pub width: usize,
     pub value: Option<Value>,
+}
+
+impl Output<'_> {
+    /// The components of `value` that the shader can see.
+    pub fn declared(&self, mut value: Value) -> Value {
+        value.len = self.width;
+        value
+    }
 }
 
 #[derive(Debug, Default, Clone)]
@@ -23,6 +33,8 @@ pub(super) struct Outputs<'a> {
     pub entries: Vec<Output<'a>>,
     pub builtin: Option<Builtin>,
     pub advanced: BlendSupport,
+    /// The shader writes no color, and its only entry stands in for one.
+    pub colorless: bool,
 }
 
 impl<'a> Outputs<'a> {
@@ -32,6 +44,7 @@ impl<'a> Outputs<'a> {
         location: Option<u8>,
         index: u8,
         line: usize,
+        width: usize,
         value: Option<Value>,
     ) -> Result<()> {
         if self.entries.len() >= 8 {
@@ -45,16 +58,17 @@ impl<'a> Outputs<'a> {
             location,
             index,
             line,
+            width,
             value,
         });
         Ok(())
     }
 
     pub fn declare(&mut self, decl: Decl<'a>, location: Option<u32>, index: u8) -> Result<()> {
-        if decl.width != 4 || location.is_some_and(|i| i >= 8) {
+        if !(1..=4).contains(&decl.width) || location.is_some_and(|i| i >= 8) {
             return Err(error(
                 decl.line,
-                "expected vec4 fragment output at location 0..7",
+                "expected fragment output with up to four components at location 0..7",
             ));
         }
         self.add(
@@ -62,6 +76,7 @@ impl<'a> Outputs<'a> {
             location.map(|i| i as u8),
             index,
             decl.line,
+            decl.width,
             None,
         )
     }
@@ -72,7 +87,12 @@ impl<'a> Outputs<'a> {
             .iter_mut()
             .find(|d| d.name == Some(name))
             .ok_or(error(line, "assignment to undeclared fragment output"))?;
-        if value.len != 4 || value.columns != 1 || dest.value.replace(value).is_some() {
+        // Only the general front end widens smaller outputs.
+        if value.len != 4
+            || dest.width != 4
+            || value.columns != 1
+            || dest.value.replace(value).is_some()
+        {
             return Err(error(
                 line,
                 "invalid or repeated fragment output assignment",
@@ -107,7 +127,7 @@ impl<'a> Outputs<'a> {
             return Err(error(line, "repeated fragment output assignment"));
         }
         self.builtin = Some(kind);
-        self.add(None, Some(slot), 0, line, Some(value))
+        self.add(None, Some(slot), 0, line, 4, Some(value))
     }
 
     pub fn assign_secondary_builtin(&mut self, value: Value, line: usize) -> Result<()> {
@@ -130,7 +150,7 @@ impl<'a> Outputs<'a> {
             return Err(error(line, "repeated secondary fragment output assignment"));
         }
         self.builtin = Some(Builtin::Color);
-        self.add(None, Some(0), 1, line, Some(value))
+        self.add(None, Some(0), 1, line, 4, Some(value))
     }
 
     /// GLSL ES 3.00 through 3.20 require every fragment location in
@@ -158,6 +178,14 @@ impl<'a> Outputs<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Such a fragment still covers its pixel for depth and stencil. The
+    /// draw paths expect a color from it, which must not reach any target.
+    pub fn without_color(&mut self, any: Value, line: usize) -> Result<()> {
+        self.entries.clear();
+        self.colorless = true;
+        self.add(None, Some(0), 0, line, 4, Some(any))
     }
 
     pub fn values(&self) -> impl Iterator<Item = Value> + '_ {

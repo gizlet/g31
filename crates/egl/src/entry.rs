@@ -94,7 +94,7 @@ pub(super) fn query(d: P, name: i32) -> *const c_char {
         Ok(match name {
             0x3053 => c"G31".as_ptr(),
             0x3054 => c"1.0 G31 development".as_ptr(),
-            EXTENSIONS if s.diagnostic=>c"EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_KHR_image_base EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_MESA_image_dma_buf_export EGL_KHR_fence_sync EGL_ANDROID_native_fence_sync EGL_KHR_wait_sync".as_ptr(),
+            EXTENSIONS if s.diagnostic=>c"EGL_KHR_create_context EGL_KHR_no_config_context EGL_KHR_surfaceless_context EGL_KHR_image_base EGL_EXT_image_dma_buf_import EGL_EXT_image_dma_buf_import_modifiers EGL_MESA_image_dma_buf_export EGL_KHR_fence_sync EGL_ANDROID_native_fence_sync EGL_KHR_wait_sync".as_ptr(),
             0x308d if s.diagnostic=>c"OpenGL OpenGL_ES".as_ptr(),
             EXTENSIONS | 0x308d => c"".as_ptr(),
             _ => return Err(BAD_PARAMETER),
@@ -306,6 +306,7 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
         let mut major = 1;
         let mut minor = 0;
         let mut profile = 0;
+        let mut flags = 0;
         // SAFETY: caller supplies a terminated EGLint attribute array.
         unsafe {
             attrs(p, |k, v| match k {
@@ -321,11 +322,18 @@ unsafe extern "C" fn create_context(d: P, c: P, share: P, p: *const i32) -> P {
                     profile = v;
                     Ok(())
                 }
-                0x30fc if v == 0 => Ok(()),
+                0x30fc => {
+                    flags = v;
+                    Ok(())
+                }
+                // EGL_NO_RESET_NOTIFICATION_KHR is what every context does.
+                0x31bd if client == 0x30a2 && v == 0x31be => Ok(()),
+                0x31bd if client == 0x30a2 && v == 0x31bf => Err(BAD_MATCH),
                 _ => Err(BAD_ATTRIBUTE),
             })?
         }
         requested(client, major, minor, profile)?;
+        context_flags(client, major, flags)?;
         let key = st::id()?;
         s.contexts.try_reserve(1).map_err(|_| BAD_ALLOC)?;
         let context = st::Context::new(
@@ -358,6 +366,24 @@ fn requested(client: u32, major: i32, minor: i32, profile: i32) -> st::Result<()
         }
         _ => Err(BAD_MATCH),
     }
+}
+/// The bits of EGL_CONTEXT_FLAGS_KHR. A debug context may be like any other,
+/// and one that is not forward compatible may leave out nothing.
+fn context_flags(client: u32, major: i32, flags: i32) -> st::Result<()> {
+    const DEBUG: i32 = 1;
+    const FORWARD_COMPATIBLE: i32 = 2;
+    const ROBUST_ACCESS: i32 = 4;
+    if flags & !(DEBUG | FORWARD_COMPATIBLE | ROBUST_ACCESS) != 0 {
+        return Err(BAD_ATTRIBUTE);
+    }
+    // Forward compatibility came with OpenGL 3.0, and does not exist in ES.
+    // There is no context with robust buffer access.
+    if flags & FORWARD_COMPATIBLE != 0 && (client != 0x30a2 || major < 3)
+        || flags & ROBUST_ACCESS != 0
+    {
+        return Err(BAD_MATCH);
+    }
+    Ok(())
 }
 extern "C" fn query_context(d: P, ctx: P, key: i32, out: *mut i32) -> Bool {
     integer(
@@ -511,5 +537,23 @@ mod qualification {
         assert_eq!(requested(0x30a2, 3, 3, 3), Err(BAD_ATTRIBUTE));
         assert_eq!(requested(0x30a0, 3, 3, 0), Err(BAD_MATCH));
         assert_eq!(requested(0x30a0, 1, 0, 0), Err(BAD_MATCH));
+    }
+
+    #[test]
+    fn context_flags_are_hints_or_impossible_requests() {
+        const GL: u32 = 0x30a2;
+        const ES: u32 = 0x30a0;
+        for (client, major, flags, expected) in [
+            (GL, 3, 0, Ok(())),
+            (GL, 3, 1 | 2, Ok(())),
+            (ES, 3, 1, Ok(())),
+            (GL, 2, 2, Err(BAD_MATCH)),
+            (ES, 3, 2, Err(BAD_MATCH)),
+            (GL, 3, 4, Err(BAD_MATCH)),
+            (ES, 3, 4, Err(BAD_MATCH)),
+            (GL, 3, 8, Err(BAD_ATTRIBUTE)),
+        ] {
+            assert_eq!(context_flags(client, major, flags), expected);
+        }
     }
 }

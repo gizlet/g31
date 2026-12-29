@@ -92,7 +92,8 @@ impl Layout {
         if !(1..=65536).contains(&width) || !(1..=65536).contains(&height) {
             return Err(Error::InvalidExtent);
         }
-        if !matches!(cpp, 1 | 2 | 4 | 8 | 16) {
+        // Only a sampled RGB32F image has twelve bytes.
+        if !matches!(cpp, 1 | 2 | 4 | 8 | 12 | 16) {
             return Err(Error::InvalidTarget);
         }
         let (block, pitch, rows, scale) = match self {
@@ -188,7 +189,8 @@ pub enum Color {
     /// Clear bytes are always supplied in logical r,g,b,a order.
     Rgba8([u8; 4]),
     Bgra8([u8; 4]),
-    /// Linear RGBA8 tile buffer encoded to sRGB on writeback (FBD `sRGB` bit).
+    /// Linear bytes for an sRGB target. Its tile buffer holds encoded colors:
+    /// the blend unit encodes what is drawn, but nothing encodes a clear.
     Srgb8Alpha8([u8; 4]),
     /// Single-channel 8-bit UNORM writeback (v7 `Color Format::R8` = 16).
     R8(u8),
@@ -210,6 +212,16 @@ pub struct Target {
     /// Resolve normalized samples to one plane. Otherwise write each
     /// sample into its own plane, separated by the surface stride.
     pub resolve: bool,
+}
+
+fn srgb_encode(linear: u8) -> u8 {
+    let c = f32::from(linear) / 255.0;
+    let c = if c <= 0.003_130_8 {
+        12.92 * c
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    };
+    (c * 255.0).round() as u8
 }
 
 impl Color {
@@ -238,7 +250,9 @@ impl Color {
         const RGBA: u32 = 0x688;
         const BGRA: u32 = 0x60a;
         match self {
-            Self::Rgba8(bytes) | Self::Srgb8Alpha8(bytes) => {
+            Self::Rgba8(bytes) => (1, 19, RGBA, [u32::from_le_bytes(bytes); 4]),
+            Self::Srgb8Alpha8([r, g, b, a]) => {
+                let bytes = [srgb_encode(r), srgb_encode(g), srgb_encode(b), a];
                 (1, 19, RGBA, [u32::from_le_bytes(bytes); 4])
             }
             Self::Bgra8(bytes) => (1, 19, BGRA, [u32::from_le_bytes(bytes); 4]),
@@ -580,22 +594,25 @@ pub fn crc_layout(extent: [u32; 2]) -> Result<(u32, u32), Error> {
     Ok((row_stride, size))
 }
 
-/// Bifrost v7 Empty Tile Elimination sentinel CRC hash for a single cleared
-/// render target (RT0). Bit 63 is 0 (hardware sets bit 63 for non-empty tiles)
-/// and bit 62 is 1 so zero-initialized CRC buffers never match.
-pub fn crc_clear_color(clear: Color) -> u64 {
-    const PRIMES: [u64; 4] = [16381, 16369, 16363, 16361];
-    let (_, _, _, lanes) = clear.fields();
-    let mut hash = 0u64;
-    for (prime, lane) in PRIMES.into_iter().zip(lanes) {
-        hash ^= prime * u64::from(lane);
+/// Checksum of a tile without geometry, for a single render target (RT0). The
+/// GPU stores it as given and skips such a tile when the table already holds
+/// the same value, so no two clear colors may share one. Formats of up to four
+/// bytes repeat one word in all lanes, and that word fits as it is.
+///
+/// Bit 63 is 0 (the GPU sets it for tiles with geometry) and bit 62 is 1, so
+/// that a zeroed table never matches.
+pub fn crc_clear_color(clear: Color) -> Result<u64, Error> {
+    if clear.cpp() > 4 {
+        return Err(Error::InvalidTarget);
     }
-    (1u64 << 62) | ((hash & ((1u64 << 46) - 1)) << 16)
+    let (_, _, _, [word, ..]) = clear.fields();
+    Ok((1 << 62) | (u64::from(word) << 16))
 }
 
 /// Patch an encoded single-RT depth FBD (`length >= 576`, `Has ZS CRC Extension`
 /// set) to enable v7 CRC Transaction Elimination and Empty Tile Elimination.
 pub fn apply_crc(frame: &mut [u8], extent: [u32; 2], clear: Color, crc: Crc) -> Result<(), Error> {
+    let empty_tile = crc_clear_color(clear)?;
     let (row_stride, size) = crc_layout(extent)?;
     if crc.row_stride != row_stride || crc.bytes < u64::from(size) {
         return Err(Error::InvalidStride);
@@ -618,7 +635,7 @@ pub fn apply_crc(frame: &mut [u8], extent: [u32; 2], clear: Color, crc: Crc) -> 
     word(frame, BASE + 8, crc.row_stride);
     let w3 = u32::from_le_bytes(frame[BASE + 12..BASE + 16].try_into().unwrap());
     word(frame, BASE + 12, w3 & !(7 << 11));
-    double(frame, BASE + 48, crc_clear_color(clear));
+    double(frame, BASE + 48, empty_tile);
     Ok(())
 }
 
@@ -690,6 +707,7 @@ pub fn pre_frame_color_shader() -> Result<PreFrameColorShader, Error> {
 /// Encode the 832-byte Bifrost v7 `Pre Frame 0` wallpaper color-preload block
 /// at `base_va` (64-byte aligned). `tex_va` points to a 32-byte Bifrost v7
 /// texture descriptor and `sampler_va` points to its 32-byte sampler descriptor.
+/// `format` is the format of the render target.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_pre_frame_color(
     out: &mut [u8; PRE_FRAME_BYTES],
@@ -700,6 +718,7 @@ pub fn encode_pre_frame_color(
     wait_7: bool,
     tex_va: u64,
     sampler_va: u64,
+    format: crate::raster::TargetFormat,
 ) -> Result<(), Error> {
     if !(1..=65536).contains(&extent[0]) || !(1..=65536).contains(&extent[1]) {
         return Err(Error::InvalidExtent);
@@ -780,11 +799,12 @@ pub fn encode_pre_frame_color(
     // Message Preload 1: VAR_TEX varying 0, texture/sampler 0, FP16, skip=true.
     let preload = crate::raster::FragmentConfig::var_tex(0, 0, true, true, false);
     out[RSD_OFF + 60..RSD_OFF + 62].copy_from_slice(&preload.to_le_bytes());
-    // Fixed-function Replace FP16 -> RGBA8 blend descriptor for RT0.
-    word(out, RSD_OFF + 64, (1 << 9) | (1 << 11));
-    word(out, RSD_OFF + 68, 0xf012_2122);
-    word(out, RSD_OFF + 72, 1 | (3 << 3));
-    word(out, RSD_OFF + 76, 237 << 12);
+    // Fixed-function Replace blend descriptor for RT0, from FP16 to the
+    // format of the target.
+    let blend = crate::raster::ColorState::preload(format)?;
+    for (i, value) in blend.into_iter().enumerate() {
+        word(out, RSD_OFF + 64 + i * 4, value);
+    }
     // Viewport covering full attachment (0,0)..(W-1,H-1).
     word(out, VP_OFF, f32::NEG_INFINITY.to_bits());
     word(out, VP_OFF + 4, f32::NEG_INFINITY.to_bits());
@@ -858,6 +878,7 @@ mod tests {
             sh.wait_7,
             0x0600_0000,
             0x0600_0020,
+            crate::raster::TargetFormat::Rgba8,
         )
         .unwrap();
         let u32at = |b: &[u8], o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
@@ -907,14 +928,84 @@ mod tests {
     }
 
     #[test]
-    fn crc_clear_color_sets_bit62_clears_bit63_and_differs_by_color() {
-        let a = crc_clear_color(Color::Rgba8([0, 0, 0, 0]));
-        let b = crc_clear_color(Color::Rgba8([104, 138, 170, 255]));
-        assert_eq!(a >> 62, 1);
-        assert_eq!(b >> 62, 1);
-        assert_eq!(a & 0xffff, 0);
-        assert_eq!(b & 0xffff, 0);
-        assert_ne!(a, b);
+    fn color_preload_writes_the_format_of_its_target() {
+        use crate::raster::TargetFormat as F;
+        for (format, memory, srgb) in [
+            (F::Rgba8, 237 << 12, 0),
+            (F::R8, 237 << 12, 0),
+            (F::Rg8, 237 << 12, 0),
+            (F::Srgb8Alpha8, 237 << 12 | 1 << 20, 1 << 10),
+            (F::Rgb565, 227 << 12 | 16, 0),
+            (F::Rg16Float, 207 << 12, 0),
+            (F::Rgba16Float, 223 << 12, 0),
+        ] {
+            let mut pf = [0u8; PRE_FRAME_BYTES];
+            let (base, code, tex) = (0x0400_0000, 0x0500_0000, 0x0600_0000);
+            encode_pre_frame_color(
+                &mut pf,
+                base,
+                [64, 64],
+                code,
+                false,
+                false,
+                tex,
+                tex + 32,
+                format,
+            )
+            .unwrap();
+            let blend: Vec<u32> = pf[512 + 64..512 + 80]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|&b| u32::from_le_bytes(b))
+                .collect();
+            let expected = [1 << 9 | 1 << 11 | srgb, 0xf012_2122, 1 | 3 << 3, memory];
+            assert_eq!(blend, expected, "{format:?}");
+        }
+    }
+
+    #[test]
+    fn texels_of_twelve_bytes_keep_the_row_alignment() {
+        let row = |pitch| Layout::Linear { pitch }.checked(10, 4, 12);
+        assert_eq!(row(128), Ok((2, 128, 512)));
+        assert_eq!(row(120), Err(Error::InvalidStride));
+        assert_eq!(row(64), Err(Error::InvalidStride));
+    }
+
+    #[test]
+    fn an_srgb_target_is_cleared_to_the_encoded_color() {
+        let word = |bytes| Color::Srgb8Alpha8(bytes).fields().3[0].to_le_bytes();
+        assert_eq!(word([51, 153, 102, 51]), [124, 203, 170, 51]);
+        assert_eq!(word([0, 1, 255, 255]), [0, 13, 255, 255]);
+    }
+
+    #[test]
+    fn empty_tile_checksums_tell_all_clear_colors_apart() {
+        let value = |word: u32| crc_clear_color(Color::Rgba8(word.to_le_bytes())).unwrap();
+        // Each pair shared a value while the checksum was a hash.
+        assert_ne!(value(0xff0b_ee2a), value(0xff0b_eeaa));
+        assert_ne!(value(0x0000_0001), value(0x0000_2499));
+        for clear in [
+            Color::Rgba8([1, 2, 3, 4]),
+            Color::Bgra8([1, 2, 3, 4]),
+            Color::Srgb8Alpha8([1, 2, 3, 4]),
+            Color::R8(9),
+            Color::Rg8([9, 8]),
+            Color::Rgb565([90, 80, 70, 60]),
+            Color::Raw32(0x1234_5678),
+        ] {
+            let value = crc_clear_color(clear).unwrap();
+            assert_eq!(value >> 62, 1);
+            assert_eq!(value & 0xffff, 0);
+            assert_eq!([(value >> 16) as u32; 4], clear.fields().3, "{clear:?}");
+        }
+        for clear in [
+            Color::Rgba16Float([7; 4]),
+            Color::Raw64([7; 2]),
+            Color::Raw128([7; 4]),
+        ] {
+            assert!(crc_clear_color(clear).is_err(), "{clear:?}");
+        }
     }
 
     #[test]
@@ -1011,7 +1102,7 @@ mod tests {
         assert_eq!(&buf[204..224], &zs_before[..]);
         assert_eq!(
             u64::from_le_bytes(buf[240..248].try_into().unwrap()),
-            crc_clear_color(color.clear)
+            crc_clear_color(color.clear).unwrap()
         );
     }
 

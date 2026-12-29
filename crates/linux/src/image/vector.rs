@@ -159,6 +159,8 @@ impl Device {
         if !owner.owns(image.buffer) {
             return Err(invalid("image write lease does not own the destination"));
         }
+        // The next pass with tile checksums may run under this lease.
+        image.buffer.invalidate_crc();
         self.vector(kernel, grid, words, storage, Some(image), Some(owner), deps)
     }
 

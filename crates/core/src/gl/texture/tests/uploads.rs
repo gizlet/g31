@@ -356,3 +356,227 @@ fn reading_texture_attached_to_fbo_does_not_demote_it_to_single_level_storage() 
     assert_eq!(checked_capture().chain.as_ref().unwrap().levels.len(), 3);
     expect(0);
 }
+
+fn host_level(index: usize) -> Arc<Level> {
+    current(|c| Ok(lock(c.textures.active(TARGET)?).at(index).cloned())).unwrap()
+}
+fn host_texels(level: &Level) -> &[u8] {
+    let Source::Owned(pixels) = &level.source else {
+        panic!("expected a host level");
+    };
+    &pixels.bytes
+}
+/// A zeroed 4x4 level after `data` replaced the 2x2 texels at (1, 2).
+fn patched(bpp: usize, data: &[u8]) -> Vec<u8> {
+    let mut level = vec![0; 16 * bpp];
+    for (y, row) in data.chunks(2 * bpp).enumerate() {
+        level[((2 + y) * 4 + 1) * bpp..][..2 * bpp].copy_from_slice(row);
+    }
+    level
+}
+/// Update a level that a draw still holds, and check every byte of both
+/// generations.
+fn update_inside(internal: u32, format: u32, ty: u32, bpp: usize) {
+    bind(TARGET, named_texture());
+    storage(TARGET, 1, internal, 4, 4);
+    pixel_store(0x0cf5, 1);
+    expect(0);
+    let held = host_level(0);
+    let data: Vec<u8> = (1..=4 * bpp as u8).collect();
+    // SAFETY: 2x2 texels, tightly packed, no unpack buffer.
+    unsafe { sub(TARGET, 0, 1, 2, 2, 2, format, ty, data.as_ptr().cast()) };
+    expect(0);
+    assert_eq!(
+        host_texels(&host_level(0)),
+        patched(bpp, &data),
+        "{internal:#x}"
+    );
+    assert_eq!(host_texels(&held), vec![0; 16 * bpp], "{internal:#x}");
+}
+
+#[test]
+fn half_float_updates_keep_the_stored_texel_size() {
+    let _ctx = Session::open();
+    for (internal, format, bpp) in [(RGBA16F, RGBA, 8), (RG16F, RG, 4), (R16F, RED, 2)] {
+        update_inside(internal, format, HALF_FLOAT, bpp);
+    }
+}
+
+#[test]
+fn display_lists_record_half_floats_at_full_size() {
+    // SAFETY: one newly allocated compatibility context owned by this test.
+    let _ctx = unsafe {
+        let api = &*table();
+        let c = (api.create)(g31_abi::DESKTOP_COMPAT, null_mut());
+        assert!(!c.is_null() && (api.bind)(c));
+        Session(c)
+    };
+    let new_list = entry!(c"glNewList", extern "C" fn(u32, u32));
+    let end_list = entry!(c"glEndList", extern "C" fn());
+    let call_list = entry!(c"glCallList", extern "C" fn(u32));
+    for (internal, format, bpp) in [(RGBA16F, RGBA, 8), (RG16F, RG, 4), (R16F, RED, 2)] {
+        bind(TARGET, named_texture());
+        storage(TARGET, 1, internal, 4, 4);
+        pixel_store(0x0cf5, 1);
+        let data: Vec<u8> = (1..=4 * bpp as u8).collect();
+        new_list(1, 0x1300);
+        // SAFETY: 2x2 texels, tightly packed, no unpack buffer.
+        unsafe {
+            sub(
+                TARGET,
+                0,
+                1,
+                2,
+                2,
+                2,
+                format,
+                HALF_FLOAT,
+                data.as_ptr().cast(),
+            )
+        };
+        end_list();
+        expect(0);
+        assert_eq!(host_texels(&host_level(0)), vec![0; 16 * bpp]);
+        call_list(1);
+        expect(0);
+        assert_eq!(
+            host_texels(&host_level(0)),
+            patched(bpp, &data),
+            "{internal:#x}"
+        );
+    }
+}
+
+#[test]
+fn levels_stored_as_uploaded_accept_updates() {
+    let _ctx = Session::open();
+    for (internal, format, ty, bpp) in [
+        (R32F, RED, FLOAT, 4),
+        (RG32F, RG, FLOAT, 8),
+        (RGB32F, RGB, FLOAT, 12),
+        (RGBA32F, RGBA, FLOAT, 16),
+        (RGB10_A2, RGBA, UNSIGNED_INT_2_10_10_10_REV, 4),
+        (R11F_G11F_B10F, RGB, UNSIGNED_INT_10F_11F_11F_REV, 4),
+        (R8_SNORM, RED, BYTE, 1),
+        (RG8_SNORM, RG, BYTE, 2),
+        (RGBA8_SNORM, RGBA, BYTE, 4),
+    ] {
+        update_inside(internal, format, ty, bpp);
+    }
+}
+
+#[test]
+fn updates_of_another_type_are_refused() {
+    let _ctx = Session::open();
+    for (internal, format, ty) in [
+        (R8_SNORM, RED, U8),
+        (RG8_SNORM, RG, U8),
+        (RGBA8_SNORM, RGBA, U8),
+        (RGBA32F, RGBA, U8),
+        (RGB10_A2, RGBA, U8),
+        (R32F, RED, HALF_FLOAT),
+        (RGBA16F, RGBA, U8),
+        (RGBA8, RGBA, HALF_FLOAT),
+        (DEPTH24, RGBA, U8),
+    ] {
+        bind(TARGET, named_texture());
+        storage(TARGET, 1, internal, 4, 4);
+        expect(0);
+        let before = host_texels(&host_level(0)).to_vec();
+        let data = [0x5au8; 4 * 4 * 8];
+        // SAFETY: 4x4 texels of at most eight bytes, no unpack buffer.
+        unsafe { sub(TARGET, 0, 0, 0, 4, 4, format, ty, data.as_ptr().cast()) };
+        expect(INVALID_OPERATION);
+        assert_eq!(host_texels(&host_level(0)), before, "{internal:#x}");
+    }
+}
+
+#[test]
+fn floats_become_half_and_packed_floats() {
+    let _ctx = Session::open();
+    pixel_store(0x0cf5, 1);
+    let floats = [0.5f32, -2.0, 1.0 / 3.0, 1e6, 2.0, 1.0, 0.25, 0.0];
+    let half = [0x3800u16, 0xc000, 0x3555, 0x7c00, 0x4000, 0x3c00, 0x3400, 0];
+    let bytes = |n: usize| {
+        half[..n]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<u8>>()
+    };
+    // Two texels of each format. The packed one has no sign and no infinity.
+    let packed: Vec<u8> = [0x380 | 0x1aa << 22, 0x7bf | 0x400 << 11 | 0x1e0 << 22]
+        .iter()
+        .flat_map(|v: &u32| v.to_le_bytes())
+        .collect();
+    for (internal, format, stored) in [
+        (R16F, RED, bytes(2)),
+        (RG16F, RG, bytes(4)),
+        (RGBA16F, RGBA, bytes(8)),
+        (R11F_G11F_B10F, RGB, packed),
+    ] {
+        bind(TARGET, named_texture());
+        // SAFETY: two tightly packed texels, no unpack buffer.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                internal as i32,
+                2,
+                1,
+                0,
+                format,
+                FLOAT,
+                floats.as_ptr().cast(),
+            );
+        }
+        expect(0);
+        assert_eq!(host_texels(&host_level(0)), stored, "{internal:#x}");
+        let one = &floats[..stored.len() / 2 / 2];
+        let texel = stored.len() / 2;
+        // SAFETY: as above, one texel.
+        unsafe { sub(TARGET, 0, 1, 0, 1, 1, format, FLOAT, one.as_ptr().cast()) };
+        expect(0);
+        let level = host_level(0);
+        assert_eq!(host_texels(&level)[..texel], stored[..texel]);
+        assert_eq!(host_texels(&level)[texel..], stored[..texel]);
+    }
+    for (internal, format) in [(RGBA8, RGBA), (RGB10_A2, RGBA), (R8_SNORM, RED)] {
+        bind(TARGET, named_texture());
+        // SAFETY: refused before the pointer is read.
+        unsafe {
+            image(
+                TARGET,
+                0,
+                internal as i32,
+                1,
+                1,
+                0,
+                format,
+                FLOAT,
+                floats.as_ptr().cast(),
+            );
+        }
+        expect(INVALID_OPERATION);
+    }
+}
+
+#[test]
+fn half_floats_round_to_the_nearest_value() {
+    for (value, half) in [
+        (1.0f32, 0x3c00u16),
+        (0.1, 0x2e66),
+        (1.0 + 1.0 / 2048.0, 0x3c00),
+        (1.0 + 3.0 / 2048.0, 0x3c02),
+        (65504.0, 0x7bff),
+        (65519.0, 0x7bff),
+        (65520.0, 0x7c00),
+        (f32::NEG_INFINITY, 0xfc00),
+        (5.960_464_5e-8, 0x0001),
+        (2.0e-8, 0),
+        (6.103_515_6e-5, 0x0400),
+        (-6.1e-5, 0x83ff),
+    ] {
+        assert_eq!(f32_to_f16(value), half, "{value}");
+    }
+    assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+}

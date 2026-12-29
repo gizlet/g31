@@ -232,16 +232,17 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
         heap: buffers[3].gpu_va,
         target: buffers[4].gpu_va,
     };
-    for (n, depth, clip, corners) in [
-        (4, true, false, false),
-        (4, false, false, false),
-        (5, true, false, false),
-        (5, true, true, false),
-        (5, false, true, false),
-        (6, true, true, false),
-        (6, true, true, true),
-        (6, false, true, true),
-        (7, true, true, true),
+    use crate::TargetFormat as F;
+    for (n, depth, clip, corners, format) in [
+        (4, true, false, false, F::Rgba8),
+        (4, false, false, false, F::Rg16Float),
+        (5, true, false, false, F::Rgba8),
+        (5, true, true, false, F::Srgb8Alpha8),
+        (5, false, true, false, F::Rgba8),
+        (6, true, true, false, F::Rgba8),
+        (6, true, true, true, F::Rg16Float),
+        (6, false, true, true, F::Srgb8Alpha8),
+        (7, true, true, true, F::Rgba8),
     ] {
         // Exercise the same closed arithmetic with real 11-level
         // U-interleaved texture descriptors as well as the linear probe.
@@ -288,6 +289,7 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
         let mut plan = Plan::new(&draws).unwrap();
         plan.forward = policy;
         plan.output_offset = 64;
+        plan.target_formats[0] = format;
         plan.depth = depth.then_some(DepthInfo {
             format: crate::DepthFormat::D24S8,
             offset: 0,
