@@ -2,6 +2,7 @@
 //! A binding can record more CPU packets, but never submits a dependent
 //! pass or publishes a sync marker before the previous result is known.
 use super::super::framebuffer::{Colors, Plane, acquire_writes, acquire_writes_waiting};
+use super::super::raster::State;
 use super::super::texture::Others;
 use super::*;
 use g31_linux::Device;
@@ -4541,8 +4542,7 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && i.queries.can_detach()
         && i.gpu_draw.is_none()
         && (i.clear.is_some() || release)
-        && !i.pending.is_empty()
-        && (i.clears.is_empty() || shadow)
+        && (release || !i.pending.is_empty() && i.clears.is_empty())
         && i.barriers.is_empty()
         && (slots == 1 || (release && slots != 0) || shadow)
         && i.pending.iter().all(|p| {
@@ -4620,6 +4620,18 @@ pub(in crate::gl) fn submit_switch(
     let msaa = colors.iter().flatten().any(|p| p.samples != 0);
     if msaa && !msaa_detachable(c, colors, depth) {
         return g31_abi::FRAME_DECLINED;
+    }
+    if c.inputs.pending.is_empty() && c.inputs.clears.is_empty() {
+        // The pass only clears, but a list of draws cannot be empty. Clear
+        // one pixel twice.
+        let Some(color) = c.inputs.clear else {
+            return g31_abi::FRAME_DECLINED;
+        };
+        let pixel = State::for_blit([0, 0, 1, 1], false).routed(c.frames.all_slots());
+        let color = color.to_le_bytes();
+        if c.inputs.push_clear(pixel, 0x4000, color).is_err() {
+            return g31_abi::FRAME_DECLINED;
+        }
     }
     let active_colors: usize = colors.iter().flatten().count();
     let multi_rt = colors[1..].iter().any(Option::is_some);

@@ -17,7 +17,7 @@ struct entry {
     void (*run)(int);
     int arg, known;
 };
-static struct entry entries[900];
+static struct entry entries[2000];
 static int count;
 static const struct entry *current;
 

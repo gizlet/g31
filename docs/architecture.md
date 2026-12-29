@@ -449,8 +449,10 @@ accepts transitions between existing local single-sample texture targets
 and back to framebuffer zero. Read-only binds leave the draw target in
 place. A pass that keeps previous pixels may use a nearest preload of the
 old color and, where needed, a depth or stencil restore. A supported
-fully cleared depth texture uses a private masked color plane. Observed
-passes and ineligible draws take the ordered path.
+fully cleared depth texture uses a private masked color plane. Clears inside
+a pass are draws for the worker. A pass that only clears gets a draw of one
+pixel, because a list of draws cannot be empty. Observed passes and ineligible
+draws take the ordered path.
 
 The [completion service](../crates/linux/src/submit/streams.rs) observes
 the submitted fence without reserving another hardware job. The

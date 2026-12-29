@@ -744,6 +744,65 @@ static void hidden(int arg) {
     check(&t, "after draws that hide each other");
 }
 
+// Passes with clears after their start or nothing but clears, left for another framebuffer.
+enum { L_PART, L_MIDDLE, L_LAST, L_ONLY, L_ONLY_PART, L_DEPTH, L_DEPTH_PART, L_COLOR_AND_DEPTH, LEAVES };
+static const char *const leaves[] = {"part", "middle", "last", "only", "onlypart", "depth", "depthpart", "both"};
+static void part_clear(struct target *t, int x0, int y0, int x1, int y1, const color c, GLbitfield mask, float depth) {
+    glEnable(GL_SCISSOR_TEST);
+    glScissor(x0, y0, x1 - x0, y1 - y0);
+    if (c) glClearColor(c[0], c[1], c[2], c[3]);
+    glClearDepthf(depth);
+    glClear(mask);
+    glDisable(GL_SCISSOR_TEST);
+    if (c) put(t, x0, y0, x1, y1, c);
+}
+static void leave(int arg) {
+    static struct target t, other;
+    int how = arg % LEAVES, two = arg / LEAVES;
+    if (!make(&t, RGBA8, depth_buffer()) || !make(&other, RGBA8, 0)) return;
+    static struct target second;
+    if (two) { // the pass draws two images with the same picture
+        second.f = t.f, second.tex = texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT1, GL_TEXTURE_2D, second.tex, 0);
+        glDrawBuffers(2, (const GLenum[]){GL_COLOR_ATTACHMENT0, GL_COLOR_ATTACHMENT1});
+    }
+    GLuint p = program(RECT_VS, two ? "#version 300 es\nprecision highp float;\nuniform vec4 color;\nlayout(location = 0) out vec4 o;\n"
+                                      "layout(location = 1) out vec4 q;\nvoid main() { o = color; q = color; }\n"
+                                    : PLAIN_FS);
+    GLint at = glGetUniformLocation(p, "color");
+#define SHAPE(x0, y0, x1, y1, z, c) glUseProgram(p), glUniform4fv(at, 1, c), draw_rect(p, x0, y0, x1, y1, z), put(&t, x0, y0, x1, y1, c)
+    glEnable(GL_DEPTH_TEST);
+    clear(&t, D, 1);
+    for (int n = 0; n < 9; n++) {
+        const float *a = palette[n % 4], *b = palette[(n + 1) % 4], *c = palette[(n + 2) % 4];
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        if (how != L_ONLY_PART) clear(&t, a, 1);
+        if (how == L_PART) part_clear(&t, 8, 8, 40, 40, b, GL_COLOR_BUFFER_BIT, 1);
+        if (how == L_ONLY_PART) part_clear(&t, 4 * n, 8, 4 * n + 20, 40, b, GL_COLOR_BUFFER_BIT, 1);
+        if (how != L_ONLY && how != L_ONLY_PART) SHAPE(20, 20, 50, 60, -0.5f, c);
+        if (how == L_MIDDLE || how == L_LAST) part_clear(&t, 30, 10, 60, 30, b, GL_COLOR_BUFFER_BIT, 1);
+        if (how == L_DEPTH) glClear(GL_DEPTH_BUFFER_BIT);
+        if (how == L_DEPTH_PART) part_clear(0, 0, 0, W, 40, 0, GL_DEPTH_BUFFER_BIT, 1);
+        if (how == L_COLOR_AND_DEPTH) clear(&t, b, 1);
+        if (how >= L_DEPTH || how == L_MIDDLE) {
+            SHAPE(40, 24, 56, 64, 0.5f, a); // behind the first one, where its depth is left
+            if (how == L_MIDDLE) put(&t, 40, 24, 50, 30, b), put(&t, 40, 30, 50, 60, c);
+            if (how == L_DEPTH_PART) put(&t, 40, 40, 50, 60, c);
+        }
+        rect(&other, 0, 0, W, H, 0, b); // leaves the framebuffer
+        if (n % 3 == 2) {
+            glDisable(GL_DEPTH_TEST);
+            memcpy(second.want, t.want, sizeof t.want);
+            check(&t, "after leaving the framebuffer");
+            if (two) check(&second, "the second image after leaving the framebuffer");
+            check(&other, "the next framebuffer");
+            glEnable(GL_DEPTH_TEST);
+        }
+    }
+    glDisable(GL_DEPTH_TEST);
+}
+
 // A draw that may discard stores its depth, even where an opaque draw without
 // a depth test covers it before the GPU has got to it.
 static void hidden_depth(int stencil) {
@@ -2285,6 +2344,7 @@ int main(int argc, char **argv) {
         add(crowd, i, "crowd-%s%s%s", i & 1 ? "window" : "fbo", i & 2 ? "-busy" : "", i & 4 ? "-leaves" : "");
     add(own_image, 0, "own-color");
     add(own_image, 1, "own-depth");
+    for (int i = 0; i < 2 * LEAVES; i++) add(leave, i, "leave-%s%s", leaves[i % LEAVES], i < LEAVES ? "" : "-mrt");
     add(hidden_depth, 0, "hidden-depth");
     add(hidden_depth, 1, "hidden-stencil");
     add(layers, 1, "layers-one");
