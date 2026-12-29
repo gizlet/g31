@@ -1,6 +1,10 @@
-//! One progress thread per device, shared by all logical queues. Only ready
+//! Progress threads of a device, shared by all logical queues. Only ready
 //! work may allocate descriptors or consume a hardware submission slot.
 //! Backend submission and fence queries always run outside the state lock.
+//!
+//! A staged submission has two parts, each in the order of its queue: one
+//! hands the work to the GPU, the other follows it to its end. So the next
+//! submission can be prepared while the GPU still works on this one.
 
 use crate::Error;
 use std::{
@@ -164,9 +168,9 @@ pub struct Submit {
 }
 
 impl Submit {
-    // Both methods run with the owning device state locked. No slot is
+    // These methods run with the owning device state locked. No slot is
     // mutated until every validation and budget check has succeeded.
-    fn binary_dependencies(&mut self, owner: &Weak<Shared>) -> Result<(), Error> {
+    fn producers(&mut self, owner: &Weak<Shared>) -> Result<(), Error> {
         for (index, sem) in self.binary_waits.iter().enumerate() {
             if !sem.owner.ptr_eq(owner) || self.binary_waits[..index].iter().any(|s| s.same(sem)) {
                 return Err(Error::InvalidSync);
@@ -177,6 +181,10 @@ impl Submit {
             };
             self.after.push(producer.clone());
         }
+        Ok(())
+    }
+
+    fn consumers(&mut self, owner: &Weak<Shared>) -> Result<(), Error> {
         for (index, sem) in self.binary_signals.iter().enumerate() {
             if !sem.owner.ptr_eq(owner) || self.binary_signals[..index].iter().any(|s| s.same(sem))
             {
@@ -215,8 +223,33 @@ impl Submit {
 pub type Poll = Box<dyn FnMut() -> Result<bool, Error> + Send + 'static>;
 type Work = Box<dyn FnOnce() -> Result<Poll, Error> + Send + 'static>;
 
+/// The part of a submission that a job carries out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Stage {
+    Whole,
+    /// Hand the work to the GPU.
+    Encode,
+    /// Follow it to its end. The poll says when to ask again.
+    Finish,
+}
+
+/// The jobs that a thread runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Duty {
+    All,
+    Encode,
+    Rest,
+}
+
+impl Duty {
+    fn covers(self, stage: Stage) -> bool {
+        self == Self::All || (self == Self::Encode) == (stage == Stage::Encode)
+    }
+}
+
 struct Job {
     submit: Submit,
+    stage: Stage,
     ticket: Ticket,
     start: Option<Work>,
     accepted: Instant,
@@ -224,6 +257,7 @@ struct Job {
 
 struct Running {
     ticket: Ticket,
+    stage: Stage,
     poll: Poll,
 }
 
@@ -240,21 +274,24 @@ pub struct QueueStats {
 struct State {
     jobs: VecDeque<Job>,
     stats: QueueStats,
+    /// A finishing job may have come to its end since the last poll.
+    woken: bool,
 }
 
 impl State {
-    fn next(&self, max_active: usize) -> Option<usize> {
+    fn next(&self, max_active: usize, duty: Duty) -> Option<usize> {
         if self.stats.active >= max_active {
             return None;
         }
+        // Encoding jobs keep their order among themselves, as do all others.
         self.jobs.iter().enumerate().position(|(i, job)| {
-            job.start.is_some()
+            duty.covers(job.stage)
+                && job.start.is_some()
                 && job.submit.ready()
-                && !self
-                    .jobs
-                    .iter()
-                    .take(i)
-                    .any(|j| j.submit.queue == job.submit.queue)
+                && !self.jobs.iter().take(i).any(|j| {
+                    j.submit.queue == job.submit.queue
+                        && (j.stage == Stage::Encode) == (job.stage == Stage::Encode)
+                })
         })
     }
 
@@ -274,11 +311,40 @@ struct Shared {
     state: Mutex<State>,
     cancel: Cancellation,
     changed: Condvar,
+    /// The thread that only encodes waits here, if there is one.
+    encode: Option<Condvar>,
     max_pending: usize,
     max_active: usize,
 }
 
+/// Has the scheduler ask a staged submission again whether its work ended.
+#[derive(Clone, Default)]
+pub struct Waker(Weak<Shared>);
+
+impl Waker {
+    /// From any thread, also under locks of the backend: no callback runs.
+    pub fn wake(&self) {
+        if let Some(shared) = self.0.upgrade() {
+            shared.state.lock().unwrap_or_else(|e| e.into_inner()).woken = true;
+            shared.changed.notify_all();
+        }
+    }
+}
+
 impl Shared {
+    /// Wake everyone that what just changed may concern.
+    fn notify(&self, state: &State) {
+        self.changed.notify_all();
+        if let Some(encode) = &self.encode
+            && state
+                .jobs
+                .iter()
+                .any(|j| j.stage == Stage::Encode && j.start.is_some())
+        {
+            encode.notify_one();
+        }
+    }
+
     fn stop(&self, error: Error) {
         let mut state = self.state.lock().unwrap();
         // Serialize publication with admission and waiter registration.
@@ -291,6 +357,9 @@ impl Shared {
         state.stats.pending = 0;
         drop(state);
         self.changed.notify_all();
+        if let Some(encode) = &self.encode {
+            encode.notify_all();
+        }
         // A cancelled start callback may own a guard whose destructor
         // waits on a later job. Wake every waiter before dropping even
         // the first callback. None of this runs under the queue lock.
@@ -316,10 +385,14 @@ impl Shared {
             signal.timeline.value.store(signal.value, Ordering::Release);
         }
         ticket.finish(Ok(()));
-        self.changed.notify_all();
+        self.notify(&state);
     }
 
-    fn progress(&self) {
+    fn progress(&self, duty: Duty) {
+        let changed = match (duty, &self.encode) {
+            (Duty::Encode, Some(encode)) => encode,
+            _ => &self.changed,
+        };
         let mut running = Vec::<Running>::new();
         loop {
             let work = {
@@ -327,29 +400,41 @@ impl Shared {
                 if self.cancel.check().is_err() {
                     return;
                 }
-                if let Some(index) = state.next(self.max_active) {
+                if duty != Duty::Encode {
+                    // The polls below see everything that came before.
+                    state.woken = false;
+                }
+                if let Some(index) = state.next(self.max_active, duty) {
                     let job = &mut state.jobs[index];
-                    let task = (job.ticket.clone(), job.start.take().unwrap());
+                    let stage = job.stage;
+                    let task = (job.ticket.clone(), stage, job.start.take().unwrap());
                     let wait = job.accepted.elapsed();
-                    state.stats.longest_wait = state.stats.longest_wait.max(wait);
-                    state.stats.pending -= 1;
+                    // A staged submission counts as pending until it is encoded.
+                    if stage != Stage::Finish {
+                        state.stats.longest_wait = state.stats.longest_wait.max(wait);
+                        state.stats.pending -= 1;
+                    }
                     state.stats.active += 1;
                     state.stats.peak_active = state.stats.peak_active.max(state.stats.active);
                     Some(task)
                 } else if running.is_empty() {
                     // The same mutex protects readiness checks and registration.
-                    drop(self.changed.wait(state).unwrap());
+                    drop(changed.wait(state).unwrap());
                     continue;
                 } else {
                     None
                 }
             };
-            if let Some((ticket, start)) = work {
+            if let Some((ticket, stage, start)) = work {
                 if self.cancel.check().is_err() {
                     return;
                 }
                 match start() {
-                    Ok(poll) => running.push(Running { ticket, poll }),
+                    Ok(poll) => running.push(Running {
+                        ticket,
+                        stage,
+                        poll,
+                    }),
                     Err(e) => {
                         self.stop(e);
                         return;
@@ -377,55 +462,85 @@ impl Shared {
             }
             if !running.is_empty() {
                 let state = self.state.lock().unwrap();
-                if self.cancel.check().is_ok() && state.next(self.max_active).is_none() {
+                if self.cancel.check().is_ok()
+                    && (duty == Duty::Encode || !state.woken)
+                    && state.next(self.max_active, duty).is_none()
+                {
                     // A bounded timeout covers backends with no eventfd.
-                    drop(
-                        self.changed
-                            .wait_timeout(state, Duration::from_millis(1))
-                            .unwrap(),
-                    );
+                    let announced = running.iter().all(|r| r.stage == Stage::Finish);
+                    let pause = if announced { ANNOUNCED } else { UNANNOUNCED };
+                    drop(changed.wait_timeout(state, pause).unwrap());
                 }
             }
         }
     }
 }
 
+/// How long polls that cannot say when to ask again are left alone.
+const UNANNOUNCED: Duration = Duration::from_millis(1);
+/// The same for polls that can. Only a precaution.
+const ANNOUNCED: Duration = Duration::from_millis(250);
+
 /// FIFO within one queue, independent progress across queues. A pending job
 /// consumes no active slot. One extra ready slot lets another queue produce a
 /// missing signal even when every normal pending slot is occupied.
 pub struct Device {
     shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
 }
 
 impl Device {
+    /// One thread does everything.
     pub fn new(max_pending: usize, max_active: usize) -> Result<Self, Error> {
+        Self::start(max_pending, max_active, &[Duty::All])
+    }
+
+    /// A thread of its own encodes staged submissions, for a single queue.
+    pub fn staged(max_pending: usize) -> Result<Self, Error> {
+        Self::start(max_pending, 2, &[Duty::Encode, Duty::Rest])
+    }
+
+    fn start(max_pending: usize, max_active: usize, duties: &[Duty]) -> Result<Self, Error> {
         if max_pending == 0 || max_active == 0 {
             return Err(Error::InvalidRange);
         }
-        let shared = Arc::new(Shared {
-            state: Mutex::new(State {
-                jobs: VecDeque::new(),
-                stats: QueueStats::default(),
+        let encode = duties.contains(&Duty::Encode).then(Condvar::new);
+        let mut device = Self {
+            shared: Arc::new(Shared {
+                state: Mutex::new(State {
+                    jobs: VecDeque::new(),
+                    stats: QueueStats::default(),
+                    woken: false,
+                }),
+                cancel: Cancellation(Arc::default()),
+                changed: Condvar::new(),
+                encode,
+                max_pending,
+                max_active,
             }),
-            cancel: Cancellation(Arc::default()),
-            changed: Condvar::new(),
-            max_pending,
-            max_active,
-        });
-        let progress = shared.clone();
-        let worker = thread::Builder::new()
-            .name("g31-progress".into())
-            .spawn(move || progress.progress())
-            .map_err(|_| Error::OutOfMemory)?;
-        Ok(Self {
-            shared,
-            worker: Some(worker),
-        })
+            workers: Vec::new(),
+        };
+        for &duty in duties {
+            let progress = device.shared.clone();
+            let name = match duty {
+                Duty::Encode => "g31-encode",
+                _ => "g31-progress",
+            };
+            let worker = thread::Builder::new()
+                .name(name.into())
+                .spawn(move || progress.progress(duty))
+                .map_err(|_| Error::OutOfMemory)?;
+            device.workers.push(worker);
+        }
+        Ok(device)
     }
 
     pub fn cancellation(&self) -> Cancellation {
         self.shared.cancel.clone()
+    }
+
+    pub fn waker(&self) -> Waker {
+        Waker(Arc::downgrade(&self.shared))
     }
 
     pub fn timeline(&self, initial: u64) -> Timeline {
@@ -446,7 +561,7 @@ impl Device {
     /// queue. A stalled timeline wait on that queue must not delay this
     /// signal. The previous binary wait has to have completed first.
     pub fn acquired(&self, semaphore: &Binary) -> Result<(), Error> {
-        let _state = self.shared.state.lock().unwrap();
+        let state = self.shared.state.lock().unwrap();
         self.shared.cancel.check()?;
         let owner = Arc::downgrade(&self.shared);
         if !semaphore.owner.ptr_eq(&owner) {
@@ -464,7 +579,7 @@ impl Device {
         };
         ticket.finish(Ok(()));
         *slot = Payload::Signal(ticket);
-        self.shared.changed.notify_all();
+        self.shared.notify(&state);
         Ok(())
     }
 
@@ -512,7 +627,7 @@ impl Device {
             return Err(Error::InvalidSync);
         }
         sem.value.store(signal.value, Ordering::Release);
-        self.shared.changed.notify_all();
+        self.shared.notify(&state);
         Ok(())
     }
 
@@ -529,6 +644,131 @@ impl Device {
         start: impl FnOnce() -> Result<Poll, Error> + Send + 'static,
     ) -> Result<Ticket, Error> {
         let mut state = self.shared.state.lock().unwrap();
+        self.admit(&mut state, &mut submit)?;
+        let ticket = self.ticket();
+        submit.reserve_binary(&ticket);
+        state.jobs.push_back(Job {
+            submit,
+            stage: Stage::Whole,
+            ticket: ticket.clone(),
+            start: Some(Box::new(start)),
+            accepted: Instant::now(),
+        });
+        state.stats.pending += 1;
+        state.stats.peak_pending = state.stats.peak_pending.max(state.stats.pending);
+        self.shared.changed.notify_all();
+        Ok(ticket)
+    }
+
+    /// Enqueue work that needs the CPU only until it has been handed over.
+    ///
+    /// `encode` hands it over. It starts once the waits are met and every
+    /// earlier staged submission of the queue has been handed over, on the
+    /// calling thread if `inline` is set and nothing is in the way. `finish`
+    /// follows the work to its end, once everything earlier in the queue has
+    /// ended. When its poll finds the work unfinished, it has arranged for a
+    /// call of [`Waker::wake`]. Then come the signals and the ticket.
+    pub fn submit_staged(
+        &self,
+        mut submit: Submit,
+        inline: bool,
+        encode: impl FnOnce() -> Result<Poll, Error> + Send + 'static,
+        finish: impl FnOnce() -> Result<Poll, Error> + Send + 'static,
+    ) -> Result<Ticket, Error> {
+        let mut state = self.shared.state.lock().unwrap();
+        let (waits, after) = self.admit(&mut state, &mut submit)?;
+        let (handed, ended) = (self.ticket(), self.ticket());
+        // Whatever only keeps signals in order need not hold back the work.
+        let mut end = Submit {
+            queue: submit.queue,
+            binary_signals: std::mem::take(&mut submit.binary_signals),
+            signals: std::mem::take(&mut submit.signals),
+            waits: submit.waits.split_off(waits),
+            after: submit.after.split_off(after),
+            ..Submit::default()
+        };
+        end.after.push(handed.clone());
+        submit.reserve_binary(&handed);
+        end.reserve_binary(&ended);
+        let inline = inline
+            && state.stats.active < self.shared.max_active
+            && submit.ready()
+            && !state
+                .jobs
+                .iter()
+                .any(|j| j.stage == Stage::Encode && j.submit.queue == submit.queue);
+        let accepted = Instant::now();
+        let (start, here): (Option<Work>, _) = if inline {
+            (None, Some(encode))
+        } else {
+            (Some(Box::new(encode)), None)
+        };
+        state.jobs.push_back(Job {
+            submit,
+            stage: Stage::Encode,
+            ticket: handed.clone(),
+            start,
+            accepted,
+        });
+        state.jobs.push_back(Job {
+            submit: end,
+            stage: Stage::Finish,
+            ticket: ended.clone(),
+            start: Some(Box::new(finish)),
+            accepted,
+        });
+        if let Some(encode) = here {
+            state.stats.active += 1;
+            state.stats.peak_active = state.stats.peak_active.max(state.stats.active);
+            drop(state);
+            self.run_here(&handed, encode);
+        } else {
+            state.stats.pending += 1;
+            state.stats.peak_pending = state.stats.peak_pending.max(state.stats.pending);
+            match &self.shared.encode {
+                Some(encode) => encode.notify_one(),
+                None => self.shared.changed.notify_all(),
+            }
+        }
+        Ok(ended)
+    }
+
+    /// Run a job that holds its place among the active ones. It drops what it
+    /// owns before its ticket completes, and stops the device if it fails.
+    fn run_here(&self, ticket: &Ticket, start: impl FnOnce() -> Result<Poll, Error>) {
+        struct Guard<'a>(Option<&'a Shared>);
+        impl Drop for Guard<'_> {
+            fn drop(&mut self) {
+                if let Some(shared) = self.0 {
+                    shared.stop(Error::DeviceLost);
+                }
+            }
+        }
+        let mut guard = Guard(Some(&self.shared));
+        let result = start().and_then(|mut poll| {
+            while !poll()? {
+                thread::sleep(UNANNOUNCED);
+            }
+            Ok(())
+        });
+        guard.0 = None;
+        match result {
+            Ok(()) => self.shared.complete(ticket),
+            Err(error) => self.shared.stop(error),
+        }
+    }
+
+    fn ticket(&self) -> Ticket {
+        Ticket {
+            owner: Arc::downgrade(&self.shared),
+            result: Arc::new(Outcome::default()),
+        }
+    }
+
+    /// Check a submission and put it behind what it depends on. Returns how
+    /// many of its waits and of its antecedents the work itself has to await.
+    /// The others keep its signals in order.
+    fn admit(&self, state: &mut State, submit: &mut Submit) -> Result<(usize, usize), Error> {
         self.shared.cancel.check()?;
         let owner = Arc::downgrade(&self.shared);
         if submit
@@ -540,7 +780,9 @@ impl Device {
         {
             return Err(Error::InvalidSync);
         }
-        submit.binary_dependencies(&owner)?;
+        submit.producers(&owner)?;
+        let work = (submit.waits.len(), submit.after.len());
+        submit.consumers(&owner)?;
         for (i, signal) in submit.signals.iter().enumerate() {
             let sem = &signal.timeline;
             if signal.value <= sem.value()
@@ -569,91 +811,7 @@ impl Device {
             state.stats.full += 1;
             return Err(Error::BudgetExceeded);
         }
-        let ticket = Ticket {
-            owner,
-            result: Arc::new(Outcome::default()),
-        };
-        submit.reserve_binary(&ticket);
-        state.jobs.push_back(Job {
-            submit,
-            ticket: ticket.clone(),
-            start: Some(Box::new(start)),
-            accepted: Instant::now(),
-        });
-        state.stats.pending += 1;
-        state.stats.peak_pending = state.stats.peak_pending.max(state.stats.pending);
-        self.shared.changed.notify_all();
-        Ok(ticket)
-    }
-
-    /// Execute self-contained work directly on the calling thread when the
-    /// scheduler is completely idle and the submission has no wait/signal
-    /// dependencies. Reserves an active FIFO slot while `run` executes so any
-    /// concurrent submission serializes strictly behind it, and guarantees all
-    /// resources owned by `run` are dropped before the ticket completes.
-    ///
-    /// Returns `Ok(Some(ticket))` when executed inline (including if `run`
-    /// fails and stops the device), or `Ok(None)` if the queue is busy or the
-    /// submission carries sync dependencies so the caller can fall back to
-    /// `submit`.
-    pub fn try_run_inline(
-        &self,
-        submit: &Submit,
-        run: impl FnOnce() -> Result<(), Error>,
-    ) -> Result<Option<Ticket>, Error> {
-        if !submit.binary_waits.is_empty()
-            || !submit.binary_signals.is_empty()
-            || !submit.waits.is_empty()
-            || !submit.signals.is_empty()
-            || !submit.after.is_empty()
-        {
-            return Ok(None);
-        }
-        let ticket = {
-            let mut state = self.shared.state.lock().unwrap();
-            self.shared.cancel.check()?;
-            if !state.jobs.is_empty() || state.stats.active >= self.shared.max_active {
-                return Ok(None);
-            }
-            let ticket = Ticket {
-                owner: Arc::downgrade(&self.shared),
-                result: Arc::new(Outcome::default()),
-            };
-            state.jobs.push_back(Job {
-                submit: Submit {
-                    queue: submit.queue,
-                    ..Submit::default()
-                },
-                ticket: ticket.clone(),
-                start: None,
-                accepted: Instant::now(),
-            });
-            state.stats.active += 1;
-            state.stats.peak_active = state.stats.peak_active.max(state.stats.active);
-            ticket
-        };
-        struct ActiveGuard<'a> {
-            shared: &'a Shared,
-            finished: bool,
-        }
-        impl Drop for ActiveGuard<'_> {
-            fn drop(&mut self) {
-                if !self.finished {
-                    self.shared.stop(Error::DeviceLost);
-                }
-            }
-        }
-        let mut guard = ActiveGuard {
-            shared: &self.shared,
-            finished: false,
-        };
-        let res = run();
-        guard.finished = true;
-        match res {
-            Ok(()) => self.shared.complete(&ticket),
-            Err(error) => self.shared.stop(error),
-        }
-        Ok(Some(ticket))
+        Ok(work)
     }
 
     pub fn stats(&self) -> QueueStats {
@@ -723,10 +881,10 @@ fn acquisition_does_not_wait_behind_an_unsatisfied_queue_or_overwrite_a_live_bin
 impl Drop for Device {
     fn drop(&mut self) {
         self.shared.stop(Error::Cancelled);
-        if let Some(thread) = self.worker.take()
-            && thread.thread().id() != thread::current().id()
-        {
-            let _ = thread.join();
+        for worker in self.workers.drain(..) {
+            if worker.thread().id() != thread::current().id() {
+                let _ = worker.join();
+            }
         }
     }
 }
@@ -758,107 +916,4 @@ fn loss_publishes_all_ticket_errors_before_dropping_any_queued_resources() {
     device.lose();
     assert_eq!(first.status(), Some(Err(Error::DeviceLost)));
     assert!(held.lock().unwrap().is_none());
-}
-
-#[test]
-fn try_run_inline_preserves_fifo_drop_order_and_fallbacks() {
-    use std::sync::atomic::{AtomicBool, AtomicUsize};
-
-    let device = Device::new(4, 1).unwrap();
-    let gate = device.timeline(0);
-
-    // 1. Sync dependencies fall back without invoking the closure.
-    let called = Arc::new(AtomicBool::new(false));
-    let c = called.clone();
-    let res = device
-        .try_run_inline(
-            &Submit {
-                waits: vec![gate.at(1)],
-                ..Default::default()
-            },
-            move || {
-                c.store(true, Ordering::Release);
-                Ok(())
-            },
-        )
-        .unwrap();
-    assert!(res.is_none());
-    assert!(!called.load(Ordering::Acquire));
-
-    // 2. Idle inline execution drops owned resources before completing the ticket.
-    let live = Arc::new(AtomicUsize::new(1));
-    struct LiveGuard(Arc<AtomicUsize>);
-    impl Drop for LiveGuard {
-        fn drop(&mut self) {
-            self.0.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    let g = LiveGuard(live.clone());
-    let t = device
-        .try_run_inline(&Submit::default(), move || {
-            let _owned = g;
-            Ok(())
-        })
-        .unwrap()
-        .expect("idle queue should run inline");
-    assert_eq!(t.status(), Some(Ok(())));
-    assert_eq!(t.wait(Duration::ZERO), Ok(()));
-    assert_eq!(live.load(Ordering::Acquire), 0);
-    assert_eq!(device.stats().active, 0);
-
-    // 3. Concurrent submit while inline job runs serializes strictly in FIFO order.
-    let device = Arc::new(device);
-    let entered = Arc::new((Mutex::new(false), Condvar::new()));
-    let release = Arc::new((Mutex::new(false), Condvar::new()));
-    let order = Arc::new(Mutex::new(Vec::<u32>::new()));
-
-    let d1 = device.clone();
-    let e1 = entered.clone();
-    let r1 = release.clone();
-    let o1 = order.clone();
-    let handle = thread::spawn(move || {
-        d1.try_run_inline(&Submit::default(), move || {
-            *e1.0.lock().unwrap() = true;
-            e1.1.notify_all();
-            let mut g = r1.0.lock().unwrap();
-            while !*g {
-                g = r1.1.wait(g).unwrap();
-            }
-            o1.lock().unwrap().push(1);
-            Ok(())
-        })
-        .unwrap()
-        .expect("idle queue should run inline")
-    });
-
-    {
-        let mut g = entered.0.lock().unwrap();
-        while !*g {
-            g = entered.1.wait(g).unwrap();
-        }
-    }
-    // Busy queue falls back to None for another inline attempt.
-    assert!(
-        device
-            .try_run_inline(&Submit::default(), || unreachable!())
-            .unwrap()
-            .is_none()
-    );
-    // Background submit must wait until inline job completes.
-    let o2 = order.clone();
-    let second = device
-        .submit(Submit::default(), move || {
-            o2.lock().unwrap().push(2);
-            Ok(Box::new(|| Ok(true)))
-        })
-        .unwrap();
-    assert_eq!(second.status(), None);
-    {
-        *release.0.lock().unwrap() = true;
-        release.1.notify_all();
-    }
-    let first = handle.join().unwrap();
-    first.wait(Duration::from_secs(2)).unwrap();
-    second.wait(Duration::from_secs(2)).unwrap();
-    assert_eq!(*order.lock().unwrap(), vec![1, 2]);
 }

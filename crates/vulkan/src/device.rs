@@ -41,6 +41,9 @@ const INVALID: vk::Result = vk::Result::ERROR_INITIALIZATION_FAILED;
 const UNSUPPORTED: vk::Result = vk::Result::ERROR_FEATURE_NOT_PRESENT;
 const OOM: vk::Result = vk::Result::ERROR_OUT_OF_HOST_MEMORY;
 const LOST: vk::Result = vk::Result::ERROR_DEVICE_LOST;
+/// Submissions that wait to be encoded. A program may hand over many small ones
+/// at once, and to it, having no place left looks like running out of memory.
+const MAX_PENDING: usize = 4096;
 type Alloc<'a> = *const vk::AllocationCallbacks<'a>;
 
 fn status(f: impl FnOnce() -> Result) -> vk::Result {
@@ -510,7 +513,8 @@ pub(super) unsafe extern "system" fn open(
         {
             return Err(UNSUPPORTED);
         }
-        let queue = queue::Queue::from_render(physical.render.clone(), 64).map_err(error)?;
+        let queue =
+            queue::Queue::from_render(physical.render.clone(), MAX_PENDING).map_err(error)?;
         let mut logical = Logical::new(
             queue,
             physical.render.compute(),

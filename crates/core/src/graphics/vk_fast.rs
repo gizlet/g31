@@ -81,8 +81,8 @@ type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 use crate::preload;
 
-const MAX_INFLIGHT: usize = 4;
-const MAX_INFLIGHT_SHORT: usize = 32;
+/// Passes and copies that the GPU has not finished yet.
+const MAX_INFLIGHT: usize = 32;
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 const TEX_BUDGET_BYTES: usize = 96 << 20;
 const TEX_CACHE_CAP: usize = 512;
@@ -512,6 +512,8 @@ struct SessionState {
     pending_mips: Vec<PendingMip>,
     /// Deferred 4-byte-aligned linear uploads coalesced into a single JS1 transfer submission.
     pending_copies: Vec<PendingCopy>,
+    /// The uploads since the last mark that have been submitted.
+    staged: Vec<PendingCopy>,
     /// Tracks exact uniform `(clear_depth_bits, clear_stencil)` for depth BOs
     /// when no draw has modified depth/stencil since the clear.
     depth_uniform: HashMap<u64, (u32, u8)>,
@@ -578,9 +580,7 @@ impl SessionState {
             if *extent == size && !bo.image_failed() {
                 return Ok((bo.clone(), *stride));
             }
-            // The session retains write leases until drain. Retire the old
-            // plane before replacing it so alternating extents stay bounded.
-            self.drain_all()?;
+            // Passes in flight keep the old plane.
             self.depth_only_color = None;
         }
         let (bo, stride) = device.allocate_color(size)?;
@@ -597,8 +597,7 @@ impl SessionState {
             return Ok((bo.clone(), *stride));
         }
         if self.blit_tmp.len() >= 8 {
-            self.drain_all()?;
-            self.blit_tmp.clear();
+            self.blit_tmp.remove(0);
         }
         let (bo, stride) = device.allocate_color(size)?;
         self.blit_tmp.push((size, bo.clone(), stride));
@@ -707,9 +706,9 @@ impl SessionState {
                 }
             }
         }
-        // Keep `active_writes` retained across passes within the submission until
-        // `drain_all()` so ring-buffered render targets are not repeatedly released
-        // and re-locked by `SampleReads::acquire_except`.
+        // Keep `active_writes` across the passes of a submission, see `retire()`,
+        // so ring-buffered render targets are not repeatedly released and
+        // re-locked by `SampleReads::acquire_except`.
         self.pending_transfers
             .retain(|(_, f)| f.status() == Status::Active);
         if self.inflight.is_empty() {
@@ -759,13 +758,22 @@ impl SessionState {
 
     fn read_bo(&mut self, bo: &Buffer, off: u64, dst: &mut [u8]) -> io::Result<()> {
         match bo.read_owned(off, dst, &self.active_writes) {
-            Ok(()) => Ok(()),
             Err(e) if e.raw_os_error() == Some(16) || e.kind() == io::ErrorKind::WouldBlock => {
-                self.wait_inflight()?;
+                self.settle(bo)?;
                 bo.read_owned(off, dst, &self.active_writes)
             }
-            Err(e) => Err(e),
+            result => result,
         }
+    }
+
+    fn read_scratch(&mut self, bo: &Buffer, off: u64, len: usize) -> io::Result<&[u8]> {
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if scratch.len() < len {
+            scratch.resize(len, 0);
+        }
+        let read = self.read_bo(bo, off, &mut scratch[..len]);
+        self.scratch = scratch;
+        read.map(|()| &self.scratch[..len])
     }
 
     fn flush_pending_copies(&mut self, pooled: &Device) -> io::Result<()> {
@@ -773,7 +781,7 @@ impl SessionState {
             return Ok(());
         }
         let batch = std::mem::take(&mut self.pending_copies);
-        if self.inflight.len() >= MAX_INFLIGHT_SHORT {
+        if self.inflight.len() >= MAX_INFLIGHT {
             self.poll_completed()?;
         }
         let old_writes = self.active_writes.len();
@@ -816,6 +824,7 @@ impl SessionState {
             }
         };
         self.record_rw_fence(fence, &read_res, &write_res);
+        self.staged.extend(batch);
         Ok(())
     }
 
@@ -824,7 +833,7 @@ impl SessionState {
             return Ok(());
         }
         let batch = std::mem::take(&mut self.pending_mips);
-        self.throttle(MAX_INFLIGHT_SHORT)?;
+        self.throttle()?;
         let old_writes = self.active_writes.len();
         let mut wait_fences: Vec<Fence> = Vec::with_capacity(batch.len() * 2);
         let mut read_res: Vec<u64> = Vec::with_capacity(batch.len());
@@ -991,12 +1000,13 @@ impl SessionState {
         }
     }
 
-    fn throttle(&mut self, cap: usize) -> io::Result<()> {
-        if self.inflight.len() < cap {
+    /// Wait for a place among the passes in flight.
+    fn throttle(&mut self) -> io::Result<()> {
+        if self.inflight.len() < MAX_INFLIGHT {
             return Ok(());
         }
         self.poll_completed()?;
-        while self.inflight.len() >= cap {
+        while self.inflight.len() >= MAX_INFLIGHT {
             if let Some(f) = self.inflight.pop_front()
                 && let Err(e) = f.wait(WAIT_TIMEOUT)
             {
@@ -1429,6 +1439,29 @@ fn block_mips(
     Ok((levels, count))
 }
 
+/// Read what the commands so far have put into an image. A fresh upload is
+/// still where it came from, with no need to wait for the copy.
+fn read_texels(st: &mut SessionState, bo: &Buffer, off: u64, dst: &mut [u8]) -> io::Result<()> {
+    if let Some((source, at)) = st.staged_source(bo, off, dst.len() as u64)
+        && source.read_owned(at, dst, &st.active_writes).is_ok()
+    {
+        return Ok(());
+    }
+    let res = bo.mapping().reservation;
+    if st.has_fence(res) || st.active_writes.iter().any(|w| w.owns(bo)) {
+        st.settle(bo)?;
+    }
+    st.read_bo(bo, off, dst)
+}
+
+/// Whether the GPU reads the texels of such an image where they are.
+fn samples_blocks(tex: &abi::BoundTexture) -> bool {
+    matches!(
+        g31_blocks::vulkan_format(tex.format),
+        Some((TextureFormat::Block(_), _))
+    )
+}
+
 fn resolve_single_texture(
     device: &Device,
     budget: &Arc<AtomicUsize>,
@@ -1599,14 +1632,10 @@ fn resolve_single_texture(
         st.insert_tex(key, view.clone(), None);
         return Ok((view, key, None));
     }
-    // Static / uploaded texture: read linear bytes from `bo` and upload.
-    st.wait_pending_transfer(bo.mapping().reservation)?;
-    if st.active_writes.iter().any(|w| w.owns(bo)) {
-        st.drain_all()?;
-    }
     let (view, charge) = if let Some((format @ TextureFormat::Block(_), srgb)) =
         g31_blocks::vulkan_format(tex.format)
     {
+        // The GPU reads the blocks in place, behind the fences of the image.
         let (levels, count) = block_mips(tex)?;
         let view = device.sample_mips(
             bo,
@@ -1660,7 +1689,7 @@ fn resolve_single_texture(
         let mut plane_buf = vec![0u8; plane_bytes];
         for l in 0..layers {
             let off = layer_offset(l)?;
-            st.read_bo(bo, off, &mut plane_buf)?;
+            read_texels(st, bo, off, &mut plane_buf)?;
             owned.push(convert_texels(tex.format, &plane_buf, w, h, pitch)?);
         }
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
@@ -1693,7 +1722,7 @@ fn resolve_single_texture(
             let plane_bytes = pitch * h;
             let off = tex.mip_offsets[m] + u64::from(tex.base_layer) * tex.layer_stride;
             let mut plane_buf = vec![0u8; plane_bytes];
-            st.read_bo(bo, off, &mut plane_buf)?;
+            read_texels(st, bo, off, &mut plane_buf)?;
             owned.push(convert_texels(tex.format, &plane_buf, w, h, pitch)?);
         }
         let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
@@ -1793,12 +1822,7 @@ fn resolve_draw_texture(
             for (idx, t) in textures.iter().enumerate() {
                 let (view, _, rt) = resolve_single_texture(device, budget, st, t)?;
                 if let Some(res) = rt {
-                    let hold = if t.is_render_target != 0 {
-                        t.bo
-                    } else {
-                        std::ptr::null_mut()
-                    };
-                    sampled_rt_res.push((res, hold));
+                    sampled_rt_res.push((res, t.bo));
                 }
                 views_buf[idx] = Some(view);
             }
@@ -1830,12 +1854,7 @@ fn resolve_draw_texture(
         for t in textures {
             let (view, _, rt) = resolve_single_texture(device, budget, st, t)?;
             if let Some(res) = rt {
-                let hold = if t.is_render_target != 0 {
-                    t.bo
-                } else {
-                    std::ptr::null_mut()
-                };
-                sampled_rt_res.push((res, hold));
+                sampled_rt_res.push((res, t.bo));
             }
             views.push(view);
         }
@@ -1854,12 +1873,7 @@ fn resolve_draw_texture(
     if textures.len() == 1 {
         let (view, _, rt) = resolve_single_texture(device, budget, st, &textures[0])?;
         if let Some(r) = rt {
-            let hold = if textures[0].is_render_target != 0 {
-                textures[0].bo
-            } else {
-                std::ptr::null_mut()
-            };
-            sampled_rt_res.push((r, hold));
+            sampled_rt_res.push((r, textures[0].bo));
         }
         return Ok(Some(view));
     }
@@ -1914,12 +1928,7 @@ fn resolve_draw_texture(
         for (idx, t) in textures.iter().enumerate() {
             let (v, k, rt) = resolve_single_texture(device, budget, st, t)?;
             if let Some(r) = rt {
-                let hold = if t.is_render_target != 0 {
-                    t.bo
-                } else {
-                    std::ptr::null_mut()
-                };
-                sampled_rt_res.push((r, hold));
+                sampled_rt_res.push((r, t.bo));
                 all_static = false;
             }
             views_buf[idx] = Some(v);
@@ -1969,12 +1978,7 @@ fn resolve_draw_texture(
     for t in textures {
         let (v, k, rt) = resolve_single_texture(device, budget, st, t)?;
         if let Some(r) = rt {
-            let hold = if t.is_render_target != 0 {
-                t.bo
-            } else {
-                std::ptr::null_mut()
-            };
-            sampled_rt_res.push((r, hold));
+            sampled_rt_res.push((r, t.bo));
             all_static = false;
         }
         views.push(v);
@@ -2572,6 +2576,8 @@ fn validate_snapshot(
 }
 
 mod keep;
+mod mark;
+pub(super) use mark::{destroy_vk_mark, mark_vk_session, poll_vk_mark};
 
 type XyPair = [[[f32; 2]; 3]; 2];
 type MeshResult = Option<(Arc<GeneralMesh>, Option<keep::Coverage>)>;
@@ -4260,28 +4266,6 @@ fn submit_pass_inner(
         return Err(refused!());
     }
 
-    // Keep live tiler heaps capped at `MAX_INFLIGHT` (4) for bandwidth-heavy
-    // static mipmapped texture passes or large/multi-stream geometry draws,
-    // while allowing deeper pipelining (`MAX_INFLIGHT_SHORT` = 8) on short
-    // quad/FBO/MRT passes that benefit from keeping JS0 saturated.
-    let heavy_pass = draws.iter().any(|d| {
-        if d.vb_count > 1 || d.count > 512 {
-            return true;
-        }
-        if d.texture_count == 0 || d.textures.is_null() {
-            return false;
-        }
-        // SAFETY: `d.textures` points to `d.texture_count` valid descriptors for this call.
-        let ts = unsafe { std::slice::from_raw_parts(d.textures, d.texture_count as usize) };
-        ts.iter().any(|t| {
-            t.is_render_target == 0 && t.mip_count > 1 && t.width >= 512 && t.height >= 512
-        })
-    });
-    let inflight_cap = if heavy_pass {
-        MAX_INFLIGHT
-    } else {
-        MAX_INFLIGHT_SHORT
-    };
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     if !st.pending_copies.is_empty() || !st.pending_mips.is_empty() {
         let mut pass_handles = [0u32; 48];
@@ -4331,7 +4315,7 @@ fn submit_pass_inner(
             st.flush_pending_mips_if_touched(&session.pooled, hs)?;
         }
     }
-    st.throttle(inflight_cap)?;
+    st.throttle()?;
 
     // The Linux single-target path requires a color plane even when every
     // color write is disabled. Bind private storage and submit the actual
@@ -4364,6 +4348,7 @@ fn submit_pass_inner(
         return Err(refused!());
     }
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
+    let mut read_res: Vec<u64> = Vec::new();
     let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
     let mut inline_clears: Vec<(u32, Option<u8>, g31_linux::RectClear)> = Vec::new();
     let mut any_zs_used = depth_only;
@@ -4467,6 +4452,15 @@ fn submit_pass_inner(
             &mut sampled_rt_res,
             sampler_map,
         ));
+        for t in tex_slice {
+            if !t.bo.is_null() && samples_blocks(t) {
+                // SAFETY: caller keeps the BO live, resolving checked the handle.
+                let res = unsafe { &*t.bo.cast::<Buffer>() }.mapping().reservation;
+                if !read_res.contains(&res) {
+                    read_res.push(res);
+                }
+            }
+        }
         let depth_test = if depth.is_some() && d.depth_test != 0 {
             any_zs_used = true;
             if d.depth_write != 0 {
@@ -4611,7 +4605,6 @@ fn submit_pass_inner(
     // Collect color & depth buffers and acquire/reuse `ImageWrite` leases.
     let mut color_bos: Vec<&Buffer> = Vec::with_capacity(color_count);
     let mut write_res: Vec<u64> = Vec::with_capacity(color_count + 2);
-    let mut read_res: Vec<u64> = Vec::with_capacity(sampled_rt_res.len());
     for c in colors {
         if c.bo.is_null() || !c.bo.cast::<Buffer>().is_aligned() {
             return Err(refused!());
@@ -4647,10 +4640,12 @@ fn submit_pass_inner(
         None
     };
     for &(res, _) in &sampled_rt_res {
-        st.wait_pending_transfer(res)?;
         if !read_res.contains(&res) {
             read_res.push(res);
         }
+    }
+    for &res in &read_res {
+        st.wait_pending_transfer(res)?;
     }
 
     // Exact depth elision: if depth is already known to hold `(clear_depth, clear_stencil)`
@@ -4741,11 +4736,10 @@ fn submit_pass_inner(
         st.rollback_new_writes(old_writes);
         return Err(e);
     }
-    for &(_, bo_h) in &sampled_rt_res {
-        if !bo_h.is_null() {
-            // SAFETY: caller keeps sampled RT BO live during submission.
-            st.try_hold_rt(unsafe { &*bo_h.cast::<Buffer>() });
-        }
+    // The GPU can write to them later without a wait for this pass.
+    for &(_, bo) in &sampled_rt_res {
+        // SAFETY: caller keeps the BO live, resolving checked the handle.
+        st.try_hold_rt(unsafe { &*bo.cast::<Buffer>() });
     }
     let mut wait_stack: [Option<&Fence>; 16] = [None; 16];
     let mut wait_len = 0usize;
@@ -5802,7 +5796,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         st.insert_rt_view(rt_key, v.clone());
         v
     };
-    st.throttle(MAX_INFLIGHT_SHORT)?;
+    st.throttle()?;
     st.wait_pending_transfer(src_bo.mapping().reservation)?;
     st.wait_pending_transfer(dst_bo.mapping().reservation)?;
     let old_writes = st.active_writes.len();
@@ -5979,7 +5973,7 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     let img_bo = unsafe { &*c.image_bo.cast::<Buffer>() };
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     if c.upload == 0 {
-        st.buffer_changes += 1;
+        st.buffers_changed();
     }
     let row_bytes = (c.width as usize) * (c.bpp as usize);
     let h = c.height as usize;
@@ -5992,13 +5986,19 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     let owned_active = buf_owned_active || st.active_writes.iter().any(|w| w.owns(img_bo));
     let total = (row_bytes * h) as u64;
     let dst_off = c.image_offset + u64::from(c.y) * ip as u64 + u64::from(c.x) * c.bpp as u64;
+    // The CPU is quicker with little, unless it has to wait for the image. The
+    // pitches do not matter for a single row.
+    let by_gpu = linear_upload
+        && (h == 1 || (bp == row_bytes && ip == row_bytes))
+        && (total >= 4096
+            || st
+                .last_fence
+                .get(&img_res)
+                .is_some_and(|f| f.status() == Status::Active))
+        && buf_bo.handle() != img_bo.handle();
     // Coalesce consecutive 4-byte-aligned linear uploads into a single JS1 transfer ioctl.
-    if linear_upload
+    if by_gpu
         && !buf_owned_active
-        && bp == row_bytes
-        && ip == row_bytes
-        && row_bytes * h >= 4096
-        && buf_bo.handle() != img_bo.handle()
         && (c.buffer_offset | dst_off | total).is_multiple_of(4)
         && !cfg!(debug_assertions)
         && std::env::var_os("G31_STRICT_AUDIT").is_none()
@@ -6026,14 +6026,8 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     st.flush_pending_work(&session.pooled)?;
     // GPU-pipelined contiguous buffer-to-linear-image upload via JS1 compute transfer:
     // avoids CPU stall (`f.wait`) AND avoids slow CPU reads from uncached WC staging memory.
-    if linear_upload
-        && !owned_active
-        && bp == row_bytes
-        && ip == row_bytes
-        && row_bytes * h >= 4096
-        && buf_bo.handle() != img_bo.handle()
-    {
-        if st.inflight.len() >= MAX_INFLIGHT_SHORT {
+    if by_gpu && !owned_active {
+        if st.inflight.len() >= MAX_INFLIGHT {
             st.poll_completed()?;
         }
         let mut wait_fences: Vec<Fence> = Vec::with_capacity(4);
@@ -6055,31 +6049,11 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
             return Ok(());
         }
     }
-    if !linear_upload || owned_active {
-        let needs_drain = c.upload == 0
-            || img_bo.is_afbc()
-            || owned_active
-            || st.has_fence(buf_res)
-            || st.has_fence(img_res);
-        if needs_drain {
-            st.drain_all()?;
-        }
-    } else {
-        // Linear upload into a non-active-write image: retire completed fences
-        // and wait ONLY on the specific fence(s) touching `buf_bo` or `img_bo`,
-        // avoiding draining unrelated in-flight render passes.
-        st.poll_completed()?;
-        let mut waits: Vec<Fence> = Vec::with_capacity(4);
-        st.collect_waits(&[buf_res], &[img_res], &mut waits);
-        for f in waits {
-            if f.status() == Status::Active
-                && let Err(e) = f.wait(WAIT_TIMEOUT)
-            {
-                let _ = st.drain_all();
-                return Err(e);
-            }
-        }
-        st.last_fence.remove(&img_res);
+    if c.upload == 0 {
+        // Vertex fetches may read the buffer in place, which leaves no record.
+        st.drain_all()?;
+    } else if linear_upload {
+        st.settle(img_bo)?;
     }
     if c.upload != 0 {
         if img_bo.is_afbc() {
@@ -6089,16 +6063,11 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
             let (tmp_bo, tmp_stride) = session.device.allocate_color([c.width, c.height])?;
             let ts = tmp_stride as usize;
             if bp == row_bytes && ts == row_bytes {
-                let total = row_bytes * h;
-                if st.scratch.len() < total {
-                    st.scratch.resize(total, 0);
-                }
-                buf_bo.read(c.buffer_offset, &mut st.scratch[..total])?;
-                tmp_bo.write(0, &st.scratch[..total])?;
+                let source = st.read_scratch(buf_bo, c.buffer_offset, row_bytes * h)?;
+                tmp_bo.write(0, source)?;
             } else {
                 let src_span = (h - 1) * bp + row_bytes;
-                let mut src_tmp = vec![0u8; src_span];
-                buf_bo.read(c.buffer_offset, &mut src_tmp)?;
+                let src_tmp = st.read_scratch(buf_bo, c.buffer_offset, src_span)?;
                 for y in 0..h {
                     let s0 = y * bp;
                     tmp_bo.write((y * ts) as u64, &src_tmp[s0..s0 + row_bytes])?;
@@ -6130,27 +6099,19 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
                 extra_rects: std::ptr::null(),
                 extra_count: 0,
             };
-            let res = blit_inner(session, &desc);
+            let blitted = blit_inner(session, &desc);
+            // The blit keeps the plane for as long as it needs it.
             let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
-            let drain = st.drain_all();
-            drop(st);
-            res?;
-            drain?;
-            return Ok(());
+            let plane = tmp_bo.generation();
+            st.rt_view_cache.retain(|k, _| k.bo_gen != plane);
+            return blitted;
         }
         if bp == row_bytes && ip == row_bytes {
-            let total = row_bytes * h;
-            if st.scratch.len() < total {
-                st.scratch.resize(total, 0);
-            }
-            buf_bo.read(c.buffer_offset, &mut st.scratch[..total])?;
-            let dst_off =
-                c.image_offset + u64::from(c.y) * ip as u64 + u64::from(c.x) * c.bpp as u64;
-            img_bo.write(dst_off, &st.scratch[..total])?;
+            let source = st.read_scratch(buf_bo, c.buffer_offset, row_bytes * h)?;
+            img_bo.write(dst_off, source)?;
         } else {
             let src_span = (h - 1) * bp + row_bytes;
-            let mut src_tmp = vec![0u8; src_span];
-            buf_bo.read(c.buffer_offset, &mut src_tmp)?;
+            let src_tmp = st.read_scratch(buf_bo, c.buffer_offset, src_span)?;
             for y in 0..h {
                 let s0 = y * bp;
                 let dst_off = c.image_offset
@@ -6369,13 +6330,14 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
         pooled_fpk,
         budget: Arc::new(AtomicUsize::new(0)),
         state: Mutex::new(SessionState {
-            inflight: VecDeque::with_capacity(MAX_INFLIGHT_SHORT),
+            inflight: VecDeque::with_capacity(MAX_INFLIGHT),
             active_writes: Vec::new(),
             active_write_dirty: Vec::new(),
             last_fence: FastMap::with_capacity_and_hasher(32, Default::default()),
             pending_transfers: Vec::new(),
             pending_mips: Vec::new(),
             pending_copies: Vec::new(),
+            staged: Vec::new(),
             depth_uniform: HashMap::new(),
             depth_only_color: None,
             blit_tmp: Vec::new(),
@@ -6407,7 +6369,7 @@ pub(super) unsafe extern "C" fn wait_vk_session(session: Handle) -> i32 {
     let s = unsafe { &*session.cast::<VkSession>() };
     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
     // Transfers and compute jobs follow.
-    st.buffer_changes += 1;
+    st.buffers_changed();
     let flushed = st.flush_pending_work(&s.pooled);
     let drained = st.drain_all();
     drop(st);
@@ -6739,6 +6701,37 @@ mod msaa_tests {
         old.header.features |= g31_abi::GRAPHICS_VK_MSAA;
         old.header.features &= !g31_abi::GRAPHICS_VK;
         assert!(unsafe { old.graphics_vk_msaa() }.is_none());
+    }
+
+    #[test]
+    fn marks_require_the_complete_table() {
+        // SAFETY: TABLE owns its immutable function pointers for process life.
+        unsafe {
+            let mut root = ptr::read(&crate::TABLE);
+            let marks = root.graphics_vk_mark().unwrap();
+            assert!(ptr::eq(
+                &marks.base,
+                root.graphics_vk_depth_clear().unwrap()
+            ));
+            extern "C" fn never(_: *mut std::ffi::c_void) {
+                panic!("no mark to announce");
+            }
+            assert!((marks.mark_vk_session)(ptr::null_mut()).is_null());
+            assert_eq!(
+                (marks.poll_vk_mark)(ptr::null_mut(), ptr::null_mut(), never, ptr::null_mut()),
+                -1
+            );
+            (marks.destroy_vk_mark)(ptr::null_mut());
+            for feature in [
+                g31_abi::GRAPHICS_VK_MARK,
+                g31_abi::GRAPHICS_VK_DEPTH_CLEAR,
+                g31_abi::GRAPHICS_VK,
+            ] {
+                root.header.features &= !feature;
+                assert!(root.graphics_vk_mark().is_none());
+                root.header.features |= feature;
+            }
+        }
     }
 
     #[test]

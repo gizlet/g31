@@ -135,22 +135,27 @@ unsafe extern "system" fn wait(
         }
         let start = Instant::now();
         let budget = Duration::from_nanos(ns);
-        if handles.len() == 1 {
+        if all != 0 || handles.len() == 1 {
             queue.check_live()?;
-            let pending = {
-                let guard = handles[0].get()?.on(queue)?.lock().unwrap();
-                match &*guard {
-                    Fence::Signaled => return Ok(()),
+            let mut done = 0;
+            for handle in handles {
+                let ticket = match &*handle.get()?.on(queue)?.lock().unwrap() {
+                    Fence::Signaled => None,
                     Fence::Pending(t) => Some(t.clone()),
-                    Fence::Unsignaled => None,
-                }
-            };
-            if let Some(ticket) = pending {
-                return match ticket.wait(budget) {
-                    Ok(()) => Ok(()),
-                    Err(g31_execution::Error::Timeout) => Err(vk::Result::TIMEOUT),
-                    Err(e) => Err(error(e)),
+                    // Another thread may still submit it.
+                    Fence::Unsignaled => break,
                 };
+                if let Some(ticket) = ticket {
+                    match ticket.wait(budget.saturating_sub(start.elapsed())) {
+                        Ok(()) => (),
+                        Err(g31_execution::Error::Timeout) => return Err(vk::Result::TIMEOUT),
+                        Err(e) => return Err(error(e)),
+                    }
+                }
+                done += 1;
+            }
+            if done == handles.len() {
+                return Ok(());
             }
         }
         loop {

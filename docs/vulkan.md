@@ -146,6 +146,44 @@ clears in split passes remain unsupported. The
 [host regression](../crates/vulkan/src/device/rendering/tests/subpass.rs)
 exercises real shader compilation and queue admission without a GPU.
 
+## Submissions in flight
+
+The [scheduler](../crates/execution/src/queue.rs) splits a submission into
+two parts. The first one encodes: it starts when the wait semaphores have
+their signals and every earlier submission has been encoded, and it ends when
+only the GPU is left to do something. The second one follows the GPU and then
+signals the semaphores and the fence, in the order of the queue. So the driver
+encodes the next frame while the GPU still draws the last. Two threads do
+this, `g31-encode` and `g31-progress`. A submission of up to 32 draws is
+encoded inside `vkQueueSubmit` if nothing is ahead of it, which saves waking a
+thread. A present belongs to the second part. It waits for the picture and
+does not hold back later submissions.
+
+Only passes, blits and image copies of the general graphics path stay in
+flight, at most 32 of them. The [session](../crates/core/src/graphics/vk_fast.rs)
+in the core keeps the last fence of every image and has the GPU wait where
+commands depend on each other, no matter which submission they come from.
+Everything else waits for the whole session first: compute jobs, queries,
+events, and the buffer copies, updates and fills that the CPU carries out.
+
+The end of a submission is a [mark](../crates/core/src/graphics/vk_fast/mark.rs),
+a list of the fences in flight at that moment. `GRAPHICS_VK_MARK` (bit 57)
+adds marks to the core's table. Asked too early, a mark arranges for a call
+when the last of its fences signals, so nobody polls. Without the feature the
+driver waits at the end of each submission.
+
+The CPU reads and writes some data itself. These rules keep it from
+overtaking the GPU:
+
+| Access | Rule |
+| --- | --- |
+| Upload to an image | The GPU copies from 4 KiB on, and any amount that is a multiple of 4 bytes while passes in flight use the image. Otherwise the CPU copies, after the last command on that image. |
+| First use of an uploaded texture | The driver makes its tiled copy from the staging buffer, which the program must leave alone until the submission ends. Later it reads the image, after the last command on it. |
+| Block-compressed texture | The GPU samples it in place. Passes record the image as read, so an update waits for them. |
+| Copy from an image to a buffer | Waits for the whole session, because vertex fetches in place leave no record of the buffer. |
+
+`vkcheck overlap- fences many` tests this on a board.
+
 ## Draw-uniform branches
 
 For supported translated fragment shaders, the [variant cache](../crates/compiler/src/glsl/graphics/spirv_glsl/variants.rs)

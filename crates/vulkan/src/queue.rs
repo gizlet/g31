@@ -195,7 +195,7 @@ impl Queue {
         let vk_session = crate::device::graphics::vk_table(&render)
             .and_then(|ops| vk_fast::Session::new(render.clone(), ops));
         Ok(Self {
-            service: Device::new(pending, 1)?,
+            service: Device::staged(pending)?,
             domain: Arc::new(Mutex::new(())),
             render: Some(render),
             vk_session,
@@ -259,34 +259,20 @@ impl Queue {
         let cancel = self.service.cancellation();
         let commit = batch.layouts.reserve(&cancel)?;
         let projection = commit.as_ref().map(layouts::Commit::admission);
-        let ticket = if batch.work.is_empty() && commit.is_none() {
-            self.service.sync(submit)?
-        } else {
-            let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
-            let inline_vk = commit.is_none()
-                && self.vk_session.is_some()
-                && !batch.work.is_empty()
-                && batch.work.iter().all(Work::is_vk_fast);
-            let mut work = Some(batch.work);
-            let mut inline_ticket = None;
-            if inline_vk {
-                let vk_session = self.vk_session.as_ref().unwrap();
-                inline_ticket = self.service.try_run_inline(&submit, || {
-                    let w = work.take().unwrap();
-                    render::execute_vk_inline(w, &cancel, submit_id, vk_session)
-                })?;
-            }
-            match inline_ticket {
-                Some(t) => t,
-                None => {
-                    let vk_session = self.vk_session.clone();
-                    let w = work.take().unwrap();
-                    self.service.submit(submit, move || {
-                        render::execute(w, cancel, commit, submit_id, vk_session)
-                    })?
-                }
-            }
-        };
+        let submit_id = self.submit_seq.fetch_add(1, Ordering::Relaxed);
+        let light = commit.is_none() && Work::light(&batch.work);
+        let vk_session = self.vk_session.clone();
+        let handover = render::Handover::default();
+        let handed = handover.clone();
+        let waker = self.service.waker();
+        // Even without any work, waits hold back all that follows, and the
+        // ticket follows all that came before.
+        let ticket = self.service.submit_staged(
+            submit,
+            light,
+            move || render::encode(batch.work, cancel, submit_id, vk_session, handover),
+            move || Ok(render::finish(&handed, commit, waker)),
+        )?;
         // The sole queue's domain lock remains held. These are projected
         // layouts at queue tail, never a GPU completion or visibility signal.
         if let Some(p) = projection {
@@ -842,7 +828,7 @@ pub(crate) fn query_poll_fixture(
     let jobs = inspect_work(buffer, |work| {
         matches!(work, Work::Query(_)).then_some(work)
     })?;
-    render::execute(jobs, cancel, None, 0, None)
+    render::encode(jobs, cancel, 0, None, render::Handover::default())
 }
 
 #[cfg(test)]
@@ -855,7 +841,14 @@ pub(crate) fn layout_poll_fixture(
     batch.collect(buffer)?;
     let commit = batch.layouts.reserve(&cancel)?.ok_or(Error::InvalidRange)?;
     commit.admission().admit();
-    render::execute(batch.work, cancel, Some(commit), 0, None)
+    let handover = render::Handover::default();
+    let mut encode = render::encode(batch.work, cancel, 0, None, handover.clone())?;
+    let mut finish = render::finish(&handover, Some(commit), g31_execution::Waker::default());
+    let mut handed = false;
+    Ok(Box::new(move || {
+        handed = handed || encode()?;
+        Ok(handed && finish()?)
+    }))
 }
 
 #[cfg(test)]

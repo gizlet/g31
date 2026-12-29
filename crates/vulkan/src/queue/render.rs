@@ -1,5 +1,7 @@
 //! Core ABI ownership of GPU work. Each job retires before its successor
 //! is submitted, including dependencies across transfers and dispatches.
+//! Only the general graphics path keeps passes in flight. The core orders
+//! them, also across submissions, and everything else waits for them first.
 
 use super::Result;
 use g31_abi::{Api, Handle};
@@ -169,8 +171,23 @@ pub(super) enum Work {
 }
 
 impl Work {
-    pub(super) fn is_vk_fast(&self) -> bool {
+    fn is_vk_fast(&self) -> bool {
         matches!(self, Self::VkPass(_) | Self::VkBlit(_) | Self::VkCopy(_))
+    }
+
+    /// Whether these take the CPU so little time that waking the encoding
+    /// thread is not worth it.
+    pub(super) fn light(work: &[Self]) -> bool {
+        const DRAWS: usize = 32;
+        work.len() <= DRAWS
+            && work
+                .iter()
+                .try_fold(0, |sum, job| match job {
+                    Self::VkPass(pass) => Some(sum + pass.draw_count()),
+                    Self::VkBlit(_) | Self::VkCopy(_) => Some(sum),
+                    _ => None,
+                })
+                .is_some_and(|draws| draws <= DRAWS)
     }
 
     pub(super) fn belongs_to(&self, render: &Arc<Render>) -> bool {
@@ -190,6 +207,15 @@ impl Work {
     }
 }
 
+/// The passes that the session may have in flight.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Flight {
+    None,
+    /// Only those of earlier submissions.
+    Earlier,
+    Own,
+}
+
 struct Active {
     api: &'static Api,
     work: Work,
@@ -206,7 +232,7 @@ impl Active {
         rest: &mut std::vec::IntoIter<Work>,
         submit_id: u64,
         vk_session: Option<&Arc<vk_fast::Session>>,
-        vk_dirty: &mut bool,
+        flight: &mut Flight,
     ) -> Result<Option<Self>> {
         match &work {
             Work::VkPass(pass) => {
@@ -220,27 +246,27 @@ impl Active {
                 if pass.execute(s, submit_id, next)? {
                     rest.next();
                 }
-                *vk_dirty = true;
+                *flight = Flight::Own;
                 return Ok(None);
             }
             Work::VkBlit(blit) => {
                 let s = vk_session.ok_or(Error::DeviceLost)?;
                 blit.execute(s)?;
-                *vk_dirty = true;
+                *flight = Flight::Own;
                 return Ok(None);
             }
             Work::VkCopy(copy) => {
                 let s = vk_session.ok_or(Error::DeviceLost)?;
                 copy.execute(s)?;
-                *vk_dirty = true;
+                *flight = Flight::Own;
                 return Ok(None);
             }
             _ => {
-                if *vk_dirty {
+                if *flight != Flight::None {
                     if let Some(s) = vk_session {
                         s.wait()?;
                     }
-                    *vk_dirty = false;
+                    *flight = Flight::None;
                 }
             }
         }
@@ -335,46 +361,23 @@ impl Drop for Active {
     }
 }
 
-pub(super) fn execute_vk_inline(
-    work: Vec<Work>,
-    cancel: &g31_execution::Cancellation,
-    submit_id: u64,
-    vk_session: &Arc<vk_fast::Session>,
-) -> Result<()> {
-    let mut vk_dirty = false;
-    for item in work {
-        cancel.check()?;
-        match item {
-            Work::VkPass(pass) => {
-                pass.execute(vk_session, submit_id, None)?;
-                vk_dirty = true;
-            }
-            Work::VkBlit(blit) => {
-                blit.execute(vk_session)?;
-                vk_dirty = true;
-            }
-            Work::VkCopy(copy) => {
-                copy.execute(vk_session)?;
-                vk_dirty = true;
-            }
-            _ => unreachable!(),
-        }
-    }
-    if vk_dirty {
-        vk_session.wait()?;
-    }
-    Ok(())
-}
+/// The end of the passes that a submission leaves to the GPU.
+pub(super) type Handover = Arc<Mutex<Option<vk_fast::Mark>>>;
 
-pub(super) fn execute(
+/// Carry out a submission up to the point where only the GPU is left to do
+/// something for it.
+pub(super) fn encode(
     work: Vec<Work>,
     cancel: g31_execution::Cancellation,
-    mut layouts: Option<super::layouts::Commit>,
     submit_id: u64,
     vk_session: Option<Arc<vk_fast::Session>>,
+    handover: Handover,
 ) -> Result<Poll> {
     let mut rest = work.into_iter();
-    let mut vk_dirty = false;
+    let mut flight = match &vk_session {
+        Some(_) => Flight::Earlier,
+        None => Flight::None,
+    };
     cancel.check()?;
     let mut active = match rest.next() {
         Some(first) => Active::begin(
@@ -382,10 +385,9 @@ pub(super) fn execute(
             &mut rest,
             submit_id,
             vk_session.as_ref(),
-            &mut vk_dirty,
+            &mut flight,
         )?,
-        None if layouts.is_some() => None,
-        None => return Err(Error::InvalidRange),
+        None => None,
     };
     Ok(Box::new(move || {
         // A running fence gets one poll. Synchronous resets and already
@@ -403,31 +405,18 @@ pub(super) fn execute(
             }
             drop(active.take());
             let Some(next) = rest.next() else {
-                if vk_dirty {
-                    if let Some(s) = vk_session.as_ref() {
-                        s.wait()?;
-                    }
-                    vk_dirty = false;
+                if flight == Flight::Own
+                    && let Some(s) = &vk_session
+                {
+                    *handover.lock().unwrap() = s.mark()?;
+                    flight = Flight::None;
                 }
-                let done = match &mut layouts {
-                    Some(commit) => commit.try_finish()?,
-                    None => true,
-                };
-                if done {
-                    layouts = None;
-                }
-                return Ok(done);
+                return Ok(true);
             };
             let is_vk = next.is_vk_fast();
             let is_vk_xfer = vk_session.is_some() && matches!(next, Work::Transfer(_));
             cancel.check()?;
-            active = Active::begin(
-                next,
-                &mut rest,
-                submit_id,
-                vk_session.as_ref(),
-                &mut vk_dirty,
-            )?;
+            active = Active::begin(next, &mut rest, submit_id, vk_session.as_ref(), &mut flight)?;
             if is_vk_xfer {
                 vk_sync += 1;
             } else if !is_vk {
@@ -436,4 +425,31 @@ pub(super) fn execute(
         }
         Ok(false)
     }))
+}
+
+/// Follow a submission to its end, and publish the layouts it held back.
+pub(super) fn finish(
+    handover: &Handover,
+    mut layouts: Option<super::layouts::Commit>,
+    waker: g31_execution::Waker,
+) -> Poll {
+    let mut mark = handover.lock().unwrap().take();
+    Box::new(move || {
+        if let Some(end) = &mark {
+            if !end.reached(&waker)? {
+                return Ok(false);
+            }
+            mark = None;
+        }
+        if let Some(commit) = &mut layouts {
+            if !commit.try_finish()? {
+                // Someone only looks at a layout right now.
+                std::thread::yield_now();
+                waker.wake();
+                return Ok(false);
+            }
+            layouts = None;
+        }
+        Ok(true)
+    })
 }

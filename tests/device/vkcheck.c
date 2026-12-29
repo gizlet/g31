@@ -30,7 +30,8 @@ typedef float color[4];
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) \
     X(vkCmdDrawIndexedIndirect) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) \
     X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdDispatch) X(vkCmdClearColorImage) X(vkCmdBlitImage) \
-    X(vkCmdClearAttachments) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdCopyImage) X(vkDeviceWaitIdle)
+    X(vkCmdClearAttachments) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdCopyImage) X(vkDeviceWaitIdle) \
+    X(vkGetFenceStatus) X(vkCreateSemaphore) X(vkDestroyImage) X(vkDestroyImageView)
 #define DECLARE(name) static PFN_##name name;
 INSTANCE_CALLS(DECLARE)
 DEVICE_CALLS(DECLARE)
@@ -74,7 +75,7 @@ static void start(void) {
     float one = 1;
     VkDeviceQueueCreateInfo q = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one};
     VkPhysicalDeviceFeatures want = {.robustBufferAccess = has.robustBufferAccess, .drawIndirectFirstInstance = has.drawIndirectFirstInstance,
-                                     .multiDrawIndirect = has.multiDrawIndirect, .independentBlend = has.independentBlend};
+                                     .multiDrawIndirect = has.multiDrawIndirect, .independentBlend = has.independentBlend, .textureCompressionETC2 = has.textureCompressionETC2};
     VkDeviceCreateInfo d = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .pEnabledFeatures = &want};
     must(vkCreateDevice(gpu, &d, 0, &dev), "vkCreateDevice");
 #define LOAD_DEVICE(name) if (!(name = (PFN_##name)vkGetDeviceProcAddr(dev, #name))) skip("no " #name);
@@ -89,9 +90,7 @@ static void start(void) {
     must(vkCreateFence(dev, &f, 0, &fence), "vkCreateFence");
 }
 
-// Buffers. All of them are visible to the program.
-struct buffer { VkBuffer b; VkDeviceMemory m; void *map; VkDeviceSize size; };
-
+// Memory.
 static uint32_t memory_type(uint32_t allowed, VkMemoryPropertyFlags wanted) {
     for (int strict = 1; strict >= 0; strict--)
         for (uint32_t i = 0; i < memory.memoryTypeCount; i++)
@@ -99,17 +98,45 @@ static uint32_t memory_type(uint32_t allowed, VkMemoryPropertyFlags wanted) {
     fail("no memory type in 0x%x", allowed);
     finish();
 }
+static VkDeviceMemory allocate(VkDeviceSize size, uint32_t type) {
+    VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = size, .memoryTypeIndex = type};
+    VkDeviceMemory m;
+    must(vkAllocateMemory(dev, &a, 0, &m), "vkAllocateMemory");
+    return m;
+}
+// One allocation for all that fits in, the way the allocators of games do it.
+static struct { VkDeviceMemory m; char *map; VkDeviceSize size, used; uint32_t type; } arena;
+static void share_memory(VkDeviceSize size) {
+    arena.type = memory_type(~0u >> (32 - memory.memoryTypeCount), VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    arena.size = size;
+    arena.m = allocate(size, arena.type);
+    must(vkMapMemory(dev, arena.m, 0, VK_WHOLE_SIZE, 0, (void **)&arena.map), "vkMapMemory");
+}
+static VkDeviceMemory back(const VkMemoryRequirements *q, VkMemoryPropertyFlags wanted, VkDeviceSize *at) {
+    VkDeviceSize grain = q->alignment > about.limits.bufferImageGranularity ? q->alignment : about.limits.bufferImageGranularity;
+    *at = (arena.used + grain - 1) / grain * grain;
+    if (arena.m && q->memoryTypeBits >> arena.type & 1 && *at + q->size <= arena.size) {
+        arena.used = *at + q->size;
+        return arena.m;
+    }
+    *at = 0;
+    return allocate(q->size, memory_type(q->memoryTypeBits, wanted));
+}
+
+// Buffers. All of them are visible to the program.
+struct buffer { VkBuffer b; VkDeviceMemory m; void *map; VkDeviceSize size; };
+
 static struct buffer buffer(VkDeviceSize size, VkBufferUsageFlags usage, const void *data) {
     struct buffer r = {.size = size};
     VkBufferCreateInfo i = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = size, .usage = usage};
     must(vkCreateBuffer(dev, &i, 0, &r.b), "vkCreateBuffer");
     VkMemoryRequirements q;
     vkGetBufferMemoryRequirements(dev, r.b, &q);
-    VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = q.size,
-        .memoryTypeIndex = memory_type(q.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)};
-    must(vkAllocateMemory(dev, &a, 0, &r.m), "vkAllocateMemory");
-    must(vkBindBufferMemory(dev, r.b, r.m, 0), "vkBindBufferMemory");
-    must(vkMapMemory(dev, r.m, 0, VK_WHOLE_SIZE, 0, &r.map), "vkMapMemory");
+    VkDeviceSize at;
+    r.m = back(&q, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &at);
+    must(vkBindBufferMemory(dev, r.b, r.m, at), "vkBindBufferMemory");
+    if (r.m == arena.m) r.map = arena.map + at;
+    else must(vkMapMemory(dev, r.m, 0, VK_WHOLE_SIZE, 0, &r.map), "vkMapMemory");
     if (data) memcpy(r.map, data, size);
     return r;
 }
@@ -130,7 +157,7 @@ static const struct format formats[] = {
     {"rgba4", VK_FORMAT_R4G4B4A4_UNORM_PACK16, 4, 9, 0, 2},
     {"rgb10a2", VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 1, 0, 4},
 };
-enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, SRGB = 3, RG16F = 7 };
+enum { FORMATS = sizeof formats / sizeof *formats, RGBA8 = 0, SRGB = 3, R8 = 5, RG16F = 7 };
 static const struct format depth_formats[] = {
     {"d16", VK_FORMAT_D16_UNORM, 1, 1, 0, 2}, {"d24s8", VK_FORMAT_D24_UNORM_S8_UINT, 1, 1, 0, 4}, {"d32f", VK_FORMAT_D32_SFLOAT, 1, 1, 0, 4},
 };
@@ -166,6 +193,7 @@ static float to_srgb(float c) { return c <= 0.0031308f ? c * 12.92f : 1.055f * p
 struct image {
     VkImage i;
     VkDeviceMemory m;
+    VkDeviceSize m_at;
     VkImageView v;
     const struct format *f;
     int w, h, samples;
@@ -173,12 +201,13 @@ struct image {
     VkImageLayout at;
     color want[H][W];
 };
-static struct image *image(const struct format *f, VkImageUsageFlags usage, int samples) {
+// The memory of an earlier image can serve this one.
+static struct image *image_in(struct image *old, const struct format *f, int w, int h, VkImageUsageFlags usage, int samples) {
     struct image *r = calloc(1, sizeof *r);
-    r->f = f, r->w = W, r->h = H, r->samples = samples;
+    r->f = f, r->w = w, r->h = h, r->samples = samples;
     r->aspect = f->f == VK_FORMAT_D16_UNORM || f->f == VK_FORMAT_D32_SFLOAT ? VK_IMAGE_ASPECT_DEPTH_BIT
               : f->f == VK_FORMAT_D24_UNORM_S8_UINT ? VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_COLOR_BIT;
-    VkImageCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f->f, .extent = {W, H, 1},
+    VkImageCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = f->f, .extent = {w, h, 1},
         .mipLevels = 1, .arrayLayers = 1, .samples = samples, .tiling = VK_IMAGE_TILING_OPTIMAL, .usage = usage};
     VkImageFormatProperties limits;
     if (vkGetPhysicalDeviceImageFormatProperties(gpu, f->f, c.imageType, c.tiling, usage, 0, &limits) || !(limits.sampleCounts & samples))
@@ -186,15 +215,15 @@ static struct image *image(const struct format *f, VkImageUsageFlags usage, int 
     must(vkCreateImage(dev, &c, 0, &r->i), "vkCreateImage");
     VkMemoryRequirements q;
     vkGetImageMemoryRequirements(dev, r->i, &q);
-    VkMemoryAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = q.size,
-        .memoryTypeIndex = memory_type(q.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)};
-    must(vkAllocateMemory(dev, &a, 0, &r->m), "vkAllocateMemory for an image");
-    must(vkBindImageMemory(dev, r->i, r->m, 0), "vkBindImageMemory");
+    if (old) r->m = old->m, r->m_at = old->m_at;
+    else r->m = back(&q, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &r->m_at);
+    must(vkBindImageMemory(dev, r->i, r->m, r->m_at), "vkBindImageMemory");
     VkImageViewCreateInfo v = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = r->i, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f->f,
         .subresourceRange = {r->aspect, 0, 1, 0, 1}};
     if (usage & ~(VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT)) must(vkCreateImageView(dev, &v, 0, &r->v), "vkCreateImageView");
     return r;
 }
+static struct image *image(const struct format *f, VkImageUsageFlags usage, int samples) { return image_in(0, f, W, H, usage, samples); }
 static struct image *target(const struct format *f) {
     if (!(can(f) & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT)) skip("%s is not a color target", f->name);
     return image(f, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1);
@@ -1138,6 +1167,277 @@ static void sampled(int arg) {
     compare(t, "picture");
 }
 
+// Submissions that the program does not wait for, a few at a time.
+enum { FRAMES = 24, RING = 3 };
+enum { SAME = 1, READ = 2, CHAIN = 4, WAIT = 8, TEXTURE = 16, SMALL = 32, ODD = 64, BLOCKS = 128, FRESH = 256, SHARED = 512 };
+static const struct { const char *name; int how; } overlaps[] = {
+    {"targets", 0}, {"same-target", SAME}, {"readback", SAME | READ}, {"chain", CHAIN}, {"semaphores", CHAIN | WAIT},
+    {"texture", TEXTURE}, {"palette", TEXTURE | SMALL}, {"odd-rows", TEXTURE | ODD}, {"blocks", TEXTURE | BLOCKS},
+    {"fresh-texture", TEXTURE | FRESH}, {"fresh-palette", TEXTURE | SMALL | FRESH}, {"fresh-odd-rows", TEXTURE | ODD | FRESH}, {"fresh-blocks", TEXTURE | BLOCKS | FRESH},
+};
+enum { OVERLAPS = sizeof overlaps / sizeof *overlaps };
+
+static VkCommandBuffer command_buffer(void) {
+    VkCommandBufferAllocateInfo a = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = pool, .commandBufferCount = 1};
+    VkCommandBuffer c;
+    must(vkAllocateCommandBuffers(dev, &a, &c), "vkAllocateCommandBuffers");
+    return c;
+}
+static VkFence new_fence(void) {
+    VkFenceCreateInfo i = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+    VkFence f;
+    must(vkCreateFence(dev, &i, 0, &f), "vkCreateFence");
+    return f;
+}
+static void await(VkFence f) { must(vkWaitForFences(dev, 1, &f, 1, 10000000000ull), "vkWaitForFences"); }
+
+// Squares over the whole target that change nothing and take the GPU a while.
+static struct { struct buffer b; VkPipeline p; int count; } load;
+static void prepare_load(struct pass *pass, int squares) {
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&p);
+    p.blend = (VkPipelineColorBlendAttachmentState){1, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, 15};
+    load.p = build(&p, pass);
+    load.count = squares * 6;
+    load.b = buffer(load.count * sizeof(struct vertex), VERTICES, 0);
+    static const color none = {0, 0, 0, 0};
+    for (int i = 0; i < squares; i++) quad_at((struct vertex *)load.b.map + i * 6, 0, 0, W, H, 0.5f, none);
+}
+static void draw_load(void) {
+    use(load.p);
+    bind(0, &load.b, 0);
+    vkCmdDraw(cmd, load.count, 1, 0, 0);
+}
+
+// The texture of one frame: its bytes, and what it shows on every pixel.
+static void texels(int how, int frame, const struct format *f, int w, int h, uint8_t *data, struct image *t) {
+    if (how & BLOCKS) {
+        for (int i = 0; i < W * H / 16; i++) {
+            // Two halves of one color each, both with the smallest step up.
+            int c[3] = {(i % (W / 4) + frame) & 15, (i / (W / 4) + 3 * frame) & 15, frame & 15};
+            for (int k = 0; k < 8; k++) data[i * 8 + k] = k < 3 ? c[k] * 17 : 0;
+            color x = {0, 0, 0, 1};
+            for (int k = 0; k < 3; k++) x[k] = (c[k] * 17 + 2 > 255 ? 255 : c[k] * 17 + 2) / 255.f;
+            int bx = i % (W / 4) * 4, by = i / (W / 4) * 4;
+            fill(t, bx, by, bx + 4, by + 4, x);
+        }
+        return;
+    }
+    for (int i = 0; i < w * h * f->bytes; i++) data[i] = i * 37 + i / 64 * 11 + frame * 53;
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) decode(f, data + ((2 * y + 1) * h / (2 * H) * w + (2 * x + 1) * w / (2 * W)) * f->bytes, t->want[y][x]);
+}
+
+static void overlap(int arg) {
+    int how = overlaps[arg % OVERLAPS].how | (arg / OVERLAPS ? SHARED : 0);
+    static const struct format etc2 = {"etc2", VK_FORMAT_ETC2_R8G8B8_UNORM_BLOCK, 3, 1, 0, 8};
+    const struct format *tf = how & BLOCKS ? &etc2 : &formats[how & ODD ? R8 : RGBA8];
+    int tw = how & ODD ? 61 : W, th = how & SMALL ? 1 : H;
+    if (how & BLOCKS && !has.textureCompressionETC2) skip("no ETC2 textures");
+    if (how & SHARED) share_memory(8 << 20);
+    struct image *t[FRAMES], *tex[RING] = {0};
+    struct pass clear[FRAMES], keep[FRAMES];
+    for (int f = 0; f < FRAMES; f++) {
+        t[f] = f && how & SAME ? t[0] : image(&formats[RGBA8], VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 1);
+        clear[f] = make_pass(t[f], 0, 0, 0), keep[f] = make_pass(t[f], 0, 0, 1);
+    }
+    prepare_load(&keep[0], 1000);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS), q = PIPE(PLACE_VS, TEXTURE_FS);
+    vertex_input(&p);
+    VkPipeline cells = build(&p, &clear[0]);
+    VkDescriptorSetLayout l = set_layout(1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_SHADER_STAGE_FRAGMENT_BIT);
+    q.b[q.bindings++] = (VkVertexInputBindingDescription){0, 8, VK_VERTEX_INPUT_RATE_VERTEX};
+    q.a[q.attrs++] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    q.layout = layout(l);
+    VkPipeline textured = build(&q, &clear[0]);
+    VkSamplerCreateInfo si = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    VkSampler sampler;
+    must(vkCreateSampler(dev, &si, 0, &sampler), "vkCreateSampler");
+    struct buffer vb = buffer(RING * 96 * sizeof(struct vertex), VERTICES, 0), square = buffer(sizeof corners, VERTICES, corners);
+    struct buffer from = buffer(RING * (VkDeviceSize)(W * H * 4), VK_BUFFER_USAGE_TRANSFER_SRC_BIT, 0), to = buffer(FRAMES * (VkDeviceSize)(W * H * 4), VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    VkDescriptorSet sets[RING];
+    VkFence done[RING];
+    VkCommandBuffer own[RING];
+    VkSemaphore sems[FRAMES];
+    for (int i = 0; i < RING; i++) sets[i] = descriptors(l, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER), done[i] = new_fence(), own[i] = command_buffer();
+    static color shown[FRAMES][H][W];
+    for (int f = 0; f < FRAMES; f++) {
+        int slot = f % RING;
+        if (f >= RING) {
+            await(done[slot]);
+            must(vkResetFences(dev, 1, &done[slot]), "vkResetFences");
+        }
+        // From here on the program may change what this slot has used.
+        struct vertex(*v)[6] = (struct vertex(*)[6])((struct vertex *)vb.map + slot * 96);
+        for (int c = 0; c < 16; c++) {
+            color x = {c / 15.f, (f + c) % 16 / 15.f, f / (float)FRAMES, 1};
+            quad(v[c], c, x);
+        }
+        struct image *read = how & CHAIN && f ? t[f - 1] : 0;
+        cmd = own[slot];
+        begin();
+        if (how & TEXTURE) {
+            int at = how & FRESH ? slot : 0;
+            VkDeviceSize source = slot * (VkDeviceSize)(W * H * 4);
+            if (!tex[at] || how & FRESH) {
+                struct image *old = tex[at];
+                if (old) vkDestroyImageView(dev, old->v, 0), vkDestroyImage(dev, old->i, 0);
+                tex[at] = image_in(old, tf, tw, th, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT, 1);
+            }
+            read = tex[at];
+            texels(how, f, tf, tw, th, (uint8_t *)from.map + source, t[f]);
+            move(read, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            VkBufferImageCopy c = {.bufferOffset = source, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {tw, th, 1}};
+            vkCmdCopyBufferToImage(cmd, from.b, read->i, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &c);
+        }
+        if (read) {
+            move(read, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            VkDescriptorImageInfo ii = {sampler, read->v, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+            VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = sets[slot], .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, .pImageInfo = &ii};
+            vkUpdateDescriptorSets(dev, 1, &w, 0, 0);
+        }
+        struct image *want = t[f];
+        color(*texture)[W] = memcpy(calloc(H * W, sizeof(color)), want->want, sizeof want->want);
+        for (int k = 0; k < 4; k++) {
+            if (k || (how & SAME && f)) enter(&keep[f]);
+            else enter(&clear[f]);
+            if (!k) draw_load();
+            if (!k && read) {
+                use(textured);
+                bind(0, &square, 0);
+                vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, q.layout, 0, 1, &sets[slot], 0, 0);
+                vkCmdDraw(cmd, 6, 1, 0, 0);
+                memcpy(want->want, how & CHAIN ? read->want : texture, sizeof want->want);
+            }
+            use(cells);
+            bind(0, &vb, 0);
+            // Two squares in a pass, so that most of the last picture stays.
+            for (int c = (f + k * 4) % 16, n = 0; n < 2; n++, c = (c + 1) % 16) {
+                vkCmdDraw(cmd, 6, 1, slot * 96 + c * 6, 0);
+                cell(want, c, v[c][0].c);
+            }
+            leave();
+        }
+        free(texture);
+        if (how & READ) {
+            move(want, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+            VkBufferImageCopy c = {.bufferOffset = f * (VkDeviceSize)(W * H * 4), .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, .imageExtent = {W, H, 1}};
+            vkCmdCopyImageToBuffer(cmd, want->i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, to.b, 1, &c);
+            move(want, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            sync_all();
+        }
+        memcpy(shown[f], want->want, sizeof want->want);
+        end();
+        VkPipelineStageFlags stage = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+        VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        if (how & WAIT) {
+            VkSemaphoreCreateInfo i = {.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
+            must(vkCreateSemaphore(dev, &i, 0, &sems[f]), "vkCreateSemaphore");
+            s.signalSemaphoreCount = 1, s.pSignalSemaphores = &sems[f];
+            if (f) s.waitSemaphoreCount = 1, s.pWaitSemaphores = &sems[f - 1], s.pWaitDstStageMask = &stage;
+        }
+        must(vkQueueSubmit(queue, 1, &s, done[slot]), "vkQueueSubmit");
+    }
+    for (int i = 0; i < RING; i++) await(done[i]);
+    cmd = cmds[0];
+    for (int f = 0; f < FRAMES; f++) {
+        char what[40];
+        snprintf(what, sizeof what, "frame %d", f);
+        if (how & READ) {
+            const uint8_t *got = (uint8_t *)to.map + f * W * H * 4;
+            for (int i = 0; i < W * H * 4; i++)
+                if (fabsf(got[i] / 255.f - shown[f][i / 4 / W][i / 4 % W][i % 4]) > 1.51f / 255) {
+                    fail("%s: byte %d of pixel %d,%d is %d, not %.0f", what, i % 4, i / 4 % W, i / 4 / W, got[i], shown[f][i / 4 / W][i / 4 % W][i % 4] * 255);
+                    break;
+                }
+        } else if (!(how & SAME) || f == FRAMES - 1) {
+            compare(t[f], what);
+        }
+    }
+}
+
+// The fences of many submissions, none of which the program waits for.
+static void fences(int arg) {
+    (void)arg;
+    enum { N = 40 };
+    struct image *t = target(&formats[RGBA8]);
+    struct pass first = make_pass(t, 0, 0, 0), next = make_pass(t, 0, 0, 1);
+    prepare_load(&next, 1000);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&p);
+    VkPipeline cells = build(&p, &first);
+    VkFence f[2 * N];
+    int busy = 0;
+    for (int i = 0; i < N; i++) {
+        cmd = command_buffer();
+        begin();
+        enter(i ? &next : &first);
+        draw_load();
+        use(cells);
+        color c = {i / (float)N, (i * 7) % N / (float)N, 0.5f, 1};
+        rect(i % 4 * CELL, i / 4 % 4 * CELL, i % 4 * CELL + CELL, i / 4 % 4 * CELL + CELL, c, 0.5f);
+        cell(t, i % 16, c);
+        leave();
+        end();
+        VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        must(vkQueueSubmit(queue, 1, &s, f[2 * i] = new_fence()), "vkQueueSubmit");
+        busy += vkGetFenceStatus(dev, f[2 * i]) == VK_NOT_READY;
+        // A fence without any work ends after all that came before it.
+        must(vkQueueSubmit(queue, 0, 0, f[2 * i + 1] = new_fence()), "vkQueueSubmit of a fence");
+    }
+    if (busy < N / 2) fail("only %d of %d submissions came back before their work was done", busy, N);
+    for (int seen = 0; seen < 2 * N;) {
+        for (int i = seen; i < 2 * N; i++) {
+            if (vkGetFenceStatus(dev, f[i]) != VK_SUCCESS) continue;
+            for (; seen < i; seen++)
+                if (vkGetFenceStatus(dev, f[seen]) != VK_SUCCESS) fail("fence %d ends after fence %d", seen, i);
+            seen = i + 1;
+        }
+        usleep(200);
+    }
+    cmd = cmds[0];
+    compare(t, "picture");
+}
+
+// More submissions than a queue may want to hold.
+static void many(int arg) {
+    (void)arg;
+    enum { N = 400 };
+    struct image *t = target(&formats[RGBA8]);
+    struct pass first = make_pass(t, 0, 0, 0), next = make_pass(t, 0, 0, 1);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&p);
+    VkPipeline cells = build(&p, &first);
+    struct buffer vb = buffer(N * 6 * sizeof(struct vertex), VERTICES, 0);
+    VkCommandBuffer all[N];
+    for (int i = 0; i < N; i++) {
+        color c = {i % 256 / 255.f, i / 256, 0.5f, 1};
+        quad((struct vertex *)vb.map + i * 6, i % 16, c);
+        cmd = all[i] = command_buffer();
+        begin();
+        enter(i ? &next : &first);
+        use(cells);
+        bind(0, &vb, 0);
+        // Enough draws that the driver cannot keep up.
+        for (int k = 0; k < 40; k++) vkCmdDraw(cmd, 6, 1, i * 6, 0);
+        leave();
+        end();
+        cell(t, i % 16, c);
+    }
+    for (int i = 0; i < N; i++) {
+        VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &all[i]};
+        VkResult r = vkQueueSubmit(queue, 1, &s, i == N - 1 ? fence : 0);
+        if (r) {
+            fail("submission %d gives %d", i, r);
+            return;
+        }
+    }
+    await(fence);
+    must(vkResetFences(dev, 1, &fence), "vkResetFences");
+    cmd = cmds[0];
+    compare(t, "picture");
+}
+
 // Many frames that depend on each other, a few passes each.
 static void frames(int arg) {
     (void)arg;
@@ -1277,6 +1577,9 @@ int main(int argc, char **argv) {
     int n;
     for (int i = (limit(0, &n), 0); i < n; i++) add(limits, i, "limit-%s%s", limit(i, &n).name, limit(i, &n).most ? "-most" : "");
     add(frames, 0, "frames");
+    for (int i = 0; i < 2 * OVERLAPS; i++) add(overlap, i, "overlap-%s%s", overlaps[i % OVERLAPS].name, i < OVERLAPS ? "" : "-shared");
+    add(fences, 0, "fences");
+    add(many, 0, "many");
     add(pushed, 0, "push");
     return run_checks(argc, argv, start, idle);
 }

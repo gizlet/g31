@@ -90,6 +90,8 @@ pub const GRAPHICS_VK_TILE_RESOLVE: u64 = 1 << 54;
 pub const GRAPHICS_VK_D16: u64 = 1 << 55;
 /// Ordered, single-sample D16 depth clears in a native Vulkan pass.
 pub const GRAPHICS_VK_DEPTH_CLEAR: u64 = 1 << 56;
+/// The Vulkan table appends marks, which tell when earlier work has ended.
+pub const GRAPHICS_VK_MARK: u64 = 1 << 57;
 /// No binding change or submission. Use the ordinary vendor flush and bind.
 pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
@@ -482,7 +484,35 @@ pub struct GraphicsVkDepthClear {
         unsafe extern "C" fn(Handle, *const vk::PassDesc, *const vk::DepthClear, u32) -> i32,
 }
 
+/// Called once, from any thread and possibly before `poll_vk_mark` returns.
+pub type MarkWake = unsafe extern "C" fn(*mut c_void);
+
+/// A session can take the next commands while the GPU still works on the last.
+#[repr(C)]
+pub struct GraphicsVkMark {
+    pub base: GraphicsVkDepthClear,
+    /// Submit everything that is still held back, and mark this place. Null if
+    /// that fails, wait for the session then.
+    pub mark_vk_session: unsafe extern "C" fn(Handle) -> Handle,
+    /// 1 if everything before the mark has ended, negative if the device is
+    /// lost. On 0 the callback follows as soon as asking again makes sense.
+    pub poll_vk_mark:
+        unsafe extern "C" fn(session: Handle, mark: Handle, MarkWake, *mut c_void) -> i32,
+    pub destroy_vk_mark: unsafe extern "C" fn(mark: Handle),
+}
+
 impl Api {
+    /// # Safety
+    /// The provider holds a valid table for every negotiated feature.
+    pub unsafe fn graphics_vk_mark(&self) -> Option<&GraphicsVkMark> {
+        unsafe { self.graphics_vk_depth_clear()? };
+        if self.header.features & GRAPHICS_VK_MARK == 0 {
+            return None;
+        }
+        // SAFETY: the check above covers the alignment and the prefix.
+        unsafe { (self.graphics)().cast::<GraphicsVkMark>().as_ref() }
+    }
+
     /// # Safety
     /// The provider holds a valid table for every negotiated feature.
     pub unsafe fn graphics_vk_depth_clear(&self) -> Option<&GraphicsVkDepthClear> {

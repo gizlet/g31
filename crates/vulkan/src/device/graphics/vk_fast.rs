@@ -2,7 +2,8 @@
 //! Compiled programs, render-pass batching, texture caching, and async `fs_waits`
 //! chaining all execute inside `g31-core` / `g31-linux`.
 use super::*;
-use g31_abi::{GraphicsVk, Handle as Token, vk as abi};
+use g31_abi::{GraphicsVk, GraphicsVkMark, Handle as Token, vk as abi};
+use g31_execution::Waker;
 use std::sync::{Weak, atomic::Ordering};
 use vk::StructureType as Ty;
 
@@ -37,6 +38,25 @@ impl Session {
         } else {
             Err(Error::DeviceLost)
         }
+    }
+
+    /// Mark the end of all passes so far, or wait for it if the core has no
+    /// marks to give.
+    pub(crate) fn mark(self: &Arc<Self>) -> std::result::Result<Option<Mark>, Error> {
+        // SAFETY: the core keeps its immutable table for process life, and
+        // the session is live.
+        if let Some(ops) = unsafe { self.render.api.graphics_vk_mark() } {
+            let raw = unsafe { (ops.mark_vk_session)(self.raw) };
+            if !raw.is_null() {
+                return Ok(Some(Mark {
+                    session: self.clone(),
+                    ops,
+                    raw,
+                }));
+            }
+        }
+        self.wait()?;
+        Ok(None)
     }
 
     fn submit_pass(
@@ -141,6 +161,49 @@ impl Drop for Session {
     fn drop(&mut self) {
         // SAFETY: sole owner, destroyed before `self.render` drops.
         unsafe { (self.ops.destroy_vk_session)(self.raw) };
+    }
+}
+
+/// A place in the stream of passes. It outlives neither its session nor the
+/// device of that.
+pub(crate) struct Mark {
+    session: Arc<Session>,
+    ops: &'static GraphicsVkMark,
+    raw: Token,
+}
+
+// SAFETY: a mark has a single owner, and the core allows any thread.
+unsafe impl Send for Mark {}
+
+impl Mark {
+    /// Whether the GPU has got there. If not, the waker is called as soon as
+    /// it makes sense to ask again.
+    pub(crate) fn reached(&self, waker: &Waker) -> std::result::Result<bool, Error> {
+        unsafe extern "C" fn wake(argument: *mut c_void) {
+            // SAFETY: the box below, which a result of 0 hands over once.
+            unsafe { Box::from_raw(argument.cast::<Waker>()) }.wake();
+        }
+        let argument = Box::into_raw(Box::new(waker.clone()));
+        // SAFETY: both handles are live, and this is the only reference to
+        // the mark that is in use.
+        let result =
+            unsafe { (self.ops.poll_vk_mark)(self.session.raw, self.raw, wake, argument.cast()) };
+        if result != 0 {
+            // SAFETY: the core has not taken it.
+            drop(unsafe { Box::from_raw(argument) });
+        }
+        match result {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(Error::DeviceLost),
+        }
+    }
+}
+
+impl Drop for Mark {
+    fn drop(&mut self) {
+        // SAFETY: the only reference.
+        unsafe { (self.ops.destroy_vk_mark)(self.raw) };
     }
 }
 
@@ -1329,6 +1392,10 @@ impl RecordedPass {
 }
 
 impl ResolvedPass {
+    pub(crate) fn draw_count(&self) -> usize {
+        self.draws.len()
+    }
+
     #[cfg(test)]
     pub(in crate::device) fn depth_clears(&self) -> &[abi::DepthClear] {
         &self.depth_clears
