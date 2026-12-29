@@ -1261,13 +1261,21 @@ impl RasterState {
         if self.uv.iter().flatten().flatten().any(|x| !x.is_finite())
             || self.position_z.iter().flatten().any(|x| !x.is_finite())
             || self.position_w.iter().flatten().any(|x| !x.is_finite())
-            || self.position_w.is_some() && self.position_z.is_none()
             || self
                 .colors
                 .iter()
                 .flatten()
                 .flatten()
                 .any(|x| !x.is_finite())
+        {
+            return Err(Error::InvalidTarget);
+        }
+        self.validate_vertex_lanes()
+    }
+
+    /// The part of `validate_vertex_inputs` that does not look at the values.
+    pub fn validate_vertex_lanes(&self) -> Result<(), Error> {
+        if self.position_w.is_some() && self.position_z.is_none()
             || self.colors.is_some() && (self.position_z.is_none() || self.uv.is_none())
         {
             return Err(Error::InvalidTarget);

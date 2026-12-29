@@ -2,7 +2,7 @@
 use super::*;
 use interp::{Env, outputs};
 
-mod interp;
+pub(in crate::glsl::graphics) mod interp;
 mod machine;
 mod programs;
 

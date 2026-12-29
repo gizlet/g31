@@ -237,7 +237,7 @@ impl<'a> PreparedLists<'a> {
                     texture,
                     state,
                 } => {
-                    if strict || !is_fixed(state) {
+                    if strict || !is_fixed_mesh(state, program) {
                         return Ok(None);
                     }
                     let p_ptr = std::ptr::from_ref(*program);

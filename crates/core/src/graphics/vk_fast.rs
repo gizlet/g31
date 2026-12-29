@@ -3,17 +3,17 @@
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::{Handle, allocate, release, vk as abi};
 use g31_compiler::graphics::{
-    Program, SamplerKind, SpirvProgram, compile_sampled_fragment, compile_uv_vertex, link,
-    link_spirv_general,
+    Program, SamplerKind, SpirvProgram, VERTEX_INDEX, compile_sampled_fragment, compile_uv_vertex,
+    link, link_spirv_general,
 };
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     Compare, DepthFormat, DepthStencil, DepthTest, Device, Equation, Factor, Fence, Filter,
     GeneralMesh, ImageWrite, ListDraw, ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS,
-    MrtColor, MrtOp, PreparedLists, Primitive, RasterDraw, RasterState, RenderOp, SampledImage,
-    Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout, TextureCharge,
-    TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program,
-    color_preload_program, depth_restore_program, utiled_texture_bytes,
+    MemoryKind, MrtColor, MrtOp, PreparedLists, Primitive, RasterDraw, RasterState, RenderOp,
+    SampledImage, Sampler, SamplerParams, Status, StencilOp, StencilTest, StorageLayout,
+    TextureCharge, TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout,
+    clear_quad_program, color_preload_program, depth_restore_program, report, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -24,6 +24,24 @@ use std::{
     sync::{Arc, Mutex, OnceLock, atomic::AtomicUsize},
     time::{Duration, Instant},
 };
+
+/// An error that names its place in this file.
+macro_rules! refused {
+    () => {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            concat!("not valid, ", file!(), ":", line!()),
+        )
+    };
+}
+macro_rules! unsupported {
+    () => {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            concat!("not supported, ", file!(), ":", line!()),
+        )
+    };
+}
 
 #[derive(Default)]
 struct FastHasher(u64);
@@ -73,6 +91,8 @@ const RT_VIEW_CACHE_CAP: usize = 64;
 const DIRECT_MESH_CACHE_CAP: usize = 16;
 const MESH_CACHE_CAP: usize = 256;
 const MAX_MESH_SNAPSHOT_BYTES: usize = 2 << 20;
+/// Vertices whose number a direct mesh can read from the table of the session.
+const NUMBERED_VERTICES: usize = 1 << 16;
 
 const VK_FMT_R4G4B4A4_UNORM_PACK16: u32 = 2;
 const VK_FMT_R5G6B5_UNORM_PACK16: u32 = 4;
@@ -394,7 +414,9 @@ struct MeshKey {
 struct MeshSnapshot {
     /// `(slot_kind: 0=vb, 1=ib, slot_idx, byte_offset, expected_bytes)`
     spans: Vec<(u8, u8, u64, Vec<u8>)>,
-    last_submit_id: u64,
+    /// When the bytes were last compared: the submission, and how often
+    /// buffers may have changed until then.
+    epoch: (u64, u64),
 }
 
 struct CachedMesh {
@@ -439,17 +461,25 @@ impl InlineBuf {
         }
     }
     fn read_from(bo: &Buffer, off: u64, len: usize, st: &mut SessionState) -> io::Result<Self> {
+        Self::read_with(&mut |bo, at, dst| st.read_bo(bo, at, dst), bo, off, len)
+    }
+    fn read_with(read: &mut Reader<'_>, bo: &Buffer, off: u64, len: usize) -> io::Result<Self> {
         if len <= 512 {
             let mut a = [0u8; 512];
-            st.read_bo(bo, off, &mut a[..len])?;
+            if len > 0 {
+                read(bo, off, &mut a[..len])?;
+            }
             Ok(Self::Stack(a, len))
         } else {
             let mut v = vec![0u8; len];
-            st.read_bo(bo, off, &mut v)?;
+            read(bo, off, &mut v)?;
             Ok(Self::Heap(v))
         }
     }
 }
+
+/// Reads bytes of a buffer that the GPU no longer writes.
+type Reader<'a> = dyn FnMut(&Buffer, u64, &mut [u8]) -> io::Result<()> + 'a;
 
 struct PendingMip {
     src: Buffer,
@@ -498,6 +528,10 @@ struct SessionState {
     direct_mesh_cache: Vec<CachedDirectMesh>,
     mesh_cache: Vec<CachedMesh>,
     mesh_seen: VecDeque<u64>,
+    /// How often commands other than draws may have written to buffers.
+    buffer_changes: u64,
+    /// The floats 0, 1, 2, ... for shaders that read the number of the vertex.
+    numbers: Option<Buffer>,
     scratch: Vec<u8>,
 }
 
@@ -520,6 +554,25 @@ impl Drop for VkSession {
 }
 
 impl SessionState {
+    fn numbers(&mut self, device: &Device) -> io::Result<Buffer> {
+        if let Some(bo) = &self.numbers {
+            return Ok(bo.clone());
+        }
+        let bytes: Vec<u8> = (0..NUMBERED_VERTICES)
+            .flat_map(|i| (i as f32).to_le_bytes())
+            .collect();
+        let bo = device.allocate(bytes.len() as u32, MemoryKind::Data)?;
+        bo.write(0, &bytes)?;
+        Ok(self.numbers.insert(bo).clone())
+    }
+
+    fn keep_mesh(&mut self, mesh: CachedMesh) {
+        if self.mesh_cache.len() >= MESH_CACHE_CAP {
+            self.mesh_cache.pop();
+        }
+        self.mesh_cache.insert(0, mesh);
+    }
+
     fn depth_only_target(&mut self, device: &Device, size: [u32; 2]) -> io::Result<(Buffer, u32)> {
         if let Some((extent, bo, stride)) = &self.depth_only_color {
             if *extent == size && !bo.image_failed() {
@@ -1026,16 +1079,12 @@ impl SessionState {
         Err(io::ErrorKind::WouldBlock.into())
     }
 
+    /// Give back the leases of a command that was refused. Its images keep
+    /// what they hold.
     fn rollback_new_writes(&mut self, old_len: usize) {
-        let mut dirty_tail = self.active_write_dirty.split_off(old_len);
-        for (w, dirty) in self
-            .active_writes
-            .drain(old_len..)
-            .zip(dirty_tail.drain(..))
-        {
-            if !dirty {
-                w.complete();
-            }
+        self.active_write_dirty.truncate(old_len);
+        for w in self.active_writes.drain(old_len..) {
+            w.complete();
         }
     }
 
@@ -1073,7 +1122,6 @@ fn levels_for(size: [u32; 2]) -> u32 {
 }
 
 fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, SamplerKey)> {
-    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
     if tex.has_sampler == 0 {
         let has_mips = tex.mip_count > 1;
         let params = SamplerParams {
@@ -1112,14 +1160,14 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
     let filter = |v: u32| match v {
         0 => Ok(Filter::Nearest),
         1 => Ok(Filter::Linear),
-        _ => Err(inv()),
+        _ => Err(refused!()),
     };
     let wrap = |v: u32| match v {
         0 => Ok(Wrap::Repeat),
         1 => Ok(Wrap::Mirrored),
         2 => Ok(Wrap::Clamp),
         3 => Ok(Wrap::Border),
-        _ => Err(inv()),
+        _ => Err(refused!()),
     };
     let border = match s.border_color {
         0 => [0.0; 4],
@@ -1140,7 +1188,7 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
         {
             Some(s.compare_op)
         }
-        _ => return Err(inv()),
+        _ => return Err(refused!()),
     };
     let wrap = [wrap(s.address_u)?, wrap(u32::from(s.address_v))?];
     let sampler = Sampler {
@@ -1169,7 +1217,7 @@ fn map_sampler(tex: &abi::BoundTexture) -> io::Result<(Sampler, SamplerParams, S
         swizzle: tex.swizzle,
         ..SamplerParams::default()
     };
-    params.validate().map_err(|_| inv())?;
+    params.validate().map_err(|_| refused!())?;
     let key = SamplerKey {
         min: s.min_filter as u8,
         mag: s.mag_filter as u8,
@@ -1201,7 +1249,7 @@ fn format_src_bpp(fmt: u32) -> io::Result<usize> {
         | VK_FMT_B8G8R8A8_UNORM
         | VK_FMT_R16G16_SFLOAT => Ok(4),
         VK_FMT_R16G16B16A16_SFLOAT => Ok(8),
-        _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        _ => Err(unsupported!()),
     }
 }
 
@@ -1300,8 +1348,16 @@ fn convert_texels(fmt: u32, src: &[u8], w: usize, h: usize, pitch: usize) -> io:
                 Ok(out)
             }
         }
-        _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        _ => Err(unsupported!()),
     }
+}
+
+/// Blending sees an alpha of one in the pixels of such an image.
+fn lacks_alpha(fmt: u32) -> bool {
+    matches!(
+        fmt,
+        VK_FMT_R8_UNORM | VK_FMT_R8G8_UNORM | VK_FMT_R5G6B5_UNORM_PACK16 | VK_FMT_R16G16_SFLOAT
+    )
 }
 
 fn vk_target_format(fmt: u32) -> g31_linux::TargetFormat {
@@ -1342,7 +1398,7 @@ fn target_tex_format(fmt: u32) -> io::Result<(TextureFormat, bool)> {
         VK_FMT_R8G8B8A8_SRGB => Ok((TextureFormat::Rgba8, true)),
         VK_FMT_R16G16_SFLOAT => Ok((TextureFormat::Rg16Float, false)),
         VK_FMT_R16G16B16A16_SFLOAT => Ok((TextureFormat::Rgba16Float, false)),
-        _ => Err(io::Error::from(io::ErrorKind::Unsupported)),
+        _ => Err(unsupported!()),
     }
 }
 
@@ -1357,17 +1413,17 @@ fn block_mips(
         || tex.layer_count != 1
         || !(1..=abi::MAX_MIPS).contains(&count)
     {
-        return Err(io::ErrorKind::Unsupported.into());
+        return Err(unsupported!());
     }
     let layer = u64::from(tex.base_layer)
         .checked_mul(tex.layer_stride)
-        .ok_or(io::ErrorKind::InvalidInput)?;
+        .ok_or_else(|| refused!())?;
     let mut levels = [g31_linux::LinearMip::default(); abi::MAX_MIPS];
     for (i, level) in levels[..count].iter_mut().enumerate() {
         level.offset = tex.mip_offsets[i]
             .checked_add(layer)
             .and_then(|v| u32::try_from(v).ok())
-            .ok_or(io::ErrorKind::InvalidInput)?;
+            .ok_or_else(|| refused!())?;
         level.row_pitch = tex.mip_pitches[i];
     }
     Ok((levels, count))
@@ -1380,7 +1436,7 @@ fn resolve_single_texture(
     tex: &abi::BoundTexture,
 ) -> io::Result<(SampledImage, TexKey, Option<u64>)> {
     if tex.bo.is_null() || !tex.bo.cast::<Buffer>().is_aligned() {
-        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+        return Err(refused!());
     }
     // SAFETY: caller keeps BO handle live across the FFI call.
     let bo = unsafe { &*tex.bo.cast::<Buffer>() };
@@ -1422,7 +1478,7 @@ fn resolve_single_texture(
                 | VK_FMT_D24_UNORM_S8_UINT
         );
     if rt_direct {
-        let offset = u32::try_from(tex.mip_offsets[0]).map_err(|_| io::ErrorKind::InvalidInput)?;
+        let offset = u32::try_from(tex.mip_offsets[0]).map_err(|_| refused!())?;
         let rt_key = RtViewKey {
             bo_gen: bo.generation(),
             offset,
@@ -1572,35 +1628,34 @@ fn resolve_single_texture(
         let limit = if volume { 2048 } else { abi::MAX_MIPS };
         if !(1..=limit).contains(&layers) || (volume && (tex.base_layer != 0 || tex.mip_count != 1))
         {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            return Err(refused!());
         }
         let w = tex.width as usize;
         let h = tex.height as usize;
         let pitch = tex.mip_pitches[0] as usize;
         let mut owned = Vec::with_capacity(layers);
-        let invalid = || io::Error::from(io::ErrorKind::InvalidInput);
-        let plane_bytes = pitch.checked_mul(h).ok_or_else(invalid)?;
+        let plane_bytes = pitch.checked_mul(h).ok_or_else(|| refused!())?;
         if w == 0
             || h == 0
             || pitch
                 < w.checked_mul(format_src_bpp(tex.format)?)
-                    .ok_or_else(invalid)?
+                    .ok_or_else(|| refused!())?
             || (volume && tex.layer_stride != plane_bytes as u64)
         {
-            return Err(invalid());
+            return Err(refused!());
         }
         let layer_offset = |l: usize| {
             u64::from(tex.base_layer)
                 .checked_add(l as u64)
                 .and_then(|v| v.checked_mul(tex.layer_stride))
                 .and_then(|v| tex.mip_offsets[0].checked_add(v))
-                .ok_or_else(invalid)
+                .ok_or_else(|| refused!())
         };
         if layer_offset(layers - 1)?
             .checked_add(plane_bytes as u64)
             .is_none_or(|end| end > bo.mapping().size)
         {
-            return Err(invalid());
+            return Err(refused!());
         }
         let mut plane_buf = vec![0u8; plane_bytes];
         for l in 0..layers {
@@ -1628,7 +1683,7 @@ fn resolve_single_texture(
         let (fmt, srgb) = target_tex_format(tex.format)?;
         let mips = tex.mip_count as usize;
         if !(1..=abi::MAX_MIPS).contains(&mips) {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            return Err(refused!());
         }
         let mut owned = Vec::with_capacity(mips);
         for m in 0..mips {
@@ -1754,7 +1809,7 @@ fn resolve_draw_texture(
                 let v = views_buf
                     .get_mut(slots[0])
                     .and_then(Option::take)
-                    .ok_or(io::ErrorKind::InvalidInput)?;
+                    .ok_or_else(|| refused!())?;
                 return Ok(Some(v));
             }
             let mut refs_buf = [std::mem::MaybeUninit::<&SampledImage>::uninit(); 8];
@@ -1762,7 +1817,7 @@ fn resolve_draw_texture(
                 let v = views_buf
                     .get(src_i)
                     .and_then(Option::as_ref)
-                    .ok_or(io::ErrorKind::InvalidInput)?;
+                    .ok_or_else(|| refused!())?;
                 refs_buf[out_i].write(v);
             }
             // SAFETY: `0..slots.len()` initialized above.
@@ -2035,7 +2090,7 @@ fn attr_size(fmt: u32) -> io::Result<usize> {
     vk_attr_to_raw_fmt(fmt, false)
         .or_else(|| vk_attr_to_raw_fmt(fmt, true))
         .map(|f| f.hw().1)
-        .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))
+        .ok_or_else(|| unsupported!())
 }
 
 #[inline]
@@ -2156,10 +2211,10 @@ fn build_uniforms(
         let (set, binding) = prog.ubos[0];
         let max_b = prog.ubo_max_bytes[0];
         let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            return Err(refused!());
         };
         if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            return Err(refused!());
         }
         // SAFETY: caller keeps BO live during submission.
         let bo = unsafe { &*bound.bo.cast::<Buffer>() };
@@ -2193,10 +2248,10 @@ fn build_uniforms(
             let (set, binding) = prog.ubos[0];
             let max_b = prog.ubo_max_bytes[0];
             let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
-                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                return Err(refused!());
             };
             if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                return Err(refused!());
             }
             // SAFETY: caller keeps BO live during submission.
             let bo = unsafe { &*bound.bo.cast::<Buffer>() };
@@ -2230,10 +2285,10 @@ fn build_uniforms(
         scratch.clear();
         for (&(set, binding), &max_b) in prog.ubos.iter().zip(&prog.ubo_max_bytes) {
             let Some(bound) = ubos.iter().find(|u| u.set == set && u.binding == binding) else {
-                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                return Err(refused!());
             };
             if bound.bo.is_null() || !bound.bo.cast::<Buffer>().is_aligned() {
-                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+                return Err(refused!());
             }
             // SAFETY: caller keeps BO live during submission.
             let bo = unsafe { &*bound.bo.cast::<Buffer>() };
@@ -2275,10 +2330,10 @@ fn build_uniforms(
 
 fn read_indices_as_tris(
     draw: &abi::DrawDesc,
+    count: u32,
     ib_bytes: Option<&[u8]>,
 ) -> io::Result<(Vec<u32>, u32)> {
-    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
-    let mut raw: Vec<u32> = Vec::with_capacity(draw.count as usize);
+    let mut raw: Vec<u32> = Vec::with_capacity(count as usize);
     let restart_val = if draw.index_width == 2 {
         u32::from(u16::MAX)
     } else {
@@ -2287,21 +2342,21 @@ fn read_indices_as_tris(
     if let Some(bytes) = ib_bytes {
         let w = draw.index_width as usize;
         if w != 2 && w != 4 {
-            return Err(inv());
+            return Err(refused!());
         }
-        let need = (draw.count as usize) * w;
+        let need = (count as usize) * w;
         if bytes.len() < need {
-            return Err(inv());
+            return Err(refused!());
         }
         if w == 2 {
-            for i in 0..draw.count as usize {
+            for i in 0..count as usize {
                 raw.push(u32::from(u16::from_le_bytes([
                     bytes[i * 2],
                     bytes[i * 2 + 1],
                 ])));
             }
         } else {
-            for i in 0..draw.count as usize {
+            for i in 0..count as usize {
                 raw.push(u32::from_le_bytes([
                     bytes[i * 4],
                     bytes[i * 4 + 1],
@@ -2311,20 +2366,20 @@ fn read_indices_as_tris(
             }
         }
     } else {
-        for i in 0..draw.count {
-            raw.push(draw.first + i);
+        for i in 0..count {
+            raw.push(draw.first.wrapping_add(i));
         }
     }
     let is_indexed = ib_bytes.is_some();
     let restart = is_indexed && draw.primitive_restart != 0;
     if draw.topology == 3 && !restart {
         // Ordinary triangle lists are already in draw order. Discard the
-        // incomplete tail before validating base-vertex arithmetic, just as
-        // the restart-aware assembler does for its last incomplete run.
+        // incomplete tail, just as the restart-aware assembler does for its
+        // last incomplete run.
         raw.truncate(raw.len() / 3 * 3);
         if is_indexed && draw.vertex_offset != 0 {
             for v in &mut raw {
-                *v = v.checked_add_signed(draw.vertex_offset).ok_or_else(inv)?;
+                *v = v.wrapping_add_signed(draw.vertex_offset);
             }
         }
         let max = raw.iter().copied().max().unwrap_or(0);
@@ -2332,18 +2387,14 @@ fn read_indices_as_tris(
     }
     let mut tris: Vec<u32> = Vec::new();
     let mut max_v: u32 = 0;
-    let push_v = |v: u32, tris: &mut Vec<u32>, max_v: &mut u32| -> io::Result<()> {
+    let push_v = |v: u32, tris: &mut Vec<u32>, max_v: &mut u32| {
         let vi = if is_indexed {
-            let signed = i64::from(v) + i64::from(draw.vertex_offset);
-            u32::try_from(signed).map_err(|_| inv())?
+            v.wrapping_add_signed(draw.vertex_offset)
         } else {
             v
         };
-        if vi > *max_v {
-            *max_v = vi;
-        }
+        *max_v = vi.max(*max_v);
         tris.push(vi);
-        Ok(())
     };
     match draw.topology {
         0 => {
@@ -2352,9 +2403,9 @@ fn read_indices_as_tris(
                 if restart && v == restart_val {
                     continue;
                 }
-                push_v(v, &mut tris, &mut max_v)?;
-                push_v(v, &mut tris, &mut max_v)?;
-                push_v(v, &mut tris, &mut max_v)?;
+                push_v(v, &mut tris, &mut max_v);
+                push_v(v, &mut tris, &mut max_v);
+                push_v(v, &mut tris, &mut max_v);
             }
         }
         1 => {
@@ -2366,9 +2417,9 @@ fn read_indices_as_tris(
                     continue;
                 }
                 if let Some(p0) = prev.take() {
-                    push_v(p0, &mut tris, &mut max_v)?;
-                    push_v(v, &mut tris, &mut max_v)?;
-                    push_v(v, &mut tris, &mut max_v)?;
+                    push_v(p0, &mut tris, &mut max_v);
+                    push_v(v, &mut tris, &mut max_v);
+                    push_v(v, &mut tris, &mut max_v);
                 } else {
                     prev = Some(v);
                 }
@@ -2383,9 +2434,9 @@ fn read_indices_as_tris(
                     continue;
                 }
                 if let Some(p0) = prev {
-                    push_v(p0, &mut tris, &mut max_v)?;
-                    push_v(v, &mut tris, &mut max_v)?;
-                    push_v(v, &mut tris, &mut max_v)?;
+                    push_v(p0, &mut tris, &mut max_v);
+                    push_v(v, &mut tris, &mut max_v);
+                    push_v(v, &mut tris, &mut max_v);
                 }
                 prev = Some(v);
             }
@@ -2402,9 +2453,9 @@ fn read_indices_as_tris(
                 run[rlen] = v;
                 rlen += 1;
                 if rlen == 3 {
-                    push_v(run[0], &mut tris, &mut max_v)?;
-                    push_v(run[1], &mut tris, &mut max_v)?;
-                    push_v(run[2], &mut tris, &mut max_v)?;
+                    push_v(run[0], &mut tris, &mut max_v);
+                    push_v(run[1], &mut tris, &mut max_v);
+                    push_v(run[2], &mut tris, &mut max_v);
                     rlen = 0;
                 }
             }
@@ -2429,13 +2480,13 @@ fn read_indices_as_tris(
                 } else {
                     let tri_idx = rlen - 2;
                     if (tri_idx & 1) == 0 {
-                        push_v(prev0, &mut tris, &mut max_v)?;
-                        push_v(prev1, &mut tris, &mut max_v)?;
-                        push_v(v, &mut tris, &mut max_v)?;
+                        push_v(prev0, &mut tris, &mut max_v);
+                        push_v(prev1, &mut tris, &mut max_v);
+                        push_v(v, &mut tris, &mut max_v);
                     } else {
-                        push_v(prev0, &mut tris, &mut max_v)?;
-                        push_v(v, &mut tris, &mut max_v)?;
-                        push_v(prev1, &mut tris, &mut max_v)?;
+                        push_v(prev0, &mut tris, &mut max_v);
+                        push_v(v, &mut tris, &mut max_v);
+                        push_v(prev1, &mut tris, &mut max_v);
                     }
                     prev0 = prev1;
                     prev1 = v;
@@ -2444,7 +2495,7 @@ fn read_indices_as_tris(
             }
         }
         5 => {
-            // TRIANGLE_FAN: (first_v, prev_v, v).
+            // TRIANGLE_FAN: (prev_v, v, first_v), with the provoking vertex first.
             let mut first_v = 0u32;
             let mut prev_v = 0u32;
             let mut rlen = 0usize;
@@ -2460,15 +2511,15 @@ fn read_indices_as_tris(
                     prev_v = v;
                     rlen = 2;
                 } else {
-                    push_v(first_v, &mut tris, &mut max_v)?;
-                    push_v(prev_v, &mut tris, &mut max_v)?;
-                    push_v(v, &mut tris, &mut max_v)?;
+                    push_v(prev_v, &mut tris, &mut max_v);
+                    push_v(v, &mut tris, &mut max_v);
+                    push_v(first_v, &mut tris, &mut max_v);
                     prev_v = v;
                     rlen += 1;
                 }
             }
         }
-        _ => return Err(io::Error::from(io::ErrorKind::Unsupported)),
+        _ => return Err(unsupported!()),
     }
     Ok((tris, max_v))
 }
@@ -2534,18 +2585,23 @@ enum MeshIndices<'a> {
 }
 
 impl<'a> MeshIndices<'a> {
-    fn capture(draw: &abi::DrawDesc, ib: Option<&'a [u8]>) -> io::Result<Option<(Self, u32, u32)>> {
+    /// The triangles of the first `count` indices, with the lowest and the
+    /// highest vertex.
+    fn capture(
+        draw: &abi::DrawDesc,
+        count: u32,
+        ib: Option<&'a [u8]>,
+    ) -> io::Result<Option<(Self, u32, u32)>> {
         if draw.topology == 3
             && draw.primitive_restart == 0
             && draw.index_width == 2
             && let Some(bytes) = ib
         {
-            let inv = || io::Error::from(io::ErrorKind::InvalidInput);
             let words = bytes
                 .as_chunks::<2>()
                 .0
-                .get(..draw.count as usize)
-                .ok_or_else(inv)?;
+                .get(..count as usize)
+                .ok_or_else(|| refused!())?;
             let words = &words[..words.len() / 3 * 3];
             if words.is_empty() {
                 return Ok(None);
@@ -2556,14 +2612,13 @@ impl<'a> MeshIndices<'a> {
                 lo = lo.min(v);
                 hi = hi.max(v);
             }
-            let shift = |v: u16| {
-                u32::from(v)
-                    .checked_add_signed(draw.vertex_offset)
-                    .ok_or_else(inv)
-            };
-            return Ok(Some((Self::Words(words, lo), shift(lo)?, shift(hi)?)));
+            // Vertex numbers wrap around. Assemble a range that does.
+            let shift = |v: u16| u32::from(v).wrapping_add_signed(draw.vertex_offset);
+            if shift(lo) <= shift(hi) {
+                return Ok(Some((Self::Words(words, lo), shift(lo), shift(hi))));
+            }
         }
-        let (tris, max_v) = read_indices_as_tris(draw, ib)?;
+        let (tris, max_v) = read_indices_as_tris(draw, count, ib)?;
         Ok(tris
             .iter()
             .copied()
@@ -2611,32 +2666,31 @@ fn compact_vk_indices_match_assembly_with_unaligned_inputs_and_trailing_words() 
             for base in [-12, 0, 1, 4000, i32::MAX] {
                 draw.vertex_offset = base;
                 let src = Some(&bytes[1..]);
-                let a = read_indices_as_tris(&draw, src);
-                let b = MeshIndices::capture(&draw, src);
-                assert_eq!(a.is_err(), b.is_err());
-                if let Ok((v, max)) = a {
-                    let Some((ids, lo, hi)) = b.unwrap() else {
-                        assert!(v.is_empty());
-                        continue;
-                    };
-                    assert!(matches!(ids, MeshIndices::Words(..)));
-                    assert_eq!(
-                        (lo, hi, ids.len()),
-                        (*v.iter().min().unwrap(), max, v.len())
-                    );
-                    let mut out = vec![42];
-                    ids.append_bytes(&mut out);
-                    for (i, value) in v.iter().enumerate() {
-                        let rel = value - lo;
-                        assert_eq!(ids.relative(i), rel as usize);
-                        assert_eq!(&out[1 + 2 * i..3 + 2 * i], &(rel as u16).to_le_bytes());
-                    }
-                    assert_eq!(out.len(), v.len() * 2 + 1);
-                    assert_eq!(out[0], 42);
+                let (v, max) = read_indices_as_tris(&draw, count, src).unwrap();
+                let Some((ids, lo, hi)) = MeshIndices::capture(&draw, count, src).unwrap() else {
+                    assert!(v.is_empty());
+                    continue;
+                };
+                // Vertices below zero wrap around to the largest numbers.
+                let wraps = v.iter().any(|&v| v < 100) && v.iter().any(|&v| v > u32::MAX - 100);
+                assert_eq!(matches!(ids, MeshIndices::Assembled(..)), wraps);
+                assert_eq!(
+                    (lo, hi, ids.len()),
+                    (*v.iter().min().unwrap(), max, v.len())
+                );
+                let mut out = vec![42];
+                ids.append_bytes(&mut out);
+                for (i, value) in v.iter().enumerate() {
+                    let rel = value - lo;
+                    assert_eq!(ids.relative(i), rel as usize);
+                    assert_eq!(&out[1 + 2 * i..3 + 2 * i], &(rel as u16).to_le_bytes());
                 }
+                assert_eq!(out.len(), v.len() * 2 + 1);
+                assert_eq!(out[0], 42);
             }
             if count > 0 {
-                assert!(MeshIndices::capture(&draw, Some(&bytes[1..count as usize * 2])).is_err());
+                let short = Some(&bytes[1..count as usize * 2]);
+                assert!(MeshIndices::capture(&draw, count, short).is_err());
             }
         }
     }
@@ -2646,7 +2700,7 @@ fn compact_vk_indices_match_assembly_with_unaligned_inputs_and_trailing_words() 
         draw.topology = topology;
         draw.primitive_restart = restart;
         draw.index_width = width;
-        let (ids, _, _) = MeshIndices::capture(&draw, Some(&[0; 16]))
+        let (ids, _, _) = MeshIndices::capture(&draw, 4, Some(&[0; 16]))
             .unwrap()
             .unwrap();
         assert!(matches!(ids, MeshIndices::Assembled(..)));
@@ -2664,6 +2718,8 @@ fn direct_mesh(
     draw: &abi::DrawDesc,
 ) -> io::Result<Option<Arc<GeneralMesh>>> {
     use g31_linux::{DirectBuf, IndexType, MAX_DIRECT_BUFFERS, RawAttrFmt, RawAttrSpec};
+    /// Stands for the table of vertex numbers among the vertex buffers.
+    const NUMBERS: usize = usize::MAX;
     let n_attrs = prog.inner.inputs.len();
     let indexed = !draw.ib_bo.is_null();
     let instances = draw.instances as usize;
@@ -2705,6 +2761,21 @@ fn direct_mesh(
     let mut divisors = [0u32; MAX_DIRECT_BUFFERS];
     let mut n_bufs = 0usize;
     for (slot, &(loc, _, _, is_int)) in prog.inner.inputs.iter().enumerate() {
+        if loc == VERTEX_INDEX {
+            if n_bufs == bindings.len() {
+                return Ok(None);
+            }
+            bindings[n_bufs] = NUMBERS;
+            specs[slot] = RawAttrSpec {
+                fmt: RawAttrFmt::F32_1,
+                buf_idx: n_bufs as u8,
+                offset: 0,
+                stride: 4,
+            };
+            ends[slot] = 4;
+            n_bufs += 1;
+            continue;
+        }
         let Some(attr) = draw.attrs[..attr_count].iter().find(|a| a.location == loc) else {
             return Ok(None);
         };
@@ -2755,6 +2826,9 @@ fn direct_mesh(
     let mut vb_ends = [0u64; MAX_DIRECT_BUFFERS];
     let mut vb_bindings = [0u32; MAX_DIRECT_BUFFERS];
     for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
+        if vb_idx == NUMBERS {
+            continue;
+        }
         let vb = &draw.vbs[vb_idx];
         // SAFETY: validated aligned non-null BO above.
         vb_gens[b] = unsafe { &*vb.bo.cast::<Buffer>() }.generation();
@@ -2930,6 +3004,21 @@ fn direct_mesh(
         },
     ); MAX_DIRECT_BUFFERS];
     for (b, &vb_idx) in bindings[..n_bufs].iter().enumerate() {
+        if vb_idx == NUMBERS {
+            if base_vertex + vertices as u64 > NUMBERED_VERTICES as u64 {
+                return Ok(None);
+            }
+            let Some(bo_slot) = intern_bo(&st.numbers(device)?) else {
+                return Ok(None);
+            };
+            let table = DirectBuf {
+                offset: base_vertex * 4,
+                stride: 4,
+                bytes: vertices as u32 * 4,
+            };
+            buf_slots[b] = (bo_slot, table);
+            continue;
+        }
         let vb = &draw.vbs[vb_idx];
         // SAFETY: validated aligned non-null BO above.
         let vb_bo = unsafe { &*vb.bo.cast::<Buffer>() };
@@ -3011,6 +3100,211 @@ fn direct_mesh(
     }
 }
 
+/// Indices and vertex numbers that one draw may expand on the CPU.
+const MAX_EXPANDED_COUNT: u32 = 1 << 22;
+/// Primitives that one draw may turn into on the CPU, over all instances.
+const MAX_EXPANDED_PRIMITIVES: usize = 1 << 18;
+
+/// The bytes of a vertex buffer that feed one input of the vertex shader.
+#[derive(Clone, Copy)]
+struct Field {
+    vb: usize,
+    format: u32,
+    offset: usize,
+    bytes: usize,
+    int: bool,
+}
+
+/// The fields of a program's inputs in the order of its streams. `None` stands
+/// for the number of the vertex.
+fn bind_inputs(prog: &VkProgram, draw: &abi::DrawDesc) -> io::Result<Vec<Option<Field>>> {
+    let vbs = &draw.vbs[..(draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS)];
+    let attrs = &draw.attrs[..(draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS)];
+    prog.inner
+        .inputs
+        .iter()
+        .map(|&(location, _, _, int)| {
+            if location == VERTEX_INDEX {
+                return Ok(None);
+            }
+            let attr = attrs
+                .iter()
+                .find(|a| a.location == location)
+                .ok_or_else(|| refused!())?;
+            let vb = vbs
+                .iter()
+                .position(|v| v.binding == attr.binding)
+                .ok_or_else(|| refused!())?;
+            if vbs[vb].bo.is_null() || !vbs[vb].bo.cast::<Buffer>().is_aligned() {
+                return Err(refused!());
+            }
+            Ok(Some(Field {
+                vb,
+                format: attr.format,
+                offset: attr.offset as usize,
+                bytes: attr_size(attr.format)?,
+                int,
+            }))
+        })
+        .collect()
+}
+
+/// What an input reads that wants the number of the vertex.
+fn vertex_number(vertex: u32) -> [u8; 16] {
+    let mut value = [0; 16];
+    value[..4].copy_from_slice(&(vertex as f32).to_le_bytes());
+    value[12..].copy_from_slice(&1f32.to_le_bytes());
+    value
+}
+
+fn floats(value: [u8; 16]) -> [f32; 4] {
+    std::array::from_fn(|i| f32::from_le_bytes(value[4 * i..4 * i + 4].try_into().unwrap()))
+}
+
+/// Elements of a vertex buffer that follow each other. Vulkan lets reads past
+/// the end of a buffer give zeros, so the bytes can stop early.
+struct Elements {
+    stride: usize,
+    bytes: InlineBuf,
+    /// Position of the bytes in the buffer.
+    start: u64,
+    /// Nothing is missing.
+    whole: bool,
+}
+
+impl Elements {
+    fn read(
+        read: &mut Reader<'_>,
+        vb: &abi::BoundVb,
+        first: u32,
+        count: usize,
+        end_of_last: usize,
+    ) -> io::Result<Self> {
+        // SAFETY: `bind_inputs` has checked the pointer, and the caller keeps
+        // the BO live during submission.
+        let bo = unsafe { &*vb.bo.cast::<Buffer>() };
+        let stride = u64::from(vb.stride);
+        let start = vb.offset + u64::from(first) * stride;
+        let want = (count as u64 - 1) * stride + end_of_last as u64;
+        let have = vb.end.min(bo.size()).saturating_sub(start).min(want);
+        Ok(Self {
+            stride: vb.stride as usize,
+            bytes: InlineBuf::read_with(read, bo, start, have as usize)?,
+            start,
+            whole: have == want,
+        })
+    }
+
+    fn get(&self, element: usize, field: &Field) -> [u8; 16] {
+        let at = element * self.stride + field.offset;
+        match self.bytes.as_slice().get(at..at + field.bytes) {
+            Some(raw) => decode_attr_bytes(field.format, raw, field.int),
+            None => [0; 16],
+        }
+    }
+}
+
+/// First instance element, and how many, that a draw reads with `divisor`.
+/// The number of the first instance is not divided.
+fn instance_elements(draw: &abi::DrawDesc, divisor: u32) -> (u32, usize) {
+    let count = (draw.instances - 1) / divisor + 1;
+    (draw.first_instance, count as usize)
+}
+
+/// Read the indices of a draw, without those past the end of the buffer.
+fn read_indices(
+    read: &mut Reader<'_>,
+    draw: &abi::DrawDesc,
+) -> io::Result<(u32, Option<(u64, InlineBuf)>)> {
+    let count = if draw.ib_bo.is_null() {
+        draw.count
+    } else {
+        // SAFETY: caller keeps BO live during submission.
+        let bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
+        let width = u64::from(draw.index_width);
+        let start = draw.ib_offset + u64::from(draw.first) * width;
+        let room = draw.ib_end.min(bo.size()).saturating_sub(start);
+        let count = room
+            .checked_div(width)
+            .map_or(0, |n| n.min(u64::from(draw.count)) as u32);
+        if count <= MAX_EXPANDED_COUNT {
+            let bytes = InlineBuf::read_with(read, bo, start, count as usize * width as usize)?;
+            return Ok((count, Some((start, bytes))));
+        }
+        count
+    };
+    if count > MAX_EXPANDED_COUNT {
+        return Err(unsupported!());
+    }
+    Ok((count, None))
+}
+
+/// The buffer data behind a mesh, kept to notice changes.
+struct Spans {
+    list: Vec<(u8, u8, u64, Vec<u8>)>,
+    bytes: usize,
+    /// The mesh may enter the cache.
+    keep: bool,
+}
+
+impl Spans {
+    fn add(&mut self, kind: u8, slot: usize, start: u64, bytes: &[u8]) {
+        if !self.keep {
+            return;
+        }
+        self.bytes += bytes.len();
+        if self.bytes <= MAX_MESH_SNAPSHOT_BYTES {
+            self.list.push((kind, slot as u8, start, bytes.to_vec()));
+        } else {
+            self.keep = false;
+            self.list.clear();
+        }
+    }
+}
+
+/// Copy the elements `unique` of a vertex buffer next to each other.
+fn gather_elements(
+    read: &mut Reader<'_>,
+    vb: &abi::BoundVb,
+    slot: usize,
+    unique: &[u32],
+    end_of_last: usize,
+    spans: &mut Spans,
+) -> io::Result<Elements> {
+    // Runs of neighbors, the last one included.
+    let mut sorted = unique.to_vec();
+    sorted.sort_unstable();
+    let mut runs: Vec<(u32, u32)> = Vec::new();
+    for id in sorted {
+        match runs.last_mut() {
+            Some(run) if id - run.1 <= 16 => run.1 = id,
+            _ => runs.push((id, id)),
+        }
+    }
+    let mut parts = Vec::with_capacity(runs.len());
+    for (first, last) in runs {
+        let part = Elements::read(read, vb, first, (last - first) as usize + 1, end_of_last)?;
+        spans.add(0, slot, part.start, part.bytes.as_slice());
+        parts.push((first, last, part));
+    }
+    let stride = (vb.stride as usize).max(end_of_last);
+    let mut packed = vec![0u8; unique.len() * stride];
+    for (row, &id) in packed.chunks_exact_mut(stride).zip(unique) {
+        let part = parts.partition_point(|&(_, last, _)| last < id);
+        let (first, _, part) = &parts[part];
+        let bytes = part.bytes.as_slice();
+        let from = ((id - first) as usize * part.stride).min(bytes.len());
+        let to = (from + end_of_last).min(bytes.len());
+        row[..to - from].copy_from_slice(&bytes[from..to]);
+    }
+    Ok(Elements {
+        stride,
+        bytes: InlineBuf::Heap(packed),
+        start: 0,
+        whole: false,
+    })
+}
+
 fn build_or_get_mesh(
     st: &mut SessionState,
     device: &Device,
@@ -3020,13 +3314,10 @@ fn build_or_get_mesh(
     first_load: bool,
 ) -> io::Result<MeshResult> {
     let n_attrs = prog.inner.inputs.len();
-    if draw.instances == 0 || draw.count < 3 || n_attrs > 8 {
+    if draw.instances == 0 || draw.count < 3 || !(1..=8).contains(&n_attrs) {
         return Ok(None);
     }
-    if n_attrs > 0
-        && !first_load
-        && let Some(mesh) = direct_mesh(st, device, prog, draw)?
-    {
+    if !first_load && let Some(mesh) = direct_mesh(st, device, prog, draw)? {
         return Ok(Some((mesh, None)));
     }
     let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
@@ -3081,21 +3372,18 @@ fn build_or_get_mesh(
         first_instance: draw.first_instance,
     };
     let key_hash = mesh_key_hash(&key);
+    let epoch = (submit_id, st.buffer_changes);
     let mut evicted_dynamic = false;
     if let Some(pos) = st
         .mesh_cache
         .iter()
         .position(|e| e.key_hash == key_hash && e.key == key)
     {
-        let same_submit = st.mesh_cache[pos].snapshot.last_submit_id == submit_id;
-        let valid = if same_submit {
-            true
-        } else {
-            let entry = &st.mesh_cache[pos];
-            validate_snapshot(draw, &entry.snapshot, &mut st.scratch, &st.active_writes)
-        };
+        let entry = &st.mesh_cache[pos];
+        let valid = entry.snapshot.epoch == epoch
+            || validate_snapshot(draw, &entry.snapshot, &mut st.scratch, &st.active_writes);
         if valid {
-            st.mesh_cache[pos].snapshot.last_submit_id = submit_id;
+            st.mesh_cache[pos].snapshot.epoch = epoch;
             if pos != 0 {
                 st.mesh_cache[..=pos].rotate_right(1);
             }
@@ -3107,7 +3395,6 @@ fn build_or_get_mesh(
             evicted_dynamic = true;
         }
     }
-
     // Read index buffer if indexed. Use a 2-hit admission filter so one-shot
     // streaming vertex buffers do not churn `mesh_cache` or clone snapshots.
     let seen_before = !evicted_dynamic && st.mesh_seen.contains(&key_hash);
@@ -3117,234 +3404,104 @@ fn build_or_get_mesh(
         }
         st.mesh_seen.push_back(key_hash);
     }
-    let mut spans: Vec<(u8, u8, u64, Vec<u8>)> = Vec::new();
-    let mut total_snap = 0usize;
-    let mut cacheable = seen_before;
-    let ib_data = if !draw.ib_bo.is_null() {
-        let bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
-        let start = draw.ib_offset + u64::from(draw.first) * u64::from(draw.index_width);
-        let len = (draw.count as usize) * (draw.index_width as usize);
-        if start + len as u64 > draw.ib_end || start + len as u64 > bo.size() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        let buf = InlineBuf::read_from(bo, start, len, st)?;
-        if cacheable {
-            total_snap += len;
-            if total_snap <= MAX_MESH_SNAPSHOT_BYTES {
-                spans.push((1, 0, start, buf.as_slice().to_vec()));
-            } else {
-                cacheable = false;
-                spans.clear();
-            }
-        }
-        Some(buf)
-    } else {
-        None
+    let bound = bind_inputs(prog, draw)?;
+    let mut spans = Spans {
+        list: Vec::new(),
+        bytes: 0,
+        keep: seen_before,
     };
-
-    let Some((raw_tris, min_v, max_v)) =
-        MeshIndices::capture(draw, ib_data.as_ref().map(InlineBuf::as_slice))?
-    else {
+    let mut read = |bo: &Buffer, at: u64, dst: &mut [u8]| st.read_bo(bo, at, dst);
+    let (count, indices) = read_indices(&mut read, draw)?;
+    if let Some((start, bytes)) = &indices {
+        spans.add(1, 0, *start, bytes.as_slice());
+    }
+    let index_bytes = indices.as_ref().map(|(_, bytes)| bytes.as_slice());
+    let Some((tris, min_v, max_v)) = MeshIndices::capture(draw, count, index_bytes)? else {
         return Ok(None);
     };
-    let span_v = (max_v - min_v) as usize;
-    let unrebased = n_attrs == 0;
-    let (tris, sparse_unique): (MeshIndices<'_>, Option<Vec<u32>>) = if unrebased {
-        if usize::from(u16::MAX) <= max_v as usize {
-            return Ok(None);
-        }
-        (raw_tris, None)
-    } else if usize::from(u16::MAX) <= span_v {
-        // Compact sparse `u32` (or wide `u16`) indices into `0..distinct` so
-        // draws referencing e.g. `0..256` and `65536..65792` run on the fast
-        // hardware `GeneralMesh` path (preserving `r62` `gl_InstanceIndex`)
-        // instead of falling back to CPU `expand_draw_tris`.
-        let mut map: std::collections::HashMap<u32, u32> =
-            std::collections::HashMap::with_capacity(raw_tris.len().min(4096));
-        let mut unique: Vec<u32> = Vec::new();
-        let mut remapped: Vec<u32> = Vec::with_capacity(raw_tris.len());
-        for i in 0..raw_tris.len() {
-            let vi = raw_tris.relative(i) as u32 + min_v;
-            let slot = match map.entry(vi) {
-                std::collections::hash_map::Entry::Occupied(e) => *e.get(),
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    if unique.len() >= usize::from(u16::MAX) {
-                        return Ok(None);
-                    }
-                    let id = unique.len() as u32;
-                    unique.push(vi);
-                    e.insert(id);
-                    id
+    // Compact sparse `u32` (or wide `u16`) indices into `0..distinct` so
+    // draws referencing e.g. `0..256` and `65536..65792` run on the fast
+    // hardware `GeneralMesh` path (preserving `r62` `gl_InstanceIndex`)
+    // instead of falling back to CPU `expand_draw_tris`.
+    let mut unique: Vec<u32> = Vec::new();
+    let sparse = (max_v - min_v) as usize >= usize::from(u16::MAX);
+    let tris = if sparse {
+        let mut map: HashMap<u32, u32> = HashMap::with_capacity(tris.len().min(4096));
+        let mut remapped: Vec<u32> = Vec::with_capacity(tris.len());
+        for i in 0..tris.len() {
+            let vertex = tris.relative(i) as u32 + min_v;
+            let next = unique.len() as u32;
+            let id = *map.entry(vertex).or_insert(next);
+            if id == next {
+                if unique.len() >= usize::from(u16::MAX) {
+                    return Ok(None);
                 }
-            };
-            remapped.push(slot);
+                unique.push(vertex);
+            }
+            remapped.push(id);
         }
-        (MeshIndices::Assembled(remapped, 0), Some(unique))
+        MeshIndices::Assembled(remapped, 0)
     } else {
-        (raw_tris, None)
+        tris
     };
-    let count_v = if unrebased {
-        max_v as usize + 1
-    } else if let Some(u) = &sparse_unique {
-        u.len()
+    let count_v = if sparse {
+        unique.len()
     } else {
-        span_v + 1
+        (max_v - min_v) as usize + 1
     };
+    let number_of = |v: usize| unique.get(v).map_or_else(|| min_v + v as u32, |&id| id);
     let n_verts = count_v.max(3);
     let instances = draw.instances as usize;
-
-    // Map each shader input `(loc, hw_idx, comps, is_int)` to `(vb_idx, attr)`.
-    let mut slot_bind: Vec<(usize, abi::VertexAttr, bool)> = Vec::with_capacity(n_attrs);
+    let steps = |f: &Field| draw.vbs[f.vb].rate == 1;
     let mut inst_mask: u8 = 0;
-    for &(loc, _hw, _comps, is_int) in &prog.inner.inputs {
-        let Some(&attr) = attrs_norm[..attr_count].iter().find(|a| a.location == loc) else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        };
-        let Some(vb_idx) = (0..vb_count).find(|&i| draw.vbs[i].binding == attr.binding) else {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        };
-        let slot = slot_bind.len();
-        if instances > 1 && draw.vbs[vb_idx].rate == 1 {
+    for (slot, input) in bound.iter().enumerate() {
+        if instances > 1 && input.as_ref().is_some_and(steps) {
             inst_mask |= 1 << slot;
         }
-        slot_bind.push((vb_idx, attr, is_int));
     }
 
-    // Coalesce sparse vertex IDs into contiguous runs once (if remapped).
-    let sparse_runs: Vec<(u32, u32)> = if let Some(unique) = &sparse_unique {
-        let mut sorted = unique.clone();
-        sorted.sort_unstable();
-        let mut runs: Vec<(u32, u32)> = Vec::new();
-        for id in sorted {
-            if let Some(last) = runs.last_mut()
-                && id <= last.1.saturating_add(16)
-            {
-                last.1 = last.1.max(id.saturating_add(1));
-            } else {
-                runs.push((id, id.saturating_add(1)));
-            }
+    let mut data: [Option<Elements>; abi::MAX_VERTEX_BINDINGS] = std::array::from_fn(|_| None);
+    let mut whole = true;
+    for field in bound.iter().flatten() {
+        if data[field.vb].is_some() {
+            continue;
         }
-        runs
-    } else {
-        Vec::new()
+        let vb = &draw.vbs[field.vb];
+        let end_of_last = bound
+            .iter()
+            .flatten()
+            .filter(|f| f.vb == field.vb)
+            .map(|f| f.offset + f.bytes)
+            .max()
+            .unwrap_or(0);
+        let elements = if sparse && !steps(field) {
+            gather_elements(&mut read, vb, field.vb, &unique, end_of_last, &mut spans)?
+        } else {
+            let (first, count) = if steps(field) {
+                instance_elements(draw, vb.divisor.max(1))
+            } else {
+                (min_v, count_v)
+            };
+            let elements = Elements::read(&mut read, vb, first, count, end_of_last)?;
+            spans.add(0, field.vb, elements.start, elements.bytes.as_slice());
+            elements
+        };
+        whole &= elements.whole;
+        data[field.vb] = Some(elements);
+    }
+    let elements = |f: &Field| data[f.vb].as_ref().expect("buffer that was read");
+    let cacheable = spans.keep;
+    let snapshot = MeshSnapshot {
+        spans: spans.list,
+        epoch,
     };
-
-    // Read needed slice of each referenced VB (`min_v..=max_v`, or gathered
-    // densely in `unique` order when sparse `u32` indices were remapped).
-    let mut vb_data: [Option<(u64, InlineBuf)>; abi::MAX_VERTEX_BINDINGS] =
-        std::array::from_fn(|_| None);
-    for &(vb_idx, attr, _) in &slot_bind {
-        if vb_data[vb_idx].is_some() {
-            continue;
-        }
-        let vb = &draw.vbs[vb_idx];
-        if vb.bo.is_null() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        let bo = unsafe { &*vb.bo.cast::<Buffer>() };
-        let asz = attr_size(attr.format)? as u64;
-        // Find widest attr end on this VB.
-        let mut max_attr_end = u64::from(attr.offset) + asz;
-        for &(vi2, a2, _) in &slot_bind {
-            if vi2 == vb_idx {
-                max_attr_end =
-                    max_attr_end.max(u64::from(a2.offset) + attr_size(a2.format)? as u64);
-            }
-        }
-        if vb.rate != 1
-            && let Some(unique) = &sparse_unique
-        {
-            let stride = vb.stride as usize;
-            let stride_u64 = u64::from(vb.stride);
-            let mut run_bufs: Vec<(u32, u32, InlineBuf)> = Vec::with_capacity(sparse_runs.len());
-            for &(lo, hi) in &sparse_runs {
-                let byte_start = u64::from(lo) * stride_u64;
-                let byte_end = u64::from(hi - 1) * stride_u64 + max_attr_end;
-                let len = (byte_end - byte_start) as usize;
-                let abs_start = vb.offset + byte_start;
-                if abs_start + len as u64 > vb.end || abs_start + len as u64 > bo.size() {
-                    return Err(io::Error::from(io::ErrorKind::InvalidInput));
-                }
-                let rbuf = InlineBuf::read_from(bo, abs_start, len, st)?;
-                if cacheable {
-                    total_snap += len;
-                    if total_snap <= MAX_MESH_SNAPSHOT_BYTES {
-                        spans.push((0, vb_idx as u8, abs_start, rbuf.as_slice().to_vec()));
-                    } else {
-                        cacheable = false;
-                        spans.clear();
-                    }
-                }
-                run_bufs.push((lo, hi, rbuf));
-            }
-            let copy_w = max_attr_end as usize;
-            let rec_stride = stride.max(copy_w);
-            let mut packed = vec![0u8; unique.len() * rec_stride];
-            for (dst_i, &vi) in unique.iter().enumerate() {
-                let ri = run_bufs
-                    .binary_search_by(|&(lo, hi, _)| {
-                        if hi <= vi {
-                            std::cmp::Ordering::Less
-                        } else if lo > vi {
-                            std::cmp::Ordering::Greater
-                        } else {
-                            std::cmp::Ordering::Equal
-                        }
-                    })
-                    .map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))?;
-                let (lo, _, ref rbuf) = run_bufs[ri];
-                let src_off = (vi - lo) as usize * stride;
-                let dst_off = dst_i * rec_stride;
-                packed[dst_off..dst_off + copy_w]
-                    .copy_from_slice(&rbuf.as_slice()[src_off..src_off + copy_w]);
-            }
-            vb_data[vb_idx] = Some((0, InlineBuf::Heap(packed)));
-            continue;
-        }
-        let max_elem = if vb.rate == 1 {
-            let div = vb.divisor.max(1);
-            (draw.first_instance + draw.instances - 1) / div
-        } else {
-            max_v
-        };
-        let min_elem = if vb.rate == 1 {
-            let div = vb.divisor.max(1);
-            draw.first_instance / div
-        } else {
-            min_v
-        };
-        let byte_start = u64::from(min_elem) * u64::from(vb.stride);
-        let byte_end = u64::from(max_elem) * u64::from(vb.stride) + max_attr_end;
-        let len = (byte_end - byte_start) as usize;
-        let abs_start = vb.offset + byte_start;
-        if abs_start + len as u64 > vb.end || abs_start + len as u64 > bo.size() {
-            return Err(io::Error::from(io::ErrorKind::InvalidInput));
-        }
-        let buf = InlineBuf::read_from(bo, abs_start, len, st)?;
-        if cacheable {
-            total_snap += len;
-            if total_snap <= MAX_MESH_SNAPSHOT_BYTES {
-                spans.push((0, vb_idx as u8, abs_start, buf.as_slice().to_vec()));
-            } else {
-                cacheable = false;
-                spans.clear();
-            }
-        }
-        vb_data[vb_idx] = Some((byte_start, buf));
-    }
     let indices_len = tris.len();
     // Fast compact hardware-format `RawMesh` path: skip CPU float unpacking for
     // single-instance draws whose attributes map directly to native Bifrost v7
     // hardware attribute formats. Only a pair of triangles needs decoded
     // vertices for the fullscreen proof.
     let need_pair = first_load && indices_len == 6;
-    if sparse_unique.is_none()
-        && n_attrs > 0
-        && instances == 1
-        && !need_pair
-        && count_v >= 3
-        && n_attrs <= 8
-    {
+    if !sparse && whole && instances == 1 && !need_pair && count_v >= 3 {
         use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
         let mut raw_ok = true;
         let mut raw_attrs = [RawAttrSpec {
@@ -3353,61 +3510,64 @@ fn build_or_get_mesh(
             offset: 0,
             stride: 0,
         }; 8];
-        let mut vb_to_raw = [None::<u8>; abi::MAX_VERTEX_BINDINGS];
-        let mut raw_buf_count = 0u8;
-        for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
-            let vb = &draw.vbs[vb_idx];
-            let fmt = if is_int || vb.rate != 0 {
-                None
-            } else {
-                vk_attr_to_raw_fmt(attr.format, false)
+        // The vertex buffer behind each raw buffer, `None` for the numbers.
+        let mut sources: Vec<Option<usize>> = Vec::with_capacity(n_attrs);
+        for (slot, input) in bound.iter().enumerate() {
+            let (fmt, offset, stride) = match input {
+                None => (Some(RawAttrFmt::F32_1), 0, 4),
+                Some(f) => (
+                    (!f.int && !steps(f))
+                        .then(|| vk_attr_to_raw_fmt(f.format, false))
+                        .flatten(),
+                    f.offset,
+                    draw.vbs[f.vb].stride as usize,
+                ),
             };
             let Some(fmt) = fmt else {
                 raw_ok = false;
                 break;
             };
-            let bi = match vb_to_raw[vb_idx] {
-                Some(b) => b,
-                None => {
-                    let b = raw_buf_count;
-                    vb_to_raw[vb_idx] = Some(b);
-                    raw_buf_count += 1;
-                    b
-                }
-            };
+            let source = input.as_ref().map(|f| f.vb);
+            let buf_idx = sources
+                .iter()
+                .position(|&s| s == source)
+                .unwrap_or_else(|| {
+                    sources.push(source);
+                    sources.len() - 1
+                });
             raw_attrs[slot] = RawAttrSpec {
                 fmt,
-                buf_idx: bi,
-                offset: attr.offset as usize,
-                stride: vb.stride as usize,
+                buf_idx: buf_idx as u8,
+                offset,
+                stride,
             };
         }
         if raw_ok
             && let Ok((_, _, _, idx_off, input_bytes)) =
                 GeneralMesh::staged_layout_instanced(n_verts, indices_len, 1, n_attrs as u8, 0)
         {
-            let mut bufs: Vec<RawBuf> = Vec::with_capacity(usize::from(raw_buf_count));
-            for bi in 0..raw_buf_count {
-                let vb_idx = vb_to_raw.iter().position(|&x| x == Some(bi)).unwrap();
-                let (_, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
-                let slice = buf_ref.as_slice();
-                let mut v = GeneralMesh::take_staged_buf(slice.len())?;
-                v.extend_from_slice(slice);
+            let mut bufs: Vec<RawBuf> = Vec::with_capacity(sources.len());
+            for source in sources {
+                let bytes = source.map(|vb| data[vb].as_ref().unwrap().bytes.as_slice());
+                let mut v = GeneralMesh::take_staged_buf(bytes.map_or(4 * count_v, <[u8]>::len))?;
+                match bytes {
+                    Some(bytes) => v.extend_from_slice(bytes),
+                    None => {
+                        v.extend((0..count_v).flat_map(|i| (number_of(i) as f32).to_le_bytes()))
+                    }
+                }
                 bufs.push(RawBuf::Owned(v));
             }
             let mut idx_bytes = GeneralMesh::take_staged_buf(indices_len * 2)?;
             tris.append_bytes(&mut idx_bytes);
             let mut first_tri = [[[0.0f32; 4]; 3]; 8];
-            for (v, vi) in (0..3).map(|i| tris.relative(i)).enumerate() {
-                for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
-                    let vb = &draw.vbs[vb_idx];
-                    let (_, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
-                    let rel = vi * (vb.stride as usize) + (attr.offset as usize);
-                    let raw = decode_attr_bytes(attr.format, &buf_ref.as_slice()[rel..], is_int);
-                    for lane in 0..4 {
-                        first_tri[slot][v][lane] =
-                            f32::from_le_bytes(raw[lane * 4..lane * 4 + 4].try_into().unwrap());
-                    }
+            for (corners, input) in first_tri.iter_mut().zip(&bound) {
+                for (v, corner) in corners.iter_mut().enumerate() {
+                    let vertex = tris.relative(v);
+                    *corner = floats(match input {
+                        Some(f) => elements(f).get(vertex, f),
+                        None => vertex_number(number_of(vertex)),
+                    });
                 }
             }
             let mut raw = RawMesh {
@@ -3433,28 +3593,19 @@ fn build_or_get_mesh(
             {
                 let mesh = Arc::new(mesh);
                 if cacheable {
-                    if st.mesh_cache.len() >= MESH_CACHE_CAP {
-                        st.mesh_cache.pop();
-                    }
-                    st.mesh_cache.insert(
-                        0,
-                        CachedMesh {
-                            key_hash,
-                            key,
-                            mesh: mesh.clone(),
-                            coverage,
-                            snapshot: MeshSnapshot {
-                                spans,
-                                last_submit_id: submit_id,
-                            },
-                        },
-                    );
+                    st.keep_mesh(CachedMesh {
+                        key_hash,
+                        key,
+                        mesh: mesh.clone(),
+                        coverage,
+                        snapshot,
+                    });
                 }
                 return Ok(Some((mesh, coverage)));
             }
         }
     }
-    let staged_attrs = n_attrs.max(1) as u8;
+    let staged_attrs = n_attrs as u8;
     let Ok((v_stride, i_stride, i_off, idx_off, total_bytes)) =
         GeneralMesh::staged_layout_instanced(
             n_verts,
@@ -3471,81 +3622,52 @@ fn build_or_get_mesh(
 
     let mut v_slot = 0usize;
     let mut i_slot = 0usize;
-    for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
-        let vb = &draw.vbs[vb_idx];
-        let (base_rel, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
-        let buf = buf_ref.as_slice();
-        let stride = vb.stride as usize;
-        let aoff = attr.offset as usize;
-        if instances > 1 && (inst_mask & (1 << slot)) != 0 {
-            let div = vb.divisor.max(1) as usize;
-            for inst in 0..instances {
-                let elem = (draw.first_instance as usize + inst) / div;
-                let rel = elem * stride + aoff - *base_rel as usize;
-                let packed = decode_attr_bytes(attr.format, &buf[rel..], is_int);
-                let dst = i_off + inst * i_stride + i_slot * 16;
-                staged[dst..dst + 16].copy_from_slice(&packed);
+    for (slot, input) in bound.iter().enumerate() {
+        let mut put = |at: usize, value: [u8; 16]| staged[at..at + 16].copy_from_slice(&value);
+        let vertex_at = |v: usize| v * v_stride + v_slot * 16;
+        match input {
+            Some(f) if steps(f) => {
+                let div = draw.vbs[f.vb].divisor.max(1) as usize;
+                let value = |instance: usize| elements(f).get(instance / div, f);
+                if inst_mask & (1 << slot) != 0 {
+                    for instance in 0..instances {
+                        put(i_off + instance * i_stride + i_slot * 16, value(instance));
+                    }
+                    i_slot += 1;
+                    continue;
+                }
+                // `instances == 1`: replicate instance attribute into every vertex.
+                let value = value(0);
+                for v in 0..n_verts {
+                    put(vertex_at(v), value);
+                }
             }
-            i_slot += 1;
-        } else if vb.rate == 1 {
-            // `instances == 1`: replicate instance attribute into every vertex.
-            let div = vb.divisor.max(1) as usize;
-            let elem = (draw.first_instance as usize) / div;
-            let rel = elem * stride + aoff - *base_rel as usize;
-            let packed = decode_attr_bytes(attr.format, &buf[rel..], is_int);
-            for v in 0..n_verts {
-                let dst = v * v_stride + v_slot * 16;
-                staged[dst..dst + 16].copy_from_slice(&packed);
+            Some(f) => {
+                for v in 0..count_v {
+                    put(vertex_at(v), elements(f).get(v, f));
+                }
             }
-            v_slot += 1;
-        } else {
-            let src_stride = if sparse_unique.is_some() {
-                stride.max(
-                    (0..n_attrs)
-                        .filter(|&s| slot_bind[s].0 == vb_idx)
-                        .map(|s| {
-                            slot_bind[s].1.offset as usize
-                                + attr_size(slot_bind[s].1.format).unwrap_or(0)
-                        })
-                        .max()
-                        .unwrap_or(stride),
-                )
-            } else {
-                stride
-            };
-            let base_v = if sparse_unique.is_some() {
-                0
-            } else {
-                min_v as usize
-            };
-            for v in 0..count_v {
-                let rel = (base_v + v) * src_stride + aoff - *base_rel as usize;
-                let packed = decode_attr_bytes(attr.format, &buf[rel..], is_int);
-                let dst = v * v_stride + v_slot * 16;
-                staged[dst..dst + 16].copy_from_slice(&packed);
+            None => {
+                for v in 0..count_v {
+                    put(vertex_at(v), vertex_number(number_of(v)));
+                }
             }
-            v_slot += 1;
         }
+        v_slot += 1;
     }
 
-    // Write rebased u16 indices (`vi - min_v`), or raw vertex indices for
-    // attributeless `gl_VertexIndex` draws so hardware `gl_VertexID` is exact.
+    // Write rebased u16 indices (`vi - min_v`).
     for i in 0..tris.len() {
         let off = idx_off + i * 2;
-        let idx = if unrebased {
-            (tris.relative(i) as u32 + min_v) as u16
-        } else {
-            tris.relative(i) as u16
-        };
-        staged[off..off + 2].copy_from_slice(&idx.to_le_bytes());
+        staged[off..off + 2].copy_from_slice(&(tris.relative(i) as u16).to_le_bytes());
     }
 
     let mut first_tri = [[[0.0f32; 4]; 3]; 8];
     for (v, vi) in (0..3).map(|i| tris.relative(i)).enumerate() {
         let mut vs = 0usize;
         let mut is_ = 0usize;
-        for (slot, &(_, _, is_int)) in slot_bind.iter().enumerate() {
-            let at = if instances > 1 && (inst_mask & (1 << slot)) != 0 {
+        for (slot, input) in bound.iter().enumerate() {
+            let at = if (inst_mask & (1 << slot)) != 0 {
                 let a = i_off + is_ * 16;
                 is_ += 1;
                 a
@@ -3554,14 +3676,8 @@ fn build_or_get_mesh(
                 vs += 1;
                 a
             };
-            if is_int {
-                first_tri[slot][v] = [0.0; 4];
-            } else {
-                for lane in 0..4 {
-                    first_tri[slot][v][lane] = f32::from_le_bytes(
-                        staged[at + lane * 4..at + lane * 4 + 4].try_into().unwrap(),
-                    );
-                }
+            if !input.is_some_and(|f| f.int) {
+                first_tri[slot][v] = floats(staged[at..at + 16].try_into().unwrap());
             }
         }
     }
@@ -3605,31 +3721,51 @@ fn build_or_get_mesh(
         !cacheable,
     )?);
     if cacheable {
-        if st.mesh_cache.len() >= MESH_CACHE_CAP {
-            st.mesh_cache.pop();
-        }
-        st.mesh_cache.insert(
-            0,
-            CachedMesh {
-                key_hash,
-                key,
-                mesh: mesh.clone(),
-                coverage,
-                snapshot: MeshSnapshot {
-                    spans,
-                    last_submit_id: submit_id,
-                },
-            },
-        );
+        st.keep_mesh(CachedMesh {
+            key_hash,
+            key,
+            mesh: mesh.clone(),
+            coverage,
+            snapshot,
+        });
     }
     Ok(Some((mesh, coverage)))
 }
 
+#[derive(Default)]
 struct ExpandedTris {
     points: Vec<[[f32; 2]; 3]>,
     z: Vec<[f32; 3]>,
     w: Vec<[f32; 3]>,
     extra: Vec<[[[f32; 4]; 3]; 3]>,
+    /// Primitives of one instance.
+    per_instance: usize,
+}
+
+impl ExpandedTris {
+    /// The instance that primitive `i` belongs to, if the shader reads it.
+    fn instance(&self, p: &PreparedDraw<'_>, i: usize) -> u32 {
+        if p.shader.reads_instance_id() {
+            p.desc
+                .first_instance
+                .wrapping_add((i / self.per_instance) as u32)
+        } else {
+            0
+        }
+    }
+}
+
+/// The primitives of each draw, none for one that this path cannot make.
+fn expand_draws(draws: &[PreparedDraw<'_>], owned: &[ImageWrite]) -> Vec<ExpandedTris> {
+    draws
+        .iter()
+        .map(|p| {
+            expand_draw_tris(p.prog, p.desc, owned).unwrap_or_else(|e| {
+                report(format_args!("a draw was left out: {e}"));
+                ExpandedTris::default()
+            })
+        })
+        .collect()
 }
 
 fn expand_draw_tris(
@@ -3638,110 +3774,75 @@ fn expand_draw_tris(
     owned: &[ImageWrite],
 ) -> io::Result<ExpandedTris> {
     let n_attrs = prog.inner.inputs.len();
-    let min_verts = match draw.topology {
-        0 => 1,
-        1 | 2 => 2,
-        _ => 3,
-    };
-    if draw.instances == 0 || draw.count < min_verts {
-        return Ok(ExpandedTris {
-            points: Vec::new(),
-            z: Vec::new(),
-            w: Vec::new(),
-            extra: Vec::new(),
-        });
-    }
     if n_attrs > 4 {
-        return Err(io::Error::from(io::ErrorKind::Unsupported));
+        return Err(unsupported!());
     }
-    let vb_count = (draw.vb_count as usize).min(abi::MAX_VERTEX_BINDINGS);
-    let attr_count = (draw.attr_count as usize).min(abi::MAX_VERTEX_ATTRS);
-    let ib_data = if !draw.ib_bo.is_null() {
-        let bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
-        let start = draw.ib_offset + u64::from(draw.first) * u64::from(draw.index_width);
-        let len = (draw.count as usize) * (draw.index_width as usize);
-        let mut buf = vec![0u8; len];
-        bo.read_owned(start, &mut buf, owned)?;
-        Some(buf)
-    } else {
-        None
+    let bound = bind_inputs(prog, draw)?;
+    let mut read = |bo: &Buffer, at: u64, dst: &mut [u8]| bo.read_owned(at, dst, owned);
+    let (count, indices) = read_indices(&mut read, draw)?;
+    let (tris, max_v) =
+        read_indices_as_tris(draw, count, indices.as_ref().map(|(_, b)| b.as_slice()))?;
+    let min_v = tris.iter().copied().min().unwrap_or(0);
+    let mut out = ExpandedTris {
+        points: Vec::new(),
+        z: Vec::new(),
+        w: Vec::new(),
+        extra: Vec::new(),
+        per_instance: (tris.len() / 3).max(1),
     };
-    let (tris, max_v) = read_indices_as_tris(draw, ib_data.as_deref())?;
-    let mut slot_bind: Vec<(usize, abi::VertexAttr, bool)> = Vec::with_capacity(n_attrs);
-    for &(loc, _, _, is_int) in &prog.inner.inputs {
-        let attr = draw.attrs[..attr_count]
-            .iter()
-            .copied()
-            .find(|a| a.location == loc)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        let vb_idx = (0..vb_count)
-            .find(|&i| draw.vbs[i].binding == attr.binding)
-            .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidInput))?;
-        slot_bind.push((vb_idx, attr, is_int));
+    if tris.is_empty() || draw.instances == 0 {
+        return Ok(out);
     }
-    let mut vb_data: Vec<Option<(u64, Vec<u8>)>> = vec![None; vb_count];
-    for &(vb_idx, attr, _) in &slot_bind {
-        if vb_data[vb_idx].is_some() {
+    let steps = |f: &Field| draw.vbs[f.vb].rate == 1;
+    let mut data: [Option<Elements>; abi::MAX_VERTEX_BINDINGS] = std::array::from_fn(|_| None);
+    for field in bound.iter().flatten() {
+        if data[field.vb].is_some() {
             continue;
         }
-        let vb = &draw.vbs[vb_idx];
-        let bo = unsafe { &*vb.bo.cast::<Buffer>() };
-        let div = vb.divisor.max(1);
-        let max_elem = if vb.rate == 1 {
-            (draw.first_instance + draw.instances - 1) / div
+        let vb = &draw.vbs[field.vb];
+        let end_of_last = bound
+            .iter()
+            .flatten()
+            .filter(|f| f.vb == field.vb)
+            .map(|f| f.offset + f.bytes)
+            .max()
+            .unwrap_or(0);
+        let (first, count) = if steps(field) {
+            instance_elements(draw, vb.divisor.max(1))
         } else {
-            max_v
+            (min_v, (max_v - min_v) as usize + 1)
         };
-        let min_elem = if vb.rate == 1 {
-            draw.first_instance / div
-        } else {
-            0
-        };
-        let mut max_attr_end = u64::from(attr.offset) + attr_size(attr.format)? as u64;
-        for &(vi2, a2, _) in &slot_bind {
-            if vi2 == vb_idx {
-                max_attr_end =
-                    max_attr_end.max(u64::from(a2.offset) + attr_size(a2.format)? as u64);
-            }
-        }
-        let byte_start = u64::from(min_elem) * u64::from(vb.stride);
-        let byte_end = u64::from(max_elem) * u64::from(vb.stride) + max_attr_end;
-        let len = (byte_end - byte_start) as usize;
-        let mut buf = vec![0u8; len];
-        bo.read_owned(vb.offset + byte_start, &mut buf, owned)?;
-        vb_data[vb_idx] = Some((byte_start, buf));
+        data[field.vb] = Some(Elements::read(&mut read, vb, first, count, end_of_last)?);
     }
-    let n_tris = (tris.len() / 3) * draw.instances as usize;
-    let mut points = Vec::with_capacity(n_tris);
-    let mut z = Vec::with_capacity(n_tris);
-    let mut w = Vec::with_capacity(n_tris);
-    let want_extra = n_attrs > 1 || prog.inner.program.general_attributes().len() > 1;
-    let mut extra = Vec::with_capacity(if want_extra { n_tris } else { 0 });
-    for inst in 0..draw.instances {
+    let n_tris = out
+        .per_instance
+        .checked_mul(draw.instances as usize)
+        .filter(|&n| n <= MAX_EXPANDED_PRIMITIVES)
+        .ok_or_else(|| unsupported!())?;
+    let want_extra = n_attrs > 1;
+    out.points.reserve(n_tris);
+    out.z.reserve(n_tris);
+    out.w.reserve(n_tris);
+    out.extra.reserve(if want_extra { n_tris } else { 0 });
+    for instance in 0..draw.instances {
         for tri in tris.as_chunks::<3>().0 {
             let mut p = [[0.0f32; 2]; 3];
             let mut pz = [0.0f32; 3];
             let mut pw = [1.0f32; 3];
             let mut ex = [[[0.0f32; 4]; 3]; 3];
             for vi in 0..3 {
-                for (slot, &(vb_idx, attr, is_int)) in slot_bind.iter().enumerate() {
-                    let vb = &draw.vbs[vb_idx];
-                    let (base_rel, buf_ref) = vb_data[vb_idx].as_ref().unwrap();
-                    let buf = buf_ref.as_slice();
-                    let elem = if vb.rate == 1 {
-                        (draw.first_instance + inst) / vb.divisor.max(1)
-                    } else {
-                        tri[vi]
-                    };
-                    let rel = elem as usize * vb.stride as usize + attr.offset as usize
-                        - *base_rel as usize;
-                    let raw = decode_attr_bytes(attr.format, &buf[rel..], is_int);
-                    let f = [
-                        f32::from_le_bytes(raw[0..4].try_into().unwrap()),
-                        f32::from_le_bytes(raw[4..8].try_into().unwrap()),
-                        f32::from_le_bytes(raw[8..12].try_into().unwrap()),
-                        f32::from_le_bytes(raw[12..16].try_into().unwrap()),
-                    ];
+                for (slot, input) in bound.iter().enumerate() {
+                    let f = floats(match input {
+                        None => vertex_number(tri[vi]),
+                        Some(f) => {
+                            let element = if steps(f) {
+                                instance / draw.vbs[f.vb].divisor.max(1)
+                            } else {
+                                tri[vi] - min_v
+                            };
+                            data[f.vb].as_ref().unwrap().get(element as usize, f)
+                        }
+                    });
                     if slot == 0 {
                         p[vi] = [f[0], f[1]];
                         pz[vi] = f[2];
@@ -3751,20 +3852,15 @@ fn expand_draw_tris(
                     }
                 }
             }
-            points.push(p);
-            z.push(pz);
-            w.push(pw);
+            out.points.push(p);
+            out.z.push(pz);
+            out.w.push(pw);
             if want_extra {
-                extra.push(ex);
+                out.extra.push(ex);
             }
         }
     }
-    Ok(ExpandedTris {
-        points,
-        z,
-        w,
-        extra,
-    })
+    Ok(out)
 }
 
 fn try_promote_clear(first: &PreparedDraw<'_>, size: [u32; 2], color_count: usize) -> bool {
@@ -3843,7 +3939,7 @@ fn depth_format(d: &abi::DepthAttachment, msaa: bool) -> io::Result<DepthFormat>
             _ => (),
         }
     }
-    Err(io::ErrorKind::InvalidInput.into())
+    Err(refused!())
 }
 
 // Validate the exact suballocation before acquiring any image leases. Depth
@@ -4022,7 +4118,7 @@ impl<'a> DepthClears<'a> {
                         || !g31_abi::rect_fits(c.rect, size)
                 }))
         {
-            return Err(io::ErrorKind::InvalidInput.into());
+            return Err(refused!());
         }
         Ok(Self(clears))
     }
@@ -4039,14 +4135,96 @@ impl<'a> DepthClears<'a> {
     }
 }
 
+fn out_of_memory(e: &io::Error) -> bool {
+    // ENOMEM and ENOSPC, the second one for GPU addresses.
+    e.kind() == io::ErrorKind::OutOfMemory || matches!(e.raw_os_error(), Some(12 | 28))
+}
+
+impl VkSession {
+    /// Carry out a command. If memory runs out, try again without the caches.
+    fn attempt<T>(&self, mut command: impl FnMut(bool) -> io::Result<T>) -> io::Result<T> {
+        match command(false) {
+            Err(e) if out_of_memory(&e) && !self.device.is_lost() => {
+                self.free_caches();
+                command(true)
+            }
+            result => result,
+        }
+    }
+
+    fn free_caches(&self) {
+        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = st.drain_all();
+        st.tex_cache.clear();
+        st.tex_base_cache.clear();
+        st.multi_tex_cache.clear();
+        st.multi_view_cache.clear();
+        st.rt_view_cache.clear();
+        st.direct_mesh_cache.clear();
+        st.mesh_cache.clear();
+        st.mesh_seen.clear();
+        st.blit_tmp.clear();
+        st.depth_only_color = None;
+        drop(st);
+        self.pool.purge();
+    }
+
+    /// A refused command leaves the GPU and this session intact, and the
+    /// program is better off without the command than without its device.
+    fn outcome<T>(&self, command: &str, result: io::Result<T>) -> i32 {
+        if let Err(e) = result {
+            report(format_args!("{command} was left out: {e}"));
+        }
+        self.health()
+    }
+
+    fn health(&self) -> i32 {
+        if self.device.is_lost() {
+            report(format_args!("the connection to the GPU is gone"));
+            return -1;
+        }
+        0
+    }
+
+    fn submit(
+        &self,
+        pass: &abi::PassDesc,
+        coverage: Option<&[abi::Coverage4]>,
+        resolve: Option<&abi::ColorAttachment>,
+        clears: &[abi::DepthClear],
+    ) -> i32 {
+        let result =
+            self.attempt(|again| submit_pass_inner(self, pass, coverage, resolve, clears, again));
+        match result {
+            Ok(false) if resolve.is_some() => return g31_abi::VK_RESOLVE_LAYERED,
+            Ok(_) => return 0,
+            Err(e) => {
+                self.outcome("a render pass", Err::<(), _>(e));
+            }
+        }
+        // Later passes count on the clears at least.
+        let empty = abi::PassDesc {
+            draw_count: 0,
+            draws: std::ptr::null(),
+            ..*pass
+        };
+        let _ = submit_pass_inner(self, &empty, coverage.map(|_| &[][..]), None, &[], true);
+        match self.health() {
+            0 if resolve.is_some() => g31_abi::VK_RESOLVE_LAYERED,
+            health => health,
+        }
+    }
+}
+
+/// `again` marks the second attempt after memory ran out.
 fn submit_pass_inner(
     session: &VkSession,
     pass: &abi::PassDesc,
     coverage: Option<&[abi::Coverage4]>,
     resolve: Option<&abi::ColorAttachment>,
     clears: &[abi::DepthClear],
+    again: bool,
 ) -> io::Result<bool> {
-    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
     let depth_only = pass.color_count == 0;
     if pass.color_count as usize > abi::MAX_COLOR_ATTACHMENTS
         || (!depth_only && (pass.colors.is_null() || !pass.colors.is_aligned()))
@@ -4054,7 +4232,7 @@ fn submit_pass_inner(
         || !pass.draws.is_aligned()
         || !pass.depth.is_aligned()
     {
-        return Err(inv());
+        return Err(refused!());
     }
     // SAFETY: the caller borrows every non-null attachment for this call.
     let depth = unsafe { pass.depth.as_ref() };
@@ -4065,13 +4243,13 @@ fn submit_pass_inner(
     if let Some(d) = depth
         && (d.bo.is_null() || !d.bo.cast::<Buffer>().is_aligned())
     {
-        return Err(inv());
+        return Err(refused!());
     }
     let draws = if pass.draw_count == 0 {
         &[][..]
     } else {
         if pass.draws.is_null() {
-            return Err(inv());
+            return Err(refused!());
         }
         unsafe { std::slice::from_raw_parts(pass.draws, pass.draw_count as usize) }
     };
@@ -4079,7 +4257,7 @@ fn submit_pass_inner(
     let msaa = coverage.is_some();
     let mut depth_clears = DepthClears::new(clears, size, pass.draw_count, d16)?;
     if d16 && draws.iter().any(|draw| draw.stencil_test != 0) {
-        return Err(inv());
+        return Err(refused!());
     }
 
     // Keep live tiler heaps capped at `MAX_INFLIGHT` (4) for bandwidth-heavy
@@ -4183,7 +4361,7 @@ fn submit_pass_inner(
     if let Some(samples) = coverage
         && (samples.len() != draws.len() || !valid_msaa4(size, colors, depth, samples))
     {
-        return Err(inv());
+        return Err(refused!());
     }
     let mut sampled_rt_res: Vec<(u64, Handle)> = Vec::new();
     let mut prepared: Vec<PreparedDraw<'_>> = Vec::with_capacity(draws.len());
@@ -4191,6 +4369,20 @@ fn submit_pass_inner(
     let mut any_zs_used = depth_only;
     let mut any_zs_written = false;
 
+    let left_out = |e: &io::Error| report(format_args!("a draw was left out: {e}"));
+    // Do without a draw that fails, unless more memory can help.
+    macro_rules! or_without {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(e) if !again && out_of_memory(&e) => return Err(e),
+                Err(e) => {
+                    left_out(&e);
+                    continue;
+                }
+            }
+        };
+    }
     for (index, d) in draws.iter().enumerate() {
         let sample = coverage.map(|samples| samples[index]);
         if d.program.is_null() && d.topology == INLINE_CLEAR_TOPOLOGY {
@@ -4225,7 +4417,7 @@ fn submit_pass_inner(
             continue;
         }
         if d.program.is_null() || !d.program.cast::<VkProgram>().is_aligned() {
-            return Err(inv());
+            return Err(refused!());
         }
         let min_verts = match d.topology {
             0 => 1,
@@ -4242,7 +4434,7 @@ fn submit_pass_inner(
         } else {
             unsafe { std::slice::from_raw_parts(d.ubos, d.ubo_count as usize) }
         };
-        let mut uniforms = build_uniforms(prog, ubos, &mut st)?;
+        let mut uniforms = or_without!(build_uniforms(prog, ubos, &mut st));
         let tex_slice = if d.texture_count == 0 {
             &[][..]
         } else {
@@ -4267,14 +4459,14 @@ fn submit_pass_inner(
         }
         let (shader, sampler_map, new_len) = prog.inner.select_fragment_in_place(&mut uniforms);
         uniforms.truncate(new_len);
-        let texture = resolve_draw_texture(
+        let texture = or_without!(resolve_draw_texture(
             &session.device,
             &session.budget,
             &mut st,
             tex_slice,
             &mut sampled_rt_res,
             sampler_map,
-        )?;
+        ));
         let depth_test = if depth.is_some() && d.depth_test != 0 {
             any_zs_used = true;
             if d.depth_write != 0 {
@@ -4312,11 +4504,14 @@ fn submit_pass_inner(
         let mut blends = [BlendMode::Replace; 8];
         let mut masks = if depth_only { [0; 8] } else { [0xfu8; 8] };
         if depth_only && d.blend_count != 0 {
-            return Err(inv());
+            return Err(refused!());
         }
         let bc = (d.blend_count as usize).min(8);
         for i in 0..bc {
             blends[i] = map_blend(d.blends[i], d.blend_constants);
+            if colors.get(i).is_some_and(|c| lacks_alpha(c.format)) {
+                blends[i] = blends[i].for_opaque_target();
+            }
             masks[i] = d.blends[i].mask & 0xf;
         }
         if prog.inner.program.written_colors() == 0 {
@@ -4361,6 +4556,12 @@ fn submit_pass_inner(
             stencil: stencil_test,
             stencil_back,
             first_provoking: true,
+            // The hardware counts the instances of a mesh from zero.
+            instance_id: if shader.reads_instance_id() {
+                d.first_instance
+            } else {
+                0
+            },
             ..RasterState::default()
         };
         let want_xy = !msaa && di == 0 && colors.iter().all(|c| c.load_op == abi::LOAD_OP_LOAD);
@@ -4377,7 +4578,14 @@ fn submit_pass_inner(
             && d.instances > 0
             && d.count >= 3
         {
-            build_or_get_mesh(&mut st, &session.device, pass.submit_id, prog, d, want_xy)?
+            or_without!(build_or_get_mesh(
+                &mut st,
+                &session.device,
+                pass.submit_id,
+                prog,
+                d,
+                want_xy
+            ))
         } else {
             None
         };
@@ -4406,20 +4614,20 @@ fn submit_pass_inner(
     let mut read_res: Vec<u64> = Vec::with_capacity(sampled_rt_res.len());
     for c in colors {
         if c.bo.is_null() || !c.bo.cast::<Buffer>().is_aligned() {
-            return Err(inv());
+            return Err(refused!());
         }
         let bo = unsafe { &*c.bo.cast::<Buffer>() };
         if msaa && bo.storage_layout() != StorageLayout::Linear {
-            return Err(inv());
+            return Err(refused!());
         }
         bo.set_target_format(vk_target_format(c.format));
         color_bos.push(bo);
         write_res.push(bo.mapping().reservation);
     }
-    let depth_offset = u32::try_from(depth.map_or(0, |d| d.offset)).map_err(|_| inv())?;
+    let depth_offset = u32::try_from(depth.map_or(0, |d| d.offset)).map_err(|_| refused!())?;
     let depth_bo = if let Some(d) = depth {
         if d.bo.is_null() || !d.bo.cast::<Buffer>().is_aligned() {
-            return Err(inv());
+            return Err(refused!());
         }
         let bo = unsafe { &*d.bo.cast::<Buffer>() };
         if (msaa && bo.storage_layout() != StorageLayout::Linear)
@@ -4432,7 +4640,7 @@ fn submit_pass_inner(
                         .iter()
                         .any(|(res, _)| *res == bo.mapping().reservation)))
         {
-            return Err(inv());
+            return Err(refused!());
         }
         Some(bo)
     } else {
@@ -4487,7 +4695,7 @@ fn submit_pass_inner(
             || !dst.offset.is_multiple_of(64)
             || dst.load_op != abi::LOAD_OP_DONT_CARE
         {
-            return Err(inv());
+            return Err(refused!());
         }
         // SAFETY: the matched attachment reference pins this native BO
         // through the callback, then the session retains its image lease.
@@ -5040,10 +5248,7 @@ fn submit_pass_inner(
             Some(r) => r,
             None => {
                 // Streamed per-triangle fallback (`Keep`, `restore_depth`, or `>128` draws / blend shader).
-                let expanded: Vec<ExpandedTris> = prepared
-                    .iter()
-                    .map(|p| expand_draw_tris(p.prog, p.desc, owned_writes))
-                    .collect::<io::Result<Vec<_>>>()?;
+                let expanded = expand_draws(&prepared, owned_writes);
                 let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
                 let mut ops: Vec<RenderOp<'_>> =
                     Vec::with_capacity(total_tris + clears.len() + inline_clears.len());
@@ -5087,6 +5292,7 @@ fn submit_pass_inner(
                             state: RasterState {
                                 position_z: (pos_c >= 3).then_some(ex.z[ti]),
                                 position_w: (pos_c == 4).then_some(ex.w[ti]),
+                                instance_id: ex.instance(p, ti),
                                 ..p.state
                             },
                             texture: p.texture.as_ref(),
@@ -5146,10 +5352,7 @@ fn submit_pass_inner(
                 load,
             });
         }
-        let expanded: Vec<ExpandedTris> = prepared
-            .iter()
-            .map(|p| expand_draw_tris(p.prog, p.desc, owned_writes))
-            .collect::<io::Result<Vec<_>>>()?;
+        let expanded = expand_draws(&prepared, owned_writes);
         let total_tris: usize = expanded.iter().map(|e| e.points.len()).sum();
         let stride0 = colors[0].stride;
         let mut ops: Vec<MrtOp<'_>> =
@@ -5209,6 +5412,7 @@ fn submit_pass_inner(
                         state: RasterState {
                             position_z: (pos_c >= 3).then_some(ex.z[ti]),
                             position_w: (pos_c == 4).then_some(ex.w[ti]),
+                            instance_id: ex.instance(p, ti),
                             ..p.state
                         },
                         texture: p.texture.as_ref(),
@@ -5262,8 +5466,10 @@ fn submit_pass_inner(
             Ok(resolved)
         }
         Err(e) => {
-            for f in extra_fences {
-                st.inflight.push_back(f);
+            // The GPU may still be busy with the first part of the pass.
+            if !extra_fences.is_empty() {
+                st.inflight.extend(extra_fences);
+                let _ = st.wait_inflight();
             }
             st.rollback_new_writes(old_writes);
             Err(e)
@@ -5272,7 +5478,6 @@ fn submit_pass_inner(
 }
 
 fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
-    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
     if b.src_bo.is_null()
         || b.dst_bo.is_null()
         || b.src_width == 0
@@ -5280,7 +5485,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
         || b.dst_width == 0
         || b.dst_height == 0
     {
-        return Err(inv());
+        return Err(refused!());
     }
     let src_bo = unsafe { &*b.src_bo.cast::<Buffer>() };
     let dst_bo = unsafe { &*b.dst_bo.cast::<Buffer>() };
@@ -5470,7 +5675,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
     let dh = b.dst_height as f32;
     let extra_rects: &[abi::BlitRect] = if b.extra_count > 0 {
         if b.extra_rects.is_null() || !b.extra_rects.is_aligned() || b.extra_count > 4096 {
-            return Err(inv());
+            return Err(refused!());
         }
         // SAFETY: caller supplies `extra_count` valid `BlitRect` items.
         unsafe { std::slice::from_raw_parts(b.extra_rects, b.extra_count as usize) }
@@ -5542,7 +5747,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
 
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
     st.flush_pending_work(&session.pooled)?;
-    let src_off_u32 = u32::try_from(b.src_offset).map_err(|_| inv())?;
+    let src_off_u32 = u32::try_from(b.src_offset).map_err(|_| refused!())?;
     let rt_key = RtViewKey {
         bo_gen: src_bo.generation(),
         offset: src_off_u32,
@@ -5766,14 +5971,16 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
 }
 
 fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io::Result<()> {
-    let inv = || io::Error::from(io::ErrorKind::InvalidInput);
     if c.buffer_bo.is_null() || c.image_bo.is_null() || c.width == 0 || c.height == 0 || c.bpp == 0
     {
-        return Err(inv());
+        return Err(refused!());
     }
     let buf_bo = unsafe { &*c.buffer_bo.cast::<Buffer>() };
     let img_bo = unsafe { &*c.image_bo.cast::<Buffer>() };
     let mut st = session.state.lock().unwrap_or_else(|e| e.into_inner());
+    if c.upload == 0 {
+        st.buffer_changes += 1;
+    }
     let row_bytes = (c.width as usize) * (c.bpp as usize);
     let h = c.height as usize;
     let bp = c.buffer_row_pitch as usize;
@@ -5877,7 +6084,7 @@ fn copy_image_buffer_inner(session: &VkSession, c: &abi::ImageBufferCopy) -> io:
     if c.upload != 0 {
         if img_bo.is_afbc() {
             if c.bpp != 4 {
-                return Err(io::Error::from(io::ErrorKind::Unsupported));
+                return Err(unsupported!());
             }
             let (tmp_bo, tmp_stride) = session.device.allocate_color([c.width, c.height])?;
             let ts = tmp_stride as usize;
@@ -6181,6 +6388,8 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             direct_mesh_cache: Vec::with_capacity(DIRECT_MESH_CACHE_CAP),
             mesh_cache: Vec::new(),
             mesh_seen: VecDeque::with_capacity(MESH_CACHE_CAP),
+            buffer_changes: 0,
+            numbers: None,
             scratch: Vec::new(),
         }),
     })
@@ -6197,9 +6406,13 @@ pub(super) unsafe extern "C" fn wait_vk_session(session: Handle) -> i32 {
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let mut st = s.state.lock().unwrap_or_else(|e| e.into_inner());
-    let flush_ok = st.flush_pending_work(&s.pooled).is_ok();
-    let drain_ok = st.drain_all().is_ok();
-    if flush_ok && drain_ok { 0 } else { -1 }
+    // Transfers and compute jobs follow.
+    st.buffer_changes += 1;
+    let flushed = st.flush_pending_work(&s.pooled);
+    let drained = st.drain_all();
+    drop(st);
+    s.outcome("a copy", flushed);
+    s.outcome("part of a render pass", drained)
 }
 
 pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi::PassDesc) -> i32 {
@@ -6212,11 +6425,7 @@ pub(super) unsafe extern "C" fn submit_vk_pass(session: Handle, pass: *const abi
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let p = unsafe { &*pass };
-    if submit_pass_inner(s, p, None, None, &[]).is_ok() {
-        0
-    } else {
-        -1
-    }
+    s.submit(p, None, None, &[])
 }
 
 pub(super) unsafe extern "C" fn submit_vk_depth_clears(
@@ -6244,11 +6453,7 @@ pub(super) unsafe extern "C" fn submit_vk_depth_clears(
             std::slice::from_raw_parts(clears, count as usize),
         )
     };
-    if submit_pass_inner(s, p, None, None, ops).is_ok() {
-        0
-    } else {
-        -1
-    }
+    s.submit(p, None, None, ops)
 }
 
 pub(super) unsafe extern "C" fn submit_vk_pass_msaa4(
@@ -6296,11 +6501,7 @@ unsafe fn submit_msaa4(
     } else {
         unsafe { std::slice::from_raw_parts(coverage, p.draw_count as usize) }
     };
-    match submit_pass_inner(s, p, Some(samples), dst, &[]) {
-        Ok(false) if dst.is_some() => g31_abi::VK_RESOLVE_LAYERED,
-        Ok(_) => 0,
-        Err(_) => -1,
-    }
+    s.submit(p, Some(samples), dst, &[])
 }
 
 pub(super) unsafe extern "C" fn blit_vk_image(session: Handle, blit: *const abi::BlitDesc) -> i32 {
@@ -6313,7 +6514,7 @@ pub(super) unsafe extern "C" fn blit_vk_image(session: Handle, blit: *const abi:
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let b = unsafe { &*blit };
-    if blit_inner(s, b).is_ok() { 0 } else { -1 }
+    s.outcome("a blit", s.attempt(|_| blit_inner(s, b)))
 }
 
 pub(super) unsafe extern "C" fn copy_vk_image_buffer(
@@ -6329,11 +6530,10 @@ pub(super) unsafe extern "C" fn copy_vk_image_buffer(
     }
     let s = unsafe { &*session.cast::<VkSession>() };
     let c = unsafe { &*copy };
-    if copy_image_buffer_inner(s, c).is_ok() {
-        0
-    } else {
-        -1
-    }
+    s.outcome(
+        "a copy between an image and a buffer",
+        s.attempt(|_| copy_image_buffer_inner(s, c)),
+    )
 }
 
 pub(super) unsafe extern "C" fn afbc_bytes(width: u32, height: u32) -> u32 {
@@ -6365,6 +6565,54 @@ pub(super) unsafe extern "C" fn mark_image_afbc(
 }
 
 #[test]
+fn reads_past_the_end_of_a_vertex_buffer_give_zeros() {
+    let words = [9.0f32, 1.0, 2.0, 9.0, 3.0, 4.0, 9.0, 5.0];
+    let elements = Elements {
+        stride: 12,
+        bytes: InlineBuf::Heap(words.iter().flat_map(|v| v.to_le_bytes()).collect()),
+        start: 0,
+        whole: false,
+    };
+    let field = Field {
+        vb: 0,
+        format: VK_FMT_R32G32_SFLOAT,
+        offset: 4,
+        bytes: 8,
+        int: false,
+    };
+    assert_eq!(floats(elements.get(0, &field)), [1.0, 2.0, 0.0, 1.0]);
+    assert_eq!(floats(elements.get(1, &field)), [3.0, 4.0, 0.0, 1.0]);
+    // The last element starts in the buffer, the next one behind it.
+    assert_eq!(elements.get(2, &field), [0; 16]);
+    assert_eq!(elements.get(9, &field), [0; 16]);
+    assert_eq!(floats(vertex_number(70_000)), [70_000.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn instance_data_starts_at_the_first_instance() {
+    // SAFETY: DrawDesc consists of integers, floats and raw pointers.
+    let mut draw: abi::DrawDesc = unsafe { std::mem::zeroed() };
+    draw.first_instance = 5;
+    for (instances, divisor, count) in [(1, 1, 1), (4, 1, 4), (4, 2, 2), (5, 2, 3), (4, 9, 1)] {
+        draw.instances = instances;
+        assert_eq!(instance_elements(&draw, divisor), (5, count));
+    }
+}
+
+#[test]
+fn formats_without_alpha_are_known() {
+    for (format, expected) in [
+        (VK_FMT_R5G6B5_UNORM_PACK16, true),
+        (VK_FMT_R8G8B8A8_UNORM, false),
+        (VK_FMT_B8G8R8A8_UNORM, false),
+        (VK_FMT_R16G16B16A16_SFLOAT, false),
+        (VK_FMT_R16G16_SFLOAT, true),
+    ] {
+        assert_eq!(lacks_alpha(format), expected, "{format}");
+    }
+}
+
+#[test]
 fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
     // SAFETY: DrawDesc consists exclusively of integer, float and raw pointer
     // fields. The index assembler only reads scalar fields of this fixture.
@@ -6380,41 +6628,51 @@ fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
         for count in 0..=8 {
             draw.count = count;
             draw.vertex_offset = -4;
-            let result = read_indices_as_tris(&draw, Some(&bytes)).unwrap();
+            let result = read_indices_as_tris(&draw, draw.count, Some(&bytes)).unwrap();
             let n = count as usize / 3 * 3;
             assert_eq!(result.0, &[2, 0, 1, 0, 2, 3][..n]);
             assert_eq!(result.1, result.0.iter().copied().max().unwrap_or(0));
             draw.primitive_restart = 1;
-            assert_eq!(read_indices_as_tris(&draw, Some(&bytes)).unwrap(), result);
+            assert_eq!(
+                read_indices_as_tris(&draw, draw.count, Some(&bytes)).unwrap(),
+                result
+            );
             draw.primitive_restart = 0;
         }
-        assert!(read_indices_as_tris(&draw, Some(&bytes[..bytes.len() - 1])).is_err());
+        assert!(read_indices_as_tris(&draw, draw.count, Some(&bytes[..bytes.len() - 1])).is_err());
+        // Vertex numbers wrap around, as in the index 4 here.
         draw.vertex_offset = -5;
-        assert!(read_indices_as_tris(&draw, Some(&bytes)).is_err());
+        assert_eq!(
+            read_indices_as_tris(&draw, draw.count, Some(&bytes)).unwrap(),
+            (vec![1, u32::MAX, 0, u32::MAX, 1, 2], u32::MAX)
+        );
         draw.first = 2;
         assert_eq!(
-            read_indices_as_tris(&draw, None).unwrap(),
+            read_indices_as_tris(&draw, draw.count, None).unwrap(),
             (vec![2, 3, 4, 5, 6, 7], 7)
         );
     }
     draw.count = 3;
     draw.vertex_offset = 1;
-    assert!(read_indices_as_tris(&draw, Some(&[255; 12])).is_err());
+    assert_eq!(
+        read_indices_as_tris(&draw, draw.count, Some(&[255; 12])).unwrap(),
+        (vec![0; 3], 0)
+    );
     draw.vertex_offset = 0;
     draw.index_width = 2;
     assert_eq!(
-        read_indices_as_tris(&draw, Some(&[255; 6])).unwrap(),
+        read_indices_as_tris(&draw, draw.count, Some(&[255; 6])).unwrap(),
         (vec![65535; 3], 65535)
     );
     draw.primitive_restart = 1;
     assert_eq!(
-        read_indices_as_tris(&draw, Some(&[255; 6])).unwrap(),
+        read_indices_as_tris(&draw, draw.count, Some(&[255; 6])).unwrap(),
         (vec![], 0)
     );
     draw.topology = 4;
     draw.count = 4;
     assert_eq!(
-        read_indices_as_tris(&draw, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
+        read_indices_as_tris(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
         (vec![0, 1, 2, 1, 3, 2], 3)
     );
     // TRIANGLE_FAN (topology = 5) with primitive restart.
@@ -6426,27 +6684,27 @@ fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
         .collect();
     draw.count = 8;
     assert_eq!(
-        read_indices_as_tris(&draw, Some(&fan)).unwrap(),
-        (vec![0, 1, 2, 0, 2, 3, 4, 5, 6], 6)
+        read_indices_as_tris(&draw, draw.count, Some(&fan)).unwrap(),
+        (vec![1, 2, 0, 2, 3, 0, 5, 6, 4], 6)
     );
     // POINT_LIST (0), LINE_LIST (1), LINE_STRIP (2).
     draw.primitive_restart = 0;
     draw.topology = 0;
     draw.count = 2;
     assert_eq!(
-        read_indices_as_tris(&draw, Some(&[1, 0, 3, 0])).unwrap(),
+        read_indices_as_tris(&draw, draw.count, Some(&[1, 0, 3, 0])).unwrap(),
         (vec![1, 1, 1, 3, 3, 3], 3)
     );
     draw.topology = 1;
     draw.count = 4;
     assert_eq!(
-        read_indices_as_tris(&draw, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
+        read_indices_as_tris(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
         (vec![0, 1, 1, 2, 3, 3], 3)
     );
     draw.topology = 2;
     draw.count = 3;
     assert_eq!(
-        read_indices_as_tris(&draw, Some(&[0, 0, 1, 0, 2, 0])).unwrap(),
+        read_indices_as_tris(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0])).unwrap(),
         (vec![0, 1, 1, 1, 2, 2], 2)
     );
     assert_eq!(format_src_bpp(VK_FMT_A8B8G8R8_UNORM_PACK32).unwrap(), 4);

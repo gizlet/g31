@@ -11,6 +11,7 @@ mod memory;
 mod mip;
 mod probe;
 mod records;
+mod report;
 mod submit;
 mod tiled;
 mod timing;
@@ -51,6 +52,7 @@ pub use memory::{
 };
 pub use mip::MipStep;
 pub use records::robust::RobustProgram;
+pub use report::{out_of_memory, report};
 pub use submit::{
     Fence, RetireWaitGuard, Stage, Status, StreamPermit, SubmittedHook, set_submitted_hook,
 };

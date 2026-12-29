@@ -49,7 +49,7 @@ pub(in crate::device) unsafe fn collect(
     // The supported frontends use direct OpDecorate SpecId. Multiple
     // constants can share one SpecId (notably LocalSizeId and WorkgroupSize).
     // Scan once with binary searches, without allocating by SPIR-V ID.
-    if !(5..=32768).contains(&words.len()) || words[0] != 0x0723_0203 {
+    if !(5..=65536).contains(&words.len()) || words[0] != 0x0723_0203 {
         return Err(INVALID);
     }
     let mut code = &words[5..];
@@ -91,6 +91,50 @@ pub(in crate::device) unsafe fn collect(
         }
     }
     Ok(values)
+}
+
+/// Replace the defaults of a module's specialization constants with `values`,
+/// which come from `collect`.
+pub(in crate::device) fn apply(words: &mut [u32], values: &[[u32; 2]]) -> Result<()> {
+    if values.is_empty() {
+        return Ok(());
+    }
+    // Every decoration comes before the constants.
+    let mut given = std::collections::HashMap::new();
+    let mut code = words.get_mut(5..).ok_or(INVALID)?;
+    while let Some(&head) = code.first() {
+        let (op, n) = (head & 0xffff, (head >> 16) as usize);
+        if n == 0 || n > code.len() {
+            return Err(INVALID);
+        }
+        let (instruction, rest) = code.split_at_mut(n);
+        code = rest;
+        match (op, instruction) {
+            // OpDecorate SpecId
+            (71, [_, id, 1, key]) => {
+                if let Ok(at) = values.binary_search_by_key(key, |v| v[0]) {
+                    given.insert(*id, values[at][1]);
+                }
+            }
+            // OpSpecConstantTrue and OpSpecConstantFalse
+            (48 | 49, [head, _, id]) => {
+                if let Some(&value) = given.get(id) {
+                    *head = (*head & !0xffff) | if value != 0 { 48 } else { 49 };
+                }
+            }
+            // OpSpecConstant of 32 bits, since `collect` takes no others.
+            (50, [_, _, id, literal]) => {
+                if let Some(&value) = given.get(id) {
+                    *literal = value;
+                }
+            }
+            (50, [_, _, id, ..]) if given.contains_key(id) => return Err(INVALID),
+            // OpFunction. The constants are complete.
+            (54, _) => break,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -192,6 +236,44 @@ mod tests {
             d.destroy_pipeline_layout(layout, None);
             d.destroy_device(None);
         }
+    }
+
+    #[test]
+    fn given_values_replace_the_defaults_of_a_module() {
+        let decorate = |id, key| [4 << 16 | 71, id, 1, key];
+        let mut words = vec![0x0723_0203, 0x1_0000, 0, 64, 0];
+        for (id, key) in [(10, 3), (11, 1), (12, 2), (13, 9), (14, 1)] {
+            words.extend(decorate(id, key));
+        }
+        let start = words.len();
+        words.extend([4 << 16 | 50, 5, 10, 100]);
+        words.extend([3 << 16 | 48, 6, 11]);
+        words.extend([3 << 16 | 49, 6, 12]);
+        words.extend([4 << 16 | 50, 5, 13, 400]);
+        // An ordinary constant, and a second one with the first key.
+        words.extend([4 << 16 | 43, 5, 15, 500]);
+        words.extend([4 << 16 | 50, 5, 14, 600]);
+        // OpFunction ends the constants.
+        words.extend([5 << 16 | 54, 2, 1, 0, 3]);
+        words.extend([4 << 16 | 50, 5, 10, 700]);
+        let original = words.clone();
+        apply(&mut words, &[]).unwrap();
+        assert_eq!(words, original);
+        apply(&mut words, &[[1, 0], [2, 1], [3, 7]]).unwrap();
+        let mut expected = original.clone();
+        expected[start + 3] = 7;
+        expected[start + 4] = 3 << 16 | 49;
+        expected[start + 7] = 3 << 16 | 48;
+        expected[start + 21] = 0;
+        assert_eq!(words, expected);
+        // Different values must lead to different programs.
+        assert_ne!(words, original);
+
+        words = original[..start].to_vec();
+        words.extend([5 << 16 | 50, 5, 10, 1, 2]);
+        assert_eq!(apply(&mut words, &[[3, 7]]), Err(INVALID));
+        words.push(0);
+        assert_eq!(apply(&mut words, &[[4, 7]]), Err(INVALID));
     }
 
     #[test]

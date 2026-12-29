@@ -2260,7 +2260,7 @@ impl Draw {
             return Err(INVALID_OPERATION);
         }
         if general
-            && (class != TRIANGLES
+            && (class != TRIANGLES && state.program.general_attributes().len() > 4
                 || geometry.is_some()
                 || c.raster.polygon_mode()
                 || c.inputs.feedback_running())

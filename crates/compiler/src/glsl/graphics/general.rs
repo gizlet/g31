@@ -15,7 +15,7 @@ use g31_bifrost::isa::{Bitwise, DiscardComparison, FloatCmp};
 mod loops;
 pub(super) use loops::Tried;
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 mod values;
 
 /// Raised node budget for complex unrolled/predicated general shaders.
@@ -31,9 +31,8 @@ const TOO_MANY_LOOKUPS: &str = "too many unique texture lookups";
 pub(super) const GENERAL_LOOKUP_END: u8 = GENERAL_LOOKUP_BASE + (MAX_GENERAL_LOOKUPS as u8) * 4;
 pub(super) const GENERAL_FRAG_COORD_X: u8 = GENERAL_LOOKUP_END;
 pub(super) const GENERAL_FRAG_COORD_Y: u8 = GENERAL_LOOKUP_END + 1;
-pub(super) const GENERAL_VERTEX_ID: u8 = GENERAL_LOOKUP_END + 2;
-pub(super) const GENERAL_INSTANCE_ID: u8 = GENERAL_LOOKUP_END + 3;
-pub(super) const GENERAL_TILE_BASE: u8 = GENERAL_LOOKUP_END + 4;
+pub(super) const GENERAL_INSTANCE_ID: u8 = GENERAL_LOOKUP_END + 2;
+pub(super) const GENERAL_TILE_BASE: u8 = GENERAL_LOOKUP_END + 3;
 pub(super) const MAX_GENERAL_LOOPS: usize = 8;
 /// Values that all loops of a shader together carry from one iteration to the
 /// next. Each one has a slot in the loop and a slot for its final value.
@@ -57,7 +56,8 @@ pub(super) struct GeneralLoop {
     pub first_lane: u8,
     pub line: usize,
 }
-/// The attribute that carries the vertex number of OpenGL.
+/// The attribute that carries the vertex number. The number of the hardware is
+/// of no use, because the draw paths renumber vertices.
 pub const VERTEX_ID: &str = "gl_VertexID";
 /// Stands in for the attributes of a vertex shader that reads none.
 pub const NO_ATTRIBUTE: &str = "gl_";
@@ -175,7 +175,7 @@ struct Interface<'a> {
 
 /// Compile a vertex or fragment shader with the general GLSL frontend.
 pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> {
-    compile_tokens(stage, lex(source)?, 1024, false)
+    compile_tokens(stage, lex(source)?, 1024)
 }
 
 /// The SPIR-V translator names individual SSA values and snapshots loads.
@@ -183,14 +183,13 @@ pub fn compile_general_shader(stage: Stage, source: &str) -> Result<Shader<'_>> 
 /// larger internal representation under the same general SSA node bound.
 pub(super) fn compile_translated(stage: Stage, source: &str) -> Result<Shader<'_>> {
     let tokens = super::super::lex_bounded(source, 512 * 1024, 128 * 1024)?;
-    compile_tokens(stage, tokens, 8192, true)
+    compile_tokens(stage, tokens, 8192)
 }
 
 fn compile_tokens<'a>(
     stage: Stage,
     tokens: Vec<super::super::Token<'a>>,
     max_names: usize,
-    translated: bool,
 ) -> Result<Shader<'a>> {
     let (p, language, ext_blend_func_extended) = preamble_tokens(stage, tokens, true)?;
     let default_precision = !matches!(language, Language::Es(_)) || stage == Stage::Vertex;
@@ -198,7 +197,6 @@ fn compile_tokens<'a>(
         p,
         stage,
         language,
-        translated,
         default_precision,
         names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
         uniforms: Vec::new(),
@@ -367,12 +365,7 @@ impl<'a> Reader<'a> {
         Ok(self.general_attrs.len() - 1)
     }
 
-    /// The draw paths of OpenGL renumber vertices, so the number comes as an
-    /// attribute. Those of Vulkan keep the numbers of the hardware.
     fn vertex_id(&mut self, line: usize) -> Result<usize> {
-        if self.translated {
-            return self.p.push(Expr::Input(Type::U32, GENERAL_VERTEX_ID), line);
-        }
         let k = self.hidden_attribute(VERTEX_ID, line)?;
         let slot = ATTRIBUTE_BASE + 4 * k as u8;
         let input = self.p.push(Expr::Input(Type::F32, slot), line)?;

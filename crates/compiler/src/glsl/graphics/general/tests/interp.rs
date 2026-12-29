@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 /// What one invocation reads.
 #[derive(Default)]
-pub(super) struct Env {
+pub(in crate::glsl::graphics) struct Env {
     /// Raw words of uniforms, varyings and attributes.
     pub named: HashMap<&'static str, Vec<u32>>,
     /// Integer position of the pixel.
@@ -280,7 +280,11 @@ pub(super) fn run(shader: &Shader<'_>, env: &Env) -> Outcome {
 
 /// Compile, and check that optimization keeps the meaning for all of `envs`.
 /// Returns the outputs as floats.
-pub(super) fn outputs(stage: Stage, source: &str, envs: &[Env]) -> Vec<Option<Vec<f32>>> {
+pub(in crate::glsl::graphics) fn outputs(
+    stage: Stage,
+    source: &str,
+    envs: &[Env],
+) -> Vec<Option<Vec<f32>>> {
     let shader =
         compile_general_shader(stage, source).unwrap_or_else(|e| panic!("{e:?}\n{source}"));
     // The optimizer gives up on some large shaders.

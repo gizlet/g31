@@ -1320,6 +1320,17 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
     let box_prog = link(&box_vs, &box_fs).unwrap();
     assert!(box_prog.hw_instance_id());
     assert!(!box_prog.fragment_reads_instance_id());
+    // The first instance of a draw comes on top of the hardware's number.
+    let later = RasterState {
+        instance_id: 5,
+        ..Default::default()
+    };
+    assert!(is_fixed_mesh(&later, &box_prog) && !is_fixed(&later));
+    let other = RasterState {
+        primitive_id: 5,
+        ..Default::default()
+    };
+    assert!(!is_fixed_mesh(&other, &box_prog));
     assert!(compatible(&terrain_prog));
     assert!(compatible(&box_prog));
 
@@ -1345,6 +1356,7 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
     let legacy_prog = link(&legacy_vs, &legacy_fs).unwrap();
     assert!(legacy_prog.hw_instance_id());
     assert!(!legacy_prog.fragment_reads_instance_id());
+    assert!(!is_fixed_mesh(&later, &legacy_prog));
     assert!(compatible(&legacy_prog));
 
     // Build 20,000-triangle terrain GeneralMesh + 24-instance * 12-tri BOX_VS GeneralMesh.

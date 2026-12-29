@@ -1166,6 +1166,21 @@ pub(super) fn fixed(state: RasterState) -> RasterState {
     }
 }
 
+/// Like `is_fixed`, for a mesh. A general shader adds `instance_id` to the
+/// instance numbers of the hardware, which start at zero.
+#[inline]
+pub(in crate::triangle::batch) fn is_fixed_mesh(state: &RasterState, program: &Program) -> bool {
+    let counted = RasterState {
+        instance_id: 0,
+        ..*state
+    };
+    is_fixed(if program.is_general() {
+        &counted
+    } else {
+        state
+    })
+}
+
 #[inline]
 pub(in crate::triangle::batch) fn is_fixed(state: &RasterState) -> bool {
     state.uv.is_none()
@@ -1453,7 +1468,9 @@ fn pack<'a>(
             // List headers start at offset zero. All source IDs were
             // checked above and cannot be observed by either shader.
             rep.state.primitive_id = 0;
-            rep.state.instance_id = 0;
+            if general_mesh.is_none() {
+                rep.state.instance_id = 0;
+            }
             rep.draw.triangle.clear = color;
             reps.push(rep);
             offset += count;

@@ -162,12 +162,14 @@ impl RasterDraw<'_> {
     // Inspect the entire stream before splitting it. An invalid tail must
     // not leave a prefix of a multi-batch draw visible on the target.
     pub(super) fn validate_extra(&self) -> io::Result<()> {
+        let general = self.draw.program.is_general();
         let expects_extra = self.draw.program.four_attributes().is_some()
-            || (self.draw.program.is_general() && self.draw.program.general_attributes().len() > 1);
+            || (general && self.draw.program.general_attributes().len() > 1);
         if expects_extra != self.extra.is_some()
-            || self
-                .extra
-                .is_some_and(|rows| rows.iter().flatten().flatten().any(|x| !x.is_finite()))
+            || !general
+                && self
+                    .extra
+                    .is_some_and(|rows| rows.iter().flatten().flatten().any(|x| !x.is_finite()))
         {
             return Err(invalid("missing, unexpected or invalid attribute arrays"));
         }

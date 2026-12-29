@@ -227,7 +227,7 @@ fn parse_mesh_draw<'a>(
         packed::Inputs::for_program(program) == Some(packed::Inputs::Color) && mesh.attrs() == 3
     };
     if !ok_prog
-        || !packed::is_fixed(state)
+        || !packed::is_fixed_mesh(state, program)
         || state.primitive != Primitive::Triangles
         || mesh.triangles() == 0
         || mesh.triangles() > packed::MAX_MESH_PASS_TRIANGLES

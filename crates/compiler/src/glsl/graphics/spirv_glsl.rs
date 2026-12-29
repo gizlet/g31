@@ -4,10 +4,15 @@
 //! Keeps zero external dependencies and reuses the entire general Bifrost v7
 //! compiler backend (fast-opt, `GeneralLoop`, dual-issue scheduler, IDVS, `LD_VAR`
 //! preload, and affine fullscreen-clear detection).
-use super::{Program, Result, SamplerKind, Stage, emit, error};
+use super::{NO_ATTRIBUTE, Program, Result, SamplerKind, Stage, VERTEX_ID, emit, error};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 mod variants;
+
+/// Location of the input that wants the number of the vertex, as a float. No
+/// application can use it. It also stands in for the inputs of a shader that
+/// has none, since the draw paths fetch at least one.
+pub const VERTEX_INDEX: u32 = u32::MAX;
 
 /// One combined `(image, sampler)` pair referenced by a linked Vulkan program.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -55,6 +60,7 @@ pub struct SpirvProgram {
     /// Texture dimension uniforms (`[width, height, depth_or_layers]`) for `textureSize`.
     pub texture_sizes: Vec<SpirvTextureSize>,
     /// Vertex attribute `(location, hw_stream_index, components, is_int)` list.
+    /// One of the locations may be `VERTEX_INDEX`.
     pub inputs: Vec<(u32, u8, u8, bool)>,
     /// Retain translated source for eligible guard variants and debug builds.
     pub vertex_glsl: String,
@@ -182,6 +188,56 @@ struct SpvModule {
     global_by_id: HashMap<u32, usize>,
     funcs: HashMap<u32, Function>,
     decs: HashMap<u32, Decs>,
+    /// First id that the module does not use.
+    next_id: u32,
+}
+
+/// One component of a constant expression, with 0 and 1 for booleans.
+fn constant_op(op: u32, x: &[u32]) -> Option<u32> {
+    let signed = |v: u32| v as i32;
+    Some(match (op, x) {
+        // OpUConvert, OpSConvert and OpBitcast between types of 32 bits.
+        (113 | 114 | 124, &[a]) => a,
+        (126, &[a]) => a.wrapping_neg(),
+        (168, &[a]) => u32::from(a == 0),
+        (200, &[a]) => !a,
+        (128, &[a, b]) => a.wrapping_add(b),
+        (130, &[a, b]) => a.wrapping_sub(b),
+        (132, &[a, b]) => a.wrapping_mul(b),
+        // The results of a division by zero and of long shifts are undefined.
+        (134, &[a, b]) => a.checked_div(b).unwrap_or(0),
+        (135, &[a, b]) => signed(a).checked_div(signed(b)).unwrap_or(0) as u32,
+        (137, &[a, b]) => a.checked_rem(b).unwrap_or(0),
+        (138, &[a, b]) => signed(a).checked_rem(signed(b)).unwrap_or(0) as u32,
+        (139, &[a, b]) => match signed(a).checked_rem(signed(b)).unwrap_or(0) {
+            r if r != 0 && (r ^ signed(b)) < 0 => (r + signed(b)) as u32,
+            r => r as u32,
+        },
+        (194, &[a, b]) => a.checked_shr(b).unwrap_or(0),
+        (195, &[a, b]) => (signed(a) >> b.min(31)) as u32,
+        (196, &[a, b]) => a.checked_shl(b).unwrap_or(0),
+        (166 | 197, &[a, b]) => a | b,
+        (165 | 198, &[a, b]) => a ^ b,
+        (167 | 199, &[a, b]) => a & b,
+        (169, &[c, a, b]) => {
+            if c != 0 {
+                a
+            } else {
+                b
+            }
+        }
+        (164 | 170, &[a, b]) => u32::from(a == b),
+        (171, &[a, b]) => u32::from(a != b),
+        (172, &[a, b]) => u32::from(a > b),
+        (173, &[a, b]) => u32::from(signed(a) > signed(b)),
+        (174, &[a, b]) => u32::from(a >= b),
+        (175, &[a, b]) => u32::from(signed(a) >= signed(b)),
+        (176, &[a, b]) => u32::from(a < b),
+        (177, &[a, b]) => u32::from(signed(a) < signed(b)),
+        (178, &[a, b]) => u32::from(a <= b),
+        (179, &[a, b]) => u32::from(signed(a) <= signed(b)),
+        _ => return None,
+    })
 }
 
 fn read_str(words: &[u32]) -> (String, usize) {
@@ -250,6 +306,7 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
         global_by_id: HashMap::new(),
         funcs: HashMap::new(),
         decs: HashMap::new(),
+        next_id: words[3],
     };
     let mut cur_fn: Option<Function> = None;
     let mut cur_blk: Option<Block> = None;
@@ -405,6 +462,13 @@ fn parse_spv(stage: Stage, words: &[u32], entry_name: &str) -> Result<SpvModule>
             }
             46 if a.len() == 2 => {
                 m.consts.insert(a[1], (a[0], ConstVal::Null));
+            }
+            52 if a.len() >= 3 && cur_fn.is_none() => {
+                // OpSpecConstantOp
+                let value = m
+                    .computed_constant(a[0], a[2], &a[3..])
+                    .ok_or_else(|| error(i, "unsupported SPIR-V constant expression"))?;
+                m.consts.insert(a[1], (a[0], value));
             }
             59 if a.len() >= 3 => {
                 // OpVariable
@@ -587,6 +651,102 @@ impl SpvModule {
 
     fn is_non_square_mat(&self, ty_id: u32) -> bool {
         self.mat_dims(ty_id).is_some_and(|(c, r)| c != r)
+    }
+
+    /// Type of the components of a scalar or a vector of 32 bits or booleans.
+    fn lane_type(&self, ty_id: u32) -> Option<(u32, ScalarTy)> {
+        match *self.types.get(&ty_id)? {
+            Ty::Vec(elem, _) => self.lane_type(elem),
+            Ty::Scalar(t @ (ScalarTy::Bool | ScalarTy::Int(32, _) | ScalarTy::Float(32))) => {
+                Some((ty_id, t))
+            }
+            _ => None,
+        }
+    }
+
+    fn const_lanes(&self, id: u32) -> Option<Vec<u32>> {
+        let (ty_id, value) = self.consts.get(&id)?;
+        self.lane_type(*ty_id)?;
+        Some(match value {
+            ConstVal::Bool(b) => vec![u32::from(*b)],
+            ConstVal::Bits(v) => vec![*v],
+            ConstVal::Null => vec![0; self.vec_len(*ty_id) as usize],
+            ConstVal::Composite(parts) => {
+                let mut lanes = Vec::new();
+                for &part in parts {
+                    lanes.extend(self.const_lanes(part)?);
+                }
+                lanes
+            }
+        })
+    }
+
+    /// Value of an OpSpecConstantOp of type `ty_id`.
+    fn computed_constant(&mut self, ty_id: u32, op: u32, args: &[u32]) -> Option<ConstVal> {
+        if let (81, [whole, path @ ..]) = (op, args) {
+            // OpCompositeExtract, also from arrays and structures.
+            let mut value = self.consts.get(whole)?.1.clone();
+            for &at in path {
+                value = match value {
+                    ConstVal::Composite(parts) => {
+                        self.consts.get(parts.get(at as usize)?)?.1.clone()
+                    }
+                    ConstVal::Null => ConstVal::Null,
+                    _ => return None,
+                };
+            }
+            return Some(value);
+        }
+        let (elem, kind) = self.lane_type(ty_id)?;
+        let count = self.vec_len(ty_id) as usize;
+        let lanes = match (op, args) {
+            // OpVectorShuffle; an index of all ones has no value.
+            (79, [a, b, picks @ ..]) => {
+                let mut all = self.const_lanes(*a)?;
+                all.extend(self.const_lanes(*b)?);
+                picks
+                    .iter()
+                    .map(|&at| all.get(at as usize).copied().unwrap_or(0))
+                    .collect()
+            }
+            // OpCompositeInsert
+            (82, [part, whole, at]) => {
+                let mut all = self.const_lanes(*whole)?;
+                *all.get_mut(*at as usize)? = *self.const_lanes(*part)?.first()?;
+                all
+            }
+            _ => {
+                let inputs = args
+                    .iter()
+                    .map(|&id| self.const_lanes(id))
+                    .collect::<Option<Vec<_>>>()?;
+                (0..count)
+                    .map(|lane| {
+                        let x: Option<Vec<u32>> = inputs
+                            .iter()
+                            .map(|v| v.get(lane).or(v.first().filter(|_| v.len() == 1)).copied())
+                            .collect();
+                        constant_op(op, &x?)
+                    })
+                    .collect::<Option<Vec<_>>>()?
+            }
+        };
+        if lanes.len() != count {
+            return None;
+        }
+        let single = |v: u32| match kind {
+            ScalarTy::Bool => ConstVal::Bool(v != 0),
+            _ => ConstVal::Bits(v),
+        };
+        if elem == ty_id {
+            return Some(single(lanes[0]));
+        }
+        let first = self.next_id;
+        self.next_id = first.checked_add(count as u32)?;
+        for (id, &v) in (first..).zip(&lanes) {
+            self.consts.insert(id, (elem, single(v)));
+        }
+        Some(ConstVal::Composite((first..self.next_id).collect()))
     }
 
     fn const_u32(&self, id: u32) -> Option<u32> {
@@ -3450,6 +3610,29 @@ impl<'a> Emitter<'a> {
                 }
                 res_e
             }
+            139 => {
+                // OpSMod: the result has the sign of the divisor, while `%`
+                // here gives that of the dividend.
+                let (mut a, at) = self.val_expr(w[2], env)?;
+                let (mut b, bt) = self.val_expr(w[3], env)?;
+                if self.m.is_int_or_ivec(at) != Some(true) {
+                    a = int_cast(&a, self.m.vec_len(at), true);
+                }
+                if self.m.is_int_or_ivec(bt) != Some(true) {
+                    b = int_cast(&b, self.m.vec_len(bt), true);
+                }
+                let rem = format!("({a} % {b})");
+                let res_e = match self.m.const_u32(w[3]).map(|d| d as i32) {
+                    Some(d) if d > 0 && d.count_ones() == 1 => format!("({a} & {})", d - 1),
+                    Some(d) if d > 0 => format!("({rem} + ({b} & ({rem} >> 31u)))"),
+                    _ => format!("({rem} + ({b} & ((({rem} ^ {b}) & ({rem} | (-{rem}))) >> 31u)))"),
+                };
+                if self.m.is_int_or_ivec(ty_id) == Some(false) {
+                    int_cast(&res_e, self.m.vec_len(ty_id), false)
+                } else {
+                    res_e
+                }
+            }
             129 | 131 | 133 | 136 | 142 => {
                 let (a, _) = self.val_expr(w[2], env)?;
                 let (b, _) = self.val_expr(w[3], env)?;
@@ -4063,11 +4246,6 @@ impl<'a> Emitter<'a> {
                 }
             }
         }
-        if self.m.stage == Stage::Vertex && inputs.is_empty() {
-            // Attributeless vertex shaders (e.g. `gl_VertexIndex` fullscreen draws)
-            // still need one unused declaration for the general shader frontend.
-            out.push_str("layout(location = 0) in vec2 _a_dummy;\n");
-        }
         out.push_str("void main() {\n");
         if self.m.stage == Stage::Vertex {
             out.push_str("    vec4 _pos = vec4(0.0, 0.0, 0.0, 1.0);\n");
@@ -4461,6 +4639,10 @@ pub fn link_spirv_general(
     // Map vertex inputs `(location, comps, is_int)` to hardware stream indices.
     let mut inputs = Vec::new();
     for (hw_idx, (name, loc_opt, _comps)) in program.general_attributes().iter().enumerate() {
+        if matches!(name.as_str(), VERTEX_ID | NO_ATTRIBUTE) {
+            inputs.push((VERTEX_INDEX, hw_idx as u8, 1, false));
+            continue;
+        }
         let loc = loc_opt
             .map(u32::from)
             .or_else(|| name.strip_prefix("_a").and_then(|s| s.parse().ok()))
@@ -4488,42 +4670,4 @@ pub fn link_spirv_general(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn logical_vector_guards_lower_per_component() {
-        let module = SpvModule {
-            stage: Stage::Fragment,
-            glsl450: None,
-            entry_id: 0,
-            depth_unchanged_entries: HashSet::new(),
-            types: HashMap::from([(1, Ty::Scalar(ScalarTy::Bool)), (2, Ty::Vec(1, 2))]),
-            globals: Vec::new(),
-            global_by_id: HashMap::new(),
-            decs: HashMap::new(),
-            funcs: HashMap::new(),
-            consts: HashMap::new(),
-        };
-        let env = HashMap::from([
-            (3, Val::Expr("left".into(), 2)),
-            (4, Val::Expr("right".into(), 2)),
-        ]);
-        let mut emitter = Emitter::new(&module).unwrap();
-        for (op, sym) in [(166, "||"), (167, "&&")] {
-            let ins = Insn {
-                op,
-                words: vec![2, 5, 3, 4],
-            };
-            let (_, _, expr) = emitter.emit_value_insn(&ins, &env).unwrap();
-            assert_eq!(
-                expr,
-                format!("bvec2(((left).x {sym} (right).x), ((left).y {sym} (right).y))")
-            );
-            let src = format!(
-                "#version 300 es\nprecision highp float; out vec4 c; void main(){{bvec2 left = bvec2(true,false); bvec2 right = bvec2(false,true); bvec2 result = {expr}; c=vec4(result.x ? 1.0 : 0.0);}}"
-            );
-            super::super::compile_general_shader(Stage::Fragment, &src).unwrap();
-        }
-    }
-}
+mod tests;

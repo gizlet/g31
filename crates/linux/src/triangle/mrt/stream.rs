@@ -409,7 +409,7 @@ impl<'a> Pass<'a> {
                 let t = d.triangle;
                 if t.size != size
                     || t.stride != primary.target.stride
-                    || t.points.iter().flatten().any(|v| !v.is_finite())
+                    || !d.program.is_general() && t.points.iter().flatten().any(|v| !v.is_finite())
                     || d.program.uniform_words() != d.uniforms.len()
                     || !super::super::raster::pair::matches_views(
                         d.program,

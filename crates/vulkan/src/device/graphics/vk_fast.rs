@@ -482,7 +482,7 @@ pub(super) unsafe fn try_compile(
             Some(scissor(&items(vs_state.p_scissors, 1)?[0])?)
         };
 
-        let mut stages = [None; 2];
+        let mut stages = [None, None];
         for st in items(info.p_stages, 2)? {
             if st.s_type != Ty::PIPELINE_SHADER_STAGE_CREATE_INFO || st.p_name.is_null() {
                 return Err(INVALID);
@@ -496,12 +496,18 @@ pub(super) unsafe fn try_compile(
             if module.device != device || stages[idx].is_some() {
                 return Err(INVALID);
             }
-            stages[idx] = Some((&module.words, st.p_name));
+            let values =
+                pipeline::specializations::collect(&module.words, st.p_specialization_info)?;
+            stages[idx] = Some((&module.words, st.p_name, values));
         }
-        let [Some((vw, vn)), Some((fw, fn_))] = stages else {
+        let [Some((vw, vn, vertex)), Some((fw, fn_, fragment))] = stages else {
             return Err(INVALID);
         };
-        let key = cache::VkFastKey::new(vw, CStr::from_ptr(vn), fw, CStr::from_ptr(fn_))?;
+        // The key holds the modules with the values of the application, so
+        // other values make another program.
+        let mut key = cache::VkFastKey::new(vw, CStr::from_ptr(vn), fw, CStr::from_ptr(fn_))?;
+        pipeline::specializations::apply(&mut key.vs_words, &vertex)?;
+        pipeline::specializations::apply(&mut key.fs_words, &fragment)?;
         let (program, _) = request.logical.vk_fast_cache.get_or_compile(key, |k| {
             let raw = (ops.compile_vk)(
                 k.vs_words.as_ptr(),

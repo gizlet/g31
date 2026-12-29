@@ -219,6 +219,22 @@ pub(super) fn quad_helpers(p: &Program) -> bool {
     (p.needs_sampled_image() && !p.buffer_sampler()) || p.uses_quad_helpers()
 }
 
+/// A draw as the encoder may see it. A general shader gets its first input
+/// from `bind_general_inputs` afterwards, and that can hold any bits.
+fn template(item: &BatchDraw<'_>, mut state: RasterState) -> (Triangle, RasterState) {
+    let mut triangle = item.triangle;
+    if item.program.is_general() {
+        let lanes = triangle.points.iter_mut().flatten();
+        let lanes = lanes.chain(state.position_z.iter_mut().flatten());
+        for lane in lanes.chain(state.position_w.iter_mut().flatten()) {
+            if !lane.is_finite() {
+                *lane = 0.0;
+            }
+        }
+    }
+    (triangle, state)
+}
+
 pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Result<()> {
     if !super::texel::valid_extent(program, state.texel_extent) {
         return Err(invalid("invalid buffer texture size"));
@@ -254,7 +270,12 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
             "programmable size requires a point with a size export",
         ));
     }
-    state.validate_vertex_inputs().map_err(io::Error::other)?;
+    if program.is_general() {
+        state.validate_vertex_lanes()
+    } else {
+        state.validate_vertex_inputs()
+    }
+    .map_err(io::Error::other)?;
     if program.polygon_input() {
         if state.position_z.is_some()
             || state.position_w.is_some()
@@ -272,11 +293,7 @@ pub(super) fn vertex_bindings(program: &Program, state: &RasterState) -> io::Res
             4 => state.position_z.is_some(),
             _ => false,
         };
-        if !pos_ok
-            || state.primitive != crate::Primitive::Triangles
-            || program.polygon_input()
-            || program.clip_distance_mask() != 0
-        {
+        if !pos_ok || program.polygon_input() || program.clip_distance_mask() != 0 {
             return Err(invalid("general vertex bindings and shader do not match"));
         }
         return Ok(());
@@ -408,7 +425,9 @@ impl<'a> Plan<'a> {
                 || t.stride != head.stride
                 || t.clear != head.clear
                 || draw.program.uniform_words() != draw.uniforms.len()
-                || (strict && t.points.iter().flatten().any(|v| !v.is_finite()))
+                || (strict
+                    && !draw.program.is_general()
+                    && t.points.iter().flatten().any(|v| !v.is_finite()))
             {
                 return Err(invalid(
                     "mismatched clear, target, uniform layout or invalid vertex",
@@ -799,7 +818,7 @@ impl<'a> Plan<'a> {
         }
         let mut fragment = [0; g31_bifrost::MAX_CLEAR_BYTES];
         for (i, item) in self.draws.iter().enumerate() {
-            let state = self.states[i];
+            let (triangle, state) = template(item, self.states[i]);
             let geometry = addresses
                 .geometry
                 .checked_add((i * GEOMETRY_BYTES) as u64)
@@ -1404,7 +1423,7 @@ impl<'a> Plan<'a> {
             let geom: &mut [u8; GEOMETRY_BYTES] = if i == 0 {
                 draws.push([0u8; GEOMETRY_BYTES]);
                 let slot = draws.last_mut().unwrap();
-                item.triangle
+                triangle
                     .encode_linked_geometry_into(
                         slot,
                         draw_addrs,
@@ -1462,7 +1481,7 @@ impl<'a> Plan<'a> {
             } else {
                 draws.push([0u8; GEOMETRY_BYTES]);
                 let slot = draws.last_mut().unwrap();
-                item.triangle
+                triangle
                     .encode_linked_geometry_into(
                         slot,
                         draw_addrs,
@@ -1567,8 +1586,8 @@ impl<'a> Plan<'a> {
                         rows[0][v] = [
                             item.triangle.points[v][0],
                             item.triangle.points[v][1],
-                            state.position_z.map_or(0.0, |z| z[v]),
-                            state.position_w.map_or(1.0, |w| w[v]),
+                            self.states[i].position_z.map_or(0.0, |z| z[v]),
+                            self.states[i].position_w.map_or(1.0, |w| w[v]),
                         ];
                     }
                     if attr_count > 1 {
@@ -2114,7 +2133,7 @@ impl<'a> Plan<'a> {
                 && self.draws[i + 1..(i + 64).min(range_end)]
                     .iter()
                     .any(|d| std::ptr::eq(d.program, item.program));
-            let state = self.states[i];
+            let (triangle, state) = template(item, self.states[i]);
             let base_off = i * GEOMETRY_BYTES;
             let geometry = addresses
                 .geometry
@@ -2998,7 +3017,7 @@ impl<'a> Plan<'a> {
                 geometry,
                 ..addresses
             };
-            item.triangle
+            triangle
                 .encode_linked_geometry_into_opt(
                     &mut rec,
                     draw_addrs,
@@ -3126,8 +3145,8 @@ impl<'a> Plan<'a> {
                         rows[0][v] = [
                             item.triangle.points[v][0],
                             item.triangle.points[v][1],
-                            state.position_z.map_or(0.0, |z| z[v]),
-                            state.position_w.map_or(1.0, |w| w[v]),
+                            self.states[i].position_z.map_or(0.0, |z| z[v]),
+                            self.states[i].position_w.map_or(1.0, |w| w[v]),
                         ];
                     }
                     if attr_count > 1 {
@@ -6085,6 +6104,53 @@ mod tests {
         assert!(vertex_bindings(&xyz_program, &plan.states[1]).is_err());
         plan.states[1].position_w = Some([f32::NAN; 3]);
         assert!(vertex_bindings(&program, &plan.states[1]).is_err());
+    }
+
+    #[test]
+    fn general_shaders_draw_points_and_lines_from_any_data() {
+        use g31_compiler::graphics::{Stage, compile_general_shader, link};
+        let fragment = "#version 300 es
+            precision highp float; out vec4 c; void main() { c = vec4(1.0); }";
+        let fragment = compile_general_shader(Stage::Fragment, fragment).unwrap();
+        for inputs in 1..=4 {
+            let mut source = String::from("#version 300 es\nin vec4 a0;");
+            let mut sum = String::from("a0");
+            for i in 1..inputs {
+                source += &format!("in vec4 a{i};");
+                sum += &format!(" + a{i}");
+            }
+            source += &format!("void main() {{ gl_Position = {sum}; gl_PointSize = 4.0; }}");
+            let vertex = compile_general_shader(Stage::Vertex, &source).unwrap();
+            let program = link(&vertex, &fragment).unwrap();
+            for primitive in [
+                crate::Primitive::Points,
+                crate::Primitive::Lines,
+                crate::Primitive::Triangles,
+            ] {
+                let mut state = RasterState {
+                    primitive,
+                    position_z: Some([0.0; 3]),
+                    position_w: Some([1.0; 3]),
+                    ..Default::default()
+                };
+                vertex_bindings(&program, &state).unwrap();
+                // The bits of a negative whole number.
+                state.position_w = Some([f32::from_bits(u32::MAX); 3]);
+                vertex_bindings(&program, &state).unwrap();
+                // The encoder gets a finite value in its place.
+                let mut item = BatchDraw {
+                    program: &program,
+                    triangle: INPUT,
+                    uniforms: &[],
+                };
+                item.triangle.points[1][0] = f32::NAN;
+                let (triangle, shown) = template(&item, state);
+                assert_eq!(triangle.points[1][0], 0.0);
+                assert_eq!(triangle.points[2], INPUT.points[2]);
+                assert_eq!(shown.position_w, Some([0.0; 3]));
+                assert_eq!(shown.position_z, state.position_z);
+            }
+        }
     }
 
     #[test]

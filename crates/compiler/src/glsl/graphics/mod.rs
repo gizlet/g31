@@ -28,7 +28,8 @@ pub use emit::{
 pub use general::{NO_ATTRIBUTE, VERTEX_ID, compile_general_shader};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{
-    SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, link_spirv_general,
+    SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,
+    link_spirv_general,
 };
 use targets::{Builtin, Outputs};
 
@@ -418,8 +419,6 @@ struct Reader<'a> {
     p: Parser<'a>,
     stage: Stage,
     language: Language,
-    /// The source comes from SPIR-V.
-    translated: bool,
     default_precision: bool,
     names: Vec<(&'a str, Value)>,
     uniforms: Vec<Decl<'a>>,
@@ -1777,7 +1776,6 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         p,
         stage,
         language,
-        translated: false,
         default_precision,
         names: reserve(MAX_NAMES).map_err(|_| error(1, "out of memory"))?,
         uniforms: reserve(56).map_err(|_| error(1, "out of memory"))?,

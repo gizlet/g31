@@ -1063,18 +1063,15 @@ pub fn bind_four_inputs(
 
 /// Bind `1..=4` arbitrary vec4 attributes per vertex for a general shader
 /// without touching `CLIP_BUFFERS` when `attrs.len() <= 3` (supporting 3
-/// smooth varying streams simultaneously).
+/// smooth varying streams simultaneously). The lanes may hold any bits, such
+/// as those of negative whole numbers.
 pub fn bind_general_inputs(
     b: &mut [u8; GEOMETRY_BYTES],
     gpu: u64,
     attrs: &[[[f32; 4]; 3]],
 ) -> Result<(), Error> {
     let count = attrs.len();
-    if !(1..=4).contains(&count)
-        || attrs
-            .iter()
-            .any(|rows| rows.iter().flatten().any(|v| !v.is_finite()))
-    {
+    if !(1..=4).contains(&count) {
         return Err(Error::InvalidTarget);
     }
     end(gpu, GEOMETRY_BYTES as u64, 64)?;

@@ -2704,7 +2704,8 @@ impl BatchPool {
         drop(displaced);
     }
 
-    fn purge(&self) -> bool {
+    /// Give back the storage of finished passes.
+    pub fn purge(&self) -> bool {
         let fast_purged = self.fast.as_deref().is_some_and(FastCache::purge);
         let heaps_purged = self.shared_heaps.as_deref().is_some_and(SharedHeaps::purge);
         let old = {
@@ -3137,6 +3138,13 @@ fn checkout_with<'a>(
             program_ids,
             code_hash,
         );
+        // The storage of earlier passes may be all that is in the way.
+        let mut allocate = |bytes, kind| match allocate(bytes, kind) {
+            Err(e) if crate::out_of_memory(&e) && !device.is_lost() && pool.purge() => {
+                allocate(bytes, kind)
+            }
+            other => other,
+        };
         let (geometry, geom_hit) = match pick.geometry {
             Some(bo) => (bo, true),
             None => (allocate(geom_alloc, MemoryKind::Data)?, false),
@@ -3195,9 +3203,6 @@ fn checkout_with<'a>(
         hit: false,
         code_hit: false,
     };
-    let pressure = |e: &io::Error| {
-        e.kind() == io::ErrorKind::OutOfMemory || e.raw_os_error() == Some(libc::ENOSPC)
-    };
     let mut retry = true;
     if !source.is_empty()
         && let Some(pool) = pool
@@ -3221,7 +3226,7 @@ fn checkout_with<'a>(
                     cache,
                 });
             }
-            Err(e) if pressure(&e) && !device.is_lost() => {
+            Err(e) if crate::out_of_memory(&e) && !device.is_lost() => {
                 // Release both this checkout and other cached VA before
                 // the sole cold retry. Nothing has been encoded or submitted.
                 pool.purge();
@@ -3242,7 +3247,10 @@ fn checkout_with<'a>(
         // A retained batch must not turn temporary memory pressure into a
         // permanent failure. This retry is strictly before either SUBMIT.
         Err(e)
-            if retry && pressure(&e) && pool.is_some_and(BatchPool::purge) && !device.is_lost() =>
+            if retry
+                && crate::out_of_memory(&e)
+                && pool.is_some_and(BatchPool::purge)
+                && !device.is_lost() =>
         {
             fresh()?
         }

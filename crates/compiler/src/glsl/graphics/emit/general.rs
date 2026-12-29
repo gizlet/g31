@@ -15,8 +15,8 @@ use crate::glsl::graphics::{
     general::{
         GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE,
         GENERAL_LOOKUP_END, GENERAL_LOOP_VAR_BASE, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
-        GENERAL_VARYING_BASE, GENERAL_VERTEX_ID, GeneralUniform, MAX_GENERAL_FS_VARYINGS,
-        MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS,
+        GENERAL_VARYING_BASE, GeneralUniform, MAX_GENERAL_FS_VARYINGS, MAX_GENERAL_LOOKUPS,
+        MAX_GENERAL_LOOPS,
     },
     lookups,
 };
@@ -2743,12 +2743,6 @@ impl<'a> GenEmitter<'a> {
                 self.free_temp(bias);
                 self.free_temp(scale);
                 self.free_temp(yi);
-                self.bind_node(node, dst);
-                Ok((dst, false))
-            }
-            Expr::Input(_, GENERAL_VERTEX_ID) if self.shader.stage == Stage::Vertex => {
-                let dst = self.alloc_reg(pinned, line)?;
-                self.emit(Op::Move { dst, src: 61 })?;
                 self.bind_node(node, dst);
                 Ok((dst, false))
             }

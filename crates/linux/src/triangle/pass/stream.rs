@@ -152,7 +152,7 @@ impl Pass {
                 let p = r.draw.program;
                 if t.size != self.size
                     || t.stride != self.stride
-                    || t.points.iter().flatten().any(|v| !v.is_finite())
+                    || !p.is_general() && t.points.iter().flatten().any(|v| !v.is_finite())
                     || r.draw.uniforms.len() != p.uniform_words()
                     || !super::super::texel::matches_image(p, r.texture.map(|image| image.info))
                 {
