@@ -468,6 +468,12 @@ writer must also account for outstanding readers. Unresolved ownership
 conflicts drain the required prefix. A bounded queue limits both active
 writers and chained jobs. Explicit finishes join outstanding passes.
 
+A pass can sample an image that it also writes: another level of a texture
+whose levels share a buffer after `glGenerateMipmap`, or the depth buffer that
+its draws are tested against. Such a pass waits for the earlier ones, and its
+own write lease covers the read. A draw that samples the texels it is about
+to replace has no defined result, but it does no harm to the context.
+
 This permits earlier submission without removing either job chain's
 kernel references. Shared texture buffers may still serialize work
 in the kernel. A shorter CPU wait alone does not prove GPU overlap.

@@ -77,6 +77,10 @@ cube-level3
 copybits-rg16f-rgba8
 
 # vkcheck
+owndepth-d16
+owndepth-d24s8
+owndepth-d16-shared
+owndepth-d24s8-shared
 vid-indirect
 vid-indirect-offset
 iid-indirect

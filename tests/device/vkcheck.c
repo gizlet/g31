@@ -263,11 +263,11 @@ static void move(struct image *t, VkImageLayout to) {
 }
 
 // A render pass with its framebuffer.
-struct pass { VkRenderPass rp; VkFramebuffer fb; struct image *c[2], *z; int colors, load; uint32_t w, h; };
+struct pass { VkRenderPass rp; VkFramebuffer fb; struct image *c[2], *z; VkImageLayout z_at; int colors, load; uint32_t w, h; };
 
-static struct pass make_pass(struct image *a, struct image *b, struct image *z, int load) {
+static struct pass make_pass_at(struct image *a, struct image *b, struct image *z, VkImageLayout l, int load) {
     struct image *any = a ? a : z;
-    struct pass p = {.c = {a, b}, .z = z, .colors = !!a + !!b, .load = load, .w = any->w, .h = any->h};
+    struct pass p = {.c = {a, b}, .z = z, .z_at = l, .colors = !!a + !!b, .load = load, .w = any->w, .h = any->h};
     VkAttachmentDescription d[3] = {0};
     VkAttachmentReference r[2], zr;
     VkImageView views[3];
@@ -280,7 +280,6 @@ static struct pass make_pass(struct image *a, struct image *b, struct image *z, 
         views[n] = p.c[n]->v;
     }
     if (z) {
-        VkImageLayout l = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
         VkAttachmentLoadOp op = load ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
         d[n] = (VkAttachmentDescription){.format = z->f->f, .samples = z->samples, .loadOp = op, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
             .stencilLoadOp = z->aspect & VK_IMAGE_ASPECT_STENCIL_BIT ? op : VK_ATTACHMENT_LOAD_OP_DONT_CARE,
@@ -297,6 +296,9 @@ static struct pass make_pass(struct image *a, struct image *b, struct image *z, 
     must(vkCreateFramebuffer(dev, &f, 0, &p.fb), "vkCreateFramebuffer");
     return p;
 }
+static struct pass make_pass(struct image *a, struct image *b, struct image *z, int load) {
+    return make_pass_at(a, b, z, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL, load);
+}
 static const color GRAY = {0.2f, 0.2f, 0.2f, 1};
 
 static void enter_with(struct pass *p, const color c, float depth, uint32_t stencil) {
@@ -308,7 +310,7 @@ static void enter_with(struct pass *p, const color c, float depth, uint32_t sten
         p->c[i]->at = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     }
     v[p->colors].depthStencil = (VkClearDepthStencilValue){depth, stencil};
-    if (p->z) p->z->at = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+    if (p->z) p->z->at = p->z_at;
     VkRenderPassBeginInfo b = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p->rp, .framebuffer = p->fb, .renderArea = {{0, 0}, {p->w, p->h}},
         .clearValueCount = p->colors + !!p->z, .pClearValues = v};
     vkCmdBeginRenderPass(cmd, &b, VK_SUBPASS_CONTENTS_INLINE);
@@ -1168,6 +1170,56 @@ static void sampled(int arg) {
     compare(t, "picture");
 }
 
+// Draws that read the depth buffer they are tested against, as soft particles do.
+static void own_depth(int arg) {
+    const struct format *f = &depth_formats[arg % DEPTHS];
+    if (!(can(f) & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) skip("%s is not sampled", f->name);
+    if (arg >= DEPTHS) share_memory(8 << 20);
+    struct image *z = depth_image(f, VK_IMAGE_USAGE_SAMPLED_BIT), *t = target(&formats[RGBA8]);
+    VkImageLayout l = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    struct pass first = make_pass(t, 0, z, 0), second = make_pass_at(t, 0, z, l, 1);
+    struct pipe draw = PIPE(RECT_VS, COLOR_FS), show = PIPE(PLACE_VS, TEXTURE_FS);
+    vertex_input(&draw);
+    draw.ds.depthTestEnable = draw.ds.depthWriteEnable = show.ds.depthTestEnable = 1;
+    draw.ds.depthCompareOp = show.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    VkDescriptorSetLayout sl = set_layout(1, type, VK_SHADER_STAGE_FRAGMENT_BIT);
+    VkDescriptorSet set = descriptors(sl, 1, type);
+    VkSamplerCreateInfo sc = {.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO, .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE};
+    VkImageViewCreateInfo vc = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = z->i, .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = f->f, .subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1}};
+    VkDescriptorImageInfo ii = {0, 0, l};
+    must(vkCreateSampler(dev, &sc, 0, &ii.sampler), "vkCreateSampler");
+    must(vkCreateImageView(dev, &vc, 0, &ii.imageView), "vkCreateImageView");
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = set, .descriptorCount = 1, .descriptorType = type, .pImageInfo = &ii};
+    vkUpdateDescriptorSets(dev, 1, &w, 0, 0);
+    struct buffer vb = buffer(sizeof corners, VERTICES, corners);
+    show.b[show.bindings++] = (VkVertexInputBindingDescription){0, 8, VK_VERTEX_INPUT_RATE_VERTEX};
+    show.a[show.attrs++] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    show.layout = layout(sl);
+    VkPipeline drawing = build(&draw, &first), showing = build(&show, &second);
+    static const color near = {0.2f, 0.8f, 0.4f, 1}, far = {0.8f, 0.2f, 0.6f, 1}, seen = {0.6f, 0, 0, 1}, back = {0.8f, 0, 0, 1};
+    for (int n = 0; n < 3; n++) {
+        begin();
+        enter_with(&first, GRAY, 0.8f, 0);
+        use(drawing);
+        rect(0, 0, 40, 40, near, 0.25f);
+        rect(20, 20, 64, 64, far, 0.6f);
+        leave();
+        move(z, l);
+        enter(&second); // at a depth of 0.5
+        use(showing);
+        bind(0, &vb, 0);
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, show.layout, 0, 1, &set, 0, 0);
+        vkCmdDraw(cmd, 6, 1, 0, 0);
+        leave();
+        run();
+        fill(t, 0, 0, W, H, back);
+        fill(t, 20, 20, 64, 64, seen);
+        fill(t, 0, 0, 40, 40, near);
+        compare(t, "picture");
+    }
+}
+
 // Submissions that the program does not wait for, a few at a time.
 enum { FRAMES = 24, RING = 3 };
 enum { SAME = 1, READ = 2, CHAIN = 4, WAIT = 8, TEXTURE = 16, SMALL = 32, ODD = 64, BLOCKS = 128, FRESH = 256, SHARED = 512 };
@@ -1612,6 +1664,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 2 * FORMATS; i++) add(target_alpha, i, "alpha-%s%s", formats[i % FORMATS].name, i < FORMATS ? "" : "-mrt");
     for (int i = 0; i < 2 * FORMATS; i++) add(drawn, i, "draw-%s%s", formats[i % FORMATS].name, i < FORMATS ? "" : "-mrt");
     for (int i = 0; i < 2 * DEPTHS; i++) add(depth, i, "depth-%s%s", depth_formats[i % DEPTHS].name, i < DEPTHS ? "" : "-rg16f");
+    for (int i = 0; i < 2 * DEPTHS; i++) add(own_depth, i, "owndepth-%s%s", depth_formats[i % DEPTHS].name, i < DEPTHS ? "" : "-shared");
     for (int i = 0; i < 2 * FARS; i++) add(out_of_range, i, "range-%s%s", fars[i % FARS], i < FARS ? "" : "-mrt");
     add(thin, 0, "thin-points");
     add(thin, 1, "thin-lines");

@@ -382,6 +382,14 @@ impl<'a> Plan<'a> {
         self.textures[index] = Some(src.info);
         Ok(())
     }
+    /// The write lease of a pass covers what it samples from its own images,
+    /// such as another level in the buffer of its target. An audit checks in
+    /// `graph` that the ranges are disjoint.
+    fn release_own_planes(&mut self, dst: &Buffer, depth: Option<&Buffer>) {
+        let mut planes = std::mem::take(&mut self.sampled_planes);
+        planes.retain(|plane| !self.written(dst, depth).any(|own| own.shares_image(plane)));
+        self.sampled_planes = planes;
+    }
     fn general_views(&self, i: usize) -> Option<&[super::raster::TextureInfo]> {
         self.multi_textures
             .get(i)
@@ -3975,13 +3983,7 @@ impl Device {
                 }
             }
         }
-        if plan.suballocated {
-            // A disjoint subresource of the target already belongs to
-            // the exclusive writer. graph() verifies every mip before
-            // the writer may cover those reads in either JM slot.
-            plan.sampled_planes
-                .retain(|source| !source.shares_image(dst));
-        }
+        plan.release_own_planes(dst, depth.map(|z| z.buffer));
         plan.link_blends()?;
         plan.prepare_tls(self.info())?;
         if external.is_some()
@@ -5387,6 +5389,16 @@ mod tests {
         assert!(source.begin_image_write(None).is_err());
         descriptor.begin_image_write(None).unwrap().complete();
         drop(reads);
+        // A pass has reserved the images that it writes already.
+        let target = Buffer::retirement_fixture_at(&device, 5);
+        plan.release_own_planes(&target, None);
+        assert_eq!(plan.sampled_planes.len(), 1);
+        for (color, depth) in [(&source, None), (&target, Some(&source))] {
+            let mut own = Plan::new(&draws).unwrap();
+            own.bind_texture(0, &tex).unwrap();
+            own.release_own_planes(color, depth);
+            assert!(own.sampled_planes.is_empty());
+        }
         source.begin_image_write(None).unwrap().complete();
         assert!(other.sampled_plane().unwrap().shares_image(&source));
     }

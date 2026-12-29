@@ -1813,8 +1813,14 @@ impl Device {
                                 textures.push(bo);
                             }
                         }
+                        // The write lease of the pass covers its own images.
                         if let Some(plane) = view.sampled_plane()
-                            && !sampled_planes.iter().any(|old| old.shares_image(plane))
+                            && !sampled_planes
+                                .iter()
+                                .copied()
+                                .chain([dst.buffer])
+                                .chain(depth.map(|z| z.buffer))
+                                .any(|old| old.shares_image(plane))
                         {
                             sampled_planes.push(plane);
                         }

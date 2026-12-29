@@ -694,9 +694,13 @@ impl FastPlan<'_> {
         {
             fs_buffers.push(view.buffer.clone());
             fs_buffers.extend(view.source.clone());
+            // The write lease of the pass covers what it samples from its own
+            // images, such as another level of its target.
             if let Some(plane) = view.sampled_plane()
                 && !sampled_planes[..sampled_len]
                     .iter()
+                    .chain([&dst])
+                    .chain(&depth)
                     .any(|old| old.shares_image(plane))
             {
                 sampled_planes[sampled_len] = plane;

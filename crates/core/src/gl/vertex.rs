@@ -4233,6 +4233,22 @@ fn try_submit_bound(
     } else {
         super::texture::Others::Report
     };
+    // A pass can sample an image that it also writes, such as another level
+    // of the same texture. The write lease that it takes covers that read.
+    let mut covered = handoff::SmallIds::new();
+    for &id in chained
+        .as_ref()
+        .map_or(&[][..], ChainedWrite::deferred_skip_ids)
+    {
+        covered.push(id);
+    }
+    for p in colors
+        .iter()
+        .flatten()
+        .chain((!elide_zs).then_some(plane).flatten())
+    {
+        covered.push(p.buffer.mapping().reservation);
+    }
     for packet in &i.pending {
         if let Some(generation) = packet.occlusion.as_ref()
             && let Err(code) = generation.report(device)
@@ -4244,9 +4260,6 @@ fn try_submit_bound(
             return Err(code);
         }
         let owned_writes = chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes);
-        let skip_ids = chained
-            .as_ref()
-            .map_or(&[][..], ChainedWrite::deferred_skip_ids);
         if packet.state.second_texture.is_none()
             && packet.state.extra_textures.is_empty()
             && let Some(s) = packet.state.texture.as_ref()
@@ -4269,7 +4282,7 @@ fn try_submit_bound(
                     packet.state.second_texture.as_deref(),
                     &packet.state.extra_textures,
                     owned_writes,
-                    skip_ids,
+                    &covered,
                     others,
                 )
             })

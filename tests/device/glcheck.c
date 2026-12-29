@@ -34,7 +34,7 @@
     X(glCompileShader, COMPILESHADER) X(glCompressedTexImage2D, COMPRESSEDTEXIMAGE2D) \
     X(glCompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(glCopyTexSubImage2D, COPYTEXSUBIMAGE2D) \
     X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glDeleteSync, DELETESYNC) \
-    X(glDepthFunc, DEPTHFUNC) X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
+    X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
     X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
     X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) \
     X(glFenceSync, FENCESYNC) X(glFinish, FINISH) X(glFlush, FLUSH) \
@@ -1257,6 +1257,30 @@ static void sampled_depth(int arg) { // a shader reads a depth texture after a p
     check(&t, "the color beside it");
 }
 
+static void own_image(int depth) { // a draw samples an image of its own framebuffer
+    static struct target t, z, other;
+    if (!make_with_depth(&t, TEXTURE_D24S8, &z) || !make(&other, RGBA8, 0)) return;
+    GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nout vec4 o;\n"
+                                "void main() { o = vec4(texelFetch(t, ivec2(gl_FragCoord.xy), 0).r, 0.4, 0.8, 1.0); }\n");
+    for (int n = 0; n < 4 && !failures; n++) {
+        const color mixed = {.2f, .4f, .8f, 1};
+        glEnable(GL_DEPTH_TEST);
+        clear(&t, A, 1);
+        rect(&t, 0, 0, W, H, -.6f, palette[n]); // at a depth of .2
+        rect(&other, 0, 0, W, H, 0, D);
+        glFlush(); // the next pass finds the depth in memory
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glBindTexture(GL_TEXTURE_2D, depth ? z.tex : t.tex);
+        glDepthMask(GL_FALSE);
+        draw_rect(p, 10, 10, 50, 50, -.8f);
+        glDepthMask(GL_TRUE);
+        no_error("the draw");
+        if (depth) put(&t, 10, 10, 50, 50, mixed);
+        else rect(&t, 10, 10, 50, 50, -.9f, mixed); // the draw itself has no defined result
+        check(&t, depth ? "after sampling the depth buffer" : "after sampling the target");
+    }
+}
+
 enum { CLEARED_ONLY, CLEAR_THEN_LATE, FIRST_USE, PART_CLEAR, KEPT_STENCIL, STENCIL_VALUE, KEEPS };
 static const char *const keeps[] = {"clearonly", "late", "first", "part", "stencil", "stencilvalue"};
 
@@ -1409,6 +1433,61 @@ static void window_depth(int arg) { // the window keeps depth and stencil while 
     }
     glDisable(GL_DEPTH_TEST);
     check_window(&t, "the window");
+}
+
+// Fill one level of a texture from another one, as in a chain of bloom passes.
+static void between_levels(int how) { // 1: the levels come from glGenerateMipmap, 2: from the small one to the large one, 4: drawn
+    static unsigned char got[H][W][4];
+    GLuint tex, fbo[2], p = 0;
+    if (how & 4)
+        p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform float scale;\n"
+                             "out vec4 o;\nvoid main() { o = texelFetch(t, ivec2(gl_FragCoord.xy * scale), 0); }\n");
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexStorage2D(GL_TEXTURE_2D, 4, GL_RGBA8, W, H);
+    glGenFramebuffers(2, fbo);
+    for (int i = 0; i < 2; i++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+        glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, i);
+        glClear(GL_COLOR_BUFFER_BIT);
+    }
+    if (how & 1) glGenerateMipmap(GL_TEXTURE_2D);
+    int from = how >> 1 & 1, size = W >> from, to = W >> !from;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_BASE_LEVEL, from);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAX_LEVEL, from);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    for (int n = 0; n < 4 && !failures; n++) {
+        const float *a = palette[n], *b = palette[(n + 1) % 4];
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo[from]);
+        glViewport(0, 0, size, size);
+        glClearColor(a[0], a[1], a[2], a[3]);
+        glClear(GL_COLOR_BUFFER_BIT);
+        flat(b, 0, 0, W / 2, H / 4, 0); // a half by a quarter of the level
+        glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fbo[!from]);
+        if (p) {
+            glViewport(0, 0, to, to);
+            glUseProgram(p);
+            glUniform1f(glGetUniformLocation(p, "scale"), (float)size / to);
+            draw_rect(p, 0, 0, W, H, 0);
+        } else {
+            glBlitFramebuffer(0, 0, size, size, 0, 0, to, to, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+        }
+        no_error("filling the other level");
+        for (int i = 0; i < 2; i++) { // the source has to stay as it was
+            int side = W >> i;
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo[i]);
+            glReadPixels(0, 0, side, side, GL_RGBA, GL_UNSIGNED_BYTE, got);
+            no_error("glReadPixels");
+            for (int y = 0; y < side; y++)
+                for (int x = 0; x < side; x++) {
+                    const float *want = x < side / 2 && y < side / 4 ? b : a;
+                    const unsigned char *g = (unsigned char *)got + 4 * (y * side + x);
+                    for (int k = 0; k < 4; k++)
+                        if (abs(g[k] - (int)lroundf(want[k] * 255)) > 1)
+                            return fail("level %d in round %d is %d %d %d %d at %d,%d", i, n, g[0], g[1], g[2], g[3], x, y);
+                }
+        }
+    }
 }
 
 static void crowd(int arg) { // more draws than fit in one job, against a depth buffer in software
@@ -2093,7 +2172,11 @@ int main(int argc, char **argv) {
         add(kept_depth, i, "depthkeep-%s-%s-%d", keeps[i / 4 / DEPTHS], depths[i / 4 % DEPTHS], i % 4);
     for (int i = 0; i < 2 * WINDOWS; i++) add(window_depth, i, "window-%s-%d", windows[i / 2], i % 2);
     for (int i = 0; i < 8; i++)
+        add(between_levels, i, "%slevels-%s%s", i & 4 ? "draw" : "blit", i & 2 ? "up" : "down", i & 1 ? "-mipmap" : "");
+    for (int i = 0; i < 8; i++)
         add(crowd, i, "crowd-%s%s%s", i & 1 ? "window" : "fbo", i & 2 ? "-busy" : "", i & 4 ? "-leaves" : "");
+    add(own_image, 0, "own-color");
+    add(own_image, 1, "own-depth");
     add(hidden_depth, 0, "hidden-depth");
     add(hidden_depth, 1, "hidden-stencil");
     add(layers, 1, "layers-one");
