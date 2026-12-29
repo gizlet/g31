@@ -263,10 +263,11 @@ static void move(struct image *t, VkImageLayout to) {
 }
 
 // A render pass with its framebuffer.
-struct pass { VkRenderPass rp; VkFramebuffer fb; struct image *c[2], *z; int colors, load; };
+struct pass { VkRenderPass rp; VkFramebuffer fb; struct image *c[2], *z; int colors, load; uint32_t w, h; };
 
 static struct pass make_pass(struct image *a, struct image *b, struct image *z, int load) {
-    struct pass p = {.c = {a, b}, .z = z, .colors = !!a + !!b, .load = load};
+    struct image *any = a ? a : z;
+    struct pass p = {.c = {a, b}, .z = z, .colors = !!a + !!b, .load = load, .w = any->w, .h = any->h};
     VkAttachmentDescription d[3] = {0};
     VkAttachmentReference r[2], zr;
     VkImageView views[3];
@@ -292,7 +293,7 @@ static struct pass make_pass(struct image *a, struct image *b, struct image *z, 
     VkRenderPassCreateInfo i = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = n, .pAttachments = d, .subpassCount = 1, .pSubpasses = &s};
     must(vkCreateRenderPass(dev, &i, 0, &p.rp), "vkCreateRenderPass");
     VkFramebufferCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = p.rp, .attachmentCount = n, .pAttachments = views,
-        .width = W, .height = H, .layers = 1};
+        .width = p.w, .height = p.h, .layers = 1};
     must(vkCreateFramebuffer(dev, &f, 0, &p.fb), "vkCreateFramebuffer");
     return p;
 }
@@ -308,7 +309,7 @@ static void enter_with(struct pass *p, const color c, float depth, uint32_t sten
     }
     v[p->colors].depthStencil = (VkClearDepthStencilValue){depth, stencil};
     if (p->z) p->z->at = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-    VkRenderPassBeginInfo b = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p->rp, .framebuffer = p->fb, .renderArea = {{0, 0}, {W, H}},
+    VkRenderPassBeginInfo b = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = p->rp, .framebuffer = p->fb, .renderArea = {{0, 0}, {p->w, p->h}},
         .clearValueCount = p->colors + !!p->z, .pClearValues = v};
     vkCmdBeginRenderPass(cmd, &b, VK_SUBPASS_CONTENTS_INLINE);
 }
@@ -360,9 +361,9 @@ static VkPipeline build(struct pipe *p, struct pass *pass) {
     VkPipelineVertexInputStateCreateInfo vi = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, .vertexBindingDescriptionCount = p->bindings,
         .pVertexBindingDescriptions = p->b, .vertexAttributeDescriptionCount = p->attrs, .pVertexAttributeDescriptions = p->a};
     VkPipelineInputAssemblyStateCreateInfo ia = {.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, .topology = p->topology};
-    VkViewport view = {0, 0, W, H, 0, 1};
+    VkViewport view = {0, 0, pass->w, pass->h, 0, 1};
     if (p->view.width) view = p->view;
-    VkRect2D all = {{0, 0}, {W, H}};
+    VkRect2D all = {{0, 0}, {pass->w, pass->h}};
     VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &view, .scissorCount = 1, .pScissors = &all};
     VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pass->colors ? pass->c[0]->samples : 1};
@@ -392,12 +393,12 @@ static void tint(struct image *t, int n, int swapped) {
     cell(t, n, swapped ? s : c);
 }
 static struct buffer fetch(struct image *t) {
-    struct buffer b = buffer(W * H * t->f->bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    struct buffer b = buffer(t->w * t->h * t->f->bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
     memset(b.map, 0xa5, b.size);
     begin();
     VkImageLayout back = t->at;
     move(t, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-    VkBufferImageCopy c = {.imageSubresource = {t->aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .imageExtent = {W, H, 1}};
+    VkBufferImageCopy c = {.imageSubresource = {t->aspect & ~VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .imageExtent = {t->w, t->h, 1}};
     vkCmdCopyImageToBuffer(cmd, t->i, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, b.b, 1, &c);
     move(t, back);
     sync_all();
@@ -1438,6 +1439,55 @@ static void many(int arg) {
     compare(t, "picture");
 }
 
+// Squares over a whole target as large as a screen, each one step brighter.
+// The GPU lists them in many bins, which takes several megabytes.
+static const char *const layouts[] = {"one", "many", "instances", "frames"};
+enum { LAYOUTS = 4 };
+static void layers(int arg) {
+    enum { N = 150, FRAMES = 6 };
+    int frames = arg == 3 ? FRAMES : 1;
+    struct image *t[FRAMES];
+    struct pass pass[FRAMES];
+    for (int i = 0; i < frames; i++) {
+        t[i] = image_in(0, &formats[RGBA8], 1024, 768, VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT, 1);
+        pass[i] = make_pass(t[i], 0, 0, 0);
+    }
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&p);
+    p.blend = (VkPipelineColorBlendAttachmentState){1, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD, 15};
+    VkPipeline add = build(&p, &pass[0]);
+    static const color black = {0, 0, 0, 0}, step = {1 / 255.f, 1 / 255.f, 1 / 255.f, 1 / 255.f};
+    struct buffer vb = buffer(N * 6 * sizeof(struct vertex), VERTICES, 0);
+    for (int i = 0; i < N; i++) quad_at((struct vertex *)vb.map + i * 6, 0, 0, W, H, 0.5f, step);
+    VkFence done[FRAMES];
+    for (int i = 0; i < frames; i++) {
+        cmd = command_buffer();
+        done[i] = new_fence();
+        begin();
+        enter_with(&pass[i], black, 1, 0);
+        use(add);
+        bind(0, &vb, 0);
+        if (arg == 1)
+            for (int k = 0; k < N; k++) vkCmdDraw(cmd, 6, 1, k * 6, 0);
+        else if (arg == 2) vkCmdDraw(cmd, 6, N, 0, 0);
+        else vkCmdDraw(cmd, N * 6, 1, 0, 0);
+        leave();
+        end();
+        VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        must(vkQueueSubmit(queue, 1, &s, done[i]), "vkQueueSubmit");
+    }
+    for (int i = 0; i < frames; i++) await(done[i]);
+    cmd = cmds[0];
+    for (int i = 0; i < frames; i++) {
+        struct buffer b = fetch(t[i]);
+        const uint8_t *got = b.map;
+        int wrong = 0, first = 0;
+        for (int k = 0; k < 1024 * 768 * 4; k++)
+            if (got[k] != N && !wrong++) first = k;
+        if (wrong) fail("picture %d, %d values wrong, first at %d,%d: %d instead of %d", i, wrong, first / 4 % 1024, first / 4096, got[first], N);
+    }
+}
+
 // Many frames that depend on each other, a few passes each.
 static void frames(int arg) {
     (void)arg;
@@ -1577,6 +1627,7 @@ int main(int argc, char **argv) {
     int n;
     for (int i = (limit(0, &n), 0); i < n; i++) add(limits, i, "limit-%s%s", limit(i, &n).name, limit(i, &n).most ? "-most" : "");
     add(frames, 0, "frames");
+    for (int i = 0; i < LAYOUTS; i++) add(layers, i, "layers-%s", layouts[i]);
     for (int i = 0; i < 2 * OVERLAPS; i++) add(overlap, i, "overlap-%s%s", overlaps[i % OVERLAPS].name, i < OVERLAPS ? "" : "-shared");
     add(fences, 0, "fences");
     add(many, 0, "many");

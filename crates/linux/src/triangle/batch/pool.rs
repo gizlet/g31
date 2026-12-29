@@ -436,7 +436,8 @@ impl FastCache {
         let page = d.info().page_size;
         let geom_max = geom_needed.saturating_mul(4).max(65536);
         let frag_max = frag_needed.saturating_mul(4).max(65536);
-        let heap_max = heap_needed.saturating_mul(2);
+        // Any larger heap will do. It is warm, and the smallest one goes first.
+        let heap_max = u32::MAX;
         let geom_target = geom_exact.max(page).next_multiple_of(page);
         let frag_target = frag_needed.max(page).next_multiple_of(page);
         let heap_target = heap_needed.max(page).next_multiple_of(page);
@@ -636,7 +637,7 @@ impl FastCache {
         d: &Device,
         needed: u32,
     ) -> Option<Buffer> {
-        let max_bytes = needed.saturating_mul(2);
+        let max_bytes = u32::MAX;
         let page = d.info().page_size;
         let exact = needed.max(page).next_multiple_of(page);
         let mut item = if let Some(sh) = shared_heaps {
@@ -1339,7 +1340,7 @@ impl Device {
             .map_err(|_| invalid("mesh upload overflow"))?;
         let frag_bytes = CLEAR_BYTES + 64 * usize::from(depth.is_some());
         let heap_bytes = if k == 1 {
-            packed::heap_bytes(std::iter::once((true, mesh.triangles())))?
+            packed::heap_bytes(dst.size, std::iter::once((true, mesh.triangles())))?
         } else if k <= 8 {
             (32u32 << 20).min(triangle::MAX_HEAP_BYTES)
         } else {
@@ -1863,10 +1864,9 @@ impl Device {
         let geom_u32 =
             u32::try_from(arena_cursor).map_err(|_| invalid("packed clear geometry overflow"))?;
         let frag_bytes = CLEAR_BYTES + 64 * usize::from(depth.is_some());
-        let heap_bytes = if total_tris > 128 {
-            (2 * HEAP_BYTES).min(triangle::MAX_HEAP_BYTES)
-        } else {
-            HEAP_BYTES
+        let Ok(heap_bytes) = packed::heap_bytes(dst.size, std::iter::once((true, total_tris)))
+        else {
+            return Ok(None);
         };
 
         let fast = self.1.pool.as_ref().and_then(|p| p.fast.as_ref());

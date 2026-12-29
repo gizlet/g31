@@ -1253,13 +1253,9 @@ fn primitive_budget_counts_point_line_and_triangle_vertices_by_width() {
             assert_eq!(b.primitive_count().unwrap(), n);
             assert_eq!(b.heap_load(false), (false, n));
             let load = [(true, 1025 - n), b.heap_load(false)];
-            assert_eq!(heap_bytes(load.into_iter()).unwrap(), 2 * HEAP_BYTES);
-            assert!(
-                heap_bytes(
-                    [(true, MAX_MESH_PASS_TRIANGLES + 1 - n), b.heap_load(false)].into_iter()
-                )
-                .is_err()
-            );
+            let heap = |load: [_; 2]| heap_bytes([64, 64], load.into_iter());
+            assert_eq!(heap(load).unwrap(), 2 * HEAP_BYTES);
+            assert!(heap([(true, MAX_MESH_PASS_TRIANGLES + 1 - n), b.heap_load(false)]).is_err());
         }
         assert_eq!(
             block(1025 * usize::from(width), width).heap_load(false),

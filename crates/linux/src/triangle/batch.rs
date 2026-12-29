@@ -679,27 +679,30 @@ impl<'a> Plan<'a> {
     }
 
     fn heap_bytes(&self) -> io::Result<u32> {
+        let size = self
+            .draws
+            .first()
+            .ok_or_else(|| invalid("pass without a draw"))?
+            .triangle
+            .size;
         if self.forward.bands.is_some() {
-            let first = self
-                .draws
-                .first()
-                .ok_or_else(|| invalid("empty row pass"))?;
-            return band_heap_bytes(first.triangle.size, self.draws.len())
+            return band_heap_bytes(size, self.draws.len())
                 .ok_or_else(|| invalid("row pass exceeds the tiler heap limit"));
         }
         let Some(lists) = self.packed else {
-            return Ok(HEAP_BYTES);
+            return packed::heap_bytes(size, self.draws.iter().map(|_| (false, 1)));
         };
         if lists.blocks.len() != self.draws.len() {
             return Err(invalid("packed heap count mismatch"));
         }
-        packed::heap_bytes(self.draws.iter().zip(&lists.blocks).map(|(draw, block)| {
+        let loads = self.draws.iter().zip(&lists.blocks).map(|(draw, block)| {
             block.heap_load(
                 draw.program.four_attributes().is_some()
                     || draw.program.is_general()
                     || block.general_mesh.is_some(),
             )
-        }))
+        });
+        packed::heap_bytes(size, loads)
     }
 
     fn code_program_ids(&self) -> Option<&[u64]> {

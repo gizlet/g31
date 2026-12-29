@@ -635,6 +635,59 @@ fn sibling_pools_share_warm_heaps() {
 }
 
 #[test]
+fn a_pass_takes_the_smallest_idle_heap_with_enough_room() {
+    use crate::triangle::{INPUT, gradient};
+    let d = fixture().with_batch_pool(&BatchPool::new().with_fast_cache());
+    let program = gradient().unwrap();
+    let mut triangle = INPUT;
+    triangle.size = [1024, 768];
+    triangle.stride = 4096;
+    let draw = BatchDraw {
+        program: &program,
+        uniforms: &[1.; 6],
+        triangle,
+    };
+    let mut id = 500;
+    // The size in steps of 2 MiB of the heap for `n` triangles, and whether
+    // it is a new one.
+    let mut take = |n: usize| {
+        let draws = vec![draw; n];
+        let plan = Plan::new(&draws).unwrap();
+        let mut new = false;
+        let job = acquire(&d, &plan, NORMAL.geometry, false, &[], |bytes, kind| {
+            id += 1;
+            new |= kind == MemoryKind::TilerHeap;
+            Ok(Buffer::batch_fixture(&d, id, kind, bytes))
+        })
+        .unwrap();
+        let steps = job.heap.size() / u64::from(HEAP_BYTES);
+        (job, steps, new)
+    };
+    let jobs = [1000, 4, 200, 400].map(&mut take);
+    assert_eq!(
+        jobs.each_ref().map(|j| (j.1, j.2)),
+        [(8, true), (1, true), (2, true), (4, true)]
+    );
+    let give = |job: Scratch<'_>| {
+        let (fence, done) = batch_retirement(&d, &pins(&job), vec![]);
+        store(job, &fence);
+        done(Status::Success);
+    };
+    for (job, ..) in jobs {
+        give(job);
+    }
+    let jobs = [4, 4, 400, 4].map(&mut take);
+    assert_eq!(
+        jobs.each_ref().map(|j| (j.1, j.2)),
+        [(1, false), (2, false), (4, false), (8, false)]
+    );
+    // The other heaps are all in use.
+    let (job, steps, new) = take(200);
+    assert_eq!((steps, new), (2, true));
+    drop((job, jobs));
+}
+
+#[test]
 fn shared_heaps_waits_for_oldest_fence_after_swap_remove() {
     let d = fixture();
     let shared = Mutex::new(SharedHeaps::default());

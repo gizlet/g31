@@ -164,10 +164,20 @@ decline can return to the ordinary path. Both representations use the same
 command validation and buffer lifetime rules.
 
 The [heap budget](../crates/linux/src/triangle/batch/packed/heap.rs)
-reserves 2 MiB of GPU address space per 1,024 primitives, rounded up,
-with a 64 MiB maximum. Both submission and graph validation compute the
-expected length from the lists. Physical residency, binning pressure
-and rendering speed require board measurements.
+reserves GPU address space for the tiler's lists, the larger of two amounts:
+
+- 2 MiB per 1,024 primitives, rounded up, with a 64 MiB maximum.
+- What the lists take if every primitive covers the whole target: for each
+  32×32 pixels 192 bytes, and 16 more per primitive. This is rounded up to
+  2, 4, 8 or 16 MiB.
+
+A list that outgrows its heap ends the job with an out-of-memory fault and
+leaves the picture incomplete. With 2 MiB, a G31 drew 69 of 150 squares over
+a 1024×768 target. The `layers-*` [checks on a board](../tests/device/README.md)
+cover this. The kernel backs a heap in steps of 2 MiB when the GPU first
+writes to them, so unused room costs no memory. In a release build a pass may
+get any retired heap with enough room, the smallest first. Both submission and
+graph validation compute the length from the lists and the size of the target.
 
 Run `cargo test --locked --offline --release -p g31-linux --lib
 mesh_command_profile -- --ignored --nocapture` to compare host command

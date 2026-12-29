@@ -1381,6 +1381,44 @@ static void crowd(int arg) { // more draws than fit in one job, against a depth 
     else check(&t, "after many draws");
 }
 
+// Squares over a whole target as large as a screen, each one step brighter.
+// The GPU lists them in many bins, which takes several megabytes.
+static void layers(int draws) { // 0: one draw with an instance for each square
+    enum { WIDTH = 1024, HEIGHT = 768, N = 150 };
+    static const float corners[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+    static float v[N][6][2];
+    static unsigned char got[HEIGHT][WIDTH][4];
+    GLuint t, b, vao, p = program(RECT_VS, PLAIN_FS);
+    glGenTextures(1, &t);
+    glBindTexture(GL_TEXTURE_2D, t);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, WIDTH, HEIGHT);
+    framebuffer(t, 0);
+    glViewport(0, 0, WIDTH, HEIGHT);
+    for (int i = 0; i < N; i++) memcpy(v[i], corners, sizeof corners);
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    glEnableVertexAttribArray(0);
+    glUseProgram(p);
+    glUniform4f(glGetUniformLocation(p, "rect"), -1, -1, 1, 1);
+    glUniform4f(glGetUniformLocation(p, "color"), 1 / 255.f, 1 / 255.f, 1 / 255.f, 1 / 255.f);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT);
+    glEnable(GL_BLEND);
+    glBlendFunc(GL_ONE, GL_ONE);
+    for (int i = 0; i < draws; i++) glDrawArrays(GL_TRIANGLES, i * (6 * N / draws), 6 * N / draws);
+    if (!draws) glDrawArraysInstanced(GL_TRIANGLES, 0, 6, N);
+    glDisable(GL_BLEND);
+    glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    int wrong = 0, first = 0;
+    for (int i = 0; i < WIDTH * HEIGHT * 4; i++)
+        if (got[0][0][i] != N && !wrong++) first = i;
+    if (wrong) fail("%d values wrong, first at %d,%d: %d instead of %d", wrong, first / 4 % WIDTH, first / 4 / WIDTH, got[0][0][first], N);
+}
+
 // ----------------------------------------------------------------- shaders
 
 static void vertex_id(int how) { // a shader without attributes covers one quarter per draw
@@ -1928,6 +1966,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 2 * WINDOWS; i++) add(window_depth, i, "window-%s-%d", windows[i / 2], i % 2);
     for (int i = 0; i < 8; i++)
         add(crowd, i, "crowd-%s%s%s", i & 1 ? "window" : "fbo", i & 2 ? "-busy" : "", i & 4 ? "-leaves" : "");
+    add(layers, 1, "layers-one");
+    add(layers, 3, "layers-three");
+    add(layers, 150, "layers-many");
+    add(layers, 0, "layers-instances");
     add(vertex_id, 0, "shader-vertexid");
     add(vertex_id, 1, "shader-vertexid-first");
     add(vertex_id, 2, "shader-vertexid-elements");

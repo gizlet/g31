@@ -1117,15 +1117,7 @@ impl<'a> FastPlan<'a> {
             return Ok(None);
         }
 
-        // Exact same heap sizing rule as Plan::heap_bytes() for packed lists.
-        let mut heap_bytes = HEAP_BYTES;
-        if total_tris > input::MAX_BATCH_DRAWS {
-            let pages = total_tris.div_ceil(input::MAX_BATCH_DRAWS);
-            heap_bytes = (pages as u32)
-                .checked_mul(HEAP_BYTES)
-                .filter(|&b| b <= triangle::MAX_HEAP_BYTES)
-                .ok_or_else(|| invalid("tiler heap overflow"))?;
-        }
+        let heap_bytes = packed::heap_bytes(size, std::iter::once((true, total_tris)))?;
         let frag_bytes = if depth.is_some() && opts.store_zs {
             576
         } else {
