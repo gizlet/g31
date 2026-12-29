@@ -743,6 +743,12 @@ pub fn unbind() {
         copy::rebound();
     });
 }
+/// What a thread owes the context that it leaves: its commands reach the GPU.
+/// Passes in flight hold all they need, so nobody waits for them here. Flutter
+/// releases its context after every frame.
+pub fn leave_current() -> Result<()> {
+    async_flush_current()
+}
 pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
     if copy::locked() {
         return Err(BAD_ACCESS);
@@ -754,13 +760,13 @@ pub fn make_current(handle: P, draw: P, read: P, ctx: P) -> Result<()> {
         if !draw.is_null() || !read.is_null() {
             return Err(BAD_MATCH);
         }
-        let result = flush_current();
+        let result = leave_current();
         if result.is_ok() || result == Err(CONTEXT_LOST) {
             unbind();
         }
         return result;
     }
-    flush_current()?;
+    leave_current()?;
     display(handle, |d| {
         d.ready()?;
         let c = d.contexts.get(&(ctx as usize)).ok_or(BAD_CONTEXT)?;

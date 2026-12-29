@@ -493,6 +493,15 @@ A pre-submit decline leaves the recorded draws on the original path.
 Observed draws, restart indices, pending server waits, inline clears,
 forced tile rows and audited lists retain their existing handling.
 
+### Leaving a context
+
+`eglMakeCurrent` and `eglReleaseThread` [flush](../crates/egl/src/state.rs)
+the context that the thread leaves, and do not wait for the GPU. Passes in
+flight stay with their context and hold the images that they use. The thread
+can go on with another context, or destroy this one with its surface. Flutter
+releases its context after every frame, so a wait here would keep the CPU and
+the GPU from working at the same time. Leaving a pbuffer still waits.
+
 ### When a pass or a job fails
 
 A worker submits a pass after the GL call has returned, so it cannot hand

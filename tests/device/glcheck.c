@@ -19,7 +19,8 @@
 
 #define EGL_CALLS(X) \
     X(eglBindAPI, BINDAPI) X(eglChooseConfig, CHOOSECONFIG) X(eglCreateContext, CREATECONTEXT) \
-    X(eglCreatePbufferSurface, CREATEPBUFFERSURFACE) X(eglGetCurrentContext, GETCURRENTCONTEXT) \
+    X(eglCreatePbufferSurface, CREATEPBUFFERSURFACE) X(eglDestroyContext, DESTROYCONTEXT) \
+    X(eglGetCurrentContext, GETCURRENTCONTEXT) \
     X(eglGetCurrentDisplay, GETCURRENTDISPLAY) X(eglGetError, GETERROR) X(eglInitialize, INITIALIZE) \
     X(eglMakeCurrent, MAKECURRENT)
 #define GL_CALLS(X) \
@@ -32,10 +33,11 @@
     X(glClearDepthf, CLEARDEPTHF) X(glClearStencil, CLEARSTENCIL) X(glColorMask, COLORMASK) \
     X(glCompileShader, COMPILESHADER) X(glCompressedTexImage2D, COMPRESSEDTEXIMAGE2D) \
     X(glCompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(glCopyTexSubImage2D, COPYTEXSUBIMAGE2D) \
-    X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glDepthFunc, DEPTHFUNC) \
-    X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
+    X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glDeleteSync, DELETESYNC) \
+    X(glDepthFunc, DEPTHFUNC) X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
     X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
-    X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) X(glFinish, FINISH) X(glFlush, FLUSH) \
+    X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) \
+    X(glFenceSync, FENCESYNC) X(glFinish, FINISH) X(glFlush, FLUSH) \
     X(glFramebufferRenderbuffer, FRAMEBUFFERRENDERBUFFER) X(glFramebufferTexture2D, FRAMEBUFFERTEXTURE2D) \
     X(glGenBuffers, GENBUFFERS) X(glGenFramebuffers, GENFRAMEBUFFERS) X(glGenRenderbuffers, GENRENDERBUFFERS) \
     X(glGenTextures, GENTEXTURES) X(glGenVertexArrays, GENVERTEXARRAYS) X(glGenerateMipmap, GENERATEMIPMAP) \
@@ -49,7 +51,7 @@
     X(glUniform1f, UNIFORM1F) X(glUniform1i, UNIFORM1I) X(glUniform2f, UNIFORM2F) X(glUniform4f, UNIFORM4F) \
     X(glUniform4fv, UNIFORM4FV) X(glUniformMatrix4fv, UNIFORMMATRIX4FV) X(glUseProgram, USEPROGRAM) \
     X(glVertexAttribDivisor, VERTEXATTRIBDIVISOR) X(glVertexAttribPointer, VERTEXATTRIBPOINTER) \
-    X(glViewport, VIEWPORT)
+    X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
 EGL_CALLS(DECLARE_EGL)
@@ -1826,6 +1828,57 @@ static void stopped(int seconds) { // the process stands still while it waits fo
     check(&t, "after two stops");
 }
 
+// Two contexts take turns on one thread. The first one samples what the GPU
+// is still drawing for the second one when that leaves.
+static void turns(int how) { // 0: one after the other, 1: with no context in between, 2: the second one is destroyed
+    static const EGLint want[] = {EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE};
+    static const float corners[] = {-1, -1, 3, -1, -1, 3};
+    static struct target from, t;
+    EGLDisplay d = eglGetCurrentDisplay();
+    EGLContext first = eglGetCurrentContext(), second = EGL_NO_CONTEXT;
+    if (!make(&from, RGBA8, 0) || !make(&t, RGBA8, 0)) return;
+    GLuint show = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nout vec4 o;\n"
+                                   "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), 0); }\n");
+    GLuint busy = program("#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_Position = vec4(p, 0.0, 1.0); }\n",
+                          "#version 300 es\nprecision highp float;\nuniform vec4 color;\nout vec4 o;\n"
+                          "void main() { float s = color.r; for (int i = 0; i < 64; i++) s = fract(s * 1.7 + 0.1);\n"
+                          "  o = color + vec4(s > 2.0 ? 1.0 : 0.0); }\n");
+    glFinish();
+    for (int n = 0; n < 40 && !failures; n++) {
+        const color c = {n / 40.f, 1 - n / 40.f, (n & 7) / 7.f, 1};
+        if (!second) {
+            second = eglCreateContext(d, EGL_NO_CONFIG_KHR, first, want);
+            if (!second) fail("no shared context, EGL error 0x%x", eglGetError());
+            if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, second)) fail("eglMakeCurrent gives 0x%x", eglGetError());
+            GLuint vao, b;
+            framebuffer(from.tex, 0);
+            glGenVertexArrays(1, &vao);
+            glBindVertexArray(vao);
+            glGenBuffers(1, &b);
+            glBindBuffer(GL_ARRAY_BUFFER, b);
+            glBufferData(GL_ARRAY_BUFFER, sizeof corners, corners, GL_STATIC_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+            glEnableVertexAttribArray(0);
+            glViewport(0, 0, W, H);
+            glUseProgram(busy);
+        } else if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, second)) fail("eglMakeCurrent gives 0x%x", eglGetError());
+        glUniform4fv(glGetUniformLocation(busy, "color"), 1, c);
+        for (int i = 0; i < 30; i++) glDrawArrays(GL_TRIANGLES, 0, 3);
+        GLsync drawn = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+        no_error("the second context");
+        if (how == 1 && !eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT)) fail("releasing the context gives 0x%x", eglGetError());
+        if (!eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, first)) fail("eglMakeCurrent gives 0x%x", eglGetError());
+        if (how == 2) eglDestroyContext(d, second), second = EGL_NO_CONTEXT;
+        glWaitSync(drawn, 0, GL_TIMEOUT_IGNORED);
+        clear(&t, D, -1);
+        glBindTexture(GL_TEXTURE_2D, from.tex);
+        draw_rect(show, 0, 0, W, H, 0);
+        put(&t, 0, 0, W, H, c);
+        check(&t, "what the other context drew");
+        glDeleteSync(drawn);
+    }
+}
+
 struct sharing {
     EGLDisplay d;
     EGLContext c;
@@ -1993,6 +2046,9 @@ int main(int argc, char **argv) {
     add(no_descriptors, 1, "hard-descriptors-finish");
     add(interrupted, 150, "hard-signals");
     add(stopped, 6, "hard-stopped");
+    add(turns, 0, "turns-direct");
+    add(turns, 1, "turns-release");
+    add(turns, 2, "turns-destroy");
     add(shared_texture, 0, "hard-shared");
     add(shared_texture, 1, "hard-shared-finish");
     return run_checks(argc, argv, start, end);

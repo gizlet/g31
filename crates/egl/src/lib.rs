@@ -48,7 +48,7 @@ extern "C" fn release_thread() -> u32 {
     if state::copy::locked() {
         return fail(BAD_ACCESS, 0);
     }
-    let pending = state::flush_current();
+    let pending = state::leave_current();
     state::unbind();
     if let Err(e) = pending {
         return fail(e, 0);
