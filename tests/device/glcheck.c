@@ -1943,8 +1943,9 @@ static void indirect(int how) {
     enum { FIRST = 6, BASE = 4 };
     static struct target t;
     static const float corners[] = {0, 0, 1, 0, 0, 1, 1, 1};
-    static const char fill[] = // only sums and products of its number, which the driver of a small GPU may accept
-        "#version 310 es\nprecision highp int;\nlayout(local_size_x = 5) in;\nuniform uint c, m, n, d;\n"
+    static const char fill[] = // one of the few forms that this driver accepts
+        "#version 310 es\nprecision highp int;\nlayout(local_size_x = 5) in;\nlayout(location = 0) uniform uint c;\n"
+        "layout(location = 1) uniform uint m;\nlayout(location = 2) uniform uint n;\nlayout(location = 3) uniform uint d;\n"
         "layout(std430, binding = 0) writeonly buffer Output { uint value[]; } dst;\n"
         "void main() { uint i = gl_GlobalInvocationID.x;\n"
         "  dst.value[i] = (4u - i) * (c + i * (m + (i - 1u) * (n - (i - 2u) * d))); }\n";
@@ -1968,7 +1969,9 @@ static void indirect(int how) {
         glAttachShader(writer = glCreateProgram(), s);
         glLinkProgram(writer);
         glGetProgramiv(writer, GL_LINK_STATUS, &ok);
-        if (!ok) fail("the compute shader does not link");
+        char log[200] = "";
+        glGetShaderInfoLog(s, sizeof log, 0, log);
+        if (!ok) fail("the compute shader does not link: %s", log);
     }
     if (!make(&t, RGBA8, 0)) return;
     clear(&t, A, -1);
@@ -2001,9 +2004,8 @@ static void indirect(int how) {
         void *at = (void *)(one ? 0 : k * sizeof *commands);
         if (how & I_DISPATCHED) {
             GLuint n = terms[!elements][k & 1][0], c[] = {1, 1 - n, n, terms[!elements][k & 1][1]};
-            static const char *const names[] = {"c", "m", "n", "d"};
             glUseProgram(writer);
-            for (int i = 0; i < 4; i++) glUniform1ui(glGetUniformLocation(writer, names[i]), c[i]);
+            for (int i = 0; i < 4; i++) glUniform1ui(i, c[i]);
             glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b[1]);
             glDispatchCompute(1, 1, 1);
             glMemoryBarrier(GL_COMMAND_BARRIER_BIT);

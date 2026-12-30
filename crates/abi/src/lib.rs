@@ -10,6 +10,37 @@ pub mod vk;
 use std::ffi::c_void;
 use std::ptr;
 
+/// In a driver that records which code runs, see tools/pgo/README.md. Each
+/// library counts for itself.
+#[cfg(all(g31_profile, target_os = "linux"))]
+mod record {
+    use std::{thread, time::Duration};
+
+    unsafe extern "C" {
+        static __llvm_profile_runtime: i32;
+        fn __llvm_profile_write_file() -> i32;
+    }
+
+    /// Brings in what sets the counters up.
+    #[used]
+    static RUNTIME: &i32 = unsafe { &__llvm_profile_runtime };
+
+    /// Write them down now and then, as many programs do not end by themselves.
+    extern "C" fn start() {
+        thread::spawn(|| {
+            loop {
+                thread::sleep(Duration::from_secs(5));
+                // SAFETY: the function takes a lock of its own.
+                unsafe { __llvm_profile_write_file() };
+            }
+        });
+    }
+
+    #[used]
+    #[unsafe(link_section = ".init_array")]
+    static START: extern "C" fn() = start;
+}
+
 pub const MAJOR: u16 = 1;
 pub const MINOR: u16 = 0;
 pub const LINEAR: u64 = 1;

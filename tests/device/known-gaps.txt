@@ -82,7 +82,6 @@ cube-level1
 cube-level2
 cube-level3
 copybits-rg16f-rgba8
-patches-indirect
 
 # vkcheck
 owndepth-d16

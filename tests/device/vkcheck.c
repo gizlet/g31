@@ -30,7 +30,7 @@ typedef float color[4];
     X(vkCmdBindDescriptorSets) X(vkCmdPushConstants) X(vkCmdDraw) X(vkCmdDrawIndexed) X(vkCmdDrawIndirect) \
     X(vkCmdDrawIndexedIndirect) X(vkCmdCopyImageToBuffer) X(vkCmdCopyBufferToImage) X(vkCmdCopyBuffer) \
     X(vkCmdUpdateBuffer) X(vkCmdFillBuffer) X(vkCmdDispatch) X(vkCmdClearColorImage) X(vkCmdBlitImage) \
-    X(vkCmdClearAttachments) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdCopyImage) X(vkDeviceWaitIdle) \
+    X(vkCmdClearAttachments) X(vkCmdSetDepthBias) X(vkCmdSetDepthBounds) X(vkCmdSetLineWidth) X(vkCmdSetViewport) X(vkCmdSetScissor) X(vkCmdCopyImage) X(vkDeviceWaitIdle) \
     X(vkGetFenceStatus) X(vkCreateSemaphore) X(vkDestroyImage) X(vkDestroyImageView)
 #define DECLARE(name) static PFN_##name name;
 INSTANCE_CALLS(DECLARE)
@@ -356,6 +356,8 @@ struct pipe {
     VkPipelineDepthStencilStateCreateInfo ds;
     VkPipelineLayout layout;
     VkViewport view; // the whole target if empty
+    float bias, slope;
+    int dynamic; // the depth bias, and what else needs no feature
 };
 #define PIPE(VS, FS) {.vs = VS, .vs_size = sizeof VS, .fs = FS, .fs_size = sizeof FS, .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, .blend = {.colorWriteMask = 15}}
 
@@ -389,13 +391,16 @@ static VkPipeline build(struct pipe *p, struct pass *pass) {
     if (p->view.width) view = p->view;
     VkRect2D all = {{0, 0}, {pass->w, pass->h}};
     VkPipelineViewportStateCreateInfo vp = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, .viewportCount = 1, .pViewports = &view, .scissorCount = 1, .pScissors = &all};
-    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1};
+    VkPipelineRasterizationStateCreateInfo rs = {.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO, .lineWidth = 1,
+        .depthBiasEnable = p->dynamic || p->bias || p->slope, .depthBiasConstantFactor = p->bias, .depthBiasSlopeFactor = p->slope};
+    static const VkDynamicState states[] = {VK_DYNAMIC_STATE_DEPTH_BIAS, VK_DYNAMIC_STATE_LINE_WIDTH, VK_DYNAMIC_STATE_DEPTH_BOUNDS};
+    VkPipelineDynamicStateCreateInfo dy = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, .dynamicStateCount = 3, .pDynamicStates = states};
     VkPipelineMultisampleStateCreateInfo ms = {.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO, .rasterizationSamples = pass->colors ? pass->c[0]->samples : 1};
     VkPipelineColorBlendAttachmentState blends[2] = {p->blend, p->blend};
     VkPipelineColorBlendStateCreateInfo cb = {.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO, .attachmentCount = pass->colors, .pAttachments = blends};
     p->ds.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO;
     VkGraphicsPipelineCreateInfo i = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .stageCount = 2, .pStages = st, .pVertexInputState = &vi, .pInputAssemblyState = &ia,
-        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDepthStencilState = &p->ds, .layout = p->layout, .renderPass = pass->rp};
+        .pViewportState = &vp, .pRasterizationState = &rs, .pMultisampleState = &ms, .pColorBlendState = &cb, .pDepthStencilState = &p->ds, .pDynamicState = p->dynamic ? &dy : 0, .layout = p->layout, .renderPass = pass->rp};
     VkPipeline r = 0;
     must(vkCreateGraphicsPipelines(dev, 0, 1, &i, 0, &r), "vkCreateGraphicsPipelines");
     return r;
@@ -1113,6 +1118,122 @@ static void indirect(int arg) {
         char text[40];
         snprintf(text, sizeof text, "round %d", round);
         compare(t, text);
+    }
+}
+
+// Three planes at the same depth, or along a slope. The second one is in front
+// and the third one behind only because of the bias.
+static void depth_bias(int how) {
+    static const color a = {0.8f, 0.2f, 0.2f, 1}, b = {0.2f, 0.8f, 0.2f, 1}, c = {0.2f, 0.2f, 0.8f, 1};
+    int dynamic = how & 1, sloped = how & 2, format = how / 4;
+    struct image *t = target(&formats[RGBA8]), *z = depth_image(&depth_formats[format], 0);
+    struct pass pass = make_pass(t, 0, z, 0);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    p.ds.depthTestEnable = p.ds.depthWriteEnable = 1, p.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    vertex_input(&p);
+    VkPipeline plain = build(&p, &pass), front, back;
+    p.dynamic = dynamic;
+    if (!dynamic) p.bias = sloped ? 0 : -8, p.slope = sloped ? -2 : 0;
+    front = build(&p, &pass);
+    if (!dynamic) p.bias = -p.bias, p.slope = -p.slope;
+    back = build(&p, &pass);
+    struct vertex v[18];
+    for (int i = 0; i < 3; i++) quad_at(v + 6 * i, 8 * i, 0, 8 * i + 32, H, 0.5f, i == 0 ? a : i == 1 ? b : c);
+    if (sloped) for (int i = 0; i < 18; i++) v[i].p[2] = 0.5f + v[i].p[0] * 0.4f;
+    struct buffer vb = buffer(sizeof v, VERTICES, v);
+    begin();
+    enter(&pass);
+    use(plain);
+    bind(0, &vb, 0);
+    vkCmdDraw(cmd, 6, 1, 0, 0);
+    use(front);
+    if (dynamic) {
+        vkCmdSetLineWidth(cmd, 1);
+        vkCmdSetDepthBounds(cmd, 0, 1);
+        vkCmdSetDepthBias(cmd, sloped ? 0 : -8, 0, sloped ? -2 : 0);
+    }
+    vkCmdDraw(cmd, 6, 1, 6, 0);
+    use(back);
+    if (dynamic) vkCmdSetDepthBias(cmd, sloped ? 0 : 8, 0, sloped ? 2 : 0);
+    vkCmdDraw(cmd, 6, 1, 12, 0);
+    leave();
+    run();
+    fill(t, 16, 0, 48, H, c);
+    fill(t, 0, 0, 32, H, a);
+    fill(t, 8, 0, 40, H, b);
+    compare(t, "planes in one place");
+}
+
+// Four samples in each pixel, which the end of the pass turns into one color.
+enum { S_DIRECT, S_INDIRECT, S_CLEARED, S_PART, S_EDGE, S_WAYS };
+static const char *const sampled_ways[] = {"direct", "indirect", "cleared", "part", "edge"};
+static void multisampled(int how) {
+    static const color red = {1, 0, 0, 1}, blue = {0, 0, 1, 1};
+    struct image *t = target(&formats[RGBA8]), *m = image(&formats[RGBA8], VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 4);
+    struct pass pass = make_pass(m, 0, 0, 0);
+    VkAttachmentDescription d[2] = {
+        {.format = m->f->f, .samples = 4, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+         .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL},
+        {.format = t->f->f, .samples = 1, .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE, .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+         .finalLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+    VkAttachmentReference r[2] = {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}, {1, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}};
+    VkSubpassDescription one = {.colorAttachmentCount = 1, .pColorAttachments = r, .pResolveAttachments = r + 1};
+    VkRenderPassCreateInfo i = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO, .attachmentCount = 2, .pAttachments = d, .subpassCount = 1, .pSubpasses = &one};
+    must(vkCreateRenderPass(dev, &i, 0, &pass.rp), "vkCreateRenderPass");
+    VkImageView views[] = {m->v, t->v};
+    VkFramebufferCreateInfo f = {.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO, .renderPass = pass.rp, .attachmentCount = 2, .pAttachments = views, .width = W, .height = H, .layers = 1};
+    must(vkCreateFramebuffer(dev, &f, 0, &pass.fb), "vkCreateFramebuffer");
+    struct pipe p = PIPE(VID_LIST_VS, COLOR_FS), plain = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&plain);
+    VkPipeline cells = build(&p, &pass), rects = build(&plain, &pass);
+    static const uint32_t records[3][4] = {{6, 1, 0, 0}, {6, 1, 36, 0}, {6, 1, 78, 0}};
+    struct buffer args = buffer(sizeof records, VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, records);
+    for (int round = 0; round < 2; round++) {
+        begin();
+        if (how == S_PART) { // everything outside of the area keeps its color
+            move(t, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+            vkCmdClearColorImage(cmd, t->i, t->at, &(VkClearColorValue){.float32 = {0, 0, 1, 1}}, 1, &(VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1});
+            move(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            fill(t, 0, 0, W, H, blue);
+        }
+        VkClearValue v = {.color = {.float32 = {GRAY[0], GRAY[1], GRAY[2], GRAY[3]}}};
+        VkRenderPassBeginInfo b = {.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO, .renderPass = pass.rp, .framebuffer = pass.fb, .renderArea = {{0, 0}, {W, H}},
+            .clearValueCount = 1, .pClearValues = &v};
+        if (how == S_PART) b.renderArea = (VkRect2D){{0, 0}, {W, 2 * CELL}};
+        vkCmdBeginRenderPass(cmd, &b, VK_SUBPASS_CONTENTS_INLINE);
+        fill(t, 0, 0, W, how == S_PART ? 2 * CELL : H, GRAY);
+        use(cells);
+        if (how == S_INDIRECT && has.multiDrawIndirect) vkCmdDrawIndirect(cmd, args.b, 0, 3, 16);
+        else if (how == S_INDIRECT) for (int k = 0; k < 3; k++) vkCmdDrawIndirect(cmd, args.b, 16 * k, 1, 16);
+        else for (int k = 0; k < 3; k++) vkCmdDraw(cmd, 6, 1, records[k][2], 0);
+        for (int k = 0; k < 3; k++)
+            if (how != S_PART || k < 2) tint(t, records[k][2] / 6, 0);
+        if (how == S_CLEARED) {
+            VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {.float32 = {1, 0, 0, 1}}}};
+            VkClearRect cr = {{{0, 0}, {24, 20}}, 0, 1};
+            vkCmdClearAttachments(cmd, 1, &ca, 1, &cr);
+            fill(t, 0, 0, 24, 20, red);
+        }
+        use(rects);
+        rect(40, 4, 60, 28, blue, 0.5f);
+        fill(t, 40, 4, 60, 28, blue);
+        if (how == S_EDGE) { // two of the four samples of a column are to the left of its middle
+            static struct buffer half;
+            struct vertex h[6];
+            quad_at(h, 0, 40, 32, 48, 0.5f, red);
+            for (int k = 0; k < 6; k++) if (corners[k][0]) h[k].p[0] = 20.5f * 2 / W - 1;
+            if (!half.b) half = buffer(sizeof h, VERTICES, h);
+            bind(0, &half, 0);
+            vkCmdDraw(cmd, 6, 1, 0, 0);
+            fill(t, 0, 40, 20, 48, red);
+            for (int y = 40; y < 48; y++)
+                for (int c = 0; c < 4; c++) t->want[y][20][c] = (red[c] + t->want[y][21][c]) / 2;
+        }
+        vkCmdEndRenderPass(cmd);
+        sync_all();
+        t->at = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+        run();
+        compare(t, "the average");
     }
 }
 
@@ -1916,6 +2037,8 @@ int main(int argc, char **argv) {
     add(many, 0, "many");
     for (int i = 0; i < PUSHES; i++) add(pushed, i, "push%s", pushes[i]);
     for (int i = 0; i < INDIRECTS; i++) add(indirect, i, "indirect-%s", indirects[i]);
+    for (int i = 0; i < 8; i++) add(depth_bias, i, "depthbias-%s%s-%s", i & 2 ? "slope" : "constant", i & 1 ? "-dynamic" : "", i / 4 ? "d24s8" : "d16");
+    for (int i = 0; i < S_WAYS; i++) add(multisampled, i, "samples4-%s", sampled_ways[i]);
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

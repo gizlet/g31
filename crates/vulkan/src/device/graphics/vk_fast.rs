@@ -240,11 +240,21 @@ pub(super) struct BindingInfo {
 pub(crate) const INLINE_CLEAR_TOPOLOGY: u32 = 0x7FFF_0001;
 
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(in crate::device) struct InlineClear {
     pub rect: [u32; 4],
     pub color: Option<(u32, [u8; 4])>,
     pub depth: Option<f32>,
     pub stencil: Option<u8>,
+}
+
+/// What a pipeline adds to the depth of its triangles: the constant and the
+/// slope factor.
+#[derive(Clone, Copy)]
+enum Bias {
+    None,
+    Fixed([f32; 2]),
+    Dynamic,
 }
 
 pub(in crate::device) struct VkPipeline {
@@ -261,6 +271,7 @@ pub(in crate::device) struct VkPipeline {
     depth_test: bool,
     depth_write: bool,
     depth_compare: u32,
+    depth_bias: Bias,
     stencil_test: bool,
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
@@ -393,10 +404,13 @@ pub(super) unsafe fn try_compile(
             || rs.polygon_mode != vk::PolygonMode::FILL
             || rs.rasterizer_discard_enable != 0
             || rs.depth_clamp_enable != 0
-            || rs.depth_bias_enable != 0
         {
             return Err(UNSUPPORTED);
         }
+        let mut depth_bias = match rs.depth_bias_enable {
+            0 => Bias::None,
+            _ => Bias::Fixed([rs.depth_bias_constant_factor, rs.depth_bias_slope_factor]),
+        };
         let cull_mode = rs.cull_mode.as_raw();
         let front_face = if rs.front_face == vk::FrontFace::CLOCKWISE {
             1
@@ -532,6 +546,13 @@ pub(super) unsafe fn try_compile(
                     vk::DynamicState::STENCIL_COMPARE_MASK => dyn_stencil_compare = true,
                     vk::DynamicState::STENCIL_WRITE_MASK => dyn_stencil_write = true,
                     vk::DynamicState::STENCIL_REFERENCE => dyn_stencil_reference = true,
+                    vk::DynamicState::DEPTH_BIAS if rs.depth_bias_enable != 0 => {
+                        depth_bias = Bias::Dynamic;
+                    }
+                    // Lines are one pixel wide, and there are no depth bounds.
+                    vk::DynamicState::DEPTH_BIAS
+                    | vk::DynamicState::LINE_WIDTH
+                    | vk::DynamicState::DEPTH_BOUNDS => {}
                     _ => return Err(UNSUPPORTED),
                 }
             }
@@ -643,6 +664,7 @@ pub(super) unsafe fn try_compile(
             depth_test,
             depth_write,
             depth_compare,
+            depth_bias,
             stencil_test,
             stencil,
             stencil_back,
@@ -691,6 +713,7 @@ pub(super) struct RecordedDraw {
     index: Option<(Weak<memory::Backing>, u64, u64, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
+    depth_bias: Option<[f32; 2]>,
     blend_constants: [f32; 4],
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
@@ -742,29 +765,61 @@ impl ScopeData {
     }
 
     /// A native load op covers the whole framebuffer. A partial pass must
-    /// keep untouched pixels, even when the application discards the area.
-    /// Only the legacy single-UNORM path can issue a separate rectangle clear.
-    pub(in crate::device) fn partial_load(&mut self) -> Result {
-        if self.required && self.colors.iter().any(|c| c.load_op == abi::LOAD_OP_CLEAR)
-            || self.depth.as_ref().is_some_and(|d| {
-                d.load_op == abi::LOAD_OP_CLEAR || d.stencil_load_op == abi::LOAD_OP_CLEAR
-            })
-        {
-            return Err(UNSUPPORTED);
-        }
-        for c in &mut self.colors {
-            c.load_op = abi::LOAD_OP_LOAD;
-        }
+    /// keep untouched pixels, even when the application discards the area, and
+    /// clears it with the first commands. False if a clear of the color is
+    /// left to the caller, which can do that without this pass.
+    pub(in crate::device) fn partial_load(&mut self, area: [u32; 4]) -> Result<bool> {
+        let taken = |op: &mut u32| std::mem::replace(op, abi::LOAD_OP_LOAD) == abi::LOAD_OP_CLEAR;
+        let colors: Vec<_> = self
+            .colors
+            .iter_mut()
+            .zip(0..)
+            .map(|(c, slot)| taken(&mut c.load_op).then_some((slot, c.clear_rgba)))
+            .collect();
+        let mut depth = None;
+        let mut stencil = None;
         if let Some(d) = &mut self.depth {
-            d.load_op = abi::LOAD_OP_LOAD;
-            d.stencil_load_op = abi::LOAD_OP_LOAD;
+            depth = taken(&mut d.load_op).then_some(d.clear_depth);
+            stencil = taken(&mut d.stencil_load_op).then_some(d.clear_stencil);
         }
-        Ok(())
+        if !self.required && depth.is_none() && stencil.is_none() {
+            return Ok(false);
+        }
+        if depth.is_some() && self.depth_format() == Some(vk::Format::D16_UNORM) {
+            self.clear_depth(&[area], depth.unwrap_or_default())?;
+            depth = None;
+        }
+        for color in colors.into_iter().flatten() {
+            self.clear_inline(InlineClear {
+                rect: area,
+                color: Some(color),
+                depth: depth.take(),
+                stencil: stencil.take(),
+            })?;
+        }
+        if depth.is_some() || stencil.is_some() {
+            self.clear_inline(InlineClear {
+                rect: area,
+                color: None,
+                depth,
+                stencil,
+            })?;
+        }
+        Ok(true)
     }
 
     #[cfg(test)]
     pub(in crate::device) fn color_load(&self) -> u32 {
         self.colors[0].load_op
+    }
+
+    #[cfg(test)]
+    pub(in crate::device) fn inline_clears(&self) -> Vec<InlineClear> {
+        let clear = |item: &RecordedItem| match item {
+            RecordedItem::Clear(clear) => Some(*clear),
+            RecordedItem::Draw(_) => None,
+        };
+        self.draws.iter().filter_map(clear).collect()
     }
 
     pub(in crate::device) fn clear_depth(&mut self, rects: &[[u32; 4]], depth: f32) -> Result {
@@ -934,6 +989,11 @@ pub(super) fn record_draw(
             None
         }
     });
+    let depth_bias = match p.depth_bias {
+        Bias::None => None,
+        Bias::Fixed(factors) => Some(factors),
+        Bias::Dynamic => Some(state.dyn_depth_bias.unwrap_or_default()),
+    };
     let blend_constants = if p.dyn_blend_constants {
         state.dyn_blend_constants.unwrap_or(p.blend_constants)
     } else {
@@ -973,6 +1033,7 @@ pub(super) fn record_draw(
         index,
         viewport,
         scissor,
+        depth_bias,
         blend_constants,
         stencil,
         stencil_back,
@@ -1146,6 +1207,7 @@ struct ResolvedDraw {
     index: Option<(Arc<memory::Allocation>, u64, u64, u32)>,
     viewport: ([f32; 4], [f32; 2]),
     scissor: [i32; 4],
+    depth_bias: Option<[f32; 2]>,
     blend_constants: [f32; 4],
     stencil: abi::StencilDesc,
     stencil_back: abi::StencilDesc,
@@ -1410,6 +1472,7 @@ impl RecordedPass {
                 index,
                 viewport: d.viewport,
                 scissor: d.scissor,
+                depth_bias: d.depth_bias,
                 blend_constants: d.blend_constants,
                 stencil: d.stencil,
                 stencil_back: d.stencil_back,
@@ -1833,6 +1896,8 @@ impl ResolvedPass {
                         depth_test: 0,
                         depth_write: u32::from(c.depth.is_some()),
                         depth_compare: 0,
+                        depth_bias_enable: 0,
+                        depth_bias: [0.; 2],
                         stencil_test: u32::from(c.stencil.is_some()),
                         stencil: abi::StencilDesc {
                             reference: c.stencil.unwrap_or(0),
@@ -1910,6 +1975,8 @@ impl ResolvedPass {
                 depth_test: u32::from(p.depth_test),
                 depth_write: u32::from(p.depth_write),
                 depth_compare: p.depth_compare,
+                depth_bias_enable: u32::from(d.depth_bias.is_some()),
+                depth_bias: d.depth_bias.unwrap_or_default(),
                 stencil_test: u32::from(p.stencil_test),
                 stencil: d.stencil,
                 stencil_back: d.stencil_back,

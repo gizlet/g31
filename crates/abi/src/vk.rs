@@ -292,6 +292,9 @@ pub struct DrawDesc {
     pub depth_test: u32,
     pub depth_write: u32,
     pub depth_compare: u32,
+    pub depth_bias_enable: u32,
+    /// The constant and the slope factor.
+    pub depth_bias: [f32; 2],
     pub stencil_test: u32,
     pub stencil: StencilDesc,
     pub stencil_back: StencilDesc,

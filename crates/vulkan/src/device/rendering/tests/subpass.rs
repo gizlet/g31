@@ -530,12 +530,24 @@ fn general_graphics_preserves_viewport_and_intersects_render_area_for_every_draw
             g31_abi::vk::LOAD_OP_LOAD
         );
         assert_eq!(queue::inspect_graphics(stream).unwrap().len(), 1);
+        // With depth, or for a format that only the general pass has, the
+        // clear is the first command of the pass.
         let mut required = pass::scope(d.handle(), &clear, Contents::INLINE).unwrap();
         required.vk.as_mut().unwrap().required = true;
-        assert_eq!(
-            required.begin_load(stream, d.handle().get().unwrap()),
-            Err(UNSUPPORTED)
-        );
+        required
+            .begin_load(stream, d.handle().get().unwrap())
+            .unwrap();
+        assert!(required.clear.is_none());
+        assert_eq!(queue::inspect_graphics(stream).unwrap().len(), 1);
+        let batch = required.vk.unwrap();
+        assert_eq!(batch.color_load(), g31_abi::vk::LOAD_OP_LOAD);
+        let [cleared] = batch.inline_clears()[..] else {
+            panic!("one clear")
+        };
+        assert_eq!(cleared.rect, required.area);
+        let color = clear_word(COLOR).unwrap().to_le_bytes();
+        assert_eq!(cleared.color, Some((0, color)));
+        assert_eq!((cleared.depth, cleared.stencil), (None, None));
         d.destroy_buffer(vb, None);
         for pipe in pipes {
             d.destroy_pipeline(pipe, None);

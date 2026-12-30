@@ -200,6 +200,8 @@ pub(super) struct State {
     pub(super) vk_viewport: Option<([f32; 4], [f32; 2])>,
     scissor: Option<[u32; 4]>,
     pub(super) dyn_blend_constants: Option<[f32; 4]>,
+    /// The constant and the slope factor.
+    pub(super) dyn_depth_bias: Option<[f32; 2]>,
     pub(super) dyn_stencil_compare_mask: [Option<u8>; 2],
     pub(super) dyn_stencil_write_mask: [Option<u8>; 2],
     pub(super) dyn_stencil_reference: [Option<u8>; 2],
@@ -972,6 +974,35 @@ unsafe extern "system" fn set_blend_constants(cmd: vk::CommandBuffer, constants:
         })
     }
 }
+unsafe extern "system" fn set_depth_bias(
+    cmd: vk::CommandBuffer,
+    constant: f32,
+    clamp: f32,
+    slope: f32,
+) {
+    unsafe {
+        command::record_graphics(cmd, |_, s, _| {
+            if clamp != 0. {
+                return Err(UNSUPPORTED);
+            }
+            s.dyn_depth_bias = Some([constant, slope]);
+            Ok(())
+        })
+    }
+}
+/// No other width is possible without the feature for it.
+unsafe extern "system" fn set_line_width(cmd: vk::CommandBuffer, width: f32) {
+    unsafe {
+        command::record_graphics(cmd, |_, _, _| match width {
+            1. => Ok(()),
+            _ => Err(UNSUPPORTED),
+        })
+    }
+}
+/// No pipeline can ask for that test.
+unsafe extern "system" fn set_depth_bounds(cmd: vk::CommandBuffer, _: f32, _: f32) {
+    unsafe { command::record_graphics(cmd, |_, _, _| Ok(())) }
+}
 fn apply_stencil_face(dst: &mut [Option<u8>; 2], face: vk::StencilFaceFlags, value: u32) -> Result {
     let valid = vk::StencilFaceFlags::FRONT | vk::StencilFaceFlags::BACK;
     if face.is_empty() || !valid.contains(face) {
@@ -1136,6 +1167,9 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdSetBlendConstants" => {
             entry!(set_blend_constants, vk::PFN_vkCmdSetBlendConstants)
         }
+        b"vkCmdSetDepthBias" => entry!(set_depth_bias, vk::PFN_vkCmdSetDepthBias),
+        b"vkCmdSetLineWidth" => entry!(set_line_width, vk::PFN_vkCmdSetLineWidth),
+        b"vkCmdSetDepthBounds" => entry!(set_depth_bounds, vk::PFN_vkCmdSetDepthBounds),
         b"vkCmdSetStencilCompareMask" => {
             entry!(set_stencil_compare_mask, vk::PFN_vkCmdSetStencilCompareMask)
         }

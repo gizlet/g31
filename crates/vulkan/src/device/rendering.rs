@@ -493,13 +493,11 @@ impl Scope {
         if !self.partial() {
             return Ok(());
         }
-        if let Some(batch) = &mut self.vk {
-            batch.partial_load()?;
-            if batch.required {
-                // An accepted native-only partial pass has no clear to emit.
-                self.clear = None;
-                return Ok(());
-            }
+        if let Some(batch) = &mut self.vk
+            && batch.partial_load(self.area)?
+        {
+            self.clear = None;
+            return Ok(());
         }
         if let Some(word) = self.clear.take() {
             let Some(render) = device.queue.backend.render.as_ref() else {
