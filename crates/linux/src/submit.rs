@@ -3670,7 +3670,7 @@ pub(crate) mod faults {
             cache: Default::default(),
             slot_gate: Default::default(),
             heap_fault_gate: std::sync::RwLock::new(()),
-            mesh_arena: Default::default(),
+            meshes: Default::default(),
             linear_scratch: Default::default(),
             linear_pool: std::sync::OnceLock::new(),
             view_cache: Default::default(),

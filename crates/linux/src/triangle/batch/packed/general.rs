@@ -2731,7 +2731,7 @@ impl GeneralMesh {
                         return Ok((bo.clone(), *off));
                     }
                 }
-                let (bo, off) = device.allocate_mesh_slice(self.staged())?;
+                let (bo, off) = device.keep_mesh(self.staged())?;
                 let _ = st.gpu_fast.set((dev_id, bo.clone(), off));
                 let mut guard = st.gpu.lock().unwrap_or_else(|e| e.into_inner());
                 *guard = Some((dev_id, bo.clone(), off));

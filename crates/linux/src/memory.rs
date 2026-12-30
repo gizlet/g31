@@ -2,12 +2,14 @@
 //! open DRM file. PRIME can return an existing handle without adding a ref.
 mod cache;
 mod image;
+mod meshes;
 mod rows;
 use super::{Device, Render, drm, invalid, next_id, unsupported};
 pub(crate) use cache::Cache;
 use cache::Idle;
 pub(crate) use image::CrcShape;
 pub use image::{ImageRead, ImageWrite};
+pub(crate) use meshes::Slabs;
 use std::{
     collections::HashMap,
     fs::File,

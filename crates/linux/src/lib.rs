@@ -147,12 +147,6 @@ struct View {
 
 pub use g31_execution::BatchEncoder;
 
-#[derive(Debug)]
-struct MeshSlab {
-    buffer: Buffer,
-    used: u32,
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ViewKey {
     pub(crate) gpu_va: u64,
@@ -192,7 +186,7 @@ struct Render {
     /// unmaps (avoids Panfrost 7.x `panfrost_mmu_map_fault_addr` vs
     /// `AS_COMMAND_FLUSH_PT` races that wedge `JS1` with `Soft-stop failed`).
     heap_fault_gate: std::sync::RwLock<()>,
-    mesh_arena: std::sync::Mutex<Vec<MeshSlab>>,
+    meshes: std::sync::Mutex<memory::Slabs>,
     mip_code: std::sync::Mutex<Option<(Buffer, [u32; g31_bifrost::mip::KERNEL_COUNT], usize)>>,
     copy4_code: std::sync::Mutex<Option<Buffer>>,
     linear_scratch: std::sync::Mutex<Option<Buffer>>,
@@ -257,7 +251,7 @@ impl Device {
                         cache: Default::default(),
                         slot_gate: Default::default(),
                         heap_fault_gate: std::sync::RwLock::new(()),
-                        mesh_arena: Default::default(),
+                        meshes: Default::default(),
                         mip_code: Default::default(),
                         copy4_code: Default::default(),
                         linear_scratch: Default::default(),
@@ -306,48 +300,6 @@ impl Device {
             return Err(unsupported("no Panfrost GPU timestamp clock"));
         }
         param(&self.0.fd, 41)
-    }
-
-    /// Sub-allocate an immutable read-only vertex/index buffer from a shared
-    /// 4 MiB write-combined slab BO so multi-mesh frames pin 1–2 slab handles
-    /// instead of dozens of per-mesh GEM BOs in every DRM submit ioctl.
-    pub(crate) fn allocate_mesh_slice(&self, bytes: &[u8]) -> io::Result<(Buffer, u64)> {
-        const SLAB_BYTES: u32 = 4 << 20;
-        const MAX_SLAB_ITEM: usize = 2 << 20;
-        if bytes.is_empty() {
-            return Err(invalid("empty mesh allocation"));
-        }
-        if bytes.len() > MAX_SLAB_ITEM {
-            let size = u32::try_from(bytes.len())
-                .map_err(|_| invalid("general mesh exceeds GPU allocation limit"))?;
-            let bo = self.allocate(size, MemoryKind::Data)?;
-            bo.write(0, bytes)?;
-            return Ok((bo, 0));
-        }
-        let aligned = (bytes.len() as u32).next_multiple_of(64);
-        let (bo, offset) = {
-            let mut slabs = self.0.mesh_arena.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(slab) = slabs
-                .iter_mut()
-                .rev()
-                .find(|s| SLAB_BYTES.saturating_sub(s.used) >= aligned)
-            {
-                let off = u64::from(slab.used);
-                slab.used += aligned;
-                (slab.buffer.clone(), off)
-            } else {
-                drop(slabs);
-                let bo = self.allocate(SLAB_BYTES, MemoryKind::Data)?;
-                let mut slabs = self.0.mesh_arena.lock().unwrap_or_else(|e| e.into_inner());
-                slabs.push(MeshSlab {
-                    buffer: bo.clone(),
-                    used: aligned,
-                });
-                (bo, 0u64)
-            }
-        };
-        bo.write_arena_slice(offset, bytes)?;
-        Ok((bo, offset))
     }
 }
 
