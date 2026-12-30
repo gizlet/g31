@@ -65,14 +65,24 @@ enum AluKind {
     Fma,
     FNma,
     FMul,
-    FmaV2F16 { swz2: u8 },
-    FMulV2F16 { swz0: u8 },
+    FmaV2F16 {
+        swz2: u8,
+    },
+    FMulV2F16 {
+        swz0: u8,
+    },
     IMul,
     Bitwise(Bitwise),
     BitwiseEquiv,
-    ShiftBitwise { right: bool, op: ShiftBitOp },
+    ShiftBitwise {
+        right: bool,
+        op: ShiftBitOp,
+    },
     FAbs,
+    /// With 1.0 as the third source.
     FCompare(FloatCmp),
+    /// Two floats. This gives 1.0 or 0.0 by itself.
+    FloatCompare(FloatCmp),
     FSelect,
     FCondSelect(FloatCmp),
     ClampIndex,
@@ -91,9 +101,14 @@ enum AluKind {
     ReciprocalSqrt,
     SinTable,
     CosTable,
-    IntegerToFloat { signed: bool },
+    IntegerToFloat {
+        signed: bool,
+    },
     U8ToF32,
-    FloatToInt { signed: bool, round: u8 },
+    FloatToInt {
+        signed: bool,
+        round: u8,
+    },
     FloatToIntNearest,
     FExp,
     FrexpeLog,
@@ -123,9 +138,8 @@ impl AluKind {
             | USelectLt
             | FAddLScale
             | LaneId => Pipe::FmaOnly,
-            FAdd | FSub | FAddV2F16 | FAbs | Move | Floor | RoundEven | FrexpeLog | IAdd => {
-                Pipe::Either
-            }
+            FAdd | FSub | FAddV2F16 | FAbs | FloatCompare(_) | Move | Floor | RoundEven
+            | FrexpeLog | IAdd => Pipe::Either,
             FMin
             | FMax
             | ISub
@@ -184,6 +198,7 @@ impl AluKind {
                 | BitwiseEquiv
                 | ShiftBitwise { .. }
                 | FCompare(_)
+                | FloatCompare(_)
                 | FSelect
                 | FCondSelect(_)
                 | ClampIndex
@@ -213,6 +228,7 @@ impl AluKind {
                 | ShiftBitwise { .. }
                 | FAbs
                 | FCompare(_)
+                | FloatCompare(_)
                 | FSelect
                 | FCondSelect(_)
                 | ClampIndex
@@ -1263,6 +1279,14 @@ fn peephole_block(ops: &mut Vec<AluInst>, live_out: u64) {
                 ops[j].srcs = [a, b, yes, no];
                 ops[j].nsrcs = 4;
             }
+        }
+    }
+
+    // The rest can do without the constant 1.0 if it compares floats.
+    for inst in ops.iter_mut() {
+        if let AluKind::FCompare(cmp @ (FloatCmp::Eq | FloatCmp::Gt | FloatCmp::Ge)) = inst.kind {
+            inst.kind = AluKind::FloatCompare(cmp);
+            inst.nsrcs = 2;
         }
     }
 
@@ -2366,6 +2390,8 @@ fn pack_tuple_bits(
                 AluKind::FCompare(cmp) => {
                     0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (3 << 9)
                 }
+                // FCMP.f32 with 1.0 for true.
+                AluKind::FloatCompare(cmp) => 0x250000 | ((cmp as u32) << 13) | s0 | (s1 << 3),
                 AluKind::FSelect => 0x2e1000 | s0 | (3 << 3) | (s1 << 6) | (s2 << 9),
                 AluKind::FCondSelect(cmp) => {
                     0x2e0000 | ((cmp as u32) << 12) | s0 | (s1 << 3) | (s2 << 6) | (s3 << 9)
@@ -2400,6 +2426,7 @@ fn pack_tuple_bits(
                 AluKind::FAddV2F16 => 0xa0000 | (2 << 9) | (2 << 11) | s0 | (s1 << 3),
                 AluKind::FAbs => cbits | 0x10000 | s0 | (s0 << 3) | (1 << 6) | (1 << 15),
                 AluKind::Move => 0x3d968 | s0,
+                AluKind::FloatCompare(cmp) => 0x34000 | ((cmp as u32) << 6) | s0 | (s1 << 3),
                 AluKind::FMax => cbits | (abs0 << 15) | (abs1 << 6) | s0 | (s1 << 3),
                 AluKind::FMin => cbits | (abs0 << 15) | (abs1 << 6) | 0x10000 | s0 | (s1 << 3),
                 AluKind::IAdd => 0xbc600 | s0 | (s1 << 3),
@@ -3281,6 +3308,85 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
     })
 }
 
+/// The last tuple of a clause with a branch in its free ADD slot, and the
+/// constants of the clause. The distance is the upper half of a constant whose
+/// lower half can serve the instruction in the FMA slot. The branch can read
+/// what that one computes.
+fn branch_beside(
+    clause: &Clause,
+    ops: &[AluInst],
+    msg: MsgKind,
+    is_dead_beyond: &impl Fn(usize, Option<usize>) -> bool,
+) -> Option<(ScheduledTuple, ConstPool)> {
+    let n = clause.tuples.len();
+    let mut tuple = *clause.tuples.last()?;
+    let id = tuple.alu_ids[0].filter(|_| tuple.add.is_none())?;
+    let start = usize::from(ec0_packed(n));
+    let mut consts = clause.consts.clone();
+    let aligned = |k: usize| k >= start && (k - start).is_multiple_of(2);
+    let slot = match tuple.fau {
+        FauUse::None => {
+            let used = consts.slots.len().saturating_sub(start);
+            start + used.next_multiple_of(2)
+        }
+        FauUse::ConstSlot(k) => {
+            let (low, high) = consts.slots[k];
+            let shared = clause.tuples[..n - 1].iter().any(|t| t.fau == tuple.fau);
+            if high.is_some() || k + 1 != consts.slots.len() || (shared && !aligned(k)) {
+                return None;
+            }
+            let to = if aligned(k) { k } else { k + 1 };
+            consts.slots.truncate(k);
+            consts.slots.resize(to, (0, Some(0)));
+            consts.slots.push((low, None));
+            tuple.fau = FauUse::ConstSlot(to);
+            to
+        }
+        _ => return None,
+    };
+    if slot >= max_const_slots(n) || slot + 1 >= 6 {
+        return None;
+    }
+    consts
+        .slots
+        .resize(slot.max(consts.slots.len()), (0, Some(0)));
+    match consts.slots.get_mut(slot) {
+        Some((_, high)) => *high = Some(0),
+        None => consts.slots.push((0, Some(0))),
+    }
+
+    let before = (n >= 2).then(|| &clause.tuples[n - 2]);
+    let logical = before.map_or([None; 2], |t| t.logical_wr);
+    let branch = build_msg_tuple(msg, logical)?;
+    let Some(SlotOp::Msg(_, mut srcs)) = branch.add else {
+        return None;
+    };
+    if let MsgKind::BranchZ { cond, .. } = msg
+        && ops[id].dst == cond
+    {
+        // The result of the same tuple.
+        srcs[0] = ResolvedSrc::Sel(3);
+        if is_dead_beyond(id, None) {
+            tuple.phys_wr[0] = None;
+        }
+    }
+    tuple.add = Some(SlotOp::Msg(msg, srcs));
+    tuple.fau = FauUse::ConstSlot(slot);
+    let byte = |fau: FauUse| match fau {
+        FauUse::None | FauUse::Zero => 0,
+        FauUse::Uniform(p) => 0x80 + p,
+        FauUse::ConstSlot(k) => CONST_FAU_BASE[k],
+        FauUse::Special(v) => v,
+    };
+    let written = before.map_or(tuple.phys_wr, |t| t.phys_wr);
+    pack_tuple_bits(&tuple, written, n == 1, byte(tuple.fau))?;
+    if n > 1 {
+        let first = &clause.tuples[0];
+        pack_tuple_bits(first, tuple.phys_wr, true, byte(first.fau))?;
+    }
+    Some((tuple, consts))
+}
+
 fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error> {
     let ops = &block.alu;
     let m = ops.len();
@@ -3908,6 +4014,14 @@ fn schedule_block(block: &Block, clauses: &mut Vec<Clause>) -> Result<(), Error>
                         }
                     }
                 }
+            }
+            if is_branch && let Some(tuple) = branch_beside(&cur, ops, msg, &is_dead_beyond) {
+                let (tuple, consts) = tuple;
+                *cur.tuples.last_mut().unwrap() = tuple;
+                cur.consts = consts;
+                cur.msg = Some(msg);
+                cur.sync_reads |= msg.read_mask();
+                attached = true;
             }
             // Clause 0 ATEST propagates wait(6) through RSD Renderer Properties (`wait_6`).
             let can_attach = !attached
@@ -5241,7 +5355,9 @@ pub fn encode(
             let bytes = (clause_byte_off[target_ci] as i32) - (clause_byte_off[ci] as i32);
             let raw = (bytes as u32) & !0xF000_0000;
             // Format 12 constant pair with M1 = 4 (`A1 = 4`, `B1 = 0`): E0.hi is PC-relative.
-            const_words[bs] = (u64::from(raw) << 32) | (4u64 << 60);
+            // E0.lo is a constant like any other.
+            const_words[bs] =
+                (u64::from(raw) << 32) | (4u64 << 60) | u64::from(c.consts.slots[bs].0);
             const_words[bs + 1] = 0;
             const_count = const_count.max(bs + 1);
             Some(bs)
@@ -5254,7 +5370,7 @@ pub fn encode(
             let fau_byte = if i + 1 == n
                 && let Some(bs) = branch_slot
             {
-                CONST_FAU_BASE[bs]
+                CONST_FAU_BASE[bs] | ((const_words[bs] & 0xf) as u8)
             } else {
                 match c.tuples[i].fau {
                     FauUse::None | FauUse::Zero => 0,
@@ -5342,6 +5458,47 @@ mod tests {
                 assert_eq!(ops[1].kind, AluKind::IntegerToFloat { signed: true });
             }
         }
+    }
+
+    #[test]
+    fn a_branch_shares_the_tuple_of_its_comparison() {
+        use GraphicsOp::*;
+        let block = [
+            BranchIfZero {
+                cond: 1,
+                invert: false,
+                target: 0,
+            },
+            Move { dst: 0, src: 2 },
+            Label(0),
+            AlphaTest,
+            Blend,
+        ];
+        let compare = |op| ArithmeticLiteral {
+            dst: 1,
+            op,
+            src: 60,
+            bits: 0x3e99_999a,
+        };
+        let encoded = |first: &[GraphicsOp]| {
+            let ops: Vec<_> = first.iter().chain(&block).copied().collect();
+            let mut code = Vec::new();
+            let found = encode(&ops, true, &mut code).unwrap().unwrap();
+            (found.tuples, found.clauses, code)
+        };
+        let alone = encoded(&[]);
+        let float = encoded(&[compare(Alu::FCompare(FloatCmp::Gt, 0, 60))]);
+        assert_eq!((float.0, float.1), (alone.0, alone.1));
+        // One 64-bit constant has the number to compare with, without its last
+        // four bits, and the distance.
+        let word =
+            |code: &[u8], at: usize| u128::from_le_bytes(code[at..][..16].try_into().unwrap());
+        let constant = word(&float.2, 16) >> 8 & ((1 << 60) - 1);
+        assert_eq!(constant as u32 & 0x0fff_ffff, 0x3e99_999a >> 4);
+        assert_eq!(constant >> 56, 4, "relative to the clause");
+        // An integer comparison needs a constant for 1.0 in its place.
+        let whole = encoded(&[compare(Alu::FCompare(FloatCmp::SGt, 0, 60))]);
+        assert_eq!(whole.0, alone.0 + 1);
     }
 
     #[test]
