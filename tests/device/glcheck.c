@@ -64,16 +64,26 @@
     X(glVertexAttribIFormat, VERTEXATTRIBIFORMAT) X(glVertexBindingDivisor, VERTEXBINDINGDIVISOR) \
     X(glVertexAttribIPointer, VERTEXATTRIBIPOINTER) X(glVertexAttribI4ui, VERTEXATTRIBI4UI) X(glProgramUniform1i, PROGRAMUNIFORM1I) X(glProgramUniform4f, PROGRAMUNIFORM4F) X(glProgramUniformMatrix4fv, PROGRAMUNIFORMMATRIX4FV)
 // A driver without one of these fails the checks that call it.
-#define GL_CALLS_TO_IMAGES(X) \
+#define MORE_GL_CALLS(X) \
+    X(glActiveShaderProgram, ACTIVESHADERPROGRAM) X(glBindProgramPipeline, BINDPROGRAMPIPELINE) \
+    X(glCreateShaderProgramv, CREATESHADERPROGRAMV) X(glDeleteProgram, DELETEPROGRAM) \
+    X(glDeleteProgramPipelines, DELETEPROGRAMPIPELINES) X(glGenProgramPipelines, GENPROGRAMPIPELINES) \
+    X(glGetProgramInfoLog, GETPROGRAMINFOLOG) X(glGetProgramPipelineiv, GETPROGRAMPIPELINEIV) \
+    X(glIsProgram, ISPROGRAM) X(glIsProgramPipeline, ISPROGRAMPIPELINE) X(glProgramUniform1f, PROGRAMUNIFORM1F) \
+    X(glUseProgramStages, USEPROGRAMSTAGES) X(glValidateProgramPipeline, VALIDATEPROGRAMPIPELINE) \
     X(glCompressedTexImage3D, COMPRESSEDTEXIMAGE3D) X(glCompressedTexSubImage3D, COMPRESSEDTEXSUBIMAGE3D) \
     X(glCopyTexSubImage3D, COPYTEXSUBIMAGE3D) X(glFramebufferTextureLayer, FRAMEBUFFERTEXTURELAYER) \
-    X(glGetFramebufferAttachmentParameteriv, GETFRAMEBUFFERATTACHMENTPARAMETERIV) \
+    X(glFramebufferParameteri, FRAMEBUFFERPARAMETERI) X(glGetFramebufferParameteriv, GETFRAMEBUFFERPARAMETERIV) \
+    X(glGetFramebufferAttachmentParameteriv, GETFRAMEBUFFERATTACHMENTPARAMETERIV) X(glGetIntegerv, GETINTEGERV) \
+    X(glGetMultisamplefv, GETMULTISAMPLEFV) X(glGetTexLevelParameteriv, GETTEXLEVELPARAMETERIV) \
+    X(glRenderbufferStorageMultisample, RENDERBUFFERSTORAGEMULTISAMPLE) X(glSampleMaski, SAMPLEMASKI) \
+    X(glTexStorage2DMultisample, TEXSTORAGE2DMULTISAMPLE) \
     X(glTexImage3D, TEXIMAGE3D) X(glTexStorage3D, TEXSTORAGE3D) X(glTexSubImage3D, TEXSUBIMAGE3D)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
 EGL_CALLS(DECLARE_EGL)
 GL_CALLS(DECLARE_GL)
-GL_CALLS_TO_IMAGES(DECLARE_GL)
+MORE_GL_CALLS(DECLARE_GL)
 static PFNEGLGETPROCADDRESSPROC eglGetProcAddress;
 
 enum { W = 64, H = 64 }; // four by four tiles
@@ -1787,6 +1797,616 @@ static void image_state(int arg) { // which arguments are errors
     for (int i = 0; i < n; i++)
         if (calls[i].want != calls[i].got) fail("error 0x%x instead of 0x%x after %s", calls[i].got, calls[i].want, calls[i].what);
 #undef TRY
+}
+
+static void level_state(int arg) { // bits of all components, and what kind of numbers they are
+    (void)arg;
+    static const struct { const char *name; GLenum internal; GLint bits[6]; GLint type; } all[] = {
+        {"rgba8", GL_RGBA8, {8, 8, 8, 8}, GL_UNSIGNED_NORMALIZED},
+        {"rgb8", GL_RGB8, {8, 8, 8}, GL_UNSIGNED_NORMALIZED},
+        {"r8", GL_R8, {8}, GL_UNSIGNED_NORMALIZED},
+        {"rg8", GL_RG8, {8, 8}, GL_UNSIGNED_NORMALIZED},
+        {"rgb565", GL_RGB565, {5, 6, 5}, GL_UNSIGNED_NORMALIZED},
+        {"rgba4", GL_RGBA4, {4, 4, 4, 4}, GL_UNSIGNED_NORMALIZED},
+        {"rgb5a1", GL_RGB5_A1, {5, 5, 5, 1}, GL_UNSIGNED_NORMALIZED},
+        {"srgb8a8", GL_SRGB8_ALPHA8, {8, 8, 8, 8}, GL_UNSIGNED_NORMALIZED},
+        {"rgb10a2", GL_RGB10_A2, {10, 10, 10, 2}, GL_UNSIGNED_NORMALIZED},
+        {"rgba8snorm", GL_RGBA8_SNORM, {8, 8, 8, 8}, GL_SIGNED_NORMALIZED},
+        {"rg16f", GL_RG16F, {16, 16}, GL_FLOAT},
+        {"rgba32f", GL_RGBA32F, {32, 32, 32, 32}, GL_FLOAT},
+        {"r11g11b10f", GL_R11F_G11F_B10F, {11, 11, 10}, GL_FLOAT},
+        {"r32i", GL_R32I, {32}, GL_INT},
+        {"r32ui", GL_R32UI, {32}, GL_UNSIGNED_INT},
+        {"depth16", GL_DEPTH_COMPONENT16, {0, 0, 0, 0, 16}, GL_UNSIGNED_NORMALIZED},
+        {"depth24", GL_DEPTH_COMPONENT24, {0, 0, 0, 0, 24}, GL_UNSIGNED_NORMALIZED},
+        {"depth32f", GL_DEPTH_COMPONENT32F, {0, 0, 0, 0, 32}, GL_FLOAT},
+        {"depth24stencil8", GL_DEPTH24_STENCIL8, {0, 0, 0, 0, 24, 8}, GL_UNSIGNED_NORMALIZED},
+        {"depth32fstencil8", GL_DEPTH32F_STENCIL8, {0, 0, 0, 0, 32, 8}, GL_FLOAT},
+    };
+    static const GLenum sizes[] = {GL_TEXTURE_RED_SIZE, GL_TEXTURE_GREEN_SIZE, GL_TEXTURE_BLUE_SIZE,
+                                   GL_TEXTURE_ALPHA_SIZE, GL_TEXTURE_DEPTH_SIZE, GL_TEXTURE_STENCIL_SIZE};
+    static const GLenum types[] = {GL_TEXTURE_RED_TYPE, GL_TEXTURE_GREEN_TYPE, GL_TEXTURE_BLUE_TYPE,
+                                   GL_TEXTURE_ALPHA_TYPE, GL_TEXTURE_DEPTH_TYPE};
+    for (unsigned i = 0; i < sizeof all / sizeof *all; i++) {
+        GLuint tex;
+        GLint got = -1;
+        glGenTextures(1, &tex);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexStorage2D(GL_TEXTURE_2D, 2, all[i].internal, 16, 8);
+        glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, GL_TEXTURE_INTERNAL_FORMAT, &got);
+        if (got != (GLint)all[i].internal) fail("%s: the format is 0x%x", all[i].name, got);
+        for (int k = 0; k < 6; k++) {
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, sizes[k], &got);
+            if (got != all[i].bits[k]) fail("%s: component %d has %d bits instead of %d", all[i].name, k, got, all[i].bits[k]);
+        }
+        for (int k = 0; k < 5; k++) {
+            glGetTexLevelParameteriv(GL_TEXTURE_2D, 1, types[k], &got);
+            GLint want = all[i].bits[k] ? all[i].type : GL_NONE;
+            if (got != want) fail("%s: component %d is of type 0x%x instead of 0x%x", all[i].name, k, got, want);
+        }
+        no_error(all[i].name);
+        glDeleteTextures(1, &tex);
+    }
+}
+
+// ------------------------------------------------- several samples per pixel
+
+static void float_rect(const color c, float x0, float y0, float x1, float y1, float z) {
+    static GLuint p;
+    if (!p) p = program(RECT_VS, PLAIN_FS);
+    glUseProgram(p);
+    glUniform4fv(glGetUniformLocation(p, "color"), 1, c);
+    glUniform4f(glGetUniformLocation(p, "rect"), x0 * 2 / W - 1, y0 * 2 / H - 1, x1 * 2 / W - 1, y1 * 2 / H - 1);
+    glUniform1f(glGetUniformLocation(p, "z"), z);
+    glBindVertexArray(unit_square());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+}
+
+// A framebuffer with four samples, on a renderbuffer or on a texture.
+static GLuint samples_target(int texture, GLenum internal, GLenum depth, GLuint names[2]) {
+    static const GLenum points[] = {GL_COLOR_ATTACHMENT0, GL_DEPTH_STENCIL_ATTACHMENT, GL_DEPTH_ATTACHMENT};
+    GLuint f;
+    glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    for (int i = 0; i < 2; i++) {
+        GLenum format = i ? depth : internal, point = points[i + (i && depth == GL_DEPTH_COMPONENT24)];
+        if (!format) continue;
+        if (texture) {
+            glGenTextures(1, &names[i]);
+            glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, names[i]);
+            glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, format, W, H, GL_TRUE);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, point, GL_TEXTURE_2D_MULTISAMPLE, names[i], 0);
+        } else {
+            glGenRenderbuffers(1, &names[i]);
+            glBindRenderbuffer(GL_RENDERBUFFER, names[i]);
+            glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, format, W, H);
+            glFramebufferRenderbuffer(GL_FRAMEBUFFER, point, GL_RENDERBUFFER, names[i]);
+        }
+    }
+    no_error("creating images with samples");
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) fail("status 0x%x of a framebuffer with samples", status);
+    glViewport(0, 0, W, H);
+    return f;
+}
+
+// One color for each sample of an edge in the middle of the pixels of column 10.
+static void edge_scene(void) {
+    glClearColor(A[0], A[1], A[2], A[3]);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    float_rect(B, 10.5f, 8, 40, 48, 0);
+    float_rect(C, 30, 0, 64, 20, 0);
+}
+static void edge_result(struct target *t, int sample) { // -1 for the average
+    float at[2] = {0, 0};
+    color half;
+    if (sample >= 0) glGetMultisamplefv(GL_SAMPLE_POSITION, sample, at);
+    for (int k = 0; k < 4; k++) half[k] = sample < 0 ? (A[k] + B[k]) / 2 : at[0] > .5f ? B[k] : A[k];
+    put(t, 0, 0, W, H, A);
+    put(t, 10, 8, 11, 48, half);
+    put(t, 11, 8, 40, 48, B);
+    put(t, 30, 0, 64, 20, C);
+}
+
+static void resolved(int arg) { // the average of the samples in every format, with glBlitFramebuffer
+    int format = arg / 2, texture = arg % 2;
+    static struct target t;
+    GLuint names[2];
+    if (formats[format].renders != 1) skip("not always renderable");
+    if (!make(&t, format, 0)) return;
+    GLuint from = samples_target(texture, t.f->internal, 0, names);
+    edge_scene();
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, from);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+    glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    no_error("glBlitFramebuffer");
+    edge_result(&t, -1);
+    if (t.f->srgb) return check_blended(&t, 40, "resolved"); // which average is not said
+    check_blended(&t, t.f->tol > 1 ? 0 : 1, "resolved");
+}
+
+static GLuint fetch_samples(void) {
+    static GLuint p;
+    if (!p)
+        p = program("#version 310 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform float z;\n"
+                    "void main() { gl_Position = vec4(mix(rect.xy, rect.zw, p), z, 1.0); }\n",
+                    "#version 310 es\nprecision highp float;\nuniform highp sampler2DMS t;\nuniform int s;\nout vec4 o;\n"
+                    "void main() { o = texelFetch(t, ivec2(gl_FragCoord.xy), s); }\n");
+    return p;
+}
+static void fetched(int format) { // single samples of a texture
+    static struct target t;
+    GLuint names[2], p = fetch_samples();
+    if (formats[format].renders != 1) skip("not always renderable");
+    if (!make(&t, RGBA8, 0)) return;
+    GLuint fbo = samples_target(1, formats[format].internal, 0, names);
+    t.f = &formats[format];
+    for (int round = 0; round < 2; round++) {
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        if (!round) edge_scene();
+        else float_rect(D, 2, 50, 30, 60, 0); // the next pass keeps the rest
+        for (int s = 0; s < 4; s++) {
+            char what[60];
+            snprintf(what, sizeof what, "sample %d of round %d", s, round);
+            glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+            edge_result(&t, s);
+            if (round) put(&t, 2, 50, 30, 60, D);
+            glUseProgram(p);
+            glUniform1i(glGetUniformLocation(p, "s"), s);
+            glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, names[0]);
+            // `look` compares what a shader sees, which is linear.
+            look(&t, p, 0, what);
+        }
+    }
+}
+
+static void masked_samples(int texture) { // each sample has a color of its own
+    static struct target t;
+    GLuint names[2], p = fetch_samples();
+    color sum = {0};
+    if (!make(&t, RGBA8, 0)) return;
+    GLuint fbo = samples_target(texture, GL_RGBA8, GL_DEPTH24_STENCIL8, names);
+    glClearColor(0, 0, 0, 0);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    glEnable(GL_SAMPLE_MASK);
+    for (int s = 0; s < 4; s++) {
+        glSampleMaski(0, 1u << s);
+        float_rect(palette[s], 0, 0, W, H, 0);
+        for (int k = 0; k < 4; k++) sum[k] += palette[s][k] / 4;
+    }
+    glDisable(GL_SAMPLE_MASK);
+    for (int s = 0; s < 4 && texture; s++) {
+        put(&t, 0, 0, W, H, palette[s]);
+        glUseProgram(p);
+        glUniform1i(glGetUniformLocation(p, "s"), s);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, names[0]);
+        look(&t, p, 0, "one sample");
+    }
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, t.fbo);
+    glBlitFramebuffer(0, 0, W, H, 0, 0, W, H, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    put(&t, 0, 0, W, H, sum);
+    check_blended(&t, 1, "the average");
+}
+
+static void depth_samples(int how) { // depths of single samples; 1: nothing but a clear
+    static const struct format red = {"depth", GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE, 1, 1, 0, 1};
+    static struct target t;
+    GLuint names[2], p = fetch_samples();
+    if (!make(&t, RGBA8, 0)) return;
+    GLuint fbo = samples_target(1, how == 2 ? 0 : GL_RGBA8, GL_DEPTH_COMPONENT24, names);
+    glEnable(GL_DEPTH_TEST);
+    glDepthFunc(GL_ALWAYS);
+    glClearDepthf(.8f);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    if (how != 1) float_rect(B, 10.5f, 8, 40, 48, -.5f);
+    glDisable(GL_DEPTH_TEST);
+    t.f = &red;
+    for (int s = 0; s < 4; s++) {
+        float at[2] = {0, 0};
+        const color far = {.8f}, near = {.25f};
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glGetMultisamplefv(GL_SAMPLE_POSITION, s, at);
+        put(&t, 0, 0, W, H, far);
+        if (how != 1) {
+            put(&t, 10, 8, 11, 48, at[0] > .5f ? near : far);
+            put(&t, 11, 8, 40, 48, near);
+        }
+        glUseProgram(p);
+        glUniform1i(glGetUniformLocation(p, "s"), s);
+        glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, names[1]);
+        look(&t, p, 0, "depth of a sample");
+    }
+}
+
+static void samples_state(int arg) {
+    (void)arg;
+    GLuint names[2], tex;
+    GLint v = -1;
+    struct { GLenum want, got; const char *what; } calls[40];
+    int n = 0;
+#define TRY(error, call) (call, calls[n].want = error, calls[n].got = glGetError(), calls[n++].what = #call)
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex);
+    TRY(GL_INVALID_ENUM, glTexStorage2DMultisample(GL_TEXTURE_2D, 4, GL_RGBA8, 8, 8, 1));
+    TRY(GL_INVALID_ENUM, glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA, 8, 8, 1));
+    TRY(GL_INVALID_VALUE, glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_RGBA8, 8, 8, 1));
+    TRY(GL_INVALID_VALUE, glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 4, GL_RGBA8, 0, 8, 1));
+    TRY(GL_INVALID_OPERATION, glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 64, GL_RGBA8, 8, 8, 1));
+    TRY(0, glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 2, GL_RGBA8, 9, 8, 1));
+    TRY(GL_INVALID_OPERATION, glTexStorage2DMultisample(GL_TEXTURE_2D_MULTISAMPLE, 2, GL_RGBA8, 9, 8, 1));
+    TRY(GL_INVALID_ENUM, glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_MIN_FILTER, GL_NEAREST));
+    TRY(GL_INVALID_OPERATION, glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_BASE_LEVEL, 1));
+    TRY(0, glTexParameteri(GL_TEXTURE_2D_MULTISAMPLE, GL_TEXTURE_SWIZZLE_R, GL_BLUE));
+    TRY(0, glGetIntegerv(GL_TEXTURE_BINDING_2D_MULTISAMPLE, &v));
+    if (v != (GLint)tex) fail("the bound texture is %d instead of %d", v, tex);
+    TRY(0, glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_WIDTH, &v));
+    if (v != 9) fail("the width is %d instead of 9", v);
+    TRY(0, glGetTexLevelParameteriv(GL_TEXTURE_2D_MULTISAMPLE, 0, GL_TEXTURE_SAMPLES, &v));
+    if (v < 2) fail("%d samples instead of at least 2", v);
+    samples_target(1, GL_RGBA8, 0, names);
+    TRY(GL_INVALID_VALUE, glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D_MULTISAMPLE, tex, 1));
+    TRY(GL_INVALID_OPERATION, glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0));
+    TRY(0, glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &v));
+    if (v != GL_TEXTURE) fail("the attachment is a 0x%x instead of a texture", v);
+    TRY(0, glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &v));
+    if (v != (GLint)names[0]) fail("the attachment is %d instead of %d", v, names[0]);
+    glDeleteTextures(1, &names[0]);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT) fail("status 0x%x after the texture is gone", status);
+    // What the driver reads out of a texture without an image, and its size.
+    static struct target t;
+    if (!make(&t, RGBA8, 0)) return;
+    GLuint p = program("#version 310 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform float z;\n"
+                       "void main() { gl_Position = vec4(mix(rect.xy, rect.zw, p), z, 1.0); }\n",
+                       "#version 310 es\nprecision highp float;\nuniform highp sampler2DMS t;\nout vec4 o;\n"
+                       "void main() { o = vec4(vec2(textureSize(t)) / 10.0, texelFetch(t, ivec2(0), 1).x * 0.0, 1.0); }\n");
+    glBindTexture(GL_TEXTURE_2D_MULTISAMPLE, tex);
+    put(&t, 0, 0, W, H, (color){.9f, .8f, 0, 1});
+    look(&t, p, 0, "the size");
+    for (int i = 0; i < n; i++)
+        if (calls[i].want != calls[i].got) fail("error 0x%x instead of 0x%x after %s", calls[i].got, calls[i].want, calls[i].what);
+#undef TRY
+}
+
+static void no_images(int samples) { // a framebuffer without any image counts samples
+    GLuint f, q[4];
+    GLint v = -1;
+    glGenFramebuffers(1, &f);
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    GLenum status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT) fail("status 0x%x at first", status);
+    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH, 100);
+    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_HEIGHT, 80);
+    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_SAMPLES, samples);
+    no_error("glFramebufferParameteri");
+    glGetFramebufferParameteriv(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH, &v);
+    if (v != 100) fail("a width of %d instead of 100", v);
+    status = glCheckFramebufferStatus(GL_FRAMEBUFFER);
+    if (status != GL_FRAMEBUFFER_COMPLETE) fail("status 0x%x with a size", status);
+    glViewport(0, 0, 100, 80);
+    glGenQueries(4, q);
+    glEnable(GL_SCISSOR_TEST);
+    for (int i = 0; i < 4; i++) {
+        // On the left, beyond the size of the framebuffer, at its last pixel, and nothing.
+        static const int boxes[4][4] = {{0, 0, 10, 10}, {100, 0, 20, 80}, {99, 79, 1, 1}, {5, 5, 0, 5}};
+        glScissor(boxes[i][0], boxes[i][1], boxes[i][2], boxes[i][3]);
+        glBeginQuery(GL_ANY_SAMPLES_PASSED, q[i]);
+        flat(B, 0, 0, W, H, 0);
+        glEndQuery(GL_ANY_SAMPLES_PASSED);
+    }
+    glDisable(GL_SCISSOR_TEST);
+    for (int i = 0; i < 4; i++) {
+        GLuint seen = 7;
+        glGetQueryObjectuiv(q[i], GL_QUERY_RESULT, &seen);
+        if (!!seen != (i == 0 || i == 2)) fail("query %d says %u", i, seen);
+    }
+    no_error("queries without an image");
+    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER_DEFAULT_WIDTH, -1);
+    if (glGetError() != GL_INVALID_VALUE) fail("a negative width is no error");
+    glFramebufferParameteri(GL_FRAMEBUFFER, GL_FRAMEBUFFER, 1);
+    if (glGetError() != GL_INVALID_ENUM) fail("an unknown parameter is no error");
+    // An image has its own size.
+    static struct target t;
+    if (!make(&t, RGBA8, 0)) return;
+    glBindFramebuffer(GL_FRAMEBUFFER, f);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, t.tex, 0);
+    t.fbo = f;
+    clear(&t, A, -1);
+    rect(&t, 3, 4, 50, 60, 0, B);
+    check(&t, "with an image after all");
+}
+
+// ------------------------------------------------------------------ pipelines
+
+static GLuint stage_program(GLenum stage, const char *text) {
+    char log[200] = "";
+    GLint ok = 0;
+    GLuint p = glCreateShaderProgramv(stage, 1, &text);
+    glGetProgramiv(p, GL_LINK_STATUS, &ok);
+    glGetProgramInfoLog(p, sizeof log, 0, log);
+    if (!ok) fail("a stage does not link: %s", log);
+    return p;
+}
+static GLuint pipeline_of(GLuint vertex, GLuint fragment) {
+    GLuint p;
+    glGenProgramPipelines(1, &p);
+    glUseProgramStages(p, GL_VERTEX_SHADER_BIT, vertex);
+    glUseProgramStages(p, GL_FRAGMENT_SHADER_BIT, fragment);
+    return p;
+}
+static int uniform_of(GLuint p, const char *name) { return glGetUniformLocation(p, name); }
+
+// Both stages have a uniform `tint`, a texture and a block with names that the
+// other one uses for something else.
+static const char STAGED_VS[] =
+    "#version 310 es\n"
+    "layout(location = 0) in vec2 p;\n"
+    "uniform vec4 rect;\n"
+    "uniform float tint;\n"
+    "uniform highp sampler2D image;\n"
+    "layout(std140, binding = 1) uniform Block { vec4 first; vec4 second; };\n"
+    "layout(location = 2) out vec4 color;\n"
+    "layout(location = 3) flat out ivec2 numbers;\n"
+    "void main() {\n"
+    "  gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0);\n"
+    "  color = vec4(tint, texelFetch(image, ivec2(1, 0), 0).g, second.b, 1.0);\n"
+    "  numbers = ivec2(gl_VertexID / 100, 51);\n"
+    "}\n";
+static const char STAGED_FS[] =
+    "#version 310 es\n"
+    "precision highp float;\nprecision highp int;\n"
+    "layout(location = 2) in vec4 shade;\n"
+    "layout(location = 3) flat in ivec2 other;\n"
+    "uniform vec4 tint;\n"
+    "uniform highp sampler2D image;\n"
+    "layout(std140, binding = 2) uniform Block { vec4 first; } inside;\n"
+    "layout(location = 0) out vec4 o;\n"
+    "void main() {\n"
+    "  o = shade * tint + vec4(inside.first.r, texelFetch(image, ivec2(0, 0), 0).g, float(other.y + other.x) / 255.0, 0.0);\n"
+    "}\n";
+
+enum { P_FIRST, P_ACTIVE, P_NAMED, P_STAGES, P_BLEND, P_OVERRULED, P_REPEATED, P_WAYS };
+static const char *const pipeline_ways[] = {"first", "active", "named", "stages", "blend", "overruled", "repeated"};
+static void pipelines(int way) {
+    static struct target t;
+    if (!make(&t, RGBA8, 0)) return;
+    GLuint vertex = stage_program(GL_VERTEX_SHADER, STAGED_VS), fragment = stage_program(GL_FRAGMENT_SHADER, STAGED_FS);
+    GLuint pipeline = pipeline_of(vertex, fragment), images[2], blocks[2];
+    static const unsigned char texels[2][8] = {{0, 0, 0, 0, 9, 102, 9, 9}, {0, 51, 0, 0, 9, 9, 9, 9}};
+    static const float values[2][8] = {{0, 0, 0, 0, 0, 0, .4f, 0}, {.2f, 0, 0, 0}};
+    glGenTextures(2, images);
+    glGenBuffers(2, blocks);
+    for (int i = 0; i < 2; i++) {
+        glActiveTexture(GL_TEXTURE3 + i);
+        glBindTexture(GL_TEXTURE_2D, images[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels[i]);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glBindBuffer(GL_UNIFORM_BUFFER, blocks[i]);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof values[i], values[i], GL_STATIC_DRAW);
+        glBindBufferBase(GL_UNIFORM_BUFFER, 1 + i, blocks[i]);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    clear(&t, A, -1);
+    glBindVertexArray(unit_square());
+    if (way == P_OVERRULED) flat(D, 32, 32, 64, 64, 0), put(&t, 32, 32, 64, 64, D);
+    glUseProgram(0);
+    glBindProgramPipeline(pipeline);
+    glProgramUniform1i(vertex, uniform_of(vertex, "image"), 3);
+    glProgramUniform1i(fragment, uniform_of(fragment, "image"), 4);
+    // Without the lookups: 0.2 more red, 0.2 more green and 51 / 255 more blue.
+    const float tint[4] = {.5f, .5f, .5f, 1};
+    static const float full[4] = {-1, -1, 1, 1};
+    if (way == P_ACTIVE) {
+        glActiveShaderProgram(pipeline, vertex);
+        glUniform4fv(uniform_of(vertex, "rect"), 1, full);
+        glUniform1f(uniform_of(vertex, "tint"), .8f);
+        glActiveShaderProgram(pipeline, fragment);
+        glUniform4fv(uniform_of(fragment, "tint"), 1, tint);
+    } else {
+        glProgramUniform4f(vertex, uniform_of(vertex, "rect"), -1, -1, 1, 1);
+        glProgramUniform1f(vertex, uniform_of(vertex, "tint"), .8f);
+        glProgramUniform4f(fragment, uniform_of(fragment, "tint"), .5f, .5f, .5f, 1);
+    }
+    no_error("setting up the pipeline");
+    const color all = {.8f * .5f + .2f, .4f * .5f + .2f, .4f * .5f + .2f, 1};
+    if (way != P_REPEATED && way != P_OVERRULED) {
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        put(&t, 0, 0, W, H, all);
+    }
+    switch (way) {
+    case P_STAGES: { // another fragment stage, and back to the first one
+        GLuint other = stage_program(GL_FRAGMENT_SHADER, "#version 310 es\nprecision highp float;\n"
+                                     "layout(location = 2) in vec4 c;\nlayout(location = 3) flat in highp ivec2 numbers;\n"
+                                     "uniform float tint;\nlayout(location = 0) out vec4 o;\n"
+                                     "void main() { o = vec4(c.rg * tint, float(numbers.y - 51), 1.0); }\n");
+        glProgramUniform1f(other, uniform_of(other, "tint"), .25f);
+        glUseProgramStages(pipeline, GL_FRAGMENT_SHADER_BIT, other);
+        glProgramUniform4f(vertex, uniform_of(vertex, "rect"), 0, 0, 1, 1);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        put(&t, 32, 32, 64, 64, (color){.2f, .1f, 0, 1});
+        glUseProgramStages(pipeline, GL_FRAGMENT_SHADER_BIT, fragment);
+        glProgramUniform4f(vertex, uniform_of(vertex, "rect"), -1, -1, 0, 0);
+        glProgramUniform1f(vertex, uniform_of(vertex, "tint"), .4f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        put(&t, 0, 0, 32, 32, (color){.4f, .4f, .4f, 1});
+        break;
+    }
+    case P_BLEND: // the driver needs another version of the program for this
+        glEnable(GL_BLEND);
+        glBlendEquationSeparate(GL_MAX, GL_MIN);
+        glProgramUniform4f(vertex, uniform_of(vertex, "rect"), 0, -1, 1, 1);
+        glProgramUniform1f(vertex, uniform_of(vertex, "tint"), 0);
+        glProgramUniform4f(fragment, uniform_of(fragment, "tint"), 1, 1, 1, .5f);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        glDisable(GL_BLEND);
+        put(&t, 32, 0, 64, 64, (color){.6f, .6f, .6f, .5f});
+        break;
+    case P_OVERRULED: { // a program in use comes first
+        GLuint p = program(RECT_VS, PLAIN_FS);
+        glUseProgram(p);
+        glUniform4fv(glGetUniformLocation(p, "color"), 1, B);
+        glUniform4f(glGetUniformLocation(p, "rect"), -1, -1, 0, 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        put(&t, 0, 0, 32, 32, B);
+        glUseProgram(0);
+        glProgramUniform4f(vertex, uniform_of(vertex, "rect"), 0, -1, 1, 0);
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        put(&t, 32, 0, 64, 32, all);
+        break;
+    }
+    case P_REPEATED: // nothing but uniforms changes between these draws
+        for (int i = 0; i < 64; i++) {
+            float x = i % 8 / 4.f - 1, y = i / 8 / 4.f - 1;
+            glProgramUniform4f(vertex, uniform_of(vertex, "rect"), x, y, x + .25f, y + .25f);
+            if (i % 3 == 0) glProgramUniform1f(vertex, uniform_of(vertex, "tint"), i / 128.f);
+            if (i % 5 == 0) glProgramUniform4f(fragment, uniform_of(fragment, "tint"), 1, i / 128.f, 0, 1);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            color c = {i / 3 * 3 / 128.f + .2f, .4f * (i / 5 * 5) / 128.f + .2f, .2f, 1};
+            put(&t, i % 8 * 8, i / 8 * 8, i % 8 * 8 + 8, i / 8 * 8 + 8, c);
+        }
+        break;
+    }
+    no_error("drawing with a pipeline");
+    glBindProgramPipeline(0);
+    check(&t, "drawn with a pipeline");
+}
+
+static void pipeline_state(int arg) {
+    (void)arg;
+    GLuint p, all;
+    GLint v = -1;
+    struct { GLenum want, got; const char *what; } calls[40];
+    int n = 0;
+    static struct target t;
+    if (!make(&t, RGBA8, 0)) return;
+#define TRY(error, call) (call, calls[n].want = error, calls[n].got = glGetError(), calls[n++].what = #call)
+    GLuint vertex = stage_program(GL_VERTEX_SHADER, STAGED_VS), fragment = stage_program(GL_FRAGMENT_SHADER, STAGED_FS);
+    GLuint wrong = stage_program(GL_FRAGMENT_SHADER, "#version 310 es\nprecision highp float;\nlayout(location = 7) in vec4 c;\n"
+                                 "layout(location = 0) out vec4 o;\nvoid main() { o = c; }\n");
+    all = program(RECT_VS, PLAIN_FS);
+    glGenProgramPipelines(1, &p);
+    if (glIsProgramPipeline(p)) fail("a name is a pipeline before its first use");
+    TRY(GL_INVALID_OPERATION, glBindProgramPipeline(p + 100));
+    TRY(GL_INVALID_OPERATION, glUseProgramStages(p, GL_VERTEX_SHADER_BIT, all));
+    TRY(GL_INVALID_VALUE, glUseProgramStages(p, 0x4000, vertex));
+    TRY(GL_INVALID_VALUE, glUseProgramStages(p, GL_VERTEX_SHADER_BIT, 9999));
+    TRY(0, glUseProgramStages(p, GL_ALL_SHADER_BITS, vertex));
+    if (!glIsProgramPipeline(p)) fail("a used name is no pipeline");
+    TRY(0, glGetProgramPipelineiv(p, GL_VERTEX_SHADER, &v));
+    if (v != (GLint)vertex) fail("the vertex stage is %d", v);
+    TRY(0, glGetProgramPipelineiv(p, GL_FRAGMENT_SHADER, &v));
+    if (v) fail("the fragment stage is %d", v);
+    TRY(GL_INVALID_ENUM, glGetProgramPipelineiv(p, GL_LINK_STATUS, &v));
+    TRY(0, glUseProgramStages(p, GL_FRAGMENT_SHADER_BIT, fragment));
+    TRY(0, glValidateProgramPipeline(p));
+    TRY(0, glGetProgramPipelineiv(p, GL_VALIDATE_STATUS, &v));
+    if (v != 1) fail("a good pipeline is not valid");
+    glUseProgram(0);
+    TRY(0, glBindProgramPipeline(p));
+    TRY(0, glGetIntegerv(GL_PROGRAM_PIPELINE_BINDING, &v));
+    if (v != (GLint)p) fail("the bound pipeline is %d", v);
+    TRY(GL_INVALID_OPERATION, glUniform1f(0, 1));
+    glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    glBindVertexArray(unit_square());
+    // Half of the stages: no error, whatever comes of it.
+    TRY(0, glUseProgramStages(p, GL_VERTEX_SHADER_BIT, 0));
+    TRY(0, glDrawArrays(GL_TRIANGLE_STRIP, 0, 4));
+    // Nobody writes what the fragment stage reads.
+    TRY(0, glUseProgramStages(p, GL_VERTEX_SHADER_BIT, vertex));
+    TRY(0, glUseProgramStages(p, GL_FRAGMENT_SHADER_BIT, wrong));
+    TRY(0, glValidateProgramPipeline(p));
+    TRY(0, glGetProgramPipelineiv(p, GL_VALIDATE_STATUS, &v));
+    if (v) fail("stages that do not fit are valid");
+    TRY(GL_INVALID_OPERATION, glDrawArrays(GL_TRIANGLE_STRIP, 0, 4));
+    // The names of programs in a pipeline live on.
+    glDeleteProgram(vertex);
+    if (!glIsProgram(vertex)) fail("the pipeline lost its program");
+    TRY(0, glDeleteProgramPipelines(1, &p));
+    if (glIsProgram(vertex)) fail("the program is still there");
+    TRY(0, glGetIntegerv(GL_PROGRAM_PIPELINE_BINDING, &v));
+    if (v) fail("a pipeline that is gone is still bound");
+    for (int i = 0; i < n; i++)
+        if (calls[i].want != calls[i].got) fail("error 0x%x instead of 0x%x after %s", calls[i].got, calls[i].want, calls[i].what);
+#undef TRY
+}
+
+static void pipeline_compute(int arg) { // the compute stage of the pipeline that also draws
+    (void)arg;
+    static struct target t;
+    static const GLuint zeros[4];
+    if (!make(&t, RGBA8, 0)) return;
+    GLuint compute = stage_program(GL_COMPUTE_SHADER, "#version 310 es\nlayout(local_size_x = 1) in;\n"
+                                   "layout(std430, binding = 0) buffer B { uint data[]; };\nuniform uint add;\n"
+                                   "void main() { data[gl_GlobalInvocationID.x] = gl_GlobalInvocationID.x + add; }\n");
+    GLuint vertex = stage_program(GL_VERTEX_SHADER, STAGED_VS), fragment = stage_program(GL_FRAGMENT_SHADER, STAGED_FS);
+    GLuint p = pipeline_of(vertex, fragment), b;
+    glUseProgramStages(p, GL_COMPUTE_SHADER_BIT, compute);
+    glUseProgram(0);
+    glBindProgramPipeline(p);
+    glActiveShaderProgram(p, compute);
+    glUniform1ui(uniform_of(compute, "add"), 40);
+    glGenBuffers(1, &b);
+    glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b);
+    glBufferData(GL_SHADER_STORAGE_BUFFER, sizeof zeros, zeros, GL_DYNAMIC_COPY);
+    glDispatchCompute(4, 1, 1);
+    glMemoryBarrier(GL_ALL_BARRIER_BITS);
+    no_error("a dispatch with a pipeline");
+    GLuint *got = glMapBufferRange(GL_SHADER_STORAGE_BUFFER, 0, sizeof zeros, GL_MAP_READ_BIT);
+    for (int i = 0; got && i < 4; i++)
+        if (got[i] != 40u + i) fail("value %d is %u instead of %u", i, got[i], 40u + i);
+    glUnmapBuffer(GL_SHADER_STORAGE_BUFFER);
+}
+
+static void uniform_locations(int how) { // that the shaders name; 1: in a pipeline
+    static struct target t;
+    if (!make(&t, RGBA8, 0)) return;
+    static const char vs[] = "#version 310 es\nlayout(location = 0) in vec2 p;\nlayout(location = 40) uniform vec4 rect;\n"
+                             "void main() { gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0); }\n";
+    static const char fs[] = "#version 310 es\nprecision highp float;\nprecision highp int;\nstruct S { vec4 a; float b[2]; };\n"
+                             "layout(location = 3) uniform S s;\nlayout(location = 0) uniform vec4 unused;\nuniform vec4 free;\n"
+                             "layout(location = 10, binding = 5) uniform highp sampler2D images[2];\nuniform int one;\n"
+                             "layout(location = 0) out vec4 o;\n"
+                             "void main() { o = s.a * s.b[one] + free + texelFetch(images[1], ivec2(0), 0); }\n";
+    GLuint p, f, image;
+    if (how) {
+        p = stage_program(GL_VERTEX_SHADER, vs);
+        f = stage_program(GL_FRAGMENT_SHADER, fs);
+        glUseProgram(0);
+        glBindProgramPipeline(pipeline_of(p, f));
+    } else {
+        p = f = program(vs, fs);
+        glUseProgram(p);
+    }
+    static const struct { const char *name; int want; } places[] = {
+        {"s.a", 3}, {"s.b", 4}, {"s.b[1]", 5}, {"images[0]", 10}, {"images[1]", 11}, {"unused", -2}, {"nothing", -1},
+    };
+    for (unsigned i = 0; i < sizeof places / sizeof *places; i++) {
+        int got = uniform_of(f, places[i].name);
+        // The driver may forget what nothing uses.
+        if (got != places[i].want && !(places[i].want == -2 && (got == -1 || !got)))
+            fail("%s is at %d instead of %d", places[i].name, got, places[i].want);
+    }
+    static const unsigned char texel[4] = {0, 51, 0, 0};
+    glGenTextures(1, &image);
+    glActiveTexture(GL_TEXTURE6);
+    glBindTexture(GL_TEXTURE_2D, image);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glActiveTexture(GL_TEXTURE0);
+    glProgramUniform4f(p, 40, -1, -1, 1, 1);
+    glProgramUniform4f(f, 0, 9, 9, 9, 9); // has no effect
+    glProgramUniform4f(f, 3, .5f, .5f, 0, 1);
+    glProgramUniform1f(f, 5, .8f);
+    glProgramUniform1i(f, uniform_of(f, "one"), 1);
+    glProgramUniform4f(f, uniform_of(f, "free"), 0, 0, .6f, .2f);
+    no_error("setting uniforms at their places");
+    clear(&t, A, -1);
+    glBindVertexArray(unit_square());
+    glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+    put(&t, 0, 0, W, H, (color){.4f, .6f, .6f, 1});
+    glBindProgramPipeline(0);
+    check(&t, "with uniforms at their places");
 }
 
 // ---------------------------------------------------------- passes and draws
@@ -5595,7 +6215,7 @@ static void start(void) {
     EGL_CALLS(LOAD_EGL)
     GL_CALLS(LOAD_GL)
 #define FIND_GL(name, NAME) name = (PFNGL##NAME##PROC)eglGetProcAddress(#name);
-    GL_CALLS_TO_IMAGES(FIND_GL)
+    MORE_GL_CALLS(FIND_GL)
     PFNEGLGETPLATFORMDISPLAYEXTPROC get =
         (PFNEGLGETPLATFORMDISPLAYEXTPROC)eglGetProcAddress("eglGetPlatformDisplayEXT");
     EGLDisplay d = get ? get(EGL_PLATFORM_SURFACELESS_MESA, EGL_DEFAULT_DISPLAY, 0) : EGL_NO_DISPLAY;
@@ -5650,6 +6270,22 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 2 * I_KINDS * N_CASES; i++)
         add(images_missing, i, "images-%s-missing-%s%s", image_kinds[i % I_KINDS], missing_cases[i / I_KINDS % N_CASES], i / I_KINDS / N_CASES ? "-shadow" : "");
     add(image_state, 0, "images-errors");
+    for (int i = 0; i < 2 * FORMATS; i++) add(resolved, i, "msaa-%s%s", formats[i / 2].name, i % 2 ? "-texture" : "");
+    for (int i = 0; i < FORMATS; i++) add(fetched, i, "msaa-fetch-%s", formats[i].name);
+    add(masked_samples, 0, "msaa-mask");
+    add(masked_samples, 1, "msaa-mask-texture");
+    add(depth_samples, 0, "msaa-depth");
+    add(depth_samples, 1, "msaa-depth-clear");
+    add(depth_samples, 2, "msaa-depth-only");
+    add(samples_state, 0, "msaa-errors");
+    add(level_state, 0, "level-state");
+    add(no_images, 0, "empty-one");
+    add(no_images, 4, "empty-four");
+    for (int i = 0; i < P_WAYS; i++) add(pipelines, i, "pipeline-%s", pipeline_ways[i]);
+    add(pipeline_state, 0, "pipeline-errors");
+    add(pipeline_compute, 0, "pipeline-compute");
+    add(uniform_locations, 0, "locations-program");
+    add(uniform_locations, 1, "locations-pipeline");
     add(copy_bits, 0, "copybits-rgba8-srgb8a8");
     add(copy_bits, 1, "copybits-srgb8a8-rgba8");
     add(copy_bits, 2, "copybits-rg16f-rgba8");
