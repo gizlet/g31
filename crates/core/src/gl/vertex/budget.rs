@@ -9,6 +9,8 @@ const MAX_BYTES: usize = 34 << 20;
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Usage {
     triangles: usize,
+    /// Those of them in draws that a pass does as a whole.
+    whole: usize,
     streams: usize,
     pub(super) expansion: polygon::Budget,
 }
@@ -16,9 +18,10 @@ pub(super) struct Usage {
 impl Usage {
     pub(super) fn set_triangles(&mut self, triangles: usize) {
         self.triangles = triangles;
+        self.whole = 0;
     }
     pub fn check_count(self, n: usize) -> Result<()> {
-        if n > MAX_TRIANGLES - self.triangles {
+        if n > g31_linux::MAX_MESH_PASS_TRIANGLES.saturating_sub(self.triangles) {
             return Err(OUT_OF_MEMORY);
         }
         Ok(())
@@ -52,9 +55,20 @@ fn push<T>(queue: &mut Vec<T>, value: T) -> Result<()> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Entry {
-    Draw,
+    /// Primitives that can need a command each.
+    Single,
+    /// A draw that stays whole.
+    Whole,
     Clear,
     Barrier,
+}
+
+/// Whether a pass draws such vertices at once. `Layout::commands` refuses too
+/// many of them if something else in the pass makes it take them apart.
+fn stays_whole(state: &Recorded) -> bool {
+    !cfg!(any(test, debug_assertions))
+        && !indexed::strict_audit()
+        && g31_linux::is_packable_program(&state.program)
 }
 
 impl Inputs {
@@ -76,18 +90,23 @@ impl Inputs {
         expansion: polygon::Budget,
     ) -> Result<Usage> {
         self.budget.check_count(n)?;
-        let draw = entry == Entry::Draw;
+        let whole = entry == Entry::Whole;
+        let draw = whole || entry == Entry::Single;
         let clear = entry == Entry::Clear;
         let next = Usage {
             expansion,
             triangles: self.budget.triangles + n,
+            whole: self.budget.whole + if whole { n } else { 0 },
             streams: self
                 .budget
                 .streams
                 .checked_add(streams)
                 .ok_or(OUT_OF_MEMORY)?,
         };
-        let ops = next.triangles - self.clears.len() - usize::from(clear);
+        let ops = next.triangles - next.whole - self.clears.len() - usize::from(clear);
+        if ops > MAX_TRIANGLES {
+            return Err(OUT_OF_MEMORY);
+        }
         let deferred = expansion.host_bytes()
             + ops * size_of::<RenderOp>().max(size_of::<g31_linux::MrtOp>())
             + (self.pending.len() + usize::from(draw))
@@ -128,7 +147,12 @@ impl Inputs {
                 .map_or(0, std::mem::size_of_val)
             + allocation(&state.extra_textures);
         let scratch = count.checked_mul(size_of::<usize>()).ok_or(OUT_OF_MEMORY)?;
-        self.projected(n, streams, Entry::Draw, scratch, self.budget.expansion)
+        let entry = if stays_whole(state) {
+            Entry::Whole
+        } else {
+            Entry::Single
+        };
+        self.projected(n, streams, entry, scratch, self.budget.expansion)
             .map(|_| ())
     }
 
@@ -146,7 +170,7 @@ impl Inputs {
         self.projected(
             capture.mesh.triangles(),
             state.values.heap_bytes() + capture.reserved_bytes(),
-            Entry::Draw,
+            Entry::Whole,
             0,
             self.budget.expansion,
         )
@@ -167,7 +191,7 @@ impl Inputs {
         self.projected(
             capture.mesh.triangles(),
             streams,
-            Entry::Draw,
+            Entry::Whole,
             0,
             self.budget.expansion,
         )
@@ -221,7 +245,11 @@ impl Inputs {
         let next = self.projected(
             packet.primitives() * packet.raster.passes(),
             streams,
-            Entry::Draw,
+            if packet.mesh() || stays_whole(&packet.state) && packet.generated.is_none() {
+                Entry::Whole
+            } else {
+                Entry::Single
+            },
             0,
             self.budget.expansion.with_packet(&packet, page)?,
         )?;

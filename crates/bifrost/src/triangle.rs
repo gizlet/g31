@@ -87,7 +87,7 @@ pub const CONTEXT: usize = 1088;
 pub const HEAP_BYTES: u32 = 2 << 20;
 /// A batch can reserve at most 32 granules in the 32-bit GPU VA space.
 pub const MAX_HEAP_BYTES: u32 = 32 * HEAP_BYTES;
-pub(crate) const VS: usize = 448;
+pub const VS: usize = 448;
 pub const FS: usize = 512;
 pub const TLS: usize = 640;
 /// Linked programs move all pushes into VS_PUSH and FS_PUSH, freeing

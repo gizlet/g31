@@ -454,7 +454,8 @@ fn mask_and_coverage_are_per_context_preserve_high_bits_and_freeze_at_capture() 
             gl.expect(0);
             assert_eq!(out, [-2., expected, -2.]);
         }
-        assert_eq!(gl.integer(COVERAGE_VALUE), i32::MAX as u32);
+        // Whole numbers are rounded, unless they are a color or a depth.
+        assert_eq!(gl.integer(COVERAGE_VALUE), 1);
         (gl.mask)(0, 2);
         (gl.disable)(ALPHA_COVERAGE);
         let b = Gl::open(client, Some(&gl));

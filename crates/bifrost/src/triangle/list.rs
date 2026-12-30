@@ -904,6 +904,11 @@ impl CompactAttrs {
     }
 }
 
+/// Vectors that a vertex shader can read.
+pub const MAX_ATTRIBUTES: usize = 8;
+/// Room for the table that `GeneralMeshLayout::write_inputs` fills.
+pub const MAX_INPUT_BUFFERS_BYTES: usize = 32 * MAX_DIRECT_BUFFERS + 16;
+
 /// Maximum number of client attribute buffer streams bound directly via
 /// `VARYING_DATA` (`1920..2112`, 192 bytes = `6 * 32`-byte slots with NPOT
 /// continuations, or `6 * 16`-byte slots + terminator when non-instanced).
@@ -971,6 +976,45 @@ impl GeneralMeshLayout {
             inst_mask,
             streams,
         )
+    }
+
+    /// Vertices of any primitive, each of them `attrs` vectors.
+    pub fn rows(vertices: usize, attrs: u8) -> Result<Self, Error> {
+        if vertices == 0
+            || vertices > 3 * super::native::MAX_TRIANGLES
+            || !(1..=MAX_ATTRIBUTES).contains(&usize::from(attrs))
+        {
+            return Err(Error::InvalidExtent);
+        }
+        Ok(Self {
+            vertices,
+            indices: 0,
+            index_type: IndexType::None,
+            instances: 1,
+            padded: vertices,
+            attrs,
+            inst_mask: 0,
+            streams: 0,
+            compact: None,
+            direct: None,
+        })
+    }
+
+    /// Two vectors for each vertex and two for each instance, with indices of
+    /// 16 bits. All of it is in one piece, as `native::Layout` has it.
+    pub fn pairs(mesh: super::native::Layout) -> Self {
+        Self {
+            vertices: mesh.vertices(),
+            indices: mesh.indices(),
+            index_type: IndexType::U16,
+            instances: mesh.instances(),
+            padded: mesh.padded_vertices(),
+            attrs: 4,
+            inst_mask: 0b1100,
+            streams: 1,
+            compact: None,
+            direct: None,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1153,11 +1197,7 @@ impl GeneralMeshLayout {
     }
 
     pub const fn instance_bytes(self) -> usize {
-        if self.instances > 1 && self.inst_attrs() > 0 {
-            self.instances * self.inst_stride()
-        } else {
-            0
-        }
+        self.instances * self.inst_stride()
     }
 
     pub const fn index_offset(self) -> usize {
@@ -1207,6 +1247,122 @@ impl GeneralMeshLayout {
             1 | 2 => VARYING_BUFFERS,
             _ => CLIP_BUFFERS,
         }
+    }
+
+    /// Vertices that the shader stores outputs for, those between the
+    /// instances included.
+    pub const fn stored_vertices(&self) -> usize {
+        self.padded * self.instances
+    }
+
+    /// The encoded number of vertices from one instance to the next, as the
+    /// flags of a draw have it.
+    pub fn instance_flags(&self) -> u32 {
+        if self.instances == 1 {
+            0
+        } else {
+            u32::from(super::native::encode_padded(self.padded)) << 16
+        }
+    }
+
+    /// Address of the first index, or zero.
+    pub fn index_address(&self, inputs_gpu: u64) -> u64 {
+        match &self.direct {
+            _ if self.indices == 0 => 0,
+            Some(d) if d.absolute_va => d.index_offset,
+            Some(d) => inputs_gpu + d.index_offset,
+            None => inputs_gpu + self.index_offset() as u64,
+        }
+    }
+
+    /// Write what the vertex shader reads its inputs through: a table of
+    /// buffers with an empty one at the end, and one descriptor for each
+    /// input. Returns the bytes of the first table.
+    pub fn write_inputs(
+        &self,
+        inputs_gpu: u64,
+        buffers: &mut [u8; MAX_INPUT_BUFFERS_BYTES],
+        attributes: &mut [u8; 8 * MAX_ATTRIBUTES],
+    ) -> usize {
+        // An instanced draw can need two entries for a buffer. The hardware
+        // counts entries.
+        let multi = self.instances > 1;
+        let size = if multi { 32 } else { 16 };
+        let mut buffer = |i: usize, va: u64, stride: usize, bytes: usize, divisor: usize| {
+            let at = i * size;
+            buffers[at..at + size].fill(0);
+            let (mode, shift) = if !multi {
+                (1, 0)
+            } else if divisor == 0 {
+                (3, super::native::encode_padded(self.padded))
+            } else {
+                let step = self.padded * divisor;
+                if step.is_power_of_two() {
+                    (2, step.trailing_zeros() as u8)
+                } else {
+                    let (shift, numerator) = super::native::npot(step);
+                    word(buffers, at + 16, 32);
+                    word(buffers, at + 20, numerator);
+                    word(buffers, at + 28, divisor as u32);
+                    (4, shift)
+                }
+            };
+            // Buffers start on 64 bytes. The inputs make up for the rest.
+            let rest = va & 63;
+            double(buffers, at, (va & !63) | mode | (u64::from(shift) << 56));
+            word(buffers, at + 8, stride as u32);
+            word(buffers, at + 12, (bytes + rest as usize) as u32);
+            rest as u32
+        };
+        let mut input = |slot: usize, format: AttrFormat, buffer: usize, offset: u32| {
+            word(
+                attributes,
+                8 * slot,
+                format.word0((buffer * size / 16) as u32),
+            );
+            word(attributes, 8 * slot + 4, offset);
+        };
+        let attrs = usize::from(self.attrs);
+        let count = if let (Some(d), Some(c)) = (&self.direct, &self.compact) {
+            let count = usize::from(d.count);
+            let base = if d.absolute_va { 0 } else { inputs_gpu };
+            let mut rest = [0; MAX_DIRECT_BUFFERS];
+            for i in 0..count {
+                let (offset, stride, bytes) = d.buffers[i];
+                let divisor = d.divisors[i] as usize;
+                rest[i] = buffer(i, base + offset, stride as usize, bytes as usize, divisor);
+            }
+            for slot in 0..attrs {
+                let from = usize::from(d.buffer_of[slot]);
+                let offset = u32::from(c.offsets[slot]) + rest[from];
+                input(slot, c.formats[slot], from, offset);
+            }
+            count
+        } else {
+            buffer(0, inputs_gpu, self.stride(), self.vertex_bytes(), 0);
+            let instanced = self.inst_attrs() > 0;
+            if instanced {
+                // A single instance reads the same vectors for all vertices.
+                let stride = if multi { self.inst_stride() } else { 0 };
+                let va = inputs_gpu + self.instance_offset() as u64;
+                buffer(1, va, stride, self.instance_bytes(), 1);
+            }
+            let mut next = [0u32; 2];
+            for slot in 0..attrs {
+                let from = usize::from(self.inst_mask & (1 << slot) != 0);
+                match &self.compact {
+                    Some(c) if from == 0 => {
+                        input(slot, c.formats[slot], 0, c.offsets[slot].into());
+                    }
+                    _ => input(slot, AttrFormat::Rgba32F, from, 16 * next[from]),
+                }
+                next[from] += 1;
+            }
+            1 + usize::from(instanced)
+        };
+        let end = count * size;
+        buffers[end..end + 16].fill(0);
+        end + 16
     }
 
     /// Fast release bind relocating input fetches to a persistent `inputs_gpu`

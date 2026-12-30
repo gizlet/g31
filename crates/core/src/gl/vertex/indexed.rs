@@ -249,16 +249,8 @@ pub(super) fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) 
     !cfg!(any(test, debug_assertions))
         && !strict_audit()
         && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
-        && !p.reads_primitive_id()
-        && !p.fragment_reads_instance_id()
-        && (!p.reads_instance_id() || p.hw_instance_id())
-        && p.clip_distance_mask() == 0
-        && (p.flat_mask() == 0 || p.is_general())
-        && (!p.may_discard() || p.is_general())
-        && !p.writes_point_size()
-        && !p.reads_point_coord()
-        && p.feedback().is_none()
-        && p.output_mask() == 1
+        && g31_linux::is_packable_program(p)
+        && p.output_mask() != 0
         && c.inputs.queries.can_detach()
 }
 

@@ -3659,7 +3659,32 @@ pub(crate) mod faults {
     // Real reference counting and file lifetimes, but no GPU. The inert file
     // is one end of an unconnected pair, never a DRM device.
     pub(crate) fn fixture() -> Device {
+        fixture_with(|_| {})
+    }
+
+    /// A device that differs from the ordinary one in what `edit` changes.
+    pub(crate) fn fixture_with(edit: impl FnOnce(&mut DeviceInfo)) -> Device {
         let fd: OwnedFd = UnixStream::pair().unwrap().0.into();
+        let mut info = DeviceInfo {
+            drm_version: [1, 6, 0],
+            gpu_id: 0x7003,
+            gpu_revision: 0,
+            shader_present: 1,
+            js_present: 3,
+            js_features: [0; 16],
+            texture_features: [0; 4],
+            page_size: 4096,
+            tiler_features: 0,
+            thread_tls_alloc: 0,
+            max_threads: 0,
+            afbc_features: 0,
+            coherent: false,
+            coherency: Coherency::None,
+            syncobj: true,
+            timeline: false,
+            timestamp_frequency: None,
+        };
+        edit(&mut info);
         let render = Arc::new(Render {
             fd: fd.into(),
             id: next_id().unwrap(),
@@ -3680,25 +3705,7 @@ pub(crate) mod faults {
             lost: Default::default(),
             workgroup: None,
             timestamp: None,
-            info: DeviceInfo {
-                drm_version: [1, 6, 0],
-                gpu_id: 0x7003,
-                gpu_revision: 0,
-                shader_present: 1,
-                js_present: 3,
-                js_features: [0; 16],
-                texture_features: [0; 4],
-                page_size: 4096,
-                tiler_features: 0,
-                thread_tls_alloc: 0,
-                max_threads: 0,
-                afbc_features: 0,
-                coherent: false,
-                coherency: Coherency::None,
-                syncobj: true,
-                timeline: false,
-                timestamp_frequency: None,
-            },
+            info,
         });
         Device(render, Default::default())
     }

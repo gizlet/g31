@@ -105,3 +105,48 @@ pub(super) fn forward_pixels_single(
         ForwardPixels::for_state(state, clear)
     }
 }
+
+/// Write what `policy` permits into the state of a fragment shader, once all
+/// else that belongs to the state is there.
+pub(super) fn apply(
+    policy: ForwardPixels,
+    state: &RasterState,
+    record: &mut [u8; GEOMETRY_BYTES],
+    program: &Program,
+    format: crate::TargetFormat,
+) -> io::Result<()> {
+    policy
+        .apply_shader_target_format(state, record, quad_helpers(program), format)
+        .map_err(io::Error::other)?;
+    if policy == ForwardPixels::Disabled {
+        return Ok(());
+    }
+    let mut change = |at: usize, edit: &dyn Fn(u32) -> u32| {
+        let at = triangle::FS + at;
+        let old = u32::from_le_bytes(record[at..at + 4].try_into().unwrap());
+        record[at..at + 4].copy_from_slice(&edit(old).to_le_bytes());
+    };
+    match policy {
+        ForwardPixels::Clear
+            if state.stencil.is_none() && state.color_mask == 15 && state.scissor.is_none() =>
+        {
+            change(16, &|p| {
+                (p & !(0x3f << 19)) | (1 << 19) | (1 << 20) | (2 << 21) | (2 << 23)
+            });
+        }
+        ForwardPixels::Replace | ForwardPixels::BeKilled
+            if state.depth.is_none() && state.stencil.is_none() =>
+        {
+            change(16, &|p| (p & !(0xf << 21)) | (2 << 21) | (2 << 23));
+        }
+        _ => {}
+    }
+    if matches!(
+        state.blend,
+        g31_bifrost::raster::BlendMode::Replace | g31_bifrost::raster::BlendMode::SrcAlpha
+    ) && !state.alpha_to_coverage
+    {
+        change(32, &|p| p | (3 << 22));
+    }
+    Ok(())
+}

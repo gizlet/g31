@@ -11,7 +11,7 @@ use crate::{
     raster::{Primitive, RasterState},
 };
 
-pub const MAX_TRIANGLES: usize = 32768;
+pub const MAX_TRIANGLES: usize = 1 << 20;
 // Bound sparse index spans and both writable arrays even when the
 // number of rasterized triangles is small.
 const MAX_PADDED: usize = 6 * MAX_TRIANGLES;
@@ -48,10 +48,11 @@ pub struct Layout {
     padded: usize,
 }
 
+/// Vertices from one instance to the next in what a vertex shader stores.
 // Mesa pan_encoder.h pan_padded_vertex_count. Above 19, choose a
 // representable stride from the leading four bits. Non-IDVS uses the
 // actual range, without the additional four-vertex IDVS alignment.
-pub(super) fn padded(n: usize) -> usize {
+pub fn padded(n: usize) -> usize {
     match n {
         0..10 => n,
         10..20 => n.next_multiple_of(2),

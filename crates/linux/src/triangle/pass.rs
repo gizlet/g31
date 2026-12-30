@@ -268,21 +268,38 @@ pub(super) fn clear_shader() -> io::Result<&'static Program> {
     Ok(CLEAR.get_or_init(|| program))
 }
 
+/// Shaders that write a constant to the output `color`, and
+pub(super) const CLEAR_VERTEX: &str = "#version 300 es
+layout(location = 0) in vec2 position;
+void main() { gl_Position = vec4(position, 0.0, 1.0); }";
+pub(super) const CLEAR_FRAGMENT: &str = "#version 300 es
+precision highp float;
+uniform vec4 fill;
+out vec4 color;
+void main() { color = fill; }";
+/// shaders that write a texture to it.
+pub(super) const COPY_VERTEX: &str = "#version 300 es
+layout(location = 0) in vec2 position;
+layout(location = 1) in vec2 coords;
+out vec2 uv;
+void main() { uv = coords; gl_Position = vec4(position, 0.0, 1.0); }";
+pub(super) const COPY_FRAGMENT: &str = "#version 300 es
+precision highp float;
+in vec2 uv;
+uniform highp sampler2D source;
+out vec4 color;
+void main() { color = texture(source, uv); }";
+
 pub(super) fn clear_uv_shader() -> io::Result<&'static Program> {
     static CLEAR_UV: OnceLock<Program> = OnceLock::new();
     if let Some(p) = CLEAR_UV.get() {
         return Ok(p);
     }
-    let mut vs = g31_compiler::graphics::compile_general_shader(
-        ShaderStage::Vertex,
-        "#version 300 es\nlayout(location=0) in vec2 position;void main(){gl_Position=vec4(position,0.0,1.0);}",
-    )
-    .map_err(io::Error::other)?;
-    let mut fs = g31_compiler::graphics::compile_general_shader(
-        ShaderStage::Fragment,
-        "#version 300 es\nprecision highp float;uniform vec4 fill;layout(location=0) out vec4 result;void main(){result=fill;}",
-    )
-    .map_err(io::Error::other)?;
+    let mut vs = g31_compiler::graphics::compile_general_shader(ShaderStage::Vertex, CLEAR_VERTEX)
+        .map_err(io::Error::other)?;
+    let mut fs =
+        g31_compiler::graphics::compile_general_shader(ShaderStage::Fragment, CLEAR_FRAGMENT)
+            .map_err(io::Error::other)?;
     if !super::batch::strict_audit() {
         vs.enable_fast_opt();
         fs.enable_fast_opt();
@@ -305,14 +322,10 @@ pub(super) fn copy_uv_shader() -> io::Result<&'static Program> {
     if let Some(p) = COPY_UV.get() {
         return Ok(p);
     }
-    let mut vs = g31_compiler::graphics::compile_uv_vertex(
-        "#version 300 es\nlayout(location=0) in vec2 position; layout(location=1) in vec2 coords; out vec2 uv; void main(){uv=coords;gl_Position=vec4(position,0.0,1.0);}",
-    )
-    .map_err(io::Error::other)?;
-    let mut fs = g31_compiler::graphics::compile_sampled_fragment(
-        "#version 300 es\nprecision highp float; in vec2 uv; uniform highp sampler2D source; layout(location=0) out vec4 color; void main(){color=texture(source,uv);}",
-    )
-    .map_err(io::Error::other)?;
+    let mut vs =
+        g31_compiler::graphics::compile_uv_vertex(COPY_VERTEX).map_err(io::Error::other)?;
+    let mut fs = g31_compiler::graphics::compile_sampled_fragment(COPY_FRAGMENT)
+        .map_err(io::Error::other)?;
     if !super::batch::strict_audit() {
         vs.enable_fast_opt();
         fs.enable_fast_opt();

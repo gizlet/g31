@@ -523,8 +523,9 @@ pub const MAX_PACKED_PASS_TRIANGLES: usize = 2 * input::MAX_BATCH_DRAWS;
 
 /// Large passes retain their original draw boundaries. Each packet is
 /// lowered into bounded lists after checking the whole pass, including
-/// the last instance, before any GPU submission.
-pub const MAX_MESH_PASS_TRIANGLES: usize = 32 * input::MAX_BATCH_DRAWS;
+/// the last instance, before any GPU submission. A G31 needs up to 50 bytes
+/// of the tiler heap for a small triangle, and most often less than 20.
+pub const MAX_MESH_PASS_TRIANGLES: usize = 1024 * input::MAX_BATCH_DRAWS;
 const LIST_LIMIT: usize = triangle::list::MAX_TRIANGLES;
 const _: () = assert!(MAX_PACKED_TRIANGLES <= LIST_LIMIT && LIST_LIMIT <= input::MAX_BATCH_DRAWS);
 
@@ -570,6 +571,16 @@ impl Inputs {
             (3, true, true, 2, true) => Some(Self::Color),
             (3, false, false, 1, false) => Some(Self::Position),
             _ => None,
+        }
+    }
+
+    /// Vectors that the vertex shader reads.
+    pub(in crate::triangle::batch) fn count(self) -> usize {
+        match self {
+            Self::Quad | Self::Position => 1,
+            Self::Color => 3,
+            Self::Four => 4,
+            Self::General { attrs, .. } => usize::from(attrs),
         }
     }
 
@@ -1107,7 +1118,7 @@ fn tiles([w, h]: [u32; 2], scissor: Option<[i32; 4]>) -> u64 {
 
 /// Returns true if `(p, state)` can enter the packed-lists fast path.
 pub fn is_packable_draw(p: &Program, state: &RasterState) -> bool {
-    compatible(p) && is_packable_draw_state(p, state)
+    is_packable_program(p) && is_packable_draw_state(p, state)
 }
 
 /// State-only packed-lists check when `compatible(p)` has already been verified
@@ -1123,12 +1134,24 @@ pub fn is_packable_draw_state(p: &Program, state: &RasterState) -> bool {
                 state.primitive,
                 crate::Primitive::Lines | crate::Primitive::Points
             ));
+    let sizes = !state.programmable_point_size
+        || !super::strict_audit() && super::direct::supports(p) && p.writes_point_size();
     prim_ok
         && !(state.position_w.is_some() && !p.is_general())
         && state.flat_integer.is_none()
         && state.texel_extent.is_none()
-        && !state.programmable_point_size
+        && sizes
         && blend_ok
+}
+
+/// Whether a pass can have draws with this program as a whole. Others are
+/// drawn one primitive after the other.
+pub fn is_packable_program(p: &Program) -> bool {
+    if super::strict_audit() {
+        compatible(p)
+    } else {
+        super::direct::supports(p)
+    }
 }
 
 /// Program-only eligibility for a packed list. A positive answer still

@@ -1,0 +1,1537 @@
+//! Follow all addresses of a pass and compare what its draws refer to with
+//! what `PreparedLists` writes for the same draws.
+use super::*;
+use crate::submit::faults;
+use crate::triangle::mrt;
+use crate::triangle::raster::{Plane, TextureSource};
+use crate::{DepthFormat, LogicOp, Sampler, SamplerParams, StorageLayout};
+use g31_bifrost::raster::{BlendMode, Compare, DepthBias, DepthTest, StencilOp, StencilTest};
+use g31_bifrost::texture::{Filter, Format};
+use g31_compiler::graphics::{compile_general_shader, link};
+use packed::{DirectBuf, GeneralMesh, IndexType, RawAttrFmt, RawAttrSpec};
+use std::sync::Arc;
+
+const SIZE: [u32; 2] = [256, 128];
+const FEATURES: u64 = 0x809;
+const CODE: u64 = 0x0400_0000;
+const HEAP: u64 = 0x0800_0000;
+const STACK: u64 = 0x0a00_0000;
+
+#[derive(Clone)]
+struct Part {
+    gpu: u64,
+    bytes: Vec<u8>,
+}
+
+impl Part {
+    fn contains(&self, gpu: u64) -> bool {
+        gpu >= self.gpu && gpu < self.gpu + self.bytes.len() as u64
+    }
+}
+
+/// Memory as the GPU sees it. The pass itself comes first.
+#[derive(Default)]
+struct Memory {
+    parts: Vec<Part>,
+}
+
+impl Memory {
+    fn bytes(&self, gpu: u64, len: usize) -> &[u8] {
+        let found = self.parts.iter().find(|part| part.contains(gpu));
+        let part = found.unwrap_or_else(|| panic!("no memory at {gpu:#x}"));
+        &part.bytes[(gpu - part.gpu) as usize..][..len]
+    }
+    fn word(&self, gpu: u64) -> u32 {
+        u32::from_le_bytes(self.bytes(gpu, 4).try_into().unwrap())
+    }
+    fn address(&self, gpu: u64) -> u64 {
+        u64::from_le_bytes(self.bytes(gpu, 8).try_into().unwrap())
+    }
+    fn words(&self, gpu: u64, count: usize) -> Vec<u32> {
+        (0..count).map(|i| self.word(gpu + 4 * i as u64)).collect()
+    }
+}
+
+/// Contents of some memory, short enough for a message.
+#[derive(Debug, PartialEq)]
+struct Contents(usize, u64);
+
+impl Contents {
+    fn new(bytes: &[u8]) -> Self {
+        use std::hash::{DefaultHasher, Hasher};
+        let mut hasher = DefaultHasher::new();
+        hasher.write(bytes);
+        Self(bytes.len(), hasher.finish())
+    }
+}
+
+/// An input of the vertex shader with all that finds its values.
+#[derive(Debug, PartialEq)]
+struct Input {
+    format: u32,
+    kind: u32,
+    shift: u32,
+    stride: u32,
+    numerator: u32,
+    divisor: u32,
+    /// From the first value to the last one or the end of the buffer.
+    data: Contents,
+}
+
+#[derive(Debug, PartialEq)]
+struct Seen {
+    header: [u32; 2],
+    vertex_header: Option<[u32; 2]>,
+    invocation: Vec<u32>,
+    split: Option<u32>,
+    primitive: Vec<u32>,
+    indices: Contents,
+    size: u64,
+    flags: [u32; 2],
+    vertex_state: Vec<u32>,
+    fragment_state: Vec<u32>,
+    vertex_push: Vec<u32>,
+    fragment_push: Vec<u32>,
+    inputs: Vec<Input>,
+    /// Formats of all that the vertex shader stores.
+    outputs: Vec<u32>,
+    textures: Vec<Contents>,
+    viewport: Vec<u32>,
+    storage: [Vec<u32>; 2],
+}
+
+/// The range of the output of each vertex shader, and all draws.
+type Pass = (Vec<[u64; 2]>, Vec<Seen>);
+
+struct Reader<'m> {
+    memory: &'m Memory,
+    program: &'m Program,
+    /// The number of constants in the uniform buffer.
+    uniforms: usize,
+    targets: usize,
+}
+
+impl Reader<'_> {
+    /// Constants, with the contents of the uniform buffer for its address.
+    fn push(&self, gpu: u64, pairs: u32) -> Vec<u32> {
+        if gpu == 0 {
+            return Vec::new();
+        }
+        let words = self.memory.words(gpu, 2 * pairs as usize);
+        let mut out = Vec::new();
+        for (i, &word) in words.iter().enumerate() {
+            let address = u64::from(word);
+            let inside = self.memory.parts[0].contains(address);
+            if self.program.uses_uniform_buffer() && inside && words.get(i + 1) == Some(&0) {
+                assert!(address.is_multiple_of(16));
+                let Contents(_, hash) =
+                    Contents::new(self.memory.bytes(address, 4 * self.uniforms));
+                out.push(hash as u32);
+            } else {
+                out.push(word);
+            }
+        }
+        out
+    }
+
+    fn inputs(&self, buffers: u64, attributes: u64, count: usize, vertices: u64) -> Vec<Input> {
+        (0..count)
+            .map(|i| {
+                let [word, offset] =
+                    [0, 4].map(|at| self.memory.word(attributes + 8 * i as u64 + at));
+                let at = buffers + 16 * u64::from(word & 0x1ff);
+                let pointer = self.memory.address(at);
+                let start = pointer & 0x00ff_ffff_ffff_ffc0;
+                let kind = (pointer & 63) as u32;
+                let [stride, size] = [8, 12].map(|a| self.memory.word(at + a));
+                let next = if kind == 4 {
+                    assert_eq!(self.memory.word(at + 16), 32);
+                    [20, 28].map(|a| self.memory.word(at + a))
+                } else {
+                    [0; 2]
+                };
+                let first = start + u64::from(offset);
+                let mut bytes = start + u64::from(size) - first;
+                if kind == 1 {
+                    // Some leave room for more vertices than there are.
+                    bytes = bytes.min(u64::from(stride) * (vertices - 1) + 16);
+                }
+                Input {
+                    format: word >> 10,
+                    kind,
+                    shift: (pointer >> 56) as u32,
+                    stride,
+                    numerator: next[0],
+                    divisor: next[1],
+                    data: Contents::new(self.memory.bytes(first, bytes as usize)),
+                }
+            })
+            .collect()
+    }
+
+    /// Follow both stages of a draw. `vertices` is what the outputs are for.
+    fn draw(
+        &self,
+        [vertex, fragment]: [u64; 2],
+        vertices: u64,
+        seen: &mut Seen,
+        written: &mut Vec<[u64; 2]>,
+    ) {
+        let m = self.memory;
+        let vs = m.address(vertex + 56);
+        let fs = m.address(fragment + 56);
+        seen.flags = [m.word(vertex), m.word(fragment)];
+        seen.vertex_state = m.words(vs, 16);
+        // What each target does follows the state of the fragment shader.
+        let outputs = self.program.output_mask();
+        let targets = self.targets.max(8 - outputs.leading_zeros() as usize);
+        seen.fragment_state = m.words(fs, 16 + 4 * targets);
+        // The order of the shaders in their buffer does not matter.
+        let code = |word: &mut u32| {
+            let gpu = u64::from(*word & !15);
+            if gpu != 0 {
+                let Contents(_, code) = Contents::new(m.bytes(gpu, 64));
+                *word = code as u32 & !15 | *word & 15;
+            }
+        };
+        code(&mut seen.vertex_state[0]);
+        if self.program.idvs_entries().is_some() {
+            code(&mut seen.vertex_state[14]);
+        }
+        code(&mut seen.fragment_state[0]);
+        for blend in seen.fragment_state[16..].chunks_exact_mut(4) {
+            if blend[2] & 3 == 0 {
+                code(&mut blend[3]);
+            }
+        }
+        seen.vertex_push = self.push(m.address(vertex + 48), self.program.vertex_push_pairs());
+        seen.fragment_push =
+            self.push(m.address(fragment + 48), self.program.fragment_push_pairs());
+        let counts = m.word(vs + 12);
+        seen.inputs = self.inputs(
+            m.address(vertex + 64),
+            m.address(vertex + 72),
+            (counts & 0xffff) as usize,
+            vertices,
+        );
+        let outputs = u64::from(counts >> 16);
+        let [buffers, records] = [80, 88].map(|at| m.address(vertex + at));
+        let place = |table: u64, records: u64, slot: u64| {
+            let word = m.word(records + 8 * slot);
+            let offset = u64::from(m.word(records + 8 * slot + 4));
+            let at = table + 16 * u64::from(word & 0x1ff);
+            let pointer = m.address(at);
+            assert_eq!(pointer & 63, 1, "outputs are in a plain buffer");
+            let [stride, size] = [8, 12].map(|a| u64::from(m.word(at + a)));
+            let bytes = if word >> 22 == 199 { 2 } else { 16 };
+            assert!(stride * (vertices - 1) + offset + bytes <= size);
+            (word >> 10, (pointer & !63) + offset, stride, bytes)
+        };
+        let mut places = Vec::new();
+        for slot in 0..outputs {
+            let place = place(buffers, records, slot);
+            let (format, at, stride, bytes) = place;
+            // Outputs of a vertex must not touch those of any other one.
+            for v in 0..vertices {
+                let start = at + stride * v;
+                written.push([start, start + bytes]);
+            }
+            seen.outputs.push(format);
+            places.push(place);
+        }
+        assert_eq!(m.address(fragment + 16), places[0].1, "position");
+        assert_eq!(places[0].2, 16);
+        if self.program.writes_point_size() {
+            let sizes = places.last().unwrap();
+            assert_eq!(sizes.2, 2);
+            if seen.primitive[0] >> 12 & 3 != 0 {
+                assert_eq!(seen.size, sizes.1, "sizes of points");
+                seen.size = 0;
+            }
+        }
+        let varyings = u64::from(m.word(fs + 12) >> 16);
+        let sizes = u64::from(self.program.writes_point_size());
+        assert_eq!(varyings + 1 + sizes, outputs);
+        let [buffers, records] = [80, 88].map(|at| m.address(fragment + at));
+        for slot in 0..varyings {
+            assert_eq!(
+                place(buffers, records, slot),
+                places[slot as usize + 1],
+                "both stages have to find varying {slot} in the same place"
+            );
+        }
+        let count = m.word(fs + 8);
+        assert_eq!(count >> 16, count & 0xffff);
+        let [textures, samplers] = [32, 40].map(|at| m.address(fragment + at));
+        for i in 0..u64::from(count >> 16) {
+            for table in [textures, samplers] {
+                let descriptor = m.bytes(table + 32 * i, 32);
+                seen.textures.push(Contents::new(descriptor));
+            }
+        }
+        seen.viewport = m.words(m.address(fragment + 96), 8);
+        // A shader that keeps everything in registers may have any storage.
+        for (stage, storage) in [vertex, fragment].into_iter().zip(&mut seen.storage) {
+            let words = m.words(m.address(stage + 112), 8);
+            if self.program.fragment_config().tls_per_thread != 0 {
+                *storage = words;
+            }
+        }
+        assert_eq!(m.address(fragment + 104), 0, "no occlusion query");
+    }
+}
+
+/// Follow the chain of jobs from `first`.
+fn follow(
+    memory: &Memory,
+    first: u64,
+    context: u64,
+    draws: &[ListDraw<'_>],
+    targets: usize,
+) -> Pass {
+    let mut written = Vec::new();
+    let mut all = Vec::new();
+    let mut job = first;
+    for draw in draws {
+        let (program, uniforms) = match draw {
+            ListDraw::Arrays(a) => (a.program, a.uniforms.len()),
+            ListDraw::GeneralMesh {
+                program, uniforms, ..
+            } => (*program, uniforms.len()),
+            ListDraw::Indexed {
+                program, uniforms, ..
+            } => (*program, uniforms.len()),
+        };
+        let reader = Reader {
+            memory,
+            program,
+            uniforms,
+            targets,
+        };
+        let mut seen = Seen {
+            header: [0; 2],
+            vertex_header: None,
+            invocation: Vec::new(),
+            split: None,
+            primitive: Vec::new(),
+            indices: Contents::new(&[]),
+            size: 0,
+            flags: [0; 2],
+            vertex_state: Vec::new(),
+            fragment_state: Vec::new(),
+            vertex_push: Vec::new(),
+            fragment_push: Vec::new(),
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            textures: Vec::new(),
+            viewport: Vec::new(),
+            storage: [Vec::new(), Vec::new()],
+        };
+        assert!(job.is_multiple_of(64));
+        let header = |job: u64| [16, 20].map(|at| memory.word(job + at));
+        let kind = (header(job)[0] >> 1) & 0x7f;
+        let (tiler, stages) = if kind == g31_bifrost::JobType::IndexedVertex as u32 {
+            (job, [job + 256, job + 128])
+        } else {
+            assert_eq!(kind, g31_bifrost::JobType::Vertex as u32);
+            let tiler = memory.address(job + 24);
+            assert_eq!(
+                memory.words(job + 32, 2),
+                memory.words(tiler + 32, 2),
+                "both jobs count the same vertices"
+            );
+            seen.vertex_header = Some(header(job));
+            // Only a hint, and other meshes have a better one.
+            if !matches!(draw, ListDraw::Indexed { .. }) {
+                seen.split = Some(memory.word(job + 40));
+            }
+            (tiler, [job + 64, tiler + 128])
+        };
+        seen.header = header(tiler);
+        seen.invocation = memory.words(tiler + 32, 2);
+        seen.primitive = memory.words(tiler + 40, 4);
+        let [indices, size, heap] = [16, 24, 32].map(|at| memory.address(tiler + 40 + at));
+        assert_eq!(heap, context);
+        seen.size = size;
+        let count = memory.word(tiler + 52) as usize + 1;
+        let width = [0, 1, 2, 4][(seen.primitive[0] >> 8 & 7) as usize];
+        if width != 0 {
+            seen.indices = Contents::new(memory.bytes(indices, count * width));
+        } else {
+            assert_eq!(indices, 0);
+        }
+        // Several instances leave room between their vertices.
+        let [low, high] = seen.invocation[..] else {
+            unreachable!()
+        };
+        let shift = high >> 22 & 0x3f;
+        let (vertices, instances) = if shift < 32 {
+            ((low & ((1 << shift) - 1)) + 1, (low >> shift) + 1)
+        } else {
+            (low + 1, 1)
+        };
+        let padded = if instances == 1 {
+            vertices
+        } else {
+            g31_bifrost::triangle::native::padded(vertices as usize) as u32
+        };
+        let stored = u64::from(padded) * u64::from(instances);
+        reader.draw(stages, stored, &mut seen, &mut written);
+        all.push(seen);
+        job = memory.address(tiler + 24);
+    }
+    assert_eq!(job, 0, "the chain ends with the last draw");
+    (written, all)
+}
+
+fn general(vertex: &str, fragment: &str) -> Program {
+    let vertex = format!("#version 300 es\n{vertex}");
+    let fragment = format!(
+        "#version 300 es\nprecision highp float;\nprecision highp int;\nout vec4 color;\n{fragment}"
+    );
+    let vertex = compile_general_shader(ShaderStage::Vertex, &vertex).unwrap();
+    let fragment = compile_general_shader(ShaderStage::Fragment, &fragment).unwrap();
+    let program = link(&vertex, &fragment).unwrap();
+    assert!(program.is_general());
+    program
+}
+
+const PLAIN_VERTEX: &str = "in vec4 a; in vec4 b; in vec4 c;
+    uniform mat4 m; out vec4 v; out vec2 w;
+    void main() { gl_Position = m * a; v = b; w = c.xy; }";
+
+/// A program as the front ends for simple shaders make it.
+fn simple(vertex: &str, fragment: &str) -> Program {
+    use g31_compiler::graphics::{compile_sampled_fragment, compile_uv_vertex};
+    let vertex = format!("#version 300 es\n{vertex}");
+    let fragment = format!("#version 300 es\nprecision highp float;\nout vec4 color;\n{fragment}");
+    let vertex = compile_uv_vertex(&vertex).unwrap();
+    let fragment = compile_sampled_fragment(&fragment).unwrap();
+    let program = link(&vertex, &fragment).unwrap();
+    assert!(!program.is_general());
+    program
+}
+
+fn simple_programs() -> Vec<Program> {
+    vec![
+        simple(
+            "in vec3 a; in vec2 b; in vec4 c; uniform mat4 m; out vec2 v; out vec4 w;
+             void main() { v = b; w = c; gl_Position = m * vec4(a, 1.0); }",
+            "in vec2 v; in vec4 w; uniform sampler2D s; uniform vec4 tint;
+             void main() { color = texture(s, v) * w * tint; }",
+        ),
+        simple(
+            "in vec2 a; in vec2 b; out vec2 v;
+             void main() { v = b; gl_Position = vec4(a, 0.0, 1.0); }",
+            "in vec2 v; uniform sampler2D s; uniform vec4 tint;
+             void main() { color = texture(s, v) * tint; }",
+        ),
+    ]
+}
+
+/// A shader with more values than registers.
+fn pressure() -> String {
+    let mut body = String::from("in vec4 v; in vec2 w; void main() { float s = v.y, t = v.x;\n");
+    for i in 0..96 {
+        body.push_str(&format!("float v{i} = min(w.x, {i}.25);\n"));
+    }
+    for i in 0..96 {
+        let other = 95 - i;
+        body.push_str(&format!("s = s * 0.75 + v{i}; t = t * 0.25 + v{other};\n"));
+    }
+    body + "color = vec4(s, t, s, t); }"
+}
+
+fn programs() -> Vec<Program> {
+    vec![
+        general(
+            PLAIN_VERTEX,
+            "in vec4 v; in vec2 w; uniform vec4 tint;
+             void main() { color = v * tint + w.xyxy; }",
+        ),
+        general(
+            "in vec4 a; in vec4 b; in vec4 c; uniform vec4 at;
+             void main() { gl_Position = a + at + b * c; }",
+            "uniform vec4 tint; void main() { color = tint; }",
+        ),
+        general(
+            PLAIN_VERTEX,
+            "in vec4 v; in vec2 w; uniform sampler2D s;
+             void main() { color = v * texture(s, w); }",
+        ),
+        general(
+            PLAIN_VERTEX,
+            "in vec4 v; in vec2 w; uniform sampler2D s; uniform sampler2D t;
+             void main() { vec4 x = texture(s, w); if (x.a < 0.5) discard; color = v * x * texture(t, w); }",
+        ),
+        // More constants than fit into the registers.
+        general(
+            "in vec4 a; in vec4 b; in vec4 c; uniform mat4 m[8]; uniform int i; out vec4 v; out vec2 w;
+             void main() { gl_Position = m[i] * a; v = b; w = c.xy; }",
+            "in vec4 v; in vec2 w; uniform vec4 tint[20]; uniform int k;
+             void main() { color = v * tint[k] + w.xyxy; }",
+        ),
+        general(
+            "in vec4 a; in vec4 b; in vec4 c; flat out int n; out vec4 v;
+             void main() { gl_Position = a + float(gl_InstanceID) * b; n = int(c.x); v = c; }",
+            "flat in int n; in vec4 v;
+             void main() { color = v + float(n) + gl_FragCoord * dFdx(v.x); }",
+        ),
+        general(
+            PLAIN_VERTEX,
+            "in vec4 v; in vec2 w; uniform sampler2D s; uniform sampler2D t; uniform sampler2D u;
+             void main() { gl_FragDepth = v.x; color = texture(s, w) + texture(t, w) + texture(u, w); }",
+        ),
+        general(PLAIN_VERTEX, &pressure()),
+        general(
+            "in vec4 a; in vec4 b; in vec4 c;
+             out vec4 p; out vec4 q; out vec4 r; out vec4 s; out vec4 t; out vec4 u;
+             void main() { gl_Position = a; p = b; q = c; r = a; s = b * c; t = a * b; u = a * c; }",
+            "in vec4 p; in vec4 q; in vec4 r; in vec4 s; in vec4 t; in vec4 u;
+             void main() { color = p + q * r + s * t * u; }",
+        ),
+    ]
+}
+
+struct Random(u64);
+impl Random {
+    fn next(&mut self, below: usize) -> usize {
+        self.0 = self
+            .0
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        ((self.0 >> 33) as usize) % below
+    }
+    fn pick<T: Copy>(&mut self, of: &[T]) -> T {
+        of[self.next(of.len())]
+    }
+}
+
+fn states() -> Vec<RasterState> {
+    let plain = RasterState::default();
+    let test = |compare, write| Some(DepthTest { compare, write });
+    let stencil = StencilTest {
+        compare: Compare::Equal,
+        reference: 3,
+        compare_mask: 0xff,
+        write_mask: 0x0f,
+        fail: StencilOp::Keep,
+        depth_fail: StencilOp::IncrementClamp,
+        pass: StencilOp::Replace,
+    };
+    vec![
+        plain,
+        RasterState {
+            depth: test(Compare::Less, true),
+            cull_back: true,
+            ..plain
+        },
+        RasterState {
+            depth: test(Compare::LessEqual, false),
+            blend: BlendMode::SrcAlpha,
+            front_ccw: true,
+            cull_front: true,
+            ..plain
+        },
+        RasterState {
+            blend: BlendMode::Additive,
+            scissor: Some([10, 20, 100, 60]),
+            viewport: Some([-8, 4, 200, 90]),
+            depth_range: [0.25, 0.75],
+            ..plain
+        },
+        RasterState {
+            color_mask: 0b0101,
+            depth: test(Compare::Always, true),
+            stencil: Some(stencil),
+            flip_y: true,
+            ..plain
+        },
+        RasterState {
+            color_mask: 0,
+            depth: test(Compare::Greater, true),
+            stencil: Some(stencil),
+            stencil_back: Some(StencilTest {
+                compare: Compare::Always,
+                write_mask: 0xf0,
+                ..stencil
+            }),
+            ..plain
+        },
+        RasterState {
+            blend: BlendMode::Logic(LogicOp::Xor),
+            first_provoking: true,
+            ..plain
+        },
+        RasterState {
+            blend: BlendMode::Logic(LogicOp::Invert),
+            color_mask: 0b0111,
+            depth: test(Compare::Less, true),
+            depth_bias: Some(DepthBias {
+                factor: 1.5,
+                units: -2.0,
+            }),
+            ..plain
+        },
+        RasterState {
+            sample_mask: 0x5555,
+            alpha_to_coverage: true,
+            ..plain
+        },
+    ]
+}
+
+/// All values of all inputs are different.
+fn numbers(count: usize, from: usize) -> Vec<u8> {
+    (0..count)
+        .flat_map(|i| ((from * 1000 + i) as f32).to_le_bytes())
+        .collect()
+}
+
+/// Meshes of three inputs, and their buffers.
+fn meshes(device: &Device, memory: &mut Memory) -> Vec<Arc<GeneralMesh>> {
+    let mut all: Vec<Arc<GeneralMesh>> = Vec::new();
+    let head = [[[0.5; 4]; 3]; 8];
+    // What the driver keeps in its own memory between passes.
+    let kept = Buffer::batch_fixture(device, 30, MemoryKind::Data, 1 << 20);
+    let place = |mesh: &GeneralMesh, i: usize| {
+        if !mesh.is_inline() {
+            mesh.place(device, kept.clone(), 64 * 1024 * i as u64 + 192);
+        }
+    };
+    for (vertices, indices) in [(3, 0), (66, 0), (7, 12), (130, 300)] {
+        let (_, index_at, bytes) = GeneralMesh::staged_layout(vertices, indices, 3).unwrap();
+        let mut staged = vec![0u8; bytes];
+        let values = numbers(vertices * 12, all.len());
+        staged[..values.len()].copy_from_slice(&values);
+        for i in 0..indices {
+            let index = (i * 5 % vertices) as u16;
+            staged[index_at + 2 * i..][..2].copy_from_slice(&index.to_le_bytes());
+        }
+        for inline in [true, false] {
+            let mesh =
+                GeneralMesh::new(vertices, 3, indices, staged.clone(), head, inline).unwrap();
+            place(&mesh, all.len());
+            all.push(Arc::new(mesh));
+        }
+    }
+    for (vertices, instances, indices, mask) in [(5, 3, 9, 0b100), (24, 17, 0, 0b110)] {
+        let (_, _, _, index_at, bytes) =
+            GeneralMesh::staged_layout_instanced(vertices, indices, instances, 3, mask).unwrap();
+        let mut staged = numbers(bytes.div_ceil(4), all.len());
+        staged.truncate(bytes);
+        for i in 0..indices {
+            staged[index_at + 2 * i..][..2].copy_from_slice(&((i % vertices) as u16).to_le_bytes());
+        }
+        for inline in [true, false] {
+            let mesh = GeneralMesh::new_instanced(
+                vertices,
+                instances,
+                3,
+                mask,
+                indices,
+                staged.clone(),
+                head,
+                inline,
+            )
+            .unwrap();
+            place(&mesh, all.len());
+            all.push(Arc::new(mesh));
+        }
+    }
+    // Positions and coordinates in one vector.
+    let rows = numbers(4 * 9, 7);
+    let indices = [0u16, 1, 2, 2, 1, 3, 8, 7, 6];
+    let spec = |offset| RawAttrSpec {
+        fmt: RawAttrFmt::F32_2,
+        buf_idx: 0,
+        offset,
+        stride: 16,
+    };
+    let mut raw = packed::RawMesh {
+        raw_indices: packed::RawBuf::Owned(indices.map(u16::to_le_bytes).concat()),
+        min_id: 0,
+        unique: vec![],
+        attrs: [0, 8, 0, 0, 0, 0, 0, 0].map(spec),
+        n_attrs: 2,
+        n_verts: 9,
+        indices_len: 9,
+        index_offset: 0,
+        input_bytes: 0,
+        compact: None,
+        bufs: Vec::new(),
+    };
+    let row = |i: usize| -> [f32; 4] {
+        std::array::from_fn(|k| f32::from_le_bytes(*rows[16 * i + 4 * k..].first_chunk().unwrap()))
+    };
+    let mut first = [[[0.; 4]; 3]; 8];
+    for (k, i) in indices[..3].iter().enumerate() {
+        let [x, y, u, v] = row(usize::from(*i));
+        first[0][k] = [x, y, 0., 1.];
+        first[1][k] = [u, v, 0., 1.];
+    }
+    raw.bufs.push(packed::RawBuf::Owned(rows));
+    assert!(raw.enable_compact());
+    let mesh = GeneralMesh::new_raw_with_mode(raw, first, false).unwrap();
+    place(&mesh, all.len());
+    assert!(mesh.xyuv_bounds().is_some());
+    all.push(Arc::new(mesh));
+    // Buffers of the program. One has all kinds of indices, the others the
+    // vertices, some of them one for several instances.
+    let mut bos: [Option<Buffer>; 8] = Default::default();
+    for (i, slot) in bos.iter_mut().enumerate().take(4) {
+        let buffer = Buffer::batch_fixture(device, 40 + i as u32, MemoryKind::Data, 8192);
+        let data = if i == 0 {
+            vec![1u8; 8192]
+        } else {
+            numbers(2048, 50 + i)
+        };
+        memory.parts.push(Part {
+            gpu: buffer.gpu_va(),
+            bytes: data,
+        });
+        *slot = Some(buffer);
+    }
+    let spec = |buf_idx, offset, fmt| RawAttrSpec {
+        buf_idx,
+        offset,
+        fmt,
+        stride: 0,
+    };
+    let attrs = [
+        spec(0, 4, RawAttrFmt::F32_3),
+        spec(1, 0, RawAttrFmt::U8N4),
+        spec(2, 8, RawAttrFmt::F32_2),
+    ];
+    let slot = |bo, offset, stride| {
+        (
+            bo,
+            DirectBuf {
+                offset,
+                stride,
+                bytes: 4000,
+            },
+        )
+    };
+    for (kind, divisors, instances) in [
+        (None, [0, 0, 0], 1),
+        (Some(IndexType::U8), [0, 0, 0], 1),
+        (Some(IndexType::U16), [0, 1, 0], 6),
+        (Some(IndexType::U32), [0, 4, 3], 13),
+        (None, [0, 2, 7], 9),
+    ] {
+        let mut slots = [slot(1, 0, 4); packed::MAX_DIRECT_BUFFERS];
+        slots[0] = slot(1, 100, 20);
+        slots[1] = slot(2, 36, 4);
+        slots[2] = slot(3, 0, 16);
+        let mut steps = [0; packed::MAX_DIRECT_BUFFERS];
+        steps[..3].copy_from_slice(&divisors);
+        let mesh = GeneralMesh::new_direct_dedup_ext(
+            device,
+            bos.clone(),
+            4,
+            kind.map(|k| (0, 64, 30, k)),
+            slots,
+            steps,
+            3,
+            &attrs,
+            33,
+            instances,
+            None,
+        );
+        all.push(Arc::new(mesh.unwrap()));
+    }
+    all
+}
+
+/// A program that reads two vectors of each vertex and two of each instance,
+/// and meshes that have them.
+fn pairs() -> (Program, Vec<packed::IndexedMesh>) {
+    use g31_compiler::graphics::compile_shader;
+    let compile = |stage, source| compile_shader(stage, source).unwrap();
+    let program = link(
+        &compile(
+            ShaderStage::Vertex,
+            include_str!("../../../../../compiler/tests/shaders/four.vert"),
+        ),
+        &compile(
+            ShaderStage::Fragment,
+            include_str!("../../../../../compiler/tests/shaders/four.frag"),
+        ),
+    )
+    .unwrap();
+    let mesh = |(vertices, instances, indices): (usize, usize, usize)| {
+        let row = |i: usize| {
+            let v = i as f32;
+            [[v, 2., 3., 1.], [0.5, v + 1., 4., 1.]]
+        };
+        packed::IndexedMesh::new(
+            (0..vertices).map(row).collect(),
+            (0..instances).map(|i| row(i + 100)).collect(),
+            (0..indices).map(|i| (i % vertices) as u16).collect(),
+        )
+        .unwrap()
+    };
+    let sizes = [(3, 2, 3), (4, 1, 6), (21, 5, 36), (70, 3, 90)];
+    (program, sizes.map(mesh).into())
+}
+
+fn textures(device: &Device, memory: &mut Memory) -> Vec<SampledImage> {
+    let pixels = Buffer::batch_fixture(device, 60, MemoryKind::Data, 1 << 16);
+    (0..4u32)
+        .map(|i| {
+            let table = Buffer::batch_fixture(device, 61 + i, MemoryKind::Data, 4096);
+            let info = TextureInfo {
+                source: TextureSource::Plane(Plane {
+                    layout: StorageLayout::Linear,
+                    depth_pair: false,
+                    mapping: pixels.mapping(),
+                    offset: 0,
+                    stride: 256 << (i & 1),
+                    format: Format::Rgba8,
+                }),
+                ..TextureInfo::probe(table.mapping())
+            }
+            .rebound(
+                table.mapping(),
+                Sampler {
+                    min: if i < 2 {
+                        Filter::Nearest
+                    } else {
+                        Filter::Linear
+                    },
+                    ..Sampler::NEAREST
+                },
+                SamplerParams::default(),
+            );
+            let descriptor =
+                pair::multi_descriptors(&[info], device.info().texture_features).unwrap();
+            memory.parts.push(Part {
+                gpu: table.gpu_va(),
+                bytes: descriptor[0].to_vec(),
+            });
+            SampledImage {
+                second: None,
+                source: Some(pixels.clone()),
+                buffer: table,
+                attachment_load: false,
+                info,
+            }
+        })
+        .collect()
+}
+
+struct Encoded {
+    memory: Vec<u8>,
+    frame: Vec<u8>,
+    code: Vec<u8>,
+}
+
+/// The pass as the general path writes it.
+fn old(
+    device: &Device,
+    target: &DrawTarget<'_>,
+    draws: &[ListDraw<'_>],
+    addresses: Addresses,
+    scratch: Option<[u8; 32]>,
+) -> Encoded {
+    let color = target.color;
+    let batch = packed::PreparedLists::prepare_draws(
+        color.size,
+        color.stride,
+        target.clear,
+        draws,
+        target.depth.is_some(),
+    );
+    let (rasters, lists) = batch.unwrap().unwrap().into_parts();
+    let commands: Vec<BatchDraw<'_>> = rasters.iter().map(|r| r.draw).collect();
+    let mut plan = Plan::new_for_rasters(&commands, &rasters).unwrap();
+    plan.packed = Some(&lists);
+    plan.forward = forward::Policy::new(true);
+    plan.depth = target.depth.map(DepthInfo::from);
+    plan.store_zs = target.opts.store_zs;
+    plan.tile_bounds = target.opts.tile_bounds;
+    plan.texture_features = device.info().texture_features;
+    plan.extra = rasters.iter().map(|r| r.extra).collect();
+    if color.bgra {
+        plan.order = StoreOrder::Bgra;
+    }
+    for (i, r) in rasters.iter().enumerate() {
+        if let Some(t) = r.texture {
+            plan.bind_texture(i, t).unwrap();
+        }
+    }
+    plan.link_blends().unwrap();
+    let base = lists.validate(plan.draws.len()).unwrap();
+    let aux = plan.aux_bytes(base);
+    let slices: Vec<_> = lists
+        .external_meshes
+        .iter()
+        .map(|m| m.as_ref().map(|m| m.gpu_slice(device).unwrap()))
+        .collect();
+    let mut memory = vec![0u8; base + aux];
+    let mut frame = vec![0u8; plan.fragment_bytes()];
+    plan.encode_packed_into_slice_tls(
+        &mut memory,
+        &mut frame,
+        addresses,
+        FEATURES,
+        &slices,
+        &lists,
+        base,
+        aux > 0,
+        scratch.map(|words| (triangle::TLS, words)),
+    )
+    .unwrap();
+    lists.copy_payload_direct(&mut memory[..base]).unwrap();
+    plan.materialize_code().unwrap();
+    Encoded {
+        memory,
+        frame,
+        code: plan.code.clone(),
+    }
+}
+
+/// A pass whose draws are single primitives, as the oldest path writes it.
+fn old_primitives(
+    device: &Device,
+    draws: &[ListDraw<'_>],
+    addresses: Addresses,
+    depth: Option<DepthStencil<'_>>,
+    mode: SampleMode,
+    several: Option<(&mrt::Pass<'_>, &[Route<'_>])>,
+) -> Encoded {
+    let rasters: Vec<RasterDraw<'_>> = draws
+        .iter()
+        .map(|draw| {
+            let ListDraw::Arrays(a) = draw else {
+                unreachable!()
+            };
+            assert_eq!(a.points.len(), 1);
+            RasterDraw {
+                draw: BatchDraw {
+                    program: a.program,
+                    uniforms: a.uniforms,
+                    triangle: Triangle {
+                        size: SIZE,
+                        stride: 1024,
+                        points: a.points[0],
+                        color: [0; 4],
+                        clear: [1, 2, 3, 4],
+                    },
+                },
+                state: RasterState {
+                    position_z: a.z.map(|z| z[0]),
+                    uv: a.uv.map(|uv| uv[0]),
+                    colors: a.colors.map(|c| c[0]),
+                    ..a.state
+                },
+                texture: a.texture,
+                extra: a.extra.map(|e| &e[0]),
+                occlusion: None,
+            }
+        })
+        .collect();
+    let commands: Vec<BatchDraw<'_>> = rasters.iter().map(|r| r.draw).collect();
+    let batch = several.map(|(pass, routes)| {
+        let routes = draws.iter().zip(routes).map(|(draw, route)| {
+            let ListDraw::Arrays(a) = draw else {
+                unreachable!()
+            };
+            let outputs = a.program.output_mask();
+            pass.frame.routes(outputs, route.masks, *route.blend)
+        });
+        let colors = pass.colors.iter().flatten().map(|c| c.target.buffer);
+        mrt::Batch {
+            frame: pass.frame,
+            routes: routes.collect(),
+            extra: colors.skip(1).collect(),
+            polygons: Default::default(),
+        }
+    });
+    let mut plan = Plan::new_for_rasters(&commands, &rasters).unwrap();
+    plan.forward = forward::Policy::new(true);
+    plan.depth = depth.map(DepthInfo::from);
+    plan.texture_features = device.info().texture_features;
+    plan.extra = rasters.iter().map(|r| r.extra).collect();
+    plan.mode = mode;
+    plan.mrt = batch.as_ref();
+    if let Some((pass, _)) = several {
+        let batch = batch.as_ref().unwrap();
+        let first = pass.primary.target.buffer;
+        plan.target_formats = pass.frame.target_formats_for(first, &batch.extra);
+    }
+    for (i, r) in rasters.iter().enumerate() {
+        if let Some(t) = r.texture {
+            plan.bind_texture(i, t).unwrap();
+        }
+    }
+    plan.link_blends().unwrap();
+    let packet = plan.encode(addresses, FEATURES).unwrap();
+    let mut memory = packet.draws.concat();
+    memory.resize(packet.aux_base.max(memory.len()), 0);
+    memory.extend_from_slice(&packet.aux);
+    plan.materialize_code().unwrap();
+    Encoded {
+        memory,
+        frame: packet.fragment[..plan.fragment_bytes()].to_vec(),
+        code: plan.code.clone(),
+    }
+}
+
+const ADDRESSES: Addresses = Addresses {
+    geometry: 0x0200_0000,
+    fragment: 0x0300_0000,
+    code: CODE,
+    heap: HEAP,
+    target: 0,
+};
+
+/// Storage of threads for the shaders of a pass that need some.
+fn scratch(pass: &DirectPass<'_>, any: Mapping) -> Option<[u8; 32]> {
+    let ring = Mapping {
+        gpu_va: STACK,
+        size: 1 << 24,
+        bda: false,
+        ..any
+    };
+    let layout = pass.scratch?;
+    Some(layout.encode_direct(ring, Some((ring, 0))).unwrap().1)
+}
+
+/// Encode `pass` and compare it with what the other encoder made of `draws`.
+fn compare(
+    device: &Device,
+    pass: &DirectPass<'_>,
+    draws: &[ListDraw<'_>],
+    reference: Encoded,
+    target: u64,
+    scratch: Option<[u8; 32]>,
+    shared: &Memory,
+    label: &str,
+) {
+    // The same address for the context of the tiler lets it be compared.
+    let context = ADDRESSES.geometry + triangle::CONTEXT as u64;
+    let addresses = Addresses {
+        geometry: context,
+        target,
+        ..ADDRESSES
+    };
+    let mut meshes = vec![0; pass.items.len()];
+    let mut external = Vec::new();
+    for (item, address) in pass.items.iter().zip(&mut meshes) {
+        if let Vertices::Mesh(mesh) = item.vertices
+            && !mesh.is_inline()
+        {
+            let (buffer, offset) = mesh.gpu_slice(device).unwrap();
+            *address = buffer.gpu_va() + offset;
+            if !mesh.is_direct() {
+                external.push(Part {
+                    gpu: *address,
+                    bytes: mesh.staged().to_vec(),
+                });
+            }
+        }
+    }
+    // Whatever the encoder leaves alone has to be harmless.
+    let mut bytes = vec![0xa5u8; pass.bytes];
+    let first = pass
+        .encode(&mut bytes, addresses, &meshes, scratch)
+        .unwrap_or_else(|e| panic!("{label}: {e}"));
+    let mut frame = vec![0u8; pass.frame.bytes()];
+    pass.frame.encode(addresses, &mut frame).unwrap();
+    assert_eq!(frame, reference.frame, "{label}: frame");
+    let tiler = triangle::CONTEXT..triangle::VS_PUSH;
+    assert_eq!(
+        bytes[..tiler.len()],
+        reference.memory[tiler],
+        "{label}: tiler"
+    );
+
+    let with = |gpu: u64, own: Vec<u8>, mut code: Vec<u8>| {
+        code.resize(code.len() + 64, 0);
+        let mut parts = vec![
+            Part { gpu, bytes: own },
+            Part {
+                gpu: CODE,
+                bytes: code,
+            },
+        ];
+        parts.extend(shared.parts.iter().cloned());
+        parts.extend(external.iter().cloned());
+        Memory { parts }
+    };
+    let mut code = Vec::new();
+    for program in &pass.programs {
+        code.extend_from_slice(program.code());
+    }
+    for (_, blend) in &pass.blends {
+        code.extend_from_slice(blend);
+    }
+    assert_eq!(code.len(), pass.code_bytes);
+    let own = with(context, bytes, code);
+    let start = ADDRESSES.geometry;
+    let other = with(start, reference.memory, reference.code);
+    let targets = pass.frame.count;
+    let (mut written, new) = follow(&own, first, context, draws, targets);
+    let (_, old) = follow(&other, start, context, draws, targets);
+    for (i, (new, old)) in new.iter().zip(&old).enumerate() {
+        if new != old {
+            let [new, old] = [new, old].map(|seen| format!("{seen:#?}"));
+            let lines = new.lines().zip(old.lines()).enumerate();
+            let first: Vec<_> = lines.filter(|(_, (a, b))| a != b).take(8).collect();
+            panic!("{label}: draw {i} is different: {first:?}\n{new}");
+        }
+    }
+    written.sort_unstable();
+    for pair in written.windows(2) {
+        assert!(pair[0][1] <= pair[1][0], "{label}: outputs overlap");
+    }
+    let bounds = context..context + pass.bytes as u64;
+    assert!(
+        written
+            .iter()
+            .all(|[start, end]| bounds.contains(start) && *end <= bounds.end)
+    );
+}
+
+/// The pass, or a message that says which draw it cannot have.
+fn pass<'a>(
+    device: &Device,
+    frame: impl Fn() -> Frame,
+    draws: &'a [ListDraw<'a>],
+    routes: &[Route<'a>],
+    label: &str,
+) -> DirectPass<'a> {
+    if accepts(draws.iter()) {
+        return DirectPass::new(device, frame(), draws, routes)
+            .unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+    let refused = |i: &usize| !accepts(draws[*i..*i + 1].iter());
+    let first = (0..draws.len()).find(refused).map(|i| match &draws[i] {
+        ListDraw::GeneralMesh {
+            program,
+            mesh,
+            state,
+            ..
+        } => {
+            let vertices = mesh.vertices();
+            format!("program {}, {vertices} vertices, {state:?}", program.id())
+        }
+        ListDraw::Arrays(a) => format!("arrays, program {}, {:?}", a.program.id(), a.state),
+        ListDraw::Indexed { .. } => "indexed".into(),
+    });
+    panic!("{label}: refused, first {first:?}")
+}
+
+#[test]
+fn passes_mean_the_same_as_those_of_the_general_path() {
+    as_released(compare_random_passes);
+}
+
+fn compare_random_passes() {
+    let device = faults::fixture_with(|info| {
+        info.tiler_features = FEATURES;
+        info.thread_tls_alloc = 512;
+    })
+    .with_forward_pixel_kill();
+    let mut memory = Memory::default();
+    let mut programs = programs();
+    programs.append(&mut simple_programs());
+    let meshes = meshes(&device, &mut memory);
+    let textures = textures(&device, &mut memory);
+    let states = states();
+    let (pairs_program, pairs) = pairs();
+    let pairs_uniforms: Vec<f32> = (0..pairs_program.uniform_words())
+        .map(|i| i as f32 + 0.25)
+        .collect();
+    let pair = device.sample_multi(&[&textures[0], &textures[2]]).unwrap();
+    let three = device
+        .sample_multi(&[&textures[3], &textures[1], &textures[0]])
+        .unwrap();
+    let uniforms: Vec<Vec<Vec<f32>>> = programs
+        .iter()
+        .map(|p| {
+            let set = |n: usize| (0..p.uniform_words()).map(move |i| (i * n + n) as f32);
+            (1..4).map(|n| set(n).collect()).collect()
+        })
+        .collect();
+    let color_buffer = Buffer::batch_fixture(&device, 10, MemoryKind::Data, 256 * 128 * 4);
+    let depth_buffer = Buffer::batch_fixture(&device, 11, MemoryKind::Data, 256 * 128 * 4);
+    let depth = DepthStencil {
+        format: DepthFormat::D24S8,
+        offset: 0,
+        buffer: &depth_buffer,
+        stride: 1024,
+        clear_depth: 1.0,
+        clear_stencil: 7,
+    };
+    let points = [
+        [[-1.0f32, -1.0], [1.0, -1.0], [-1.0, 1.0]],
+        [[1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]],
+    ];
+    let uv = points.map(|t| t.map(|p| [p[0] * 0.5 + 0.5, p[1] * 0.5 + 0.5]));
+    for (i, p) in programs.iter().enumerate() {
+        assert!(packed::compatible(p), "program {i}");
+        assert!(p.has_fast_push(), "program {i}");
+        assert!(meshes.iter().any(|m| m.fits(p)), "program {i}");
+    }
+    let spills = |p: &&Program| p.fragment_config().tls_per_thread != 0;
+    assert_eq!(programs.iter().filter(spills).count(), 1);
+    let mut random = Random(7);
+    let mut indexed = 0;
+    for round in 0..600 {
+        let count = 1 + random.next(if round < 300 { 3 } else { 14 });
+        let mut draws = Vec::new();
+        if random.next(4) == 0 {
+            draws.push(ListDraw::Arrays(packed::TriangleArrays {
+                program: packed::color_preload_program().unwrap(),
+                uniforms: &[],
+                texture: Some(&textures[1]),
+                state: RasterState::default(),
+                per_instance: 2,
+                points: &points,
+                z: None,
+                uv: Some(&uv),
+                colors: None,
+                extra: None,
+            }));
+        }
+        let has_depth = random.next(3) != 0;
+        if random.next(6) == 0 {
+            draws.push(ListDraw::Arrays(packed::TriangleArrays {
+                program: &programs[0],
+                uniforms: &uniforms[0][1],
+                texture: None,
+                state: states[usize::from(has_depth)],
+                per_instance: 2,
+                points: &points,
+                z: Some(&[[0.5; 3]; 2]),
+                uv: None,
+                colors: None,
+                extra: Some(&[[[[1.0, 2.0, 3.0, 4.0]; 3]; 3]; 2]),
+            }));
+        }
+        for _ in 0..count {
+            if random.next(9) == 0 {
+                draws.push(ListDraw::Arrays(packed::TriangleArrays {
+                    program: packed::clear_quad_program().unwrap(),
+                    uniforms: &[0.25, 0.5, 0.75, 1.0],
+                    texture: None,
+                    state: RasterState {
+                        scissor: Some([3, 5, 70, 80]),
+                        ..Default::default()
+                    },
+                    per_instance: 2,
+                    points: &points,
+                    z: None,
+                    uv: None,
+                    colors: None,
+                    extra: None,
+                }));
+                continue;
+            }
+            let p = random.next(programs.len());
+            let program = &programs[p];
+            let mut state = random.pick(&states);
+            if !has_depth {
+                state.depth = None;
+                state.stencil = None;
+                state.stencil_back = None;
+                state.depth_bias = None;
+            }
+            if random.next(9) == 0 {
+                draws.push(ListDraw::Indexed {
+                    mesh: &pairs[random.next(pairs.len())],
+                    program: &pairs_program,
+                    uniforms: &pairs_uniforms,
+                    state,
+                });
+                continue;
+            }
+            if program.is_general() && random.next(5) == 0 {
+                state.instance_id = 4;
+            }
+            let mesh = loop {
+                let mesh = &meshes[random.next(meshes.len())];
+                if mesh.fits(program) {
+                    break mesh;
+                }
+            };
+            draws.push(ListDraw::GeneralMesh {
+                mesh,
+                program,
+                uniforms: &uniforms[p][random.next(3)],
+                texture: match program.sampler_count() {
+                    0 => None,
+                    1 => Some(&textures[random.next(4)]),
+                    2 => Some(&pair),
+                    _ => Some(&three),
+                },
+                state,
+            });
+        }
+        let target = DrawTarget {
+            color: ColorAttachment {
+                buffer: &color_buffer,
+                size: SIZE,
+                stride: 1024,
+                bgra: false,
+            },
+            offset: 0,
+            clear: [1, 2, 3, 4],
+            depth: has_depth.then_some(depth),
+            opts: packed::ListSubmitOpts {
+                store_zs: random.next(2) == 0,
+                ..Default::default()
+            },
+        };
+        let label = format!("pass {round}");
+        let frame = || Frame::one(&device, &target).unwrap();
+        let pass = pass(&device, frame, &draws, &[], &label);
+        let addresses = Addresses {
+            target: color_buffer.gpu_va(),
+            ..ADDRESSES
+        };
+        let scratch = scratch(&pass, color_buffer.mapping());
+        let reference = old(&device, &target, &draws, addresses, scratch);
+        let to = addresses.target;
+        compare(
+            &device, &pass, &draws, reference, to, scratch, &memory, &label,
+        );
+        indexed += pass.shaders.iter().filter(|s| s.indexed).count();
+    }
+    assert!(indexed > 20, "jobs of both kinds: {indexed}");
+}
+
+/// Programs for points, lines and several targets.
+fn programs_with_outputs() -> Vec<Program> {
+    let link = |vertex: &str, fragment: &str| {
+        let vertex = format!("#version 300 es\n{vertex}");
+        let fragment = format!("#version 300 es\nprecision highp float;\n{fragment}");
+        let vertex = compile_general_shader(ShaderStage::Vertex, &vertex).unwrap();
+        let fragment = compile_general_shader(ShaderStage::Fragment, &fragment).unwrap();
+        link(&vertex, &fragment).unwrap()
+    };
+    let sized = "in vec4 a; in vec4 b; in vec4 c; out vec4 v; flat out vec2 w;
+        void main() { gl_Position = a; gl_PointSize = b.x; v = b; w = c.xy; }";
+    vec![
+        link(
+            PLAIN_VERTEX,
+            "in vec4 v; in vec2 w; uniform vec4 tint; layout(location = 0) out vec4 x;
+             void main() { x = v * tint + w.xyxy; }",
+        ),
+        link(
+            sized,
+            "in vec4 v; flat in vec2 w; uniform sampler2D s; layout(location = 0) out vec4 x;
+             void main() { x = v * texture(s, gl_PointCoord) + w.xyxy; }",
+        ),
+        link(
+            "in vec4 a; in vec4 b; in vec4 c;
+             void main() { gl_Position = a + c; gl_PointSize = b.y; }",
+            "layout(location = 0) out vec4 x; void main() { x = vec4(gl_PointCoord, 0.0, 1.0); }",
+        ),
+        link(
+            PLAIN_VERTEX,
+            "in vec4 v; in vec2 w; uniform sampler2D s;
+             layout(location = 0) out vec4 x; layout(location = 1) out vec4 y;
+             void main() { x = v; y = texture(s, w); if (y.a < 0.5) discard; }",
+        ),
+        link(
+            sized,
+            "in vec4 v; flat in vec2 w; uniform vec4 t;
+             layout(location = 1) out vec4 x; layout(location = 3) out vec4 y;
+             void main() { x = v * t; y = w.xyxy; }",
+        ),
+        link(
+            PLAIN_VERTEX,
+            "in vec4 v; in vec2 w; layout(location = 0) out vec4 x; layout(location = 1) out vec4 y;
+             layout(location = 2) out vec4 z; layout(location = 3) out vec4 u;
+             void main() { x = v; y = w.xyxy; z = v + 1.0; u = v * 0.5; gl_FragDepth = w.x; }",
+        ),
+        link(
+            PLAIN_VERTEX,
+            "in vec4 v; in vec2 w; void main() { if (v.x < w.y) discard; }",
+        ),
+    ]
+}
+
+/// Single points, lines and triangles, with one target or several ones.
+#[test]
+fn primitives_mean_the_same_as_those_of_the_streamed_path() {
+    as_released(compare_random_primitives);
+}
+
+fn compare_random_primitives() {
+    let device = faults::fixture_with(|info| {
+        info.tiler_features = FEATURES;
+        info.thread_tls_alloc = 512;
+    })
+    .with_forward_pixel_kill();
+    let mut memory = Memory::default();
+    let textures = textures(&device, &mut memory);
+    let programs = programs_with_outputs();
+    let states = states();
+    let uniforms: Vec<Vec<f32>> = programs
+        .iter()
+        .map(|p| (0..p.uniform_words()).map(|i| i as f32 + 0.5).collect())
+        .collect();
+    let rgba8 = crate::TargetFormat::Rgba8;
+    let formats = [
+        rgba8,
+        rgba8,
+        crate::TargetFormat::R8,
+        crate::TargetFormat::Rgba16Float,
+    ];
+    let images: Vec<Buffer> = formats
+        .iter()
+        .enumerate()
+        .map(|(i, &format)| {
+            let bytes = 256 * 128 * 8 * 4;
+            let image = Buffer::batch_fixture(&device, 10 + i as u32, MemoryKind::Data, bytes);
+            image.set_target_format(format);
+            image
+        })
+        .collect();
+    let depth_buffer = Buffer::batch_fixture(&device, 20, MemoryKind::Data, 256 * 128 * 4 * 4);
+    let depth = DepthStencil {
+        format: DepthFormat::D24S8,
+        offset: 0,
+        buffer: &depth_buffer,
+        stride: 1024,
+        clear_depth: 0.5,
+        clear_stencil: 7,
+    };
+    let modes = [
+        BlendMode::Replace,
+        BlendMode::Replace,
+        BlendMode::SrcAlpha,
+        BlendMode::Additive,
+        BlendMode::Logic(LogicOp::Xor),
+        BlendMode::Logic(LogicOp::Invert),
+    ];
+    let points = [[[-0.5f32, 0.25], [0.75, -1.0], [0.5, 0.5]]];
+    let z = [[0.25f32, 0.5, 0.75]];
+    let extra = [[
+        [[1.0f32, 2.0, 3.0, 4.0]; 3],
+        [[5.0, 6.0, 7.0, 8.0]; 3],
+        [[0.0; 4]; 3],
+    ]];
+    let mut random = Random(11);
+    for round in 0..800 {
+        let several = random.next(3) != 0;
+        let samples = if several && random.next(3) == 0 { 4 } else { 0 };
+        let has_depth = random.next(2) == 0;
+        let depth = has_depth.then_some(depth);
+        let count = 1 + random.next(4);
+        let colors: Vec<Option<MrtColor<'_>>> = (0..count)
+            .map(|slot| {
+                let used = slot + 1 == count || random.next(4) != 0;
+                used.then(|| MrtColor {
+                    target: ColorAttachment {
+                        buffer: &images[slot],
+                        size: SIZE,
+                        stride: 256 * formats[slot].bytes_per_pixel(),
+                        bgra: false,
+                    },
+                    opaque: formats[slot] == rgba8 && random.next(3) == 0,
+                    rg16f: false,
+                    offset: 0,
+                    load: crate::ColorLoad::Clear([1, 2, 3, 4]),
+                })
+            })
+            .collect();
+        let blends: Vec<[BlendMode; 8]> = (0..4)
+            .map(|_| std::array::from_fn(|_| random.pick(&modes)))
+            .collect();
+        let mut draws = Vec::new();
+        let mut routes = Vec::new();
+        for _ in 0..1 + random.next(6) {
+            let limit = if several { count } else { 1 };
+            let p = loop {
+                let p = random.next(programs.len());
+                if u16::from(programs[p].output_mask()) >> limit == 0 {
+                    break p;
+                }
+            };
+            let program = &programs[p];
+            let mut state = random.pick(&states);
+            if !has_depth {
+                state.depth = None;
+                state.stencil = None;
+                state.stencil_back = None;
+            }
+            state.primitive =
+                random.pick(&[Primitive::Points, Primitive::Lines, Primitive::Triangles]);
+            if state.primitive != Primitive::Triangles {
+                state.depth_bias = None;
+                state.primitive_size = random.pick(&[1.0, 2.5, 7.0]);
+                state.point_coord_lower_left = random.next(2) == 0;
+            }
+            let point = state.primitive == Primitive::Points;
+            state.programmable_point_size =
+                point && program.writes_point_size() && random.next(3) != 0;
+            if samples == 4 {
+                state.multisample = random.next(4) != 0;
+                state.sample_mask = random.pick(&[u16::MAX, 0b0101]);
+            }
+            if program.output_mask() == 0 && !several {
+                state.color_mask = 0;
+                state.blend = BlendMode::Replace;
+            }
+            draws.push(ListDraw::Arrays(packed::TriangleArrays {
+                program,
+                uniforms: &uniforms[p],
+                texture: (program.sampler_count() != 0).then(|| &textures[random.next(4)]),
+                state,
+                per_instance: 1,
+                points: &points,
+                z: Some(&z),
+                uv: None,
+                colors: None,
+                extra: Some(&extra),
+            }));
+            routes.push(Route {
+                blend: &blends[random.next(4)],
+                masks: std::array::from_fn(|_| random.pick(&[15, 15, 15, 7, 2, 0])),
+            });
+        }
+        let checked = several.then(|| {
+            mrt::Pass::new(&device, &colors, depth, false, samples, &[])
+                .unwrap_or_else(|e| panic!("pass {round}: {e}"))
+        });
+        let frame = || match &checked {
+            Some(pass) => Frame::several(pass),
+            None => {
+                let target = DrawTarget {
+                    color: ColorAttachment {
+                        buffer: &images[0],
+                        size: SIZE,
+                        stride: 1024,
+                        bgra: false,
+                    },
+                    offset: 0,
+                    clear: [1, 2, 3, 4],
+                    depth,
+                    opts: Default::default(),
+                };
+                Frame::one(&device, &target).unwrap()
+            }
+        };
+        let label = format!("pass {round}, several {several}, samples {samples}");
+        let routes = if several { &routes[..] } else { &[] };
+        let pass = pass(&device, frame, &draws, routes, &label);
+        let first = checked
+            .as_ref()
+            .map_or(&images[0], |p| p.primary.target.buffer);
+        let addresses = Addresses {
+            target: first.gpu_va(),
+            ..ADDRESSES
+        };
+        let mode = pass.frame.mode;
+        let several = checked.as_ref().map(|pass| (pass, routes));
+        let reference = old_primitives(&device, &draws, addresses, depth, mode, several);
+        let to = addresses.target;
+        compare(&device, &pass, &draws, reference, to, None, &memory, &label);
+    }
+}

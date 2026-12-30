@@ -205,7 +205,7 @@ impl Budget {
     }
 }
 
-pub(super) struct Pass<'a> {
+pub(in crate::triangle) struct Pass<'a> {
     pub colors: &'a [Option<MrtColor<'a>>],
     pub primary: MrtColor<'a>,
     pub depth: Option<DepthStencil<'a>>,
@@ -254,7 +254,8 @@ fn check(
 }
 
 impl<'a> Pass<'a> {
-    fn new(
+    /// Check the images that a pass draws into, and `ops`.
+    pub(in crate::triangle) fn new(
         device: &Device,
         colors: &'a [Option<MrtColor<'a>>],
         depth: Option<DepthStencil<'a>>,

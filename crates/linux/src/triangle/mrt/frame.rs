@@ -181,6 +181,15 @@ impl Frame {
                 bits | (u8::from(plane.is_some_and(|p| p.opaque)) << slot)
             })
     }
+    /// Whether anything of a color with this mask gets into the slot.
+    pub fn writes(&self, slot: usize, mask: u8) -> bool {
+        let mask = if self.opaque() & (1 << slot) != 0 {
+            mask & 7
+        } else {
+            mask
+        };
+        mask != 0 && self.slots[slot].is_some()
+    }
     pub fn active(&self) -> u8 {
         self.slots
             .iter()

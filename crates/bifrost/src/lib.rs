@@ -13,6 +13,7 @@ pub mod blit;
 mod compute;
 mod decode;
 pub mod dot;
+pub mod draw;
 pub mod draw_indirect;
 pub mod feedback;
 pub mod fragment;

@@ -11,13 +11,14 @@
 
 use super::*;
 use crate::ColorAttachment;
-use g31_bifrost::raster::{ColorState, ForwardPixels, Primitive};
+use g31_bifrost::raster::{ColorState, Primitive};
 use g31_bifrost::triangle::list::{self, GeneralMeshLayout, Layout};
 
-enum DrawKind<'a> {
+pub(super) enum DrawKind<'a> {
     Quad {
         points: &'a [[[f32; 2]; 3]],
-        uv: &'a [[[f32; 2]; 3]],
+        /// Zero without any, as in a clear.
+        uv: Option<&'a [[[f32; 2]; 3]]>,
         layout: Layout,
     },
     GeneralArrays {
@@ -34,17 +35,17 @@ enum DrawKind<'a> {
     },
 }
 
-struct FastDraw<'a> {
-    program: &'a Program,
-    uniforms: &'a [f32],
-    texture: Option<&'a super::super::raster::SampledImage>,
-    state: RasterState,
-    kind: DrawKind<'a>,
-    arena_off: usize,
-    tex_table_off: Option<usize>,
-    code_off: u64,
-    blend_off: Option<u64>,
-    depth_pair: bool,
+pub(super) struct FastDraw<'a> {
+    pub(super) program: &'a Program,
+    pub(super) uniforms: &'a [f32],
+    pub(super) texture: Option<&'a super::super::raster::SampledImage>,
+    pub(super) state: RasterState,
+    pub(super) kind: DrawKind<'a>,
+    pub(super) arena_off: usize,
+    pub(super) tex_table_off: Option<usize>,
+    pub(super) code_off: u64,
+    pub(super) blend_off: Option<u64>,
+    pub(super) depth_pair: bool,
 }
 
 const MAX_FAST_DRAWS: usize = 3;
@@ -131,7 +132,7 @@ struct FastPlan<'a> {
     forward_pixels: bool,
 }
 
-type BlendEntry = (u64, std::sync::Arc<[u8]>);
+pub(super) type BlendEntry = (u64, std::sync::Arc<[u8]>);
 
 type ParsedDraw<'a> = (
     &'a Program,
@@ -145,7 +146,7 @@ type ParsedDraw<'a> = (
 
 #[cold]
 #[inline(never)]
-fn validate_depth_attachment(
+pub(super) fn validate_depth_attachment(
     device: &Device,
     dst: ColorAttachment<'_>,
     color_offset: u32,
@@ -219,14 +220,7 @@ fn parse_mesh_draw<'a>(
     texture: Option<&'a super::super::raster::SampledImage>,
     state: &RasterState,
 ) -> io::Result<Option<ParsedDraw<'a>>> {
-    let ok_prog = if program.is_general() {
-        program.general_attributes().len() == usize::from(mesh.attrs())
-    } else if packed::GeneralMesh::supports_xyuv(program) {
-        mesh.xyuv_bounds().is_some()
-    } else {
-        packed::Inputs::for_program(program) == Some(packed::Inputs::Color) && mesh.attrs() == 3
-    };
-    if !ok_prog
+    if !mesh.fits(program)
         || !packed::is_fixed_mesh(state, program)
         || state.primitive != Primitive::Triangles
         || mesh.triangles() == 0
@@ -262,9 +256,164 @@ fn parse_mesh_draw<'a>(
     )))
 }
 
+/// One draw of a pass, checked, and what it needs from the pass.
+pub(super) struct Parsed<'a> {
+    pub(super) draw: FastDraw<'a>,
+    pub(super) triangles: usize,
+    pub(super) arena_bytes: usize,
+    pub(super) blend: Option<BlendEntry>,
+}
+
+/// None if the draw needs the general path.
+pub(super) fn parse_draw<'a>(
+    device: &Device,
+    draw: &packed::ListDraw<'a>,
+    size: [u32; 2],
+    has_depth: bool,
+) -> io::Result<Option<Parsed<'a>>> {
+    let mut blend = None;
+    let (program, uniforms, texture, state, kind, tris, arena_bytes) = match draw {
+        packed::ListDraw::Arrays(a) => {
+            if !a.valid_shape()
+                || a.colors.is_some()
+                || a.state.primitive != Primitive::Triangles
+                || a.points.len() > packed::MAX_PACKED_TRIANGLES
+                || a.points.iter().flatten().flatten().any(|v| !v.is_finite())
+            {
+                return Ok(None);
+            }
+            match packed::Inputs::for_program(a.program) {
+                Some(packed::Inputs::Quad) => {
+                    if a.z.is_some() || a.extra.is_some() {
+                        return Ok(None);
+                    }
+                    let layout = Layout::with_primitive(a.points.len() * 3, list::Inputs::XyUv, 3)
+                        .map_err(io::Error::other)?;
+                    let bytes = layout.bytes();
+                    (
+                        a.program,
+                        a.uniforms,
+                        a.texture,
+                        a.state,
+                        DrawKind::Quad {
+                            points: a.points,
+                            uv: a.uv,
+                            layout,
+                        },
+                        a.points.len(),
+                        bytes,
+                    )
+                }
+                Some(packed::Inputs::General { attrs, streams }) if attrs <= 4 => {
+                    let Some(parsed_draw) = parse_general_arrays(a, attrs, streams)? else {
+                        return Ok(None);
+                    };
+                    parsed_draw
+                }
+                _ => return Ok(None),
+            }
+        }
+        packed::ListDraw::GeneralMesh {
+            mesh,
+            program,
+            uniforms,
+            texture,
+            state,
+        } => {
+            let Some(parsed_draw) = parse_mesh_draw(mesh, program, uniforms, *texture, state)?
+            else {
+                return Ok(None);
+            };
+            parsed_draw
+        }
+        packed::ListDraw::Indexed { .. } => return Ok(None),
+    };
+
+    // Conservative per-draw gate: single-sample, no TLS, no uniform
+    // buffer, <=2 ordinary textures, fast push constants. Slot-0 blend
+    // shaders (e.g. Arithmetic / Logic) are cached in `blends`.
+    let color0 = ColorState {
+        blend: state.blend,
+        mask: state.color_mask,
+    };
+    if !packed::compatible(program)
+        || !program.has_fast_push()
+        || program.uses_uniform_buffer()
+        || program.fragment_config().tls_per_thread != 0
+        || program.polygon_input()
+        || program.texel_count_slot().is_some()
+        || (program.size_only() && texture.is_some())
+        || uniforms.len() != program.uniform_words()
+        || state.color_mask > 15
+        || state.position_w.is_some()
+        || state.flat_integer.is_some()
+        || state.texel_extent.is_some()
+        || state.programmable_point_size
+        || texture.is_some() != program.needs_sampled_image()
+    {
+        return Ok(None);
+    }
+    if color0.needs_shader() {
+        blend = Some(compile_blend_slot0(program, &state, color0)?);
+    }
+    state
+        .validate_raster(size, has_depth)
+        .map_err(io::Error::other)?;
+    let mut depth_pair = false;
+    let view_count = texture.map_or(0, |t| t.view_count());
+    if !super::super::raster::pair::matches_views(program, view_count) {
+        return Ok(None);
+    }
+    if let Some(tex) = texture {
+        let max_views = if program.is_general() {
+            g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS
+        } else {
+            2
+        };
+        if !(1..=max_views).contains(&view_count) || tex.info.texels().is_some() {
+            return Ok(None);
+        }
+        tex.validate(device)?;
+        if view_count >= 2 {
+            if tex
+                .views()
+                .any(|v| v.attachment_load || !super::super::raster::pair::ordinary(v.info))
+            {
+                return Ok(None);
+            }
+        } else if program.is_general() {
+            if !super::super::raster::pair::ordinary(tex.info) {
+                return Ok(None);
+            }
+        } else {
+            depth_pair = tex.info.plane().is_some_and(|p| p.depth_pair);
+            if depth_pair != program.restores_depth() || program.sampler().is_none() {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(Parsed {
+        draw: FastDraw {
+            program,
+            uniforms,
+            texture,
+            state,
+            kind,
+            arena_off: 0,
+            tex_table_off: None,
+            code_off: 0,
+            blend_off: None,
+            depth_pair,
+        },
+        triangles: tris,
+        arena_bytes,
+        blend,
+    }))
+}
+
 #[cold]
 #[inline(never)]
-fn compile_blend_slot0(
+pub(super) fn compile_blend_slot0(
     program: &Program,
     state: &RasterState,
     color0: ColorState,
@@ -732,6 +881,262 @@ impl FastPlan<'_> {
     }
 }
 
+/// What the records of a pass have in common.
+pub(super) struct RecordPass {
+    pub(super) size: [u32; 2],
+    pub(super) stride: u32,
+    pub(super) clear: [u8; 4],
+    pub(super) heap_bytes: u32,
+    pub(super) features: u64,
+    pub(super) texture_features: [u64; 4],
+    pub(super) target_format: crate::TargetFormat,
+    pub(super) has_depth: bool,
+    pub(super) forward_pixels: bool,
+}
+
+impl RecordPass {
+    /// Encode a draw into a record that will be at `geometry`, without its
+    /// place in the chain of jobs. Its vertices go to `dst_slice` at once.
+    /// Only the first record of a pass needs the context of the tiler.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn encode(
+        &self,
+        d: &FastDraw<'_>,
+        rec: &mut [u8; GEOMETRY_BYTES],
+        geometry: u64,
+        addresses: Addresses,
+        tiler: bool,
+        mesh_va: Option<u64>,
+        dst_slice: &mut [u8],
+    ) -> io::Result<()> {
+        const EMPTY_LINKS: g31_bifrost::blend::Links = [None; 8];
+        let mut vs_stack = [0u32; 64];
+        let mut fs_stack = [0u32; 64];
+        let program = d.program;
+        let state = d.state;
+        let code = addresses
+            .code
+            .checked_add(d.code_off)
+            .ok_or_else(|| invalid("code address overflow"))?;
+        let vl = program
+            .push_into_for_instance(
+                ShaderStage::Vertex,
+                self.size,
+                d.uniforms,
+                state.instance_id,
+                &mut vs_stack,
+            )
+            .map_err(io::Error::other)?;
+        let fl = program
+            .push_into(ShaderStage::Fragment, self.size, d.uniforms, &mut fs_stack)
+            .map_err(io::Error::other)?;
+        let stages = triangle::Stages {
+            code: program.code(),
+            fragment_entry: program.fragment_entry(),
+            vertex_push: &vs_stack[..vl],
+            fragment_push: &fs_stack[..fl],
+            varying: program.interpolator_count() == 1
+                && program.clip_distance_mask() == 0
+                && !program.is_general(),
+        };
+        let head_points = match &d.kind {
+            DrawKind::Quad { points, .. } | DrawKind::GeneralArrays { points, .. } => points[0],
+            DrawKind::Mesh { mesh, .. } => mesh.first_head().0,
+        };
+        let tri = Triangle {
+            size: self.size,
+            stride: self.stride,
+            points: head_points,
+            color: [0; 4],
+            clear: self.clear,
+        };
+        let draw_addrs = Addresses {
+            code,
+            geometry,
+            ..addresses
+        };
+        tri.encode_linked_geometry_into_opt(
+            rec,
+            draw_addrs,
+            self.features,
+            stages,
+            SampleMode::Single,
+            self.heap_bytes,
+            true,
+            tiler,
+        )
+        .map_err(io::Error::other)?;
+        if program.is_general() {
+            let streams = program.interpolator_count();
+            if streams > 0 {
+                triangle::bind_general_streams_in_place(rec, geometry, streams)
+                    .map_err(io::Error::other)?;
+            }
+            if program.may_discard() {
+                triangle::apply_discard_in_place(rec);
+            }
+        } else {
+            if program.interpolator_count() > 1 {
+                triangle::bind_smooth_streams_in_place(rec, geometry, program.interpolator_count())
+                    .map_err(io::Error::other)?;
+            }
+            if program.may_discard() {
+                triangle::apply_discard_in_place(rec);
+            }
+        }
+        // Match `PreparedLists` head state (which places `uv[0]`/`z[0]` in
+        // `state` for `TriangleArrays` and `GeneralMesh` draws).
+        let head_state = match &d.kind {
+            DrawKind::Quad { uv, .. } => RasterState {
+                uv: uv.map(|rows| rows[0]),
+                ..state
+            },
+            DrawKind::GeneralArrays { z, .. } => RasterState {
+                position_z: z.map(|rows| rows[0]),
+                ..state
+            },
+            DrawKind::Mesh { mesh, .. } => {
+                let (_, first_z, first_extra) = mesh.first_head();
+                let is_general = program.is_general();
+                RasterState {
+                    position_z: (program.position_components() >= 3).then_some(first_z),
+                    uv: (!is_general && program.uv_attribute().is_some())
+                        .then(|| first_extra[0].map(|v| [v[0], v[1]])),
+                    colors: (!is_general && program.color_attribute().is_some())
+                        .then_some(first_extra[1]),
+                    ..state
+                }
+            }
+        };
+        let links = if let Some(boff) = d.blend_off {
+            let pc = addresses
+                .code
+                .checked_add(boff)
+                .ok_or_else(|| invalid("blend PC overflow"))?;
+            let next = program.blend_return(0);
+            let return_pc = if next == 0 {
+                0
+            } else {
+                code.checked_add(next as u64)
+                    .ok_or_else(|| invalid("blend return overflow"))?
+            };
+            let mut l = EMPTY_LINKS;
+            l[0] = Some(g31_bifrost::blend::BlendLink { pc, return_pc });
+            l
+        } else {
+            EMPTY_LINKS
+        };
+        head_state
+            .apply_linked_trusted_target_format(
+                rec,
+                self.size,
+                self.has_depth,
+                &links,
+                self.target_format,
+            )
+            .map_err(io::Error::other)?;
+        if program.is_general() {
+            triangle::bind_general_input_table(rec, geometry, program.general_attributes().len())
+                .map_err(io::Error::other)?;
+        }
+        if let Some(tex) = d.texture {
+            if tex.view_count() > 1 {
+                encode_multi_tex(
+                    program,
+                    tex,
+                    d.tex_table_off,
+                    self.texture_features,
+                    addresses,
+                    geometry,
+                    dst_slice,
+                    rec,
+                )?;
+            } else if program.is_general() {
+                let va = tex.info.mapping.gpu_va;
+                rec[352..360].copy_from_slice(&va.to_le_bytes());
+                let sampler = va
+                    .checked_add(32)
+                    .ok_or_else(|| invalid("sampler pointer overflow"))?;
+                rec[360..368].copy_from_slice(&sampler.to_le_bytes());
+                rec[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
+            } else {
+                if d.depth_pair {
+                    RasterState::apply_depth_restore(rec);
+                }
+                super::super::TextureTable::new(d.depth_pair, Some(program))
+                    .bind(rec, tex.info.mapping.gpu_va)?;
+            }
+        }
+        let fpk = forward::forward_pixels_single(self.forward_pixels, program, &head_state, false);
+        forward::apply(fpk, &head_state, rec, program, self.target_format)?;
+        program.fragment_config().apply(rec);
+        program
+            .fragment_config()
+            .apply_window(rec, self.size[1], head_state.flip_y);
+
+        let arena_va = addresses
+            .geometry
+            .checked_add(d.arena_off as u64)
+            .ok_or_else(|| invalid("packed arena overflow"))?;
+        match &d.kind {
+            DrawKind::Quad { points, uv, layout } => {
+                layout.bind_fast(rec, geometry, arena_va);
+                // Stream packed [px, py, u, v] quad payload directly into
+                // the mapped geometry BO with zero intermediate staging Vec.
+                let payload = &mut dst_slice[d.arena_off..d.arena_off + points.len() * 48];
+                for (t_idx, pts) in points.iter().enumerate() {
+                    let uvs = uv.map_or([[0.; 2]; 3], |rows| rows[t_idx]);
+                    let base = t_idx * 48;
+                    for j in 0..3 {
+                        let off = base + j * 16;
+                        payload[off..off + 4].copy_from_slice(&pts[j][0].to_le_bytes());
+                        payload[off + 4..off + 8].copy_from_slice(&pts[j][1].to_le_bytes());
+                        payload[off + 8..off + 12].copy_from_slice(&uvs[j][0].to_le_bytes());
+                        payload[off + 12..off + 16].copy_from_slice(&uvs[j][1].to_le_bytes());
+                    }
+                }
+            }
+            DrawKind::GeneralArrays {
+                points,
+                z,
+                extra,
+                attrs,
+                layout,
+            } => encode_general_arrays(
+                points,
+                *z,
+                *extra,
+                *attrs,
+                *layout,
+                d.arena_off,
+                geometry,
+                arena_va,
+                dst_slice,
+                rec,
+            )?,
+            DrawKind::Mesh {
+                mesh,
+                layout,
+                inline,
+            } => encode_mesh_draw(
+                mesh,
+                *layout,
+                *inline,
+                program,
+                head_state.cull_front || head_state.cull_back,
+                d.arena_off,
+                geometry,
+                arena_va,
+                code,
+                mesh_va,
+                dst_slice,
+                rec,
+            )?,
+        }
+        Ok(())
+    }
+}
+
 impl<'a> FastPlan<'a> {
     #[allow(clippy::too_many_arguments)]
     fn try_build(
@@ -857,148 +1262,16 @@ impl<'a> FastPlan<'a> {
         let mut cursor = GEOMETRY_BYTES * draws.len();
         let mut total_tris = 0usize;
         for (i, draw) in draws.iter().enumerate() {
-            let (program, uniforms, texture, state, kind, tris, arena_bytes) = match draw {
-                packed::ListDraw::Arrays(a) => {
-                    if !a.valid_shape()
-                        || a.colors.is_some()
-                        || a.state.primitive != Primitive::Triangles
-                        || a.points.len() > packed::MAX_PACKED_TRIANGLES
-                        || a.points.iter().flatten().flatten().any(|v| !v.is_finite())
-                    {
-                        return Ok(None);
-                    }
-                    match packed::Inputs::for_program(a.program) {
-                        Some(packed::Inputs::Quad) => {
-                            if a.z.is_some() || a.extra.is_some() {
-                                return Ok(None);
-                            }
-                            let Some(uv) = a.uv else {
-                                return Ok(None);
-                            };
-                            let layout =
-                                Layout::with_primitive(a.points.len() * 3, list::Inputs::XyUv, 3)
-                                    .map_err(io::Error::other)?;
-                            let bytes = layout.bytes();
-                            (
-                                a.program,
-                                a.uniforms,
-                                a.texture,
-                                a.state,
-                                DrawKind::Quad {
-                                    points: a.points,
-                                    uv,
-                                    layout,
-                                },
-                                a.points.len(),
-                                bytes,
-                            )
-                        }
-                        Some(packed::Inputs::General { attrs, streams }) if attrs <= 4 => {
-                            let Some(parsed_draw) = parse_general_arrays(a, attrs, streams)? else {
-                                return Ok(None);
-                            };
-                            parsed_draw
-                        }
-                        _ => return Ok(None),
-                    }
-                }
-                packed::ListDraw::GeneralMesh {
-                    mesh,
-                    program,
-                    uniforms,
-                    texture,
-                    state,
-                } => {
-                    let Some(parsed_draw) =
-                        parse_mesh_draw(mesh, program, uniforms, *texture, state)?
-                    else {
-                        return Ok(None);
-                    };
-                    parsed_draw
-                }
-                packed::ListDraw::Indexed { .. } => return Ok(None),
-            };
-
-            // Conservative per-draw gate: single-sample, no TLS, no uniform
-            // buffer, <=2 ordinary textures, fast push constants. Slot-0 blend
-            // shaders (e.g. Arithmetic / Logic) are cached in `blends`.
-            let color0 = ColorState {
-                blend: state.blend,
-                mask: state.color_mask,
-            };
-            if !packed::compatible(program)
-                || !program.has_fast_push()
-                || program.uses_uniform_buffer()
-                || program.fragment_config().tls_per_thread != 0
-                || program.polygon_input()
-                || program.texel_count_slot().is_some()
-                || (program.size_only() && texture.is_some())
-                || uniforms.len() != program.uniform_words()
-                || state.color_mask > 15
-                || state.position_w.is_some()
-                || state.flat_integer.is_some()
-                || state.texel_extent.is_some()
-                || state.programmable_point_size
-                || texture.is_some() != program.needs_sampled_image()
-            {
+            let Some(mut one) = parse_draw(device, draw, size, depth.is_some())? else {
                 return Ok(None);
-            }
-            if color0.needs_shader() {
-                draw_blends[i] = Some(compile_blend_slot0(program, &state, color0)?);
-            }
-            state
-                .validate_raster(size, depth.is_some())
-                .map_err(io::Error::other)?;
-            let mut depth_pair = false;
-            let view_count = texture.map_or(0, |t| t.view_count());
-            if !super::super::raster::pair::matches_views(program, view_count) {
-                return Ok(None);
-            }
-            if let Some(tex) = texture {
-                let max_views = if program.is_general() {
-                    g31_bifrost::texture::pair::MAX_MULTI_SAMPLERS
-                } else {
-                    2
-                };
-                if !(1..=max_views).contains(&view_count) || tex.info.texels().is_some() {
-                    return Ok(None);
-                }
-                tex.validate(device)?;
-                if view_count >= 2 {
-                    if tex
-                        .views()
-                        .any(|v| v.attachment_load || !super::super::raster::pair::ordinary(v.info))
-                    {
-                        return Ok(None);
-                    }
-                } else if program.is_general() {
-                    if !super::super::raster::pair::ordinary(tex.info) {
-                        return Ok(None);
-                    }
-                } else {
-                    depth_pair = tex.info.plane().is_some_and(|p| p.depth_pair);
-                    if depth_pair != program.restores_depth() || program.sampler().is_none() {
-                        return Ok(None);
-                    }
-                }
-            }
-            let arena_off = cursor;
+            };
+            one.draw.arena_off = cursor;
             cursor = cursor
-                .checked_add(arena_bytes)
+                .checked_add(one.arena_bytes)
                 .ok_or_else(|| invalid("packed geometry size overflow"))?;
-            total_tris = total_tris.saturating_add(tris);
-            parsed[i] = Some(FastDraw {
-                program,
-                uniforms,
-                texture,
-                state,
-                kind,
-                arena_off,
-                tex_table_off: None,
-                code_off: 0,
-                blend_off: None,
-                depth_pair,
-            });
+            total_tris = total_tris.saturating_add(one.triangles);
+            draw_blends[i] = one.blend;
+            parsed[i] = Some(one.draw);
         }
         if total_tris > packed::MAX_MESH_PASS_TRIANGLES
             || !buffers_fit(pre_frame_tex, &parsed[..draws.len()], depth.is_some())
@@ -1163,6 +1436,97 @@ impl<'a> FastPlan<'a> {
         }))
     }
 
+    fn records(&self, features: u64) -> RecordPass {
+        RecordPass {
+            size: self.size,
+            stride: self.stride,
+            clear: self.clear,
+            heap_bytes: self.heap_bytes,
+            features,
+            texture_features: self.texture_features,
+            target_format: self.target_format,
+            has_depth: self.depth.is_some(),
+            forward_pixels: self.forward_pixels,
+        }
+    }
+
+    /// The fragment job of the pass, and the picture that it starts with.
+    fn encode_frame(
+        &self,
+        dst_slice: &mut [u8],
+        frag_buf: &mut [u8],
+        addresses: Addresses,
+    ) -> io::Result<()> {
+        let tri = Triangle {
+            size: self.size,
+            stride: self.stride,
+            points: [[0.; 2]; 3],
+            color: [0; 4],
+            clear: self.clear,
+        };
+        let part = &mut frag_buf[..self.frag_bytes];
+        if let Some(depth) = self.depth {
+            depth.frame_with_store_bytes_format(
+                tri,
+                self.order,
+                SampleMode::Single,
+                self.color_layout,
+                self.target_format,
+                self.output_bytes,
+                addresses,
+                part,
+                self.store_zs,
+            )?;
+        } else {
+            super::super::raster::encode_color_frame_bytes_format(
+                tri,
+                self.order,
+                SampleMode::Single,
+                self.color_layout,
+                self.target_format,
+                self.output_bytes,
+                addresses,
+                part,
+            )?;
+        }
+        if let Some([tx0, ty0, tx1, ty1]) = self.tile_bounds {
+            g31_bifrost::set_fragment_tile_bounds(part, self.size, [tx0, ty0], [tx1, ty1])
+                .map_err(io::Error::other)?;
+        }
+        if let Some(pf) = self.pre_frame {
+            let pf_va = addresses
+                .geometry
+                .checked_add(pf.geom_off as u64)
+                .ok_or_else(|| invalid("pre-frame VA overflow"))?;
+            let shader_va = addresses
+                .code
+                .checked_add(pf.code_off)
+                .ok_or_else(|| invalid("pre-frame shader VA overflow"))?;
+            let tex_va = pf.tex.info.mapping.gpu_va;
+            let sampler_va = tex_va
+                .checked_add(32)
+                .ok_or_else(|| invalid("pre-frame sampler VA overflow"))?;
+            let pf_slice: &mut [u8; g31_bifrost::PRE_FRAME_BYTES] = (&mut dst_slice
+                [pf.geom_off..pf.geom_off + g31_bifrost::PRE_FRAME_BYTES])
+                .try_into()
+                .unwrap();
+            g31_bifrost::encode_pre_frame_color(
+                pf_slice,
+                pf_va,
+                self.size,
+                shader_va,
+                pf.wait_6,
+                pf.wait_7,
+                tex_va,
+                sampler_va,
+                self.target_format,
+            )
+            .map_err(io::Error::other)?;
+            g31_bifrost::apply_pre_frame_color(part, pf_va).map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
+
     fn encode_into_slice(
         &self,
         dst_slice: &mut [u8],
@@ -1182,354 +1546,25 @@ impl<'a> FastPlan<'a> {
         let mut job_index = 0u32;
         let mut prev_tiler = 0u32;
         let mut rec = [0u8; GEOMETRY_BYTES];
-        let mut vs_stack = [0u32; 64];
-        let mut fs_stack = [0u32; 64];
-        const EMPTY_LINKS: g31_bifrost::blend::Links = [None; 8];
+        let pass = self.records(features);
+        self.encode_frame(dst_slice, frag_buf, addresses)?;
 
         for i in 0..self.count {
             let d = self.draws[i].as_ref().unwrap();
-            let program = d.program;
-            let state = d.state;
             let base_off = i * GEOMETRY_BYTES;
             let geometry = addresses
                 .geometry
                 .checked_add(base_off as u64)
                 .ok_or_else(|| invalid("job address overflow"))?;
-            let code = addresses
-                .code
-                .checked_add(d.code_off)
-                .ok_or_else(|| invalid("code address overflow"))?;
-            let vl = program
-                .push_into_for_instance(
-                    ShaderStage::Vertex,
-                    self.size,
-                    d.uniforms,
-                    state.instance_id,
-                    &mut vs_stack,
-                )
-                .map_err(io::Error::other)?;
-            let fl = program
-                .push_into(ShaderStage::Fragment, self.size, d.uniforms, &mut fs_stack)
-                .map_err(io::Error::other)?;
-            let stages = triangle::Stages {
-                code: program.code(),
-                fragment_entry: program.fragment_entry(),
-                vertex_push: &vs_stack[..vl],
-                fragment_push: &fs_stack[..fl],
-                varying: program.interpolator_count() == 1
-                    && program.clip_distance_mask() == 0
-                    && !program.is_general(),
-            };
-            let head_points = match &d.kind {
-                DrawKind::Quad { points, .. } | DrawKind::GeneralArrays { points, .. } => points[0],
-                DrawKind::Mesh { mesh, .. } => mesh.first_head().0,
-            };
-            let tri = Triangle {
-                size: self.size,
-                stride: self.stride,
-                points: head_points,
-                color: [0; 4],
-                clear: self.clear,
-            };
-            let draw_addrs = Addresses {
-                code,
+            pass.encode(
+                d,
+                &mut rec,
                 geometry,
-                ..addresses
-            };
-            tri.encode_linked_geometry_into_opt(
-                &mut rec,
-                draw_addrs,
-                features,
-                stages,
-                SampleMode::Single,
-                self.heap_bytes,
-                true,
+                addresses,
                 i == 0,
-            )
-            .map_err(io::Error::other)?;
-            if i == 0 {
-                let part = &mut frag_buf[..self.frag_bytes];
-                if let Some(depth) = self.depth {
-                    depth.frame_with_store_bytes_format(
-                        tri,
-                        self.order,
-                        SampleMode::Single,
-                        self.color_layout,
-                        self.target_format,
-                        self.output_bytes,
-                        addresses,
-                        part,
-                        self.store_zs,
-                    )?;
-                } else {
-                    super::super::raster::encode_color_frame_bytes_format(
-                        tri,
-                        self.order,
-                        SampleMode::Single,
-                        self.color_layout,
-                        self.target_format,
-                        self.output_bytes,
-                        addresses,
-                        part,
-                    )?;
-                }
-                if let Some([tx0, ty0, tx1, ty1]) = self.tile_bounds {
-                    g31_bifrost::set_fragment_tile_bounds(part, self.size, [tx0, ty0], [tx1, ty1])
-                        .map_err(io::Error::other)?;
-                }
-                if let Some(pf) = self.pre_frame {
-                    let pf_va = addresses
-                        .geometry
-                        .checked_add(pf.geom_off as u64)
-                        .ok_or_else(|| invalid("pre-frame VA overflow"))?;
-                    let shader_va = addresses
-                        .code
-                        .checked_add(pf.code_off)
-                        .ok_or_else(|| invalid("pre-frame shader VA overflow"))?;
-                    let tex_va = pf.tex.info.mapping.gpu_va;
-                    let sampler_va = tex_va
-                        .checked_add(32)
-                        .ok_or_else(|| invalid("pre-frame sampler VA overflow"))?;
-                    let pf_slice: &mut [u8; g31_bifrost::PRE_FRAME_BYTES] = (&mut dst_slice
-                        [pf.geom_off..pf.geom_off + g31_bifrost::PRE_FRAME_BYTES])
-                        .try_into()
-                        .unwrap();
-                    g31_bifrost::encode_pre_frame_color(
-                        pf_slice,
-                        pf_va,
-                        self.size,
-                        shader_va,
-                        pf.wait_6,
-                        pf.wait_7,
-                        tex_va,
-                        sampler_va,
-                        self.target_format,
-                    )
-                    .map_err(io::Error::other)?;
-                    g31_bifrost::apply_pre_frame_color(part, pf_va).map_err(io::Error::other)?;
-                }
-            }
-            if program.is_general() {
-                let streams = program.interpolator_count();
-                if streams > 0 {
-                    triangle::bind_general_streams_in_place(&mut rec, geometry, streams)
-                        .map_err(io::Error::other)?;
-                }
-                if program.may_discard() {
-                    triangle::apply_discard_in_place(&mut rec);
-                }
-            } else {
-                if program.interpolator_count() > 1 {
-                    triangle::bind_smooth_streams_in_place(
-                        &mut rec,
-                        geometry,
-                        program.interpolator_count(),
-                    )
-                    .map_err(io::Error::other)?;
-                }
-                if program.may_discard() {
-                    triangle::apply_discard_in_place(&mut rec);
-                }
-            }
-            // Match `PreparedLists` head state (which places `uv[0]`/`z[0]` in
-            // `state` for `TriangleArrays` and `GeneralMesh` draws).
-            let head_state = match &d.kind {
-                DrawKind::Quad { uv, .. } => RasterState {
-                    uv: Some(uv[0]),
-                    ..state
-                },
-                DrawKind::GeneralArrays { z, .. } => RasterState {
-                    position_z: z.map(|rows| rows[0]),
-                    ..state
-                },
-                DrawKind::Mesh { mesh, .. } => {
-                    let (_, first_z, first_extra) = mesh.first_head();
-                    let is_general = program.is_general();
-                    RasterState {
-                        position_z: (program.position_components() >= 3).then_some(first_z),
-                        uv: (!is_general && program.uv_attribute().is_some())
-                            .then(|| first_extra[0].map(|v| [v[0], v[1]])),
-                        colors: (!is_general && program.color_attribute().is_some())
-                            .then_some(first_extra[1]),
-                        ..state
-                    }
-                }
-            };
-            let links = if let Some(boff) = d.blend_off {
-                let pc = addresses
-                    .code
-                    .checked_add(boff)
-                    .ok_or_else(|| invalid("blend PC overflow"))?;
-                let next = program.blend_return(0);
-                let return_pc = if next == 0 {
-                    0
-                } else {
-                    code.checked_add(next as u64)
-                        .ok_or_else(|| invalid("blend return overflow"))?
-                };
-                let mut l = EMPTY_LINKS;
-                l[0] = Some(g31_bifrost::blend::BlendLink { pc, return_pc });
-                l
-            } else {
-                EMPTY_LINKS
-            };
-            head_state
-                .apply_linked_trusted_target_format(
-                    &mut rec,
-                    self.size,
-                    self.depth.is_some(),
-                    &links,
-                    self.target_format,
-                )
-                .map_err(io::Error::other)?;
-            if program.is_general() {
-                triangle::bind_general_input_table(
-                    &mut rec,
-                    geometry,
-                    program.general_attributes().len(),
-                )
-                .map_err(io::Error::other)?;
-            }
-            if let Some(tex) = d.texture {
-                if tex.view_count() > 1 {
-                    encode_multi_tex(
-                        program,
-                        tex,
-                        d.tex_table_off,
-                        self.texture_features,
-                        addresses,
-                        geometry,
-                        dst_slice,
-                        &mut rec,
-                    )?;
-                } else if program.is_general() {
-                    let va = tex.info.mapping.gpu_va;
-                    rec[352..360].copy_from_slice(&va.to_le_bytes());
-                    let sampler = va
-                        .checked_add(32)
-                        .ok_or_else(|| invalid("sampler pointer overflow"))?;
-                    rec[360..368].copy_from_slice(&sampler.to_le_bytes());
-                    rec[520..524].copy_from_slice(&0x10001u32.to_le_bytes());
-                } else {
-                    if d.depth_pair {
-                        RasterState::apply_depth_restore(&mut rec);
-                    }
-                    super::super::TextureTable::new(d.depth_pair, Some(program))
-                        .bind(&mut rec, tex.info.mapping.gpu_va)?;
-                }
-            }
-            let fpk =
-                forward::forward_pixels_single(self.forward_pixels, program, &head_state, false);
-            fpk.apply_shader_target_format(
-                &head_state,
-                &mut rec,
-                quad_helpers(program),
-                self.target_format,
-            )
-            .map_err(io::Error::other)?;
-            if fpk != ForwardPixels::Disabled {
-                let p = u32::from_le_bytes(
-                    rec[triangle::FS + 16..triangle::FS + 20]
-                        .try_into()
-                        .unwrap(),
-                );
-                let patched = match fpk {
-                    ForwardPixels::Clear
-                        if head_state.stencil.is_none()
-                            && head_state.color_mask == 15
-                            && head_state.scissor.is_none() =>
-                    {
-                        (p & !(0x3f << 19)) | (1 << 19) | (1 << 20) | (2 << 21) | (2 << 23)
-                    }
-                    ForwardPixels::Replace | ForwardPixels::BeKilled
-                        if head_state.depth.is_none() && head_state.stencil.is_none() =>
-                    {
-                        (p & !(0xf << 21)) | (2 << 21) | (2 << 23)
-                    }
-                    _ => p,
-                };
-                if patched != p {
-                    rec[triangle::FS + 16..triangle::FS + 20]
-                        .copy_from_slice(&patched.to_le_bytes());
-                }
-                if matches!(
-                    head_state.blend,
-                    g31_bifrost::raster::BlendMode::Replace
-                        | g31_bifrost::raster::BlendMode::SrcAlpha
-                ) && !head_state.alpha_to_coverage
-                {
-                    let ms = u32::from_le_bytes(
-                        rec[triangle::FS + 32..triangle::FS + 36]
-                            .try_into()
-                            .unwrap(),
-                    );
-                    rec[triangle::FS + 32..triangle::FS + 36]
-                        .copy_from_slice(&(ms | (3 << 22)).to_le_bytes());
-                }
-            }
-            program.fragment_config().apply(&mut rec);
-            program
-                .fragment_config()
-                .apply_window(&mut rec, self.size[1], head_state.flip_y);
-
-            let arena_va = addresses
-                .geometry
-                .checked_add(d.arena_off as u64)
-                .ok_or_else(|| invalid("packed arena overflow"))?;
-            match &d.kind {
-                DrawKind::Quad { points, uv, layout } => {
-                    layout.bind_fast(&mut rec, geometry, arena_va);
-                    // Stream packed [px, py, u, v] quad payload directly into
-                    // the mapped geometry BO with zero intermediate staging Vec.
-                    let payload = &mut dst_slice[d.arena_off..d.arena_off + points.len() * 48];
-                    for (t_idx, (pts, uvs)) in points.iter().zip(*uv).enumerate() {
-                        let base = t_idx * 48;
-                        for j in 0..3 {
-                            let off = base + j * 16;
-                            payload[off..off + 4].copy_from_slice(&pts[j][0].to_le_bytes());
-                            payload[off + 4..off + 8].copy_from_slice(&pts[j][1].to_le_bytes());
-                            payload[off + 8..off + 12].copy_from_slice(&uvs[j][0].to_le_bytes());
-                            payload[off + 12..off + 16].copy_from_slice(&uvs[j][1].to_le_bytes());
-                        }
-                    }
-                }
-                DrawKind::GeneralArrays {
-                    points,
-                    z,
-                    extra,
-                    attrs,
-                    layout,
-                } => encode_general_arrays(
-                    points,
-                    *z,
-                    *extra,
-                    *attrs,
-                    *layout,
-                    d.arena_off,
-                    geometry,
-                    arena_va,
-                    dst_slice,
-                    &mut rec,
-                )?,
-                DrawKind::Mesh {
-                    mesh,
-                    layout,
-                    inline,
-                } => encode_mesh_draw(
-                    mesh,
-                    *layout,
-                    *inline,
-                    program,
-                    head_state.cull_front || head_state.cull_back,
-                    d.arena_off,
-                    geometry,
-                    arena_va,
-                    code,
-                    mesh_vas[i],
-                    dst_slice,
-                    &mut rec,
-                )?,
-            }
+                mesh_vas[i],
+                dst_slice,
+            )?;
 
             // Chain job headers.
             let next = if i + 1 == self.count {
@@ -2259,6 +2294,25 @@ mod tests {
             None,
             packed::ListSubmitOpts::default(),
         );
+
+        // A clear, which has no texture coordinates.
+        let red = [1.0f32, 0.0, 0.0, 1.0];
+        let d_clear = [packed::ListDraw::Arrays(packed::TriangleArrays {
+            program: packed::clear_quad_program().unwrap(),
+            uniforms: &red,
+            texture: None,
+            state: RasterState {
+                scissor: Some([4, 8, 16, 32]),
+                ..Default::default()
+            },
+            per_instance: 2,
+            points: &pts,
+            z: None,
+            uv: None,
+            colors: None,
+            extra: None,
+        })];
+        check_case("clear", &d_clear, None, packed::ListSubmitOpts::default());
 
         // 2. 2-draw [color_preload, tinted_copy] with tile_bounds & scissor (atlas blit shape).
         let d_blit = [

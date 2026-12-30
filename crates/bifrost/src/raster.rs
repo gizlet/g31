@@ -13,6 +13,7 @@ use crate::{
     word,
 };
 pub use forward::ForwardPixels;
+pub use primitive::Window;
 // In addition to primitive-level trivial reject, partially crossing
 // triangles require per-fragment near/far discard. Fix both depth ranges.
 pub(crate) const CLIP_DEPTH: u32 = (3 << 28) | (3 << 19);

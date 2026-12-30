@@ -6,6 +6,7 @@ use crate::SampledImage;
 
 /// One original draw after index assembly and divisor resolution. Attribute
 /// slices follow primitive order. The common state contains no vertex data.
+#[derive(Clone, Copy)]
 pub struct TriangleArrays<'a> {
     pub program: &'a Program,
     pub uniforms: &'a [f32],

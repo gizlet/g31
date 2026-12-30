@@ -89,12 +89,13 @@ pub(in crate::triangle) fn heap_bytes(
     if !any_mesh && (super::super::strict_audit() || total <= input::MAX_BATCH_DRAWS) {
         return Ok(area);
     }
-    u32::try_from(total.div_ceil(input::MAX_BATCH_DRAWS))
-        .ok()
-        .and_then(|groups| groups.checked_mul(HEAP_BYTES))
-        .filter(|&n| n <= triangle::MAX_HEAP_BYTES)
-        .map(|count| count.max(area))
-        .ok_or_else(|| invalid("tiler heap budget exceeded"))
+    if total > super::MAX_MESH_PASS_TRIANGLES {
+        return Err(invalid("tiler heap budget exceeded"));
+    }
+    // More of them share what is there. They are too small to need as much.
+    let groups = total.div_ceil(input::MAX_BATCH_DRAWS);
+    let groups = groups.min((triangle::MAX_HEAP_BYTES / HEAP_BYTES) as usize) as u32;
+    Ok((groups * HEAP_BYTES).max(area))
 }
 
 #[cfg(test)]
@@ -142,11 +143,13 @@ mod tests {
         assert_eq!(bytes(&[(true, 352); 68]), 48 << 20);
         assert_eq!(bytes(&[(true, 252); 64]), 32 << 20);
         assert_eq!(bytes(&[(true, 1024); 32]), 64 << 20);
-        assert!(load(&[(true, 1024); 33]).is_err());
+        // From there on, more triangles share the same room.
+        assert_eq!(bytes(&[(true, 1024); 33]), 64 << 20);
+        assert_eq!(bytes(&[(true, crate::MAX_MESH_PASS_TRIANGLES)]), 64 << 20);
         assert!(load(&[]).is_err());
         assert_eq!(bytes(&[(true, 23936)]), 48 << 20);
         assert!(load(&[(false, 1025)]).is_err());
-        for n in [0, 32769, usize::MAX] {
+        for n in [0, crate::MAX_MESH_PASS_TRIANGLES + 1, usize::MAX] {
             assert!(load(&[(true, n)]).is_err());
         }
     }

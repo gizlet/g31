@@ -16,6 +16,7 @@ use crate::{
 };
 pub(super) use frame::{Batch, Frame};
 use std::{io, sync::OnceLock, time::Duration};
+pub(super) use stream::Pass;
 
 /// A color slot at its actual fragment-output location. The first active
 /// attachment determines the extent and the stride in each Triangle.

@@ -10,6 +10,16 @@ use crate::{
     word,
 };
 
+/// Descriptors of a viewport together with a scissor.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Window {
+    pub descriptor: [u32; 8],
+    /// Scale and offset of x, y and depth, for the vertex shader.
+    pub transform: [u32; 6],
+    /// Winding and culling, for the draw.
+    pub flags: u32,
+}
+
 fn ptr(b: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(b[offset..offset + 8].try_into().unwrap())
 }
@@ -211,15 +221,14 @@ impl RasterState {
         Ok(())
     }
 
-    /// Fast scissor-only patch for a cloned Triangles record sharing its
-    /// predecessor's VS_PUSH, RSD, and viewport transform.
-    pub fn patch_scissor(&self, b: &mut [u8; GEOMETRY_BYTES], size: [u32; 2]) {
+    /// What the viewport and the scissor of a draw mean for its descriptors.
+    pub fn window(&self, size: [u32; 2]) -> Window {
         let full = [0, 0, size[0] as i32, size[1] as i32];
         let vp = self.viewport.unwrap_or(full);
         let sc = self.scissor.unwrap_or(full);
-        let mut lo = 0u32;
-        let mut hi = 0u32;
-        let mut culled = false;
+        let mut corners = [0u32; 2];
+        let mut transform = [0u32; 6];
+        let mut empty = false;
         for i in 0..2 {
             let min = vp[i].max(sc[i]).max(0);
             let max = vp[i]
@@ -227,22 +236,59 @@ impl RasterState {
                 .min(sc[i].saturating_add(sc[i + 2]))
                 .min(full[i + 2]);
             if min >= max {
-                culled = true;
+                empty = true;
             } else {
-                lo |= (min as u32) << (i * 16);
-                hi |= ((max - 1) as u32) << (i * 16);
+                corners[0] |= (min as u32) << (i * 16);
+                corners[1] |= ((max - 1) as u32) << (i * 16);
             }
+            let scale = vp[i + 2] as f32 * 0.5;
+            let signed_scale = if i == 1 && self.flip_y { -scale } else { scale };
+            transform[i * 2] = signed_scale.to_bits();
+            transform[i * 2 + 1] = (vp[i] as f32 + scale).to_bits();
         }
-        b[320] = (b[320] & !0xe0)
-            | (u8::from(self.front_ccw) << 5)
-            | (u8::from(self.cull_front || culled) << 6)
-            | (u8::from(self.cull_back || culled) << 7);
-        if culled {
-            lo = 0;
-            hi = 0;
+        if empty {
+            corners = [0; 2];
         }
-        word(b, 728, lo);
-        word(b, 732, hi);
+        let polygon = self.primitive == Primitive::Triangles;
+        let flags = (u32::from(self.front_ccw) << 5)
+            | (u32::from(polygon && (self.cull_front || empty)) << 6)
+            | (u32::from(polygon && (self.cull_back || empty)) << 7);
+        // Face culling does not discard points or lines. For an empty
+        // viewport/scissor, put every vertex past the far clip plane.
+        // This suppresses stencil and depth writes as well as color.
+        let [near, far] = self.depth_range;
+        let depth = if empty && !polygon {
+            transform[4] = 0;
+            transform[5] = 2f32.to_bits();
+            [0., 1.]
+        } else {
+            transform[4] = ((far - near) * 0.5).to_bits();
+            transform[5] = ((near + far) * 0.5).to_bits();
+            [near.min(far), near.max(far)]
+        };
+        Window {
+            descriptor: [
+                f32::NEG_INFINITY.to_bits(),
+                f32::NEG_INFINITY.to_bits(),
+                f32::INFINITY.to_bits(),
+                f32::INFINITY.to_bits(),
+                depth[0].to_bits(),
+                depth[1].to_bits(),
+                corners[0],
+                corners[1],
+            ],
+            transform,
+            flags,
+        }
+    }
+
+    /// Fast scissor-only patch for a cloned Triangles record sharing its
+    /// predecessor's VS_PUSH, RSD, and viewport transform.
+    pub fn patch_scissor(&self, b: &mut [u8; GEOMETRY_BYTES], size: [u32; 2]) {
+        let window = self.window(size);
+        b[320] = (b[320] & !0xe0) | window.flags as u8;
+        word(b, 728, window.descriptor[6]);
+        word(b, 732, window.descriptor[7]);
     }
 
     /// Patch the six viewport/depth-range words (`VS_PUSH[0..6]`) in a freshly
@@ -251,87 +297,19 @@ impl RasterState {
     /// without re-running `apply_linked` must call this so `flip_y`, custom
     /// viewports, and custom depth ranges are preserved.
     pub fn patch_vs_push(&self, vs_push: &mut [u32], size: [u32; 2]) {
-        if vs_push.len() < 6 {
-            return;
-        }
-        let full = [0, 0, size[0] as i32, size[1] as i32];
-        let vp = self.viewport.unwrap_or(full);
-        let sc = self.scissor.unwrap_or(full);
-        let mut culled = false;
-        for i in 0..2 {
-            let min = vp[i].max(sc[i]).max(0);
-            let max = vp[i]
-                .saturating_add(vp[i + 2])
-                .min(sc[i].saturating_add(sc[i + 2]))
-                .min(full[i + 2]);
-            if min >= max {
-                culled = true;
-            }
-            let scale = vp[i + 2] as f32 * 0.5;
-            let signed_scale = if i == 1 && self.flip_y { -scale } else { scale };
-            vs_push[i * 2] = signed_scale.to_bits();
-            vs_push[i * 2 + 1] = (vp[i] as f32 + scale).to_bits();
-        }
-        let polygon = self.primitive == Primitive::Triangles;
-        let [near, far] = self.depth_range;
-        if culled && !polygon {
-            vs_push[4] = 0;
-            vs_push[5] = 2f32.to_bits();
-        } else {
-            vs_push[4] = ((far - near) * 0.5).to_bits();
-            vs_push[5] = ((near + far) * 0.5).to_bits();
+        if let Some(words) = vs_push.first_chunk_mut() {
+            *words = self.window(size).transform;
         }
     }
 
     fn patch_window(&self, b: &mut [u8; GEOMETRY_BYTES], size: [u32; 2]) {
-        let full = [0, 0, size[0] as i32, size[1] as i32];
-        let vp = self.viewport.unwrap_or(full);
-        let sc = self.scissor.unwrap_or(full);
-        let mut lo = 0u32;
-        let mut hi = 0u32;
-        let mut culled = false;
-        for i in 0..2 {
-            let min = vp[i].max(sc[i]).max(0);
-            let max = vp[i]
-                .saturating_add(vp[i + 2])
-                .min(sc[i].saturating_add(sc[i + 2]))
-                .min(full[i + 2]);
-            if min >= max {
-                culled = true;
-            } else {
-                lo |= (min as u32) << (i * 16);
-                hi |= ((max - 1) as u32) << (i * 16);
-            }
-            let scale = vp[i + 2] as f32 * 0.5;
-            let signed_scale = if i == 1 && self.flip_y { -scale } else { scale };
-            word(b, VS_PUSH + i * 8, signed_scale.to_bits());
-            word(b, VS_PUSH + i * 8 + 4, (vp[i] as f32 + scale).to_bits());
+        let window = self.window(size);
+        for (i, value) in window.transform.into_iter().enumerate() {
+            word(b, VS_PUSH + 4 * i, value);
         }
-        let polygon = self.primitive == Primitive::Triangles;
-        b[320] = (b[320] & !0xe0)
-            | (u8::from(self.front_ccw) << 5)
-            | (u8::from(polygon && (self.cull_front || culled)) << 6)
-            | (u8::from(polygon && (self.cull_back || culled)) << 7);
-        if culled {
-            lo = 0;
-            hi = 0;
-        }
-        word(b, 728, lo);
-        word(b, 732, hi);
-        // Face culling does not discard points or lines. For an empty
-        // viewport/scissor, put every vertex past the far clip plane.
-        // This suppresses stencil and depth writes as well as color.
-        let [near, far] = self.depth_range;
-        if culled && !polygon {
-            word(b, VS_PUSH + 16, 0);
-            word(b, VS_PUSH + 20, 2f32.to_bits());
-            word(b, 720, 0);
-            word(b, 724, 1f32.to_bits());
-        } else {
-            word(b, VS_PUSH + 16, ((far - near) * 0.5).to_bits());
-            word(b, VS_PUSH + 20, ((near + far) * 0.5).to_bits());
-            word(b, 720, near.min(far).to_bits());
-            word(b, 724, near.max(far).to_bits());
+        b[320] = (b[320] & !0xe0) | window.flags as u8;
+        for i in 4..8 {
+            word(b, 704 + 4 * i, window.descriptor[i]);
         }
     }
 

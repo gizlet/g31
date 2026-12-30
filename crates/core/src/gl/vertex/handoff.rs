@@ -1574,9 +1574,9 @@ fn prepare_fbo_work(
         allow_crc: !work.keep_color && !work.full_zs_restore && work.clears.is_empty(),
         tile_bounds: tile_clip.map(|(_, tb)| tb),
     };
-    let prepared = work
+    let draws = work
         .layout
-        .with_list_draws(
+        .list_draws(
             work.dst.size,
             work.dst.samples,
             &work.pending,
@@ -1590,28 +1590,22 @@ fn prepare_fbo_work(
                 depth_only: preload_depth.as_ref(),
                 depth_full: work.full_zs_restore,
             },
-            |draws, attached| {
-                if draws.len() > 3 || attached != ds.is_some() {
-                    return Ok(Some(Ok(None)));
-                }
-                match pooled.prepare_fast_draws(
-                    work.dst.size,
-                    work.dst.stride,
-                    work.clear_rgba,
-                    draws,
-                    target,
-                    u64::from(work.dst.offset),
-                    ds,
-                    opts,
-                ) {
-                    Ok(prep) => Ok(Some(Ok(prep))),
-                    Err(e) => Ok(Some(Err(e))),
-                }
-            },
         )
-        .map_err(|e| attempt::refused(e))?
-        .transpose()?
-        .flatten();
+        .map_err(|e| attempt::refused(e))?;
+    let draws = draws.filter(|list| list.len() <= 3 && work.layout.attached == ds.is_some());
+    let Some(draws) = draws else {
+        return Ok(None);
+    };
+    let prepared = pooled.prepare_fast_draws(
+        work.dst.size,
+        work.dst.stride,
+        work.clear_rgba,
+        &draws,
+        target,
+        u64::from(work.dst.offset),
+        ds,
+        opts,
+    )?;
     Ok(prepared.map(|p| (images, p)))
 }
 
@@ -2067,6 +2061,55 @@ fn send_fbo_work(mut work: FboWorkBox) -> std::result::Result<(), FboWorkBox> {
     }
 }
 
+/// Draw a pass with one target, on the shortest path that can.
+pub(super) fn submit_list(
+    device: &g31_linux::Device,
+    layout: &stream::Layout,
+    target: &g31_linux::DrawTarget<'_>,
+    draws: &[g31_linux::ListDraw<'_>],
+    waits: g31_linux::PassWaits<'_>,
+) -> io::Result<g31_linux::Fence> {
+    let color = target.color;
+    if draws.len() <= 3
+        && let Some(fence) = device.try_submit_fast_draws(
+            color.size,
+            color.stride,
+            target.clear,
+            draws,
+            color,
+            target.offset,
+            target.depth,
+            waits.inputs,
+            waits.fragment,
+            waits.deferred,
+            waits.writes,
+            waits.reads,
+            target.opts,
+        )?
+    {
+        return Ok(fence);
+    }
+    if device.accepts_draws(target.depth, draws) {
+        return device.submit_draws(target, draws, waits);
+    }
+    let batch = layout
+        .lists_of(color.size, color.stride, target.clear, draws)
+        .map_err(|e| attempt::refused(e))?
+        .ok_or_else(|| io::Error::other("the draws do not fit in one list"))?;
+    device.submit_lists_deferred_waits_opts(
+        batch,
+        color,
+        target.offset,
+        target.depth,
+        waits.inputs,
+        waits.fragment,
+        waits.deferred,
+        waits.writes,
+        waits.reads,
+        target.opts,
+    )
+}
+
 fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedReads)> {
     let mut held_guard = work
         .held_slot
@@ -2329,9 +2372,9 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         tile_bounds: tile_clip.map(|(_, tb)| tb),
     };
     let deferred_owned = has_deferred_reads.then_some(&work.deferred_read_owned);
-    let submit_res = work
+    let draws = work
         .layout
-        .with_list_draws(
+        .list_draws(
             work.dst.size,
             work.dst.samples,
             &work.pending,
@@ -2345,56 +2388,30 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
                 depth_only: preload_depth.as_ref(),
                 depth_full: work.full_zs_restore,
             },
-            |draws, attached| {
-                let _hook = SubmittedHookGuard::arm(&work.worker_slot);
-                if draws.len() <= 3 && work.dst.samples == 0 && attached == ds.is_some() {
-                    match pooled.try_submit_fast_draws(
-                        work.dst.size,
-                        work.dst.stride,
-                        work.clear_rgba,
-                        draws,
-                        target,
-                        u64::from(work.dst.offset),
-                        ds,
-                        server_refs,
-                        ready_waits,
-                        wait_fn,
-                        owned_writes,
-                        deferred_owned,
-                        opts,
-                    ) {
-                        Ok(Some(fence)) => return Ok(Some(Ok(fence))),
-                        Ok(None) => {}
-                        Err(e) => return Ok(Some(Err(e))),
-                    }
-                }
-                let batch = match g31_linux::PreparedLists::prepare_draws(
-                    work.dst.size,
-                    work.dst.stride,
-                    work.clear_rgba,
-                    draws,
-                    attached,
-                ) {
-                    Ok(Some(batch)) => batch,
-                    Ok(None) => return Ok(None),
-                    Err(e) => return Ok(Some(Err(e))),
-                };
-                Ok(Some(pooled.submit_lists_deferred_waits_opts(
-                    batch,
-                    target,
-                    u64::from(work.dst.offset),
-                    ds,
-                    server_refs,
-                    ready_waits,
-                    wait_fn,
-                    owned_writes,
-                    deferred_owned,
-                    opts,
-                )))
-            },
         )
         .map_err(|e| attempt::refused(e))?
         .ok_or_else(|| io::Error::other("the draws do not fit in one list"))?;
+    let hook = SubmittedHookGuard::arm(&work.worker_slot);
+    let submit_res = submit_list(
+        &pooled,
+        &work.layout,
+        &g31_linux::DrawTarget {
+            color: target,
+            offset: u64::from(work.dst.offset),
+            clear: work.clear_rgba,
+            depth: ds,
+            opts,
+        },
+        &draws,
+        g31_linux::PassWaits {
+            inputs: server_refs,
+            fragment: ready_waits,
+            deferred: wait_fn,
+            writes: owned_writes,
+            reads: deferred_owned,
+        },
+    );
+    drop(hook);
     if has_deferred_reads {
         let mut extra = work
             .deferred_read_owned
@@ -2474,11 +2491,6 @@ fn execute_mrt_work(
         .flatten()
         .next()
         .ok_or_else(|| io::Error::other("no color target"))?;
-    let expanded = polygon::Prepared::default();
-    let stream::Commands { mrt, .. } = work
-        .layout
-        .commands(dst, &work.pending, &work.clears, &images, &expanded)
-        .map_err(|e| attempt::refused(e))?;
     let ds = if work.elide_zs {
         None
     } else {
@@ -2545,22 +2557,51 @@ fn execute_mrt_work(
         (has_pending || work.deferred_war.is_some() || has_deferred_reads)
             .then_some(&resolve_waits as _);
     let server_refs: Vec<&g31_linux::Fence> = work.server_waits.iter().collect();
-    let _hook = (!work.restore && work.clears.is_empty())
-        .then(|| SubmittedHookGuard::arm(&work.worker_slot));
-    let submit_res = pooled.render_pass_streamed_mrt_ordered_chained_deferred(
-        &targets[..work.count],
-        &mrt,
-        ds,
-        work.restore,
-        dst.samples,
-        &server_refs,
-        &[],
-        ready_waits,
-        wait_fn,
-        owned_writes,
-        has_deferred_reads.then_some(&work.deferred_read_owned),
-    );
-    drop(_hook);
+    let deferred_owned = has_deferred_reads.then_some(&work.deferred_read_owned);
+    let targets = &targets[..work.count];
+    let list = stream::ImageList::Slice(&images);
+    let ops = work
+        .layout
+        .ops(dst, &work.pending, &work.clears, list)
+        .map_err(|e| attempt::refused(e))?;
+    let all = g31_linux::DrawTargets {
+        colors: targets,
+        depth: ds,
+        restore: work.restore,
+        samples: dst.samples,
+    };
+    let submit_res = if let Some(ops) = ops.filter(|ops| pooled.accepts_ops(&all, ops)) {
+        let _hook = SubmittedHookGuard::arm(&work.worker_slot);
+        let waits = g31_linux::PassWaits {
+            inputs: &server_refs,
+            fragment: ready_waits,
+            deferred: wait_fn,
+            writes: owned_writes,
+            reads: deferred_owned,
+        };
+        pooled.submit_ops(&all, &ops, waits)
+    } else {
+        let expanded = polygon::Prepared::default();
+        let stream::Commands { mrt, .. } = work
+            .layout
+            .commands(dst, &work.pending, &work.clears, &images, &expanded)
+            .map_err(|e| attempt::refused(e))?;
+        let _hook = (!work.restore && work.clears.is_empty())
+            .then(|| SubmittedHookGuard::arm(&work.worker_slot));
+        pooled.render_pass_streamed_mrt_ordered_chained_deferred(
+            targets,
+            &mrt,
+            ds,
+            work.restore,
+            dst.samples,
+            &server_refs,
+            &[],
+            ready_waits,
+            wait_fn,
+            owned_writes,
+            deferred_owned,
+        )
+    };
     if has_deferred_reads {
         let mut extra = work
             .deferred_read_owned
@@ -5130,9 +5171,7 @@ fn try_submit_offload(
         let needs_tex = if same_prog {
             last_prog_needs_tex
         } else {
-            if p.state.program.output_mask() != 1
-                || !g31_linux::is_packable_program(&p.state.program)
-            {
+            if !g31_linux::is_packable_program(&p.state.program) {
                 scan_ok = false;
                 break;
             }
@@ -6266,9 +6305,10 @@ pub(super) fn submit_default_async(
         || (strict && (c.inputs.clear.is_none() || !c.inputs.clears.is_empty()))
         || !c.inputs.barriers.is_empty()
         || c.inputs.observed()
-        || c.inputs.pending.iter().any(|p| {
-            p.generated.is_some() || p.raster.expands() || p.state.program.output_mask() != 1
-        })
+        || c.inputs
+            .pending
+            .iter()
+            .any(|p| p.generated.is_some() || p.raster.expands())
     {
         return None;
     }

@@ -118,6 +118,7 @@ impl IndexedMesh {
     }
 }
 
+#[derive(Clone, Copy)]
 /// One draw in application order. The indexed path accepts no hidden
 /// attributes, mutable user pointers or per-draw shader side effects.
 pub enum ListDraw<'a> {
@@ -244,14 +245,7 @@ impl<'a> PreparedLists<'a> {
                     let m_attrs = mesh.attrs();
                     let fast_ok = last_gm_prog == Some((p_ptr, m_attrs));
                     if !fast_ok {
-                        let ok_prog = if program.is_general() {
-                            program.general_attributes().len() == usize::from(m_attrs)
-                        } else if GeneralMesh::supports_xyuv(program) {
-                            mesh.xyuv_bounds().is_some()
-                        } else {
-                            Inputs::for_program(program) == Some(Inputs::Color) && m_attrs == 3
-                        };
-                        if !compatible(program) || !ok_prog {
+                        if !compatible(program) || !mesh.fits(program) {
                             return Ok(None);
                         }
                         if program.is_general() {

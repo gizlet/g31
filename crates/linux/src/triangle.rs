@@ -82,6 +82,11 @@ impl TextureTable {
         (self.textures << 16) | self.samplers
     }
 
+    /// Where the textures and the samplers start.
+    fn addresses(&self, va: u64) -> [u64; 2] {
+        [va + self.texture, va + self.sampler]
+    }
+
     fn bind(&self, geom: &mut [u8], va: u64) -> io::Result<()> {
         let texture = va
             .checked_add(self.texture)

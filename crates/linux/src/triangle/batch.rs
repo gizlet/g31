@@ -3,6 +3,8 @@
 //! that can execute work. Only tilers serialize on the shared polygon list.
 pub(super) mod blends;
 mod checksums;
+mod direct;
+pub use direct::{DrawTarget, DrawTargets, PassOp, PassWaits};
 mod draw;
 pub use draw::IndirectBatch;
 mod fast_pass;
@@ -12,13 +14,13 @@ pub use host::HostBatch;
 mod indirect;
 pub(super) mod packed;
 pub use fast_pass::PreparedFastSubmit;
-pub use packed::compatible as is_packable_program;
 pub use packed::{
     DirectBuf, GeneralMesh, IndexType, IndexedMesh, ListDraw, ListSubmitOpts, MAX_DIRECT_BUFFERS,
     MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
     PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
     clear_quad_program, color_preload_program, decode_raw_attr_bits, depth_only_restore_program,
     depth_restore_program, f16_to_f32, is_packable_draw, is_packable_draw_state,
+    is_packable_program,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -73,8 +75,26 @@ fn init_strict_audit(cell: &std::sync::atomic::AtomicU8) -> bool {
     strict
 }
 
+#[cfg(test)]
+thread_local! {
+    static AS_RELEASED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `test` with the branches that a release build takes.
+#[cfg(test)]
+pub(crate) fn as_released<T>(test: impl FnOnce() -> T) -> T {
+    let before = AS_RELEASED.replace(true);
+    let result = test();
+    AS_RELEASED.set(before);
+    result
+}
+
 #[inline(always)]
 pub(crate) fn strict_audit() -> bool {
+    #[cfg(test)]
+    if AS_RELEASED.get() {
+        return false;
+    }
     if cfg!(any(test, debug_assertions)) {
         return true;
     }

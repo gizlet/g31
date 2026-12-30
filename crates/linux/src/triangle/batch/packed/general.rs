@@ -2361,6 +2361,17 @@ impl GeneralMesh {
         })
     }
 
+    /// Whether `program` reads vertices of this kind.
+    pub(in crate::triangle::batch) fn fits(&self, program: &Program) -> bool {
+        if program.is_general() {
+            program.general_attributes().len() == usize::from(self.attrs)
+        } else if Self::supports_xyuv(program) {
+            self.xyuv_bounds().is_some()
+        } else {
+            Inputs::for_program(program) == Some(Inputs::Color) && self.attrs == 3
+        }
+    }
+
     pub(in crate::triangle::batch) fn draw_layout(
         &self,
         inputs: Inputs,
@@ -2492,6 +2503,14 @@ impl GeneralMesh {
         std::array::from_fn(|lane| {
             f32::from_le_bytes(staged[at + lane * 4..at + lane * 4 + 4].try_into().unwrap())
         })
+    }
+
+    /// Say where the vertices are, in tests without a GPU.
+    #[cfg(test)]
+    pub(in crate::triangle::batch) fn place(&self, device: &Device, buffer: Buffer, offset: u64) {
+        if let MeshStorage::Staged(st) = &self.storage {
+            let _ = st.gpu_fast.set((device.id(), buffer, offset));
+        }
     }
 
     pub(in crate::triangle::batch) fn gpu_slice(

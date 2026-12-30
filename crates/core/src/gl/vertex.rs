@@ -2284,10 +2284,16 @@ impl Draw {
             count
         };
         let maximum = primitives.checked_mul(instances).ok_or(OUT_OF_MEMORY)?;
-        if count > g31_linux::MAX_FEEDBACK_VERTICES
-            || maximum.saturating_mul(width) > g31_linux::MAX_FEEDBACK_VERTICES
-        {
+        if maximum > g31_linux::MAX_MESH_PASS_TRIANGLES {
             return Err(OUT_OF_MEMORY);
+        }
+        let large = count.max(maximum.saturating_mul(width)) > g31_linux::MAX_FEEDBACK_VERTICES;
+        if large && instances == 1 {
+            if restart || geometry.is_some() || c.record()?.program.reads_primitive_id() {
+                return Err(OUT_OF_MEMORY);
+            }
+            // SAFETY: every part reads some of what this draw does.
+            return unsafe { self.record_in_parts(c, mode, count) };
         }
         let draw_slots = if !discard {
             admit_draw_slots(c, if restart { 0 } else { maximum })?
@@ -2409,6 +2415,10 @@ impl Draw {
                 capture.enqueue_prechecked(c, state, draw_slots, next_usage)?;
             }
             return Ok(());
+        }
+        // Only vertices that stay in their buffers can be more than that.
+        if large {
+            return Err(OUT_OF_MEMORY);
         }
         // A packed list charges one entry per assembled primitive, including
         // points and lines. Restart markers make maximum only an upper bound.
@@ -2692,6 +2702,39 @@ impl Draw {
             extra,
         )?;
         Self::complete(c, old, plan, &order, n / instances)
+    }
+
+    /// Record a draw with more vertices than one capture can have. Strips go
+    /// on with the last vertices of the part before.
+    ///
+    /// # Safety
+    /// The same as for `record`.
+    unsafe fn record_in_parts(self, c: &mut Binding, mode: u32, count: usize) -> Result<()> {
+        let shared = match mode {
+            0 | 1 | TRIANGLES => 0,
+            3 => 1,
+            5 => 2,
+            _ => return Err(OUT_OF_MEMORY),
+        };
+        // Whole primitives, and an even number of them in a strip.
+        const LIST: usize = g31_linux::MAX_FEEDBACK_VERTICES;
+        const _: () = assert!(LIST.is_multiple_of(6));
+        let size = if shared == 0 { LIST } else { LIST / 3 };
+        let mut at = 0;
+        while at + shared < count {
+            let part = Self {
+                first: self.first + at as i32,
+                count: size.min(count - at) as i32,
+                index: self
+                    .index
+                    .map(|(offset, width)| (offset + at * width, width)),
+                ..self
+            };
+            // SAFETY: the caller keeps all streams readable.
+            unsafe { part.record(c, mode)? };
+            at += size - shared;
+        }
+        Ok(())
     }
 
     fn complete(
@@ -4027,6 +4070,42 @@ impl ChainedWrite {
         Ok(())
     }
 }
+/// What a pass has to wait for because of the ones before it.
+struct Earlier<'a> {
+    chained: Option<&'a ChainedWrite>,
+    ready: Vec<&'a g31_linux::Fence>,
+    pending: bool,
+}
+impl<'a> Earlier<'a> {
+    fn new(chained: Option<&'a ChainedWrite>) -> Self {
+        let waits = chained.map_or(&[][..], |c| &c.fs_waits);
+        let ready: Vec<_> = waits.iter().filter_map(WaitSource::as_ready).collect();
+        Self {
+            pending: ready.len() != waits.len(),
+            ready,
+            chained,
+        }
+    }
+    fn deferred(&self) -> Option<&'a ChainedWrite> {
+        self.chained
+            .filter(|c| c.has_deferred_reads() || c.has_deferred_war())
+    }
+    fn unresolved(&self) -> bool {
+        self.pending || self.deferred().is_some()
+    }
+    /// Fences of passes that were on their way to the kernel before.
+    fn resolve(&self) -> std::io::Result<Vec<g31_linux::Fence>> {
+        let mut out = Vec::new();
+        if let Some(chained) = self.chained {
+            for w in chained.fs_waits.iter().filter(|w| w.as_ready().is_none()) {
+                out.push(w.resolve()?);
+            }
+            chained.resolve_deferred_war()?;
+            chained.resolve_deferred_reads()?;
+        }
+        Ok(out)
+    }
+}
 impl Drop for ChainedWrite {
     fn drop(&mut self) {
         self.merge_deferred_war();
@@ -4466,8 +4545,14 @@ fn try_submit_bound(
         has_stencil: has_stencil && !elide_zs,
         operations: i.operation_count(),
     };
+    /// What the commands of the pass became.
     enum Direct<'a> {
+        /// Whole draws, with one target and one sample.
+        Draws(Vec<g31_linux::ListDraw<'a>>),
+        /// Whole draws and clears, with several targets or samples.
+        Ops(Vec<g31_linux::PassOp<'a>>),
         Lists(g31_linux::PreparedLists<'a>),
+        /// Single primitives.
         Ordered(stream::Commands<'a>),
     }
     // Ultra-fast baked single-draw IndexedMesh path: bypasses PreparedLists,
@@ -4574,6 +4659,7 @@ fn try_submit_bound(
         }
     }
     let keep_color = i.clear.is_none();
+    let color_rgba = i.clear.map_or([0; 4], clear_rgba);
     let can_preload = !cfg!(any(test, debug_assertions)) && !indexed::strict_audit();
     let restore_zs = can_preload && ds.is_some() && !effective_reset_zs && prior_materialized;
     let depth_only_restore = restore_zs
@@ -4596,27 +4682,69 @@ fn try_submit_bound(
         && i.clears.is_empty()
         && !c.trace_lists
         && !indexed::strict_audit();
+    let load = i
+        .clear
+        .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(clear_rgba(v)));
+    let restore = ds.is_some() && !effective_reset_zs && prior_materialized;
+    let targets = colors.each_ref().map(|p| {
+        p.as_ref().map(|plane| MrtColor {
+            opaque: plane.opaque(),
+            rg16f: plane.rg16f(),
+            target: stream::color(plane),
+            offset: u64::from(plane.offset),
+            load,
+        })
+    });
+    let targets = g31_linux::DrawTargets {
+        colors: &targets[..count],
+        depth: ds,
+        restore,
+        samples: dst.samples,
+    };
+    // Whether the pass can go to the GPU as a whole, without any other job.
+    let whole = !deferred
+        && can_preload
+        && !i.observed()
+        && !c.trace_lists
+        && !needs_bands
+        && !c.force_tile_rows
+        && i.barriers.is_empty()
+        && i.gpu_draw.is_none();
+    let one = !multi && dst.samples == 0;
     let commands = if deferred {
         None
     } else {
-        let lists = if (c.mesh_lists || c.packed_arrays)
+        let ops = if whole && !one {
+            let ops = layout.ops(
+                dst,
+                &i.pending,
+                &i.clears,
+                stream::ImageList::Slice(&images),
+            )?;
+            ops.filter(|ops| device.accepts_ops(&targets, ops))
+        } else {
+            None
+        };
+        let listed = (c.mesh_lists || c.packed_arrays)
             && c.packed_triangles
             && !multi
             && (dst.samples == 0 || layered_clear)
             && (!dst.bgra() || can_preload)
             && !needs_bands
             && !c.force_tile_rows
-            && !i.pending.is_empty()
             && i.pending.len() + preload_extra <= g31_linux::MAX_PACKED_DRAWS
             && (ds.is_none() || effective_reset_zs || !prior_materialized || restore_zs)
-            && (!keep_color || can_preload)
-            && i.prepare_arrays(
+            && (!keep_color || can_preload);
+        let lists = || {
+            i.prepare_arrays(
                 layout.operations,
                 c.mesh_lists,
                 c.trace_lists,
                 c.packed_arrays,
-            ) {
-            let color_rgba = i.clear.map_or([0; 4], clear_rgba);
+            )
+        };
+        let mut found = ops.map(Direct::Ops);
+        if found.is_none() && listed && (whole && one || lists()) {
             let mut preload_ok = true;
             if keep_color {
                 match stream::color(dst).load_view(device, dst.offset) {
@@ -4643,15 +4771,13 @@ fn try_submit_bound(
                 } else {
                     None
                 };
-                tile_bounds_opt = tile_clip.map(|(_, tb)| tb);
-                layout.lists_with_preload(
+                let bounds = tile_clip.map(|(_, tb)| tb);
+                let draws = layout.list_draws(
                     dst.size,
-                    dst.stride,
                     dst.samples,
-                    color_rgba,
                     &i.pending,
                     &prepared_clears,
-                    &images,
+                    stream::ImageList::Slice(&images),
                     None,
                     stream::Preload {
                         color_geometry: None,
@@ -4660,30 +4786,36 @@ fn try_submit_bound(
                         depth_only: preload_depth.as_ref(),
                         depth_full: full_zs_restore,
                     },
-                )?
-            } else {
-                None
+                )?;
+                if let Some(draws) = draws {
+                    if whole && one && device.accepts_draws(ds, &draws) {
+                        tile_bounds_opt = bounds;
+                        found = Some(Direct::Draws(draws));
+                    } else if lists()
+                        && let Some(batch) =
+                            layout.lists_of(dst.size, dst.stride, color_rgba, &draws)?
+                    {
+                        tile_bounds_opt = bounds;
+                        found = Some(Direct::Lists(batch));
+                    }
+                }
             }
-        } else {
-            None
-        };
-        Some(match lists {
-            Some(batch) => Direct::Lists(batch),
+        }
+        Some(match found {
+            Some(found) => found,
             None => {
                 Direct::Ordered(layout.commands(dst, &i.pending, &i.clears, &images, &expanded)?)
             }
         })
     };
-    let load = i
-        .clear
-        .map_or(ColorLoad::Keep, |v| ColorLoad::Clear(clear_rgba(v)));
     // Acquire only after preparing the sampled inputs. A busy alias
     // fails without waiting under the context lock or changing storage.
     // Reuse stolen output target leases and chain JS0 on producer/prior fences
     // across Direct::Lists, single-RT Ordered, and MRT Ordered passes.
     // Only the packed layered submission accepts chained fences for a
     // four-sample target. The streamed fallback finishes them first.
-    let layered_lists = layered_clear && matches!(&commands, Some(Direct::Lists(_)));
+    let layered_lists = matches!(&commands, Some(Direct::Ops(_)))
+        || layered_clear && matches!(&commands, Some(Direct::Lists(_)));
     let use_chained = chained.is_some()
         && !deferred
         && (dst.samples == 0 || layered_lists)
@@ -4714,7 +4846,6 @@ fn try_submit_bound(
             Err(_) => return Ok(Flush::Rejected(g31_abi::INVALID_LAYOUT)),
         }
     };
-    let restore = ds.is_some() && !effective_reset_zs && prior_materialized;
     // Use a local view. Context ownership serializes successive passes,
     // and submissions through other views of the same file stay independent.
     let threaded = c
@@ -4751,6 +4882,30 @@ fn try_submit_bound(
         .filter(|_| !i.observed())
         .map(|pool| device.with_batch_pool(pool));
     let packed_device = pooled.as_ref().unwrap_or(device);
+    let list_ds = if restore_zs {
+        ds.map(|d| g31_linux::DepthStencil {
+            format: g31_linux::DepthFormat::D24S8,
+            clear_depth: 1.0,
+            clear_stencil: 0,
+            ..d
+        })
+    } else {
+        ds
+    };
+    let opts = g31_linux::ListSubmitOpts {
+        store_zs: !depth_only_restore && !i.discard_zs,
+        allow_crc: !keep_color && !full_zs_restore && i.clears.is_empty(),
+        tile_bounds: tile_bounds_opt,
+    };
+    let earlier = Earlier::new(chained.as_ref());
+    let resolve = || earlier.resolve();
+    let waits = g31_linux::PassWaits {
+        inputs: &server_refs,
+        fragment: &earlier.ready,
+        deferred: earlier.unresolved().then_some(&resolve as _),
+        writes: chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
+        reads: earlier.deferred().map(|prev| &prev.deferred_owned),
+    };
     let submitted = match commands {
         Direct::Lists(batch) if layered_clear => {
             // Resolve every chained producer and WAR reader, including one
@@ -4796,132 +4951,48 @@ fn try_submit_bound(
                 owned_writes,
             )
         }
+        Direct::Draws(draws) => {
+            let target = g31_linux::DrawTarget {
+                color: target,
+                offset: u64::from(dst.offset),
+                clear: color_rgba,
+                depth: list_ds,
+                opts,
+            };
+            handoff::submit_list(packed_device, &layout, &target, &draws, waits)
+        }
+        Direct::Ops(ops) => packed_device.submit_ops(&targets, &ops, waits),
         Direct::Lists(mut batch) => {
             if c.trace_lists {
                 batch.trace_timestamps();
             }
-            let mut ready_waits: Vec<&g31_linux::Fence> = Vec::new();
-            let mut has_pending = false;
-            if let Some(prev) = chained.as_ref() {
-                for w in &prev.fs_waits {
-                    if let Some(f) = w.as_ready() {
-                        ready_waits.push(f);
-                    } else {
-                        has_pending = true;
-                    }
-                }
-            }
-            let has_deferred = chained
-                .as_ref()
-                .is_some_and(|ch| ch.has_deferred_reads() || ch.has_deferred_war());
-            let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-                let mut out = Vec::new();
-                if let Some(prev) = chained.as_ref() {
-                    for w in &prev.fs_waits {
-                        if w.as_ready().is_none() {
-                            out.push(w.resolve()?);
-                        }
-                    }
-                    prev.resolve_deferred_war()?;
-                    prev.resolve_deferred_reads()?;
-                }
-                Ok(out)
-            };
-            let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
-                (has_pending || has_deferred).then_some(&resolve_waits as _);
-            let deferred_owned = chained
-                .as_ref()
-                .filter(|_| has_deferred)
-                .map(|prev| &prev.deferred_owned);
-            let list_ds = if restore_zs {
-                ds.map(|d| g31_linux::DepthStencil {
-                    format: g31_linux::DepthFormat::D24S8,
-                    clear_depth: 1.0,
-                    clear_stencil: 0,
-                    ..d
-                })
-            } else {
-                ds
-            };
             packed_device.submit_lists_deferred_waits_opts(
                 batch,
                 target,
                 u64::from(dst.offset),
                 list_ds,
-                &server_refs,
-                &ready_waits,
-                wait_fn,
-                chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
-                deferred_owned,
-                g31_linux::ListSubmitOpts {
-                    store_zs: !depth_only_restore && !i.discard_zs,
-                    allow_crc: !keep_color && !full_zs_restore && i.clears.is_empty(),
-                    tile_bounds: tile_bounds_opt,
-                },
+                waits.inputs,
+                waits.fragment,
+                waits.deferred,
+                waits.writes,
+                waits.reads,
+                opts,
             )
         }
         Direct::Ordered(stream::Commands { ops, mrt }) => {
             if multi {
-                let mut ready_waits: Vec<&g31_linux::Fence> = Vec::new();
-                let mut has_pending = false;
-                if use_chained && let Some(prev) = chained.as_ref() {
-                    for w in &prev.fs_waits {
-                        if let Some(f) = w.as_ready() {
-                            ready_waits.push(f);
-                        } else {
-                            has_pending = true;
-                        }
-                    }
-                }
-                let has_deferred = use_chained
-                    && chained
-                        .as_ref()
-                        .is_some_and(|ch| ch.has_deferred_reads() || ch.has_deferred_war());
-                let resolve_waits = || -> std::io::Result<Vec<g31_linux::Fence>> {
-                    let mut out = Vec::new();
-                    if let Some(prev) = chained.as_ref() {
-                        for w in &prev.fs_waits {
-                            if w.as_ready().is_none() {
-                                out.push(w.resolve()?);
-                            }
-                        }
-                        prev.resolve_deferred_war()?;
-                        prev.resolve_deferred_reads()?;
-                    }
-                    Ok(out)
-                };
-                let wait_fn: Option<&dyn Fn() -> std::io::Result<Vec<g31_linux::Fence>>> =
-                    (has_pending || has_deferred).then_some(&resolve_waits as _);
-                let deferred_owned = chained
-                    .as_ref()
-                    .filter(|_| has_deferred)
-                    .map(|prev| &prev.deferred_owned);
-                let owned_writes = if use_chained {
-                    chained.as_ref().map_or(&[][..], ChainedWrite::owned_writes)
-                } else {
-                    &[]
-                };
-                let targets = colors.each_ref().map(|p| {
-                    p.as_ref().map(|plane| MrtColor {
-                        opaque: plane.opaque(),
-                        rg16f: plane.rg16f(),
-                        target: stream::color(plane),
-                        offset: u64::from(plane.offset),
-                        load,
-                    })
-                });
                 packed_device.render_pass_streamed_mrt_ordered_chained_deferred(
-                    &targets[..count],
+                    targets.colors,
                     &mrt,
                     ds,
                     restore,
                     dst.samples,
-                    &server_refs,
+                    waits.inputs,
                     &i.barriers,
-                    &ready_waits,
-                    wait_fn,
-                    owned_writes,
-                    deferred_owned,
+                    waits.fragment,
+                    waits.deferred,
+                    waits.writes,
+                    waits.reads,
                 )
             } else {
                 let mut resolved_waits: Vec<g31_linux::Fence> = Vec::new();
