@@ -216,7 +216,7 @@ impl<'a> Parser<'a> {
             self.expect(";")?;
             // A temporary input index is replaced after all explicit
             // locations and live expression dependencies have been seen.
-            let node = self.push(Expr::Input(ty, declarations.len() as u8), line)?;
+            let node = self.push(Expr::Input(ty, declarations.len() as u16), line)?;
             self.define(name, node, line)?;
             declarations.push(Declaration {
                 node,
@@ -298,7 +298,7 @@ impl<'a> Parser<'a> {
                     used |= 1u64 << n;
                     n as u8
                 };
-                self.nodes[d.node] = Expr::Input(d.ty, location);
+                self.nodes[d.node] = Expr::Input(d.ty, location.into());
                 if active {
                     uniforms.push(Uniform {
                         name: d.name,

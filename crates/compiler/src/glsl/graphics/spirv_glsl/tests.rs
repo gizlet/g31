@@ -244,6 +244,26 @@ fn the_number_of_the_vertex_is_an_input() {
 }
 
 #[test]
+fn a_fragment_shader_can_read_its_side() {
+    const SIDE: u32 = FREE;
+    const SIDE_POINTER: u32 = FREE + 1;
+    let names: Code = &[(71, &[SIDE, 11, 17])];
+    let constants: Code = &[
+        (32, &[SIDE_POINTER, 1, BOOL]),
+        (59, &[SIDE_POINTER, SIDE, 1]),
+        (43, &[FLOAT, FREE + 2, 1f32.to_bits()]),
+    ];
+    let body: Code = &[
+        (61, &[BOOL, 100, SIDE]),
+        (169, &[FLOAT, 101, 100, FREE + 2, ZERO]),
+        (80, &[VEC4, 102, 101, ZERO, ZERO, ZERO]),
+        (62, &[OUTPUT, 102]),
+    ];
+    // The front, as nothing else is said.
+    assert_eq!(color(names, constants, body, [0.0; 2])[0], 1.0);
+}
+
+#[test]
 fn logical_vector_guards_lower_per_component() {
     let module = SpvModule {
         stage: Stage::Fragment,

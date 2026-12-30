@@ -1,11 +1,7 @@
 //! A compute-only executable is one linked generation. Its immutable code
 //! and reflection survive detaching shaders, recompilation and failed links.
 //! Shared uniforms are sampled once before any buffer lock or fence wait.
-use super::{
-    dispatch::{current, record_error},
-    objects::*,
-    vertex,
-};
+use super::{dispatch::current, objects::*, vertex};
 use g31_compiler::{ScalarKernel, Type, glsl};
 use std::{ffi::c_void, sync::Mutex};
 
@@ -478,33 +474,6 @@ extern "C" fn indirect(offset: isize) {
         program.dispatch(c, Dispatch::Indirect(offset))
     })
 }
-extern "C" fn set_uint(location: i32, value: u32) {
-    current(|c| {
-        if c.legacy.in_begin() || c.current() == 0 {
-            return Err(INVALID_OPERATION);
-        }
-        if location == -1 {
-            return Ok(());
-        }
-        c.uint_uniform(location, value)
-    })
-}
-unsafe extern "C" fn set_uints(location: i32, n: i32, p: *const u32) {
-    if n < 0 {
-        return record_error(INVALID_VALUE);
-    }
-    if n == 0 || location == -1 {
-        return;
-    }
-    if n != 1 {
-        return record_error(INVALID_OPERATION);
-    }
-    if p.is_null() {
-        return record_error(INVALID_VALUE);
-    }
-    // SAFETY: a single uint is copied before the caller may change it.
-    set_uint(location, unsafe { p.read_unaligned() })
-}
 unsafe extern "C" fn get_uint(program: u32, location: i32, out: *mut u32) {
     current(|c| {
         if c.legacy.in_begin() {
@@ -534,8 +503,6 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
         b"glDispatchCompute" => dispatch as _,
         b"glDispatchComputeIndirect" => indirect as _,
-        b"glUniform1ui" => set_uint as _,
-        b"glUniform1uiv" => set_uints as _,
         b"glGetUniformuiv" => get_uint as _,
         _ => super::resources::lookup(name),
     }

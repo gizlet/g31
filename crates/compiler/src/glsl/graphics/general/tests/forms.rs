@@ -1,0 +1,653 @@
+//! Forms of declarations, types and builtin functions, each in a small shader
+//! with a known result.
+use super::*;
+
+/// Uniforms whose words count up: 1, 2, 3 and so on in the order of memory.
+const SCENE: &str = "#version 300 es
+precision highp float;
+precision highp int;
+struct Light { vec3 position; float power; vec3 color; };
+struct Pair { Light lamp; float list[3]; ivec2 at; };
+layout(std140) uniform Frame {
+    mat4 view;            // words 0 to 15
+    Light lights[3];      // 16, eight words each
+    vec4 tint;            // 40
+    bool on; bool off;    // 44, 45
+    ivec2 size;           // 46, 47
+    float weights[4];     // 48, four words each
+    layout(row_major) mat2x3 turned; // 64, three rows of four words
+} frame;
+layout(std140) uniform Plain { Pair pairs[2]; uint last; };
+uniform Light sun;
+uniform Light lamps[2];
+uniform bool flag, flags[2];
+uniform mat3 turn;
+uniform ivec3 cell;
+uniform int one;
+in vec2 uv;
+out vec4 color;
+";
+
+fn scene() -> Env {
+    let mut env = Env {
+        depth: [0.25, 2.0],
+        back: true,
+        point: [0.125, 0.75],
+        ..Env::default()
+    };
+    let count = |first: usize, n: usize| -> Vec<u32> {
+        let numbers = first..first + n;
+        numbers.map(|v| (v as f32).to_bits()).collect()
+    };
+    let mut frame = count(0, 80);
+    (frame[44], frame[45]) = (7, 0);
+    (frame[46], frame[47]) = (46, 47);
+    let mut plain = count(100, 60);
+    // A pair is a light of eight words, three of four words, and two integers.
+    for pair in 0..2 {
+        for i in 0..2 {
+            let word = pair * 24 + 20 + i;
+            plain[word] = 100 + word as u32;
+        }
+    }
+    plain[48] = 148;
+    env.named.insert("Frame", frame);
+    env.named.insert("Plain", plain);
+    for (name, first) in [("sun", 200), ("lamps[0]", 210), ("lamps[1]", 220)] {
+        let member = |member: &str| -> &'static str { format!("{name}.{member}").leak() };
+        env.named.insert(member("position"), count(first, 3));
+        env.named.insert(member("power"), count(first + 3, 1));
+        env.named.insert(member("color"), count(first + 4, 3));
+    }
+    env.named.insert("flag", count(1, 1));
+    env.named.insert("flags", count(0, 2));
+    env.named.insert("turn", count(1, 9));
+    env.named.insert("cell", vec![3, 4, (-5i32) as u32]);
+    env.named.insert("one", vec![1]);
+    env.named.insert("uv", count(5, 2));
+    env
+}
+
+#[track_caller]
+fn scene_gives(code: &str, expected: [f32; 4]) {
+    let code = if code.contains("main") {
+        code.to_owned()
+    } else {
+        format!("void main() {{ {code} }}")
+    };
+    let found = outputs(Stage::Fragment, &format!("{SCENE}{code}"), &[scene()]);
+    let found = found[0].clone().expect("discarded");
+    let close = found
+        .iter()
+        .zip(expected)
+        .all(|(a, b)| (a - b).abs() <= 1e-3 * b.abs().max(1.0));
+    assert!(close, "{found:?} instead of {expected:?}\n{code}");
+}
+
+#[test]
+fn uniform_blocks_can_hold_structures() {
+    for (code, expected) in [
+        ("color = frame.view[2];", [8., 9., 10., 11.]),
+        ("color.x = frame.view[one][3];", [7., 0., 0., 1.]),
+        ("color.xyz = frame.lights[1].color;", [28., 29., 30., 1.]),
+        (
+            "color.xyz = frame.lights[one + 1].color;",
+            [36., 37., 38., 1.],
+        ),
+        ("color.x = frame.lights[one].power;", [27., 0., 0., 1.]),
+        ("color = frame.tint.wzyx;", [43., 42., 41., 40.]),
+        ("color.xy = vec2(frame.on, frame.off);", [1., 0., 0., 1.]),
+        ("color.xy = vec2(frame.size.yx);", [47., 46., 0., 1.]),
+        ("color.x = frame.weights[one + 2];", [60., 0., 0., 1.]),
+        ("color.xyz = frame.turned[1];", [65., 69., 73., 1.]),
+        ("color.x = frame.turned[one][one + 1];", [73., 0., 0., 1.]),
+        // Whole structures and arrays as values.
+        (
+            "Light l = frame.lights[one]; color = vec4(l.position, l.power);",
+            [24., 25., 26., 27.],
+        ),
+        (
+            "float w[4] = frame.weights; color.x = w[1] + w[3];",
+            [112., 0., 0., 1.],
+        ),
+        (
+            "color.x = float(frame.weights.length() + frame.lights.length());",
+            [7., 0., 0., 1.],
+        ),
+        // Members of members, in a block without a name for the shader.
+        ("color.xyz = pairs[one].lamp.color;", [128., 129., 130., 1.]),
+        ("color.x = pairs[one].list[2];", [140., 0., 0., 1.]),
+        ("color.x = pairs[1].list[one + 1];", [140., 0., 0., 1.]),
+        ("color.x = pairs[one].list[one];", [136., 0., 0., 1.]),
+        ("color.xy = vec2(pairs[1].at);", [144., 145., 0., 1.]),
+        ("color.x = float(last);", [148., 0., 0., 1.]),
+    ] {
+        scene_gives(code, expected);
+    }
+}
+
+#[test]
+fn each_element_of_an_array_of_blocks_is_a_block() {
+    let source = "#version 300 es
+        precision highp float;
+        layout(std140) uniform Bone { vec4 head; vec4 rows[2]; } bones[3];
+        uniform int one;
+        out vec4 color;
+        void main() {
+            const int LAST = 2;
+            color = vec4(bones[0].head.x, bones[1].rows[one].y, bones[LAST].rows[0].z, 1.0);
+        }";
+    let mut env = Env::default();
+    for (name, first) in [("Bone[0]", 0), ("Bone[1]", 100), ("Bone[2]", 200)] {
+        let words = (first..first + 12).map(|v| (v as f32).to_bits());
+        env.named.insert(name, words.collect());
+    }
+    env.named.insert("one", vec![1]);
+    let found = outputs(Stage::Fragment, source, &[env]);
+    assert_eq!(found, [Some(vec![0., 109., 206., 1.])]);
+
+    // The program gathers the words of each block from its own buffer.
+    let vertex = "#version 300 es
+        in vec4 at; void main() { gl_Position = at; }";
+    let vertex = compile_general_shader(Stage::Vertex, vertex).unwrap();
+    let fragment = compile_general_shader(Stage::Fragment, source).unwrap();
+    let program = super::super::link(&vertex, &fragment).unwrap();
+    let blocks = program.blocks();
+    let names: Vec<_> = blocks.blocks.iter().map(|b| &*b.name).collect();
+    assert_eq!(names, ["Bone[0]", "Bone[1]", "Bone[2]"]);
+    let words: Vec<_> = blocks.words.iter().map(|w| (w.block, w.offset)).collect();
+    let expected = (0..3).flat_map(|b| (0..12).map(move |w| (b, 4 * w)));
+    assert_eq!(words, expected.collect::<Vec<_>>());
+}
+
+#[test]
+fn structures_can_be_uniforms_of_their_own() {
+    scene_gives(
+        "color = vec4(sun.color, sun.power);",
+        [204., 205., 206., 203.],
+    );
+    scene_gives("color.xyz = lamps[1].position;", [220., 221., 222., 1.]);
+    scene_gives("color.x = lamps[one].power;", [223., 0., 0., 1.]);
+    scene_gives(
+        "float sum(Light all[2]) { return all[0].power + all[1].power; }
+        void main() { color.x = sum(lamps); }",
+        [436., 0., 0., 1.],
+    );
+    scene_gives(
+        "color.xyz = turn[2]; color.x -= turn[one][0];",
+        [3., 8., 9., 1.],
+    );
+    scene_gives("color.xyz = vec3(cell);", [3., 4., -5., 1.]);
+    scene_gives(
+        "color.xyz = vec3(flag, flags[0], flags[one]);",
+        [1., 0., 1., 1.],
+    );
+}
+
+#[test]
+fn booleans_are_a_type_of_their_own() {
+    scene_gives(
+        "float kind(bool b) { return 1.0; }
+        float kind(float f) { return 2.0; }
+        float kind(int i) { return 3.0; }
+        void main() { color = vec4(kind(flag), kind(1.0), kind(one), kind(bool(2.5))); }",
+        [1., 2., 3., 1.],
+    );
+    scene_gives(
+        "color = vec4(bool(0.5), bool(0.0), bool(cell.z), float(true) + float(int(flag)));",
+        [1., 0., 1., 2.],
+    );
+    scene_gives(
+        "bvec3 b = bvec3(uv, 0.0); bvec3 c = bvec3(true, false, false);
+        color = vec4(b == c, b != c, any(b), all(not(b)));",
+        [0., 1., 1., 0.],
+    );
+    scene_gives(
+        "color = vec4(flag ^^ true, flag ^^ false, (one == 1) == flag, flag != true);",
+        [0., 1., 1., 0.],
+    );
+    scene_gives(
+        "color = mix(vec4(1.0), vec4(2.0), bvec4(uv.x > 0.0, uv.x < 0.0, flag, false));",
+        [2., 1., 2., 1.],
+    );
+    for wrong in [
+        "if (1.0) color = vec4(0.0);",
+        "color = vec4(flag + 1.0);",
+        "bool b = 1.0;",
+        "color = vec4(1.0 && flag);",
+        "float f = flag;",
+    ] {
+        let source = format!("{SCENE}void main() {{ {wrong} }}");
+        assert!(
+            compile_general_shader(Stage::Fragment, &source).is_err(),
+            "{wrong}"
+        );
+    }
+}
+
+#[test]
+fn values_of_all_types_can_be_compared_and_assigned() {
+    scene_gives(
+        "Light a = sun, b = sun; b.color.y += 1.0;
+        mat3 m = turn; m[1][1] += 1.0;
+        color = vec4(a == sun, a == b, turn != m, vec3(cell) == vec3(3.0, 4.0, -5.0));",
+        [1., 0., 1., 1.],
+    );
+    scene_gives(
+        "Light a[2]; a[one] = sun; a[one].color.zx = vec2(1.0, 2.0); a[0] = a[1];
+        color = vec4(a[0].color, a[one].power);",
+        [2., 205., 1., 203.],
+    );
+    scene_gives(
+        "mat2 m = mat2(1.0, 2.0, 3.0, 4.0); m *= mat2(0.0, 1.0, 1.0, 0.0); m += mat2(1.0);
+        vec2 v = vec2(1.0, 2.0); v *= m; vec3 w = vec3(1.0); w.zy += v; ivec2 i = ivec2(3, 4);
+        i++; --i.y;
+        color = vec4(w, float(i.x * 10 + i.y));",
+        [1., 8., 13., 44.],
+    );
+    scene_gives(
+        "int a = 1, b, c; a += (b = 2, c = b * 3); color = vec4(a, b, c, (a = 5) + a);",
+        [7., 2., 6., 10.],
+    );
+}
+
+#[test]
+fn functions_can_write_outputs_and_discard() {
+    scene_gives(
+        "float total = 0.5;
+        void add(float v) { total += v; }
+        void shade(const vec3 c) { color.rgb = c; add(1.0); }
+        void finish();
+        void main() { color.a = 0.25; shade(vec3(3.0)); finish(); }
+        void finish() { color.r = total; }",
+        [1.5, 3., 3., 0.25],
+    );
+    let cut = "void cut(float v) { if (v > 4.0) discard; color.r = 1.0; }
+        void main() { cut(uv.x); color = vec4(1.0); }";
+    let found = outputs(Stage::Fragment, &format!("{SCENE}{cut}"), &[scene()]);
+    assert_eq!(found, [None]);
+    // Only threads that call the function are affected.
+    scene_gives(
+        &cut.replace("cut(uv.x)", "if (uv.x < 5.0) cut(uv.x)"),
+        [1.; 4],
+    );
+    // An output can be read, and written in a loop.
+    scene_gives(
+        "color = vec4(1.0); for (int i = 0; i < cell.y; i++) color.x += color.y;",
+        [5., 1., 1., 1.],
+    );
+}
+
+#[test]
+fn a_vertex_shader_can_write_its_outputs_in_parts() {
+    let source = "#version 300 es
+        struct Edge { vec2 at; float width; };
+        layout(location = 2) in mat3 turn;
+        in ivec2 cell;
+        out vec4 both;
+        out vec2 list[3];
+        flat out ivec2 kept;
+        out Edge edge;
+        out Block { vec2 inside; flat int count; } block;
+        out Loose { float alone; };
+        void main() {
+            both.xy = turn[1].xy;
+            both.zw = turn[2].yz;
+            for (int i = 0; i < 3; i++) list[i] = vec2(i, i + cell.x);
+            list[cell.y].x = 9.0;
+            edge.at = vec2(7.0); edge.width = 8.0;
+            block.inside = both.yz; block.count = cell.x;
+            alone = 6.0;
+            gl_Position.w = 1.0; gl_Position.xyz = turn[0];
+        }";
+    let mut env = Env::default();
+    let words = |v: &[f32]| v.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
+    let turn = [1., 2., 3., 0., 4., 5., 6., 0., 7., 8., 9., 0.];
+    env.named.insert("turn", words(&turn));
+    env.named.insert("cell", vec![3, 1]);
+    let found = outputs(Stage::Vertex, source, &[env]);
+    // `kept` is never written, which the other stage may not care about.
+    let count = f32::from_bits(3);
+    let expected = [
+        [1., 2., 3., 1.].as_slice(),
+        &[4., 5., 8., 9.],
+        &[0., 3., 9., 4., 2., 5.],
+        &[0., 0.],
+        &[7., 7., 8.],
+        &[5., 8.],
+        &[count],
+        &[6.],
+    ];
+    assert_eq!(found, [Some(expected.concat())]);
+    let shader = compile_general_shader(Stage::Vertex, source).unwrap();
+    let locations: Vec<_> = shader.general_attrs.iter().map(|a| a.location).collect();
+    assert_eq!(locations, [Some(2), Some(3), Some(4), None]);
+
+    // The fragment shader can give the instance of the block another name.
+    let fragment = "#version 300 es
+        precision highp float;
+        struct Edge { vec2 at; float width; };
+        in vec2 list[3];
+        in Edge edge;
+        in Block { vec2 inside; flat int count; } other;
+        out vec4 color;
+        void main() {
+            color = vec4(list[2] + list[other.count], edge.width, other.inside.x);
+        }";
+    let mut env = Env::default();
+    env.named.insert(
+        "list",
+        words(&[1., 2., 0., 0., 3., 4., 0., 0., 5., 6., 0., 0.]),
+    );
+    env.named
+        .insert("edge", words(&[7., 7., 0., 0., 8., 0., 0., 0.]));
+    env.named.insert("inside", words(&[5., 8., 0., 0.]));
+    env.named.insert("count", vec![1, 0, 0, 0]);
+    let found = outputs(Stage::Fragment, fragment, &[env]);
+    assert_eq!(found, [Some(vec![8., 10., 8., 5.])]);
+    let fragment = compile_general_shader(Stage::Fragment, fragment).unwrap();
+    super::super::link(&shader, &fragment).unwrap();
+}
+
+#[test]
+fn pixels_know_their_place() {
+    scene_gives(
+        "color = vec4(gl_FragCoord.zw, gl_FrontFacing, gl_PointCoord.y);",
+        [0.25, 2., 0., 0.75],
+    );
+}
+
+#[test]
+fn builtin_functions_of_es_300() {
+    let k = "float k = float(one);";
+    for (code, expected) in [
+        (
+            "reflect(vec4(k, -k, 0, 0), vec4(0, k, 0, 0))",
+            [1., 1., 0., 0.],
+        ),
+        (
+            "refract(vec4(0, -k, 0, 0), vec4(0, k, 0, 0), 0.5)",
+            [0., -1., 0., 0.],
+        ),
+        (
+            "refract(vec4(0.8, -0.6, 0, 0), vec4(0, k, 0, 0), 2.0)",
+            [0.; 4],
+        ),
+        ("faceforward(vec4(k), vec4(k), vec4(k))", [-1.; 4]),
+        ("faceforward(vec4(k), vec4(k), vec4(-k))", [1.; 4]),
+        (
+            "vec4(ceil(k * 1.2), ceil(k * -1.2), trunc(k * 1.7), trunc(k * -1.7))",
+            [2., -1., 1., -1.],
+        ),
+        (
+            "vec4(radians(k * 180.0), degrees(k), tan(k), atan(k))",
+            [3.14159, 57.2958, 1.5574, 0.7854],
+        ),
+        (
+            "vec4(asin(k * 0.5), acos(k * 0.5), asin(-k), acos(-k))",
+            [0.5236, 1.0472, -1.5708, 3.14159],
+        ),
+        (
+            "vec4(sinh(k), cosh(k), tanh(k), asinh(k))",
+            [1.1752, 1.54308, 0.76159, 0.88137],
+        ),
+        (
+            "vec4(acosh(k * 2.0), atanh(k * 0.5), asinh(-k), tanh(k * 99.0))",
+            [1.31696, 0.54931, -0.88137, 1.],
+        ),
+        (
+            "vec4(roundEven(k * 2.5), roundEven(k * 3.5), sign(-k), fract(-k * 0.25))",
+            [2., 4., -1., 0.75],
+        ),
+        (
+            "vec4(isnan(k), isinf(k), isinf(k / (k - 1.0)), isnan(uintBitsToFloat(0x7fc00000u)))",
+            [0., 0., 1., 1.],
+        ),
+        (
+            "vec4(unpackSnorm2x16(packSnorm2x16(vec2(k * 0.5, -k))), unpackUnorm2x16(packUnorm2x16(vec2(k * 0.25, k))))",
+            [0.5, -1., 0.25, 1.],
+        ),
+        (
+            "vec4(unpackHalf2x16(packHalf2x16(vec2(k * 1.5, -k * 0.25))), unpackHalf2x16(0x7bff0001u))",
+            [1.5, -0.25, 5.96e-8, 65504.],
+        ),
+        (
+            "vec4(determinant(mat3(2.0 * k)), determinant(mat2(k, 2, 3, 4)), transpose(mat2(k, 2, 3, 4))[0])",
+            [8., -2., 1., 3.],
+        ),
+        (
+            "vec4(inverse(mat2(k, 2, 3, 4)) * vec2(1, 2), (inverse(mat3(2.0 * k)) * vec3(4.0)).xy)",
+            [1., 0., 2., 2.],
+        ),
+        (
+            "inverse(mat4(k,0,0,0, 0,2,0,0, 0,0,4,0, 5,6,8,1)) * vec4(5, 6, 8, 1)",
+            [0., 0., 0., 1.],
+        ),
+        (
+            "vec4(matrixCompMult(mat2(k, 2, 3, 4), mat2(2.0, 3.0, 4.0, 5.0)))",
+            [2., 6., 12., 20.],
+        ),
+        (
+            "vec4(outerProduct(vec2(k, 2), vec2(3, 4)))",
+            [3., 6., 4., 8.],
+        ),
+        ("vec4(mat2(turn)[1], mat3x2(turn)[2])", [4., 5., 7., 8.]),
+        (
+            "vec4(cross(vec3(k, 0, 0), vec3(0, k, 0)), distance(vec2(k), vec2(4, 5)))",
+            [0., 0., 1., 5.],
+        ),
+    ] {
+        scene_gives(&format!("{k} color = {code};"), expected);
+    }
+    scene_gives(
+        "vec2 whole; vec2 rest = modf(vec2(cell.xz) * 1.25, whole); color = vec4(rest, whole);",
+        [0.75, -0.25, 3., -6.],
+    );
+    // Functions of constants are constants themselves.
+    scene_gives(
+        "const float ROOT = sqrt(16.0); float list[int(ROOT)]; const vec2 N = normalize(vec2(3, 4));
+        color = vec4(list.length(), N, pow(2.0, ROOT));",
+        [4., 0.6, 0.8, 16.],
+    );
+}
+
+#[test]
+fn any_value_can_be_an_argument() {
+    scene_gives(
+        "vec4 add(vec4 a, vec4 b) { return a + b; }
+        void swap(inout vec2 a, vec2 b) { a = b; }
+        void main() {
+            vec4 v = vec4(uv, 1.0, 2.0);
+            swap(v.zw, v.xx);
+            color = add(v.xyxy, v.wwwx);
+        }",
+        [10., 11., 10., 11.],
+    );
+}
+
+#[test]
+fn subscripts_that_no_thread_uses_can_be_out_of_range() {
+    scene_gives(
+        "float at(float list[3], int i) { return i < 3 ? list[i] : 9.0; }
+        void main() {
+            float list[3] = float[](1.0, 2.0, 3.0);
+            for (int i = 0; i < 5; i++) {
+                color.x += at(list, i);
+                if (i < 3) list[i] = 0.0;
+            }
+            color.yzw = vec3(list[0], list[1], list[2]);
+        }",
+        [24., 0., 0., 0.],
+    );
+    let wrong = format!("{SCENE}void main() {{ color.x = frame.weights[4]; }}");
+    assert!(compile_general_shader(Stage::Fragment, &wrong).is_err());
+}
+
+#[test]
+fn a_shader_can_have_functions_with_the_names_of_builtin_ones() {
+    scene_gives(
+        "float round(float v, float to) { return floor(v / to + 0.5) * to; }
+        vec3 mix(vec3 a) { return a * 2.0; }
+        void main() { color = vec4(round(7.0, 5.0), round(1.75), mix(vec3(1.0)).x, mix(1.0, 3.0, 0.5)); }",
+        [5., 2., 2., 2.],
+    );
+}
+
+#[test]
+fn scopes_end_where_the_language_says() {
+    scene_gives(
+        "int a = 5;
+        void main() {
+            float s = 0.0;
+            int i = 0;
+            while (bool a = i < 3) { s += float(a); i++; }
+            if (flag) int a = 100;
+            { int a = 1000; }
+            for (int a = 0; a < 2; a++) s += 10.0;
+            color = vec4(s, a, i, 0.0);
+        }",
+        [23., 5., 3., 0.],
+    );
+    scene_gives(
+        "struct S { float a; };
+        void main() {
+            struct T { vec2 b; } t; t.b = uv;
+            { struct S { vec2 a; }; S s = S(vec2(7.0)); color.zw = s.a; }
+            S s = S(3.0); color.x = s.a; color.y = t.b.y;
+        }",
+        [3., 6., 7., 7.],
+    );
+}
+
+#[test]
+fn samplers_can_be_parameters_members_and_elements() {
+    let source = "#version 300 es
+        precision highp float;
+        struct Material { sampler2D map; float scale; };
+        uniform sampler2D first, list[3];
+        uniform Material material;
+        uniform int one;
+        out vec4 color;
+        vec4 at(sampler2D image, int x) { return texelFetch(image, ivec2(x, 0), 0); }
+        vec4 of(Material m) { return at(m.map, 3) * m.scale; }
+        void main() {
+            color = at(first, 1) + at(list[2], 2) + of(material) + at(list[one], 4);
+        }";
+    let shader = compile_general_shader(Stage::Fragment, source).unwrap();
+    let names: Vec<_> = shader.general_samplers.iter().map(|(n, _)| &**n).collect();
+    assert_eq!(
+        names,
+        ["first", "list[0]", "list[1]", "list[2]", "material.map"]
+    );
+    // An element that is known at run time only is looked up in all of them.
+    let units: Vec<_> = shader.lookups.iter().map(|l| l.unit).collect();
+    assert_eq!(units.len(), 6);
+    let mut env = Env::default();
+    env.named.insert("one", vec![1]);
+    env.named.insert("material.scale", vec![2f32.to_bits()]);
+    let red = |x: i32| f32::from(interp::texel(x, 0)[0]) / 255.0;
+    let found = outputs(Stage::Fragment, source, &[env])[0].clone().unwrap();
+    let expected = red(1) + red(2) + 2.0 * red(3) + red(4);
+    assert!((found[0] - expected).abs() < 1e-5, "{found:?} {expected}");
+}
+
+#[test]
+fn lookup_functions_of_all_versions_have_their_meaning() {
+    use lookups::{Access, ArrayLod, LookupKind};
+    let kinds = |version: &str, declarations: &str, call: &str| -> Vec<LookupKind> {
+        let (output, color) = if version.contains("es") {
+            ("out vec4 color;", "color")
+        } else {
+            ("", "gl_FragColor")
+        };
+        let source = format!(
+            "#version {version}\nprecision highp float; {declarations} uniform vec4 p; {output}
+            void main() {{ {color} = vec4({call}); }}"
+        );
+        let shader = compile_general_shader(Stage::Fragment, &source);
+        let shader = shader.unwrap_or_else(|e| panic!("{e:?}\n{source}"));
+        shader.lookups.iter().map(|l| l.kind).collect()
+    };
+    let new = |call| {
+        kinds(
+            "300 es",
+            "uniform sampler2D t; uniform highp sampler3D v; uniform highp sampler2DArray a; uniform highp sampler2DShadow s; uniform samplerCube c;",
+            call,
+        )
+    };
+    let old = |call| kinds("100", "uniform sampler2D t; uniform samplerCube c;", call);
+    let desktop = |call| {
+        kinds(
+            "120",
+            "uniform sampler2D t; uniform sampler2DShadow s;",
+            call,
+        )
+    };
+    for found in [
+        new("texture(t, p.xy)"),
+        new("textureProj(t, p)"),
+        new("textureProj(t, p.xyz)"),
+        new("texture(t, p.xy, 0.0)"),
+        old("texture2D(t, p.xy)"),
+        old("texture2DProj(t, p)"),
+        desktop("texture2D(t, p.xy)"),
+    ] {
+        assert_eq!(found, [LookupKind::Sample2D]);
+    }
+    for found in [
+        new("textureLod(t, p.xy, p.z)"),
+        new("textureProjLod(t, p, p.z)"),
+        old("texture2DLodEXT(t, p.xy, p.z)"),
+    ] {
+        assert!(matches!(found[..], [LookupKind::Lod { .. }]), "{found:?}");
+    }
+    let bias = new("texture(t, p.xy, p.z)");
+    assert!(matches!(bias[..], [LookupKind::Bias { .. }]));
+    let gradient = old("texture2DGradEXT(t, p.xy, p.zw, p.xy)");
+    assert!(matches!(gradient[..], [LookupKind::Grad { .. }]));
+    for found in [
+        new("texture(s, p.xyz)"),
+        new("textureProj(s, p)"),
+        desktop("shadow2D(s, p.xyz)"),
+    ] {
+        assert!(
+            matches!(found[..], [LookupKind::Shadow { .. }]),
+            "{found:?}"
+        );
+    }
+    let fetch = new("texelFetchOffset(t, ivec2(p.xy), 1, ivec2(2, 3))");
+    assert!(matches!(fetch[..], [LookupKind::Fetch { layer: None, .. }]));
+    let any = |found: &[LookupKind]| -> Access {
+        match *found {
+            [LookupKind::Any(access)] => access,
+            _ => panic!("{found:?}"),
+        }
+    };
+    let moved = any(&new("textureOffset(t, p.xy, ivec2(-1, 2))"));
+    assert_eq!(
+        (moved.offset, moved.lod),
+        (Some(0x02ff), ArrayLod::Implicit)
+    );
+    let moved = any(&new("textureLodOffset(a, p.xyz, p.w, ivec2(3, -4))"));
+    assert_eq!(moved.offset, Some(0xfc03));
+    assert!(moved.layer.is_some() && matches!(moved.lod, ArrayLod::Explicit(_)));
+    let level = any(&new("textureLod(v, p.xyz, p.w)"));
+    assert!(level.z.is_some() && matches!(level.lod, ArrayLod::Explicit(_)));
+    let compared = any(&new("textureLod(s, p.xyz, 0.0)"));
+    assert!(compared.reference.is_some() && compared.lod == ArrayLod::Zero);
+    let texel = any(&new("texelFetch(v, ivec3(p.xyz), 0)"));
+    assert!(texel.fetch && texel.z.is_some());
+}
+
+#[test]
+fn the_size_of_a_texture_comes_from_the_driver() {
+    let source = "#version 300 es
+        precision highp float;
+        uniform sampler2D t; uniform int one; out vec4 color;
+        void main() { color = vec4(textureSize(t, 0), textureSize(t, one + 1)); }";
+    let mut env = Env::default();
+    env.named.insert("one", vec![1]);
+    env.named.insert("gl_TextureSize.t", vec![64, 3, 1]);
+    let found = outputs(Stage::Fragment, source, &[env]);
+    assert_eq!(found, [Some(vec![64., 3., 16., 1.])]);
+}

@@ -1,7 +1,7 @@
 //! Active uniform enumeration shared by desktop GL and GLES. A resource
 //! index addresses a linked variable, never a scalar slot in a draw.
 use super::*;
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 #[cfg(test)]
 mod tests;
@@ -49,7 +49,10 @@ pub(super) fn property(link: &Link, var: &Variable<'_>, pname: u32) -> Result<i3
     let member = link.member(var.index);
     Ok(match pname {
         0x8a37 => var.ty as i32,
-        0x8a38 => member.map_or(1, |m| m.array_size as i32),
+        0x8a38 => match member {
+            Some(m) => m.array_size as i32,
+            None => interface::array_size(link, var),
+        },
         0x8a39 => var.name.len() as i32 + 1,
         0x8a3a => member.map_or(-1, |m| m.block as i32),
         0x8a3b => member.map_or(-1, |m| m.offset as i32),
@@ -122,14 +125,14 @@ unsafe extern "C" fn get_name<const BLOCK: bool>(
 ) {
     with_link(p, |link, c| {
         let text = if BLOCK {
-            &link.blocks().get(index as usize).ok_or(INVALID_VALUE)?.name
+            Cow::from(&link.blocks().get(index as usize).ok_or(INVALID_VALUE)?.name)
         } else {
             if c.client == Client::Es {
                 return Err(INVALID_OPERATION);
             }
             interface::uniform_at(link, index)?.name
         };
-        string_output(text, size, len, name)
+        string_output(&text, size, len, name)
     })
 }
 

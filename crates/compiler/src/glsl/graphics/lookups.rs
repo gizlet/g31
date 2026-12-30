@@ -3,7 +3,7 @@
 //! original emitter. Further results never alias uniform or system slots.
 use super::*;
 
-pub(super) const UV: u8 = 86;
+pub(super) const UV: u16 = 86;
 pub(super) const ALL: u128 = 15 | (0xfff_u128 << 74);
 const LIMIT: usize = 4;
 
@@ -18,13 +18,125 @@ pub(super) enum ArrayLod {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum LookupKind {
     Sample2D,
-    Volume { z: usize },
-    Shadow { reference: usize },
-    Bias { bias: usize },
-    Lod { lod: usize },
-    Grad { ddx: [usize; 2], ddy: [usize; 2] },
-    Fetch { lod: usize, layer: Option<usize> },
-    Array { layer: usize, lod: ArrayLod },
+    Volume {
+        z: usize,
+    },
+    Shadow {
+        reference: usize,
+    },
+    Bias {
+        bias: usize,
+    },
+    Lod {
+        lod: usize,
+    },
+    Grad {
+        ddx: [usize; 2],
+        ddy: [usize; 2],
+    },
+    Fetch {
+        lod: usize,
+        layer: Option<usize>,
+    },
+    Array {
+        layer: usize,
+        lod: ArrayLod,
+    },
+    /// Every other combination.
+    Any(Access),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Access {
+    /// Third coordinate of a volume.
+    pub z: Option<usize>,
+    /// Depth to compare with.
+    pub reference: Option<usize>,
+    /// Layer as a floating-point number.
+    pub layer: Option<usize>,
+    pub lod: ArrayLod,
+    /// Whole texels for each axis, a byte each.
+    pub offset: Option<u32>,
+    /// Integer coordinates and level.
+    pub fetch: bool,
+}
+impl Access {
+    fn nodes(&mut self) -> impl Iterator<Item = &mut usize> {
+        let lod = match &mut self.lod {
+            ArrayLod::Implicit | ArrayLod::Zero => None,
+            ArrayLod::Bias(v) | ArrayLod::Explicit(v) => Some(v),
+        };
+        let coordinates = [&mut self.z, &mut self.reference, &mut self.layer];
+        coordinates.into_iter().flatten().chain(lod)
+    }
+}
+
+/// The word that tells the texture unit what to do.
+pub(super) struct Operation {
+    pub fetch: bool,
+    pub volume: bool,
+    pub array: bool,
+    pub shadow: bool,
+    pub offset: bool,
+    pub lod: ArrayLod,
+}
+impl Operation {
+    /// Whether the level depends on the neighbors of a pixel.
+    pub fn implicit(&self) -> bool {
+        !self.fetch && matches!(self.lod, ArrayLod::Implicit | ArrayLod::Bias(_))
+    }
+
+    /// The fields from the lowest bit: sampler, texture, both immediate,
+    /// operation, offset, comparison, array, dimension, level, number format
+    /// and mask.
+    pub fn encode(&self, unit: u8) -> u32 {
+        let unit = u32::from(unit);
+        let (operation, level) = match self.lod {
+            _ if self.fetch => (6, 1),
+            ArrayLod::Implicit => (7, 7),
+            ArrayLod::Zero => (7, 6),
+            ArrayLod::Bias(_) => (7, 5),
+            ArrayLod::Explicit(_) => (7, 4),
+        };
+        let dimension = if self.volume { 3 } else { 2 };
+        // A comparison has only one result.
+        let mask = if self.shadow { 1 } else { 15 };
+        unit | unit << 4
+            | 1 << 11
+            | operation << 12
+            | u32::from(self.offset) << 15
+            | u32::from(self.shadow) << 16
+            | u32::from(self.array) << 17
+            | dimension << 18
+            | level << 20
+            | 4 << 24
+            | mask << 28
+    }
+}
+
+#[test]
+fn operations_have_the_words_of_the_other_lookups() {
+    let word = |volume, array, shadow, fetch, lod| {
+        let operation = Operation {
+            fetch,
+            volume,
+            array,
+            shadow,
+            offset: false,
+            lod,
+        };
+        operation.encode(0)
+    };
+    use ArrayLod::*;
+    assert_eq!(word(false, false, false, false, Bias(0)), 0xf458_7800);
+    assert_eq!(word(false, false, false, false, Explicit(0)), 0xf448_7800);
+    assert_eq!(word(true, false, false, false, Implicit), 0xf47c_7800);
+    assert_eq!(word(false, false, true, false, Implicit), 0x1479_7800);
+    assert_eq!(word(false, true, false, false, Zero), 0xf46a_7800);
+    assert_eq!(word(false, true, false, false, Implicit), 0xf47a_7800);
+    assert_eq!(word(false, true, false, false, Bias(0)), 0xf45a_7800);
+    assert_eq!(word(false, false, false, true, Explicit(0)), 0xf418_6800);
+    assert_eq!(word(false, true, false, true, Explicit(0)), 0xf41a_6800);
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -64,6 +176,7 @@ impl Lookup {
                     ArrayLod::Bias(v) | ArrayLod::Explicit(v) => f(v),
                 }
             }
+            LookupKind::Any(mut access) => access.nodes().for_each(|n| f(*n)),
         }
     }
     pub fn map_sources(&mut self, mut f: impl FnMut(usize) -> usize) {
@@ -94,6 +207,7 @@ impl Lookup {
                     ArrayLod::Bias(v) | ArrayLod::Explicit(v) => *v = f(*v),
                 }
             }
+            LookupKind::Any(access) => access.nodes().for_each(|n| *n = f(*n)),
         }
     }
     pub fn result(self, i: usize) -> Option<u8> {
@@ -105,7 +219,7 @@ impl Lookup {
         self.uv
             .iter()
             .enumerate()
-            .all(|(k, &id)| nodes[id] == Expr::Input(Type::F32, UV + k as u8))
+            .all(|(k, &id)| nodes[id] == Expr::Input(Type::F32, UV + k as u16))
     }
 }
 
@@ -158,14 +272,14 @@ impl Reader<'_> {
         let base = if prior == 0 {
             0
         } else {
-            74 + 4 * (prior as u8 - 1)
+            74 + 4 * (prior as u16 - 1)
         };
         let first = self.p.nodes.len();
         let mut out = Value::floats(4, 1);
         for (lane, index) in out.idx.iter_mut().enumerate().take(4) {
             *index = self
                 .p
-                .push(Expr::Input(Type::F32, base + lane as u8), line)?;
+                .push(Expr::Input(Type::F32, base + lane as u16), line)?;
         }
         self.lookups
             .try_reserve(1)

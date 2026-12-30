@@ -2722,8 +2722,8 @@ fn collect_roots(shader: &Shader<'_>) -> Vec<usize> {
     for c in shader.clip.into_iter().flatten() {
         roots.push(c);
     }
-    for (_, _, val) in &shader.general_varyings_out {
-        if let Some(v) = val {
+    for varying in &shader.general_varyings_out {
+        if let Some(v) = varying.value {
             roots.extend_from_slice(&v.idx[..v.len]);
         }
     }
@@ -2811,8 +2811,8 @@ fn write_roots(shader: &mut Shader<'_>, roots: &[usize]) {
     for slot in shader.clip.iter_mut().flatten() {
         *slot = next();
     }
-    for (_, _, val) in &mut shader.general_varyings_out {
-        if let Some(v) = val {
+    for varying in &mut shader.general_varyings_out {
+        if let Some(v) = &mut varying.value {
             for lane in &mut v.idx[..v.len] {
                 *lane = next();
             }
@@ -3437,8 +3437,8 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
     for c in shader.clip.into_iter().flatten() {
         ext_roots.push(c);
     }
-    for (_, _, val) in &shader.general_varyings_out {
-        if let Some(v) = val {
+    for varying in &shader.general_varyings_out {
+        if let Some(v) = varying.value {
             ext_roots.extend_from_slice(&v.idx[..v.len]);
         }
     }

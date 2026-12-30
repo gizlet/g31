@@ -56,6 +56,8 @@ pub struct FragmentConfig {
     pub fp16_blend: bool,
     /// Set `FS + 48` bit 11 (`Fragment position` preload into `r59` packed `(x: u16, y: u16)`).
     pub preload_frag_pos: bool,
+    /// Set `FS + 48` bit 10 (`Primitive flags` preload into `r58`, zero for front faces).
+    pub preload_facing: bool,
     /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
     pub frag_coord_y_slot: Option<u8>,
     /// Use Bifrost v7 64-register-per-thread mode (`0 << 12`) for the vertex stage.
@@ -99,6 +101,7 @@ impl FragmentConfig {
             && !self.wait_7
             && !self.fp16_blend
             && !self.preload_frag_pos
+            && !self.preload_facing
             && self.frag_coord_y_slot.is_none()
             && !self.vs_wide_regs
             && !self.fs_wide_regs
@@ -115,9 +118,10 @@ impl FragmentConfig {
         if self.message_preload_2 != 0 {
             b[FS + 62..FS + 64].copy_from_slice(&self.message_preload_2.to_le_bytes());
         }
-        if self.preload_frag_pos {
+        let preload = u32::from(self.preload_facing) << 10 | u32::from(self.preload_frag_pos) << 11;
+        if preload != 0 {
             let p = u32::from_le_bytes(b[FS + 48..FS + 52].try_into().unwrap());
-            word(b, FS + 48, p | (1 << 11));
+            word(b, FS + 48, p | preload);
         }
         let waits = (u32::from(self.wait_6) << 30) | (u32::from(self.wait_7) << 31);
         if waits != 0 || self.fs_wide_regs || self.writes_depth || self.reads_tile {

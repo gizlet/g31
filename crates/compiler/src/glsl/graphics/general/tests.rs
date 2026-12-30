@@ -2,6 +2,7 @@
 use super::*;
 use interp::{Env, outputs};
 
+mod forms;
 pub(in crate::glsl::graphics) mod interp;
 mod machine;
 mod programs;
@@ -549,7 +550,10 @@ fn a_vertex_shader_needs_no_attributes() {
     for (source, name) in [(source, VERTEX_ID), (still, NO_ATTRIBUTE)] {
         let vertex = compile_general_shader(Stage::Vertex, source).unwrap();
         let program = super::super::link(&vertex, &fragment).unwrap();
-        assert_eq!(program.general_attributes(), [(name.to_owned(), None, 1)]);
+        let [attribute] = program.general_attributes() else {
+            panic!("{:?}", program.general_attributes());
+        };
+        assert_eq!((attribute.name.as_str(), attribute.components), (name, 1));
         assert_eq!((program.output_mask(), program.written_colors()), (1, 0));
     }
 }

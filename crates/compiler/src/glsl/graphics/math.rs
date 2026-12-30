@@ -84,25 +84,6 @@ impl Reader<'_> {
         Ok(true)
     }
 
-    pub(super) fn step_local(&mut self, lhs: Value, inc: bool, line: usize) -> Result<Value> {
-        if lhs.len != 1 || lhs.columns != 1 {
-            return Err(error(line, "++/-- requires a scalar local"));
-        }
-        if lhs.class != Class::Float {
-            let mut one = Value::single(self.p.push(Expr::Literal(Type::U32, 1), line)?);
-            one.class = lhs.class;
-            self.integer_binary(if inc { "+" } else { "-" }, lhs, one, line)
-        } else {
-            let one = self.literal(1.0, line)?;
-            let node = if inc {
-                self.p.push(Expr::FAdd(lhs.idx[0], one), line)?
-            } else {
-                self.p.push(Expr::FSub(lhs.idx[0], one), line)?
-            };
-            Ok(Value::single(node))
-        }
-    }
-
     pub(super) fn apply_assign_op(
         &mut self,
         lhs: Value,
@@ -184,6 +165,38 @@ impl Reader<'_> {
         Ok(next)
     }
 
+    /// The result of a function of constants.
+    fn known_result(&self, name: &str, x: &Value) -> Option<Vec<f32>> {
+        let mut numbers = Vec::with_capacity(4);
+        for &lane in &x.idx[..x.len] {
+            let Expr::Literal(Type::F32, bits) = self.p.nodes[lane] else {
+                return None;
+            };
+            numbers.push(f32::from_bits(bits));
+        }
+        let size = || numbers.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let of = |f: fn(f32) -> f32| numbers.iter().map(|&v| f(v)).collect();
+        let known: Vec<f32> = match name {
+            "length" => vec![size()],
+            "normalize" => {
+                let size = size();
+                numbers.iter().map(|v| v / size).collect()
+            }
+            "sin" => of(f32::sin),
+            "cos" => of(f32::cos),
+            "exp" => of(f32::exp),
+            "exp2" => of(f32::exp2),
+            "log" => of(f32::ln),
+            "log2" => of(f32::log2),
+            "sqrt" => of(f32::sqrt),
+            "inversesqrt" => of(|v| v.sqrt().recip()),
+            "atan" => of(f32::atan),
+            _ => return None,
+        };
+        // The GPU decides about everything that is not a number.
+        known.iter().all(|v| v.is_finite()).then_some(known)
+    }
+
     fn divide(&mut self, x: usize, y: usize, line: usize) -> Result<usize> {
         let reciprocal = self.p.push(Expr::Reciprocal(y), line)?;
         self.p.push(Expr::FMul(x, reciprocal), line)
@@ -198,7 +211,7 @@ impl Reader<'_> {
         self.p.push(Expr::FMin(x, hi), line)
     }
 
-    fn dot(&mut self, mut x: Value, mut y: Value, line: usize) -> Result<usize> {
+    pub(super) fn dot(&mut self, mut x: Value, mut y: Value, line: usize) -> Result<usize> {
         // Factor a shared `rsqrt` scale out of `dot(normalize(a), b)` into
         // `dot(a, b) * rsqrt(dot(a, a))`, saving `len - 1` multiplies and
         // allowing `dot(a, b)` to overlap `rsqrt` latency.
@@ -378,7 +391,7 @@ impl Reader<'_> {
 
     /// Four-quadrant `atan(y, x)` using octant fold + degree-9 minimax polynomial
     /// (max abs error `< 1.2e-5` across all quadrants).
-    fn atan2_scalar(&mut self, y: usize, x: usize, line: usize) -> Result<usize> {
+    pub(super) fn atan2_scalar(&mut self, y: usize, x: usize, line: usize) -> Result<usize> {
         use g31_bifrost::isa::FloatCmp;
         if let (Expr::Literal(Type::F32, yb), Expr::Literal(Type::F32, xb)) =
             (self.p.nodes[y], self.p.nodes[x])
@@ -462,8 +475,17 @@ impl Reader<'_> {
         self.p.push(Expr::FSub(hi, lo), line)
     }
 
-    fn unary(&mut self, name: &str, x: Value, line: usize) -> Result<Value> {
+    pub(super) fn unary(&mut self, name: &str, x: Value, line: usize) -> Result<Value> {
         let mut result = x;
+        if self.profile == Profile::General
+            && let Some(known) = self.known_result(name, &x)
+        {
+            for (lane, value) in result.idx.iter_mut().zip(&known) {
+                *lane = self.literal(*value, line)?;
+            }
+            result.len = known.len();
+            return Ok(result);
+        }
         if matches!(name, "length" | "normalize") {
             if x.len == 1 {
                 // The scalar length is abs(x). Avoid squaring finite
@@ -871,19 +893,20 @@ impl Reader<'_> {
                     out.idx[1] = self.p.push(Expr::FMul(hi_f, inv), line)?;
                     Ok(out)
                 }
+                _ if arg.class != Class::Bool => Err(error(line, "expected a boolean vector")),
                 "any" => {
                     let mut acc = arg.idx[0];
                     for &lane in &arg.idx[1..arg.len] {
                         acc = self.p.push(Expr::FMax(acc, lane), line)?;
                     }
-                    Ok(Value::single(acc))
+                    Ok(Value::boolean(acc))
                 }
                 "all" => {
                     let mut acc = arg.idx[0];
                     for &lane in &arg.idx[1..arg.len] {
                         acc = self.p.push(Expr::FMul(acc, lane), line)?;
                     }
-                    Ok(Value::single(acc))
+                    Ok(Value::boolean(acc))
                 }
                 "not" => {
                     let one = self.literal(1.0, line)?;
@@ -921,6 +944,7 @@ impl Reader<'_> {
                 _ => "!=",
             };
             let mut out = Value::floats(a.len, 1);
+            out.class = Class::Bool;
             for i in 0..a.len {
                 let mut sa = Value::single(a.idx[i]);
                 sa.class = a.class;
@@ -961,9 +985,22 @@ impl Reader<'_> {
         let b = args.get(1).copied().unwrap_or(Value::floats(0, 1));
         let c = args.get(2).copied().unwrap_or(Value::floats(0, 1));
 
+        // Every component of the result is that of one of the operands.
+        if name == "mix" && c.class == Class::Bool {
+            if a.ty() != b.ty() || c.len != a.len {
+                return Err(error(line, "incompatible builtin argument widths"));
+            }
+            let mut out = a;
+            for i in 0..a.len {
+                let (cond, yes, no) = (c.idx[i], b.idx[i], a.idx[i]);
+                out.idx[i] = self.p.push(Expr::FSelect { cond, yes, no }, line)?;
+            }
+            return Ok(out);
+        }
+
         // Integer overloads for abs, sign, min, max, clamp in Profile::General.
         if a.class != Class::Float {
-            if self.profile != Profile::General {
+            if self.profile != Profile::General || !a.class.is_integer() {
                 return Err(error(line, "expected floating-point scalar or vector"));
             }
             let class = a.class;

@@ -497,6 +497,12 @@ impl Sample {
     pub(super) fn same_host_key(&self, other: &Self) -> bool {
         self.same_single_key(other) && self.host_snapshot()
     }
+    /// Width, height, and depth or layers.
+    pub(super) fn size(&self) -> [u32; 3] {
+        let [width, height] = self.level.size;
+        let layers = self.array.as_ref().map_or(1, |a| a.layers.len());
+        [width, height, layers as u32]
+    }
     /// The plane of a depth texture that passes have rendered to.
     #[inline]
     pub(super) fn depth_plane(&self) -> Option<&Plane> {

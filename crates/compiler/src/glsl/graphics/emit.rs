@@ -119,12 +119,27 @@ pub struct VsSpecUniform {
     pub unsigned: bool,
 }
 
+/// A vector that a vertex shader reads from a buffer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Attribute {
+    pub name: String,
+    /// Location that the shader asks for.
+    pub location: Option<u8>,
+    pub components: u8,
+    /// Number of this column of a matrix, and how many the matrix has.
+    pub column: u8,
+    pub columns: u8,
+    pub scalar: super::blocks::Scalar,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Uniform {
     pub name: String,
     /// A scalar or vector occupies 1..=4 words. A column-major mat4
     /// occupies 16 consecutive words and a single GL uniform location.
     pub components: u8,
+    /// Columns of a matrix, or 1.
+    pub columns: u8,
     /// Array element count (`1` for non-array uniforms, `> 1` for uniform arrays).
     pub array_len: u16,
     /// Uniform offset in the caller's packed 32-bit word input slice.
@@ -633,7 +648,7 @@ pub struct Program {
     attribute: String,
     attribute_active: bool,
     attributes: Vec<(String, Option<u8>)>,
-    general_attributes: Vec<(String, Option<u8>, u8)>,
+    general_attributes: Vec<Attribute>,
     general_streams: u8,
     samplers: Vec<String>,
     sampler_kinds: Vec<SamplerKind>,
@@ -835,8 +850,8 @@ impl Program {
     pub fn four_attributes(&self) -> Option<&[(String, Option<u8>)]> {
         (!self.attributes.is_empty()).then_some(&self.attributes)
     }
-    /// General-profile active attributes `(name, explicit_location, width)` in hardware slot order.
-    pub fn general_attributes(&self) -> &[(String, Option<u8>, u8)] {
+    /// General-profile active attributes in hardware slot order.
+    pub fn general_attributes(&self) -> &[Attribute] {
         &self.general_attributes
     }
     /// Whether this program was linked via the general 28-register backend.
@@ -1635,11 +1650,11 @@ impl Emitter<'_> {
             }
             if let Expr::Input(_, slot @ (0..4 | COLOR_INPUT..=65)) = e {
                 let src = if slot < 4 {
-                    8 + slot
+                    8 + slot as u8
                 } else if slot >= POINT_INPUT {
-                    12 + (slot - POINT_INPUT)
+                    12 + (slot - POINT_INPUT) as u8
                 } else {
-                    12 + (slot - COLOR_INPUT)
+                    12 + (slot - COLOR_INPUT) as u8
                 };
                 self.assigned[i] = src;
                 if i == root {
@@ -1664,12 +1679,12 @@ impl Emitter<'_> {
                 {
                     let index = (slot - super::ATTRIBUTE_BASE) / 4;
                     if loaded != Some(index) {
-                        self.emit(Op::AttributeAt(index))?;
+                        self.emit(Op::AttributeAt(index as u8))?;
                         loaded = Some(index);
                     }
                     Op::Move {
                         dst,
-                        src: 8 + (slot % 4),
+                        src: 8 + (slot % 4) as u8,
                     }
                 }
                 Expr::Input(_, super::SIZE_INPUT) => Op::SignedPush {
@@ -1856,14 +1871,14 @@ impl Emitter<'_> {
                 .iter()
                 .enumerate()
                 .all(|(i, &node)| match self.shader.nodes[node] {
-                    Expr::Input(crate::Type::F32, lane) => lane == i as u8,
+                    Expr::Input(crate::Type::F32, lane) => lane == i as u16,
                     Expr::IntegerToFloat { input, signed } => {
-                        self.shader.nodes[input] == Expr::Input(crate::Type::U32, i as u8)
+                        self.shader.nodes[input] == Expr::Input(crate::Type::U32, i as u16)
                             && self.shader.buffer_sampler
                                 == Some(if signed {
-                                    super::Class::Sint
+                                    super::TexelClass::Sint
                                 } else {
-                                    super::Class::Uint
+                                    super::TexelClass::Uint
                                 })
                     }
                     _ => false,
@@ -1948,14 +1963,14 @@ impl Emitter<'_> {
                         dst: 8 + lane,
                         src: lane,
                     })?;
-                } else if let Some(kind @ (super::Class::Sint | super::Class::Uint)) =
+                } else if let Some(kind @ (super::TexelClass::Sint | super::TexelClass::Uint)) =
                     self.shader.buffer_sampler
                 {
                     self.emit(Op::Arithmetic {
                         dst: lane,
                         op: Alu::IntegerToFloat {
                             src: lane,
-                            signed: kind == super::Class::Sint,
+                            signed: kind == super::TexelClass::Sint,
                         },
                     })?;
                 }
@@ -2017,7 +2032,7 @@ impl Emitter<'_> {
                 .is_some_and(|d| d.interpolation == Interpolation::Flat);
         let use_fp16 = !self.shader.disable_fp16_blend;
         if can_var_tex
-            && (0..4).all(|i| nodes[value.idx[i]] == Expr::Input(crate::Type::F32, i as u8))
+            && (0..4).all(|i| nodes[value.idx[i]] == Expr::Input(crate::Type::F32, i as u16))
         {
             self.preload_override = Some(g31_bifrost::raster::FragmentConfig::var_tex(
                 0, 0, use_fp16, true, false,
@@ -2054,7 +2069,7 @@ impl Emitter<'_> {
                 let Expr::FMul(a, b) = *nodes.get(expr_idx)? else {
                     return None;
                 };
-                let tex = Expr::Input(crate::Type::F32, lane);
+                let tex = Expr::Input(crate::Type::F32, u16::from(lane));
                 if *nodes.get(a)? == tex {
                     uniform_word(b)
                 } else if *nodes.get(b)? == tex {
@@ -2064,7 +2079,7 @@ impl Emitter<'_> {
                 }
             };
             let match_pair = |a: usize, b: usize, lane: u8| -> Option<u16> {
-                let tex = Expr::Input(crate::Type::F32, lane);
+                let tex = Expr::Input(crate::Type::F32, u16::from(lane));
                 if *nodes.get(a)? == tex {
                     uniform_word(b)
                 } else if *nodes.get(b)? == tex {
@@ -2207,8 +2222,8 @@ impl Emitter<'_> {
             };
             // Collect multiplicative leaves (up to 3) of `value.idx[lane]`.
             let match_lane = |root: usize, lane: u8| -> Option<Option<u16>> {
-                let tex = Expr::Input(crate::Type::F32, lane);
-                let col = Expr::Input(crate::Type::F32, COLOR_INPUT + lane);
+                let tex = Expr::Input(crate::Type::F32, u16::from(lane));
+                let col = Expr::Input(crate::Type::F32, COLOR_INPUT + u16::from(lane));
                 let mut leaves = [0usize; 3];
                 let mut nleaves = 0usize;
                 let mut stack = [root, 0, 0];
@@ -2307,7 +2322,7 @@ impl Emitter<'_> {
             let Expr::FMul(left, right) = nodes[value.idx[i]] else {
                 return Ok(false);
             };
-            let texel = Expr::Input(crate::Type::F32, i as u8);
+            let texel = Expr::Input(crate::Type::F32, i as u16);
             let uniform = if nodes[left] == texel {
                 nodes[right]
             } else if self.shader.fast_opt && nodes[right] == texel {
@@ -2417,7 +2432,7 @@ impl Emitter<'_> {
             || value.idx[..4]
                 .iter()
                 .enumerate()
-                .any(|(lane, &id)| nodes[id] != Expr::Input(F32, lane as u8))
+                .any(|(lane, &id)| nodes[id] != Expr::Input(F32, lane as u16))
             || [left, right].iter().any(|&id| {
                 !matches!(
                     nodes[id],
@@ -2434,7 +2449,7 @@ impl Emitter<'_> {
         let mut registers = [4, 5];
         for (reg, root) in registers.iter_mut().zip([left, right]) {
             if let Expr::Input(F32, lane @ 0..4) = nodes[root] {
-                *reg = lane;
+                *reg = lane as u8;
             } else {
                 self.scalar_with(root, *reg, 0)?;
             }
@@ -2771,6 +2786,7 @@ fn prepare<'a>(
             uniforms.push(Uniform {
                 name: owned(u.name)?,
                 components: u.width as u8,
+                columns: if u.width == 16 { 4 } else { 1 },
                 array_len: 1,
                 word,
                 scalar: super::blocks::Scalar::Float,
@@ -3390,7 +3406,7 @@ fn link_bound(
     let affine_pos2d = (mask == 0 && position.width >= 2 && vertex.attributes.is_empty())
         .then(|| {
             detect_affine_pos2d_with(vertex, term_of, |idx| match *vertex.nodes.get(idx)? {
-                Expr::Input(crate::Type::F32, lane @ 0..=1) => Some((0, lane)),
+                Expr::Input(crate::Type::F32, lane @ 0..=1) => Some((0, lane as u8)),
                 _ => None,
             })
         })
@@ -3402,7 +3418,7 @@ fn link_bound(
                 Expr::Input(crate::Type::F32, lane @ 0..=2)
                     if usize::from(lane) < position.width =>
                 {
-                    Some((0, lane))
+                    Some((0, lane as u8))
                 }
                 _ => None,
             };

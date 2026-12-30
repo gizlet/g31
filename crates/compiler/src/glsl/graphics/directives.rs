@@ -216,10 +216,13 @@ fn is_ident_word(s: &str) -> bool {
 }
 
 /// Valid user-definable macro / parameter name per GLSL ES 3.00 §3.3.
-/// `GL_*`, names containing `__`, and `defined` are reserved; `gl_*` is permitted
-/// as a macro name (matching Mesa `glcpp`, e.g. `#define gl_VertexIndex gl_VertexID`).
+/// `GL_*` and `defined` are reserved; `gl_*` is permitted as a macro name
+/// (matching Mesa `glcpp`, e.g. `#define gl_VertexIndex gl_VertexID`). Names
+/// that contain `__` are reserved as well, but defining one is no error.
 fn macro_identifier(s: &str) -> bool {
-    is_ident_word(s) && !s.starts_with("GL_") && !s.contains("__") && s != "defined"
+    is_ident_word(s)
+        && !s.starts_with("GL_")
+        && !matches!(s, "defined" | "__VERSION__" | "__LINE__" | "__FILE__")
 }
 
 #[derive(Clone)]

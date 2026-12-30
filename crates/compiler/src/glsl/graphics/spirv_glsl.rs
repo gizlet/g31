@@ -1486,6 +1486,7 @@ impl<'a> Emitter<'a> {
                         let name: String = match bi {
                             15 => "gl_FragCoord".into(),
                             16 => "gl_PointCoord".into(),
+                            17 => "gl_FrontFacing".into(),
                             42 if unsigned => "uint(gl_VertexID)".into(),
                             42 => "gl_VertexID".into(),
                             43 if unsigned => "uint(gl_InstanceID)".into(),
@@ -4638,12 +4639,14 @@ pub fn link_spirv_general(
 
     // Map vertex inputs `(location, comps, is_int)` to hardware stream indices.
     let mut inputs = Vec::new();
-    for (hw_idx, (name, loc_opt, _comps)) in program.general_attributes().iter().enumerate() {
+    for (hw_idx, attribute) in program.general_attributes().iter().enumerate() {
+        let name = &attribute.name;
         if matches!(name.as_str(), VERTEX_ID | NO_ATTRIBUTE) {
             inputs.push((VERTEX_INDEX, hw_idx as u8, 1, false));
             continue;
         }
-        let loc = loc_opt
+        let loc = attribute
+            .location
             .map(u32::from)
             .or_else(|| name.strip_prefix("_a").and_then(|s| s.parse().ok()))
             .unwrap_or(hw_idx as u32);
@@ -4651,7 +4654,7 @@ pub fn link_spirv_general(
             .iter()
             .copied()
             .find(|&(l, _, _)| l == loc)
-            .unwrap_or((loc, *_comps, false));
+            .unwrap_or((loc, attribute.components, false));
         inputs.push((loc, hw_idx as u8, comps, is_int));
     }
 

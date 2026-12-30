@@ -321,6 +321,7 @@ fn metadata(p: &Program) -> Result<Program> {
             name: owned(&u.name)?,
             word: u.word,
             components: u.components,
+            columns: u.columns,
             array_len: u.array_len,
             scalar: u.scalar,
         });

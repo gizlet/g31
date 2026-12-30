@@ -100,9 +100,9 @@ fn exercise_expression_token_and_graph_budgets() {
     parse(Stage::Fragment, &nested(16)).unwrap();
     assert!(parse(Stage::Fragment, &nested(256)).is_err());
     for excessive in [
-        format!("{}{}", " ".repeat(128 * 1024), SAMPLED),
-        format!("{}{}", ";".repeat(16 * 1024), SAMPLED),
-        SAMPLED.replace("fragColor", &"a".repeat(129)),
+        format!("{}{}", " ".repeat(1024 * 1024), SAMPLED),
+        format!("{}{}", ";".repeat(128 * 1024), SAMPLED),
+        SAMPLED.replace("fragColor", &"a".repeat(1025)),
         SAMPLED.replace(
             expression,
             &format!("{}fragColor", "texelColor*".repeat(1050)),

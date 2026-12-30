@@ -686,7 +686,7 @@ unsafe extern "C" fn source(
                     std::slice::from_raw_parts(ptr.cast(), length as usize)
                 }
             };
-            if src.len().saturating_add(part.len()) > 128 * 1024 {
+            if src.len().saturating_add(part.len()) > 1024 * 1024 {
                 return Err(OUT_OF_MEMORY);
             }
             src.try_reserve(part.len()).map_err(|_| OUT_OF_MEMORY)?;
@@ -862,7 +862,7 @@ unsafe extern "C" fn active<const UNIFORM: bool>(
                 .and_then(|program| interface::attributes(program).nth(index as usize))
         }
         .ok_or(INVALID_VALUE)?;
-        string_output(var.name, capacity, length, name)?;
+        string_output(&var.name, capacity, length, name)?;
         let count = if UNIFORM {
             if let Some(m) = link.member(var.index) {
                 m.array_size as i32
@@ -941,6 +941,9 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
         }
         if uniform {
             let prog = link.binary()?;
+            if let Some(var) = interface::find_uniform(prog, name) {
+                return Ok(Some(var));
+            }
             if let Some(base) = name.strip_suffix(b"]")
                 && let Some(bracket) = base.iter().rposition(|&b| b == b'[')
                 && let Ok(elem_str) = std::str::from_utf8(&base[bracket + 1..])
@@ -954,9 +957,7 @@ fn location(p: u32, name: *const c_char, uniform: bool) -> i32 {
                     .find(|(_, u)| u.name.as_bytes() == stem && elem < usize::from(u.array_len))
                     .map(|(idx, _)| (idx as i32) | ((elem as i32) << 16)));
             }
-            Ok(interface::uniforms(prog)
-                .find(|v| v.name.as_bytes() == name)
-                .map(|v| v.index as i32))
+            Ok(None)
         } else {
             link.attribute(name)
         }
@@ -970,27 +971,11 @@ unsafe extern "C" fn attrib_location(p: u32, name: *const c_char) -> i32 {
     location(p, name, false)
 }
 extern "C" fn uniform1i(location: i32, unit: i32) {
-    current(|c| c.integer_uniform(location, unit))
-}
-unsafe extern "C" fn uniform1iv(location: i32, count: i32, unit: *const i32) {
-    if count < 0 {
-        return record_error(INVALID_VALUE);
-    }
-    if count == 0 || location == -1 {
-        return;
-    }
-    if count != 1 {
-        return record_error(INVALID_OPERATION);
-    }
-    if unit.is_null() {
-        return record_error(INVALID_VALUE);
-    }
-    // SAFETY: positive count and non-null caller-owned pointer to one GLint.
-    uniform1i(location, unsafe { unit.read_unaligned() })
+    current(|c| c.set_integers(location, 1, true, &[unit as u32]))
 }
 unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *const f32) {
     current(|ctx| {
-        if count < 0 || (transpose != 0 && ctx.client == Client::Es) {
+        if count < 0 {
             return Err(INVALID_VALUE);
         }
         if count == 0 || location == -1 {
@@ -1274,6 +1259,10 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
     if !compute.is_null() {
         return compute;
     }
+    let uniform = uniform_lookup(name);
+    if !uniform.is_null() {
+        return uniform;
+    }
     let arb = arb::lookup(name);
     if !arb.is_null() {
         return arb;
@@ -1314,7 +1303,7 @@ unsafe extern "C" fn get_proc(name: *const c_char) -> *const c_void {
         b"glUniform3fv"=>uniform_vector::<3>, b"glUniform4fv"=>uniform_vector::<4>,
         b"glGetString"=>get_string,
         b"glGetStringi"=>indexed_string,b"glGetIntegerv"=>get_integer,
-        b"glUniform1i"=>uniform1i,b"glUniform1iv"=>uniform1iv,
+        b"glUniform1i"=>uniform1i,
         b"glUniformMatrix4fv"=>matrix4,
         b"glPatchParameteri"=>patch_parameter,
         b"glGetError"=>get_error,b"glCreateShader"=>create_shader,b"glCreateProgram"=>create_program,

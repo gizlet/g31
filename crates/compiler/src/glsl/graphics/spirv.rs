@@ -317,7 +317,7 @@ impl<'a> Module<'a> {
             {
                 let mut value = Value::floats(n, 1);
                 for (i, node) in value.idx[..n].iter_mut().enumerate() {
-                    *node = self.push(Expr::Input(Type::F32, i as u8))?;
+                    *node = self.push(Expr::Input(Type::F32, i as u16))?;
                 }
                 self.input = Some(value);
                 Place::Input

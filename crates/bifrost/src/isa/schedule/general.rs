@@ -282,6 +282,10 @@ enum MsgKind {
         flat: bool,
     },
     PointCoord,
+    FragCoordInto {
+        dst: u8,
+        w: bool,
+    },
     Sample2D(u8),
     Sample2DInto {
         unit: u8,
@@ -352,6 +356,7 @@ impl MsgKind {
             | InterpolateClip(_)
             | InterpolateFlat(_)
             | InterpolateInto { .. }
+            | FragCoordInto { .. }
             | PointCoord => 1,
             Sample2D(_) | Sample2DInto { .. } | Sample2DF16 { .. } | Texc { .. } | SampleDepth => 3,
             ThreadLocal { store: false, .. } | LoadUniform { .. } => 5,
@@ -376,6 +381,7 @@ impl MsgKind {
             | LoadUniform { dst_base, .. }
             | LoadTile { dst_base, .. } => u64::from(dst_base),
             ThreadLocal { reg, .. } => u64::from(reg),
+            FragCoordInto { dst, .. } => u64::from(dst),
             VaryingAddress(_) | SampleDepth => 4,
             Sample2D(_)
             | StoreVarying(_)
@@ -452,6 +458,7 @@ impl MsgKind {
                 }
             }
             PointCoord => 0x0300,
+            FragCoordInto { dst, .. } => 1u64 << dst,
             VaryingAddress(_) => 0x0070,
             Sample2D(_) => 0x000f,
             Sample2DF16 { dst_pair, .. } => 3u64 << dst_pair,
@@ -745,6 +752,9 @@ fn lower_op(op: GraphicsOp) -> Option<Lowered> {
             flat,
         }),
         PointCoord => Lowered::Msg(MsgKind::PointCoord),
+        FragCoordInto { dst, w } if is_work_reg(dst) => {
+            Lowered::Msg(MsgKind::FragCoordInto { dst, w })
+        }
         Sample2D => Lowered::Msg(MsgKind::Sample2D(0)),
         Sample2DAt(i) if i < 8 => Lowered::Msg(MsgKind::Sample2D(i)),
         Sample2DInto {
@@ -2113,6 +2123,7 @@ fn pack_tuple_bits(
                 | MsgKind::InterpolateClip(_)
                 | MsgKind::InterpolateFlat(_)
                 | MsgKind::InterpolateInto { .. }
+                | MsgKind::FragCoordInto { .. }
                 | MsgKind::PointCoord => &srcs[..0],
             },
         };
@@ -2407,6 +2418,7 @@ fn pack_tuple_bits(
                 (if flat { 0x53b03 } else { 0x50304 }) | (u32::from(slot) << 3)
             }
             MsgKind::PointCoord => 0x528a4,
+            MsgKind::FragCoordInto { w, .. } => 0x528a4 | (if w { 2 } else { 3 }) << 3,
             MsgKind::Sample2D(idx) => {
                 let s0 = sel_of(srcs[0]);
                 let s1 = sel_of(srcs[1]);
@@ -3072,6 +3084,7 @@ fn build_msg_tuple(msg: MsgKind, prev_logical: [Option<u8>; 2]) -> Option<Schedu
         | MsgKind::InterpolateClip(_)
         | MsgKind::InterpolateFlat(_)
         | MsgKind::InterpolateInto { .. }
+        | MsgKind::FragCoordInto { .. }
         | MsgKind::PointCoord => ([ResolvedSrc::Reg(0); 3], FauUse::Special(0)),
         MsgKind::Sample2D(_) | MsgKind::SampleDepth => (
             [

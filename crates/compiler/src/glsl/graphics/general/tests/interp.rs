@@ -7,10 +7,16 @@ use std::collections::HashMap;
 /// What one invocation reads.
 #[derive(Default)]
 pub(in crate::glsl::graphics) struct Env {
-    /// Raw words of uniforms, varyings and attributes.
+    /// Raw words of uniforms, uniform blocks, varyings and attributes. Each
+    /// vector of a varying or an attribute takes four.
     pub named: HashMap<&'static str, Vec<u32>>,
     /// Integer position of the pixel.
     pub pixel: [u32; 2],
+    /// The other two components of `gl_FragCoord`.
+    pub depth: [f32; 2],
+    /// Whether the pixel belongs to the back of a triangle.
+    pub back: bool,
+    pub point: [f32; 2],
 }
 
 #[derive(Debug, PartialEq)]
@@ -55,23 +61,25 @@ impl Machine<'_, '_> {
             .unwrap_or_else(|| panic!("{name} has no word {word}"))
     }
 
-    fn input(&mut self, slot: u8) -> u32 {
+    fn input(&mut self, slot: u16) -> u32 {
         let shader = self.shader;
         for u in &shader.general_uniforms {
-            if let Some(first) = u.push_slot
-                && (first..first + u.width as u8).contains(&slot)
+            if let Some(first) = u.push_slot.map(u16::from)
+                && (first..first + u.width as u16).contains(&slot)
             {
-                return self.named(u.name, usize::from(slot - first));
+                return self.named(&u.name, usize::from(slot - first));
             }
         }
         match (shader.stage, slot) {
             (Stage::Vertex, ATTRIBUTE_BASE..=111) => {
                 let k = usize::from(slot - ATTRIBUTE_BASE);
-                self.named(shader.general_attrs[k / 4].0.name, k % 4)
+                let input = &shader.general_attrs[k / 4];
+                self.named(input.decl.name, 4 * usize::from(input.part) + k % 4)
             }
             (Stage::Fragment, GENERAL_VARYING_BASE..GENERAL_LOOKUP_BASE) => {
                 let k = usize::from(slot - GENERAL_VARYING_BASE);
-                self.named(shader.general_varyings_in[k / 4].0.name, k % 4)
+                let input = &shader.general_varyings_in[k / 4];
+                self.named(input.decl.name, 4 * usize::from(input.part) + k % 4)
             }
             (Stage::Fragment, GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END) => {
                 let k = usize::from(slot - GENERAL_LOOKUP_BASE);
@@ -79,6 +87,12 @@ impl Machine<'_, '_> {
             }
             (_, GENERAL_FRAG_COORD_X) => (self.env.pixel[0] as f32 + 0.5).to_bits(),
             (_, GENERAL_FRAG_COORD_Y) => (self.env.pixel[1] as f32 + 0.5).to_bits(),
+            (_, GENERAL_FRAG_COORD_Z) => self.env.depth[0].to_bits(),
+            (_, GENERAL_FRAG_COORD_W) => self.env.depth[1].to_bits(),
+            (_, GENERAL_FACING) => u32::from(self.env.back) << 9,
+            (_, GENERAL_POINT_COORD..GENERAL_INSTANCE_ID) => {
+                self.env.point[usize::from(slot - GENERAL_POINT_COORD)].to_bits()
+            }
             (_, GENERAL_LOOP_VAR_BASE..GENERAL_LOOP_OUT_BASE) => {
                 let mut running = self.carried.iter().rev();
                 let lane = running.find_map(|(id, values)| {
@@ -103,7 +117,7 @@ impl Machine<'_, '_> {
     fn lane(
         &self,
         id: usize,
-        slot: u8,
+        slot: u16,
         nodes: impl Fn(&GeneralLoop) -> &Vec<usize>,
     ) -> Option<usize> {
         nodes(&self.shader.general_loops[id])
@@ -195,6 +209,7 @@ impl Machine<'_, '_> {
             Expr::Floor(a) => f(self.node(a)).floor().to_bits(),
             Expr::RoundEven(a) => f(self.node(a)).round_ties_even().to_bits(),
             Expr::Reciprocal(a) => f(self.node(a)).recip().to_bits(),
+            Expr::ReciprocalSqrt(a) => f(self.node(a)).sqrt().recip().to_bits(),
             Expr::FloatToIntNearest(a) => f(self.node(a)).round_ties_even() as i32 as u32,
             Expr::SinTable(a) => table(self.node(a)).sin().to_bits(),
             Expr::CosTable(a) => table(self.node(a)).cos().to_bits(),
@@ -204,12 +219,29 @@ impl Machine<'_, '_> {
             Expr::UniformLoad {
                 base_word,
                 dynamic_index,
+                stride_words,
                 lane,
-                ..
+                array_len,
             } => {
-                let u = self.shader.general_uniforms[usize::from(base_word)];
+                if base_word >= GENERAL_UBO_TAG {
+                    let slice = usize::from(base_word - GENERAL_UBO_TAG);
+                    let slice = self.shader.general_ubo_slices[slice];
+                    let element = dynamic_index.map_or(0, |i| self.node(i));
+                    // The GPU reads the first element for all others.
+                    let element = if element < u32::from(array_len) {
+                        element as usize
+                    } else {
+                        0
+                    };
+                    let word = usize::from(slice.word)
+                        + element * usize::from(stride_words)
+                        + usize::from(lane);
+                    let name = self.shader.blocks.block_name(slice.block).unwrap();
+                    return self.named(&name, word);
+                }
+                let u = &self.shader.general_uniforms[usize::from(base_word)];
                 let element = dynamic_index.map_or(0, |i| self.node(i) as usize);
-                self.named(u.name, element * u.width + usize::from(lane))
+                self.named(&u.name, element * u.width + usize::from(lane))
             }
             Expr::FCompare(cmp, a, b) => {
                 let (a, b) = (self.node(a), self.node(b));
@@ -228,11 +260,34 @@ impl Machine<'_, '_> {
                 let taken = f(self.node(cond)) > 0.0;
                 self.node(if taken { yes } else { no })
             }
+            Expr::FExp { fixed, .. } => {
+                let fixed = self.node(fixed) as i32;
+                (f64::from(fixed) / f64::from(1 << 24)).exp2() as f32
+            }
+            .to_bits(),
+            // Together these make log2(m) + e for a number m * 2^e, with m
+            // from 0.75 to 1.5.
+            Expr::FrexpeLog(a) => split(f(self.node(a))).1 as u32,
+            Expr::FAddLScale(a, x) => (f(self.node(a)) + split(f(self.node(x))).0).to_bits(),
+            Expr::FLogD(a) => {
+                let m = split(f(self.node(a))).0;
+                if m == 1.0 {
+                    std::f32::consts::LOG2_E
+                } else {
+                    m.log2() / (m - 1.0)
+                }
+            }
+            .to_bits(),
             node => panic!("{node:?} is not modelled"),
         };
         self.known[id] = Some(word);
         word
     }
+}
+
+fn split(number: f32) -> (f32, i32) {
+    let e = (number / 0.75).log2().floor() as i32;
+    (number / (e as f32).exp2(), e)
 }
 
 /// The table holds a full turn in 64 steps.
@@ -263,7 +318,7 @@ pub(super) fn run(shader: &Shader<'_>, env: &Env) -> Outcome {
     let mut roots = Vec::new();
     if shader.stage == Stage::Vertex {
         roots.extend_from_slice(&shader.main.idx[..shader.main.len]);
-        for (_, _, value) in &shader.general_varyings_out {
+        for value in shader.general_varyings_out.iter().map(|v| &v.value) {
             roots.extend(value.iter().flat_map(|v| v.idx[..v.len].to_vec()));
         }
         roots.extend(shader.point_size);

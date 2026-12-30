@@ -13,8 +13,8 @@ pub mod geometry;
 pub mod graphics;
 pub mod tessellation;
 
-const MAX_SOURCE: usize = 128 * 1024;
-const MAX_TOKENS: usize = 16 * 1024;
+const MAX_SOURCE: usize = 1024 * 1024;
+const MAX_TOKENS: usize = 128 * 1024;
 const MAX_DEPTH: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,7 +84,7 @@ fn compute_identifier<'a>(p: &mut Parser<'a>) -> Result<&'a str> {
     let line = p.current().line;
     let s = language.identifier(p)?;
     // Language::identifier already checked shared and ESSL keywords.
-    if matches!(s, "imageStore" | "imageLoad" | "barrier" | "row_major") {
+    if matches!(s, "imageStore" | "imageLoad" | "barrier" | "row_major") || s.contains("__") {
         return Err(error(line, "reserved compute shader name"));
     }
     Ok(s)
@@ -239,12 +239,16 @@ fn lex_bounded(source: &str, max_source: usize, max_tokens: usize) -> Result<Vec
                 | [b'=' | b'!', b'=', ..]
                 | [b'&', b'&', ..]
                 | [b'|', b'|', ..]
+                | [b'^', b'^', ..]
         ) {
             end = 2;
-        } else if !b"#(){}[]=,;+*-/.&|^<>?:!%~".contains(&c) {
-            return Err(error(line, "unsupported token"));
+        } else if !c.is_ascii() {
+            // Any character may stand in a line that the preprocessor drops.
+            while b.get(end).is_some_and(|v| v & 0xc0 == 0x80) {
+                end += 1;
+            }
         }
-        if end > 128 {
+        if end > 1024 {
             return Err(error(line, "token size limit"));
         }
         let text = std::str::from_utf8(&b[..end]).map_err(|_| error(line, "invalid token"))?;
@@ -308,11 +312,19 @@ impl<'a> Parser<'a> {
         }
     }
     fn name(&mut self) -> Result<&'a str> {
+        let t = self.current();
+        if t.text.contains("__") {
+            return Err(error(t.line, "invalid identifier"));
+        }
+        self.reserved_name()
+    }
+    /// As above, but with names that contain `__`. They are reserved, which
+    /// does not make a graphics shader wrong.
+    fn reserved_name(&mut self) -> Result<&'a str> {
         let t = self.take()?;
         let c = t.text.as_bytes()[0];
         if !(c.is_ascii_alphabetic() || c == b'_')
             || t.text.starts_with("gl_")
-            || t.text.contains("__")
             || matches!(
                 t.text,
                 "in" | "out"

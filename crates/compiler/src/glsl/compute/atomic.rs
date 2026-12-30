@@ -55,7 +55,7 @@ impl<const N: usize> Terms<N> {
             }
             indices[i] = terms.len() as u8;
             terms.push(match e {
-                Expr::Input(Type::U32 | Type::I32, at) => Term::Uniform(at),
+                Expr::Input(Type::U32 | Type::I32, at) => Term::Uniform(at as u8),
                 Expr::Literal(Type::U32 | Type::I32, v) => Term::Word(v),
                 Expr::SAdd(a, b) | Expr::IAdd(a, b) => Term::Add(indices[a], indices[b]),
                 Expr::SSub(a, b) | Expr::ISub(a, b) => Term::Sub(indices[a], indices[b]),

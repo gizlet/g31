@@ -65,7 +65,7 @@ pub enum Type {
 pub enum Expr {
     /// Hardware global invocation index, only in an indexed kernel.
     GlobalInvocationX,
-    Input(Type, u8),
+    Input(Type, u16),
     Literal(Type, u32),
     IAdd(usize, usize),
     ISub(usize, usize),
@@ -606,7 +606,7 @@ fn emit(
             continue;
         }
         if let Expr::Input(_, slot) = expr {
-            inputs = inputs.max(slot + 1);
+            inputs = inputs.max(slot as u8 + 1);
         }
         for source in expr.sources() {
             live[source] += 1;
@@ -633,7 +633,7 @@ fn emit(
         let r = |index: usize| registers[index];
         let op = match expr {
             Expr::GlobalInvocationX => Alu::GlobalInvocationX,
-            Expr::Input(_, slot) => Alu::Uniform(slot),
+            Expr::Input(_, slot) => Alu::Uniform(slot as u8),
             Expr::Literal(_, bits) => {
                 let slot = next_uniform;
                 *constants

@@ -109,9 +109,7 @@ struct Snapshot<'a> {
     names: Vec<(&'a str, Value)>,
     locals: Vec<bool>,
     arrays: Vec<LocalArray<'a>>,
-    outputs: Outputs<'a>,
-    out_values: Vec<(&'a str, Value)>,
-    out: Option<MainOutputs<'a>>,
+    discards: usize,
     ret: Option<Value>,
     iterations: u32,
     cf: CtrlFlow,
@@ -130,13 +128,6 @@ enum Place {
     Local(usize, usize),
     /// A lane of an array element.
     Element(usize, usize, usize),
-    /// A lane of a fragment color.
-    Color(usize, usize),
-    /// A lane of a varying that the vertex shader writes.
-    Varying(usize, usize),
-    Position(usize),
-    PointSize,
-    Depth,
 }
 
 /// Result of building a real loop.
@@ -169,7 +160,7 @@ impl Shader<'_> {
         let lane = slot - GENERAL_LOOP_OUT_BASE;
         self.general_loops
             .iter()
-            .rposition(|l| l.first_lane <= lane)
+            .rposition(|l| u16::from(l.first_lane) <= lane)
     }
 
     /// The lookup that a node is a result of.
@@ -257,12 +248,7 @@ fn same_option(a: Option<&Value>, b: Option<&Value>) -> bool {
 }
 
 impl<'a> Snapshot<'a> {
-    fn take(
-        r: &Reader<'a>,
-        out: Option<&MainOutputs<'a>>,
-        ret: Option<Value>,
-        iterations: u32,
-    ) -> Self {
+    fn take(r: &Reader<'a>, ret: Option<Value>, iterations: u32) -> Self {
         Self {
             at: r.p.at,
             nodes: r.p.nodes.len(),
@@ -270,9 +256,7 @@ impl<'a> Snapshot<'a> {
             names: r.names.clone(),
             locals: r.general_locals.clone(),
             arrays: r.local_arrays.clone(),
-            outputs: r.outputs.clone(),
-            out_values: r.general_out_values.clone(),
-            out: out.cloned(),
+            discards: r.discards.len(),
             ret,
             iterations,
             cf: r.cf,
@@ -285,13 +269,7 @@ impl<'a> Snapshot<'a> {
         }
     }
 
-    fn restore(
-        &self,
-        r: &mut Reader<'a>,
-        out: Option<&mut MainOutputs<'a>>,
-        ret: &mut Option<Value>,
-        iterations: &mut u32,
-    ) {
+    fn restore(&self, r: &mut Reader<'a>, ret: &mut Option<Value>, iterations: &mut u32) {
         r.p.at = self.at;
         r.p.nodes.truncate(self.nodes);
         r.p.lines.truncate(self.nodes);
@@ -299,11 +277,7 @@ impl<'a> Snapshot<'a> {
         r.names.clone_from(&self.names);
         r.general_locals.clone_from(&self.locals);
         r.local_arrays.clone_from(&self.arrays);
-        r.outputs.clone_from(&self.outputs);
-        r.general_out_values.clone_from(&self.out_values);
-        if let (Some(out), Some(saved)) = (out, &self.out) {
-            out.clone_from(saved);
-        }
+        r.discards.truncate(self.discards);
         *ret = self.ret;
         *iterations = self.iterations;
         r.cf = self.cf;
@@ -315,8 +289,8 @@ impl<'a> Snapshot<'a> {
         r.block_nodes.truncate(self.block_nodes);
     }
 
-    /// Whether every variable and output has the value it had.
-    fn matches(&self, r: &Reader<'a>, out: Option<&MainOutputs<'a>>) -> bool {
+    /// Whether every variable has the value it had.
+    fn matches(&self, r: &Reader<'a>) -> bool {
         r.names.len() == self.names.len()
             && r.names
                 .iter()
@@ -327,30 +301,12 @@ impl<'a> Snapshot<'a> {
                 a.elems.len() == b.elems.len()
                     && a.elems.iter().zip(&b.elems).all(|(a, b)| same(a, b))
             })
-            && r.outputs.entries.len() == self.outputs.entries.len()
-            && r.outputs
-                .entries
-                .iter()
-                .zip(&self.outputs.entries)
-                .all(|(a, b)| same_option(a.value.as_ref(), b.value.as_ref()))
-            && match (out, &self.out) {
-                (Some(a), Some(b)) => {
-                    same_option(a.main.as_ref(), b.main.as_ref())
-                        && same_option(a.point_size.as_ref(), b.point_size.as_ref())
-                        && same_option(a.frag_depth.as_ref(), b.frag_depth.as_ref())
-                        && a.varyings_out
-                            .iter()
-                            .zip(&b.varyings_out)
-                            .all(|(a, b)| same_option(a.2.as_ref(), b.2.as_ref()))
-                }
-                _ => true,
-            }
     }
 }
 
 /// Names that look written somewhere in `tokens`. `by_call` also counts
 /// arguments, for bodies that call functions with `out` parameters.
-fn written_names<'a>(tokens: &[Token<'a>], by_call: bool) -> HashSet<&'a str> {
+pub(super) fn written_names<'a>(tokens: &[Token<'a>], by_call: bool) -> HashSet<&'a str> {
     let text = |i: usize| tokens.get(i).map_or("", |t| t.text);
     let mut names = HashSet::new();
     for (i, token) in tokens.iter().enumerate() {
@@ -421,9 +377,22 @@ impl<'a> Reader<'a> {
     fn loop_test(&mut self, at: usize, end: &'static str, depth: usize) -> Result<usize> {
         self.p.at = at;
         let line = self.p.current().line;
-        let cond = self.general_expr(0, depth + 1)?;
+        // `while (bool more = f())` declares a variable of the body.
+        let declared = self.resolve_type(self.p.current().text).is_some()
+            && self.p.tokens.get(at + 2).is_some_and(|t| t.text == "=");
+        let cond = if declared {
+            let ty = self.type_name()?.unwrap();
+            let name = self.language.identifier(&mut self.p)?;
+            self.p.expect("=")?;
+            let value = self.general_expr(0, depth + 1)?;
+            let value = self.coerce_value(value, ty, line)?;
+            self.define_variable(name, value, true, line)?;
+            value
+        } else {
+            self.general_exprs(depth)?
+        };
         self.p.expect(end)?;
-        if cond.len != 1 || cond.columns != 1 || cond.class != Class::Float {
+        if cond.len != 1 || cond.class != Class::Bool {
             return Err(error(line, "loop condition must be a scalar boolean"));
         }
         Ok(cond.idx[0])
@@ -495,15 +464,14 @@ impl<'a> Reader<'a> {
     pub(super) fn general_for(
         &mut self,
         iterations: &mut u32,
-        out: Option<&mut MainOutputs<'a>>,
         ret: &mut Option<Value>,
         depth: usize,
         line: usize,
     ) -> Result<()> {
-        self.for_active(out, ret, line, |r, out, ret| {
+        self.for_active(ret, line, |r, ret| {
             let scope = r.scope();
             let (source, own) = r.for_source(depth, line)?;
-            let real = r.run_loop(&source, iterations, out, ret, depth)?;
+            let real = r.run_loop(&source, iterations, ret, depth)?;
             r.close_scope(scope);
             Ok(real && own)
         })
@@ -556,7 +524,6 @@ impl<'a> Reader<'a> {
     pub(super) fn general_while(
         &mut self,
         iterations: &mut u32,
-        out: Option<&mut MainOutputs<'a>>,
         ret: &mut Option<Value>,
         depth: usize,
         line: usize,
@@ -569,15 +536,18 @@ impl<'a> Reader<'a> {
             test: Some((test, ")")),
             ..self.loop_body_source(self.p.at, line)?
         };
-        self.for_active(out, ret, line, |r, out, ret| {
-            r.run_loop(&source, iterations, out, ret, depth)
+        self.for_active(ret, line, |r, ret| {
+            let scope = r.scope();
+            let done = r.run_loop(&source, iterations, ret, depth)?;
+            // The condition can declare a variable.
+            r.close_scope(scope);
+            Ok(done)
         })
     }
 
     pub(super) fn general_do(
         &mut self,
         iterations: &mut u32,
-        out: Option<&mut MainOutputs<'a>>,
         ret: &mut Option<Value>,
         depth: usize,
         line: usize,
@@ -590,8 +560,12 @@ impl<'a> Reader<'a> {
         self.skip_past(")")?;
         self.p.expect(";")?;
         source.after = self.p.at;
-        self.for_active(out, ret, line, |r, out, ret| {
-            r.run_loop(&source, iterations, out, ret, depth)
+        self.for_active(ret, line, |r, ret| {
+            let scope = r.scope();
+            let done = r.run_loop(&source, iterations, ret, depth)?;
+            // The condition can declare a variable.
+            r.close_scope(scope);
+            Ok(done)
         })
     }
 
@@ -705,7 +679,6 @@ impl<'a> Reader<'a> {
         &mut self,
         source: &Source<'a>,
         iterations: &mut u32,
-        mut out: Option<&mut MainOutputs<'a>>,
         ret: &mut Option<Value>,
         depth: usize,
     ) -> Result<bool> {
@@ -726,15 +699,14 @@ impl<'a> Reader<'a> {
                 Some(_) => {}
             }
         }
-        let saved = Snapshot::take(self, out.as_deref(), *ret, *iterations);
+        let saved = Snapshot::take(self, *ret, *iterations);
         let mut failure = error(source.line, TOO_MANY_COPIES);
         for plan in plans {
             let mut kept = false;
             let fits = match plan {
                 Plan::Unroll | Plan::Copies => {
                     let constant = plan == Plan::Unroll;
-                    match self.copies(source, constant, iterations, out.as_deref_mut(), ret, depth)
-                    {
+                    match self.copies(source, constant, iterations, ret, depth) {
                         Ok(()) => !constant || self.run_time_nodes(saved.nodes) <= MAX_COPIED_NODES,
                         Err(e) if LIMITS.contains(&e.reason) => {
                             failure = e;
@@ -747,27 +719,17 @@ impl<'a> Reader<'a> {
                     let mut built = Built::WrongRange;
                     for ranges in [true, false] {
                         if built == Built::WrongRange {
-                            saved.restore(self, out.as_deref_mut(), ret, iterations);
-                            built = self.real_loop(
-                                source,
-                                any,
-                                ranges,
-                                iterations,
-                                out.as_deref_mut(),
-                                ret,
-                                depth,
-                            );
+                            saved.restore(self, ret, iterations);
+                            built = self.real_loop(source, any, ranges, iterations, ret, depth);
                         }
                     }
                     if built == Built::Once {
-                        saved.restore(self, out.as_deref_mut(), ret, iterations);
+                        saved.restore(self, ret, iterations);
                         let source = Source {
                             once: true,
                             ..*source
                         };
-                        let out = out.as_deref_mut();
-                        self.copies(&source, false, iterations, out, ret, depth)
-                            .is_ok()
+                        self.copies(&source, false, iterations, ret, depth).is_ok()
                     } else {
                         kept = built == Built::Yes;
                         kept
@@ -787,7 +749,7 @@ impl<'a> Reader<'a> {
                 self.p.at = source.after;
                 return Ok(kept);
             }
-            saved.restore(self, out.as_deref_mut(), ret, iterations);
+            saved.restore(self, ret, iterations);
         }
         Err(failure)
     }
@@ -805,7 +767,7 @@ impl<'a> Reader<'a> {
             return None;
         }
         let counters = self.header_scalars(source);
-        let saved = Snapshot::take(self, None, None, 0);
+        let saved = Snapshot::take(self, None, 0);
         let mut trips = 0;
         let known = loop {
             let Ok(cond) = self.loop_test(test, end, depth) else {
@@ -824,7 +786,7 @@ impl<'a> Reader<'a> {
                 break None;
             }
         };
-        saved.restore(self, None, &mut None, &mut 0);
+        saved.restore(self, &mut None, &mut 0);
         known
     }
 
@@ -832,18 +794,12 @@ impl<'a> Reader<'a> {
     fn written_in(&self, tokens: std::ops::Range<usize>) -> HashSet<&'a str> {
         let tokens = &self.p.tokens[tokens];
         let called = |h: &&HelperFunc<'_>| tokens.iter().any(|t| t.text == h.name);
-        let mut calls = self.helpers.iter().filter(called).peekable();
-        let calls_any = calls.peek().is_some();
-        let by_call = calls.any(|h| h.params.iter().any(|p| p.qual != ParamQual::In));
+        let calls: Vec<_> = self.helpers.iter().filter(called).collect();
+        let mut params = calls.iter().flat_map(|h| &h.params);
+        let by_call =
+            params.any(|p| p.qual != ParamQual::In) || tokens.iter().any(|t| t.text == "modf");
         let mut written = written_names(tokens, by_call);
-        if calls_any {
-            // A function can change global variables.
-            let names = self.names[..self.globals.0].iter().enumerate();
-            let names = names.filter(|&(i, _)| self.general_locals[i]);
-            written.extend(names.map(|(_, (name, _))| *name));
-            let arrays = self.local_arrays[..self.globals.1].iter();
-            written.extend(arrays.filter(|a| !a.constant).map(|a| a.name));
-        }
+        written.extend(calls.iter().flat_map(|h| &h.changes));
         written
     }
 
@@ -879,7 +835,7 @@ impl<'a> Reader<'a> {
             if matches!(self.p.nodes[node], Expr::Literal(..)) {
                 continue;
             }
-            let literal = if value.class == Class::Float {
+            let literal = if value.class.node() == Type::F32 {
                 self.const_f32(node)
                     .map(|v| Expr::Literal(Type::F32, v.to_bits()))
             } else {
@@ -915,17 +871,16 @@ impl<'a> Reader<'a> {
     fn iteration(
         &mut self,
         source: &Source<'a>,
-        scope: (usize, usize),
+        scope: Scope,
         iterations: &mut u32,
-        out: Option<&mut MainOutputs<'a>>,
         ret: &mut Option<Value>,
         depth: usize,
     ) -> Result<bool> {
         self.p.at = source.body;
         if source.braced {
-            self.general_block(iterations, out, ret, depth + 1)?;
+            self.general_block(iterations, ret, depth + 1)?;
         } else {
-            self.general_stmt(iterations, out, ret, depth + 1)?;
+            self.general_stmt(iterations, ret, depth + 1)?;
         }
         self.close_scope(scope);
         // `continue` skips the rest of the body only.
@@ -972,7 +927,6 @@ impl<'a> Reader<'a> {
         source: &Source<'a>,
         constant: bool,
         iterations: &mut u32,
-        mut out: Option<&mut MainOutputs<'a>>,
         ret: &mut Option<Value>,
         depth: usize,
     ) -> Result<()> {
@@ -1009,9 +963,7 @@ impl<'a> Reader<'a> {
             }
             count += 1;
             *iterations = iterations.checked_sub(1).ok_or(too_many)?;
-            if self.iteration(source, scope, iterations, out.as_deref_mut(), ret, depth)?
-                || source.once
-            {
+            if self.iteration(source, scope, iterations, ret, depth)? || source.once {
                 break;
             }
             self.fold_scalars(&counters, line)?;
@@ -1023,30 +975,15 @@ impl<'a> Reader<'a> {
         self.recompute_active(None, line)
     }
 
-    fn slot<'s>(
-        &'s mut self,
-        out: Option<&'s mut MainOutputs<'a>>,
-        place: Place,
-    ) -> Option<&'s mut usize> {
-        Some(match place {
+    fn slot(&mut self, place: Place) -> &mut usize {
+        match place {
             Place::Local(i, lane) => &mut self.names[i].1.idx[lane],
             Place::Element(i, k, lane) => &mut self.local_arrays[i].elems[k].idx[lane],
-            Place::Color(i, lane) => &mut self.outputs.entries[i].value.as_mut()?.idx[lane],
-            Place::Varying(i, lane) => &mut out?.varyings_out[i].2.as_mut()?.idx[lane],
-            Place::Position(lane) => &mut out?.main.as_mut()?.idx[lane],
-            Place::PointSize => &mut out?.point_size.as_mut()?.idx[0],
-            Place::Depth => &mut out?.frag_depth.as_mut()?.idx[0],
-        })
+        }
     }
 
-    /// Everything that `tokens` may write. An output without a value starts
-    /// with zeros, because the loop may not run at all.
-    fn written_places(
-        &mut self,
-        tokens: std::ops::Range<usize>,
-        out: Option<&mut MainOutputs<'a>>,
-        line: usize,
-    ) -> Result<Vec<Place>> {
+    /// Everything that `tokens` may write.
+    fn written_places(&self, tokens: std::ops::Range<usize>) -> Vec<Place> {
         let written = self.written_in(tokens);
         let mut places = Vec::new();
         for (i, &(name, value)) in self.names.iter().enumerate() {
@@ -1068,67 +1005,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        let Some(out) = out else {
-            return Ok(places);
-        };
-        if self.stage == Stage::Fragment {
-            if !self.language.modern()
-                && written.contains("gl_FragColor")
-                && !self
-                    .outputs
-                    .entries
-                    .iter()
-                    .any(|e| e.name.is_none() && e.index == 0)
-            {
-                let zero = self.zero_value(Ty::plain(Class::Float, 4, 1), line)?;
-                self.outputs.assign_builtin(Builtin::Color, 0, zero, line)?;
-            }
-            for i in 0..self.outputs.entries.len() {
-                let e = &self.outputs.entries[i];
-                let name = e.name.unwrap_or(if e.index == 0 {
-                    "gl_FragColor"
-                } else {
-                    "gl_SecondaryFragColorEXT"
-                });
-                if written.contains(name) {
-                    if self.outputs.entries[i].value.is_none() {
-                        let zero = self.zero_value(Ty::plain(Class::Float, 4, 1), line)?;
-                        self.outputs.entries[i].value = Some(zero);
-                    }
-                    places.extend((0..4).map(|lane| Place::Color(i, lane)));
-                }
-            }
-            if written.contains("gl_FragDepth") || written.contains("gl_FragDepthEXT") {
-                if out.frag_depth.is_none() {
-                    out.frag_depth = Some(self.zero_value(Ty::plain(Class::Float, 1, 1), line)?);
-                }
-                places.push(Place::Depth);
-            }
-            return Ok(places);
-        }
-        if written.contains("gl_Position") {
-            if out.main.is_none() {
-                out.main = Some(self.zero_value(Ty::plain(Class::Float, 4, 1), line)?);
-            }
-            places.extend((0..4).map(Place::Position));
-        }
-        if written.contains("gl_PointSize") {
-            if out.point_size.is_none() {
-                out.point_size = Some(self.zero_value(Ty::plain(Class::Float, 1, 1), line)?);
-            }
-            places.push(Place::PointSize);
-        }
-        for i in 0..out.varyings_out.len() {
-            let (decl, class, value) = out.varyings_out[i];
-            if written.contains(decl.name) {
-                if value.is_none() {
-                    out.varyings_out[i].2 =
-                        Some(self.zero_value(Ty::plain(class, decl.width, 1), line)?);
-                }
-                places.extend((0..decl.width).map(|lane| Place::Varying(i, lane)));
-            }
-        }
-        Ok(places)
+        places
     }
 
     /// A lane that is zero until the threads that set `next` leave the loop.
@@ -1161,7 +1038,6 @@ impl<'a> Reader<'a> {
         any: bool,
         ranges: bool,
         iterations: &mut u32,
-        out: Option<&mut MainOutputs<'a>>,
         ret: &mut Option<Value>,
         depth: usize,
     ) -> Built {
@@ -1170,7 +1046,7 @@ impl<'a> Reader<'a> {
             return Built::No;
         }
         self.real_loops += 1;
-        let built = self.build_loop(source, any, ranges, iterations, out, ret, depth);
+        let built = self.build_loop(source, any, ranges, iterations, ret, depth);
         self.real_loops -= 1;
         built.unwrap_or(Built::No)
     }
@@ -1182,14 +1058,13 @@ impl<'a> Reader<'a> {
         any: bool,
         ranges: bool,
         iterations: &mut u32,
-        mut out: Option<&mut MainOutputs<'a>>,
         ret: &mut Option<Value>,
         depth: usize,
     ) -> Result<Built> {
         let line = source.line;
         let outer = self.cf;
         let scope = self.scope();
-        let places = self.written_places(source.start..source.after, out.as_deref_mut(), line)?;
+        let places = self.written_places(source.start..source.after);
         // Threads that do not reach the loop must not wait for its end.
         let guard = self.full_discard_active(None, line)?;
         if guard.is_some_and(|g| self.const_bool(g) == Some(false)) {
@@ -1202,8 +1077,7 @@ impl<'a> Reader<'a> {
                 .push(Expr::Literal(Type::U32, c.start as u32), line)?,
             None => zero,
         };
-        self.publish_outputs(out.as_deref());
-        let before = Snapshot::take(self, out.as_deref(), *ret, *iterations);
+        let before = Snapshot::take(self, *ret, *iterations);
 
         // From here on, nodes belong to the loop.
         let body_start = self.p.nodes.len();
@@ -1224,9 +1098,7 @@ impl<'a> Reader<'a> {
             self.define(c.index, v)?;
         }
         for place in places {
-            let Some(&mut init) = self.slot(out.as_deref_mut(), place) else {
-                return Ok(Built::No);
-            };
+            let init = *self.slot(place);
             let ty = self.p.nodes[init].ty();
             let phi = self
                 .p
@@ -1238,9 +1110,8 @@ impl<'a> Reader<'a> {
                 phi,
                 next: phi,
             });
-            *self.slot(out.as_deref_mut(), place).unwrap() = phi;
+            *self.slot(place) = phi;
         }
-        self.publish_outputs(out.as_deref());
 
         self.cf = CtrlFlow {
             in_loop: true,
@@ -1260,8 +1131,7 @@ impl<'a> Reader<'a> {
                 let mut changed = false;
                 for lane in &lanes {
                     if let Some(place) = lane.place {
-                        let now = self.slot(out.as_deref_mut(), place).copied();
-                        changed |= now != Some(lane.phi);
+                        changed |= *self.slot(place) != lane.phi;
                     }
                 }
                 if changed {
@@ -1309,7 +1179,7 @@ impl<'a> Reader<'a> {
             }
         }
 
-        let ended = self.iteration(source, scope, iterations, out.as_deref_mut(), ret, depth)?;
+        let ended = self.iteration(source, scope, iterations, ret, depth)?;
         self.loop_tmp_bounds.clone_from(&before.bounds);
         if ended {
             return Ok(Built::Once);
@@ -1319,8 +1189,7 @@ impl<'a> Reader<'a> {
         }
         for lane in &mut lanes {
             if let Some(place) = lane.place {
-                let slot = self.slot(out.as_deref_mut(), place).unwrap();
-                lane.next = std::mem::replace(slot, lane.init);
+                lane.next = std::mem::replace(self.slot(place), lane.init);
             }
         }
         if let Some(c) = source.counter {
@@ -1366,13 +1235,10 @@ impl<'a> Reader<'a> {
             }
         }
         let mut killed = None;
-        if let Some(out) = out.as_deref_mut()
-            && let Some(saved) = &before.out
-            && out.discards.len() > saved.discards.len()
-        {
+        if self.discards.len() > before.discards {
             let i = self.exit_flag(&mut lanes, zero, zero, line)?;
             let mut any = zero;
-            for d in out.discards.split_off(saved.discards.len()) {
+            for d in self.discards.split_off(before.discards) {
                 let hit = match d.cmp {
                     DiscardComparison::Less => self
                         .p
@@ -1398,7 +1264,7 @@ impl<'a> Reader<'a> {
         }
         // With every known place back at its start, a difference is something
         // that has no placeholder.
-        if !before.matches(self, out.as_deref()) {
+        if !before.matches(self) {
             return Ok(Built::No);
         }
         // Such a loop never ends.
@@ -1426,8 +1292,10 @@ impl<'a> Reader<'a> {
         }
         let first_lane = first_lane as u8;
         for (j, &i) in kept.iter().enumerate() {
-            self.p.nodes[lanes[i].phi] =
-                Expr::Input(lanes[i].ty, GENERAL_LOOP_VAR_BASE + first_lane + j as u8);
+            self.p.nodes[lanes[i].phi] = Expr::Input(
+                lanes[i].ty,
+                GENERAL_LOOP_VAR_BASE + u16::from(first_lane) + j as u16,
+            );
         }
         for node in &mut self.p.nodes[body_start..] {
             *node = node.remap(&resolved);
@@ -1452,12 +1320,12 @@ impl<'a> Reader<'a> {
         let mut outs = Vec::with_capacity(kept.len());
         let mut out_of = vec![None; lanes.len()];
         for (j, &i) in kept.iter().enumerate() {
-            let slot = GENERAL_LOOP_OUT_BASE + first_lane + j as u8;
+            let slot = GENERAL_LOOP_OUT_BASE + u16::from(first_lane) + j as u16;
             let node = self.p.push(Expr::Input(lanes[i].ty, slot), line)?;
             outs.push(node);
             out_of[i] = Some(node);
             if let Some(place) = lanes[i].place {
-                *self.slot(out.as_deref_mut(), place).unwrap() = node;
+                *self.slot(place) = node;
             }
         }
         self.general_loops.push(GeneralLoop {
@@ -1474,7 +1342,6 @@ impl<'a> Reader<'a> {
 
         self.path_conds.clone_from(&before.path_conds);
         self.cf = outer;
-        self.publish_outputs(out.as_deref());
         if let Some((mut value, first)) = result {
             for (i, lane) in value.idx[..value.len].iter_mut().enumerate() {
                 *lane = out_of[first + i].unwrap_or(lanes[first + i].init);
@@ -1485,8 +1352,8 @@ impl<'a> Reader<'a> {
             self.cf.returned = self.or_pred(outer.returned, left, line)?;
             self.recompute_active(outer.active, line)?;
         }
-        if let (Some(right), Some(out)) = (killed.and_then(|i| out_of[i]), out) {
-            out.discards.push(Predicate {
+        if let Some(right) = killed.and_then(|i| out_of[i]) {
+            self.discards.push(Predicate {
                 cmp: DiscardComparison::Less,
                 left: zero,
                 right,

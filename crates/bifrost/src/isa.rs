@@ -561,6 +561,12 @@ pub enum GraphicsOp {
     Interpolate,
     /// LD_VAR_SPECIAL.point produces the two point coordinates in r8..9.
     PointCoord,
+    /// LD_VAR_SPECIAL.frag_z or .frag_w: depth or 1/w of the pixel center.
+    /// Only encoded by `general::encode`.
+    FragCoordInto {
+        dst: u8,
+        w: bool,
+    },
     /// An indexed smooth vec4, including color or user clip distances.
     InterpolateClip(u8),
     /// Load a four-lane f32 varying from the primitive's provoking vertex.
@@ -821,6 +827,7 @@ impl GraphicsOp {
             | Self::InterpolateClip(_)
             | Self::InterpolateFlat(_)
             | Self::InterpolateInto { .. }
+            | Self::FragCoordInto { .. }
             | Self::PointCoord => 1,
             Self::Sample2D
             | Self::Sample2DAt(_)
@@ -915,6 +922,7 @@ impl GraphicsOp {
             | AttributeInto { .. }
             | AttributeIntoTyped { .. }
             | InterpolateInto { .. }
+            | FragCoordInto { .. }
             | Sample2DInto { .. }
             | Texc { .. }
             | LoadUniform { .. }

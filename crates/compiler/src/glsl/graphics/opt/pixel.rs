@@ -61,7 +61,7 @@ fn source(nodes: &[Expr], a: usize) -> Option<(u8, u64)> {
         ) && let Expr::Input(Type::F32, slot @ 4..=59) = nodes[offset]
         {
             return Some((
-                slot,
+                slot as u8,
                 u64::from((mul as i32).unsigned_abs()) * 2 * u64::from(LIMIT),
             ));
         }

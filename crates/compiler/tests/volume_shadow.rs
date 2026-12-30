@@ -38,10 +38,11 @@ fn mixed_sampler_program_keeps_dynamic_z_and_reference_live() {
     for bad in [
         fs.replace("vec3(uv, z*0.5)", "uv"),
         fs.replace("vec3(uv, a.r)", "uv"),
-        fs.replace("vec3(uv, a.r)", "vec3(uv,a.r), 0.5"),
     ] {
         assert!(compile_general_shader(Stage::Fragment, &bad).is_err());
     }
+    let biased = fs.replace("vec3(uv, a.r)", "vec3(uv,a.r), 0.5");
+    compile_general_shader(Stage::Fragment, &biased).unwrap();
 }
 
 // Small SPIR-V 1.0 modules with separate image and sampler bindings.

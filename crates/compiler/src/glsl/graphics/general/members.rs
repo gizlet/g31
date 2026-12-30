@@ -86,9 +86,10 @@ impl<'a> Reader<'a> {
                     let offsets = (0..columns)
                         .flat_map(|c| (0..rows).map(move |r| c * to_column + r * to_row));
                     let class = match shape.scalar {
-                        blocks::Scalar::Float | blocks::Scalar::Bool => Class::Float,
+                        blocks::Scalar::Float => Class::Float,
                         blocks::Scalar::Int => Class::Sint,
                         blocks::Scalar::Uint => Class::Uint,
+                        blocks::Scalar::Bool => Class::Bool,
                     };
                     let ty = Ty::plain(class, (columns * rows) as usize, columns as usize);
                     let mut value = Value::of(ty);
@@ -256,9 +257,10 @@ impl<'a> Reader<'a> {
             }
             Part::Value(shape, _) => {
                 let class = match shape.scalar {
-                    blocks::Scalar::Float | blocks::Scalar::Bool => Class::Float,
+                    blocks::Scalar::Float => Class::Float,
                     blocks::Scalar::Int => Class::Sint,
                     blocks::Scalar::Uint => Class::Uint,
+                    blocks::Scalar::Bool => Class::Bool,
                 };
                 let [columns, rows] = [shape.columns, shape.rows].map(usize::from);
                 Ty::plain(class, columns * rows, columns)

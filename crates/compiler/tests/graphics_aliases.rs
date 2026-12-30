@@ -139,7 +139,6 @@ fn malformed_and_conflicting_directives_never_reach_codegen() {
         (2, "#define defined x"),
         (2, "#undef"),
         (2, "#undef GL_ES"),
-        (2, "#undef __FOO__"),
         (2, "#undef defined"),
         (2, "#undef A B"),
         (2, "#define F(a, a) a"),
@@ -163,6 +162,7 @@ fn malformed_and_conflicting_directives_never_reach_codegen() {
     // nested, self-referential (blue-paint), #undef, #if/#elif, gl_* macro, spliced comment.
     for body in [
         "#",
+        "#define my__name 1.0\n#undef __FOO__",
         "#define X",
         "#define SCALE 1.0",
         "#define LOOK(a) a",

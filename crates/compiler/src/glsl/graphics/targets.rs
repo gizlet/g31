@@ -20,14 +20,6 @@ pub(super) struct Output<'a> {
     pub value: Option<Value>,
 }
 
-impl Output<'_> {
-    /// The components of `value` that the shader can see.
-    pub fn declared(&self, mut value: Value) -> Value {
-        value.len = self.width;
-        value
-    }
-}
-
 #[derive(Debug, Default, Clone)]
 pub(super) struct Outputs<'a> {
     pub entries: Vec<Output<'a>>,

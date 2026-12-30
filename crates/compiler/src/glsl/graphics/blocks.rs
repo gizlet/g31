@@ -264,11 +264,12 @@ impl Declarations {
         }
     }
 
-    pub(super) fn block_name(&self, idx: usize) -> Option<&str> {
-        self.definitions
-            .iter()
-            .find(|d| idx >= d.first && idx < d.first + d.count as usize)
-            .map(|d| d.name.as_str())
+    /// The name of a block in a program, with the subscripts of an array.
+    pub(super) fn block_name(&self, block: usize) -> Option<String> {
+        self.definitions.iter().find_map(|d| {
+            let element = u32::try_from(block.checked_sub(d.first)?).ok()?;
+            (element < d.count).then(|| d.resource_name(element))
+        })
     }
 
     /// What `name` stands for outside of all functions: the instance of a block

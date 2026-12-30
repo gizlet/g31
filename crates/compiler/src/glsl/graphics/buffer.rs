@@ -1,13 +1,15 @@
 //! Preserve integer texels until an explicit constructor or a permitted
 //! implicit conversion. Signedness is a property of the expression, so a
 //! cast need not use the original sampler's interpretation.
-use super::{Class, Decl, Expr, Interpolation, Language, Reader, Result, Type, Value, error};
+use super::{
+    Class, Decl, Expr, Interpolation, Language, Reader, Result, TexelClass, Type, Value, error,
+};
 
-pub(super) fn sampler_type(name: &str) -> Option<Class> {
+pub(super) fn sampler_type(name: &str) -> Option<TexelClass> {
     match name {
-        "samplerBuffer" => Some(Class::Float),
-        "isamplerBuffer" => Some(Class::Sint),
-        "usamplerBuffer" => Some(Class::Uint),
+        "samplerBuffer" => Some(TexelClass::Float),
+        "isamplerBuffer" => Some(TexelClass::Sint),
+        "usamplerBuffer" => Some(TexelClass::Uint),
         _ => None,
     }
 }
@@ -31,6 +33,9 @@ impl Reader<'_> {
     /// Desktop GLSL 1.40/3.30 §§4.1.10, 5.8 permit implicit conversion
     /// to float on assignment. ESSL needs a float or vector constructor.
     pub(super) fn float_operand(&mut self, value: Value, line: usize) -> Result<Value> {
+        if value.class == Class::Bool {
+            return Err(error(line, "boolean in place of a number"));
+        }
         if value.class != Class::Float && matches!(self.language, Language::Es(_)) {
             return Err(error(
                 line,
@@ -40,10 +45,16 @@ impl Reader<'_> {
         self.cast_float(value, line)
     }
     pub(super) fn integer_texels(&self) -> bool {
-        matches!(self.buffer_sampler, Some(Class::Sint | Class::Uint))
+        matches!(
+            self.buffer_sampler,
+            Some(TexelClass::Sint | TexelClass::Uint)
+        )
     }
 
     pub(super) fn cast_float(&mut self, mut value: Value, line: usize) -> Result<Value> {
+        if value.class == Class::Bool {
+            value.class = Class::Float;
+        }
         if value.class != Class::Float {
             let signed = value.class == Class::Sint;
             for input in &mut value.idx[..value.len] {
@@ -78,11 +89,13 @@ impl Reader<'_> {
         {
             u32::from_str_radix(hex, 16).map_err(|_| error(line, "hex integer out of range"))?
         } else {
-            let v = number
-                .parse::<u32>()
+            let octal = number.len() > 1 && number.starts_with('0');
+            let radix = if octal { 8 } else { 10 };
+            let v = u32::from_str_radix(number, radix)
                 .map_err(|_| error(line, "integer out of range"))?;
-            if number.len() > 1 && number.starts_with('0')
-                || class == Class::Sint && v > i32::MAX as u32
+            // Larger numbers keep their bits in the general front end only.
+            if self.profile != super::Profile::General
+                && (octal || class == Class::Sint && v > i32::MAX as u32)
             {
                 return Err(error(line, "expected a representable decimal integer"));
             }

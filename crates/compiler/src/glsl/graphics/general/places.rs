@@ -113,11 +113,6 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Whether `name` is a variable that the shader may change.
-    pub(super) fn writable(&self, name: &str) -> bool {
-        self.variable(name).is_some_and(|r| self.is_mutable(r))
-    }
-
     fn is_mutable(&self, root: Root) -> bool {
         match root {
             Root::Name(i) => self.general_locals[i],
@@ -128,14 +123,24 @@ impl<'a> Reader<'a> {
     /// Read `index]`. `count` is the number of elements to choose from.
     pub(super) fn subscript(&mut self, count: usize, depth: usize) -> Result<Subscript> {
         let line = self.p.current().line;
+        let first = self.p.current();
+        let end = self.p.at + 1;
         let index = self.general_expr(0, depth + 1)?;
+        // Only a number is an error if it is too large. Others are the result
+        // of a loop or of a call, and can be in code that never runs.
+        let digit = first
+            .text
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_digit);
+        let number = digit && self.p.at == end;
         self.p.expect("]")?;
-        if index.len != 1 || index.columns != 1 || index.class == Class::Float {
+        if index.len != 1 || !index.class.is_integer() || index.array > 0 {
             return Err(error(line, "subscript must be a scalar integer"));
         }
         match self.p.nodes[index.idx[0]] {
             Expr::Literal(_, k) if (k as usize) < count => Ok(Subscript::Constant(k as usize)),
-            Expr::Literal(..) => Err(error(line, "subscript out of range")),
+            Expr::Literal(..) if number => Err(error(line, "subscript out of range")),
             _ => Ok(Subscript::Node(index.idx[0])),
         }
     }
@@ -158,7 +163,7 @@ impl<'a> Reader<'a> {
         let (_, mut chosen) = elements.next().ok_or(error(line, "empty array"))?;
         for (k, element) in elements {
             let hit = self.is_element(node, k, line)?;
-            chosen = self.merge_value(hit, element, chosen, line)?.0;
+            chosen = self.merge_value(hit, element, chosen, line)?;
         }
         Ok(chosen)
     }
@@ -247,30 +252,35 @@ impl<'a> Reader<'a> {
     }
 
     fn part(&self, target: &Target, first: usize) -> Value {
-        match target.root {
-            Root::Name(i) => self.names[i].1.part(first, target.ty),
-            Root::Array(k) => {
-                let elems = &self.local_arrays[k].elems;
-                let lanes = elems[0].len;
-                elems[first / lanes].part(first % lanes, target.ty)
-            }
+        let elems = match target.root {
+            Root::Name(i) => std::slice::from_ref(&self.names[i].1),
+            Root::Array(k) => &self.local_arrays[k].elems[..],
+        };
+        let lanes = elems[0].len;
+        let mut part = Value::of(target.ty);
+        for (at, dst) in (first..).zip(&mut part.idx[..target.ty.lanes()]) {
+            *dst = elems[at / lanes].idx[at % lanes];
         }
+        if part.len == 1 {
+            part.idx = [part.idx[0]; MAX_LANES];
+        }
+        part
     }
 
     fn set_part(&mut self, target: &Target, first: usize, value: Value) {
-        let (variable, first) = match target.root {
-            Root::Name(i) => (&mut self.names[i].1, first),
-            Root::Array(k) => {
-                let elems = &mut self.local_arrays[k].elems;
-                let lanes = elems[0].len;
-                (&mut elems[first / lanes], first % lanes)
-            }
+        let elems = match target.root {
+            Root::Name(i) => std::slice::from_mut(&mut self.names[i].1),
+            Root::Array(k) => &mut self.local_arrays[k].elems[..],
         };
-        let lanes = target.ty.lanes();
-        variable.idx[first..first + lanes].copy_from_slice(&value.idx[..lanes]);
-        // The scalar of a variable is repeated.
-        if variable.len == 1 {
-            variable.idx = [value.idx[0]; MAX_LANES];
+        let lanes = elems[0].len;
+        for (at, &src) in (first..).zip(&value.idx[..target.ty.lanes()]) {
+            let element = &mut elems[at / lanes];
+            if lanes == 1 {
+                // The scalar of a variable is repeated.
+                element.idx = [src; MAX_LANES];
+            } else {
+                element.idx[at % lanes] = src;
+            }
         }
     }
 
@@ -281,7 +291,7 @@ impl<'a> Reader<'a> {
         let mut value = self.part(target, parts.next().unwrap().1);
         for &(cond, first) in parts {
             let part = self.part(target, first);
-            value = self.merge_value(cond.unwrap(), part, value, line)?.0;
+            value = self.merge_value(cond.unwrap(), part, value, line)?;
         }
         Ok(match target.swizzle {
             Some(swizzle) => swizzle.of(&value),
@@ -331,8 +341,20 @@ impl<'a> Reader<'a> {
                 }
                 return r.coerce_value(value, old.ty(), line);
             }
-            let lanes = swizzle.as_ref().map_or(&[][..], Swizzle::lanes);
-            r.apply_assign_op(old, lanes, operator, value, line)
+            let now = swizzle.map_or(old, |s| s.of(&old));
+            let new = match operator.strip_suffix('=') {
+                Some("") | None => value,
+                Some(operator) => r.general_arith(operator, now, value, line)?,
+            };
+            let new = r.coerce_value(new, now.ty(), line)?;
+            let Some(swizzle) = swizzle else {
+                return Ok(new);
+            };
+            let mut next = old;
+            for (&lane, &scalar) in swizzle.lanes().iter().zip(&new.idx) {
+                next.idx[lane] = scalar;
+            }
+            Ok(next)
         })
     }
 
@@ -380,10 +402,12 @@ impl<'a> Reader<'a> {
 
     /// `++target`, `target++` and the like, or None if there is no such thing.
     pub(super) fn step(&mut self, depth: usize) -> Result<Option<Value>> {
-        let before = matches!(self.p.current().text, "++" | "--");
+        let token = self.p.current().text;
+        let before = matches!(token, "++" | "--");
         let end = path_end(&self.p.tokens, self.p.at);
         let behind = self.p.tokens.get(end);
-        if !before && !behind.is_some_and(|t| matches!(t.text, "++" | "--")) {
+        let named = token.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        if !before && !(named && behind.is_some_and(|t| matches!(t.text, "++" | "--"))) {
             return Ok(None);
         }
         let line = self.p.current().line;
@@ -398,14 +422,14 @@ impl<'a> Reader<'a> {
         let swizzle = target.swizzle;
         let new = self.change(&target, line, |r, part| match swizzle {
             Some(swizzle) => {
-                let stepped = r.step_local(swizzle.of(&part), up, line)?;
+                let stepped = r.stepped(swizzle.of(&part), up, line)?;
                 let mut next = part;
                 for (i, &lane) in swizzle.lanes().iter().enumerate() {
                     next.idx[lane] = stepped.idx[i];
                 }
                 Ok(next)
             }
-            None => r.step_local(part, up, line),
+            None => r.stepped(part, up, line),
         })?;
         Ok(Some(match (old, new, swizzle) {
             (Some(old), ..) => old,
@@ -413,6 +437,18 @@ impl<'a> Reader<'a> {
             (None, Some(new), None) => new,
             (None, None, _) => self.target_value(&target, line)?,
         }))
+    }
+
+    fn stepped(&mut self, value: Value, up: bool, line: usize) -> Result<Value> {
+        let one = match value.class {
+            Class::Float => Expr::Literal(Type::F32, 1.0f32.to_bits()),
+            _ => Expr::Literal(Type::U32, 1),
+        };
+        let one = Value {
+            class: value.class,
+            ..Value::single(self.p.push(one, line)?)
+        };
+        self.general_arith(if up { "+" } else { "-" }, value, one, line)
     }
 
     /// The elements of an array expression. `T[n](..)` can have more elements
@@ -480,7 +516,7 @@ impl<'a> Reader<'a> {
         let length = self.general_expr(0, 0)?;
         self.p.expect("]")?;
         let bad = error(line, "array length must be a positive integer constant");
-        if length.len != 1 || length.class == Class::Float {
+        if length.len != 1 || !length.class.is_integer() {
             return Err(bad);
         }
         match self.eval_const_u32(length.idx[0], 0) {
@@ -541,7 +577,7 @@ impl<'a> Reader<'a> {
                     value,
                 )?;
                 self.general_locals[self.names.len() - 1] = !constant;
-                if constant && value.len == 1 && value.class != Class::Float {
+                if constant && value.len == 1 && value.class.is_integer() {
                     let number = self.eval_const_u32(value.idx[0], 0);
                     self.blocks.constant(name, number);
                 }

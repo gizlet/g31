@@ -5,6 +5,7 @@ use super::compute::ComputeProgram;
 pub(super) mod blocks;
 mod disk_cache;
 mod patches;
+mod uniforms;
 use g31_compiler::glsl::tessellation;
 use g31_compiler::graphics::{self, Language, Program, Stage};
 pub(super) use patches::Patches;
@@ -12,6 +13,7 @@ use std::sync::{
     Arc, Mutex, MutexGuard, Weak,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
+pub(super) use uniforms::lookup as uniform_lookup;
 
 pub const INVALID_VALUE: u32 = 0x501;
 pub const INVALID_OPERATION: u32 = 0x502;
@@ -282,6 +284,7 @@ struct FastUniform {
     word: u16,
     array_len: u16,
     components: u8,
+    columns: u8,
     scalar: g31_compiler::graphics::blocks::Scalar,
     builtin: bool,
 }
@@ -293,6 +296,7 @@ struct Executable {
     geometry: Option<Arc<Geometry>>,
     program: Arc<Program>,
     uniform_fast: Box<[FastUniform]>,
+    texture_sizes: Box<[uniforms::TextureSize]>,
     sampler_count: usize,
     builtin_mvp: Option<usize>,
     needs_compatibility: bool,
@@ -654,8 +658,9 @@ impl Executable {
             }
             let mut all_locations = [0u8; 8];
             let base_attrs = self.program.general_attributes();
-            for (ai, (aname, _, _)) in compiled.general_attributes().iter().enumerate() {
-                let bi = base_attrs.iter().position(|(n, _, _)| n == aname)?;
+            for (ai, a) in compiled.general_attributes().iter().enumerate() {
+                let same = |b: &graphics::Attribute| b.name == a.name && b.column == a.column;
+                let bi = base_attrs.iter().position(same)?;
                 all_locations[ai] = self.all_locations[bi];
             }
             let locations = [
@@ -847,7 +852,12 @@ impl Link {
             .graphics()?;
         Ok(super::interface::attributes(&executable.program)
             .find(|a| a.name.as_bytes() == name)
-            .map(|a| executable.all_locations[a.index] as i32)
+            .map(|a| {
+                // The first column of a matrix may be unused.
+                let attributes = executable.program.general_attributes();
+                let column = attributes.get(a.index).map_or(0, |a| a.column);
+                (executable.all_locations[a.index] - column) as i32
+            })
             .filter(|&slot| slot != super::VERTEX_NUMBER as i32))
     }
     pub(super) fn uniform_value(&self, location: i32) -> Result<UniformValue> {
@@ -887,6 +897,18 @@ impl Link {
         }
         let mut out = [0.; 16];
         out[..count].copy_from_slice(&values.numeric[start..start + count]);
+        use g31_compiler::graphics::blocks::Scalar;
+        if matches!(u.scalar, Scalar::Int | Scalar::Uint) {
+            let signed = u.scalar == Scalar::Int;
+            for v in &mut out[..count] {
+                let word = v.to_bits();
+                *v = if signed {
+                    word as i32 as f32
+                } else {
+                    word as f32
+                };
+            }
+        }
         Ok(UniformValue::Numeric(out, count))
     }
 }
@@ -1925,10 +1947,12 @@ impl Binding {
                         word: u.word,
                         array_len: u.array_len,
                         components: u.components,
+                        columns: u.columns,
                         scalar: u.scalar,
                         builtin: u.name.starts_with("gl_"),
                     })
                     .collect();
+                let texture_sizes = uniforms::texture_sizes(&program);
                 let sampler_count = program.sampler_count();
                 let binary = Installed::Graphics(Arc::new(Executable {
                     id: NEXT_EXEC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -1944,6 +1968,7 @@ impl Binding {
                     trig: self.trig.clone(),
                     program,
                     uniform_fast,
+                    texture_sizes,
                     sampler_count,
                     locations: [locations[0], locations[1], locations[2], locations[3]],
                     all_locations: locations,
@@ -2054,8 +2079,14 @@ impl Binding {
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
         let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
+        if u.scalar == g31_compiler::graphics::blocks::Scalar::Bool && !value.is_null() {
+            // SAFETY: caller guarantees `count * width` readable floats.
+            let values = unsafe { std::slice::from_raw_parts(value, count * width) };
+            return self.set_booleans(bin, location, width, values);
+        }
         if u.builtin
             || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
+            || u.columns != 1
             || width != usize::from(u.components)
             || elem >= usize::from(u.array_len)
             || (u.array_len == 1 && count != 1)
@@ -2181,8 +2212,12 @@ impl Binding {
         let elem = ((location as u32) >> 16) as usize;
         let idx = ((location as u32) & 0xffff) as usize;
         let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
+        if u.scalar == g31_compiler::graphics::blocks::Scalar::Bool {
+            return self.set_booleans(bin, location, width, values);
+        }
         if u.builtin
             || u.scalar != g31_compiler::graphics::blocks::Scalar::Float
+            || u.columns != 1
             || width != usize::from(u.components)
             || elem >= usize::from(u.array_len)
             || (u.array_len == 1 && count != 1)
@@ -2199,65 +2234,6 @@ impl Binding {
             dst.copy_from_slice(&values[..n]);
             guard.mark_dirty();
         }
-        Ok(())
-    }
-    #[inline]
-    pub(super) fn integer_uniform(&self, location: i32, value: i32) -> Result<()> {
-        if let Some((_, Installed::Compute(program))) = &self.bound {
-            // Never take a signed uniform through the f32 graphics bank.
-            return program.set(location, g31_compiler::Type::I32, value as u32);
-        }
-        if location == -1 {
-            return Ok(());
-        }
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
-        let bin = bin.graphics()?;
-        let elem = ((location as u32) >> 16) as usize;
-        let idx = ((location as u32) & 0xffff) as usize;
-        if let Some(u) = bin.uniform_fast.get(idx) {
-            if u.builtin
-                || u.scalar != g31_compiler::graphics::blocks::Scalar::Int
-                || u.components != 1
-                || elem >= usize::from(u.array_len)
-            {
-                return Err(INVALID_OPERATION);
-            }
-            let start = usize::from(u.word) + elem;
-            let mut guard = lock(&bin.values);
-            guard.numeric[start] = f32::from_bits(value as u32);
-            guard.mark_dirty();
-            return Ok(());
-        }
-        let ordinal = (location as usize)
-            .checked_sub(bin.uniform_fast.len())
-            .filter(|&i| i < bin.sampler_count)
-            .ok_or(INVALID_OPERATION)?;
-        lock(&bin.values).samplers[ordinal] = value;
-        Ok(())
-    }
-    pub(super) fn uint_uniform(&self, location: i32, value: u32) -> Result<()> {
-        if let Some((_, Installed::Compute(program))) = &self.bound {
-            return program.set(location, g31_compiler::Type::U32, value);
-        }
-        if location == -1 {
-            return Ok(());
-        }
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
-        let bin = bin.graphics()?;
-        let elem = ((location as u32) >> 16) as usize;
-        let idx = ((location as u32) & 0xffff) as usize;
-        let u = bin.uniform_fast.get(idx).ok_or(INVALID_OPERATION)?;
-        if u.builtin
-            || u.scalar != g31_compiler::graphics::blocks::Scalar::Uint
-            || u.components != 1
-            || elem >= usize::from(u.array_len)
-        {
-            return Err(INVALID_OPERATION);
-        }
-        let start = usize::from(u.word) + elem;
-        let mut guard = lock(&bin.values);
-        guard.numeric[start] = f32::from_bits(value);
-        guard.mark_dirty();
         Ok(())
     }
     #[cfg(test)]
@@ -2320,6 +2296,9 @@ impl Binding {
     fn capture(&self, discard: bool) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
+        if !bin.texture_sizes.is_empty() {
+            self.update_texture_sizes(bin)?;
+        }
         let alpha = if self.compatibility && !discard && !bin.program.vertex_only() {
             self.legacy.alpha.select()
         } else {

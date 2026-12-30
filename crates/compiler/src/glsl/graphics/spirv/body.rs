@@ -120,7 +120,7 @@ impl Module<'_> {
         }
         let mut result = Value::floats(4, 1);
         for (i, slot) in result.idx[..4].iter_mut().enumerate() {
-            *slot = self.push(Expr::Input(Type::F32, i as u8))?;
+            *slot = self.push(Expr::Input(Type::F32, i as u16))?;
         }
         self.texel = Some(result);
         self.result(id, ty, result)
@@ -205,7 +205,7 @@ impl Module<'_> {
                 let Def::Draw(n) = self.def(*obj)? else {
                     return None;
                 };
-                let node = self.push(Expr::Input(Type::F32, DRAW_INPUT + n))?;
+                let node = self.push(Expr::Input(Type::F32, DRAW_INPUT + u16::from(n)))?;
                 self.result(*id, *ty, Value::single(node))
             }
             (127, [ty, id, obj]) => {
