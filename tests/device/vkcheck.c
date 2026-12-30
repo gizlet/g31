@@ -78,7 +78,8 @@ static void open_device(uint32_t version, const void *more) {
     float one = 1;
     VkDeviceQueueCreateInfo q = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1, .pQueuePriorities = &one};
     VkPhysicalDeviceFeatures want = {.robustBufferAccess = has.robustBufferAccess, .drawIndirectFirstInstance = has.drawIndirectFirstInstance,
-                                     .multiDrawIndirect = has.multiDrawIndirect, .independentBlend = has.independentBlend, .textureCompressionETC2 = has.textureCompressionETC2};
+                                     .multiDrawIndirect = has.multiDrawIndirect, .independentBlend = has.independentBlend, .textureCompressionETC2 = has.textureCompressionETC2,
+                                     .occlusionQueryPrecise = has.occlusionQueryPrecise};
     VkDeviceCreateInfo d = {.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, .pNext = more, .queueCreateInfoCount = 1, .pQueueCreateInfos = &q, .pEnabledFeatures = &want};
     must(vkCreateDevice(gpu, &d, 0, &dev), "vkCreateDevice");
 #define LOAD_DEVICE(name) if (!(name = (PFN_##name)vkGetDeviceProcAddr(dev, #name))) skip("no " #name);
@@ -1237,6 +1238,626 @@ static void multisampled(int how) {
     }
 }
 
+// Queries that count samples.
+#define QUERY_CALLS(X) \
+    X(vkCreateQueryPool) X(vkDestroyQueryPool) X(vkGetQueryPoolResults) X(vkCmdResetQueryPool) X(vkCmdBeginQuery) \
+    X(vkCmdEndQuery) X(vkCmdCopyQueryPoolResults)
+QUERY_CALLS(DECLARE)
+#define NEED(name) if (!(name = (PFN_##name)vkGetDeviceProcAddr(dev, #name))) { fail("no " #name); finish(); }
+
+static VkQueryPool counters(int count) {
+    QUERY_CALLS(NEED)
+    VkQueryPoolCreateInfo i = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_OCCLUSION, .queryCount = count};
+    VkQueryPool q = 0;
+    must(vkCreateQueryPool(dev, &i, 0, &q), "vkCreateQueryPool");
+    return q;
+}
+static void count_from(VkQueryPool q, int n) { vkCmdBeginQuery(cmd, q, n, has.occlusionQueryPrecise ? VK_QUERY_CONTROL_PRECISE_BIT : 0); }
+// Without the feature for exact numbers, any other than zero may stand for some samples.
+static int same_count(uint64_t got, uint64_t want) { return has.occlusionQueryPrecise ? got == want : !got == !want; }
+
+enum { Q_PLAIN, Q_D24S8, Q_D16, Q_MRT, Q_SAMPLES, Q_NO_COLOR, QUERIES };
+static const char *const queries[] = {"plain", "d24s8", "d16", "mrt", "samples4", "depthonly"};
+static void counted(int how) { // draws of a known size
+    int four = how == Q_SAMPLES;
+    struct image *z = how == Q_D24S8 || how == Q_NO_COLOR ? depth_image(&depth_formats[1], 0) : how == Q_D16 ? depth_image(&depth_formats[0], 0) : 0;
+    struct image *t = how == Q_NO_COLOR ? 0 : four ? image(&formats[RGBA8], VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT, 4) : target(&formats[RGBA8]);
+    struct pass pass = make_pass(t, how == Q_MRT ? target(&formats[RGBA8]) : 0, z, 0);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    if (how == Q_MRT) p.fs = COLOR2_FS, p.fs_size = sizeof COLOR2_FS;
+    vertex_input(&p);
+    p.ds.depthTestEnable = p.ds.depthWriteEnable = !!z, p.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipeline pipeline = build(&p, &pass);
+    VkQueryPool q = counters(6);
+    static const color c = {0.8f, 0.4f, 0.2f, 1};
+    for (int round = 0; round < 3; round++) {
+        begin();
+        vkCmdResetQueryPool(cmd, q, 0, 6);
+        enter(&pass);
+        use(pipeline);
+        rect(0, 0, 32, 64, c, 0.3f); // this one is for no query
+        count_from(q, 0);
+        rect(40, 10, 50, 30, c, 0.5f);
+        vkCmdEndQuery(cmd, q, 0);
+        count_from(q, 1);
+        vkCmdEndQuery(cmd, q, 1);
+        count_from(q, 2);
+        rect(16, 0, 48, 64, c, 0.6f); // half of it is behind the first one, and 200 behind the second
+        vkCmdEndQuery(cmd, q, 2);
+        count_from(q, 3);
+        rect(52, 0, 60, 8, c, 0.2f);
+        rect(52, 20, 60, 28, c, 0.2f);
+        vkCmdEndQuery(cmd, q, 3);
+        count_from(q, 4);
+        rect(64, 0, 80, 64, c, 0.1f); // outside
+        vkCmdEndQuery(cmd, q, 4);
+        leave();
+        run();
+        uint64_t got[6][2];
+        const uint64_t hidden = z ? 16 * 64 + 8 * 20 : 0, want[] = {200, 0, 32 * 64 - hidden, 128, 0};
+        VkResult r = vkGetQueryPoolResults(dev, q, 0, 5, sizeof got, got, sizeof *got, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (r) fail("results after the fence give %d", r);
+        for (int i = 0; i < 5; i++)
+            if (!got[i][1] || !same_count(got[i][0], want[i] * (four ? 4 : 1)))
+                fail("round %d, query %d: %u samples instead of %u, available %u", round, i, (unsigned)got[i][0], (unsigned)want[i] * (four ? 4 : 1), (unsigned)got[i][1]);
+        // The last one has never begun.
+        got[0][0] = 77;
+        r = vkGetQueryPoolResults(dev, q, 5, 1, sizeof got, got, sizeof *got, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        if (r != VK_NOT_READY || got[0][0] != 77 || got[0][1]) fail("a query without a result gives %d, %u, %u", r, (unsigned)got[0][0], (unsigned)got[0][1]);
+    }
+}
+
+enum { L_PASSES, L_AGAIN, L_WAIT, L_COPY, L_MANY, L_WAYS };
+static const char *const long_ways[] = {"passes", "again", "wait", "copy", "many"};
+static void counted_long(int how) {
+    enum { SLOTS = 600 };
+    struct image *t = target(&formats[RGBA8]);
+    struct pass first = make_pass(t, 0, 0, 0), next = make_pass(t, 0, 0, 1);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&p);
+    VkPipeline pipeline = build(&p, &first);
+    VkQueryPool q = counters(SLOTS);
+    static const color c = {0.8f, 0.4f, 0.2f, 1};
+    static uint32_t got[SLOTS];
+    if (how == L_AGAIN) { // the same recording three times, the last two in one submission
+        VkCommandBufferBeginInfo b = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = VK_COMMAND_BUFFER_USAGE_SIMULTANEOUS_USE_BIT};
+        must(vkBeginCommandBuffer(cmd, &b), "vkBeginCommandBuffer");
+        vkCmdResetQueryPool(cmd, q, 0, 2);
+        enter(&first);
+        use(pipeline);
+        count_from(q, 1);
+        rect(5, 5, 10, 12, c, 0.5f);
+        vkCmdEndQuery(cmd, q, 1);
+        leave();
+        end();
+        for (int round = 1; round < 3; round++) {
+            VkCommandBuffer both[] = {cmd, cmd};
+            VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = round, .pCommandBuffers = both};
+            must(vkQueueSubmit(queue, 1, &s, fence), "vkQueueSubmit");
+            must(vkWaitForFences(dev, 1, &fence, 1, 10000000000ull), "vkWaitForFences");
+            must(vkResetFences(dev, 1, &fence), "vkResetFences");
+            must(vkGetQueryPoolResults(dev, q, 1, 1, sizeof got, got, 4, 0), "vkGetQueryPoolResults");
+            if (!same_count(got[0], 35)) fail("round %d: %u samples instead of 35", round, got[0]);
+        }
+        return;
+    }
+    static struct vertex v[SLOTS][6];
+    for (int i = 0; i < SLOTS; i++) quad_at(v[i], i % 56, i / 56 * 5, i % 56 + i % 8, i / 56 * 5 + 3, 0.5f, c);
+    struct buffer vb = buffer(sizeof v, VERTICES, v), out = buffer(4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    for (int round = 0; round < 4; round++) {
+        memset(out.map, 0xa5, out.size);
+        begin();
+        vkCmdResetQueryPool(cmd, q, 0, SLOTS);
+        if (how == L_PASSES) { // begins and ends outside, with another one that stays inside in front
+            enter(&first);
+            use(pipeline);
+            count_from(q, 0);
+            rect(0, 0, 3, 3, c, 0.5f);
+            vkCmdEndQuery(cmd, q, 0);
+            leave();
+            count_from(q, 3);
+            for (int i = 0; i < 3; i++) {
+                enter(&next);
+                use(pipeline);
+                rect(0, 0, 10 + round, 4 + i, c, 0.5f);
+                leave();
+            }
+            vkCmdEndQuery(cmd, q, 3);
+        } else {
+            enter(&first);
+            use(pipeline);
+            bind(0, &vb, 0);
+            for (int i = 0; i < (how == L_MANY ? SLOTS : 8); i++) {
+                count_from(q, i);
+                vkCmdDraw(cmd, 6, 1, 6 * i, 0);
+                vkCmdEndQuery(cmd, q, i);
+            }
+            leave();
+        }
+        if (how == L_COPY) {
+            vkCmdCopyQueryPoolResults(cmd, q, 0, 8, out.b, 16, 24, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            vkCmdCopyQueryPoolResults(cmd, q, 3, 6, out.b, 1024, 4, VK_QUERY_RESULT_PARTIAL_BIT);
+            sync_all();
+        }
+        end();
+        VkSubmitInfo s = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd};
+        must(vkQueueSubmit(queue, 1, &s, fence), "vkQueueSubmit");
+        if (how == L_WAIT) must(vkGetQueryPoolResults(dev, q, 0, 8, sizeof got, got, 4, VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults that waits");
+        must(vkWaitForFences(dev, 1, &fence, 1, 10000000000ull), "vkWaitForFences");
+        must(vkResetFences(dev, 1, &fence), "vkResetFences");
+        if (how == L_PASSES) {
+            must(vkGetQueryPoolResults(dev, q, 0, 1, sizeof got, got, 4, 0), "vkGetQueryPoolResults");
+            must(vkGetQueryPoolResults(dev, q, 3, 1, sizeof got, got + 1, 4, 0), "vkGetQueryPoolResults");
+            uint32_t all = (10 + round) * (4 + 5 + 6);
+            if (!same_count(got[0], 9) || !same_count(got[1], all)) fail("round %d: %u and %u samples instead of 9 and %u", round, got[0], got[1], all);
+            continue;
+        }
+        int count = how == L_MANY ? SLOTS : 8;
+        if (how != L_WAIT) must(vkGetQueryPoolResults(dev, q, 0, count, sizeof got, got, 4, 0), "vkGetQueryPoolResults");
+        for (int i = 0; i < count; i++)
+            if (!same_count(got[i], i % 8 * 3)) fail("round %d, query %d: %u samples instead of %d", round, i, got[i], i % 8 * 3);
+        for (int i = 0; i < 8 && how == L_COPY; i++) {
+            uint64_t row[3], blank;
+            memset(&blank, 0xa5, sizeof blank);
+            memcpy(row, (char *)out.map + 16 + 24 * i, sizeof row);
+            if (!same_count(row[0], i % 8 * 3) || row[1] != 1 || row[2] != blank) fail("round %d: copy %d is %u, %u, %u", round, i, (unsigned)row[0], (unsigned)row[1], (unsigned)row[2]);
+        }
+        const uint32_t *few = (uint32_t *)((char *)out.map + 1024);
+        for (int i = 0; i < 6 && how == L_COPY; i++)
+            if (!same_count(few[i], i < 5 ? (i + 3) * 3 : 0)) fail("round %d: small copy %d is %u", round, i, few[i]);
+    }
+}
+
+// Clears outside of a pass.
+static void cleared(int arg) {
+    const struct format *f = &formats[arg % FORMATS];
+    int drawn = arg / FORMATS; // a target that has something on it already
+    if (!(can(f) & VK_FORMAT_FEATURE_TRANSFER_DST_BIT)) skip("%s is no destination", f->name);
+    struct image *t = drawn ? target(f) : image(f, VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, 1);
+    struct pass pass, more;
+    VkPipeline pipeline = 0;
+    if (drawn) {
+        struct pipe p = PIPE(VID_LIST_VS, COLOR_FS);
+        pass = make_pass(t, 0, 0, 0), more = make_pass(t, 0, 0, 1), pipeline = build(&p, &pass);
+    }
+    static const color all[] = {{0.8f, 0.4f, 0.2f, 1}, {0.002f, 1, 0.6f, 1 / 3.f}, {0, 0, 0, 0}};
+    for (int round = 0; round < 3; round++) {
+        begin();
+        if (drawn) {
+            enter(&pass);
+            use(pipeline);
+            vkCmdDraw(cmd, 96, 1, 0, 0);
+            leave();
+        }
+        VkImageLayout l = round == 1 ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        move(t, l);
+        VkClearColorValue v;
+        memcpy(v.float32, all[round], sizeof v.float32);
+        vkCmdClearColorImage(cmd, t->i, l, &v, 1, &(VkImageSubresourceRange){VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS});
+        fill(t, 0, 0, W, H, all[round]);
+        if (drawn) { // and something on top of it
+            move(t, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            enter(&more);
+            use(pipeline);
+            vkCmdDraw(cmd, 6, 1, 6 * (5 + round), 0);
+            tint(t, 5 + round, 0);
+            leave();
+        }
+        run();
+        compare(t, "the cleared image");
+    }
+}
+
+static void cleared_parts(int kind) { // levels and layers, or a large target
+    enum { LEVELS = 3, LAYERS = 4 };
+    int large = kind == 1, w = large ? 320 : 40, h = large ? 240 : 24, levels = large ? 1 : LEVELS, layers = large ? 1 : LAYERS;
+    VkImageCreateInfo c = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {w, h, 1},
+        .mipLevels = levels, .arrayLayers = layers, .samples = 1, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
+    struct image t = {.aspect = VK_IMAGE_ASPECT_COLOR_BIT};
+    must(vkCreateImage(dev, &c, 0, &t.i), "vkCreateImage");
+    VkMemoryRequirements q;
+    vkGetImageMemoryRequirements(dev, t.i, &q);
+    t.m = back(&q, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &t.m_at);
+    must(vkBindImageMemory(dev, t.i, t.m, t.m_at), "vkBindImageMemory");
+    struct buffer out = buffer(w * h * 4 * 2 * layers, VK_BUFFER_USAGE_TRANSFER_DST_BIT, 0);
+    begin();
+    VkImageMemoryBarrier b = {.sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
+        .newLayout = VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED, .image = t.i,
+        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers}};
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1, &b);
+    // Everything, then two layers, then a level of all, and one more part.
+    const VkImageSubresourceRange ranges[] = {{VK_IMAGE_ASPECT_COLOR_BIT, 0, levels, 0, layers}, {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 1, 2},
+                                              {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, VK_REMAINING_ARRAY_LAYERS}, {VK_IMAGE_ASPECT_COLOR_BIT, 2, 1, 3, 1}};
+    int want[LEVELS][LAYERS] = {{0}};
+    for (int i = 0; i < (large ? 1 : 4); i++) {
+        VkClearColorValue v = {.float32 = {(i + 1) / 5.f, 0.2f, 0.4f, 1}};
+        vkCmdClearColorImage(cmd, t.i, VK_IMAGE_LAYOUT_GENERAL, &v, 1, &ranges[i]);
+    }
+    for (int l = 0; l < levels; l++)
+        for (int k = 0; k < layers; k++) want[l][k] = l == 2 && k == 3 ? 4 : l == 1 ? 3 : k == 1 || k == 2 ? 2 : 1;
+    sync_all();
+    VkBufferImageCopy copies[LEVELS];
+    size_t at = 0, starts[LEVELS];
+    for (int l = 0; l < levels; l++) {
+        starts[l] = at;
+        copies[l] = (VkBufferImageCopy){.bufferOffset = at, .imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, l, 0, layers}, .imageExtent = {w >> l, h >> l, 1}};
+        at += (size_t)(w >> l) * (h >> l) * 4 * layers;
+    }
+    vkCmdCopyImageToBuffer(cmd, t.i, VK_IMAGE_LAYOUT_GENERAL, out.b, levels, copies);
+    sync_all();
+    run();
+    for (int l = 0; l < levels; l++)
+        for (int k = 0; k < layers; k++) {
+            size_t size = (size_t)(w >> l) * (h >> l) * 4;
+            const uint8_t *p = (uint8_t *)out.map + starts[l] + size * k, pixel[4] = {want[l][k] * 51, 51, 102, 255};
+            for (size_t i = 0; i < size; i++)
+                if (abs(p[i] - pixel[i % 4]) > 1) {
+                    fail("level %d of layer %d: byte %d is %d instead of %d", l, k, (int)i, p[i], pixel[i % 4]);
+                    break;
+                }
+        }
+}
+
+enum { C_BOTH, C_DEPTH, C_STENCIL, C_D16, C_KINDS };
+static const char *const zs_clears[] = {"d24s8", "d24s8-depth", "d24s8-stencil", "d16"};
+static void cleared_depth(int how) {
+    PFN_vkCmdClearDepthStencilImage vkCmdClearDepthStencilImage;
+    NEED(vkCmdClearDepthStencilImage)
+    int depth = how != C_STENCIL, stencil = how == C_BOTH || how == C_STENCIL, packed = how != C_D16;
+    struct image *t = target(&formats[RGBA8]), *z = depth_image(&depth_formats[packed], VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    struct pass first = make_pass(t, 0, z, 0), second = make_pass(t, 0, z, 1);
+    struct pipe p = PIPE(RECT_VS, COLOR_FS);
+    vertex_input(&p);
+    VkStencilOpState mark = {VK_STENCIL_OP_KEEP, VK_STENCIL_OP_REPLACE, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 255, 255, 5};
+    p.ds.depthTestEnable = p.ds.depthWriteEnable = 1, p.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    p.ds.stencilTestEnable = packed, p.ds.front = p.ds.back = mark;
+    VkPipeline marks = build(&p, &first), tests[3];
+    static const color c[] = {{0.8f, 0.4f, 0.2f, 1}, {0.2f, 0.6f, 0.8f, 1}, {0.4f, 1, 0.4f, 1}, {1, 0.2f, 0.6f, 1}};
+    p.ds.depthWriteEnable = p.ds.stencilTestEnable = 0;
+    tests[0] = build(&p, &second);
+    for (int i = 1; i < 3; i++) { // where the stencil is 9, or still 5
+        p.ds.depthTestEnable = 0, p.ds.stencilTestEnable = packed;
+        p.ds.front = p.ds.back = (VkStencilOpState){0, 0, 0, VK_COMPARE_OP_EQUAL, 255, 0, i == 1 ? 9 : 5};
+        tests[i] = build(&p, &second);
+    }
+    for (int round = 0; round < 2; round++) {
+        begin();
+        enter(&first);
+        use(marks);
+        rect(0, 0, 32, 64, c[0], 0.25f);
+        fill(t, 0, 0, 32, 64, c[0]);
+        leave();
+        move(z, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+        VkImageSubresourceRange r = {(depth ? VK_IMAGE_ASPECT_DEPTH_BIT : 0) | (stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : 0), 0, 1, 0, 1};
+        vkCmdClearDepthStencilImage(cmd, z->i, z->at, &(VkClearDepthStencilValue){0.5f, 9}, 1, &r);
+        move(z, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL);
+        enter(&second);
+        use(tests[0]);
+        rect(0, 0, 64, 20, c[1], 0.4f);
+        rect(0, 20, 64, 40, c[1], 0.6f);
+        fill(t, depth ? 0 : 32, 0, 64, 20, c[1]);
+        if (!depth) fill(t, 32, 20, 64, 40, c[1]);
+        for (int i = 1; i < 3 && packed; i++) {
+            use(tests[i]);
+            rect(0, i == 1 ? 40 : 52, 64, i == 1 ? 52 : 64, c[1 + i], 0.5f);
+        }
+        if (stencil) fill(t, 0, 40, 64, 52, c[2]);
+        else if (packed) fill(t, 0, 52, 32, 64, c[3]);
+        leave();
+        run();
+        compare(t, "what the tests let through");
+    }
+}
+
+// Views of buffers.
+enum { UNORM, SNORM, FLOATS, UINTS, SINTS };
+static const struct row { const char *name; VkFormat f; int parts, bits, kind; } rows[] = {
+    {"r8", VK_FORMAT_R8_UNORM, 1, 8, UNORM}, {"r8snorm", VK_FORMAT_R8_SNORM, 1, 8, SNORM}, {"r8ui", VK_FORMAT_R8_UINT, 1, 8, UINTS}, {"r8i", VK_FORMAT_R8_SINT, 1, 8, SINTS},
+    {"rg8", VK_FORMAT_R8G8_UNORM, 2, 8, UNORM}, {"rg8snorm", VK_FORMAT_R8G8_SNORM, 2, 8, SNORM}, {"rg8ui", VK_FORMAT_R8G8_UINT, 2, 8, UINTS}, {"rg8i", VK_FORMAT_R8G8_SINT, 2, 8, SINTS},
+    {"rgba8", VK_FORMAT_R8G8B8A8_UNORM, 4, 8, UNORM}, {"rgba8snorm", VK_FORMAT_R8G8B8A8_SNORM, 4, 8, SNORM}, {"rgba8ui", VK_FORMAT_R8G8B8A8_UINT, 4, 8, UINTS}, {"rgba8i", VK_FORMAT_R8G8B8A8_SINT, 4, 8, SINTS},
+    {"bgra8", VK_FORMAT_B8G8R8A8_UNORM, 4, 8, UNORM}, {"abgr8", VK_FORMAT_A8B8G8R8_UNORM_PACK32, 4, 8, UNORM}, {"abgr8snorm", VK_FORMAT_A8B8G8R8_SNORM_PACK32, 4, 8, SNORM},
+    {"abgr8ui", VK_FORMAT_A8B8G8R8_UINT_PACK32, 4, 8, UINTS}, {"abgr8i", VK_FORMAT_A8B8G8R8_SINT_PACK32, 4, 8, SINTS},
+    {"rgb10a2", VK_FORMAT_A2B10G10R10_UNORM_PACK32, 4, 0, UNORM}, {"rgb10a2ui", VK_FORMAT_A2B10G10R10_UINT_PACK32, 4, 0, UINTS}, {"r11g11b10f", VK_FORMAT_B10G11R11_UFLOAT_PACK32, 3, 0, FLOATS},
+    {"r16", VK_FORMAT_R16_UNORM, 1, 16, UNORM}, {"r16snorm", VK_FORMAT_R16_SNORM, 1, 16, SNORM}, {"r16ui", VK_FORMAT_R16_UINT, 1, 16, UINTS}, {"r16i", VK_FORMAT_R16_SINT, 1, 16, SINTS}, {"r16f", VK_FORMAT_R16_SFLOAT, 1, 16, FLOATS},
+    {"rg16", VK_FORMAT_R16G16_UNORM, 2, 16, UNORM}, {"rg16snorm", VK_FORMAT_R16G16_SNORM, 2, 16, SNORM}, {"rg16ui", VK_FORMAT_R16G16_UINT, 2, 16, UINTS}, {"rg16i", VK_FORMAT_R16G16_SINT, 2, 16, SINTS}, {"rg16f", VK_FORMAT_R16G16_SFLOAT, 2, 16, FLOATS},
+    {"rgba16", VK_FORMAT_R16G16B16A16_UNORM, 4, 16, UNORM}, {"rgba16ui", VK_FORMAT_R16G16B16A16_UINT, 4, 16, UINTS}, {"rgba16i", VK_FORMAT_R16G16B16A16_SINT, 4, 16, SINTS}, {"rgba16f", VK_FORMAT_R16G16B16A16_SFLOAT, 4, 16, FLOATS},
+    {"r32ui", VK_FORMAT_R32_UINT, 1, 32, UINTS}, {"r32i", VK_FORMAT_R32_SINT, 1, 32, SINTS}, {"r32f", VK_FORMAT_R32_SFLOAT, 1, 32, FLOATS},
+    {"rg32ui", VK_FORMAT_R32G32_UINT, 2, 32, UINTS}, {"rg32i", VK_FORMAT_R32G32_SINT, 2, 32, SINTS}, {"rg32f", VK_FORMAT_R32G32_SFLOAT, 2, 32, FLOATS},
+    {"rgba32ui", VK_FORMAT_R32G32B32A32_UINT, 4, 32, UINTS}, {"rgba32i", VK_FORMAT_R32G32B32A32_SINT, 4, 32, SINTS}, {"rgba32f", VK_FORMAT_R32G32B32A32_SFLOAT, 4, 32, FLOATS},
+};
+enum { ROWS = sizeof rows / sizeof *rows, ROW_RGBA8 = 8, ROW_RG8UI = 6 };
+static int row_bytes(const struct row *r) { return r->bits ? r->parts * r->bits / 8 : 4; }
+
+static uint16_t to_half(float v) { // from 1/63 to 1, or zero
+    int e;
+    float m = frexpf(v, &e);
+    return v > 0 ? ((e + 14) << 10) + lrintf((m * 2 - 1) * 1024) : 0;
+}
+// Texel n, and the color that the shaders make of it.
+static void put_texel(const struct row *r, uint8_t *p, int n, color c) {
+    const float v[4] = {n % 64 / 63.f, n / 64 % 64 / 63.f, n * 7 % 64 / 63.f, n * 5 % 64 / 63.f};
+    int whole = r->kind == UINTS || r->kind == SINTS;
+    c[0] = c[1] = c[2] = 0, c[3] = whole ? 1 / 255.f : 1;
+    uint32_t w = 0;
+    if (r->f == VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+        for (int i = 0; i < 3; i++) {
+            int lost = i == 2 ? 5 : 4;
+            uint32_t bits = to_half(v[i]) >> lost;
+            w |= bits << 11 * i, c[i] = half(bits << lost);
+        }
+    else if (!r->bits)
+        for (int i = 0; i < 4; i++) {
+            int most = i == 3 ? 3 : whole ? 255 : 1023;
+            uint32_t bits = lrintf(v[i] * most);
+            w |= bits << 10 * i, c[i] = bits / (whole ? 255.f : most);
+        }
+    if (!r->bits) memcpy(p, &w, 4);
+    for (int i = 0; i < r->parts && r->bits; i++) {
+        int at = r->f == VK_FORMAT_B8G8R8A8_UNORM && i < 3 ? 2 - i : i, bytes = r->bits / 8;
+        uint32_t most = r->kind == SNORM ? (1u << (r->bits - 1)) - 1 : (1ull << r->bits) - 1, bits;
+        c[i] = v[i];
+        if (whole) { // the upper bits say something else
+            bits = lrintf(v[i] * 255), c[i] = bits / 255.f;
+            bits |= (r->kind == SINTS ? 0xfffffa00 : 0x35a00) & most;
+        } else if (r->kind == FLOATS && r->bits == 16) bits = to_half(v[i]);
+        else if (r->kind == FLOATS) memcpy(&bits, &v[i], 4);
+        else bits = lrintf(v[i] * most);
+        memcpy(p + at * bytes, &bits, bytes);
+    }
+}
+
+#define ROW_CALLS(X) X(vkCreateBufferView) X(vkDestroyBufferView)
+ROW_CALLS(DECLARE)
+enum { TEXELS = VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT };
+static VkBufferView row_view(const struct row *r, struct buffer *b, VkDeviceSize offset, VkDeviceSize range) {
+    VkFormatProperties can;
+    vkGetPhysicalDeviceFormatProperties(gpu, r->f, &can);
+    if (!(can.bufferFeatures & VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT)) skip("%s is not for buffers", r->name);
+    ROW_CALLS(NEED)
+    VkBufferViewCreateInfo i = {.sType = VK_STRUCTURE_TYPE_BUFFER_VIEW_CREATE_INFO, .buffer = b->b, .format = r->f, .offset = offset, .range = range};
+    VkBufferView v = 0;
+    must(vkCreateBufferView(dev, &i, 0, &v), "vkCreateBufferView");
+    return v;
+}
+static void bind_row(VkDescriptorSet s, int slot, VkBufferView v) {
+    VkWriteDescriptorSet w = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .dstSet = s, .dstBinding = slot, .descriptorCount = 1, .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, .pTexelBufferView = &v};
+    vkUpdateDescriptorSets(dev, 1, &w, 0, 0);
+}
+// Draw with the first texel that the shaders are to look at.
+static void draw_rows(struct pass *pass, VkPipeline p, VkPipelineLayout l, VkDescriptorSet s, int first, int vertices) {
+    static struct buffer vb;
+    if (!vb.b) vb = buffer(sizeof corners, VERTICES, corners);
+    int32_t words[12] = {first};
+    enter(pass);
+    use(p);
+    bind(0, &vb, 0);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, l, 0, 1, &s, 0, 0);
+    vkCmdPushConstants(cmd, l, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof words, words);
+    vkCmdDraw(cmd, vertices, 1, 0, 0);
+    leave();
+}
+static void row_layout(struct pipe *p, int count, VkDescriptorSet *s) {
+    VkDescriptorSetLayout l = set_layout(count, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT);
+    *s = descriptors(l, count, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER);
+    p->b[p->bindings++] = (VkVertexInputBindingDescription){0, 8, VK_VERTEX_INPUT_RATE_VERTEX};
+    p->a[p->attrs++] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    p->layout = layout_with(l, 1);
+}
+
+static void row_formats(int arg) {
+    const struct row *r = &rows[arg];
+    int bytes = row_bytes(r), start = 3 * 64;
+    struct image *t = target(&formats[RGBA8]);
+    struct pass pass = make_pass(t, 0, 0, 0);
+    struct buffer b = buffer(start + W * H * bytes + 100, TEXELS, 0);
+    memset(b.map, 0x55, b.size);
+    VkBufferView v = row_view(r, &b, start, W * H * bytes);
+    struct pipe floats = PIPE(PLACE_VS, ROW_FS), ints = PIPE(PLACE_VS, ROW_INT_FS), uints = PIPE(PLACE_VS, ROW_UINT_FS);
+    struct pipe *p = r->kind == UINTS ? &uints : r->kind == SINTS ? &ints : &floats;
+    VkDescriptorSet s;
+    row_layout(p, 1, &s);
+    bind_row(s, 0, v);
+    VkPipeline pipeline = build(p, &pass);
+    begin();
+    draw_rows(&pass, pipeline, p->layout, s, 0, 6);
+    for (int i = 0; i < W * H; i++) put_texel(r, (uint8_t *)b.map + start + i * bytes, i, t->want[i / W][i % W]);
+    run();
+    compare(t, "the texels of the buffer");
+}
+
+enum { R_VERTEX, R_SIZE, R_LAST, R_AGAIN, R_COPIED, R_TWO, R_OUTSIDE, R_WAYS };
+static const char *const row_ways[] = {"vertex", "size", "last", "again", "copied", "two", "outside"};
+static void row_uses(int how) {
+    const struct row *rgba8 = &rows[ROW_RGBA8];
+    struct image *t = target(&formats[RGBA8]);
+    struct pass pass = make_pass(t, 0, 0, 0);
+    struct pipe plain = PIPE(PLACE_VS, ROW_FS), size = PIPE(PLACE_VS, ROW_SIZE_FS), two = PIPE(PLACE_VS, ROW_TWO_FS), pulled = PIPE(ROW_VS, COLOR_FS);
+    struct pipe *p = how == R_SIZE ? &size : how == R_TWO ? &two : how == R_VERTEX ? &pulled : &plain;
+    VkDescriptorSet s;
+    row_layout(p, how == R_TWO ? 2 : 1, &s);
+    if (how == R_VERTEX) p->bindings = p->attrs = 0;
+    VkPipeline pipeline = build(p, &pass);
+    int most = about.limits.maxTexelBufferElements < 65536 ? about.limits.maxTexelBufferElements : 65536;
+    struct buffer b = buffer(65536 * 4, TEXELS, 0);
+    uint8_t *texels = b.map;
+    if (how == R_VERTEX) {
+        static const color c[] = {{1, 0.4f, 0.2f, 1}, {0.2f, 0.6f, 1, 1}};
+        float (*v)[4] = b.map;
+        for (int i = 0; i < 16; i++) // squares in every cell
+            for (int k = 0; k < 6; k++) {
+                float place[4] = {(i % 4 + corners[k][0]) / 4, (i / 4 + corners[k][1]) / 4, 0, 0};
+                memcpy(v[(i * 6 + k) * 2 + 8], place, 16), memcpy(v[(i * 6 + k) * 2 + 9], c[i % 2], 16);
+            }
+        bind_row(s, 0, row_view(&rows[ROWS - 1], &b, 0, VK_WHOLE_SIZE));
+        begin();
+        draw_rows(&pass, pipeline, p->layout, s, 8, 96);
+        for (int i = 0; i < 16; i++) cell(t, i, c[i % 2]);
+        run();
+        compare(t, "vertices from a view");
+    } else if (how == R_SIZE) {
+        const int sizes[] = {1, 300, most};
+        for (int i = 0; i < 3; i++) {
+            bind_row(s, 0, row_view(rgba8, &b, i ? 0 : 128, sizes[i] * 4));
+            begin();
+            draw_rows(&pass, pipeline, p->layout, s, 0, 6);
+            fill(t, 0, 0, W, H, (color){(sizes[i] & 255) / 255.f, (sizes[i] >> 8 & 255) / 255.f, (sizes[i] >> 16) / 255.f, 1});
+            run();
+            compare(t, "the number of texels");
+        }
+    } else if (how == R_TWO) {
+        struct buffer other = buffer(W * H * 2, TEXELS, 0);
+        bind_row(s, 0, row_view(rgba8, &b, 0, W * H * 4));
+        bind_row(s, 1, row_view(&rows[ROW_RG8UI], &other, 0, VK_WHOLE_SIZE));
+        begin();
+        draw_rows(&pass, pipeline, p->layout, s, 0, 6);
+        for (int i = 0; i < W * H; i++) {
+            color c, d;
+            put_texel(rgba8, texels + i * 4, i, c), put_texel(&rows[ROW_RG8UI], (uint8_t *)other.map + i * 2, i * 3, d);
+            memcpy(t->want[i / W][i % W], (color){c[0], c[1], d[0], d[1]}, sizeof c);
+        }
+        run();
+        compare(t, "texels of two buffers");
+    } else {
+        // The end of the longest view, or much less than the shader wants.
+        int count = how == R_OUTSIDE ? 100 : most, first = how == R_OUTSIDE ? 0 : most - W * H;
+        bind_row(s, 0, row_view(rgba8, &b, 0, count * 4));
+        for (int round = 0; round < 3; round++) {
+            static uint32_t data[W * H];
+            uint8_t *to = how == R_COPIED ? (uint8_t *)data : texels + first * 4;
+            static color made[H][W];
+            for (int i = 0; i < W * H; i++) put_texel(rgba8, to + i * 4, i + round * 77, made[i / W][i % W]);
+            begin();
+            if (how == R_COPIED) {
+                vkCmdUpdateBuffer(cmd, b.b, first * 4, sizeof data, data);
+                sync_all();
+            }
+            draw_rows(&pass, pipeline, p->layout, s, first, 6);
+            memcpy(t->want, made, sizeof made);
+            run();
+            if (how == R_OUTSIDE) { // what comes from outside of the view can be anything
+                struct buffer got = fetch(t);
+                for (int i = count; i < W * H; i++) decode(t->f, (uint8_t *)got.map + i * 4, t->want[i / W][i % W]);
+            }
+            compare(t, "texels written since");
+            if (how == R_LAST) break;
+        }
+    }
+}
+
+// Vertices from a texture, in passes of every kind.
+struct pulled { VkPipeline p; VkPipelineLayout l; VkDescriptorSet s; };
+static struct pulled pull(struct pass *pass, struct pipe p) {
+    struct pulled r;
+    struct buffer b = buffer(16 * 6 * 32, TEXELS, 0);
+    float (*v)[4] = b.map;
+    for (int i = 0; i < 16; i++)
+        for (int k = 0; k < 6; k++) {
+            float place[4] = {(i % 4 + corners[k][0]) / 4, (i / 4 + corners[k][1]) / 4, 0, 0}, c[4] = {i % 4 / 3.f, i / 4 / 3.f, 1, 1};
+            memcpy(v[(i * 6 + k) * 2], place, 16), memcpy(v[(i * 6 + k) * 2 + 1], c, 16);
+        }
+    row_layout(&p, 1, &r.s);
+    p.bindings = p.attrs = 0;
+    bind_row(r.s, 0, row_view(&rows[ROWS - 1], &b, 0, VK_WHOLE_SIZE));
+    r.p = build(&p, pass), r.l = p.layout;
+    return r;
+}
+static void pull_cells(struct pulled *q, int first, int count) {
+    int32_t words[12] = {first * 12};
+    use(q->p);
+    vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, q->l, 0, 1, &q->s, 0, 0);
+    vkCmdPushConstants(cmd, q->l, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof words, words);
+    vkCmdDraw(cmd, count * 6, 1, 0, 0);
+}
+enum { V_ONE, V_MANY, V_LOAD, V_MRT, V_CLEARED, V_BLENDED, V_D24S8, V_D24S8_LOAD, V_D16, V_D16_LOAD, V_WAYS };
+static const char *const pulled_ways[] = {"one", "many", "load", "mrt", "cleared", "blended", "d24s8", "d24s8-load", "d16", "d16-load"};
+static void pulled(int how) {
+    struct image *t = target(&formats[RGBA8]), *u = how == V_MRT ? target(&formats[RGBA8]) : 0;
+    struct image *z = how >= V_D24S8 ? depth_image(&depth_formats[how < V_D16], 0) : 0;
+    int load = how == V_LOAD || how == V_D24S8_LOAD || how == V_D16_LOAD;
+    struct pass first = make_pass(t, u, z, 0), pass = load ? make_pass(t, u, z, 1) : first;
+    struct pipe plain = PIPE(RECT_VS, COLOR_FS), p = PIPE(ROW_VS, COLOR_FS);
+    vertex_input(&plain);
+    if (u) plain.fs = p.fs = SAME2_FS, plain.fs_size = p.fs_size = sizeof SAME2_FS;
+    if (z) {
+        p.ds.depthTestEnable = plain.ds.depthTestEnable = plain.ds.depthWriteEnable = 1;
+        p.ds.depthCompareOp = plain.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    }
+    if (how == V_BLENDED) {
+        p.blend.blendEnable = 1, p.blend.srcColorBlendFactor = p.blend.dstColorBlendFactor = VK_BLEND_FACTOR_CONSTANT_ALPHA;
+        p.blend.srcColorBlendFactor = VK_BLEND_FACTOR_ONE, p.blend.dstColorBlendFactor = VK_BLEND_FACTOR_ONE;
+        p.blend.srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    }
+    struct pulled cells = pull(&pass, p);
+    VkPipeline rects = build(&plain, &first);
+    static const color blue = {0, 0, 1, 1}, red = {1, 0, 0, 1};
+    for (int round = 0; round < 2; round++) {
+        begin();
+        enter(&first);
+        if (how != V_ONE) { // a square in front of some cells
+            use(rects);
+            rect(8, 8, 40, 24, blue, 0.25f);
+            fill(t, 8, 8, 40, 24, blue);
+        }
+        if (load) leave(), enter(&pass);
+        for (int i = 0; i < (how == V_ONE ? 1 : 4); i++) {
+            int n = (i * 5 + round) % 16;
+            pull_cells(&cells, n, 1);
+            for (int y = n / 4 * CELL; y < n / 4 * CELL + CELL; y++)
+                for (int x = n % 4 * CELL; x < n % 4 * CELL + CELL; x++) {
+                    float *c = t->want[y][x], old[3] = {c[0], c[1], c[2]};
+                    if (z && x >= 8 && x < 40 && y >= 8 && y < 24) continue;
+                    memcpy(c, (color){n % 4 / 3.f, n / 4 / 3.f, 1, 1}, sizeof(color));
+                    for (int k = 0; k < 3 && how == V_BLENDED; k++) c[k] = fminf(1, c[k] + old[k]);
+                }
+            if (how == V_CLEARED && i == 1) {
+                VkClearAttachment ca = {VK_IMAGE_ASPECT_COLOR_BIT, 0, {.color = {.float32 = {1, 0, 0, 1}}}};
+                vkCmdClearAttachments(cmd, 1, &ca, 1, &(VkClearRect){{{20, 0}, {30, 64}}, 0, 1});
+                fill(t, 20, 0, 50, 64, red);
+            }
+        }
+        leave();
+        run();
+        compare(t, "cells from a view");
+        if (u) memcpy(u->want, t->want, sizeof t->want), compare(u, "the same in the second image");
+    }
+}
+
+// The same formats in vertex buffers, a color for each cell.
+static void input_formats(int arg) {
+    const struct row *r = &rows[arg];
+    VkFormatProperties can;
+    vkGetPhysicalDeviceFormatProperties(gpu, r->f, &can);
+    if (!(can.bufferFeatures & VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT)) skip("%s is not for vertices", r->name);
+    int bytes = row_bytes(r), stride = 8 + (bytes < 4 ? 4 : bytes);
+    struct image *t = target(&formats[RGBA8]);
+    struct pass pass = make_pass(t, 0, 0, 0);
+    struct buffer b = buffer(96 * stride, VERTICES, 0);
+    struct pipe floats = PIPE(INPUT_VS, COLOR_FS), ints = PIPE(INPUT_INT_VS, COLOR_FS), uints = PIPE(INPUT_UINT_VS, COLOR_FS);
+    struct pipe *p = r->kind == UINTS ? &uints : r->kind == SINTS ? &ints : &floats;
+    p->b[p->bindings++] = (VkVertexInputBindingDescription){0, stride, VK_VERTEX_INPUT_RATE_VERTEX};
+    p->a[p->attrs++] = (VkVertexInputAttributeDescription){0, 0, VK_FORMAT_R32G32_SFLOAT, 0};
+    p->a[p->attrs++] = (VkVertexInputAttributeDescription){1, 0, r->f, 8};
+    VkPipeline pipeline = build(p, &pass);
+    begin();
+    enter(&pass);
+    use(pipeline);
+    bind(0, &b, 0);
+    vkCmdDraw(cmd, 96, 1, 0, 0);
+    leave();
+    for (int i = 0; i < 16; i++) {
+        color c;
+        for (int k = 0; k < 6; k++) {
+            uint8_t *v = (uint8_t *)b.map + (i * 6 + k) * stride;
+            memcpy(v, (float[2]){(i % 4 + corners[k][0]) / 4, (i / 4 + corners[k][1]) / 4}, 8);
+            put_texel(r, v + 8, i * 269 + 3, c);
+        }
+        cell(t, i, c);
+    }
+    run();
+    compare(t, "colors of the vertices");
+}
+
 enum { FAR_VERTEX, FAR_INDEX, FAR_FETCH, FAR_INSTANCE, FARS };
 static const char *const fars[] = {"vertex", "index", "fetch", "instance"};
 static void out_of_range(int arg) {
@@ -2114,6 +2735,16 @@ int main(int argc, char **argv) {
     for (int i = 0; i < INDIRECTS; i++) add(indirect, i, "indirect-%s", indirects[i]);
     for (int i = 0; i < 8; i++) add(depth_bias, i, "depthbias-%s%s-%s", i & 2 ? "slope" : "constant", i & 1 ? "-dynamic" : "", i / 4 ? "d24s8" : "d16");
     for (int i = 0; i < S_WAYS; i++) add(multisampled, i, "samples4-%s", sampled_ways[i]);
+    for (int i = 0; i < QUERIES; i++) add(counted, i, "query-%s", queries[i]);
+    for (int i = 0; i < L_WAYS; i++) add(counted_long, i, "query-%s", long_ways[i]);
+    for (int i = 0; i < 2 * FORMATS; i++) add(cleared, i, "clear-%s%s", formats[i % FORMATS].name, i < FORMATS ? "" : "-target");
+    add(cleared_parts, 0, "clear-parts");
+    add(cleared_parts, 1, "clear-large");
+    for (int i = 0; i < C_KINDS; i++) add(cleared_depth, i, "clear-%s", zs_clears[i]);
+    for (int i = 0; i < ROWS; i++) add(row_formats, i, "texels-%s", rows[i].name);
+    for (int i = 0; i < R_WAYS; i++) add(row_uses, i, "texels-%s", row_ways[i]);
+    for (int i = 0; i < ROWS; i++) add(input_formats, i, "input-%s", rows[i].name);
+    for (int i = 0; i < V_WAYS; i++) add(pulled, i, "pulled-%s", pulled_ways[i]);
     add(many_indirect, 65, "indirect-65");
     add(many_indirect, 1500, "indirect-1500");
     add(many_indirect, 12000, "indirect-12000");

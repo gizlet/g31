@@ -83,6 +83,8 @@ types-rgb9e5-packed
 copybits-rg16f-rgba8
 
 # vkcheck
+pulled-d16
+pulled-d16-load
 owndepth-d16
 owndepth-d24s8
 owndepth-d16-shared
@@ -91,7 +93,6 @@ samples4-part
 limit-maxImageDimension1D
 limit-maxImageDimensionCube
 limit-maxImageArrayLayers
-limit-maxTexelBufferElements
 limit-maxDescriptorSetSamplers
 limit-maxDescriptorSetUniformBuffers
 limit-maxDescriptorSetStorageBuffers
