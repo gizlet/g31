@@ -2897,6 +2897,92 @@ static void spilled(int arg) { // 1: in the vertex shader
     check(&t, "more values than registers");
 }
 
+// ----------------------------------------------------------- large meshes
+
+// The hardware can compute all positions first, and what else the vertex
+// shader stores only for triangles that can be seen.
+enum { Y_INSIDE, Y_OUTSIDE, Y_PART, Y_INSTANCES, Y_BEHIND, Y_NUMBER, Y_KINDS };
+static const char *const large_kinds[] = {"inside", "outside", "part", "instances", "behind", "number"};
+enum { Y_SHORT, Y_INT, Y_ARRAYS, Y_HOWS };
+static const char *const large_hows[] = {"short", "int", "arrays"};
+enum { CELLS = 32, EDGE = CELLS + 1, CORNERS = CELLS * CELLS * 6 };
+
+static void large_mesh(int arg) { // 1: back faces are left out, 2: more draws in the pass
+    static struct target t;
+    static float points[EDGE * EDGE][2], apart[CORNERS][2];
+    static uint32_t large[CORNERS];
+    static uint16_t small[CORNERS];
+    int how = arg / 4 % Y_HOWS, kind = arg / 4 / Y_HOWS;
+    GLuint vao, buffers[3], p = program(
+        "#version 300 es\nlayout(location = 0) in vec2 place;\nlayout(location = 1) in float shift;\n"
+        "uniform vec4 rect;\nuniform float z;\nuniform int number;\nout vec2 at;\nflat out vec4 cell;\n"
+        "void main() { vec2 p = place; int i = gl_VertexID / 6, k = gl_VertexID % 6;\n"
+        "  if (number == 1) p = vec2(gl_VertexID % 33, gl_VertexID / 33);\n"
+        "  if (number == 2) p = vec2(i % 32, i / 32) + vec2(k < 2 || k == 3, k == 1 || k == 3 || k == 4);\n"
+        "  at = p / 32.0; gl_Position = vec4(mix(rect.xy, rect.zw, at) + vec2(shift, 0), z, 1.0);\n"
+        "  cell = vec4(mod(p.x * 7.0 + p.y * 3.0, 16.0) / 16.0, mod(p.x * 5.0 + p.y, 16.0) / 16.0, gl_InstanceID, 0.0); }\n",
+        "#version 300 es\nprecision highp float;\nin vec2 at;\nflat in vec4 cell;\nout vec4 o;\n"
+        "void main() { o = vec4(at.x, (at.y + cell.z) * 0.5, cell.xy); }\n");
+    if (!make(&t, RGBA8, depth_buffer())) return;
+    for (int i = 0; i < EDGE * EDGE; i++) points[i][0] = i % EDGE, points[i][1] = i / EDGE;
+    for (int i = 0; i < CORNERS; i++) {
+        // Both triangles of a cell take their number from its first corner.
+        static const int corners[] = {1, EDGE + 1, 0, EDGE + 1, EDGE, 0};
+        large[i] = small[i] = i / 6 / CELLS * EDGE + i / 6 % CELLS + corners[i % 6];
+        memcpy(apart[i], points[large[i]], sizeof *apart);
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(3, buffers);
+    glBindBuffer(GL_ARRAY_BUFFER, buffers[0]);
+    if (how == Y_ARRAYS) glBufferData(GL_ARRAY_BUFFER, sizeof apart, apart, GL_STATIC_DRAW);
+    else glBufferData(GL_ARRAY_BUFFER, sizeof points, points, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    if (kind != Y_NUMBER) glEnableVertexAttribArray(0);
+    if (kind == Y_INSTANCES) {
+        static const float shifts[] = {0, 1};
+        glBindBuffer(GL_ARRAY_BUFFER, buffers[2]);
+        glBufferData(GL_ARRAY_BUFFER, sizeof shifts, shifts, GL_STATIC_DRAW);
+        glVertexAttribPointer(1, 1, GL_FLOAT, 0, 0, 0);
+        glVertexAttribDivisor(1, 1);
+        glEnableVertexAttribArray(1);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, buffers[1]);
+    if (how == Y_INT) glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof large, large, GL_STATIC_DRAW);
+    else glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof small, small, GL_STATIC_DRAW);
+
+    // Where the mesh is, in pixels. Two kinds draw only the upper half of it.
+    float x0 = kind == Y_OUTSIDE ? -64 : 0, x1 = kind == Y_OUTSIDE ? 128 : kind == Y_INSTANCES ? 32 : 64, y0 = x0, y1 = kind == Y_OUTSIDE ? 128 : 64;
+    int half = kind == Y_PART || kind == Y_NUMBER, first = half ? CORNERS / 2 : 0, instances = kind == Y_INSTANCES ? 2 : 1;
+    clear(&t, D, 1);
+    glEnable(GL_DEPTH_TEST);
+    for (int i = 0; i < 4 && arg & 2; i++) rect(&t, 9 * i, 5 * i, 9 * i + 30, 5 * i + 9, .5f, palette[i % 4]);
+    if (kind == Y_BEHIND) rect(&t, 0, 0, 32, 64, -.5f, B);
+    if (arg & 1) glEnable(GL_CULL_FACE);
+    glUseProgram(p);
+    glUniform1i(glGetUniformLocation(p, "number"), kind != Y_NUMBER ? 0 : how == Y_ARRAYS ? 2 : 1);
+    glBindVertexArray(vao);
+    for (int back = arg & 1; back >= 0; back--) { // nothing is left of the turned one
+        glUniform4f(glGetUniformLocation(p, "rect"), (back ? x1 : x0) / 32 - 1, y0 / 32 - 1, (back ? x0 : x1) / 32 - 1, y1 / 32 - 1);
+        glUniform1f(glGetUniformLocation(p, "z"), back ? -.9f : 0);
+        if (how == Y_ARRAYS) glDrawArraysInstanced(GL_TRIANGLES, first, CORNERS - first, instances);
+        else glDrawElementsInstanced(GL_TRIANGLES, CORNERS - first, how == Y_INT ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT,
+                                     (void *)(intptr_t)(first * (how == Y_INT ? 4 : 2)), instances);
+    }
+    glDisable(GL_CULL_FACE);
+    glDisable(GL_DEPTH_TEST);
+    for (int y = half ? 32 : 0; y < H; y++)
+        for (int x = kind == Y_BEHIND ? 32 : 0; x < W; x++) {
+            int instance = kind == Y_INSTANCES && x >= 32;
+            float u = (x + .5f - instance * 32 - x0) / (x1 - x0), v = (y + .5f - y0) / (y1 - y0);
+            int cx = u * CELLS, cy = v * CELLS;
+            const color c = {u, (v + instance) * .5f, (cx * 7 + cy * 3) % 16 / 16.f, (cx * 5 + cy) % 16 / 16.f};
+            put(&t, x, y, x + 1, y + 1, c);
+        }
+    no_error("drawing");
+    check(&t, "a large mesh");
+}
+
 // ------------------------------------------------------------- hard conditions
 
 // A pass that keeps the GPU busy for a while, and paints `c`.
@@ -4104,6 +4190,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 13; i++) add(compiles, i, "shader-form%d", i);
     for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
     for (int i = 0; i < 2 * Z_FORMS; i++) add(spilled, i, "spill-%s-%s", spill_forms[i / 2], i & 1 ? "vertex" : "pixel");
+    for (int i = 0; i < 4 * Y_HOWS * Y_KINDS; i++)
+        add(large_mesh, i, "largemesh-%s-%s%s%s", large_hows[i / 4 % Y_HOWS], large_kinds[i / 4 / Y_HOWS], i & 1 ? "-culled" : "",
+            i & 2 ? "-many" : "");
     for (int i = 0; i < J_WAYS; i++) add(attached, i, "attach-%s", attach_ways[i]);
     for (int i = 0; i < K_SHAPES * K_PARTS; i++) add(skipped_part, i, "skip-%s-%s", skip_shapes[i / K_PARTS], skip_parts[i % K_PARTS]);
     for (int i = 0; i < 2 * WRITES; i++) add(stale, i, "stale-%s%s", writes[i % WRITES], i < WRITES ? "" : "-flush");

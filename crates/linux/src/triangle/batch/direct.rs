@@ -25,6 +25,8 @@ mod ops;
 mod shaders;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(super) use tests::LIKE_BEFORE;
 mod vertices;
 
 pub use ops::{DrawTargets, PassOp};
@@ -223,6 +225,51 @@ fn parts<'a>(draw: &'a ListDraw<'_>) -> Parts<'a> {
     }
 }
 
+/// Whether to run the vertex shader in two halves, from one job: the first one
+/// for the positions of all vertices that belong to a triangle, and the other
+/// one for those of triangles that can be seen. Else one job runs all of it for
+/// every vertex, beside another one for the triangles.
+///
+/// What takes the time is above all the memory that the outputs go to, so that
+/// vertices outside of the window or between the samples pay. Measured on the
+/// hardware with two varyings, whole frames take up to 4% longer where all
+/// vertices can be seen, as long where five of six can, and 12% less where half
+/// of them can. One varying saves half as much.
+pub(super) fn in_halves(
+    program: &Program,
+    state: &RasterState,
+    layout: &GeneralMeshLayout,
+) -> bool {
+    if state.primitive != Primitive::Triangles
+        || !layout.idvs_aligned()
+        || program.writes_point_size()
+        || program.fragment_config().tls_per_thread != 0
+    {
+        return false;
+    }
+    let Some((first, second)) = program.idvs_entries() else {
+        return false;
+    };
+    #[cfg(test)]
+    if LIKE_BEFORE.get() {
+        return layout.indices > 0 && use_idvs(program, state.cull_front || state.cull_back);
+    }
+    // The one job takes longer to start. Culling leaves out half of a figure.
+    let whole = program.fragment_entry();
+    let (least, twice) = match program.interpolator_count() {
+        _ if state.cull_front || state.cull_back => (64, whole + 256),
+        0 | 1 => return false,
+        varyings => (512, 192 * varyings),
+    };
+    if layout.vertices * layout.instances < least {
+        return false;
+    }
+    // Both halves of a skinned figure move its bones.
+    let halves = program.code().len() - first;
+    debug_assert!((first..program.code().len()).contains(&second));
+    halves <= whole + twice || (1..layout.vertices / 2).contains(&layout.indices)
+}
+
 fn fits_textures(program: &Program, texture: Option<&SampledImage>) -> bool {
     let views = texture.map_or(0, |t| t.view_count());
     if texture.is_some() != program.needs_sampled_image()
@@ -301,7 +348,7 @@ impl<'a> DirectPass<'a> {
             state,
             texture: image,
         };
-        let can_index = layout.indices > 0 && layout.idvs_aligned();
+        let indexed = in_halves(program, state, &layout);
         let number = self.items.len() as u16;
         let found = std::mem::replace(&mut self.recent[common.hash() % 32], number);
         let before = self.items.get(usize::from(found)).filter(|b| {
@@ -312,15 +359,15 @@ impl<'a> DirectPass<'a> {
             };
             last.same(&common)
                 && b.layout.attrs == layout.attrs
-                && (b.layout.indices > 0 && b.layout.idvs_aligned()) == can_index
+                && b.indexed == indexed
                 && match (&b.route, &route) {
                     (None, None) => true,
                     (Some(a), Some(b)) => a.masks == b.masks && std::ptr::eq(a.blend, b.blend),
                     _ => false,
                 }
         });
-        let (shaders, textures, indexed) = if let Some(b) = before {
-            (b.shaders, b.textures, b.indexed)
+        let (shaders, textures) = if let Some(b) = before {
+            (b.shaders, b.textures)
         } else {
             self.frame.check(program, route.is_some())?;
             if state.counter != 0
@@ -339,16 +386,13 @@ impl<'a> DirectPass<'a> {
                     (Some(slot), counts)
                 }
             };
-            let indexed = can_index
-                && use_idvs(program, state.cull_front || state.cull_back)
-                && !program.writes_point_size();
             let key = Shaders {
                 attributes: layout.attrs,
                 textures: counts,
                 indexed,
                 ..Shaders::new(program, state, route)
             };
-            (self.shaders(key)?, textures, indexed)
+            (self.shaders(key)?, textures)
         };
         let at = *arena;
         if vertices.inline() {

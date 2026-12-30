@@ -561,7 +561,7 @@ fn encode_mesh_draw(
     layout: GeneralMeshLayout,
     inline: bool,
     program: &Program,
-    cull: bool,
+    state: &RasterState,
     arena_off: usize,
     geometry: u64,
     arena_va: u64,
@@ -579,7 +579,7 @@ fn encode_mesh_draw(
         let in_va = mesh_va.ok_or_else(|| invalid("missing general mesh GPU buffer"))?;
         (in_va, arena_va)
     };
-    let idvs = if use_idvs(program, cull) && layout.indices > 0 && layout.idvs_aligned() {
+    let idvs = if direct::in_halves(program, state, &layout) {
         let (pw, vw) = program.idvs_wide();
         program
             .idvs_entries()
@@ -1123,7 +1123,7 @@ impl RecordPass {
                 *layout,
                 *inline,
                 program,
-                head_state.cull_front || head_state.cull_back,
+                &head_state,
                 d.arena_off,
                 geometry,
                 arena_va,
@@ -2093,6 +2093,7 @@ mod tests {
 
     #[test]
     fn fast_pass_matches_prepared_lists_bit_for_bit() {
+        direct::LIKE_BEFORE.set(true);
         let p_preload = color_preload_program().unwrap();
         let vs_src = "#version 300 es\nin vec2 pos;\nin vec2 uv;\nout vec2 v;\nvoid main() {\n    v = uv;\n    gl_Position = vec4(pos, 0.0, 1.0);\n}\n";
         let fs_src = "#version 300 es\nprecision highp float;\nuniform vec4 u_tint;\nuniform highp sampler2D u_tex;\nin vec2 v;\nout vec4 color;\nvoid main() {\n    color = texture(u_tex, v) * u_tint;\n}\n";

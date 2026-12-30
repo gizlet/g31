@@ -17,6 +17,12 @@ const CODE: u64 = 0x0400_0000;
 const HEAP: u64 = 0x0800_0000;
 const STACK: u64 = 0x0a00_0000;
 
+thread_local! {
+    /// Choose the kind of jobs as the general path does, to compare with it.
+    pub(in crate::triangle::batch) static LIKE_BEFORE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
+}
+
 #[derive(Clone)]
 struct Part {
     gpu: u64,
@@ -1134,6 +1140,7 @@ fn passes_mean_the_same_as_those_of_the_general_path() {
 }
 
 fn compare_random_passes() {
+    LIKE_BEFORE.set(true);
     let device = faults::fixture_with(|info| {
         info.tiler_features = FEATURES;
         info.thread_tls_alloc = 512;
@@ -1307,6 +1314,79 @@ fn compare_random_passes() {
         indexed += pass.shaders.iter().filter(|s| s.indexed).count();
     }
     assert!(indexed > 20, "jobs of both kinds: {indexed}");
+}
+
+#[test]
+fn halves_of_a_vertex_shader_run_where_that_saves_work() {
+    let program = |varyings: usize, body: &str| {
+        let vertex = format!(
+            "#version 300 es
+             layout(location = 0) in vec4 place; layout(location = 1) in vec4 normal;
+             uniform mat4 view; uniform mat4 bones[4]; uniform vec4 lights[6];
+             out vec4 color, from; void main() {{ {body} }}"
+        );
+        let read = ["color", "color * from"][varyings - 1];
+        let fragment = format!(
+            "#version 300 es
+             precision highp float; in vec4 color, from; out vec4 result;
+             void main() {{ result = {read}; }}"
+        );
+        let mut vertex = compile_general_shader(ShaderStage::Vertex, &vertex).unwrap();
+        vertex.enable_fast_opt();
+        let fragment = compile_general_shader(ShaderStage::Fragment, &fragment).unwrap();
+        link(&vertex, &fragment).unwrap()
+    };
+    let light = |i: usize| {
+        format!(
+            "way = lights[{i}].xyz - place.xyz;
+             sum += max(dot(normalize(way), n), 0.0) * lights[{i}].w / (1.0 + dot(way, way));"
+        )
+    };
+    let lights: String = (0..6).map(light).collect();
+    let lit = format!(
+        "gl_Position = view * place; vec3 n = normalize(normal.xyz); vec3 way, sum = vec3(0.0);
+         {lights} color = vec4(pow(sum, vec3(0.45)), 1.0); from = place;"
+    );
+    let lit = program(2, &lit);
+    let skinned = program(
+        2,
+        "mat4 bone = bones[int(normal.w) & 3] * 0.5 + bones[int(place.w) & 3] * 0.5;
+         gl_Position = view * (bone * vec4(place.xyz, 1.0)); from = place;
+         color = bone * vec4(normal.xyz, 0.0);",
+    );
+    let [single, small] = [1, 2].map(|varyings| {
+        program(
+            varyings,
+            "gl_Position = view * place; color = normal; from = place;",
+        )
+    });
+
+    let layout = |vertices: usize, indices: usize| {
+        let mut layout = GeneralMeshLayout::rows(vertices, 2).unwrap();
+        layout.indices = indices;
+        layout
+    };
+    let state = RasterState::default();
+    let culled = RasterState {
+        cull_back: true,
+        ..state
+    };
+    // Whether they do without and with culling.
+    for (name, program, vertices, indices, halves) in [
+        ("grass", &lit, 3650, 4881, [true, true]),
+        ("a figure", &skinned, 900, 4800, [false, true]),
+        ("a wall", &small, 600, 1800, [true, true]),
+        ("a wall with one varying", &single, 600, 1800, [false, true]),
+        ("a small wall", &small, 300, 900, [false, true]),
+        ("a box", &small, 72, 108, [false, true]),
+        ("a sign", &small, 4, 6, [false, false]),
+        ("a part of a figure", &skinned, 1681, 18, [true, true]),
+        ("triangles without indices", &lit, 3000, 0, [true, true]),
+    ] {
+        let layout = layout(vertices, indices);
+        let found = [&state, &culled].map(|state| in_halves(program, state, &layout));
+        assert_eq!(found, halves, "{name}");
+    }
 }
 
 /// Programs for points, lines and several targets.

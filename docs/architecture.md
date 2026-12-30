@@ -108,6 +108,16 @@ Other draws [share their state](../crates/core/src/gl/vertex/recent.rs) with an
 earlier draw of the pass. The encoder then knows from the address alone that a
 state is there already.
 
+Most of the time that a vertex takes goes into the memory for its outputs. The
+compiler therefore also makes two halves of a vertex shader. The hardware runs
+the first one for all vertices, to find their positions, and the other one only
+for the vertices of triangles that can be seen. This saves work where triangles
+face away or lie outside of the window. It costs some where a mesh is small,
+where there is only one varying, and where both halves would compute much of the
+same, such as the bones of a figure. The encoder
+[decides](../crates/linux/src/triangle/batch/direct.rs) for each draw from the
+number of its vertices and varyings and the size of the halves.
+
 Builds for tests and with debug assertions use the older paths, which check
 each job a second time. The [checks on a board](../tests/device/README.md)
 cover the encoder.
