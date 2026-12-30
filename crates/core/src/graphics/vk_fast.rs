@@ -6458,6 +6458,8 @@ pub(super) unsafe extern "C" fn program_vk_info(
                     SamplerKind::Tex2DShadow => 4,
                     SamplerKind::Tex2DArrayShadow => 5,
                     SamplerKind::CubeShadow => 6,
+                    // No Vulkan program can have one so far.
+                    SamplerKind::Tex2DMS => 7,
                 }
             },
         };

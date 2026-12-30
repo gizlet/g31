@@ -377,7 +377,7 @@ impl Units {
     fn stacked(&self, unit: i32, kind: SamplerKind) -> Option<(&Slot, u32)> {
         let unit = usize::try_from(unit).ok().filter(|&unit| unit < UNITS)?;
         Some(match kind {
-            SamplerKind::Tex2D | SamplerKind::Tex2DShadow => return None,
+            SamplerKind::Tex2D | SamplerKind::Tex2DShadow | SamplerKind::Tex2DMS => return None,
             SamplerKind::Cube | SamplerKind::CubeShadow => (self.cube_unit(unit), TEXTURE_CUBE_MAP),
             SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow => {
                 (self.array_unit(unit), TEXTURE_2D_ARRAY)
@@ -456,7 +456,9 @@ impl Units {
             }
             SamplerKind::Cube | SamplerKind::CubeShadow => Layers::Cube,
             SamplerKind::Tex3D => Layers::Volume(1),
-            SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow => Layers::Array(1),
+            SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow | SamplerKind::Tex2DMS => {
+                Layers::Array(1)
+            }
         };
         let stack = Arc::new(Stack {
             layers,

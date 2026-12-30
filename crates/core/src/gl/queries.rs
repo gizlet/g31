@@ -128,9 +128,10 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
         0x87fe | 0x8df9 => one(0),
         0x87ff | 0x8df8 => Some(Answer::numbers([0; 0])),
         0x8dfa => one(1),
-        // No textures with several samples, and none of the old targets.
-        0x9104 | 0x9105 | 0x8068 | 0x84f6 | 0x8c1c => one(0),
-        0x910e..=0x9110 => one(1),
+        // None of the old targets, and no arrays of images with samples.
+        0x9105 | 0x8068 | 0x84f6 | 0x8c1c => one(0),
+        0x910e | 0x910f => one(4),
+        0x9110 => one(1),
         // Nanoseconds, which the wait does not count.
         0x9111 => Some(Answer::numbers([i32::MAX])),
         0x9315 | 0x9316 => one(MAX_SIZE),

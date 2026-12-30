@@ -1145,6 +1145,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         | 0x84ff
         | 0x8c2b
         | 0x8c2c
+        | 0x9104
         | 0x919f => super::texture::integer(c, name)?,
         // Only vertex and fragment programs accept uniform blocks here.
         0x8a2b | 0x8a2d => super::objects::blocks::PER_STAGE as i32,

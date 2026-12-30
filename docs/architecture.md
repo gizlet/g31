@@ -1818,11 +1818,19 @@ still need independent validation on a board.
 
 ## Multisample framebuffers
 
-RGBA8, depth24 and packed depth24/stencil8 renderbuffers support a
-four-sample storage mode. A positive minimum of up to four selects four
-samples. Ordinary storage reports zero. Color and depth/stencil sample
-counts must agree. A draw captures its sample mask and coverage settings.
-Masked clears and fullscreen restoration use their own state.
+Renderbuffers and textures have a storage mode with four samples for all
+colors that can be drawn to except half floats, and for depth24 with or without
+stencil8. A positive minimum of up to four selects four samples. Ordinary
+storage reports zero. Color and depth/stencil sample counts must agree. A draw
+captures its sample mask and coverage settings. Masked clears and fullscreen
+restoration use their own state. Formats smaller than RGBA8 are stored as RGBA8,
+the only one that passes with four samples can write.
+
+For passes a [texture with samples](../crates/core/src/gl/texture/samples.rs) is
+a renderbuffer that belongs to the texture. For a shader the planes of its
+samples are the
+[layers of an array](../crates/linux/src/triangle/raster/samples.rs), and the
+last argument of `texelFetch` says which one.
 
 The [four-sample pass](../crates/linux/src/triangle/pass/msaa.rs) stores
 four separate planes at a spacing of pitch times height. To resume a pass,
@@ -1868,8 +1876,14 @@ and stencil, and resolves to a second texture with a protected border. It
 checks that the first result is unchanged and samples the results in
 order with blending. The software reference and host descriptor checks
 cannot establish correct hardware sample positions, coverage, depth
-restoration or throughput. Multisample texture objects and per-sample
-shading remain unsupported.
+restoration or throughput. Per-sample shading remains unsupported.
+
+### Framebuffers without images
+
+An application can give a framebuffer
+[a size](../crates/core/src/gl/framebuffer/defaults.rs) instead of images, for
+draws that count samples or write to buffers. Such a pass draws to an image of
+the driver that nobody sees, like a pass with nothing but depth.
 
 ## Multiple color outputs
 

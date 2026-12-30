@@ -36,6 +36,7 @@ pub(super) fn sampler_kind(ty: &str) -> Option<SamplerKind> {
         "sampler2DShadow" => SamplerKind::Tex2DShadow,
         "sampler2DArrayShadow" => SamplerKind::Tex2DArrayShadow,
         "samplerCubeShadow" => SamplerKind::CubeShadow,
+        "sampler2DMS" => SamplerKind::Tex2DMS,
         _ => return None,
     })
 }

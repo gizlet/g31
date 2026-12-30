@@ -952,6 +952,33 @@ impl Sample {
                     params,
                 );
             }
+            Source::Rendered(p) if p.samples != 0 => {
+                let local = p.local(device);
+                let local = local.map_err(|_| std::io::ErrorKind::InvalidInput)?;
+                use g31_linux::TextureFormat;
+                // Colors without alpha have some in memory.
+                let format = match level.internal {
+                    format if is_depth_format(format) => TextureFormat::Z24X8,
+                    _ if local.opaque() => TextureFormat::Rgbx8,
+                    _ => TextureFormat::Rgba8,
+                };
+                let mut params = self.params;
+                let known = components(level.internal) as u8;
+                for channel in &mut params.swizzle {
+                    // Green and blue of a texture that has only red are zero.
+                    if (known..3).contains(channel) && !is_depth_format(level.internal) {
+                        *channel = 4;
+                    }
+                }
+                return device.sample_samples(
+                    &local.buffer,
+                    local.offset,
+                    level.size,
+                    local.stride,
+                    (format, level.srgb()),
+                    params,
+                );
+            }
             Source::Rendered(p) if level.srgb() => {
                 let local = p
                     .local(device)
@@ -1105,6 +1132,8 @@ pub(super) struct Texture {
     /// Copies in the memory of the CPU of levels that the GPU has written, for
     /// an image of such a texture.
     copies: Vec<(usize, Arc<Level>)>,
+    /// Set on a texture with several samples. `level` is a view of that image.
+    samples: Option<super::framebuffer::Multisampled>,
     immutable: bool,
     sub_updates: u32,
     /// When a change of the texture had to wait for the GPU.
@@ -2487,6 +2516,8 @@ pub(super) struct Units {
     default_array: Slot,
     default_volume: Slot,
     volumes: [Option<Slot>; UNITS],
+    multisampled: [Option<Slot>; UNITS],
+    default_multisampled: Slot,
     textures: [Option<Slot>; UNITS],
     cubes: [Option<Slot>; UNITS],
     cube_faces: [Option<layers::Images>; UNITS],
@@ -2516,6 +2547,7 @@ impl Units {
             SamplerKind::Tex2D | SamplerKind::Tex2DShadow => self.unit(i),
             SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow => self.array_unit(i),
             SamplerKind::Tex3D => self.volume_unit(i),
+            SamplerKind::Tex2DMS => self.samples_unit(i),
             SamplerKind::Cube | SamplerKind::CubeShadow => return None,
         };
         let slot = Arc::as_ptr(slot) as usize;
@@ -2558,6 +2590,7 @@ impl Units {
                 Ok(&self.faces(self.active)[(target - TEXTURE_CUBE_MAP_POSITIVE_X) as usize])
             }
             TEXTURE_2D_ARRAY => Ok(self.array_unit(self.active)),
+            samples::TARGET => Ok(self.samples_unit(self.active)),
             _ => Err(INVALID_ENUM),
         }
     }
@@ -2823,6 +2856,7 @@ impl Units {
                     cached_host: None,
                 }))
             }
+            SamplerKind::Tex2DMS => self.capture_samples(index),
             _ => self.capture_stack(index, kind),
         }
     }
@@ -2911,7 +2945,8 @@ unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
                         c.textures.cube_ids[unit] = 0;
                     }
                 }
-                for slot in &mut c.textures.volumes {
+                let units = &mut c.textures;
+                for slot in units.volumes.iter_mut().chain(&mut units.multisampled) {
                     if slot.as_ref().is_some_and(|v| Arc::ptr_eq(v, &tex)) {
                         *slot = None;
                     }
@@ -2947,6 +2982,13 @@ extern "C" fn is_texture(id: u32) -> u8 {
             .is_some_and(Option::is_some) as u8)
     })
 }
+/// The kinds of textures that keep their texels themselves.
+fn has_parameters(target: u32) -> bool {
+    matches!(
+        target,
+        TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D | samples::TARGET
+    )
+}
 extern "C" fn bind(target: u32, id: u32) {
     within(|c| {
         if target == TARGET && !c.compatibility {
@@ -2955,10 +2997,7 @@ extern "C" fn bind(target: u32, id: u32) {
         } else {
             c.repeat.forget();
         }
-        if !matches!(
-            target,
-            TARGET | buffer::TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D
-        ) {
+        if target != buffer::TARGET && !has_parameters(target) {
             return Err(INVALID_ENUM);
         }
         if c.compatibility {
@@ -3057,6 +3096,9 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
                 return Err(INVALID_OPERATION);
             }
         }
+        if target == samples::TARGET && locked.samples.is_none() {
+            locked.samples = Some(super::framebuffer::Multisampled::new(id));
+        }
         drop(locked);
         Some(tex)
     };
@@ -3072,6 +3114,10 @@ pub(super) fn bind_name(c: &mut Binding, target: u32, id: u32) -> Result<()> {
     }
     if target == TEXTURE_3D {
         c.textures.volumes[c.textures.active] = tex;
+        return Ok(());
+    }
+    if target == samples::TARGET {
+        c.textures.multisampled[c.textures.active] = tex;
         return Ok(());
     }
     if target == TEXTURE_2D_ARRAY {
@@ -3131,6 +3177,9 @@ extern "C" fn pixel_store(name: u32, value: i32) {
 }
 pub(super) fn parameter(c: &Binding, target: u32, p: u32, v: Value) -> Result<()> {
     let slot = c.textures.sampling_target(target)?;
+    if target == samples::TARGET {
+        samples::takes_parameter(p, v)?;
+    }
     {
         let mut tex = lock(slot);
         if tex.params.set(c.client, p, v)? {
@@ -3161,6 +3210,7 @@ pub(super) fn integer(c: &Binding, p: u32) -> Result<i32> {
         0x84e0 => (UNIT0 + active as u32) as i32,
         0x8069 => units.ids[active] as i32,
         0x806a => name(units.volume_unit(active)) as i32,
+        0x9104 => name(units.samples_unit(active)) as i32,
         0x8073 => MAX_3D,
         0x8514 => units.cube_ids[active] as i32,
         0x8c1d => units.array_ids[active] as i32,
@@ -3181,7 +3231,9 @@ fn extent(width: i32, height: i32) -> Result<[u32; 2]> {
     }
     Ok([width as u32, height as u32])
 }
+mod samples;
 mod upload;
+pub(super) use samples::{TARGET as MULTISAMPLED, attached as multisampled};
 pub(super) use upload::Upload;
 use upload::{image, sub};
 /// Whether `glTexStorage` takes a format, with that of its blocks if it has any.
@@ -4181,6 +4233,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glTexImage3D" => layers::image as _,
         b"glTexSubImage3D" => layers::sub as _,
         b"glTexStorage2D" => storage as _,
+        b"glTexStorage2DMultisample" => samples::storage as _,
+        b"glTexImage2DMultisample" => samples::image as _,
         b"glTexStorage3D" => layers::storage as _,
         b"glGenerateMipmap" | b"glGenerateMipmapEXT" => generate_mipmap as _,
         b"glEGLImageTargetTexture2DOES" => image_target as _,

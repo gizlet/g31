@@ -186,10 +186,7 @@ fn apply<const OBJECT: bool>(c: &mut Binding, name: u32, p: u32, value: Value) -
         }
         return res;
     }
-    if !matches!(
-        name,
-        TARGET | TEXTURE_CUBE_MAP | TEXTURE_2D_ARRAY | TEXTURE_3D
-    ) {
+    if !has_parameters(name) {
         return Err(INVALID_ENUM);
     }
     if c.compatibility {
@@ -389,6 +386,9 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
                 _ => image.is_some().into(),
             },
             0x1003 => image.map_or(RGBA, |v| v.internal) as i32,
+            // Samples, and whether they are in the same places everywhere.
+            0x9106 => i32::from(target == samples::TARGET && image.is_some()) * 4,
+            0x9107 => 1,
             0x805c..=0x805f if integer.is_some() => i32::from(p == 0x805c) * 32,
             0x8c10..=0x8c13 if integer.is_some() => {
                 if p == 0x8c10 {

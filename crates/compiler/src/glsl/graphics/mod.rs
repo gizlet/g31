@@ -234,6 +234,9 @@ pub enum SamplerKind {
     Tex2DShadow,
     Tex2DArrayShadow,
     CubeShadow,
+    /// Several samples for each texel. The driver has them as the layers of an
+    /// array.
+    Tex2DMS,
 }
 impl SamplerKind {
     /// Whether a lookup compares a depth with those in the texture.
@@ -246,7 +249,7 @@ impl SamplerKind {
     /// Numbers that say where a lookup is, without that depth.
     fn coordinates(self) -> usize {
         match self {
-            Self::Tex2D | Self::Tex2DShadow => 2,
+            Self::Tex2D | Self::Tex2DShadow | Self::Tex2DMS => 2,
             _ => 3,
         }
     }

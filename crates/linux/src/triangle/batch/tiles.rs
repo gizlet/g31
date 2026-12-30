@@ -544,7 +544,7 @@ impl Device {
             .iter()
             .flatten()
             .chain(plan.secondary.iter().flatten().copied())
-            .any(|t| t.plane().is_some() || t.external(0).is_some() || t.texels().is_some())
+            .any(|t| t.shared() || t.texels().is_some())
         {
             return Err(invalid("expected private ordered tile textures"));
         }

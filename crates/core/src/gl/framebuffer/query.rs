@@ -112,7 +112,7 @@ impl Attached {
     fn buffer(shared: &Shared) -> Self {
         let b = lock(shared);
         Self {
-            kind: RBO,
+            kind: if b.texture { TEXTURE } else { RBO },
             name: b.name,
             place: texture::Place::Alone,
             format: b.image_format(),

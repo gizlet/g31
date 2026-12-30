@@ -81,6 +81,15 @@ commands! {
     enable: extern "C" fn(u32) = c"glEnable";
     disable: extern "C" fn(u32) = c"glDisable";
     enabled: extern "C" fn(u32) -> u8 = c"glIsEnabled";
+    gen_tex: Generate = c"glGenTextures";
+    del_tex: Delete = c"glDeleteTextures";
+    bind_tex: extern "C" fn(u32, u32) = c"glBindTexture";
+    tex_parameter: extern "C" fn(u32, u32, i32) = c"glTexParameteri";
+    tex_storage: extern "C" fn(u32, i32, u32, i32, i32, u8) = c"glTexStorage2DMultisample";
+    tex_image: extern "C" fn(u32, i32, u32, i32, i32, u8) = c"glTexImage2DMultisample";
+    attach_tex: extern "C" fn(u32, u32, u32, u32, i32) = c"glFramebufferTexture2D";
+    set_default: extern "C" fn(u32, u32, i32) = c"glFramebufferParameteri";
+    get_default: unsafe extern "C" fn(u32, u32, *mut i32) = c"glGetFramebufferParameteriv";
 }
 
 impl Drop for Gl {
@@ -564,5 +573,152 @@ fn dither_defaults_on_and_disabling_it_leaves_the_sample_query_clean() {
         check(0);
         (gl.enable)(DITHER);
         check(1);
+    }
+}
+
+const SAMPLED: u32 = 0x9100;
+const MISSING: u32 = 0x8cd7;
+
+impl Gl {
+    fn texture(&self) -> u32 {
+        let id = self.name(self.gen_tex);
+        (self.bind_tex)(SAMPLED, id);
+        self.expect(0);
+        id
+    }
+    fn default(&self, key: u32) -> Result<u32> {
+        // SAFETY: as above.
+        self.scalar(|dst| unsafe { (self.get_default)(FBO, key, dst) })
+    }
+}
+
+#[test]
+fn a_framebuffer_takes_a_texture_with_samples_like_a_renderbuffer() {
+    for client in [ES, CORE] {
+        let gl = Gl::open(client, None);
+        let frame = gl.name(gl.gen_fb);
+        (gl.bind_fb)(FBO, frame);
+        let color = gl.texture();
+        assert_eq!(gl.integer(0x9104), color);
+        (gl.attach_tex)(FBO, COLOR0, SAMPLED, color, 0);
+        assert_ne!((gl.check)(FBO), COMPLETE);
+        (gl.tex_storage)(SAMPLED, 2, RGBA8, 23, 13, 1);
+        gl.expect(0);
+        assert_eq!((gl.check)(FBO), COMPLETE);
+        assert_eq!(gl.integer(SAMPLES), 4);
+        assert_eq!(gl.attachment(COLOR0, OBJECT_TYPE), 0x1702);
+        assert_eq!(gl.attachment(COLOR0, OBJECT_NAME), color);
+        // Storage of this kind is there for good.
+        (gl.tex_storage)(SAMPLED, 2, RGBA8, 23, 13, 1);
+        gl.expect(INVALID_OPERATION);
+        (gl.tex_image)(SAMPLED, 2, RGBA8, 23, 13, 1);
+        gl.expect(INVALID_OPERATION);
+
+        // Depth of another size, and of the same one.
+        let depth = gl.texture();
+        (gl.tex_image)(SAMPLED, 4, D24S8, 8, 8, 0);
+        (gl.attach_tex)(FBO, DEPTH_STENCIL, SAMPLED, depth, 0);
+        assert_ne!((gl.check)(FBO), COMPLETE);
+        (gl.tex_image)(SAMPLED, 4, D24S8, 23, 13, 0);
+        assert_eq!((gl.check)(FBO), COMPLETE);
+        let rb = gl.name(gl.gen_rb);
+        (gl.bind_rb)(RBO, rb);
+        (gl.multi)(RBO, 0, D24S8, 23, 13);
+        (gl.attach)(FBO, DEPTH_STENCIL, RBO, rb);
+        assert_eq!((gl.check)(FBO), INCOMPLETE_MULTISAMPLE);
+        (gl.multi)(RBO, 4, D24S8, 23, 13);
+        assert_eq!((gl.check)(FBO), COMPLETE);
+
+        for (kind, level, code) in [
+            (SAMPLED, 1, INVALID_VALUE),
+            (TEXTURE_2D, 0, INVALID_OPERATION),
+        ] {
+            (gl.attach_tex)(FBO, COLOR0, kind, color, level);
+            gl.expect(code);
+        }
+        (gl.bind_tex)(TEXTURE_2D, color);
+        gl.expect(INVALID_OPERATION);
+        assert_eq!(gl.attachment(COLOR0, OBJECT_NAME), color);
+        // SAFETY: one name.
+        unsafe { (gl.del_tex)(1, &color) };
+        assert_eq!(gl.attachment(COLOR0, OBJECT_TYPE), 0);
+        gl.expect(0);
+    }
+}
+
+#[test]
+fn a_texture_with_samples_has_neither_filters_nor_more_than_four_samples() {
+    let gl = Gl::open(ES, None);
+    (gl.tex_storage)(SAMPLED, 4, RGBA8, 4, 4, 1);
+    gl.expect(INVALID_OPERATION); // there is no texture
+    gl.texture();
+    for (target, samples, format, width, code) in [
+        (TEXTURE_2D, 4, RGBA8, 4, INVALID_ENUM),
+        (SAMPLED, 4, 0x1908, 4, INVALID_ENUM),
+        (SAMPLED, 0, RGBA8, 4, INVALID_VALUE),
+        (SAMPLED, 4, RGBA8, 0, INVALID_VALUE),
+        (SAMPLED, 5, RGBA8, 4, INVALID_OPERATION),
+        (SAMPLED, 1, texture::RG16F, 4, 0),
+    ] {
+        (gl.tex_storage)(target, samples, format, width, 4, 1);
+        gl.expect(code);
+    }
+    for (key, value, code) in [
+        (0x2801, 0x2600, INVALID_ENUM),
+        (0x813c, 1, INVALID_OPERATION),
+        (0x813c, 0, 0),
+        (0x8e42, 0x1905, 0),
+    ] {
+        (gl.tex_parameter)(SAMPLED, key, value);
+        gl.expect(code);
+    }
+}
+
+#[test]
+fn a_framebuffer_without_images_has_a_size_and_samples_of_its_own() {
+    const WIDTH: u32 = 0x9310;
+    const HEIGHT: u32 = 0x9311;
+    const COUNT: u32 = 0x9313;
+    for client in [ES, CORE] {
+        let gl = Gl::open(client, None);
+        (gl.set_default)(FBO, WIDTH, 8);
+        gl.expect(INVALID_OPERATION);
+        assert_eq!(gl.default(WIDTH), Err(INVALID_OPERATION));
+        let frame = gl.name(gl.gen_fb);
+        (gl.bind_fb)(FBO, frame);
+        assert_eq!((gl.check)(FBO), MISSING);
+        (gl.set_default)(FBO, WIDTH, 300);
+        assert_eq!((gl.check)(FBO), MISSING);
+        (gl.set_default)(FBO, HEIGHT, 200);
+        assert_eq!((gl.check)(FBO), COMPLETE);
+        let extent = || {
+            let mut extent = None;
+            current(|c| {
+                extent = c.frames.frame(FBO)?.extent();
+                Ok(())
+            });
+            extent.unwrap()
+        };
+        assert_eq!((extent(), gl.integer(SAMPLES)), (([300, 200], 0), 0));
+        (gl.set_default)(FBO, COUNT, 2);
+        assert_eq!((extent(), gl.integer(SAMPLES)), (([300, 200], 4), 4));
+        for (key, value, code) in [
+            (WIDTH, -1, INVALID_VALUE),
+            (WIDTH, 16385, INVALID_VALUE),
+            (COUNT, 5, INVALID_VALUE),
+            (0x9315, 1, INVALID_ENUM),
+        ] {
+            (gl.set_default)(FBO, key, value);
+            gl.expect(code);
+        }
+        let all = [WIDTH, HEIGHT, 0x9312, COUNT, 0x9314].map(|key| gl.default(key).unwrap());
+        assert_eq!(all, [300, 200, 0, 2, 0]);
+        // An image has its own size.
+        let rb = gl.name(gl.gen_rb);
+        (gl.bind_rb)(RBO, rb);
+        (gl.storage)(RBO, RGBA8, 16, 8);
+        (gl.attach)(FBO, COLOR0, RBO, rb);
+        assert_eq!((extent(), gl.integer(SAMPLES)), (([16, 8], 0), 0));
+        gl.expect(0);
     }
 }

@@ -31,7 +31,8 @@ impl Info {
     fn check_color(self, fourcc: u32) -> Result<()> {
         let stored = gl_for_fourcc(fourcc);
         // An upload can keep the four bits per channel that no target has.
-        if stored == gl_for_fourcc(fourcc_for_gl(self.color)) || stored == self.color {
+        if stored == gl_for_fourcc(stored_fourcc(self.color, self.samples)) || stored == self.color
+        {
             Ok(())
         } else {
             Err(INVALID_FRAMEBUFFER)
