@@ -137,19 +137,22 @@ pub(super) unsafe extern "C" fn formats(
         if c.client != Client::Es || c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        if target != RBO || !matches!(internal, RGBA8 | D24S8 | DEPTH24) {
+        let known = is_color_renderbuffer(internal) || matches!(internal, D24S8 | DEPTH24);
+        if !matches!(target, RBO | texture::MULTISAMPLED) || !known {
             return Err(INVALID_ENUM);
         }
+        let float = target_format_for_gl(internal).bytes_per_pixel() > 2
+            && matches!(internal, texture::RG16F | texture::RGBA16F);
         if n < 0 || (n > 0 && out.is_null()) {
             return Err(INVALID_VALUE);
         }
         let v = match key {
-            0x9380 => 1,
+            0x9380 => i32::from(!float),
             0x80a9 => 4,
             _ => return Err(INVALID_ENUM),
         };
         // SAFETY: the only nonzero supported sample count is four.
-        if n > 0 {
+        if n > 0 && !(float && key == 0x80a9) {
             unsafe { out.write_unaligned(v) };
         }
         Ok(())

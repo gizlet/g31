@@ -252,7 +252,10 @@ shader once and makes a graph of scalar values of it.
 
 A shader beyond a limit is refused, and the info log names the reason.
 `glGetActiveUniform` and the functions like it show the names that the shader
-declares.
+declares. Uniforms that the shader gives a location have it, up to 1,024 of
+them, and the others get
+[numbers above](../crates/core/src/gl/objects/uniforms.rs) those. A sampler can
+name its texture unit.
 
 The [tests](../crates/compiler/src/glsl/graphics/general/tests.rs) execute both
 the graph and the instructions of a program and compare the results.
@@ -274,6 +277,22 @@ The file has sources and no code. So it stays useful after an update of the
 driver, and a file that somebody else has changed can do no more than the
 application could with `glShaderSource`. Without `XDG_CACHE_HOME`, or with
 `G31_GL_LIBRARY=0`, there is no file.
+
+### Program pipelines
+
+The stages of a draw can come from different programs. The GPU needs them in
+one, because the place of a varying depends on both. The first draw with two
+stages [links them](../crates/core/src/gl/objects/pipelines.rs) from their
+sources, and a context remembers the last 64 pairs. In such a pair the names of
+uniforms, samplers and blocks belong to one stage, so that both can use the same
+name for something else.
+
+Each program keeps the values of its uniforms and counts how often they change.
+A draw copies them into the pair if that count is not the one of the last draw
+with it. A separable program with one stage is also
+[linked alone](../crates/compiler/src/glsl/graphics/separate.rs), with a partner
+made from its interface. So its uniforms have locations before it meets another
+stage, and queries have answers.
 
 ## Four vertex attributes and long fragment shaders
 
@@ -1799,11 +1818,19 @@ still need independent validation on a board.
 
 ## Multisample framebuffers
 
-RGBA8, depth24 and packed depth24/stencil8 renderbuffers support a
-four-sample storage mode. A positive minimum of up to four selects four
-samples. Ordinary storage reports zero. Color and depth/stencil sample
-counts must agree. A draw captures its sample mask and coverage settings.
-Masked clears and fullscreen restoration use their own state.
+Renderbuffers and textures have a storage mode with four samples for all
+colors that can be drawn to except half floats, and for depth24 with or without
+stencil8. A positive minimum of up to four selects four samples. Ordinary
+storage reports zero. Color and depth/stencil sample counts must agree. A draw
+captures its sample mask and coverage settings. Masked clears and fullscreen
+restoration use their own state. Formats smaller than RGBA8 are stored as RGBA8,
+the only one that passes with four samples can write.
+
+For passes a [texture with samples](../crates/core/src/gl/texture/samples.rs) is
+a renderbuffer that belongs to the texture. For a shader the planes of its
+samples are the
+[layers of an array](../crates/linux/src/triangle/raster/samples.rs), and the
+last argument of `texelFetch` says which one.
 
 The [four-sample pass](../crates/linux/src/triangle/pass/msaa.rs) stores
 four separate planes at a spacing of pitch times height. To resume a pass,
@@ -1812,8 +1839,8 @@ at a time. The [GL blit path](../crates/core/src/gl/framebuffer/blit.rs)
 can resolve the full color image to another allocation. The
 [four-plane shader](../crates/linux/src/triangle/pass/msaa/average.rs)
 uses a single fullscreen triangle and four integer texel fetches per
-pixel. It averages all RGBA channels and leaves the original planes
-available for another blit or draw. The source read and destination
+pixel. It averages all RGBA channels, of sRGB colors the decoded ones, and
+leaves the original planes available for another blit or draw. The source read and destination
 write leases remain held through completion. The native four-sample
 writeback path is the fallback and the control for the
 [board comparison](../crates/linux/src/triangle/pass/msaa/average/tests.rs).
@@ -1849,8 +1876,14 @@ and stencil, and resolves to a second texture with a protected border. It
 checks that the first result is unchanged and samples the results in
 order with blending. The software reference and host descriptor checks
 cannot establish correct hardware sample positions, coverage, depth
-restoration or throughput. Multisample texture objects and per-sample
-shading remain unsupported.
+restoration or throughput. Per-sample shading remains unsupported.
+
+### Framebuffers without images
+
+An application can give a framebuffer
+[a size](../crates/core/src/gl/framebuffer/defaults.rs) instead of images, for
+draws that count samples or write to buffers. Such a pass draws to an image of
+the driver that nobody sees, like a pass with nothing but depth.
 
 ## Multiple color outputs
 

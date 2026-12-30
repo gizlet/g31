@@ -7,10 +7,12 @@ use g31_bifrost::{
     texture::{Filter, Format, MAX_MIPS, Sampler, SamplerParams, TEXTURE_BYTES, Texture2D},
     triangle::{CONTEXT, SampleMode, StoreOrder},
 };
+use samples::SAMPLES;
 use std::io;
 mod images;
 mod mips;
 pub(super) mod pair;
+mod samples;
 mod texels;
 mod upload;
 mod utiled;
@@ -44,11 +46,7 @@ impl SampledImage {
         mut self,
         charge: &std::sync::Arc<crate::TextureCharge>,
     ) -> io::Result<Self> {
-        if self.second.is_some()
-            || self.attachment_load
-            || self.info.plane().is_some()
-            || self.info.external(0).is_some()
-        {
+        if self.second.is_some() || self.attachment_load || self.info.shared() {
             return Err(invalid("attachment views do not own texture storage"));
         }
         self.info.check_owner(
@@ -60,7 +58,7 @@ impl SampledImage {
         Ok(self)
     }
     pub(super) fn sampled_plane(&self) -> Option<&Buffer> {
-        if self.attachment_load || self.info.plane().is_none() && self.info.external(0).is_none() {
+        if self.attachment_load || !self.info.shared() {
             None
         } else {
             self.source.as_ref()
@@ -87,8 +85,7 @@ impl SampledImage {
             if !super::batch::strict_audit()
                 && !self.attachment_load
                 && self.info.texels().is_none()
-                && self.info.plane().is_none()
-                && self.info.external(0).is_none()
+                && !self.info.shared()
                 && !matches!(
                     self.info.source,
                     TextureSource::UTiled(..) | TextureSource::Afbc(_)
@@ -505,6 +502,9 @@ pub(super) enum TextureSource {
     Afbc(Option<Mapping>),
     Mips(Mapping, Format, [LinearMip; MAX_MIPS]),
     Plane(Plane),
+    /// The four samples of an image that passes draw, each in a plane of its
+    /// own behind the one before. Shaders see them as layers.
+    Samples(Plane),
     Texels(
         Mapping,
         u64,
@@ -574,8 +574,17 @@ impl TextureInfo {
             _ => None,
         }
     }
+    /// Whether passes can write the memory of the texels.
+    pub fn shared(self) -> bool {
+        self.plane().is_some()
+            || self.external(0).is_some()
+            || matches!(self.source, TextureSource::Samples(_))
+    }
     /// Entries in the table of surfaces.
     pub fn surfaces(self) -> usize {
+        if matches!(self.source, TextureSource::Samples(_)) {
+            return SAMPLES as usize;
+        }
         let images = self.images().map_or(1, |images| images.layers.surfaces());
         images * usize::from(self.levels)
     }
@@ -606,7 +615,7 @@ impl TextureInfo {
     /// Where the texels of the first surface are in their allocation.
     pub fn first_texel(self) -> io::Result<u64> {
         Ok(match self.source {
-            TextureSource::Plane(p) => p.offset.into(),
+            TextureSource::Plane(p) | TextureSource::Samples(p) => p.offset.into(),
             TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
             TextureSource::UTiled(..) => sampled::UTILED_PIXELS as u64,
             TextureSource::Images(_, images) => {
@@ -625,7 +634,7 @@ impl TextureInfo {
             TextureSource::Images(_, images) => images.texels.format(),
             TextureSource::UTiled(_, packing) => packing.format,
             TextureSource::Afbc(_) => Format::Rgba8,
-            TextureSource::Plane(p) => p.format,
+            TextureSource::Plane(p) | TextureSource::Samples(p) => p.format,
             TextureSource::Texels(..) => {
                 return Err(invalid(
                     "buffer textures cannot use two-dimensional sampling",
@@ -636,7 +645,7 @@ impl TextureInfo {
 
     pub fn separate_storage(self) -> Option<Mapping> {
         match self.source {
-            TextureSource::Plane(p) => Some(p.mapping),
+            TextureSource::Plane(p) | TextureSource::Samples(p) => Some(p.mapping),
             TextureSource::Levels(m, _)
             | TextureSource::Mips(m, _, _)
             | TextureSource::Texels(m, ..) => Some(m),
@@ -698,6 +707,13 @@ impl TextureInfo {
             let mip = surface_idx % usize::from(self.levels);
             let slices = u64::from(images.layers.slices(mip));
             return Ok((tagged & !63, (strides >> 32) * slices));
+        }
+        if let TextureSource::Samples(p) = self.source {
+            let bytes = u64::from(p.stride) * u64::from(self.size[1]);
+            if tagged & 63 != 0 || strides != u64::from(p.stride) | bytes << 32 {
+                return Err(invalid("invalid plane of an image with samples"));
+            }
+            return Ok((tagged, bytes));
         }
         let mip = surface_idx % usize::from(self.levels);
         if let Some(p) = self.plane()
@@ -761,6 +777,9 @@ impl TextureInfo {
         self.check_owner(self.mapping.file, self.mapping, self.separate_storage())?;
         if let Some(images) = self.images() {
             return self.images_head(images, features);
+        }
+        if let TextureSource::Samples(plane) = self.source {
+            return self.samples_descriptor(plane, features);
         }
         let gpu = self.mapping.gpu_va;
         let count = usize::from(self.levels);

@@ -134,7 +134,8 @@ impl<'a> Interface<'a> {
                 .attribute(var.name.as_bytes())?
                 .ok_or(INVALID_OPERATION),
             UNIFORM if self.link.member(var.index).is_some() => Ok(-1),
-            UNIFORM | OUTPUT => Ok(var.index as i32),
+            UNIFORM => Ok(self.link.public_location(var.index as i32)),
+            OUTPUT => Ok(var.index as i32),
             _ => Err(INVALID_OPERATION),
         }
     }

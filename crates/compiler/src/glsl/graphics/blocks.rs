@@ -83,6 +83,8 @@ pub struct Declarations {
     inputs: BTreeMap<(usize, u32), usize>,
     /// Integer constants that can be the length of an array.
     constants: Vec<(String, u32)>,
+    /// Nothing here has to do with what the other stage declares.
+    apart: bool,
 }
 
 /// Scalar inputs in logical GLSL order. Slots index the stage
@@ -228,6 +230,17 @@ impl Declarations {
             blocks: 0,
             words: Vec::new(),
             constants: Vec::new(),
+            apart: false,
+        }
+    }
+
+    /// Blocks of a program that a pipeline uses with another one. Their names
+    /// get `prefix`.
+    pub(super) fn keep_apart(&mut self, prefix: &str, language: Language) {
+        self.apart = true;
+        self.language = language;
+        for block in &mut self.definitions {
+            block.name.insert_str(0, prefix);
         }
     }
 

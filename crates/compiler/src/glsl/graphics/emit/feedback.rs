@@ -165,6 +165,8 @@ fn blank_program(v: &Shader<'_>) -> Result<Program> {
         general_streams: 0,
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),
+        sampler_places: Vec::new(),
+        uniform_locations: false,
         ubuf_vertex_uniforms: Vec::new(),
         ubuf_fragment_uniforms: Vec::new(),
         position_width: pos.width as u8,

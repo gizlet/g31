@@ -30,6 +30,68 @@ pub(super) fn texture_sizes(program: &Program) -> Box<[TextureSize]> {
         .collect()
 }
 
+/// The locations of the application. If the shaders name some, those are not
+/// the numbers that the driver works with, and all others get this bit.
+#[derive(Default)]
+pub(super) struct Places(Option<Box<[i32]>>);
+const UNNAMED: i32 = 1 << 30;
+/// Nothing that is in use has this location.
+const UNUSED: i32 = -1;
+
+impl Places {
+    pub fn new(program: &Program) -> Self {
+        if !program.uniform_locations() {
+            return Self(None);
+        }
+        let uniforms = program.uniforms().iter();
+        let uniforms = uniforms.map(|u| (u.location, u.array_len));
+        let samplers = (0..program.sampler_count()).map(|i| (program.sampler_place(i).location, 1));
+        let mut own = Vec::new();
+        for (index, (location, count)) in uniforms.chain(samplers).enumerate() {
+            let Some(first) = location.map(usize::from) else {
+                continue;
+            };
+            let end = first + usize::from(count);
+            own.resize(own.len().max(end), UNUSED);
+            for (element, place) in own[first..end].iter_mut().enumerate() {
+                *place = (index | element << 16) as i32;
+            }
+        }
+        Self(Some(own.into()))
+    }
+
+    /// The number of the driver. None for a uniform that the shaders do not
+    /// use, which programs may set all the same.
+    #[inline]
+    pub fn own(&self, location: i32) -> Option<i32> {
+        match &self.0 {
+            None => Some(location),
+            Some(_) if location < 0 => Some(location),
+            Some(_) if location & UNNAMED != 0 => Some(location ^ UNNAMED),
+            Some(own) => own.get(location as usize).copied().filter(|&n| n != UNUSED),
+        }
+    }
+
+    /// The location of the element of a uniform with this number.
+    pub fn public(&self, own: i32) -> i32 {
+        let named = |all: &[i32]| all.iter().position(|&n| n == own);
+        match &self.0 {
+            None => own,
+            Some(all) => named(all).map_or(own | UNNAMED, |location| location as i32),
+        }
+    }
+}
+
+impl Link {
+    /// What `glGetUniformLocation` answers for a uniform with this number.
+    pub(in crate::gl) fn public_location(&self, own: i32) -> i32 {
+        match &self.executable {
+            Some(Installed::Graphics(bin)) => bin.places.public(own),
+            _ => own,
+        }
+    }
+}
+
 /// Name of an array, and the number of the element.
 fn element(name: &str) -> Option<(&str, usize)> {
     let (array, number) = name.strip_suffix(']')?.rsplit_once('[')?;
@@ -67,7 +129,7 @@ impl Binding {
         if self.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = self.settable()?;
         if location == -1 {
             return Ok(());
         }
@@ -84,6 +146,9 @@ impl Binding {
             return program.set(location, ty, words[0]);
         }
         let bin = bin.graphics()?;
+        let Some(location) = bin.places.own(location) else {
+            return Ok(());
+        };
         let (uniform, element, index) = bin.place(location)?;
         let Some(u) = uniform else {
             let first = index - bin.uniform_fast.len();
@@ -98,6 +163,7 @@ impl Binding {
             for (slot, &unit) in values.samplers[first..][..run].iter_mut().zip(words) {
                 *slot = unit as i32;
             }
+            values.changes = values.changes.wrapping_add(1);
             return Ok(());
         };
         let fits = match u.scalar {
@@ -147,11 +213,14 @@ impl Binding {
         if self.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = self.settable()?;
         if location == -1 {
             return Ok(());
         }
         let bin = bin.graphics()?;
+        let Some(location) = bin.places.own(location) else {
+            return Ok(());
+        };
         let (uniform, element, _) = bin.place(location)?;
         let u = uniform.ok_or(INVALID_OPERATION)?;
         if u.scalar != Scalar::Float || usize::from(u.columns) != columns {

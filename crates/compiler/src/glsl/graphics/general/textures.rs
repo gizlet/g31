@@ -158,6 +158,9 @@ impl<'a> Reader<'a> {
             }
             return self.fetch(unit, kind, position, level, offset, line);
         }
+        if kind == SamplerKind::Tex2DMS {
+            return Err(wrong);
+        }
         let mut position = self.float_operand(position, line)?;
         let wanted = kind.coordinates() + usize::from(kind.compares());
         let fits = match (form.project, kind) {
@@ -316,8 +319,9 @@ impl<'a> Reader<'a> {
         offset: Option<Value>,
         line: usize,
     ) -> Result<Value> {
+        let samples = kind == SamplerKind::Tex2DMS;
         let axes = match kind {
-            SamplerKind::Tex2D => 2,
+            SamplerKind::Tex2D | SamplerKind::Tex2DMS => 2,
             SamplerKind::Tex2DArray | SamplerKind::Tex3D => 3,
             _ => return Err(error(line, "texelFetch of this kind of texture")),
         };
@@ -329,7 +333,7 @@ impl<'a> Reader<'a> {
         }
         if let Some(offset) = offset {
             let moved = if kind == SamplerKind::Tex3D { 3 } else { 2 };
-            if offset.len != moved || !offset.class.is_integer() {
+            if offset.len != moved || !offset.class.is_integer() || samples {
                 return Err(error(line, "wrong type of a texel offset"));
             }
             for (lane, by) in position.idx.iter_mut().zip(offset.idx).take(moved) {
@@ -351,6 +355,11 @@ impl<'a> Reader<'a> {
                 lod,
                 layer: Some(position.idx[2]),
             },
+            // The last argument is the number of the sample.
+            SamplerKind::Tex2DMS => LookupKind::Fetch {
+                lod: self.p.push(Expr::Literal(Type::U32, 0), line)?,
+                layer: Some(lod),
+            },
             _ => LookupKind::Fetch { lod, layer: None },
         };
         self.emit_general_lookup(unit, uv, kind, line)
@@ -360,12 +369,18 @@ impl<'a> Reader<'a> {
     fn texture_size(&mut self, depth: usize, line: usize) -> Result<Value> {
         self.p.expect("(")?;
         let sampler = self.general_expr(0, depth + 1)?;
-        self.p.expect(",")?;
-        let level = self.general_expr(0, depth + 1)?;
-        self.p.expect(")")?;
         let Class::Sampler(kind) = sampler.class else {
             return Err(error(line, "expected a sampler"));
         };
+        if kind == SamplerKind::Tex2DMS && sampler.len == 1 {
+            self.p.expect(")")?;
+            let mut size = self.size_of(sampler.idx[0], line)?;
+            size.len = 2;
+            return Ok(size);
+        }
+        self.p.expect(",")?;
+        let level = self.general_expr(0, depth + 1)?;
+        self.p.expect(")")?;
         if sampler.len != 1 || level.len != 1 || !level.class.is_integer() {
             return Err(error(line, "wrong arguments of textureSize"));
         }
@@ -408,7 +423,7 @@ impl<'a> Reader<'a> {
             }
             _ => return Err(error(line, "unknown sampler")),
         };
-        let sampler = &self.general_samplers[unit].0;
+        let sampler = &self.general_samplers[unit].name;
         let name = std::borrow::Cow::Owned(format!("{TEXTURE_SIZE}{sampler}"));
         self.driver_uniform(name, Ty::plain(Class::Sint, 3, 1), line)
     }

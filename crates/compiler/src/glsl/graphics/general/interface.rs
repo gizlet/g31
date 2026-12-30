@@ -14,6 +14,8 @@ struct Qualifiers {
     input: bool,
     output: bool,
     uniform: bool,
+    /// The texture unit of a sampler.
+    binding: Option<u32>,
 }
 
 /// One name of a declaration.
@@ -34,6 +36,7 @@ pub(super) fn sampler_kind(ty: &str) -> Option<SamplerKind> {
         "sampler2DShadow" => SamplerKind::Tex2DShadow,
         "sampler2DArrayShadow" => SamplerKind::Tex2DArrayShadow,
         "samplerCubeShadow" => SamplerKind::CubeShadow,
+        "sampler2DMS" => SamplerKind::Tex2DMS,
         _ => return None,
     })
 }
@@ -65,9 +68,7 @@ impl<'a> Reader<'a> {
         loop {
             let t = self.p.current();
             if t.text == "layout" {
-                let (location, index) = self.layout()?;
-                q.location = location.or(q.location);
-                q.index = index;
+                self.layout_of(&mut q)?;
                 continue;
             }
             let (input, output) = match t.text {
@@ -109,6 +110,46 @@ impl<'a> Reader<'a> {
             q.output |= output;
         }
         Ok(q)
+    }
+
+    /// `layout(location = 1, binding = 2)`
+    fn layout_of(&mut self, q: &mut Qualifiers) -> Result<()> {
+        self.p.expect("layout")?;
+        self.p.expect("(")?;
+        let es = matches!(self.language, Language::Es(300..));
+        let fragment = self.stage == Stage::Fragment;
+        let mut index = None;
+        loop {
+            let t = self.p.take()?;
+            match t.text {
+                "noncoherent" if fragment && es => {}
+                "location" | "index" | "binding" => {
+                    self.p.expect("=")?;
+                    let value = Some(self.p.decimal()?);
+                    match t.text {
+                        "location" => q.location = value,
+                        "binding" => q.binding = value,
+                        _ => index = value,
+                    }
+                }
+                _ => return Err(error(t.line, "unsupported layout qualifier")),
+            }
+            if !self.p.eat(",") {
+                break;
+            }
+        }
+        let line = self.p.current().line;
+        self.p.expect(")")?;
+        let dual = fragment
+            && (self.language == Language::Desktop(330) || es && self.ext_blend_func_extended);
+        if let Some(index) = index {
+            if index > 1 || q.location.is_none() || !dual {
+                let what = "fragment index requires a location and index 0 or 1";
+                return Err(error(line, what));
+            }
+            q.index = index as u8;
+        }
+        Ok(())
     }
 
     /// A declaration with a storage qualifier.
@@ -161,7 +202,12 @@ impl<'a> Reader<'a> {
                 ty,
                 line,
             };
+            if q.binding.is_some() && !(q.uniform && matches!(ty.class, Class::Sampler(_))) {
+                return Err(error(line, "only blocks and samplers have a binding"));
+            }
             if q.uniform {
+                self.next_uniform = [q.location, q.binding];
+                self.uniform_locations |= q.location.is_some();
                 let starts = matches!(self.language, Language::Desktop(120..)) && self.p.eat("=");
                 let initial = if starts {
                     self.start_of(ty, line)?
@@ -169,6 +215,7 @@ impl<'a> Reader<'a> {
                     Vec::new()
                 };
                 self.default_uniform(item)?;
+                self.next_uniform = [None; 2];
                 if let Some(uniform) = self.general_uniforms.last_mut().filter(|_| starts) {
                     uniform.initial = initial;
                 }
@@ -500,6 +547,7 @@ impl<'a> Reader<'a> {
         if plain && ty.array > 1 {
             // The buffer has its elements one after the other, so that any
             // subscript can select one.
+            let location = self.take_location(ty.array, line)?;
             self.general_uniforms.push(GeneralUniform {
                 name: Cow::Borrowed(name),
                 width: ty.width,
@@ -509,6 +557,7 @@ impl<'a> Reader<'a> {
                 class: ty.class,
                 push_slot: None,
                 initial: Vec::new(),
+                location,
             });
             return Ok(());
         }
@@ -544,9 +593,20 @@ impl<'a> Reader<'a> {
             if self.general_samplers.len() >= MAX_DECLARED_SAMPLERS {
                 return Err(error(line, "too many sampler uniforms"));
             }
-            let unit = self.general_samplers.len() as u32;
-            self.general_samplers.push((name, kind));
-            lanes.push(self.p.push(Expr::Literal(Type::U32, unit), line)?);
+            let number = self.general_samplers.len() as u32;
+            let unit = self.next_uniform[1];
+            if unit.is_some_and(|unit| unit >= MAX_UNITS) {
+                return Err(error(line, "no such texture unit"));
+            }
+            self.next_uniform[1] = unit.map(|unit| unit + 1);
+            let location = self.take_location(1, line)?;
+            self.general_samplers.push(GeneralSampler {
+                name,
+                kind,
+                location,
+                unit: unit.map(|unit| unit as u8),
+            });
+            lanes.push(self.p.push(Expr::Literal(Type::U32, number), line)?);
             return Ok(());
         }
         let budget = if self.stage == Stage::Vertex {
@@ -557,6 +617,7 @@ impl<'a> Reader<'a> {
         let push_slot = (ty.array <= 1 && self.uniform_words + ty.width <= budget)
             .then_some((4 + self.uniform_words) as u8);
         let index = self.general_uniforms.len();
+        let location = self.take_location(ty.array.max(1), line)?;
         self.general_uniforms.push(GeneralUniform {
             name,
             width: ty.width,
@@ -566,11 +627,24 @@ impl<'a> Reader<'a> {
             class: ty.class,
             push_slot,
             initial: Vec::new(),
+            location,
         });
         if push_slot.is_some() {
             self.uniform_words += ty.width;
         }
         self.read_uniform(index, lanes)
+    }
+
+    /// The location of so many elements, if the shader names it. The members of
+    /// a structure follow each other.
+    fn take_location(&mut self, count: usize, line: usize) -> Result<Option<u16>> {
+        let Some(first) = self.next_uniform[0] else {
+            return Ok(None);
+        };
+        let next = u32::try_from(count).ok().and_then(|n| first.checked_add(n));
+        let next = next.filter(|&next| next <= MAX_UNIFORM_LOCATIONS);
+        self.next_uniform[0] = Some(next.ok_or(error(line, "uniform location is too large"))?);
+        Ok(Some(first as u16))
     }
 
     /// Nodes for all scalars of a uniform.

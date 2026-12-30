@@ -13,6 +13,7 @@ mod lookups;
 mod loops;
 mod math;
 mod opt;
+mod separate;
 mod size;
 use g31_bifrost::texel::Class as TexelClass;
 mod spirv;
@@ -30,6 +31,7 @@ pub use general::{
     MAX_ATTRIBUTES, MAX_SAMPLERS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID,
     compile_general_shader,
 };
+pub use separate::{link_alone, stage_and_name};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{
     PUSH_SET, SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,
@@ -232,6 +234,9 @@ pub enum SamplerKind {
     Tex2DShadow,
     Tex2DArrayShadow,
     CubeShadow,
+    /// Several samples for each texel. The driver has them as the layers of an
+    /// array.
+    Tex2DMS,
 }
 impl SamplerKind {
     /// Whether a lookup compares a depth with those in the texture.
@@ -244,7 +249,7 @@ impl SamplerKind {
     /// Numbers that say where a lookup is, without that depth.
     fn coordinates(self) -> usize {
         match self {
-            Self::Tex2D | Self::Tex2DShadow => 2,
+            Self::Tex2D | Self::Tex2DShadow | Self::Tex2DMS => 2,
             _ => 3,
         }
     }
@@ -326,8 +331,10 @@ pub struct Shader<'a> {
     general_attrs: Vec<general::Attribute<'a>>,
     general_varyings_in: Vec<general::Varying<'a>>,
     general_varyings_out: Vec<general::Varying<'a>>,
-    general_samplers: Vec<(std::borrow::Cow<'a, str>, SamplerKind)>,
+    general_samplers: Vec<general::GeneralSampler<'a>>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
+    /// The shader names a location for some uniform.
+    uniform_locations: bool,
     general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
 }
@@ -548,8 +555,11 @@ struct Reader<'a> {
     general_outputs: Vec<general::OutputVariable>,
     undefined: [usize; 2],
     discards: Vec<Predicate>,
-    general_samplers: Vec<(std::borrow::Cow<'a, str>, SamplerKind)>,
+    general_samplers: Vec<general::GeneralSampler<'a>>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
+    uniform_locations: bool,
+    /// Location and texture unit of the next uniform, if the shader names them.
+    next_uniform: [Option<u32>; 2],
     general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
     helpers: Vec<general::HelperFunc<'a>>,
@@ -1709,6 +1719,7 @@ impl<'a> Reader<'a> {
             general_varyings_out: Vec::new(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
+            uniform_locations: false,
             general_ubo_slices: Vec::new(),
             general_loops: Vec::new(),
         };
@@ -1908,6 +1919,8 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         discards: Vec::new(),
         general_samplers: Vec::new(),
         general_uniforms: Vec::new(),
+        uniform_locations: false,
+        next_uniform: [None; 2],
         general_ubo_slices: Vec::new(),
         general_loops: Vec::new(),
         helpers: Vec::new(),

@@ -1939,7 +1939,10 @@ impl Draw {
         // Feedback and geometry can submit before a deferred color pass.
         // Neither may overtake the preceding desktop timer marker.
         c.inputs.queries.finish_timers()?;
-        if c.compatibility && c.current() == 0 {
+        if !c.has_stages()? {
+            return Ok(());
+        }
+        if c.compatibility && c.current() == 0 && c.pipelines.bound == 0 {
             // SAFETY: same client array lifetime as the programmable draw.
             return unsafe {
                 vao::conventional::draw(

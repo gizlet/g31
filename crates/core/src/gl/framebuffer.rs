@@ -3,9 +3,10 @@
 //! a new object, even if an application later recycles that name.
 mod blit;
 mod clear;
+mod defaults;
 #[cfg(test)]
 mod msaa_tests;
-mod query;
+pub(super) mod query;
 mod region;
 mod routing;
 pub(super) mod samples;
@@ -85,6 +86,16 @@ pub(super) fn fourcc_for_gl(format: u32) -> u32 {
         texture::RGBA16F => RGBA16F_FOURCC,
         RGB8 | texture::RGB => u32::from_le_bytes(*b"XB24"),
         _ => u32::from_le_bytes(*b"AB24"),
+    }
+}
+/// How the plane of an image stores its colors. Passes with samples have no
+/// format smaller than eight bits for each of four channels, which has room for
+/// all colors of the smaller ones.
+fn stored_fourcc(format: u32, samples: u32) -> u32 {
+    if samples != 0 && target_format_for_gl(format).bytes_per_pixel() <= 2 {
+        u32::from_le_bytes(*b"XB24")
+    } else {
+        fourcc_for_gl(format)
     }
 }
 /// The sized format that describes the channels of a plane.
@@ -511,7 +522,12 @@ impl Plane {
             return Ok(plane);
         }
         if samples != 0 {
-            return Err(INVALID_OPERATION);
+            if target_fmt.bytes_per_pixel() > 2 {
+                return Err(INVALID_OPERATION);
+            }
+            let mut plane = Self::storage_for_format(device, size, samples, true)?;
+            plane.format = stored_fourcc(gl_format, samples);
+            return Ok(plane);
         }
         let (buffer, stride) = device
             .allocate_color_format(size, target_fmt)
@@ -913,12 +929,53 @@ fn acquire_with<'a>(
 #[derive(Default)]
 struct Renderbuffer {
     name: u32,
+    /// It belongs to the texture with that name.
+    texture: bool,
     samples: u32,
     size: [u32; 2],
     format: u32,
     plane: Option<Plane>,
 }
 type Shared = Arc<Mutex<Renderbuffer>>;
+
+/// The image of a texture with several samples. A framebuffer has no other use
+/// for it than for a renderbuffer.
+#[derive(Clone)]
+pub(super) struct Multisampled(Shared);
+impl Multisampled {
+    /// Without an image yet.
+    pub fn new(name: u32) -> Self {
+        Self(Arc::new(Mutex::new(Renderbuffer {
+            name,
+            texture: true,
+            ..Default::default()
+        })))
+    }
+    pub fn takes(format: u32) -> bool {
+        is_color_renderbuffer(format) || matches!(format, D24S8 | DEPTH24)
+    }
+    pub fn define(
+        &self,
+        device: Option<&Device>,
+        size: [u32; 2],
+        format: u32,
+    ) -> Result<Option<Plane>> {
+        let device = device.filter(|_| !size.contains(&0));
+        let plane = device
+            .map(|device| Plane::storage_for_gl_format(device, size, 4, format))
+            .transpose()?;
+        let mut image = lock(&self.0);
+        *image = Renderbuffer {
+            name: image.name,
+            texture: true,
+            samples: 4,
+            size,
+            format,
+            plane: plane.clone(),
+        };
+        Ok(plane)
+    }
+}
 #[derive(Clone)]
 enum Attachment {
     Texture(Slot, i32),
@@ -1031,6 +1088,8 @@ struct ResolvedSingle {
 #[derive(Default)]
 struct Frame {
     desktop: bool,
+    /// What it is like without any image.
+    defaults: defaults::Defaults,
     routes: routing::Routes,
     colors: [Option<Attachment>; 8],
     attached_mask: u8,
@@ -1045,8 +1104,15 @@ impl Frame {
         if let Some(color) = self.colors.iter().flatten().next() {
             return color.color_extent();
         }
-        let (size, samples, _) = self.depth.as_ref().or(self.stencil.as_ref())?.zs_info()?;
+        let Some(image) = self.depth.as_ref().or(self.stencil.as_ref()) else {
+            return self.defaults.extent();
+        };
+        let (size, samples, _) = image.zs_info()?;
         Some((size, samples))
+    }
+    fn is_empty(&self) -> bool {
+        let mut images = self.colors.iter().chain([&self.depth, &self.stencil]);
+        images.all(Option::is_none)
     }
     fn samples(&self) -> u32 {
         // Texture attachments in this binding are always single-sample.
@@ -1060,7 +1126,8 @@ impl Frame {
             .or(self.stencil.as_ref())
         {
             Some(Attachment::Buffer(b)) => lock(b).samples,
-            _ => 0,
+            Some(_) => 0,
+            None => self.defaults.samples(),
         }
     }
     // Each FBD writeback needs exclusive ownership of its plane. Never
@@ -1128,7 +1195,7 @@ impl Frame {
         if self.aliases(self.routes.active) {
             return UNSUPPORTED;
         }
-        if !self.desktop {
+        if !self.desktop || self.is_empty() {
             return COMPLETE;
         }
         // GL 3.3 §4.4.4 checks both selectors for the FBO under test.
@@ -1303,7 +1370,8 @@ impl Frame {
         // A Z/S-only pass must never acquire or rewrite an unselected
         // attachment. The tiler still needs a valid color descriptor.
         if writes == 0 {
-            let private = private.filter(|_| self.local_depth_extent().is_some());
+            let local = || self.local_depth_extent().is_some() || self.is_empty();
+            let private = private.filter(|_| local());
             colors[0] = Some(if let Some(cache) = private {
                 // This plane never has a client-visible name. The handoff
                 // tracks both reservations as normal outputs, including on
@@ -1560,15 +1628,23 @@ impl Bindings {
     }
     /// Whether deleting the texture takes it off a bound framebuffer.
     pub fn has_attached(&self, tex: &Slot) -> bool {
+        let samples = texture::multisampled(tex, 0).ok();
         [self.draw, self.read].iter().any(|id| {
             let frame = self.names.map.get(id).and_then(Option::as_ref);
             frame.is_some_and(|f| {
-                let mut slots = f.colors.iter().chain([&f.depth, &f.stencil]);
-                slots.any(|s| matches!(s, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, tex)))
+                let mut slots = f.colors.iter().chain([&f.depth, &f.stencil]).flatten();
+                slots.any(|image| match (image, &samples) {
+                    (Attachment::Texture(t, _), _) => Arc::ptr_eq(t, tex),
+                    (Attachment::Buffer(b), Some(Multisampled(own))) => Arc::ptr_eq(b, own),
+                    _ => false,
+                })
             })
         })
     }
     pub fn forget_texture(&mut self, tex: &Slot) {
+        if let Ok(Multisampled(image)) = texture::multisampled(tex, 0) {
+            self.forget_buffer(&image);
+        }
         for id in [self.draw, self.read] {
             if let Some(Some(f)) = self.names.map.get_mut(&id) {
                 for slot in f.colors.iter_mut().chain([&mut f.depth, &mut f.stencil]) {
@@ -1701,7 +1777,7 @@ pub(super) fn synchronize() -> bool {
 /// Before attachments change or go away: what has been recorded still goes to
 /// the current ones. Passes on their way hold all that they need, so that
 /// nobody waits for them. Some programs attach another texture every frame.
-fn leave_attachments() -> bool {
+pub(super) fn leave_attachments() -> bool {
     let left = current(|c| {
         if vertex::lost(c) || vertex::has_flight_or_server_waits(c) {
             return Ok(None);
@@ -2085,6 +2161,7 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
             name: *name,
             // GL asks for a minimum count. Four is the first supported
             // nonzero count for these formats. The actual count is queried.
+            texture: false,
             samples,
             size,
             format,
@@ -2107,6 +2184,7 @@ extern "C" fn bind_image(target: u32, key: Handle) {
         let plane = Plane::imported(&image)?;
         *lock(buf) = Renderbuffer {
             name: *name,
+            texture: false,
             samples: 0,
             size: plane.size,
             format: RGBA8,
@@ -2156,21 +2234,27 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
     })
 }
 extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, level: i32) {
-    attach_image(target, attachment, id, level, |tex| {
-        texture::attached_image(tex, kind)
+    attach_image(target, attachment, id, |tex| {
+        if kind == texture::MULTISAMPLED {
+            let Multisampled(image) = texture::multisampled(&tex, level)?;
+            return Ok(Attachment::Buffer(image));
+        }
+        Ok(Attachment::Texture(
+            texture::attached_image(tex, kind)?,
+            level,
+        ))
     });
 }
 extern "C" fn attach_layer(target: u32, attachment: u32, id: u32, level: i32, layer: i32) {
-    attach_image(target, attachment, id, level, |tex| {
-        texture::layer(&tex, layer)
+    attach_image(target, attachment, id, |tex| {
+        Ok(Attachment::Texture(texture::layer(&tex, layer)?, level))
     });
 }
 fn attach_image(
     target: u32,
     attachment: u32,
     id: u32,
-    level: i32,
-    image: impl FnOnce(texture::Slot) -> Result<texture::Slot>,
+    image: impl FnOnce(texture::Slot) -> Result<Attachment>,
 ) {
     if !leave_attachments() {
         return;
@@ -2189,9 +2273,11 @@ fn attach_image(
             None
         } else {
             let tex = lock(&c.objects).textures.lookup(id)?;
-            let tex = image(tex)?;
-            texture::attachment_level(&tex, level, c.client)?;
-            Some(Attachment::Texture(tex, level))
+            let image = image(tex)?;
+            if let Attachment::Texture(tex, level) = &image {
+                texture::attachment_level(tex, *level, c.client)?;
+            }
+            Some(image)
         };
         let f = c.frames.frame_mut(target)?;
         match attachment {
@@ -2316,6 +2402,8 @@ pub(super) fn lookup(n: &[u8]) -> *const c_void {
         b"glBindRenderbuffer" => bind_renderbuffer as _,
         b"glFramebufferTexture2D" => attach_texture as _,
         b"glFramebufferTextureLayer" => attach_layer as _,
+        b"glFramebufferParameteri" => defaults::set as _,
+        b"glGetFramebufferParameteriv" => defaults::get as _,
         b"glFramebufferRenderbuffer" => attach_buffer as _,
         b"glRenderbufferStorage" => renderbuffer_storage as _,
         b"glRenderbufferStorageMultisample" => renderbuffer_ms as _,
@@ -2393,6 +2481,7 @@ mod tests {
     fn packed_storage_does_not_enable_the_missing_aspect() {
         let mut state = Bindings::default();
         let packed = Arc::new(Mutex::new(Renderbuffer {
+            texture: false,
             name: 1,
             samples: 0,
             format: D24S8,

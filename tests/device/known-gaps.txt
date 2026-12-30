@@ -11,6 +11,9 @@ mrt2-rgb10a2
 cube-storage-rgb10a2
 cube-render-rgb10a2
 cube-copy-rgb10a2
+msaa-rgb10a2
+msaa-rgb10a2-texture
+msaa-fetch-rgb10a2
 read-rgb10a2
 readrb-rgb10a2
 copy-rgb10a2

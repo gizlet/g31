@@ -325,6 +325,7 @@ fn metadata(p: &Program) -> Result<Program> {
             array_len: u.array_len,
             scalar: u.scalar,
             initial: u.initial.clone(),
+            location: u.location,
         });
     }
     Ok(Program {
@@ -360,6 +361,8 @@ fn metadata(p: &Program) -> Result<Program> {
         general_streams: 0,
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),
+        sampler_places: Vec::new(),
+        uniform_locations: false,
         ubuf_vertex_uniforms: Vec::new(),
         ubuf_fragment_uniforms: Vec::new(),
         position_width: 4,

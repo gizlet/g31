@@ -83,6 +83,9 @@ impl Interface {
         let mut words = BTreeMap::new();
         for (stage, decls) in [vertex, fragment].into_iter().enumerate() {
             let mut blocks = Vec::new();
+            if decls.apart {
+                bare.clear();
+            }
             for d in &decls.definitions {
                 if let Some(&(first, start)) = known.get(d.name.as_str()) {
                     first.check_match(d)?;
@@ -100,8 +103,9 @@ impl Interface {
                 } else {
                     for field in d.record.members() {
                         if bare.insert(&field.name, start).is_some()
-                            || vertex.default_uniforms.contains(&field.name)
-                            || fragment.default_uniforms.contains(&field.name)
+                            || !fragment.apart && vertex.default_uniforms.contains(&field.name)
+                            || decls.default_uniforms.contains(&field.name)
+                            || !fragment.apart && fragment.default_uniforms.contains(&field.name)
                         {
                             return Err(error(
                                 d.line,

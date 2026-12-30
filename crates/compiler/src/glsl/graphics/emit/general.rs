@@ -4356,6 +4356,16 @@ impl<'a> GenEmitter<'a> {
 struct Samplers {
     names: Vec<String>,
     kinds: Vec<SamplerKind>,
+    places: Vec<SamplerPlace>,
+}
+
+/// What both stages say about the same uniform, of which one can say nothing.
+fn agree<T: Copy + PartialEq>(one: &mut Option<T>, other: Option<T>, line: usize) -> Result<()> {
+    if one.is_some() && other.is_some() && *one != other {
+        return Err(error(line, "layout of a uniform differs between stages"));
+    }
+    *one = one.or(other);
+    Ok(())
 }
 
 impl Samplers {
@@ -4369,31 +4379,36 @@ impl Samplers {
         // The driver needs a sampler to know the size of its texture, and the
         // application sets all elements of an array at once.
         let array = |name: &str| name.rfind('[').map(|end| name[..end].to_owned());
-        for (i, (name, _)) in declared.iter().enumerate() {
+        for (i, sampler) in declared.iter().enumerate() {
             let size = |u: &GeneralUniform<'_>| {
-                u.name.strip_prefix(super::super::TEXTURE_SIZE) == Some(name)
+                u.name.strip_prefix(super::super::TEXTURE_SIZE) == Some(&*sampler.name)
             };
             used[i] |= shader.general_uniforms.iter().any(size);
         }
         for i in 0..used.len() {
-            let name = array(&declared[i].0);
-            used[i] |=
-                name.is_some() && (0..used.len()).any(|k| used[k] && array(&declared[k].0) == name);
+            let name = array(&declared[i].name);
+            used[i] |= name.is_some()
+                && (0..used.len()).any(|k| used[k] && array(&declared[k].name) == name);
         }
         let mut units = vec![None; declared.len()];
-        for (i, &(ref name, kind)) in declared.iter().enumerate() {
+        for (i, sampler) in declared.iter().enumerate() {
             if !used[i] {
                 continue;
             }
-            let known = self.names.iter().position(|old| old == name);
-            if known.is_some_and(|k| self.kinds[k] != kind) {
+            let known = self.names.iter().position(|old| *old == sampler.name);
+            if known.is_some_and(|k| self.kinds[k] != sampler.kind) {
                 return Err(error(1, "sampler type differs between stages"));
             }
-            units[i] = Some(known.unwrap_or(self.names.len()) as u8);
+            let at = known.unwrap_or(self.names.len());
+            units[i] = Some(at as u8);
             if known.is_none() {
-                self.names.push(owned(name)?);
-                self.kinds.push(kind);
+                self.names.push(owned(&sampler.name)?);
+                self.kinds.push(sampler.kind);
+                self.places.push(SamplerPlace::default());
             }
+            let place = &mut self.places[at];
+            agree(&mut place.location, sampler.location, 1)?;
+            agree(&mut place.unit, sampler.unit, 1)?;
         }
         if self.names.len() > MAX_SAMPLERS {
             return Err(error(1, "too many samplers in use"));
@@ -4572,10 +4587,11 @@ fn allocate_linked_uniform(
 ) -> Result<(usize, u16)> {
     let scalar = scalar_of(u.class, u.line)?;
     if let Some((idx, old)) = uniforms
-        .iter()
+        .iter_mut()
         .enumerate()
         .find(|(_, old)| old.name == u.name)
     {
+        agree(&mut old.location, u.location, u.line)?;
         if usize::from(old.components) != u.width
             || usize::from(old.columns) != u.columns
             || usize::from(old.array_len) != u.array_len
@@ -4611,6 +4627,7 @@ fn allocate_linked_uniform(
         word,
         scalar,
         initial: u.initial.clone(),
+        location: u.location,
     });
     *words += total;
     Ok((idx, word))
@@ -6775,7 +6792,7 @@ pub(super) fn link_general(
 
     // 1. Validate cross-stage uniform name compatibility.
     for vu in &vertex.general_uniforms {
-        if fragment.general_samplers.iter().any(|(n, _)| *n == vu.name) {
+        if fragment.general_samplers.iter().any(|s| s.name == vu.name) {
             return Err(error(vu.line, "sampler/uniform name collision"));
         }
         if let Some(fu) = fragment.general_uniforms.iter().find(|u| u.name == vu.name)
@@ -6786,7 +6803,7 @@ pub(super) fn link_general(
     }
 
     for fu in &fragment.general_uniforms {
-        if vertex.general_samplers.iter().any(|(n, _)| *n == fu.name) {
+        if vertex.general_samplers.iter().any(|s| s.name == fu.name) {
             return Err(error(fu.line, "sampler/uniform name collision"));
         }
     }
@@ -6903,6 +6920,7 @@ pub(super) fn link_general(
     let Samplers {
         names: samplers,
         kinds: sampler_kinds,
+        places: sampler_places,
     } = samplers;
     let mut vs_attr_live = vec![false; vertex.general_attrs.len()];
     for (i, &e) in vertex.nodes.iter().enumerate() {
@@ -6970,6 +6988,16 @@ pub(super) fn link_general(
         &mut words,
         &mut ubuf_fragment_uniforms,
     )?;
+
+    let mut taken: Vec<_> = uniforms
+        .iter()
+        .filter_map(|u| Some((u.location?, u.array_len)))
+        .chain(sampler_places.iter().filter_map(|s| Some((s.location?, 1))))
+        .collect();
+    taken.sort_unstable();
+    if taken.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+        return Err(error(1, "two uniforms have the same location"));
+    }
 
     let mut blocks = if vertex.blocks.has_blocks() || fragment.blocks.has_blocks() {
         blocks::Interface::link(&vertex.blocks, &fragment.blocks)?
@@ -7188,6 +7216,8 @@ pub(super) fn link_general(
         general_streams,
         samplers,
         sampler_kinds,
+        sampler_places,
+        uniform_locations: vertex.uniform_locations || fragment.uniform_locations,
         ubuf_vertex_uniforms,
         ubuf_fragment_uniforms,
         position_width: first_attr_width,

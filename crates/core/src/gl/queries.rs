@@ -128,9 +128,10 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
         0x87fe | 0x8df9 => one(0),
         0x87ff | 0x8df8 => Some(Answer::numbers([0; 0])),
         0x8dfa => one(1),
-        // No textures with several samples, and none of the old targets.
-        0x9104 | 0x9105 | 0x8068 | 0x84f6 | 0x8c1c => one(0),
-        0x910e..=0x9110 => one(1),
+        // None of the old targets, and no arrays of images with samples.
+        0x9105 | 0x8068 | 0x84f6 | 0x8c1c => one(0),
+        0x910e | 0x910f => one(4),
+        0x9110 => one(1),
         // Nanoseconds, which the wait does not count.
         0x9111 => Some(Answer::numbers([i32::MAX])),
         0x9315 | 0x9316 => one(MAX_SIZE),
@@ -149,9 +150,8 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
             0x9126 => one(if c.compatibility { 2 } else { 1 }),
             _ => None,
         },
-        // Counters live in ordinary storage buffers here, and programs are not
-        // made of separate stages.
-        0x825a | 0x92c1 | 0x92cc | 0x92d0..=0x92d2 | 0x92d6..=0x92d8 | 0x92dc => one(0),
+        // Counters live in ordinary storage buffers here.
+        0x92c1 | 0x92cc | 0x92d0..=0x92d2 | 0x92d6..=0x92d8 | 0x92dc => one(0),
         0x826e => one(1024),
         0x82d9 => one(2047),
         0x82da => one(super::MAX_ATTRIBS as u32),

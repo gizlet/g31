@@ -13,7 +13,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAGIC: &[u8; 8] = b"G31GLSL1";
+const MAGIC: &[u8; 8] = b"G31GLSL2";
 const MAX_PROGRAMS: usize = 256;
 const MAX_BYTES: usize = 4 << 20;
 const MAX_OUTPUTS: usize = 64;
@@ -28,18 +28,20 @@ const MAX_THREADS: usize = 3;
 const NICE: i32 = 10;
 
 /// What becomes a program: both stages, and names with the color number and
-/// the index that the application wants for them.
+/// the index that the application wants for them. One stage can be empty.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Source {
     pub stages: [Arc<str>; 2],
     pub outputs: Vec<(String, u32, u32)>,
+    /// The stages come from two programs.
+    pub apart: bool,
 }
 
 impl Source {
     fn bytes(&self) -> usize {
         let stages = self.stages.iter().map(|s| s.len()).sum::<usize>();
         let outputs = self.outputs.iter().map(|o| 12 + o.0.len());
-        12 + stages + outputs.sum::<usize>()
+        16 + stages + outputs.sum::<usize>()
     }
 
     pub fn requests(&self) -> Vec<(&str, u32, u32)> {
@@ -54,6 +56,7 @@ impl Source {
         word(self.stages[0].len());
         word(self.stages[1].len());
         word(self.outputs.len());
+        word(self.apart.into());
         for stage in &self.stages {
             out.extend_from_slice(stage.as_bytes());
         }
@@ -67,7 +70,8 @@ impl Source {
 
     fn read(rest: &mut &[u8]) -> Option<Self> {
         let [vertex, fragment, outputs] = [word(rest)?, word(rest)?, word(rest)?];
-        if outputs > MAX_OUTPUTS {
+        let apart = word(rest)?;
+        if outputs > MAX_OUTPUTS || apart > 1 {
             return None;
         }
         let stages = [text(rest, vertex)?.into(), text(rest, fragment)?.into()];
@@ -78,6 +82,7 @@ impl Source {
         Some(Self {
             outputs: outputs.collect::<Option<_>>()?,
             stages,
+            apart: apart == 1,
         })
     }
 }
@@ -263,7 +268,8 @@ impl Library {
             if let Some(turn) = Turn::take(*key, Duration::ZERO) {
                 let [vertex, fragment] = &source.stages;
                 let stages = [&**vertex, fragment];
-                let linked = self.options.link(stages, &source.requests(), &[], false);
+                let how = [false, source.apart];
+                let linked = self.options.link(stages, &source.requests(), &[], how);
                 if let Ok(program) = linked {
                     turn.finish(Arc::new(program));
                 }
@@ -374,6 +380,7 @@ mod tests {
         Source {
             stages: [format!("vertex {n}").into(), "färbt".into()],
             outputs: vec![("color".into(), n, 0), (String::new(), 7, 1)],
+            apart: n % 2 == 1,
         }
     }
 

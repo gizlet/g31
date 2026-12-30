@@ -149,6 +149,17 @@ pub struct Uniform {
     pub scalar: super::blocks::Scalar,
     /// The words that it starts with if the shader names a value, else none.
     pub initial: Vec<u32>,
+    /// Where a shader wants it, or its first element.
+    pub location: Option<u16>,
+}
+
+/// What a shader says about one of its samplers.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SamplerPlace {
+    /// Among the uniforms.
+    pub location: Option<u16>,
+    /// The texture unit that it starts with.
+    pub unit: Option<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -656,6 +667,8 @@ pub struct Program {
     general_streams: u8,
     samplers: Vec<String>,
     sampler_kinds: Vec<SamplerKind>,
+    sampler_places: Vec<SamplerPlace>,
+    uniform_locations: bool,
     ubuf_vertex_uniforms: Vec<usize>,
     ubuf_fragment_uniforms: Vec<usize>,
     position_width: u8,
@@ -989,6 +1002,14 @@ impl Program {
             .get(slot)
             .copied()
             .unwrap_or(SamplerKind::Tex2D)
+    }
+    pub fn sampler_place(&self, slot: usize) -> SamplerPlace {
+        self.sampler_places.get(slot).copied().unwrap_or_default()
+    }
+    /// Whether a shader names the location of some uniform, which need not be
+    /// among those in use.
+    pub fn uniform_locations(&self) -> bool {
+        self.uniform_locations
     }
     pub fn sampler(&self) -> Option<&str> {
         self.sampler.as_deref()
@@ -2810,6 +2831,7 @@ fn prepare<'a>(
                 word,
                 scalar: super::blocks::Scalar::Float,
                 initial: Vec::new(),
+                location: None,
             });
             *words += u.width;
             word
@@ -3538,6 +3560,8 @@ fn link_bound(
         general_streams: 0,
         samplers: Vec::new(),
         sampler_kinds: Vec::new(),
+        sampler_places: Vec::new(),
+        uniform_locations: false,
         ubuf_vertex_uniforms: Vec::new(),
         ubuf_fragment_uniforms: Vec::new(),
         position_width: position.width as u8,

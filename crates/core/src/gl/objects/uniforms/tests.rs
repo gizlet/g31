@@ -136,3 +136,45 @@ fn every_type_takes_the_functions_that_belong_to_it() {
     wrong(gl.set_integers(first, 1, false, &[1]));
     gl.set_integers(-1, 1, true, &[1]).unwrap();
 }
+
+#[test]
+fn locations_of_the_shader_are_those_of_the_commands() {
+    let gl = using(
+        Client::Es,
+        "#version 310 es\nprecision highp float; ",
+        "layout(location = 1) uniform vec4 list[2]; uniform vec4 free; uniform int one;
+        layout(location = 9, binding = 4) uniform sampler2D image; out vec4 color;
+        layout(location = 3) uniform float unused;
+        void main() { color = list[one] + free + texture(image, vec2(0)); }",
+    );
+    let link = |name: &[u8]| {
+        let table = lock(&gl.objects);
+        let link = table.program(gl.current()).unwrap();
+        let own = crate::gl::interface::find_uniform(link.binary().unwrap(), name).unwrap();
+        link.public_location(own)
+    };
+    assert_eq!([link(b"list"), link(b"image")], [1, 9]);
+    let free = link(b"free");
+    assert!(free > 1024 && free != link(b"one"));
+    let bin = gl.executable();
+    let units = || lock(&bin.values).samplers[0];
+    assert_eq!(units(), 4);
+    gl.uniform(2, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+    gl.uniform(free, &[5.0; 4]).unwrap();
+    gl.set_integers(9, 1, true, &[6]).unwrap();
+    // The shader has no use for the first one, and nobody knows the other one.
+    gl.uniform(3, &[7.0]).unwrap();
+    gl.uniform(500, &[7.0]).unwrap();
+    assert_eq!(gl.numbers("list"), [0., 0., 0., 0., 1., 2., 3., 4.]);
+    assert_eq!(gl.numbers("free"), [5.0; 4]);
+    assert_eq!(units(), 6);
+    assert_eq!(gl.uniform(1, &[1.0]), Err(INVALID_OPERATION));
+    // SAFETY: eight numbers for two elements.
+    unsafe { gl.uniform_array_ptr(1, 4, 2, [8.0f32; 8].as_ptr()) }.unwrap();
+    assert_eq!(gl.numbers("list"), [8.0; 8]);
+    let table = lock(&gl.objects);
+    let value = |location| table.program(gl.current()).unwrap().uniform_value(location);
+    assert!(matches!(value(2), Ok(UniformValue::Numeric(v, 4)) if v[..4] == [8.0; 4]));
+    assert!(matches!(value(9), Ok(UniformValue::Sampler(6))));
+    assert!(value(3).is_err());
+}

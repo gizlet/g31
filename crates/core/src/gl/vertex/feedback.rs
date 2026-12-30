@@ -292,6 +292,7 @@ extern "C" fn begin(mode: u32) {
         if !matches!(mode, 0 | 1 | TRIANGLES) {
             return Err(INVALID_ENUM);
         }
+        c.has_stages()?;
         if c.geometry().is_some_and(|g| g.output_class() != mode) {
             return Err(INVALID_OPERATION);
         }

@@ -1130,6 +1130,7 @@ fn kind_tag(k: SamplerKind) -> u8 {
         SamplerKind::Tex2DShadow => 4,
         SamplerKind::Tex2DArrayShadow => 5,
         SamplerKind::CubeShadow => 6,
+        SamplerKind::Tex2DMS => 7,
     }
 }
 
@@ -1142,6 +1143,7 @@ fn kind_glsl(k: SamplerKind) -> &'static str {
         SamplerKind::Tex2DShadow => "sampler2DShadow",
         SamplerKind::Tex2DArrayShadow => "sampler2DArrayShadow",
         SamplerKind::CubeShadow => "samplerCubeShadow",
+        SamplerKind::Tex2DMS => "sampler2DMS",
     }
 }
 

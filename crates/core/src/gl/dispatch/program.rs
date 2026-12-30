@@ -101,6 +101,34 @@ pub(super) fn parameter(program: &Link, name: u32) -> Option<i32> {
         _ => None,
     }
 }
+/// A program for pipelines from the source of its only stage.
+unsafe extern "C" fn create_with(stage: u32, count: i32, strings: *const *const c_char) -> u32 {
+    let shader = create_shader(stage);
+    if shader == 0 {
+        return 0;
+    }
+    // SAFETY: the caller provides `count` terminated strings.
+    unsafe { source(shader, count, strings, null()) };
+    if count < 0 || count > 0 && strings.is_null() {
+        delete_shader(shader);
+        return 0;
+    }
+    compile(shader);
+    let program = create_program();
+    set_parameter(program, SEPARABLE, 1);
+    if current(|c| Ok(lock(&c.objects).shader(shader)?.compiled())) {
+        attach(program, shader);
+        link(program);
+        detach(program, shader);
+    }
+    current(|c| {
+        let mut table = lock(&c.objects);
+        let log = std::mem::take(&mut table.shader_mut(shader)?.log);
+        table.program_mut(program)?.log.insert_str(0, &log);
+        table.delete_shader(shader)
+    });
+    program
+}
 unsafe extern "C" fn binary(
     program: u32,
     _capacity: i32,
@@ -128,6 +156,7 @@ extern "C" fn load_binary(program: u32, _format: u32, _data: *const c_void, _len
 pub(super) fn lookup(name: &[u8]) -> *const c_void {
     match name {
         b"glProgramParameteri" => set_parameter as _,
+        b"glCreateShaderProgramv" => create_with as _,
         b"glGetProgramBinary" => binary as _,
         b"glProgramBinary" => load_binary as _,
         b"glProgramUniform1f" => float1 as _,
@@ -163,7 +192,7 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glProgramUniformMatrix3x4fv" => matrices_at::<3, 4> as _,
         b"glProgramUniformMatrix4x2fv" => matrices_at::<4, 2> as _,
         b"glProgramUniformMatrix4x3fv" => matrices_at::<4, 3> as _,
-        _ => null(),
+        _ => crate::gl::objects::pipelines::lookup(name),
     }
 }
 
