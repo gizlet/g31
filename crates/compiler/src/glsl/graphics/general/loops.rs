@@ -8,7 +8,7 @@
 //! Both can fail, so each attempt starts from a [`Snapshot`]. No iteration is
 //! ever dropped: a loop that fits neither form is an error.
 use super::*;
-use std::collections::HashSet;
+use crate::quick::Set;
 
 /// One loop statement as positions in the token list.
 #[derive(Clone, Copy)]
@@ -303,9 +303,9 @@ impl<'a> Snapshot<'a> {
 
 /// Names that look written somewhere in `tokens`. `by_call` also counts
 /// arguments, for bodies that call functions with `out` parameters.
-pub(super) fn written_names<'a>(tokens: &[Token<'a>], by_call: bool) -> HashSet<&'a str> {
+pub(super) fn written_names<'a>(tokens: &[Token<'a>], by_call: bool) -> Set<&'a str> {
     let text = |i: usize| tokens.get(i).map_or("", |t| t.text);
-    let mut names = HashSet::new();
+    let mut names = Set::default();
     for (i, token) in tokens.iter().enumerate() {
         let before = i.checked_sub(1).map_or("", text);
         if before == "."
@@ -788,7 +788,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Names that `tokens` may write.
-    fn written_in(&self, tokens: std::ops::Range<usize>) -> HashSet<&'a str> {
+    fn written_in(&self, tokens: std::ops::Range<usize>) -> Set<&'a str> {
         let tokens = &self.p.tokens[tokens];
         let called = |h: &&HelperFunc<'_>| tokens.iter().any(|t| t.text == h.name);
         let calls: Vec<_> = self.helpers.iter().filter(called).collect();

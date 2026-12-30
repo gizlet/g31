@@ -1337,15 +1337,29 @@ impl Objects {
         let fragment = (ids.len() == 2)
             .then(|| stage(Stage::Fragment))
             .transpose()?;
-        let general = |fragment: &str| {
-            let vertex = graphics::compile_general_shader(Stage::Vertex, &a)?;
-            let mut fragment = graphics::compile_general_shader(Stage::Fragment, fragment)?;
-            fragment.allow_fixed_function_mrt();
-            graphics::link_with_indexed_targets(&vertex, &fragment, 0, &output_req, 1)
+        let general = |fragment: &graphics::Shader<'_>, source: &str| {
+            // A small front end leaves out what the general linker needs.
+            let compile = |stage| {
+                let mut shader = match stage {
+                    Stage::Vertex => graphics::compile_general_shader(stage, &a)?,
+                    Stage::Fragment => graphics::compile_general_shader(stage, source)?,
+                };
+                shader.allow_fixed_function_mrt();
+                Ok(shader)
+            };
+            let v = (!vertex.is_general())
+                .then(|| compile(Stage::Vertex))
+                .transpose()?;
+            let f = (!fragment.is_general())
+                .then(|| compile(Stage::Fragment))
+                .transpose()?;
+            let v = v.as_ref().unwrap_or(&vertex);
+            let f = f.as_ref().unwrap_or(fragment);
+            graphics::link_with_indexed_targets(v, f, 0, &output_req, 1)
         };
         let linked = match &fragment {
             Some((f, b)) if fb_names.is_empty() && (vertex.is_general() || f.is_general()) => {
-                general(b)
+                general(f, b)
             }
             _ => {
                 let small = graphics::link_with_feedback(
@@ -1360,13 +1374,13 @@ impl Objects {
                 match &fragment {
                     // Only a few of these programs can draw many triangles
                     // with one job.
-                    Some((_, b))
+                    Some((f, b))
                         if fb_names.is_empty()
                             && small.as_ref().map_or(true, |p| {
                                 !super::vertex::audited() && !g31_linux::is_packable_program(p)
                             }) =>
                     {
-                        general(b).or(small)
+                        general(f, b).or(small)
                     }
                     _ => small,
                 }

@@ -17,7 +17,7 @@ pub(super) mod pixel;
 mod selector_tests;
 mod shifted;
 use crate::Type;
-use std::collections::HashMap;
+use crate::quick::{Map, Set};
 
 const SINCOS_BIAS: f32 = f32::from_bits(0x4940_0000); // 1.5 * 2^19 = 786432.0
 const FRAC_2_PI: f32 = std::f32::consts::FRAC_2_PI;
@@ -34,7 +34,7 @@ struct SharedTrig {
 struct Builder {
     nodes: Vec<Expr>,
     lines: Vec<usize>,
-    gvn: HashMap<Expr, usize>,
+    gvn: Map<Expr, usize>,
     max_nodes: usize,
 }
 
@@ -42,7 +42,7 @@ impl Builder {
     fn new(cap: usize, max_nodes: usize) -> Option<Self> {
         let mut nodes = Vec::new();
         let mut lines = Vec::new();
-        let mut gvn = HashMap::new();
+        let mut gvn = Map::default();
         nodes.try_reserve(cap).ok()?;
         lines.try_reserve(cap).ok()?;
         gvn.try_reserve(cap).ok()?;
@@ -372,7 +372,7 @@ impl Builder {
         x: usize,
         cosine: bool,
         line: usize,
-        cache: &mut HashMap<usize, SharedTrig>,
+        cache: &mut Map<usize, SharedTrig>,
     ) -> Option<usize> {
         if let Some(xv) = self.f32_val(x) {
             let v = if cosine {
@@ -2261,13 +2261,13 @@ fn reassociate_shared_muls(
 ) -> Option<(Vec<Expr>, Vec<usize>)> {
     use Expr::*;
     let uses = count_uses(nodes, roots);
-    let mut existing_mul = std::collections::HashSet::<(usize, usize)>::new();
+    let mut existing_mul = Set::<(usize, usize)>::default();
     for &e in nodes {
         if let FMul(a, b) = e {
             existing_mul.insert((a.min(b), a.max(b)));
         }
     }
-    let mut counts = HashMap::<(usize, usize), usize>::new();
+    let mut counts = Map::<(usize, usize), usize>::default();
     for &e in nodes {
         let (lhs, rhs) = match e {
             FMul(a, b) | Fma(a, b, _) | FNma(a, b, _) => (a, b),
@@ -2543,7 +2543,7 @@ fn factor_common_sum_mul(
         }
     }
 
-    let mut plans = HashMap::<usize, (usize, Vec<SumTerm>)>::new();
+    let mut plans = Map::<usize, (usize, Vec<SumTerm>)>::default();
     for (i, &e) in nodes.iter().enumerate() {
         if !matches!(e, FAdd(..) | FSub(..) | Fma(..) | FNma(..)) {
             continue;
@@ -2556,7 +2556,7 @@ fn factor_common_sum_mul(
         if !flatten_sum(nodes, &uses, i, false, true, &mut terms) || terms.len() < 2 {
             continue;
         }
-        let mut fcounts = HashMap::<usize, usize>::new();
+        let mut fcounts = Map::<usize, usize>::default();
         for t in &terms {
             if t.len < 2 {
                 continue;
@@ -2854,7 +2854,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
 
     let mut roots = collect_roots(shader);
     // Pass 1: Constant fold + replace slow 21-op trig expansions with shared 9-op Bifrost trig.
-    let mut trig_by_result = HashMap::<usize, (usize, bool)>::new();
+    let mut trig_by_result = Map::<usize, (usize, bool)>::default();
     for &(res, x, is_cos) in &shader.trig_ops {
         trig_by_result.insert(res, (x, is_cos));
     }
@@ -2865,7 +2865,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
     };
     let mut b = Builder::new(shader.nodes.len().min(max_nodes), max_nodes)?;
     let mut map = vec![0usize; shader.nodes.len()];
-    let mut trig_cache = HashMap::<usize, SharedTrig>::new();
+    let mut trig_cache = Map::<usize, SharedTrig>::default();
     let old_uses = count_uses(&shader.nodes, &roots);
     let mut new_uses = Vec::new();
     for (i, &e) in shader.nodes.iter().enumerate() {
@@ -3055,7 +3055,7 @@ fn factor_repeated_fma_scale(
     max_nodes: usize,
 ) -> bool {
     let uses = count_uses(nodes, roots);
-    let mut counts: HashMap<(usize, u32), u32> = HashMap::new();
+    let mut counts: Map<(usize, u32), u32> = Map::default();
     let is_pow2 = |bits: u32| -> bool {
         let exp = (bits >> 23) & 0xff;
         let mant = bits & 0x007f_ffff;
@@ -3079,7 +3079,7 @@ fn factor_repeated_fma_scale(
     if !counts.values().any(|&cnt| cnt >= 2) {
         return false;
     }
-    let mut shared: HashMap<(usize, u32), usize> = HashMap::new();
+    let mut shared: Map<(usize, u32), usize> = Map::default();
     let mut out_nodes = Vec::with_capacity(nodes.len() + 4);
     let mut out_lines = Vec::with_capacity(lines.len() + 4);
     let mut map = vec![0usize; nodes.len()];
@@ -3353,7 +3353,7 @@ fn subst_node(
     id: usize,
     zero_id: usize,
     zeros: &[usize],
-    memo: &mut HashMap<usize, usize>,
+    memo: &mut Map<usize, usize>,
     max_nodes: usize,
 ) -> Option<usize> {
     if zeros.contains(&id) {
@@ -3570,7 +3570,7 @@ fn optimize_general_loops(shader: &mut Shader<'_>, max_nodes: usize) -> bool {
                 id
             }
         };
-        let mut memo = HashMap::new();
+        let mut memo = Map::default();
         let mut new_nexts = Vec::with_capacity(nexts.len());
         let mut ok = true;
         for &nx in &nexts {

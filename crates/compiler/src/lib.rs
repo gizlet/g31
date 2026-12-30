@@ -8,6 +8,7 @@ pub mod dot;
 pub mod geometry;
 pub mod glsl;
 pub mod polygon;
+mod quick;
 pub use glsl::graphics;
 pub mod spirv;
 pub mod subgroup;
@@ -21,7 +22,7 @@ use g31_bifrost::{
     Dispatch1D, encode_scalar_compute,
     isa::{self, Alu},
 };
-use std::{collections::HashMap, fmt};
+use std::fmt;
 
 /// Bound compile-time CPU, code and temporary storage even on invalid input.
 pub const MAX_NODES: usize = 4096;
@@ -537,7 +538,7 @@ fn lower(source: &[Expr], output: usize, indexed: bool) -> Result<ScalarKernel, 
     let mut map = reserve(source.len())?;
     let mut nodes = reserve(source.len())?;
     let mut inputs = [None; isa::MAX_INPUT_WORDS as usize];
-    let mut seen = HashMap::new();
+    let mut seen = quick::Map::default();
     seen.try_reserve(source.len())
         .map_err(|_| Error::OutOfMemory)?;
     for (i, &expr) in source.iter().enumerate() {

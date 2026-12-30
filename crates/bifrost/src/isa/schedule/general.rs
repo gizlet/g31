@@ -4108,7 +4108,17 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
     };
     compute_la(&b.alu, b.live_out, &mut live_after);
 
+    // The last instruction before `i` that reads or writes each register.
+    let mut touched = [None; 64];
     for i in 0..m {
+        if i != 0 {
+            let before = &b.alu[i - 1];
+            let mut mask = before.reg_mask() | 1u64 << before.dst;
+            while mask != 0 {
+                touched[mask.trailing_zeros() as usize] = Some(i - 1);
+                mask &= mask - 1;
+            }
+        }
         let d = b.alu[i].dst;
         let d_bit = 1u64 << d;
         // Find the next redefinition of `d` in this block.
@@ -4118,9 +4128,7 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         }
         // Only rename if there is a WAR/WAW barrier before `i`, or `d` collides with
         // `tail_async_w` (which prevents `i`'s consumer from co-issuing with `tail`).
-        let cur_barrier = (0..i)
-            .rev()
-            .find(|&p| b.alu[p].dst == d || (b.alu[p].reg_mask() & d_bit) != 0);
+        let cur_barrier = touched[usize::from(d)];
         let hits_tail_w = (tail_async_w & d_bit) != 0;
         if cur_barrier.is_none() && !hits_tail_w {
             continue;
@@ -4155,10 +4163,7 @@ fn break_anti_deps_in_block(b: &mut Block, pending_async_w: u64) {
         while cands != 0 {
             let r = cands.trailing_zeros() as u8;
             cands &= cands - 1;
-            let r_bit = 1u64 << r;
-            let cand_barrier = (0..i)
-                .rev()
-                .find(|&p| b.alu[p].dst == r || (b.alu[p].reg_mask() & r_bit) != 0);
+            let cand_barrier = touched[usize::from(r)];
             let improves = if hits_tail_w {
                 cand_barrier <= cur_barrier
             } else {
