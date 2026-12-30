@@ -289,11 +289,7 @@ impl<'a> Direct<'a> {
             {
                 return Ok(None);
             }
-            let known = hint.or_else(|| {
-                let mut spans = data.index_ranges.iter().rev();
-                let span = spans.find(|s| s.of == (offset, count, width))?;
-                Some(span.range)
-            });
+            let known = hint.or_else(|| data.index_ranges.get((offset, count, width)));
             let found = if let Some((buffer, at, cpu)) = data.find_in_ring(offset, offset + bytes) {
                 if buffer.file_id() != device.id() || !at.is_multiple_of(width as u64) {
                     return Ok(None);
@@ -315,7 +311,7 @@ impl<'a> Direct<'a> {
                 return Ok(None);
             };
             if known.is_none() {
-                data.remember_range((offset, count, width), found.3.0);
+                data.index_ranges.put((offset, count, width), found.3.0);
             }
             found
         } else if offset != 0 {
@@ -657,19 +653,57 @@ impl<'a> Direct<'a> {
 
 /// The vertices that a range of indices refers to.
 #[derive(Clone, Copy)]
-pub(in crate::gl::vertex) struct IndexSpan {
+struct IndexSpan {
     /// Offset, count and width of the indices.
     of: (usize, usize, usize),
     range: (u32, u32),
+    round: u32,
 }
 
-impl Bytes {
-    fn remember_range(&mut self, of: (usize, usize, usize), range: (u32, u32)) {
-        const KEPT: usize = 256;
-        if self.index_ranges.len() == KEPT {
-            self.index_ranges.clear();
+/// The smallest and the largest index in parts of a buffer. A frame can draw
+/// hundreds of them, so each has one place where it can be.
+#[derive(Default)]
+pub(in crate::gl::vertex) struct IndexRanges {
+    table: Vec<IndexSpan>,
+    /// Entries of earlier rounds are gone.
+    round: u32,
+}
+
+impl IndexRanges {
+    const BITS: u32 = 8;
+
+    fn place((offset, count, width): (usize, usize, usize)) -> usize {
+        let key = (offset as u32 / width.max(1) as u32).wrapping_add((count as u32) << 16);
+        (key.wrapping_mul(0x9e37_79b1) >> (u32::BITS - Self::BITS)) as usize
+    }
+
+    fn get(&self, of: (usize, usize, usize)) -> Option<(u32, u32)> {
+        let span = self.table.get(Self::place(of))?;
+        (span.round == self.round && span.of == of).then_some(span.range)
+    }
+
+    fn put(&mut self, of: (usize, usize, usize), range: (u32, u32)) {
+        let span = IndexSpan {
+            of,
+            range,
+            round: self.round,
+        };
+        if self.table.is_empty() {
+            // No draw is empty.
+            let none = IndexSpan {
+                of: (0, 0, 0),
+                ..span
+            };
+            self.table.resize(1 << Self::BITS, none);
         }
-        self.index_ranges.push(IndexSpan { of, range });
+        self.table[Self::place(of)] = span;
+    }
+
+    /// The indices have changed.
+    pub fn clear(&mut self) {
+        if !self.table.is_empty() {
+            self.round = self.round.wrapping_add(1);
+        }
     }
 }
 
@@ -853,6 +887,24 @@ mod tests {
             );
             assert_eq!(first_indices(kind, &bytes(width)[..5 * width]), None);
         }
+    }
+
+    #[test]
+    fn ranges_of_indices_are_known_until_they_change() {
+        let mut ranges = IndexRanges::default();
+        let of = |i: usize| (12 * i, 6 + 6 * (i % 7), 2);
+        assert_eq!(ranges.get(of(3)), None);
+        for i in 0..64 {
+            ranges.put(of(i), (i as u32, i as u32 + 3));
+            assert_eq!(ranges.get(of(i)), Some((i as u32, i as u32 + 3)));
+        }
+        let known = (0..64).filter(|&i| ranges.get(of(i)).is_some()).count();
+        assert!(known > 48, "{known}");
+        ranges.clear();
+        assert!((0..64).all(|i| ranges.get(of(i)).is_none()));
+        assert_eq!(ranges.get((0, 0, 0)), None);
+        ranges.put(of(5), (1, 2));
+        assert_eq!(ranges.get(of(5)), Some((1, 2)));
     }
 
     #[test]

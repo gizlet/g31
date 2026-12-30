@@ -104,7 +104,7 @@ struct Bytes {
     copied: usize,
     /// The smallest and the largest index of ranges that were drawn, for this
     /// version of the data.
-    index_ranges: Vec<vao::IndexSpan>,
+    index_ranges: vao::IndexRanges,
     cached_staging: Vec<u8>,
     budget: Arc<AtomicUsize>,
 }
@@ -124,7 +124,7 @@ impl Bytes {
             overlays: Default::default(),
             gpu_cache: None,
             copied: 0,
-            index_ranges: Vec::new(),
+            index_ranges: Default::default(),
             cached_staging: Vec::new(),
             budget,
         }

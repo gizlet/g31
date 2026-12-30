@@ -4,7 +4,7 @@
 use super::*;
 pub(super) mod conventional;
 mod direct;
-pub(super) use direct::{IndexSpan, Uploads};
+pub(super) use direct::{IndexRanges, Uploads};
 #[cfg(test)]
 mod gather;
 mod indexed;
