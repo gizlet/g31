@@ -35,10 +35,11 @@ const RB_SAMPLES: u32 = 0x8cab;
 const RB_RED: u32 = 0x8d50;
 const RB_STENCIL: u32 = 0x8d55;
 
+/// Bits of red, green, blue, alpha, depth and stencil.
 // Bits refer to the specified image, including a packed depth/stencil
 // image queried through either attachment point. An unallocated object
 // retains its identity but has no components.
-fn bits(format: u32) -> Result<[u32; 6]> {
+pub(in crate::gl) fn bits(format: u32) -> Result<[u32; 6]> {
     Ok(match format {
         0 => [0; 6],
         0x1903 | 0x8229 => [8, 0, 0, 0, 0, 0],
@@ -65,8 +66,26 @@ fn bits(format: u32) -> Result<[u32; 6]> {
         DEPTH24 => [0, 0, 0, 0, 24, 0],
         STENCIL8 => [0, 0, 0, 0, 0, 8],
         D24S8 => [0, 0, 0, 0, 24, 8],
+        texture::DEPTH_COMPONENT => [0, 0, 0, 0, 24, 0],
+        texture::DEPTH_STENCIL => [0, 0, 0, 0, 24, 8],
+        DEPTH32F => [0, 0, 0, 0, 32, 0],
+        D32FS8 => [0, 0, 0, 0, 32, 8],
         _ => return Err(INVALID_OPERATION),
     })
+}
+
+/// What kind of numbers the components are.
+pub(in crate::gl) fn component_type(format: u32) -> u32 {
+    match format {
+        0 => 0,
+        texture::R32I => 0x1404,
+        texture::R32UI => 0x1405,
+        texture::R16F | texture::RG16F | texture::RGBA16F | texture::R11F_G11F_B10F => 0x1406,
+        texture::R32F | texture::RG32F | texture::RGB32F | texture::RGBA32F => 0x1406,
+        DEPTH32F | D32FS8 => 0x1406,
+        texture::R8_SNORM | texture::RG8_SNORM | texture::RGBA8_SNORM => 0x8f9c,
+        _ => UNORM,
+    }
 }
 
 impl Renderbuffer {
@@ -187,39 +206,8 @@ fn describe(c: &Binding, target: u32, point: u32, pname: u32) -> Result<u32> {
         },
         LAYERED if image.kind == TEXTURE => 0,
         RED_SIZE..=STENCIL_SIZE => bits(image.format)?[(pname - RED_SIZE) as usize],
-        COMPONENT_TYPE if image.format == texture::R32I => 0x1404,
-        COMPONENT_TYPE if image.format == texture::R32UI => 0x1405,
-        COMPONENT_TYPE
-            if matches!(
-                image.format,
-                texture::R16F
-                    | texture::RG16F
-                    | texture::RGBA16F
-                    | texture::R32F
-                    | texture::RG32F
-                    | texture::RGB32F
-                    | texture::RGBA32F
-                    | texture::R11F_G11F_B10F
-            ) =>
-        {
-            0x1406
-        }
-        COMPONENT_TYPE
-            if matches!(
-                image.format,
-                texture::R8_SNORM | texture::RG8_SNORM | texture::RGBA8_SNORM
-            ) =>
-        {
-            0x8f9c // GL_SIGNED_NORMALIZED
-        }
         COMPONENT_TYPE if point == DEPTH_STENCIL => return Err(INVALID_OPERATION),
-        COMPONENT_TYPE => {
-            if image.format == 0 {
-                0
-            } else {
-                UNORM
-            }
-        }
+        COMPONENT_TYPE => component_type(image.format),
         ENCODING
             if (COLOR0..=COLOR7).contains(&point)
                 && matches!(image.format, SRGB8 | SRGB8_ALPHA8) =>

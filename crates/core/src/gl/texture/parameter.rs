@@ -1,6 +1,7 @@
 //! Texture and sampler parameter queries have the same conversion rules.
 //! Base and maximum image level remain properties of texture storage.
 //! Sampler parameter vector arguments are copied during the API call.
+use super::super::framebuffer::query;
 use super::*;
 
 pub(super) const WRAP_R: u32 = 0x8072;
@@ -368,17 +369,22 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
         };
         let first = first.map(lock);
         let image = first.as_deref().unwrap_or(&tex).at(level as usize);
-        // Luminance replicates into RGB at sample time. It does not
-        // define independent red, green or blue components.
-        let present = |index: u32| {
-            image.is_some_and(|v| match v.internal {
-                ALPHA | LUMINANCE_ALPHA => index == 3,
-                LUMINANCE => false,
-                _ => index < v.channels(),
-            })
-        };
-        let integer = image.and_then(|v| word_type(v.internal));
+        let internal = image.map_or(0, |v| v.internal);
         let block = image.and_then(|v| v.block());
+        // Bits of red, green, blue, alpha, depth or stencil.
+        let bits = |component: u32| match internal {
+            _ if component < 4 && block.is_some() => block.map_or(0, |s| s.bits(component)),
+            // Luminance replicates into RGB at sample time. It does not
+            // define independent red, green or blue components.
+            ALPHA | LUMINANCE_ALPHA => i32::from(component == 3) * 8,
+            _ => query::bits(internal).map_or(0, |bits| bits[component as usize] as i32),
+        };
+        let kind = |component: u32| match block {
+            _ if bits(component) == 0 => 0,
+            Some(spec) if spec.signed() => 0x8f9c,
+            Some(_) => 0x8c17,
+            None => query::component_type(internal) as i32,
+        };
         let value = match p {
             0x1000 | 0x1001 => image.map_or(0, |v| v.size[(p - 0x1000) as usize] as i32),
             0x8071 => match target {
@@ -389,26 +395,11 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
             // Samples, and whether they are in the same places everywhere.
             0x9106 => i32::from(target == samples::TARGET && image.is_some()) * 4,
             0x9107 => 1,
-            0x805c..=0x805f if integer.is_some() => i32::from(p == 0x805c) * 32,
-            0x8c10..=0x8c13 if integer.is_some() => {
-                if p == 0x8c10 {
-                    integer.unwrap_or_default() as i32
-                } else {
-                    0
-                }
-            }
-            0x805c..=0x805f => block.map_or_else(
-                || i32::from(present(p - 0x805c)) * 8,
-                |s| s.bits(p - 0x805c),
-            ),
-            0x8c10..=0x8c13 => {
-                i32::from(present(p - 0x8c10))
-                    * if block.is_some_and(|s| s.signed()) {
-                        0x8f9c
-                    } else {
-                        0x8c17
-                    }
-            }
+            0x805c..=0x805f => bits(p - 0x805c),
+            0x884a => bits(4),
+            0x88f1 => bits(5),
+            0x8c10..=0x8c13 => kind(p - 0x8c10),
+            0x8c16 => kind(4),
             0x86a1 => i32::from(block.is_some()),
             0x86a0 if c.client == Client::Desktop => {
                 let Some(Source::Blocks(data)) = image.map(|l| &l.source) else {
@@ -416,7 +407,8 @@ unsafe extern "C" fn get_level<const FLOAT_OUT: bool>(
                 };
                 data.bytes.len() as i32
             }
-            0x884a | 0x88f1 | 0x8c16 => 0,
+            // Texels with one exponent for all colors do not exist here.
+            0x8c3f => 0,
             _ => return Err(INVALID_ENUM),
         };
         store(value)

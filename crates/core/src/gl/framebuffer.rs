@@ -6,7 +6,7 @@ mod clear;
 mod defaults;
 #[cfg(test)]
 mod msaa_tests;
-mod query;
+pub(super) mod query;
 mod region;
 mod routing;
 pub(super) mod samples;
