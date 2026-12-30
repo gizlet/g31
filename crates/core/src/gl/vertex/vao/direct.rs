@@ -2,7 +2,8 @@
 //! copy of just those bytes that the draw needs.
 use super::*;
 use g31_linux::{
-    Buffer, DirectBuf, GeneralMesh, IndexType, MAX_DIRECT_BUFFERS, RawAttrFmt, RawAttrSpec,
+    Buffer, DirectBuf, GeneralMesh, IndexType, MAX_DIRECT_BUFFERS, Primitive, RawAttrFmt,
+    RawAttrSpec, Strip,
 };
 
 const STATIC_DRAW: u32 = 0x88e4;
@@ -175,6 +176,8 @@ pub(super) struct Direct<'a> {
     array: &'a Array,
     /// Where the inputs of the shader come from.
     locations: &'a [u8],
+    /// What becomes of the vertices.
+    primitive: Primitive,
     /// The CPU has to see where two triangles are that a mesh consists of.
     looks: bool,
 }
@@ -188,6 +191,7 @@ impl<'a> Direct<'a> {
         arrays: &'a Arrays,
         array: &'a Array,
         locations: &'a [u8],
+        primitive: Primitive,
         looks: bool,
     ) -> Self {
         Self {
@@ -195,41 +199,54 @@ impl<'a> Direct<'a> {
             arrays,
             array,
             locations,
+            primitive,
             looks,
         }
     }
 
+    /// Whether `vertices` are the two triangles that the CPU can look at.
+    fn quad(&self, vertices: usize, instances: usize) -> bool {
+        vertices == 6 && instances == 1 && self.primitive == Primitive::Triangles
+    }
+
+    /// Whether `vertices` are whole primitives, and not too many of them.
+    pub fn whole(&self, vertices: usize, instances: usize) -> bool {
+        let corners = self.primitive.vertices();
+        let primitives = (vertices / corners).saturating_mul(instances);
+        vertices.is_multiple_of(corners)
+            && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&primitives)
+    }
+
     pub fn arrays(&mut self, span: Span) -> Result<Option<Found>> {
-        let quad = span.count == 6 && span.instances == 1;
-        let corners = quad.then_some(Corners {
+        let corners = self.quad(span.count, span.instances).then_some(Corners {
             of: [0, 1, 2, 3, 4, 5],
             needed: false,
         });
         self.mesh(span, None, corners)
     }
 
-    /// A strip or a fan. All of them share the indices of their triangles.
-    pub fn row(&mut self, span: Span, fan: bool, needs_corners: bool) -> Result<Option<Found>> {
-        let triangles = span.count.saturating_sub(2);
-        let whole = triangles.saturating_mul(span.instances);
-        let Uploads { device, ring, .. } = &mut self.uploads;
-        if !(1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&whole) {
+    /// A strip or a fan. All of them share the indices of their primitives.
+    pub fn row(&mut self, span: Span, strip: Strip, needs_corners: bool) -> Result<Option<Found>> {
+        let corners = self.primitive.vertices();
+        let count = corners * (span.count + 1).saturating_sub(corners);
+        if !self.whole(count, span.instances) {
             return Ok(None);
         }
-        let Some(order) = ring.order(device, fan, span.count) else {
+        let Uploads { device, ring, .. } = &mut self.uploads;
+        let Some(order) = ring.order(device, strip, span.count) else {
             return Ok(None);
         };
         let indices = Indices {
             buffer: order,
             offset: 0,
-            count: 3 * triangles,
+            count,
             width: IndexType::U16,
             first: 0,
             lasting: true,
         };
-        let quad = span.count == 4 && span.instances == 1;
+        let quad = span.count == 4 && self.quad(count, span.instances);
         let corners = quad.then_some(Corners {
-            of: if fan {
+            of: if strip == Strip::Fan {
                 [0, 1, 2, 0, 2, 3]
             } else {
                 [0, 1, 2, 2, 1, 3]
@@ -239,14 +256,41 @@ impl<'a> Direct<'a> {
         self.mesh(span, Some(indices), corners)
     }
 
-    /// A strip or a fan with indices. The GPU gets a list of triangles.
+    /// Lines from each vertex to the next one, and from the last one back to
+    /// the first.
+    pub fn closed(&mut self, span: Span) -> Result<Option<Found>> {
+        let count = 2 * span.count;
+        let Ok(last) = u16::try_from(span.count.wrapping_sub(1)) else {
+            return Ok(None);
+        };
+        if last == 0 || !self.whole(count, span.instances) {
+            return Ok(None);
+        }
+        let ends = (0..last).map(|i| [i, i + 1]).chain([[last, 0]]);
+        let list: Vec<u8> = ends.flatten().flat_map(u16::to_le_bytes).collect();
+        let Uploads { device, ring, .. } = &mut self.uploads;
+        let Some((buffer, offset)) = ring.alloc_write(device, &list) else {
+            return Ok(None);
+        };
+        let indices = Indices {
+            buffer,
+            offset,
+            count,
+            width: IndexType::U16,
+            first: 0,
+            lasting: false,
+        };
+        self.mesh(span, Some(indices), None)
+    }
+
+    /// A strip, a fan or a loop with indices. The GPU gets a list.
     pub fn indexed_row(
         &mut self,
         (offset, width): (usize, usize),
         count: usize,
         instances: usize,
         base_vertex: i32,
-        fan: bool,
+        mode: u32,
         restart: Option<u32>,
     ) -> Result<Option<Found>> {
         let Some(kind) = IndexType::from_byte_width(width).filter(|_| width != 0) else {
@@ -268,18 +312,20 @@ impl<'a> Direct<'a> {
                 return Ok(None);
             }
             data.settle(offset..offset + bytes);
-            row_triangles(kind, &data.data[offset..offset + bytes], fan, restart)
+            row_list(kind, &data.data[offset..offset + bytes], mode, restart)
         } else if offset != 0 {
             // SAFETY: as the caller of `new` promised.
             let slice = unsafe { std::slice::from_raw_parts(offset as *const u8, bytes) };
-            row_triangles(kind, slice, fan, restart)
+            row_list(kind, slice, mode, restart)
         } else {
             return Ok(None);
         };
-        let whole = (list.len() / width / 3).saturating_mul(instances);
-        if !(1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&whole) {
+        if !self.whole(list.len() / width, instances) {
             return Ok(None);
         }
+        // To make a short one again takes less than a buffer of its own does.
+        const LONG: usize = 1 << 14;
+        lasting &= list.len() >= LONG;
         let Uploads { device, ring, .. } = &mut self.uploads;
         let place = if lasting {
             Buffer::with_bytes(device, &list).map(|buffer| (buffer, 0))
@@ -297,11 +343,12 @@ impl<'a> Direct<'a> {
             first: 0,
             lasting,
         };
-        let corners = first_indices(kind, &list).filter(|_| indices.count == 6 && instances == 1);
+        let quad = self.quad(indices.count, instances);
+        let corners = first_indices(kind, &list).filter(|_| quad);
         self.indexed(indices, range, corners, instances, base_vertex)
     }
 
-    /// Triangles with `count` indices at `offset`, each with `width` bytes.
+    /// Primitives with `count` indices at `offset`, each with `width` bytes.
     pub fn elements(
         &mut self,
         (offset, width): (usize, usize),
@@ -321,7 +368,7 @@ impl<'a> Direct<'a> {
         let hint = hint
             .filter(|_| restart.is_none())
             .filter(|&(start, end)| end >= start && ((end - start) as usize) < 2 * count.max(8));
-        let quad = count == 6 && instances == 1;
+        let quad = self.quad(count, instances);
         let look = |slice: &[u8], known: Option<(u32, u32)>| {
             let range = known.unwrap_or_else(|| index_range(kind, slice));
             (range, quad.then(|| first_indices(kind, slice)).flatten())
@@ -388,7 +435,7 @@ impl<'a> Direct<'a> {
         self.indexed(indices, range, corners, instances, base_vertex)
     }
 
-    /// Triangles whose indices are in `range`.
+    /// Primitives whose indices are in `range`.
     fn indexed(
         &mut self,
         indices: Indices,
@@ -401,13 +448,14 @@ impl<'a> Direct<'a> {
         if GeneralMesh::is_sparse(high.saturating_sub(low) + 1, indices.count, instances) {
             return Ok(None);
         }
-        if high < low + 2 && (self.array.element.is_none() || self.reads_client()) {
-            // The application may not have three vertices there.
+        // A draw has at least the vertices of one primitive.
+        let least = self.primitive.vertices();
+        if high + 1 < low + least && (self.array.element.is_none() || self.reads_client()) {
+            // The application may not have so many there.
             return Ok(None);
         }
-        // Three vertices are the least that a draw can have.
-        let first = low.min(high.saturating_sub(2));
-        let vertices = (high - first + 1).max(3);
+        let first = low.min((high + 1).saturating_sub(least));
+        let vertices = (high - first + 1).max(least);
         let limit = match indices.width {
             IndexType::U32 => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
             _ => 65_536,
@@ -462,7 +510,8 @@ impl<'a> Direct<'a> {
             })
         };
         let end = span.first + span.count;
-        if shared.locations[..shared.inputs] != *self.locations
+        if shared.mesh.primitive() != self.primitive
+            || shared.locations[..shared.inputs] != *self.locations
             || shared.device != self.uploads.device.id()
             || (shared.indices, shared.width) != (indices, width)
             || span.first < shared.vertices.start
@@ -511,7 +560,7 @@ impl<'a> Direct<'a> {
             let (Some(store), true, 0) = (&attr.buffer, attr.enabled, attr.divisor) else {
                 return;
             };
-            let format = gl_attr_to_raw_fmt(attr.ty, attr.size, attr.normalized, false);
+            let format = gl_attr_to_raw_fmt(attr.ty, attr.size, attr.normalized, attr.integer);
             let Some((_, size)) = format else {
                 return;
             };
@@ -671,9 +720,12 @@ impl<'a> Direct<'a> {
             }
             *input = (format, at, group.start);
         }
-        // Constants are copied for each draw. A mesh that does not change can
+        // Constants are copied for each draw. Triangles that do not change can
         // be packed together with them once.
-        if constant_count != 0 && groups[..used].iter().flatten().all(Group::settled) {
+        if constant_count != 0
+            && self.primitive == Primitive::Triangles
+            && groups[..used].iter().flatten().all(Group::settled)
+        {
             return Ok(None);
         }
         let mut objects = Objects::default();
@@ -809,6 +861,7 @@ impl<'a> Direct<'a> {
         let first = indices.map_or(0, |i| i.first);
         let mesh = GeneralMesh::new_direct_dedup_ext(
             self.uploads.device,
+            self.primitive,
             objects.list,
             objects.count,
             index,
@@ -909,15 +962,43 @@ fn index_range(kind: IndexType, slice: &[u8]) -> (u32, u32) {
     }
 }
 
-/// The triangles of strips or fans as a list, and the smallest and the largest
-/// index in it. Triangles that have a vertex twice are left out.
-fn row_triangles(
+/// The primitives of rows as a list, and the smallest and the largest index in
+/// it. Triangles that have a vertex twice are left out.
+fn row_list(
     kind: IndexType,
     slice: &[u8],
-    fan: bool,
+    mode: u32,
     restart: Option<u32>,
 ) -> (Vec<u8>, (u32, u32)) {
-    fn list<const N: usize>(
+    /// Of strips or loops.
+    fn lines<const N: usize>(
+        slice: &[u8],
+        closed: bool,
+        restart: Option<u32>,
+        number: impl Fn([u8; N]) -> u32,
+    ) -> (Vec<u8>, (u32, u32)) {
+        let mut list = Vec::with_capacity(2 * slice.len());
+        let (mut low, mut high) = (u32::MAX, 0);
+        let vertices = slice.as_chunks::<N>().0;
+        for row in vertices.split(|&v| restart == Some(number(v))) {
+            let [first, .., last] = row else {
+                // No line has only one end.
+                continue;
+            };
+            for ends in row.array_windows::<2>() {
+                list.extend_from_slice(ends.as_flattened());
+            }
+            if closed {
+                list.extend_from_slice([*last, *first].as_flattened());
+            }
+            for &vertex in row {
+                low = low.min(number(vertex));
+                high = high.max(number(vertex));
+            }
+        }
+        (list, (low, high))
+    }
+    fn triangles<const N: usize>(
         slice: &[u8],
         fan: bool,
         restart: Option<u32>,
@@ -959,11 +1040,18 @@ fn row_triangles(
         }
         (list, (low, high))
     }
-    match kind {
-        IndexType::U8 => list(slice, fan, restart, |[v]: [u8; 1]| v.into()),
-        IndexType::U16 => list(slice, fan, restart, |v| u16::from_le_bytes(v).into()),
-        IndexType::U32 => list(slice, fan, restart, u32::from_le_bytes),
-        IndexType::None => (Vec::new(), (0, 0)),
+    let byte = |[v]: [u8; 1]| v.into();
+    let short = |v| u16::from_le_bytes(v).into();
+    let word = u32::from_le_bytes;
+    let (loops, fans) = (mode == 2, mode == 6);
+    match (kind, mode) {
+        (IndexType::None, _) => (Vec::new(), (0, 0)),
+        (IndexType::U8, 2 | 3) => lines(slice, loops, restart, byte),
+        (IndexType::U16, 2 | 3) => lines(slice, loops, restart, short),
+        (IndexType::U32, 2 | 3) => lines(slice, loops, restart, word),
+        (IndexType::U8, _) => triangles(slice, fans, restart, byte),
+        (IndexType::U16, _) => triangles(slice, fans, restart, short),
+        (IndexType::U32, _) => triangles(slice, fans, restart, word),
     }
 }
 
@@ -1087,13 +1175,13 @@ mod tests {
 
     #[test]
     fn rows_with_indices_become_lists() {
-        let row = |kind, words: &[u32], fan, restart| {
+        let row = |kind, words: &[u32], mode, restart| {
             let width = IndexType::byte_width(kind);
             let bytes: Vec<u8> = words
                 .iter()
                 .flat_map(|w| w.to_le_bytes()[..width].to_vec())
                 .collect();
-            let (list, range) = row_triangles(kind, &bytes, fan, restart);
+            let (list, range) = row_list(kind, &bytes, mode, restart);
             let list: Vec<u32> = list
                 .chunks(width)
                 .map(|w| w.iter().rev().fold(0, |v, &b| v << 8 | u32::from(b)))
@@ -1105,21 +1193,31 @@ mod tests {
             (IndexType::U16, 0xffff),
             (IndexType::U32, u32::MAX),
         ] {
-            let (list, range) = row(kind, &[7, 3, 9, 4, 5], false, None);
+            let (list, range) = row(kind, &[7, 3, 9, 4, 5], 5, None);
             assert_eq!(list, [7, 3, 9, 9, 3, 4, 9, 4, 5]);
             assert_eq!(range, (3, 9));
-            let (list, _) = row(kind, &[7, 3, 9, 4, 5], true, None);
+            let (list, _) = row(kind, &[7, 3, 9, 4, 5], 6, None);
             assert_eq!(list, [7, 3, 9, 7, 9, 4, 7, 4, 5]);
             // Another row starts with its own winding, and one that is too
             // short has no triangle.
             let words = [1, 2, 3, 4, end, 20, 21, end, 5, 6, 7];
-            let (list, range) = row(kind, &words, false, Some(end));
+            let (list, range) = row(kind, &words, 5, Some(end));
             assert_eq!(list, [1, 2, 3, 3, 2, 4, 5, 6, 7]);
             assert_eq!(range, (1, 7));
+            let words = [9, 1, 2, end, 20, end, end, 5, 6, end];
+            let (list, range) = row(kind, &words, 3, Some(end));
+            assert_eq!(list, [9, 1, 1, 2, 5, 6]);
+            assert_eq!(range, (1, 9));
+            // A loop of two vertices goes there and back.
+            let (list, _) = row(kind, &words, 2, Some(end));
+            assert_eq!(list, [9, 1, 1, 2, 2, 9, 5, 6, 6, 5]);
             // Two strips that share vertices without area.
-            let (list, _) = row(kind, &[1, 2, 3, 4, 4, 5, 5, 6, 7], false, None);
+            let (list, _) = row(kind, &[1, 2, 3, 4, 4, 5, 5, 6, 7], 5, None);
             assert_eq!(list, [1, 2, 3, 3, 2, 4, 5, 6, 7]);
-            assert!(row(kind, &[1, 1, 1, 2], false, None).0.is_empty());
+            assert!(row(kind, &[1, 1, 1, 2], 5, None).0.is_empty());
+            // Without a restart that index is one like any other.
+            let (list, range) = row(kind, &[end, 8], 3, None);
+            assert_eq!((list, range), (vec![end, 8], (8, end)));
         }
     }
 

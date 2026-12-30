@@ -3161,6 +3161,7 @@ fn direct_mesh(
 
     match GeneralMesh::new_direct_dedup_ext(
         device,
+        Primitive::Triangles,
         bos,
         n_bos,
         index_arg,
@@ -3631,8 +3632,14 @@ fn build_or_get_mesh(
             };
         }
         if raw_ok
-            && let Ok((_, _, _, idx_off, input_bytes)) =
-                GeneralMesh::staged_layout_instanced(n_verts, indices_len, 1, n_attrs as u8, 0)
+            && let Ok((_, _, _, idx_off, input_bytes)) = GeneralMesh::staged_layout_instanced(
+                Primitive::Triangles,
+                n_verts,
+                indices_len,
+                1,
+                n_attrs as u8,
+                0,
+            )
         {
             let mut bufs: Vec<RawBuf> = Vec::with_capacity(sources.len());
             for source in sources {
@@ -3698,6 +3705,7 @@ fn build_or_get_mesh(
     let staged_attrs = n_attrs as u8;
     let Ok((v_stride, i_stride, i_off, idx_off, total_bytes)) =
         GeneralMesh::staged_layout_instanced(
+            Primitive::Triangles,
             n_verts,
             indices_len,
             instances,
@@ -3803,6 +3811,7 @@ fn build_or_get_mesh(
     };
 
     let mesh = Arc::new(GeneralMesh::new_instanced(
+        Primitive::Triangles,
         n_verts,
         instances,
         staged_attrs,
@@ -5206,7 +5215,7 @@ fn submit_pass_inner(
                                     ic_here += 1;
                                     scan_ic += 1;
                                 }
-                                let p_tris = p.mesh.as_ref().map_or(1, |m| m.triangles().max(1));
+                                let p_tris = p.mesh.as_ref().map_or(1, |m| m.primitives().max(1));
                                 if chunk_end > chunk_start
                                     && (draw_slots + ic_here + 1 > max_draws
                                         || tri_budget + ic_here + p_tris > MAX_MESH_PASS_TRIANGLES)

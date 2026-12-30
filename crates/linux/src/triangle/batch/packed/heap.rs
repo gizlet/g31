@@ -37,7 +37,7 @@ impl super::Block {
     pub(in crate::triangle) fn heap_load(&self, mesh: bool) -> (bool, usize) {
         // A malformed count must never round down into a smaller heap.
         if let Some(layout) = self.general_mesh {
-            let count = layout.triangles();
+            let count = layout.primitives();
             return (mesh, if mesh { count } else { 0 });
         }
         if let Some(layout) = self.native {

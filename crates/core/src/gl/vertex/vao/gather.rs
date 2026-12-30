@@ -408,26 +408,31 @@ fn a_gathered_mesh_keeps_its_instances_apart() {
     arrays.zero.attrs[5] = paint;
     // A constant, the number of the vertex, and one value for two instances.
     let loc = crate::gl::locations([3, VERTEX_NUMBER as u8, 5]);
-    let mut order = order(3, vec![7, 9, 8, 9, 7, 300], 5);
-    // SAFETY: nothing reads client memory.
-    let mesh = unsafe { arrays.general_mesh_from_gather(3, loc, &mut order) };
-    let mesh = mesh.unwrap().unwrap();
-    assert_eq!(order.instances, 5);
-    assert_eq!((mesh.instances(), mesh.triangles()), (5, 10));
-    for instance in 0..5 {
-        for (vertex, number) in [7., 9., 8., 9., 7., 300.].into_iter().enumerate() {
-            let read = |slot| mesh.read_vec4(vertex, instance, slot);
-            assert_eq!(read(0), [0., 0., 0., 1.]);
-            assert_eq!(read(1), [number, 0., 0., 1.]);
-            let first = (instance / 2 * 4) as f32;
-            assert_eq!(read(2), [first, first + 1., first + 2., first + 3.]);
+    for (corners, primitive) in [
+        (1, g31_linux::Primitive::Points),
+        (2, g31_linux::Primitive::Lines),
+        (3, g31_linux::Primitive::Triangles),
+    ] {
+        let mut order = order(corners, vec![7, 9, 8, 9, 7, 300], 5);
+        // SAFETY: nothing reads client memory.
+        let mesh = unsafe { arrays.general_mesh_from_gather(3, loc, &mut order) };
+        let mesh = mesh.unwrap().unwrap();
+        assert_eq!(order.instances, 5);
+        assert_eq!(mesh.primitive(), primitive);
+        assert_eq!((mesh.instances(), mesh.vertices()), (5, 6));
+        assert_eq!(mesh.primitives(), 5 * 6 / corners);
+        for instance in 0..5 {
+            for (vertex, number) in [7., 9., 8., 9., 7., 300.].into_iter().enumerate() {
+                let read = |slot| mesh.read_vec4(vertex, instance, slot);
+                assert_eq!(read(0), [0., 0., 0., 1.]);
+                assert_eq!(read(1), [number, 0., 0., 1.]);
+                let first = (instance / 2 * 4) as f32;
+                assert_eq!(read(2), [first, first + 1., first + 2., first + 3.]);
+            }
         }
     }
     // The paths that keep the application's vertices cannot number them.
-    let order = VertexOrder {
-        instances: 1,
-        ..order
-    };
+    let order = order(3, vec![7, 9, 8, 9, 7, 300], 1);
     let kept = arrays.general_mesh(3, loc, &order, None, 0, 6, TRIANGLES, None, 0);
     assert!(kept.unwrap().is_none());
 }

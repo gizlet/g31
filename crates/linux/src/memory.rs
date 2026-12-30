@@ -1379,8 +1379,8 @@ pub struct UploadRing {
     active: Option<(Buffer, u64)>,
     /// The oldest first.
     retired: Vec<Buffer>,
-    /// The indices of the triangles of strips and of fans.
-    orders: [Option<Buffer>; 2],
+    /// The indices for each kind of strip.
+    orders: [Option<Buffer>; 3],
     /// The numbers from zero on.
     numbers: Option<Buffer>,
     /// How often the ring has gone on to another slab.
@@ -1406,26 +1406,44 @@ pub struct OldestSlab<'a> {
     pub grows: bool,
 }
 
-fn order_bytes(vertices: usize) -> usize {
-    (vertices - 2) * 6
+/// Vertices that belong to more than one primitive.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Strip {
+    Triangles,
+    Fan,
+    Lines,
 }
 
-/// The vertices of each triangle of a strip or a fan. The last one is the
-/// provoking vertex.
-fn triangle_order(fan: bool, vertices: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(order_bytes(vertices));
-    for i in 0..(vertices - 2) as u16 {
-        let odd = i % 2;
-        let first = if fan {
-            [0, i + 1]
-        } else {
-            [i + odd, i + 1 - odd]
-        };
-        for vertex in [first[0], first[1], i + 2] {
-            bytes.extend(vertex.to_le_bytes());
+impl Strip {
+    /// Vertices of each primitive.
+    const fn corners(self) -> usize {
+        match self {
+            Self::Triangles | Self::Fan => 3,
+            Self::Lines => 2,
         }
     }
-    bytes
+
+    const fn bytes(self, vertices: usize) -> usize {
+        2 * self.corners() * (vertices + 1 - self.corners())
+    }
+
+    /// The vertices of all primitives as 16-bit indices. The last one of each
+    /// is the provoking vertex.
+    fn order(self, vertices: usize) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.bytes(vertices));
+        for i in 0..(vertices + 1 - self.corners()) as u16 {
+            let odd = i % 2;
+            let primitive = match self {
+                Self::Triangles => [i + odd, i + 1 - odd, i + 2],
+                Self::Fan => [0, i + 1, i + 2],
+                Self::Lines => [i, i + 1, 0],
+            };
+            for vertex in &primitive[..self.corners()] {
+                bytes.extend(vertex.to_le_bytes());
+            }
+        }
+        bytes
+    }
 }
 
 /// The kernel needs 20 ms to make the largest slab, longer than a frame, and
@@ -1540,27 +1558,27 @@ impl UploadRing {
         if self.device_id != id {
             self.active = None;
             self.retired.clear();
-            self.orders = [None, None];
+            self.orders = [const { None }; 3];
             self.numbers = None;
             self.device_id = id;
         }
     }
 
-    /// The 16-bit indices of the triangles of every strip, or of every fan,
-    /// with up to `vertices` vertices.
-    pub fn order(&mut self, device: &Device, fan: bool, vertices: usize) -> Option<Buffer> {
+    /// The 16-bit indices of the primitives in every strip of this kind with
+    /// up to `vertices` vertices.
+    pub fn order(&mut self, device: &Device, strip: Strip, vertices: usize) -> Option<Buffer> {
         const LEAST: usize = 1024;
-        if device.is_lost() || !(3..=1 << 16).contains(&vertices) {
+        if device.is_lost() || !(strip.corners()..=1 << 16).contains(&vertices) {
             return None;
         }
         self.belong_to(device);
-        let order = &mut self.orders[usize::from(fan)];
+        let order = &mut self.orders[strip as usize];
         if let Some(bo) = order
-            && bo.size() >= order_bytes(vertices) as u64
+            && bo.size() >= strip.bytes(vertices) as u64
         {
             return Some(bo.clone());
         }
-        let bytes = triangle_order(fan, vertices.next_power_of_two().max(LEAST));
+        let bytes = strip.order(vertices.next_power_of_two().max(LEAST));
         *order = Buffer::with_bytes(device, &bytes);
         order.clone()
     }
@@ -1648,20 +1666,21 @@ mod tests {
         assert!(d.buffer_address(&private).is_err());
     }
     #[test]
-    fn strips_and_fans_have_the_order_of_their_triangles() {
-        let order = |fan, vertices| -> Vec<u16> {
-            let bytes = triangle_order(fan, vertices);
-            assert_eq!(bytes.len(), order_bytes(vertices));
+    fn strips_have_the_order_of_their_primitives() {
+        let order = |strip: Strip, vertices| -> Vec<u16> {
+            let bytes = strip.order(vertices);
+            assert_eq!(bytes.len(), strip.bytes(vertices));
             let words = bytes.as_chunks::<2>().0.iter();
             words.map(|w| u16::from_le_bytes(*w)).collect()
         };
-        assert_eq!(order(false, 5), [0, 1, 2, 2, 1, 3, 2, 3, 4]);
-        assert_eq!(order(true, 5), [0, 1, 2, 0, 2, 3, 0, 3, 4]);
-        assert_eq!(
-            order(false, 1 << 16)[3 * 65_533..],
-            [65_534, 65_533, 65_535]
-        );
-        assert_eq!(order(true, 1 << 16)[3 * 65_533..], [0, 65_534, 65_535]);
+        assert_eq!(order(Strip::Triangles, 5), [0, 1, 2, 2, 1, 3, 2, 3, 4]);
+        assert_eq!(order(Strip::Fan, 5), [0, 1, 2, 0, 2, 3, 0, 3, 4]);
+        assert_eq!(order(Strip::Lines, 5), [0, 1, 1, 2, 2, 3, 3, 4]);
+        assert_eq!(order(Strip::Lines, 2), [0, 1]);
+        let last = |strip: Strip| order(strip, 1 << 16).split_off(strip.bytes((1 << 16) - 1) / 2);
+        assert_eq!(last(Strip::Triangles), [65_534, 65_533, 65_535]);
+        assert_eq!(last(Strip::Fan), [0, 65_534, 65_535]);
+        assert_eq!(last(Strip::Lines), [65_534, 65_535]);
     }
     #[test]
     fn upload_slabs_go_back_when_no_frame_needs_them() {

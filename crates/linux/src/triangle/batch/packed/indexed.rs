@@ -238,7 +238,10 @@ impl<'a> PreparedLists<'a> {
                     texture,
                     state,
                 } => {
-                    if strict || !is_fixed_mesh(state, program) {
+                    if strict
+                        || !is_fixed_mesh(state, program)
+                        || mesh.primitive() != crate::Primitive::Triangles
+                    {
                         return Ok(None);
                     }
                     let p_ptr = std::ptr::from_ref(*program);
@@ -260,7 +263,7 @@ impl<'a> PreparedLists<'a> {
                             texture: *texture,
                             state,
                         }),
-                        mesh.triangles(),
+                        mesh.primitives(),
                     )
                 }
             };

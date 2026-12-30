@@ -31,7 +31,7 @@ impl Inputs {
     }
 
     /// The raster state of a draw.
-    pub(super) fn share_raster(&self, raster: State) -> Arc<Captured> {
+    pub(in crate::gl) fn share_raster(&self, raster: State) -> Arc<Captured> {
         let slot = &self.recent.rasters[raster.hash() % SLOTS];
         let found = self.pending.get(usize::from(slot.replace(self.next())));
         match found {

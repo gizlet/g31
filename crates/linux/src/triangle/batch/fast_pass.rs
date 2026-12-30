@@ -217,9 +217,9 @@ fn parse_mesh_draw<'a>(
 ) -> io::Result<Option<ParsedDraw<'a>>> {
     if !mesh.fits(program)
         || !packed::is_fixed_mesh(state, program)
-        || state.primitive != Primitive::Triangles
-        || mesh.triangles() == 0
-        || mesh.triangles() > packed::MAX_MESH_PASS_TRIANGLES
+        || (state.primitive, mesh.primitive()) != (Primitive::Triangles, Primitive::Triangles)
+        || mesh.primitives() == 0
+        || mesh.primitives() > packed::MAX_MESH_PASS_TRIANGLES
     {
         return Ok(None);
     }
@@ -246,7 +246,7 @@ fn parse_mesh_draw<'a>(
             layout,
             inline,
         },
-        mesh.triangles(),
+        mesh.primitives(),
         bytes,
     )))
 }
@@ -3085,6 +3085,7 @@ mod tests {
         std::sync::Arc::new(
             packed::GeneralMesh::new_direct_dedup_ext(
                 device,
+                Primitive::Triangles,
                 bos,
                 buffers.len(),
                 Some((0, 0, 6, packed::IndexType::U16)),

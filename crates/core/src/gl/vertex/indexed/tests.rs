@@ -294,3 +294,68 @@ fn inputs_incremental_flags_track_and_recompute_on_rollback() {
         Ok(())
     });
 }
+
+/// A pass with a draw that no encoder takes as a whole looks at each primitive
+/// of the others.
+#[test]
+fn single_primitives_of_a_mesh_have_its_vertices() {
+    use g31_linux::Primitive;
+    let row = |vertex: u16, slot: usize| -> [f32; 4] {
+        std::array::from_fn(|lane| f32::from(vertex) * 100.0 + (slot * 10 + lane) as f32)
+    };
+    for (primitive, indices) in [
+        (Primitive::Points, &[3u16, 0, 6][..]),
+        (Primitive::Lines, &[5, 1, 1, 0, 6, 2]),
+        (Primitive::Triangles, &[5, 1, 1, 0, 6, 2]),
+        (Primitive::Lines, &[]),
+    ] {
+        let vertices = 6 + usize::from(!indices.is_empty());
+        let (_, _, _, at, bytes) = g31_linux::GeneralMesh::staged_layout_instanced(
+            primitive,
+            vertices,
+            indices.len(),
+            1,
+            2,
+            0,
+        )
+        .unwrap();
+        let mut staged: Vec<u8> = (0..2 * vertices)
+            .flat_map(|i| row(i as u16 / 2, i % 2))
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        staged.resize(bytes, 0);
+        for (i, index) in indices.iter().enumerate() {
+            staged[at + 2 * i..][..2].copy_from_slice(&index.to_le_bytes());
+        }
+        let mesh = g31_linux::GeneralMesh::new_instanced(
+            primitive,
+            vertices,
+            1,
+            2,
+            0,
+            indices.len(),
+            staged,
+            Default::default(),
+            true,
+        );
+        let capture = GeneralCapture::new(Arc::new(mesh.unwrap()));
+        let numbers: Vec<u16> = (0..vertices as u16).collect();
+        let list = if indices.is_empty() {
+            &numbers
+        } else {
+            indices
+        };
+        let corners = primitive.vertices();
+        assert_eq!(capture.mesh.primitives(), list.len() / corners);
+        for (i, primitive) in list.chunks(corners).enumerate() {
+            // Those that it does not have must be harmless.
+            let expected: [u16; 3] = std::array::from_fn(|k| primitive[k.min(corners - 1)]);
+            let (xy, z) = capture.points(i, 4);
+            assert_eq!(xy, expected.map(|v| [row(v, 0)[0], row(v, 0)[1]]));
+            assert_eq!(z, Some(expected.map(|v| row(v, 0)[2])));
+            assert_eq!(capture.w(i), expected.map(|v| row(v, 0)[3]));
+            let extra = capture.extra().unwrap().unwrap();
+            assert_eq!(extra[i][0], expected.map(|v| row(v, 1)));
+        }
+    }
+}

@@ -36,7 +36,7 @@ pub(super) fn narrow(
     let values = &packet.state.values;
     let bounds = if let Some(capture) = &packet.general_mesh {
         let mesh = &capture.mesh;
-        if mesh.vertices() > 384 || !(1..=128).contains(&mesh.triangles()) {
+        if mesh.vertices() > 384 || !(1..=128).contains(&mesh.primitives()) {
             return None;
         }
         proof.ndc_bounds(values, mesh.float_vertices(slot)?)?

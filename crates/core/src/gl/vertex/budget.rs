@@ -238,7 +238,7 @@ impl Inputs {
             + allocation(&state.extra_textures)
             + capture.reserved_bytes();
         self.projected(
-            capture.mesh.triangles(),
+            capture.mesh.primitives(),
             streams,
             Entry::Whole,
             0,

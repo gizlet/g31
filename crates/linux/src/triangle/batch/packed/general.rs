@@ -3,6 +3,7 @@
 //! persistent read-only GPU buffer so steady-state frames avoid CPU vertex
 //! expansion, repacking and staging copies.
 use super::*;
+use crate::Primitive;
 use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use triangle::list::{
     AttrFormat, CompactAttrs, DirectInputs, GeneralMeshLayout, IndexType, MAX_ATTRIBUTES,
@@ -1509,12 +1510,13 @@ enum MeshStorage {
 /// lazily backed by a persistent GPU buffer per render device.
 #[derive(Debug)]
 pub struct GeneralMesh {
+    primitive: Primitive,
     vertices: usize,
     instances: usize,
     attrs: u8,
     inst_mask: u16,
     indices_len: usize,
-    triangles: usize,
+    primitives: usize,
     input_bytes: usize,
     storage: MeshStorage,
 }
@@ -1621,18 +1623,51 @@ impl GeneralMesh {
         Ok((layout.stride(), layout.index_offset(), layout.input_bytes()))
     }
 
+    /// Vectors that the CPU has collected, and 16-bit indices.
+    fn shape(
+        primitive: Primitive,
+        vertices: usize,
+        indices_len: usize,
+        instances: usize,
+        attrs: u8,
+        inst_mask: u16,
+    ) -> io::Result<GeneralMeshLayout> {
+        let index_type = if indices_len > 0 {
+            IndexType::U16
+        } else {
+            IndexType::None
+        };
+        GeneralMeshLayout::new_instanced_typed(
+            primitive,
+            vertices,
+            indices_len,
+            index_type,
+            instances,
+            attrs,
+            inst_mask,
+            0,
+        )
+        .map_err(io::Error::other)
+    }
+
     /// Validate instanced dimensions and return
     /// `(vert_stride, inst_stride, instance_offset, index_offset, input_bytes)`.
     pub fn staged_layout_instanced(
+        primitive: Primitive,
         vertices: usize,
         indices_len: usize,
         instances: usize,
         attrs: u8,
         inst_mask: u16,
     ) -> io::Result<(usize, usize, usize, usize, usize)> {
-        let layout =
-            GeneralMeshLayout::new_instanced(vertices, indices_len, instances, attrs, inst_mask, 0)
-                .map_err(io::Error::other)?;
+        let layout = Self::shape(
+            primitive,
+            vertices,
+            indices_len,
+            instances,
+            attrs,
+            inst_mask,
+        )?;
         Ok((
             layout.stride(),
             layout.inst_stride(),
@@ -1651,6 +1686,7 @@ impl GeneralMesh {
         inline_staged: bool,
     ) -> io::Result<Self> {
         Self::new_instanced(
+            Primitive::Triangles,
             vertices,
             1,
             attrs,
@@ -1664,6 +1700,7 @@ impl GeneralMesh {
 
     #[allow(clippy::too_many_arguments)]
     pub fn new_instanced(
+        primitive: Primitive,
         vertices: usize,
         instances: usize,
         attrs: u8,
@@ -1673,9 +1710,14 @@ impl GeneralMesh {
         first: Corners,
         inline_staged: bool,
     ) -> io::Result<Self> {
-        let layout =
-            GeneralMeshLayout::new_instanced(vertices, indices_len, instances, attrs, inst_mask, 0)
-                .map_err(io::Error::other)?;
+        let layout = Self::shape(
+            primitive,
+            vertices,
+            indices_len,
+            instances,
+            attrs,
+            inst_mask,
+        )?;
         if staged.len() != layout.input_bytes() {
             return Err(invalid("general mesh staged byte count mismatch"));
         }
@@ -1685,18 +1727,14 @@ impl GeneralMesh {
         let first_w = std::array::from_fn(|v| first[0][v][3]);
         let first_extra = [first[1], first[2], first[3]];
         let input_bytes = staged.len();
-        let triangles = if indices_len > 0 {
-            indices_len / 3
-        } else {
-            vertices / 3
-        } * instances;
         Ok(Self {
+            primitive,
             vertices,
             instances,
             attrs,
             inst_mask,
             indices_len,
-            triangles,
+            primitives: layout.primitives(),
             input_bytes,
             storage: MeshStorage::Staged(Box::new(StagedMesh {
                 inline_staged,
@@ -1815,6 +1853,7 @@ impl GeneralMesh {
         let index_ext = index.map(|(bi, off, len)| (bi, off, len, IndexType::U16));
         Self::new_direct_dedup_ext(
             device,
+            Primitive::Triangles,
             wide_bos,
             n_bos,
             index_ext,
@@ -1834,6 +1873,7 @@ impl GeneralMesh {
     #[allow(clippy::too_many_arguments)]
     pub fn new_direct_dedup_ext(
         device: &Device,
+        primitive: Primitive,
         bos: [Option<Buffer>; 8],
         n_bos: usize,
         index: Option<(u8, u64, usize, IndexType)>,
@@ -1929,6 +1969,7 @@ impl GeneralMesh {
             }
         }
         let layout = GeneralMeshLayout::new_instanced_typed(
+            primitive,
             vertices,
             indices_len,
             index_type,
@@ -1952,18 +1993,14 @@ impl GeneralMesh {
             }
             None => None,
         };
-        let triangles = (if indices_len > 0 {
-            indices_len / 3
-        } else {
-            vertices / 3
-        }) * instances;
         Ok(Self {
+            primitive,
             vertices,
             instances,
             attrs: n_attrs as u8,
             inst_mask,
             indices_len,
-            triangles,
+            primitives: layout.primitives(),
             input_bytes: 0,
             storage: MeshStorage::Direct(Box::new(DirectMesh {
                 bos,
@@ -2019,11 +2056,20 @@ impl GeneralMesh {
             return None;
         }
         let kind = dm.layout.index_type;
-        let layout =
-            GeneralMeshLayout::new_instanced_typed(vertices, indices, kind, 1, of.attrs, 0, 0);
+        let layout = GeneralMeshLayout::new_instanced_typed(
+            of.primitive,
+            vertices,
+            indices,
+            kind,
+            1,
+            of.attrs,
+            0,
+            0,
+        )
+        .ok()?;
         let width = kind.byte_width() as u64;
         let end = index_off.checked_add(indices as u64 * width)?;
-        let fits = layout.is_ok() && indices != 0 && index_off.is_multiple_of(width);
+        let fits = indices != 0 && index_off.is_multiple_of(width);
         if !fits || end > dm.bos[0].as_ref()?.size() {
             return None;
         }
@@ -2038,12 +2084,13 @@ impl GeneralMesh {
             }
         }
         Some(Self {
+            primitive: of.primitive,
             vertices,
             instances: 1,
             attrs: of.attrs,
             inst_mask: 0,
             indices_len: indices,
-            triangles: indices / 3,
+            primitives: layout.primitives(),
             input_bytes: 0,
             storage: MeshStorage::Shifted(ShiftedMesh {
                 of: of.clone(),
@@ -2143,6 +2190,7 @@ impl GeneralMesh {
         }
         Self::new_direct_dedup_ext(
             device,
+            Primitive::Triangles,
             bos,
             n_bos,
             index_ext,
@@ -2207,18 +2255,14 @@ impl GeneralMesh {
             }
             (v, None)
         };
-        let triangles = if layout.indices > 0 {
-            layout.indices / 3
-        } else {
-            layout.vertices / 3
-        };
         Ok(Self {
+            primitive: layout.primitive,
             vertices: layout.vertices,
             instances: 1,
             attrs: layout.attrs,
             inst_mask: 0,
             indices_len: layout.indices,
-            triangles,
+            primitives: layout.primitives(),
             input_bytes: layout.input_bytes(),
             storage: MeshStorage::Staged(Box::new(StagedMesh {
                 inline_staged,
@@ -2283,9 +2327,16 @@ impl GeneralMesh {
         self.indices_len
     }
 
+    /// What its vertices or indices are a list of.
     #[inline]
-    pub fn triangles(&self) -> usize {
-        self.triangles
+    pub fn primitive(&self) -> Primitive {
+        self.primitive
+    }
+
+    /// Those of all instances.
+    #[inline]
+    pub fn primitives(&self) -> usize {
+        self.primitives
     }
 
     pub fn bytes(&self) -> usize {
@@ -2349,15 +2400,18 @@ impl GeneralMesh {
                 Ok(layout)
             }
             MeshStorage::Staged(st) => {
-                let layout = GeneralMeshLayout::new_instanced(
+                if usize::from(streams) > MAX_STREAMS {
+                    return Err(invalid("invalid mesh stream count"));
+                }
+                let mut layout = Self::shape(
+                    self.primitive,
                     self.vertices,
                     self.indices_len,
                     self.instances,
                     self.attrs,
                     self.inst_mask,
-                    streams,
-                )
-                .map_err(io::Error::other)?;
+                )?;
+                layout.streams = streams;
                 match st.compact {
                     Some(c) => layout.with_compact(c).map_err(io::Error::other),
                     None => Ok(layout),
@@ -3384,7 +3438,7 @@ mod raw_tests {
         )
         .unwrap();
         assert!(mesh_none.is_direct());
-        assert_eq!(mesh_none.triangles(), 2);
+        assert_eq!(mesh_none.primitives(), 2);
         assert_eq!(mesh_none.first_head().0, DIRECT_DUMMY_POINTS);
         assert_eq!(mesh_none.first_w(), DIRECT_DUMMY_W);
         assert!(mesh_none.extra_gpu_bos()[0].is_some());
