@@ -3,7 +3,7 @@
 use super::*;
 use g31_linux::RasterState;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::gl) struct Coverage {
     enabled: bool,
     alpha: bool,

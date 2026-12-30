@@ -231,16 +231,16 @@ pub(super) fn submit(
             &mvp,
             reference,
         )?;
-        let state = Recorded {
+        let source = Source {
             program,
             locations: [0, 1, 2, 0],
             all_locations: [0, 1, 2, 0, 0, 0, 0, 0],
-            values: values.into(),
             texture: Some(image.clone()),
             second_texture: None,
             extra_textures: Vec::new(),
             texel_extent: None,
         };
+        let state = Recorded::new(source, values.into());
         vertex::append_legacy_texture(c, state, vertices)?;
         c.inputs.record_generated(count);
         return Ok(());
@@ -272,16 +272,18 @@ pub(super) fn submit(
             .fold(0, |bits, (i, v)| bits | (u8::from(v.edge) << i));
         packets.push((
             edges,
-            Recorded {
-                program: binary.clone(),
-                locations: [0, 1, 2, 0],
-                all_locations: [0, 1, 2, 0, 0, 0, 0, 0],
-                values: values.into(),
-                texture,
-                second_texture: None,
-                extra_textures: Vec::new(),
-                texel_extent: None,
-            },
+            Recorded::new(
+                Source {
+                    program: binary.clone(),
+                    locations: [0, 1, 2, 0],
+                    all_locations: [0, 1, 2, 0, 0, 0, 0, 0],
+                    texture,
+                    second_texture: None,
+                    extra_textures: Vec::new(),
+                    texel_extent: None,
+                },
+                values.into(),
+            ),
             BASIS,
             uv,
             sample.as_ref().map(|_| triangle.map(|v| v.color)),

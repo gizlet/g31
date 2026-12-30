@@ -76,7 +76,7 @@ fn instance_lists_split_only_between_complete_primitives_and_keep_both_chains() 
         program: &p,
         uniforms: &u,
         texture: None,
-        state: RasterState::default(),
+        state: RasterState::default().into(),
         per_instance: 352,
         points: &xy,
         z: Some(&z),
@@ -294,10 +294,11 @@ fn mixed_positions_instances_and_textured_lists_preserve_draw_boundaries() {
         program: &q,
         uniforms: &u[..q.uniform_words()],
         texture: Some(&image),
-        state: RasterState {
+        state: (RasterState {
             blend: BlendMode::SrcAlpha,
             ..Default::default()
-        },
+        })
+        .into(),
         per_instance: n,
         points: &xy[..n],
         z: Some(&colored_z[..n]),

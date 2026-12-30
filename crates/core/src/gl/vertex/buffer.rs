@@ -176,7 +176,7 @@ fn bound(c: &mut Binding, target: u32) -> Result<Store> {
 }
 
 extern "C" fn map_range(target: u32, offset: isize, len: isize, flags: u32) -> Handle {
-    command(|c| {
+    vertices(|c| {
         let store = bound(c, target)?;
         let mut data = if flags & READ == 0 && flags & (INVALIDATE_RANGE | INVALIDATE_BUFFER) != 0 {
             let mut g = lock_raw(&store);
@@ -192,7 +192,7 @@ extern "C" fn map_range(target: u32, offset: isize, len: isize, flags: u32) -> H
     })
 }
 extern "C" fn map(target: u32, access: u32) -> Handle {
-    command(|c| {
+    vertices(|c| {
         let flags = match access {
             READ_ONLY if c.client == Client::Desktop => READ,
             READ_WRITE if c.client == Client::Desktop => READ | WRITE,
@@ -206,7 +206,7 @@ extern "C" fn map(target: u32, access: u32) -> Handle {
     })
 }
 extern "C" fn unmap(target: u32) -> u8 {
-    command(|c| {
+    vertices(|c| {
         let store = bound(c, target)?;
         lock_raw(&store).unmap()?;
         Ok(1)
@@ -214,7 +214,7 @@ extern "C" fn unmap(target: u32) -> u8 {
 }
 
 extern "C" fn flush_range(target: u32, offset: isize, len: isize) {
-    command(|c| {
+    vertices(|c| {
         let store = bound(c, target)?;
         let mut b = lock(&store);
         let Bytes {

@@ -21,7 +21,7 @@ const OFFSET_FILL: u32 = 0x8037;
 const OFFSET_LINE: u32 = 0x2a02;
 const OFFSET_POINT: u32 = 0x2a01;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Shape {
     class: Primitive,
     modes: [u32; 2],

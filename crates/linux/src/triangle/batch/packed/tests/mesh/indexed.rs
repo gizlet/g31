@@ -262,10 +262,11 @@ fn indexed_and_array_draws_share_one_checked_depth_pass() {
             program: &q,
             uniforms: &args[..q.uniform_words()],
             texture: Some(&tex),
-            state: RasterState {
+            state: (RasterState {
                 blend: BlendMode::SrcAlpha,
                 ..Default::default()
-            },
+            })
+            .into(),
             per_instance: n,
             points: &points[..n],
             z: Some(&z[..n]),

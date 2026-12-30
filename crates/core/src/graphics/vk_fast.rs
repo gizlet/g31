@@ -4069,7 +4069,7 @@ fn try_fast_packed_draws(
             program: p.shader,
             uniforms: &p.uniforms,
             texture: p.texture.as_ref(),
-            state: p.state,
+            state: p.state.into(),
         })
     }
     let submit = |draws: &[ListDraw<'_>]| {
@@ -4097,7 +4097,7 @@ fn try_fast_packed_draws(
             program: pprog,
             uniforms: &[],
             texture: Some(view),
-            state: RasterState::default(),
+            state: RasterState::default().into(),
             per_instance: 1,
             points: &[[[-1., -1.], [3., -1.], [-1., 3.]]],
             z: None,
@@ -4142,7 +4142,7 @@ fn packed_draws<'a>(
             program: color_preload_program().ok()?,
             uniforms: &[],
             texture: Some(view),
-            state: RasterState::default(),
+            state: RasterState::default().into(),
             per_instance: 1,
             points: &[[[-1., -1.], [3., -1.], [-1., 3.]]],
             z: None,
@@ -4157,7 +4157,7 @@ fn packed_draws<'a>(
             program: p.shader,
             uniforms: &p.uniforms,
             texture: p.texture.as_ref(),
-            state: p.state,
+            state: p.state.into(),
         });
     }
     PreparedLists::prepare_draws(size, stride, clear, &list_draws, depth)
@@ -5131,7 +5131,7 @@ fn submit_pass_inner(
                                 program: preload_prog.unwrap(),
                                 uniforms: &[],
                                 texture: prior_view.as_ref(),
-                                state: RasterState::default(),
+                                state: RasterState::default().into(),
                                 per_instance: 1,
                                 points: &FULL_PTS,
                                 z: None,
@@ -5145,7 +5145,7 @@ fn submit_pass_inner(
                                 program: restore_prog.unwrap(),
                                 uniforms: &[],
                                 texture: depth_view.as_ref(),
-                                state: RasterState::depth_restore(),
+                                state: RasterState::depth_restore().into(),
                                 per_instance: 1,
                                 points: &FULL_PTS,
                                 z: None,
@@ -5161,7 +5161,7 @@ fn submit_pass_inner(
                                     program: clear_prog.unwrap(),
                                     uniforms: &clear_ops[local_ic].1,
                                     texture: None,
-                                    state: clear_ops[local_ic].2,
+                                    state: clear_ops[local_ic].2.into(),
                                     per_instance: 1,
                                     points: &FULL_PTS,
                                     z: None,
@@ -5176,7 +5176,7 @@ fn submit_pass_inner(
                                 program: p.shader,
                                 uniforms: &p.uniforms,
                                 texture: p.texture.as_ref(),
-                                state: p.state,
+                                state: p.state.into(),
                             });
                         }
                         if is_last {
@@ -5186,7 +5186,7 @@ fn submit_pass_inner(
                                     program: clear_prog.unwrap(),
                                     uniforms: &clear_ops[local_ic].1,
                                     texture: None,
-                                    state: clear_ops[local_ic].2,
+                                    state: clear_ops[local_ic].2.into(),
                                     per_instance: 1,
                                     points: &FULL_PTS,
                                     z: None,
@@ -5887,7 +5887,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
             program: prog,
             uniforms: &[],
             texture: Some(&view),
-            state: RasterState::default(),
+            state: RasterState::default().into(),
             per_instance: pts.len(),
             points: pts,
             z: None,
@@ -5902,7 +5902,7 @@ fn blit_inner(session: &VkSession, b: &abi::BlitDesc) -> io::Result<()> {
                 program: pprog,
                 uniforms: &[],
                 texture: Some(pv),
-                state: RasterState::default(),
+                state: RasterState::default().into(),
                 per_instance: preload.points.len(),
                 points: &preload.points,
                 z: None,

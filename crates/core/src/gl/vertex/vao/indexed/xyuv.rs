@@ -114,27 +114,14 @@ fn static_xyuv_keeps_remapped_slots_fallback_vertices_and_clipped_tiles() {
             assert_eq!(new.fallback_colors(i), None);
         }
         for flip_y in [false, true] {
-            let layout = stream::Layout {
-                multi: false,
-                opaque: false,
-                flip_y,
-                attached: true,
-                has_depth: false,
-                has_stencil: false,
-                operations: old.primitives(),
-            };
             let rs = g31_linux::RasterState {
                 flip_y,
                 scissor: Some([9, 7, 240, 180]),
                 ..Default::default()
             };
             let tiles = |packet: &Packet| {
-                stream::pass_tile_bounds(
-                    [257, 193],
-                    &layout,
-                    std::slice::from_ref(packet),
-                    Some(&[rs]),
-                )
+                let rasters = stream::Rasters::one(rs);
+                stream::pass_tile_bounds([257, 193], std::slice::from_ref(packet), &rasters)
             };
             assert!(tiles(old).is_some());
             assert_eq!(tiles(old), tiles(new));

@@ -127,7 +127,7 @@ impl Arrays {
 }
 
 fn desktop(index: u32, value: Value) {
-    current(|c| {
+    within(|c| {
         if c.client == Client::Es {
             return Err(INVALID_OPERATION);
         }
@@ -154,7 +154,7 @@ extern "C" fn u3(i: u32, x: u32, y: u32, z: u32) {
 }
 
 unsafe extern "C" fn vector<const TY: u32, const N: usize>(index: u32, src: *const c_void) {
-    current(|c| {
+    within(|c| {
         if c.client == Client::Es && (N != 4 || !matches!(TY, 0x1404 | 0x1405)) {
             return Err(INVALID_OPERATION);
         }

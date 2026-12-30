@@ -2,7 +2,7 @@
 //! those that the driver sets itself. Vectors of floating-point numbers and
 //! 4x4 matrices have shorter ways of their own.
 use super::*;
-use crate::gl::dispatch::{current, record_error};
+use crate::gl::dispatch::{record_error, within};
 use g31_compiler::graphics::{TEXTURE_SIZE, blocks::Scalar};
 use std::ffi::c_void;
 
@@ -239,7 +239,7 @@ fn with_numbers<T>(
         // SAFETY: the caller provides `count` elements of `width` numbers.
         unsafe { std::slice::from_raw_parts(data, count as usize * width) }
     };
-    current(|c| set(c, numbers))
+    within(|c| set(c, numbers))
 }
 
 unsafe extern "C" fn integers<const N: usize>(location: i32, count: i32, data: *const u32) {
@@ -263,25 +263,25 @@ unsafe extern "C" fn matrices<const COLUMNS: usize, const ROWS: usize>(
     })
 }
 extern "C" fn integer2(location: i32, x: u32, y: u32) {
-    current(|c| c.set_integers(location, 2, true, &[x, y]))
+    within(|c| c.set_integers(location, 2, true, &[x, y]))
 }
 extern "C" fn integer3(location: i32, x: u32, y: u32, z: u32) {
-    current(|c| c.set_integers(location, 3, true, &[x, y, z]))
+    within(|c| c.set_integers(location, 3, true, &[x, y, z]))
 }
 extern "C" fn integer4(location: i32, x: u32, y: u32, z: u32, w: u32) {
-    current(|c| c.set_integers(location, 4, true, &[x, y, z, w]))
+    within(|c| c.set_integers(location, 4, true, &[x, y, z, w]))
 }
 extern "C" fn unsigned1(location: i32, x: u32) {
-    current(|c| c.set_integers(location, 1, false, &[x]))
+    within(|c| c.set_integers(location, 1, false, &[x]))
 }
 extern "C" fn unsigned2(location: i32, x: u32, y: u32) {
-    current(|c| c.set_integers(location, 2, false, &[x, y]))
+    within(|c| c.set_integers(location, 2, false, &[x, y]))
 }
 extern "C" fn unsigned3(location: i32, x: u32, y: u32, z: u32) {
-    current(|c| c.set_integers(location, 3, false, &[x, y, z]))
+    within(|c| c.set_integers(location, 3, false, &[x, y, z]))
 }
 extern "C" fn unsigned4(location: i32, x: u32, y: u32, z: u32, w: u32) {
-    current(|c| c.set_integers(location, 4, false, &[x, y, z, w]))
+    within(|c| c.set_integers(location, 4, false, &[x, y, z, w]))
 }
 
 pub(in crate::gl) fn lookup(name: &[u8]) -> *const c_void {

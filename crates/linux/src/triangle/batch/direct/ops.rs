@@ -146,7 +146,7 @@ fn cover<'a>(
         program,
         uniforms,
         texture,
-        state,
+        state: state.into(),
         per_instance: 1,
         points: &POINTS,
         z: None,
@@ -248,7 +248,7 @@ impl Device {
         }
         for (op, color) in ops.iter().zip(&clears) {
             match op {
-                PassOp::Draw { draw, blend, masks } => draws.push(*draw, blend, *masks),
+                PassOp::Draw { draw, blend, masks } => draws.push(draw.clone(), blend, *masks),
                 PassOp::Clear { clear, masks } => draws.clear(&frame, clear, *masks, color)?,
             }
         }

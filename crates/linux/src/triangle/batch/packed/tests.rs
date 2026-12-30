@@ -457,11 +457,12 @@ fn frozen_textured_arrays_match_row_jobs_in_both_layouts_and_reject_bad_tails() 
                     program: &p,
                     uniforms: &banks[n][..p.uniform_words()],
                     texture: Some(&texture),
-                    state: RasterState {
+                    state: (RasterState {
                         scissor: Some([32 * n as i32, 0, 32, 64]),
                         blend: BlendMode::SrcAlpha,
                         ..Default::default()
-                    },
+                    })
+                    .into(),
                     per_instance: 32,
                     points: xy,
                     z: color.then_some(&z),
@@ -532,10 +533,11 @@ fn preload_programs_match_packed_quad_inputs() {
         program: clear,
         uniforms: &fill,
         texture: None,
-        state: RasterState {
+        state: (RasterState {
             scissor: Some([4, 4, 16, 16]),
             ..Default::default()
-        },
+        })
+        .into(),
         per_instance: 2,
         points: &pts,
         z: None,

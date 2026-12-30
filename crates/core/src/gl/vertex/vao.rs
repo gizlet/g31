@@ -1237,7 +1237,7 @@ unsafe extern "C" fn generate_vao(n: i32, out: *mut u32) {
     })
 }
 extern "C" fn bind(name: u32) {
-    command(|c| {
+    vertices(|c| {
         let arrays = &mut c.inputs.vaos;
         if name != 0 {
             arrays
@@ -1287,7 +1287,7 @@ fn location(index: u32) -> Result<usize> {
 }
 
 pub(super) fn enable(index: u32, value: bool) {
-    command(|c| {
+    vertices(|c| {
         let i = location(index)?;
         if c.inputs.vaos.bound == 0 {
             if c.client != Client::Es && !c.compatibility {
@@ -1301,7 +1301,7 @@ pub(super) fn enable(index: u32, value: bool) {
     })
 }
 extern "C" fn divisor(index: u32, n: u32) {
-    command(|c| {
+    vertices(|c| {
         let i = location(index)?;
         require(c)?;
         c.inputs.vaos.active_mut()?.attrs[i].divisor = n;
@@ -1351,7 +1351,7 @@ impl Format {
 }
 
 pub(super) fn set(index: u32, format: Format, stride: i32, offset: usize) {
-    command(|c| {
+    vertices(|c| {
         let index = location(index)?;
         if stride < 0 {
             return Err(INVALID_VALUE);
@@ -1594,7 +1594,7 @@ fn set_current(c: &mut Binding, index: usize, value: Value) -> Result<()> {
     }
 }
 fn change(index: u32, value: Value) {
-    current(|c| set_current(c, location(index)?, value))
+    within(|c| set_current(c, location(index)?, value))
 }
 
 extern "C" fn attrib1(index: u32, x: f32) {
@@ -1610,14 +1610,14 @@ extern "C" fn attrib4(index: u32, x: f32, y: f32, z: f32, w: f32) {
     change(index, Value::Float([x, y, z, w]))
 }
 extern "C" fn attrib_i(index: u32, x: i32, y: i32, z: i32, w: i32) {
-    current(|c| set_current(c, location(index)?, Value::Signed([x, y, z, w])))
+    within(|c| set_current(c, location(index)?, Value::Signed([x, y, z, w])))
 }
 extern "C" fn attrib_u(index: u32, x: u32, y: u32, z: u32, w: u32) {
-    current(|c| set_current(c, location(index)?, Value::Unsigned([x, y, z, w])))
+    within(|c| set_current(c, location(index)?, Value::Unsigned([x, y, z, w])))
 }
 
 unsafe extern "C" fn attrib_vec<const N: usize>(index: u32, src: *const f32) {
-    current(|c| {
+    within(|c| {
         let index = location(index)?;
         if src.is_null() {
             return Err(INVALID_VALUE);

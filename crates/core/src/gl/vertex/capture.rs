@@ -613,9 +613,18 @@ fn textured_columns_are_opt_in_and_keep_the_same_pass_guards() {
         i.pending[1].occlusion = Some(query::Occlusion::default());
         assert!(!eligible(i));
         i.pending[1].occlusion = None;
-        let texture = i.pending[1].state.texture.take();
+        let source = i.pending[1].state.source.clone();
+        i.pending[1].state.source = Arc::new(Source {
+            program: source.program.clone(),
+            locations: source.locations,
+            all_locations: source.all_locations,
+            texture: None,
+            second_texture: None,
+            extra_textures: Vec::new(),
+            texel_extent: None,
+        });
         assert!(!eligible(i));
-        i.pending[1].state.texture = texture;
+        i.pending[1].state.source = source;
         i.push_barrier()?;
         assert!(!eligible(i));
         assert_eq!(i.operation_count(), 64);
@@ -776,9 +785,17 @@ fn full_instanced_draw(indexed: bool) {
             operations: c.inputs.operation_count(),
         };
         let images = [None];
+        let rasters = stream::Rasters::new(&layout, &c.inputs.pending, 480, 0)?;
         assert!(
             layout
-                .lists([640, 480], 2560, [0; 4], &c.inputs.pending, &images)?
+                .lists(
+                    [640, 480],
+                    2560,
+                    [0; 4],
+                    &c.inputs.pending,
+                    &images,
+                    &rasters
+                )?
                 .is_some()
         );
         let mut counts = [0; g31_linux::MAX_PACKED_DRAWS];

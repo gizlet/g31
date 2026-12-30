@@ -49,7 +49,7 @@ impl Batch {
                 &b.color,
                 &draws.packets,
                 &[],
-                &draws.images,
+                stream::ImageList::Slice(&draws.images),
                 &expanded,
             ) else {
                 return Ok(None);

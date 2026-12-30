@@ -199,7 +199,7 @@ fn parse_general_arrays<'a>(
         a.program,
         a.uniforms,
         a.texture,
-        a.state,
+        *a.state,
         DrawKind::GeneralArrays {
             points: a.points,
             z: a.z,
@@ -294,7 +294,7 @@ pub(super) fn parse_draw<'a>(
                         a.program,
                         a.uniforms,
                         a.texture,
-                        a.state,
+                        *a.state,
                         DrawKind::Quad {
                             points: a.points,
                             uv: a.uv,
@@ -2280,7 +2280,7 @@ mod tests {
             program: &p_tinted,
             uniforms: &uniforms,
             texture: Some(&tex_a),
-            state: RasterState::default(),
+            state: RasterState::default().into(),
             per_instance: 2,
             points: &pts,
             z: None,
@@ -2301,10 +2301,11 @@ mod tests {
             program: packed::clear_quad_program().unwrap(),
             uniforms: &red,
             texture: None,
-            state: RasterState {
+            state: (RasterState {
                 scissor: Some([4, 8, 16, 32]),
                 ..Default::default()
-            },
+            })
+            .into(),
             per_instance: 2,
             points: &pts,
             z: None,
@@ -2320,7 +2321,7 @@ mod tests {
                 program: p_preload,
                 uniforms: &[],
                 texture: Some(&tex_a),
-                state: RasterState::default(),
+                state: RasterState::default().into(),
                 per_instance: 2,
                 points: &pts,
                 z: None,
@@ -2332,10 +2333,11 @@ mod tests {
                 program: &p_tinted,
                 uniforms: &uniforms,
                 texture: Some(&tex_b),
-                state: RasterState {
+                state: (RasterState {
                     scissor: Some([8, 8, 32, 32]),
                     ..Default::default()
-                },
+                })
+                .into(),
                 per_instance: 2,
                 points: &pts,
                 z: None,
@@ -2387,7 +2389,7 @@ mod tests {
             program: &p_pair,
             uniforms: &[],
             texture: Some(&tex_pair),
-            state: RasterState::default(),
+            state: RasterState::default().into(),
             per_instance: 2,
             points: &pts,
             z: None,
@@ -2452,7 +2454,7 @@ mod tests {
             program: &p_general,
             uniforms: &uniforms,
             texture: Some(&tex_pair),
-            state: RasterState::default(),
+            state: RasterState::default().into(),
             per_instance: 2,
             points: &pts,
             z: None,
@@ -2507,7 +2509,7 @@ mod tests {
             program: &p_general,
             uniforms: &uniforms,
             texture: Some(&tex_pair),
-            state: RasterState::default(),
+            state: RasterState::default().into(),
         }];
         let fast_inline = FastPlan::try_build(
             &device,
@@ -2579,7 +2581,7 @@ mod tests {
                 program: p_preload,
                 uniforms: &[],
                 texture: Some(&tex_a),
-                state: RasterState::default(),
+                state: RasterState::default().into(),
                 per_instance: 2,
                 points: &pts,
                 z: None,
@@ -2591,12 +2593,13 @@ mod tests {
                 program: &p_tinted,
                 uniforms: &uniforms,
                 texture: Some(&tex_b),
-                state: RasterState {
+                state: (RasterState {
                     blend: g31_bifrost::raster::BlendMode::Arithmetic(arith),
                     color_mask: 0x7,
                     scissor: Some([8, 8, 32, 32]),
                     ..Default::default()
-                },
+                })
+                .into(),
                 per_instance: 2,
                 points: &pts,
                 z: None,
@@ -2720,7 +2723,7 @@ mod tests {
                 program: p_preload,
                 uniforms: &[],
                 texture: Some(&tex_a),
-                state: RasterState::default(),
+                state: RasterState::default().into(),
                 per_instance: 2,
                 points: &pts,
                 z: None,
@@ -2732,12 +2735,13 @@ mod tests {
                 program: &p_tinted,
                 uniforms: &uniforms,
                 texture: Some(&tex_b),
-                state: RasterState {
+                state: (RasterState {
                     blend: g31_bifrost::raster::BlendMode::Arithmetic(arith),
                     color_mask: 0x7,
                     scissor: Some([8, 8, 32, 32]),
                     ..Default::default()
-                },
+                })
+                .into(),
                 per_instance: 2,
                 points: &pts,
                 z: None,
@@ -2749,7 +2753,7 @@ mod tests {
                 program: &p_pair,
                 uniforms: &[],
                 texture: Some(&tex_pair),
-                state: RasterState::default(),
+                state: RasterState::default().into(),
                 per_instance: 2,
                 points: &pts,
                 z: None,
@@ -2781,7 +2785,7 @@ mod tests {
                     program: p_preload,
                     uniforms: &[],
                     texture: Some(&tex_a),
-                    state: RasterState::default(),
+                    state: RasterState::default().into(),
                     per_instance: 2,
                     points: &pts,
                     z: None,
@@ -2793,11 +2797,12 @@ mod tests {
                     program: &p_tinted,
                     uniforms: &uniforms,
                     texture: Some(&tex_b),
-                    state: RasterState {
+                    state: (RasterState {
                         color_mask: 0x7,
                         scissor: Some([8, 8, 32, 32]),
                         ..Default::default()
-                    },
+                    })
+                    .into(),
                     per_instance: 2,
                     points: &pts,
                     z: None,
@@ -2809,7 +2814,7 @@ mod tests {
                     program: &p_pair,
                     uniforms: &[],
                     texture: Some(&tex_pair),
-                    state: RasterState::default(),
+                    state: RasterState::default().into(),
                     per_instance: 2,
                     points: &pts,
                     z: None,
@@ -2991,7 +2996,7 @@ mod tests {
                 program: p_preload,
                 uniforms: &[],
                 texture: Some(&tex_a),
-                state: RasterState::default(),
+                state: RasterState::default().into(),
                 per_instance: 2,
                 points: &pts,
                 z: None,
@@ -3004,12 +3009,13 @@ mod tests {
                 program: &p_tinted,
                 uniforms: &uniforms,
                 texture: Some(&tex_b),
-                state: RasterState {
+                state: (RasterState {
                     blend: g31_bifrost::raster::BlendMode::Arithmetic(arith),
                     color_mask: 0x7,
                     scissor: Some([8, 8, 32, 32]),
                     ..Default::default()
-                },
+                })
+                .into(),
             },
         ];
         let fast_xyuv = FastPlan::try_build(
@@ -3216,7 +3222,7 @@ mod tests {
                         program: &program,
                         uniforms: &[],
                         texture: Some(image),
-                        state: RasterState::default(),
+                        state: RasterState::default().into(),
                         per_instance: 2,
                         points: &points,
                         z: None,
@@ -3281,7 +3287,7 @@ mod tests {
                     program: &program,
                     uniforms: &[],
                     texture: None,
-                    state: RasterState::default(),
+                    state: RasterState::default().into(),
                 })
                 .collect();
             let of_meshes: Vec<u32> = sets.iter().flatten().map(Buffer::handle).collect();

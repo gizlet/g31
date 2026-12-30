@@ -491,7 +491,7 @@ use triangle::list::{Layout, Vertex};
 mod addresses;
 mod arrays;
 use arrays::Group;
-pub use arrays::{PreparedLists, TriangleArrays};
+pub use arrays::{DrawState, PreparedLists, TriangleArrays};
 mod general;
 pub use general::{
     DirectBuf, GeneralMesh, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,

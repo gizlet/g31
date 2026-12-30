@@ -924,7 +924,7 @@ fn old_primitives(
                     position_z: a.z.map(|z| z[0]),
                     uv: a.uv.map(|uv| uv[0]),
                     colors: a.colors.map(|c| c[0]),
-                    ..a.state
+                    ..*a.state
                 },
                 texture: a.texture,
                 extra: a.extra.map(|e| &e[0]),
@@ -1188,7 +1188,7 @@ fn compare_random_passes() {
                 program: packed::color_preload_program().unwrap(),
                 uniforms: &[],
                 texture: Some(&textures[1]),
-                state: RasterState::default(),
+                state: RasterState::default().into(),
                 per_instance: 2,
                 points: &points,
                 z: None,
@@ -1203,7 +1203,7 @@ fn compare_random_passes() {
                 program: &programs[0],
                 uniforms: &uniforms[0][1],
                 texture: None,
-                state: states[usize::from(has_depth)],
+                state: (states[usize::from(has_depth)]).into(),
                 per_instance: 2,
                 points: &points,
                 z: Some(&[[0.5; 3]; 2]),
@@ -1218,10 +1218,11 @@ fn compare_random_passes() {
                     program: packed::clear_quad_program().unwrap(),
                     uniforms: &[0.25, 0.5, 0.75, 1.0],
                     texture: None,
-                    state: RasterState {
+                    state: (RasterState {
                         scissor: Some([3, 5, 70, 80]),
                         ..Default::default()
-                    },
+                    })
+                    .into(),
                     per_instance: 2,
                     points: &points,
                     z: None,
@@ -1245,7 +1246,7 @@ fn compare_random_passes() {
                     mesh: &pairs[random.next(pairs.len())],
                     program: &pairs_program,
                     uniforms: &pairs_uniforms,
-                    state,
+                    state: state.into(),
                 });
                 continue;
             }
@@ -1268,7 +1269,7 @@ fn compare_random_passes() {
                     2 => Some(&pair),
                     _ => Some(&three),
                 },
-                state,
+                state: state.into(),
             });
         }
         let target = DrawTarget {
@@ -1483,7 +1484,7 @@ fn compare_random_primitives() {
                 program,
                 uniforms: &uniforms[p],
                 texture: (program.sampler_count() != 0).then(|| &textures[random.next(4)]),
-                state,
+                state: state.into(),
                 per_instance: 1,
                 points: &points,
                 z: Some(&z),

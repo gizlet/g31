@@ -21,10 +21,15 @@ pub(super) fn strict_audit() -> bool {
 mod multi;
 mod polygon;
 pub(super) mod query;
+mod recent;
 mod storage;
 mod stream;
 mod vao;
-use super::{MAX_ATTRIBS, VERTEX_NUMBER, dispatch::current, objects::*};
+use super::{
+    MAX_ATTRIBS, VERTEX_NUMBER,
+    dispatch::{current, within},
+    objects::*,
+};
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::Handle;
 use std::{
@@ -56,16 +61,22 @@ const LIMIT: usize = 64 << 20;
 pub(super) const MAX_TRIANGLES: usize = 65_536;
 
 fn command<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
-    current(|c| {
-        if c.legacy.in_begin() {
-            return Err(INVALID_OPERATION);
-        }
-        let result = f(c);
-        if matches!(result, Err(0x0507)) {
-            lose(c);
-        }
-        result
-    })
+    current(|c| checked(c, f))
+}
+/// The same for draws, and for what gives them vertices.
+fn vertices<T: Default>(f: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+    within(|c| checked(c, f))
+}
+#[inline]
+fn checked<T>(c: &mut Binding, f: impl FnOnce(&mut Binding) -> Result<T>) -> Result<T> {
+    if c.legacy.in_begin() {
+        return Err(INVALID_OPERATION);
+    }
+    let result = f(c);
+    if matches!(result, Err(0x0507)) {
+        lose(c);
+    }
+    result
 }
 const OVERLAY_MIN_BYTES: usize = 2048;
 const GPU_OVERLAY_MIN_BYTES: usize = 256;
@@ -743,6 +754,7 @@ pub(super) struct Inputs {
     recent_fbo_outputs: [u64; 32],
     recent_fbo_cursor: u8,
     client_unit: u32,
+    recent: recent::Recent,
     vaos: vao::Arrays,
     array: Option<Store>,
     copy_read: Option<Store>,
@@ -844,7 +856,19 @@ struct FullscreenGridEntry {
 }
 type FlatWords = Vec<[[u32; 1]; 3]>;
 type ExtraStreams = Vec<[[[f32; 4]; 3]; 3]>;
+/// One draw. A pass can have thousands, so that most of them are only this
+/// and share all state that has not changed since the draw before.
 struct Packet {
+    state: Recorded,
+    raster: Arc<super::raster::Captured>,
+    // Primitive restart does not reset the ID. Each new instance does.
+    per_instance: usize,
+    general_mesh: Option<indexed::GeneralCapture>,
+    rare: Option<Box<Rare>>,
+}
+/// What only some draws have. Packets hand out references to it, or to
+/// `Rare::NONE`.
+struct Rare {
     // Half-open bounds of an internal, opaque replacement. Ordinary draws
     // and all user-supplied shaders leave this unset.
     copy_rect: Option<[i32; 4]>,
@@ -852,15 +876,7 @@ struct Packet {
     // must never redirect packets recorded before a restart or deletion.
     occlusion: Option<query::Occlusion>,
     generated: Option<Box<geometry::Generated>>,
-    // Primitive restart does not reset the ID. Each new instance does.
-    per_instance: usize,
     edges: polygon::Edges,
-    // Materialize the full 8-slot blend table only on demand (MRT / expanded
-    // draws); single-RT draws read `blend0()` directly from `raster` without
-    // bloating every `Packet` by 352 bytes.
-    mrt_blends: std::sync::OnceLock<Box<[g31_linux::BlendMode; 8]>>,
-    state: Recorded,
-    raster: super::raster::State,
     uv: Option<Vec<[[f32; 2]; 3]>>,
     vertices: Vec<[[f32; 2]; 3]>,
     position_z: Option<Vec<[f32; 3]>>,
@@ -869,19 +885,60 @@ struct Packet {
     flat_integer: Option<FlatWords>,
     extra: Option<ExtraStreams>,
     indexed: Option<Box<indexed::Capture>>,
-    general_mesh: Option<indexed::GeneralCapture>,
+}
+impl Rare {
+    const NONE: Self = Self {
+        copy_rect: None,
+        occlusion: None,
+        generated: None,
+        edges: polygon::Edges::Uniform(7),
+        uv: None,
+        vertices: Vec::new(),
+        position_z: None,
+        position_w: None,
+        colors: None,
+        flat_integer: None,
+        extra: None,
+        indexed: None,
+    };
+}
+impl std::ops::Deref for Packet {
+    type Target = Rare;
+    #[inline]
+    fn deref(&self) -> &Rare {
+        static NONE: Rare = Rare::NONE;
+        self.rare.as_deref().unwrap_or(&NONE)
+    }
+}
+impl std::ops::DerefMut for Packet {
+    fn deref_mut(&mut self) -> &mut Rare {
+        self.rare.get_or_insert_with(|| Box::new(Rare::NONE))
+    }
 }
 impl Packet {
+    fn with(
+        state: Recorded,
+        raster: Arc<super::raster::Captured>,
+        per_instance: usize,
+        rare: Rare,
+    ) -> Self {
+        Self {
+            state,
+            raster,
+            per_instance,
+            general_mesh: None,
+            rare: Some(Box::new(rare)),
+        }
+    }
     #[inline]
     pub(super) fn blend0(&self) -> g31_linux::BlendMode {
         self.raster.slot0_blend()
     }
     pub(super) fn blends(&self) -> &[g31_linux::BlendMode; 8] {
-        self.mrt_blends
-            .get_or_init(|| Box::new(self.raster.blends()))
+        self.raster.all_blends()
     }
     fn mesh(&self) -> bool {
-        self.extra.is_some() || self.indexed.is_some() || self.general_mesh.is_some()
+        self.general_mesh.is_some() || self.extra.is_some() || self.indexed.is_some()
     }
     fn primitives(&self) -> usize {
         if let Some(gm) = &self.general_mesh {
@@ -1085,7 +1142,7 @@ extern "C" fn is_buffer(k: u32) -> u8 {
     })
 }
 extern "C" fn bind_buffer(target: u32, name: u32) {
-    command(|c| {
+    vertices(|c| {
         if target == ELEMENT {
             vao::require(c)?
         }
@@ -1144,7 +1201,7 @@ unsafe extern "C" fn delete(n: i32, keys: *const u32) {
     })
 }
 unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u32) {
-    command(|c| {
+    vertices(|c| {
         if !matches!(usage,0x88e0..=0x88e2|0x88e4..=0x88e6|0x88e8..=0x88ea) {
             return Err(INVALID_ENUM);
         }
@@ -1221,7 +1278,7 @@ unsafe extern "C" fn data(target: u32, size: isize, src: *const c_void, usage: u
     });
 }
 unsafe extern "C" fn subdata(target: u32, offset: isize, size: isize, src: *const c_void) {
-    command(|c| {
+    vertices(|c| {
         let n = usize::try_from(size).map_err(|_| INVALID_VALUE)?;
         let from = usize::try_from(offset).map_err(|_| INVALID_VALUE)?;
         let store = c
@@ -1457,14 +1514,10 @@ fn append(
         .for_primitive(c.client, class, state.program.writes_point_size())?
         .with_secondary(state.program.dual_source())
         .routed(active);
-    let packet = Packet {
-        copy_rect: None,
+    let count = vertices.len();
+    let rare = Rare {
         occlusion: c.inputs.queries.occlusion(),
-        generated: None,
-        per_instance: vertices.len(),
         edges,
-        mrt_blends: std::sync::OnceLock::new(),
-        state,
         vertices,
         uv,
         position_z,
@@ -1472,11 +1525,10 @@ fn append(
         colors,
         flat_integer,
         extra,
-        indexed: None,
-        general_mesh: None,
-        raster,
+        ..Rare::NONE
     };
-    enqueue(c, packet)
+    let raster = c.inputs.share_raster(raster);
+    enqueue(c, Packet::with(state, raster, count, rare))
 }
 
 fn enqueue(c: &mut Binding, packet: Packet) -> Result<()> {
@@ -1531,35 +1583,22 @@ pub(super) fn enqueue_resolve(
     admit_blit(c, 1)?;
     let area = [0, 0, w as i32, h as i32];
     let raster = super::raster::State::for_blit(area, true).routed(1);
-    let packet = Packet {
-        copy_rect: Some(area),
-        occlusion: None,
-        generated: None,
-        per_instance: 1,
-        edges: polygon::Edges::Uniform(7),
-        mrt_blends: std::sync::OnceLock::new(),
-        state: Recorded {
-            program,
-            locations: [0; 4],
-            all_locations: [0; 8],
-            values: super::objects::SmallValues::new(),
-            texture: Some(layer0),
-            second_texture: Some(Box::new(layer1)),
-            extra_textures: vec![layer2, layer3],
-            texel_extent: None,
-        },
-        raster,
-        uv: None,
-        vertices: vec![[[-1., -1.], [3., -1.], [-1., 3.]]],
-        position_z: None,
-        position_w: None,
-        colors: None,
-        flat_integer: None,
-        extra: None,
-        indexed: None,
-        general_mesh: None,
+    let source = super::objects::Source {
+        program,
+        locations: [0; 4],
+        all_locations: [0; 8],
+        texture: Some(layer0),
+        second_texture: Some(Box::new(layer1)),
+        extra_textures: vec![layer2, layer3],
+        texel_extent: None,
     };
-    enqueue(c, packet)?;
+    let state = Recorded::new(source, super::objects::SmallValues::new());
+    let rare = Rare {
+        copy_rect: Some(area),
+        vertices: vec![[[-1., -1.], [3., -1.], [-1., 3.]]],
+        ..Rare::NONE
+    };
+    enqueue(c, Packet::with(state, raster.captured(), 1, rare))?;
     c.inputs.clear = Some(0);
     c.inputs.load_dirty = true;
     Ok(())
@@ -1579,16 +1618,16 @@ pub(super) fn enqueue_blit_quad(
         c.inputs.load_dirty = true;
     }
     let raster = super::raster::State::for_blit_single(area, full);
-    let state = Recorded {
+    let source = super::objects::Source {
         program,
         locations: [0, 1, 0, 0],
         all_locations: [0, 1, 0, 0, 0, 0, 0, 0],
-        values: super::objects::SmallValues::new(),
         texture: Some(sample),
         second_texture: None,
         extra_textures: Vec::new(),
         texel_extent: None,
     };
+    let state = Recorded::new(source, super::objects::SmallValues::new());
     let single_tri = !cfg!(any(test, debug_assertions))
         && (uv[0][0] + uv[3][0] - uv[1][0] - uv[2][0]).abs() <= 1e-6
         && (uv[0][1] + uv[3][1] - uv[1][1] - uv[2][1]).abs() <= 1e-6;
@@ -1617,31 +1656,21 @@ pub(super) fn enqueue_blit_quad(
         )
     };
     let [x, y, w, h] = area;
-    let packet = Packet {
+    let rare = Rare {
         copy_rect: Some([
             x,
             y,
             x.checked_add(w).ok_or(INVALID_VALUE)?,
             y.checked_add(h).ok_or(INVALID_VALUE)?,
         ]),
-        occlusion: None,
-        generated: None,
-        per_instance,
-        edges: polygon::Edges::Uniform(7),
-        mrt_blends: std::sync::OnceLock::new(),
-        state,
-        raster,
         uv: Some(uv_tris),
         vertices,
-        position_z: None,
-        position_w: None,
-        colors: None,
-        flat_integer: None,
-        extra: None,
-        indexed: None,
-        general_mesh: None,
+        ..Rare::NONE
     };
-    enqueue(c, packet)
+    enqueue(
+        c,
+        Packet::with(state, raster.captured(), per_instance, rare),
+    )
 }
 
 /// Promote leading inline clears (`at == 0`) whose scissor covers the full
@@ -2046,7 +2075,7 @@ unsafe fn draw(
     base: i32,
     range: Option<IndexRange>,
 ) {
-    command(|c| {
+    vertices(|c| {
         // Compatibility display lists forbid the instanced commands,
         // even when the supplied instance count is one.
         if instances.is_some() && c.legacy.compiling() {
@@ -2093,6 +2122,13 @@ fn split_mesh_prefix(
     let i = &c.inputs;
     let queued = i.operation_count();
     let near_limit = queued.saturating_add(next) > g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
+    // A single ordinary-only program would expand all earlier meshes, and a
+    // >4-attribute GeneralMesh cannot fall back to unpacked inline storage.
+    let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || i.has_wide_general)
+        && !g31_linux::is_packable_program(program);
+    if !near_limit && !incompatible && i.pending.len() < 124 {
+        return Ok(());
+    }
     let fbo_pixels = c
         .frames
         .draw_color_size()
@@ -2126,11 +2162,6 @@ fn split_mesh_prefix(
         && handoff::mt_app_heavy()
         && split_threshold.is_some_and(|t| i.pending.len() >= t)
         && queued >= 4_500;
-    // A single ordinary-only program would expand all earlier meshes, and a
-    // >4-attribute GeneralMesh cannot fall back to unpacked inline storage.
-    let has_wide_general = i.has_wide_general;
-    let incompatible = (queued > g31_linux::MAX_PACKED_PASS_TRIANGLES || has_wide_general)
-        && !g31_linux::is_packable_program(program);
     if !(near_limit || near_draws || incompatible || pipeline_split)
         || c.frames.draw_name() == 0
         || c.frames.draw_slots() != 1
@@ -2202,6 +2233,9 @@ impl Draw {
     /// # Safety
     /// Every client stream selected by this draw stays readable until return.
     unsafe fn record(self, c: &mut Binding, mode: u32) -> Result<()> {
+        if c.repeat.is_some() && self.record_again(c, mode)? {
+            return Ok(());
+        }
         let Self {
             first,
             count,
@@ -2413,6 +2447,12 @@ impl Draw {
                 capture.enqueue(c, state, true)?;
             } else {
                 capture.enqueue_prechecked(c, state, draw_slots, next_usage)?;
+            }
+            if (general || attr_count == 3)
+                && let Some(p) = c.inputs.pending.last()
+            {
+                let (source, raster) = (p.state.source.clone(), p.raster.clone());
+                c.remember(&source, &raster, attr_count);
             }
             return Ok(());
         }
@@ -2702,6 +2742,79 @@ impl Draw {
             extra,
         )?;
         Self::complete(c, old, plan, &order, n / instances)
+    }
+
+    /// Record a draw that differs from the last one only in its vertices and
+    /// uniforms. False if it has to be recorded in the ordinary way.
+    fn record_again(&self, c: &mut Binding, mode: u32) -> Result<bool> {
+        let Some(last) = c.repeat.take() else {
+            return Ok(false);
+        };
+        let done = self.record_like(c, mode, &last);
+        if !matches!(done, Ok(false)) {
+            c.repeat.keep(last);
+        }
+        done
+    }
+
+    fn record_like(&self, c: &mut Binding, mode: u32, last: &repeat::Last) -> Result<bool> {
+        let [first, count, instances] = [self.first, self.count, self.instances];
+        if first < 0
+            || count < 3
+            || instances < 1
+            || lost(c)
+            || pending_indirect(c)
+            || c.inputs.copy_target.is_some()
+            || c.inputs.feedback.restarts() && self.index.is_some()
+        {
+            return Ok(false);
+        }
+        let [count, instances] = [count as usize, instances as usize];
+        let (count, primitives) = match mode {
+            TRIANGLES => (count / 3 * 3, count / 3),
+            5 | 6 => (count, count - 2),
+            _ => return Ok(false),
+        };
+        let triangles = primitives.saturating_mul(instances);
+        if count.max(triangles.saturating_mul(3)) > g31_linux::MAX_FEEDBACK_VERTICES {
+            return Ok(false);
+        }
+        vao::require(c)?;
+        let Some(values) = c.repeat_uniforms(last)? else {
+            return Ok(false);
+        };
+        let state = Recorded {
+            source: last.source.clone(),
+            values,
+        };
+        let found = indexed::cached_general(
+            c,
+            &state,
+            last.attributes,
+            self.index,
+            first as usize,
+            count,
+            instances,
+            mode,
+            None,
+            self.base,
+            triangles,
+            self.range_hint,
+        )?;
+        let Some((capture, _, next)) = found else {
+            return Ok(false);
+        };
+        c.inputs.discard_zs = false;
+        let before = c.inputs.pending.len();
+        if before > 0 && c.client == Client::Es {
+            split_mesh_prefix(c, capture.mesh.triangles(), &state.program)?;
+        }
+        if c.inputs.pending.len() != before {
+            capture.enqueue(c, state, true)?;
+        } else {
+            capture.enqueue_captured(c, state, last.raster.clone(), next)?;
+        }
+        Ok(true)
     }
 
     /// Record a draw with more vertices than one capture can have. Strips go
@@ -4711,16 +4824,17 @@ fn try_submit_bound(
         && i.barriers.is_empty()
         && i.gpu_draw.is_none();
     let one = !multi && dst.samples == 0;
+    let rasters = if deferred {
+        stream::Rasters::default()
+    } else {
+        stream::Rasters::new(&layout, &i.pending, dst.size[1], dst.samples)?
+    };
     let commands = if deferred {
         None
     } else {
+        let list = stream::ImageList::Slice(&images);
         let ops = if whole && !one {
-            let ops = layout.ops(
-                dst,
-                &i.pending,
-                &i.clears,
-                stream::ImageList::Slice(&images),
-            )?;
+            let ops = layout.ops(dst, &i.pending, &i.clears, list, &rasters)?;
             ops.filter(|ops| device.accepts_ops(&targets, ops))
         } else {
             None
@@ -4767,18 +4881,17 @@ fn try_submit_bound(
                     && (ds.is_none() || depth_only_restore || full_zs_restore)
                     && i.clears.is_empty()
                 {
-                    stream::pass_tile_bounds(dst.size, &layout, &i.pending, None)
+                    stream::pass_tile_bounds(dst.size, &i.pending, &rasters)
                 } else {
                     None
                 };
                 let bounds = tile_clip.map(|(_, tb)| tb);
                 let draws = layout.list_draws(
                     dst.size,
-                    dst.samples,
                     &i.pending,
                     &prepared_clears,
-                    stream::ImageList::Slice(&images),
-                    None,
+                    list,
+                    &rasters,
                     stream::Preload {
                         color_geometry: None,
                         color: preload_color.as_ref(),
@@ -4803,9 +4916,7 @@ fn try_submit_bound(
         }
         Some(match found {
             Some(found) => found,
-            None => {
-                Direct::Ordered(layout.commands(dst, &i.pending, &i.clears, &images, &expanded)?)
-            }
+            None => Direct::Ordered(layout.commands(dst, &i.pending, &i.clears, list, &expanded)?),
         })
     };
     // Acquire only after preparing the sampled inputs. A busy alias

@@ -339,8 +339,19 @@ unsafe extern "C" fn bind(ctx: Handle) -> bool {
         true
     })
 }
+/// Run a command on the current context.
 #[inline(always)]
 pub(super) fn current<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
+    within(|c| {
+        c.repeat.forget();
+        call(c)
+    })
+}
+/// The same for draws and for commands that change nothing for them but their
+/// vertices, the buffers of those and uniforms. The next draw can then take
+/// over everything else from the last one.
+#[inline(always)]
+pub(super) fn within<T: Default>(call: impl FnOnce(&mut Binding) -> Result<T>) -> T {
     let ptr = CURRENT_STATE.replace(null_mut());
     if ptr.is_null() {
         return T::default();
@@ -628,20 +639,20 @@ extern "C" fn use_program(p: u32) {
     current(|c| c.use_program(p))
 }
 extern "C" fn uniform1f(i: i32, x: f32) {
-    current(|c| c.uniform(i, &[x]))
+    within(|c| c.uniform(i, &[x]))
 }
 extern "C" fn uniform2f(i: i32, x: f32, y: f32) {
-    current(|c| c.uniform(i, &[x, y]))
+    within(|c| c.uniform(i, &[x, y]))
 }
 extern "C" fn uniform3f(i: i32, x: f32, y: f32, z: f32) {
-    current(|c| c.uniform(i, &[x, y, z]))
+    within(|c| c.uniform(i, &[x, y, z]))
 }
 extern "C" fn uniform4f(i: i32, x: f32, y: f32, z: f32, w: f32) {
-    current(|c| c.uniform(i, &[x, y, z, w]))
+    within(|c| c.uniform(i, &[x, y, z, w]))
 }
 
 unsafe extern "C" fn uniform_vector<const N: usize>(i: i32, count: i32, value: *const f32) {
-    current(|c| {
+    within(|c| {
         if c.legacy.in_begin() || c.current() == 0 {
             return Err(INVALID_OPERATION);
         }
@@ -971,10 +982,10 @@ unsafe extern "C" fn attrib_location(p: u32, name: *const c_char) -> i32 {
     location(p, name, false)
 }
 extern "C" fn uniform1i(location: i32, unit: i32) {
-    current(|c| c.set_integers(location, 1, true, &[unit as u32]))
+    within(|c| c.set_integers(location, 1, true, &[unit as u32]))
 }
 unsafe extern "C" fn matrix4(location: i32, count: i32, transpose: u8, data: *const f32) {
-    current(|ctx| {
+    within(|ctx| {
         if count < 0 {
             return Err(INVALID_VALUE);
         }

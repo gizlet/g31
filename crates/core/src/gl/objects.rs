@@ -5,6 +5,7 @@ use super::compute::ComputeProgram;
 pub(super) mod blocks;
 mod disk_cache;
 mod patches;
+pub(super) mod repeat;
 mod uniforms;
 use g31_compiler::glsl::tessellation;
 use g31_compiler::graphics::{self, Language, Program, Stage};
@@ -317,8 +318,11 @@ struct Executable {
     gather: Vec<blocks::Gather>,
     values: Mutex<Values>,
 }
-type SpecEntry = ((u8, u32, u32), Option<SpecVariant>);
-type SpecMruEntry = (u64, (u8, u32, u32), Option<SpecVariant>);
+/// Outcomes of the guards of a program, and the values of up to one uniform
+/// of each stage that its code depends on.
+type SpecKey = (u8, u32, u32);
+type SpecEntry = (SpecKey, Option<SpecVariant>);
+type SpecMruEntry = (u64, SpecKey, Option<SpecVariant>);
 const SPEC_MRU_SLOTS: usize = 16;
 const SPEC_VARIANTS_CAP: usize = 64;
 const VARIANTS_CAP: usize = 32;
@@ -416,6 +420,27 @@ struct SpecVariant {
     sampler_map: [u8; 8],
     locations: [u8; 4],
     all_locations: [u8; 8],
+}
+impl SpecVariant {
+    /// The uniforms that this variant still has.
+    fn values(&self, src: &mut Values) -> Result<SmallValues> {
+        let all = self.word_runs.len() == 1
+            && self.word_runs[0] == (0, self.word_len as u16)
+            && self.word_len == src.numeric.len();
+        if all {
+            src.capture_shared(self.word_len)
+        } else {
+            SmallValues::gather_from_runs(&src.numeric, self.word_len, &self.word_runs)
+        }
+    }
+    fn units(&self, all: &[i32; 8]) -> [i32; 8] {
+        let mut units = [0i32; 8];
+        let count = self.program.sampler_count();
+        for (unit, &from) in units[..count].iter_mut().zip(&self.sampler_map) {
+            *unit = all[usize::from(from)];
+        }
+        units
+    }
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct VariantKey {
@@ -573,7 +598,25 @@ impl Executable {
     }
 }
 impl Executable {
-    fn try_cached_specialize(&self, key: (u8, u32, u32)) -> Option<Option<SpecVariant>> {
+    /// The form of the program for these uniforms. None if one of them is not
+    /// a value that code can depend on.
+    fn specialization(&self, numeric: &[f32]) -> Option<SpecKey> {
+        let mut mask = 0u8;
+        for (i, guard) in self.program.uniform_guards().iter().enumerate() {
+            let value = *numeric.get(usize::from(guard.word))?;
+            mask |= u8::from(guard.try_eval(value)?) << i;
+        }
+        let [vertex, fragment] = [
+            self.program.vs_spec_uniform(),
+            self.program.fs_spec_uniform(),
+        ]
+        .map(|spec| match spec {
+            Some(spec) => numeric.get(usize::from(spec.word)).map(|v| v.to_bits()),
+            None => Some(0),
+        });
+        Some((mask, vertex?, fragment?))
+    }
+    fn try_cached_specialize(&self, key: SpecKey) -> Option<Option<SpecVariant>> {
         let mut cache = lock(&self.spec_variants);
         let idx = cache.iter().position(|(k, _)| *k == key)?;
         let entry = cache.remove(idx);
@@ -581,7 +624,7 @@ impl Executable {
         cache.push(entry);
         Some(result)
     }
-    fn specialize(&self, key: (u8, u32, u32)) -> Option<SpecVariant> {
+    fn specialize(&self, key: SpecKey) -> Option<SpecVariant> {
         {
             let mut cache = lock(&self.spec_variants);
             if let Some(idx) = cache.iter().position(|(k, _)| *k == key) {
@@ -735,6 +778,15 @@ impl Values {
     fn mark_dirty(&mut self) {
         self.snapshot = None;
         self.draws_since_change = 0;
+    }
+    #[inline]
+    /// `grows` if the caller adds more words.
+    fn capture(&mut self, needed: usize, grows: bool) -> Result<SmallValues> {
+        if grows {
+            SmallValues::from_slice_cap(&self.numeric, needed)
+        } else {
+            self.capture_shared(needed)
+        }
     }
     #[inline]
     fn capture_shared(&mut self, needed: usize) -> Result<SmallValues> {
@@ -1413,6 +1465,7 @@ pub struct Binding {
     bound_epoch: u64,
     pub(super) gl_pinned_non_irq: Option<bool>,
     spec_mru: std::cell::RefCell<Option<Box<[Option<SpecMruEntry>; SPEC_MRU_SLOTS]>>>,
+    pub(super) repeat: repeat::Repeat,
 }
 static VALUES_POOL: std::sync::LazyLock<Mutex<Vec<Vec<f32>>>> =
     std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
@@ -1710,16 +1763,67 @@ fn take_values_buf(needed: usize) -> Result<SmallValues> {
     Ok(SmallValues::Heap(take_values_vec(needed)?))
 }
 
-pub struct Recorded {
+/// Program and textures of a draw. Later draws share them as long as nothing
+/// changes that they come from.
+pub struct Source {
     pub program: Arc<Program>,
     pub(super) locations: [u8; 4],
     pub(super) all_locations: [u8; 8],
-    pub values: SmallValues,
     pub(super) texture: Option<super::texture::Sample>,
     pub(super) second_texture: Option<Box<super::texture::Sample>>,
     pub(super) extra_textures: Vec<super::texture::Sample>,
     // Count-only samplerBuffer programs require no sampled image.
     pub(super) texel_extent: Option<u32>,
+}
+
+impl Source {
+    fn textures(&self) -> impl Iterator<Item = &super::texture::Sample> {
+        let second = self.second_texture.as_deref();
+        self.texture
+            .iter()
+            .chain(second)
+            .chain(&self.extra_textures)
+    }
+    pub(super) fn hash(&self) -> usize {
+        let program = Arc::as_ptr(&self.program) as usize >> 4;
+        let mixed = self.textures().fold(program, |h, sample| {
+            h.wrapping_mul(0x9e37_79b1) ^ sample.address() >> 4
+        });
+        mixed ^ mixed >> 15
+    }
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.program, &other.program)
+            && self.locations == other.locations
+            && self.all_locations == other.all_locations
+            && self.texel_extent == other.texel_extent
+            && self.textures().count() == other.textures().count()
+            && self
+                .textures()
+                .zip(other.textures())
+                .all(|(a, b)| a.address() == b.address())
+    }
+}
+
+pub struct Recorded {
+    pub(super) source: Arc<Source>,
+    pub values: SmallValues,
+}
+
+impl Recorded {
+    pub(super) fn new(source: Source, values: SmallValues) -> Self {
+        Self {
+            source: Arc::new(source),
+            values,
+        }
+    }
+}
+
+impl std::ops::Deref for Recorded {
+    type Target = Source;
+    #[inline]
+    fn deref(&self) -> &Source {
+        &self.source
+    }
 }
 
 impl Drop for Recorded {
@@ -1806,6 +1910,7 @@ impl Binding {
             bound_epoch: 0,
             gl_pinned_non_irq: None,
             spec_mru: std::cell::RefCell::new(None),
+            repeat: Default::default(),
         }
     }
     pub fn current(&self) -> u32 {
@@ -2311,21 +2416,17 @@ impl Binding {
         let raster_fp32 = !discard && self.raster.needs_fp32_blend();
         let fp32_blend = raster_fp32
             && (bin.program.fragment_config().fp16_blend || bin.program.mrt_preserves_regs());
-        let base_guards = bin.program.uniform_guards();
-        let base_vs_spec = bin.program.vs_spec_uniform();
-        let base_fs_spec = bin.program.fs_spec_uniform();
-        let can_spec =
-            (!base_guards.is_empty() || base_vs_spec.is_some() || base_fs_spec.is_some())
-                && !discard
-                && bin.fast_opt
-                && bin.geometry.is_none()
-                && alpha.is_none()
-                && !raster_fp32
-                && self.clip_mask == 0
-                && !bin.program.broadcast_color()
-                && bin.gather.is_empty()
-                && !bin.program.vertex_only()
-                && bin.builtin_mvp.is_none();
+        let can_spec = bin.program.has_specializations()
+            && !discard
+            && bin.fast_opt
+            && bin.geometry.is_none()
+            && alpha.is_none()
+            && !raster_fp32
+            && self.clip_mask == 0
+            && !bin.program.broadcast_color()
+            && bin.gather.is_empty()
+            && !bin.program.vertex_only()
+            && bin.builtin_mvp.is_none();
         // Fast path for ordinary single-RT draws without specialization,
         // legacy alpha test, UBO/SSBO gathers, or fixed-function MVP.
         if !discard
@@ -2386,15 +2487,18 @@ impl Binding {
                     extra_textures.push(self.capture_unit(unit, program.sampler_kind(2 + offset))?);
                 }
             }
-            return Ok(Recorded {
+            let source = Source {
                 program,
                 locations: bin.locations,
                 all_locations: bin.all_locations,
-                values,
                 texture,
                 second_texture,
                 extra_textures,
                 texel_extent,
+            };
+            return Ok(Recorded {
+                source: self.inputs.share_source(source),
+                values,
             });
         }
         let mut program = if can_spec {
@@ -2460,43 +2564,7 @@ impl Binding {
                             return Err(INVALID_OPERATION);
                         }
                     }
-                    let mut m = 0u8;
-                    let mut ok = true;
-                    for (i, g) in base_guards.iter().enumerate() {
-                        if let Some(taken) = src
-                            .numeric
-                            .get(usize::from(g.word))
-                            .and_then(|&v| g.try_eval(v))
-                        {
-                            if taken {
-                                m |= 1u8 << i;
-                            }
-                        } else {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    let vs_bits = if let Some(vs_spec) = base_vs_spec {
-                        if let Some(&v) = src.numeric.get(usize::from(vs_spec.word)) {
-                            v.to_bits()
-                        } else {
-                            ok = false;
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    let fs_bits = if let Some(fs_spec) = base_fs_spec {
-                        if let Some(&v) = src.numeric.get(usize::from(fs_spec.word)) {
-                            v.to_bits()
-                        } else {
-                            ok = false;
-                            0
-                        }
-                    } else {
-                        0
-                    };
-                    ok.then_some((m, vs_bits, fs_bits))
+                    bin.specialization(&src.numeric)
                 } else {
                     None
                 };
@@ -2510,33 +2578,14 @@ impl Binding {
                         && *cached_key == key
                     {
                         mru_hit = Some(match cached_sv {
-                            Some(sv) => {
-                                let sv_vals = if sv.word_runs.len() == 1
-                                    && sv.word_runs[0] == (0, sv.word_len as u16)
-                                    && sv.word_len == src.numeric.len()
-                                {
-                                    src.capture_shared(sv.word_len)?
-                                } else {
-                                    SmallValues::gather_from_runs(
-                                        &src.numeric,
-                                        sv.word_len,
-                                        &sv.word_runs,
-                                    )?
-                                };
-                                let mut mapped_samplers = [0i32; 8];
-                                for si in 0..sv.program.sampler_count() {
-                                    mapped_samplers[si] =
-                                        src.samplers[usize::from(sv.sampler_map[si])];
-                                }
-                                SpecCapture::Ready {
-                                    vals: sv_vals,
-                                    samplers: mapped_samplers,
-                                    bindings: (!bin.gather.is_empty()).then(|| src.bindings),
-                                    program: sv.program.clone(),
-                                    locations: sv.locations,
-                                    all_locations: sv.all_locations,
-                                }
-                            }
+                            Some(sv) => SpecCapture::Ready {
+                                vals: sv.values(&mut src)?,
+                                samplers: sv.units(&src.samplers),
+                                bindings: (!bin.gather.is_empty()).then(|| src.bindings),
+                                program: sv.program.clone(),
+                                locations: sv.locations,
+                                all_locations: sv.all_locations,
+                            },
                             None => {
                                 let v = if alpha.is_none()
                                     && bin.gather.is_empty()
@@ -2565,32 +2614,14 @@ impl Binding {
                     && let Some(cached) = bin.try_cached_specialize(key)
                 {
                     let res = match &cached {
-                        Some(sv) => {
-                            let sv_vals = if sv.word_runs.len() == 1
-                                && sv.word_runs[0] == (0, sv.word_len as u16)
-                                && sv.word_len == src.numeric.len()
-                            {
-                                src.capture_shared(sv.word_len)?
-                            } else {
-                                SmallValues::gather_from_runs(
-                                    &src.numeric,
-                                    sv.word_len,
-                                    &sv.word_runs,
-                                )?
-                            };
-                            let mut mapped_samplers = [0i32; 8];
-                            for si in 0..sv.program.sampler_count() {
-                                mapped_samplers[si] = src.samplers[usize::from(sv.sampler_map[si])];
-                            }
-                            SpecCapture::Ready {
-                                vals: sv_vals,
-                                samplers: mapped_samplers,
-                                bindings: (!bin.gather.is_empty()).then(|| src.bindings),
-                                program: sv.program.clone(),
-                                locations: sv.locations,
-                                all_locations: sv.all_locations,
-                            }
-                        }
+                        Some(sv) => SpecCapture::Ready {
+                            vals: sv.values(&mut src)?,
+                            samplers: sv.units(&src.samplers),
+                            bindings: (!bin.gather.is_empty()).then(|| src.bindings),
+                            program: sv.program.clone(),
+                            locations: sv.locations,
+                            all_locations: sv.all_locations,
+                        },
                         None => {
                             let v = SmallValues::from_slice_cap(
                                 &src.numeric,
@@ -2650,10 +2681,7 @@ impl Binding {
                     {
                         let sv_vals =
                             SmallValues::gather_from_runs(&raw_values, sv.word_len, &sv.word_runs)?;
-                        let mut mapped_samplers = [0i32; 8];
-                        for si in 0..sv.program.sampler_count() {
-                            mapped_samplers[si] = raw_samplers[usize::from(sv.sampler_map[si])];
-                        }
+                        let mapped_samplers = sv.units(&raw_samplers);
                         locations = sv.locations;
                         all_locations = sv.all_locations;
                         program = Some(sv.program.clone());
@@ -2719,15 +2747,18 @@ impl Binding {
                 extra_textures.push(self.capture_unit(unit, program.sampler_kind(2 + offset))?);
             }
         }
-        Ok(Recorded {
+        let source = Source {
             second_texture,
             extra_textures,
             program,
             locations,
             all_locations,
-            values,
             texture,
             texel_extent,
+        };
+        Ok(Recorded {
+            source: self.inputs.share_source(source),
+            values,
         })
     }
 }

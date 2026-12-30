@@ -530,7 +530,8 @@ impl Draws {
             return Ok(fence);
         }
         let expanded = polygon::Prepared::default();
-        let mut commands = layout.commands(color, &self.packets, &[], &self.images, &expanded)?;
+        let images = stream::ImageList::Slice(&self.images);
+        let mut commands = layout.commands(color, &self.packets, &[], images, &expanded)?;
         let ops = &mut commands.ops;
         if !commands.mrt.is_empty() || ops.len() != self.triangles {
             return Err(LOST);

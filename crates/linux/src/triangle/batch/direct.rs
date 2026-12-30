@@ -67,6 +67,9 @@ struct Item<'a> {
     program: &'a Program,
     uniforms: &'a [f32],
     state: &'a RasterState,
+    image: Option<&'a SampledImage>,
+    route: Option<Route<'a>>,
+    indexed: bool,
     vertices: Vertices<'a>,
     layout: GeneralMeshLayout,
     /// Where its own memory starts: vertices that are nowhere else, and all
@@ -79,6 +82,8 @@ struct Item<'a> {
 /// A pass whose draws have all been checked.
 pub(super) struct DirectPass<'a> {
     frame: Frame,
+    /// Numbers of items by the hash of what they have in common with others.
+    recent: [u16; 32],
     forward_pixels: bool,
     features: u64,
     texture_features: [u64; 4],
@@ -127,22 +132,30 @@ pub(super) fn supports(p: &Program) -> bool {
 /// Whether this encoder can draw all of them. Else they need another path,
 /// such as the one that `PreparedLists` starts.
 fn accepts<'a, 'd: 'a>(draws: impl Iterator<Item = &'a ListDraw<'d>>) -> bool {
-    let mut last: Option<*const Program> = None;
+    let mut last: Option<Common<'a>> = None;
     let mut count = 0;
     let mut primitives = 0;
     for draw in draws {
         let (program, uniforms, texture, state) = parts(draw);
-        // Most draws have the shaders of the one before.
-        let same = last.replace(program) == Some(std::ptr::from_ref(program));
-        if !(same || supports(program))
-            || !packed::is_fixed_mesh(state, program)
-            || uniforms.len() != program.uniform_words()
-            || state.color_mask > 15
-            || state.position_w.is_some()
-            || state.flat_integer.is_some()
-            || state.texel_extent.is_some()
-            || state.programmable_point_size && !program.writes_point_size()
-            || !fits_textures(program, texture)
+        let common = Common {
+            program,
+            state,
+            texture,
+        };
+        // Most draws have the shaders and the state of the one before.
+        let before = last.replace(common);
+        if uniforms.len() != program.uniform_words() {
+            return false;
+        }
+        if before.is_none_or(|before| !before.same(&common))
+            && !((before.is_some_and(|b| std::ptr::eq(b.program, program)) || supports(program))
+                && packed::is_fixed_mesh(state, program)
+                && state.color_mask <= 15
+                && state.position_w.is_none()
+                && state.flat_integer.is_none()
+                && state.texel_extent.is_none()
+                && (!state.programmable_point_size || program.writes_point_size())
+                && fits_textures(program, texture))
         {
             return false;
         }
@@ -162,6 +175,30 @@ type Parts<'a> = (
     Option<&'a SampledImage>,
     &'a RasterState,
 );
+
+/// What draws can have in common. The driver gives them the same references
+/// then.
+#[derive(Clone, Copy)]
+struct Common<'a> {
+    program: &'a Program,
+    state: &'a RasterState,
+    texture: Option<&'a SampledImage>,
+}
+
+impl Common<'_> {
+    fn hash(&self) -> usize {
+        let image = self.texture.map_or(0, |t| std::ptr::from_ref(t) as usize);
+        std::ptr::from_ref(self.program) as usize >> 4
+            ^ std::ptr::from_ref(self.state) as usize >> 5
+            ^ image >> 3
+    }
+    fn same(&self, other: &Self) -> bool {
+        let image = |c: &Self| c.texture.map(std::ptr::from_ref);
+        std::ptr::eq(self.program, other.program)
+            && std::ptr::eq(self.state, other.state)
+            && image(self) == image(other)
+    }
+}
 
 fn parts<'a>(draw: &'a ListDraw<'_>) -> Parts<'a> {
     match draw {
@@ -217,6 +254,7 @@ impl<'a> DirectPass<'a> {
         let info = device.info();
         let mut pass = Self {
             frame,
+            recent: [0; 32],
             forward_pixels: device.1.forward_pixels,
             features: info.tiler_features,
             texture_features: info.texture_features,
@@ -249,31 +287,57 @@ impl<'a> DirectPass<'a> {
         route: Option<Route<'a>>,
         arena: &mut usize,
     ) -> io::Result<usize> {
-        let (program, uniforms, texture, state) = parts(draw);
-        self.frame.check(program, route.is_some())?;
+        let (program, uniforms, image, state) = parts(draw);
         let (vertices, layout) = Vertices::of(draw, program, state)?;
-        let has_depth = self.frame.depth.is_some();
-        state
-            .validate_raster(self.frame.size, has_depth)
-            .map_err(io::Error::other)?;
-        let (textures, counts) = match texture {
-            None => (None, 0),
-            Some(image) => {
-                let (slot, counts) = self.textures(device, image, program)?;
-                (Some(slot), counts)
-            }
+        let common = Common {
+            program,
+            state,
+            texture: image,
         };
-        let indexed = use_idvs(program, state.cull_front || state.cull_back)
-            && !program.writes_point_size()
-            && layout.indices > 0
-            && layout.idvs_aligned();
-        let key = Shaders {
-            attributes: layout.attrs,
-            textures: counts,
-            indexed,
-            ..Shaders::new(program, state, route)
+        let can_index = layout.indices > 0 && layout.idvs_aligned();
+        let number = self.items.len() as u16;
+        let found = std::mem::replace(&mut self.recent[common.hash() % 32], number);
+        let before = self.items.get(usize::from(found)).filter(|b| {
+            let last = Common {
+                program: b.program,
+                state: b.state,
+                texture: b.image,
+            };
+            last.same(&common)
+                && b.layout.attrs == layout.attrs
+                && (b.layout.indices > 0 && b.layout.idvs_aligned()) == can_index
+                && match (&b.route, &route) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => a.masks == b.masks && std::ptr::eq(a.blend, b.blend),
+                    _ => false,
+                }
+        });
+        let (shaders, textures, indexed) = if let Some(b) = before {
+            (b.shaders, b.textures, b.indexed)
+        } else {
+            self.frame.check(program, route.is_some())?;
+            let has_depth = self.frame.depth.is_some();
+            state
+                .validate_raster(self.frame.size, has_depth)
+                .map_err(io::Error::other)?;
+            let (textures, counts) = match image {
+                None => (None, 0),
+                Some(image) => {
+                    let (slot, counts) = self.textures(device, image, program)?;
+                    (Some(slot), counts)
+                }
+            };
+            let indexed = can_index
+                && use_idvs(program, state.cull_front || state.cull_back)
+                && !program.writes_point_size();
+            let key = Shaders {
+                attributes: layout.attrs,
+                textures: counts,
+                indexed,
+                ..Shaders::new(program, state, route)
+            };
+            (self.shaders(key)?, textures, indexed)
         };
-        let shaders = self.shaders(key)?;
         let at = *arena;
         if vertices.inline() {
             *arena += layout.input_bytes().next_multiple_of(64);
@@ -289,6 +353,9 @@ impl<'a> DirectPass<'a> {
             program,
             uniforms,
             state,
+            image,
+            route,
+            indexed,
             vertices,
             layout,
             arena: at,

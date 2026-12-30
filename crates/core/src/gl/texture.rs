@@ -373,6 +373,13 @@ pub(super) struct SampleInner {
     params: SamplerParams,
     cached_host: Option<std::sync::OnceLock<(u64, blocks::gpu::View<SampledImage>)>>,
 }
+impl Sample {
+    /// The same for samples that nothing has changed in between.
+    #[inline]
+    pub(super) fn address(&self) -> usize {
+        Arc::as_ptr(&self.0) as usize
+    }
+}
 impl std::ops::Deref for Sample {
     type Target = SampleInner;
     #[inline]
@@ -419,16 +426,6 @@ impl Prepared {
             _read: std::array::from_fn(|_| None),
             _charge: self._charge.clone(),
         })
-    }
-
-    /// Share the prepared GPU descriptor with a second draw in the same pass.
-    /// The original `Prepared` entry retains all `ImageRead` pins for the pass.
-    pub(super) fn clone_in_pass(&self) -> Self {
-        Self {
-            image: self.image.clone(),
-            _read: std::array::from_fn(|_| None),
-            _charge: self._charge.clone(),
-        }
     }
 }
 impl SampleInner {
@@ -2688,6 +2685,23 @@ impl Units {
     fn unit(&self, i: usize) -> &Slot {
         self.textures[i].as_ref().unwrap_or(&self.default_texture)
     }
+    /// Counts up whenever something changes in the texture that a sampler of
+    /// this kind reads. None if several counts would be needed.
+    pub(super) fn changes(
+        &self,
+        unit: i32,
+        kind: g31_compiler::graphics::SamplerKind,
+    ) -> Option<u64> {
+        use g31_compiler::graphics::SamplerKind;
+        let i = usize::try_from(unit).ok().filter(|&i| i < UNITS)?;
+        let slot = match kind {
+            SamplerKind::Tex2D | SamplerKind::Tex2DShadow => self.unit(i),
+            SamplerKind::Tex2DArray => self.array_unit(i),
+            SamplerKind::Tex3D => self.volume_unit(i),
+            _ => return None,
+        };
+        Some(combined_mut_epoch(Arc::as_ptr(slot) as usize))
+    }
     fn cube_unit(&self, i: usize) -> &Slot {
         self.cubes[i].as_ref().unwrap_or(&self.default_cube)
     }
@@ -3899,7 +3913,7 @@ fn generate_mips_gpu(
             program: shader,
             uniforms: &[],
             texture: Some(sampled),
-            state: g31_linux::RasterState::default(),
+            state: g31_linux::RasterState::default().into(),
             per_instance: 1,
             points: &FULL_TRI,
             z: None,

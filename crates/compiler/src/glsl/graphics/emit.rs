@@ -725,6 +725,12 @@ impl Program {
     pub fn fs_spec_uniform(&self) -> Option<VsSpecUniform> {
         self.fs_spec_uniform
     }
+    /// Whether other code can replace this one for some values of uniforms.
+    pub fn has_specializations(&self) -> bool {
+        !self.uniform_guards.is_empty()
+            || self.vs_spec_uniform.is_some()
+            || self.fs_spec_uniform.is_some()
+    }
     pub fn fragment_config(&self) -> g31_bifrost::raster::FragmentConfig {
         self.fragment_config
     }

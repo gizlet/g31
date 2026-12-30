@@ -135,7 +135,7 @@ fn xyuv_uses_one_rgba_fetch_and_preserves_general_slots_and_shading() {
         program: &p,
         uniforms: &uniforms,
         texture: Some(&texture),
-        state,
+        state: state.into(),
     };
     assert!(
         PreparedLists::prepare_draws(INPUT.size, INPUT.stride, INPUT.clear, &[list], false)

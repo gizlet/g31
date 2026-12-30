@@ -74,6 +74,10 @@ impl Bindings {
             }
         }
     }
+    /// Whether some index starts another strip or fan.
+    pub fn restarts(&self) -> bool {
+        self.restart
+    }
     pub fn restart(&self, client: Client, width: usize) -> Option<u32> {
         self.restart.then(|| {
             if client == Client::Es {

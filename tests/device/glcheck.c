@@ -25,33 +25,34 @@
     X(eglMakeCurrent, MAKECURRENT)
 #define GL_CALLS(X) \
     X(glActiveTexture, ACTIVETEXTURE) X(glAttachShader, ATTACHSHADER) X(glBindBuffer, BINDBUFFER) \
-    X(glBindFramebuffer, BINDFRAMEBUFFER) X(glBindRenderbuffer, BINDRENDERBUFFER) X(glBindTexture, BINDTEXTURE) \
+    X(glBindBufferBase, BINDBUFFERBASE) X(glBindBufferRange, BINDBUFFERRANGE) \
+    X(glBindFramebuffer, BINDFRAMEBUFFER) X(glBindRenderbuffer, BINDRENDERBUFFER) X(glBindSampler, BINDSAMPLER) X(glBindTexture, BINDTEXTURE) \
     X(glBindVertexArray, BINDVERTEXARRAY) X(glBlendColor, BLENDCOLOR) \
     X(glBlendEquationSeparate, BLENDEQUATIONSEPARATE) X(glBlendFunc, BLENDFUNC) \
-    X(glBlendFuncSeparate, BLENDFUNCSEPARATE) X(glBlitFramebuffer, BLITFRAMEBUFFER) X(glBufferData, BUFFERDATA) \
+    X(glBlendFuncSeparate, BLENDFUNCSEPARATE) X(glBlitFramebuffer, BLITFRAMEBUFFER) X(glBufferData, BUFFERDATA) X(glBufferSubData, BUFFERSUBDATA) \
     X(glCheckFramebufferStatus, CHECKFRAMEBUFFERSTATUS) X(glClear, CLEAR) X(glClearColor, CLEARCOLOR) \
     X(glClearDepthf, CLEARDEPTHF) X(glClearStencil, CLEARSTENCIL) X(glColorMask, COLORMASK) \
     X(glCompileShader, COMPILESHADER) X(glCompressedTexImage2D, COMPRESSEDTEXIMAGE2D) \
     X(glCompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(glCopyTexSubImage2D, COPYTEXSUBIMAGE2D) \
-    X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glDeleteSync, DELETESYNC) \
+    X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glCullFace, CULLFACE) X(glDeleteSync, DELETESYNC) X(glDeleteTextures, DELETETEXTURES) \
     X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
     X(glDrawArraysIndirect, DRAWARRAYSINDIRECT) \
     X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
-    X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) \
+    X(glDisableVertexAttribArray, DISABLEVERTEXATTRIBARRAY) X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) \
     X(glFenceSync, FENCESYNC) X(glFinish, FINISH) X(glFlush, FLUSH) \
     X(glFramebufferRenderbuffer, FRAMEBUFFERRENDERBUFFER) X(glFramebufferTexture2D, FRAMEBUFFERTEXTURE2D) \
     X(glGenBuffers, GENBUFFERS) X(glGenFramebuffers, GENFRAMEBUFFERS) X(glGenRenderbuffers, GENRENDERBUFFERS) \
-    X(glGenTextures, GENTEXTURES) X(glGenVertexArrays, GENVERTEXARRAYS) X(glGenerateMipmap, GENERATEMIPMAP) \
+    X(glGenSamplers, GENSAMPLERS) X(glGenTextures, GENTEXTURES) X(glGenVertexArrays, GENVERTEXARRAYS) X(glGenerateMipmap, GENERATEMIPMAP) \
     X(glGetAttribLocation, GETATTRIBLOCATION) X(glGetError, GETERROR) X(glGetProgramiv, GETPROGRAMIV) \
     X(glGetShaderInfoLog, GETSHADERINFOLOG) X(glGetShaderiv, GETSHADERIV) X(glGetString, GETSTRING) \
     X(glGetUniformLocation, GETUNIFORMLOCATION) X(glIsEnabled, ISENABLED) X(glLinkProgram, LINKPROGRAM) \
     X(glPixelStorei, PIXELSTOREI) X(glReadPixels, READPIXELS) X(glRenderbufferStorage, RENDERBUFFERSTORAGE) \
-    X(glScissor, SCISSOR) X(glShaderSource, SHADERSOURCE) X(glStencilFunc, STENCILFUNC) \
+    X(glSamplerParameteri, SAMPLERPARAMETERI) X(glScissor, SCISSOR) X(glShaderSource, SHADERSOURCE) X(glStencilFunc, STENCILFUNC) \
     X(glStencilFuncSeparate, STENCILFUNCSEPARATE) X(glStencilOp, STENCILOP) X(glTexImage2D, TEXIMAGE2D) \
     X(glTexParameteri, TEXPARAMETERI) X(glTexStorage2D, TEXSTORAGE2D) X(glTexSubImage2D, TEXSUBIMAGE2D) \
     X(glUniform1f, UNIFORM1F) X(glUniform1i, UNIFORM1I) X(glUniform2f, UNIFORM2F) X(glUniform4f, UNIFORM4F) \
     X(glUniform4fv, UNIFORM4FV) X(glUniformMatrix4fv, UNIFORMMATRIX4FV) X(glUseProgram, USEPROGRAM) \
-    X(glVertexAttribDivisor, VERTEXATTRIBDIVISOR) X(glVertexAttribPointer, VERTEXATTRIBPOINTER) \
+    X(glVertexAttrib4f, VERTEXATTRIB4F) X(glVertexAttribDivisor, VERTEXATTRIBDIVISOR) X(glVertexAttribPointer, VERTEXATTRIBPOINTER) \
     X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC)
 #define DECLARE_EGL(name, NAME) static PFNEGL##NAME##PROC name;
 #define DECLARE_GL(name, NAME) static PFNGL##NAME##PROC name;
@@ -2374,6 +2375,167 @@ static void shared_texture(int finish) { // another context draws into the textu
     check(&t, "after sharing a texture");
 }
 
+// ------------------------------------------------------- draws that are alike
+
+// Draws in a row differ only in their uniforms, except that one other command
+// comes in between. The driver takes over from the draw before what it can.
+enum { X_NOTHING, X_BLEND, X_MASK, X_SCISSOR, X_VIEWPORT, X_DEPTH, X_CULL, X_STENCIL, X_TEXTURE, X_UNIT, X_TEXELS, X_FILTER, X_SAMPLER, X_PROGRAM, X_TARGET, X_ARRAY,
+       X_POINTER, X_VERTICES, X_CONSTANT, X_BRANCH, X_BLOCK, X_RANGE, X_BLOCKDATA, X_CLEARED, X_DELETED, CHANGES };
+static const char *const changes[] = {"nothing", "blend", "mask", "scissor", "viewport", "depth", "cull", "stencil", "texture", "unit",
+                                      "texels", "filter", "sampler", "program", "target", "array", "pointer", "vertices", "constant",
+                                      "branch", "block", "range", "blockdata", "cleared", "deleted"};
+static void alike(int arg) { // 1: with indices, 2: with a uniform block
+    static const char VS[] =
+        "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 tint;\nuniform vec4 rect;\n"
+        "out vec4 v;\nvoid main() { gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.5, 1.0); v = tint; }\n";
+    static const char HEAD[] = "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform vec4 color;\n"
+                               "uniform int mode;\nin vec4 v;\nout vec4 o;\n";
+    static const char *const more[2] = {"const vec4 more = vec4(1.0);\n", "layout(std140) uniform Block { vec4 more; };\n"};
+    static const color T[2][2] = {{{1, .2f, .6f, 1}, {1, .8f, .6f, 1}}, {{.4f, 1, .2f, 1}, {.6f, 1, .8f, 1}}};
+    static const color BACK = {.2f, .2f, .2f, 1}, WHITE = {1, 1, 1, 1}, TINT = {1, .5f, 1, 1}, MORE = {.5f, 1, 1, 1};
+    static const uint16_t order[] = {0, 1, 2, 2, 1, 3};
+    int form = arg % 4, change = arg / 4;
+    struct target t, other;
+    if (!make(&t, RGBA8, depth_buffer()) || !make(&other, RGBA8, 0)) return;
+    char fs[2][600];
+    GLuint p[2], tex[2], vao[2], b, e, blocks[2], sampler;
+    for (int i = 0; i < 2; i++) {
+        snprintf(fs[i], sizeof fs[i], "%s%svoid main() {\n    vec4 c = color * texture(t, vec2(0.6, 0.5)) * v * more;\n    if (mode == 1) c = c.%s;\n    o = c%s;\n}\n",
+                 HEAD, more[form >> 1], "bgra", i ? ".grba" : "");
+        p[i] = program(VS, fs[i]);
+    }
+    // Two rectangles with tints, the second one covers the lower half only.
+    static const float v[2][4][6] = {{{0, 0, 1, 1, 1, 1}, {1, 0, 1, 1, 1, 1}, {0, 1, 1, 1, 1, 1}, {1, 1, 1, 1, 1, 1}},
+                                     {{0, 0, 1, 1, 1, 1}, {1, 0, 1, 1, 1, 1}, {0, .5f, 1, 1, 1, 1}, {1, .5f, 1, 1, 1, 1}}};
+    glGenVertexArrays(2, vao);
+    glGenBuffers(1, &b);
+    glGenBuffers(1, &e);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, sizeof v, v, change == X_VERTICES ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+#define POINT(i) \
+    for (int j = 0; j < 2; j++) glVertexAttribPointer(j, j ? 4 : 2, GL_FLOAT, 0, sizeof v[0][0], (void *)(sizeof v[0] * (i) + 8 * j))
+    for (int i = 0; i < 2; i++) {
+        glBindVertexArray(vao[i]);
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, e);
+        POINT(i);
+        glEnableVertexAttribArray(0);
+        glEnableVertexAttribArray(1);
+    }
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof order, order, GL_STATIC_DRAW);
+    glGenTextures(2, tex);
+    for (int i = 0; i < 2; i++) {
+        unsigned char texel[2][4];
+        for (int j = 0; j < 8; j++) texel[j / 4][j % 4] = lroundf(T[i][j / 4][j % 4] * 255);
+        glActiveTexture(GL_TEXTURE0 + i);
+        glBindTexture(GL_TEXTURE_2D, tex[i]);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    }
+    glActiveTexture(GL_TEXTURE0);
+    glGenSamplers(1, &sampler);
+    glSamplerParameteri(sampler, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glSamplerParameteri(sampler, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glGenBuffers(2, blocks);
+    static float data[2][64];
+    memcpy(data[0], WHITE, sizeof WHITE);
+    memcpy(data[1], MORE, sizeof MORE);
+    for (int i = 0; i < 2; i++) {
+        glBindBuffer(GL_UNIFORM_BUFFER, blocks[i]);
+        glBufferData(GL_UNIFORM_BUFFER, sizeof data, data[i], GL_DYNAMIC_DRAW);
+        if (!i) glBufferSubData(GL_UNIFORM_BUFFER, 0, sizeof data, data);
+    }
+    glBindBufferBase(GL_UNIFORM_BUFFER, 0, blocks[0]);
+    no_error("creating the objects");
+    clear(&t, BACK, 1);
+    glVertexAttrib4f(1, TINT[0], TINT[1], TINT[2], TINT[3]);
+    glUseProgram(p[0]);
+    glBindVertexArray(vao[0]);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+
+    const float *texel = T[0][1], *tint = WHITE, *block = WHITE;
+    color mixed;
+    int top = H, hidden = 0, swapped = 0, blended = 0, masked = 0, current = 0;
+    for (int n = 0; n < 9; n++) {
+        if (n == 3 || n == 6) {
+            int on = n == 3;
+            switch (change) {
+            case X_BLEND: (on ? glEnable : glDisable)(GL_BLEND), glBlendFunc(GL_ONE, GL_ONE), blended = on; break;
+            case X_MASK: glColorMask(1, !on, 1, 1), masked = on; break;
+            case X_SCISSOR: (on ? glEnable : glDisable)(GL_SCISSOR_TEST), glScissor(0, 0, W, H / 2), top = on ? H / 2 : H; break;
+            case X_VIEWPORT: glViewport(0, 0, W, on ? H / 2 : H), top = on ? H / 2 : H; break;
+            case X_DEPTH: (on ? glEnable : glDisable)(GL_DEPTH_TEST), glDepthFunc(on ? GL_GREATER : GL_LEQUAL), hidden = on; break;
+            case X_CULL: (on ? glEnable : glDisable)(GL_CULL_FACE), glCullFace(GL_FRONT), hidden = on; break;
+            case X_STENCIL: (on ? glEnable : glDisable)(GL_STENCIL_TEST), glStencilFunc(GL_NEVER, 0, 255), hidden = on; break;
+            case X_TEXTURE: glBindTexture(GL_TEXTURE_2D, tex[on]), texel = T[on][1]; break;
+            case X_UNIT: glUniform1i(glGetUniformLocation(p[0], "t"), on), texel = T[on][1]; break;
+            case X_TEXELS: {
+                unsigned char one[4];
+                for (int j = 0; j < 4; j++) one[j] = lroundf(T[on][0][j] * 255);
+                glTexSubImage2D(GL_TEXTURE_2D, 0, 1, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, one);
+                texel = T[on][0];
+                break;
+            }
+            case X_FILTER:
+            case X_SAMPLER:
+                if (change == X_SAMPLER) glBindSampler(0, on ? sampler : 0);
+                else glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, on ? GL_LINEAR : GL_NEAREST),
+                     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, on ? GL_LINEAR : GL_NEAREST);
+                for (int j = 0; j < 4; j++) mixed[j] = .3f * T[0][0][j] + .7f * T[0][1][j];
+                texel = on ? mixed : T[0][1];
+                break;
+            case X_PROGRAM: glUseProgram(p[on]), current = on; break;
+            case X_TARGET: glBindFramebuffer(GL_FRAMEBUFFER, on ? other.fbo : t.fbo), hidden = on; break;
+            case X_ARRAY: glBindVertexArray(vao[on]), top = on ? H / 2 : H; break;
+            case X_POINTER: POINT(on); top = on ? H / 2 : H; break;
+            case X_VERTICES: glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v[0], v[on]), top = on ? H / 2 : H; break;
+            case X_CONSTANT: (on ? glDisableVertexAttribArray : glEnableVertexAttribArray)(1), tint = on ? TINT : WHITE; break;
+            case X_BRANCH: glUniform1i(glGetUniformLocation(p[0], "mode"), on), swapped = on; break;
+            case X_BLOCK: glBindBufferBase(GL_UNIFORM_BUFFER, 0, blocks[on]), block = on ? MORE : WHITE; break;
+            case X_RANGE: glBindBufferRange(GL_UNIFORM_BUFFER, 0, blocks[0], on * sizeof data[0], 16), block = on ? MORE : WHITE; break;
+            case X_BLOCKDATA:
+                glBindBuffer(GL_UNIFORM_BUFFER, blocks[0]);
+                glBufferSubData(GL_UNIFORM_BUFFER, 0, 16, on ? MORE : WHITE), block = on ? MORE : WHITE;
+                break;
+            case X_CLEARED:
+                glEnable(GL_SCISSOR_TEST);
+                glScissor(0, 0, 14, H / 2);
+                glClearColor(on ? 1 : 0, 1, 0, 1);
+                glClear(GL_COLOR_BUFFER_BIT);
+                glDisable(GL_SCISSOR_TEST);
+                put(&t, 0, 0, 14, H / 2, (color){on ? 1 : 0, 1, 0, 1});
+                break;
+            case X_DELETED:
+                if (on) glDeleteTextures(1, tex), texel = (const color){0, 0, 0, 1};
+                break;
+            }
+            no_error(changes[change]);
+        }
+        if (form < 2) block = WHITE;
+        color c, got;
+        for (int j = 0; j < 4; j++) c[j] = (j == 3 ? 1 : (n * 37 % 11 + j) % 11 / 10.f) * texel[j] * tint[j] * block[j];
+        if (swapped) memcpy(got, (color){c[2], c[1], c[0], c[3]}, sizeof c), memcpy(c, got, sizeof c);
+        if (current) memcpy(got, (color){c[1], c[0], c[2], c[3]}, sizeof c), memcpy(c, got, sizeof c);
+        for (int j = 0; j < 4; j++) {
+            if (blended) c[j] = fminf(c[j] + BACK[j], 1);
+            if (masked && j == 1) c[j] = BACK[j];
+        }
+        glUniform4f(glGetUniformLocation(p[current], "rect"), n * 14.f / W - 1, -1, (n + 1) * 14.f / W - 1, 1);
+        glUniform4f(glGetUniformLocation(p[current], "color"), (n * 37 % 11) / 10.f, (n * 37 % 11 + 1) % 11 / 10.f, (n * 37 % 11 + 2) % 11 / 10.f, 1);
+        if (form & 1) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+        else glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        if (!hidden) put(&t, 7 * n, 0, 7 * n + 7, top, c);
+    }
+#undef POINT
+    glDisable(GL_BLEND);
+    glDisable(GL_SCISSOR_TEST);
+    glDisable(GL_STENCIL_TEST);
+    glDisable(GL_CULL_FACE);
+    glBindSampler(0, 0);
+    no_error("drawing");
+    check_blended(&t, 1, "after draws that are alike");
+}
+
 // ---------------------------------------------------------------------- main
 
 static void start(void) {
@@ -2479,6 +2641,9 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
     for (int i = 0; i < 2 * WRITES; i++) add(stale, i, "stale-%s%s", writes[i % WRITES], i < WRITES ? "" : "-flush");
 
+    for (int i = 0; i < 4 * CHANGES; i++)
+        if (i % 4 > 1 || i / 4 < X_BLOCK || i / 4 > X_BLOCKDATA)
+            add(alike, i, "alike-%s%s%s", changes[i / 4], i & 1 ? "-elements" : "", i & 2 ? "-block" : "");
     for (int i = 4; i <= 32; i += i < 16 ? 4 : 8) add(many_waits, i, "waits-%d", i);
     add(no_descriptors, 0, "hard-descriptors");
     add(no_descriptors, 1, "hard-descriptors-finish");

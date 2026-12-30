@@ -24,7 +24,7 @@ const LOGIC: u32 = 0xbf2;
 mod indexed;
 pub(super) mod primitive;
 pub(super) use indexed::ColorUpdate;
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Color {
     blend: bool,
     advanced: Option<Advanced>,
@@ -60,7 +60,7 @@ impl Color {
         })
     }
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 pub(super) struct State {
     shape: primitive::Shape,
     pub samples: super::framebuffer::samples::Coverage,
@@ -95,6 +95,59 @@ pub(super) struct State {
     stencil_test: StencilTest,
     stencil_back: StencilTest,
     clear_stencil: u8,
+}
+/// The state of a draw. Several draws share it.
+pub(super) struct Captured {
+    state: State,
+    /// Only passes with several targets and expanded draws need all of them.
+    blends: std::sync::OnceLock<Box<[BlendMode; 8]>>,
+}
+impl Captured {
+    pub fn all_blends(&self) -> &[BlendMode; 8] {
+        self.blends.get_or_init(|| Box::new(self.state.blends()))
+    }
+}
+impl std::ops::Deref for Captured {
+    type Target = State;
+    #[inline]
+    fn deref(&self) -> &State {
+        &self.state
+    }
+}
+impl State {
+    /// Different for most states that a program switches between.
+    pub(super) fn hash(&self) -> usize {
+        let flags = [
+            self.cull,
+            self.scissor,
+            self.depth,
+            self.depth_test.write,
+            self.stencil,
+        ];
+        let flags = flags.iter().fold(0, |bits, &v| bits << 1 | usize::from(v));
+        let clip = self.clip.unwrap_or_default().map(|v| v as usize);
+        let viewport = self.viewport.unwrap_or_default().map(|v| v as usize);
+        let words = [
+            flags,
+            usize::from(self.blend_mask) << 4 | usize::from(self.color0.mask),
+            self.color0.rgb.src as usize,
+            self.color0.rgb.dst as usize,
+            self.depth_test.compare as usize,
+            clip[0] ^ clip[2] << 8,
+            clip[1] ^ clip[3] << 8,
+            viewport[2] ^ viewport[0] << 8,
+        ];
+        let mixed = words
+            .iter()
+            .fold(0usize, |h, &w| (h ^ w).wrapping_mul(0x9e37_79b1));
+        mixed ^ mixed >> 15
+    }
+    pub(super) fn captured(self) -> std::sync::Arc<Captured> {
+        std::sync::Arc::new(Captured {
+            state: self,
+            blends: Default::default(),
+        })
+    }
 }
 impl Default for State {
     fn default() -> Self {

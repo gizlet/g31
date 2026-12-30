@@ -136,15 +136,21 @@ impl DirectPass<'_> {
         // Where the job before has the address of the next one.
         let mut link: Option<usize> = None;
         let mut first = 0;
-        let mut window: Option<(Window, u64)> = None;
+        let mut window: Option<(&RasterState, Window, u64)> = None;
         let mut uniforms: Option<(*const f32, u64)> = None;
         for (item, &mesh) in self.items.iter().zip(meshes) {
-            let now = item.state.window(self.frame.size);
-            let viewport = match window {
-                Some((old, at)) if old.descriptor == now.descriptor => at,
-                _ => memory.words(&now.descriptor, 32),
+            let (now, viewport) = match window {
+                Some((state, now, at)) if std::ptr::eq(state, item.state) => (now, at),
+                _ => {
+                    let now = item.state.window(self.frame.size);
+                    let at = match window {
+                        Some((_, old, at)) if old.descriptor == now.descriptor => at,
+                        _ => memory.words(&now.descriptor, 32),
+                    };
+                    window = Some((item.state, now, at));
+                    (now, at)
+                }
             };
-            window = Some((now, viewport));
             let buffer = if item.program.uses_uniform_buffer() {
                 match uniforms {
                     Some((old, at)) if old == item.uniforms.as_ptr() => at,
@@ -326,7 +332,7 @@ impl DirectPass<'_> {
                 ..Default::default()
             },
         };
-        if self.shaders[usize::from(item.shaders)].indexed {
+        if item.indexed {
             let mut job = [0u8; INDEXED_JOB_BYTES];
             draw.indexed(&mut job, chain);
             let (at, gpu) = memory.take(job.len(), 64);

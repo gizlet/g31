@@ -635,27 +635,106 @@ impl Drop for SubmittedHookGuard {
     }
 }
 
-#[allow(clippy::large_enum_variant)]
-enum PreparedReads {
-    Empty,
-    One(Option<super::super::texture::Prepared>),
-    Many(Vec<Option<super::super::texture::Prepared>>),
-    Unique {
-        items: Vec<super::super::texture::Prepared>,
-        map: Vec<Option<usize>>,
-    },
+/// The images that the draws of a pass sample, each of them once.
+#[derive(Default)]
+struct PreparedReads {
+    items: Vec<super::super::texture::Prepared>,
+    /// The number of the images of each draw.
+    of: Vec<Option<usize>>,
 }
 
 impl PreparedReads {
+    fn new(
+        device: &Device,
+        pending: &[Packet],
+        owned_writes: &[g31_linux::ImageWrite],
+        skip_ids: &[u64],
+    ) -> io::Result<Self> {
+        let mut all = Self::default();
+        if all.of.try_reserve_exact(pending.len()).is_err() {
+            return Err(io::ErrorKind::OutOfMemory.into());
+        }
+        // Draws with a single image find earlier ones in here.
+        const RECENT: usize = 32;
+        let mut recent: [Option<(&super::super::texture::Sample, usize)>; RECENT] = [None; RECENT];
+        let mut last: Option<&Arc<Source>> = None;
+        for packet in pending {
+            let source = &packet.state.source;
+            if last.is_some_and(|last| Arc::ptr_eq(last, source)) {
+                all.of.push(all.of[all.of.len() - 1]);
+                continue;
+            }
+            last = Some(source);
+            let Some(first) = &source.texture else {
+                all.of.push(None);
+                continue;
+            };
+            let single = source.second_texture.is_none() && source.extra_textures.is_empty();
+            let slot = first.single_cache_slot() % RECENT;
+            if single
+                && let Some((sample, i)) = recent[slot]
+                && first.same_single_key(sample)
+            {
+                all.of.push(Some(i));
+                continue;
+            }
+            all.items.push(first.prepare_draw_all(
+                device,
+                source.second_texture.as_deref(),
+                &source.extra_textures,
+                owned_writes,
+                skip_ids,
+                Others::Join,
+            )?);
+            let i = all.items.len() - 1;
+            if single {
+                recent[slot] = Some((first, i));
+            }
+            all.of.push(Some(i));
+        }
+        Ok(all)
+    }
     #[inline]
     fn as_list(&self) -> stream::ImageList<'_> {
-        match self {
-            Self::Empty => stream::ImageList::Slice(&[]),
-            Self::One(item) => stream::ImageList::Slice(std::slice::from_ref(item)),
-            Self::Many(v) => stream::ImageList::Slice(v.as_slice()),
-            Self::Unique { items, map } => {
-                stream::ImageList::Unique(items.as_slice(), map.as_slice())
+        stream::ImageList::Unique(&self.items, &self.of)
+    }
+}
+
+/// Storage of all images that the draws of a pass sample.
+#[derive(Default)]
+struct Sampled {
+    ids: Vec<u64>,
+    /// Finds most of them if there are more than a few.
+    seen: Option<Box<[u64; 256]>>,
+}
+
+impl Sampled {
+    fn add(&mut self, source: &Source) {
+        let first = source.texture.iter();
+        let second = source.second_texture.as_deref();
+        for sample in first.chain(second).chain(&source.extra_textures) {
+            if let Some(id) = sample.gpu_reservation() {
+                self.add_id(id);
             }
+        }
+    }
+    fn add_id(&mut self, id: u64) {
+        let slot = |id: u64| (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize;
+        if let Some(seen) = &mut self.seen
+            && std::mem::replace(&mut seen[slot(id)], id) == id
+        {
+            return;
+        }
+        if self.ids.contains(&id) {
+            return;
+        }
+        self.ids.push(id);
+        if self.ids.len() == 8 {
+            let mut seen = Box::new([0; 256]);
+            for &id in &self.ids {
+                seen[slot(id)] = id;
+            }
+            self.seen = Some(seen);
         }
     }
 }
@@ -675,7 +754,7 @@ struct FboWork {
     clear_depth: f32,
     clear_stencil: u8,
     layout: stream::Layout,
-    rasters: Vec<g31_linux::RasterState>,
+    rasters: stream::Rasters,
     pending: Vec<Packet>,
     clears: Vec<stream::Clear>,
     write_slot: WriteSlot,
@@ -834,8 +913,7 @@ enum WorkerMsg {
 }
 
 static PENDING_POOL: std::sync::Mutex<Vec<Vec<Packet>>> = std::sync::Mutex::new(Vec::new());
-static RASTERS_POOL: std::sync::Mutex<Vec<Vec<g31_linux::RasterState>>> =
-    std::sync::Mutex::new(Vec::new());
+static RASTERS_POOL: std::sync::Mutex<Vec<stream::Rasters>> = std::sync::Mutex::new(Vec::new());
 #[allow(clippy::vec_box)]
 static FBOWORK_POOL: std::sync::Mutex<Vec<Box<Option<FboWork>>>> =
     std::sync::Mutex::new(Vec::new());
@@ -1172,11 +1250,11 @@ fn put_pending_buf(mut v: Vec<Packet>) {
 }
 
 std::thread_local! {
-    static TLS_RASTERS_POOL: std::cell::RefCell<Vec<Vec<g31_linux::RasterState>>> =
+    static TLS_RASTERS_POOL: std::cell::RefCell<Vec<stream::Rasters>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-fn take_rasters_buf(needed: usize) -> Option<Vec<g31_linux::RasterState>> {
+fn take_rasters_buf(needed: usize) -> Option<stream::Rasters> {
     let mut v = TLS_RASTERS_POOL
         .try_with(|cell| cell.borrow_mut().pop())
         .ok()
@@ -1189,13 +1267,10 @@ fn take_rasters_buf(needed: usize) -> Option<Vec<g31_linux::RasterState>> {
                 .unwrap_or_default()
         });
     v.clear();
-    if v.capacity() < needed && v.try_reserve_exact(needed).is_err() {
-        return None;
-    }
-    Some(v)
+    v.try_reserve(needed).then_some(v)
 }
 
-fn put_rasters_buf(mut v: Vec<g31_linux::RasterState>) {
+fn put_rasters_buf(mut v: stream::Rasters) {
     v.clear();
     if v.capacity() > 0 && v.capacity() <= 256 {
         let kept = TLS_RASTERS_POOL
@@ -1445,69 +1520,12 @@ fn prepare_fbo_work(
             .as_ref()
             .and_then(|g| g.leases.as_deref())
             .unwrap_or(&[]);
-        if work.pending.is_empty() {
-            PreparedReads::Empty
-        } else if work.pending.len() == 1 {
-            let packet = &work.pending[0];
-            let prep = packet
-                .state
-                .texture
-                .as_ref()
-                .map(|s| {
-                    s.prepare_draw_all(
-                        &work.device,
-                        packet.state.second_texture.as_deref(),
-                        &packet.state.extra_textures,
-                        owned_writes,
-                        &work.deferred_skip_ids,
-                        Others::Join,
-                    )
-                })
-                .transpose()?;
-            PreparedReads::One(prep)
-        } else {
-            let mut vec: Vec<Option<super::super::texture::Prepared>> = Vec::new();
-            if vec.try_reserve_exact(work.pending.len()).is_err() {
-                return Err(io::ErrorKind::OutOfMemory.into());
-            }
-            let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
-            for packet in &work.pending {
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                    && let Some((prev_s, prev_idx)) = last_single
-                    && s.same_single_key(prev_s)
-                    && let Some(prev_prep) = vec[prev_idx].as_ref()
-                {
-                    vec.push(Some(prev_prep.clone_in_pass()));
-                    continue;
-                }
-                let prep = packet
-                    .state
-                    .texture
-                    .as_ref()
-                    .map(|s| {
-                        s.prepare_draw_all(
-                            &work.device,
-                            packet.state.second_texture.as_deref(),
-                            &packet.state.extra_textures,
-                            owned_writes,
-                            &work.deferred_skip_ids,
-                            Others::Join,
-                        )
-                    })
-                    .transpose()?;
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                    && prep.is_some()
-                {
-                    last_single = Some((s, vec.len()));
-                }
-                vec.push(prep);
-            }
-            PreparedReads::Many(vec)
-        }
+        PreparedReads::new(
+            &work.device,
+            &work.pending,
+            owned_writes,
+            &work.deferred_skip_ids,
+        )?
     };
     let ds = if work.elide_zs {
         None
@@ -1538,12 +1556,7 @@ fn prepare_fbo_work(
         && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
         && work.clears.is_empty()
     {
-        stream::pass_tile_bounds(
-            work.dst.size,
-            &work.layout,
-            &work.pending,
-            Some(&work.rasters),
-        )
+        stream::pass_tile_bounds(work.dst.size, &work.pending, &work.rasters)
     } else {
         None
     };
@@ -1578,11 +1591,10 @@ fn prepare_fbo_work(
         .layout
         .list_draws(
             work.dst.size,
-            work.dst.samples,
             &work.pending,
             &prepared_clears,
             images.as_list(),
-            Some(&work.rasters),
+            &work.rasters,
             stream::Preload {
                 color_geometry: copy_geometry.as_ref(),
                 color: preload_color.as_ref(),
@@ -1733,7 +1745,7 @@ impl FboWork {
                 &self.deferred_read_owned,
                 || self.take_over(),
             )?;
-            Ok((fence, PreparedReads::Empty))
+            Ok((fence, PreparedReads::default()))
         })
     }
 
@@ -1763,12 +1775,7 @@ impl MrtWork {
     }
 
     #[allow(clippy::type_complexity)]
-    fn execute(
-        &self,
-    ) -> io::Result<(
-        g31_linux::Fence,
-        Vec<Option<super::super::texture::Prepared>>,
-    )> {
+    fn execute(&self) -> io::Result<(g31_linux::Fence, PreparedReads)> {
         attempt::persist(
             || !self.device.is_lost() && self.worker_slot.poll_submitted().is_none(),
             || self.pool.purge(),
@@ -1783,7 +1790,7 @@ impl MrtWork {
                 &self.deferred_read_owned,
                 || self.take_over(),
             )?;
-            Ok((fence, Vec::new()))
+            Ok((fence, PreparedReads::default()))
         })
     }
 }
@@ -2119,135 +2126,12 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         .as_ref()
         .and_then(|g| g.leases.as_deref())
         .unwrap_or(&[]);
-    let images = if work.pending.is_empty() {
-        PreparedReads::Empty
-    } else if work.pending.len() == 1 {
-        let packet = &work.pending[0];
-        let prep = packet
-            .state
-            .texture
-            .as_ref()
-            .map(|s| {
-                s.prepare_draw_all(
-                    &work.device,
-                    packet.state.second_texture.as_deref(),
-                    &packet.state.extra_textures,
-                    owned_writes,
-                    &work.deferred_skip_ids,
-                    Others::Join,
-                )
-            })
-            .transpose()?;
-        PreparedReads::One(prep)
-    } else if work.pending.len() > 128 {
-        #[inline(never)]
-        fn prepare_many_reads(
-            work: &FboWork,
-            owned_writes: &[g31_linux::ImageWrite],
-        ) -> io::Result<PreparedReads> {
-            let mut items: Vec<super::super::texture::Prepared> = Vec::new();
-            let mut map: Vec<Option<usize>> = Vec::new();
-            if map.try_reserve_exact(work.pending.len()).is_err() {
-                return Err(io::ErrorKind::OutOfMemory.into());
-            }
-            let mut recent: [Option<(&super::super::texture::Sample, usize)>; 512] = [None; 512];
-            for packet in &work.pending {
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                {
-                    let slot = s.single_cache_slot();
-                    if let Some((prev_s, idx)) = recent[slot]
-                        && s.same_single_key(prev_s)
-                    {
-                        map.push(Some(idx));
-                        continue;
-                    }
-                }
-                let prep = packet
-                    .state
-                    .texture
-                    .as_ref()
-                    .map(|s| {
-                        s.prepare_draw_all(
-                            &work.device,
-                            packet.state.second_texture.as_deref(),
-                            &packet.state.extra_textures,
-                            owned_writes,
-                            &work.deferred_skip_ids,
-                            Others::Join,
-                        )
-                    })
-                    .transpose()?;
-                if let Some(p) = prep {
-                    let idx = items.len();
-                    items.push(p);
-                    if packet.state.second_texture.is_none()
-                        && packet.state.extra_textures.is_empty()
-                        && let Some(s) = packet.state.texture.as_ref()
-                    {
-                        recent[s.single_cache_slot()] = Some((s, idx));
-                    }
-                    map.push(Some(idx));
-                } else {
-                    map.push(None);
-                }
-            }
-            Ok(PreparedReads::Unique { items, map })
-        }
-        prepare_many_reads(work, owned_writes)?
-    } else {
-        let mut items: Vec<super::super::texture::Prepared> = Vec::new();
-        let mut map: Vec<Option<usize>> = Vec::new();
-        if map.try_reserve_exact(work.pending.len()).is_err() {
-            return Err(io::ErrorKind::OutOfMemory.into());
-        }
-        let mut recent: [Option<(&super::super::texture::Sample, usize)>; 16] = [None; 16];
-        let mut recent_next = 0usize;
-        for packet in &work.pending {
-            if packet.state.second_texture.is_none()
-                && packet.state.extra_textures.is_empty()
-                && let Some(s) = packet.state.texture.as_ref()
-                && let Some(idx) = recent
-                    .iter()
-                    .flatten()
-                    .find_map(|&(prev_s, idx)| s.same_single_key(prev_s).then_some(idx))
-            {
-                map.push(Some(idx));
-                continue;
-            }
-            let prep = packet
-                .state
-                .texture
-                .as_ref()
-                .map(|s| {
-                    s.prepare_draw_all(
-                        &work.device,
-                        packet.state.second_texture.as_deref(),
-                        &packet.state.extra_textures,
-                        owned_writes,
-                        &work.deferred_skip_ids,
-                        Others::Join,
-                    )
-                })
-                .transpose()?;
-            if let Some(p) = prep {
-                let idx = items.len();
-                items.push(p);
-                if packet.state.second_texture.is_none()
-                    && packet.state.extra_textures.is_empty()
-                    && let Some(s) = packet.state.texture.as_ref()
-                {
-                    recent[recent_next] = Some((s, idx));
-                    recent_next = (recent_next + 1) & 15;
-                }
-                map.push(Some(idx));
-            } else {
-                map.push(None);
-            }
-        }
-        PreparedReads::Unique { items, map }
-    };
+    let images = PreparedReads::new(
+        &work.device,
+        &work.pending,
+        owned_writes,
+        &work.deferred_skip_ids,
+    )?;
     let ds = if work.elide_zs {
         None
     } else {
@@ -2277,12 +2161,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         && (ds.is_none() || work.depth_only_restore || work.full_zs_restore)
         && work.clears.is_empty()
     {
-        stream::pass_tile_bounds(
-            work.dst.size,
-            &work.layout,
-            &work.pending,
-            Some(&work.rasters),
-        )
+        stream::pass_tile_bounds(work.dst.size, &work.pending, &work.rasters)
     } else {
         None
     };
@@ -2376,11 +2255,10 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
         .layout
         .list_draws(
             work.dst.size,
-            work.dst.samples,
             &work.pending,
             &prepared_clears,
             images.as_list(),
-            Some(&work.rasters),
+            &work.rasters,
             stream::Preload {
                 color_geometry: copy_geometry.as_ref(),
                 color: preload_color.as_ref(),
@@ -2431,12 +2309,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
     Ok((fence, images))
 }
 
-fn execute_mrt_work(
-    work: &MrtWork,
-) -> io::Result<(
-    g31_linux::Fence,
-    Vec<Option<super::super::texture::Prepared>>,
-)> {
+fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedReads)> {
     let mut held_guard = work
         .held_slot
         .as_ref()
@@ -2445,46 +2318,12 @@ fn execute_mrt_work(
         .as_ref()
         .and_then(|g| g.leases.as_deref())
         .unwrap_or(&[]);
-    let mut images: Vec<Option<super::super::texture::Prepared>> = Vec::new();
-    if images.try_reserve_exact(work.pending.len()).is_err() {
-        return Err(io::ErrorKind::OutOfMemory.into());
-    }
-    let mut last_single: Option<(&super::super::texture::Sample, usize)> = None;
-    for packet in &work.pending {
-        if packet.state.second_texture.is_none()
-            && packet.state.extra_textures.is_empty()
-            && let Some(s) = packet.state.texture.as_ref()
-            && let Some((prev_s, prev_idx)) = last_single
-            && s.same_single_key(prev_s)
-            && let Some(prev_prep) = images[prev_idx].as_ref()
-        {
-            images.push(Some(prev_prep.clone_in_pass()));
-            continue;
-        }
-        let prep = packet
-            .state
-            .texture
-            .as_ref()
-            .map(|s| {
-                s.prepare_draw_all(
-                    &work.device,
-                    packet.state.second_texture.as_deref(),
-                    &packet.state.extra_textures,
-                    owned_writes,
-                    &work.deferred_skip_ids,
-                    Others::Join,
-                )
-            })
-            .transpose()?;
-        if packet.state.second_texture.is_none()
-            && packet.state.extra_textures.is_empty()
-            && let Some(s) = packet.state.texture.as_ref()
-            && prep.is_some()
-        {
-            last_single = Some((s, images.len()));
-        }
-        images.push(prep);
-    }
+    let images = PreparedReads::new(
+        &work.device,
+        &work.pending,
+        owned_writes,
+        &work.deferred_skip_ids,
+    )?;
     let dst = work
         .colors
         .iter()
@@ -2559,10 +2398,12 @@ fn execute_mrt_work(
     let server_refs: Vec<&g31_linux::Fence> = work.server_waits.iter().collect();
     let deferred_owned = has_deferred_reads.then_some(&work.deferred_read_owned);
     let targets = &targets[..work.count];
-    let list = stream::ImageList::Slice(&images);
+    let list = images.as_list();
+    let rasters = stream::Rasters::new(&work.layout, &work.pending, dst.size[1], dst.samples)
+        .map_err(|e| attempt::refused(e))?;
     let ops = work
         .layout
-        .ops(dst, &work.pending, &work.clears, list)
+        .ops(dst, &work.pending, &work.clears, list, &rasters)
         .map_err(|e| attempt::refused(e))?;
     let all = g31_linux::DrawTargets {
         colors: targets,
@@ -2584,7 +2425,7 @@ fn execute_mrt_work(
         let expanded = polygon::Prepared::default();
         let stream::Commands { mrt, .. } = work
             .layout
-            .commands(dst, &work.pending, &work.clears, &images, &expanded)
+            .commands(dst, &work.pending, &work.clears, list, &expanded)
             .map_err(|e| attempt::refused(e))?;
         let _hook = (!work.restore && work.clears.is_empty())
             .then(|| SubmittedHookGuard::arm(&work.worker_slot));
@@ -4599,22 +4440,33 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && (release || !i.pending.is_empty() && i.clears.is_empty())
         && i.barriers.is_empty()
         && (slots == 1 || (release && slots != 0) || shadow)
-        && i.pending.iter().all(|p| {
-            // A renderbuffer can be rebound for a new MSAA draw without a
-            // texture dependency. Outside the paired queue, finish its
-            // layered read before that bind. In the paired queue a detached
-            // reader keeps the 4x planes leased, and the next four-sample
-            // writer either takes those leases with this pass's fence as its
-            // kernel input (`msaa_detachable`) or drains the queue first.
-            (p.copy_rect.is_none()
-                || p.state.extra_textures.is_empty()
-                || (release && c.fbo_handoff == Mode::Pair))
-                && p.occlusion.is_none()
-                && p.generated.is_none()
-                && !p.raster.expands()
-                && (p.state.program.output_mask() == 1
-                    || (release && p.state.program.output_mask() != 0))
-        })
+        && {
+            let mut last: Option<&Packet> = None;
+            i.pending.iter().all(|p| {
+                let same = last.replace(p).is_some_and(|last| {
+                    p.rare.is_none()
+                        && Arc::ptr_eq(&last.raster, &p.raster)
+                        && Arc::ptr_eq(&last.state.source, &p.state.source)
+                });
+                same || packet_eligible(c, p, release)
+            })
+        }
+}
+
+fn packet_eligible(c: &Binding, p: &Packet, release: bool) -> bool {
+    // A renderbuffer can be rebound for a new MSAA draw without a texture
+    // dependency. Outside the paired queue, finish its layered read before
+    // that bind. In the paired queue a detached reader keeps the 4x planes
+    // leased, and the next four-sample writer either takes those leases with
+    // this pass's fence as its kernel input (`msaa_detachable`) or drains the
+    // queue first.
+    (p.copy_rect.is_none()
+        || p.state.extra_textures.is_empty()
+        || (release && c.fbo_handoff == Mode::Pair))
+        && p.occlusion.is_none()
+        && p.generated.is_none()
+        && !p.raster.expands()
+        && (p.state.program.output_mask() == 1 || (release && p.state.program.output_mask() != 0))
 }
 
 /// A fully cleared four-sample pass with a reset or absent depth plane uses
@@ -5137,94 +4989,11 @@ fn try_submit_offload(
     let mut ops = 0usize;
     let mut total_jobs = 0usize;
     let mut arrays_ok = c.inputs.gpu_draw.is_none() && c.inputs.clears.is_empty();
-    let mut sampled_inline = [0u64; 8];
-    let mut sampled_inline_len = 0usize;
-    let mut sampled_spill: Option<Vec<u64>> = None;
-    let mut sampled_hash: Option<Box<[u64; 256]>> = None;
-    let mut sampled_hash_overflow = false;
-    let mut last_prog_ptr = 0usize;
-    let mut last_prog_needs_tex = false;
-    let mut last_packable_key: Option<(
-        g31_linux::BlendMode,
-        u8,
-        g31_linux::Primitive,
-        bool,
-        bool,
-        bool,
-        bool,
-    )> = None;
+    let mut sampled = Sampled::default();
+    // Draws with the same addresses differ in nothing that matters here.
+    let mut seen: [Option<([usize; 2], u16)>; 32] = [None; 32];
     let mut scan_ok = true;
     for p in &c.inputs.pending {
-        // Layered resolves, four-sample targets, queries, and expanded/multi-pass
-        // draws are built on this thread.
-        if (p.copy_rect.is_some() && !p.state.extra_textures.is_empty())
-            || p.occlusion.is_some()
-            || p.generated.is_some()
-            || p.raster.expands()
-            || p.raster.passes() != 1
-        {
-            scan_ok = false;
-            break;
-        }
-        let prog_ptr = Arc::as_ptr(&p.state.program) as usize;
-        let same_prog = prog_ptr == last_prog_ptr;
-        let needs_tex = if same_prog {
-            last_prog_needs_tex
-        } else {
-            if !g31_linux::is_packable_program(&p.state.program) {
-                scan_ok = false;
-                break;
-            }
-            let nt = p.state.program.needs_sampled_image();
-            if !any_large_shader {
-                let prog = &p.state.program;
-                if prog.fragment_end().saturating_sub(prog.fragment_entry()) >= 4096
-                    || prog.fragment_tuples() >= 1024
-                    || prog.reused_literals() + prog.saved_sample_words() >= 512
-                    || prog.fragment_schedule().saved_words() >= 512
-                {
-                    any_large_shader = true;
-                }
-            }
-            last_prog_ptr = prog_ptr;
-            last_prog_needs_tex = nt;
-            last_packable_key = None;
-            nt
-        };
-        if p.state.texture.is_some() != needs_tex
-            || p.state
-                .texture
-                .as_ref()
-                .is_some_and(|s| s.is_texel_buffer())
-            || (p.indexed.is_some() && p.state.texture.is_some())
-        {
-            scan_ok = false;
-            break;
-        }
-        let Ok(st) = pre_layout.raster(p, dst.size[1], 0) else {
-            scan_ok = false;
-            break;
-        };
-        let packable_key = (
-            st.blend,
-            st.color_mask,
-            st.primitive,
-            st.position_w.is_some(),
-            st.flat_integer.is_some(),
-            st.texel_extent.is_some(),
-            st.programmable_point_size,
-        );
-        if !(same_prog && last_packable_key == Some(packable_key)) {
-            if !g31_linux::is_packable_draw_state(&p.state.program, &st) {
-                scan_ok = false;
-                break;
-            }
-            last_packable_key = Some(packable_key);
-        }
-        any_depth_bias |= st.depth_bias.is_some();
-        rasters.push(st);
-        any_uses_zs |= p.raster.uses_zs();
-        any_writes_zs_or_stencil |= p.raster.writes_zs() || p.raster.uses_stencil();
         let prims = p.primitives();
         ops = ops.saturating_add(prims);
         total_jobs += if p.mesh() { 1 } else { prims.div_ceil(1024) };
@@ -5240,95 +5009,63 @@ fn try_submit_offload(
         }
         if may_cont {
             shader_bytes = shader_bytes.saturating_add(p.state.program.code().len());
-            if all_frozen && !continuation::packet_frozen(p, device_id) {
-                all_frozen = false;
-            }
         }
-        let mut push_sampled = |s: &super::super::texture::Sample| {
-            if let Some(id) = s.gpu_reservation() {
-                if let Some(vec) = sampled_spill.as_mut() {
-                    if id != 0 && !sampled_hash_overflow {
-                        let table = sampled_hash.get_or_insert_with(|| Box::new([0u64; 256]));
-                        let mut idx = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
-                        let mut inserted = false;
-                        for _ in 0..8 {
-                            let cur = table[idx];
-                            if cur == id {
-                                return;
-                            }
-                            if cur == 0 {
-                                table[idx] = id;
-                                inserted = true;
-                                break;
-                            }
-                            idx = (idx + 1) & 255;
-                        }
-                        if inserted {
-                            vec.push(id);
-                            return;
-                        }
-                        sampled_hash_overflow = true;
-                    }
-                    if !vec.contains(&id) {
-                        vec.push(id);
-                    }
-                    return;
-                }
-                if !sampled_inline[..sampled_inline_len].contains(&id) {
-                    if sampled_inline_len < sampled_inline.len() {
-                        sampled_inline[sampled_inline_len] = id;
-                        sampled_inline_len += 1;
-                    } else {
-                        let mut v = Vec::with_capacity(32);
-                        v.extend_from_slice(&sampled_inline);
-                        v.push(id);
-                        let mut table = Box::new([0u64; 256]);
-                        for &existing in &v {
-                            if existing == 0 {
-                                continue;
-                            }
-                            let mut idx =
-                                (existing.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
-                            let mut placed = false;
-                            for _ in 0..8 {
-                                if table[idx] == 0 {
-                                    table[idx] = existing;
-                                    placed = true;
-                                    break;
-                                }
-                                idx = (idx + 1) & 255;
-                            }
-                            if !placed {
-                                sampled_hash_overflow = true;
-                                break;
-                            }
-                        }
-                        sampled_hash = Some(table);
-                        sampled_spill = Some(v);
-                    }
-                }
-            }
+        let key = [
+            Arc::as_ptr(&p.state.source) as usize,
+            Arc::as_ptr(&p.raster) as usize,
+        ];
+        let slot = &mut seen[(key[0] >> 4 ^ key[1] >> 7) % 32];
+        if let Some((_, number)) = slot.filter(|s| s.0 == key && p.rare.is_none()) {
+            rasters.again(number);
+            continue;
+        }
+        let program = &p.state.program;
+        // Layered resolves, four-sample targets, queries, and expanded/multi-pass
+        // draws are built on this thread.
+        if (p.copy_rect.is_some() && !p.state.extra_textures.is_empty())
+            || p.occlusion.is_some()
+            || p.generated.is_some()
+            || p.raster.expands()
+            || p.raster.passes() != 1
+            || !g31_linux::is_packable_program(program)
+            || p.state.texture.is_some() != program.needs_sampled_image()
+            || p.state
+                .texture
+                .as_ref()
+                .is_some_and(|s| s.is_texel_buffer())
+            || (p.indexed.is_some() && p.state.texture.is_some())
+        {
+            scan_ok = false;
+            break;
+        }
+        let Ok(st) = pre_layout.raster(p, dst.size[1], 0) else {
+            scan_ok = false;
+            break;
         };
-        if let Some(s) = p.state.texture.as_ref() {
-            push_sampled(s);
+        if !g31_linux::is_packable_draw_state(program, &st) {
+            scan_ok = false;
+            break;
         }
-        if let Some(s) = p.state.second_texture.as_deref() {
-            push_sampled(s);
-        }
-        if !p.state.extra_textures.is_empty() {
-            for s in &p.state.extra_textures {
-                push_sampled(s);
-            }
-        }
+        any_large_shader |= program
+            .fragment_end()
+            .saturating_sub(program.fragment_entry())
+            >= 4096
+            || program.fragment_tuples() >= 1024
+            || program.reused_literals() + program.saved_sample_words() >= 512
+            || program.fragment_schedule().saved_words() >= 512;
+        any_depth_bias |= st.depth_bias.is_some();
+        rasters.push(st);
+        *slot = Some((key, rasters.number()));
+        any_uses_zs |= p.raster.uses_zs();
+        any_writes_zs_or_stencil |= p.raster.writes_zs() || p.raster.uses_stencil();
+        sampled.add(&p.state.source);
+        all_frozen = all_frozen && continuation::packet_frozen(p, device_id);
     }
     if !scan_ok {
         put_rasters_buf(rasters);
         return None;
     }
-    let sampled_ids: &[u64] = match sampled_spill.as_deref() {
-        Some(v) => v,
-        None => &sampled_inline[..sampled_inline_len],
-    };
+    let sampled_ids = &sampled.ids[..];
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
     let no_zs_use = !clears_touch_zs
@@ -5385,7 +5122,7 @@ fn try_submit_offload(
         return None;
     }
     if elide_zs && any_depth_bias {
-        for st in &mut rasters {
+        for st in rasters.states_mut() {
             st.depth_bias = None;
         }
     }
@@ -5871,96 +5608,19 @@ fn try_submit_mrt_offload(
     let clears_touch_zs = c.inputs.clears.iter().any(|cl| cl.2 & 0x500 != 0);
     let mut any_uses_zs = false;
     let mut ops = 0usize;
-    let mut sampled_inline = [0u64; 8];
-    let mut sampled_inline_len = 0usize;
-    let mut sampled_spill: Option<Vec<u64>> = None;
-    let mut sampled_hash: Option<Box<[u64; 256]>> = None;
-    let mut sampled_hash_overflow = false;
+    let mut sampled = Sampled::default();
+    let mut last: Option<&Arc<Source>> = None;
     for p in &c.inputs.pending {
         any_uses_zs |= p.raster.uses_zs();
         let prims = p.primitives();
         ops = ops.saturating_add(prims.saturating_mul(p.raster.passes()));
-        let mut push_sampled = |s: &super::super::texture::Sample| {
-            if let Some(id) = s.gpu_reservation() {
-                if let Some(vec) = sampled_spill.as_mut() {
-                    if id != 0 && !sampled_hash_overflow {
-                        let table = sampled_hash.get_or_insert_with(|| Box::new([0u64; 256]));
-                        let mut idx = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
-                        let mut inserted = false;
-                        for _ in 0..8 {
-                            let cur = table[idx];
-                            if cur == id {
-                                return;
-                            }
-                            if cur == 0 {
-                                table[idx] = id;
-                                inserted = true;
-                                break;
-                            }
-                            idx = (idx + 1) & 255;
-                        }
-                        if inserted {
-                            vec.push(id);
-                            return;
-                        }
-                        sampled_hash_overflow = true;
-                    }
-                    if !vec.contains(&id) {
-                        vec.push(id);
-                    }
-                    return;
-                }
-                if !sampled_inline[..sampled_inline_len].contains(&id) {
-                    if sampled_inline_len < sampled_inline.len() {
-                        sampled_inline[sampled_inline_len] = id;
-                        sampled_inline_len += 1;
-                    } else {
-                        let mut v = Vec::with_capacity(32);
-                        v.extend_from_slice(&sampled_inline);
-                        v.push(id);
-                        let mut table = Box::new([0u64; 256]);
-                        for &existing in &v {
-                            if existing == 0 {
-                                continue;
-                            }
-                            let mut idx =
-                                (existing.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 56) as usize & 255;
-                            let mut placed = false;
-                            for _ in 0..8 {
-                                if table[idx] == 0 {
-                                    table[idx] = existing;
-                                    placed = true;
-                                    break;
-                                }
-                                idx = (idx + 1) & 255;
-                            }
-                            if !placed {
-                                sampled_hash_overflow = true;
-                                break;
-                            }
-                        }
-                        sampled_hash = Some(table);
-                        sampled_spill = Some(v);
-                    }
-                }
-            }
-        };
-        if let Some(s) = p.state.texture.as_ref() {
-            push_sampled(s);
+        let source = &p.state.source;
+        if !last.is_some_and(|last| Arc::ptr_eq(last, source)) {
+            sampled.add(source);
         }
-        if let Some(s) = p.state.second_texture.as_deref() {
-            push_sampled(s);
-        }
-        if !p.state.extra_textures.is_empty() {
-            for s in &p.state.extra_textures {
-                push_sampled(s);
-            }
-        }
+        last = Some(source);
     }
-    let sampled_ids: &[u64] = match sampled_spill.as_deref() {
-        Some(v) => v,
-        None => &sampled_inline[..sampled_inline_len],
-    };
+    let sampled_ids = &sampled.ids[..];
     let effective_reset_zs =
         c.inputs.reset_zs || depth.is_some_and(|p| p.initialized.uniform_clear().is_some());
     let elide_zs = !clears_touch_zs

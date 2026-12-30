@@ -25,12 +25,7 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// in `packets` reads depth or stencil. Safe only when `store_zs == false`.
 /// Returns `None` for the full target, or `Some([0, 0, 0, 0])` when nothing
 /// reads depth/stencil.
-fn depth_read_bbox(
-    size: [u32; 2],
-    layout: &Layout,
-    packets: &[Packet],
-    precomputed: Option<&[g31_linux::RasterState]>,
-) -> Option<[i32; 4]> {
+fn depth_read_bbox(size: [u32; 2], packets: &[Packet], rasters: &Rasters) -> Option<[i32; 4]> {
     let w = size[0] as i32;
     let h = size[1] as i32;
     let full = [0, 0, w, h];
@@ -39,11 +34,7 @@ fn depth_read_bbox(
     let mut ux1 = i32::MIN;
     let mut uy1 = i32::MIN;
     for (idx, packet) in packets.iter().enumerate() {
-        let state = if let Some(rs) = precomputed {
-            rs[idx]
-        } else {
-            layout.raster(packet, size[1], 0).ok()?
-        };
+        let state = rasters.get(idx);
         if state.stencil.is_none()
             && state.depth.is_none_or(|d| {
                 matches!(
@@ -168,16 +159,17 @@ fn depth_read_bbox(
     }
 }
 
+mod rasters;
 mod tiles;
+pub(super) use rasters::Rasters;
 
 /// Conservative 16×16 tile execution range for a `ColorLoad::Keep` pass with no
 /// FBD color/depth clear and no mid-pass clears. Returns `(aligned_scissor,
 /// [min_tx, min_ty, max_tx, max_ty])` when strictly smaller than the full FBO.
 pub(super) fn pass_tile_bounds(
     size: [u32; 2],
-    layout: &Layout,
     packets: &[Packet],
-    precomputed: Option<&[g31_linux::RasterState]>,
+    rasters: &Rasters,
 ) -> Option<([i32; 4], [u32; 4])> {
     if packets.is_empty() || size[0] == 0 || size[1] == 0 {
         return None;
@@ -185,11 +177,9 @@ pub(super) fn pass_tile_bounds(
     let w = size[0] as i32;
     let h = size[1] as i32;
     let full = [0, 0, w, h];
-    if packets.len() >= 2
-        && let Some(rs) = precomputed
-    {
+    if packets.len() >= 2 {
         for (idx, packet) in packets.iter().enumerate() {
-            let state = &rs[idx];
+            let state = rasters.get(idx);
             let sc = state.scissor.unwrap_or(full);
             let (cx0, cy0, cx1, cy1) = if state.primitive == g31_linux::Primitive::Triangles {
                 let vp = state.viewport.unwrap_or(full);
@@ -242,11 +232,7 @@ pub(super) fn pass_tile_bounds(
     let mut ux1 = i32::MIN;
     let mut uy1 = i32::MIN;
     for (idx, packet) in packets.iter().enumerate() {
-        let state = if let Some(rs) = precomputed {
-            rs[idx]
-        } else {
-            layout.raster(packet, size[1], 0).ok()?
-        };
+        let state = rasters.get(idx);
         let sc = state.scissor.unwrap_or(full);
         let (cx0, cy0, cx1, cy1) = if state.primitive == g31_linux::Primitive::Triangles {
             let vp = state.viewport.unwrap_or(full);
@@ -584,21 +570,6 @@ impl Layout {
         Ok(state)
     }
 
-    fn list_raster(
-        &self,
-        packet: &Packet,
-        height: u32,
-        samples: u32,
-        precomputed: Option<&g31_linux::RasterState>,
-    ) -> Result<g31_linux::RasterState> {
-        // Captured coverage applies only to user draws. Internal clears and
-        // preloads have their own state. Worker rasters are already resolved.
-        match precomputed {
-            Some(state) => Ok(*state),
-            None => self.raster(packet, height, samples),
-        }
-    }
-
     // Bind each captured program, uniform bank, texture and raster state
     // once. The Linux list writer consumes the already assembled slices
     // directly and validates all columns, including the last instance.
@@ -610,9 +581,10 @@ impl Layout {
         clear: [u8; 4],
         packets: &'a [Packet],
         images: &'a [Option<Prepared>],
+        rasters: &'a Rasters,
     ) -> Result<Option<g31_linux::PreparedLists<'a>>> {
         let images = ImageList::Slice(images);
-        let draws = self.list_draws(size, 0, packets, &[], images, None, Preload::default())?;
+        let draws = self.list_draws(size, packets, &[], images, rasters, Preload::default())?;
         let Some(draws) = draws else {
             return Ok(None);
         };
@@ -679,20 +651,10 @@ impl Layout {
     fn list_draw<'a>(
         &self,
         packet: &'a Packet,
-        mut state: g31_linux::RasterState,
+        state: &'a g31_linux::RasterState,
         image: Option<&'a g31_linux::SampledImage>,
         size: [u32; 2],
     ) -> Result<Option<g31_linux::ListDraw<'a>>> {
-        if packet.general_mesh.is_none() {
-            let external;
-            (state, external) = polygon::state_for(packet, state, 0, 0, size, self.has_depth)?;
-            if external {
-                return Ok(None);
-            }
-        }
-        state.uv = None;
-        state.colors = None;
-        state.position_z = None;
         let program = &packet.state.program;
         let uniforms = &packet.state.values;
         if let Some(gm) = &packet.general_mesh {
@@ -701,9 +663,16 @@ impl Layout {
                 program,
                 uniforms,
                 texture: image,
-                state,
+                state: state.into(),
             }));
         }
+        let (mut state, external) = polygon::state_for(packet, *state, 0, 0, size, self.has_depth)?;
+        if external {
+            return Ok(None);
+        }
+        state.uv = None;
+        state.colors = None;
+        state.position_z = None;
         if let Some(indexed) = &packet.indexed {
             if image.is_some() {
                 return Err(INVALID_OPERATION);
@@ -712,7 +681,7 @@ impl Layout {
                 mesh: &indexed.mesh,
                 program,
                 uniforms,
-                state,
+                state: state.into(),
             }));
         }
         Ok(Some(g31_linux::ListDraw::Arrays(
@@ -720,7 +689,7 @@ impl Layout {
                 program,
                 uniforms,
                 texture: image,
-                state,
+                state: state.into(),
                 per_instance: packet.per_instance,
                 points: &packet.vertices,
                 z: packet.position_z.as_deref(),
@@ -739,11 +708,10 @@ impl Layout {
     pub(super) fn list_draws<'a>(
         &self,
         size: [u32; 2],
-        samples: u32,
         packets: &'a [Packet],
         clear_ops: &'a [PreparedClear],
         images: ImageList<'a>,
-        precomputed: Option<&[g31_linux::RasterState]>,
+        rasters: &'a Rasters,
         preload: Preload<'a>,
     ) -> Result<Option<Vec<g31_linux::ListDraw<'a>>>> {
         let extra = usize::from(preload.color.is_some())
@@ -776,7 +744,7 @@ impl Layout {
                 program,
                 uniforms,
                 texture,
-                state,
+                state: state.into(),
                 per_instance: full_pts.len(),
                 points: full_pts,
                 z: None,
@@ -809,7 +777,7 @@ impl Layout {
             } else if cfg!(any(test, debug_assertions)) {
                 None
             } else {
-                depth_read_bbox(size, self, packets, precomputed)
+                depth_read_bbox(size, packets, rasters)
             };
             if depth_scissor != Some([0, 0, 0, 0]) {
                 let (program, state) = if preload.depth_full {
@@ -842,8 +810,7 @@ impl Layout {
             let Some(packet) = packets.get(idx) else {
                 break;
             };
-            let known = precomputed.map(|states| &states[idx]);
-            let state = self.list_raster(packet, size[1], samples, known)?;
+            let state = rasters.get(idx);
             let Some(draw) = self.list_draw(packet, state, images.get(idx), size)? else {
                 return Ok(None);
             };
@@ -860,6 +827,7 @@ impl Layout {
         packets: &'a [Packet],
         clears: &[Clear],
         images: ImageList<'a>,
+        rasters: &'a Rasters,
     ) -> Result<Option<Vec<g31_linux::PassOp<'a>>>> {
         let height = dst.size[1];
         let mut ops = Vec::new();
@@ -879,7 +847,7 @@ impl Layout {
             if packet.occlusion.is_some() || packet.raster.passes() != 1 {
                 return Ok(None);
             }
-            let state = self.raster(packet, height, dst.samples)?;
+            let state = rasters.get(idx);
             let Some(draw) = self.list_draw(packet, state, images.get(idx), dst.size)? else {
                 return Ok(None);
             };
@@ -916,7 +884,7 @@ impl Layout {
         dst: &Plane,
         packets: &'a [Packet],
         clears: &[Clear],
-        images: &'a [Option<Prepared>],
+        images: ImageList<'a>,
         expanded: &'a polygon::Prepared,
     ) -> Result<Commands<'a>> {
         let Self {
@@ -941,12 +909,7 @@ impl Layout {
         }
         .map_err(|_| OUT_OF_MEMORY)?;
         let mut clears = clears.iter().peekable();
-        for (index, image) in images
-            .iter()
-            .map(|prepared| prepared.as_ref().map(|p| &p.image))
-            .chain(std::iter::once(None))
-            .enumerate()
-        {
+        for index in 0..=images.len() {
             while clears.peek().is_some_and(|v| v.0 == index) {
                 let Some((_, state, mask, color)) = clears.next() else {
                     break;
@@ -964,6 +927,7 @@ impl Layout {
             let Some(packet) = packets.get(index) else {
                 break;
             };
+            let image = images.get(index);
             let state = self.raster(packet, height, dst.samples)?;
             let extra = packet.fallback_extra()?;
             for v in 0..packet.primitives() {
@@ -1083,7 +1047,7 @@ impl Batch {
                 dst,
                 &self.packets,
                 &self.clears,
-                &self.images,
+                ImageList::Slice(&self.images),
                 &self.expanded,
             )
             .map_err(invalid)?;
@@ -1323,18 +1287,18 @@ mod tests {
                 has_stencil: false,
                 operations: 2,
             };
-            let [a, b] = c.inputs.pending.as_slice() else {
-                panic!()
-            };
-            let first = layout.list_raster(a, 96, 4, None)?;
-            let second = layout.list_raster(b, 96, 4, None)?;
+            let mut rasters = Rasters::new(&layout, &c.inputs.pending, 96, 4)?;
+            rasters.repeat();
+            let [first, second, third] = [0, 1, 2].map(|i| rasters.get(i));
             assert_eq!((first.sample_mask, first.alpha_to_coverage), (5, false));
             assert_eq!((second.sample_mask, second.alpha_to_coverage), (10, true));
-            assert_eq!(layout.list_raster(a, 96, 0, Some(&second))?, second);
-            assert_eq!(
-                layout.list_raster(b, 96, 0, None)?,
-                layout.raster(b, 96, 0)?
-            );
+            assert!(std::ptr::eq(second, third));
+            let mut more = Rasters::new(&layout, &c.inputs.pending[..1], 96, 0)?;
+            let alone = *more.get(0);
+            assert_eq!(alone, layout.raster(&c.inputs.pending[0], 96, 0)?);
+            let second = *second;
+            rasters.append(&mut more);
+            assert_eq!([2, 3].map(|i| *rasters.get(i)), [second, alone]);
             Ok(true)
         }));
     }

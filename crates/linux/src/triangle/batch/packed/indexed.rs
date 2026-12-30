@@ -118,7 +118,7 @@ impl IndexedMesh {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 /// One draw in application order. The indexed path accepts no hidden
 /// attributes, mutable user pointers or per-draw shader side effects.
 pub enum ListDraw<'a> {
@@ -127,14 +127,14 @@ pub enum ListDraw<'a> {
         mesh: &'a IndexedMesh,
         program: &'a Program,
         uniforms: &'a [f32],
-        state: RasterState,
+        state: DrawState<'a>,
     },
     GeneralMesh {
         mesh: &'a Arc<GeneralMesh>,
         program: &'a Program,
         uniforms: &'a [f32],
         texture: Option<&'a crate::SampledImage>,
-        state: RasterState,
+        state: DrawState<'a>,
     },
 }
 

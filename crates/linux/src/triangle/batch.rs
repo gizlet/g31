@@ -15,12 +15,12 @@ mod indirect;
 pub(super) mod packed;
 pub use fast_pass::PreparedFastSubmit;
 pub use packed::{
-    DirectBuf, GeneralMesh, IndexType, IndexedMesh, ListDraw, ListSubmitOpts, MAX_DIRECT_BUFFERS,
-    MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES, MAX_PACKED_TRIANGLES,
-    PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf, TriangleArrays,
-    clear_quad_program, color_preload_program, decode_raw_attr_bits, depth_only_restore_program,
-    depth_restore_program, f16_to_f32, is_packable_draw, is_packable_draw_state,
-    is_packable_program,
+    DirectBuf, DrawState, GeneralMesh, IndexType, IndexedMesh, ListDraw, ListSubmitOpts,
+    MAX_DIRECT_BUFFERS, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MAX_PACKED_PASS_TRIANGLES,
+    MAX_PACKED_TRIANGLES, PreparedLists, RawAttrFmt, RawAttrSpec, RawBuf, RawMesh, SharedBuf,
+    TriangleArrays, clear_quad_program, color_preload_program, decode_raw_attr_bits,
+    depth_only_restore_program, depth_restore_program, f16_to_f32, is_packable_draw,
+    is_packable_draw_state, is_packable_program,
 };
 mod pool;
 pub use pool::{BatchPool, MeshFrame, PackedClearOp};
@@ -6933,7 +6933,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_gen,
                 uniforms: &u_gen0,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6945,7 +6945,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_gen,
                 uniforms: &u_gen1,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6957,7 +6957,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_ubuf,
                 uniforms: &u_ubuf0,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6969,7 +6969,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_ubuf,
                 uniforms: &u_ubuf1,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6981,7 +6981,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_fixed,
                 uniforms: &u_fix0,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -6993,7 +6993,7 @@ mod tests {
             ListDraw::Arrays(TriangleArrays {
                 program: &p_fixed,
                 uniforms: &u_fix1,
-                state,
+                state: state.into(),
                 texture: None,
                 per_instance: 2,
                 points: &pts,
@@ -7112,7 +7112,7 @@ mod tests {
                     ListDraw::Arrays(TriangleArrays {
                         program,
                         uniforms: &[],
-                        state,
+                        state: state.into(),
                         texture: None,
                         per_instance: 2,
                         points: &points,
