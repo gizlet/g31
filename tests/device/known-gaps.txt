@@ -77,9 +77,6 @@ types-rgb16f-float
 types-rgb9e5-float
 types-rgb9e5-half
 types-rgb9e5-packed
-cube-level1
-cube-level2
-cube-level3
 copybits-rg16f-rgba8
 
 # vkcheck
