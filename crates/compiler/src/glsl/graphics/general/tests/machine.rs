@@ -188,6 +188,10 @@ fn written(op: Op) -> std::ops::Range<u8> {
         | Op::Texc { dst_base, .. }
         | Op::Sample2DInto { dst_base, .. } => dst_base..dst_base + 4,
         Op::LoadUniform { quad, dst_base, .. } => dst_base..dst_base + if quad { 4 } else { 1 },
+        Op::ThreadLocal {
+            reg, store: false, ..
+        } => reg..reg + 1,
+        Op::ThreadLocal { store: true, .. } => 0..0,
         Op::Label(_) | Op::BranchIfZero { .. } | Op::BranchIfAll { .. } | Op::Jump { .. } => 0..0,
         op => panic!("{op:?} in a block"),
     }
@@ -385,9 +389,20 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
             let from = std::mem::replace(&mut at, labels[&target]);
             if let Some((_, kept)) = start.jumps.iter().find(|jump| jump.0 == from - 1) {
                 // Nobody may rely on what the block would have written.
-                for r in ops[from..at].iter().flat_map(|&op| written(op)) {
-                    if kept >> r & 1 == 0 {
-                        m.regs[usize::from(r)] = noise(usize::from(r)) ^ 0x5bd1_e995;
+                for &op in &ops[from..at] {
+                    if let Op::ThreadLocal {
+                        offset,
+                        store: true,
+                        ..
+                    } = op
+                    {
+                        let word = noise(64 + usize::from(offset));
+                        m.memory.insert(offset, word);
+                    }
+                    for r in written(op) {
+                        if kept >> r & 1 == 0 {
+                            m.regs[usize::from(r)] = noise(usize::from(r)) ^ 0x5bd1_e995;
+                        }
                     }
                 }
             }

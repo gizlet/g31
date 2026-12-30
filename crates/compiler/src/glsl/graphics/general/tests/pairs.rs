@@ -157,7 +157,17 @@ fn check(vertex: &str, fragment: &str, seeds: u32) -> std::result::Result<Lookup
     fragment.enable_fast_opt();
     emit::VERSIONS.take();
     let program = link(&vertex, &fragment).map_err(reason)?;
-    let versions = emit::VERSIONS.take();
+    let mut versions = emit::VERSIONS.take();
+    // The same with so few registers that values have to leave them.
+    for tight in [14, 28] {
+        emit::TIGHT.set(tight);
+        let linked = link(&vertex, &fragment);
+        emit::TIGHT.set(0);
+        let more = emit::VERSIONS.take();
+        if linked.is_ok() {
+            versions.extend(more);
+        }
+    }
     let of = |stage| versions.iter().filter(move |v| v.stage == stage);
     let main = of(Stage::Vertex).next().unwrap();
     // The graphs that the instructions come from. Then rounding is the same.

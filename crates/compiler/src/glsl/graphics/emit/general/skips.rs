@@ -374,7 +374,7 @@ impl GenEmitter<'_> {
     }
 
     fn has_value(&self, node: usize) -> bool {
-        self.node_reg[node].is_some() || self.is_remat(self.shader.nodes[node])
+        self.is_known(node) || self.is_remat(self.shader.nodes[node])
     }
 
     /// What a selection has for pixels where the condition holds, and for the
@@ -604,6 +604,7 @@ impl GenEmitter<'_> {
         let together =
             demand.crossing & (terms[0] | terms[1]) != 0 && !demand.fixed[plan.condition];
         let outputs = self.outputs(demand, plan, merges, targets);
+        let reserved_mask = self.reserved_mask;
 
         // Arms without a block. The block of the other arm writes over them.
         let inside: Vec<_> = merges
@@ -617,15 +618,29 @@ impl GenEmitter<'_> {
                 if merge.reg.is_none()
                     && self.rem_uses[arm] > 1
                     && self.node_reg[arm].is_some()
+                    && !self.has_home(arm)
                     && self.is_last(demand, plan, arm, 1 - side, &[])
                 {
                     // The block of the other side reads it and writes over it.
                     merge.reg = self.node_reg[arm];
                     merge.old = Some(arm);
+                    self.reserved_mask |= merge.reg.map_or(0, |reg| 1 << reg);
                 } else {
                     self.write_arm(arm, &mut merge.reg, keep)?;
                 }
             }
+        }
+
+        // Pixels that jump have the values from before in the same places.
+        if matches!(self.spilling, Spilling::Always { .. }) {
+            let mut needed = vec![false; self.shader.nodes.len()];
+            needed[cond] = true;
+            for (i, place) in plan.places.iter().enumerate() {
+                if matches!(place, Place::Inside(_)) {
+                    demand.for_each_source(self.shader, i, |s| needed[s] = true);
+                }
+            }
+            self.make_room(kept(merges), |node| needed[node])?;
         }
 
         let (middle, end) = (self.alloc_label(), self.alloc_label());
@@ -733,6 +748,10 @@ impl GenEmitter<'_> {
                 }
             }
             self.flush_mat_base_cache();
+            self.leave_refilled();
+            if first {
+                self.make_room(kept(merges), |_| false)?;
+            }
             self.blocks -= 1;
             (self.held, self.sure) = (held, sure);
             self.pending_tex_dead = [0; MAX_GENERAL_LOOKUPS];
@@ -747,6 +766,7 @@ impl GenEmitter<'_> {
             }
         }
         self.emit(Op::Label(end))?;
+        self.reserved_mask = reserved_mask;
         for _ in 0..uses {
             self.dec_use(cond);
         }
@@ -766,8 +786,7 @@ impl GenEmitter<'_> {
             return uses;
         }
         let reg = self.node_reg[cond];
-        self.rem_uses[cond] = 0;
-        self.free_node(cond);
+        self.drop_value(cond);
         // It can be a test itself.
         for others in tests.iter_mut().flatten() {
             if Some(others.reg) == reg {
@@ -864,8 +883,13 @@ impl GenEmitter<'_> {
                 if arm.old.is_some() {
                     continue;
                 }
-                if self.owner[usize::from(reg)].is_some_and(|node| !nodes.contains(&node)) {
-                    return Err(error(line, "register in use by code after a block"));
+                match self.owner[usize::from(reg)] {
+                    Some(node) if nodes.contains(&node) => {}
+                    Some(node) if node != TEMP_SENTINEL && self.has_home(node) => {
+                        self.free_node(node);
+                    }
+                    Some(_) => return Err(error(line, "register in use by code after a block")),
+                    None => {}
                 }
             }
             self.move_nodes_to_regs(&nodes, &regs, line)?;
@@ -896,8 +920,7 @@ impl GenEmitter<'_> {
                     let line = self.shader.lines[old];
                     return Err(error(line, "register in use by code after a block"));
                 }
-                self.rem_uses[old] = 0;
-                self.free_node(old);
+                self.drop_value(old);
                 self.owner[usize::from(reg)] = Some(TEMP_SENTINEL);
             }
         }
@@ -961,8 +984,7 @@ impl GenEmitter<'_> {
             // The others get theirs later, and that writes over this one.
             let own = self.node_reg[node].filter(|_| self.rem_uses[node] == 1);
             *reg = Some(if let Some(own) = own {
-                self.rem_uses[node] = 0;
-                self.free_node(node);
+                self.drop_value(node);
                 self.owner[usize::from(own)] = Some(TEMP_SENTINEL);
                 own
             } else {
@@ -1012,7 +1034,16 @@ impl GenEmitter<'_> {
         let line = self.shader.lines[cond];
         let (reg, temporary) = self.materialize(cond, 0)?;
         if side == 1 && keep.is_none() && boolean(&self.shader.nodes, cond, 8) {
-            return Ok(Others { reg, temporary });
+            if temporary || !matches!(self.spilling, Spilling::Always { .. }) {
+                return Ok(Others { reg, temporary });
+            }
+            // The condition can leave its register before the test.
+            let dst = self.alloc_temp(1 << reg, line)?;
+            self.emit(Op::Move { dst, src: reg })?;
+            return Ok(Others {
+                reg: dst,
+                temporary: true,
+            });
         }
         // A selection takes any number above 0 for a condition that holds.
         let pins = 1u64 << reg | keep.map_or(0, |keep| 1 << keep.reg);

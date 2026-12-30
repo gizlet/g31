@@ -714,33 +714,59 @@ fn write_program(
     Ok(())
 }
 
+/// Which other forms of a program were refused: with uniforms in the place of
+/// constants, and with few registers.
+type Refused = [bool; 3];
+
+/// Check a program as it is and in other forms.
+fn check_program(program: &programs::Program, pixels: &[[i32; 2]], seed: u64) -> Result<Refused> {
+    let few = [12, 17, 22, 28][seed as usize / 4 % 4];
+    let source = program.source();
+    check_source(program, &source, 0, pixels)?;
+    let source = [source.clone(), programs::with_uniforms(&source)];
+    Ok([(1, 0), (0, few), (1, few)]
+        .map(|(form, tight)| check_source(program, &source[form], tight, pixels).is_err()))
+}
+
 /// Check what a program computes for `pixels`, on the expression graph and on
 /// the instructions of every version of the shader.
-fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()> {
+fn check_source(
+    program: &programs::Program,
+    source: &str,
+    tight: usize,
+    pixels: &[[i32; 2]],
+) -> Result<()> {
     let bytes = |v: &[f32]| -> [u8; 4] {
         let bytes: Vec<u8> = v.iter().map(|v| (v * 255.0).round() as u8).collect();
         bytes.try_into().unwrap()
     };
     let position = [0.5, -0.25, 0.0, 1.0];
     let fragment = program.stage == Stage::Fragment;
-    let source = program.source();
     let partner = match program.stage {
         Stage::Fragment => Stage::Vertex,
         Stage::Vertex => Stage::Fragment,
     };
     let partner = compile_general_shader(partner, program.partner())?;
-    let shader = compile_general_shader(program.stage, &source)?;
+    let shader = compile_general_shader(program.stage, source)?;
     emit::VERSIONS.take();
-    if fragment {
-        link(&partner, &shader)?;
+    emit::TIGHT.set(tight);
+    let linked = if fragment {
+        link(&partner, &shader)
     } else {
-        link(&shader, &partner)?;
-    }
+        link(&shader, &partner)
+    };
+    emit::TIGHT.set(0);
+    linked?;
     let versions = emit::VERSIONS.take();
     let mut versions: Vec<_> = versions
         .iter()
         .filter(|v| v.stage == program.stage)
-        .map(|v| (v, machine::constants(&v.slots, &[])))
+        .map(|v| {
+            (
+                v,
+                machine::constants(&v.slots, &programs::UNIFORMS.map(f32::to_bits)),
+            )
+        })
         .collect();
     // The other versions of a vertex shader share the constants of the first.
     for i in 1..versions.len() {
@@ -758,10 +784,12 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
             let words = |v: [f32; 2]| v.map(f32::to_bits).to_vec();
             env.named.insert("p", words([position[0], position[1]]));
             env.named.insert("at", words(pixel.map(|v| v as f32)));
+            let uniforms = programs::UNIFORMS.map(f32::to_bits);
+            env.named.insert("quarters", uniforms.to_vec());
             env
         })
         .collect();
-    for (&pixel, found) in pixels.iter().zip(outputs(program.stage, &source, &envs)) {
+    for (&pixel, found) in pixels.iter().zip(outputs(program.stage, source, &envs)) {
         let expected = program.run(pixel);
         // The position comes before the varyings.
         let found = found.map(|v| bytes(&v[v.len() - 4..]));
@@ -804,9 +832,12 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
 #[test]
 fn random_programs_compute_what_their_syntax_tree_says() {
     // Programs that failed once: registers needed after a branch, a register
-    // swap between finished colors, loops inside of loops, and loops that got
-    // their limits from a block that did not run.
-    const FAILED: [u64; 8] = [20_096, 20_280, 20_698, 71_293, 3_563, 10_834, 1_343, 1_684];
+    // swap between finished colors, loops inside of loops, loops that got their
+    // limits from a block that did not run, and with few registers one that two
+    // arms share.
+    const FAILED: [u64; 10] = [
+        20_096, 20_280, 20_698, 71_293, 3_563, 10_834, 1_343, 1_684, 2_066, 3_004_529,
+    ];
     // G31_PROGRAMS asks for more, G31_PROGRAMS_FILE for a file with all of
     // them and their pixels, to run on the hardware.
     let number = |name| std::env::var(name).ok().and_then(|v| v.parse::<u64>().ok());
@@ -819,6 +850,7 @@ fn random_programs_compute_what_their_syntax_tree_says() {
     let mut file = std::env::var_os("G31_PROGRAMS_FILE")
         .map(|path| std::io::BufWriter::new(std::fs::File::create(path).unwrap()));
     let mut refused = Vec::new();
+    let mut counts = [0; 3];
     for &seed in &seeds {
         let stage = if seed % 4 == 3 {
             Stage::Vertex
@@ -837,9 +869,12 @@ fn random_programs_compute_what_their_syntax_tree_says() {
             [12, 15],
             [15, 6],
         ];
-        match check_program(&program, &pixels) {
+        match check_program(&program, &pixels, seed) {
             Err(e) => refused.push((seed, e.reason)),
-            Ok(()) => {
+            Ok(forms) => {
+                for (count, refused) in counts.iter_mut().zip(forms) {
+                    *count += u32::from(refused);
+                }
                 if let Some(file) = &mut file {
                     write_program(file, seed, &program.source(), &program).unwrap();
                 }
@@ -848,5 +883,6 @@ fn random_programs_compute_what_their_syntax_tree_says() {
     }
     let count = seeds.len();
     eprintln!("{} of {count} programs refused: {refused:?}", refused.len());
+    eprintln!("other forms refused: {counts:?}");
     assert!(more.is_some() || refused.is_empty());
 }

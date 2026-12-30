@@ -11,7 +11,7 @@ pub use alpha::AlphaTest;
 mod feedback;
 mod general;
 #[cfg(test)]
-pub(super) use general::VERSIONS;
+pub(super) use general::{TIGHT, VERSIONS};
 mod geometry;
 mod inputs;
 mod joint;

@@ -398,6 +398,40 @@ float helper(float f0, int i0) {
     }
 }
 
+/// The values of `quarters` in a program with uniforms.
+pub(super) const UNIFORMS: [f32; 17] = {
+    let mut all = [0.0; 17];
+    let mut i = 0;
+    while i < all.len() {
+        all[i] = i as f32 / 4.0;
+        i += 1;
+    }
+    all
+};
+
+/// The same program with a uniform for each small number.
+pub(super) fn with_uniforms(source: &str) -> String {
+    let at = source.find("vec4 pack(").unwrap();
+    let mut text = format!("{}uniform float quarters[17];\n", &source[..at]);
+    let mut rest = &source[at..];
+    while let Some(start) = rest.find(|c: char| c.is_ascii_digit()) {
+        let end = rest[start..].find(|c: char| !c.is_ascii_digit() && c != '.');
+        let end = end.map_or(rest.len(), |end| start + end);
+        let (before, word) = (&rest[..start], &rest[start..end]);
+        text.push_str(before);
+        // Names have numbers, too.
+        let name = before.ends_with(|c: char| c.is_ascii_alphabetic());
+        match word.parse::<f32>() {
+            Ok(v) if !name && word.contains('.') && v <= 4.0 && v.fract() * 4.0 % 1.0 == 0.0 => {
+                write!(text, "quarters[{}]", v * 4.0).unwrap();
+            }
+            _ => text.push_str(word),
+        }
+        rest = &rest[end..];
+    }
+    text + rest
+}
+
 fn pack(a: f32, b: f32) -> [u8; 4] {
     let [a, b] = [a, b].map(|v| (v.clamp(-64.0, 64.0) * 4.0 + 256.0) as u32);
     [a as u8, (a >> 8) as u8, b as u8, (b >> 8) as u8]

@@ -2809,6 +2809,93 @@ static void skipped_part(int arg) {
     check(&t, "parts that some pixels skip");
 }
 
+// ---------------------------------------------- more values than registers
+
+// All of these numbers are needed until the end, and a shader has at most 63
+// registers.
+enum { VALUES = 80, ROUNDS = 3 };
+enum { Z_STRAIGHT, Z_LOOP, Z_ARMS, Z_INNER, Z_TEXELS, Z_FORMS };
+static const char *const spill_forms[] = {"straight", "loop", "arms", "inner", "texels"};
+
+// The texel at x, y has 3 x + 5 y.
+static void spill_code(char *out, int form) {
+    char up[VALUES * 32], down[VALUES * 32], *u = up, *d = down;
+    for (int i = 0; i < VALUES; i++) {
+        out += sprintf(out, "float v%d = mod(at.x * %d.0 + at.y * %d.0 + %d.0, 32.0);\n", i, i % 7 + 1, i % 5 + 2, i);
+        u += sprintf(u, "s = mod(s * 5.0 + v%d, 64.0);\n", i);
+        d += sprintf(d, "t = mod(t * 3.0 + v%d, 64.0);\n", VALUES - 1 - i);
+    }
+    out += sprintf(out, "float s = 1.0, t = 2.0;\n");
+    if (form == Z_STRAIGHT) sprintf(out, "%s", up);
+    else if (form == Z_LOOP) sprintf(out, "for (int j = 0; j < int(k.w); j++) { %s%s }\n", up, down);
+    else if (form == Z_ARMS) sprintf(out, "if (v3 < 16.0) { %s } else { %s }\ns = mod(s + t, 64.0);\n%s", up, down, up);
+    else if (form == Z_INNER) sprintf(out, "for (int j = 0; j < int(k.w); j++) { if (mod(v5 + float(j), 2.0) < 1.0) { %s }\nt = mod(t * 3.0 + s, 64.0); }\n", up);
+    else sprintf(out, "for (int j = 0; j < int(k.w); j++) { %ss = floor(texelFetch(tex, ivec2(s, t), 0).r * 255.0 + 0.5);\nt = mod(t * 3.0 + s, 64.0); }\n", up);
+    strcat(out, down);
+}
+static void spill_result(int form, int x, int y, color c) {
+    int v[VALUES], s = 1, t = 2;
+#define UP for (int i = 0; i < VALUES; i++) s = (s * 5 + v[i]) % 64
+#define DOWN for (int i = VALUES; i-- > 0;) t = (t * 3 + v[i]) % 64
+    for (int i = 0; i < VALUES; i++) v[i] = (x * (i % 7 + 1) + y * (i % 5 + 2) + i) % 32;
+    if (form == Z_STRAIGHT) UP;
+    else if (form == Z_ARMS) {
+        if (v[3] < 16) UP;
+        else DOWN;
+        s = (s + t) % 64;
+        UP;
+    } else
+        for (int j = 0; j < ROUNDS; j++) {
+            if (form != Z_INNER || (v[5] + j) % 2 == 0) UP;
+            if (form == Z_LOOP) { DOWN; continue; }
+            if (form == Z_TEXELS) s = (3 * s + 5 * t) % 64;
+            t = (t * 3 + s) % 64;
+        }
+    DOWN;
+#undef UP
+#undef DOWN
+    c[0] = s / 255.f, c[1] = t / 255.f, c[2] = (s + t) % 64 / 255.f, c[3] = 1;
+}
+
+static void spilled(int arg) { // 1: in the vertex shader
+    static struct target t;
+    static unsigned char texel[H][W][4];
+    static char code[VALUES * 200], text[VALUES * 200 + 1000];
+    int form = arg / 2;
+    static const char *const shapes[] = {
+        "#version 300 es\nprecision highp float;\nuniform vec4 k;\nuniform highp sampler2D tex;\nout vec4 o;\n"
+        "void main() { vec2 at = floor(gl_FragCoord.xy);\n%s o = vec4(s, t, mod(s + t, 64.0), 255.0) / 255.0; }\n",
+        // One square of 4 x 4 pixels for each instance.
+        "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 k;\nuniform highp sampler2D tex;\nflat out vec4 o;\n"
+        "void main() { vec2 at = vec2(gl_InstanceID %% 16, gl_InstanceID / 16); gl_Position = vec4((at + p) * 0.125 - 1.0, 0.0, 1.0);\n"
+        "%s o = vec4(s, t, mod(s + t, 64.0), 255.0) / 255.0; }\n",
+    };
+    spill_code(code, form);
+    snprintf(text, sizeof text, shapes[arg & 1], code);
+    GLuint p = arg & 1 ? program(text, "#version 300 es\nprecision highp float;\nflat in vec4 o;\nout vec4 c;\nvoid main() { c = o; }\n") : program(RECT_VS, text);
+    if (!make(&t, RGBA8, 0)) return;
+    GLuint tex = texture(GL_RGBA8, GL_RGBA, GL_UNSIGNED_BYTE);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) texel[y][x][0] = (3 * x + 5 * y) % 64;
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, texel);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glUniform4f(glGetUniformLocation(p, "k"), 0, 0, 0, ROUNDS);
+    if (arg & 1) {
+        glBindVertexArray(unit_square());
+        glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 256);
+    } else draw_rect(p, 0, 0, W, H, 0);
+    for (int y = 0; y < H; y++)
+        for (int x = 0; x < W; x++) {
+            color c;
+            spill_result(form, arg & 1 ? x / 4 : x, arg & 1 ? y / 4 : y, c);
+            put(&t, x, y, x + 1, y + 1, c);
+        }
+    no_error("drawing");
+    check(&t, "more values than registers");
+}
+
 // ------------------------------------------------------------- hard conditions
 
 // A pass that keeps the GPU busy for a while, and paints `c`.
@@ -3937,6 +4024,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 3; i++) add(point_size, i, "shader-pointsize%d", i);
     for (int i = 0; i < 13; i++) add(compiles, i, "shader-form%d", i);
     for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
+    for (int i = 0; i < 2 * Z_FORMS; i++) add(spilled, i, "spill-%s-%s", spill_forms[i / 2], i & 1 ? "vertex" : "pixel");
     for (int i = 0; i < K_SHAPES * K_PARTS; i++) add(skipped_part, i, "skip-%s-%s", skip_shapes[i / K_PARTS], skip_parts[i % K_PARTS]);
     for (int i = 0; i < 2 * WRITES; i++) add(stale, i, "stale-%s%s", writes[i % WRITES], i < WRITES ? "" : "-flush");
 

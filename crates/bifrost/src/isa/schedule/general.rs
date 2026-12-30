@@ -2927,10 +2927,17 @@ fn hoist_private_loads(clauses: &mut [Clause]) {
         else {
             continue;
         };
+        if !clauses[i].labels.is_empty() {
+            continue;
+        }
         let mut start = i;
         while start > i.saturating_sub(4) {
             let prev = &clauses[start - 1];
-            if prev.msg.is_some() || (prev.sync_reads | prev.sync_writes) & (1 << reg) != 0 {
+            // Another path can come in at a label.
+            if !prev.labels.is_empty()
+                || prev.msg.is_some()
+                || (prev.sync_reads | prev.sync_writes) & (1 << reg) != 0
+            {
                 break;
             }
             start -= 1;
@@ -4843,11 +4850,9 @@ pub fn encode(
         });
     }
 
-    // Store-before-fill is a straight-line property here. Do not accept a
-    // conditional definition without dominance and per-path slot tracking.
-    if !initialized.is_empty() && (!is_fragment || has_cfg) {
-        return Err(Error::InvalidScratch);
-    }
+    // Every fill has a store in front of it. Whether all paths take one is up to
+    // the register allocation: after a jump over a block, a fill of what the
+    // block has computed may find anything.
     let tls_per_thread = initialized.len() as u32 * 4;
 
     // 1b. Promote an entry smooth `Interpolate` (varying 0 -> r8..r11) or
@@ -5237,6 +5242,7 @@ pub fn encode(
                     dmask |= 1 << s;
                     pending_w[s] = 0;
                     pending_r[s] = 0;
+                    pending_tl[s] = None;
                 }
             }
             drain_after[ci] = dmask;
@@ -5654,6 +5660,77 @@ mod tests {
     }
 
     #[test]
+    fn a_fill_stays_behind_a_label() {
+        let clause = |label: Option<u16>, writes: u64, load: bool| {
+            let mut c = Clause::new();
+            c.labels.extend(label);
+            c.sync_writes = writes;
+            c.msg = load.then_some(MsgKind::ThreadLocal {
+                reg: 7,
+                offset: 0,
+                store: false,
+            });
+            c
+        };
+        let place = |mut clauses: [Clause; 3]| {
+            hoist_private_loads(&mut clauses);
+            clauses.iter().position(|c| c.msg.is_some())
+        };
+        let other = |label| clause(label, 1 << 8, false);
+        // Another path comes in at the label, and would miss the fill.
+        assert_eq!(
+            place([other(None), other(None), clause(None, 0, true)]),
+            Some(0)
+        );
+        assert_eq!(
+            place([other(None), other(Some(1)), clause(None, 0, true)]),
+            Some(2)
+        );
+        assert_eq!(
+            place([other(None), other(None), clause(Some(1), 0, true)]),
+            Some(2)
+        );
+
+        // Both stages can have branches and private memory together.
+        use GraphicsOp::*;
+        let private = |reg, store| ThreadLocal {
+            reg,
+            offset: 4,
+            store,
+        };
+        let double = |dst: u8, src: u8| Arithmetic {
+            dst,
+            op: Alu::FAdd(src, src),
+        };
+        let mut ops = vec![
+            Literal { dst: 5, bits: 0 },
+            private(5, true),
+            BranchIfZero {
+                cond: 5,
+                invert: false,
+                target: 1,
+            },
+            double(5, 5),
+            Label(1),
+            private(6, false),
+            double(0, 6),
+            double(1, 6),
+            double(2, 6),
+            double(3, 6),
+        ];
+        for (fragment, end) in [
+            (true, vec![AlphaTest, Blend]),
+            (false, vec![VaryingAddress(0), StoreVarying]),
+        ] {
+            let count = ops.len();
+            ops.extend(end);
+            let encoded = encode(&ops, fragment, &mut Vec::new()).unwrap().unwrap();
+            assert_eq!(encoded.tls_per_thread, 8);
+            ops.truncate(count);
+        }
+    }
+
+    #[test]
     fn the_depth_of_a_pixel_comes_from_the_depth_unit() {
         let kind = |w| MsgKind::FragCoordInto { dst: 2, w }.message_type();
         assert_eq!(kind(true), MsgKind::PointCoord.message_type());
@@ -5706,7 +5783,7 @@ mod tests {
     }
 
     #[test]
-    fn reject_cross_path_uninitialized_and_invalid_tls_accesses() {
+    fn reject_uninitialized_and_invalid_tls_accesses() {
         use GraphicsOp::*;
         let store = ThreadLocal {
             reg: 5,
@@ -5721,7 +5798,6 @@ mod tests {
         let mut code = Vec::new();
         for ops in [
             vec![load, store],
-            vec![store, Label(2), load],
             vec![
                 store,
                 ThreadLocal {
@@ -5736,10 +5812,6 @@ mod tests {
                 Err(Error::InvalidScratch)
             ));
         }
-        assert!(matches!(
-            encode(&[store, load], false, &mut code),
-            Err(Error::InvalidScratch)
-        ));
         assert!(
             lower_op(ThreadLocal {
                 reg: 60,

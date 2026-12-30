@@ -24,12 +24,11 @@ Implementation and test modules serve different parts of the pipeline.
 
 1. [Compiler](../crates/compiler/src/lib.rs) parses a limited set of GLSL ES,
    desktop GLSL and SPIR-V. Typed SSA is lowered to Bifrost instructions.
-   Straight-line fragment programs that run out of physical registers can
-   spill to bounded per-thread storage. The scheduler can overlap independent
-   fills with arithmetic while preserving memory order and waiting for any
-   slot or word conflict. Unsupported types, remaining register pressure
-   and incompatible stages produce diagnostics. Host fixtures also cover
-   scalar, indexed and vector compute kernels.
+   Programs that run out of physical registers can spill to bounded
+   per-thread storage. The scheduler can overlap independent fills with
+   arithmetic while preserving memory order and waiting for any slot or word
+   conflict. Unsupported types and incompatible stages produce diagnostics.
+   Host fixtures also cover scalar, indexed and vector compute kernels.
 2. [Execution](../crates/execution/src/lib.rs) models versioned updates,
    per-submission bindings, ordering, timelines, binary synchronization and
    in-flight resource ownership. Each [job chain](../crates/execution/src/chain.rs)
@@ -168,6 +167,13 @@ shader once and makes a graph of scalar values of it.
   only at run time selects between them.
 - Up to 56 words of uniforms are constants of the draw. The shader loads the
   others from memory, as it does with uniform blocks.
+- A shader gets 28 registers, or 60 if those are not enough. If those are not
+  enough either, values that are needed late
+  [leave their register](../crates/compiler/src/glsl/graphics/emit/general/spill.rs)
+  and wait in the private memory of the thread, or are computed again if they
+  cost a few instructions on uniforms. Such a value keeps its place in memory.
+  So it can go and come back in every block and every round of a loop, without
+  another store. The checks `spill-*` of `glcheck` look for that.
 - A variable that is read before it has a value is zero.
 - Messages to other units of the GPU overlap where the
   [scheduler](../crates/bifrost/src/isa/schedule/general.rs) finds room, except
@@ -186,9 +192,9 @@ shader once and makes a graph of scalar values of it.
 | copies of loops in a function | 128 |
 | elements of an array | 1,024 |
 
-A shader beyond a limit, or one that needs more registers than there are, is
-refused, and the info log names the reason. `glGetActiveUniform` and the
-functions like it show the names that the shader declares.
+A shader beyond a limit is refused, and the info log names the reason.
+`glGetActiveUniform` and the functions like it show the names that the shader
+declares.
 
 The [tests](../crates/compiler/src/glsl/graphics/general/tests.rs) execute both
 the graph and the instructions of a program and compare the results.

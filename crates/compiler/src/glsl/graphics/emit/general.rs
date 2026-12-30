@@ -20,6 +20,7 @@ use crate::glsl::graphics::{
     terms::Terms,
 };
 use g31_bifrost::isa::schedule::general as sched;
+use spill::Spilling;
 pub use tiles::TilePosition;
 
 /// Samplers that the short form of a lookup can name.
@@ -163,6 +164,9 @@ struct GenEmitter<'a> {
     node_reg: Vec<Option<u8>>,
     owner: [Option<usize>; 64],
     spills: Option<spill::Spills>,
+    spilling: Spilling,
+    /// Position of the current instruction in the order of evaluation.
+    now: usize,
     reserved_mask: u64,
     /// Optional `FS_PUSH` word index holding `(y_scale, y_bias)` for `gl_FragCoord.y`.
     frag_coord_y_slot: Option<u8>,
@@ -211,6 +215,18 @@ struct GenEmitter<'a> {
     jumps: Vec<(usize, u64)>,
 }
 
+/// What a loop finds when it starts, and what comes back after it.
+struct LoopHead {
+    reserved_mask: u64,
+    owner: [Option<usize>; 64],
+    node_reg: Vec<Option<u8>>,
+    rem_uses: Vec<u32>,
+    lookup_done: [bool; MAX_GENERAL_LOOKUPS],
+    pending_tex_dead: [u64; MAX_GENERAL_LOOKUPS],
+    loop_done: [bool; MAX_GENERAL_LOOPS],
+    spills: Option<spill::Spills>,
+}
+
 #[derive(Clone, Copy)]
 struct MatBaseEntry {
     u_idx: u16,
@@ -237,6 +253,10 @@ impl<'a> GenEmitter<'a> {
                 &POOL_60
             }
         } else {
+            #[cfg(test)]
+            if TIGHT.get() > 0 {
+                return &POOL[POOL.len() - TIGHT.get()..];
+            }
             &POOL
         }
     }
@@ -368,6 +388,7 @@ impl<'a> GenEmitter<'a> {
             Reg(u8),
             Lit(u32),
             Push(u8),
+            Home(usize),
         }
         let mut vals = Vec::with_capacity(nodes.len());
         for &n in nodes {
@@ -376,11 +397,11 @@ impl<'a> GenEmitter<'a> {
                 Expr::Literal(_, bits) => SrcVal::Lit(bits),
                 Expr::Input(_, slot @ 4..=59) => SrcVal::Push(self.push_map[usize::from(slot - 4)]),
                 _ if let Some(slot) = self.promoted_push_slot(expr) => SrcVal::Push(slot),
-                _ => {
-                    let r = self.node_reg[n]
-                        .ok_or(error(line, "branch/loop value missing register"))?;
-                    SrcVal::Reg(r)
-                }
+                _ => match self.node_reg[n] {
+                    Some(r) => SrcVal::Reg(r),
+                    None if self.has_home(n) => SrcVal::Home(n),
+                    None => return Err(error(line, "branch/loop value missing register")),
+                },
             };
             vals.push(v);
         }
@@ -416,8 +437,10 @@ impl<'a> GenEmitter<'a> {
                 self.free_temp(tmp);
             }
         }
+        let done = dst_regs.iter().fold(0u64, |mask, &r| mask | (1 << r));
         for (&dst, &v) in dst_regs.iter().zip(&vals) {
             match v {
+                SrcVal::Home(node) => self.fill(dst, node, done)?,
                 SrcVal::Lit(bits) => {
                     if reuse_r03_lits && dst < 4 && self.r03_lits[usize::from(dst)] == Some(bits) {
                         self.mrt_reused_lit = true;
@@ -567,45 +590,36 @@ impl<'a> GenEmitter<'a> {
                 self.dec_use(init_n);
             }
         }
+        self.make_room(0, |node| inv_uses[node] > 0)?;
+        self.refill_for_loop(&inv_uses)?;
 
         // Pin all currently live pre-loop registers + `loop_regs` across the loop body
         // so loop invariants stay intact across every iteration.
         let mut inv_live_mask = loop_regs_mask;
-        for &r in self.pool() {
-            if let Some(u) = self.owner[usize::from(r)]
-                && u != TEMP_SENTINEL
-            {
+        for (r, owner) in self.owner.iter().enumerate() {
+            if owner.is_some_and(|node| node != TEMP_SENTINEL) {
                 inv_live_mask |= 1u64 << r;
             }
         }
-        let saved_reserved = self.reserved_mask;
-        let saved_owner = self.owner;
-        let saved_node_reg = self.node_reg.clone();
-        let saved_rem_uses = self.rem_uses.clone();
-        let saved_lookup_done = self.lookup_done;
-        let saved_tex_dead = self.pending_tex_dead;
-        let saved_loop_done = self.loop_done;
-
+        let head = LoopHead {
+            reserved_mask: self.reserved_mask,
+            owner: self.owner,
+            node_reg: self.node_reg.clone(),
+            rem_uses: self.rem_uses.clone(),
+            lookup_done: self.lookup_done,
+            pending_tex_dead: self.pending_tex_dead,
+            loop_done: self.loop_done,
+            spills: self.spills.clone(),
+        };
         self.reserved_mask |= inv_live_mask;
-        for &r in self.pool() {
-            if let Some(u) = self.owner[usize::from(r)]
-                && u != TEMP_SENTINEL
-            {
-                self.rem_uses[u] = u32::MAX / 2;
-            }
-        }
-        for (j, &phi_n) in live_phis.iter().enumerate() {
-            let r = loop_regs[j];
-            self.owner[usize::from(r)] = Some(phi_n);
-            self.node_reg[phi_n] = Some(r);
-            self.rem_uses[phi_n] = u32::MAX / 2;
-        }
+        self.enter_loop(&head, &live_phis, &loop_regs);
 
         let l_body = self.alloc_label();
         let l_check = self.alloc_label();
         let l_exit = self.alloc_label();
         let sure = self.sure;
         self.test_loop(&live_outs, l_exit, loop_regs_mask)?;
+        self.enter_loop(&head, &live_phis, &loop_regs);
         // Loop rotation: jump once to the condition check at the bottom so each
         // loop iteration ends with a single conditional back-edge `BRANCHZ.ne`
         // (eliminating the per-iteration unconditional `JUMP`).
@@ -662,7 +676,12 @@ impl<'a> GenEmitter<'a> {
             None
         };
 
+        let reserved_mask = self.reserved_mask;
+        if let Some((rb, _)) = brk_reg {
+            self.reserved_mask |= 1u64 << rb;
+        }
         self.move_nodes_to_regs(&live_next, &loop_regs, line)?;
+        self.reserved_mask = reserved_mask;
 
         if let Some((rb, tb)) = brk_reg {
             self.emit(Op::BranchIfZero {
@@ -677,25 +696,7 @@ impl<'a> GenEmitter<'a> {
 
         // Reset temporary `in_loop` register state before `L_check` (which is also
         // entered directly from the pre-loop `Jump { target: l_check }`).
-        self.lookup_done = saved_lookup_done;
-        self.pending_tex_dead = saved_tex_dead;
-        self.loop_done = saved_loop_done;
-        self.owner = saved_owner;
-        self.node_reg = saved_node_reg.clone();
-        self.rem_uses = saved_rem_uses.clone();
-        for &r in self.pool() {
-            if let Some(u) = self.owner[usize::from(r)]
-                && u != TEMP_SENTINEL
-            {
-                self.rem_uses[u] = u32::MAX / 2;
-            }
-        }
-        for (j, &phi_n) in live_phis.iter().enumerate() {
-            let r = loop_regs[j];
-            self.owner[usize::from(r)] = Some(phi_n);
-            self.node_reg[phi_n] = Some(r);
-            self.rem_uses[phi_n] = u32::MAX / 2;
-        }
+        self.enter_loop(&head, &live_phis, &loop_regs);
 
         self.emit(Op::Label(l_check))?;
         self.eval_phase(&[lp.cond])?;
@@ -716,13 +717,7 @@ impl<'a> GenEmitter<'a> {
         self.sure = sure;
 
         // Restore pre-loop allocator state, retire loop-only invariants, and bind `lp.outs`.
-        self.lookup_done = saved_lookup_done;
-        self.pending_tex_dead = saved_tex_dead;
-        self.loop_done = saved_loop_done;
-        self.reserved_mask = saved_reserved;
-        self.owner = saved_owner;
-        self.node_reg = saved_node_reg;
-        self.rem_uses = saved_rem_uses;
+        self.return_to(&head);
         for &r in &loop_regs {
             self.free_temp(r);
         }
@@ -739,6 +734,41 @@ impl<'a> GenEmitter<'a> {
             }
         }
         Ok(())
+    }
+
+    /// Go back to what the registers had before a loop.
+    fn return_to(&mut self, head: &LoopHead) {
+        self.reserved_mask = head.reserved_mask;
+        self.owner = head.owner;
+        self.node_reg.clone_from(&head.node_reg);
+        self.rem_uses.clone_from(&head.rem_uses);
+        self.lookup_done = head.lookup_done;
+        self.pending_tex_dead = head.pending_tex_dead;
+        self.loop_done = head.loop_done;
+        if let (Some(spills), Some(before)) = (&mut self.spills, &head.spills) {
+            spills.return_to(before);
+        }
+    }
+
+    /// Where an iteration starts: all values from outside stay where they are,
+    /// and nothing of the body has been computed.
+    fn enter_loop(&mut self, head: &LoopHead, phis: &[usize], regs: &[u8]) {
+        let reserved_mask = self.reserved_mask;
+        self.return_to(head);
+        self.reserved_mask = reserved_mask;
+        let owned = self.owner.into_iter().flatten();
+        let mut kept: Vec<_> = owned.filter(|&node| node != TEMP_SENTINEL).collect();
+        if let Some(spills) = &self.spills {
+            kept.extend(spills.stored());
+        }
+        for node in kept {
+            self.rem_uses[node] = spill::FOREVER;
+        }
+        for (&phi, &r) in phis.iter().zip(regs) {
+            self.owner[usize::from(r)] = Some(phi);
+            self.node_reg[phi] = Some(r);
+            self.rem_uses[phi] = spill::FOREVER;
+        }
     }
 
     fn alloc_reg(&mut self, avoid_mask: u64, line: usize) -> Result<u8> {
@@ -835,20 +865,25 @@ impl<'a> GenEmitter<'a> {
     /// to a free register outside `mask | pinned`.
     fn vacate_mask(&mut self, mask: u64, pinned: u64, line: usize) -> Result<()> {
         let avoid = mask | pinned | self.reserved_mask;
-        for &r in self.pool() {
-            if (mask & (1u64 << r)) == 0 {
-                continue;
-            }
+        for r in (0..64).filter(|r| mask >> r & 1 != 0) {
             match self.owner[usize::from(r)] {
                 None => {}
                 Some(TEMP_SENTINEL) => {
                     return Err(error(line, "cannot vacate pinned temporary register"));
                 }
                 Some(node) => {
-                    if !self.is_movable(node) {
+                    if !self.is_movable(node) && !self.has_home(node) {
                         return Err(error(line, "register in use by code after a block"));
                     }
-                    let dst = self.alloc_reg(avoid, line)?;
+                    let place = self.free_reg(avoid).filter(|_| self.is_movable(node));
+                    let dst = match place {
+                        Some(dst) => dst,
+                        None if matches!(self.spilling, Spilling::Always { .. }) => {
+                            self.evict(r)?;
+                            continue;
+                        }
+                        None => self.spill_reg(avoid, line)?,
+                    };
                     self.emit(Op::Move { dst, src: r })?;
                     self.owner[usize::from(r)] = None;
                     self.owner[usize::from(dst)] = Some(node);
@@ -903,7 +938,7 @@ impl<'a> GenEmitter<'a> {
             let owners = (0..4).filter_map(|k| self.owner[usize::from(base + k)]);
             if owners
                 .into_iter()
-                .any(|node| node == TEMP_SENTINEL || !self.is_movable(node))
+                .any(|node| node == TEMP_SENTINEL || !self.is_movable(node) && !self.has_home(node))
             {
                 continue;
             }
@@ -1139,7 +1174,7 @@ impl<'a> GenEmitter<'a> {
         let nodes = &self.shader.nodes;
         let pending = |i: usize| {
             need[i]
-                && self.node_reg[i].is_none()
+                && !self.is_known(i)
                 && self.rem_uses[i] != 0
                 && !matches!(
                     nodes[i],
@@ -1207,7 +1242,7 @@ impl<'a> GenEmitter<'a> {
             }
             let mut need = vec![false; n];
             for &t in targets {
-                if t < n && self.node_reg[t].is_none() {
+                if t < n && !self.is_known(t) {
                     need[t] = true;
                 }
             }
@@ -1215,9 +1250,9 @@ impl<'a> GenEmitter<'a> {
             let mut need_loop = [false; MAX_GENERAL_LOOPS];
             loop {
                 for i in (0..n).rev() {
-                    if need[i] && self.node_reg[i].is_none() {
+                    if need[i] && !self.is_known(i) {
                         for s in self.shader.nodes[i].sources() {
-                            if self.node_reg[s].is_none() {
+                            if !self.is_known(s) {
                                 need[s] = true;
                             }
                         }
@@ -1226,7 +1261,7 @@ impl<'a> GenEmitter<'a> {
                 let mut added = false;
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if need[i]
-                        && self.node_reg[i].is_none()
+                        && !self.is_known(i)
                         && let Expr::Input(_, slot) = e
                     {
                         if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) {
@@ -1237,7 +1272,7 @@ impl<'a> GenEmitter<'a> {
                             {
                                 need_lookup[k] = true;
                                 self.shader.lookups[k].for_each_source(|s| {
-                                    if self.node_reg[s].is_none() {
+                                    if !self.is_known(s) {
                                         need[s] = true;
                                     }
                                 });
@@ -1270,7 +1305,7 @@ impl<'a> GenEmitter<'a> {
                 let mut attr_lanes = 0usize;
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if need[i]
-                        && self.node_reg[i].is_none()
+                        && !self.is_known(i)
                         && self.rem_uses[i] > 0
                         && let Expr::Input(_, slot) = e
                         && (ATTRIBUTE_BASE..ATTRIBUTE_END).contains(&slot)
@@ -1387,21 +1422,21 @@ impl<'a> GenEmitter<'a> {
                 let materialize_sources = |this: &mut Self, k: usize| -> Result<()> {
                     let mut one_need = vec![false; n];
                     this.shader.lookups[k].for_each_source(|src| {
-                        if this.node_reg[src].is_none() && this.rem_uses[src] > 0 {
+                        if !this.is_known(src) && this.rem_uses[src] > 0 {
                             one_need[src] = true;
                         }
                     });
                     for i in (0..n).rev() {
-                        if one_need[i] && this.node_reg[i].is_none() {
+                        if one_need[i] && !this.is_known(i) {
                             for s in this.shader.nodes[i].sources() {
-                                if this.node_reg[s].is_none() && this.rem_uses[s] > 0 {
+                                if !this.is_known(s) && this.rem_uses[s] > 0 {
                                     one_need[s] = true;
                                 }
                             }
                         }
                     }
                     for i in 0..n {
-                        if !one_need[i] || this.node_reg[i].is_some() || this.rem_uses[i] == 0 {
+                        if !one_need[i] || this.is_known(i) || this.rem_uses[i] == 0 {
                             continue;
                         }
                         let e = this.shader.nodes[i];
@@ -1471,7 +1506,7 @@ impl<'a> GenEmitter<'a> {
             let mut only_select_cond = vec![true; n];
             let mut has_select_cond_use = vec![false; n];
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                if !need[i] || self.is_known(i) || self.rem_uses[i] == 0 {
                     continue;
                 }
                 match e {
@@ -1493,7 +1528,7 @@ impl<'a> GenEmitter<'a> {
             // clamped base address across all rows of a strided vec4 table.
             let mut uload_only = vec![false; n];
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                if !need[i] || self.is_known(i) || self.rem_uses[i] == 0 {
                     continue;
                 }
                 if let Expr::UniformLoad {
@@ -1514,7 +1549,7 @@ impl<'a> GenEmitter<'a> {
                 }
             }
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                if !need[i] || self.is_known(i) || self.rem_uses[i] == 0 {
                     continue;
                 }
                 if matches!(e, Expr::UniformLoad { .. }) || uload_only[i] {
@@ -1532,7 +1567,7 @@ impl<'a> GenEmitter<'a> {
                 for (k, &want) in need_lookup.iter().enumerate() {
                     if want && !self.lookup_done[k] {
                         for u in self.shader.lookups[k].uv {
-                            if u < n && !uv_only[u] && self.node_reg[u].is_none() {
+                            if u < n && !uv_only[u] && !self.is_known(u) {
                                 uv_only[u] = true;
                                 stack.push(u);
                             }
@@ -1541,7 +1576,7 @@ impl<'a> GenEmitter<'a> {
                 }
                 while let Some(id) = stack.pop() {
                     for s in self.shader.nodes[id].sources() {
-                        if s < n && need[s] && !uv_only[s] && self.node_reg[s].is_none() {
+                        if s < n && need[s] && !uv_only[s] && !self.is_known(s) {
                             uv_only[s] = true;
                             stack.push(s);
                         }
@@ -1606,7 +1641,7 @@ impl<'a> GenEmitter<'a> {
             let mut any_tile = false;
             if self.shader.stage == Stage::Fragment && !self.tile_loaded {
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
-                    if !need[i] || self.node_reg[i].is_some() || self.rem_uses[i] == 0 {
+                    if !need[i] || self.is_known(i) || self.rem_uses[i] == 0 {
                         continue;
                     }
                     if matches!(e, Expr::Input(_, slot) if (GENERAL_TILE_BASE..GENERAL_TILE_BASE + 4).contains(&slot))
@@ -1636,7 +1671,7 @@ impl<'a> GenEmitter<'a> {
                 for pos in 0..order.as_ref().map_or(n, Vec::len) {
                     let i = order.as_ref().map_or(pos, |ids| ids[pos]);
                     if !need[i]
-                        || self.node_reg[i].is_some()
+                        || self.is_known(i)
                         || self.rem_uses[i] == 0
                         || dep_tile[i] != tile_pass
                     {
@@ -1673,6 +1708,7 @@ impl<'a> GenEmitter<'a> {
                             preissue_tex_wave(self, &need_lookup, &dep_lookup, k)?;
                         }
                     }
+                    self.now = pos;
                     let (r, is_temp) = self.materialize(i, 0)?;
                     if is_temp {
                         self.free_temp(r);
@@ -1732,7 +1768,7 @@ impl<'a> GenEmitter<'a> {
             for &t in targets {
                 if t < n
                     && self.rem_uses[t] > 0
-                    && self.node_reg[t].is_none()
+                    && !self.is_known(t)
                     && !self.is_remat(self.shader.nodes[t])
                 {
                     let (r, is_temp) = self.materialize(t, 0)?;
@@ -1790,14 +1826,7 @@ impl<'a> GenEmitter<'a> {
         }
         let expr = self.shader.nodes[node];
         let line = self.shader.lines[node];
-        if let Some(offset) = self.spills.as_ref().and_then(|s| s.offset(node)) {
-            let reg = self.alloc_reg(pinned, line)?;
-            self.emit(Op::ThreadLocal {
-                reg,
-                offset,
-                store: false,
-            })?;
-            self.bind_node(node, reg);
+        if let Some(reg) = self.refill(node, pinned)? {
             return Ok((reg, false));
         }
         match expr {
@@ -2895,7 +2924,7 @@ impl<'a> GenEmitter<'a> {
                 let mut col_counts = [0usize; 4];
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if self.is_open(i)
-                        && self.node_reg[i].is_none()
+                        && !self.is_known(i)
                         && let Expr::UniformLoad {
                             base_word: b,
                             dynamic_index: d,
@@ -3317,16 +3346,16 @@ impl<'a> GenEmitter<'a> {
                     decompose_strided_vec4_index(&self.shader.nodes, idx_node)
                 && array_len >= stride
                 && array_len.is_multiple_of(stride)
-                && self.node_reg[scaled_node].is_none()
-                && cast_inner.is_none_or(|c| self.node_reg[c].is_none())
-                && self.node_reg[mul_node].is_none()
+                && !self.is_known(scaled_node)
+                && cast_inner.is_none_or(|c| !self.is_known(c))
+                && !self.is_known(mul_node)
             {
                 let mut rows = [[None::<usize>; 4]; 4];
                 let mut row_counts = [0usize; 4];
                 let mut row_idx = [None::<(usize, bool)>; 4];
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if self.is_open(i)
-                        && self.node_reg[i].is_none()
+                        && !self.is_known(i)
                         && let Expr::UniformLoad {
                             base_word: b,
                             dynamic_index: Some(d),
@@ -3337,7 +3366,7 @@ impl<'a> GenEmitter<'a> {
                         && b == u_idx
                         && a == array_len
                         && l < 4
-                        && self.node_reg[d].is_none()
+                        && !self.is_known(d)
                         && let Some((r, sc, _, _, st, roff, is_add)) =
                             decompose_strided_vec4_index(&self.shader.nodes, d)
                         && r == raw_idx
@@ -3426,8 +3455,8 @@ impl<'a> GenEmitter<'a> {
                         }
                         this.rem_uses[n] -= 1;
                         if this.rem_uses[n] == 0 {
-                            if this.node_reg[n].is_some() {
-                                this.free_node(n);
+                            if this.is_known(n) {
+                                this.drop_value(n);
                                 return false;
                             }
                             return true;
@@ -3615,7 +3644,7 @@ impl<'a> GenEmitter<'a> {
             if wide {
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if self.is_open(i)
-                        && self.node_reg[i].is_none()
+                        && !self.is_known(i)
                         && let Expr::UniformLoad {
                             base_word: b,
                             dynamic_index: d,
@@ -3793,7 +3822,7 @@ impl<'a> GenEmitter<'a> {
             };
             add_node(chunk_word, usize::from(word & 3), node);
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if i == node || !self.is_open(i) || self.node_reg[i].is_some() {
+                if i == node || !self.is_open(i) || self.is_known(i) {
                     continue;
                 }
                 if let Expr::UniformLoad {
@@ -3941,7 +3970,7 @@ impl<'a> GenEmitter<'a> {
             });
         if free_regs >= 8 && group.iter().any(Option::is_none) {
             for (i, &e) in self.shader.nodes.iter().enumerate() {
-                if !self.is_open(i) || self.node_reg[i].is_some() {
+                if !self.is_open(i) || self.is_known(i) {
                     continue;
                 }
                 if let Some(w) = static_uniform_linked_word(
@@ -4596,6 +4625,10 @@ pub(in crate::glsl::graphics) struct Version {
 thread_local! {
     pub(in crate::glsl::graphics) static VERSIONS: std::cell::RefCell<Vec<Version>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// How many registers a shader has at first, to see what happens when
+    /// there are not enough. 0 for the usual number.
+    pub(in crate::glsl::graphics) static TIGHT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
 }
 #[cfg(test)]
 impl GenEmitter<'_> {
@@ -4707,6 +4740,8 @@ struct StageBuilt {
     quad_helpers: bool,
     wide_regs: bool,
     mrt_reused_lit: bool,
+    /// Memory of a thread for values that have no register.
+    private_bytes: u32,
 }
 
 /// Fast hardware `VAR_TEX` + `v2f16` path for general fragment shaders (including
@@ -5043,6 +5078,7 @@ fn try_build_general_var_tex_fp16(
         quad_helpers: true,
         wide_regs: enc.wide_regs,
         mrt_reused_lit: false,
+        private_bytes: enc.tls_per_thread,
     })
 }
 
@@ -5305,7 +5341,7 @@ fn build_general_stage(
     // spill traffic and only runs after saving a working wide program.
     let roots = general_roots(shader, true, packed_vs_varyings, true);
     let demand = skips::Demand::new(shader, &live_nodes, &roots, fs_var_loc);
-    let attempts = [
+    let first = [
         (true, false, false, false),
         (true, true, false, false),
         (false, false, false, false),
@@ -5314,9 +5350,24 @@ fn build_general_stage(
         (false, true, false, true),
         (false, true, true, false),
     ];
-    for (skips, wide_regs, joint_varyings, compact_alu) in attempts {
+    let first = first.map(|(skips, wide, joint, compact)| Attempt {
+        joint,
+        compact,
+        ..Attempt::new(skips, wide, Spilling::Straight)
+    });
+    for attempt in Attempt::before_last(first) {
+        let Attempt {
+            skips,
+            wide: wide_regs,
+            joint: joint_varyings,
+            compact: compact_alu,
+            spilling,
+        } = attempt;
         if skips && demand.is_none() {
             continue;
+        }
+        if fallback.is_some() && spilling != Spilling::Straight {
+            break;
         }
         if compact_alu && (!can_reorder || (wide_regs && fallback.is_none())) {
             continue;
@@ -5343,6 +5394,8 @@ fn build_general_stage(
             node_reg: vec![None; n],
             owner: [None; 64],
             spills: None,
+            spilling,
+            now: 0,
             // The hardware loads these registers before the shader starts.
             reserved_mask: u64::from(plan.needs_frag_pos) << 59
                 | u64::from(plan.needs_facing) << 58,
@@ -5375,6 +5428,10 @@ fn build_general_stage(
             #[cfg(test)]
             jumps: Vec::new(),
         };
+
+        if matches!(spilling, Spilling::Always { .. }) {
+            emitter.start_spilling();
+        }
 
         let mut message_preload_2 = 0;
         let emit_res: Result<()> = (|| {
@@ -5712,8 +5769,9 @@ fn build_general_stage(
             quad_helpers: enc.has_quad_helpers,
             wide_regs: enc.wide_regs,
             mrt_reused_lit: emitter.mrt_reused_lit,
+            private_bytes: enc.tls_per_thread,
         };
-        if enc.tls_per_thread != 0 || fallback.is_some() {
+        if spilling == Spilling::Straight && (enc.tls_per_thread != 0 || fallback.is_some()) {
             let traffic = emitter
                 .ops
                 .iter()
@@ -5748,9 +5806,66 @@ fn build_general_stage(
     Err(last_reg_err.unwrap_or_else(|| error(1, "register pressure exceeds 60-register limit")))
 }
 
-/// Whether to skip blocks, and whether to use all registers.
-const STAGE_ATTEMPTS: [(bool, bool); 4] =
-    [(true, false), (true, true), (false, false), (false, true)];
+/// A way to emit a shader that may need too many registers.
+#[derive(Clone, Copy)]
+struct Attempt {
+    /// Jump over blocks.
+    skips: bool,
+    /// Use all registers, with half as many threads.
+    wide: bool,
+    /// Compute all that a vertex shader stores before it stores anything.
+    joint: bool,
+    /// Take another order of evaluation.
+    compact: bool,
+    spilling: Spilling,
+}
+
+impl Attempt {
+    fn new(skips: bool, wide: bool, spilling: Spilling) -> Self {
+        Self {
+            skips,
+            wide,
+            joint: false,
+            compact: false,
+            spilling,
+        }
+    }
+
+    /// Those for the two halves of a vertex shader.
+    fn of_half() -> impl Iterator<Item = Self> {
+        let first = [(true, false), (true, true), (false, false), (false, true)];
+        Self::before_last(first.map(|(skips, wide)| Self::new(skips, wide, Spilling::Never)))
+    }
+
+    /// Without enough registers in any of the `first` ones, values have to
+    /// leave theirs.
+    fn before_last<const N: usize>(first: [Self; N]) -> impl Iterator<Item = Self> {
+        const ROOMS: [u8; 4] = [8, 18, 30, 42];
+        let all = |wide, rooms: [u8; 4]| {
+            [true, false].into_iter().flat_map(move |skips| {
+                rooms.map(|room| Self::new(skips, wide, Spilling::Always { room }))
+            })
+        };
+        #[cfg(test)]
+        if TIGHT.get() > 0 {
+            let few = all(false, [3, 6, 9, 13]);
+            return few.chain(all(true, ROOMS)).collect::<Vec<_>>().into_iter();
+        }
+        first
+            .into_iter()
+            .chain(all(true, ROOMS))
+            .collect::<Vec<_>>()
+            .into_iter()
+    }
+}
+
+/// A vertex shader in two parts.
+struct Halves {
+    /// Where the position shader and the varying shader start.
+    entries: (usize, usize),
+    wide: (bool, bool),
+    private_bytes: u32,
+}
 
 /// Emit split Bifrost v7 IDVS Position + Varying vertex shaders sharing the
 /// unified VS push-uniform layout and attribute slots. Each sub-stage chooses
@@ -5767,16 +5882,22 @@ fn build_general_idvs(
     vs_attr_hw_slot: &[Option<u8>],
     packed_vs_varyings: &[PackedVarying],
     code: &mut Vec<u8>,
-) -> Option<(usize, usize, bool, bool)> {
+) -> Option<Halves> {
     let start = code.len();
     let n = vertex.nodes.len();
 
     // 1. Position VS (primary): only gl_Position, r58..r59 reserved for IDVS pos addr.
     let (pos_live_base, _, pos_rem_base) = mark_general_live_roots(vertex, true, &[], false);
-    let mut pos_result: Option<(usize, bool)> = None;
+    let mut pos_result: Option<(usize, bool, u32)> = None;
     let roots = general_roots(vertex, true, &[], false);
     let demand = skips::Demand::new(vertex, &pos_live_base, &roots, &[]);
-    for (skips, try_wide) in STAGE_ATTEMPTS {
+    for attempt in Attempt::of_half() {
+        let Attempt {
+            skips,
+            wide: try_wide,
+            spilling,
+            ..
+        } = attempt;
         if skips && demand.is_none() {
             continue;
         }
@@ -5799,6 +5920,8 @@ fn build_general_idvs(
             node_reg: vec![None; n],
             owner: [None; 64],
             spills: None,
+            spilling,
+            now: 0,
             reserved_mask: (1u64 << 58) | (1u64 << 59),
             frag_coord_y_slot: None,
             instance_id_slot,
@@ -5829,6 +5952,9 @@ fn build_general_idvs(
             #[cfg(test)]
             jumps: Vec::new(),
         };
+        if matches!(spilling, Spilling::Always { .. }) {
+            pos_em.start_spilling();
+        }
         let pos = vertex.main;
         if pos_em.place_outputs(&pos.idx[..4], false, 0x1f, 1).is_err() {
             continue;
@@ -5902,11 +6028,11 @@ fn build_general_idvs(
         if let Some(enc) = sched::encode(&pos_em.ops, false, code).ok().flatten() {
             #[cfg(test)]
             pos_em.keep_version(0);
-            pos_result = Some((pos_entry, enc.wide_regs));
+            pos_result = Some((pos_entry, enc.wide_regs, enc.tls_per_thread));
             break;
         }
     }
-    let Some((pos_entry, pos_wide)) = pos_result else {
+    let Some((pos_entry, pos_wide, pos_bytes)) = pos_result else {
         code.truncate(start);
         return None;
     };
@@ -5915,10 +6041,16 @@ fn build_general_idvs(
     let var_start = code.len();
     let (var_live_base, _, var_rem_base) =
         mark_general_live_roots(vertex, false, packed_vs_varyings, false);
-    let mut var_result: Option<(usize, bool)> = None;
+    let mut var_result: Option<(usize, bool, u32)> = None;
     let roots = general_roots(vertex, false, packed_vs_varyings, false);
     let demand = skips::Demand::new(vertex, &var_live_base, &roots, &[]);
-    for (skips, try_wide) in STAGE_ATTEMPTS {
+    for attempt in Attempt::of_half() {
+        let Attempt {
+            skips,
+            wide: try_wide,
+            spilling,
+            ..
+        } = attempt;
         if skips && demand.is_none() {
             continue;
         }
@@ -5941,6 +6073,8 @@ fn build_general_idvs(
             node_reg: vec![None; n],
             owner: [None; 64],
             spills: None,
+            spilling,
+            now: 0,
             reserved_mask: 0,
             frag_coord_y_slot: None,
             instance_id_slot,
@@ -5971,6 +6105,9 @@ fn build_general_idvs(
             #[cfg(test)]
             jumps: Vec::new(),
         };
+        if matches!(spilling, Spilling::Always { .. }) {
+            var_em.start_spilling();
+        }
         let mut var_ok = true;
         for (i, pv) in packed_vs_varyings.iter().enumerate() {
             if var_em.place_outputs(&pv.lanes, true, 0x7f, 1).is_err()
@@ -5988,15 +6125,19 @@ fn build_general_idvs(
         if let Some(enc) = sched::encode(&var_em.ops, false, code).ok().flatten() {
             #[cfg(test)]
             var_em.keep_version(0);
-            var_result = Some((var_entry, enc.wide_regs));
+            var_result = Some((var_entry, enc.wide_regs, enc.tls_per_thread));
             break;
         }
     }
-    let Some((var_entry, var_wide)) = var_result else {
+    let Some((var_entry, var_wide, var_bytes)) = var_result else {
         code.truncate(start);
         return None;
     };
-    Some((pos_entry, var_entry, pos_wide, var_wide))
+    Some(Halves {
+        entries: (pos_entry, var_entry),
+        wide: (pos_wide, var_wide),
+        private_bytes: pos_bytes.max(var_bytes),
+    })
 }
 
 fn detect_position_bounds(
@@ -6958,7 +7099,9 @@ pub(super) fn link_general(
         colors,
         &mut code,
     )?;
-    fs_built.fragment_config.vs_wide_regs = vs_built.wide_regs;
+    let fragment_config = &mut fs_built.fragment_config;
+    fragment_config.vs_wide_regs = vs_built.wide_regs;
+    fragment_config.tls_per_thread = vs_built.private_bytes.max(fragment_config.tls_per_thread);
 
     let (idvs_entries, idvs_wide) = if want_idvs_meta {
         let ubuf_slots = vs_built
@@ -6989,7 +7132,11 @@ pub(super) fn link_general(
             &packed_vs_varyings,
             &mut code,
         ) {
-            Some((pos, var, pw, vw)) => (Some((pos, var)), (pw, vw)),
+            Some(halves) => {
+                let bytes = &mut fs_built.fragment_config.tls_per_thread;
+                *bytes = halves.private_bytes.max(*bytes);
+                (Some(halves.entries), halves.wide)
+            }
             None => (None, (false, false)),
         }
     } else {
