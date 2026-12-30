@@ -1,7 +1,7 @@
 //! Resolve a materialized four-plane color image without changing any
 //! source samples. All four lookups use the same integer framebuffer texel.
 use super::*;
-use crate::{BatchDraw, RasterDraw, Sampler, StorageLayout, Triangle};
+use crate::{BatchDraw, RasterDraw, Sampler, StorageLayout, TargetFormat, Triangle};
 use g31_compiler::graphics::{Program, Stage, compile_general_shader, link};
 use std::sync::OnceLock;
 
@@ -126,7 +126,13 @@ impl Device {
         }
         dst.validate(self, to)?;
         let [a, b, c, d] = checked(self, src, attachment_offset(src_offset)?)?;
-        let view = |offset| src.sample_at(self, offset, Sampler::NEAREST);
+        // A pass encodes the average for an sRGB image, so it needs colors.
+        let format = match src.buffer.target_format() {
+            TargetFormat::Srgb8Alpha8 => *b"SB24",
+            _ if src.bgra => *b"AR24",
+            _ => *b"AB24",
+        };
+        let view = |offset| src.sample_at_format(self, offset, format, Sampler::NEAREST);
         // Ordinary sampled views participate in the normal read reservations.
         // Each table points at one checked plane of the original storage.
         let texture = self.sample_multi(&[&view(a)?, &view(b)?, &view(c)?, &view(d)?])?;
