@@ -6,22 +6,33 @@ use g31_linux::RenderOp;
 
 const MAX_BYTES: usize = 34 << 20;
 
+/// Primitives that can be recorded. More than one pass can do of them are
+/// submitted in parts.
+pub(super) fn limit() -> usize {
+    if audited() {
+        g31_linux::MAX_MESH_PASS_TRIANGLES
+    } else {
+        64 << 20
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(super) struct Usage {
     triangles: usize,
     /// Those of them in draws that a pass does as a whole.
     whole: usize,
     streams: usize,
+    /// Bytes that the vertex shaders write.
+    pub(super) outputs: usize,
     pub(super) expansion: polygon::Budget,
 }
 
 impl Usage {
-    pub(super) fn set_triangles(&mut self, triangles: usize) {
-        self.triangles = triangles;
-        self.whole = 0;
+    pub(super) fn triangles(&self) -> usize {
+        self.triangles
     }
     pub fn check_count(self, n: usize) -> Result<()> {
-        if n > g31_linux::MAX_MESH_PASS_TRIANGLES.saturating_sub(self.triangles) {
+        if n > limit().saturating_sub(self.triangles) {
             return Err(OUT_OF_MEMORY);
         }
         Ok(())
@@ -71,6 +82,42 @@ fn stays_whole(state: &Recorded) -> bool {
         && g31_linux::is_packable_program(&state.program)
 }
 
+impl Packet {
+    fn stays_whole(&self) -> bool {
+        self.mesh() || stays_whole(&self.state) && self.generated.is_none()
+    }
+
+    /// Bytes that the draw keeps in lists of its own.
+    fn host_bytes(&self) -> usize {
+        let generated = self.generated.as_ref();
+        generated.map_or(0, |g| {
+            size_of::<geometry::Generated>() + allocation(&g.outputs)
+        }) + self.edges.bytes()
+            + self.state.values.heap_bytes()
+            + self
+                .state
+                .second_texture
+                .as_deref()
+                .map_or(0, std::mem::size_of_val)
+            + allocation(&self.state.extra_textures)
+            + allocation(&self.vertices)
+            + self.position_z.as_ref().map_or(0, allocation)
+            + self.position_w.as_ref().map_or(0, allocation)
+            + self.uv.as_ref().map_or(0, allocation)
+            + self.colors.as_ref().map_or(0, allocation)
+            + self.flat_integer.as_ref().map_or(0, allocation)
+            + self.extra.as_ref().map_or(0, allocation)
+            + self
+                .indexed
+                .as_ref()
+                .map_or(0, |mesh| mesh.reserved_bytes())
+            + self
+                .general_mesh
+                .as_ref()
+                .map_or(0, |mesh| mesh.reserved_bytes())
+    }
+}
+
 impl Inputs {
     pub(super) fn packet_bytes(&self) -> usize {
         self.budget.streams + self.pending.len() * size_of::<Packet>()
@@ -94,6 +141,7 @@ impl Inputs {
         let draw = whole || entry == Entry::Single;
         let clear = entry == Entry::Clear;
         let next = Usage {
+            outputs: self.budget.outputs,
             expansion,
             triangles: self.budget.triangles + n,
             whole: self.budget.whole + if whole { n } else { 0 },
@@ -104,9 +152,10 @@ impl Inputs {
                 .ok_or(OUT_OF_MEMORY)?,
         };
         let ops = next.triangles - next.whole - self.clears.len() - usize::from(clear);
-        if ops > MAX_TRIANGLES {
+        if ops > MAX_TRIANGLES && audited() {
             return Err(OUT_OF_MEMORY);
         }
+        let ops = ops.min(MAX_TRIANGLES);
         let deferred = expansion.host_bytes()
             + ops * size_of::<RenderOp>().max(size_of::<g31_linux::MrtOp>())
             + (self.pending.len() + usize::from(draw))
@@ -199,53 +248,28 @@ impl Inputs {
     }
     #[inline]
     pub(super) fn push_general_packet(&mut self, packet: Packet, next: Usage) -> Result<()> {
-        let wide = packet.state.program.is_general()
-            && packet.state.program.general_attributes().len() > 4;
+        let wide = packet.is_wide();
         let written = packet.raster.written();
         let logic_or_adv = matches!(
             packet.blend0(),
             g31_linux::BlendMode::Logic(_) | g31_linux::BlendMode::Advanced(_)
         );
         let occ = packet.occlusion.is_some();
+        let outputs = next.outputs + packet.output_bytes();
         push(&mut self.pending, packet)?;
         self.has_wide_general |= wide;
         self.pending_written_slots |= written;
         self.has_logic_or_advanced_blend |= logic_or_adv;
         self.has_occlusion |= occ;
         self.has_mesh = true;
-        self.budget = next;
+        self.budget = Usage { outputs, ..next };
         Ok(())
     }
     pub(super) fn push_packet(&mut self, packet: Packet, page: usize) -> Result<()> {
-        let streams = packet.generated.as_ref().map_or(0, |g| {
-            size_of::<geometry::Generated>() + allocation(&g.outputs)
-        }) + packet.edges.bytes()
-            + packet.state.values.heap_bytes()
-            + packet
-                .state
-                .second_texture
-                .as_deref()
-                .map_or(0, std::mem::size_of_val)
-            + allocation(&packet.state.extra_textures)
-            + allocation(&packet.vertices)
-            + packet.position_z.as_ref().map_or(0, allocation)
-            + packet.position_w.as_ref().map_or(0, allocation)
-            + packet.uv.as_ref().map_or(0, allocation)
-            + packet.colors.as_ref().map_or(0, allocation)
-            + packet.flat_integer.as_ref().map_or(0, allocation)
-            + packet.extra.as_ref().map_or(0, allocation)
-            + packet
-                .indexed
-                .as_ref()
-                .map_or(0, |mesh| mesh.reserved_bytes())
-            + packet
-                .general_mesh
-                .as_ref()
-                .map_or(0, |mesh| mesh.reserved_bytes());
-        let next = self.projected(
+        let mut next = self.projected(
             packet.primitives() * packet.raster.passes(),
-            streams,
-            if packet.mesh() || stays_whole(&packet.state) && packet.generated.is_none() {
+            packet.host_bytes(),
+            if packet.stays_whole() {
                 Entry::Whole
             } else {
                 Entry::Single
@@ -253,8 +277,8 @@ impl Inputs {
             0,
             self.budget.expansion.with_packet(&packet, page)?,
         )?;
-        let wide = packet.state.program.is_general()
-            && packet.state.program.general_attributes().len() > 4;
+        next.outputs += packet.output_bytes();
+        let wide = packet.is_wide();
         let written = packet.raster.written();
         let logic_or_adv = matches!(
             packet.blend0(),
@@ -279,8 +303,7 @@ impl Inputs {
         self.has_occlusion = false;
         self.has_mesh = false;
         for p in &self.pending {
-            self.has_wide_general |=
-                p.state.program.is_general() && p.state.program.general_attributes().len() > 4;
+            self.has_wide_general |= p.is_wide();
             self.pending_written_slots |= p.raster.written();
             self.has_logic_or_advanced_blend |= matches!(
                 p.blend0(),
@@ -289,6 +312,25 @@ impl Inputs {
             self.has_occlusion |= p.occlusion.is_some();
             self.has_mesh |= p.mesh();
         }
+    }
+
+    /// Work out again what the recorded draws and clears need.
+    pub(super) fn recount(&mut self) {
+        let mut sum = Usage {
+            triangles: 2 * self.clears.len(),
+            ..Usage::default()
+        };
+        for packet in &self.pending {
+            let triangles = packet.primitives() * packet.raster.passes();
+            sum.triangles += triangles;
+            sum.whole += if packet.stays_whole() { triangles } else { 0 };
+            sum.streams += packet.host_bytes();
+            sum.outputs += packet.output_bytes();
+        }
+        self.budget = Usage {
+            expansion: self.budget.expansion,
+            ..sum
+        };
     }
 
     pub(super) fn push_clear(

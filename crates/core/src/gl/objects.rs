@@ -1354,42 +1354,42 @@ impl Objects {
         let fragment = (ids.len() == 2)
             .then(|| stage(Stage::Fragment))
             .transpose()?;
-        let linked = if let Some((ref frag, ref b)) = fragment
-            && (vertex.is_general() || frag.is_general())
-            && fb_names.is_empty()
-        {
-            let gvs =
-                graphics::compile_general_shader(Stage::Vertex, &a).map_err(|d| d.to_string())?;
-            let mut gfs =
-                graphics::compile_general_shader(Stage::Fragment, b).map_err(|d| d.to_string())?;
-            gfs.allow_fixed_function_mrt();
-            graphics::link_with_indexed_targets(&gvs, &gfs, 0, &output_req, 1)
-                .map_err(|d| d.to_string())
-        } else {
-            graphics::link_with_feedback(
-                &vertex,
-                fragment.as_ref().map(|(s, _)| s),
-                0,
-                &output_req,
-                1,
-                &fb_names,
-                !feedback.separate,
-            )
-            .map_err(|d| d.to_string())
-            .or_else(|legacy_err| {
-                if fb_names.is_empty()
-                    && let Some((_, ref b)) = fragment
-                    && let Ok(gvs) = graphics::compile_general_shader(Stage::Vertex, &a)
-                    && let Ok(mut gfs) = graphics::compile_general_shader(Stage::Fragment, b)
-                {
-                    gfs.allow_fixed_function_mrt();
-                    graphics::link_with_indexed_targets(&gvs, &gfs, 0, &output_req, 1)
-                        .map_err(|_| legacy_err)
-                } else {
-                    Err(legacy_err)
-                }
-            })
+        let general = |fragment: &str| {
+            let vertex = graphics::compile_general_shader(Stage::Vertex, &a)?;
+            let mut fragment = graphics::compile_general_shader(Stage::Fragment, fragment)?;
+            fragment.allow_fixed_function_mrt();
+            graphics::link_with_indexed_targets(&vertex, &fragment, 0, &output_req, 1)
         };
+        let linked = match &fragment {
+            Some((f, b)) if fb_names.is_empty() && (vertex.is_general() || f.is_general()) => {
+                general(b)
+            }
+            _ => {
+                let small = graphics::link_with_feedback(
+                    &vertex,
+                    fragment.as_ref().map(|(s, _)| s),
+                    0,
+                    &output_req,
+                    1,
+                    &fb_names,
+                    !feedback.separate,
+                );
+                match &fragment {
+                    // Only a few of these programs can draw many triangles
+                    // with one job.
+                    Some((_, b))
+                        if fb_names.is_empty()
+                            && small.as_ref().map_or(true, |p| {
+                                !super::vertex::audited() && !g31_linux::is_packable_program(p)
+                            }) =>
+                    {
+                        general(b).or(small)
+                    }
+                    _ => small,
+                }
+            }
+        }
+        .map_err(|d| d.to_string());
         linked.map(|mut program| {
             if program.size_only() && full_texel_extent {
                 program.require_texel_storage();

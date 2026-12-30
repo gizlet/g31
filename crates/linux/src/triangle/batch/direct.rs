@@ -54,6 +54,9 @@ pub struct PassWaits<'a> {
     pub deferred: Option<&'a dyn Fn() -> io::Result<Vec<Fence>>>,
     pub writes: &'a [crate::ImageWrite],
     pub reads: Option<&'a std::sync::Mutex<Vec<crate::ImageWrite>>>,
+    /// Those that count samples of some draws. The states of the draws have
+    /// the addresses.
+    pub queries: &'a [&'a crate::Occlusion],
 }
 
 /// How each of several targets takes the color of a draw.
@@ -82,6 +85,7 @@ struct Item<'a> {
 /// A pass whose draws have all been checked.
 pub(super) struct DirectPass<'a> {
     frame: Frame,
+    queries: crate::triangle::occlusion::Batch<'a>,
     /// Numbers of items by the hash of what they have in common with others.
     recent: [u16; 32],
     forward_pixels: bool,
@@ -247,6 +251,7 @@ impl<'a> DirectPass<'a> {
         frame: Frame,
         draws: &'a [ListDraw<'a>],
         routes: &[Route<'a>],
+        queries: &[&'a crate::Occlusion],
     ) -> io::Result<Self> {
         if draws.is_empty() {
             return Err(invalid("a pass without any draw"));
@@ -254,8 +259,10 @@ impl<'a> DirectPass<'a> {
         let info = device.info();
         let mut pass = Self {
             frame,
+            queries: crate::triangle::occlusion::Batch::of(device, queries)?,
             recent: [0; 32],
-            forward_pixels: device.1.forward_pixels,
+            // A draw must not hide what another one counts.
+            forward_pixels: device.1.forward_pixels && queries.is_empty(),
             features: info.tiler_features,
             texture_features: info.texture_features,
             items: Vec::with_capacity(draws.len()),
@@ -316,6 +323,11 @@ impl<'a> DirectPass<'a> {
             (b.shaders, b.textures, b.indexed)
         } else {
             self.frame.check(program, route.is_some())?;
+            if state.counter != 0
+                && (!self.queries.counts_at(state.counter) || program.restores_depth())
+            {
+                return Err(invalid("a draw for an unknown query"));
+            }
             let has_depth = self.frame.depth.is_some();
             state
                 .validate_raster(self.frame.size, has_depth)
@@ -525,7 +537,7 @@ impl Device {
         } else {
             draws
         };
-        let pass = DirectPass::new(self, frame, draws, &[])?;
+        let pass = DirectPass::new(self, frame, draws, &[], waits.queries)?;
         let depth = target.depth.map(|z| z.buffer);
         let written: Vec<&Buffer> = [target.color.buffer].into_iter().chain(depth).collect();
         let checksums = pass.frame.checksums(target.color);
@@ -611,6 +623,9 @@ impl Device {
         let frame = &mut frame[..pass.frame.bytes()];
         pass.frame.encode(addresses, frame)?;
 
+        let claims = pass.queries.begin()?;
+        let mut inputs: Vec<&Fence> = Vec::new();
+        claims.dependencies(waits.inputs, &mut inputs)?;
         // The first one is what puts both jobs of the pass in order.
         let mut vertex: Vec<u32> = Vec::with_capacity(3 + others.len());
         for handle in [&geometry, &code, &heap].map(Buffer::handle) {
@@ -619,6 +634,7 @@ impl Device {
             }
         }
         vertex.extend(others.iter().map(Buffer::handle));
+        vertex.extend(pass.queries.buffers().map(Buffer::handle));
         let mut buffers: Vec<Buffer> = Vec::with_capacity(8 + 2 * pass.textures.len());
         let mut planes: Vec<&Buffer> = Vec::new();
         for view in pass.textures.iter().flat_map(|t| t.views()) {
@@ -638,6 +654,7 @@ impl Device {
         buffers.extend([&geometry, &fragment, &code, &heap].map(Clone::clone));
         buffers.extend(ring.map(|(buffer, _)| buffer));
         buffers.extend(written.iter().map(|&b| b.clone()));
+        buffers.extend(pass.queries.buffers().cloned());
         let mut buffers = unique(buffers);
 
         if checksums.is_none() {
@@ -673,11 +690,12 @@ impl Device {
             &handles,
             buffers,
             samples,
-            waits.inputs,
+            &inputs,
             &before,
             checksums.is_some(),
         )?;
         drop(guard);
+        claims.publish(&finish);
         if let Some(checksums) = &checksums {
             checksums.submitted(&finish);
             crate::submit::run_submitted_hook(&finish);

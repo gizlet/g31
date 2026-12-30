@@ -380,6 +380,20 @@ pub(super) struct Flight {
     generations: Vec<query::Occlusion>,
 }
 
+impl Inputs {
+    /// Whether no draw of the pass has to come apart.
+    pub(super) fn draws_whole(&self) -> bool {
+        self.gpu_draw.is_none()
+            && self.barriers.is_empty()
+            && self.pending.iter().all(|p| {
+                p.generated.is_none()
+                    && !p.raster.expands()
+                    && p.raster.passes() == 1
+                    && g31_linux::is_packable_program(&p.state.program)
+            })
+    }
+}
+
 fn generations(i: &Inputs) -> Result<Vec<query::Occlusion>> {
     let mut set = Vec::<query::Occlusion>::new();
     set.try_reserve_exact(i.pending.len() + usize::from(i.gpu_draw.is_some()))
@@ -484,12 +498,33 @@ pub(in crate::gl) fn before_flush(wait: bool) -> Option<i32> {
 pub(super) fn launch(device: &Device, colors: &Colors, depth: Option<&Plane>, flip_y: bool) -> i32 {
     let result = current(|c| {
         let ready = generations(&c.inputs).and_then(|generations| {
-            let run = match submit_bound(c, device, colors, depth, flip_y, true)? {
+            // Tests let another thread wait for one job after the other.
+            let apart = super::audited();
+            let run = match submit_bound(c, device, colors, depth, flip_y, apart)? {
                 Flush::Streaming(run) => Ok(run),
                 Flush::Indirect(job) => job.start(),
                 Flush::Rejected(g31_abi::BUSY) => return Ok(RETRY),
                 Flush::Rejected(code) => return Ok(code),
-                Flush::Active { .. } => unreachable!("deferred pass exported a synchronous fence"),
+                Flush::Active {
+                    fence,
+                    write,
+                    held,
+                    _reads,
+                } => {
+                    let (token, done) = gpu_draw::Running::pair_completion();
+                    fence.on_complete(move |ok| {
+                        drop(_reads);
+                        if ok {
+                            for lease in write.into_iter().chain(held) {
+                                lease.complete();
+                            }
+                        } else {
+                            drop((write, held));
+                        }
+                        done.complete(ok);
+                    });
+                    Ok(token)
+                }
             };
             let Ok(token) = run else {
                 for q in generations {
@@ -844,7 +879,7 @@ impl Layout {
             let Some(packet) = packets.get(idx) else {
                 break;
             };
-            if packet.occlusion.is_some() || packet.raster.passes() != 1 {
+            if packet.raster.passes() != 1 {
                 return Ok(None);
             }
             let state = rasters.get(idx);

@@ -255,7 +255,7 @@ impl Device {
         if draws.list.is_empty() {
             draws.push(nothing()?, &REPLACE, [0; 8]);
         }
-        let pass = DirectPass::new(self, frame, &draws.list, &draws.routes)?;
+        let pass = DirectPass::new(self, frame, &draws.list, &draws.routes, waits.queries)?;
         let colors = targets.colors.iter().flatten().map(|c| c.target.buffer);
         let written: Vec<&Buffer> = colors.chain(targets.depth.map(|z| z.buffer)).collect();
         self.submit_direct(&pass, &written, None, waits)

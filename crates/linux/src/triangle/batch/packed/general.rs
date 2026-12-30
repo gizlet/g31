@@ -1860,6 +1860,7 @@ impl GeneralMesh {
             count: buf_count as u8,
             buffer_of: [0; 8],
             index_offset: index_va,
+            index_bias: 0,
             absolute_va: true,
         };
         let mut buf_bo_idx = [0u8; MAX_DIRECT_BUFFERS];
@@ -1944,6 +1945,21 @@ impl GeneralMesh {
                 first_head,
             })),
         })
+    }
+
+    /// Indices that start at `first`, which is the first vertex of the buffers.
+    pub fn starting_at(mut self, first: u32) -> io::Result<Self> {
+        if first != 0 {
+            let bias = i32::try_from(first).map_err(|_| invalid("vertex numbers are too large"))?;
+            match &mut self.storage {
+                MeshStorage::Direct(dm) if self.indices_len > 0 => {
+                    let direct = dm.layout.direct.as_mut();
+                    direct.ok_or_else(|| invalid("no buffers"))?.index_bias = -bias;
+                }
+                _ => return Err(invalid("vertices without indices in a buffer")),
+            }
+        }
+        Ok(self)
     }
 
     /// Zero-clone variant of [`Self::new_direct_multi`] taking owned `Buffer`
@@ -2401,28 +2417,8 @@ impl GeneralMesh {
     }
 
     pub fn read_index_u16(&self, pos: usize) -> u16 {
-        if let MeshStorage::Direct(dm) = &self.storage
-            && self.indices_len > 0
-            && let Some(bo) = &dm.bos[0]
-        {
-            return match dm.layout.index_type {
-                IndexType::U8 => {
-                    let mut raw = [0u8; 1];
-                    let _ = bo.read(dm.index_off + pos as u64, &mut raw);
-                    u16::from(raw[0])
-                }
-                IndexType::U16 => {
-                    let mut raw = [0u8; 2];
-                    let _ = bo.read(dm.index_off + (pos as u64) * 2, &mut raw);
-                    u16::from_le_bytes(raw)
-                }
-                IndexType::U32 => {
-                    let mut raw = [0u8; 4];
-                    let _ = bo.read(dm.index_off + (pos as u64) * 4, &mut raw);
-                    u32::from_le_bytes(raw) as u16
-                }
-                IndexType::None => 0,
-            };
+        if matches!(self.storage, MeshStorage::Direct(_)) && self.indices_len > 0 {
+            return self.read_index_u32(pos) as u16;
         }
         let staged = self.staged();
         let layout = self.layout(0).expect("validated general mesh layout");
@@ -2435,7 +2431,7 @@ impl GeneralMesh {
             && self.indices_len > 0
             && let Some(bo) = &dm.bos[0]
         {
-            return match dm.layout.index_type {
+            let index = match dm.layout.index_type {
                 IndexType::U8 => {
                     let mut raw = [0u8; 1];
                     let _ = bo.read(dm.index_off + pos as u64, &mut raw);
@@ -2453,6 +2449,7 @@ impl GeneralMesh {
                 }
                 IndexType::None => 0,
             };
+            return index.wrapping_add_signed(dm.layout.index_bias());
         }
         u32::from(self.read_index_u16(pos))
     }

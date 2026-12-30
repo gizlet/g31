@@ -6,6 +6,7 @@ pub(super) mod conventional;
 #[cfg(test)]
 mod gather;
 mod indexed;
+pub(super) use indexed::IndexSpan;
 mod integer;
 
 const MAX: usize = super::MAX_ATTRIBS;

@@ -123,6 +123,8 @@ pub struct Draw {
     /// Vertices or indices of an instance.
     pub count: u32,
     pub indices: u64,
+    /// Added to each index.
+    pub index_bias: i32,
     /// Width of points and lines, or the address of the sizes.
     pub size: u64,
     pub tiler: u64,
@@ -133,6 +135,7 @@ pub struct Draw {
 impl Draw {
     fn primitive(&self, out: &mut [u8], extra: u32) {
         word(out, 0, self.primitive | DEPTH_CULL | TILER_SPLIT | extra);
+        word(out, 4, self.index_bias as u32);
         word(out, 12, self.count - 1);
         double(out, 16, self.indices);
         double(out, 24, self.size);

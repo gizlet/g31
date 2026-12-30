@@ -238,7 +238,7 @@ pub(super) fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) 
         && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
         && g31_linux::is_packable_program(p)
         && p.output_mask() != 0
-        && c.inputs.queries.can_detach()
+        && c.inputs.queries.only_samples()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -574,7 +574,7 @@ impl GeneralCapture {
             raster,
             per_instance,
             general_mesh: Some(self),
-            rare: None,
+            rare: Rare::for_query(&c.inputs),
         };
         c.inputs.push_general_packet(packet, next)
     }
@@ -597,7 +597,7 @@ impl GeneralCapture {
             raster: c.inputs.share_raster(raster),
             per_instance,
             general_mesh: Some(self),
-            rare: None,
+            rare: Rare::for_query(&c.inputs),
         };
         enqueue(c, packet)
     }

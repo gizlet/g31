@@ -24,7 +24,7 @@
     X(eglGetCurrentDisplay, GETCURRENTDISPLAY) X(eglGetError, GETERROR) X(eglInitialize, INITIALIZE) \
     X(eglMakeCurrent, MAKECURRENT)
 #define GL_CALLS(X) \
-    X(glActiveTexture, ACTIVETEXTURE) X(glAttachShader, ATTACHSHADER) X(glBindBuffer, BINDBUFFER) \
+    X(glActiveTexture, ACTIVETEXTURE) X(glAttachShader, ATTACHSHADER) X(glBeginQuery, BEGINQUERY) X(glBindBuffer, BINDBUFFER) \
     X(glBindBufferBase, BINDBUFFERBASE) X(glBindBufferRange, BINDBUFFERRANGE) \
     X(glBindFramebuffer, BINDFRAMEBUFFER) X(glBindRenderbuffer, BINDRENDERBUFFER) X(glBindSampler, BINDSAMPLER) X(glBindTexture, BINDTEXTURE) \
     X(glBindVertexArray, BINDVERTEXARRAY) X(glBlendColor, BLENDCOLOR) \
@@ -38,13 +38,13 @@
     X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
     X(glDrawArraysIndirect, DRAWARRAYSINDIRECT) \
     X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
-    X(glDisableVertexAttribArray, DISABLEVERTEXATTRIBARRAY) X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) \
+    X(glDisableVertexAttribArray, DISABLEVERTEXATTRIBARRAY) X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) X(glEndQuery, ENDQUERY) \
     X(glFenceSync, FENCESYNC) X(glFinish, FINISH) X(glFlush, FLUSH) \
     X(glFramebufferRenderbuffer, FRAMEBUFFERRENDERBUFFER) X(glFramebufferTexture2D, FRAMEBUFFERTEXTURE2D) \
-    X(glGenBuffers, GENBUFFERS) X(glGenFramebuffers, GENFRAMEBUFFERS) X(glGenRenderbuffers, GENRENDERBUFFERS) \
+    X(glGenBuffers, GENBUFFERS) X(glGenFramebuffers, GENFRAMEBUFFERS) X(glGenQueries, GENQUERIES) X(glGenRenderbuffers, GENRENDERBUFFERS) \
     X(glGenSamplers, GENSAMPLERS) X(glGenTextures, GENTEXTURES) X(glGenVertexArrays, GENVERTEXARRAYS) X(glGenerateMipmap, GENERATEMIPMAP) \
     X(glGetAttribLocation, GETATTRIBLOCATION) X(glGetError, GETERROR) X(glGetProgramiv, GETPROGRAMIV) \
-    X(glGetShaderInfoLog, GETSHADERINFOLOG) X(glGetShaderiv, GETSHADERIV) X(glGetString, GETSTRING) \
+    X(glGetQueryObjectuiv, GETQUERYOBJECTUIV) X(glGetShaderInfoLog, GETSHADERINFOLOG) X(glGetShaderiv, GETSHADERIV) X(glGetString, GETSTRING) \
     X(glGetUniformLocation, GETUNIFORMLOCATION) X(glIsEnabled, ISENABLED) X(glLinkProgram, LINKPROGRAM) \
     X(glPixelStorei, PIXELSTOREI) X(glReadPixels, READPIXELS) X(glRenderbufferStorage, RENDERBUFFERSTORAGE) \
     X(glSamplerParameteri, SAMPLERPARAMETERI) X(glScissor, SCISSOR) X(glShaderSource, SHADERSOURCE) X(glStencilFunc, STENCILFUNC) \
@@ -2375,6 +2375,66 @@ static void shared_texture(int finish) { // another context draws into the textu
     check(&t, "after sharing a texture");
 }
 
+// Squares behind and in front of a wall. Each is a grid with many triangles.
+static void visible(int how) { // 1: asks for the results all the time, 2: more triangles than one pass once had, 4: in the window
+    enum { SQUARES = 8 };
+    int cells = how & 2 ? 260 : 12, count = cells * cells * 6;
+    static struct target t;
+    GLuint p = program(RECT_VS, PLAIN_FS), vao, b, q[SQUARES + 1];
+    if (!(how & 4 ? window(&t) : make(&t, RGBA8, depth_buffer()))) return;
+    float (*v)[2] = malloc(count * sizeof *v);
+    for (int i = 0; i < count; i++) {
+        static const int corners[6][2] = {{0, 0}, {1, 0}, {0, 1}, {0, 1}, {1, 0}, {1, 1}};
+        v[i][0] = (i / 6 % cells + corners[i % 6][0]) / (float)cells;
+        v[i][1] = (i / 6 / cells + corners[i % 6][1]) / (float)cells;
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(1, &b);
+    glBindBuffer(GL_ARRAY_BUFFER, b);
+    glBufferData(GL_ARRAY_BUFFER, count * sizeof *v, v, GL_STATIC_DRAW);
+    free(v);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    glEnableVertexAttribArray(0);
+    glGenQueries(SQUARES + 1, q);
+    glEnable(GL_DEPTH_TEST);
+    for (int frame = 0; frame < 3 && !failures; frame++) {
+        clear(&t, D, 1);
+        rect(&t, 0, 0, W, H / 2, 0, A);
+        glUseProgram(p);
+        glBindVertexArray(vao);
+        for (int i = 0; i < SQUARES; i++) {
+            // Every second one is behind the wall, the last two behind the edge.
+            float z = i % 2 ? 0.5f : -0.5f;
+            int y = i < SQUARES - 2 ? 8 : 26;
+            glUniform4f(glGetUniformLocation(p, "rect"), i * 16.f / W - 1, y * 2.f / H - 1, (i * 8 + 6) * 2.f / W - 1, (y + 12) * 2.f / H - 1);
+            glUniform1f(glGetUniformLocation(p, "z"), z);
+            glUniform4fv(glGetUniformLocation(p, "color"), 1, palette[1 + i % 2]);
+            glBeginQuery(GL_ANY_SAMPLES_PASSED, q[i]);
+            glDrawArrays(GL_TRIANGLES, 0, count);
+            glEndQuery(GL_ANY_SAMPLES_PASSED);
+            put(&t, i * 8, i % 2 && y < H / 2 ? H / 2 : y, i * 8 + 6, y + 12 < H / 2 && i % 2 ? H / 2 : y + 12, palette[1 + i % 2]);
+        }
+        glBeginQuery(GL_ANY_SAMPLES_PASSED, q[SQUARES]);
+        glEndQuery(GL_ANY_SAMPLES_PASSED);
+        for (int i = 0; i <= SQUARES; i++) {
+            GLuint ready = !(how & 1), passed = 7;
+            for (int n = 0; !ready && n < 5000; n++) {
+                glGetQueryObjectuiv(q[i], GL_QUERY_RESULT_AVAILABLE, &ready);
+                if (!ready) usleep(1000);
+            }
+            if (!ready) fail("the result of query %d never comes", i);
+            glGetQueryObjectuiv(q[i], GL_QUERY_RESULT, &passed);
+            unsigned want = i < SQUARES && (i % 2 == 0 || i >= SQUARES - 2);
+            if (passed != want) fail("frame %d: query %d says %u instead of %u, error 0x%x", frame, i, passed, want, glGetError());
+        }
+        no_error("the queries");
+    }
+    glDisable(GL_DEPTH_TEST);
+    if (how & 4) check_window(&t, 0, "after draws with queries");
+    else check(&t, "after draws with queries");
+}
+
 // ------------------------------------------------------- draws that are alike
 
 // Draws in a row differ only in their uniforms, except that one other command
@@ -2641,6 +2701,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
     for (int i = 0; i < 2 * WRITES; i++) add(stale, i, "stale-%s%s", writes[i % WRITES], i < WRITES ? "" : "-flush");
 
+    for (int i = 0; i < 8; i++)
+        add(visible, i, "samples-%s%s%s", i & 4 ? "window" : "fbo", i & 1 ? "-polled" : "", i & 2 ? "-large" : "");
     for (int i = 0; i < 4 * CHANGES; i++)
         if (i % 4 > 1 || i / 4 < X_BLOCK || i / 4 > X_BLOCKDATA)
             add(alike, i, "alike-%s%s%s", changes[i / 4], i & 1 ? "-elements" : "", i & 2 ? "-block" : "");

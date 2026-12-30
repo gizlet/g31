@@ -739,6 +739,9 @@ fn meshes(device: &Device, memory: &mut Memory) -> Vec<Arc<GeneralMesh>> {
             instances,
             None,
         );
+        // Some indices do not start at zero.
+        let first = if kind == Some(IndexType::U16) { 257 } else { 0 };
+        let mesh = mesh.and_then(|mesh| mesh.starting_at(first));
         all.push(Arc::new(mesh.unwrap()));
     }
     all
@@ -1104,7 +1107,7 @@ fn pass<'a>(
     label: &str,
 ) -> DirectPass<'a> {
     if accepts(draws.iter()) {
-        return DirectPass::new(device, frame(), draws, routes)
+        return DirectPass::new(device, frame(), draws, routes, &[])
             .unwrap_or_else(|e| panic!("{label}: {e}"));
     }
     let refused = |i: &usize| !accepts(draws[*i..*i + 1].iter());

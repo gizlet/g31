@@ -2078,6 +2078,7 @@ pub(super) fn submit_list(
 ) -> io::Result<g31_linux::Fence> {
     let color = target.color;
     if draws.len() <= 3
+        && waits.queries.is_empty()
         && let Some(fence) = device.try_submit_fast_draws(
             color.size,
             color.stride,
@@ -2287,6 +2288,7 @@ fn execute_fbo_work(work: &FboWork) -> io::Result<(g31_linux::Fence, PreparedRea
             deferred: wait_fn,
             writes: owned_writes,
             reads: deferred_owned,
+            queries: &[],
         },
     );
     drop(hook);
@@ -2419,6 +2421,7 @@ fn execute_mrt_work(work: &MrtWork) -> io::Result<(g31_linux::Fence, PreparedRea
             deferred: wait_fn,
             writes: owned_writes,
             reads: deferred_owned,
+            queries: &[],
         };
         pooled.submit_ops(&all, &ops, waits)
     } else {
@@ -5972,109 +5975,20 @@ pub(super) fn submit_default_async(
     {
         return None;
     }
-    let max_draws = g31_linux::MAX_PACKED_DRAWS - 4;
-    let max_tris = g31_linux::MAX_MESH_PASS_TRIANGLES - 4;
-    let needs_split = c.inputs.pending.len() + c.inputs.clears.len() > max_draws
-        || c.inputs.operation_count() + c.inputs.clears.len() * 2 > max_tris
-        || (c.inputs.has_wide_general
-            && c.inputs
-                .pending
-                .iter()
-                .any(|p| !g31_linux::is_packable_program(&p.state.program)));
-    if needs_split && c.inputs.pending.len() > 1 {
-        let mut all_pending =
-            std::collections::VecDeque::from(std::mem::take(&mut c.inputs.pending));
-        let mut all_clears = std::collections::VecDeque::from(std::mem::take(&mut c.inputs.clears));
-        let saved_clear = c.inputs.clear.take();
-        let saved_load_dirty = std::mem::take(&mut c.inputs.load_dirty);
-        let saved_reset_zs = std::mem::take(&mut c.inputs.reset_zs);
-        let saved_discard_zs = std::mem::take(&mut c.inputs.discard_zs);
-        let saved_depth = c.inputs.depth;
-        let saved_stencil = c.inputs.stencil;
-        c.inputs.has_wide_general = false;
-        c.inputs.budget.set_triangles(0);
-
-        let mut draw_base = 0usize;
-        let mut first_chunk = true;
-
-        while !all_pending.is_empty() {
-            let mut take_draws = 0usize;
-            let mut take_clears = 0usize;
-            let mut draw_tris = 0usize;
-            let mut chunk_wide = false;
-            let mut chunk_nonpack = false;
-
-            while take_draws < all_pending.len() {
-                let global_idx = draw_base + take_draws;
-                let mut added_clears = 0usize;
-                while take_clears + added_clears < all_clears.len()
-                    && all_clears[take_clears + added_clears].0 <= global_idx
-                {
-                    added_clears += 1;
-                }
-                let p = &all_pending[take_draws];
-                let p_tris = p.primitives() * p.raster.passes();
-                let p_wide =
-                    p.state.program.is_general() && p.state.program.general_attributes().len() > 4;
-                let p_nonpack = !g31_linux::is_packable_program(&p.state.program);
-
-                let next_d = take_draws + 1;
-                let next_c = take_clears + added_clears;
-                let next_ops_budget = draw_tris + p_tris + next_c * 3;
-                let mixes_incompatible = (chunk_wide || p_wide) && (chunk_nonpack || p_nonpack);
-
-                if take_draws > 0
-                    && (next_d + next_c > max_draws
-                        || next_ops_budget > max_tris
-                        || mixes_incompatible)
-                {
-                    break;
-                }
-                take_clears = next_c;
-                take_draws = next_d;
-                draw_tris += p_tris;
-                chunk_wide |= p_wide;
-                chunk_nonpack |= p_nonpack;
+    if c.inputs.is_oversized() {
+        let mut rest = super::Recording::default();
+        c.inputs.swap_recording(&mut rest);
+        loop {
+            let last = rest.next_part(&mut c.inputs);
+            let code = submit_default_async_single(c, device, colors, depth, last);
+            if last {
+                return code;
             }
-            let is_last = take_draws == all_pending.len();
-            if is_last {
-                take_clears = all_clears.len();
+            if code != Some(0) {
+                rest.put_back(&mut c.inputs);
+                return code;
             }
-
-            let chunk_pending: Vec<Packet> = all_pending.drain(..take_draws).collect();
-            let chunk_clears: Vec<(usize, super::super::raster::State, u32, [u8; 4])> = all_clears
-                .drain(..take_clears)
-                .map(|(idx, st, mask, rgba)| (idx.saturating_sub(draw_base), st, mask, rgba))
-                .collect();
-            let chunk_clear_cnt = chunk_clears.len();
-
-            c.inputs.pending = chunk_pending;
-            c.inputs.clears = chunk_clears;
-            c.inputs.has_wide_general = chunk_wide;
-            c.inputs
-                .budget
-                .set_triangles(draw_tris + 2 * chunk_clear_cnt);
-            c.inputs.depth = saved_depth;
-            c.inputs.stencil = saved_stencil;
-            if first_chunk {
-                c.inputs.clear = saved_clear;
-                c.inputs.load_dirty = saved_load_dirty;
-                c.inputs.reset_zs = saved_reset_zs;
-            } else {
-                c.inputs.clear = None;
-                c.inputs.load_dirty = false;
-                c.inputs.reset_zs = false;
-            }
-            c.inputs.discard_zs = is_last && saved_discard_zs;
-
-            let rc = submit_default_async_single(c, device, colors, depth, is_last)?;
-            if rc != 0 {
-                return Some(rc);
-            }
-            draw_base += take_draws;
-            first_chunk = false;
         }
-        return Some(0);
     }
     submit_default_async_single(c, device, colors, depth, true)
 }

@@ -931,6 +931,9 @@ pub struct DirectInputs {
     pub buffer_of: [u8; 8],
     /// Byte offset or GPU VA of the first index.
     pub index_offset: u64,
+    /// The number of the first vertex in an index, negated. The buffers start
+    /// at that vertex.
+    pub index_bias: i32,
     /// True when `buffers[i].0` and `index_offset` are already absolute GPU VAs.
     pub absolute_va: bool,
 }
@@ -1045,7 +1048,7 @@ impl GeneralMeshLayout {
         if indices > 0 {
             let max_v = match index_type {
                 IndexType::U8 => usize::from(u8::MAX) + 1,
-                IndexType::U16 => usize::from(u16::MAX),
+                IndexType::U16 => usize::from(u16::MAX) + 1,
                 IndexType::U32 => 6 * max_tris,
                 IndexType::None => return Err(Error::InvalidTarget),
             };
@@ -1265,6 +1268,11 @@ impl GeneralMeshLayout {
         }
     }
 
+    /// What the hardware adds to each index.
+    pub fn index_bias(&self) -> i32 {
+        self.direct.map_or(0, |d| d.index_bias)
+    }
+
     /// Address of the first index, or zero.
     pub fn index_address(&self, inputs_gpu: u64) -> u64 {
         match &self.direct {
@@ -1392,6 +1400,7 @@ impl GeneralMeshLayout {
             );
             if self.indices > 0 {
                 b[233] = (b[233] & !3) | self.index_type.hw_code();
+                word(b, 236, self.index_bias() as u32);
                 word(b, 244, (self.indices - 1) as u32);
                 double(b, 248, base_va + index_offset);
             } else {
@@ -1449,6 +1458,7 @@ impl GeneralMeshLayout {
             b[322] = stride_code;
             if self.indices > 0 {
                 b[233] = (b[233] & !3) | self.index_type.hw_code();
+                word(b, 236, self.index_bias() as u32);
                 word(b, 244, (self.indices - 1) as u32);
                 double(b, 248, base_va + index_offset);
             } else {
@@ -1652,6 +1662,7 @@ mod compact_tests {
             count: 2,
             buffer_of: [0, 0, 0, 1, 1, 0, 0, 0],
             index_offset: 0xa002,
+            index_bias: 0,
             absolute_va: false,
         };
         let base = GeneralMeshLayout::new(100, 180, 5, 0)
@@ -1935,6 +1946,7 @@ mod compact_tests {
             count: 6,
             buffer_of: [0, 1, 2, 3, 4, 5, 0, 0],
             index_offset: 0x7004,
+            index_bias: -3,
             absolute_va: true,
         };
         let layout =

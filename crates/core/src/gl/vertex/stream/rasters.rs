@@ -16,11 +16,21 @@ impl Rasters {
             .try_reserve_exact(packets.len())
             .map_err(|_| OUT_OF_MEMORY)?;
         let mut last: Option<&Packet> = None;
+        let counter = |packet: &Packet| match &packet.occlusion {
+            Some(query) => query.address(),
+            None => 0,
+        };
         for packet in packets {
-            if last.is_some_and(|last| Arc::ptr_eq(&last.raster, &packet.raster)) {
+            let same = |last: &Packet| {
+                Arc::ptr_eq(&last.raster, &packet.raster) && counter(last) == counter(packet)
+            };
+            if last.is_some_and(same) {
                 all.repeat();
             } else {
-                all.push(layout.raster(packet, height, samples)?);
+                all.push(g31_linux::RasterState {
+                    counter: counter(packet),
+                    ..layout.raster(packet, height, samples)?
+                });
             }
             last = Some(packet);
         }

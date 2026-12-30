@@ -759,13 +759,21 @@ impl Arrays {
                         && let Some(el) = array.element.as_ref()
                         && !el.dirty.load(Ordering::Acquire)
                         && matches!(width, 1 | 2 | 4)
-                        && base_vertex == 0
                         && count >= 3
                         && count.is_multiple_of(3)
                         && (count / 3).saturating_mul(instances)
                             <= g31_linux::MAX_MESH_PASS_TRIANGLES
                         && let Some((mesh, xy_pair0)) = try_build_direct_mesh(
-                            dev, array, el, n_attrs, loc, offset, width, count, instances,
+                            dev,
+                            array,
+                            el,
+                            n_attrs,
+                            loc,
+                            offset,
+                            width,
+                            count,
+                            instances,
+                            base_vertex,
                             range_hint,
                         )?
                     {
@@ -797,6 +805,7 @@ impl Arrays {
                             n_attrs,
                             loc,
                             first,
+                            0,
                             4,
                             1,
                             Some((bo, 0, 6, g31_linux::IndexType::U16)),
@@ -853,18 +862,32 @@ impl Arrays {
                                     .is_some_and(|st| st.has_gpu_overlay.load(Ordering::Acquire))
                         })
                     });
+                // Copies of large meshes would take more memory than time.
+                const LARGE: usize = 3 * 8192;
                 if !cfg!(any(test, debug_assertions))
-                    && (!el_static || !super::handoff::mt_app_heavy() || width != 2)
-                    && (any_gpu_overlay || width == 4 || width == 1)
+                    && (!el_static
+                        || !super::handoff::mt_app_heavy()
+                        || width != 2
+                        || count > LARGE)
+                    && (any_gpu_overlay || width == 4 || width == 1 || count > LARGE)
                     && matches!(width, 1 | 2 | 4)
-                    && base_vertex == 0
                     && count >= 3
                     && count.is_multiple_of(3)
                     && count / 3 <= g31_linux::MAX_MESH_PASS_TRIANGLES
                     && !super::super::indexed::strict_audit()
                     && let Some(dev) = device
                     && let Some((mesh, xy_pair0)) = try_build_direct_mesh(
-                        dev, array, el, n_attrs, loc, offset, width, count, 1, range_hint,
+                        dev,
+                        array,
+                        el,
+                        n_attrs,
+                        loc,
+                        offset,
+                        width,
+                        count,
+                        1,
+                        base_vertex,
+                        range_hint,
                     )?
                 {
                     return Ok(Some((mesh, false, xy_pair0.map(Arc::new))));
@@ -2660,6 +2683,8 @@ fn build_direct_mesh_common(
     n_attrs: usize,
     loc: [u8; 8],
     first_vertex: usize,
+    // The index of that vertex.
+    first_index: usize,
     vertices: usize,
     instances: usize,
     ebo: Option<(g31_linux::Buffer, u64, usize, g31_linux::IndexType)>,
@@ -2956,10 +2981,24 @@ fn build_direct_mesh_common(
         vertices,
         instances,
         None,
-    ) {
+    )
+    .and_then(|mesh| mesh.starting_at(first_index as u32))
+    {
         Ok(mesh) => Ok(Some((Arc::new(mesh), xy_pair0))),
         Err(_) => Ok(None),
     }
+}
+
+/// The vertices that a range of indices refers to.
+#[derive(Clone, Copy)]
+pub(in crate::gl::vertex) struct IndexSpan {
+    /// Offset, count and width of the indices.
+    of: (usize, usize, usize),
+    range: (u32, u32),
+}
+impl IndexSpan {
+    /// A buffer keeps this many.
+    const KEPT: usize = 256;
 }
 
 #[inline]
@@ -3019,6 +3058,7 @@ fn try_build_direct_mesh(
     width: usize,
     count: usize,
     instances: usize,
+    base_vertex: i32,
     range_hint: Option<(u32, u32)>,
 ) -> Result<Option<(Arc<g31_linux::GeneralMesh>, Option<XyPair>)>> {
     const STATIC_DRAW: u32 = 0x88e4;
@@ -3033,74 +3073,10 @@ fn try_build_direct_mesh(
     let Some(nbytes) = count.checked_mul(width) else {
         return Ok(None);
     };
-    let max_v = match ity {
-        g31_linux::IndexType::U8 => usize::from(u8::MAX) + 1,
-        g31_linux::IndexType::U16 => usize::from(u16::MAX),
-        g31_linux::IndexType::U32 => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
-        g31_linux::IndexType::None => return Ok(None),
-    };
-    let hint_verts = range_hint.and_then(|(start, end)| {
-        if end < start {
-            return None;
-        }
-        let vertices = (end as usize).saturating_add(1).max(3);
-        (vertices <= max_v && (start as usize) * 2 <= vertices).then_some(vertices)
-    });
-    if let Some(vertices) = hint_verts {
-        let (ebo, idx6) = {
-            let mut b = lock_raw(el);
-            if b.mapping.is_some()
-                || !b.writes.is_empty()
-                || offset.checked_add(nbytes).is_none_or(|e| e > b.data.len())
-            {
-                return Ok(None);
-            }
-            let mut hit_gpu = false;
-            let (ebo_res, idx6) =
-                if let Some((bo, gpu_off, cpu)) = b.find_gpu_overlay_ref(offset, offset + nbytes) {
-                    if bo.file_id() != device.id() || !gpu_off.is_multiple_of(width as u64) {
-                        return Ok(None);
-                    }
-                    hit_gpu = true;
-                    let q = if count == 6 && instances == 1 {
-                        cpu.and_then(|s| read_idx6(ity, s))
-                    } else {
-                        None
-                    };
-                    ((bo.clone(), gpu_off), q)
-                } else if matches!(b.usage, STATIC_DRAW | DYNAMIC_DRAW | STREAM_DRAW)
-                    && offset.is_multiple_of(width)
-                    && let Some(bo) = b.static_gpu_buffer(device)
-                {
-                    let q = if count == 6 && instances == 1 {
-                        read_idx6(ity, &b.data[offset..offset + nbytes])
-                    } else {
-                        None
-                    };
-                    ((bo, offset as u64), q)
-                } else {
-                    return Ok(None);
-                };
-            if hit_gpu {
-                b.record_direct_gpu_hit();
-            }
-            (ebo_res, idx6)
-        };
-        if let Some(res) = build_direct_mesh_common(
-            device,
-            array,
-            n_attrs,
-            loc,
-            0,
-            vertices,
-            instances,
-            Some((ebo.0, ebo.1, count, ity)),
-            idx6.map(|i| (i, false)),
-        )? {
-            return Ok(Some(res));
-        }
-    }
-    let (ebo_bo, ebo_gpu_off, vertices, idx6) = {
+    // The caller's range can be much too large.
+    let hint = range_hint
+        .filter(|&(start, end)| end >= start && ((end - start) as usize) < 2 * count.max(8));
+    let (ebo, gpu_off, span, idx6) = {
         let mut b = lock_raw(el);
         if b.mapping.is_some()
             || !b.writes.is_empty()
@@ -3108,68 +3084,85 @@ fn try_build_direct_mesh(
         {
             return Ok(None);
         }
-        let scan = |slice: &[u8]| -> (usize, usize) {
-            match ity {
+        let known = hint.or_else(|| {
+            let mut spans = b.index_ranges.iter().rev();
+            let span = spans.find(|s| s.of == (offset, count, width))?;
+            Some(span.range)
+        });
+        let quad = count == 6 && instances == 1;
+        let mut hit_gpu = false;
+        let look = |slice: &[u8]| {
+            let span = known.unwrap_or_else(|| match ity {
                 g31_linux::IndexType::U8 => {
                     let (lo, hi) = min_max_u8(slice);
-                    (usize::from(lo), usize::from(hi))
+                    (lo.into(), hi.into())
                 }
                 g31_linux::IndexType::U16 => {
                     let (lo, hi) = min_max_u16_le(slice);
-                    (usize::from(lo), usize::from(hi))
+                    (lo.into(), hi.into())
                 }
-                g31_linux::IndexType::U32 => {
-                    let (lo, hi) = min_max_u32_le(slice);
-                    (lo as usize, hi as usize)
-                }
+                g31_linux::IndexType::U32 => min_max_u32_le(slice),
                 g31_linux::IndexType::None => (0, 0),
-            }
+            });
+            (span, quad.then(|| read_idx6(ity, slice)).flatten())
         };
-        let mut hit_gpu = false;
-        let (bo, gpu_off, min_id, max_id, idx6) = if let Some((bo, gpu_off, Some(idx_slice))) =
-            b.find_gpu_overlay_ref(offset, offset + nbytes)
-        {
-            if bo.file_id() != device.id() || !gpu_off.is_multiple_of(width as u64) {
+        let (bo, gpu_off, (span, idx6)) =
+            if let Some((bo, gpu_off, cpu)) = b.find_gpu_overlay_ref(offset, offset + nbytes) {
+                if bo.file_id() != device.id() || !gpu_off.is_multiple_of(width as u64) {
+                    return Ok(None);
+                }
+                hit_gpu = true;
+                let seen = match (cpu, known) {
+                    (Some(slice), _) => look(slice),
+                    (None, Some(span)) => (span, None),
+                    (None, None) => return Ok(None),
+                };
+                (bo.clone(), gpu_off, seen)
+            } else if matches!(b.usage, STATIC_DRAW | DYNAMIC_DRAW | STREAM_DRAW)
+                && offset.is_multiple_of(width)
+                && let Some(bo) = b.static_gpu_buffer(device)
+            {
+                (bo, offset as u64, look(&b.data[offset..offset + nbytes]))
+            } else {
                 return Ok(None);
-            }
-            hit_gpu = true;
-            let (lo, hi) = scan(idx_slice);
-            let q = (count == 6 && instances == 1)
-                .then(|| read_idx6(ity, idx_slice))
-                .flatten();
-            (bo.clone(), gpu_off, lo, hi, q)
-        } else if matches!(b.usage, STATIC_DRAW | DYNAMIC_DRAW | STREAM_DRAW)
-            && offset.is_multiple_of(width)
-            && let Some(bo) = b.static_gpu_buffer(device)
-        {
-            let slice = &b.data[offset..offset + nbytes];
-            let (lo, hi) = scan(slice);
-            let q = (count == 6 && instances == 1)
-                .then(|| read_idx6(ity, slice))
-                .flatten();
-            (bo, offset as u64, lo, hi, q)
-        } else {
-            return Ok(None);
-        };
-        let vertices = max_id.saturating_add(1).max(3);
-        if vertices > max_v || min_id.saturating_mul(2) > vertices {
-            return Ok(None);
-        }
+            };
         if hit_gpu {
             b.record_direct_gpu_hit();
         }
-        (bo, gpu_off, vertices, idx6)
+        if known.is_none() {
+            if b.index_ranges.len() == IndexSpan::KEPT {
+                b.index_ranges.clear();
+            }
+            b.index_ranges.push(IndexSpan {
+                of: (offset, count, width),
+                range: span,
+            });
+        }
+        (bo, gpu_off, span, idx6)
+    };
+    // Three vertices are the least that a draw can have.
+    let [low, high] = [span.0 as usize, span.1 as usize];
+    let first = low.min(high.saturating_sub(2));
+    let vertices = (high - first + 1).max(3);
+    let limit = match ity {
+        g31_linux::IndexType::U32 => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
+        _ => 65_536,
+    };
+    let start = i64::from(base_vertex) + first as i64;
+    let Some(start) = usize::try_from(start).ok().filter(|_| vertices <= limit) else {
+        return Ok(None);
     };
     build_direct_mesh_common(
         device,
         array,
         n_attrs,
         loc,
-        0,
+        start,
+        first,
         vertices,
         instances,
-        Some((ebo_bo, ebo_gpu_off, count, ity)),
-        idx6.map(|i| (i, false)),
+        Some((ebo, gpu_off, count, ity)),
+        idx6.map(|i| (i.map(|v| v.wrapping_sub(first)), false)),
     )
 }
 
@@ -3187,7 +3180,7 @@ fn try_build_direct_arrays(
 ) -> Result<Option<(Arc<g31_linux::GeneralMesh>, Option<XyPair>)>> {
     let want_xy = (count == 6 && instances == 1).then_some(([0, 1, 2, 3, 4, 5], false));
     build_direct_mesh_common(
-        device, array, n_attrs, loc, first, count, instances, None, want_xy,
+        device, array, n_attrs, loc, first, 0, count, instances, None, want_xy,
     )
 }
 
@@ -5278,6 +5271,7 @@ mod format_matrix_tests {
                 wc_gpu_readbacks: 0,
                 avoid_gpu_overlay: false,
                 gpu_cache: None,
+                index_ranges: Vec::new(),
                 cached_staging: Vec::new(),
                 budget: Arc::new(std::sync::atomic::AtomicUsize::new(vbo.len())),
             }),

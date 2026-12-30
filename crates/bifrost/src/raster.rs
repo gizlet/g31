@@ -950,6 +950,9 @@ pub struct RasterState {
     pub uv: Option<[[f32; 2]; 3]>,
     /// Per-vertex RGBA, supplied in attribute slot two after XYZ and UV.
     pub colors: Option<[[f32; 4]; 3]>,
+    /// Where the GPU counts the samples that pass, or zero. Only passes that
+    /// draw everything as a whole look at it.
+    pub counter: u64,
 }
 impl Default for RasterState {
     fn default() -> Self {
@@ -984,6 +987,7 @@ impl Default for RasterState {
             position_w: None,
             uv: None,
             colors: None,
+            counter: 0,
         }
     }
 }

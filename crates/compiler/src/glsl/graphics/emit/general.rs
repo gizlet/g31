@@ -16,8 +16,8 @@ use crate::glsl::graphics::{
         GENERAL_FACING, GENERAL_FRAG_COORD_W, GENERAL_FRAG_COORD_X, GENERAL_FRAG_COORD_Y,
         GENERAL_FRAG_COORD_Z, GENERAL_INSTANCE_ID, GENERAL_LOOKUP_BASE, GENERAL_LOOKUP_END,
         GENERAL_LOOP_VAR_BASE, GENERAL_POINT_COORD, GENERAL_TILE_BASE, GENERAL_UBO_TAG,
-        GENERAL_VARYING_BASE, GeneralUniform, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS, MAX_VARYINGS,
-        Varying,
+        GENERAL_VARYING_BASE, GeneralUniform, Lookups, MAX_GENERAL_LOOKUPS, MAX_GENERAL_LOOPS,
+        MAX_VARYINGS, Varying,
     },
     lookups,
 };
@@ -179,7 +179,7 @@ struct GenEmitter<'a> {
     point_coord_loaded: bool,
     tile_loaded: bool,
     any_tile_load: bool,
-    tex_skip_mask: u32,
+    tex_skip_mask: Lookups,
     quad_hint: Option<u8>,
     wide_regs: bool,
     compact_alu: bool,
@@ -761,9 +761,9 @@ impl<'a> GenEmitter<'a> {
         Ok(())
     }
 
-    fn compute_node_lookups(&self, need: &[bool]) -> Vec<u32> {
+    fn compute_node_lookups(&self, need: &[bool]) -> Vec<Lookups> {
         let n = self.shader.nodes.len();
-        let mut lks = vec![0u32; n];
+        let mut lks = vec![0; n];
         for (i, &e) in self.shader.nodes.iter().enumerate() {
             if !need[i] || self.node_reg[i].is_some() {
                 continue;
@@ -773,10 +773,10 @@ impl<'a> GenEmitter<'a> {
             {
                 let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
                 if k < self.shader.lookups.len() && !self.lookup_done[k] {
-                    lks[i] = 1u32 << k;
+                    lks[i] = 1 << k;
                 }
             } else {
-                let mut m = 0u32;
+                let mut m = 0;
                 for s in e.sources() {
                     m |= lks[s];
                 }
@@ -830,8 +830,8 @@ impl<'a> GenEmitter<'a> {
             if lks[cond] == 0 {
                 let mut yes_vals = Vec::with_capacity(vals.len());
                 let mut no_vals = Vec::with_capacity(vals.len());
-                let mut y_lks = 0u32;
-                let mut n_lks = 0u32;
+                let mut y_lks = 0;
+                let mut n_lks = 0;
                 for &v in vals {
                     if let Expr::FSelect { cond: c, yes, no } = self.shader.nodes[v]
                         && c == cond
@@ -940,7 +940,7 @@ impl<'a> GenEmitter<'a> {
                     unit,
                     dst_base: base,
                     uv: [ru, rv],
-                    skip: (self.tex_skip_mask & (1u32 << k)) != 0,
+                    skip: (self.tex_skip_mask & (1 << k)) != 0,
                 })?;
                 for j in 0..4u8 {
                     let r = usize::from(base + j);
@@ -1001,8 +1001,8 @@ impl<'a> GenEmitter<'a> {
             {
                 seen_conds.push(cond);
                 let mut g_cnt = 0usize;
-                let mut gy = 0u32;
-                let mut gn = 0u32;
+                let mut gy = 0;
+                let mut gn = 0;
                 for j in 0..n {
                     if need[j]
                         && self.node_reg[j].is_none()
@@ -1296,8 +1296,8 @@ impl<'a> GenEmitter<'a> {
             outside_need[g] = false;
         }
 
-        let mut all_y = 0u32;
-        let mut all_n = 0u32;
+        let mut all_y = 0;
+        let mut all_n = 0;
         for &g in &group {
             if let Expr::FSelect { yes, no, .. } = self.shader.nodes[g] {
                 all_y |= lks[yes];
@@ -1315,7 +1315,7 @@ impl<'a> GenEmitter<'a> {
                 && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
             {
                 let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                if (excl & (1u32 << k)) != 0 {
+                if (excl & (1 << k)) != 0 {
                     return Ok(false);
                 }
             }
@@ -1382,7 +1382,7 @@ impl<'a> GenEmitter<'a> {
                     && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
                 {
                     let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                    if (shared_lks & (1u32 << k)) != 0 {
+                    if (shared_lks & (1 << k)) != 0 {
                         hoist.push(i);
                     }
                 }
@@ -1481,7 +1481,7 @@ impl<'a> GenEmitter<'a> {
             }
         }
         for k in 0..self.shader.lookups.len() {
-            if (excl & (1u32 << k)) != 0 {
+            if (excl & (1 << k)) != 0 {
                 self.lookup_done[k] = true;
             }
         }
@@ -2883,7 +2883,7 @@ impl<'a> GenEmitter<'a> {
                     unit,
                     dst_base,
                     uv: [ru, rv],
-                    skip: (self.tex_skip_mask & (1u32 << k)) != 0,
+                    skip: (self.tex_skip_mask & (1 << k)) != 0,
                 })?;
                 dst_base
             }
@@ -5943,24 +5943,24 @@ fn build_general_stage(
         && shader.general_loops.is_empty()
         && !shader.nodes.iter().any(|e| matches!(e, Expr::ClperOld(..)))
     {
-        let mut lks = vec![0u32; n];
+        let mut lks: Vec<Lookups> = vec![0; n];
         for (i, &e) in shader.nodes.iter().enumerate() {
             if let Expr::Input(_, slot) = e
                 && (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot)
             {
                 let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
                 if k < shader.lookups.len() {
-                    lks[i] = 1u32 << k;
+                    lks[i] = 1 << k;
                 }
             } else {
-                let mut m = 0u32;
+                let mut m = 0;
                 for s in e.sources() {
                     m |= lks[s];
                 }
                 lks[i] = m;
             }
         }
-        let mut dep_uv = 0u32;
+        let mut dep_uv = 0;
         for lk in &shader.lookups {
             if matches!(
                 lk.kind,
@@ -5971,11 +5971,7 @@ fn build_general_stage(
                 lk.for_each_source(|src| dep_uv |= lks[src]);
             }
         }
-        let all = if shader.lookups.len() >= 32 {
-            u32::MAX
-        } else {
-            (1u32 << shader.lookups.len()) - 1
-        };
+        let all = (0..shader.lookups.len()).fold(0, |all, k| all | 1 << k);
         all & !dep_uv
     } else {
         0
@@ -6847,17 +6843,14 @@ fn detect_uniform_guards(
     fs_plan: &StageUniformPlan,
 ) -> Vec<super::UniformGuard> {
     let n = fragment.nodes.len();
-    let mut lks = vec![0u64; n];
+    let mut lks: Vec<Lookups> = vec![0; n];
     let mut has_dyn = vec![false; n];
     for (i, &e) in fragment.nodes.iter().enumerate() {
-        let mut m = 0u64;
+        let mut m = 0;
         let mut d = false;
         match e {
             Expr::Input(_, slot) if (GENERAL_LOOKUP_BASE..GENERAL_LOOKUP_END).contains(&slot) => {
-                let k = usize::from(slot - GENERAL_LOOKUP_BASE) / 4;
-                if k < 64 {
-                    m |= 1u64 << k;
-                }
+                m |= 1 << (usize::from(slot - GENERAL_LOOKUP_BASE) / 4);
             }
             Expr::UniformLoad {
                 dynamic_index: Some(_),

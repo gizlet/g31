@@ -283,6 +283,11 @@ impl DirectPass<'_> {
 
         let instance = layout.instance_flags();
         let line = state.primitive == Primitive::Lines;
+        let counts = if state.counter == 0 {
+            0
+        } else {
+            g31_bifrost::occlusion::MASK
+        };
         let draw = Draw {
             invocation: Invocation::new(layout.vertices as u32, layout.instances as u32),
             vertices: layout.vertices as u32,
@@ -296,6 +301,7 @@ impl DirectPass<'_> {
                 layout.vertices
             } as u32,
             indices: layout.index_address(place.inputs),
+            index_bias: layout.index_bias(),
             size: if state.programmable_point_size {
                 sizes
             } else {
@@ -315,7 +321,10 @@ impl DirectPass<'_> {
             },
             fragment: draw::Stage {
                 // Which end of a line has the flat values.
-                flags: instance | window.flags | u32::from(line && state.first_provoking) << 8,
+                flags: instance
+                    | window.flags
+                    | counts
+                    | u32::from(line && state.first_provoking) << 8,
                 position,
                 textures: place.textures[0],
                 samplers: place.textures[1],
@@ -328,6 +337,7 @@ impl DirectPass<'_> {
                     place.shaders.varyings + 8
                 },
                 viewport: place.viewport,
+                occlusion: state.counter,
                 storage: place.storage,
                 ..Default::default()
             },

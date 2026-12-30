@@ -160,6 +160,7 @@ fn empty_command_reserves_one_private_page_and_rolls_back_on_failure() {
         wc_gpu_readbacks: 0,
         avoid_gpu_overlay: false,
         gpu_cache: None,
+        index_ranges: Vec::new(),
         cached_staging: Vec::new(),
         budget: Arc::default(),
     };
@@ -222,6 +223,7 @@ fn word_stream_index_zero_is_a_result_not_a_counter() {
         wc_gpu_readbacks: 0,
         avoid_gpu_overlay: false,
         gpu_cache: None,
+        index_ranges: Vec::new(),
         cached_staging: Vec::new(),
         budget: Arc::default(),
     };

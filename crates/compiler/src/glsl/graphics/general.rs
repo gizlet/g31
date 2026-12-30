@@ -37,7 +37,7 @@ pub(super) const MAX_GENERAL_NODES: usize = 16384;
 // live in a distinct stage and do not consume fragment lookup slots.
 pub(super) const GENERAL_VARYING_BASE: u16 = 4 + MAX_GENERAL_FS_PUSH_WORDS as u16;
 pub(super) const GENERAL_LOOKUP_BASE: u16 = GENERAL_VARYING_BASE + MAX_GENERAL_INTERFACE as u16 * 4;
-pub(super) const MAX_GENERAL_LOOKUPS: usize = 32;
+pub(super) const MAX_GENERAL_LOOKUPS: usize = 128;
 const TOO_MANY_LOOKUPS: &str = "too many unique texture lookups";
 pub(super) const GENERAL_LOOKUP_END: u16 = GENERAL_LOOKUP_BASE + (MAX_GENERAL_LOOKUPS as u16) * 4;
 pub(super) const GENERAL_FRAG_COORD_X: u16 = GENERAL_LOOKUP_END;
@@ -57,7 +57,9 @@ pub(super) const GENERAL_LOOP_VAR_BASE: u16 = GENERAL_TILE_BASE + 4;
 pub(super) const GENERAL_LOOP_OUT_BASE: u16 = GENERAL_LOOP_VAR_BASE + MAX_LOOP_LANES as u16;
 /// Any carried value of a loop that is still being parsed.
 pub(super) const GENERAL_LOOP_PLACEHOLDER: u16 = GENERAL_LOOP_OUT_BASE + MAX_LOOP_LANES as u16;
-const _: () = assert!(MAX_GENERAL_LOOKUPS <= u32::BITS as usize);
+/// One bit for each texture lookup of a shader.
+pub(super) type Lookups = u128;
+const _: () = assert!(MAX_GENERAL_LOOKUPS <= Lookups::BITS as usize);
 
 #[derive(Clone, Debug)]
 pub(super) struct GeneralLoop {

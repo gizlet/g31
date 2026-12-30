@@ -18,7 +18,12 @@ mod indexed;
 pub(super) fn strict_audit() -> bool {
     indexed::strict_audit()
 }
+/// Whether this is not what a release build does.
+pub(super) fn audited() -> bool {
+    cfg!(any(test, debug_assertions)) || indexed::strict_audit()
+}
 mod multi;
+mod parts;
 mod polygon;
 pub(super) mod query;
 mod recent;
@@ -152,6 +157,9 @@ struct Bytes {
     wc_gpu_readbacks: u32,
     avoid_gpu_overlay: bool,
     gpu_cache: Option<(u64, u64, g31_linux::Buffer)>,
+    /// The smallest and the largest index of ranges that were drawn, for this
+    /// version of the data.
+    index_ranges: Vec<vao::IndexSpan>,
     cached_staging: Vec<u8>,
     budget: Arc<AtomicUsize>,
 }
@@ -160,6 +168,7 @@ impl Bytes {
     fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
         self.gpu_cache = None;
+        self.index_ranges.clear();
     }
     #[inline]
     fn clear_overlays(&mut self) {
@@ -728,6 +737,7 @@ impl Names {
                         wc_gpu_readbacks: 0,
                         avoid_gpu_overlay: false,
                         gpu_cache: None,
+                        index_ranges: Vec::new(),
                         cached_staging: Vec::new(),
                         budget: self.budget.clone(),
                     }),
@@ -901,6 +911,14 @@ impl Rare {
         extra: None,
         indexed: None,
     };
+    /// Of a mesh that is drawn now.
+    fn for_query(inputs: &Inputs) -> Option<Box<Self>> {
+        let occlusion = inputs.queries.occlusion()?;
+        Some(Box::new(Self {
+            occlusion: Some(occlusion),
+            ..Self::NONE
+        }))
+    }
 }
 impl std::ops::Deref for Packet {
     type Target = Rare;
@@ -2318,16 +2336,12 @@ impl Draw {
             count
         };
         let maximum = primitives.checked_mul(instances).ok_or(OUT_OF_MEMORY)?;
-        if maximum > g31_linux::MAX_MESH_PASS_TRIANGLES {
+        if maximum > budget::limit() {
             return Err(OUT_OF_MEMORY);
         }
         let large = count.max(maximum.saturating_mul(width)) > g31_linux::MAX_FEEDBACK_VERTICES;
-        if large && instances == 1 {
-            if restart || geometry.is_some() || c.record()?.program.reads_primitive_id() {
-                return Err(OUT_OF_MEMORY);
-            }
-            // SAFETY: every part reads some of what this draw does.
-            return unsafe { self.record_in_parts(c, mode, count) };
+        if large && (restart || geometry.is_some()) {
+            return Err(OUT_OF_MEMORY);
         }
         let draw_slots = if !discard {
             admit_draw_slots(c, if restart { 0 } else { maximum })?
@@ -2458,7 +2472,11 @@ impl Draw {
         }
         // Only vertices that stay in their buffers can be more than that.
         if large {
-            return Err(OUT_OF_MEMORY);
+            if instances != 1 || state.program.reads_primitive_id() {
+                return Err(OUT_OF_MEMORY);
+            }
+            // SAFETY: every part reads some of what this draw does.
+            return unsafe { self.record_in_parts(c, mode, count) };
         }
         // A packed list charges one entry per assembled primitive, including
         // points and lines. Restart markers make maximum only an upper bound.
@@ -3318,6 +3336,21 @@ impl Inputs {
         self.has_occlusion
     }
 
+    /// The counters of all queries that draws of the pass belong to.
+    fn queries_in_pass(&self) -> Result<Vec<&g31_linux::Occlusion>> {
+        let mut all = Vec::new();
+        if self.has_occlusion {
+            let mut last: Option<&query::Occlusion> = None;
+            for query in self.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
+                if !last.is_some_and(|last| last.ptr_eq(query)) {
+                    all.push(query.allocated()?);
+                }
+                last = Some(query);
+            }
+        }
+        Ok(all)
+    }
+
     #[track_caller]
     fn lose(&mut self) {
         give_up(&mut self.submission_failed);
@@ -3682,7 +3715,9 @@ pub(super) fn flush_target_mode(
     {
         return g31_abi::INVALID_LAYOUT;
     }
-    if !wait {
+    // Others come apart into many jobs, so that asking for a query is no
+    // reason to put them off.
+    if !wait && current(|c| Ok(audited() || c.inputs.draws_whole())) {
         return stream::launch(device, colors, depth, flip_y);
     }
     let job = match current(|c| Ok(Some(submit_bound(c, device, colors, depth, flip_y, false)))) {
@@ -4309,6 +4344,32 @@ fn submit_bound_with(
     deferred: bool,
     chained: &mut Option<ChainedWrite>,
 ) -> Result<Flush> {
+    if !deferred && c.inputs.is_oversized() {
+        return parts::submit(c, device, colors, depth, leave_out_zs, flip_y, chained);
+    }
+    submit_part(
+        c,
+        device,
+        colors,
+        depth,
+        leave_out_zs,
+        flip_y,
+        deferred,
+        chained,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn submit_part(
+    c: &mut Binding,
+    device: &g31_linux::Device,
+    colors: &super::framebuffer::Colors,
+    depth: Option<&super::framebuffer::Plane>,
+    leave_out_zs: Option<bool>,
+    flip_y: bool,
+    deferred: bool,
+    chained: &mut Option<ChainedWrite>,
+) -> Result<Flush> {
     let attempt = |c: &mut Binding, chained: &mut Option<ChainedWrite>| {
         try_submit_bound(
             c,
@@ -4817,7 +4878,6 @@ fn try_submit_bound(
     // Whether the pass can go to the GPU as a whole, without any other job.
     let whole = !deferred
         && can_preload
-        && !i.observed()
         && !c.trace_lists
         && !needs_bands
         && !c.force_tile_rows
@@ -5010,12 +5070,14 @@ fn try_submit_bound(
     };
     let earlier = Earlier::new(chained.as_ref());
     let resolve = || earlier.resolve();
+    let queries = i.queries_in_pass()?;
     let waits = g31_linux::PassWaits {
         inputs: &server_refs,
         fragment: &earlier.ready,
         deferred: earlier.unresolved().then_some(&resolve as _),
         writes: chained.as_ref().map_or(&[], ChainedWrite::owned_writes),
         reads: earlier.deferred().map(|prev| &prev.deferred_owned),
+        queries: &queries,
     };
     let submitted = match commands {
         Direct::Lists(batch) if layered_clear => {
@@ -5218,7 +5280,9 @@ fn try_submit_bound(
         Ok(fence) => fence,
         Err(e) => return Ok(i.leave_out(device, &e, write, chained.take())),
     };
-    if !cfg!(any(test, debug_assertions)) && flip_y && !deferred && !i.pending.is_empty() {
+    // Who asks for a query expects that no recorded draw has it anymore.
+    let free = !i.observed() && !i.pending.is_empty();
+    if !cfg!(any(test, debug_assertions)) && flip_y && !deferred && free {
         let old = std::mem::take(&mut i.pending);
         handoff::offload_drop(old);
     }
@@ -5564,6 +5628,7 @@ mod tests {
                 wc_gpu_readbacks: 0,
                 avoid_gpu_overlay: false,
                 gpu_cache: None,
+                index_ranges: Vec::new(),
                 cached_staging: Vec::new(),
                 budget: Arc::default(),
             }),
@@ -5655,6 +5720,7 @@ mod tests {
             wc_gpu_readbacks: 0,
             avoid_gpu_overlay: false,
             gpu_cache: None,
+            index_ranges: Vec::new(),
             cached_staging: Vec::new(),
             budget: Arc::default(),
         };
