@@ -2,12 +2,18 @@
 //! The surface array follows the two 32-byte descriptors, with one
 //! 16-byte pointer/stride entry for each mip. Keep each mip BO resident.
 mod format;
+mod layers;
 pub mod pair;
 use crate::{Error, Layout, Surface, double, end, raster::Compare, word};
 pub use format::{BlockFormat, Format};
+pub use layers::{Layered, Layers, MAX_LAYERS, MAX_SLICES};
 
 pub const MAX_MIPS: usize = 15;
-pub const TEXTURE_BYTES: usize = 64 + MAX_MIPS * 16;
+/// The descriptors of a texture and its sampler.
+pub const HEAD_BYTES: usize = 64;
+/// The entry of one surface in the table that the descriptor names.
+pub const SURFACE_BYTES: usize = 16;
+pub const TEXTURE_BYTES: usize = HEAD_BYTES + MAX_MIPS * SURFACE_BYTES;
 /// Supported sampler bias, applied in both directions before LOD selection.
 pub const MAX_LOD_BIAS: f32 = 16.0;
 
@@ -130,12 +136,6 @@ pub struct Texture2D<'a> {
     pub mips: &'a [Surface],
 }
 
-#[derive(Clone, Copy)]
-enum Shape {
-    Array(u16),
-    Volume(u16),
-}
-
 impl Texture2D<'_> {
     /// Recheck the full immutable record against a particular device and
     /// image. This also verifies ASTC pointer tags and inactive mip slots.
@@ -193,66 +193,7 @@ impl Texture2D<'_> {
         features: [u64; 4],
         swizzle: [u8; 4],
     ) -> Result<[u8; TEXTURE_BYTES], Error> {
-        self.encode_array_swizzled_with_features(gpu, sampler, params, features, swizzle, 1)
-    }
-
-    /// Encode a 2D or 2D-array texture (`array_size` in `1..=MAX_MIPS`).
-    /// `self.mips` holds `array_size * levels` surfaces in layer-major order.
-    pub fn encode_array_with_features(
-        &self,
-        gpu: u64,
-        sampler: Sampler,
-        params: SamplerParams,
-        features: [u64; 4],
-        array_size: u16,
-    ) -> Result<[u8; TEXTURE_BYTES], Error> {
-        self.encode_array_swizzled_with_features(
-            gpu,
-            sampler,
-            params,
-            features,
-            params.swizzle,
-            array_size,
-        )
-    }
-
-    pub fn encode_array_swizzled_with_features(
-        &self,
-        gpu: u64,
-        sampler: Sampler,
-        params: SamplerParams,
-        features: [u64; 4],
-        swizzle: [u8; 4],
-        array_size: u16,
-    ) -> Result<[u8; TEXTURE_BYTES], Error> {
-        self.encode_shape(
-            gpu,
-            sampler,
-            params,
-            features,
-            swizzle,
-            Shape::Array(array_size),
-        )
-    }
-
-    /// A v7 volume uses one linear surface per mip, including every Z slice.
-    /// Surface stride is the padded byte size of a single slice.
-    pub fn encode_volume_with_features(
-        &self,
-        gpu: u64,
-        sampler: Sampler,
-        params: SamplerParams,
-        features: [u64; 4],
-        depth: u16,
-    ) -> Result<[u8; TEXTURE_BYTES], Error> {
-        self.encode_shape(
-            gpu,
-            sampler,
-            params,
-            features,
-            params.swizzle,
-            Shape::Volume(depth),
-        )
+        self.encode_shape(gpu, sampler, params, features, swizzle)
     }
 
     fn encode_shape(
@@ -262,73 +203,37 @@ impl Texture2D<'_> {
         params: SamplerParams,
         features: [u64; 4],
         swizzle: [u8; 4],
-        shape: Shape,
     ) -> Result<[u8; TEXTURE_BYTES], Error> {
-        let (dim, array_size, depth) = match shape {
-            Shape::Array(n) => (2, n, 1),
-            Shape::Volume(d) => {
-                if !(1..=2048).contains(&d) {
-                    return Err(Error::InvalidExtent);
-                }
-                if matches!(self.format, Format::Block(_) | Format::Z16 | Format::Z24X8)
-                    || self
-                        .mips
-                        .iter()
-                        .any(|s| !matches!(s.layout, Layout::Linear { .. }))
-                {
-                    return Err(Error::InvalidTarget);
-                }
-                (3, 1, u32::from(d))
-            }
-        };
-        if swizzle.iter().any(|&c| c > 5) {
-            return Err(Error::InvalidSampler);
-        }
-        params.validate()?;
-        if params.compare.is_some() && !matches!(self.format, Format::Z16 | Format::Z24X8) {
-            return Err(Error::InvalidSampler);
-        }
         let last = end(gpu, TEXTURE_BYTES as u64, 32)?;
         let [w, h] = self.size;
-        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
-            return Err(Error::InvalidExtent);
-        }
-        let layers = usize::from(array_size);
-        if layers == 0
-            || self.mips.is_empty()
-            || self.mips.len() > MAX_MIPS
-            || !self.mips.len().is_multiple_of(layers)
-        {
+        if self.mips.is_empty() || self.mips.len() > MAX_MIPS {
             return Err(Error::InvalidTarget);
         }
-        let level_count = self.mips.len() / layers;
-        if level_count > w.max(h).max(depth).ilog2() as usize + 1 {
-            return Err(Error::InvalidTarget);
-        }
-        let mut image = [0; TEXTURE_BYTES];
-        // V7 reads compressed images in the orders RGBA and RGB1 only. The
-        // swizzle can swap red and blue, and it applies to the border too
-        // (Mesa pan_texture_afbc_reswizzle).
-        let compressed = matches!(self.mips[0].layout, Layout::AfbcTiled { .. });
-        let (texel, swapped) = match self.format {
-            Format::Bgra8 if compressed => (Format::Rgba8, true),
-            Format::Bgrx8 if compressed => (Format::Rgbx8, true),
-            format => (format, false),
+        let layout = match self.mips[0].layout {
+            Layout::UTiled { .. } => 1,
+            Layout::Linear { .. } => 2,
+            Layout::AfbcTiled { .. } => 12,
         };
-        let format = texel.pixel_format(self.srgb, features)?;
-        let [bw, bh] = self.format.dimensions();
-        let tag = self.format.surface_tag();
-        word(&mut image, 0, 2 | (dim << 4) | (format << 10));
-        word(&mut image, 4, (w - 1) | ((h - 1) << 16));
-        let max_level = level_count as u32 - 1;
-        let mut layout = 0;
-        for (i, level) in self.mips.iter().enumerate() {
-            let mip = i % level_count;
+        let head = Head {
+            size: self.size,
+            format: self.format,
+            srgb: self.srgb,
+            compressed: layout == 12,
+            dimension: 2,
+            array: 1,
+            depth: 1,
+            levels: self.mips.len() as u32,
+            layout,
+            table: gpu + HEAD_BYTES as u64,
+        };
+        let mut image = [0; TEXTURE_BYTES];
+        image[..HEAD_BYTES].copy_from_slice(&head.encode(sampler, params, features, swizzle)?);
+        for (mip, level) in self.mips.iter().enumerate() {
+            let at = HEAD_BYTES + SURFACE_BYTES * mip;
             if let Layout::AfbcTiled { ytr } = level.layout {
-                if layers != 1
+                if layout != 12
                     || matches!(self.format, Format::Block(_))
                     || self.format.block_bytes() != 4
-                    || (i > 0 && layout != 12)
                 {
                     return Err(Error::InvalidTarget);
                 }
@@ -340,49 +245,116 @@ impl Texture2D<'_> {
                 if level.gpu < last && gpu < stop {
                     return Err(Error::Overlap);
                 }
-                layout = 12;
                 let afbc_tag = u64::from(ytr) | 8 | 16 | 32;
-                let at = 64 + 16 * i;
                 double(&mut image, at, level.gpu | afbc_tag);
                 word(&mut image, at + 8, afbc.tex_row_stride);
                 word(&mut image, at + 12, afbc.total_bytes);
                 continue;
             }
-            // Minify in texels, then round up to complete compression blocks.
-            // Layout::UTiled represents 16x16 texel tiles. Native compressed
-            // U-tiling uses 4x4 blocks, so only linear uploads are accepted.
-            if matches!(self.format, Format::Block(_))
-                && !matches!(level.layout, Layout::Linear { .. })
-            {
+            let (entry, block, span) = surface(self.size, self.format, mip, 1, level)?;
+            if block != layout {
                 return Err(Error::InvalidTarget);
             }
-            let (block, row, step) = level.layout.checked(
-                (w >> mip).max(1).div_ceil(bw),
-                (h >> mip).max(1).div_ceil(bh),
-                self.format.block_bytes(),
-            )?;
-            if i > 0 && block != layout {
-                return Err(Error::InvalidTarget);
-            }
-            layout = block;
-            // Surface strides are signed on v7. No negative pitch in this
-            // profile. A U-tile row is 16 logical pixel rows.
-            if row > i32::MAX as u32 || step > i32::MAX as u32 {
-                return Err(Error::InvalidStride);
-            }
-            let span = u64::from(step) * u64::from((depth >> mip).max(1));
-            if span > level.bytes {
-                return Err(Error::InvalidAddress);
-            }
-            let stop = end(level.gpu, span, 64)?;
-            if level.gpu < last && gpu < stop {
+            if level.gpu < last && gpu < level.gpu + span {
                 return Err(Error::Overlap);
             }
-            let at = 64 + 16 * i;
-            double(&mut image, at, level.gpu | tag);
-            word(&mut image, at + 8, row);
-            word(&mut image, at + 12, step);
+            image[at..at + SURFACE_BYTES].copy_from_slice(&entry);
         }
+        Ok(image)
+    }
+}
+
+/// The entry of one level in the table of surfaces, the number of its layout,
+/// and how many bytes it has with so many slices.
+fn surface(
+    size: [u32; 2],
+    format: Format,
+    mip: usize,
+    slices: u32,
+    level: &Surface,
+) -> Result<([u8; SURFACE_BYTES], u32, u64), Error> {
+    // Minify in texels, then round up to complete compression blocks.
+    // Layout::UTiled represents 16x16 texel tiles. Native compressed
+    // U-tiling uses 4x4 blocks, so only linear uploads are accepted.
+    if matches!(format, Format::Block(_)) && !matches!(level.layout, Layout::Linear { .. }) {
+        return Err(Error::InvalidTarget);
+    }
+    let [bw, bh] = format.dimensions();
+    let [w, h] = size.map(|n| (n >> mip).max(1));
+    let (block, row, step) =
+        level
+            .layout
+            .checked(w.div_ceil(bw), h.div_ceil(bh), format.block_bytes())?;
+    // Surface strides are signed on v7. No negative pitch in this
+    // profile. A U-tile row is 16 logical pixel rows.
+    if row > i32::MAX as u32 || step > i32::MAX as u32 {
+        return Err(Error::InvalidStride);
+    }
+    let span = u64::from(step) * u64::from(slices);
+    if span > level.bytes {
+        return Err(Error::InvalidAddress);
+    }
+    end(level.gpu, span, 64)?;
+    let mut entry = [0; SURFACE_BYTES];
+    double(&mut entry, 0, level.gpu | format.surface_tag());
+    word(&mut entry, 8, row);
+    word(&mut entry, 12, step);
+    Ok((entry, block, span))
+}
+
+/// What the descriptors of a texture and its sampler say besides the state of
+/// the sampler.
+struct Head {
+    size: [u32; 2],
+    format: Format,
+    srgb: bool,
+    /// Whether the surfaces are AFBC.
+    compressed: bool,
+    /// 0 for a cube, 2 for pictures and 3 for a volume.
+    dimension: u32,
+    array: u32,
+    depth: u32,
+    levels: u32,
+    layout: u32,
+    /// Where the entries of the surfaces are.
+    table: u64,
+}
+
+impl Head {
+    fn encode(
+        &self,
+        sampler: Sampler,
+        params: SamplerParams,
+        features: [u64; 4],
+        swizzle: [u8; 4],
+    ) -> Result<[u8; HEAD_BYTES], Error> {
+        if swizzle.iter().any(|&c| c > 5) {
+            return Err(Error::InvalidSampler);
+        }
+        params.validate()?;
+        if params.compare.is_some() && !matches!(self.format, Format::Z16 | Format::Z24X8) {
+            return Err(Error::InvalidSampler);
+        }
+        let [w, h] = self.size;
+        if !(1..=16384).contains(&w) || !(1..=16384).contains(&h) {
+            return Err(Error::InvalidExtent);
+        }
+        if self.levels == 0 || self.levels > w.max(h).max(self.depth).ilog2() + 1 {
+            return Err(Error::InvalidTarget);
+        }
+        let mut image = [0; HEAD_BYTES];
+        // V7 reads compressed images in the orders RGBA and RGB1 only. The
+        // swizzle can swap red and blue, and it applies to the border too
+        // (Mesa pan_texture_afbc_reswizzle).
+        let (texel, swapped) = match self.format {
+            Format::Bgra8 if self.compressed => (Format::Rgba8, true),
+            Format::Bgrx8 if self.compressed => (Format::Rgbx8, true),
+            format => (format, false),
+        };
+        let format = texel.pixel_format(self.srgb, features)?;
+        word(&mut image, 0, 2 | (self.dimension << 4) | (format << 10));
+        word(&mut image, 4, (w - 1) | ((h - 1) << 16));
+        let max_level = self.levels - 1;
         let [r, g, b, a] = swizzle.map(|channel| match channel {
             0 | 2 if swapped => 2 - u32::from(channel),
             channel => u32::from(channel),
@@ -391,13 +363,15 @@ impl Texture2D<'_> {
         word(
             &mut image,
             8,
-            swiz_word | (layout << 12) | (max_level << 16),
+            swiz_word | (self.layout << 12) | (max_level << 16),
         );
         word(&mut image, 12, max_level << 24);
-        double(&mut image, 16, gpu + 64);
-        word(&mut image, 24, u32::from(array_size - 1));
-        word(&mut image, 28, depth - 1);
-        word(&mut image, 32, sampler.first_word(params));
+        double(&mut image, 16, self.table);
+        word(&mut image, 24, self.array - 1);
+        word(&mut image, 28, self.depth - 1);
+        // Filters reach across the edges of a cube.
+        let seamless = u32::from(self.dimension == 0) << 23;
+        word(&mut image, 32, sampler.first_word(params) | seamless);
         // V7 Sampler: two unsigned 5.8 values, separated by the compare
         // function, followed by signed 8.8 bias. Round ties away from zero.
         // The texture unit tests depth against the reference. Both GL and

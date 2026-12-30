@@ -851,8 +851,6 @@ fn batch_graph(
                     return Err(invalid("invalid multi-texture binding"));
                 }
                 let bo = space.insert(m).map_err(io::Error::other)?;
-                let surface_count = usize::from(info.levels) * usize::from(info.layers());
-                let level = Address::new(bo, 64, 16 * surface_count as u64);
                 let bytes = &descriptors[unit];
                 let source = if let Some(mapping) = info.separate_storage() {
                     let source = mapping.bo();
@@ -868,21 +866,18 @@ fn batch_graph(
                 } else {
                     bo
                 };
+                let table = if info.shares_table() { source } else { bo };
+                let level = Address::new(table, 64, 16 * info.surfaces() as u64);
                 let pointer = ptr(bytes, 16);
                 first.reference(tex_region, level, pointer);
                 second.reference(tex_region, level, pointer);
-                let default_off = match info.source {
-                    raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
-                    raster::TextureSource::UTiled(..) => sampled::UTILED_PIXELS as u64,
-                    _ => sampled::PIXELS as u64,
-                };
-                let mut base = info.plane().map_or(default_off, |p| u64::from(p.offset));
-                for surf in 0..surface_count {
+                let mut base = info.first_texel()?;
+                for surf in 0..info.surfaces() {
                     if let Some(external) = info.external(surf) {
                         base = external.offset.into();
                     }
-                    let at = 64 + 16 * surf;
-                    let (va, size) = info.mip_span(surf, ptr(bytes, at), ptr(bytes, at + 8))?;
+                    let [tagged, strides] = info.entry(bytes, 64, surf)?;
+                    let (va, size) = info.mip_span(surf, tagged, strides)?;
                     let pixels = Address::new(source, base, size);
                     first.reference(level, pixels, va);
                     second.reference(level, pixels, va);
@@ -955,8 +950,6 @@ fn batch_graph(
                         Address::new(bo, table.sampler, 32 * u64::from(table.samplers)),
                     )
                 };
-                let surface_count = usize::from(info.levels) * usize::from(info.layers());
-                let level = Address::new(bo, table.surface, 16 * surface_count as u64);
                 let one;
                 let bytes = if let Some(tables) = &views {
                     &tables[unit]
@@ -978,12 +971,8 @@ fn batch_graph(
                 } else {
                     bo
                 };
-                let default_off = match info.source {
-                    raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
-                    raster::TextureSource::UTiled(..) => sampled::UTILED_PIXELS as u64,
-                    _ => sampled::PIXELS as u64,
-                };
-                let offset = info.plane().map_or(default_off, |p| u64::from(p.offset));
+                let entries = if info.shares_table() { source } else { bo };
+                let level = Address::new(entries, table.surface, 16 * info.surfaces() as u64);
                 if unit == 0 {
                     first.reference(tiler, texture, ptr(g, 352));
                     first.reference(tiler, sampler, ptr(g, 360));
@@ -1003,13 +992,13 @@ fn batch_graph(
                 }
                 // Both jobs use this immutable table. Check each mip once,
                 // then retain its complete backing range in each graph.
-                let mut base = offset;
-                for surf in 0..surface_count {
+                let mut base = info.first_texel()?;
+                for surf in 0..info.surfaces() {
                     if let Some(external) = info.external(surf) {
                         base = external.offset.into();
                     }
-                    let at = table.surface as usize + 16 * surf;
-                    let (va, size) = info.mip_span(surf, ptr(bytes, at), ptr(bytes, at + 8))?;
+                    let [tagged, strides] = info.entry(bytes, table.surface as usize, surf)?;
+                    let (va, size) = info.mip_span(surf, tagged, strides)?;
                     let pixels = Address::new(source, base, size);
                     first.reference(level, pixels, va);
                     second.reference(level, pixels, va);

@@ -4188,8 +4188,7 @@ pub(in crate::gl) fn before_sample(
     use g31_compiler::graphics::SamplerKind;
     let reads_back = match kind {
         SamplerKind::Tex2D | SamplerKind::Tex2DShadow => c.textures.needs_mip_sync(unit),
-        SamplerKind::Cube => c.textures.needs_cube_sync(unit),
-        SamplerKind::Tex2DArray | SamplerKind::Tex3D => false,
+        _ => c.textures.needs_stack_sync(unit, kind),
     };
     if reads_back && pending(c) {
         wait_mip_sync(c)?;

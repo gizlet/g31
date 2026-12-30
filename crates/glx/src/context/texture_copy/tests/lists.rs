@@ -61,6 +61,7 @@ fn only_a_replayed_copy_acquires_the_current_read_drawable() {
             rect: [0, 0, 4, 4],
             dst: [0; 2],
             sub: false,
+            layer: 0,
         };
         open(7, 0x1300);
         (replay.copy)(req, terminal);

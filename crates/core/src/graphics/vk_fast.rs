@@ -9,12 +9,12 @@ use g31_compiler::graphics::{
 use g31_linux::{
     Arithmetic, BatchDraw, BatchPool, BlendMode, Buffer, Channel, ColorAttachment, ColorLoad,
     Compare, DepthBias, DepthFormat, DepthStencil, DepthTest, Device, DrawState, DrawTarget,
-    DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, ListDraw,
+    DrawTargets, Equation, Factor, Fence, Filter, GeneralMesh, ImageWrite, Layers, ListDraw,
     ListSubmitOpts, MAX_MESH_PASS_TRIANGLES, MAX_PACKED_DRAWS, MemoryKind, MrtColor, MrtOp, PassOp,
     PreparedLists, Primitive, RasterDraw, RasterState, RectClear, RenderOp, SampledImage, Sampler,
-    SamplerParams, Status, StencilOp, StencilTest, StorageLayout, TextureCharge, TextureFormat,
-    Triangle, TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program, color_preload_program,
-    depth_restore_program, report, utiled_texture_bytes,
+    SamplerParams, Status, StencilOp, StencilTest, StorageLayout, Texels, TextureCharge,
+    TextureFormat, Triangle, TriangleArrays, Wrap, afbc_tiled_layout, clear_quad_program,
+    color_preload_program, depth_restore_program, report, utiled_texture_bytes,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -1773,59 +1773,55 @@ fn resolve_single_texture(
         abi::VIEW_TYPE_2D_ARRAY | abi::VIEW_TYPE_CUBE | abi::VIEW_TYPE_3D
     ) {
         let (fmt, srgb) = target_tex_format(tex.format)?;
+        let count = u16::try_from(tex.layer_count).map_err(|_| refused!())?;
+        let layers = match tex.view_type {
+            abi::VIEW_TYPE_3D => Layers::Volume(count),
+            abi::VIEW_TYPE_CUBE if count == 6 => Layers::Cube,
+            abi::VIEW_TYPE_CUBE => return Err(refused!()),
+            _ => Layers::Array(count),
+        };
         let volume = tex.view_type == abi::VIEW_TYPE_3D;
-        let layers = tex.layer_count as usize;
-        let limit = if volume { 2048 } else { abi::MAX_MIPS };
-        if !(1..=limit).contains(&layers) || (volume && (tex.base_layer != 0 || tex.mip_count != 1))
+        let levels = tex.mip_count as usize;
+        if count == 0
+            || !(1..=abi::MAX_MIPS).contains(&levels)
+            || volume && (tex.base_layer != 0 || levels != 1)
         {
             return Err(refused!());
         }
-        let w = tex.width as usize;
-        let h = tex.height as usize;
-        let pitch = tex.mip_pitches[0] as usize;
-        let mut owned = Vec::with_capacity(layers);
-        let plane_bytes = pitch.checked_mul(h).ok_or_else(|| refused!())?;
-        if w == 0
-            || h == 0
-            || pitch
-                < w.checked_mul(format_src_bpp(tex.format)?)
-                    .ok_or_else(|| refused!())?
-            || (volume && tex.layer_stride != plane_bytes as u64)
-        {
-            return Err(refused!());
+        let mut owned = Vec::with_capacity(usize::from(count) * levels);
+        let mut rows = Vec::new();
+        for layer in 0..count {
+            for level in 0..levels {
+                let [w, h] = [tex.width, tex.height].map(|n| (n >> level).max(1) as usize);
+                let pitch = tex.mip_pitches[level] as usize;
+                let bytes = pitch.checked_mul(h).ok_or_else(|| refused!())?;
+                let least = w.checked_mul(format_src_bpp(tex.format)?);
+                let fits = tex.width != 0 && tex.height != 0 && least.is_some_and(|n| pitch >= n);
+                if !fits || volume && tex.layer_stride != bytes as u64 {
+                    return Err(refused!());
+                }
+                let at = u64::from(tex.base_layer)
+                    .checked_add(layer.into())
+                    .and_then(|layer| layer.checked_mul(tex.layer_stride))
+                    .and_then(|at| at.checked_add(tex.mip_offsets[level]))
+                    .filter(|at| {
+                        let end = at.checked_add(bytes as u64);
+                        end.is_some_and(|end| end <= bo.mapping().size)
+                    })
+                    .ok_or_else(|| refused!())?;
+                rows.resize(bytes, 0u8);
+                read_texels(st, bo, at, &mut rows)?;
+                owned.push(convert_texels(tex.format, &rows, w, h, pitch)?);
+            }
         }
-        let layer_offset = |l: usize| {
-            u64::from(tex.base_layer)
-                .checked_add(l as u64)
-                .and_then(|v| v.checked_mul(tex.layer_stride))
-                .and_then(|v| tex.mip_offsets[0].checked_add(v))
-                .ok_or_else(|| refused!())
-        };
-        if layer_offset(layers - 1)?
-            .checked_add(plane_bytes as u64)
-            .is_none_or(|end| end > bo.mapping().size)
-        {
-            return Err(refused!());
-        }
-        let mut plane_buf = vec![0u8; plane_bytes];
-        for l in 0..layers {
-            let off = layer_offset(l)?;
-            read_texels(st, bo, off, &mut plane_buf)?;
-            owned.push(convert_texels(tex.format, &plane_buf, w, h, pitch)?);
-        }
-        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-        let upload = if volume {
-            Device::upload_volume_with_format
-        } else {
-            Device::upload_array_with_format
-        };
-        let img = upload(
-            device,
+        let img = device.upload_images(
             [tex.width, tex.height],
-            &refs,
+            layers,
+            levels,
+            Texels::Rows(fmt),
+            |image, level| Ok(&owned[image * levels + level]),
             sampler,
             params,
-            fmt,
             srgb,
         )?;
         (img, None)
@@ -6460,6 +6456,8 @@ pub(super) unsafe extern "C" fn program_vk_info(
                     SamplerKind::Cube => 2,
                     SamplerKind::Tex3D => 3,
                     SamplerKind::Tex2DShadow => 4,
+                    SamplerKind::Tex2DArrayShadow => 5,
+                    SamplerKind::CubeShadow => 6,
                 }
             },
         };

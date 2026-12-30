@@ -87,6 +87,7 @@ fn definition() -> Request {
         rect: [2, 3, 4, 5],
         dst: [0, 0],
         sub: false,
+        layer: 0,
     }
 }
 fn patch() -> Request {

@@ -159,7 +159,7 @@ impl<'a> Reader<'a> {
             return self.fetch(unit, kind, position, level, offset, line);
         }
         let mut position = self.float_operand(position, line)?;
-        let wanted = if kind == SamplerKind::Tex2D { 2 } else { 3 };
+        let wanted = kind.coordinates() + usize::from(kind.compares());
         let fits = match (form.project, kind) {
             (false, _) => position.len == wanted,
             (true, SamplerKind::Tex2D) => matches!(position.len, 3 | 4),
@@ -199,10 +199,9 @@ impl<'a> Reader<'a> {
                 }
             }
             Level::Gradient => {
-                let size = if kind == SamplerKind::Tex2DArray {
-                    2
-                } else {
-                    wanted
+                let size = match kind {
+                    SamplerKind::Cube | SamplerKind::CubeShadow | SamplerKind::Tex3D => 3,
+                    _ => 2,
                 };
                 gradient = Some([number(self, size)?, number(self, size)?]);
                 ArrayLod::Implicit
@@ -231,6 +230,7 @@ impl<'a> Reader<'a> {
 
         let mut uv = [position.idx[0], position.idx[1]];
         let third = position.idx[2];
+        let reference = kind.compares().then(|| position.idx[wanted - 1]);
         if let Some([x, y]) = gradient {
             if kind != SamplerKind::Tex2D || offset.is_some() {
                 return Err(error(line, "unsupported lookup with gradients"));
@@ -255,23 +255,27 @@ impl<'a> Reader<'a> {
                 LookupKind::Shadow { reference: third }
             }
             (SamplerKind::Tex2DArray, lod) if plain => LookupKind::Array { layer: third, lod },
-            (SamplerKind::Cube, _) if plain => {
-                let direction = [position.idx[0], position.idx[1], third];
-                let (on_face, layer) = self.project_cube_coords(direction, line)?;
-                uv = on_face;
-                LookupKind::Array {
-                    layer,
-                    lod: ArrayLod::Zero,
-                }
+            (SamplerKind::Cube | SamplerKind::CubeShadow, _) if plain => {
+                uv = self.cube_position([position.idx[0], position.idx[1], third], line)?;
+                LookupKind::Any(lookups::Access {
+                    reference,
+                    lod,
+                    cube: true,
+                    ..lookups::Access::PLAIN
+                })
             }
-            (SamplerKind::Cube, _) => return Err(wrong),
+            (SamplerKind::Cube | SamplerKind::CubeShadow, _) => return Err(wrong),
             _ => LookupKind::Any(lookups::Access {
                 z: (kind == SamplerKind::Tex3D).then_some(third),
-                reference: (kind == SamplerKind::Tex2DShadow).then_some(third),
-                layer: (kind == SamplerKind::Tex2DArray).then_some(third),
+                reference,
+                layer: matches!(
+                    kind,
+                    SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow
+                )
+                .then_some(third),
                 lod,
                 offset,
-                fetch: false,
+                ..lookups::Access::PLAIN
             }),
         };
         let result = self.emit_general_lookup(unit, uv, kind, line)?;
@@ -339,11 +343,9 @@ impl<'a> Reader<'a> {
         let kind = match kind {
             SamplerKind::Tex3D => LookupKind::Any(lookups::Access {
                 z: Some(position.idx[2]),
-                reference: None,
-                layer: None,
                 lod: ArrayLod::Explicit(lod),
-                offset: None,
                 fetch: true,
+                ..lookups::Access::PLAIN
             }),
             SamplerKind::Tex2DArray => LookupKind::Fetch {
                 lod,
@@ -369,9 +371,9 @@ impl<'a> Reader<'a> {
         }
         let mut size = self.size_of(sampler.idx[0], line)?;
         let (axes, shrinks) = match kind {
-            SamplerKind::Tex2D | SamplerKind::Tex2DShadow | SamplerKind::Cube => (2, 2),
-            SamplerKind::Tex2DArray => (3, 2),
+            SamplerKind::Tex2DArray | SamplerKind::Tex2DArrayShadow => (3, 2),
             SamplerKind::Tex3D => (3, 3),
+            _ => (2, 2),
         };
         size.len = axes;
         if self.eval_const_u32(level.idx[0], 0) == Some(0) {
@@ -411,208 +413,71 @@ impl<'a> Reader<'a> {
         self.driver_uniform(name, Ty::plain(Class::Sint, 3, 1), line)
     }
 
-    fn project_cube_coords(&mut self, dir: [usize; 3], line: usize) -> Result<([usize; 2], usize)> {
-        if let (Some(x), Some(y), Some(z)) = (
-            self.const_f32(dir[0]),
-            self.const_f32(dir[1]),
-            self.const_f32(dir[2]),
-        ) {
-            let (ax, ay, az) = (x.abs(), y.abs(), z.abs());
-            let (face, sc, tc, ma) = if ax >= ay && ax >= az {
-                if x >= 0.0 {
-                    (0.0f32, -z, -y, ax)
-                } else {
-                    (1.0f32, z, -y, ax)
-                }
-            } else if ay >= az {
-                if y >= 0.0 {
-                    (2.0f32, x, z, ay)
-                } else {
-                    (3.0f32, x, -z, ay)
-                }
-            } else if z >= 0.0 {
-                (4.0f32, x, -y, az)
-            } else {
-                (5.0f32, -x, -y, az)
-            };
-            let inv = if ma > 0.0 { 0.5 / ma } else { 0.0 };
-            let u = self
-                .p
-                .push(Expr::Literal(Type::F32, (sc * inv + 0.5).to_bits()), line)?;
-            let v = self
-                .p
-                .push(Expr::Literal(Type::F32, (tc * inv + 0.5).to_bits()), line)?;
-            let f = self
-                .p
-                .push(Expr::Literal(Type::F32, face.to_bits()), line)?;
-            return Ok(([u, v], f));
+    /// Where a direction meets a cube: the position on one of its sides, as the
+    /// texture unit wants it. The number of the side takes the place of the
+    /// upper three bits of the first coordinate, which are the same for all
+    /// numbers from 0 to 1 that matter.
+    fn cube_position(&mut self, direction: [usize; 3], line: usize) -> Result<[usize; 2]> {
+        let mut push = |e: Expr| {
+            let e = e.fold(&self.p.nodes);
+            self.p.push(e, line)
+        };
+        let float = |v: f32| Expr::Literal(Type::F32, v.to_bits());
+        let [x, _, z] = direction;
+        let zero = push(float(0.0))?;
+        let mut minus = [0; 3];
+        for (minus, v) in minus.iter_mut().zip(direction) {
+            *minus = push(Expr::FSub(zero, v))?;
         }
-        let [x, y, z] = dir;
-        let zero = self.p.push(Expr::Literal(Type::F32, 0), line)?;
-        let neg_x = self.p.push(Expr::FSub(zero, x), line)?;
-        let neg_y = self.p.push(Expr::FSub(zero, y), line)?;
-        let neg_z = self.p.push(Expr::FSub(zero, z), line)?;
-        let ax = self.p.push(Expr::FAbs(x), line)?;
-        let ay = self.p.push(Expr::FAbs(y), line)?;
-        let az = self.p.push(Expr::FAbs(z), line)?;
-
-        let f0 = self
-            .p
-            .push(Expr::Literal(Type::F32, 0.0f32.to_bits()), line)?;
-        let f1 = self
-            .p
-            .push(Expr::Literal(Type::F32, 1.0f32.to_bits()), line)?;
-        let f2 = self
-            .p
-            .push(Expr::Literal(Type::F32, 2.0f32.to_bits()), line)?;
-        let f3 = self
-            .p
-            .push(Expr::Literal(Type::F32, 3.0f32.to_bits()), line)?;
-        let f4 = self
-            .p
-            .push(Expr::Literal(Type::F32, 4.0f32.to_bits()), line)?;
-        let f5 = self
-            .p
-            .push(Expr::Literal(Type::F32, 5.0f32.to_bits()), line)?;
-
-        let pos_x = self.p.push(Expr::FCompare(FloatCmp::Ge, x, zero), line)?;
-        let pos_y = self.p.push(Expr::FCompare(FloatCmp::Ge, y, zero), line)?;
-        let pos_z = self.p.push(Expr::FCompare(FloatCmp::Ge, z, zero), line)?;
-
-        let x_face = self.p.push(
-            Expr::FSelect {
-                cond: pos_x,
-                yes: f0,
-                no: f1,
-            },
-            line,
-        )?;
-        let x_sc = self.p.push(
-            Expr::FSelect {
-                cond: pos_x,
-                yes: neg_z,
-                no: z,
-            },
-            line,
-        )?;
-        let x_tc = neg_y;
-
-        let y_face = self.p.push(
-            Expr::FSelect {
-                cond: pos_y,
-                yes: f2,
-                no: f3,
-            },
-            line,
-        )?;
-        let y_sc = x;
-        let y_tc = self.p.push(
-            Expr::FSelect {
-                cond: pos_y,
-                yes: z,
-                no: neg_z,
-            },
-            line,
-        )?;
-
-        let z_face = self.p.push(
-            Expr::FSelect {
-                cond: pos_z,
-                yes: f4,
-                no: f5,
-            },
-            line,
-        )?;
-        let z_sc = self.p.push(
-            Expr::FSelect {
-                cond: pos_z,
-                yes: x,
-                no: neg_x,
-            },
-            line,
-        )?;
-        let z_tc = neg_y;
-
-        let y_ge_z = self.p.push(Expr::FCompare(FloatCmp::Ge, ay, az), line)?;
-        let yz_face = self.p.push(
-            Expr::FSelect {
-                cond: y_ge_z,
-                yes: y_face,
-                no: z_face,
-            },
-            line,
-        )?;
-        let yz_sc = self.p.push(
-            Expr::FSelect {
-                cond: y_ge_z,
-                yes: y_sc,
-                no: z_sc,
-            },
-            line,
-        )?;
-        let yz_tc = self.p.push(
-            Expr::FSelect {
-                cond: y_ge_z,
-                yes: y_tc,
-                no: z_tc,
-            },
-            line,
-        )?;
-        let yz_ma = self.p.push(
-            Expr::FSelect {
-                cond: y_ge_z,
-                yes: ay,
-                no: az,
-            },
-            line,
-        )?;
-
-        let x_ge_yz = self.p.push(Expr::FCompare(FloatCmp::Ge, ax, yz_ma), line)?;
-        let face = self.p.push(
-            Expr::FSelect {
-                cond: x_ge_yz,
-                yes: x_face,
-                no: yz_face,
-            },
-            line,
-        )?;
-        let sc = self.p.push(
-            Expr::FSelect {
-                cond: x_ge_yz,
-                yes: x_sc,
-                no: yz_sc,
-            },
-            line,
-        )?;
-        let tc = self.p.push(
-            Expr::FSelect {
-                cond: x_ge_yz,
-                yes: x_tc,
-                no: yz_tc,
-            },
-            line,
-        )?;
-        let ma = self.p.push(
-            Expr::FSelect {
-                cond: x_ge_yz,
-                yes: ax,
-                no: yz_ma,
-            },
-            line,
-        )?;
-
-        let eps = self
-            .p
-            .push(Expr::Literal(Type::F32, 1e-12f32.to_bits()), line)?;
-        let safe_ma = self.p.push(Expr::FMax(ma, eps), line)?;
-        let rcp_ma = self.p.push(Expr::Reciprocal(safe_ma), line)?;
-        let half = self
-            .p
-            .push(Expr::Literal(Type::F32, 0.5f32.to_bits()), line)?;
-        let scale = self.p.push(Expr::FMul(half, rcp_ma), line)?;
-        let u = self.p.push(Expr::Fma(sc, scale, half), line)?;
-        let v = self.p.push(Expr::Fma(tc, scale, half), line)?;
-        Ok(([u, v], face))
+        let [minus_x, minus_y, minus_z] = minus;
+        // The coordinates on the sides that an axis goes through, first where
+        // it is positive.
+        let sides = [
+            [[minus_z, minus_y], [z, minus_y]],
+            [[x, z], [x, minus_z]],
+            [[x, minus_y], [minus_x, minus_y]],
+        ];
+        // Side, coordinates and length, if that axis is the longest one.
+        let mut axes = [[0; 4]; 3];
+        for (i, [up, down]) in sides.into_iter().enumerate() {
+            let cond = push(Expr::FCompare(FloatCmp::Ge, direction[i], zero))?;
+            let number = |n: usize| Expr::Literal(Type::U32, (n as u32) << 29);
+            let numbers = [push(number(2 * i))?, push(number(2 * i + 1))?];
+            axes[i][3] = push(Expr::FAbs(direction[i]))?;
+            let choices = [[numbers[0], numbers[1]], [up[0], down[0]], [up[1], down[1]]];
+            for (out, [yes, no]) in axes[i].iter_mut().zip(choices) {
+                *out = match yes == no {
+                    true => yes,
+                    false => push(Expr::FSelect { cond, yes, no })?,
+                };
+            }
+        }
+        let mut longer = |a: [usize; 4], b: [usize; 4]| -> Result<[usize; 4]> {
+            let cond = push(Expr::FCompare(FloatCmp::Ge, a[3], b[3]))?;
+            let mut out = a;
+            for (yes, no) in out.iter_mut().zip(b) {
+                *yes = push(Expr::FSelect {
+                    cond,
+                    yes: *yes,
+                    no,
+                })?;
+            }
+            Ok(out)
+        };
+        let [on_x, on_y, on_z] = axes;
+        let beside = longer(on_y, on_z)?;
+        let [face, s, t, longest] = longer(on_x, beside)?;
+        let least = push(float(1e-12))?;
+        let longest = push(Expr::FMax(longest, least))?;
+        let inverse = push(Expr::Reciprocal(longest))?;
+        let half = push(float(0.5))?;
+        let scale = push(Expr::FMul(half, inverse))?;
+        let s = push(Expr::Fma(s, scale, half))?;
+        let t = push(Expr::Fma(t, scale, half))?;
+        let mask = push(Expr::Literal(Type::U32, u32::MAX >> 3))?;
+        let low = push(Expr::Bitwise(Bitwise::And, s, mask))?;
+        let packed = push(Expr::Bitwise(Bitwise::Or, low, face))?;
+        Ok([packed, t])
     }
 
     fn emit_general_lookup(

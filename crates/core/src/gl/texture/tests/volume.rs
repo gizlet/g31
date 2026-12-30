@@ -1,12 +1,13 @@
 use super::*;
 use g31_compiler::graphics::SamplerKind;
+use g31_linux::Layers;
 
 fn sample(kind: SamplerKind) -> Sample {
     current(|c| c.textures.capture_kind(0, kind).map(Some)).unwrap()
 }
 
 fn layer(s: &Sample, index: usize) -> &[u8] {
-    let Source::Owned(p) = &s.array.as_ref().unwrap().layers[index].source else {
+    let Source::Owned(p) = &s.stack.as_ref().unwrap().images[index].source else {
         panic!()
     };
     &p.bytes
@@ -29,7 +30,7 @@ fn volume_capture_preserves_slice_stride_and_copy_on_write() {
     let bytes: Vec<_> = (0..17u8).flat_map(|z| [z; 24]).collect();
     // SAFETY: each 2x2 RGBA8 slice has three rows of storage and slice zero is skipped.
     unsafe {
-        image_3d(
+        layers::image(
             TEXTURE_3D,
             0,
             RGBA8 as i32,
@@ -43,7 +44,7 @@ fn volume_capture_preserves_slice_stride_and_copy_on_write() {
         )
     };
     let first = sample(SamplerKind::Tex3D);
-    assert!(first.array.as_ref().unwrap().volume);
+    assert_eq!(first.stack.as_ref().unwrap().layers, Layers::Volume(16));
     assert_eq!(first.params.wrap_r, Wrap::Mirrored);
     assert_eq!(layer(&first, 0), [1; 16]);
     assert_eq!(layer(&first, 15), [16; 16]);
@@ -52,7 +53,7 @@ fn volume_capture_preserves_slice_stride_and_copy_on_write() {
     let rgba = [44u8; 4];
     // SAFETY: one RGBA8 texel, no padding.
     unsafe {
-        sub_3d(
+        layers::sub(
             TEXTURE_3D,
             0,
             1,
@@ -82,9 +83,9 @@ fn immutable_volume_and_depth_comparison_are_distinct_sampler_types() {
     // SAFETY: one writable name.
     unsafe { generate(1, &mut id) };
     bind(TEXTURE_3D, id);
-    upload::storage_3d(TEXTURE_3D, 1, RGBA8, 2, 2, 24);
+    layers::storage(TEXTURE_3D, 1, RGBA8, 2, 2, 24);
     let volume = sample(SamplerKind::Tex3D);
-    assert_eq!(volume.array.as_ref().unwrap().layers.len(), 24);
+    assert_eq!(volume.stack.as_ref().unwrap().depth(), 24);
     named_texture();
     param(TARGET, MIN_FILTER, LINEAR);
     let z = [0x8000u16; 4];
@@ -102,13 +103,9 @@ fn immutable_volume_and_depth_comparison_are_distinct_sampler_types() {
             z.as_ptr().cast(),
         )
     };
-    current(|c| {
-        assert!(matches!(
-            c.textures.capture_kind(0, SamplerKind::Tex2DShadow),
-            Err(INVALID_OPERATION)
-        ));
-        Ok(())
-    });
+    // It compares even if the sampler does not say so.
+    let shadow = sample(SamplerKind::Tex2DShadow);
+    assert_eq!(shadow.params.compare, Some(g31_linux::Compare::LessEqual));
     param(TARGET, parameter::COMPARE_MODE, 0x884e);
     let shadow = sample(SamplerKind::Tex2DShadow);
     assert_eq!(shadow.params.compare, Some(g31_linux::Compare::LessEqual));
@@ -118,13 +115,10 @@ fn immutable_volume_and_depth_comparison_are_distinct_sampler_types() {
     assert_eq!(changed.params.compare, Some(g31_linux::Compare::Greater));
     assert!(Arc::ptr_eq(&shadow.level, &changed.level));
     assert!(!changed.same_host_key(&shadow));
-    current(|c| {
-        assert!(matches!(
-            c.textures.capture_kind(0, SamplerKind::Tex2D),
-            Err(INVALID_OPERATION)
-        ));
-        Ok(())
-    });
+    // A shader that does not compare reads the depth.
+    let depth = sample(SamplerKind::Tex2D);
+    assert_eq!(depth.params.compare, None);
+    assert!(Arc::ptr_eq(&shadow.level, &depth.level));
 }
 
 #[test]
@@ -165,7 +159,7 @@ fn specialized_draws_remap_sampler_units_and_fall_back_for_unsafe_guards() {
     unsafe { generate(2, names.as_mut_ptr()) };
     active(UNIT0 + 5);
     bind(TEXTURE_3D, names[0]);
-    upload::storage_3d(TEXTURE_3D, 1, RGBA8, 2, 2, 7);
+    layers::storage(TEXTURE_3D, 1, RGBA8, 2, 2, 7);
     active(UNIT0 + 3);
     bind(TARGET, names[1]);
     storage(TARGET, 1, DEPTH16, 4, 4);
@@ -181,18 +175,8 @@ fn specialized_draws_remap_sampler_units_and_fall_back_for_unsafe_guards() {
     let volume = draw(2.0, 0.1);
     assert_eq!(volume.program.sampler_count(), 1);
     assert_eq!(volume.program.sampler_kind(0), SamplerKind::Tex3D);
-    assert_eq!(
-        volume
-            .texture
-            .as_ref()
-            .unwrap()
-            .array
-            .as_ref()
-            .unwrap()
-            .layers
-            .len(),
-        7
-    );
+    let stack = volume.texture.as_ref().unwrap().stack.as_ref();
+    assert_eq!(stack.unwrap().depth(), 7);
     let shadow = draw(1.0, 0.3);
     assert_eq!(shadow.program.sampler_count(), 1);
     assert_eq!(shadow.program.sampler_kind(0), SamplerKind::Tex2DShadow);

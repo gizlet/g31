@@ -87,6 +87,7 @@ pub(crate) fn lookup(name: &[u8]) -> Option<Proc> {
     let entry = match name {
         b"glCopyTexImage2D" => image as Proc,
         b"glCopyTexSubImage2D" => sub_image as Proc,
+        b"glCopyTexSubImage3D" => sub_image_of_layer as Proc,
         // Older cores still own ordinary display lists. Let the existing
         // GL resolver supply them without probing past FrameCopy.
         b"glCallList" => return replay().map(|_| call as Proc),
@@ -114,6 +115,7 @@ extern "C" fn image(
         rect: [x, y, width, height],
         dst: [0, 0],
         sub: false,
+        layer: 0,
     });
 }
 extern "C" fn sub_image(
@@ -126,15 +128,22 @@ extern "C" fn sub_image(
     width: i32,
     height: i32,
 ) {
-    record_copy(Request {
-        target,
-        level,
-        internal: 0,
-        border: 0,
-        rect: [x, y, width, height],
-        dst: [dx, dy],
-        sub: true,
-    });
+    let rect = [x, y, width, height];
+    record_copy(Request::part(target, level, [dx, dy], rect));
+}
+extern "C" fn sub_image_of_layer(
+    target: u32,
+    level: i32,
+    dx: i32,
+    dy: i32,
+    dz: i32,
+    x: i32,
+    y: i32,
+    width: i32,
+    height: i32,
+) {
+    let rect = [x, y, width, height];
+    record_copy(Request::part_of_layer(target, level, [dx, dy, dz], rect));
 }
 
 fn owns(frame: &FrameReplay) -> bool {

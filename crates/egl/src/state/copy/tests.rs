@@ -248,6 +248,7 @@ fn copies_route_the_read_side_after_flush_without_a_pack_or_depth_target() {
         rect: [-3, 4, 8, 6],
         dst: [0, 0],
         sub: false,
+        layer: 0,
     };
     assert_eq!(
         steps(),

@@ -30,8 +30,10 @@ pub(super) fn sampler_kind(ty: &str) -> Option<SamplerKind> {
         "sampler2D" => SamplerKind::Tex2D,
         "sampler2DArray" => SamplerKind::Tex2DArray,
         "sampler3D" => SamplerKind::Tex3D,
-        "sampler2DShadow" => SamplerKind::Tex2DShadow,
         "samplerCube" => SamplerKind::Cube,
+        "sampler2DShadow" => SamplerKind::Tex2DShadow,
+        "sampler2DArrayShadow" => SamplerKind::Tex2DArrayShadow,
+        "samplerCubeShadow" => SamplerKind::CubeShadow,
         _ => return None,
     })
 }

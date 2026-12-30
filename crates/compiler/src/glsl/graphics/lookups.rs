@@ -59,6 +59,8 @@ pub(super) struct Access {
     pub offset: Option<u32>,
     /// Integer coordinates and level.
     pub fetch: bool,
+    /// The first coordinate has the side of a cube in its upper three bits.
+    pub cube: bool,
 }
 impl Access {
     /// Nothing but two coordinates.
@@ -69,6 +71,7 @@ impl Access {
         lod: ArrayLod::Implicit,
         offset: None,
         fetch: false,
+        cube: false,
     };
     fn nodes(&mut self) -> impl Iterator<Item = &mut usize> {
         let lod = match &mut self.lod {
@@ -83,6 +86,7 @@ impl Access {
 /// The word that tells the texture unit what to do.
 pub(super) struct Operation {
     pub fetch: bool,
+    pub cube: bool,
     pub volume: bool,
     pub array: bool,
     pub shadow: bool,
@@ -107,7 +111,11 @@ impl Operation {
             ArrayLod::Bias(_) => (7, 5),
             ArrayLod::Explicit(_) => (7, 4),
         };
-        let dimension = if self.volume { 3 } else { 2 };
+        let dimension = match (self.cube, self.volume) {
+            (true, _) => 0,
+            (_, true) => 3,
+            _ => 2,
+        };
         // A comparison has only one result.
         let mask = if self.shadow { 1 } else { 15 };
         unit | unit << 4
@@ -128,6 +136,7 @@ fn operations_have_the_words_of_the_other_lookups() {
     let word = |volume, array, shadow, fetch, lod| {
         let operation = Operation {
             fetch,
+            cube: false,
             volume,
             array,
             shadow,
@@ -146,6 +155,16 @@ fn operations_have_the_words_of_the_other_lookups() {
     assert_eq!(word(false, true, false, false, Bias(0)), 0xf45a_7800);
     assert_eq!(word(false, false, false, true, Explicit(0)), 0xf418_6800);
     assert_eq!(word(false, true, false, true, Explicit(0)), 0xf41a_6800);
+    let cube = Operation {
+        fetch: false,
+        cube: true,
+        volume: false,
+        array: false,
+        shadow: true,
+        offset: false,
+        lod: Explicit(0),
+    };
+    assert_eq!(cube.encode(3), 0x1441_7833);
 }
 
 #[derive(Debug, Clone, Copy)]

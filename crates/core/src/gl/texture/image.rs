@@ -398,7 +398,7 @@ impl StorePlan {
             source,
         )));
         texture.plane_budget = Some(self.budget);
-        texture.chain = None;
+        texture.touch();
         // Drop only the name's cached snapshot. In-flight draws, shared
         // readers and publication plans retain their own exact generation.
         if texture

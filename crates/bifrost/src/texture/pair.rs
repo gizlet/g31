@@ -1,6 +1,6 @@
 //! Two ordinary fragment samplers. The texture and sampler arrays are
 //! distinct; each immutable mip array stays at its original VA.
-use super::{MAX_MIPS, TEXTURE_BYTES};
+use super::{MAX_LAYERS, MAX_SLICES, TEXTURE_BYTES};
 use crate::{
     Error, double, end,
     triangle::{CLIP_BUFFERS, EXTENDED_VERTICES, GEOMETRY_BYTES, VARYING_BUFFERS},
@@ -19,17 +19,17 @@ fn surface_table(input: &[u8; TEXTURE_BYTES]) -> Result<(u64, u64), Error> {
     let levels = 1 + ((ptr(input, 8) >> 16) & 31);
     let layers = 1 + (ptr(input, 24) & 0xffff);
     let depth = 1 + ((ptr(input, 24) >> 32) & 0xffff);
-    let surfaces = levels * layers;
     let address = ptr(input, 16);
-    let valid = match ptr(input, 0) & 0x3ff {
-        0x22 => depth == 1,
-        0x32 => layers == 1 && depth <= 2048,
-        _ => false,
+    let images = match ptr(input, 0) & 0x3ff {
+        0x02 if layers == 1 && depth == 1 => 6,
+        0x22 if layers <= MAX_LAYERS.into() && depth == 1 => layers,
+        0x32 if layers == 1 && depth <= MAX_SLICES.into() => 1,
+        _ => return Err(Error::InvalidSampler),
     };
-    if !valid || surfaces > MAX_MIPS as u64 || address == 0 {
+    if address == 0 {
         return Err(Error::InvalidSampler);
     }
-    Ok((address, surfaces))
+    Ok((address, levels * images))
 }
 fn check(g: &Record, base: u64, inputs: &Images) -> Result<(), Error> {
     let limit = end(base, GEOMETRY_BYTES as u64, 64)?;
