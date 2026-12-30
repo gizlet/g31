@@ -66,7 +66,14 @@ impl Declarations {
             {
                 return Err(error(line, "unsupported array dimensions"));
             }
-            let n = p.decimal()?;
+            let name = p.current().text;
+            let n = match self.constants.iter().find(|(c, _)| c == name) {
+                Some(&(_, n)) => {
+                    p.take()?;
+                    n
+                }
+                None => p.decimal()?,
+            };
             if n == 0 {
                 return Err(error(line, "expected a positive array length"));
             }

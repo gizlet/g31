@@ -614,7 +614,7 @@ impl<'a> Module<'a> {
             general_varyings_out: Vec::new(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
-            general_ubo_members: Vec::new(),
+            general_ubo_slices: Vec::new(),
             general_loops: Vec::new(),
         })
     }

@@ -13,7 +13,10 @@ use crate::glsl::Token;
 use g31_bifrost::isa::{Bitwise, DiscardComparison, FloatCmp};
 
 mod loops;
+mod members;
+mod places;
 pub(super) use loops::Tried;
+use places::{Subscript, Swizzle, Target, assigns, path_end, split};
 #[cfg(test)]
 pub(super) mod tests;
 mod values;
@@ -78,6 +81,7 @@ const MAX_GENERAL_FS_PUSH_WORDS: usize = 56;
 pub(super) struct GeneralUniform<'a> {
     pub name: &'a str,
     pub width: usize,
+    pub columns: usize,
     pub array_len: usize,
     pub line: usize,
     pub class: Class,
@@ -93,23 +97,70 @@ pub(super) enum ParamQual {
     InOut,
 }
 
+/// The type of a variable, a member or a parameter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Ty {
+    pub class: Class,
+    /// Scalars of one element.
+    pub width: usize,
+    pub columns: usize,
+    pub struct_id: Option<u16>,
+    /// Number of elements, or 0 for a type that is not an array.
+    pub array: usize,
+}
+impl Ty {
+    fn plain(class: Class, width: usize, columns: usize) -> Self {
+        Self {
+            class,
+            width,
+            columns,
+            struct_id: None,
+            array: 0,
+        }
+    }
+    pub(super) fn lanes(self) -> usize {
+        self.width * self.array.max(1)
+    }
+    fn element(self) -> Self {
+        Self { array: 0, ..self }
+    }
+    /// Elements that a subscript selects from, and their type.
+    fn parts(self) -> Option<(usize, Self)> {
+        let rows = self.width / self.columns;
+        if self.array > 0 {
+            Some((self.array, self.element()))
+        } else if self.struct_id.is_some() {
+            None
+        } else if self.columns > 1 {
+            Some((self.columns, Self::plain(self.class, rows, 1)))
+        } else if self.width > 1 {
+            Some((self.width, Self::plain(self.class, 1, 1)))
+        } else {
+            None
+        }
+    }
+    /// The type of a value of this type, which holds a limited number of
+    /// scalars. Uniform blocks can have larger members.
+    fn value(self, line: usize) -> Result<Self> {
+        if self.lanes() > MAX_LANES {
+            return Err(error(line, "value exceeds 32 scalar components"));
+        }
+        Ok(self)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct HelperParam<'a> {
     pub name: &'a str,
     pub qual: ParamQual,
-    pub width: usize,
-    pub columns: usize,
-    pub class: Class,
-    pub struct_id: Option<u16>,
+    pub ty: Ty,
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct HelperFunc<'a> {
     pub name: &'a str,
-    pub ret_width: usize,
-    pub ret_columns: usize,
-    pub ret_class: Class,
-    pub ret_struct: Option<u16>,
+    /// None for `void`.
+    pub ret: Option<Ty>,
     pub params: Vec<HelperParam<'a>>,
     pub body_start: usize,
     pub line: usize,
@@ -118,9 +169,7 @@ pub(super) struct HelperFunc<'a> {
 #[derive(Clone, Debug)]
 pub(super) struct StructField<'a> {
     pub name: &'a str,
-    pub class: Class,
-    pub width: usize,
-    pub columns: usize,
+    pub ty: Ty,
     pub offset: usize,
 }
 
@@ -135,7 +184,20 @@ pub(super) struct StructDef<'a> {
 pub(super) struct LocalArray<'a> {
     pub name: &'a str,
     pub elems: Vec<Value>,
+    /// Number of plain variables that were declared before it.
+    pub after: usize,
+    pub constant: bool,
 }
+impl LocalArray<'_> {
+    fn ty(&self) -> Ty {
+        Ty {
+            array: self.elems.len(),
+            ..self.elems[0].ty()
+        }
+    }
+}
+/// Longest array that a shader can declare.
+const MAX_ARRAY: u32 = 1024;
 
 /// Predicated SSA control-flow state for `break`, `continue`, `return`,
 /// `if`/`else`, `while`, and short-circuit `&&`/`||`.
@@ -155,16 +217,11 @@ pub(super) struct CtrlFlow {
     pub in_switch: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum CallLValue {
-    Local(usize),
-    ArrayElem(usize, usize),
-}
-
 /// One name of a declaration outside of all functions.
 struct Interface<'a> {
     decl: Decl<'a>,
     class: Class,
+    columns: usize,
     array_len: usize,
     is_in: bool,
     is_out: bool,
@@ -232,7 +289,7 @@ fn compile_tokens<'a>(
         general_out_values: Vec::new(),
         general_samplers: Vec::new(),
         general_uniforms: Vec::new(),
-        general_ubo_members: Vec::new(),
+        general_ubo_slices: Vec::new(),
         general_loops: Vec::new(),
         helpers: Vec::new(),
         structs: Vec::new(),
@@ -243,21 +300,30 @@ fn compile_tokens<'a>(
         loop_tmp_bounds: Vec::new(),
         real_loops: 0,
         tried_loops: Vec::new(),
-        globals_len: 0,
+        globals: (0, 0),
         ext_blend_func_extended,
     }
     .parse_general()
 }
 
+/// Columns and rows of a matrix type.
+fn matrix(ty: &str) -> Option<(usize, usize)> {
+    let digit = |b: u8| (b'2'..=b'4').contains(&b).then(|| usize::from(b - b'0'));
+    match *ty.strip_prefix("mat")?.as_bytes() {
+        [n] => Some((digit(n)?, digit(n)?)),
+        [c, b'x', r] => Some((digit(c)?, digit(r)?)),
+        _ => None,
+    }
+}
 fn parse_type_spec(ty: &str) -> Option<(Class, usize, usize)> {
+    if let Some((columns, rows)) = matrix(ty) {
+        return Some((Class::Float, columns * rows, columns));
+    }
     match ty {
         "float" => Some((Class::Float, 1, 1)),
         "vec2" => Some((Class::Float, 2, 1)),
         "vec3" => Some((Class::Float, 3, 1)),
         "vec4" => Some((Class::Float, 4, 1)),
-        "mat2" => Some((Class::Float, 4, 2)),
-        "mat3" => Some((Class::Float, 9, 3)),
-        "mat4" => Some((Class::Float, 16, 4)),
         "bool" => Some((Class::Float, 1, 1)),
         "bvec2" => Some((Class::Float, 2, 1)),
         "bvec3" => Some((Class::Float, 3, 1)),
@@ -284,62 +350,59 @@ struct MainOutputs<'a> {
 }
 
 impl<'a> Reader<'a> {
-    fn resolve_type(&self, ty: &str) -> Option<(Class, usize, usize, Option<u16>)> {
-        if let Some((c, w, cols)) = parse_type_spec(ty) {
-            return Some((c, w, cols, None));
+    fn resolve_type(&self, ty: &str) -> Option<Ty> {
+        if let Some((class, width, columns)) = parse_type_spec(ty) {
+            return Some(Ty::plain(class, width, columns));
         }
-        self.structs.iter().position(|s| s.name == ty).map(|id| {
-            (
-                Class::Float,
-                self.structs[id].total_lanes,
-                1,
-                Some(id as u16),
-            )
+        let id = self.structs.iter().position(|s| s.name == ty)?;
+        Some(Ty {
+            struct_id: Some(id as u16),
+            ..Ty::plain(Class::Float, self.structs[id].total_lanes, 1)
         })
     }
 
-    fn zero_value(
-        &mut self,
-        class: Class,
-        width: usize,
-        columns: usize,
-        struct_id: Option<u16>,
-        line: usize,
-    ) -> Result<Value> {
-        let mut v = Value::floats(width, columns);
-        v.class = class;
-        v.struct_id = struct_id;
-        if let Some(sid) = struct_id {
-            let fields = self.structs[usize::from(sid)].fields.clone();
-            for f in fields {
-                let zty = if f.class == Class::Float {
-                    Type::F32
-                } else {
-                    Type::U32
-                };
-                let z = self.p.push(Expr::Literal(zty, 0), line)?;
-                v.idx[f.offset..f.offset + f.width].fill(z);
+    /// The classes of all scalars that a value of this type has.
+    fn classes(&self, ty: Ty, out: &mut Vec<Class>) {
+        for _ in 0..ty.array.max(1) {
+            match ty.struct_id {
+                Some(id) => {
+                    for f in &self.structs[usize::from(id)].fields {
+                        self.classes(f.ty, out);
+                    }
+                }
+                None => out.extend(std::iter::repeat_n(ty.class, ty.width)),
             }
-        } else {
-            let zty = if class == Class::Float {
+        }
+    }
+
+    fn zero_value(&mut self, ty: Ty, line: usize) -> Result<Value> {
+        let mut v = Value::of(ty.value(line)?);
+        let mut classes = Vec::new();
+        self.classes(ty, &mut classes);
+        for (dst, class) in v.idx.iter_mut().zip(classes) {
+            let zero = if class == Class::Float {
                 Type::F32
             } else {
                 Type::U32
             };
-            let z = self.p.push(Expr::Literal(zty, 0), line)?;
-            v.idx[..width].fill(z);
+            *dst = self.p.push(Expr::Literal(zero, 0), line)?;
         }
         Ok(v)
     }
 
-    fn leaf_with_class(&mut self, d: Decl<'a>, base: usize, class: Class) -> Result<Value> {
+    fn leaf_with_class(
+        &mut self,
+        d: Decl<'a>,
+        columns: usize,
+        base: usize,
+        class: Class,
+    ) -> Result<Value> {
         let ty = if class == Class::Float {
             Type::F32
         } else {
             Type::U32
         };
-        let mut v = Value::floats(d.width, if d.width == 16 { 4 } else { 1 });
-        v.class = class;
+        let mut v = Value::of(Ty::plain(class, d.width, columns));
         for (i, dst) in v.idx.iter_mut().enumerate().take(d.width) {
             *dst = self.p.push(Expr::Input(ty, (base + i) as u8), d.line)?;
         }
@@ -659,20 +722,29 @@ impl<'a> Reader<'a> {
             }
             if self.looks_like_storage_or_layout() {
                 if self.blocks.declaration(&mut self.p)? {
-                    self.general_ubo_members = self.blocks.general_members();
                     continue;
                 }
                 let (location, index) = self.layout()?;
                 self.parse_general_decl(location, index, modern, vertex)?;
                 continue;
             }
-            self.parse_general_helper()?;
+            if self.function_follows() {
+                self.parse_general_helper()?;
+                continue;
+            }
+            let t = self.p.current();
+            self.eat_precision();
+            let name = self.p.take()?.text;
+            let ty = self
+                .resolve_type(name)
+                .ok_or(error(t.line, "expected top-level declaration or function"))?;
+            self.declare_variables(ty, false, t.line, 0)?;
         }
 
         if !vertex && matches!(self.language, Language::Es(_)) {
             self.outputs.validate_es(self.ext_blend_func_extended)?;
         }
-        self.globals_len = self.names.len();
+        self.globals = self.scope();
 
         self.p.expect("void")?;
         self.p.expect("main")?;
@@ -769,12 +841,18 @@ impl<'a> Reader<'a> {
             general_varyings_out: out.varyings_out,
             general_samplers: self.general_samplers,
             general_uniforms: self.general_uniforms,
-            general_ubo_members: self.general_ubo_members,
+            general_ubo_slices: self.general_ubo_slices,
             general_loops: self.general_loops,
         })
     }
 
     fn parse_general_struct(&mut self) -> Result<()> {
+        // Uniform blocks have their own description of the same type. If they
+        // cannot use it, a block that does so will be refused.
+        let start = self.p.at;
+        let _ = self.blocks.declaration(&mut self.p);
+        self.p.at = start;
+
         let line = self.p.current().line;
         self.p.expect("struct")?;
         let name = self.language.identifier(&mut self.p)?;
@@ -786,23 +864,30 @@ impl<'a> Reader<'a> {
         let mut offset = 0usize;
         while !self.p.eat("}") {
             self.eat_precision();
-            let fty = self.p.take()?;
-            let Some((class, width, columns)) = parse_type_spec(fty.text) else {
-                return Err(error(fty.line, "unsupported struct field type"));
-            };
-            let fname = self.language.identifier(&mut self.p)?;
-            self.p.expect(";")?;
-            if offset + width > 32 {
-                return Err(error(fty.line, "struct exceeds 32 scalar components"));
+            let t = self.p.take()?;
+            let ty = self
+                .resolve_type(t.text)
+                .ok_or(error(t.line, "unsupported struct field type"))?;
+            let shared = self.array_length()?;
+            loop {
+                let name = self.language.identifier(&mut self.p)?;
+                let own = self.array_length()?;
+                if shared.is_some() && own.is_some() {
+                    return Err(error(t.line, "arrays of arrays unsupported"));
+                }
+                let array = shared.or(own);
+                if array == Some(0) {
+                    return Err(error(t.line, "struct field without array length"));
+                }
+                let array = array.unwrap_or(0);
+                let ty = Ty { array, ..ty };
+                fields.push(StructField { name, ty, offset });
+                offset += ty.lanes();
+                if !self.p.eat(",") {
+                    break;
+                }
             }
-            fields.push(StructField {
-                name: fname,
-                class,
-                width,
-                columns,
-                offset,
-            });
-            offset += width;
+            self.p.expect(";")?;
         }
         self.p.expect(";")?;
         if fields.is_empty() {
@@ -814,6 +899,20 @@ impl<'a> Reader<'a> {
             fields,
         });
         Ok(())
+    }
+
+    /// Whether a function starts here, and no variable: `type name(`.
+    fn function_follows(&self) -> bool {
+        let text = |i: usize| self.p.tokens.get(self.p.at + i).map_or("", |t| t.text);
+        let first = usize::from(matches!(text(0), "highp" | "mediump" | "lowp"));
+        let mut name = first + 1;
+        if text(name) == "[" {
+            while !matches!(text(name), "]" | "") {
+                name += 1;
+            }
+            name += 1;
+        }
+        text(name + 1) == "("
     }
 
     fn looks_like_storage_or_layout(&self) -> bool {
@@ -848,30 +947,12 @@ impl<'a> Reader<'a> {
     }
 
     fn parse_general_const(&mut self) -> Result<()> {
-        let line = self.p.current().line;
         self.eat_precision();
-        let ty = self.p.take()?;
-        let Some((class, width, columns, struct_id)) = self.resolve_type(ty.text) else {
-            return Err(error(line, "unsupported const type"));
-        };
-        loop {
-            let name = self.language.identifier(&mut self.p)?;
-            self.p.expect("=")?;
-            let val = self.general_expr(0, 0)?;
-            let val = self.coerce_value(val, class, width, columns, struct_id, line)?;
-            self.define(
-                Decl {
-                    interpolation: Interpolation::Implicit,
-                    name,
-                    width,
-                    line,
-                },
-                val,
-            )?;
-            if !self.p.eat(",") {
-                return self.p.expect(";");
-            }
-        }
+        let t = self.p.take()?;
+        let ty = self
+            .resolve_type(t.text)
+            .ok_or(error(t.line, "unsupported const type"))?;
+        self.declare_variables(ty, true, t.line, 0)
     }
 
     fn eat_precision(&mut self) -> bool {
@@ -930,7 +1011,7 @@ impl<'a> Reader<'a> {
                 }
             }
         }
-        let Some((class, width, _columns)) = parse_type_spec(ty.text) else {
+        let Some((class, width, columns)) = parse_type_spec(ty.text) else {
             return Err(error(line, "unsupported declaration type"));
         };
         if !prec && !self.default_precision && class == Class::Float {
@@ -956,6 +1037,7 @@ impl<'a> Reader<'a> {
                     line,
                 },
                 class,
+                columns,
                 array_len,
                 is_in,
                 is_out,
@@ -977,6 +1059,7 @@ impl<'a> Reader<'a> {
         let Interface {
             decl,
             class,
+            columns,
             array_len,
             is_in,
             is_out,
@@ -1007,30 +1090,26 @@ impl<'a> Reader<'a> {
                 self.general_uniforms.push(GeneralUniform {
                     name,
                     width,
+                    columns,
                     array_len: 1,
                     line,
                     class,
                     push_slot: Some(first_slot),
                 });
                 self.uniform_words += width;
-                self.leaf_with_class(decl, usize::from(first_slot), class)?;
+                self.leaf_with_class(decl, columns, usize::from(first_slot), class)?;
             } else {
                 self.general_uniforms.push(GeneralUniform {
                     name,
                     width,
+                    columns,
                     array_len,
                     line,
                     class,
                     push_slot: None,
                 });
                 if array_len == 1 {
-                    let cols = match width {
-                        16 => 4,
-                        9 => 3,
-                        _ => 1,
-                    };
-                    let mut v = Value::floats(width, cols);
-                    v.class = class;
+                    let mut v = Value::of(Ty::plain(class, width, columns));
                     for (lane, dst) in v.idx.iter_mut().enumerate().take(width) {
                         *dst = self.p.push(
                             Expr::UniformLoad {
@@ -1063,7 +1142,7 @@ impl<'a> Reader<'a> {
                 return Err(error(line, "unsupported vertex attribute location"));
             }
             self.general_attrs.push((decl, loc));
-            self.leaf_with_class(decl, usize::from(ATTRIBUTE_BASE) + 4 * k, class)?;
+            self.leaf_with_class(decl, 1, usize::from(ATTRIBUTE_BASE) + 4 * k, class)?;
             return Ok(());
         }
         if vertex && is_out {
@@ -1085,7 +1164,7 @@ impl<'a> Reader<'a> {
                 return Err(error(line, "too many fragment varyings"));
             }
             self.general_varyings_in.push((decl, class));
-            self.leaf_with_class(decl, usize::from(GENERAL_VARYING_BASE) + 4 * k, class)?;
+            self.leaf_with_class(decl, 1, usize::from(GENERAL_VARYING_BASE) + 4 * k, class)?;
             return Ok(());
         }
         // !vertex && is_out
@@ -1116,12 +1195,15 @@ impl<'a> Reader<'a> {
     fn parse_general_helper(&mut self) -> Result<()> {
         let line = self.p.current().line;
         self.eat_precision();
-        let ret_tok = self.p.take()?;
-        let (ret_class, ret_width, ret_columns, ret_struct) = if ret_tok.text == "void" {
-            (Class::Float, 0, 1, None)
+        let t = self.p.take()?;
+        let ret = if t.text == "void" {
+            None
         } else {
-            self.resolve_type(ret_tok.text)
-                .ok_or(error(line, "expected top-level declaration or function"))?
+            let ty = self
+                .resolve_type(t.text)
+                .ok_or(error(line, "expected top-level declaration or function"))?;
+            let array = self.array_length()?.unwrap_or(0);
+            Some(Ty { array, ..ty }.value(line)?)
         };
         let name = self.language.identifier(&mut self.p)?;
         self.p.expect("(")?;
@@ -1132,6 +1214,7 @@ impl<'a> Reader<'a> {
                     self.p.expect(")")?;
                     break;
                 }
+                self.p.eat("const");
                 let qual = if self.p.eat("inout") {
                     ParamQual::InOut
                 } else if self.p.eat("out") {
@@ -1141,34 +1224,35 @@ impl<'a> Reader<'a> {
                     ParamQual::In
                 };
                 self.eat_precision();
-                let pty = self.p.take()?;
-                let (pclass, pwidth, pcols, pstruct) = self
-                    .resolve_type(pty.text)
-                    .ok_or(error(pty.line, "unsupported param type"))?;
-                let pname = self.language.identifier(&mut self.p)?;
-                params.push(HelperParam {
-                    name: pname,
-                    qual,
-                    width: pwidth,
-                    columns: pcols,
-                    class: pclass,
-                    struct_id: pstruct,
-                });
+                let t = self.p.take()?;
+                let ty = self
+                    .resolve_type(t.text)
+                    .ok_or(error(t.line, "unsupported param type"))?;
+                let shared = self.array_length()?;
+                // A prototype does not need names.
+                let name = match self.p.current().text {
+                    "," | ")" | "[" => "",
+                    _ => self.language.identifier(&mut self.p)?,
+                };
+                let array = shared.or(self.array_length()?).unwrap_or(0);
+                let ty = Ty { array, ..ty }.value(t.line)?;
+                params.push(HelperParam { name, qual, ty });
                 if !self.p.eat(",") {
                     self.p.expect(")")?;
                     break;
                 }
             }
         }
+        if self.p.eat(";") {
+            // Calls look for the function when its body is known.
+            return Ok(());
+        }
         self.p.expect("{")?;
         let body_start = self.p.at;
         self.skip_braces(line)?;
         self.helpers.push(HelperFunc {
             name,
-            ret_width,
-            ret_columns,
-            ret_class,
-            ret_struct,
+            ret,
             params,
             body_start,
             line,
@@ -1225,30 +1309,13 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn coerce_value(
-        &mut self,
-        val: Value,
-        class: Class,
-        width: usize,
-        columns: usize,
-        struct_id: Option<u16>,
-        line: usize,
-    ) -> Result<Value> {
-        if struct_id.is_some() {
-            if val.struct_id != struct_id {
-                return Err(error(line, "struct type mismatch"));
-            }
-            return Ok(val);
+    fn coerce_value(&mut self, val: Value, ty: Ty, line: usize) -> Result<Value> {
+        let plain = |t: Ty| t.struct_id.is_none() && t.array == 0;
+        let mut val = val;
+        if plain(ty) && plain(val.ty()) && ty.class == Class::Float && val.class != Class::Float {
+            val = self.float_operand(val, line)?;
         }
-        if val.struct_id.is_some() {
-            return Err(error(line, "unexpected struct value"));
-        }
-        let val = if class == Class::Float && val.class != Class::Float {
-            self.float_operand(val, line)?
-        } else {
-            val
-        };
-        if val.class != class || val.len != width || val.columns != columns {
+        if val.ty() != ty {
             return Err(error(line, "type mismatch"));
         }
         Ok(val)
@@ -1386,35 +1453,11 @@ impl<'a> Reader<'a> {
         if self.general_local_decl(depth)? {
             return Ok(());
         }
-        if self.assign_local_array(depth)? {
-            self.p.expect(";")?;
-            return Ok(());
-        }
-        // Prefix `++x;` / `--x;` statement
-        if matches!(t.text, "++" | "--") {
-            self.p.take()?;
-            let name = self.p.take()?;
-            let index = self.mutable_local(name)?;
-            self.step_variable(index, t.text == "++", t.line)?;
-            self.p.expect(";")?;
-            return Ok(());
-        }
-        if self.assign_local(None)? {
-            self.p.expect(";")?;
-            return Ok(());
-        }
-        // Void or expression helper call statement (e.g. `lvl1(a3, aidx, iv);`)
-        if self.helpers.iter().any(|h| h.name == t.text)
-            && self
-                .p
-                .tokens
-                .get(self.p.at + 1)
-                .is_some_and(|n| n.text == "(")
-        {
-            self.p.take()?;
-            let _ = self.call_helper(t.text, depth, t.line)?;
-            self.p.expect(";")?;
-            return Ok(());
+        // An assignment to a variable, a step or a call.
+        let next = self.p.tokens.get(self.p.at + 1).map_or("", |t| t.text);
+        if matches!(t.text, "++" | "--") || next == "(" || self.writable(t.text) {
+            self.general_exprs(depth)?;
+            return self.p.expect(";");
         }
 
         // Output assignment (main only)
@@ -1637,143 +1680,23 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    fn assign_local_array(&mut self, depth: usize) -> Result<bool> {
-        let tok = self.p.current();
-        let Some(arr_idx) = self.local_arrays.iter().rposition(|a| a.name == tok.text) else {
-            return Ok(false);
-        };
-        let saved = self.p.at;
-        self.p.take()?;
-        if !self.p.eat("[") {
-            self.p.at = saved;
-            return Ok(false);
-        }
-        let idx_val = self.general_expr(0, depth + 1)?;
-        self.p.expect("]")?;
-        if idx_val.len != 1 || idx_val.columns != 1 || idx_val.class == Class::Float {
-            return Err(error(tok.line, "array index must be scalar integer"));
-        }
-        let mut swizzle_lanes = [0usize; 4];
-        let mut swizzle_len = 0usize;
-        if self.p.eat(".") {
-            let sw = self.p.take()?;
-            let alphabet = ["xyzw", "rgba", "stpq"]
-                .into_iter()
-                .find(|set| sw.text.chars().all(|c| set.contains(c)))
-                .ok_or(error(sw.line, "invalid assignment swizzle"))?;
-            for c in sw.text.chars() {
-                swizzle_lanes[swizzle_len] = alphabet.find(c).unwrap();
-                swizzle_len += 1;
-            }
-        }
-        let op = self.p.take()?;
-        if !matches!(op.text, "=" | "+=" | "-=" | "*=" | "/=") {
-            return Err(error(op.line, "expected array element assignment"));
-        }
-        let rhs = self.general_expr(0, depth + 1)?;
-        let n_elems = self.local_arrays[arr_idx].elems.len();
-        if let Expr::Literal(_, k) = self.p.nodes[idx_val.idx[0]] {
-            let k = k as usize;
-            if k >= n_elems {
-                return Err(error(tok.line, "array index out of bounds"));
-            }
-            let cur = self.local_arrays[arr_idx].elems[k];
-            let next =
-                self.apply_assign_op(cur, &swizzle_lanes[..swizzle_len], op.text, rhs, op.line)?;
-            let committed = self.predicate_value(cur, next, op.line)?;
-            self.local_arrays[arr_idx].elems[k] = committed;
-        } else {
-            for k in 0..n_elems {
-                let k_lit = self.p.push(Expr::Literal(Type::U32, k as u32), op.line)?;
-                let eq = self.p.push(
-                    Expr::FCompare(FloatCmp::IEq, idx_val.idx[0], k_lit),
-                    op.line,
-                )?;
-                let write_pred = self.and_pred(self.cf.active, Some(eq), op.line)?;
-                let cur = self.local_arrays[arr_idx].elems[k];
-                let next = self.apply_assign_op(
-                    cur,
-                    &swizzle_lanes[..swizzle_len],
-                    op.text,
-                    rhs,
-                    op.line,
-                )?;
-                let prev_act = self.cf.active;
-                self.cf.active = write_pred;
-                let committed = self.predicate_value(cur, next, op.line)?;
-                self.cf.active = prev_act;
-                self.local_arrays[arr_idx].elems[k] = committed;
-            }
-        }
-        Ok(true)
-    }
-
     fn general_local_decl(&mut self, depth: usize) -> Result<bool> {
         let saved = self.p.at;
         let is_const = self.p.eat("const");
         self.eat_precision();
-        let ty_tok = self.p.current();
-        let Some((class, width, columns, struct_id)) = self.resolve_type(ty_tok.text) else {
+        let t = self.p.current();
+        let Some(ty) = self.resolve_type(t.text) else {
             self.p.at = saved;
             return Ok(false);
         };
-        if self
-            .p
-            .tokens
-            .get(self.p.at + 1)
-            .is_some_and(|t| t.text == "(")
-        {
+        // A constructor starts an expression.
+        let next = self.p.tokens.get(path_end(&self.p.tokens, self.p.at));
+        if next.is_some_and(|t| t.text == "(") {
             self.p.at = saved;
             return Ok(false);
         }
-        self.p.take()?; // consume type
-        loop {
-            let name = self.language.identifier(&mut self.p)?;
-            let line = ty_tok.line;
-            // Local fixed-size array: `float arr[4];`
-            if self.p.eat("[") {
-                if struct_id.is_some() {
-                    return Err(error(line, "arrays of structs unsupported"));
-                }
-                let n = self.p.decimal()? as usize;
-                self.p.expect("]")?;
-                if n == 0 || n > 16 {
-                    return Err(error(line, "local array length must be 1..=16"));
-                }
-                let zero = self.zero_value(class, width, columns, None, line)?;
-                self.local_arrays.push(LocalArray {
-                    name,
-                    elems: vec![zero; n],
-                });
-                if !self.p.eat(",") {
-                    break;
-                }
-                continue;
-            }
-            let value = if self.p.eat("=") {
-                let raw = self.general_expr(0, depth + 1)?;
-                self.coerce_value(raw, class, width, columns, struct_id, line)?
-            } else {
-                if is_const {
-                    return Err(error(line, "const local requires initializer"));
-                }
-                self.zero_value(class, width, columns, struct_id, line)?
-            };
-            self.define(
-                Decl {
-                    interpolation: Interpolation::Implicit,
-                    name,
-                    width,
-                    line,
-                },
-                value,
-            )?;
-            self.general_locals[self.names.len() - 1] = !is_const;
-            if !self.p.eat(",") {
-                break;
-            }
-        }
-        self.p.expect(";")?;
+        self.p.take()?;
+        self.declare_variables(ty, is_const, t.line, depth)?;
         Ok(true)
     }
 
@@ -1983,71 +1906,13 @@ impl<'a> Reader<'a> {
                 && a[3].text == "}")
     }
 
-    /// Try parsing an inline assignment expression (e.g. `(side += 0.30)`) at `minimum == 0`.
-    fn try_inline_assign(&mut self, depth: usize) -> Result<Option<Value>> {
-        let tok = self.p.current();
-        let Some(index) = self
-            .names
-            .iter()
-            .rposition(|(name, _)| *name == tok.text)
-            .filter(|&idx| self.general_locals[idx])
-        else {
-            return Ok(None);
-        };
-        let saved = self.p.at;
-        let lhs = self.names[index].1;
-        if lhs.struct_id.is_some() {
-            return Ok(None);
-        }
-        self.p.take()?;
-        let mut swizzle_lanes = [0usize; 4];
-        let mut swizzle_len = 0usize;
-        if self.p.eat(".") {
-            let sw = self.p.take()?;
-            let Some(alphabet) = ["xyzw", "rgba", "stpq"]
-                .into_iter()
-                .find(|set| sw.text.chars().all(|c| set.contains(c)))
-            else {
-                self.p.at = saved;
-                return Ok(None);
-            };
-            if sw.text.is_empty() || sw.text.len() > 4 || lhs.len == 1 || lhs.columns != 1 {
-                self.p.at = saved;
-                return Ok(None);
+    /// Expressions with commas between them. The value is that of the last.
+    pub(super) fn general_exprs(&mut self, depth: usize) -> Result<Value> {
+        loop {
+            let value = self.general_expr(0, depth + 1)?;
+            if !self.p.eat(",") {
+                return Ok(value);
             }
-            for c in sw.text.chars() {
-                let lane = alphabet.find(c).unwrap();
-                if lane >= lhs.len || swizzle_lanes[..swizzle_len].contains(&lane) {
-                    self.p.at = saved;
-                    return Ok(None);
-                }
-                swizzle_lanes[swizzle_len] = lane;
-                swizzle_len += 1;
-            }
-        }
-        let op = self.p.current();
-        if !matches!(
-            op.text,
-            "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-        ) {
-            self.p.at = saved;
-            return Ok(None);
-        }
-        self.p.take()?;
-        let rhs = self.general_expr(0, depth + 1)?;
-        let next =
-            self.apply_assign_op(lhs, &swizzle_lanes[..swizzle_len], op.text, rhs, op.line)?;
-        let committed = self.predicate_value(lhs, next, op.line)?;
-        self.names[index].1 = committed;
-        if swizzle_len > 0 {
-            let mut res = Value::floats(swizzle_len, 1);
-            res.class = next.class;
-            for (i, &lane) in swizzle_lanes[..swizzle_len].iter().enumerate() {
-                res.idx[i] = next.idx[lane];
-            }
-            Ok(Some(res))
-        } else {
-            Ok(Some(next))
         }
     }
 
@@ -2056,7 +1921,7 @@ impl<'a> Reader<'a> {
             return Err(error(self.p.current().line, "expression nesting limit"));
         }
         if minimum == 0
-            && let Some(assigned) = self.try_inline_assign(depth)?
+            && let Some(assigned) = self.assignment(depth)?
         {
             return Ok(assigned);
         }
@@ -2121,11 +1986,7 @@ impl<'a> Reader<'a> {
             self.cf.active = self.and_pred(prev_act, Some(not_c), line)?;
             let no = self.general_expr(0, depth + 1)?;
             self.cf.active = prev_act;
-            if yes.len != no.len
-                || yes.columns != no.columns
-                || yes.class != no.class
-                || yes.struct_id != no.struct_id
-            {
+            if yes.ty() != no.ty() {
                 return Err(error(line, "ternary branch types differ"));
             }
             if let Some(taken) = self.const_bool(lhs.idx[0]) {
@@ -2164,11 +2025,8 @@ impl<'a> Reader<'a> {
                 )?;
             }
             out
-        } else if matches!(t.text, "++" | "--") {
-            self.p.take()?;
-            let name = self.p.take()?;
-            let index = self.mutable_local(name)?;
-            self.step_variable(index, t.text == "++", t.line)?
+        } else if let Some(v) = self.step(depth)? {
+            v
         } else if t.text == "+" {
             self.p.take()?;
             self.general_unary(depth + 1)?
@@ -2196,114 +2054,72 @@ impl<'a> Reader<'a> {
             }
         } else if t.text == "(" {
             self.p.take()?;
-            let v = self.general_expr(0, depth + 1)?;
+            let v = self.general_exprs(depth)?;
             self.p.expect(")")?;
             v
-        } else if self
-            .p
-            .tokens
-            .get(self.p.at + 1)
-            .is_some_and(|n| matches!(n.text, "++" | "--"))
-        {
-            // The value is the one from before the step.
-            self.p.take()?;
-            let index = self.mutable_local(t)?;
-            let old = self.names[index].1;
-            let step = self.p.take()?;
-            self.step_variable(index, step.text == "++", t.line)?;
-            old
         } else {
             self.general_primary(depth)?
         };
-        // Postfix field access (structs), vector swizzles, and constant matrix/vector subscript.
+        // Fields, swizzles and subscripts.
         loop {
             if self.p.eat("[") {
                 let line = self.p.current().line;
-                let idx_val = self.general_expr(0, depth + 1)?;
-                self.p.expect("]")?;
-                if idx_val.len != 1 || idx_val.columns != 1 {
-                    return Err(error(line, "subscript must be scalar"));
-                }
-                let ci = match self.p.nodes[idx_val.idx[0]] {
-                    Expr::Literal(Type::U32 | Type::I32, w) => w as usize,
-                    _ => return Err(error(line, "dynamic matrix/vector subscript unsupported")),
+                let (count, part) = val
+                    .ty()
+                    .parts()
+                    .ok_or(error(line, "subscript of a value without elements"))?;
+                let element = |k: usize| val.part(k * part.lanes(), part);
+                val = match self.subscript(count, depth)? {
+                    Subscript::Constant(k) => element(k),
+                    Subscript::Node(node) => self.element((0..count).map(element), node, line)?,
                 };
-                if val.columns > 1 {
-                    let rows = val.len / val.columns;
-                    if ci >= val.columns {
-                        return Err(error(line, "matrix column out of range"));
-                    }
-                    let mut col = Value::floats(rows, 1);
-                    col.class = val.class;
-                    col.idx[..rows].copy_from_slice(&val.idx[ci * rows..(ci + 1) * rows]);
-                    val = col;
-                } else if val.len > 1 {
-                    if ci >= val.len {
-                        return Err(error(line, "vector index out of range"));
-                    }
-                    let mut s = Value::single(val.idx[ci]);
-                    s.class = val.class;
-                    val = s;
-                } else {
-                    return Err(error(line, "cannot subscript scalar"));
-                }
+                continue;
+            }
+            if val.array > 0 && self.eat_length() {
+                let line = self.p.current().line;
+                val = self.signed_number(val.array, line)?;
                 continue;
             }
             if !self.p.eat(".") {
                 break;
             }
-            let sw = self.p.take()?;
-            if let Some(sid) = val.struct_id {
-                let field = self.structs[usize::from(sid)]
-                    .fields
-                    .iter()
-                    .find(|f| f.name == sw.text)
-                    .cloned()
-                    .ok_or(error(sw.line, "unknown struct field"))?;
-                let mut fval = Value::floats(field.width, field.columns);
-                fval.class = field.class;
-                fval.idx[..field.width]
-                    .copy_from_slice(&val.idx[field.offset..field.offset + field.width]);
-                val = fval;
-                continue;
-            }
-            let alphabet = ["xyzw", "rgba", "stpq"]
-                .into_iter()
-                .find(|set| sw.text.chars().all(|c| set.contains(c)))
-                .ok_or(error(sw.line, "invalid swizzle"))?;
-            if sw.text.len() > 4 || val.len == 1 || val.columns != 1 {
-                return Err(error(sw.line, "invalid swizzle size"));
-            }
-            let before = val;
-            val.len = sw.text.len();
-            for (i, c) in sw.text.chars().enumerate() {
-                let lane = alphabet.find(c).unwrap();
-                if lane >= before.len {
-                    return Err(error(sw.line, "swizzle out of range"));
+            let name = self.p.take()?;
+            val = match val.struct_id {
+                Some(id) if val.array == 0 => {
+                    let field = self.field(id, name)?;
+                    val.part(field.offset, field.ty)
                 }
-                val.idx[i] = before.idx[lane];
-            }
+                _ if val.columns != 1 || val.array > 0 => {
+                    return Err(error(name.line, "invalid swizzle size"));
+                }
+                _ => Swizzle::parse(name, val.len)?.of(&val),
+            };
         }
         Ok(val)
     }
 
-    fn mutable_local(&self, name: Token<'a>) -> Result<usize> {
-        self.names
-            .iter()
-            .rposition(|(n, _)| *n == name.text)
-            .filter(|&i| self.general_locals[i])
-            .ok_or(error(name.line, "++/-- requires a mutable local"))
+    /// Skip `.length()`.
+    fn eat_length(&mut self) -> bool {
+        let next = self.p.tokens[self.p.at..].iter().map(|t| t.text);
+        let found = next.take(4).eq([".", "length", "(", ")"]);
+        if found {
+            self.p.at += 4;
+        }
+        found
     }
 
-    /// Add or subtract one and return the new value.
-    fn step_variable(&mut self, index: usize, up: bool, line: usize) -> Result<Value> {
-        let old = self.names[index].1;
-        let next = self.step_local(old, up, line)?;
-        self.names[index].1 = self.predicate_value(old, next, line)?;
-        Ok(next)
+    fn signed_number(&mut self, n: usize, line: usize) -> Result<Value> {
+        let mut v = Value::single(self.p.push(Expr::Literal(Type::U32, n as u32), line)?);
+        v.class = Class::Sint;
+        Ok(v)
     }
 
-    fn matrix_constructor(&mut self, dim: usize, depth: usize, line: usize) -> Result<Value> {
+    fn matrix_constructor(
+        &mut self,
+        (columns, rows): (usize, usize),
+        depth: usize,
+        line: usize,
+    ) -> Result<Value> {
         self.p.expect("(")?;
         let mut args = Vec::new();
         loop {
@@ -2313,36 +2129,32 @@ impl<'a> Reader<'a> {
             }
         }
         self.p.expect(")")?;
-        let total = dim * dim;
-        let mut out = Value::floats(total, dim);
-        // Single matrix argument: resize/extract top-left `dim x dim` (e.g. `mat3(mat4)`).
-        if args.len() == 1 && args[0].columns > 1 {
-            let src = args[0];
-            let src_dim = src.columns;
+        let total = columns * rows;
+        let mut out = Value::floats(total, columns);
+        // From a matrix, take the part that both have. A scalar becomes the
+        // diagonal. Everything else comes from the identity matrix.
+        if let [arg] = args[..]
+            && (arg.columns > 1 || arg.len == 1)
+        {
+            let source = self.cast_float(arg, line)?;
+            let source_rows = source.len / source.columns;
             let zero = self.p.push(Expr::Literal(Type::F32, 0), line)?;
-            let one = self
-                .p
-                .push(Expr::Literal(Type::F32, 1.0f32.to_bits()), line)?;
-            for col in 0..dim {
-                for row in 0..dim {
-                    out.idx[col * dim + row] = if col < src_dim && row < src_dim {
-                        src.idx[col * src_dim + row]
+            let one = if source.columns > 1 {
+                self.p
+                    .push(Expr::Literal(Type::F32, 1.0f32.to_bits()), line)?
+            } else {
+                source.idx[0]
+            };
+            for col in 0..columns {
+                for row in 0..rows {
+                    let copied = source.columns > 1 && col < source.columns && row < source_rows;
+                    out.idx[col * rows + row] = if copied {
+                        source.idx[col * source_rows + row]
                     } else if col == row {
                         one
                     } else {
                         zero
                     };
-                }
-            }
-            return Ok(out);
-        }
-        // Single scalar argument: diagonal matrix.
-        if args.len() == 1 && args[0].len == 1 && args[0].columns == 1 {
-            let s = self.cast_float(args[0], line)?.idx[0];
-            let zero = self.p.push(Expr::Literal(Type::F32, 0), line)?;
-            for col in 0..dim {
-                for row in 0..dim {
-                    out.idx[col * dim + row] = if col == row { s } else { zero };
                 }
             }
             return Ok(out);
@@ -2397,19 +2209,35 @@ impl<'a> Reader<'a> {
         {
             self.p.take()?;
             self.p.expect("(")?;
-            let def = self.structs[sid].clone();
-            let mut out = Value::floats(def.total_lanes, 1);
-            out.struct_id = Some(sid as u16);
-            for (i, f) in def.fields.iter().enumerate() {
+            let id = sid as u16;
+            let ty = self.resolve_type(t.text).unwrap().value(t.line)?;
+            let mut out = Value::of(ty);
+            for (i, f) in self.structs[usize::from(id)]
+                .fields
+                .clone()
+                .into_iter()
+                .enumerate()
+            {
                 if i != 0 {
                     self.p.expect(",")?;
                 }
                 let raw = self.general_expr(0, depth + 1)?;
-                let coerced = self.coerce_value(raw, f.class, f.width, f.columns, None, t.line)?;
-                out.idx[f.offset..f.offset + f.width].copy_from_slice(&coerced.idx[..f.width]);
+                let value = self.coerce_value(raw, f.ty, t.line)?;
+                out.idx[f.offset..f.offset + value.len].copy_from_slice(&value.idx[..value.len]);
             }
             self.p.expect(")")?;
             return Ok(out);
+        }
+        // An array constructor.
+        if self
+            .p
+            .tokens
+            .get(self.p.at + 1)
+            .is_some_and(|n| n.text == "[")
+            && self.resolve_type(t.text).is_some()
+        {
+            let (ty, elements) = self.array_constructor(depth)?;
+            return self.join(ty, &elements, t.line);
         }
         if matches!(
             t.text,
@@ -2423,38 +2251,23 @@ impl<'a> Reader<'a> {
             self.p.take()?;
             return self.general_texture_call(t.text, t.line, depth);
         }
-        // Local array read (`arr[i]`)
-        if let Some(arr_idx) = self.local_arrays.iter().rposition(|a| a.name == t.text)
-            && self
-                .p
-                .tokens
-                .get(self.p.at + 1)
-                .is_some_and(|n| n.text == "[")
-        {
+        if let Some(places::Root::Array(k)) = self.variable(t.text) {
             self.p.take()?;
-            self.p.expect("[")?;
-            let idx_val = self.general_expr(0, depth + 1)?;
-            self.p.expect("]")?;
-            if idx_val.len != 1 || idx_val.columns != 1 || idx_val.class == Class::Float {
-                return Err(error(t.line, "array index must be scalar integer"));
+            if self.eat_length() {
+                return self.signed_number(self.local_arrays[k].elems.len(), t.line);
             }
-            let elems = self.local_arrays[arr_idx].elems.clone();
-            if let Expr::Literal(_, k) = self.p.nodes[idx_val.idx[0]] {
-                return elems
-                    .get(k as usize)
-                    .copied()
-                    .ok_or(error(t.line, "array index out of bounds"));
+            if !self.p.eat("[") {
+                let array = self.local_arrays[k].clone();
+                return self.join(array.ty().element(), &array.elems, t.line);
             }
-            let mut acc = elems[0];
-            for (k, &elem) in elems.iter().enumerate().skip(1) {
-                let k_lit = self.p.push(Expr::Literal(Type::U32, k as u32), t.line)?;
-                let eq = self
-                    .p
-                    .push(Expr::FCompare(FloatCmp::IEq, idx_val.idx[0], k_lit), t.line)?;
-                let (merged, _) = self.merge_value(eq, elem, acc, t.line)?;
-                acc = merged;
-            }
-            return Ok(acc);
+            let count = self.local_arrays[k].elems.len();
+            return match self.subscript(count, depth)? {
+                Subscript::Constant(i) => Ok(self.local_arrays[k].elems[i]),
+                Subscript::Node(node) => {
+                    let elems = self.local_arrays[k].elems.clone();
+                    self.element(elems, node, t.line)
+                }
+            };
         }
         // Uniform array read (`uData[i]`)
         if let Some((u_idx, u)) = self
@@ -2463,6 +2276,7 @@ impl<'a> Reader<'a> {
             .enumerate()
             .find(|(_, u)| u.name == t.text && u.array_len > 1)
             .map(|(i, u)| (i, *u))
+            .filter(|_| self.variable(t.text).is_none())
         {
             self.p.take()?;
             self.p.expect("[")?;
@@ -2471,13 +2285,7 @@ impl<'a> Reader<'a> {
             if idx_val.len != 1 || idx_val.columns != 1 || idx_val.class == Class::Float {
                 return Err(error(t.line, "array index must be scalar integer"));
             }
-            let cols = match u.width {
-                16 => 4,
-                9 => 3,
-                _ => 1,
-            };
-            let mut out = Value::floats(u.width, cols);
-            out.class = u.class;
+            let mut out = Value::of(Ty::plain(u.class, u.width, u.columns));
             for (lane, dst) in out.idx.iter_mut().enumerate().take(u.width) {
                 *dst = self.p.push(
                     Expr::UniformLoad {
@@ -2492,47 +2300,8 @@ impl<'a> Reader<'a> {
             }
             return Ok(out);
         }
-        // Uniform block member read (`uHeader`, `uPalette[i]`, `uMats[i]`, `uBones[b]`)
-        if let Some(m_idx) = self
-            .general_ubo_members
-            .iter()
-            .position(|m| m.name == t.text)
-        {
-            let m = self.general_ubo_members[m_idx].clone();
-            self.p.take()?;
-            let dynamic_index = if m.array_len > 1 {
-                self.p.expect("[")?;
-                let idx_val = self.general_expr(0, depth + 1)?;
-                self.p.expect("]")?;
-                if idx_val.len != 1 || idx_val.columns != 1 || idx_val.class == Class::Float {
-                    return Err(error(t.line, "UBO array index must be scalar integer"));
-                }
-                Some(idx_val.idx[0])
-            } else {
-                None
-            };
-            let mut out = Value::floats(m.width, m.columns);
-            out.class = m.class;
-            for (lane, slot) in out.idx.iter_mut().enumerate().take(m.width) {
-                let word_lane = if m.columns > 1 {
-                    let col = lane / m.rows;
-                    let row = lane % m.rows;
-                    (col * 4 + row) as u8
-                } else {
-                    lane as u8
-                };
-                *slot = self.p.push(
-                    Expr::UniformLoad {
-                        base_word: GENERAL_UBO_TAG + m_idx as u16,
-                        dynamic_index,
-                        stride_words: m.stride_words,
-                        lane: word_lane,
-                        array_len: m.array_len,
-                    },
-                    t.line,
-                )?;
-            }
-            return Ok(out);
+        if let Some(value) = self.block_member(depth)? {
+            return Ok(value);
         }
         let t = self.p.take()?;
         Ok(match t.text {
@@ -2604,9 +2373,9 @@ impl<'a> Reader<'a> {
                 self.p.expect(")")?;
                 v
             }
-            "mat2" => self.matrix_constructor(2, depth, t.line)?,
-            "mat3" => self.matrix_constructor(3, depth, t.line)?,
-            "mat4" => self.matrix_constructor(4, depth, t.line)?,
+            name if matrix(name).is_some() => {
+                self.matrix_constructor(matrix(name).unwrap(), depth, t.line)?
+            }
             "bool" => self.constructor(1, depth, t.line, Class::Float)?,
             "bvec2" => self.constructor(2, depth, t.line, Class::Float)?,
             "bvec3" => self.constructor(3, depth, t.line, Class::Float)?,
@@ -2678,33 +2447,15 @@ impl<'a> Reader<'a> {
         starts_num && (s.contains('.') || s.contains(['e', 'E']))
     }
 
-    fn peek_call_lvalue(&self) -> Option<CallLValue> {
-        let tok = self.p.current();
-        let next = self.p.tokens.get(self.p.at + 1).map(|t| t.text);
-        if matches!(next, Some("," | ")"))
-            && let Some(idx) = self
-                .names
-                .iter()
-                .rposition(|(n, _)| *n == tok.text)
-                .filter(|&i| self.general_locals[i])
-        {
-            return Some(CallLValue::Local(idx));
+    /// An array of up to 32 scalars as a value.
+    fn join(&self, ty: Ty, elements: &[Value], line: usize) -> Result<Value> {
+        let array = elements.len();
+        let mut all = Value::of(Ty { array, ..ty }.value(line)?);
+        for (k, element) in elements.iter().enumerate() {
+            let first = k * ty.lanes();
+            all.idx[first..first + ty.lanes()].copy_from_slice(&element.idx[..ty.lanes()]);
         }
-        if next == Some("[")
-            && let Some(arr_idx) = self.local_arrays.iter().rposition(|a| a.name == tok.text)
-            && let (Some(k_tok), Some(close), Some(after)) = (
-                self.p.tokens.get(self.p.at + 2),
-                self.p.tokens.get(self.p.at + 3),
-                self.p.tokens.get(self.p.at + 4),
-            )
-            && close.text == "]"
-            && matches!(after.text, "," | ")")
-            && let Ok(k) = k_tok.text.parse::<usize>()
-            && k < self.local_arrays[arr_idx].elems.len()
-        {
-            return Some(CallLValue::ArrayElem(arr_idx, k));
-        }
-        None
+        Ok(all)
     }
 
     fn call_helper(&mut self, name: &str, depth: usize, line: usize) -> Result<Value> {
@@ -2712,12 +2463,22 @@ impl<'a> Reader<'a> {
             return Err(error(line, "helper call depth limit"));
         }
         self.p.expect("(")?;
-        let mut parsed_args: Vec<(Value, Option<CallLValue>)> = Vec::new();
+        // An argument for an `out` parameter is a variable or a part of one.
+        let mut args: Vec<(Value, Option<Target>)> = Vec::new();
         if !self.p.eat(")") {
             loop {
-                let lv = self.peek_call_lvalue();
-                let val = self.general_expr(0, depth + 1)?;
-                parsed_args.push((val, lv));
+                let end = path_end(&self.p.tokens, self.p.at);
+                let whole = self
+                    .p
+                    .tokens
+                    .get(end)
+                    .is_some_and(|t| matches!(t.text, "," | ")"));
+                let target = if whole { self.target(depth)? } else { None };
+                let value = match &target {
+                    Some(target) => self.target_value(target, line)?,
+                    None => self.general_expr(0, depth + 1)?,
+                };
+                args.push((value, target));
                 if !self.p.eat(",") {
                     self.p.expect(")")?;
                     break;
@@ -2726,68 +2487,41 @@ impl<'a> Reader<'a> {
         }
 
         // Resolve overloaded helper by exact argument type signature first, then float coercion.
+        let fits = |h: &HelperFunc<'a>, exact: bool| {
+            h.name == name
+                && h.params.len() == args.len()
+                && h.params.iter().zip(&args).all(|(p, (v, _))| {
+                    let ty = v.ty();
+                    p.ty == ty
+                        || !exact
+                            && p.qual == ParamQual::In
+                            && p.ty.class == Class::Float
+                            && p.ty
+                                == Ty {
+                                    class: Class::Float,
+                                    ..ty
+                                }
+                })
+        };
         let helper = self
             .helpers
             .iter()
-            .find(|h| {
-                h.name == name
-                    && h.params.len() == parsed_args.len()
-                    && h.params.iter().zip(&parsed_args).all(|(p, (v, _))| {
-                        p.width == v.len
-                            && p.columns == v.columns
-                            && p.class == v.class
-                            && p.struct_id == v.struct_id
-                    })
-            })
-            .or_else(|| {
-                self.helpers.iter().find(|h| {
-                    h.name == name
-                        && h.params.len() == parsed_args.len()
-                        && h.params.iter().zip(&parsed_args).all(|(p, (v, _))| {
-                            p.width == v.len
-                                && p.columns == v.columns
-                                && p.struct_id == v.struct_id
-                                && (p.class == v.class
-                                    || (p.qual == ParamQual::In && p.class == Class::Float))
-                        })
-                })
-            })
+            .find(|h| fits(h, true))
+            .or_else(|| self.helpers.iter().find(|h| fits(h, false)))
             .cloned()
             .ok_or(error(line, "no matching overload for helper function"))?;
 
-        let mut arg_vals = Vec::with_capacity(helper.params.len());
-        let mut out_targets: Vec<(usize, CallLValue)> = Vec::new();
-        for (i, (param, (raw, lv))) in helper.params.iter().zip(parsed_args).enumerate() {
-            match param.qual {
-                ParamQual::In => {
-                    let coerced = self.coerce_value(
-                        raw,
-                        param.class,
-                        param.width,
-                        param.columns,
-                        param.struct_id,
-                        line,
-                    )?;
-                    arg_vals.push(coerced);
-                }
-                ParamQual::Out => {
-                    let target = lv.ok_or(error(line, "out parameter requires mutable local"))?;
-                    out_targets.push((i, target));
-                    let z = self.zero_value(
-                        param.class,
-                        param.width,
-                        param.columns,
-                        param.struct_id,
-                        line,
-                    )?;
-                    arg_vals.push(z);
-                }
-                ParamQual::InOut => {
-                    let target = lv.ok_or(error(line, "inout parameter requires mutable local"))?;
-                    out_targets.push((i, target));
-                    arg_vals.push(raw);
-                }
-            }
+        let mut values = Vec::with_capacity(helper.params.len());
+        let mut targets = Vec::new();
+        for (param, (value, target)) in helper.params.iter().zip(args) {
+            values.push(match param.qual {
+                ParamQual::Out => self.zero_value(param.ty, line)?,
+                _ => self.coerce_value(value, param.ty, line)?,
+            });
+            targets.push(match param.qual {
+                ParamQual::In => None,
+                _ => Some(target.ok_or(error(line, "out parameter requires a variable"))?),
+            });
         }
 
         let saved_at = self.p.at;
@@ -2795,74 +2529,87 @@ impl<'a> Reader<'a> {
         let saved_locals = self.general_locals.clone();
         let saved_arrays = std::mem::take(&mut self.local_arrays);
         let saved_cf = self.cf;
+        let globals = self.globals;
 
-        self.names
-            .extend_from_slice(&saved_names[..self.globals_len]);
-        self.general_locals.fill(false);
+        self.names.extend_from_slice(&saved_names[..globals.0]);
+        self.local_arrays
+            .extend_from_slice(&saved_arrays[..globals.1]);
+        self.general_locals[globals.0..].fill(false);
         // A loop in the helper must know which threads do not call it.
         self.path_conds
             .extend(saved_cf.active.map(|active| (active, true)));
         self.cf = CtrlFlow::default();
-        for (param, val) in helper.params.iter().zip(arg_vals) {
+        let mut places = Vec::new();
+        for (param, value) in helper.params.iter().zip(values) {
+            if param.ty.array > 0 {
+                places.push(places::Root::Array(self.local_arrays.len()));
+                self.local_arrays.push(LocalArray {
+                    name: param.name,
+                    elems: split(&value),
+                    after: self.names.len(),
+                    constant: false,
+                });
+                continue;
+            }
+            places.push(places::Root::Name(self.names.len()));
             self.define(
                 Decl {
                     interpolation: Interpolation::Implicit,
                     name: param.name,
-                    width: param.width,
+                    width: param.ty.width,
                     line,
                 },
-                val,
+                value,
             )?;
             self.general_locals[self.names.len() - 1] = true;
         }
         self.p.at = helper.body_start;
         let mut iter_budget = loops::MAX_COPIES;
         let mut ret = None;
-        let res = self.general_block(&mut iter_budget, None, &mut ret, depth + 1);
-        let writebacks: Vec<(CallLValue, Value)> = if res.is_ok() {
-            out_targets
-                .into_iter()
-                .map(|(i, target)| (target, self.names[self.globals_len + i].1))
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let done = self.general_block(&mut iter_budget, None, &mut ret, depth + 1);
 
-        self.names = saved_names;
+        let names = std::mem::replace(&mut self.names, saved_names);
+        let arrays = std::mem::replace(&mut self.local_arrays, saved_arrays);
         self.general_locals = saved_locals;
-        self.local_arrays = saved_arrays;
         self.cf = saved_cf;
         if saved_cf.active.is_some() {
             self.path_conds.pop();
         }
         self.p.at = saved_at;
-        res?;
+        done?;
 
-        for (target, new_val) in writebacks {
-            match target {
-                CallLValue::Local(idx) => {
-                    let old = self.names[idx].1;
-                    self.names[idx].1 = self.predicate_value(old, new_val, line)?;
-                }
-                CallLValue::ArrayElem(ai, k) => {
-                    let old = self.local_arrays[ai].elems[k];
-                    self.local_arrays[ai].elems[k] = self.predicate_value(old, new_val, line)?;
-                }
+        // What the function left in global variables, for threads that called it.
+        for i in (0..globals.0)
+            .filter(|&i| self.general_locals[i])
+            .collect::<Vec<_>>()
+        {
+            self.names[i].1 = self.predicate_value(self.names[i].1, names[i].1, line)?;
+        }
+        for (k, array) in arrays[..globals.1].iter().enumerate() {
+            for (e, &new) in array.elems.iter().enumerate() {
+                let old = self.local_arrays[k].elems[e];
+                self.local_arrays[k].elems[e] = self.predicate_value(old, new, line)?;
             }
         }
-
-        if helper.ret_width == 0 {
-            return Ok(Value::floats(0, 1));
+        for (target, place) in targets.iter().zip(places) {
+            let Some(target) = target else {
+                continue;
+            };
+            let value = match place {
+                places::Root::Name(i) => names[i].1,
+                places::Root::Array(k) => {
+                    let array = &arrays[k];
+                    self.join(array.ty().element(), &array.elems, line)?
+                }
+            };
+            self.store(target, value, line)?;
         }
-        let val = ret.ok_or(error(helper.line, "helper function missing return value"))?;
-        self.coerce_value(
-            val,
-            helper.ret_class,
-            helper.ret_width,
-            helper.ret_columns,
-            helper.ret_struct,
-            line,
-        )
+
+        let Some(ty) = helper.ret else {
+            return Ok(Value::floats(0, 1));
+        };
+        let value = ret.ok_or(error(helper.line, "helper function missing return value"))?;
+        self.coerce_value(value, ty, line)
     }
 
     fn const_f32(&self, node: usize) -> Option<f32> {

@@ -3002,7 +3002,7 @@ pub(super) fn optimize<'a>(shader: &Shader<'a>) -> Option<Shader<'a>> {
         general_varyings_out: shader.general_varyings_out.clone(),
         general_samplers: shader.general_samplers.clone(),
         general_uniforms: shader.general_uniforms.clone(),
-        general_ubo_members: shader.general_ubo_members.clone(),
+        general_ubo_slices: shader.general_ubo_slices.clone(),
         general_loops: shader.general_loops.clone(),
     };
     write_roots(&mut out, &roots);

@@ -81,6 +81,8 @@ pub struct Declarations {
     blocks: u32,
     words: Vec<Word>,
     inputs: BTreeMap<(usize, u32), usize>,
+    /// Integer constants that can be the length of an array.
+    constants: Vec<(String, u32)>,
 }
 
 /// Scalar inputs in logical GLSL order. Slots index the stage
@@ -129,18 +131,59 @@ pub struct Interface {
     slots: [Vec<usize>; 2],
 }
 
-/// Flattened uniform-block member descriptor for `Profile::General` dynamic/static UBO loads.
+/// A part of a block, with its type and where it starts.
 #[derive(Clone, Debug)]
-pub(super) struct GeneralMember {
-    pub name: String,
+pub(super) struct Place {
     pub block: usize,
-    pub word_offset: u16,
-    pub width: usize,
-    pub columns: usize,
-    pub rows: usize,
-    pub class: super::Class,
-    pub array_len: u16,
-    pub stride_words: u8,
+    /// Bytes from the start of the block.
+    pub offset: u32,
+    node: Arc<Node>,
+}
+pub(super) enum Part<'n> {
+    /// Name of the structure.
+    Record(&'n str),
+    /// Number of elements, and bytes from one to the next.
+    Array(u32, u32),
+    /// Whether the rows of a matrix are stored one after the other.
+    Value(Shape, bool),
+}
+impl Place {
+    pub fn part(&self) -> Part<'_> {
+        match &self.node.kind {
+            Kind::Record(name, _) => Part::Record(name),
+            Kind::Array(_, count, stride) => Part::Array(*count, *stride),
+            Kind::Value(shape, row_major, _) => Part::Value(*shape, *row_major),
+        }
+    }
+    pub fn fields(&self) -> Vec<Self> {
+        let fields = self.node.members().iter();
+        fields.map(|f| self.inside(f.offset, &f.node)).collect()
+    }
+    pub fn field(&self, name: &str) -> Option<Self> {
+        let field = self.node.members().iter().find(|f| f.name == name)?;
+        Some(self.inside(field.offset, &field.node))
+    }
+    /// The first element of an array.
+    pub fn element(&self) -> Self {
+        match &self.node.kind {
+            Kind::Array(node, ..) => self.inside(0, node),
+            _ => self.clone(),
+        }
+    }
+    fn inside(&self, offset: u32, node: &Arc<Node>) -> Self {
+        Self {
+            block: self.block,
+            offset: self.offset + offset,
+            node: node.clone(),
+        }
+    }
+}
+
+/// Where in a block the loads of a general shader start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Slice {
+    pub block: usize,
+    pub word: u16,
 }
 
 impl Declarations {
@@ -184,6 +227,7 @@ impl Declarations {
             definitions: Vec::new(),
             blocks: 0,
             words: Vec::new(),
+            constants: Vec::new(),
         }
     }
 
@@ -227,54 +271,27 @@ impl Declarations {
             .map(|d| d.name.as_str())
     }
 
-    pub(super) fn general_members(&self) -> Vec<GeneralMember> {
-        let mut out = Vec::new();
-        for d in &self.definitions {
-            if d.instance.is_some() || d.count != 1 {
-                continue;
+    /// What `name` stands for outside of all functions: the instance of a block
+    /// with the dimensions of its array, or a member of a block without one.
+    pub(super) fn place(&self, name: &str) -> Option<(Place, &[u32])> {
+        self.definitions.iter().find_map(|d| {
+            let block = Place {
+                block: d.first,
+                offset: 0,
+                node: d.record.clone(),
+            };
+            match &d.instance {
+                Some(instance) if instance == name => Some((block, &d.dimensions[..])),
+                Some(_) => None,
+                None => Some((block.field(name)?, &[][..])),
             }
-            for field in d.record.members() {
-                if !field.offset.is_multiple_of(4) || field.offset / 4 > u32::from(u16::MAX) {
-                    continue;
-                }
-                let word_offset = (field.offset / 4) as u16;
-                let (shape, row_major, array_len, stride_words) = match &field.node.kind {
-                    Kind::Value(shape, row_major, _) => (*shape, *row_major, 1u16, 0u8),
-                    Kind::Array(child, count, stride)
-                        if stride.is_multiple_of(4)
-                            && *stride / 4 <= u32::from(u8::MAX)
-                            && *count <= u32::from(u16::MAX) =>
-                    {
-                        let Kind::Value(shape, row_major, _) = &child.kind else {
-                            continue;
-                        };
-                        (*shape, *row_major, *count as u16, (*stride / 4) as u8)
-                    }
-                    _ => continue,
-                };
-                if row_major {
-                    continue;
-                }
-                let class = match shape.scalar {
-                    Scalar::Float | Scalar::Bool => super::Class::Float,
-                    Scalar::Int => super::Class::Sint,
-                    Scalar::Uint => super::Class::Uint,
-                };
-                let columns = usize::from(shape.columns);
-                let rows = usize::from(shape.rows);
-                out.push(GeneralMember {
-                    name: field.name.clone(),
-                    block: d.first,
-                    word_offset,
-                    width: columns * rows,
-                    columns,
-                    rows,
-                    class,
-                    array_len,
-                    stride_words,
-                });
-            }
-        }
-        out
+        })
+    }
+
+    /// Make an integer constant known, or hide one of the same name.
+    pub(super) fn constant(&mut self, name: &str, value: Option<u32>) {
+        self.constants.retain(|(n, _)| n != name);
+        self.constants
+            .extend(value.map(|value| (name.to_owned(), value)));
     }
 }

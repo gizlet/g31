@@ -144,7 +144,7 @@ struct GenEmitter<'a> {
     promoted_push: Vec<(u16, u8)>,
     /// Stage-local `general_uniforms` index -> linked `Program` word offset.
     uniform_linked_word: Vec<u16>,
-    /// Stage-local `general_ubo_members` index -> linked `Program` word offset.
+    /// Stage-local `general_ubo_slices` index -> linked `Program` word offset.
     ubo_linked_word: Vec<u16>,
     /// Stage-local `general_uniforms` index -> whether read from uniform buffer.
     ubuf_slots: Option<(u8, u8)>, // (lo_slot, hi_slot)
@@ -4191,9 +4191,14 @@ impl<'a> GenEmitter<'a> {
 
             // Check whether multiple lanes in the same 4-word aligned column/vec4 are live.
             let col_base = lane & !3;
+            // Elements of 16 bytes or a multiple start on a 16-byte boundary if
+            // the first one does.
+            let wide = matches!(stride_words, 4 | 16)
+                || stride_words.is_multiple_of(4)
+                    && (linked_word + u16::from(col_base)).is_multiple_of(4);
             let mut group = [None; 4];
             let mut group_count = 0usize;
-            if stride_words == 4 || stride_words == 16 {
+            if wide {
                 for (i, &e) in self.shader.nodes.iter().enumerate() {
                     if self.live_nodes[i]
                         && self.rem_uses[i] > 0
@@ -4217,7 +4222,7 @@ impl<'a> GenEmitter<'a> {
                     }
                 }
             }
-            let quad = (stride_words == 4 || stride_words == 16) && group_count > 1;
+            let quad = wide && group_count > 1;
             let (idx_reg, idx_temp) = self.materialize(idx_node, pinned)?;
             let pin_idx = pinned | (1u64 << idx_reg);
 
@@ -7302,8 +7307,8 @@ pub(super) fn link_general(
     } else {
         blocks::Interface::default()
     };
-    let mut vs_ubo_linked_word = vec![0u16; vertex.general_ubo_members.len()];
-    let mut fs_ubo_linked_word = vec![0u16; fragment.general_ubo_members.len()];
+    let mut vs_ubo_linked_word = vec![0u16; vertex.general_ubo_slices.len()];
+    let mut fs_ubo_linked_word = vec![0u16; fragment.general_ubo_slices.len()];
     if !blocks.blocks.is_empty() {
         let mut block_active = vec![(false, false); blocks.blocks.len()];
         let find_linked_block =
@@ -7316,7 +7321,7 @@ pub(super) fn link_general(
                 && let Expr::UniformLoad { base_word, .. } = e
                 && base_word >= GENERAL_UBO_TAG
             {
-                let m = &vertex.general_ubo_members[usize::from(base_word - GENERAL_UBO_TAG)];
+                let m = &vertex.general_ubo_slices[usize::from(base_word - GENERAL_UBO_TAG)];
                 if let Some(bi) = find_linked_block(&blocks.blocks, vertex, m.block) {
                     block_active[bi].0 = true;
                 }
@@ -7327,7 +7332,7 @@ pub(super) fn link_general(
                 && let Expr::UniformLoad { base_word, .. } = e
                 && base_word >= GENERAL_UBO_TAG
             {
-                let m = &fragment.general_ubo_members[usize::from(base_word - GENERAL_UBO_TAG)];
+                let m = &fragment.general_ubo_slices[usize::from(base_word - GENERAL_UBO_TAG)];
                 if let Some(bi) = find_linked_block(&blocks.blocks, fragment, m.block) {
                     block_active[bi].1 = true;
                 }
@@ -7343,18 +7348,18 @@ pub(super) fn link_general(
             if words > usize::from(u16::MAX) {
                 return Err(error(1, "linked uniform buffer word limit"));
             }
-            for (m_idx, m) in vertex.general_ubo_members.iter().enumerate() {
+            for (m_idx, m) in vertex.general_ubo_slices.iter().enumerate() {
                 if let Some(bi) = find_linked_block(&blocks.blocks, vertex, m.block)
                     && let Some(start) = block_starts[bi]
                 {
-                    vs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word_offset;
+                    vs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word;
                 }
             }
-            for (m_idx, m) in fragment.general_ubo_members.iter().enumerate() {
+            for (m_idx, m) in fragment.general_ubo_slices.iter().enumerate() {
                 if let Some(bi) = find_linked_block(&blocks.blocks, fragment, m.block)
                     && let Some(start) = block_starts[bi]
                 {
-                    fs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word_offset;
+                    fs_ubo_linked_word[m_idx] = (ubo_base_word as u16) + start + m.word;
                 }
             }
         }

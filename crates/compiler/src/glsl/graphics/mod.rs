@@ -78,26 +78,57 @@ struct Value {
     // four scalar nodes, so length alone cannot describe an operand.
     columns: usize,
     struct_id: Option<u16>,
+    // Number of elements, or 0 for a value that is not an array.
+    array: usize,
 }
+
+/// Scalars that one value can have.
+const MAX_LANES: usize = 32;
 
 impl Value {
     fn floats(len: usize, columns: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [0; 32],
+            idx: [0; MAX_LANES],
             len,
             columns,
             struct_id: None,
+            array: 0,
         }
     }
     fn single(i: usize) -> Self {
         Self {
             class: Class::Float,
-            idx: [i; 32],
+            idx: [i; MAX_LANES],
             len: 1,
             columns: 1,
             struct_id: None,
+            array: 0,
         }
+    }
+    /// A value of the type, without its scalars.
+    fn of(ty: general::Ty) -> Self {
+        Self {
+            class: ty.class,
+            struct_id: ty.struct_id,
+            array: ty.array,
+            ..Self::floats(ty.lanes(), ty.columns)
+        }
+    }
+    fn ty(&self) -> general::Ty {
+        general::Ty {
+            class: self.class,
+            width: self.len / self.array.max(1),
+            columns: self.columns,
+            struct_id: self.struct_id,
+            array: self.array,
+        }
+    }
+    /// The part of type `ty` that starts at scalar `first`.
+    fn part(&self, first: usize, ty: general::Ty) -> Self {
+        let mut part = Self::of(ty);
+        part.idx[..part.len].copy_from_slice(&self.idx[first..first + part.len]);
+        part
     }
     fn component(self, lane: usize) -> usize {
         self.idx[if self.len == 1 { 0 } else { lane }]
@@ -235,7 +266,7 @@ pub struct Shader<'a> {
     general_varyings_out: Vec<(Decl<'a>, Class, Option<Value>)>,
     general_samplers: Vec<(&'a str, SamplerKind)>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
-    general_ubo_members: Vec<blocks::GeneralMember>,
+    general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
 }
 
@@ -454,7 +485,7 @@ struct Reader<'a> {
     general_out_values: Vec<(&'a str, Value)>,
     general_samplers: Vec<(&'a str, SamplerKind)>,
     general_uniforms: Vec<general::GeneralUniform<'a>>,
-    general_ubo_members: Vec<blocks::GeneralMember>,
+    general_ubo_slices: Vec<blocks::Slice>,
     general_loops: Vec<general::GeneralLoop>,
     helpers: Vec<general::HelperFunc<'a>>,
     structs: Vec<general::StructDef<'a>>,
@@ -467,7 +498,8 @@ struct Reader<'a> {
     /// How many real loops the parser is in.
     real_loops: usize,
     tried_loops: Vec<general::Tried>,
-    globals_len: usize,
+    /// Variables and arrays that all functions see.
+    globals: (usize, usize),
     ext_blend_func_extended: bool,
 }
 
@@ -1410,7 +1442,7 @@ impl<'a> Reader<'a> {
                 self.p.expect(";")?;
                 continue;
             }
-            if self.assign_local(Some(&locals))? {
+            if self.assign_local(&locals)? {
                 self.p.expect(";")?;
                 continue;
             }
@@ -1614,7 +1646,7 @@ impl<'a> Reader<'a> {
             general_varyings_out: Vec::new(),
             general_samplers: Vec::new(),
             general_uniforms: Vec::new(),
-            general_ubo_members: Vec::new(),
+            general_ubo_slices: Vec::new(),
             general_loops: Vec::new(),
         };
         shader.check_integer(tail.line)?;
@@ -1811,7 +1843,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         general_out_values: Vec::new(),
         general_samplers: Vec::new(),
         general_uniforms: Vec::new(),
-        general_ubo_members: Vec::new(),
+        general_ubo_slices: Vec::new(),
         general_loops: Vec::new(),
         helpers: Vec::new(),
         structs: Vec::new(),
@@ -1822,7 +1854,7 @@ fn compile_inputs(stage: Stage, source: &str, mut profile: Profile) -> Result<Sh
         loop_tmp_bounds: Vec::new(),
         real_loops: 0,
         tried_loops: Vec::new(),
-        globals_len: 0,
+        globals: (0, 0),
         ext_blend_func_extended,
     }
     .parse()

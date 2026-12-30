@@ -362,32 +362,11 @@ fn written_names<'a>(tokens: &[Token<'a>], by_call: bool) -> HashSet<&'a str> {
         {
             continue;
         }
-        // Go behind the swizzles, fields and subscripts.
-        let mut next = i + 1;
-        loop {
-            match text(next) {
-                "." => next += 2,
-                "[" => {
-                    let mut nesting = 1;
-                    next += 1;
-                    while nesting > 0 && next < tokens.len() {
-                        match text(next) {
-                            "[" => nesting += 1,
-                            "]" => nesting -= 1,
-                            _ => {}
-                        }
-                        next += 1;
-                    }
-                }
-                _ => break,
-            }
-        }
         let written = matches!(before, "++" | "--")
-            || match text(next) {
-                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>="
-                | "++" | "--" => true,
+            || match text(path_end(tokens, i)) {
+                "++" | "--" => true,
                 "," | ")" => by_call && matches!(before, "(" | ","),
-                _ => false,
+                operator => assigns(operator),
             };
         if written {
             names.insert(token.text);
@@ -435,18 +414,6 @@ impl<'a> Reader<'a> {
                         .ok_or(error(t.line, "unbalanced parentheses"))?;
                 }
                 _ => {}
-            }
-        }
-    }
-
-    /// The comma separated expressions in the header of a `for` loop.
-    fn loop_step(&mut self, depth: usize) -> Result<()> {
-        loop {
-            if !self.assign_local_array(depth)? && !self.assign_local(None)? {
-                self.general_expr(0, depth + 1)?;
-            }
-            if !self.p.eat(",") {
-                return Ok(());
             }
         }
     }
@@ -561,7 +528,7 @@ impl<'a> Reader<'a> {
             self.p.at = header;
         }
         if !self.p.eat(";") && !self.general_local_decl(depth)? {
-            self.loop_step(depth)?;
+            self.general_exprs(depth)?;
             self.p.expect(";")?;
         }
         let test = self.p.at;
@@ -851,7 +818,8 @@ impl<'a> Reader<'a> {
                 None => break None,
             }
             self.p.at = step;
-            if self.loop_step(depth).is_err() || self.fold_scalars(&counters, source.line).is_err()
+            if self.general_exprs(depth).is_err()
+                || self.fold_scalars(&counters, source.line).is_err()
             {
                 break None;
             }
@@ -863,11 +831,20 @@ impl<'a> Reader<'a> {
     /// Names that `tokens` may write.
     fn written_in(&self, tokens: std::ops::Range<usize>) -> HashSet<&'a str> {
         let tokens = &self.p.tokens[tokens];
-        let by_call = self.helpers.iter().any(|h| {
-            h.params.iter().any(|p| p.qual != ParamQual::In)
-                && tokens.iter().any(|t| t.text == h.name)
-        });
-        written_names(tokens, by_call)
+        let called = |h: &&HelperFunc<'_>| tokens.iter().any(|t| t.text == h.name);
+        let mut calls = self.helpers.iter().filter(called).peekable();
+        let calls_any = calls.peek().is_some();
+        let by_call = calls.any(|h| h.params.iter().any(|p| p.qual != ParamQual::In));
+        let mut written = written_names(tokens, by_call);
+        if calls_any {
+            // A function can change global variables.
+            let names = self.names[..self.globals.0].iter().enumerate();
+            let names = names.filter(|&(i, _)| self.general_locals[i]);
+            written.extend(names.map(|(_, (name, _))| *name));
+            let arrays = self.local_arrays[..self.globals.1].iter();
+            written.extend(arrays.filter(|a| !a.constant).map(|a| a.name));
+        }
+        written
     }
 
     /// Whether `tokens` write only variables that were declared after the
@@ -965,7 +942,7 @@ impl<'a> Reader<'a> {
                 // Threads that left cannot see a variable of the loop. It may
                 // stay constant.
                 let active = self.cf.active.take_if(|_| own);
-                self.loop_step(depth)?;
+                self.general_exprs(depth)?;
                 self.p.expect(")")?;
                 self.cf.active = active.or(self.cf.active);
             }
@@ -1103,7 +1080,7 @@ impl<'a> Reader<'a> {
                     .iter()
                     .any(|e| e.name.is_none() && e.index == 0)
             {
-                let zero = self.zero_value(Class::Float, 4, 1, None, line)?;
+                let zero = self.zero_value(Ty::plain(Class::Float, 4, 1), line)?;
                 self.outputs.assign_builtin(Builtin::Color, 0, zero, line)?;
             }
             for i in 0..self.outputs.entries.len() {
@@ -1115,7 +1092,7 @@ impl<'a> Reader<'a> {
                 });
                 if written.contains(name) {
                     if self.outputs.entries[i].value.is_none() {
-                        let zero = self.zero_value(Class::Float, 4, 1, None, line)?;
+                        let zero = self.zero_value(Ty::plain(Class::Float, 4, 1), line)?;
                         self.outputs.entries[i].value = Some(zero);
                     }
                     places.extend((0..4).map(|lane| Place::Color(i, lane)));
@@ -1123,7 +1100,7 @@ impl<'a> Reader<'a> {
             }
             if written.contains("gl_FragDepth") || written.contains("gl_FragDepthEXT") {
                 if out.frag_depth.is_none() {
-                    out.frag_depth = Some(self.zero_value(Class::Float, 1, 1, None, line)?);
+                    out.frag_depth = Some(self.zero_value(Ty::plain(Class::Float, 1, 1), line)?);
                 }
                 places.push(Place::Depth);
             }
@@ -1131,13 +1108,13 @@ impl<'a> Reader<'a> {
         }
         if written.contains("gl_Position") {
             if out.main.is_none() {
-                out.main = Some(self.zero_value(Class::Float, 4, 1, None, line)?);
+                out.main = Some(self.zero_value(Ty::plain(Class::Float, 4, 1), line)?);
             }
             places.extend((0..4).map(Place::Position));
         }
         if written.contains("gl_PointSize") {
             if out.point_size.is_none() {
-                out.point_size = Some(self.zero_value(Class::Float, 1, 1, None, line)?);
+                out.point_size = Some(self.zero_value(Ty::plain(Class::Float, 1, 1), line)?);
             }
             places.push(Place::PointSize);
         }
@@ -1146,7 +1123,7 @@ impl<'a> Reader<'a> {
             if written.contains(decl.name) {
                 if value.is_none() {
                     out.varyings_out[i].2 =
-                        Some(self.zero_value(class, decl.width, 1, None, line)?);
+                        Some(self.zero_value(Ty::plain(class, decl.width, 1), line)?);
                 }
                 places.extend((0..decl.width).map(|lane| Place::Varying(i, lane)));
             }
