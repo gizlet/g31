@@ -186,7 +186,7 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
             if vertex::lost(c) {
                 return Ok(-1);
             }
-            if name == 0 || matches!(c.frames.names.map.get(&name), Some(Some(_))) {
+            if name == 0 || c.frames.exists(name, c.client) {
                 c.frames.read = name;
                 return Ok(0);
             }
@@ -205,7 +205,7 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
             if c.frames.draw == 0 {
                 if !vertex::handoff::pending(c)
                     || vertex::has_work(c)
-                    || !matches!(c.frames.names.map.get(&name), Some(Some(_)))
+                    || !c.frames.exists(name, c.client)
                 {
                     return Ok(DECLINE);
                 }
@@ -215,7 +215,7 @@ fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
                     || (matches!(
                         c.fbo_handoff,
                         vertex::handoff::Mode::Pair | vertex::handoff::Mode::Batch
-                    ) && matches!(c.frames.names.map.get(&name), Some(Some(_))));
+                    ) && c.frames.exists(name, c.client));
                 if !valid_target_fbo {
                     return Ok(DECLINE);
                 }

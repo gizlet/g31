@@ -1397,6 +1397,18 @@ pub(super) struct Bindings {
     pub(super) default_zs_clear: Option<(f32, u8)>,
 }
 impl Bindings {
+    /// Whether a framebuffer has this name. A name that nobody has bound before
+    /// becomes one now.
+    fn exists(&mut self, name: u32, client: Client) -> bool {
+        let Some(frame) = self.names.map.get_mut(&name) else {
+            return false;
+        };
+        frame.get_or_insert_with(|| Frame {
+            desktop: client == Client::Desktop,
+            ..Default::default()
+        });
+        true
+    }
     pub(super) fn default_bound(&self) -> bool {
         self.draw == 0
     }
@@ -1686,6 +1698,41 @@ pub(super) fn synchronize() -> bool {
     true
 }
 
+/// Before attachments change or go away: what has been recorded still goes to
+/// the current ones. Passes on their way hold all that they need, so that
+/// nobody waits for them. Some programs attach another texture every frame.
+fn leave_attachments() -> bool {
+    let left = current(|c| {
+        if vertex::lost(c) || vertex::has_flight_or_server_waits(c) {
+            return Ok(None);
+        }
+        let copied = vertex::flush_copy_target(c, true);
+        // Draws to the window have nothing to do with these objects.
+        let recorded = c.frames.draw != 0 && vertex::has_work(c);
+        let status = match copied {
+            Ok(()) if !recorded => Ok(()),
+            Ok(()) if c.fbo_handoff == vertex::handoff::Mode::Off || c.legacy.in_begin() => {
+                return Ok(None);
+            }
+            Ok(()) => match handoff::flush_draw_async(c) {
+                Ok(g31_abi::FRAME_DECLINED) => return Ok(None),
+                Ok(code) => flush_result(code),
+                Err(error) => Err(error),
+            },
+            Err(error) => Err(error),
+        };
+        Ok(Some(status))
+    });
+    match left {
+        Some(Ok(())) => true,
+        Some(Err(error)) => {
+            super::dispatch::record_error(error);
+            false
+        }
+        None => synchronize(),
+    }
+}
+
 /// A texture upload from a display list or sub-image patch can change the
 /// attachment after earlier draws were recorded. Wait only for detached passes
 /// that actually write this level's GPU backing (or have untracked outputs),
@@ -1830,16 +1877,8 @@ extern "C" fn bind(target: u32, name: u32) {
     }
     current(|c| {
         c.frames.id(target)?;
-        if name != 0 {
-            c.frames
-                .names
-                .map
-                .get_mut(&name)
-                .ok_or(INVALID_OPERATION)?
-                .get_or_insert_with(|| Frame {
-                    desktop: c.client == Client::Desktop,
-                    ..Default::default()
-                });
+        if name != 0 && !c.frames.exists(name, c.client) {
+            return Err(INVALID_OPERATION);
         }
         if target != READ {
             c.frames.draw = name;
@@ -1925,7 +1964,7 @@ unsafe extern "C" fn generate<const FRAME: bool>(n: i32, out: *mut u32) {
     })
 }
 unsafe extern "C" fn delete<const FRAME: bool>(n: i32, ids: *const u32) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {
@@ -1998,7 +2037,7 @@ extern "C" fn renderbuffer_storage(target: u32, format: u32, w: i32, h: i32) {
     renderbuffer_ms(target, 0, format, w, h)
 }
 extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, h: i32) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {
@@ -2056,7 +2095,7 @@ extern "C" fn renderbuffer_ms(target: u32, requested: i32, format: u32, w: i32, 
     })
 }
 extern "C" fn bind_image(target: u32, key: Handle) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {
@@ -2078,7 +2117,7 @@ extern "C" fn bind_image(target: u32, key: Handle) {
     })
 }
 extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {
@@ -2117,7 +2156,7 @@ extern "C" fn attach_buffer(target: u32, attachment: u32, kind: u32, id: u32) {
     })
 }
 extern "C" fn attach_texture(target: u32, attachment: u32, kind: u32, id: u32, level: i32) {
-    if !synchronize() {
+    if !leave_attachments() {
         return;
     }
     current(|c| {

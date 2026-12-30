@@ -110,6 +110,55 @@ fn only_an_existing_fbo_can_start_during_an_unfinished_pass() {
 }
 
 #[test]
+fn nobody_waits_for_a_pass_to_change_what_is_attached() {
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    let name = existing();
+    let gl = super::super::super::dispatch::table();
+    // SAFETY: the core owns the commands of these names, and their arguments
+    // are numbers or point to one name.
+    unsafe {
+        let proc = |name: &std::ffi::CStr| ((*gl).get_proc)(name.as_ptr());
+        let create = [c"glGenTextures", c"glGenRenderbuffers"]
+            .map(|name| std::mem::transmute::<_, unsafe extern "C" fn(i32, *mut u32)>(proc(name)));
+        let delete = [c"glDeleteFramebuffers", c"glDeleteRenderbuffers"].map(|name| {
+            std::mem::transmute::<_, unsafe extern "C" fn(i32, *const u32)>(proc(name))
+        });
+        let bind = [c"glBindTexture", c"glBindRenderbuffer"]
+            .map(|name| std::mem::transmute::<_, extern "C" fn(u32, u32)>(proc(name)));
+        let storage: extern "C" fn(u32, u32, i32, i32) =
+            std::mem::transmute(proc(c"glRenderbufferStorage"));
+        let attach_texture: extern "C" fn(u32, u32, u32, u32, i32) =
+            std::mem::transmute(proc(c"glFramebufferTexture2D"));
+        let attach_buffer: extern "C" fn(u32, u32, u32, u32) =
+            std::mem::transmute(proc(c"glFramebufferRenderbuffer"));
+
+        let mut made = [0; 2];
+        for (make, name) in create.iter().zip(&mut made) {
+            make(1, name);
+        }
+        let [texture, buffer] = made;
+        bind[0](0x0de1, texture);
+        bind[1](0x8d41, buffer);
+        (extension().base.base.base.bind)(FBO, name);
+        // This pass ends only when the test says so.
+        let done = attach();
+        storage(0x8d41, 0x88f0, 16, 16);
+        for id in [texture, 0, texture] {
+            attach_texture(FBO, 0x8ce0, 0x0de1, id, 0);
+        }
+        attach_buffer(FBO, 0x821a, 0x8d41, buffer);
+        delete[1](1, &buffer);
+        delete[0](1, &name);
+        assert_eq!(error(), 0);
+        assert!(!(extension().base.base.base.bound)(false));
+        assert!(super::super::pending());
+        done(true);
+    }
+    assert_eq!(crate::gl::vertex::storage::finish(), 0);
+    assert_eq!(error(), 0);
+}
+
+#[test]
 fn detached_completion_never_claims_a_default_surface_or_discards_new_packets() {
     let (_ctx, error) = capture::open([0, 1, 3]);
     let name = existing();

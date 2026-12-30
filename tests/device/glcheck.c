@@ -35,7 +35,8 @@
     X(glClearDepthf, CLEARDEPTHF) X(glClearStencil, CLEARSTENCIL) X(glColorMask, COLORMASK) \
     X(glCompileShader, COMPILESHADER) X(glCompressedTexImage2D, COMPRESSEDTEXIMAGE2D) \
     X(glCompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(glCopyTexSubImage2D, COPYTEXSUBIMAGE2D) \
-    X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glCullFace, CULLFACE) X(glDeleteBuffers, DELETEBUFFERS) X(glDeleteSync, DELETESYNC) X(glDeleteTextures, DELETETEXTURES) \
+    X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glCullFace, CULLFACE) X(glDeleteBuffers, DELETEBUFFERS) \
+    X(glDeleteFramebuffers, DELETEFRAMEBUFFERS) X(glDeleteRenderbuffers, DELETERENDERBUFFERS) X(glDeleteSync, DELETESYNC) X(glDeleteTextures, DELETETEXTURES) \
     X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDispatchCompute, DISPATCHCOMPUTE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
     X(glDrawArraysIndirect, DRAWARRAYSINDIRECT) \
     X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsIndirect, DRAWELEMENTSINDIRECT) \
@@ -2916,6 +2917,84 @@ static void slow(struct target *t, const color c, int rounds) {
     put(t, 0, 0, W, H, c);
 }
 
+enum { J_TEXTURE, J_DEPTH, J_STORAGE, J_BUFFER, J_FRAMEBUFFER, J_WAYS };
+static const char *const attach_ways[] = {"texture", "depth", "storage", "buffer", "framebuffer"};
+
+// What a framebuffer has changes or goes away while the GPU still draws into it.
+static void attached(int way) {
+    static struct target t[3];
+    GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nout vec4 o;\n"
+                                "void main() { o = vec4(texelFetch(t, ivec2(gl_FragCoord.xy), 0).rgb + 1.0 / 255.0, 1.0); }\n");
+    GLuint depth[2] = {depth_buffer(), depth_buffer()};
+    for (int i = 0; i < 3; i++)
+        if (!make(&t[i], RGBA8, way == J_DEPTH || way == J_BUFFER ? depth[0] : 0)) return;
+    GLuint one = t[0].fbo;
+    if (way == J_TEXTURE)
+        for (int i = 0; i < 12; i++) {
+            struct target *now = &t[i % 3], *before = &t[(i + 2) % 3];
+            const color c = {(i + 1) / 255.f, (30 - i) / 255.f, .5f, 1};
+            glBindFramebuffer(GL_FRAMEBUFFER, one);
+            glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, now->tex, 0);
+            slow_at(one, W, c, 128);
+            put(now, 0, 0, W, H, c);
+            if (!i) continue;
+            glBindTexture(GL_TEXTURE_2D, before->tex);
+            draw_rect(p, 16, 16, 48, 48, 0);
+            for (int y = 16; y < 48; y++)
+                for (int x = 16; x < 48; x++)
+                    for (int k = 0; k < 3; k++) now->want[y][x][k] = before->want[y][x][k] + 1 / 255.f;
+        }
+    else if (way == J_DEPTH) {
+        // Each of the two keeps its own depth.
+        clear(&t[0], A, 1);
+        glEnable(GL_DEPTH_TEST);
+        slow_at(one, W, A, 128);
+        rect(&t[0], 0, 0, 32, 64, -.5f, B);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth[1]);
+        glClear(GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+        rect(&t[0], 0, 0, 64, 32, 0, C);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth[0]);
+        flat(D, 0, 0, 64, 64, -.25f);
+        put(&t[0], 32, 0, 64, 64, D);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, depth[1]);
+        flat(A, 0, 0, 64, 64, .5f);
+        put(&t[0], 0, 32, 64, 64, A);
+        glDisable(GL_DEPTH_TEST);
+    } else if (way == J_STORAGE) {
+        GLuint color_buffer;
+        glGenRenderbuffers(1, &color_buffer);
+        glBindRenderbuffer(GL_RENDERBUFFER, color_buffer);
+        glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, W, H);
+        glBindFramebuffer(GL_FRAMEBUFFER, one);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, color_buffer);
+        for (int i = 0; i < 9; i++) {
+            const float *c = palette[i % 4];
+            slow_at(one, W, c, 128);
+            glBindTexture(GL_TEXTURE_2D, t[i % 3].tex);
+            glCopyTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 0, 0, W, H);
+            put(&t[i % 3], 0, 0, W, H, c);
+            glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, W, H);
+        }
+    } else if (way == J_BUFFER) {
+        clear(&t[0], A, 1);
+        glEnable(GL_DEPTH_TEST);
+        slow_at(one, W, A, 128);
+        rect(&t[0], 0, 0, 32, 64, -.5f, B);
+        flat(D, 0, 0, 64, 64, -.25f);
+        put(&t[0], 32, 0, 64, 64, D);
+        glDeleteRenderbuffers(1, &depth[0]);
+        // Now there is no depth that could hide something.
+        rect(&t[0], 0, 0, 64, 16, .5f, C);
+        glDisable(GL_DEPTH_TEST);
+    } else
+        for (int i = 0; i < 3; i++) {
+            slow(&t[i], palette[i], 256);
+            glDeleteFramebuffers(1, &t[i].fbo);
+        }
+    no_error("drawing");
+    for (int i = 0; i < (way == J_DEPTH || way == J_BUFFER ? 1 : 3); i++) check(&t[i], "changed attachments");
+}
+
 static void many_waits(int n) { // one pass samples what `n` others are still drawing
     static struct target from[32], t;
     GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t0;\nuniform highp sampler2D t1;\nuniform highp sampler2D t2;\nuniform highp sampler2D t3;\nout vec4 o;\n"
@@ -4025,6 +4104,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 13; i++) add(compiles, i, "shader-form%d", i);
     for (int i = 0; i < 9; i++) add(derivatives, i, "shader-derivative%d", i);
     for (int i = 0; i < 2 * Z_FORMS; i++) add(spilled, i, "spill-%s-%s", spill_forms[i / 2], i & 1 ? "vertex" : "pixel");
+    for (int i = 0; i < J_WAYS; i++) add(attached, i, "attach-%s", attach_ways[i]);
     for (int i = 0; i < K_SHAPES * K_PARTS; i++) add(skipped_part, i, "skip-%s-%s", skip_shapes[i / K_PARTS], skip_parts[i % K_PARTS]);
     for (int i = 0; i < 2 * WRITES; i++) add(stale, i, "stale-%s%s", writes[i % WRITES], i < WRITES ? "" : "-flush");
 

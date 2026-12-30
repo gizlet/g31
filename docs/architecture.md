@@ -629,6 +629,15 @@ A pre-submit decline leaves the recorded draws on the original path.
 Observed draws, restart indices, pending server waits, inline clears,
 forced tile rows and audited lists retain their existing handling.
 
+### Changing what a framebuffer has
+
+Many programs use one framebuffer for several textures and attach another one
+before every pass. The [driver](../crates/core/src/gl/framebuffer.rs) then hands
+over what it has recorded, and the pass keeps the images that it draws to. So
+nothing has to wait for the GPU when an attachment changes, or when a
+framebuffer, a renderbuffer or its storage goes away. The checks `attach-*` of
+`glcheck` look for that.
+
 ### Leaving a context
 
 `eglMakeCurrent` and `eglReleaseThread` [flush](../crates/egl/src/state.rs)
