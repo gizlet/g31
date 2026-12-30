@@ -163,6 +163,11 @@ shader once and makes a graph of scalar values of it.
 - Up to 56 words of uniforms are constants of the draw. The shader loads the
   others from memory, as it does with uniform blocks.
 - A variable that is read before it has a value is zero.
+- Messages to other units of the GPU overlap where the
+  [scheduler](../crates/bifrost/src/isa/schedule/general.rs) finds room, except
+  loads of varyings. Each one waits for the one before. Two at a time gave a few
+  pixels in a thousand the value of a neighbor, and only when a lookup was on its
+  way too. The checks `together-varyings*` of `glcheck` look for that.
 
 | At most | |
 | --- | ---: |

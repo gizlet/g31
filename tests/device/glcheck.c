@@ -53,6 +53,9 @@
     X(glStencilFuncSeparate, STENCILFUNCSEPARATE) X(glStencilOp, STENCILOP) X(glTexImage2D, TEXIMAGE2D) \
     X(glTexParameteri, TEXPARAMETERI) X(glTexStorage2D, TEXSTORAGE2D) X(glTexSubImage2D, TEXSUBIMAGE2D) \
     X(glUniform1f, UNIFORM1F) X(glUniform1i, UNIFORM1I) X(glUniform1ui, UNIFORM1UI) X(glUniform2f, UNIFORM2F) X(glUniform4f, UNIFORM4F) \
+    X(glFrontFace, FRONTFACE) \
+    X(glGetUniformBlockIndex, GETUNIFORMBLOCKINDEX) \
+    X(glUniformBlockBinding, UNIFORMBLOCKBINDING) \
     X(glUniform4fv, UNIFORM4FV) X(glUniformMatrix4fv, UNIFORMMATRIX4FV) X(glUnmapBuffer, UNMAPBUFFER) X(glUseProgram, USEPROGRAM) \
     X(glVertexAttrib4f, VERTEXATTRIB4F) X(glVertexAttrib4fv, VERTEXATTRIB4FV) X(glVertexAttribDivisor, VERTEXATTRIBDIVISOR) X(glVertexAttribPointer, VERTEXATTRIBPOINTER) \
     X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC)
@@ -2985,6 +2988,219 @@ static void visible(int how) { // 1: asks for the results all the time, 2: more 
     else check(&t, "after draws with queries");
 }
 
+// --------------------------------------------------- uniforms of all kinds
+
+// Each shader compares its uniforms with numbers that it has itself.
+enum { K_STRUCTS, K_BLOCKS, K_NAMES, K_BOOLS, K_SAMPLERS, KINDS };
+static const char *const kinds[] = {"structs", "blocks", "names", "bools", "samplers"};
+
+// The words of the block count up in steps of a half.
+#define SCENE \
+    "struct Light { vec4 color; vec3 at; float reach; };\n" \
+    "struct Group { mat3 turn; Light lights[2]; ivec2 ids; bool on; };\n" \
+    "layout(std140) uniform Scene { float before; Group groups[2]; mat4 last; };\n"
+
+static void uniforms(int kind) {
+    static struct target t, two[2];
+    static const char *const bodies[KINDS] = {
+        SCENE
+        "uniform int pick;\nflat in int seen;\nvoid main() {\n"
+        "  Group g = groups[pick];\n  int k = 1 - pick;\n  float b = float(4 + 32 * pick), l = b + 12.0 + float(8 * k);\n"
+        "  bool ok = seen == 1 && before == 0.0 && g.on == (pick == 1) && g.ids == ivec2(32, 33) + 32 * pick;\n"
+        "  for (int c = 0; c < 3; c++) for (int r = 0; r < 3; r++) ok = ok && groups[pick].turn[c][r] == (b + float(4 * c + r)) * 0.5;\n"
+        "  ok = ok && g.lights[k].color == (vec4(0, 1, 2, 3) + l) * 0.5;\n"
+        "  ok = ok && groups[pick].lights[k].at == (vec3(4, 5, 6) + l) * 0.5 && g.lights[k].reach == (l + 7.0) * 0.5;\n"
+        "  ok = ok && last[2] == (vec4(76, 77, 78, 79)) * 0.5;\n",
+        "uniform int pick;\nuniform Paint { vec4 c[2]; } paints[3];\nvoid main() {\n"
+        "  bool ok = true;\n  float n = float(4 * pick);\n  vec4 v = vec4(0, 1, 2, 3);\n"
+        "  ok = ok && paints[0].c[pick] == v + n;\n  ok = ok && paints[1].c[pick] == v + n + 64.0;\n  ok = ok && paints[2].c[pick] == v + n + 128.0;\n",
+        "struct Light { vec4 color; vec2 at; float reach; };\nuniform Light lights[2];\nuniform mat4 turns[2];\nuniform vec4 list[3];\nuniform int pick;\nvoid main() {\n"
+        "  Light l = lights[pick];\n  float n = float(pick);\n"
+        "  bool ok = l.color == vec4(n + 1.0) && l.at == vec2(n + 2.0, n + 3.0) && lights[pick].reach == n + 4.0;\n"
+        "  for (int c = 0; c < 4; c++) for (int r = 0; r < 4; r++) ok = ok && turns[pick][c][r] == float(16 * pick + 4 * c + r);\n"
+        "  ok = ok && list[pick + 1] == vec4(4, 5, 6, 7) + 4.0 * n;\n",
+        "uniform int pick;\nuniform bool one, other;\nuniform bvec2 both;\nvoid main() {\n"
+        "  bool ok = one == (pick == 1) && other != one && both == bvec2(one, true);\n",
+        "uniform int pick;\nstruct Paint { sampler2D map; float dim; };\nuniform Paint paint;\nuniform sampler2D maps[2];\n"
+        "vec4 at(sampler2D s, float x) { return texture(s, vec2(x)); }\nvoid main() {\n"
+        "  vec4 a = at(maps[0], 0.5), b = at(maps[1], 0.25), c = at(paint.map, 0.75) * paint.dim;\n"
+        "  bool ok = distance(a, vec4(0.2, 0.6, 0.4, 1.0)) < 0.01 && distance(b, vec4(0.8, 0.2, 0.6, 1.0)) < 0.01;\n"
+        "  ok = ok && distance(c, 0.5 * (pick == 1 ? b : a)) < 0.01;\n",
+    };
+    static const char block_vs[] = "#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform float z;\n" SCENE
+        "flat out int seen;\nvoid main() {\n"
+        "  seen = groups[1].lights[0].reach == 27.5 && last[3].w == 41.5 ? 1 : 0;\n"
+        "  gl_Position = vec4(mix(rect.xy, rect.zw, p), z, 1.0); }\n";
+    char fs[2000];
+    snprintf(fs, sizeof fs, "#version 300 es\nprecision highp float;\nprecision highp int;\nout vec4 o;\n%s"
+             "  o = ok ? vec4(0.2, 0.6, 0.4, 1.0) : vec4(1.0, 0.0, 0.0, 1.0);\n}\n", bodies[kind]);
+    GLuint p = program(kind == K_STRUCTS ? block_vs : RECT_VS, fs), b;
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    glUseProgram(p);
+    if (kind == K_STRUCTS || kind == K_BLOCKS) {
+        float words[640];
+        glGenBuffers(1, &b);
+        glBindBuffer(GL_UNIFORM_BUFFER, b);
+        for (int i = 0; i < 640; i++) words[i] = kind == K_BLOCKS ? i : i * .5f;
+        for (int g = 0; g < 2 && kind == K_STRUCTS; g++) {
+            int numbers[3] = {32 + 32 * g, 33 + 32 * g, g};
+            memcpy(words + 32 + 32 * g, numbers, sizeof numbers);
+        }
+        glBufferData(GL_UNIFORM_BUFFER, sizeof words, words, GL_STATIC_DRAW);
+        if (kind == K_STRUCTS) glBindBufferBase(GL_UNIFORM_BUFFER, 3, b), glUniformBlockBinding(p, glGetUniformBlockIndex(p, "Scene"), 3);
+        for (int i = 0; i < 3 && kind == K_BLOCKS; i++) {
+            char name[20];
+            snprintf(name, sizeof name, "Paint[%d]", i);
+            glUniformBlockBinding(p, glGetUniformBlockIndex(p, name), 5 - i);
+            glBindBufferRange(GL_UNIFORM_BUFFER, 5 - i, b, 256 * i, 32);
+        }
+    }
+    if (kind == K_NAMES) {
+        float turns[2][16], list[2][4];
+        for (int i = 0; i < 32; i++) turns[0][i] = i;
+        for (int i = 0; i < 8; i++) list[0][i] = 4 + i;
+        for (int i = 0; i < 2; i++) {
+            char name[30];
+            snprintf(name, sizeof name, "lights[%d].color", i);
+            glUniform4f(glGetUniformLocation(p, name), i + 1, i + 1, i + 1, i + 1);
+            snprintf(name, sizeof name, "lights[%d].at", i);
+            glUniform2f(glGetUniformLocation(p, name), i + 2, i + 3);
+            snprintf(name, sizeof name, "lights[%d].reach", i);
+            glUniform1f(glGetUniformLocation(p, name), i + 4);
+        }
+        glUniformMatrix4fv(glGetUniformLocation(p, "turns"), 2, 0, turns[0]);
+        glUniform4fv(glGetUniformLocation(p, "list[1]"), 2, list[0]);
+    }
+    if (kind == K_SAMPLERS) {
+        for (int i = 0; i < 2; i++) {
+            if (!make(&two[i], RGBA8, 0)) return;
+            clear(&two[i], i ? B : A, -1);
+            glActiveTexture(GL_TEXTURE0 + 3 + i);
+            glBindTexture(GL_TEXTURE_2D, two[i].tex);
+            glActiveTexture(GL_TEXTURE0);
+        }
+        glUniform1i(glGetUniformLocation(p, "maps[0]"), 3);
+        glUniform1i(glGetUniformLocation(p, "maps[1]"), 4);
+        glUniform1f(glGetUniformLocation(p, "paint.dim"), .5f);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+    }
+    for (int pick = 0; pick < 2; pick++) {
+        glUniform1i(glGetUniformLocation(p, "pick"), pick);
+        // Every function for numbers can set these.
+        if (pick) glUniform1f(glGetUniformLocation(p, "one"), .25f), glUniform1i(glGetUniformLocation(p, "other"), 0);
+        else glUniform1i(glGetUniformLocation(p, "one"), 0), glUniform1ui(glGetUniformLocation(p, "other"), 7);
+        glUniform2f(glGetUniformLocation(p, "both"), pick, 3);
+        glUniform1i(glGetUniformLocation(p, "paint.map"), 3 + pick);
+        draw_rect(p, 8 + 24 * pick, 8, 32 + 24 * pick, 56, 0);
+        put(&t, 8 + 24 * pick, 8, 32 + 24 * pick, 56, A);
+    }
+    no_error("setting the uniforms");
+    check(&t, "from the uniforms");
+}
+
+static void facing(int how) { // which side of a triangle is seen, and where in a point a pixel is
+    static struct target t;
+    int dot = how == 2;
+    GLuint p = program(RECT_VS, "#version 300 es\nprecision highp float;\nout vec4 o;\n"
+                       "void main() { o = gl_FrontFacing ? vec4(0.2, 0.6, 0.4, 1.0) : vec4(0.8, 0.2, 0.6, 1.0); }\n");
+    GLuint q = program("#version 300 es\nlayout(location = 0) in vec2 p;\nvoid main() { gl_PointSize = 32.0; gl_Position = vec4(p * 0.0, 0.0, 1.0); }\n",
+                       "#version 300 es\nprecision highp float;\nout vec4 o;\nvoid main() { o = vec4(gl_PointCoord, gl_FrontFacing, 1.0); }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, D, -1);
+    if (dot) {
+        glUseProgram(q);
+        glBindVertexArray(unit_square());
+        glDrawArrays(GL_POINTS, 0, 1);
+        for (int y = 0; y < 32; y++) for (int x = 0; x < 32; x++) {
+            const color at = {(x + .5f) / 32, 1 - (y + .5f) / 32, 1, 1};
+            memcpy(t.want[y + H / 2 - 16][x + W / 2 - 16], at, sizeof at);
+        }
+    } else {
+        glFrontFace(how ? GL_CW : GL_CCW);
+        draw_rect(p, 0, 0, 32, 64, 0);
+        draw_rect(p, 64, 0, 32, 64, 0);
+        put(&t, 0, 0, 32, 64, how ? B : A);
+        put(&t, 32, 0, 64, 64, how ? A : B);
+    }
+    no_error("drawing");
+    check(&t, dot ? "in a point" : "of both sides");
+}
+
+// ------------------------------------------------- values that come together
+
+// A shader asks for two varyings or attributes at once, and then for the next
+// two. The sum has to fit the pixel or the vertex. Errors of this kind are
+// rare, so many pixels and vertices are drawn.
+enum { SIDE = 512, POINTS = 256, PAIRS = 4 };
+
+static void together(int how) {
+    static char text[2][8192];
+    static float grid[POINTS * POINTS][2], wide[POINTS * POINTS][8];
+    static unsigned order[(POINTS - 1) * (POINTS - 1) * 6];
+    static unsigned char seen[SIDE * SIDE][4], texels[64 * 64][4];
+    int attributes = how & 1, pairs = how >> 1, cells = POINTS - 1, n = 0, wrong = 0, frames = 12;
+    char *vs = text[0], *fs = text[1];
+    vs += sprintf(vs, "#version 300 es\nlayout(location = 0) in vec2 p;\nout float good;\nout vec4 first;\n");
+    fs += sprintf(fs, "#version 300 es\nprecision highp float;\nuniform sampler2D s;\nout vec4 o;\nin float good;\nin vec4 first;\n");
+    for (int i = 0; i < 2 * pairs; i++) {
+        if (attributes) vs += sprintf(vs, "layout(location = %d) in vec2 a%d;\n", i + 1, i);
+        else vs += sprintf(vs, "out vec4 v%d;\n", i), fs += sprintf(fs, "in vec4 v%d;\n", i);
+    }
+    vs += sprintf(vs, "void main() {\ngl_Position = vec4(p, 0.0, 1.0);\nfirst = vec4(p, p);\nbool ok = true;\n");
+    // While the lookup is on its way, the varyings are loaded.
+    fs += sprintf(fs, "void main() {\nvec4 t = texture(s, first.xy);\nbool ok = good > 0.99;\nvec2 at = gl_FragCoord.xy / %d.0 - 1.0;\n", SIDE / 2);
+    for (int i = 0; i < 2 * pairs; i++) {
+        if (!attributes) vs += sprintf(vs, "v%d = vec4(p, p.yx) * %d.0;\n", i, i + 1);
+        if (i % 2 == 0) continue;
+        if (attributes) vs += sprintf(vs, "ok = ok && a%d + a%d == p * 2.0;\n", i - 1, i);
+        else fs += sprintf(fs, "ok = ok && all(lessThan(abs(v%d + v%d - at.xyyx * %d.0), vec4(%f)));\n", i - 1, i, 2 * i + 1, (2 * i + 1) * 0.5 / SIDE);
+    }
+    sprintf(vs, "good = ok ? 1.0 : 0.0;\n}\n");
+    sprintf(fs, "o = ok ? vec4(1.0) : vec4(1.0, 0.0, 0.0, 1.0);\no += t * 0.00001;\n}\n");
+    GLuint pr = program(text[0], text[1]), b[2 * PAIRS + 2], tex[2], fbo;
+    for (int i = 0; i < POINTS * POINTS; i++) {
+        grid[i][0] = i % POINTS * 2.f / cells - 1;
+        grid[i][1] = i / POINTS * 2.f / cells - 1;
+    }
+    for (int i = 0; i < cells * cells; i++) {
+        unsigned at = i / cells * POINTS + i % cells;
+        unsigned corners[6] = {at, at + 1, at + POINTS, at + POINTS, at + 1, at + POINTS + 1};
+        for (int k = 0; k < 6; k++) order[n++] = corners[k];
+    }
+    // Each attribute lies in a buffer of its own, some closer than others.
+    glGenBuffers(2 * PAIRS + 2, b);
+    for (int i = 0; i <= (attributes ? 2 * pairs : 0); i++) {
+        int step = 2 + i % 4 * 2;
+        for (int k = 0; k < POINTS * POINTS; k++) memcpy((float *)wide + k * step, grid[k], sizeof grid[k]);
+        glBindBuffer(GL_ARRAY_BUFFER, b[i]);
+        glBufferData(GL_ARRAY_BUFFER, POINTS * POINTS * step * 4, wide, GL_STATIC_DRAW);
+        glVertexAttribPointer(i, 2, GL_FLOAT, 0, step * 4, 0);
+        glEnableVertexAttribArray(i);
+    }
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[2 * PAIRS + 1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * sizeof *order, order, GL_STATIC_DRAW);
+    glGenTextures(2, tex);
+    glBindTexture(GL_TEXTURE_2D, tex[0]);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, SIDE, SIDE);
+    glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex[0], 0);
+    glBindTexture(GL_TEXTURE_2D, tex[1]);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 64, 64, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+    glGenerateMipmap(GL_TEXTURE_2D);
+    glViewport(0, 0, SIDE, SIDE);
+    glUseProgram(pr);
+    for (int f = 0; f < frames; f++) {
+        glClearColor(0, 0, 1, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        glDrawElements(GL_TRIANGLES, n, GL_UNSIGNED_INT, 0);
+        glReadPixels(0, 0, SIDE, SIDE, GL_RGBA, GL_UNSIGNED_BYTE, seen);
+        for (int i = 0; i < SIDE * SIDE; i++) wrong += seen[i][1] != 255;
+    }
+    if (wrong) fail("%d of %d pixels are wrong", wrong, frames * SIDE * SIDE);
+}
+
 // ----------------------------------------------- as much as ES 3.0 asks for
 
 enum { M_ATTRIBUTES, M_BUFFERS, M_ELEMENTS, M_INSTANCES, M_VARYINGS, M_SIZE, M_TEXTURES, M_LOOKUPS, MANY };
@@ -3564,6 +3780,14 @@ int main(int argc, char **argv) {
 
     for (int i = 0; i < 8; i++)
         add(visible, i, "samples-%s%s%s", i & 4 ? "window" : "fbo", i & 1 ? "-polled" : "", i & 2 ? "-large" : "");
+    for (int i = 0; i < KINDS; i++) add(uniforms, i, "uniforms-%s", kinds[i]);
+    add(facing, 0, "sides");
+    add(facing, 1, "sides-clockwise");
+    add(facing, 2, "sides-point");
+    for (int i = 1; i <= PAIRS; i++) {
+        add(together, i * 2, "together-varyings%d", i);
+        add(together, i * 2 + 1, "together-attributes%d", i);
+    }
     for (int i = 0; i < MANY; i++) add(many, i, "many-%s", many_names[i]);
     for (int i = FEWEST; i <= MOST; i++) {
         add(many, i * MANY + M_BUFFERS, "attributes-%d", i);

@@ -520,6 +520,22 @@ impl MsgKind {
         )
     }
 
+    /// Whether the varying unit answers. It keeps the position within the
+    /// triangle for each quad. A second load that comes before the first one
+    /// has ended can disturb it: a few pixels in a thousand then get the value
+    /// of a neighbor.
+    fn interpolates(self) -> bool {
+        matches!(
+            self,
+            MsgKind::Interpolate
+                | MsgKind::InterpolateClip(_)
+                | MsgKind::InterpolateFlat(_)
+                | MsgKind::InterpolateInto { .. }
+                | MsgKind::PointCoord
+                | MsgKind::FragCoordInto { .. }
+        )
+    }
+
     fn is_implicit_lod_tex(self) -> bool {
         matches!(
             self,
@@ -4970,6 +4986,7 @@ pub fn encode(
     let mut pending_w = [0u64; 6];
     let mut pending_r = [0u64; 6];
     let mut pending_tl = [None; 6];
+    let mut last_varying = None;
     let mut next_slot = 0usize;
 
     for (ci, c) in clauses.iter().enumerate() {
@@ -4991,7 +5008,10 @@ pub fn encode(
             } else {
                 pending_r[s] & writes != 0
             };
-            if (pending_w[s] & (reads | writes)) != 0 || hazard {
+            let varying = last_varying == Some(s)
+                && pending_w[s] != 0
+                && c.msg.is_some_and(MsgKind::interpolates);
+            if (pending_w[s] & (reads | writes)) != 0 || hazard || varying {
                 wmask |= 1 << s;
                 pending_w[s] = 0;
                 pending_r[s] = 0;
@@ -5062,6 +5082,11 @@ pub fn encode(
                         pending_tl[slot] = Some(offset);
                     }
                     pending_r[slot] = msg.async_read_mask();
+                    if msg.interpolates() {
+                        last_varying = Some(slot);
+                    } else if last_varying == Some(slot) {
+                        last_varying = None;
+                    }
                 }
             }
         }
@@ -5374,6 +5399,48 @@ mod tests {
         assert_eq!(wait(5), 1 << slot(5)); // fill reads the latest store
         assert_eq!(wait(6), 1 << slot(6)); // both fills target r10
         assert_eq!(wait(7), (1 << slot(3)) | (1 << slot(7))); // drain at ATEST
+    }
+
+    #[test]
+    fn each_varying_waits_for_the_one_before() {
+        use GraphicsOp::*;
+        let load = |slot: u8| InterpolateInto {
+            slot,
+            dst_base: 44 + 4 * slot,
+            flat: slot == 3,
+        };
+        let sample = |dst_base, u| Sample2DInto {
+            unit: 0,
+            dst_base,
+            uv: [u, u + 1],
+            skip: false,
+        };
+        let ops = [
+            load(1),
+            load(2),
+            load(3),
+            sample(4, 48),
+            sample(0, 52),
+            AlphaTest,
+            Blend,
+        ];
+        let mut code = Vec::new();
+        encode(&ops, true, &mut code).unwrap().unwrap();
+        let header = |i: usize| {
+            let bytes = &code[16 * i..16 * i + 16];
+            u128::from_le_bytes(bytes.try_into().unwrap()) >> 83
+        };
+        let slot = |i| (header(i) >> 32) & 7;
+        let kind = |i| (header(i) >> 35) & 31;
+        // A clause has the slots that the next one waits for.
+        let wait = |i| (header(i) >> 24) & 63;
+        assert_eq!([0, 1, 2, 3, 4].map(kind), [1, 1, 1, 3, 3]);
+        assert_eq!(wait(0), 1 << slot(0));
+        assert_eq!(wait(1), 1 << slot(1));
+        // The lookups take what is there by now, and do not wait.
+        assert_eq!([wait(2), wait(3)], [0, 0]);
+        assert_ne!(slot(3), slot(2));
+        assert_ne!(wait(4) & 1 << slot(4), 0);
     }
 
     #[test]
