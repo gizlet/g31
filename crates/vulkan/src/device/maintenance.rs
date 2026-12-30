@@ -50,17 +50,31 @@ unsafe extern "system" fn image(
     }
 }
 
+// There are no sparse-capable images. Even a non-null output array receives
+// zero entries. With a null array the count is output-only.
+unsafe fn none(count: *mut u32) {
+    if !count.is_null() && count.is_aligned() {
+        // SAFETY: the application provides one writable count.
+        unsafe { count.write(0) };
+    }
+}
+
 unsafe extern "system" fn sparse(
     _: vk::Device,
     _: *const vk::DeviceImageMemoryRequirements<'_>,
     count: *mut u32,
     _: *mut vk::SparseImageMemoryRequirements2<'_>,
 ) {
-    // There are no sparse-capable images. Even a non-null output array
-    // receives zero entries. With a null array the count is output-only.
-    if !count.is_null() && count.is_aligned() {
-        unsafe { count.write(0) };
-    }
+    unsafe { none(count) }
+}
+
+unsafe extern "system" fn sparse_image(
+    _: vk::Device,
+    _: vk::Image,
+    count: *mut u32,
+    _: *mut vk::SparseImageMemoryRequirements,
+) {
+    unsafe { none(count) }
 }
 
 pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
@@ -73,6 +87,9 @@ pub(super) fn lookup(name: &[u8]) -> vk::PFN_vkVoidFunction {
         }
         b"vkGetDeviceImageSparseMemoryRequirements" => {
             entry!(sparse, vk::PFN_vkGetDeviceImageSparseMemoryRequirements)
+        }
+        b"vkGetImageSparseMemoryRequirements" => {
+            entry!(sparse_image, vk::PFN_vkGetImageSparseMemoryRequirements)
         }
         _ => None,
     }

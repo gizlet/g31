@@ -196,6 +196,42 @@ unsafe fn copy_modern(
     Ok(b)
 }
 
+/// No resource is sparse, so there is nothing to bind. Semaphores and fences
+/// take their turn all the same.
+unsafe fn copy_sparse(
+    queue: &Queue,
+    info: &vk::BindSparseInfo<'_>,
+    budget: &mut Budget,
+    inspect: bool,
+) -> Result<Batch> {
+    if info.s_type != vk::StructureType::BIND_SPARSE_INFO {
+        return Err(INVALID);
+    }
+    if [
+        info.buffer_bind_count,
+        info.image_opaque_bind_count,
+        info.image_bind_count,
+    ] != [0; 3]
+    {
+        return Err(UNSUPPORTED);
+    }
+    let waits = info.wait_semaphore_count as usize;
+    let mut stages = Vec::new();
+    budget.reserve(&mut stages, waits)?;
+    stages.resize(waits, vk::PipelineStageFlags::ALL_COMMANDS);
+    let info = vk::SubmitInfo {
+        p_next: info.p_next,
+        wait_semaphore_count: info.wait_semaphore_count,
+        p_wait_semaphores: info.p_wait_semaphores,
+        p_wait_dst_stage_mask: stages.as_ptr(),
+        signal_semaphore_count: info.signal_semaphore_count,
+        p_signal_semaphores: info.p_signal_semaphores,
+        ..Default::default()
+    };
+    // SAFETY: the arrays are those of the application, or live until the end.
+    unsafe { copy_legacy(queue, &info, budget, inspect) }
+}
+
 unsafe fn enqueue<T>(
     queue: &Queue,
     infos: &[T],
@@ -252,6 +288,15 @@ pub(super) unsafe extern "system" fn legacy(
     fence: vk::Fence,
 ) -> vk::Result {
     status(|| unsafe { enqueue(Queue::get(queue)?, items(infos, count)?, fence, copy_legacy) })
+}
+
+pub(super) unsafe extern "system" fn sparse(
+    queue: vk::Queue,
+    count: u32,
+    infos: *const vk::BindSparseInfo<'_>,
+    fence: vk::Fence,
+) -> vk::Result {
+    status(|| unsafe { enqueue(Queue::get(queue)?, items(infos, count)?, fence, copy_sparse) })
 }
 
 pub(super) unsafe extern "system" fn modern(

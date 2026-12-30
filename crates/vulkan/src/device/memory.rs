@@ -592,6 +592,23 @@ unsafe extern "system" fn unmap(device: vk::Device, memory: vk::DeviceMemory) {
     }
 }
 
+/// No memory waits for its first use to get pages, so all of it counts.
+unsafe extern "system" fn commitment(
+    device: vk::Device,
+    memory: vk::DeviceMemory,
+    out: *mut vk::DeviceSize,
+) {
+    if out.is_null() || !out.is_aligned() {
+        return;
+    }
+    // SAFETY: the application provides the memory and room for one number.
+    unsafe {
+        let memory = memory.get().ok();
+        let memory = memory.filter(|m| m.device.is_null() || m.device == device);
+        out.write(memory.map_or(0, |m| m.size));
+    }
+}
+
 unsafe extern "system" fn coherent(
     device: vk::Device,
     n: u32,
@@ -662,6 +679,7 @@ pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkFreeMemory" => entry!(free_memory, vk::PFN_vkFreeMemory),
         b"vkMapMemory" => entry!(map, vk::PFN_vkMapMemory),
         b"vkUnmapMemory" => entry!(unmap, vk::PFN_vkUnmapMemory),
+        b"vkGetDeviceMemoryCommitment" => entry!(commitment, vk::PFN_vkGetDeviceMemoryCommitment),
         b"vkFlushMappedMemoryRanges" => entry!(coherent, vk::PFN_vkFlushMappedMemoryRanges),
         b"vkInvalidateMappedMemoryRanges" => {
             entry!(coherent, vk::PFN_vkInvalidateMappedMemoryRanges)

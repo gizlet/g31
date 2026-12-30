@@ -298,6 +298,7 @@ pub(super) fn lookup(cmd: &[u8]) -> vk::PFN_vkVoidFunction {
         b"vkCmdPipelineBarrier2" => entry!(barrier::record, vk::PFN_vkCmdPipelineBarrier2),
         b"vkQueueSubmit" => entry!(submit::legacy, vk::PFN_vkQueueSubmit),
         b"vkQueueSubmit2" => entry!(submit::modern, vk::PFN_vkQueueSubmit2),
+        b"vkQueueBindSparse" => entry!(submit::sparse, vk::PFN_vkQueueBindSparse),
         b"vkCreateFence" => entry!(fence, vk::PFN_vkCreateFence),
         b"vkDestroyFence" => entry!(destroy::<vk::Fence>, vk::PFN_vkDestroyFence),
         b"vkGetFenceStatus" => entry!(get_status, vk::PFN_vkGetFenceStatus),
