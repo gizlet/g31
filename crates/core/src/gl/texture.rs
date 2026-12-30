@@ -432,6 +432,15 @@ impl Prepared {
         })
     }
 }
+/// Colors that host levels keep as RGBA8.
+fn tileable(internal: u32) -> bool {
+    legacy_color(internal)
+        || matches!(
+            internal,
+            RGBA | RGBA8 | RGBA4 | RGB5_A1 | R8 | RG8 | RGB | RGB8 | RGB565 | SRGB8 | SRGB8_ALPHA8
+        )
+}
+
 impl SampleInner {
     // A materialized external image can also look like an owned level.
     // Compare each Arc with the original texture while still holding its
@@ -443,10 +452,8 @@ impl SampleInner {
         mips.first == 0
             && mips.levels.len() == levels_for(self.level.size)
             && mips.levels.iter().enumerate().all(|(i, l)| {
-                matches!(
-                    l.internal,
-                    RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
-                ) && l.srgb() == self.level.srgb()
+                tileable(l.internal)
+                    && l.srgb() == self.level.srgb()
                     && matches!(l.source, Source::Owned(_))
                     && texture
                         .at(i)
@@ -455,7 +462,8 @@ impl SampleInner {
     }
 
     fn owned_utiled(&self, texture: &Texture) -> bool {
-        if texture.sub_updates >= 2 {
+        // Small forms of a texture have no room for the color of a border.
+        if texture.sub_updates >= 2 || self.sampler.wrap.contains(&g31_linux::Wrap::Border) {
             return false;
         }
         if self.owned_pyramid(texture) {
@@ -464,10 +472,7 @@ impl SampleInner {
         self.chain.is_none()
             && self.level.size[0] >= 32
             && self.level.size[1] >= 32
-            && matches!(
-                self.level.internal,
-                RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
-            )
+            && tileable(self.level.internal)
             && matches!(self.level.source, Source::Owned(_))
             && texture
                 .at(0)
@@ -529,10 +534,8 @@ impl Sample {
             let Source::Owned(p) = &l.source else {
                 return Err(invalid.into());
             };
-            if !matches!(
-                l.internal,
-                RGBA | RGBA8 | R8 | RG8 | RGB | RGB8 | SRGB8 | SRGB8_ALPHA8
-            ) || l.srgb() != srgb
+            if !tileable(l.internal)
+                || l.srgb() != srgb
                 || l.size != mip_extent(self.level.size, i)
                 || !Arc::ptr_eq(&p.budget, &base.budget)
             {
@@ -540,7 +543,12 @@ impl Sample {
             }
             sources[i] = &p.bytes;
         }
-        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len())?;
+        let packing = if srgb {
+            g31_linux::Packing::RGBA8
+        } else {
+            g31_linux::Packing::smallest(&sources[..levels.len()])
+        };
+        let bytes = g31_linux::utiled_texture_bytes(self.level.size, levels.len(), packing)?;
         let charge = match g31_linux::TextureCharge::reserve(
             &base.budget,
             MAX_STORAGE,
@@ -559,9 +567,10 @@ impl Sample {
             }
             Err(e) => return Err(e),
         };
-        let image = device.upload_utiled_rgba8_srgb(
+        let image = device.upload_utiled(
             self.level.size,
             &sources[..levels.len()],
+            packing,
             self.sampler,
             self.params,
             srgb,

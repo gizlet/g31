@@ -1731,7 +1731,8 @@ fn resolve_single_texture(
     }
     // Check same-image hit with different sampler (resample shares texel BO,
     // which already carries `base_view`'s texture charge).
-    if let Some(base_view) = st.tex_base_cache.get(&ikey).cloned() {
+    let base = st.tex_base_cache.get(&ikey);
+    if let Some(base_view) = base.filter(|v| v.serves(sampler)).cloned() {
         let view = device.resample(&base_view, sampler, params)?;
         st.insert_tex(key, view.clone(), None);
         return Ok((view, key, None));
@@ -1834,13 +1835,20 @@ fn resolve_single_texture(
             && tex.width >= 32
             && tex.height >= 32
             && (tex.mip_count == 1 || tex.mip_count == levels_for([tex.width, tex.height]));
+        let border = sampler.wrap.contains(&g31_linux::Wrap::Border);
+        let packing = if use_utiled && !srgb && !border {
+            g31_linux::Packing::smallest(&refs)
+        } else {
+            g31_linux::Packing::RGBA8
+        };
         if use_utiled
-            && let Ok(bytes) = utiled_texture_bytes([tex.width, tex.height], mips)
+            && let Ok(bytes) = utiled_texture_bytes([tex.width, tex.height], mips, packing)
             && let Ok(charge) =
                 TextureCharge::reserve(budget, TEX_BUDGET_BYTES, bytes, device.info().page_size)
-            && let Ok(img) = device.upload_utiled_rgba8_srgb(
+            && let Ok(img) = device.upload_utiled(
                 [tex.width, tex.height],
                 &refs,
+                packing,
                 sampler,
                 params,
                 srgb,

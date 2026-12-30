@@ -250,8 +250,11 @@ fn expanded_records_recompute_the_bound_and_keep_both_physical_graphs() {
             if corners && !depth {
                 t.size = [1024, 1024];
                 t.levels = 11;
-                t.mapping.size = u64::from(crate::utiled_texture_bytes(t.size, 11).unwrap());
-                t.source = crate::triangle::raster::TextureSource::UTiled(None);
+                t.mapping.size = u64::from(
+                    crate::utiled_texture_bytes(t.size, 11, crate::Packing::RGBA8).unwrap(),
+                );
+                t.source =
+                    crate::triangle::raster::TextureSource::UTiled(None, crate::Packing::RGBA8);
                 t.sampler = crate::Sampler {
                     min: crate::Filter::Linear,
                     mag: crate::Filter::Linear,

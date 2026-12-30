@@ -14,11 +14,11 @@ fn map(handle: u32, size: u32) -> Mapping {
 }
 fn chain(size: [u32; 2]) -> TextureInfo {
     let levels = size[0].max(size[1]).ilog2() as u8 + 1;
-    let bytes = utiled_texture_bytes(size, levels.into()).unwrap();
+    let bytes = utiled_texture_bytes(size, levels.into(), Packing::RGBA8).unwrap();
     TextureInfo {
         size,
         levels,
-        source: TextureSource::UTiled(None),
+        source: TextureSource::UTiled(None, Packing::RGBA8),
         sampler: Sampler {
             min: Filter::Linear,
             mag: Filter::Linear,
@@ -55,7 +55,14 @@ fn immutable_upload_reconstructs_every_level_and_zeroes_edge_padding() {
         let mut input = values.iter().map(Vec::as_slice).collect::<Vec<_>>();
         let n = image.mapping.size as usize;
         let mut guarded = vec![0x55; n + 128];
-        pack(size, &input, &mut guarded[64..64 + n], &header).unwrap();
+        pack(
+            size,
+            &input,
+            Packing::RGBA8,
+            &mut guarded[64..64 + n],
+            &header,
+        )
+        .unwrap();
         assert!(
             guarded[..64]
                 .iter()
@@ -110,9 +117,27 @@ fn immutable_upload_reconstructs_every_level_and_zeroes_edge_padding() {
             at += bytes;
         }
         assert_eq!(at, n);
-        assert!(pack(size, &input, &mut guarded[64..64 + n - 1], &header).is_err());
+        assert!(
+            pack(
+                size,
+                &input,
+                Packing::RGBA8,
+                &mut guarded[64..64 + n - 1],
+                &header
+            )
+            .is_err()
+        );
         input[levels - 1] = &[0; 3];
-        assert!(pack(size, &input, &mut guarded[64..64 + n], &header).is_err());
+        assert!(
+            pack(
+                size,
+                &input,
+                Packing::RGBA8,
+                &mut guarded[64..64 + n],
+                &header
+            )
+            .is_err()
+        );
     }
 }
 
@@ -148,7 +173,7 @@ fn rebinding_uses_the_original_tiled_bytes_and_rejects_short_or_foreign_storage(
     ] {
         assert!(
             TextureInfo {
-                source: TextureSource::UTiled(Some(bad)),
+                source: TextureSource::UTiled(Some(bad), Packing::RGBA8),
                 ..next
             }
             .descriptor()
@@ -166,7 +191,10 @@ fn rebinding_uses_the_original_tiled_bytes_and_rejects_short_or_foreign_storage(
     ] {
         assert!(bad.descriptor().is_err());
     }
-    assert_eq!(utiled_texture_bytes([1024, 1024], 11).unwrap(), 5_596_480);
+    assert_eq!(
+        utiled_texture_bytes([1024, 1024], 11, Packing::RGBA8).unwrap(),
+        5_596_480
+    );
     for invalid in [
         ([1, 1], 1),
         ([16, 0], 5),
@@ -174,7 +202,7 @@ fn rebinding_uses_the_original_tiled_bytes_and_rejects_short_or_foreign_storage(
         ([32, 32], 5),
         ([2, 2], 3),
     ] {
-        assert!(utiled_texture_bytes(invalid.0, invalid.1).is_err());
+        assert!(utiled_texture_bytes(invalid.0, invalid.1, Packing::RGBA8).is_err());
         assert!(afbc_texture_bytes(invalid.0, invalid.1).is_err());
     }
     let afbc_n = afbc_texture_bytes([1024, 1024], 11).unwrap();
@@ -214,4 +242,131 @@ fn rebinding_uses_the_original_tiled_bytes_and_rejects_short_or_foreign_storage(
         off += u64::from(lay.total_bytes);
     }
     assert_eq!(off, u64::from(afbc_n));
+}
+
+/// What the texture unit makes of the bytes of a texel.
+fn sampled(packing: Packing, bytes: &[u8]) -> [u8; 4] {
+    let bits = |at: u32, n: u32| {
+        let word = u32::from(u16::from_le_bytes([bytes[0], bytes[1]]));
+        let value = word >> at & ((1 << n) - 1);
+        ((value * 255 * 2 + (1 << n) - 1) / (2 * ((1 << n) - 1))) as u8
+    };
+    let parts = match packing.format {
+        Format::R8Unorm => [bytes[0], 0, 0, 255],
+        Format::Rg8Unorm => [bytes[0], bytes[1], 0, 255],
+        // Blue is in the lowest bits, and alpha in those of RGBA4444.
+        Format::Rgb565 => [bits(11, 5), bits(5, 6), bits(0, 5), 255],
+        Format::Rgba4444 => [bits(12, 4), bits(8, 4), bits(4, 4), bits(0, 4)],
+        Format::Rgb5A1 => [bits(0, 5), bits(5, 5), bits(10, 5), bits(15, 1)],
+        _ => [bytes[0], bytes[1], bytes[2], bytes[3]],
+    };
+    let view = packing.view(SamplerParams::default());
+    view.swizzle.map(|c| match c {
+        4 => 0,
+        5 => 255,
+        c => parts[usize::from(c)],
+    })
+}
+
+#[test]
+fn the_smallest_packing_keeps_every_color() {
+    type Color = fn([u32; 4]) -> [u8; 4];
+    let kinds: [(Packing, Color); 10] = [
+        (Packing::WHITE, |[a, ..]| [255, 255, 255, a as u8]),
+        (Packing::GRAY, |[a, ..]| [a as u8, a as u8, a as u8, 255]),
+        (Packing::BLACK, |[a, ..]| [0, 0, 0, a as u8]),
+        (Packing::RED, |[a, ..]| [a as u8, 0, 0, 255]),
+        (Packing::GRAY_ALPHA, |[a, b, ..]| {
+            [a as u8, a as u8, a as u8, b as u8]
+        }),
+        (Packing::RGBA4, |c| c.map(|v| (v & 15) as u8 * 17)),
+        (Packing::RGB565, |[a, b, c, _]| {
+            let five = |v: u32| (v << 3 & 0xf8 | v >> 2 & 7) as u8;
+            [five(a), (b << 2 & 0xfc | b >> 4 & 3) as u8, five(c), 255]
+        }),
+        (Packing::RGB5A1, |[a, b, c, d]| {
+            let five = |v: u32| (v << 3 & 0xf8 | v >> 2 & 7) as u8;
+            [five(a), five(b), five(c), (d & 1) as u8 * 255]
+        }),
+        (Packing::RED_GREEN, |[a, b, ..]| [a as u8, b as u8, 0, 255]),
+        (Packing::RGBA8, |c| c.map(|v| v as u8)),
+    ];
+    let mut seed = 7u32;
+    let mut random = || {
+        seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        seed >> 16
+    };
+    for (packing, color) in kinds {
+        for size in [[64u32, 64], [37, 90], [5, 19]] {
+            let count = size[0].max(size[1]).ilog2() as usize + 1;
+            let extent = |i: usize| {
+                [
+                    (size[0] >> i).max(1) as usize,
+                    (size[1] >> i).max(1) as usize,
+                ]
+            };
+            let levels: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    let [w, h] = extent(i);
+                    let texel = |_| color(std::array::from_fn(|_| random()));
+                    (0..w * h).flat_map(texel).collect()
+                })
+                .collect();
+            let levels: Vec<&[u8]> = levels.iter().map(Vec::as_slice).collect();
+            assert_eq!(Packing::smallest(&levels), packing);
+            let bytes = utiled_texture_bytes(size, count, packing).unwrap();
+            let mut stored = vec![0x55; bytes as usize];
+            pack(size, &levels, packing, &mut stored, &[0; TEXTURE_BYTES]).unwrap();
+            let n = packing.format.block_bytes() as usize;
+            let mut at = sampled::UTILED_PIXELS;
+            for (i, src) in levels.iter().enumerate() {
+                let [w, h] = extent(i);
+                let pitch = (w * n).next_multiple_of(16 * n).next_multiple_of(64);
+                for y in 0..h {
+                    for x in 0..w {
+                        let place = (0..4).fold(0, |place, bit| {
+                            let (x, y) = (x >> bit & 1, y >> bit & 1);
+                            place | (x ^ y | y << 1) << (2 * bit)
+                        });
+                        let tile = at + y / 16 * pitch * 16 + x / 16 * 256 * n;
+                        let texel = &stored[tile + place * n..][..n];
+                        let from = &src[4 * (y * w + x)..][..4];
+                        // To repeat the upper bits is not quite what the
+                        // number of five or six bits stands for.
+                        let got = sampled(packing, texel);
+                        assert!(
+                            got.iter().zip(from).all(|(a, b)| a.abs_diff(*b) <= 1),
+                            "{packing:?} {x} {y}: {got:?} {from:?}"
+                        );
+                    }
+                }
+                at += pitch * h.next_multiple_of(16);
+            }
+            assert_eq!(at, stored.len());
+        }
+    }
+    // One texel of another kind, in the last level, is enough.
+    let white = [255; 4 * 16 * 16];
+    let other = [255, 255, 254, 255];
+    assert_eq!(Packing::smallest(&[&white, &other]), Packing::RGBA8);
+}
+
+#[test]
+fn only_a_border_needs_the_whole_color() {
+    let border = Sampler {
+        wrap: [Wrap::Clamp, Wrap::Border],
+        ..Sampler::NEAREST
+    };
+    assert!(Packing::RGBA8.serves(border));
+    assert!(!Packing::RGBA4.serves(border));
+    assert!(Packing::RGBA4.serves(Sampler::NEAREST));
+    // The swizzle of the application applies to the colors, not to what is
+    // stored.
+    let params = SamplerParams {
+        swizzle: [3, 0, 4, 1],
+        ..Default::default()
+    };
+    assert_eq!(Packing::GRAY_ALPHA.view(params).swizzle, [1, 0, 4, 0]);
+    assert_eq!(Packing::WHITE.view(params).swizzle, [0, 5, 4, 5]);
+    assert_eq!(Packing::RGBA8.view(params).swizzle, [3, 0, 4, 1]);
 }

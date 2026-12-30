@@ -5619,7 +5619,7 @@ mod tests {
         };
         let mut image = TextureInfo::probe(base);
         image.levels = 4;
-        image.source = TextureSource::UTiled(None);
+        image.source = TextureSource::UTiled(None, crate::Packing::RGBA8);
         image.sampler.mip = Some(crate::Filter::Linear);
         let view = image.rebound(
             Mapping {
@@ -5648,7 +5648,7 @@ mod tests {
             map()[4],
         ] {
             plan.textures[1] = Some(TextureInfo {
-                source: TextureSource::UTiled(Some(storage)),
+                source: TextureSource::UTiled(Some(storage), crate::Packing::RGBA8),
                 ..view
             });
             assert!(plan.graph(&data, map()).is_err());

@@ -870,7 +870,7 @@ fn batch_graph(
                 second.reference(tex_region, level, pointer);
                 let default_off = match info.source {
                     raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
-                    raster::TextureSource::UTiled(_) => sampled::UTILED_PIXELS as u64,
+                    raster::TextureSource::UTiled(..) => sampled::UTILED_PIXELS as u64,
                     _ => sampled::PIXELS as u64,
                 };
                 let mut base = info.plane().map_or(default_off, |p| u64::from(p.offset));
@@ -977,7 +977,7 @@ fn batch_graph(
                 };
                 let default_off = match info.source {
                     raster::TextureSource::Afbc(_) => sampled::AFBC_PIXELS as u64,
-                    raster::TextureSource::UTiled(_) => sampled::UTILED_PIXELS as u64,
+                    raster::TextureSource::UTiled(..) => sampled::UTILED_PIXELS as u64,
                     _ => sampled::PIXELS as u64,
                 };
                 let offset = info.plane().map_or(default_off, |p| u64::from(p.offset));

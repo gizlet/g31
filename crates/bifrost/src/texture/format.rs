@@ -136,6 +136,8 @@ pub enum Format {
     Rgba8Snorm,
     Rgb565,
     Rgba4444,
+    /// Red in the lowest five bits, alpha in the highest one.
+    Rgb5A1,
     Rgba8,
     Bgra8,
     Rgbx8,
@@ -173,6 +175,7 @@ impl Format {
             | Self::Rg8Snorm
             | Self::Rgb565
             | Self::Rgba4444
+            | Self::Rgb5A1
             | Self::R16Unorm
             | Self::R16Snorm
             | Self::R16Float
@@ -220,6 +223,7 @@ impl Format {
             Self::Rgba8Snorm => (123, 0),
             Self::Rgb565 => (64, 20),
             Self::Rgba4444 => (186, 12),
+            Self::Rgb5A1 => (65, 0),
             Self::Rgba8 => (187, 0),
             Self::Bgra8 => (187, 4),
             Self::Rgbx8 => (187, 16),

@@ -2410,6 +2410,80 @@ static void changed_texture(int arg) {
     }
 }
 
+// Textures whose colors would fit into fewer bits, which a driver can make use of.
+enum { C_WHITE, C_GRAY, C_BLACK, C_RED, C_GRAYALPHA, C_4444, C_565, C_5551, C_REDGREEN, C_FULL, C_KINDS };
+static const char *const color_kinds[] = {"white", "gray", "black", "red", "grayalpha", "4444", "565", "5551", "redgreen", "full"};
+enum { C_ONE, C_LEVELS, C_SWIZZLED, C_CHANGED, C_LINEAR, C_HOWS };
+static const char *const color_hows[] = {"", "-levels", "-swizzled", "-changed", "-linear"};
+static void few_colors(int arg) {
+    int kind = arg % C_KINDS, how = arg / C_KINDS, w = how == C_LEVELS ? 74 : 64, h = how == C_LEVELS ? 90 : 64;
+    static struct target t;
+    unsigned char texels[64 * 128][4], shown[64 * 64][4] = {{0}};
+    unsigned seed = 3;
+    int level = how == C_LEVELS, sw = level ? 37 : w, sh = level ? 45 : h; // the size of what is drawn
+    GLuint tex, p = program(RECT_VS, "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform int level;\nuniform vec2 size;\nout vec4 o;\n"
+                                     "void main() { o = level < 0 ? texture(t, gl_FragCoord.xy / size)\n"
+                                     "  : texelFetch(t, ivec2(gl_FragCoord.xy) % textureSize(t, level), level); }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    struct format near = formats[RGBA8];
+    near.tol = how == C_LINEAR ? 3 : 1;
+    t.f = &near;
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    for (int i = 0, lw = w, lh = h; i == 0 || (how == C_LEVELS && (lw || lh)); i++, lw /= 2, lh /= 2) {
+        if (!lw) lw = 1;
+        if (!lh) lh = 1;
+        for (int k = 0; k < lw * lh; k++) {
+            int c[4];
+            for (int j = 0; j < 4; j++) c[j] = (seed = seed * 1103515245 + 12345) >> 16 & 255;
+            int five[3] = {c[0] >> 3, c[1] >> 3, c[2] >> 3}, r = c[0], g = c[1], b = c[2], a = c[3];
+            if (kind == C_WHITE) r = g = b = 255;
+            else if (kind == C_GRAY || kind == C_GRAYALPHA) g = b = r;
+            else if (kind == C_BLACK) r = g = b = 0;
+            else if (kind == C_RED) g = b = 0;
+            else if (kind == C_REDGREEN) b = 0;
+            else if (kind == C_4444) r = (r & 15) * 17, g = (g & 15) * 17, b = (b & 15) * 17, a = (a & 15) * 17;
+            else if (kind == C_565 || kind == C_5551) {
+                r = five[0] << 3 | five[0] >> 2, b = five[2] << 3 | five[2] >> 2;
+                g = kind == C_565 ? (g & 0xfc) | g >> 6 : five[1] << 3 | five[1] >> 2;
+                a = a & 1 ? 255 : 0;
+            }
+            if (kind == C_GRAY || kind == C_RED || kind == C_REDGREEN || kind == C_565) a = 255;
+            unsigned char texel[4] = {r, g, b, a};
+            memcpy(texels[k], texel, 4);
+        }
+        glTexImage2D(GL_TEXTURE_2D, i, GL_RGBA8, lw, lh, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+        if (i == level) memcpy(shown, texels, sw * sh * 4);
+        if (lw == 1 && lh == 1) break;
+    }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, how == C_LEVELS ? GL_NEAREST_MIPMAP_NEAREST : how == C_LINEAR ? GL_LINEAR : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, how == C_LINEAR ? GL_LINEAR : GL_NEAREST);
+    static const GLenum from[] = {GL_ALPHA, GL_ONE, GL_RED, GL_GREEN};
+    if (how == C_SWIZZLED) for (int j = 0; j < 4; j++) glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_SWIZZLE_R + j, from[j]);
+    for (int round = 0; round < 2; round++) {
+        clear(&t, D, -1);
+        glUseProgram(p);
+        glUniform1i(glGetUniformLocation(p, "level"), how == C_LINEAR ? -1 : level);
+        glUniform2f(glGetUniformLocation(p, "size"), W, H);
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        draw_rect(p, 0, 0, W, H, 0);
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            const unsigned char *c = shown[y % sh * sw + x % sw];
+            const int turned[4] = {c[3], 255, c[0], c[1]};
+            for (int j = 0; j < 4; j++) t.want[y][x][j] = (how == C_SWIZZLED ? turned[j] : c[j]) / 255.f;
+        }
+        no_error("drawing");
+        check(&t, round ? "after a change" : "from a texture");
+        if (how != C_CHANGED) break;
+        static const unsigned char other[2][4] = {{1, 2, 3, 4}, {250, 131, 77, 129}}; // needs all bits
+        memcpy(shown[5 * sw + 7], other[0], 8);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 7, 5, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, other);
+    }
+}
+
 static void empty_main(int how) { // a shader without outputs still writes depth
     static struct target t;
     static const char *const bodies[] = {
@@ -3475,6 +3549,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
         add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],
             i & R_FIRST ? "-first" : "", i & R_INSTANCES ? "-instances" : "", i & R_NUMBER ? "-number" : "");
+    for (int i = 0; i < C_KINDS * C_HOWS; i++) add(few_colors, i, "colors-%s%s", color_kinds[i % C_KINDS], color_hows[i / C_KINDS]);
     static const int change_formats[] = {RGBA8, 1, 2, 4, 5, SRGB, 11};
     for (int i = 0; i < 7 * G_WAYS; i++) add(changed_texture, change_formats[i / G_WAYS] * G_WAYS + i % G_WAYS, "change-%s-%s", formats[change_formats[i / G_WAYS]].name, change_ways[i % G_WAYS]);
     add(empty_main, 0, "shader-emptymain");
