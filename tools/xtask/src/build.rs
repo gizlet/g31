@@ -1,4 +1,4 @@
-use crate::run;
+use crate::{profile, run};
 use anyhow::{Context, Result, ensure};
 use goblin::elf::{Elf, dynamic, header};
 use serde_json::{Value, json};
@@ -166,7 +166,13 @@ pub fn audit(bytes: &[u8], soname: &str, expected: &[&str]) -> Result<Value> {
         json!({"build_id":id.context("missing GNU build ID")?,"soname":soname,"needed":elf.libraries,"symbols":symbols,"versions":versions}),
     )
 }
-fn cargo(target: &Path) -> Result<Command> {
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Driver,
+    /// One that writes down which code runs.
+    Recorder,
+}
+fn cargo(target: &Path, kind: Kind) -> Result<Command> {
     let mut c = Command::new("cargo");
     let root = env::current_dir()?;
     let home = env::var_os("CARGO_HOME")
@@ -176,14 +182,27 @@ fn cargo(target: &Path) -> Result<Command> {
         !root.to_string_lossy().contains(' ') && !home.to_string_lossy().contains(' '),
         "use a path without spaces for reproducible remapping"
     );
+    let profile = match kind {
+        Kind::Driver => profile::uses(&root)?,
+        Kind::Recorder => profile::RECORDS.into(),
+    };
+    if kind == Kind::Recorder && !native() {
+        profile::build_with_zig(&mut c)?;
+    }
     c.env("SOURCE_DATE_EPOCH","1704067200").env("LC_ALL","C").env("TZ","UTC")
      .env("CARGO_TARGET_DIR",target).env_remove("CARGO_ENCODED_RUSTFLAGS")
-     .env("RUSTFLAGS",format!("--remap-path-prefix={}=. --remap-path-prefix={}=/cargo --remap-path-prefix={}=/target",root.display(),home.display(),target.display()))
+     .env("RUSTFLAGS",format!("--remap-path-prefix={}=. --remap-path-prefix={}=/cargo --remap-path-prefix={}=/target{profile}",root.display(),home.display(),target.display()))
      .arg(if native(){"build"}else{"zigbuild"})
      .args(["--offline","--locked","--release","--target",TARGET]);
     Ok(c)
 }
 pub fn build(target: &Path) -> Result<PathBuf> {
+    build_as(target, Kind::Driver)
+}
+pub fn build_recorder(target: &Path) -> Result<PathBuf> {
+    build_as(target, Kind::Recorder)
+}
+fn build_as(target: &Path, kind: Kind) -> Result<PathBuf> {
     // Direct builds and archive jobs must reject the same stale contracts
     // as a full verify, even when an earlier CI job used a different tree.
     crate::registry::check(false)?;
@@ -197,10 +216,17 @@ pub fn build(target: &Path) -> Result<PathBuf> {
         fs::remove_file(&commit)?
     }
     let out = target.join(TARGET).join("release");
-    run(cargo(&target)?.args(["-p", "g31-core", "-p", "g31-probe"]))?;
+    let mut c = cargo(&target, kind)?;
+    c.args(["-p", "g31-core"]);
+    if kind == Kind::Driver {
+        c.args(["-p", "g31-probe"]);
+    }
+    run(&mut c)?;
     fs::copy(out.join("libg31_core.so"), staged.join(LIBS[0].1))?;
-    fs::copy(out.join("g31-probe"), staged.join("g31-probe"))?;
-    let mut c = cargo(&target)?;
+    if kind == Kind::Driver {
+        fs::copy(out.join("g31-probe"), staged.join("g31-probe"))?;
+    }
+    let mut c = cargo(&target, kind)?;
     c.env("G31_CORE_DIR", &staged);
     for (name, _, _) in &LIBS[1..] {
         c.arg("-p").arg(format!("g31-{name}"));
@@ -216,6 +242,9 @@ pub fn build(target: &Path) -> Result<PathBuf> {
         let data = fs::read(dst)?;
         audit(&data, soname, exports).with_context(|| format!("checking {soname}"))?;
         table.insert(soname.into(), json!(digest(&data)));
+    }
+    if kind == Kind::Recorder {
+        return Ok(staged);
     }
     table.insert(
         "g31-probe".into(),
