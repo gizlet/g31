@@ -657,9 +657,10 @@ extern "C" fn uniform4f(i: i32, x: f32, y: f32, z: f32, w: f32) {
 
 unsafe extern "C" fn uniform_vector<const N: usize>(i: i32, count: i32, value: *const f32) {
     within(|c| {
-        if c.legacy.in_begin() || c.current() == 0 {
+        if c.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
+        c.takes_uniforms()?;
         if count < 0 {
             return Err(INVALID_VALUE);
         }
@@ -1111,6 +1112,7 @@ pub(super) fn integer(c: &Binding, name: u32) -> Result<i32> {
         0x821d => extensions(c).len() as i32,
         0x86a2 => super::texture::compressed_formats(c.client).count() as i32,
         0x8b8d => c.current() as i32,
+        0x825a => c.pipelines.bound as i32,
         0x8cdf | 0x8824 => 8,
         0x88fc if !c.compatibility => 1,
         0xbf0 | 0xbf2 if c.client == Client::Desktop => c.raster.integer(name)?,

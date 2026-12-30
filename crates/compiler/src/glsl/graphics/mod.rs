@@ -13,6 +13,7 @@ mod lookups;
 mod loops;
 mod math;
 mod opt;
+mod separate;
 mod size;
 use g31_bifrost::texel::Class as TexelClass;
 mod spirv;
@@ -30,6 +31,7 @@ pub use general::{
     MAX_ATTRIBUTES, MAX_SAMPLERS, MAX_VARYINGS, NO_ATTRIBUTE, TEXTURE_SIZE, VERTEX_ID,
     compile_general_shader,
 };
+pub use separate::{link_alone, stage_and_name};
 pub use spirv::{link_spirv, link_spirv_with_draw_parameters};
 pub use spirv_glsl::{
     PUSH_SET, SpirvProgram, SpirvSampler, SpirvTextureSize, SpirvUniformCopy, VERTEX_INDEX,

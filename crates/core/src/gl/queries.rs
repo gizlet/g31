@@ -149,9 +149,8 @@ fn limit(c: &Binding, name: u32) -> Option<Answer> {
             0x9126 => one(if c.compatibility { 2 } else { 1 }),
             _ => None,
         },
-        // Counters live in ordinary storage buffers here, and programs are not
-        // made of separate stages.
-        0x825a | 0x92c1 | 0x92cc | 0x92d0..=0x92d2 | 0x92d6..=0x92d8 | 0x92dc => one(0),
+        // Counters live in ordinary storage buffers here.
+        0x92c1 | 0x92cc | 0x92d0..=0x92d2 | 0x92d6..=0x92d8 | 0x92dc => one(0),
         0x826e => one(1024),
         0x82d9 => one(2047),
         0x82da => one(super::MAX_ATTRIBS as u32),

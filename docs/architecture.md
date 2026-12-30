@@ -275,6 +275,22 @@ driver, and a file that somebody else has changed can do no more than the
 application could with `glShaderSource`. Without `XDG_CACHE_HOME`, or with
 `G31_GL_LIBRARY=0`, there is no file.
 
+### Program pipelines
+
+The stages of a draw can come from different programs. The GPU needs them in
+one, because the place of a varying depends on both. The first draw with two
+stages [links them](../crates/core/src/gl/objects/pipelines.rs) from their
+sources, and a context remembers the last 64 pairs. In such a pair the names of
+uniforms, samplers and blocks belong to one stage, so that both can use the same
+name for something else.
+
+Each program keeps the values of its uniforms and counts how often they change.
+A draw copies them into the pair if that count is not the one of the last draw
+with it. A separable program with one stage is also
+[linked alone](../crates/compiler/src/glsl/graphics/separate.rs), with a partner
+made from its interface. So its uniforms have locations before it meets another
+stage, and queries have answers.
+
 ## Four vertex attributes and long fragment shaders
 
 The [four-input path](../crates/compiler/tests/four_attributes.rs)

@@ -5,6 +5,7 @@ use super::{Locations, MAX_INPUTS, MAX_SAMPLERS, SamplerUnits, compute::ComputeP
 pub(super) mod blocks;
 pub(super) mod library;
 mod patches;
+pub(super) mod pipelines;
 pub(super) mod repeat;
 pub(super) mod uniforms;
 use g31_compiler::glsl::tessellation;
@@ -293,6 +294,10 @@ static NEXT_EXEC_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 struct Executable {
     id: u64,
+    /// The only stage that the program has.
+    alone: Option<Stage>,
+    /// The stages come from the programs of a pipeline.
+    pair: Option<pipelines::Pair>,
     geometry: Option<Arc<Geometry>>,
     program: Arc<Program>,
     uniform_fast: Box<[FastUniform]>,
@@ -416,16 +421,49 @@ impl Options {
         sources: [&str; 2],
         outputs: &[(&str, u32, u32)],
         feedback: &[&str],
-        separate: bool,
+        [separate, apart]: [bool; 2],
     ) -> ProgramKey {
         let mut outputs = outputs.to_vec();
         outputs.sort_unstable();
-        hash_twice(&(self.flags(), separate, sources, outputs, feedback))
+        let how = (self.flags(), separate, apart);
+        hash_twice(&(how, sources, outputs, feedback))
     }
 
     fn key(&self, source: &library::Source) -> ProgramKey {
         let [vertex, fragment] = &source.stages;
-        self.cache_key([vertex, fragment], &source.requests(), &[], false)
+        let how = [false, source.apart];
+        self.cache_key([vertex, fragment], &source.requests(), &[], how)
+    }
+
+    /// A program without transform feedback, for which others may have done the
+    /// work already. The stages are `apart` if they come from two programs.
+    fn shared(
+        &self,
+        sources: &[Arc<str>; 2],
+        outputs: &[(&str, u32, u32)],
+        apart: bool,
+    ) -> std::result::Result<Arc<Program>, String> {
+        let stages = sources.each_ref().map(|s| &**s);
+        let key = self.cache_key(stages, outputs, &[], [false, apart]);
+        let link = || {
+            self.link(stages, outputs, &[], [false, apart])
+                .map(Arc::new)
+        };
+        let program = match library::Turn::take(key, library::PATIENCE) {
+            Some(turn) => {
+                let program = link()?;
+                turn.finish(program.clone());
+                program
+            }
+            None => program_memo_get(key).map_or_else(link, Ok)?,
+        };
+        let outputs = outputs.iter().map(|o| (o.0.to_owned(), o.1, o.2));
+        library::keep(self, key, || library::Source {
+            stages: sources.clone(),
+            outputs: outputs.collect(),
+            apart,
+        });
+        Ok(program)
     }
 
     fn stage<'a>(
@@ -470,8 +508,11 @@ impl Options {
         [a, b]: [&str; 2],
         outputs: &[(&str, u32, u32)],
         feedback: &[&str],
-        separate: bool,
+        [separate, apart]: [bool; 2],
     ) -> std::result::Result<Program, String> {
+        if apart || feedback.is_empty() && (a.is_empty() || b.is_empty()) {
+            return self.link_separate([a, b], outputs);
+        }
         let vertex = self.stage(Stage::Vertex, a)?;
         let fragment = (!b.is_empty())
             .then(|| self.stage(Stage::Fragment, b))
@@ -525,6 +566,32 @@ impl Options {
             program.require_texel_storage();
         }
         Ok(program)
+    }
+
+    /// The only stage of a program, or the stages of two programs.
+    fn link_separate(
+        &self,
+        [a, b]: [&str; 2],
+        outputs: &[(&str, u32, u32)],
+    ) -> std::result::Result<Program, String> {
+        type Compiled<'a> = std::result::Result<graphics::Shader<'a>, String>;
+        fn compile(stage: Stage, source: &str) -> Compiled<'_> {
+            let shader = graphics::compile_general_shader(stage, source);
+            let mut shader = shader.map_err(|d| d.to_string())?;
+            shader.allow_fixed_function_mrt();
+            Ok(shader)
+        }
+        let linked = if b.is_empty() {
+            graphics::link_alone(&compile(Stage::Vertex, a)?, &[])
+        } else if a.is_empty() {
+            graphics::link_alone(&compile(Stage::Fragment, b)?, outputs)
+        } else {
+            let vertex = compile(Stage::Vertex, a)?;
+            let mut fragment = compile(Stage::Fragment, b)?;
+            fragment.keep_apart(&vertex);
+            graphics::link_with_indexed_targets(&vertex, &fragment, 0, outputs, 1)
+        };
+        linked.map_err(|d| d.to_string())
     }
 }
 
@@ -614,6 +681,92 @@ struct VariantKey {
     fp32_blend: bool,
 }
 impl Executable {
+    /// A linked program with its first uniform values.
+    fn new(
+        c: &Binding,
+        program: Arc<Program>,
+        sources: [Arc<str>; 2],
+        geometry: Option<Arc<Geometry>>,
+        all_locations: Locations,
+        pair: Option<pipelines::Pair>,
+    ) -> Result<Self> {
+        let gather = blocks::Gather::plan(&program)?;
+        let mut bindings = [0; blocks::COMBINED];
+        for (dst, b) in bindings.iter_mut().zip(&program.blocks().blocks) {
+            *dst = b.binding;
+        }
+        let default_words = program.uniform_words() - program.blocks().words.len();
+        let mut numeric = Vec::new();
+        numeric
+            .try_reserve_exact(default_words)
+            .map_err(|_| OUT_OF_MEMORY)?;
+        numeric.resize(default_words, 0.);
+        for u in program.uniforms() {
+            let own = &mut numeric[usize::from(u.word)..];
+            for (value, &word) in own.iter_mut().zip(&u.initial) {
+                *value = f32::from_bits(word);
+            }
+        }
+        let uniforms = program.uniforms().iter();
+        let builtin_mvp = uniforms
+            .clone()
+            .find(|u| u.name == graphics::COMPAT_MVP)
+            .map(|u| usize::from(u.word));
+        let refuses = |stage: Stage, i: usize| compile_stage(stage, &sources[i], false).is_err();
+        let needs_compatibility = builtin_mvp.is_some()
+            || program.active_attribute() == Some(graphics::COMPAT_VERTEX)
+            || (c.compatibility
+                && (refuses(Stage::Vertex, 0)
+                    || (!program.vertex_only() && refuses(Stage::Fragment, 1))));
+        let uniform_fast = uniforms.map(|u| FastUniform {
+            word: u.word,
+            array_len: u.array_len,
+            components: u.components,
+            columns: u.columns,
+            scalar: u.scalar,
+            builtin: u.name.starts_with("gl_"),
+        });
+        let alone = match sources.each_ref().map(|s| s.is_empty()) {
+            [true, _] => Some(Stage::Fragment),
+            [_, true] if !program.vertex_only() => Some(Stage::Vertex),
+            _ => None,
+        };
+        Ok(Self {
+            id: NEXT_EXEC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            alone,
+            pair,
+            geometry,
+            builtin_mvp,
+            needs_compatibility: needs_compatibility && alone.is_none(),
+            staged_discard: c.staged_discard,
+            staged_tint: c.staged_tint,
+            mesh_alu: c.mesh_alu,
+            fast_opt: c.fast_opt,
+            fragment_alu: c.fragment_alu,
+            sample_alu: c.sample_alu,
+            trig: c.trig.clone(),
+            uniform_fast: uniform_fast.collect(),
+            texture_sizes: uniforms::texture_sizes(&program),
+            sampler_count: program.sampler_count(),
+            locations: std::array::from_fn(|i| all_locations[i]),
+            all_locations,
+            sources,
+            variants: Mutex::default(),
+            spec_variants: Mutex::default(),
+            gather,
+            values: Mutex::new(Values {
+                bindings,
+                numeric,
+                samplers: [0; MAX_SAMPLERS],
+                snapshot: None,
+                draws_since_change: 0,
+                changes: 0,
+                seen: [None; 2],
+            }),
+            program,
+        })
+    }
+
     fn variant(&self, mask: u8, enabled: u8) -> Result<Arc<Program>> {
         self.variant_with_options(mask, enabled, None, false)
     }
@@ -699,6 +852,9 @@ impl Executable {
                 .map_err(|_| INVALID_OPERATION)?;
             let mut gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1])
                 .map_err(|_| INVALID_OPERATION)?;
+            if self.pair.is_some() {
+                gfs.keep_apart(&gvs);
+            }
             if self.fast_opt {
                 gvs.enable_fast_opt();
                 gfs.enable_fast_opt();
@@ -802,6 +958,9 @@ impl Executable {
         let guards = self.program.uniform_guards();
         let mut gvs = graphics::compile_general_shader(Stage::Vertex, &self.sources[0]).ok()?;
         let mut gfs = graphics::compile_general_shader(Stage::Fragment, &self.sources[1]).ok()?;
+        if self.pair.is_some() {
+            gfs.keep_apart(&gvs);
+        }
         gvs.enable_fast_opt();
         gfs.enable_fast_opt();
         if !guards.is_empty() {
@@ -919,6 +1078,11 @@ struct Values {
     samplers: SamplerUnits,
     snapshot: Option<Arc<[f32]>>,
     draws_since_change: u8,
+    /// Counts all changes, for the programs of pipelines that have the values
+    /// of this one too.
+    changes: u32,
+    /// The changes of the programs that these values come from.
+    seen: [Option<u32>; 2],
 }
 #[inline]
 fn f32_slices_bits_eq(a: &[f32], b: &[f32]) -> bool {
@@ -942,6 +1106,7 @@ impl Values {
     fn mark_dirty(&mut self) {
         self.snapshot = None;
         self.draws_since_change = 0;
+        self.changes = self.changes.wrapping_add(1);
     }
     #[inline]
     /// `grows` if the caller adds more words.
@@ -1387,7 +1552,9 @@ impl Objects {
         if !patches && gs.is_some() && ids.len() != 3 {
             return Err("geometry programs need vertex, geometry and fragment stages".into());
         }
-        if !patches && gs.is_none() && ids.len() != 2 && (ids.len() != 1 || feedback.empty()) {
+        let separable = self.programs[&p].separable;
+        let incomplete = ids.len() != 1 || feedback.empty() && !separable;
+        if !patches && gs.is_none() && ids.len() != 2 && incomplete {
             return Err("expected one vertex and one fragment shader".into());
         }
         let source = |stage| {
@@ -1399,7 +1566,11 @@ impl Objects {
             let source = shader.compiled.clone();
             source.ok_or_else(|| format!("{stage:?} shader is not compiled"))
         };
-        let a = source(Stage::Vertex)?;
+        let only = (ids.len() == 1).then(|| self.shaders[&ids[0]].stage);
+        let a = match only {
+            Some(ShaderKind::Graphics(Stage::Fragment)) if separable => Arc::from(""),
+            _ => source(Stage::Vertex)?,
+        };
         if patches || gs.is_some() {
             let vertex = options.stage(Stage::Vertex, &a)?;
             let shader = gs
@@ -1459,38 +1630,20 @@ impl Objects {
         }
         let outputs = self.programs[&p].outputs.requests()?;
         let names = feedback.names()?;
-        let b = match ids.len() {
-            2 => source(Stage::Fragment)?,
-            _ => Arc::from(""),
+        let b = match only {
+            Some(_) if !a.is_empty() => Arc::from(""),
+            _ => source(Stage::Fragment)?,
         };
-        let link = || {
-            let program = options.link([&a, &b], &outputs, &names, feedback.separate)?;
-            Ok::<_, String>(Arc::new(program))
-        };
-        let program = if self.programs[&p].executable.is_some() {
-            link()?
+        let sources = [a, b];
+        let program = if names.is_empty() && self.programs[&p].executable.is_none() {
+            options.shared(&sources, &outputs, false)?
         } else {
-            let key = options.cache_key([&a, &b], &outputs, &names, feedback.separate);
-            let program = match library::Turn::take(key, library::PATIENCE) {
-                Some(turn) => {
-                    let program = link()?;
-                    turn.finish(program.clone());
-                    program
-                }
-                None => program_memo_get(key).map_or_else(link, Ok)?,
-            };
-            if names.is_empty() && !b.is_empty() {
-                let outputs = outputs.iter().map(|o| (o.0.to_owned(), o.1, o.2));
-                library::keep(&options, key, || library::Source {
-                    stages: [a.clone(), b.clone()],
-                    outputs: outputs.collect(),
-                });
-            }
-            program
+            let how = [feedback.separate, false];
+            Arc::new(options.link(sources.each_ref().map(|s| &**s), &outputs, &names, how)?)
         };
         Ok(Stages {
             program,
-            sources: [a, b],
+            sources,
             geometry: None,
         })
     }
@@ -1542,8 +1695,11 @@ pub struct Binding {
     pub objects: Group,
     pub client: Client,
     pub(super) patch_vertices: u32,
+    /// The program in use, or with the number zero what the bound pipeline
+    /// draws with.
     bound: Option<(u32, Installed)>,
     bound_epoch: u64,
+    pub(super) pipelines: pipelines::Pipelines,
     pub(super) gl_pinned_non_irq: Option<bool>,
     spec_mru: std::cell::RefCell<Option<Box<[Option<SpecMruEntry>; SPEC_MRU_SLOTS]>>>,
     pub(super) repeat: repeat::Repeat,
@@ -1989,6 +2145,7 @@ impl Binding {
             objects,
             bound: None,
             bound_epoch: 0,
+            pipelines: Default::default(),
             gl_pinned_non_irq: None,
             spec_mru: std::cell::RefCell::new(None),
             repeat: Default::default(),
@@ -2009,8 +2166,9 @@ impl Binding {
     }
     pub(super) fn compute_program(&self) -> Result<Arc<ComputeProgram>> {
         match &self.bound {
+            None | Some((0, _)) => self.pipeline_compute(),
             Some((_, Installed::Compute(bin))) => Ok(bin.clone()),
-            _ => Err(INVALID_OPERATION),
+            Some(_) => Err(INVALID_OPERATION),
         }
     }
     pub(super) fn feedback_program(&self) -> Result<Arc<Program>> {
@@ -2021,7 +2179,7 @@ impl Binding {
     }
     pub(super) fn hold_feedback(&self) -> Result<FeedbackHold> {
         self.feedback_program()?;
-        let name = self.current();
+        let name = self.vertex_program();
         let table = lock(&self.objects);
         let active = table.program(name)?.active_feedback.clone();
         active
@@ -2066,6 +2224,8 @@ impl Binding {
                     let binary = Installed::Compute(Arc::new(bin));
                     link.log.clear();
                     link.executable = Some(binary.clone());
+                    drop(table);
+                    self.relink_pipelines(name, &binary);
                     if self.current() == name {
                         self.bound = Some((name, binary));
                         self.bound_epoch = epoch;
@@ -2082,7 +2242,8 @@ impl Binding {
             let program = &stages.program;
             // GLES 3.2 §7.3 requires both stages in a non-separable
             // graphics program even if rasterization will be discarded.
-            if self.client == Client::Es && program.vertex_only() {
+            let separable = table.programs[&name].separable;
+            if self.client == Client::Es && program.vertex_only() && !separable {
                 return Err("GLES graphics program lacks a fragment shader".into());
             }
             let layout = program.blocks();
@@ -2107,81 +2268,13 @@ impl Binding {
                 },
                 locations,
             )) => {
-                let gather = blocks::Gather::plan(&program)?;
-                let mut bindings = [0; blocks::COMBINED];
-                for (dst, b) in bindings.iter_mut().zip(&program.blocks().blocks) {
-                    *dst = b.binding;
-                }
-                let default_words = program.uniform_words() - program.blocks().words.len();
-                let mut values = Vec::new();
-                values
-                    .try_reserve_exact(default_words)
-                    .map_err(|_| OUT_OF_MEMORY)?;
-                values.resize(default_words, 0.);
-                for u in program.uniforms() {
-                    let own = &mut values[usize::from(u.word)..];
-                    for (value, &word) in own.iter_mut().zip(&u.initial) {
-                        *value = f32::from_bits(word);
-                    }
-                }
-                let builtin_mvp = program
-                    .uniforms()
-                    .iter()
-                    .find(|u| u.name == graphics::COMPAT_MVP)
-                    .map(|u| usize::from(u.word));
-                let needs_compatibility = builtin_mvp.is_some()
-                    || program.active_attribute() == Some(graphics::COMPAT_VERTEX)
-                    || (self.compatibility
-                        && (compile_stage(Stage::Vertex, &sources[0], false).is_err()
-                            || (!program.vertex_only()
-                                && compile_stage(Stage::Fragment, &sources[1], false).is_err())));
                 link.feedback_separate = link.feedback.separate;
-                let uniform_fast: Box<[FastUniform]> = program
-                    .uniforms()
-                    .iter()
-                    .map(|u| FastUniform {
-                        word: u.word,
-                        array_len: u.array_len,
-                        components: u.components,
-                        columns: u.columns,
-                        scalar: u.scalar,
-                        builtin: u.name.starts_with("gl_"),
-                    })
-                    .collect();
-                let texture_sizes = uniforms::texture_sizes(&program);
-                let sampler_count = program.sampler_count();
-                let binary = Installed::Graphics(Arc::new(Executable {
-                    id: NEXT_EXEC_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-                    geometry,
-                    builtin_mvp,
-                    needs_compatibility,
-                    staged_discard: self.staged_discard,
-                    staged_tint: self.staged_tint,
-                    mesh_alu: self.mesh_alu,
-                    fast_opt: self.fast_opt,
-                    fragment_alu: self.fragment_alu,
-                    sample_alu: self.sample_alu,
-                    trig: self.trig.clone(),
-                    program,
-                    uniform_fast,
-                    texture_sizes,
-                    sampler_count,
-                    locations: [locations[0], locations[1], locations[2], locations[3]],
-                    all_locations: locations,
-                    sources,
-                    variants: Mutex::default(),
-                    spec_variants: Mutex::default(),
-                    gather,
-                    values: Mutex::new(Values {
-                        bindings,
-                        numeric: values,
-                        samplers: [0; MAX_SAMPLERS],
-                        snapshot: None,
-                        draws_since_change: 0,
-                    }),
-                }));
+                let bin = Executable::new(self, program, sources, geometry, locations, None)?;
+                let binary = Installed::Graphics(Arc::new(bin));
                 link.log.clear();
                 link.executable = Some(binary.clone());
+                drop(table);
+                self.relink_pipelines(name, &binary);
                 let epoch = PROGRAM_EPOCH.fetch_add(1, std::sync::atomic::Ordering::AcqRel) + 1;
                 if self.current() == name {
                     self.bound = Some((name, binary));
@@ -2225,10 +2318,15 @@ impl Binding {
             table.programs.get_mut(&p).unwrap().installed += 1;
             Some((p, binary))
         };
-        if let Some((old, _)) = std::mem::replace(&mut self.bound, new) {
+        if let Some((old, _)) = std::mem::replace(&mut self.bound, new)
+            && old != 0
+        {
             table.programs.get_mut(&old).unwrap().installed -= 1;
             table.collect(old);
         }
+        drop(table);
+        self.pipelines.stale = false;
+        self.restart_pipeline();
         self.bound_epoch = PROGRAM_EPOCH.load(std::sync::atomic::Ordering::Acquire);
         Ok(())
     }
@@ -2260,7 +2358,7 @@ impl Binding {
         count: usize,
         value: *const f32,
     ) -> Result<()> {
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = self.settable()?;
         if location == -1 {
             return Ok(());
         }
@@ -2329,7 +2427,7 @@ impl Binding {
         transpose: bool,
         data: *const f32,
     ) -> Result<()> {
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = self.settable()?;
         if location == -1 {
             return Ok(());
         }
@@ -2401,7 +2499,7 @@ impl Binding {
         count: usize,
         values: &[f32],
     ) -> Result<()> {
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = self.settable()?;
         if location == -1 {
             return Ok(());
         }
@@ -2444,7 +2542,7 @@ impl Binding {
     }
     #[cfg(test)]
     pub(super) fn sampler(&self, location: i32, value: i32) -> Result<()> {
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = self.settable()?;
         if location == -1 {
             return Ok(());
         }
@@ -2453,7 +2551,9 @@ impl Binding {
             .checked_sub(bin.program.uniforms().len())
             .filter(|&i| i < bin.program.sampler_count())
             .ok_or(INVALID_OPERATION)?;
-        lock(&bin.values).samplers[ordinal] = value;
+        let mut values = lock(&bin.values);
+        values.samplers[ordinal] = value;
+        values.changes += 1;
         Ok(())
     }
     /// Blend declarations belong to the installed executable. A failed
@@ -2502,6 +2602,7 @@ impl Binding {
     fn capture(&self, discard: bool) -> Result<Recorded> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
+        bin.refresh();
         if !bin.texture_sizes.is_empty() {
             self.update_texture_sizes(bin)?;
         }
@@ -2861,7 +2962,10 @@ impl Binding {
 }
 impl Drop for Binding {
     fn drop(&mut self) {
-        if let Some((name, _)) = self.bound.take() {
+        self.drop_pipelines();
+        if let Some((name, _)) = self.bound.take()
+            && name != 0
+        {
             let mut table = lock(&self.objects);
             table.programs.get_mut(&name).unwrap().installed -= 1;
             table.collect(name);

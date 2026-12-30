@@ -67,7 +67,7 @@ impl Binding {
         if self.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = self.settable()?;
         if location == -1 {
             return Ok(());
         }
@@ -98,6 +98,7 @@ impl Binding {
             for (slot, &unit) in values.samplers[first..][..run].iter_mut().zip(words) {
                 *slot = unit as i32;
             }
+            values.changes = values.changes.wrapping_add(1);
             return Ok(());
         };
         let fits = match u.scalar {
@@ -147,7 +148,7 @@ impl Binding {
         if self.legacy.in_begin() {
             return Err(INVALID_OPERATION);
         }
-        let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
+        let bin = self.settable()?;
         if location == -1 {
             return Ok(());
         }

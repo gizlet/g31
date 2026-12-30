@@ -158,6 +158,7 @@ impl Binding {
     pub(in crate::gl) fn repeat(&self, last: &mut Last) -> Result<Option<Recorded>> {
         let (_, bin) = self.bound.as_ref().ok_or(INVALID_OPERATION)?;
         let bin = bin.graphics()?;
+        bin.refresh();
         let count = bin.program.sampler_count();
         if lock(&bin.values).samplers[..count] != last.units[..count] {
             return Ok(None);

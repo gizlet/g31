@@ -116,7 +116,9 @@ impl Link {
             .as_ref()
             .ok_or(INVALID_OPERATION)?
             .graphics()?;
-        lock(&executable.values).bindings[index as usize] = binding;
+        let mut values = lock(&executable.values);
+        values.bindings[index as usize] = binding;
+        values.changes = values.changes.wrapping_add(1);
         Ok(())
     }
 }
