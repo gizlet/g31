@@ -8,6 +8,7 @@
 //! of `dispatch::within`.
 use super::*;
 use crate::gl::raster::Captured;
+use g31_linux::Primitive;
 
 #[derive(Default)]
 pub(in crate::gl) struct Repeat {
@@ -18,7 +19,8 @@ pub(in crate::gl) struct Repeat {
 
 pub(in crate::gl) struct Last {
     pub source: Arc<Source>,
-    pub raster: Arc<Captured>,
+    /// The state for points, lines and triangles, as far as there were some.
+    rasters: [Option<Arc<Captured>>; 3],
     /// Inputs of the vertex shader.
     pub attributes: u8,
     /// Texture units of the samplers that the program has.
@@ -60,13 +62,18 @@ impl Repeat {
     }
 }
 
+/// The place of the state for `primitive` in `Last::rasters`.
+const fn place(primitive: Primitive) -> usize {
+    primitive.vertices() - 1
+}
+
 impl Binding {
     /// Remember a draw that has been recorded, if another one can do without
     /// a capture of its own.
     pub(in crate::gl) fn remember(
         &mut self,
         source: &Arc<Source>,
-        raster: &Arc<Captured>,
+        raster: (Primitive, &Arc<Captured>),
         attributes: u8,
     ) {
         // Do not spend time on it while a program changes something for every
@@ -81,10 +88,11 @@ impl Binding {
     fn last_draw(
         &self,
         source: &Arc<Source>,
-        raster: &Arc<Captured>,
+        (primitive, raster): (Primitive, &Arc<Captured>),
         attributes: u8,
     ) -> Option<Box<Last>> {
-        if self.compatibility || source.texel_extent.is_some() {
+        // Triangles that become lines do not get here, but lines do.
+        if self.compatibility || source.texel_extent.is_some() || self.raster.polygon_mode() {
             return None;
         }
         let bin = self.bound.as_ref()?.1.graphics().ok()?;
@@ -116,15 +124,33 @@ impl Binding {
         // A variant can read fewer of them, and some programs know the size.
         let exchangeable =
             variant.is_none() && source.textures().count() == count && bin.texture_sizes.is_empty();
+        let mut rasters = [const { None }; 3];
+        rasters[place(primitive)] = Some(raster.clone());
         Some(Box::new(Last {
             source: source.clone(),
-            raster: raster.clone(),
+            rasters,
             attributes,
             units,
             textures,
             exchangeable,
             variant,
         }))
+    }
+
+    /// The state for a draw of `primitive` that is like `last` otherwise.
+    pub(in crate::gl) fn raster_like(
+        &mut self,
+        last: &mut Last,
+        primitive: Primitive,
+    ) -> Arc<Captured> {
+        let raster = &mut last.rasters[place(primitive)];
+        if let Some(raster) = raster {
+            return raster.clone();
+        }
+        let program = &last.source.program;
+        let slots = self.frames.draw_slots() & program.written_colors();
+        let new = self.raster.for_mesh(self.client, primitive, program, slots);
+        raster.insert(self.inputs.share_raster(new)).clone()
     }
 
     /// Textures and uniforms of a draw that is like `last` otherwise. None if

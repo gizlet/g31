@@ -16,6 +16,7 @@ const FEATURES: u64 = 0x809;
 const CODE: u64 = 0x0400_0000;
 const HEAP: u64 = 0x0800_0000;
 const STACK: u64 = 0x0a00_0000;
+const TRIANGLES: Primitive = Primitive::Triangles;
 
 thread_local! {
     /// Choose the kind of jobs as the general path does, to compare with it.
@@ -627,7 +628,8 @@ fn meshes(device: &Device, memory: &mut Memory) -> Vec<Arc<GeneralMesh>> {
     }
     for (vertices, instances, indices, mask) in [(5, 3, 9, 0b100), (24, 17, 0, 0b110)] {
         let (_, _, _, index_at, bytes) =
-            GeneralMesh::staged_layout_instanced(vertices, indices, instances, 3, mask).unwrap();
+            GeneralMesh::staged_layout_instanced(TRIANGLES, vertices, indices, instances, 3, mask)
+                .unwrap();
         let mut staged = numbers(bytes.div_ceil(4), all.len());
         staged.truncate(bytes);
         for i in 0..indices {
@@ -635,6 +637,7 @@ fn meshes(device: &Device, memory: &mut Memory) -> Vec<Arc<GeneralMesh>> {
         }
         for inline in [true, false] {
             let mesh = GeneralMesh::new_instanced(
+                TRIANGLES,
                 vertices,
                 instances,
                 3,
@@ -738,6 +741,7 @@ fn meshes(device: &Device, memory: &mut Memory) -> Vec<Arc<GeneralMesh>> {
         steps[..3].copy_from_slice(&divisors);
         let mesh = GeneralMesh::new_direct_dedup_ext(
             device,
+            TRIANGLES,
             bos.clone(),
             4,
             kind.map(|k| (0, 64, 30, k)),
@@ -1375,7 +1379,7 @@ fn halves_of_a_vertex_shader_run_where_that_saves_work() {
     });
 
     let layout = |vertices: usize, indices: usize| {
-        let mut layout = GeneralMeshLayout::rows(vertices, 2).unwrap();
+        let mut layout = GeneralMeshLayout::rows(TRIANGLES, vertices, 2).unwrap();
         layout.indices = indices;
         layout
     };
@@ -1452,6 +1456,196 @@ fn programs_with_outputs() -> Vec<Program> {
             "in vec4 v; in vec2 w; void main() { if (v.x < w.y) discard; }",
         ),
     ]
+}
+
+/// The jobs of a mesh say nothing else than what becomes of its vertices.
+#[test]
+fn meshes_of_points_and_lines_have_the_jobs_of_triangles() {
+    as_released(compare_meshes_of_all_primitives);
+}
+
+fn compare_meshes_of_all_primitives() {
+    let device = faults::fixture_with(|info| info.tiler_features = FEATURES);
+    let program = programs_with_outputs().swap_remove(2);
+    let color = Buffer::batch_fixture(&device, 10, MemoryKind::Data, 256 * 128 * 4);
+    let buffer = Buffer::batch_fixture(&device, 40, MemoryKind::Data, 8192);
+    let mut shared = Memory::default();
+    shared.parts.push(Part {
+        gpu: buffer.gpu_va(),
+        bytes: numbers(2048, 3),
+    });
+    let kept = Buffer::batch_fixture(&device, 30, MemoryKind::Data, 1 << 16);
+    let spec = |i: usize| RawAttrSpec {
+        buf_idx: i as u8,
+        offset: 0,
+        fmt: RawAttrFmt::F32_4,
+        stride: 16,
+    };
+    // Meshes with six, twelve and thirty corners.
+    let staged = |primitive, vertices, indices, instances, inline| {
+        let sizes = (vertices, indices, instances, 3, 0);
+        let (v, i, n, a, m) = sizes;
+        let (_, _, _, index_at, bytes) =
+            GeneralMesh::staged_layout_instanced(primitive, v, i, n, a, m).unwrap();
+        let mut staged = numbers(bytes.div_ceil(4), 9);
+        staged.truncate(bytes);
+        for i in 0..indices {
+            staged[index_at + 2 * i..][..2].copy_from_slice(&((i % vertices) as u16).to_le_bytes());
+        }
+        let head = [[[0.5; 4]; 3]; 4];
+        let mesh =
+            GeneralMesh::new_instanced(primitive, v, n, a, m, i, staged, head, inline).unwrap();
+        if !inline {
+            mesh.place(&device, kept.clone(), 192);
+        }
+        Arc::new(mesh)
+    };
+    let direct = |primitive, vertices, index: Option<(u8, u64, usize, IndexType)>, instances| {
+        let mut bos: [Option<Buffer>; 8] = Default::default();
+        bos[0] = Some(buffer.clone());
+        let place = |i: usize| DirectBuf {
+            offset: 1024 * i as u64,
+            stride: 16,
+            bytes: 1024,
+        };
+        let mesh = GeneralMesh::new_direct_dedup_ext(
+            &device,
+            primitive,
+            bos,
+            1,
+            index,
+            std::array::from_fn(|i| (0, place(i))),
+            [0; packed::MAX_DIRECT_BUFFERS],
+            3,
+            &[spec(0), spec(1), spec(2)],
+            vertices,
+            instances,
+            None,
+        );
+        Arc::new(mesh.unwrap())
+    };
+    let make = |primitive: Primitive| {
+        let strip = direct(primitive, 7, Some((0, 4096, 30, IndexType::U16)), 1);
+        vec![
+            staged(primitive, 6, 0, 1, true),
+            staged(primitive, 5, 12, 1, false),
+            staged(primitive, 30, 0, 4, true),
+            direct(primitive, 12, None, 1),
+            direct(primitive, 6, None, 5),
+            direct(primitive, 9, Some((0, 4097, 12, IndexType::U8)), 1),
+            direct(primitive, 9, Some((0, 4096, 30, IndexType::U32)), 3),
+            Arc::new(GeneralMesh::shifted(&strip, 3, 6, 40, 4100, 12).unwrap()),
+        ]
+    };
+    let state = RasterState {
+        first_provoking: true,
+        programmable_point_size: false,
+        ..RasterState::default()
+    };
+    let seen = |mesh: &Arc<GeneralMesh>, state: RasterState| {
+        let draws = [ListDraw::GeneralMesh {
+            mesh,
+            program: &program,
+            uniforms: &[],
+            texture: None,
+            state: state.into(),
+        }];
+        let target = DrawTarget {
+            color: ColorAttachment {
+                buffer: &color,
+                size: SIZE,
+                stride: 1024,
+                bgra: false,
+            },
+            offset: 0,
+            clear: [0; 4],
+            depth: None,
+            opts: Default::default(),
+        };
+        let frame = || Frame::one(&device, &target).unwrap();
+        let pass = pass(&device, frame, &draws, &[], "a mesh");
+        let mut meshes = [0];
+        let mut parts = shared.parts.clone();
+        if !mesh.is_inline() {
+            let (buffer, offset) = mesh.gpu_slice(&device).unwrap();
+            meshes[0] = buffer.gpu_va() + offset;
+            if !mesh.is_direct() {
+                parts.push(Part {
+                    gpu: meshes[0],
+                    bytes: mesh.staged().to_vec(),
+                });
+            }
+        }
+        let addresses = Addresses {
+            target: color.gpu_va(),
+            ..ADDRESSES
+        };
+        let mut bytes = vec![0; pass.bytes];
+        let first = pass
+            .encode(&mut bytes, addresses, &meshes, &[], None)
+            .unwrap();
+        let mut code = program.code().to_vec();
+        code.resize(code.len() + 64, 0);
+        let own = [(ADDRESSES.geometry, bytes), (CODE, code)];
+        parts.splice(0..0, own.map(|(gpu, bytes)| Part { gpu, bytes }));
+        let (_, mut seen) = follow(&Memory { parts }, first, addresses.geometry, &draws, 1);
+        (seen.remove(0), mesh.primitives())
+    };
+    let triangles = make(TRIANGLES);
+    for (primitive, size) in [(Primitive::Points, 7.0), (Primitive::Lines, 2.5)] {
+        for (i, (mesh, triangles)) in make(primitive).iter().zip(&triangles).enumerate() {
+            let sized = RasterState {
+                primitive,
+                primitive_size: size,
+                ..state
+            };
+            let (mut new, primitives) = seen(mesh, sized);
+            let (old, fewer) = seen(triangles, state);
+            assert_eq!(primitives * primitive.vertices(), 3 * fewer, "mesh {i}");
+            let line = u32::from(primitive == Primitive::Lines);
+            let mode = |seen: &Seen| (seen.primitive[0] & 0xff, seen.primitive[0] >> 15 & 1);
+            assert_eq!(mode(&new), (primitive as u32, 1));
+            assert_eq!(mode(&old), (TRIANGLES as u32, 1));
+            assert_eq!((new.size, old.size), (size.to_bits().into(), 0x3f80_0000));
+            // A line takes flat values from its first or its last vertex.
+            assert_eq!(new.flags[1], old.flags[1] | line << 8);
+            // The coordinates in a point start at its upper edge.
+            let origin = u32::from(primitive == Primitive::Points) << 27;
+            assert_eq!(new.fragment_state[4], old.fragment_state[4] | origin);
+            // The ends of a line with one sample are along the pixels.
+            assert_eq!(new.fragment_state[9], old.fragment_state[9] | line << 30);
+            new.primitive[0] = old.primitive[0];
+            new.size = old.size;
+            new.flags = old.flags;
+            for word in [4, 9] {
+                new.fragment_state[word] = old.fragment_state[word];
+            }
+            assert_eq!(new, old, "mesh {i} with {primitive:?}");
+            // A mesh must not become something else than what it was made for.
+            let draw = |mesh, state: RasterState| {
+                [ListDraw::GeneralMesh {
+                    mesh,
+                    program: &program,
+                    uniforms: &[],
+                    texture: None,
+                    state: state.into(),
+                }]
+            };
+            assert!(accepts(draw(mesh, sized).iter()));
+            assert!(!accepts(draw(mesh, state).iter()));
+            assert!(!accepts(draw(triangles, sized).iter()));
+            for (mesh, state) in [(mesh, sized), (mesh, state), (triangles, sized)] {
+                let lists = packed::PreparedLists::prepare_draws(
+                    SIZE,
+                    1024,
+                    [0; 4],
+                    &draw(mesh, state),
+                    false,
+                );
+                assert!(lists.unwrap().is_none());
+            }
+        }
+    }
 }
 
 /// Single points, lines and triangles, with one target or several ones.

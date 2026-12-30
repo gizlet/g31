@@ -231,11 +231,11 @@ pub(super) fn is_color3(p: &g31_compiler::graphics::Program) -> bool {
         && !p.polygon_input()
 }
 
-pub(super) fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) -> bool {
+pub(super) fn eligible_general(c: &Binding, state: &Recorded, primitives: usize) -> bool {
     let p = &state.program;
     !cfg!(any(test, debug_assertions))
         && !strict_audit()
-        && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&triangles)
+        && (1..=g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&primitives)
         && g31_linux::is_packable_program(p)
         && p.output_mask() != 0
         && c.inputs.queries.only_samples()
@@ -259,10 +259,10 @@ pub(super) unsafe fn try_cached_general(
     mode: u32,
     restart: Option<u32>,
     base_vertex: i32,
-    triangles: usize,
+    primitives: usize,
     range_hint: Option<(u32, u32)>,
 ) -> Result<Option<(GeneralCapture, bool, budget::Usage)>> {
-    if !eligible_general(c, state, triangles) {
+    if !eligible_general(c, state, primitives) {
         return Ok(None);
     }
     // SAFETY: the caller has made the same promise.
@@ -278,7 +278,7 @@ pub(super) unsafe fn try_cached_general(
             mode,
             restart,
             base_vertex,
-            triangles,
+            primitives,
             range_hint,
         )
     }
@@ -300,7 +300,7 @@ pub(super) unsafe fn cached_general(
     mode: u32,
     restart: Option<u32>,
     base_vertex: i32,
-    triangles: usize,
+    primitives: usize,
     range_hint: Option<(u32, u32)>,
 ) -> Result<Option<(GeneralCapture, bool, budget::Usage)>> {
     let allow_direct_quad = c.inputs.clear.is_some() || !c.inputs.pending.is_empty();
@@ -334,12 +334,12 @@ pub(super) unsafe fn cached_general(
     let Some((mesh, static_hit, xy_pair0, xyuv_ok)) = found else {
         return Ok(None);
     };
-    let tris_ok = if restart.is_some() || mode == 5 {
-        mesh.triangles() <= triangles
+    let fits = if restart.is_some() || mode == 5 {
+        mesh.primitives() <= primitives
     } else {
-        mesh.triangles() == triangles
+        mesh.primitives() == primitives
     };
-    if !tris_ok {
+    if !fits {
         return Ok(None);
     }
     Ok(
@@ -380,9 +380,9 @@ pub(super) fn capture_general(
         return Ok(None);
     };
     let tris_ok = if mode == 5 {
-        mesh.triangles() <= triangles
+        mesh.primitives() <= triangles
     } else {
-        mesh.triangles() == triangles
+        mesh.primitives() == triangles
     };
     if !tris_ok {
         return Ok(None);
@@ -443,7 +443,7 @@ impl GeneralCapture {
             return Some(*tris);
         }
         if self.mesh.is_direct()
-            || self.mesh.triangles() != 2
+            || self.mesh.primitives() != 2
             || self.mesh.instances() > 1
             || slot >= usize::from(self.mesh.attrs())
         {
@@ -451,7 +451,7 @@ impl GeneralCapture {
         }
         let mut tris = [[[0.0f32; 2]; 3]; 2];
         for (ti, tri) in tris.iter_mut().enumerate() {
-            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            let (inst, verts) = self.instance_and_vertices(ti);
             for (k, &v) in verts.iter().enumerate() {
                 let p = self.read_vec4(v, inst, slot);
                 tri[k] = [p[0], p[1]];
@@ -469,7 +469,7 @@ impl GeneralCapture {
         eval: impl Fn([f32; 2]) -> Option<[f32; 2]>,
         keeps: impl Fn(f32) -> bool,
     ) -> bool {
-        let count = self.mesh.triangles();
+        let count = self.mesh.primitives();
         if self.mesh.is_direct()
             || !(2..=1024).contains(&count)
             || !count.is_multiple_of(2)
@@ -480,7 +480,7 @@ impl GeneralCapture {
         }
         let mut tris = Vec::with_capacity(count);
         for ti in 0..count {
-            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            let (inst, verts) = self.instance_and_vertices(ti);
             let mut tri = [[0.0f32; 2]; 3];
             for (k, &v) in verts.iter().enumerate() {
                 let p = self.read_vec4(v, inst, slot);
@@ -501,7 +501,7 @@ impl GeneralCapture {
 
     pub(super) fn attr_xyz_pair(&self, slot: usize) -> Option<[[[f32; 3]; 3]; 2]> {
         if self.mesh.is_direct()
-            || self.mesh.triangles() != 2
+            || self.mesh.primitives() != 2
             || self.mesh.instances() > 1
             || slot >= usize::from(self.mesh.attrs())
         {
@@ -509,7 +509,7 @@ impl GeneralCapture {
         }
         let mut tris = [[[0.0f32; 3]; 3]; 2];
         for (ti, tri) in tris.iter_mut().enumerate() {
-            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            let (inst, verts) = self.instance_and_vertices(ti);
             for (k, &v) in verts.iter().enumerate() {
                 let p = self.read_vec4(v, inst, slot);
                 tri[k] = [p[0], p[1], p[2]];
@@ -524,7 +524,7 @@ impl GeneralCapture {
         max_tris: usize,
         mut f: impl FnMut([f32; 3]) -> bool,
     ) -> bool {
-        let tris = self.mesh.triangles();
+        let tris = self.mesh.primitives();
         if self.mesh.is_direct()
             || tris == 0
             || tris > max_tris
@@ -534,7 +534,7 @@ impl GeneralCapture {
             return false;
         }
         for ti in 0..tris {
-            let (inst, verts) = self.tri_instance_and_vertices(ti);
+            let (inst, verts) = self.instance_and_vertices(ti);
             for &v in &verts {
                 let p = self.read_vec4(v, inst, slot);
                 if !f([p[0], p[1], p[2]]) {
@@ -553,13 +553,7 @@ impl GeneralCapture {
         next: budget::Usage,
     ) -> Result<()> {
         let active = draw_slots & state.program.written_colors();
-        let raster = c
-            .raster
-            .capture_triangles(state.program.dual_source(), active);
-        if raster.expands() || raster.passes() != 1 {
-            return Err(INVALID_OPERATION);
-        }
-        let raster = c.inputs.share_raster(raster);
+        let raster = self.raster(c, &state, active)?;
         self.enqueue_captured(c, state, raster, next)
     }
 
@@ -570,7 +564,7 @@ impl GeneralCapture {
         raster: Arc<crate::gl::raster::Captured>,
         next: budget::Usage,
     ) -> Result<()> {
-        let per_instance = self.mesh.triangles() / self.mesh.instances().max(1);
+        let per_instance = self.mesh.primitives() / self.mesh.instances().max(1);
         if raster.uses_stencil() {
             c.frames.set_stencil_dirty(true);
         }
@@ -584,22 +578,32 @@ impl GeneralCapture {
         c.inputs.push_general_packet(packet, next)
     }
 
-    pub(super) fn enqueue(self, c: &mut Binding, state: Recorded, admitted: bool) -> Result<()> {
-        let tris = self.mesh.triangles();
-        let per_instance = tris / self.mesh.instances().max(1);
-        if !admitted {
-            admit(c, tris)?;
-        }
-        let active = c.frames.draw_slots() & state.program.written_colors();
+    /// The state for its primitives.
+    fn raster(
+        &self,
+        c: &mut Binding,
+        state: &Recorded,
+        active: u8,
+    ) -> Result<Arc<crate::gl::raster::Captured>> {
         let raster = c
             .raster
-            .capture_triangles(state.program.dual_source(), active);
+            .for_mesh(c.client, self.mesh.primitive(), &state.program, active);
         if raster.expands() || raster.passes() != 1 {
             return Err(INVALID_OPERATION);
         }
+        Ok(c.inputs.share_raster(raster))
+    }
+
+    pub(super) fn enqueue(self, c: &mut Binding, state: Recorded, admitted: bool) -> Result<()> {
+        let primitives = self.mesh.primitives();
+        let per_instance = primitives / self.mesh.instances().max(1);
+        if !admitted {
+            admit(c, primitives)?;
+        }
+        let active = c.frames.draw_slots() & state.program.written_colors();
         let packet = Packet {
+            raster: self.raster(c, &state, active)?,
             state,
-            raster: c.inputs.share_raster(raster),
             per_instance,
             general_mesh: Some(self),
             rare: Rare::for_query(&c.inputs),
@@ -607,17 +611,22 @@ impl GeneralCapture {
         enqueue(c, packet)
     }
 
-    fn tri_instance_and_vertices(&self, tri: usize) -> (usize, [usize; 3]) {
+    /// The instance and the vertices of a primitive. One with fewer than three
+    /// has the last one several times.
+    fn instance_and_vertices(&self, primitive: usize) -> (usize, [usize; 3]) {
         let instances = self.mesh.instances().max(1);
-        let per = self.mesh.triangles() / instances;
-        let inst = tri / per;
-        let local_tri = tri % per;
-        let verts = if self.mesh.indices_len() > 0 {
-            std::array::from_fn(|k| usize::from(self.mesh.read_index_u16(local_tri * 3 + k)))
-        } else {
-            [local_tri * 3, local_tri * 3 + 1, local_tri * 3 + 2]
-        };
-        (inst, verts)
+        let per = self.mesh.primitives() / instances;
+        let corners = self.mesh.primitive().vertices();
+        let first = primitive % per * corners;
+        let vertices = std::array::from_fn(|k| {
+            let at = first + k.min(corners - 1);
+            if self.mesh.indices_len() > 0 {
+                self.mesh.read_index_u32(at) as usize
+            } else {
+                at
+            }
+        });
+        (primitive / per, vertices)
     }
 
     fn read_vec4(&self, vertex: usize, inst: usize, slot: usize) -> [f32; 4] {
@@ -625,7 +634,7 @@ impl GeneralCapture {
     }
 
     fn points(&self, tri: usize, pos_comps: u8) -> ([[f32; 2]; 3], Option<[f32; 3]>) {
-        let (inst, verts) = self.tri_instance_and_vertices(tri);
+        let (inst, verts) = self.instance_and_vertices(tri);
         let p = verts.map(|vi| self.read_vec4(vi, inst, 0));
         let xy = p.map(|v| [v[0], v[1]]);
         let z = (pos_comps >= 3).then(|| p.map(|v| v[2]));
@@ -633,12 +642,12 @@ impl GeneralCapture {
     }
 
     fn w(&self, tri: usize) -> [f32; 3] {
-        let (inst, verts) = self.tri_instance_and_vertices(tri);
+        let (inst, verts) = self.instance_and_vertices(tri);
         verts.map(|vi| self.read_vec4(vi, inst, 0)[3])
     }
 
     fn uv(&self, tri: usize) -> [[f32; 2]; 3] {
-        let (inst, verts) = self.tri_instance_and_vertices(tri);
+        let (inst, verts) = self.instance_and_vertices(tri);
         verts.map(|vi| {
             let v = self.read_vec4(vi, inst, 1);
             [v[0], v[1]]
@@ -646,7 +655,7 @@ impl GeneralCapture {
     }
 
     fn colors(&self, tri: usize) -> [[f32; 4]; 3] {
-        let (inst, verts) = self.tri_instance_and_vertices(tri);
+        let (inst, verts) = self.instance_and_vertices(tri);
         verts.map(|vi| self.read_vec4(vi, inst, 2))
     }
 
@@ -656,11 +665,11 @@ impl GeneralCapture {
             return Ok(None);
         }
         if self.fallback.get().is_none() {
-            let tris = self.mesh.triangles();
+            let tris = self.mesh.primitives();
             let mut out = Vec::new();
             out.try_reserve_exact(tris).map_err(|_| OUT_OF_MEMORY)?;
             for t in 0..tris {
-                let (inst, verts) = self.tri_instance_and_vertices(t);
+                let (inst, verts) = self.instance_and_vertices(t);
                 let mut rows = [[[0.0f32; 4]; 3]; 3];
                 for slot in 1..attrs.min(4) {
                     for (k, &vi) in verts.iter().enumerate() {

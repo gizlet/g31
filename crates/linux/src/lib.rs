@@ -51,7 +51,8 @@ pub use gather::VertexGather;
 pub use image::VectorKernel;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
 pub use memory::{
-    Buffer, Contents, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge, UploadRing,
+    Buffer, Contents, ImageRead, ImageWrite, MemoryKind, StorageLayout, Strip, TextureCharge,
+    UploadRing,
 };
 pub use mip::MipStep;
 pub use records::robust::RobustProgram;

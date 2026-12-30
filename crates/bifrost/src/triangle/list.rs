@@ -1004,6 +1004,7 @@ pub struct DirectInputs {
 /// outputs (positions + varyings) live in the per-frame geometry BO (`outputs_gpu`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GeneralMeshLayout {
+    pub primitive: Primitive,
     pub vertices: usize,
     pub indices: usize,
     pub index_type: IndexType,
@@ -1036,6 +1037,7 @@ impl GeneralMeshLayout {
         streams: u8,
     ) -> Result<Self, Error> {
         Self::new_instanced_typed(
+            Primitive::Triangles,
             vertices,
             indices,
             if indices > 0 {
@@ -1050,8 +1052,8 @@ impl GeneralMeshLayout {
         )
     }
 
-    /// Vertices of any primitive, each of them `attrs` vectors.
-    pub fn rows(vertices: usize, attrs: u8) -> Result<Self, Error> {
+    /// Separate vertices, each of them `attrs` vectors.
+    pub fn rows(primitive: Primitive, vertices: usize, attrs: u8) -> Result<Self, Error> {
         if vertices == 0
             || vertices > 3 * super::native::MAX_TRIANGLES
             || !(1..=MAX_ATTRIBUTES).contains(&usize::from(attrs))
@@ -1059,6 +1061,7 @@ impl GeneralMeshLayout {
             return Err(Error::InvalidExtent);
         }
         Ok(Self {
+            primitive,
             vertices,
             indices: 0,
             index_type: IndexType::None,
@@ -1077,6 +1080,7 @@ impl GeneralMeshLayout {
     /// 16 bits. All of it is in one piece, as `native::Layout` has it.
     pub fn pairs(mesh: super::native::Layout) -> Self {
         Self {
+            primitive: Primitive::Triangles,
             vertices: mesh.vertices(),
             indices: mesh.indices(),
             index_type: IndexType::U16,
@@ -1091,8 +1095,10 @@ impl GeneralMeshLayout {
         }
     }
 
+    /// `indices` or else `vertices` are those of a list of `primitive`.
     #[allow(clippy::too_many_arguments)]
     pub fn new_instanced_typed(
+        primitive: Primitive,
         vertices: usize,
         indices: usize,
         index_type: IndexType,
@@ -1115,20 +1121,17 @@ impl GeneralMeshLayout {
             return Err(Error::InvalidTarget);
         }
         let max_tris = super::native::MAX_TRIANGLES;
-        if indices > 0 {
-            let max_v = match index_type {
-                IndexType::U8 => usize::from(u8::MAX) + 1,
-                IndexType::U16 => usize::from(u16::MAX) + 1,
-                IndexType::U32 => 6 * max_tris,
-                IndexType::None => return Err(Error::InvalidTarget),
-            };
-            if !(3..=max_v).contains(&vertices)
-                || !indices.is_multiple_of(3)
-                || indices / 3 > max_tris / instances
-            {
-                return Err(Error::InvalidExtent);
-            }
-        } else if vertices < 3 || !vertices.is_multiple_of(3) || vertices / 3 > max_tris / instances
+        let corners = primitive.vertices();
+        let max_v = match index_type {
+            IndexType::U8 => usize::from(u8::MAX) + 1,
+            IndexType::U16 => usize::from(u16::MAX) + 1,
+            IndexType::U32 => 6 * max_tris,
+            IndexType::None => usize::MAX,
+        };
+        let list = if indices > 0 { indices } else { vertices };
+        if !(corners..=max_v).contains(&vertices)
+            || !list.is_multiple_of(corners)
+            || list / corners > max_tris / instances
         {
             return Err(Error::InvalidExtent);
         }
@@ -1147,6 +1150,7 @@ impl GeneralMeshLayout {
             }
         }
         Ok(Self {
+            primitive,
             vertices,
             indices,
             index_type,
@@ -1296,13 +1300,13 @@ impl GeneralMeshLayout {
         }
     }
 
-    pub const fn triangles(self) -> usize {
-        let per = if self.indices > 0 {
-            self.indices / 3
+    pub const fn primitives(self) -> usize {
+        let list = if self.indices > 0 {
+            self.indices
         } else {
-            self.vertices / 3
+            self.vertices
         };
-        per * self.instances
+        list / self.primitive.vertices() * self.instances
     }
 
     pub const fn out_span(self) -> usize {
@@ -1718,6 +1722,37 @@ mod compact_tests {
     }
 
     #[test]
+    fn a_layout_has_whole_primitives_of_every_kind() {
+        let layout = |primitive, vertices, indices, instances| {
+            let kind = IndexType::from_byte_width(if indices == 0 { 0 } else { 2 }).unwrap();
+            GeneralMeshLayout::new_instanced_typed(
+                primitive, vertices, indices, kind, instances, 1, 0, 0,
+            )
+            .map(GeneralMeshLayout::primitives)
+        };
+        let most = 1 << 20;
+        for (primitive, corners) in [
+            (Primitive::Points, 1),
+            (Primitive::Lines, 2),
+            (Primitive::Triangles, 3),
+        ] {
+            let bad = Err(Error::InvalidExtent);
+            assert_eq!(layout(primitive, corners, 0, 1), Ok(1));
+            assert_eq!(layout(primitive, corners - 1, 0, 1), bad);
+            assert_eq!(layout(primitive, 5 * corners, 0, 7), Ok(35));
+            // The number of vertices does not matter where there are indices.
+            assert_eq!(layout(primitive, 7, 4 * corners, 3), Ok(12));
+            assert_eq!(layout(primitive, corners - 1, 4 * corners, 1), bad);
+            if corners > 1 {
+                assert_eq!(layout(primitive, 5 * corners + 1, 0, 1), bad);
+                assert_eq!(layout(primitive, 7, 4 * corners - 1, 1), bad);
+            }
+            assert_eq!(layout(primitive, 7, most * corners, 1), Ok(most));
+            assert_eq!(layout(primitive, 7, most * corners / 2 + corners, 2), bad);
+        }
+    }
+
+    #[test]
     fn direct_inputs_rebase_buffers_and_keep_client_indices() {
         let get = |b: &Record, at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         let get64 = |b: &Record, at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
@@ -2114,13 +2149,21 @@ mod compact_tests {
             index_bias: -3,
             absolute_va: true,
         };
-        let layout =
-            GeneralMeshLayout::new_instanced_typed(5, 6, IndexType::U32, 4, 6, 0b11_0000, 0)
-                .unwrap()
-                .with_compact(compact)
-                .unwrap()
-                .with_direct(direct)
-                .unwrap();
+        let layout = GeneralMeshLayout::new_instanced_typed(
+            Primitive::Triangles,
+            5,
+            6,
+            IndexType::U32,
+            4,
+            6,
+            0b11_0000,
+            0,
+        )
+        .unwrap()
+        .with_compact(compact)
+        .unwrap()
+        .with_direct(direct)
+        .unwrap();
         let mut rec = [0u8; GEOMETRY_BYTES];
         let (gpu, inputs, outputs) = (0x1000_0000u64, 0x2000_0000u64, 0x3000_0000u64);
         layout.bind_split_fast(&mut rec, gpu, inputs, outputs);
@@ -2156,8 +2199,17 @@ mod compact_tests {
             );
         }
         // Also check U8 index type.
-        let u8_layout =
-            GeneralMeshLayout::new_instanced_typed(3, 3, IndexType::U8, 1, 1, 0, 0).unwrap();
+        let u8_layout = GeneralMeshLayout::new_instanced_typed(
+            Primitive::Triangles,
+            3,
+            3,
+            IndexType::U8,
+            1,
+            1,
+            0,
+            0,
+        )
+        .unwrap();
         let mut rec_u8 = [0u8; GEOMETRY_BYTES];
         u8_layout.bind_split_fast(&mut rec_u8, gpu, inputs, outputs);
         assert_eq!(rec_u8[233] & 3, IndexType::U8.hw_code());

@@ -149,13 +149,15 @@ the CPU keeps it as well. The zeros with which programs with raylib fill dozens
 of buffers at the start go nowhere, since new buffers are zeros already. Slabs
 that 120 frames have not needed go back, except for one.
 
-A [mesh](../crates/core/src/gl/vertex/vao/direct.rs) can take each attribute
-from another place: a buffer, the ring, a constant, or the numbers of the
-vertices for shaders with `gl_VertexID`. Strips and fans without indices share
-one list with the indices of their triangles. Those with indices are turned
-into a list for the draw. Lines and points are read by the CPU, vertex by
-vertex, as is everything in a strip or a fan when the first vertex decides
-about flat colors.
+A [mesh](../crates/core/src/gl/vertex/vao/direct.rs) has points, lines or
+triangles. It can take each attribute from another place: a buffer, the ring, a
+constant, or the numbers of the vertices for shaders with `gl_VertexID`. Strips
+and fans without indices share a list with the indices of their
+[primitives](../crates/linux/src/memory.rs). Those with indices, and loops of
+lines, are turned into a list for the draw. The CPU reads every vertex where the
+GPU has no format for an attribute, and in strips and fans of triangles when the
+first vertex decides about flat colors. The checks `shapes-*` of `glcheck` and
+`thin-*` of `vkcheck` draw points and lines in all of these ways.
 
 The shader decides whether an attribute is an integer. It has an instruction of
 its own to load one, and the

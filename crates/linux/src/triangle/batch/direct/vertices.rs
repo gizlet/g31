@@ -16,9 +16,9 @@ impl<'a> Vertices<'a> {
     pub fn accepted(draw: &ListDraw<'_>, program: &Program, state: &RasterState) -> Option<usize> {
         match draw {
             ListDraw::GeneralMesh { mesh, .. } => (mesh.fits(program)
-                && state.primitive == Primitive::Triangles
-                && mesh.triangles() != 0)
-                .then(|| mesh.triangles()),
+                && state.primitive == mesh.primitive()
+                && mesh.primitives() != 0)
+                .then(|| mesh.primitives()),
             ListDraw::Arrays(a) => {
                 let inputs = Inputs::of(program)?;
                 let rows = 1 + if a.extra.is_some() { 3 } else { 0 };
@@ -50,9 +50,10 @@ impl<'a> Vertices<'a> {
             }
             ListDraw::Arrays(a) => {
                 let vertices = a.points.len() * state.primitive.vertices();
-                let layout = GeneralMeshLayout::rows(vertices, inputs.count() as u8)
-                    .map_err(io::Error::other)?
-                    .reading(inputs.integers());
+                let layout =
+                    GeneralMeshLayout::rows(state.primitive, vertices, inputs.count() as u8)
+                        .map_err(io::Error::other)?
+                        .reading(inputs.integers());
                 Ok((Self::Arrays(a, inputs), layout))
             }
             ListDraw::Indexed { mesh, .. } => {
@@ -71,7 +72,7 @@ impl<'a> Vertices<'a> {
 
     pub fn primitives(self) -> usize {
         match self {
-            Self::Mesh(mesh) => mesh.triangles(),
+            Self::Mesh(mesh) => mesh.primitives(),
             Self::Pairs(mesh) => mesh.triangles(),
             Self::Arrays(a, _) => a.points.len(),
         }

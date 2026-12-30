@@ -2455,6 +2455,182 @@ static void rows(int arg) {
     }
 }
 
+// Points and lines. The lines go through the whole picture, so that it does not
+// matter where they end, and what joins them in strips and loops is outside.
+// Each has the color of its last vertex, the others have a wrong one.
+enum { SH_POINTS, SH_LINES, SH_STRIP, SH_LOOP, SH_KINDS };
+static const struct { const char *name; GLenum mode; int size, rows; } shape_kinds[] = {
+    {"points", GL_POINTS, 4, 4}, {"lines", GL_LINES, 4, 2}, {"strip", GL_LINE_STRIP, 8, 4}, {"loop", GL_LINE_LOOP, 4, 2},
+};
+enum { SH_STATIC, SH_DATA, SH_RING, SH_CLIENT, SH_BYTES, SH_SHORTS, SH_WORDS, SH_CLIENTINDEX, SH_RESTART, SH_INSTANCES, SH_STEPS, SH_INDEXSTEPS, SH_NUMBER, SH_CONSTANT, SH_DEPTH, SH_WAYS };
+static const char *const shape_ways[] = {"static", "data", "ring", "client", "bytes", "shorts", "words", "clientindex", "restart",
+                                         "instances", "steps", "indexsteps", "number", "constant", "depth"};
+static void shapes(int arg) {
+    enum { ROWS = 8, MOST_VERTICES = 16, FAR = 8 };
+    int kind = arg / SH_WAYS, way = arg % SH_WAYS, size = shape_kinds[kind].size, each = shape_kinds[kind].rows, draws = ROWS / each;
+    int client = way == SH_CLIENT || way == SH_CLIENTINDEX, steps = way == SH_STEPS || way == SH_INDEXSTEPS, copies = steps || way == SH_INSTANCES ? draws : 1;
+    int indexed = (way >= SH_BYTES && way <= SH_RESTART) || way == SH_INDEXSTEPS, wide = way == SH_BYTES ? 1 : way == SH_WORDS ? 4 : 2;
+    GLenum mode = shape_kinds[kind].mode;
+    static struct target t;
+    static const color wrong = {1, 0, 1, 1};
+    struct vertex { float p[2]; unsigned char c[4]; } all[MOST_VERTICES];
+    struct step { float shift; unsigned char c[4]; } step[ROWS];
+    float table[MOST_VERTICES][4];
+    unsigned char list[3 * MOST_VERTICES * 4];
+    GLuint vao = 0, b[3];
+    char vs[600];
+    snprintf(vs, sizeof vs, "#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nlayout(location = 2) in float shift;\n"
+             "uniform vec4 table[16];\nuniform float z;\nflat out vec4 tint;\nvoid main() {\n    tint = %s;\n    gl_PointSize = 8.0;\n"
+             "    gl_Position = vec4((p + %s) / 32.0 - 1.0, z, 1.0);\n}\n",
+             way == SH_NUMBER ? "table[gl_VertexID]" : "c",
+             copies == 1 ? "0.0" : kind == SH_POINTS ? steps ? "shift" : "float(gl_InstanceID * 32)"
+             : steps ? "vec2(0.0, shift)" : each == 4 ? "vec2(0.0, gl_InstanceID * 32)" : "vec2(0.0, gl_InstanceID * 16)");
+    GLuint p = program(vs, "#version 300 es\nprecision highp float;\nflat in vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+    if (!make(&t, RGBA8, way == SH_DEPTH ? depth_buffer() : 0)) return;
+    if (!client) glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(3, b);
+    glEnableVertexAttribArray(0);
+    if (way != SH_CONSTANT) glEnableVertexAttribArray(1);
+    glUseProgram(p);
+    int n = 0, first_of[ROWS + 1];
+    for (int d = 0; d < (copies > 1 ? 1 : draws); d++) { // the indices name the vertices backwards
+        first_of[d] = n;
+        for (int k = 0; k < size + (way == SH_RESTART); k++, n++) {
+            unsigned v = k < size ? (unsigned)(MOST_VERTICES - 1 - (d * size + k)) : ~0u;
+            if (k == size && kind == SH_LINES) { // an end without another one
+                unsigned short alone = MOST_VERTICES - 1;
+                memcpy(list + n++ * wide, &alone, wide);
+            }
+            memcpy(list + n * wide, &v, wide);
+        }
+    }
+    first_of[draws] = n;
+    if (indexed && !client) {
+        glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[2]);
+        glBufferData(GL_ELEMENT_ARRAY_BUFFER, n * wide, list, GL_STATIC_DRAW);
+    }
+    if (way == SH_RESTART) glEnable(GL_PRIMITIVE_RESTART_FIXED_INDEX);
+    if (way == SH_DEPTH) glEnable(GL_DEPTH_TEST);
+    int stays = way != SH_DATA && way != SH_RING && way != SH_CLIENT, head = 0;
+    for (int round = 0; round < 3; round++) { // in the later ones the driver knows the draws
+        if (!round) clear(&t, D, way == SH_DEPTH ? 1 : -1);
+        if (way == SH_DEPTH) rect(&t, 0, 0, W / 2, H, 0, B);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glUseProgram(p);
+        glBindVertexArray(vao);
+        for (int d = 0; d < draws; d++) {
+            for (int k = 0; k < size; k++) {
+                int row = kind == SH_POINTS ? k : k / 2, right = k % 2, shown = kind == SH_POINTS || k % 2;
+                if (kind == SH_STRIP) right = (row + k) % 2;
+                if (kind == SH_LOOP) row = k == 1 || k == 2, right = k < 2, shown = !(k % 2);
+                const float *c = shown ? palette[(row + d + (stays ? 0 : round)) % 4] : wrong;
+                int at = d * size + k;
+                struct vertex *v = &all[indexed ? MOST_VERTICES - 1 - at : at];
+                row += d * each;
+                v->p[0] = kind == SH_POINTS ? row * 8 + 4 : right ? W + FAR : -FAR;
+                v->p[1] = row * 8 + (kind == SH_POINTS ? 4 : 4.5f);
+                for (int m = 0; m < 4; m++) v->c[m] = lroundf(c[m] * 255);
+                memcpy(table[at], c, sizeof(color));
+                if (!shown) continue;
+                if (steps || way == SH_CONSTANT) c = palette[(d + round) % 4];
+                else if (way == SH_INSTANCES) c = palette[row % each % 4];
+                int from = way == SH_DEPTH && d % 2 ? W / 2 : 0;
+                if (kind != SH_POINTS) put(&t, from, row * 8 + 4, W, row * 8 + 5, c);
+                else if (row * 8 >= from) put(&t, row * 8, row * 8, row * 8 + 8, row * 8 + 8, c);
+            }
+            step[d].shift = d * each * 8;
+            for (int m = 0; m < 4; m++) step[d].c[m] = lroundf(palette[(d + round) % 4][m] * 255);
+        }
+        glUniform4fv(glGetUniformLocation(p, "table"), MOST_VERTICES, table[0]);
+        if (steps) {
+            glBindBuffer(GL_ARRAY_BUFFER, b[1]);
+            glBufferData(GL_ARRAY_BUFFER, sizeof step, step, round ? GL_STREAM_DRAW : GL_STATIC_DRAW);
+            glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *step, (void *)4);
+            glVertexAttribPointer(2, 1, GL_FLOAT, 0, sizeof *step, 0);
+            glEnableVertexAttribArray(2);
+            glVertexAttribDivisor(1, 1), glVertexAttribDivisor(2, 1);
+        }
+        for (int d = 0; d < draws / copies; d++) {
+            const char *from = client ? (const char *)all : 0;
+            int first = d * size, bytes = size * sizeof *all;
+            glBindBuffer(GL_ARRAY_BUFFER, client ? 0 : b[0]);
+            if (way == SH_DATA) glBufferData(GL_ARRAY_BUFFER, bytes, all + first, GL_STREAM_DRAW), first = 0;
+            else if (way == SH_RING) {
+                if (!round && !d) glBufferData(GL_ARRAY_BUFFER, 2 * sizeof all, 0, GL_DYNAMIC_DRAW);
+                if (head + size > 2 * MOST_VERTICES) head = 0;
+                glBufferSubData(GL_ARRAY_BUFFER, head * sizeof *all, bytes, all + first);
+                first = head, head += size;
+            } else if (!client && !round && !d) glBufferData(GL_ARRAY_BUFFER, sizeof all, all, GL_STATIC_DRAW);
+            glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *all, from);
+            if (!steps) glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *all, from + 8);
+            if (way == SH_CONSTANT) glVertexAttrib4fv(1, palette[(d + round) % 4]);
+            glUniform1f(glGetUniformLocation(p, "z"), way != SH_DEPTH ? 0 : d % 2 ? .5f : -.5f);
+            GLenum type = wide == 1 ? GL_UNSIGNED_BYTE : wide == 4 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT;
+            const void *indices = (client ? (const char *)list : 0) + first_of[d] * wide;
+            int some = way == SH_RESTART ? n : size;
+            if (indexed && copies > 1) glDrawElementsInstanced(mode, some, type, indices, copies);
+            else if (indexed) glDrawElements(mode, some, type, indices);
+            else if (copies > 1) glDrawArraysInstanced(mode, first, size, copies);
+            else glDrawArrays(mode, first, size);
+            if (way == SH_RESTART) break;
+        }
+        no_error("drawing");
+        check(&t, round ? "in a later round" : "in the first round");
+    }
+}
+
+// Lines, points and triangles by turns, with one program and from one buffer.
+static void mixed_shapes(int way) {
+    enum { ROWS = 8, EACH = 2 + 1 + 6, ALL = ROWS * EACH };
+    static struct target t;
+    struct vertex { float p[2]; unsigned char c[4]; } all[ALL];
+    unsigned short list[ALL];
+    GLuint vao, b[2], p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nlayout(location = 1) in vec4 c;\nuniform float up;\nout vec4 tint;\n"
+                                  "void main() { tint = c; gl_PointSize = 6.0; gl_Position = vec4((p + vec2(0.0, up)) / 32.0 - 1.0, 0.0, 1.0); }\n",
+                                  "#version 300 es\nprecision highp float;\nin vec4 tint;\nout vec4 o;\nvoid main() { o = tint; }\n");
+    if (!make(&t, RGBA8, 0)) return;
+    for (int i = 0; i < ALL; i++) {
+        int row = i / EACH, k = i % EACH, part = k < 2 ? 0 : k == 2 ? 1 : 2;
+        int right = k == 4 || k == 6 || k == 7, high = k == 5 || k >= 7;
+        all[i].p[0] = part == 0 ? k ? W + 8 : -8 : part == 1 ? row * 4 + 4 : right ? 56 : 40;
+        all[i].p[1] = part == 0 ? 4.5f : part == 1 ? 4 : high ? 7 : 1;
+        for (int m = 0; m < 4; m++) all[i].c[m] = lroundf(palette[(row + part) % 4][m] * 255);
+        list[i] = i;
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(2, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof all, all, GL_STATIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[1]);
+    glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof list, list, GL_STATIC_DRAW);
+    glEnableVertexAttribArray(0), glEnableVertexAttribArray(1);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, sizeof *all, 0);
+    glVertexAttribPointer(1, 4, GL_UNSIGNED_BYTE, 1, sizeof *all, (void *)8);
+    clear(&t, D, -1);
+    glUseProgram(p);
+    static const struct { GLenum mode; int first, count; } parts[] = {{GL_LINES, 0, 2}, {GL_POINTS, 2, 1}, {GL_TRIANGLES, 3, 6}};
+    for (int round = 0; round < 3; round++)
+        for (int row = 0; row < ROWS; row++)
+            for (int i = 0; i < 3; i++) {
+                int at = row * EACH + parts[i].first, count = parts[i].count, y = row * 8;
+                glUniform1f(glGetUniformLocation(p, "up"), y);
+                if (way == 2) { // what is there does not change
+                    glBufferSubData(GL_ARRAY_BUFFER, at * sizeof *all, count * sizeof *all, all + at);
+                }
+                if (way) glDrawElements(parts[i].mode, count, GL_UNSIGNED_SHORT, (void *)(at * sizeof *list));
+                else glDrawArrays(parts[i].mode, at, count);
+                const float *c = palette[(row + i) % 4];
+                if (i == 0) put(&t, 0, y + 4, W, y + 5, c);
+                else if (i == 1) put(&t, row * 4 + 1, y + 1, row * 4 + 7, y + 7, c);
+                else put(&t, 40, y + 1, 56, y + 7, c);
+            }
+    no_error("drawing");
+    check(&t, "with all kinds of primitives");
+}
+
 // Two squares whose vertices are far apart in their buffer, once for each cell
 // of the picture.
 static void sparse(int how) {
@@ -4076,8 +4252,8 @@ static void together(int how) {
 
 // ----------------------------------------------- as much as ES 3.0 asks for
 
-enum { M_ATTRIBUTES, M_BUFFERS, M_ELEMENTS, M_INSTANCES, M_VARYINGS, M_SIZE, M_TEXTURES, M_LOOKUPS, MANY };
-static const char *const many_names[] = {"attributes", "buffers", "elements", "instances", "varyings", "varyings-size", "textures", "lookups"};
+enum { M_ATTRIBUTES, M_BUFFERS, M_ELEMENTS, M_INSTANCES, M_POINTS, M_LINES, M_VARYINGS, M_SIZE, M_TEXTURES, M_LOOKUPS, MANY };
+static const char *const many_names[] = {"attributes", "buffers", "elements", "instances", "points", "lines", "varyings", "varyings-size", "textures", "lookups"};
 // These many attributes, each in a buffer of its own.
 enum { FEWEST = 4, MOST = 9 };
 
@@ -4100,7 +4276,7 @@ static void many(int which) {
     static char text[2][16384];
     static const float corners[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
     static const unsigned short order[6] = {0, 1, 2, 2, 1, 3};
-    int inputs = what <= M_INSTANCES, varyings = what == M_VARYINGS || what == M_SIZE, count = few ? few : varyings ? 15 : 16;
+    int inputs = what <= M_LINES, varyings = what == M_VARYINGS || what == M_SIZE, count = few ? few : varyings ? 15 : 16;
     float colors[17][4];
     unsigned char image[8][8][4];
     if (!make(&t, RGBA8, depth_buffer())) return;
@@ -4116,7 +4292,7 @@ static void many(int which) {
     if (what == M_INSTANCES) vs = add_text(vs, "vec2 at = vec2(p.x, (p.y + float(gl_InstanceID)) * 0.5);\n");
     else vs = add_text(vs, "vec2 at = p;\n");
     vs = add_text(vs, "gl_Position = vec4(mix(rect.xy, rect.zw, at), 0.0, 1.0);\n");
-    if (what == M_SIZE) vs = add_text(vs, "gl_PointSize = 1.0;\n");
+    if (what == M_SIZE || what == M_POINTS) vs = add_text(vs, "gl_PointSize = %d.0;\n", what == M_POINTS ? 14 : 1);
     if (inputs) vs = add_text(vs, "v = vec4(0.0);\n"), fs = add_text(fs, "o = v;\n");
     for (int i = 1; inputs && i < count; i++) vs = add_text(vs, "v += a%d * float(pick == %d);\n", i, i);
     for (int i = 0; varyings && i < count; i++) {
@@ -4186,10 +4362,18 @@ static void many(int which) {
     glUseProgram(pr);
     glBindVertexArray(vao);
     for (int i = inputs ? 1 : 0; i < count; i++) {
-        int x = i % 4 * 16 + 1, y = i / 4 * 16 + 1;
-        glUniform4f(glGetUniformLocation(pr, "rect"), x * 2.f / W - 1, y * 2.f / H - 1, (x + 14) * 2.f / W - 1, (y + 14) * 2.f / H - 1);
+        int x = i % 4 * 16 + 1, y = i / 4 * 16 + 1, middle = what == M_POINTS ? 7 : 0;
+        glUniform4f(glGetUniformLocation(pr, "rect"), (x + middle) * 2.f / W - 1, (y + middle) * 2.f / H - 1, (x + 14) * 2.f / W - 1, (y + 14) * 2.f / H - 1);
         glUniform1i(glGetUniformLocation(pr, "pick"), i);
-        if (what == M_ELEMENTS) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
+        if (what == M_LINES) { // through the whole picture
+            y = i * 4 + 2;
+            glUniform4f(glGetUniformLocation(pr, "rect"), -1.25f, (y + .5f) * 2 / H - 1, 1.25f, 0);
+            glDrawArrays(GL_LINES, 0, 2);
+            put(&t, 0, y, W, y + 1, colors[i]);
+            continue;
+        }
+        if (what == M_POINTS) glDrawArrays(GL_POINTS, 0, 1);
+        else if (what == M_ELEMENTS) glDrawElements(GL_TRIANGLES, 6, GL_UNSIGNED_SHORT, 0);
         else if (what == M_INSTANCES) glDrawArraysInstanced(GL_TRIANGLE_STRIP, 0, 4, 2);
         else glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
         for (int dy = 0; dy < 14; dy++)
@@ -4806,6 +4990,8 @@ int main(int argc, char **argv) {
     for (int i = 0; i < R_FORMS * R_WAYS * R_SIZES; i++)
         add(rows, i, "row-%s-%s-%d%s%s%s", i & R_FAN ? "fan" : "strip", row_ways[i / R_FORMS % R_WAYS], row_sizes[i / R_FORMS / R_WAYS],
             i & R_FIRST ? "-first" : "", i & R_INSTANCES ? "-instances" : "", i & R_NUMBER ? "-number" : "");
+    for (int i = 0; i < SH_KINDS * SH_WAYS; i++) add(shapes, i, "shapes-%s-%s", shape_kinds[i / SH_WAYS].name, shape_ways[i % SH_WAYS]);
+    for (int i = 0; i < 3; i++) add(mixed_shapes, i, "shapes-mixed-%s", i == 2 ? "written" : i ? "elements" : "arrays");
     for (int i = 0; i < C_KINDS * C_HOWS; i++) add(few_colors, i, "colors-%s%s", color_kinds[i % C_KINDS], color_hows[i / C_KINDS]);
     static const int change_formats[] = {RGBA8, 1, 2, 4, 5, SRGB, 11};
     for (int i = 0; i < 7 * G_WAYS; i++) add(changed_texture, change_formats[i / G_WAYS] * G_WAYS + i % G_WAYS, "change-%s-%s", formats[change_formats[i / G_WAYS]].name, change_ways[i % G_WAYS]);
@@ -4849,6 +5035,8 @@ int main(int argc, char **argv) {
     for (int i = FEWEST; i <= MOST; i++) {
         add(many, i * MANY + M_BUFFERS, "attributes-%d", i);
         add(many, i * MANY + M_ELEMENTS, "attributes-%d-elements", i);
+        add(many, i * MANY + M_POINTS, "attributes-%d-points", i);
+        add(many, i * MANY + M_LINES, "attributes-%d-lines", i);
     }
     for (int i = 0; i < VERTEX_TEXTURES; i++) add(vertex_texture, i, "vertextexture-%s", vertex_textures[i]);
     for (int i = 0; i < PIXELS; i++) add(pixel_coord, i, "pixel-%s", pixels_of[i]);

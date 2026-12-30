@@ -62,6 +62,10 @@ impl Shape {
         self.class = Primitive::Triangles;
         self.use_array = false;
     }
+    fn draw(&mut self, client: Client, class: Primitive, writes_size: bool) {
+        self.class = class;
+        self.use_array = writes_size && (client == Client::Es || self.program);
+    }
     pub(super) fn restore_enable(&mut self, saved: Self) {
         self.program = saved.program;
         self.fill_offset = saved.fill_offset;
@@ -105,14 +109,29 @@ impl State {
         writes_size: bool,
     ) -> Result<Self> {
         let mut s = self.clone();
-        s.shape.class = match class {
+        let class = match class {
             0 => Primitive::Points,
             1 => Primitive::Lines,
             4 => Primitive::Triangles,
             _ => return Err(INVALID_ENUM),
         };
-        s.shape.use_array = writes_size && (client == Client::Es || s.shape.program);
+        s.shape.draw(client, class, writes_size);
         Ok(s)
+    }
+    /// The state for a mesh whose colors go to `slots`.
+    #[inline]
+    pub(in crate::gl) fn for_mesh(
+        &self,
+        client: Client,
+        primitive: Primitive,
+        program: &g31_compiler::graphics::Program,
+        slots: u8,
+    ) -> Self {
+        let mut s = self.capture_triangles(program.dual_source(), slots);
+        if primitive != Primitive::Triangles {
+            s.shape.draw(client, primitive, program.writes_point_size());
+        }
+        s
     }
     pub(in crate::gl) fn polygon_mode(&self) -> bool {
         self.shape.modes != [FILL; 2]

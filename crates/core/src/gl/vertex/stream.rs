@@ -210,7 +210,7 @@ pub(super) fn pass_tile_bounds(
                     && packet.generated.is_none()
                     && if let Some(gm) = &packet.general_mesh {
                         (prog.direct_clip_xy() && gm.mesh.xyuv_bounds().is_some())
-                            || (gm.mesh.triangles() <= 128
+                            || (gm.mesh.primitives() <= 128
                                 && (prog.affine_pos2d().is_some()
                                     || prog.linear_pos3d().is_some()
                                     || prog.tile_position().is_some()))

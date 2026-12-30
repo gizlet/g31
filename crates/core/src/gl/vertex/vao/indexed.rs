@@ -2,7 +2,7 @@
 //! Index assembly and primitive restart validation precede this step.
 use super::direct::{Direct, Found, Span};
 use super::*;
-use g31_linux::IndexedMesh;
+use g31_linux::{IndexedMesh, Primitive, Strip};
 use std::sync::Weak;
 #[cfg(test)]
 mod xyuv;
@@ -573,8 +573,8 @@ impl Arrays {
                     {
                         return Ok(None);
                     }
-                    // The CPU has to look at some meshes.
-                    let quad = count == 6 || count == 4 && matches!(mode, 5 | 6);
+                    // The CPU has to look at some triangles.
+                    let quad = mode > 3 && (count == 6 || count == 4 && mode != 4);
                     let looks = quad && !allow_direct_quad && entry.xy_pair0.is_none();
                     if (looks || uploads.is_none()) && entry.mesh.is_direct() {
                         return Ok(None);
@@ -763,10 +763,15 @@ impl Arrays {
         let uploads = uploads.filter(|_| {
             !cfg!(any(test, debug_assertions)) && !super::super::indexed::strict_audit()
         });
+        let primitive = match mode {
+            0 => Primitive::Points,
+            1..=3 => Primitive::Lines,
+            _ => Primitive::Triangles,
+        };
         // SAFETY: the caller has made the same promise.
         let mut direct = uploads.map(|u| unsafe {
             let loc = &loc[..usize::from(attr_count)];
-            Direct::new(u, self, array, loc, !allow_direct_quad)
+            Direct::new(u, self, array, loc, primitive, !allow_direct_quad)
         });
         let hit = |found: Found| {
             if found.lasting {
@@ -791,6 +796,26 @@ impl Arrays {
             count,
             instances,
         };
+        if primitive != Primitive::Triangles {
+            // The other ways are for triangles only.
+            let Some(direct) = &mut direct else {
+                return Ok(None);
+            };
+            let found = match (mode, index) {
+                (0 | 1, _) if !direct.whole(count, instances) => None,
+                (0 | 1, None) => direct.arrays(span)?,
+                (0 | 1, Some(at)) => {
+                    direct.elements(at, count, instances, base_vertex, range_hint, restart)?
+                }
+                (2, None) => direct.closed(span)?,
+                (_, None) => direct.row(span, Strip::Lines, false)?,
+                (_, Some(at)) => {
+                    direct.indexed_row(at, count, instances, base_vertex, mode, restart)?
+                }
+            };
+            let found = found.map_or(Ok(None), hit)?;
+            return Ok(found.map(|(mesh, known, corners)| (mesh, known, corners, None)));
+        }
         let whole = count >= 3
             && count.is_multiple_of(3)
             && (count / 3).saturating_mul(instances) <= g31_linux::MAX_MESH_PASS_TRIANGLES;
@@ -805,11 +830,15 @@ impl Arrays {
             const LARGE: usize = 3 * 8192;
             let row = matches!(mode, 5 | 6) && !first_provoking;
             if row && let Some(direct) = &mut direct {
-                let fan = mode == 6;
+                let kind = if mode == 6 {
+                    Strip::Fan
+                } else {
+                    Strip::Triangles
+                };
                 let found = match index {
-                    None => direct.row(span, fan, !allow_direct_quad)?,
+                    None => direct.row(span, kind, !allow_direct_quad)?,
                     Some(at) if numbered || count > LARGE || !direct.settled() => {
-                        direct.indexed_row(at, count, instances, base_vertex, fan, restart)?
+                        direct.indexed_row(at, count, instances, base_vertex, mode, restart)?
                     }
                     Some(_) => None,
                 };
@@ -1809,7 +1838,7 @@ impl Arrays {
     }
 
     /// Universal unindexed `GeneralMesh` fallback built via `gather_with` /
-    /// `gather_integer` so `5..=8`-attribute triangle draws with client-side
+    /// `gather_integer` so draws of more than four attributes with client-side
     /// pointers, mapped VBOs, or non-standard divisors never fall through to
     /// the 4-attribute unpacked inline path.
     ///
@@ -1839,10 +1868,16 @@ impl Arrays {
     ) -> Result<Option<Arc<g31_linux::GeneralMesh>>> {
         let n_attrs = usize::from(attr_count);
         let n_verts = order.indices.len();
+        let primitive = match order.width {
+            1 => Primitive::Points,
+            2 => Primitive::Lines,
+            3 => Primitive::Triangles,
+            _ => return Ok(None),
+        };
+        let corners = order.width;
         if !(1..=MAX_INPUTS).contains(&n_attrs)
-            || order.width != 3
             || n_verts == 0
-            || (n_verts / 3)
+            || (n_verts / corners)
                 .checked_mul(instances)
                 .is_none_or(|n| n > g31_linux::MAX_MESH_PASS_TRIANGLES)
         {
@@ -1860,7 +1895,7 @@ impl Arrays {
         }
         let Ok((v_stride, i_stride, i_off, _, input_bytes)) =
             g31_linux::GeneralMesh::staged_layout_instanced(
-                n_verts, 0, instances, attr_count, inst_mask,
+                primitive, n_verts, 0, instances, attr_count, inst_mask,
             )
         else {
             return Ok(None);
@@ -1885,9 +1920,9 @@ impl Arrays {
             slots[usize::from(instanced)] += 1;
             let rows = if instanced { &per_instance } else { order };
             let mut put = |row: usize, corner: usize, words: [u32; 4]| {
-                let at = if !instanced {
-                    (row * 3 + corner) * v_stride
-                } else if corner == 0 {
+                let at = if !instanced && corner < corners {
+                    (row * corners + corner) * v_stride
+                } else if instanced && corner == 0 {
                     i_off + row * i_stride
                 } else {
                     return;
@@ -1929,7 +1964,7 @@ impl Arrays {
             }
         }
         match g31_linux::GeneralMesh::new_instanced(
-            n_verts, instances, attr_count, inst_mask, 0, staged, first_tri, true,
+            primitive, n_verts, instances, attr_count, inst_mask, 0, staged, first_tri, true,
         ) {
             Ok(mesh) => Ok(Some(Arc::new(mesh))),
             Err(_) => Ok(None),
@@ -2029,6 +2064,7 @@ impl Arrays {
 
         let Ok((stride, inst_stride, instance_offset, index_offset, input_bytes)) =
             g31_linux::GeneralMesh::staged_layout_instanced(
+                Primitive::Triangles,
                 n_verts,
                 indices_len,
                 instances,
@@ -2560,6 +2596,7 @@ impl Arrays {
 
         let inline_staged = !all_static;
         match g31_linux::GeneralMesh::new_instanced(
+            Primitive::Triangles,
             n_verts,
             instances,
             attr_count,
@@ -4478,7 +4515,7 @@ pub(in crate::gl::vertex) type CachedGeneralHit = (
 );
 
 fn compute_xy_pair0(mesh: &g31_linux::GeneralMesh) -> Option<Arc<[[[f32; 2]; 3]; 2]>> {
-    if mesh.triangles() != 2 || mesh.instances() > 1 || mesh.attrs() == 0 {
+    if mesh.primitives() != 2 || mesh.instances() > 1 || mesh.attrs() == 0 {
         return None;
     }
     let staged = mesh.staged();

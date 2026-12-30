@@ -2,7 +2,7 @@ use super::*;
 mod outputs;
 mod xyuv;
 use crate::{
-    BlendMode, SampledImage,
+    BlendMode, Primitive, SampledImage,
     submit::faults,
     triangle::{INPUT, ptr},
 };
@@ -642,13 +642,13 @@ fn non_general_fast_clone_preserves_compact_and_non_compact_attr_tables() {
             start: end,
             source: 0,
             inputs,
-            vertices: m.triangles() * 3,
+            vertices: m.primitives() * 3,
             verts_per_prim: 3,
             native: None,
             general_mesh: Some(gm_layout),
             general_inline: true,
         };
-        assert_eq!(block.primitive_count().unwrap(), m.triangles());
+        assert_eq!(block.primitive_count().unwrap(), m.primitives());
         for width in [1, 2] {
             let malformed = Block {
                 verts_per_prim: width,
@@ -1033,7 +1033,7 @@ fn direct_client_meshes_keep_buffer_tables_in_cloned_records() {
             start: end,
             source: 0,
             inputs,
-            vertices: m.triangles() * 3,
+            vertices: m.primitives() * 3,
             verts_per_prim: 3,
             native: None,
             general_mesh: Some(m.draw_layout(inputs).unwrap()),
@@ -1377,10 +1377,18 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
     let box_tris_per_inst = 12usize;
     let box_verts = box_tris_per_inst * 3;
     let box_instances = 24usize;
-    let (_, _, _, _, b_bytes) =
-        GeneralMesh::staged_layout_instanced(box_verts, 0, box_instances, 1, 0).unwrap();
+    let (_, _, _, _, b_bytes) = GeneralMesh::staged_layout_instanced(
+        Primitive::Triangles,
+        box_verts,
+        0,
+        box_instances,
+        1,
+        0,
+    )
+    .unwrap();
     let box_mesh = Arc::new(
         GeneralMesh::new_instanced(
+            Primitive::Triangles,
             box_verts,
             box_instances,
             1,
@@ -1465,8 +1473,8 @@ fn gl_instance_id_r62_and_mixed_terrain_pack_in_one_pass() {
     plan.encode_packed_into_slice(&mut geom, &mut frame, VA, 0x809, &[], &lists, end, aux > 0)
         .expect("terrain + gl_InstanceID instanced draw must encode in 1 single packed pass");
     assert_eq!(lists.blocks.len(), 2);
-    assert_eq!(lists.blocks[0].general_mesh.unwrap().triangles(), 20_000);
-    assert_eq!(lists.blocks[1].general_mesh.unwrap().triangles(), 24 * 12);
+    assert_eq!(lists.blocks[0].general_mesh.unwrap().primitives(), 20_000);
+    assert_eq!(lists.blocks[1].general_mesh.unwrap().primitives(), 24 * 12);
     assert_eq!(lists.blocks[1].general_mesh.unwrap().instances, 24);
     // Verify box draw encodes instanced invocation (35 | (23 << 6)) in the same pass.
     let inv = u32::from_le_bytes(
@@ -1619,6 +1627,7 @@ fn u32_index_4vbo_soa_instanced_and_vulkan_direct_mesh() {
     ];
     let mesh = GeneralMesh::new_direct_dedup_ext(
         &device,
+        Primitive::Triangles,
         bos,
         5,
         Some((0, 0, 6, IndexType::U32)),
@@ -1634,7 +1643,7 @@ fn u32_index_4vbo_soa_instanced_and_vulkan_direct_mesh() {
     assert!(mesh.is_direct());
     assert_eq!(mesh.index_type(), IndexType::U32);
     assert_eq!(mesh.instances(), 4);
-    assert_eq!(mesh.triangles(), 2 * 4);
+    assert_eq!(mesh.primitives(), 2 * 4);
     assert_eq!(
         mesh.extra_gpu_bos().iter().filter(|b| b.is_some()).count(),
         4
@@ -1708,6 +1717,7 @@ fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
         }
         GeneralMesh::new_direct_dedup_ext(
             &device,
+            Primitive::Triangles,
             bos,
             3,
             (indices > 0).then_some((0, at, indices, IndexType::U16)),
@@ -1737,7 +1747,7 @@ fn a_part_of_a_mesh_reads_what_a_mesh_of_its_own_would() {
             assert_eq!(part.layout(streams).unwrap(), own.layout(streams).unwrap());
         }
         assert!(part.is_direct() && !part.is_inline());
-        let numbers = |m: &GeneralMesh| (m.vertices(), m.indices_len(), m.triangles(), m.attrs());
+        let numbers = |m: &GeneralMesh| (m.vertices(), m.indices_len(), m.primitives(), m.attrs());
         assert_eq!(numbers(&part), numbers(&own));
         assert_eq!(part.index_type(), own.index_type());
         let handles = |m: &GeneralMesh| -> Vec<u32> {

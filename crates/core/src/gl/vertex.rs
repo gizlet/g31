@@ -40,6 +40,7 @@ use super::{
 };
 use crate::preload::two_tris_cover_unit_square;
 use g31_abi::Handle;
+use g31_linux::Primitive;
 use std::{
     collections::{HashMap, VecDeque},
     ffi::c_void,
@@ -655,7 +656,7 @@ impl Packet {
     }
     fn primitives(&self) -> usize {
         if let Some(gm) = &self.general_mesh {
-            return gm.mesh.triangles();
+            return gm.mesh.primitives();
         }
         if let Some(indexed) = &self.indexed {
             return indexed.mesh.triangles();
@@ -1952,17 +1953,20 @@ impl Draw {
         let restart =
             index.is_some_and(|(_, width)| c.inputs.feedback.restart(c.client, width).is_some());
         let (class, width, primitives) = match mode {
-            0 => (0, 1, count),
-            1 => (1, 2, count / 2),
-            2 => (1, 2, if count >= 2 { count } else { 0 }),
-            3 => (1, 2, count.saturating_sub(1)),
-            TRIANGLES => (TRIANGLES, 3, count / 3),
             PATCHES if c.client == Client::Es => (
                 PATCHES,
                 c.patch_vertices as usize,
                 count / c.patch_vertices as usize,
             ),
-            5 | 6 => (TRIANGLES, 3, count.saturating_sub(2)),
+            0..=6 => {
+                let (primitive, primitives) = assembled(mode, count);
+                let class = match primitive {
+                    Primitive::Points => 0,
+                    Primitive::Lines => 1,
+                    Primitive::Triangles => TRIANGLES,
+                };
+                (class, primitive.vertices(), primitives)
+            }
             7 if c.compatibility => (TRIANGLES, 3, count / 4 * 2),
             8 if c.compatibility => (TRIANGLES, 3, (count / 2).saturating_sub(1) * 2),
             9 if c.compatibility => (TRIANGLES, 3, count.saturating_sub(2)),
@@ -2050,9 +2054,8 @@ impl Draw {
             return Err(INVALID_OPERATION);
         }
         if general
-            && (class != TRIANGLES && state.program.general_attributes().len() > 4
-                || geometry.is_some()
-                || c.raster.polygon_mode()
+            && (geometry.is_some()
+                || class == TRIANGLES && c.raster.polygon_mode()
                 || c.inputs.feedback_running())
         {
             return Err(INVALID_OPERATION);
@@ -2083,7 +2086,7 @@ impl Draw {
                 0
             };
         if let Some(attr_count) = mesh_attrs
-            && matches!(mode, TRIANGLES | 5 | 6)
+            && mode <= 6
             && !discard
             && geometry.is_none()
             && !c.inputs.feedback_running()
@@ -2106,17 +2109,17 @@ impl Draw {
                 )?
             }
         {
-            let actual_tris = capture.mesh.triangles();
+            let actual = capture.mesh.primitives();
             let pending_before = c.inputs.pending.len();
             if !cfg!(any(test, debug_assertions))
                 && pending_before > 0
                 && c.client == Client::Es
                 && !restart
             {
-                split_mesh_prefix(c, actual_tris, &state.program)?;
+                split_mesh_prefix(c, actual, &state.program)?;
             }
             if restart {
-                c.inputs.check_draw(&state, actual_tris, scratch)?;
+                c.inputs.check_draw(&state, actual, scratch)?;
                 capture.enqueue(c, state, false)?;
             } else if c.inputs.pending.len() != pending_before {
                 capture.enqueue(c, state, true)?;
@@ -2125,9 +2128,11 @@ impl Draw {
             }
             if (general || attr_count == 3)
                 && let Some(p) = c.inputs.pending.last()
+                && let Some(gm) = &p.general_mesh
             {
                 let (source, raster) = (p.state.source.clone(), p.raster.clone());
-                c.remember(&source, &raster, attr_count);
+                let primitive = gm.mesh.primitive();
+                c.remember(&source, (primitive, &raster), attr_count);
             }
             return Ok(());
         }
@@ -2261,7 +2266,7 @@ impl Draw {
                 n,
             )?
         {
-            let per_instance = capture.mesh.triangles() / order.instances;
+            let per_instance = capture.mesh.primitives() / order.instances;
             let old = c.inputs.budget;
             capture.enqueue(c, state, !restart)?;
             return Self::complete(c, old, plan, &order, per_instance);
@@ -2272,7 +2277,6 @@ impl Draw {
                 || (!cfg!(any(test, debug_assertions))
                     && !indexed::strict_audit()
                     && indexed::eligible_general(c, &state, n)))
-            && width == 3
             && c.mesh_lists
             // SAFETY: caller pins all client vertex streams through Draw::record.
             && let Some(mesh) = unsafe {
@@ -2282,10 +2286,14 @@ impl Draw {
             }
             && let Some((capture, _next)) = indexed::GeneralCapture::checked(c, &state, mesh)
         {
-            let per_instance = capture.mesh.triangles() / order.instances;
+            let per_instance = capture.mesh.primitives() / order.instances;
             let old = c.inputs.budget;
             capture.enqueue(c, state, !restart)?;
             return Self::complete(c, old, plan, &order, per_instance);
+        }
+        if general && state.program.general_attributes().len() > 4 {
+            // Only a mesh can have so many.
+            return Err(INVALID_OPERATION);
         }
         if dense
             && index.is_some()
@@ -2439,10 +2447,6 @@ impl Draw {
     /// # Safety
     /// The same as for `record`.
     unsafe fn record_again(&self, c: &mut Binding, mode: u32) -> Result<bool> {
-        if !matches!(mode, TRIANGLES | 5 | 6) {
-            // Lines and points between the meshes change nothing for these.
-            return Ok(false);
-        }
         let Some(mut last) = c.repeat.take() else {
             return Ok(false);
         };
@@ -2464,8 +2468,9 @@ impl Draw {
     ) -> Result<bool> {
         let [first, count, instances] = [self.first, self.count, self.instances];
         if first < 0
-            || count < 3
+            || count < 1
             || instances < 1
+            || mode > 6
             || lost(c)
             || c.inputs.copy_target.is_some()
             || c.inputs.feedback.restarts() && self.index.is_some()
@@ -2473,13 +2478,17 @@ impl Draw {
             return Ok(false);
         }
         let [count, instances] = [count as usize, instances as usize];
-        let (count, primitives) = match mode {
-            TRIANGLES => (count / 3 * 3, count / 3),
-            5 | 6 => (count, count - 2),
-            _ => return Ok(false),
+        let (primitive, primitives) = assembled(mode, count);
+        let width = primitive.vertices();
+        let count = if matches!(mode, 1 | TRIANGLES) {
+            primitives * width
+        } else {
+            count
         };
-        let triangles = primitives.saturating_mul(instances);
-        if count.max(triangles.saturating_mul(3)) > g31_linux::MAX_FEEDBACK_VERTICES {
+        let primitives = primitives.saturating_mul(instances);
+        if primitives == 0
+            || count.max(primitives.saturating_mul(width)) > g31_linux::MAX_FEEDBACK_VERTICES
+        {
             return Ok(false);
         }
         vao::require(c)?;
@@ -2499,7 +2508,7 @@ impl Draw {
                 mode,
                 None,
                 self.base,
-                triangles,
+                primitives,
                 self.range_hint,
             )?
         };
@@ -2509,12 +2518,13 @@ impl Draw {
         c.inputs.discard_zs = false;
         let before = c.inputs.pending.len();
         if before > 0 && c.client == Client::Es {
-            split_mesh_prefix(c, capture.mesh.triangles(), &state.program)?;
+            split_mesh_prefix(c, capture.mesh.primitives(), &state.program)?;
         }
         if c.inputs.pending.len() != before {
             capture.enqueue(c, state, true)?;
         } else {
-            capture.enqueue_captured(c, state, last.raster.clone(), next)?;
+            let raster = c.raster_like(last, primitive);
+            capture.enqueue_captured(c, state, raster, next)?;
         }
         Ok(true)
     }
@@ -2569,6 +2579,19 @@ impl Draw {
             order.prepare_raster(packet)
         }
         outcome
+    }
+}
+
+/// What `count` vertices become with a mode that every profile has, and how
+/// many of them.
+fn assembled(mode: u32, count: usize) -> (Primitive, usize) {
+    match mode {
+        0 => (Primitive::Points, count),
+        1 => (Primitive::Lines, count / 2),
+        2 => (Primitive::Lines, if count >= 2 { count } else { 0 }),
+        3 => (Primitive::Lines, count.saturating_sub(1)),
+        TRIANGLES => (Primitive::Triangles, count / 3),
+        _ => (Primitive::Triangles, count.saturating_sub(2)),
     }
 }
 
