@@ -3396,9 +3396,9 @@ fn try_build_raw_mesh(
         } else {
             usize::from(unique[local_vi])
         };
-        for s in 0..n_attrs {
+        for (s, corners) in first_tri.iter_mut().enumerate().take(n_attrs) {
             let spec = attrs[s];
-            first_tri[s][v] = match spec.fmt {
+            corners[v] = match spec.fmt {
                 RawAttrFmt::Const(c) => c.map(|b| f32::from_bits(u32::from_le(b))),
                 fmt => {
                     let buf = &bufs[usize::from(spec.buf_idx)];

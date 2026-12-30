@@ -7,6 +7,7 @@ use std::collections::HashMap;
 mod forms;
 pub(in crate::glsl::graphics) mod interp;
 mod machine;
+mod pairs;
 mod programs;
 
 const HEAD: &str = "#version 300 es
@@ -603,7 +604,7 @@ fn stages_can_have_as_many_inputs_and_samplers_as_the_limits_say() {
     assert_eq!(program.sampler_count(), MAX_SAMPLERS);
 
     let versions = emit::VERSIONS.take();
-    let push = machine::constants(&versions[0].slots);
+    let push = machine::constants(&versions[0].slots, &[]);
     let vector = |i: usize| [i as f32, 3.0, 0.5, 1.0];
     let start = machine::Start {
         attributes: (0..MAX_ATTRIBUTES).map(vector).collect(),
@@ -739,7 +740,7 @@ fn check_program(program: &programs::Program, pixels: &[[i32; 2]]) -> Result<()>
     let mut versions: Vec<_> = versions
         .iter()
         .filter(|v| v.stage == program.stage)
-        .map(|v| (&v.ops, machine::constants(&v.slots)))
+        .map(|v| (&v.ops, machine::constants(&v.slots, &[])))
         .collect();
     // The other versions of a vertex shader share the constants of the first.
     for i in 1..versions.len() {

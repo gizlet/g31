@@ -5066,7 +5066,8 @@ impl<'a> GenEmitter<'a> {
                 }
             }
         }
-        self.vacate_mask(need_vacate, 0, line)?;
+        // What moves away must not go where an output comes to.
+        self.vacate_mask(need_vacate, out_mask, line)?;
         let dst_regs = [0u8, 1, 2, 3];
         self.move_nodes_to_regs_opts(values, &dst_regs[..values.len()], reuse_r03_lits, line)?;
         for &n in values {
@@ -5351,6 +5352,8 @@ pub(in crate::glsl::graphics) struct Version {
     pub stage: Stage,
     pub ops: Vec<Op>,
     pub slots: Vec<Push>,
+    /// What the hardware loads into r4 and those behind it before the start.
+    pub message: u16,
 }
 #[cfg(test)]
 thread_local! {
@@ -5359,11 +5362,12 @@ thread_local! {
 }
 #[cfg(test)]
 impl GenEmitter<'_> {
-    fn keep_version(&self) {
+    fn keep_version(&self, message: u16) {
         let version = Version {
             stage: self.shader.stage,
             ops: self.ops.clone(),
             slots: self.slots.clone(),
+            message,
         };
         VERSIONS.with_borrow_mut(|versions| versions.push(version));
     }
@@ -6470,7 +6474,7 @@ fn build_general_stage(
         };
 
         #[cfg(test)]
-        emitter.keep_version();
+        emitter.keep_version(message_preload_2);
         let built = StageBuilt {
             push: emitter.slots,
             push_map: emitter.push_map,
@@ -6655,7 +6659,7 @@ fn build_general_idvs(
         let pos_entry = code.len();
         if let Some(enc) = sched::encode(&pos_em.ops, false, code).ok().flatten() {
             #[cfg(test)]
-            pos_em.keep_version();
+            pos_em.keep_version(0);
             pos_result = Some((pos_entry, enc.wide_regs));
             break;
         }
@@ -6730,7 +6734,7 @@ fn build_general_idvs(
         let var_entry = code.len();
         if let Some(enc) = sched::encode(&var_em.ops, false, code).ok().flatten() {
             #[cfg(test)]
-            var_em.keep_version();
+            var_em.keep_version(0);
             var_result = Some((var_entry, enc.wide_regs));
             break;
         }

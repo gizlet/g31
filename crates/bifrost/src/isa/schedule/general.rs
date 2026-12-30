@@ -4718,7 +4718,11 @@ pub fn encode(
     if let Some(var_base) = entry_var_base {
         let mut used = 0u8;
         let mut written = 0u8;
+        // A register that one path writes can hold the varying in another one,
+        // so that only writes in front of all branches count.
+        let mut straight = true;
         'scan: for b in &blocks[1..] {
+            straight &= b.labels.is_empty();
             for inst in &b.alu {
                 for &s in inst.srcs() {
                     if let Src::Reg(r) = s
@@ -4731,7 +4735,7 @@ pub fn encode(
                         }
                     }
                 }
-                if inst.dst >= var_base && inst.dst < var_base + 4 {
+                if straight && inst.dst >= var_base && inst.dst < var_base + 4 {
                     written |= 1u8 << (inst.dst - var_base);
                 }
             }
@@ -4745,13 +4749,14 @@ pub fn encode(
                 }
                 let wmask = tail.async_write_mask() | tail.reg_write().map_or(0, |r| 1u64 << r);
                 for k in 0..4u8 {
-                    if (wmask & (1u64 << (var_base + k))) != 0 {
+                    if straight && (wmask & (1u64 << (var_base + k))) != 0 {
                         written |= 1u8 << k;
                     }
                 }
-                if matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
+                if straight && matches!(tail, MsgKind::Blend(_) | MsgKind::BlendF16(_)) {
                     break 'scan;
                 }
+                straight &= !matches!(tail, MsgKind::BranchZ { .. } | MsgKind::Jump { .. });
             }
         }
         let comps = if used != 0 {
@@ -5395,6 +5400,51 @@ mod tests {
             clauses[0].msg,
             Some(MsgKind::ThreadLocal { store: true, .. })
         ));
+    }
+
+    #[test]
+    fn components_that_any_path_reads_are_loaded_early() {
+        use GraphicsOp::*;
+        let load = InterpolateInto {
+            slot: 0,
+            dst_base: 0,
+            flat: false,
+        };
+        let sample = |uv: [u8; 2]| Sample2DInto {
+            unit: 0,
+            dst_base: 0,
+            uv,
+            skip: false,
+        };
+        let color = |ops: &mut Vec<GraphicsOp>| {
+            ops.extend((0..4).map(|dst| Literal { dst, bits: 0 }));
+        };
+        let end = [AlphaTest, BlendTarget(0)];
+        let components = |ops: &[GraphicsOp]| {
+            let code = encode(ops, true, &mut Vec::new());
+            code.unwrap().unwrap().ld_var_preload
+        };
+        // One path fills the registers, and the other one reads them.
+        let mut ops = vec![
+            load,
+            Arithmetic {
+                dst: 58,
+                op: Alu::FAdd(0, 1),
+            },
+            BranchIfZero {
+                cond: 58,
+                invert: false,
+                target: 1,
+            },
+        ];
+        color(&mut ops);
+        ops.extend([Jump { target: 0 }, Label(1), sample([2, 3]), Label(0)]);
+        ops.extend(end);
+        assert_eq!(components(&ops), Some(4));
+        // Without a branch the values are gone.
+        let mut ops = vec![load, sample([0, 1]), sample([2, 3])];
+        ops.extend(end);
+        assert_eq!(components(&ops), Some(2));
     }
 
     #[test]

@@ -129,7 +129,11 @@ impl Machine<'_, '_> {
         let lookup = self.shader.lookups[k];
         let [u, v] = lookup.uv.map(|n| self.node(n));
         let at = match lookup.kind {
-            lookups::LookupKind::Sample2D | lookups::LookupKind::Lod { .. } => {
+            // There is only one level.
+            lookups::LookupKind::Sample2D
+            | lookups::LookupKind::Bias { .. }
+            | lookups::LookupKind::Grad { .. }
+            | lookups::LookupKind::Lod { .. } => {
                 [u, v].map(|w| (f(w) * TEXELS as f32).floor() as i32)
             }
             lookups::LookupKind::Fetch { layer: None, .. } => [u as i32, v as i32],
@@ -278,6 +282,9 @@ impl Machine<'_, '_> {
                 }
             }
             .to_bits(),
+            // All pixels of a quad are the same here.
+            Expr::LaneId => 0,
+            Expr::ClperOld(a, _) => self.node(a),
             node => panic!("{node:?} is not modelled"),
         };
         self.known[id] = Some(word);
@@ -285,13 +292,13 @@ impl Machine<'_, '_> {
     }
 }
 
-fn split(number: f32) -> (f32, i32) {
+pub(super) fn split(number: f32) -> (f32, i32) {
     let e = (number / 0.75).log2().floor() as i32;
     (number / (e as f32).exp2(), e)
 }
 
 /// The table holds a full turn in 64 steps.
-fn table(index: u32) -> f32 {
+pub(super) fn table(index: u32) -> f32 {
     (index & 63) as f32 * std::f32::consts::PI / 32.0
 }
 

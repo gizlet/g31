@@ -1,13 +1,15 @@
 //! Runs the instructions of a linked shader for one vertex or pixel. This
 //! covers register allocation, branches and loops. Scheduling and encoding
 //! come after it.
-use super::interp::{TEXELS, texel};
+use super::interp::{TEXELS, split, table, texel};
 use crate::glsl::graphics::emit::Push;
 use g31_bifrost::isa::{Alu, Bitwise, DiscardComparison, FloatCmp, GraphicsOp as Op};
 use std::collections::HashMap;
 
 const DESCRIPTOR: u32 = !0xff;
 const FETCH: u32 = 0xf418_6800;
+/// Where the uniforms are, as far as a shader knows.
+const BUFFER: [u32; 2] = [0x7654_3210, 0x1234_5678];
 /// Position stores need their address, which the hardware puts there.
 const ADDRESS: [(usize, u32); 2] = [(58, 0xadd4_e550), (59, 0xadd4_e551)];
 
@@ -16,6 +18,14 @@ const ADDRESS: [(usize, u32); 2] = [(58, 0xadd4_e550), (59, 0xadd4_e551)];
 pub(super) struct Start {
     pub pixel: [u32; 2],
     pub attributes: Vec<[f32; 4]>,
+    /// What a vertex shader stores behind the position.
+    pub varyings: Vec<[f32; 4]>,
+    pub uniforms: Vec<u32>,
+    /// Whether the pixel belongs to the back of a triangle, for shaders that
+    /// want to know.
+    pub back: Option<bool>,
+    /// The varying, or the texel at a varying, that is in r4 to r7 already.
+    pub message: u16,
     /// Fills registers that the shader has to set before it reads them.
     pub noise: u32,
 }
@@ -40,14 +50,18 @@ fn f(word: u32) -> f32 {
     f32::from_bits(word)
 }
 
-/// Push constants for a target that is not flipped, without uniforms.
-pub(super) fn constants(slots: &[Push]) -> Vec<u32> {
+/// Push constants for a target that is not flipped.
+pub(super) fn constants(slots: &[Push], uniforms: &[u32]) -> Vec<u32> {
     let word = |(i, slot): (usize, &Push)| match slot {
         Push::Literal(bits) => *bits,
         Push::FragCoordYScale => 1f32.to_bits(),
         Push::FragCoordYBias => 0.5f32.to_bits(),
         // Pairs of a scale and an offset.
         Push::Viewport(_) | Push::Depth => [1f32, 0.0][i % 2].to_bits(),
+        Push::Uniform(word) => uniforms[usize::from(*word)],
+        Push::UniformBufferLo => BUFFER[0],
+        Push::UniformBufferHi => BUFFER[1],
+        Push::InstanceId => 0,
         slot => panic!("{slot:?} is not modelled"),
     };
     slots.iter().enumerate().map(word).collect()
@@ -109,6 +123,26 @@ impl Machine<'_> {
             Alu::FMul(a, b) => (v(a) * v(b)).to_bits(),
             Alu::Fma(a, b, c) => v(a).mul_add(v(b), v(c)).to_bits(),
             Alu::Reciprocal(a) => v(a).recip().to_bits(),
+            Alu::ReciprocalSqrt(a) => v(a).sqrt().recip().to_bits(),
+            Alu::SinTable(a) => table(i(a)).sin().to_bits(),
+            Alu::CosTable(a) => table(i(a)).cos().to_bits(),
+            Alu::FExp { fixed, .. } => {
+                let fixed = i(fixed) as i32;
+                ((f64::from(fixed) / f64::from(1 << 24)).exp2() as f32).to_bits()
+            }
+            Alu::FrexpeLog(a) => split(v(a)).1 as u32,
+            Alu::FAddLScale(a, x) => (v(a) + split(v(x)).0).to_bits(),
+            Alu::FLogD(a) => {
+                let m = split(v(a)).0;
+                if m == 1.0 {
+                    std::f32::consts::LOG2_E.to_bits()
+                } else {
+                    (m.log2() / (m - 1.0)).to_bits()
+                }
+            }
+            // All pixels of a quad are the same here.
+            Alu::LaneId => 0,
+            Alu::ClperOld { data, .. } => i(data),
             Alu::Floor(a) => v(a).floor().to_bits(),
             Alu::RoundEven(a) => v(a).round_ties_even().to_bits(),
             Alu::FMin(a, b) => v(a).min(v(b)).to_bits(),
@@ -142,7 +176,21 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
             m.regs[r] = word;
         }
     } else {
+        if let Some(back) = start.back {
+            m.regs[58] = u32::from(back) << 9;
+        }
         m.regs[59] = start.pixel[0] | start.pixel[1] << 16;
+        if start.message != 0 {
+            let vector = start.varyings[usize::from(start.message >> 4 & 7)];
+            if start.message & 15 == 1 {
+                for (reg, value) in (4..).zip(vector) {
+                    m.set(reg, value.to_bits());
+                }
+            } else {
+                let texel = |v: f32| (v * TEXELS as f32).floor() as i32;
+                m.sample(4, [texel(vector[0]), texel(vector[1])]);
+            }
+        }
     }
     let labels: HashMap<u16, usize> = ops
         .iter()
@@ -188,9 +236,32 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 let [a, b, c] = inputs.map(|r| f(m.get(r)));
                 m.set(dst, (-a).mul_add(b, c).to_bits());
             }
-            Op::AttributeInto { index, dst_base } => {
+            Op::AttributeInto { index, dst_base }
+            | Op::AttributeIntoTyped {
+                index, dst_base, ..
+            } => {
                 for (lane, value) in (0..).zip(start.attributes[usize::from(index)]) {
                     m.set(dst_base + lane, value.to_bits());
+                }
+            }
+            Op::InterpolateInto { slot, dst_base, .. } => {
+                for (lane, value) in (0..).zip(start.varyings[usize::from(slot)]) {
+                    m.set(dst_base + lane, value.to_bits());
+                }
+            }
+            Op::LoadUniform {
+                quad,
+                dst_base,
+                addr_lo,
+                hi_word,
+            } => {
+                assert_eq!(push[usize::from(hi_word)], BUFFER[1], "address of uniforms");
+                let bytes = m.get(addr_lo).wrapping_sub(BUFFER[0]) as usize;
+                let lanes = if quad { 4 } else { 1 };
+                assert!(bytes.is_multiple_of(4 * lanes), "address of uniforms");
+                let words = &start.uniforms[bytes / 4..][..lanes];
+                for (lane, &word) in (0..).zip(words) {
+                    m.set(dst_base + lane, word);
                 }
             }
             Op::Viewport(axis) => {
@@ -226,9 +297,14 @@ pub(super) fn run(ops: &[Op], push: &[u32], start: &Start) -> Outcome {
                 sr_count,
                 ..
             } => {
-                assert_eq!(m.get(desc_reg) & DESCRIPTOR, FETCH);
-                assert_eq!((sr_count, m.get(dst_base)), (1, 0), "level");
-                m.sample(dst_base, uv.map(|r| m.get(r) as i32));
+                let texel = if m.get(desc_reg) & DESCRIPTOR == FETCH {
+                    assert_eq!((sr_count, m.get(dst_base)), (1, 0), "level");
+                    uv.map(|r| m.get(r) as i32)
+                } else {
+                    assert_eq!(m.get(desc_reg) >> 18 & 3, 2, "a flat texture");
+                    uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32)
+                };
+                m.sample(dst_base, texel);
             }
             Op::Sample2DInto { dst_base, uv, .. } => {
                 let texel = uv.map(|r| (f(m.get(r)) * TEXELS as f32).floor() as i32);

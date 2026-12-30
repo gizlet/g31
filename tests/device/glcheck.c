@@ -2440,6 +2440,8 @@ static void visible(int how) { // 1: asks for the results all the time, 2: more 
 
 enum { M_ATTRIBUTES, M_BUFFERS, M_ELEMENTS, M_INSTANCES, M_VARYINGS, M_SIZE, M_TEXTURES, M_LOOKUPS, MANY };
 static const char *const many_names[] = {"attributes", "buffers", "elements", "instances", "varyings", "varyings-size", "textures", "lookups"};
+// These many attributes, each in a buffer of its own.
+enum { FEWEST = 4, MOST = 9 };
 
 // A color for each number.
 static void color_of(int n, float *c) {
@@ -2454,12 +2456,13 @@ static char *add_text(char *at, const char *format, ...) {
     return at;
 }
 
-static void many(int what) {
+static void many(int which) {
+    int what = which % MANY, few = which / MANY;
     static struct target t;
     static char text[2][16384];
     static const float corners[4][2] = {{0, 0}, {1, 0}, {0, 1}, {1, 1}};
     static const unsigned short order[6] = {0, 1, 2, 2, 1, 3};
-    int inputs = what <= M_INSTANCES, varyings = what == M_VARYINGS || what == M_SIZE, count = inputs ? 16 : varyings ? 15 : 16;
+    int inputs = what <= M_INSTANCES, varyings = what == M_VARYINGS || what == M_SIZE, count = few ? few : varyings ? 15 : 16;
     float colors[17][4];
     unsigned char image[8][8][4];
     if (!make(&t, RGBA8, depth_buffer())) return;
@@ -2501,8 +2504,8 @@ static void many(int what) {
         memcpy(row[v], corners[v], sizeof corners[v]);
         for (int i = 1; i < 16; i++) memcpy(&row[v][4 * i - 2], colors[i], sizeof colors[i]);
     }
-    for (int i = 0; i < (inputs ? 16 : 1); i++) {
-        int own = what == M_BUFFERS || what == M_INSTANCES;
+    for (int i = 0; i < (inputs ? count : 1); i++) {
+        int own = few || what == M_BUFFERS || what == M_INSTANCES;
         glBindBuffer(GL_ARRAY_BUFFER, b[own ? i : 0]);
         if (own) {
             for (int v = 0; v < 4; v++) memcpy(single[v], i ? colors[what == M_INSTANCES && i >= 8 ? (i + v) % 17 : i] : corners[v], i ? 16 : 8);
@@ -2943,6 +2946,10 @@ int main(int argc, char **argv) {
     for (int i = 0; i < 8; i++)
         add(visible, i, "samples-%s%s%s", i & 4 ? "window" : "fbo", i & 1 ? "-polled" : "", i & 2 ? "-large" : "");
     for (int i = 0; i < MANY; i++) add(many, i, "many-%s", many_names[i]);
+    for (int i = FEWEST; i <= MOST; i++) {
+        add(many, i * MANY + M_BUFFERS, "attributes-%d", i);
+        add(many, i * MANY + M_ELEMENTS, "attributes-%d-elements", i);
+    }
     for (int i = 0; i < VERTEX_TEXTURES; i++) add(vertex_texture, i, "vertextexture-%s", vertex_textures[i]);
     for (int i = 0; i < 4 * CHANGES; i++)
         if (i % 4 > 1 || i / 4 < X_BLOCK || i / 4 > X_BLOCKDATA)
