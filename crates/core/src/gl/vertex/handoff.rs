@@ -4003,6 +4003,14 @@ pub(in crate::gl) fn can_publish_compute(c: &Binding, device: &Device, plane: &P
 /// Whether a draw that is recorded, but not submitted, samples `res`. Most
 /// often the last one does, if any.
 pub(in crate::gl) fn is_recorded(c: &Binding, res: u64) -> bool {
+    any_recorded(c, |s| s.gpu_reservation() == Some(res))
+}
+
+/// Whether this is true of a texture of a draw that waits to be submitted.
+pub(in crate::gl) fn any_recorded(
+    c: &Binding,
+    uses: impl Fn(&super::super::texture::Sample) -> bool,
+) -> bool {
     let aside = c.inputs.aside.iter().flat_map(|r| &r.pending);
     c.inputs.pending.iter().rev().chain(aside).any(|p| {
         p.state
@@ -4010,7 +4018,7 @@ pub(in crate::gl) fn is_recorded(c: &Binding, res: u64) -> bool {
             .iter()
             .chain(p.state.second_texture.as_deref())
             .chain(p.state.extra_textures.iter())
-            .any(|s| s.gpu_reservation() == Some(res))
+            .any(&uses)
     })
 }
 

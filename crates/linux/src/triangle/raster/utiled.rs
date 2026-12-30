@@ -2,7 +2,7 @@
 //! same descriptor prefix as linear uploads. A rebound view retains this BO.
 use super::*;
 use crate::TextureCharge;
-use std::sync::Arc;
+use std::{ops::Range, sync::Arc};
 
 /// How a tiled texture stores its colors.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,15 +29,34 @@ impl Packing {
         Self { format, swizzle }
     }
 
+    /// From the smallest to the largest.
+    const SMALL: [Self; 9] = [
+        Self::WHITE,
+        Self::GRAY,
+        Self::BLACK,
+        Self::RED,
+        Self::GRAY_ALPHA,
+        Self::RGBA4,
+        Self::RGB565,
+        Self::RGB5A1,
+        Self::RED_GREEN,
+    ];
+
     /// The smallest one that has room for all colors of these RGBA8 texels.
     /// The GPU then reads half as much or less for the same picture. Many
     /// textures have such colors: those of older games, fonts, and shapes in
     /// white with an alpha value.
     pub fn smallest(levels: &[&[u8]]) -> Self {
+        let fits = |packing: &Self| packing.holds(levels.iter().copied());
+        Self::SMALL.into_iter().find(fits).unwrap_or(Self::RGBA8)
+    }
+
+    /// Whether it has room for all colors of these RGBA8 texels.
+    fn holds<'a>(self, texels: impl Iterator<Item = &'a [u8]>) -> bool {
         // Whether all texels are the same afterwards. `lost` returns the
         // bits of a texel that are not.
-        fn keeps(levels: &[&[u8]], lost: impl Fn(u32) -> u32) -> bool {
-            let mut parts = levels.iter().flat_map(|level| level.chunks(1024));
+        fn keeps<'a>(texels: impl Iterator<Item = &'a [u8]>, lost: impl Fn(u32) -> u32) -> bool {
+            let mut parts = texels.flat_map(|part| part.chunks(1024));
             parts.all(|part| {
                 let texels = part.as_chunks::<4>().0.iter();
                 texels.fold(0, |sum, v| sum | lost(u32::from_le_bytes(*v))) == 0
@@ -50,30 +69,21 @@ impl Packing {
         // A color with fewer bits is repeated in the lower ones, so they have
         // to be the same as the upper ones.
         let five = |v: u32| v ^ v >> 5;
-        if keeps(levels, |v| !v & COLOR) {
-            Self::WHITE
-        } else if keeps(levels, |v| gray(v) | !v & ALPHA) {
-            Self::GRAY
-        } else if keeps(levels, |v| v & COLOR) {
-            Self::BLACK
-        } else if keeps(levels, |v| v & 0x00ff_ff00 | !v & ALPHA) {
-            Self::RED
-        } else if keeps(levels, gray) {
-            Self::GRAY_ALPHA
-        } else if keeps(levels, |v| (v ^ v >> 4) & 0x0f0f_0f0f) {
-            Self::RGBA4
-        } else if keeps(levels, |v| {
-            five(v) & 0x0007_0007 | (v ^ v >> 6) & 0x0300 | !v & ALPHA
-        }) {
-            Self::RGB565
-        } else if keeps(levels, |v| {
-            five(v) & 0x0007_0707 | (v ^ v >> 1) & 0x7f00_0000
-        }) {
-            Self::RGB5A1
-        } else if keeps(levels, |v| v & 0x00ff_0000 | !v & ALPHA) {
-            Self::RED_GREEN
-        } else {
-            Self::RGBA8
+        match self {
+            Self::WHITE => keeps(texels, |v| !v & COLOR),
+            Self::GRAY => keeps(texels, |v| gray(v) | !v & ALPHA),
+            Self::BLACK => keeps(texels, |v| v & COLOR),
+            Self::RED => keeps(texels, |v| v & 0x00ff_ff00 | !v & ALPHA),
+            Self::GRAY_ALPHA => keeps(texels, gray),
+            Self::RGBA4 => keeps(texels, |v| (v ^ v >> 4) & 0x0f0f_0f0f),
+            Self::RGB565 => keeps(texels, |v| {
+                five(v) & 0x0007_0007 | (v ^ v >> 6) & 0x0300 | !v & ALPHA
+            }),
+            Self::RGB5A1 => keeps(texels, |v| {
+                five(v) & 0x0007_0707 | (v ^ v >> 1) & 0x7f00_0000
+            }),
+            Self::RED_GREEN => keeps(texels, |v| v & 0x00ff_0000 | !v & ALPHA),
+            _ => self == Self::RGBA8,
         }
     }
 
@@ -160,33 +170,52 @@ fn pack(
         }
         let (pixels, next) = tail.split_at_mut(l.bytes as usize);
         tail = next;
-        let word = |v: u32| (v as u16).to_le_bytes();
-        match packing {
-            Packing::RGBA8 => pack_level(&l, src, width, pixels, u32::to_le_bytes)?,
-            Packing::RED | Packing::GRAY => pack_level(&l, src, width, pixels, |v| [v as u8])?,
-            Packing::BLACK | Packing::WHITE => {
-                pack_level(&l, src, width, pixels, |v| [(v >> 24) as u8])?;
-            }
-            Packing::RED_GREEN => pack_level(&l, src, width, pixels, word)?,
-            Packing::GRAY_ALPHA => pack_level(&l, src, width, pixels, |v| {
-                word(v & 0x00ff | v >> 16 & 0xff00)
-            })?,
-            Packing::RGB565 => pack_level(&l, src, width, pixels, |v| {
-                word(v << 8 & 0xf800 | v >> 5 & 0x07e0 | v >> 19 & 0x001f)
-            })?,
-            Packing::RGBA4 => pack_level(&l, src, width, pixels, |v| {
-                word(v << 8 & 0xf000 | v >> 4 & 0x0f00 | v >> 16 & 0x00f0 | v >> 28)
-            })?,
-            Packing::RGB5A1 => pack_level(&l, src, width, pixels, |v| {
-                word(v >> 3 & 0x001f | v >> 6 & 0x03e0 | v >> 9 & 0x7c00 | v >> 16 & 0x8000)
-            })?,
-            _ => return Err(invalid("no conversion to these texels")),
-        }
+        pack_tiles(&l, src, width, all_tiles(&l, packing), pixels, packing)?;
     }
     Ok(())
 }
 
-/// One level with `N` bytes for each texel, from RGBA8 texels as numbers.
+/// The columns and rows of tiles that a level has memory for.
+fn all_tiles(l: &upload::Level, packing: Packing) -> [Range<usize>; 2] {
+    let columns = l.pitch / (16 * packing.format.block_bytes());
+    [columns, l.rows.div_ceil(16)].map(|n| 0..n as usize)
+}
+
+/// Some columns and rows of the tiles of one level, whose texels are all in
+/// `src`. `pixels` is where the level is stored.
+fn pack_tiles(
+    l: &upload::Level,
+    src: &[u8],
+    width: usize,
+    tiles: [Range<usize>; 2],
+    pixels: &mut [u8],
+    packing: Packing,
+) -> io::Result<()> {
+    let word = |v: u32| (v as u16).to_le_bytes();
+    match packing {
+        Packing::RGBA8 => pack_level(l, src, width, tiles, pixels, u32::to_le_bytes),
+        Packing::RED | Packing::GRAY => pack_level(l, src, width, tiles, pixels, |v| [v as u8]),
+        Packing::BLACK | Packing::WHITE => {
+            pack_level(l, src, width, tiles, pixels, |v| [(v >> 24) as u8])
+        }
+        Packing::RED_GREEN => pack_level(l, src, width, tiles, pixels, word),
+        Packing::GRAY_ALPHA => pack_level(l, src, width, tiles, pixels, |v| {
+            word(v & 0x00ff | v >> 16 & 0xff00)
+        }),
+        Packing::RGB565 => pack_level(l, src, width, tiles, pixels, |v| {
+            word(v << 8 & 0xf800 | v >> 5 & 0x07e0 | v >> 19 & 0x001f)
+        }),
+        Packing::RGBA4 => pack_level(l, src, width, tiles, pixels, |v| {
+            word(v << 8 & 0xf000 | v >> 4 & 0x0f00 | v >> 16 & 0x00f0 | v >> 28)
+        }),
+        Packing::RGB5A1 => pack_level(l, src, width, tiles, pixels, |v| {
+            word(v >> 3 & 0x001f | v >> 6 & 0x03e0 | v >> 9 & 0x7c00 | v >> 16 & 0x8000)
+        }),
+        _ => Err(invalid("no conversion to these texels")),
+    }
+}
+
+/// `N` bytes for each texel, from RGBA8 texels as numbers.
 ///
 /// It takes the source row by row and writes sixteen of them at once, both in
 /// the order of the addresses. A tile at a time would look for each row of it
@@ -195,10 +224,10 @@ fn pack_level<const N: usize>(
     l: &upload::Level,
     src: &[u8],
     width: usize,
+    [cols, rows]: [Range<usize>; 2],
     pixels: &mut [u8],
     texel: impl Fn(u32) -> [u8; N],
 ) -> io::Result<()> {
-    let cols = l.pitch as usize / (16 * N);
     // Four texels that follow each other in memory are a square: top left, top
     // right, bottom right, bottom left. This is where the squares of each two
     // rows of a tile go.
@@ -210,19 +239,22 @@ fn pack_level<const N: usize>(
             *place = at.map_err(io::Error::other)? as usize / 16;
         }
     }
+    let part = 64 * cols.start..(64 * cols.end).min(4 * width);
+    let tile = 256 * N;
     // What lies behind the edges of the level is zero.
-    let mut rows = vec![[0; N]; 2 * 16 * cols];
-    let (above, below) = rows.split_at_mut(16 * cols);
-    let mut tiles = vec![[[[0; N]; 4]; 64]; cols];
-    let mut lines = src.chunks_exact(4 * width);
-    for out in pixels.chunks_exact_mut(256 * N * cols) {
+    let mut line = vec![[0; N]; 2 * 16 * cols.len()];
+    let (above, below) = line.split_at_mut(16 * cols.len());
+    let mut tiles = vec![[[[0; N]; 4]; 64]; cols.len()];
+    let mut lines = src.chunks_exact(4 * width).skip(16 * rows.start);
+    let stored = pixels.chunks_exact_mut(16 * l.pitch as usize);
+    for out in stored.skip(rows.start).take(rows.len()) {
         for places in &places {
             for row in [&mut *above, &mut *below] {
                 let Some(line) = lines.next() else {
                     row.fill([0; N]);
                     continue;
                 };
-                for (to, v) in row.iter_mut().zip(line.as_chunks::<4>().0) {
+                for (to, v) in row.iter_mut().zip(line[part.clone()].as_chunks::<4>().0) {
                     *to = texel(u32::from_le_bytes(*v));
                 }
             }
@@ -236,9 +268,70 @@ fn pack_level<const N: usize>(
                 }
             }
         }
+        let out = &mut out[tile * cols.start..tile * cols.end];
         out.copy_from_slice(tiles.as_flattened().as_flattened().as_flattened());
     }
     Ok(())
+}
+
+impl SampledImage {
+    /// Whether nobody but `views`, which look at the same memory, can still
+    /// read it. That includes the GPU.
+    pub fn is_free(views: &[&Self]) -> bool {
+        let texels = views.first().map(|view| view.texels());
+        texels.is_some_and(|texels| texels.is_free(views.len()))
+    }
+
+    fn texels(&self) -> &Buffer {
+        self.source.as_ref().unwrap_or(&self.buffer)
+    }
+
+    /// Write a part of the only level of a texture again, which has the RGBA8
+    /// texels `level` by now. `views` are all that look at its memory. False if
+    /// that is not possible: somebody else can still read it, or it is stored
+    /// in a form that has no room for the new colors.
+    pub fn change_utiled(
+        views: &[&Self],
+        level: &[u8],
+        at: [u32; 2],
+        size: [u32; 2],
+    ) -> io::Result<bool> {
+        let Some(&first) = views.first() else {
+            return Ok(false);
+        };
+        let texels = first.texels();
+        let full = first.info.size;
+        let width = full[0] as usize;
+        let inside = |i: usize| at[i].checked_add(size[i]).is_some_and(|end| end <= full[i]);
+        if !inside(0) || !inside(1) || level.len() != 4 * width * full[1] as usize {
+            return Err(invalid("not a part of the texture"));
+        }
+        let TextureSource::UTiled(_, packing) = first.info.source else {
+            return Ok(false);
+        };
+        let same = |view: &&Self| {
+            view.second.is_none() && view.texels().generation() == texels.generation()
+        };
+        if first.info.levels != 1 || !views.iter().all(same) || !texels.is_free(views.len()) {
+            return Ok(false);
+        }
+        let rows = level.chunks_exact(4 * width).skip(at[1] as usize);
+        let part = 4 * at[0] as usize..4 * (at[0] + size[0]) as usize;
+        let changed = rows.take(size[1] as usize).map(|row| &row[part.clone()]);
+        if !packing.holds(changed) {
+            return Ok(false);
+        }
+        let stored = self::level(full, 0, packing)?;
+        let tiles = [0, 1].map(|i| {
+            let [from, to] = [at[i], at[i] + size[i]].map(|n| n as usize);
+            from / 16..to.div_ceil(16)
+        });
+        let mut written = Ok(());
+        texels.change(sampled::UTILED_PIXELS as u64, stored.bytes, |pixels| {
+            written = pack_tiles(&stored, level, width, tiles, pixels, packing);
+        })?;
+        written.map(|()| true)
+    }
 }
 
 impl Device {

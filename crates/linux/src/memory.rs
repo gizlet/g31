@@ -1108,6 +1108,41 @@ impl Buffer {
         })
     }
 
+    /// Whether there are no more than `handles` of it, and no job uses it.
+    pub(super) fn is_free(&self, handles: usize) -> bool {
+        if Arc::strong_count(&self.0) > handles || self.is_imported() {
+            return false;
+        }
+        if self.0.submitted.load(Ordering::Acquire) {
+            let mut wait = drm::WaitBo {
+                handle: self.handle(),
+                ..Default::default()
+            };
+            if drm::WAIT_BO.call(&self.0.device.fd, &mut wait).is_err() {
+                return false;
+            }
+            self.0.submitted.store(false, Ordering::Release);
+        }
+        true
+    }
+
+    /// Change private data. The caller knows from `is_free` that nobody reads
+    /// them, and nobody else can by now.
+    pub(super) fn change(
+        &self,
+        offset: u64,
+        len: u32,
+        change: impl FnOnce(&mut [u8]),
+    ) -> io::Result<()> {
+        if !self.transfer_data() || self.is_imported() {
+            return Err(invalid("expected private data"));
+        }
+        self.access(offset, len as usize, true, None, |ptr| {
+            // SAFETY: a checked range of the mapping, which is locked.
+            change(unsafe { std::slice::from_raw_parts_mut(ptr, len as usize) })
+        })
+    }
+
     pub fn read(&self, offset: u64, dst: &mut [u8]) -> io::Result<()> {
         self.read_with(offset, dst, None)
     }

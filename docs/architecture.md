@@ -1328,8 +1328,8 @@ For unsigned byte uploads, GLES accepts matching `GL_ALPHA`,
 [unpacker](../crates/core/src/gl/texture/upload.rs) respects the source
 row width and alignment. The sample channels are (0,0,0,A), (L,L,L,1)
 and (L,L,L,A), respectively. This includes transparency in grayscale
-font atlases. These formats cannot serve as render targets or receive
-framebuffer subimage copies in the current implementation.
+font atlases. These formats cannot serve as render targets. A copy from a
+framebuffer takes L from red and A from alpha.
 
 The [texture implementation](../crates/core/src/gl/texture.rs) keeps
 object names in a share group. Each context selects its own active unit,
@@ -1456,13 +1456,24 @@ framebuffers and reject unsupported default framebuffer queries.
 ### Changing a part of a texture
 
 A draw keeps the texels that it was recorded with. A texture whose texels lie
-in host memory is therefore copied as a whole when it changes after a draw, and
-uploaded again. This is slow for a large texture that changes all the time,
-such as a cache of glyphs. The second change after a draw makes the
-[upload path](../crates/core/src/gl/texture/upload.rs) move a texture of at
-least 64 KiB without mipmaps into memory of the GPU. From then on only the
-texels that change are written. A texture that is filled piece by piece before
-its first draw stays in host memory and gets the tiled layout.
+in host memory is therefore copied as a whole when it changes while a draw still
+needs them, and uploaded again. For a cache of glyphs with 1024 × 1024 texels
+that would take longer than a frame, so the
+[upload path](../crates/core/src/gl/texture/upload.rs) does it in other ways if
+the texture has at least 64 KiB there:
+
+* If all draws are done, only the tiles with new texels are written, in host
+  memory and in that of the GPU. Before that, the context forgets the samples
+  that it keeps for the next draws. If the GPU is still at work on a texture of
+  1 MiB or more, the context waits for it once in a while.
+* If draws that are recorded need the old texels, or if the context had to wait
+  a moment ago, a draw moves the texture to memory that later changes can be
+  drawn into. This is for a texture without mipmaps, in a format of 8 bits per
+  channel or RGB565.
+
+A smaller texture moves there with its second change after a draw. A texture
+that is filled piece by piece before its first draw stays in host memory and
+gets the tiled layout.
 
 While draws or passes in flight still read the texture, the new texels are
 drawn into it, in a pass of their own. The recorded pass of the framebuffer

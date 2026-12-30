@@ -656,6 +656,115 @@ fn depth_sub(
 /// of the GPU, and small changes are written there.
 const LARGE: usize = 64 << 10;
 
+/// Formats that draws can write as they are stored.
+fn patchable(internal: u32) -> bool {
+    legacy_color(internal) || matches!(internal, R8 | RG8 | RGB565 | RGB | RGB8 | RGBA | RGBA8)
+}
+
+/// Get hold of a level that is about to change in part, so that the rest of it
+/// can stay as it is. Draws that are done leave it in the caches of this
+/// context. Returns whether others need it as it is and will do so again: draws
+/// that wait to be submitted, or the GPU time after time.
+fn let_go(c: &mut Binding, slot: &Slot, level: i32) -> Result<bool> {
+    /// Making all of such a texture again takes longer than most passes.
+    const HUGE: usize = 1 << 20;
+    /// A program can wait that often without losing time for its frames.
+    const OFTEN: std::time::Duration = std::time::Duration::from_millis(250);
+    let free = |level: &Arc<Level>| {
+        let gpu = lock(&level.gpu);
+        let images = gpu.images();
+        Arc::strong_count(level) == 1 && (images.is_empty() || SampledImage::is_free(&images))
+    };
+    let mut tex = lock(slot);
+    let bytes = match tex.at(level as usize).map(|l| &l.source) {
+        Some(Source::Owned(pixels)) => pixels.bytes.len(),
+        _ => return Ok(false),
+    };
+    if bytes < LARGE || tex.at(level as usize).is_none_or(free) {
+        return Ok(false);
+    }
+    tex.cached_sample = None;
+    tex.chain = None;
+    c.textures.forget_samples(slot);
+    let Some(shared) = tex.at(level as usize).filter(|l| !free(l)).cloned() else {
+        return Ok(false);
+    };
+    drop(tex);
+    if vertex::handoff::any_recorded(c, |sample| sample.uses(&shared)) {
+        return Ok(true);
+    }
+    drop(shared);
+    if bytes < HUGE || !vertex::handoff::pending(c) {
+        return Ok(false);
+    }
+    vertex::handoff::ready(c, false)?;
+    let mut tex = lock(slot);
+    if tex.at(level as usize).is_none_or(free) {
+        return Ok(false);
+    }
+    let now = std::time::Instant::now();
+    let last = tex.waited.replace(now);
+    drop(tex);
+    if last.is_some_and(|last| now.duration_since(last) < OFTEN) {
+        return Ok(true);
+    }
+    vertex::handoff::join(c).map(|()| false)
+}
+
+/// Move the only level of a texture to memory that later changes can be drawn
+/// into, see `patch_by_draw`. A draw copies it, while others keep what they had.
+fn move_by_draw(c: &mut Binding, slot: &Slot, level: i32) -> Result<bool> {
+    if cfg!(any(test, debug_assertions)) || level != 0 {
+        return Ok(false);
+    }
+    let Some(sample) = blit_sample(slot, level, false, c.textures.utiled) else {
+        return Ok(false);
+    };
+    let Some(device) = c.frames.device.clone() else {
+        return Ok(false);
+    };
+    let (old, plane) = {
+        let tex = lock(slot);
+        let Some(old) = tex.at(0).cloned() else {
+            return Ok(false);
+        };
+        let Source::Owned(pixels) = &old.source else {
+            return Ok(false);
+        };
+        if tex.higher[0].is_some() || !patchable(old.internal) {
+            return Ok(false);
+        }
+        match Plane::texture_to_fill(&device, old.size, old.internal, &pixels.budget) {
+            Ok(plane) => (old.clone(), plane),
+            Err(_) => return Ok(false),
+        }
+    };
+    let Source::Owned(pixels) = &old.source else {
+        return Ok(false);
+    };
+    let id = plane.buffer.mapping().reservation;
+    if !framebuffer::prepare_patch(c, slot, level, id)? {
+        return Ok(false);
+    }
+    let replace = |new: Arc<Level>| {
+        let mut tex = lock(slot);
+        tex.plane_budget = Some(pixels.budget.clone());
+        tex.level = Some(new);
+        tex.cached_sample = None;
+        tex.chain = None;
+        drop(tex);
+        bump_slot_mutation(Arc::as_ptr(slot) as usize);
+        framebuffer::invalidate_completeness();
+    };
+    let source = Source::Rendered(plane);
+    replace(Arc::new(Level::new(old.size, old.internal, source)));
+    let copied = framebuffer::record_patch(c, slot, level, sample, [0; 2], old.size);
+    if copied.is_err() {
+        replace(old.clone());
+    }
+    copied.map(|()| true)
+}
+
 /// Write a part of a texture that the GPU still reads. Instead of waiting for
 /// that, record a draw into the texture, behind the passes that read it.
 /// Returns false if the caller has to write the texels.
@@ -671,8 +780,7 @@ fn patch_by_draw(
     let plain = matches!(input, Input::Saved(_, false) | Input::Client(_, false))
         && !rows.half_float
         && rows.integer.is_none()
-        && rows.raw.is_none()
-        && !legacy_color(rows.format);
+        && rows.raw.is_none();
     if cfg!(any(test, debug_assertions)) || !plain || size.contains(&0) {
         return Ok(false);
     }
@@ -689,7 +797,9 @@ fn patch_by_draw(
                 .checked_add(size[i])
                 .is_some_and(|end| end <= old.size[i])
         };
-        if !matches!(old.internal, R8 | RG8 | RGB565 | RGB | RGB8 | RGBA | RGBA8)
+        let legacy = legacy_color(old.internal) || legacy_color(rows.format);
+        if !patchable(old.internal)
+            || legacy && old.internal != rows.format
             || plane.samples != 0
             || plane.format == framebuffer::RGBA4_FOURCC
             || size == old.size
@@ -771,8 +881,16 @@ fn patch_level(
     }
     framebuffer::before_update(c, &slot, level)?;
     let budget = lock(&c.objects).textures.budget.clone();
+    let drawn = lock(&slot).has_been_drawn(level as usize);
+    let whole = info(&slot, level).is_none_or(|(full, _)| full == size);
+    if !whole
+        && let_go(c, &slot, level)?
+        && move_by_draw(c, &slot, level)?
+        && patch_by_draw(c, &slot, level, at, size, rows, input)?
+    {
+        return Ok(());
+    }
     let mut tex = lock(&slot);
-    let drawn = tex.has_been_drawn(level as usize);
     let old = tex
         .at_mut_for_slot(level, Arc::as_ptr(&slot) as usize)?
         .as_mut()
@@ -1050,6 +1168,7 @@ fn patch_level(
         framebuffer::invalidate_completeness();
         return Ok(());
     }
+    let mut in_place = false;
     input.access(c, rows.span, |source| {
         let Source::Owned(store) = &old.source else {
             return Err(INVALID_OPERATION);
@@ -1066,7 +1185,6 @@ fn patch_level(
             *old = Arc::new(Level::new(full, old.internal, Source::Owned(replacement)));
         }
         let unique = Arc::get_mut(old).ok_or(INVALID_OPERATION)?;
-        *lock(&unique.gpu) = Cache::default();
         let Source::Owned(store) = &mut unique.source else {
             return Err(INVALID_OPERATION);
         };
@@ -1075,11 +1193,16 @@ fn patch_level(
         unsafe {
             rows.copy(source, size, &mut store.bytes, at, full[0], channels);
         }
+        let mut gpu = lock(&unique.gpu);
+        in_place = !whole && gpu.change(&store.bytes, at, size);
+        if !in_place {
+            *gpu = Cache::default();
+        }
         Ok(())
     })?;
     // Only a change after a draw tells that the texture keeps changing. Many
     // are filled piece by piece before the first draw.
-    if drawn {
+    if drawn && !in_place {
         tex.sub_updates = tex.sub_updates.saturating_add(1);
     }
     let promote_dynamic = tex.sub_updates >= 2
@@ -1089,7 +1212,7 @@ fn patch_level(
             let large = matches!(&l.source, Source::Owned(p) if p.bytes.len() >= LARGE);
             match l.internal {
                 R8 | RG8 | RGB565 | RGBA4 | RGBA | RGBA8 => size == full || large,
-                RGB | RGB8 => large,
+                RGB | RGB8 | ALPHA | LUMINANCE | LUMINANCE_ALPHA => large,
                 _ => false,
             }
         })

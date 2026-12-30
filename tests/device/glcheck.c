@@ -2585,6 +2585,90 @@ static void changed_texture(int arg) {
     }
 }
 
+// A large texture that gets new parts between the draws, such as one with letters.
+static const struct { const char *name; GLenum internal, format; int bytes; } atlas_formats[] = {
+    {"rgba", GL_RGBA, GL_RGBA, 4}, {"rgb", GL_RGB, GL_RGB, 3}, {"r8", GL_R8, GL_RED, 1}, {"rg8", GL_RG8, GL_RG, 2},
+    {"alpha", GL_ALPHA, GL_ALPHA, 1}, {"luminance", GL_LUMINANCE, GL_LUMINANCE, 1}, {"luminancealpha", GL_LUMINANCE_ALPHA, GL_LUMINANCE_ALPHA, 2},
+};
+enum { T_PARTS, T_WHOLE, T_COPY, T_MIPMAP, T_NEW, T_WAYS, T_FORMATS = sizeof atlas_formats / sizeof *atlas_formats };
+static const char *const atlas_ways[] = {"parts", "whole", "copy", "mipmap", "new"};
+static void atlas_color(GLenum format, const float *c, int copied, float *to) { // what a shader reads
+    float l = c[0], a = copied ? c[3] : c[1];
+    if (format == GL_RGBA) memcpy(to, c, sizeof(color));
+    else if (format == GL_RGB) memcpy(to, (color){c[0], c[1], c[2], 1}, sizeof(color));
+    else if (format == GL_RED) memcpy(to, (color){c[0], 0, 0, 1}, sizeof(color));
+    else if (format == GL_RG) memcpy(to, (color){c[0], c[1], 0, 1}, sizeof(color));
+    else if (format == GL_ALPHA) memcpy(to, (color){0, 0, 0, copied ? c[3] : c[0]}, sizeof(color));
+    else memcpy(to, (color){l, l, l, format == GL_LUMINANCE ? 1 : a}, sizeof(color));
+}
+static void atlas_changed(int arg) {
+    enum { CELLS = 8, CELL = 64, SIDE = W / 8, STEPS = 400 };
+    int way = arg % T_WAYS, bytes = atlas_formats[arg / T_WAYS].bytes, level = way == T_MIPMAP ? 2 : 0;
+    GLenum internal = atlas_formats[arg / T_WAYS].internal, format = atlas_formats[arg / T_WAYS].format;
+    static const color tints[5] = {{.2f, .6f, .4f, .8f}, {.8f, .2f, .6f, .4f}, {.4f, .8f, .2f, 1}, {1, .4f, 0, .6f}, {0, 1, .8f, .2f}};
+    static struct target t, other;
+    static unsigned char data[CELLS * CELL * CELLS * CELL * 4];
+    color cells[CELLS * CELLS];
+    unsigned seed = 17;
+    GLuint tex, p = program("#version 300 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\n"
+                            "void main() { gl_Position = vec4(mix(rect.xy, rect.zw, p), 0.0, 1.0); }\n",
+                            "#version 300 es\nprecision highp float;\nuniform highp sampler2D t;\nuniform vec4 at;\nout vec4 o;\n"
+                            "void main() { o = textureLod(t, at.xy, at.z); }\n");
+#define RANDOM(n) (int)((seed = seed * 1103515245 + 12345) / 65536 % (n))
+    if (way == T_COPY && !make(&other, RGBA8, 0)) return;
+    if (!make(&t, RGBA8, 0)) return;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, level ? GL_NEAREST_MIPMAP_NEAREST : GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    memset(data, 0, sizeof data);
+    glTexImage2D(GL_TEXTURE_2D, 0, internal, CELLS * CELL, CELLS * CELL, 0, format, GL_UNSIGNED_BYTE, data);
+    for (int i = 0; i < CELLS * CELLS; i++) atlas_color(format, (color){0}, 0, cells[i]);
+    if (level) glGenerateMipmap(GL_TEXTURE_2D);
+    clear(&t, D, -1);
+    for (int step = 0; step < STEPS; step++) {
+        int whole = (way == T_WHOLE || way == T_NEW) && step % 9 == 8, x = whole ? 0 : RANDOM(CELLS), y = whole ? 0 : RANDOM(CELLS);
+        int w = whole ? CELLS : 1 + RANDOM(CELLS - x), h = whole ? CELLS : 1, copied = way == T_COPY && step % 3 == 2;
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, tex);
+        const float *all = tints[RANDOM(5)];
+        for (int i = 0; i < w * h; i++) {
+            const float *c = copied ? all : tints[RANDOM(5)];
+            atlas_color(format, c, copied, cells[(y + i / w) * CELLS + x + i % w]);
+            for (int k = 0; k < CELL * CELL; k++) {
+                size_t at = (size_t)((i / w * CELL + k / CELL) * w * CELL + i % w * CELL + k % CELL) * bytes;
+                for (int m = 0; m < bytes; m++) data[at + m] = lroundf(c[m] * 255);
+            }
+        }
+        if (copied) {
+            clear(&other, all, -1);
+            for (int i = 0; i < w; i++) glCopyTexSubImage2D(GL_TEXTURE_2D, 0, (x + i) * CELL, y * CELL, 0, 0, CELL, CELL);
+        } else if (whole && way == T_NEW) glTexImage2D(GL_TEXTURE_2D, 0, internal, CELLS * CELL, CELLS * CELL, 0, format, GL_UNSIGNED_BYTE, data);
+        else glTexSubImage2D(GL_TEXTURE_2D, 0, x * CELL, y * CELL, w * CELL, h * CELL, format, GL_UNSIGNED_BYTE, data);
+        if (level) glGenerateMipmap(GL_TEXTURE_2D);
+        glBindFramebuffer(GL_FRAMEBUFFER, t.fbo);
+        glViewport(0, 0, W, H);
+        glUseProgram(p);
+        glBindVertexArray(unit_square());
+        for (int times = RANDOM(4); times; times--) {
+            int i = RANDOM(CELLS * CELLS), sx = RANDOM(SIDE) * 8, sy = RANDOM(SIDE) * 8;
+            glUniform4f(glGetUniformLocation(p, "rect"), sx * 2.f / W - 1, sy * 2.f / H - 1, (sx + 8) * 2.f / W - 1, (sy + 8) * 2.f / H - 1);
+            glUniform4f(glGetUniformLocation(p, "at"), (i % CELLS + .5f) / CELLS, (i / CELLS + .5f) / CELLS, level, 0);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+            put(&t, sx, sy, sx + 8, sy + 8, cells[i]);
+        }
+        // The next change finds draws that wait, run or are done.
+        int end = RANDOM(6);
+        if (end == 0) glFlush();
+        else if (end == 1) glFinish();
+        if (step % 100 != 99) continue;
+        no_error("drawing");
+        check(&t, "with a texture that keeps changing");
+    }
+#undef RANDOM
+}
+
 // Textures whose colors would fit into fewer bits, which a driver can make use of.
 enum { C_WHITE, C_GRAY, C_BLACK, C_RED, C_GRAYALPHA, C_4444, C_565, C_5551, C_REDGREEN, C_FULL, C_KINDS };
 static const char *const color_kinds[] = {"white", "gray", "black", "red", "grayalpha", "4444", "565", "5551", "redgreen", "full"};
@@ -4428,6 +4512,7 @@ int main(int argc, char **argv) {
     for (int i = 0; i < C_KINDS * C_HOWS; i++) add(few_colors, i, "colors-%s%s", color_kinds[i % C_KINDS], color_hows[i / C_KINDS]);
     static const int change_formats[] = {RGBA8, 1, 2, 4, 5, SRGB, 11};
     for (int i = 0; i < 7 * G_WAYS; i++) add(changed_texture, change_formats[i / G_WAYS] * G_WAYS + i % G_WAYS, "change-%s-%s", formats[change_formats[i / G_WAYS]].name, change_ways[i % G_WAYS]);
+    for (int i = 0; i < T_FORMATS * T_WAYS; i++) add(atlas_changed, i, "atlas-%s-%s", atlas_formats[i / T_WAYS].name, atlas_ways[i % T_WAYS]);
     add(empty_main, 0, "shader-emptymain");
     add(empty_main, 1, "shader-onlydiscard");
     add(empty_main, 2, "shader-masked");

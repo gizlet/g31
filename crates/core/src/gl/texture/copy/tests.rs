@@ -269,6 +269,38 @@ fn copies_convert_between_normalized_and_half_float_levels() {
 }
 
 #[test]
+fn copies_fill_the_old_formats_as_shaders_see_them() {
+    let color = || stored([1, 1], RGBA8, &[10, 20, 30, 40]);
+    for (internal, want) in [
+        (ALPHA, [0, 0, 0, 40]),
+        (LUMINANCE, [10, 10, 10, 255]),
+        (LUMINANCE_ALPHA, [10, 10, 10, 40]),
+    ] {
+        let got = copy_one(internal, &[7; 16], color()).unwrap();
+        assert_eq!(got[..12], [7; 12], "{internal:#x}");
+        assert_eq!(got[12..], want, "{internal:#x}");
+
+        let req = Request {
+            rect: [0, 0, 1, 1],
+            internal,
+            ..request()
+        };
+        let source = || Read {
+            image: color(),
+            top_down: false,
+        };
+        let c = Binding::new(Client::Es, Group::default());
+        run(Plan::new(&c, req, source()).unwrap()).unwrap();
+        let slot = c.textures.active(TARGET).unwrap();
+        let made = lock(slot).at(1).unwrap().clone();
+        assert_eq!((made.internal, bytes(&made)), (internal, &want[..]));
+        // They are not part of desktop OpenGL without its old functions.
+        let c = Binding::new(Client::Desktop, Group::default());
+        assert!(matches!(Plan::new(&c, req, source()), Err(INVALID_ENUM)));
+    }
+}
+
+#[test]
 fn copies_refuse_levels_that_cannot_store_framebuffer_colors() {
     for (internal, texel) in [
         (R16F, 2),

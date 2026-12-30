@@ -7,7 +7,7 @@ use crate::gl::vertex::handoff::others;
 use g31_compiler::graphics::{self, Program};
 use g31_linux::{
     BatchDraw, BlendMode, ColorAttachment, ColorLoad, Fence, Filter, MrtColor, MrtOp, RasterDraw,
-    RasterState, SampledImage, Sampler, Triangle,
+    RasterState, SampledImage, Sampler, SamplerParams, Triangle,
 };
 use std::{fmt::Write, io, sync::OnceLock, time::Duration};
 
@@ -150,6 +150,8 @@ pub(super) struct Copy {
     region: Region,
     route: Route,
     channels: u8,
+    /// Where each written channel comes from.
+    swizzle: [u8; 4],
     initialize: Option<[u8; 4]>,
     textures: Vec<SampledImage>,
 }
@@ -227,6 +229,7 @@ impl Copy {
             region,
             route,
             channels,
+            swizzle: SamplerParams::default().swizzle,
             initialize: None,
             textures: Vec::new(),
         })
@@ -237,6 +240,16 @@ impl Copy {
     pub(super) fn initialize_texture(mut self) -> Self {
         self.initialize = Some([0, 0, 0, if self.channels == 15 { 0 } else { 255 }]);
         self
+    }
+
+    /// Write other channels of the source, or constants.
+    pub(super) fn swizzled(mut self, swizzle: [u8; 4]) -> Result<Self> {
+        if swizzle != self.swizzle {
+            program(self.targets.len())?;
+            self.swizzle = swizzle;
+            self.route = Route::Draw;
+        }
+        Ok(self)
     }
 
     /// Copy colors instead of stored values. Depth is not affected.
@@ -328,7 +341,15 @@ impl Copy {
                         sampler,
                     )
                     .map_err(error)?;
-                textures.push(view);
+                let params = SamplerParams {
+                    swizzle: self.swizzle,
+                    ..SamplerParams::default()
+                };
+                textures.push(if params == SamplerParams::default() {
+                    view
+                } else {
+                    device.resample(&view, sampler, params).map_err(error)?
+                });
             }
         }
         self.src = src;

@@ -268,10 +268,10 @@ fn sampled(packing: Packing, bytes: &[u8]) -> [u8; 4] {
     })
 }
 
-#[test]
-fn the_smallest_packing_keeps_every_color() {
-    type Color = fn([u32; 4]) -> [u8; 4];
-    let kinds: [(Packing, Color); 10] = [
+type Color = fn([u32; 4]) -> [u8; 4];
+/// Each form with colors that it has, from four random numbers.
+fn kinds() -> [(Packing, Color); 10] {
+    [
         (Packing::WHITE, |[a, ..]| [255, 255, 255, a as u8]),
         (Packing::GRAY, |[a, ..]| [a as u8, a as u8, a as u8, 255]),
         (Packing::BLACK, |[a, ..]| [0, 0, 0, a as u8]),
@@ -290,13 +290,20 @@ fn the_smallest_packing_keeps_every_color() {
         }),
         (Packing::RED_GREEN, |[a, b, ..]| [a as u8, b as u8, 0, 255]),
         (Packing::RGBA8, |c| c.map(|v| v as u8)),
-    ];
-    let mut seed = 7u32;
-    let mut random = || {
+    ]
+}
+
+fn random_numbers(mut seed: u32) -> impl FnMut() -> u32 {
+    move || {
         seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
         seed >> 16
-    };
-    for (packing, color) in kinds {
+    }
+}
+
+#[test]
+fn the_smallest_packing_keeps_every_color() {
+    let mut random = random_numbers(7);
+    for (packing, color) in kinds() {
         for size in [[64u32, 64], [37, 90], [5, 19]] {
             let count = size[0].max(size[1]).ilog2() as usize + 1;
             let extent = |i: usize| {
@@ -369,4 +376,42 @@ fn only_a_border_needs_the_whole_color() {
     assert_eq!(Packing::GRAY_ALPHA.view(params).swizzle, [1, 0, 4, 0]);
     assert_eq!(Packing::WHITE.view(params).swizzle, [0, 5, 4, 5]);
     assert_eq!(Packing::RGBA8.view(params).swizzle, [3, 0, 4, 1]);
+}
+
+#[test]
+fn changed_parts_are_the_same_as_in_a_new_upload() {
+    let mut random = random_numbers(5);
+    for (packing, color) in kinds() {
+        for full in [[16, 16], [33, 47], [100, 64], [64, 100]] {
+            let width = full[0] as usize;
+            let mut texel = |_| color(std::array::from_fn(|_| random()));
+            let mut texels: Vec<u8> = (0..full[0] * full[1]).flat_map(&mut texel).collect();
+            let stored = level(full, 0, packing).unwrap();
+            let all = all_tiles(&stored, packing);
+            let pack = |texels: &[u8], tiles, out: &mut [u8]| {
+                pack_tiles(&stored, texels, width, tiles, out, packing).unwrap();
+            };
+            let mut pixels = vec![0x55; stored.bytes as usize];
+            pack(&texels, all.clone(), &mut pixels);
+            for _ in 0..20 {
+                let at = full.map(|n| random() % n);
+                let size = [0, 1].map(|i| 1 + random() % (full[i] - at[i]));
+                for y in at[1]..at[1] + size[1] {
+                    for x in at[0]..at[0] + size[0] {
+                        let i = 4 * (y * full[0] + x) as usize;
+                        let new = color(std::array::from_fn(|_| random()));
+                        texels[i..i + 4].copy_from_slice(&new);
+                    }
+                }
+                let tiles = [0, 1].map(|i| {
+                    let end = (at[i] + size[i]).div_ceil(16);
+                    (at[i] / 16) as usize..end as usize
+                });
+                pack(&texels, tiles, &mut pixels);
+                let mut new = vec![0xaa; stored.bytes as usize];
+                pack(&texels, all.clone(), &mut new);
+                assert!(pixels == new, "{packing:?} {full:?} {at:?} {size:?}");
+            }
+        }
+    }
 }

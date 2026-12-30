@@ -263,6 +263,11 @@ impl Level {
                 )
                 || matches!(self.source, Source::External(_)))
     }
+    /// Whether the driver can draw into it. That includes formats which no
+    /// framebuffer takes.
+    fn drawable(&self) -> bool {
+        self.renderable() || legacy_color(self.internal)
+    }
 }
 // Storage determines the signedness of host uploads and readbacks.
 // The independent image-unit format controls shader interpretation.
@@ -363,6 +368,18 @@ pub(super) fn canonical_depth_format(internal: u32) -> u32 {
 }
 fn legacy_color(format: u32) -> bool {
     matches!(format, ALPHA | LUMINANCE | LUMINANCE_ALPHA)
+}
+/// Where a level stored as `internal` takes its channels from when colors are
+/// copied into it. The old formats of ES are kept as shaders see them.
+pub(super) fn copied_channels(internal: u32) -> [u8; 4] {
+    const ZERO: u8 = 4;
+    const ONE: u8 = 5;
+    match internal {
+        ALPHA => [ZERO, ZERO, ZERO, 3],
+        LUMINANCE => [0, 0, 0, ONE],
+        LUMINANCE_ALPHA => [0, 0, 0, 3],
+        _ => [0, 1, 2, 3],
+    }
 }
 fn components(format: u32) -> u32 {
     match format {
@@ -502,6 +519,15 @@ impl Sample {
     fn from_inner(inner: SampleInner) -> Self {
         Self(Arc::new(inner))
     }
+    /// The same level with its channels in another order.
+    pub(super) fn swizzled(self, swizzle: [u8; 4]) -> Self {
+        if self.params.swizzle == swizzle {
+            return self;
+        }
+        let mut inner = plain_sample(self.level.clone(), false);
+        inner.params.swizzle = swizzle;
+        Self::from_inner(inner)
+    }
     #[inline]
     pub(super) fn same_single_key(&self, other: &Self) -> bool {
         if Arc::ptr_eq(&self.0, &other.0) {
@@ -608,6 +634,11 @@ impl Sample {
                     .iter()
                     .all(|level| level.source.buffer().is_none())
             })
+    }
+
+    fn uses(&self, level: &Arc<Level>) -> bool {
+        let chain = self.chain.iter().flat_map(|mips| &mips.levels);
+        chain.chain([&self.level]).any(|l| Arc::ptr_eq(l, level))
     }
 
     pub(super) fn gpu_reservation(&self) -> Option<u64> {
@@ -1074,6 +1105,19 @@ impl<T: Clone, P> Cache<T, P> {
         Ok(view)
     }
 }
+impl Cache {
+    fn images(&self) -> Vec<&SampledImage> {
+        let views = self.views.iter().flatten();
+        views.map(|(_, _, view)| &view.image).collect()
+    }
+    /// Write a part of the level again, whose texels are all in `texels`. False
+    /// if draws need another image for that.
+    fn change(&mut self, texels: &[u8], at: [u32; 2], size: [u32; 2]) -> bool {
+        self.load_plane = None;
+        let images = self.images();
+        SampledImage::change_utiled(&images, texels, at, size).is_ok_and(|done| done)
+    }
+}
 #[derive(Default)]
 pub(super) struct Texture {
     name: u32,
@@ -1100,6 +1144,8 @@ pub(super) struct Texture {
     array_layers: Option<Arc<ArrayLayers>>,
     immutable: bool,
     sub_updates: u32,
+    /// When a change of the texture had to wait for the GPU.
+    waited: Option<std::time::Instant>,
     cached_sample: Option<(sampler::Sampling, [u8; 4], usize, usize, bool, Sample)>,
 }
 /// The images of a cube map in the order of their targets. Each is a 2D texture
@@ -1653,11 +1699,12 @@ pub(super) fn copy_src_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], Optio
     Some((size, sample))
 }
 /// Single-lock inspection for the RGBA8 `glCopyTexSubImage2D` destination:
-/// validates format and returns `(size, is_local_target, has_gpu_storage)`.
-pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool, bool)> {
+/// validates the format and returns `(size, is_local_target, has_gpu_storage,
+/// format)`. The old formats of ES are stored as RGBA8 as well.
+pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool, bool, u32)> {
     let tex = lock(slot);
     let image = tex.at(level as usize)?;
-    if !matches!(image.internal, RGBA | RGBA8) {
+    if !matches!(image.internal, RGBA | RGBA8) && !legacy_color(image.internal) {
         return None;
     }
     let local = matches!(image.source, Source::Owned(_) | Source::Rendered(_));
@@ -1667,7 +1714,7 @@ pub(super) fn copy_dst_rgba8(slot: &Slot, level: i32) -> Option<([u32; 2], bool,
             .iter()
             .chain(tex.higher.iter().flatten())
             .any(|v| v.source.buffer().is_some());
-    Some((image.size, local, has_gpu))
+    Some((image.size, local, has_gpu, image.internal))
 }
 pub(super) fn dimensions(slot: &Slot, level: i32) -> Option<[u32; 2]> {
     let tex = lock(slot);
@@ -1782,7 +1829,7 @@ pub(super) fn blit_sample(
         Source::Owned(_) => true,
         Source::External(_) | Source::Blocks(_) => false,
     };
-    if !local || !image.renderable() {
+    if !local || !image.drawable() {
         return None;
     }
     let mut inner = plain_sample(image, linear);
@@ -1808,7 +1855,7 @@ fn integer_and_srgb_levels_never_move_to_a_compressed_plane() {
 }
 
 fn image_plane(old: &Level, device: &Device, has_mips: bool) -> Result<Plane> {
-    if !old.renderable() || old.size.contains(&0) {
+    if !old.drawable() || old.size.contains(&0) {
         return Err(INVALID_OPERATION);
     }
     match &old.source {
@@ -1958,7 +2005,7 @@ pub(super) fn render_target(slot: &Slot, level: i32, device: &Device) -> Result<
     if let Source::Rendered(plane) = &old_ref.source
         && plane.format != super::framebuffer::RGBA4_FOURCC
     {
-        if !old_ref.renderable() || old_ref.size.contains(&0) {
+        if !old_ref.drawable() || old_ref.size.contains(&0) {
             return Err(INVALID_OPERATION);
         }
         let plane = if plane.buffer.file_id() == device.id() {
@@ -2720,6 +2767,17 @@ impl Units {
             return false;
         }
         (0..n).any(|i| t.at(first + i).is_some_and(|v| v.source.buffer().is_some()))
+    }
+    /// Drop what later draws would use again of a texture that changes.
+    fn forget_samples(&mut self, slot: &Slot) {
+        for entry in &mut self.sample_mru.get_mut().entries {
+            if entry
+                .as_ref()
+                .is_some_and(|e| e.slot_ptr == Arc::as_ptr(slot) as usize)
+            {
+                *entry = None;
+            }
+        }
     }
     pub(super) fn selected(&self, index: i32) -> Result<Option<Sample>> {
         if !(0..UNITS as i32).contains(&index) {
@@ -3672,7 +3730,7 @@ fn gpu_mip_tex_format(
             g31_linux::TargetFormat::Rgb565,
             false,
         )),
-        RGB | RGB8 | RGBA | RGBA8 => Some((
+        RGB | RGB8 | RGBA | RGBA8 | ALPHA | LUMINANCE | LUMINANCE_ALPHA => Some((
             g31_linux::TextureFormat::Rgba8,
             g31_linux::TargetFormat::Rgba8,
             false,
@@ -3771,7 +3829,7 @@ fn generate_mips_gpu(
         R8 => Some(g31_linux::MipFormat::R8),
         RG8 => Some(g31_linux::MipFormat::Rg8),
         RGB565 => Some(g31_linux::MipFormat::Rgb565),
-        RGBA | RGBA8 => Some(g31_linux::MipFormat::Rgba8),
+        RGBA | RGBA8 | ALPHA | LUMINANCE | LUMINANCE_ALPHA => Some(g31_linux::MipFormat::Rgba8),
         SRGB8_ALPHA8 => Some(g31_linux::MipFormat::Srgb8Alpha8),
         _ => None,
     };

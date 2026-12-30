@@ -71,6 +71,8 @@ pub(in crate::gl) struct Job {
     pub dst: Plane,
     pub area: Rect,
     pub channels: u8,
+    /// Where the written channels come from.
+    pub swizzle: [u8; 4],
     pub initialize: bool,
 }
 
@@ -99,11 +101,8 @@ impl Plan {
         }
         let (size, internal) = if req.sub {
             let old = previous.as_ref().ok_or(INVALID_OPERATION)?;
-            // Legacy luminance and alpha do not use the contiguous
-            // red-first mask assumed by this framebuffer transfer. Depth
-            // and the formats kept as uploaded cannot store its colors.
+            // Depth and the formats kept as uploaded cannot store its colors.
             if old.block().is_some()
-                || legacy_color(old.internal)
                 || is_depth_format(old.internal)
                 || is_extended_format(old.internal)
             {
@@ -119,7 +118,7 @@ impl Plan {
             }
             match req.internal {
                 RED | RG | RGB | RGBA | R8 | RG8 | RGB8 | RGBA8 | SRGB8 | SRGB8_ALPHA8 => (),
-                R32I | R32UI if c.client == Client::Es => (),
+                R32I | R32UI | ALPHA | LUMINANCE | LUMINANCE_ALPHA if c.client == Client::Es => (),
                 R32I
                 | R32UI
                 | 0x8c3d
@@ -197,7 +196,13 @@ impl Plan {
             );
             return Ok(out);
         }
-        let count = components(self.internal) as usize;
+        let legacy = legacy_color(self.internal);
+        // The old formats have a value for each of the four bytes.
+        let count = if legacy {
+            4
+        } else {
+            components(self.internal) as usize
+        };
         let width = area.size[0] as usize;
         let halves = [self.read.image.internal, self.internal].map(half_float_bpp);
         let [src_bpp, dst_bpp] = halves.map(|bpp| bpp.unwrap_or(4));
@@ -219,6 +224,13 @@ impl Plan {
                     .zip(from.as_chunks::<4>().0)
                 {
                     dst[..count].copy_from_slice(&src[..count]);
+                }
+            }
+            if legacy {
+                let from = copied_channels(self.internal);
+                for texel in to.as_chunks_mut::<4>().0 {
+                    let [r, g, b, a] = *texel;
+                    *texel = from.map(|i| [r, g, b, a, 0, 255][usize::from(i)]);
                 }
             }
         }
@@ -260,7 +272,12 @@ impl Plan {
             dst,
             top_down: self.read.top_down,
             area,
-            channels: (1 << components(self.internal)) - 1,
+            channels: if legacy_color(self.internal) {
+                15
+            } else {
+                (1 << components(self.internal)) - 1
+            },
+            swizzle: copied_channels(self.internal),
             initialize,
         })
     }

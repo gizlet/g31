@@ -278,3 +278,45 @@ fn luminance_mips_cannot_silently_become_red_green_levels() {
         assert_eq!(&rgba(&valid)[..4], [7, 7, 7, 19]);
     }
 }
+
+#[test]
+fn a_change_after_the_draws_are_done_copies_no_texels() {
+    let _ctx = Session::open();
+    let _id = named_texture();
+    pixel_store(0x0cf5, 1);
+    param(TARGET, MIN_FILTER, NEAREST);
+    let texels = vec![200u8; 2 * 256 * 256];
+    let change = |value: u8| {
+        let part = [value; 2 * 8 * 8];
+        let data = part.as_ptr().cast();
+        // SAFETY: `part` has eight rows of eight texels.
+        unsafe { sub(TARGET, 0, 100, 40, 8, 8, LUMINANCE_ALPHA, U8, data) };
+        expect(0);
+    };
+    // SAFETY: `texels` has all rows of the texture.
+    unsafe {
+        let data = texels.as_ptr().cast();
+        let format = LUMINANCE_ALPHA;
+        image(TARGET, 0, format as i32, 256, 256, 0, format, U8, data);
+    }
+    expect(0);
+    let texel = |sample: &Sample| {
+        let at = 4 * (44 * 256 + 104);
+        let all = rgba(sample);
+        (all.as_ptr() as usize, all[at..at + 4].to_vec())
+    };
+    let first = checked_capture();
+    let (old, color) = texel(&first);
+    assert_eq!(color, [200; 4]);
+    // This draw still needs the texels that it has seen.
+    change(90);
+    let second = checked_capture();
+    let (new, color) = texel(&second);
+    assert_ne!(old, new);
+    assert_eq!(color, [90; 4]);
+    assert_eq!(texel(&first).1, [200; 4]);
+    drop((first, second));
+    // The caches of the context alone do not count.
+    change(30);
+    assert_eq!(texel(&checked_capture()), (new, vec![30; 4]));
+}

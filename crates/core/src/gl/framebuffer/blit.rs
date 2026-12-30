@@ -908,7 +908,8 @@ pub(in crate::gl) fn record_patch(
     }
     let area = [at[0], at[1], size[0], size[1]].map(|v| v as i32);
     let whole = [[0., 0.], [1., 0.], [0., 1.], [1., 1.]];
-    let result = vertex::enqueue_blit_quad(c, program, sample, area, whole, false);
+    let full = texture::info(slot, level).is_some_and(|(all, _)| all == size);
+    let result = vertex::enqueue_blit_quad(c, program, sample, area, whole, full);
     // The pass of the framebuffer must not stay behind a copy without draws.
     if result.is_err() && c.inputs.pending_draws() == 0 {
         vertex::flush_copy_target(c, true)?;
