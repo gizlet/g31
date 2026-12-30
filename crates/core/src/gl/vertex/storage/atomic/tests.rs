@@ -144,26 +144,7 @@ fn revalidation_detects_order_and_equal_span_replacement() {
 
 #[test]
 fn empty_command_reserves_one_private_page_and_rolls_back_on_failure() {
-    let mut b = Bytes {
-        texels: Default::default(),
-        mapping: None,
-        writes: VecDeque::new(),
-        vector_spare: None,
-        gpu_budget: Arc::default(),
-        name: 1,
-        usage: 0x88e4,
-        version: 0,
-        data: Vec::new(),
-        overlays: Vec::new(),
-        overlay_bytes: 0,
-        direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
-        wc_gpu_readbacks: 0,
-        avoid_gpu_overlay: false,
-        gpu_cache: None,
-        index_ranges: Vec::new(),
-        cached_staging: Vec::new(),
-        budget: Arc::default(),
-    };
+    let mut b = Bytes::for_tests(0x88e4);
     let l = Launch::Indirect(7);
     let capture = |b: &Bytes| {
         l.layout(make(false), &(0..4), b)
@@ -207,26 +188,7 @@ fn word_stream_index_zero_is_a_result_not_a_counter() {
             assert!(d.range(make(true), &span, span.end).is_err());
         }
     }
-    let mut b = Bytes {
-        texels: Default::default(),
-        mapping: None,
-        writes: VecDeque::new(),
-        vector_spare: None,
-        gpu_budget: Arc::default(),
-        name: 1,
-        usage: 0x88e4,
-        version: 0,
-        data: Vec::new(),
-        overlays: Vec::new(),
-        overlay_bytes: 0,
-        direct_gpu_hits: std::sync::atomic::AtomicU32::new(0),
-        wc_gpu_readbacks: 0,
-        avoid_gpu_overlay: false,
-        gpu_cache: None,
-        index_ranges: Vec::new(),
-        cached_staging: Vec::new(),
-        budget: Arc::default(),
-    };
+    let mut b = Bytes::for_tests(0x88e4);
     b.resize(320).unwrap();
     let direct = direct(9, 7).layout(image, &(64..316), &b).unwrap();
     assert_eq!(direct.target, 64..316);

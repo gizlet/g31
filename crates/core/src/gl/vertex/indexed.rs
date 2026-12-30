@@ -241,9 +241,14 @@ pub(super) fn eligible_general(c: &Binding, state: &Recorded, triangles: usize) 
         && c.inputs.queries.only_samples()
 }
 
+/// The mesh of a draw, unless its vertices have to be captured one by one.
+///
+/// # Safety
+/// Arrays and indices that are not in buffers have to be readable for all
+/// vertices of the draw.
 #[allow(clippy::too_many_arguments)]
 #[inline]
-pub(super) fn try_cached_general(
+pub(super) unsafe fn try_cached_general(
     c: &mut Binding,
     state: &Recorded,
     attr_count: u8,
@@ -260,25 +265,31 @@ pub(super) fn try_cached_general(
     if !eligible_general(c, state, triangles) {
         return Ok(None);
     }
-    cached_general(
-        c,
-        state,
-        attr_count,
-        index,
-        first,
-        count,
-        instances,
-        mode,
-        restart,
-        base_vertex,
-        triangles,
-        range_hint,
-    )
+    // SAFETY: the caller has made the same promise.
+    unsafe {
+        cached_general(
+            c,
+            state,
+            attr_count,
+            index,
+            first,
+            count,
+            instances,
+            mode,
+            restart,
+            base_vertex,
+            triangles,
+            range_hint,
+        )
+    }
 }
 
 /// The mesh of a draw whose program and state are eligible.
+///
+/// # Safety
+/// The same as for `try_cached_general`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn cached_general(
+pub(super) unsafe fn cached_general(
     c: &mut Binding,
     state: &Recorded,
     attr_count: u8,
@@ -297,36 +308,29 @@ pub(super) fn cached_general(
     let direct_dev = (state.program.is_general() || attr_count != 2)
         .then_some(c.frames.device.as_ref())
         .flatten();
-    let strip4_ebo = if !cfg!(any(test, debug_assertions))
-        && mode == 5
-        && index.is_none()
-        && count == 4
-        && instances == 1
-        && restart.is_none()
-        && !first_provoking
-        && !strict_audit()
-    {
-        direct_dev.and_then(|dev| c.inputs.upload_ring.strip4_ebo(dev))
-    } else {
-        None
+    let uploads = direct_dev.map(|device| vao::Uploads {
+        device,
+        ring: &mut c.inputs.upload_ring,
+    });
+    // SAFETY: the caller has made the same promise.
+    let found = unsafe {
+        c.inputs.vaos.cached_general_mesh(
+            attr_count,
+            state.all_locations,
+            index,
+            first,
+            count,
+            instances,
+            mode,
+            restart,
+            base_vertex,
+            uploads,
+            allow_direct_quad,
+            first_provoking,
+            range_hint,
+        )?
     };
-    let Some((mesh, static_hit, xy_pair0, xyuv_ok)) = c.inputs.vaos.cached_general_mesh(
-        attr_count,
-        state.all_locations,
-        index,
-        first,
-        count,
-        instances,
-        mode,
-        restart,
-        base_vertex,
-        direct_dev,
-        strip4_ebo,
-        allow_direct_quad,
-        first_provoking,
-        range_hint,
-    )?
-    else {
+    let Some((mesh, static_hit, xy_pair0, xyuv_ok)) = found else {
         return Ok(None);
     };
     let tris_ok = if restart.is_some() || mode == 5 {

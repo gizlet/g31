@@ -51,7 +51,7 @@ pub use gather::VertexGather;
 pub use image::VectorKernel;
 pub use image::{ImageStoreSource, indirect::IndirectImageResult};
 pub use memory::{
-    Buffer, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge, UploadRing,
+    Buffer, Contents, ImageRead, ImageWrite, MemoryKind, StorageLayout, TextureCharge, UploadRing,
 };
 pub use mip::MipStep;
 pub use records::robust::RobustProgram;
@@ -181,7 +181,7 @@ struct Render {
     syncobj_pool: std::sync::Mutex<Vec<u32>>,
     /// Small already-mapped `MemoryKind::Data` BOs recycled across short-lived
     /// texture uploads and sampler view rebinds (`<= 64 KiB`, release non-strict).
-    tex_bo_pool: std::sync::Mutex<Vec<memory::PooledBo>>,
+    cache: std::sync::Mutex<memory::Cache>,
     /// Up to 3 active fragment-chain tips used to gate JS1 submissions onto an
     /// earlier JS0 completion so Panfrost `mmu->as_count` stays `<= 3` (avoiding
     /// `panfrost_mmu_as_get` `WARN_ON` while keeping JS0 and JS1 overlapped).
@@ -253,7 +253,7 @@ impl Device {
                         image_scratch: Default::default(),
                         progress: Default::default(),
                         syncobj_pool: Default::default(),
-                        tex_bo_pool: Default::default(),
+                        cache: Default::default(),
                         slot_gate: Default::default(),
                         heap_fault_gate: std::sync::RwLock::new(()),
                         mesh_arena: Default::default(),

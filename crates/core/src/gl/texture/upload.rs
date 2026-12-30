@@ -1012,7 +1012,7 @@ fn patch_level(
             }
             _ => previous.internal,
         };
-        let replacement = Plane::texture_for_format(device, full, layout, &budget, false)?;
+        let replacement = Plane::texture_to_fill(device, full, layout, &budget)?;
         if size != full {
             if word_type(previous.internal).is_some() {
                 image::seed_word(device, &previous, &replacement)?;
@@ -1087,8 +1087,7 @@ fn patch_level(
         && let Some(device) = c.frames.device.as_ref()
         && let Some(lvl) = tex.level.clone()
         && let Source::Owned(store) = &lvl.source
-        && let Ok(plane) =
-            Plane::texture_for_format(device, full, lvl.internal, &store.budget, false)
+        && let Ok(plane) = Plane::texture_to_fill(device, full, lvl.internal, &store.budget)
     {
         let ok = plane
             .write_linear_rect([0, 0], full, &texels::pack(plane.format, &store.bytes))

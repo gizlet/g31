@@ -10,6 +10,7 @@ mod probe;
 mod snapshot_tests;
 pub(in crate::triangle) mod stream;
 use super::{Buffer, Device, Fence, MemoryKind, Program, ShaderStage, invalid};
+use crate::Contents;
 use crate::{
     BatchDraw, Compare, DepthStencil, DepthTest, MAX_BATCH_DRAWS, RasterDraw, RasterState,
     SampledImage, Sampler, StencilOp, StencilTest, Triangle,
@@ -497,7 +498,8 @@ impl Device {
         budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         limit: usize,
     ) -> io::Result<(Buffer, u32)> {
-        self.allocate_texture_color_format(size, crate::TargetFormat::Rgba8, budget, limit)
+        let format = crate::TargetFormat::Rgba8;
+        self.allocate_texture_color_format(size, format, budget, limit, Contents::Zero)
     }
 
     /// Reserve texture-budgeted backing for a renderable target format at its
@@ -508,10 +510,14 @@ impl Device {
         format: crate::TargetFormat,
         budget: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
         limit: usize,
+        contents: Contents,
     ) -> io::Result<(Buffer, u32)> {
         let (bytes, stride) = color_layout_bpp(size, format.bytes_per_pixel())?;
         let charge = crate::TextureCharge::reserve(budget, limit, bytes, self.info().page_size)?;
-        let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
+        let mut buffer = match contents {
+            Contents::Zero => self.allocate(bytes, MemoryKind::Data)?,
+            Contents::Any => self.allocate_unzeroed(bytes)?,
+        };
         buffer.set_target_format(format);
         buffer.charge_texture(&charge, None)?;
         Ok((buffer, stride))

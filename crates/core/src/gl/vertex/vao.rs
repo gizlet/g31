@@ -3,10 +3,12 @@
 //! preserving every inactive VAO and every other context's storage pins.
 use super::*;
 pub(super) mod conventional;
+mod direct;
+pub(super) use direct::{IndexSpan, Uploads};
 #[cfg(test)]
 mod gather;
 mod indexed;
-pub(super) use indexed::IndexSpan;
+use indexed::{XyPair, gl_attr_to_raw_fmt, min_max_u16_le};
 mod integer;
 
 const MAX: usize = super::MAX_ATTRIBS;
@@ -259,7 +261,7 @@ impl Arrays {
             let mut gpu_scratch = Vec::new();
             let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(lo, hi) {
                 Some((oi, base)) => (oi, base, false),
-                None if bytes.read_gpu_range(lo, hi, &mut gpu_scratch) => (None, lo, true),
+                None if bytes.read_ring(lo, hi, &mut gpu_scratch) => (None, lo, true),
                 None => {
                     bytes.flush_overlays();
                     (None, 0, false)
@@ -309,7 +311,7 @@ impl Arrays {
                 let mut gpu_scratch = Vec::new();
                 let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(lo, hi) {
                     Some((oi, base)) => (oi, base, false),
-                    None if bytes.read_gpu_range(lo, hi, &mut gpu_scratch) => (None, lo, true),
+                    None if bytes.read_ring(lo, hi, &mut gpu_scratch) => (None, lo, true),
                     None => {
                         bytes.flush_overlays();
                         (None, 0, false)
@@ -485,7 +487,7 @@ impl Arrays {
             if end > bytes.data.len() {
                 return Err(INVALID_OPERATION);
             }
-            let min_idx = if bytes.overlays.is_empty() {
+            let min_idx = if !bytes.has_overlays() {
                 0
             } else {
                 order.indices.iter().copied().min().unwrap_or(0)
@@ -494,9 +496,7 @@ impl Arrays {
             let mut gpu_scratch = Vec::new();
             let (ov_idx, ov_base, use_scratch) = match bytes.resolve_range(range_lo, end) {
                 Some((oi, base)) => (oi, base, false),
-                None if bytes.read_gpu_range(range_lo, end, &mut gpu_scratch) => {
-                    (None, range_lo, true)
-                }
+                None if bytes.read_ring(range_lo, end, &mut gpu_scratch) => (None, range_lo, true),
                 None => {
                     bytes.flush_overlays();
                     (None, 0, false)
@@ -653,7 +653,7 @@ impl Arrays {
         let mut use_scratch = false;
         let mut el_base = 0usize;
         if let Some(b) = bytes.as_mut()
-            && !b.overlays.is_empty()
+            && b.has_overlays()
         {
             let range = (|| -> Option<(usize, usize, usize)> {
                 let word = scalar_bytes(attr.ty).ok()?;
@@ -710,7 +710,7 @@ impl Arrays {
                 }
                 None => {
                     if let Some((lo, hi, min_el)) = range
-                        && b.read_gpu_range(lo, hi, &mut gpu_scratch)
+                        && b.read_ring(lo, hi, &mut gpu_scratch)
                     {
                         adj_attr = Some(attr.with_offset(0));
                         el_base = min_el;
@@ -1119,7 +1119,7 @@ impl VertexOrder {
                 }
                 match b.resolve_range(at, end) {
                     Some((oi, base)) => (oi, at - base),
-                    None if b.read_gpu_range(at, end, &mut gpu_scratch) => {
+                    None if b.read_ring(at, end, &mut gpu_scratch) => {
                         use_scratch = true;
                         (None, 0)
                     }

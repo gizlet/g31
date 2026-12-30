@@ -1,10 +1,6 @@
-//! General 28-register Bifrost v7 emitter and linker for `Profile::General`.
-//!
-//! Supports 1..=4 vertex attributes of arbitrary width, 0..=3 smooth/flat
-//! varyings (with subset varying matching between VS and FS), 0..=4 `sampler2D`
-//! uniforms with up to 8 texture lookups, uniform arrays (`LOAD.i128` +
-//! `ClampIndex`), uniform push overflow (`LOAD.i32`), `FCompare`, `FSelect`,
-//! `FloatToInt`, and direct encoding through `general::encode`.
+//! Bifrost v7 instructions for the graphs of `Profile::General`, and the linker
+//! of both stages. A shader gets 28 registers, or up to 63 if those are not
+//! enough. The limits are in `general.rs` of the front end.
 use super::*;
 use crate::Type;
 mod offset;

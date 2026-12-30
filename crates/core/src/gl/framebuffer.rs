@@ -17,7 +17,7 @@ use super::{
 };
 use crate::interop;
 use g31_abi::{FrameApi, Handle};
-use g31_linux::{Buffer, Device};
+use g31_linux::{Buffer, Contents, Device};
 use std::{
     ffi::c_void,
     os::fd::AsFd,
@@ -416,12 +416,32 @@ impl Plane {
     ) -> Result<Self> {
         Self::texture_for_format(device, size, RGBA8, budget, allow_compressed)
     }
+    /// A linear plane for a caller that writes every texel of it.
+    pub fn texture_to_fill(
+        device: &Device,
+        size: [u32; 2],
+        internal: u32,
+        budget: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> Result<Self> {
+        Self::texture_with_contents(device, size, internal, budget, false, Contents::Any)
+    }
     pub fn texture_for_format(
         device: &Device,
         size: [u32; 2],
         internal: u32,
         budget: &Arc<std::sync::atomic::AtomicUsize>,
         allow_compressed: bool,
+    ) -> Result<Self> {
+        let contents = Contents::Zero;
+        Self::texture_with_contents(device, size, internal, budget, allow_compressed, contents)
+    }
+    fn texture_with_contents(
+        device: &Device,
+        size: [u32; 2],
+        internal: u32,
+        budget: &Arc<std::sync::atomic::AtomicUsize>,
+        allow_compressed: bool,
+        contents: Contents,
     ) -> Result<Self> {
         let target_fmt = target_format_for_gl(internal);
         let can_afbc = allow_compressed
@@ -438,6 +458,7 @@ impl Plane {
                     g31_linux::TargetFormat::Rg8,
                     budget,
                     texture::MAX_STORAGE,
+                    contents,
                 )
                 .map_err(|_| OUT_OF_MEMORY)?
         } else if can_afbc {
@@ -448,7 +469,13 @@ impl Plane {
             (b, s)
         } else {
             device
-                .allocate_texture_color_format(size, target_fmt, budget, texture::MAX_STORAGE)
+                .allocate_texture_color_format(
+                    size,
+                    target_fmt,
+                    budget,
+                    texture::MAX_STORAGE,
+                    contents,
+                )
                 .map_err(|_| OUT_OF_MEMORY)?
         };
         let mut plane = Self::owned(size, 0, buffer, stride);
@@ -1518,6 +1545,16 @@ impl Bindings {
             return Err(INVALID_OPERATION);
         }
         Ok(())
+    }
+    /// Whether deleting the texture takes it off a bound framebuffer.
+    pub fn has_attached(&self, tex: &Slot) -> bool {
+        [self.draw, self.read].iter().any(|id| {
+            let frame = self.names.map.get(id).and_then(Option::as_ref);
+            frame.is_some_and(|f| {
+                let mut slots = f.colors.iter().chain([&f.depth, &f.stencil]);
+                slots.any(|s| matches!(s, Some(Attachment::Texture(t, _)) if Arc::ptr_eq(t, tex)))
+            })
+        })
     }
     pub fn forget_texture(&mut self, tex: &Slot) {
         for id in [self.draw, self.read] {

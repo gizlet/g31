@@ -1109,7 +1109,7 @@ impl GeneralMeshLayout {
             .iter()
             .zip(&direct.divisors[..count])
         {
-            if stride == 0 || bytes > u32::MAX - 64 {
+            if stride == 0 && div != 0 || bytes > u32::MAX - 64 {
                 return Err(Error::InvalidExtent);
             }
             if div > 0 && self.instances == 1 {
@@ -1140,7 +1140,11 @@ impl GeneralMeshLayout {
             };
             let end = u64::from(c.offsets[s]) + c.formats[s].bytes() as u64;
             let need = (elems - 1) * u64::from(stride) + end;
-            if end > u64::from(stride) || need > u64::from(bytes) || c.offsets[s] > u16::MAX - 64 {
+            // Without a stride all vertices read the same.
+            if stride != 0 && end > u64::from(stride)
+                || need > u64::from(bytes)
+                || c.offsets[s] > u16::MAX - 64
+            {
                 return Err(Error::InvalidExtent);
             }
         }

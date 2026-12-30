@@ -1178,8 +1178,10 @@ struct Pending {
     trace: Option<crate::trace::Ticket>,
     fence: Fence,
     deps: Vec<Fence>,
-    buffers: Vec<Buffer>,
+    /// Released before the buffers. The last user of a buffer can only pass
+    /// it on when nobody has a lease any more.
     leases: Leases,
+    buffers: Vec<Buffer>,
     file: Option<OwnedFd>,
     vt_sync: Option<RecycledSync>,
     observed: Status,
@@ -3665,7 +3667,7 @@ pub(crate) mod faults {
             image_scratch: Default::default(),
             progress: Default::default(),
             syncobj_pool: Default::default(),
-            tex_bo_pool: Default::default(),
+            cache: Default::default(),
             slot_gate: Default::default(),
             heap_fault_gate: std::sync::RwLock::new(()),
             mesh_arena: Default::default(),

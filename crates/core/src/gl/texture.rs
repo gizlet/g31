@@ -412,8 +412,9 @@ pub(super) enum Others {
 /// Hold a shared source through submission and the terminal fragment wait.
 /// A descriptor cache entry itself must not keep a permanent read lease.
 pub(super) struct Prepared {
-    pub(super) image: SampledImage,
+    /// Released before the image, whose memory can then be used again.
     _read: Option<g31_linux::ImageRead>,
+    pub(super) image: SampledImage,
     _charge: Option<Arc<blocks::gpu::Charge>>,
     /// What keeps the other images of the draw.
     _others: Vec<Prepared>,
@@ -3086,8 +3087,31 @@ unsafe extern "C" fn generate(n: i32, out: *mut u32) {
         Ok(())
     })
 }
+/// Whether a texture among `names` takes part in what has been recorded as a
+/// target. As a source it lives on until its last draw has ended.
+fn any_target(c: &Binding, names: &[u32]) -> bool {
+    let objects = lock(&c.objects);
+    names.iter().any(|name| {
+        let Some(Some(tex)) = objects.textures.names.get(name) else {
+            return false;
+        };
+        let faces = lock(tex).faces.clone();
+        std::iter::once(tex)
+            .chain(faces.iter().flat_map(|f| f.iter()))
+            .any(|slot| c.frames.has_attached(slot) || super::vertex::is_copy_target(c, slot))
+    })
+}
 unsafe extern "C" fn delete(n: i32, ptr: *const u32) {
-    if !synchronize() {
+    let targets = current(|c| {
+        if n <= 0 || ptr.is_null() {
+            return Ok(false);
+        }
+        // SAFETY: the caller supplies `n` readable names.
+        Ok(any_target(c, unsafe {
+            std::slice::from_raw_parts(ptr, n as usize)
+        }))
+    });
+    if targets && !synchronize() {
         return;
     }
     current(|c| {

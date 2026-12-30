@@ -114,34 +114,25 @@ impl Mapping {
 }
 
 impl Bytes {
-    pub(super) fn unmap(&mut self) -> Result<()> {
+    pub(super) fn unmap(&mut self, upload: Option<uploads::Upload<'_>>) -> Result<()> {
         const MAX_CACHED_STAGING: usize = 8 << 20;
+        const STATIC_DRAW: u32 = 0x88e4;
         let mut map = self.mapping.take().ok_or(INVALID_OPERATION)?;
         if map.access & (WRITE | EXPLICIT) == WRITE {
-            if self.usage != 0x88e4 && (OVERLAY_MIN_BYTES..=OVERLAY_MAX_BYTES).contains(&map.len) {
-                if map.offset == 0 && map.len == self.data.len() && map.start == 0 {
-                    map.staging.truncate(map.len);
-                    self.clear_overlays();
-                    let v = std::mem::take(&mut map.staging);
-                    self.push_fresh_overlay(0, v);
-                } else {
-                    // SAFETY: `map.staging` has at least `map.start + map.len` bytes
-                    // and `map.offset + map.len <= self.data.len()`.
-                    unsafe {
-                        self.write_subdata(
-                            map.offset,
-                            map.staging.as_ptr().add(map.start).cast(),
-                            map.len,
-                        );
-                    }
-                }
-            } else if map.offset == 0 && map.len == self.data.len() && map.start == 0 {
+            let whole = map.offset == 0 && map.len == self.data.len() && map.start == 0;
+            if whole && upload.is_none() {
                 self.clear_overlays();
-                map.staging.truncate(map.len);
-                std::mem::swap(&mut self.data, &mut map.staging);
+                let mut bytes = std::mem::take(&mut map.staging);
+                bytes.truncate(map.len);
+                if self.usage != STATIC_DRAW && map.len >= 2048 {
+                    self.push_shared(0, bytes);
+                } else {
+                    std::mem::swap(&mut self.data, &mut bytes);
+                    map.staging = bytes;
+                }
             } else {
-                self.flush_overlays();
-                map.publish(&mut self.data, 0..map.len);
+                let src = &map.staging[map.start..map.start + map.len];
+                self.write(map.offset, src, upload);
             }
             self.bump();
         }
@@ -207,8 +198,13 @@ extern "C" fn map(target: u32, access: u32) -> Handle {
 }
 extern "C" fn unmap(target: u32) -> u8 {
     vertices(|c| {
+        uploads::make_room(c);
         let store = bound(c, target)?;
-        lock_raw(&store).unmap()?;
+        let mut data = lock_raw(&store);
+        let written = data.mapping.as_ref().map_or(0, |m| m.len);
+        let gpu = uploads::place(c, &data, target, written);
+        data.unmap(gpu)?;
+        uploads::written(c, &store, &data);
         Ok(1)
     })
 }

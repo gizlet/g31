@@ -50,6 +50,10 @@ pub struct BatchPool {
 mod ordered;
 
 const FAST_DATA_BUDGET: u64 = 64 << 20;
+/// Passes with very many vertices need a lot of memory for each frame, and the
+/// kernel takes tens of milliseconds to clear that much. What was in use such a
+/// short time ago stays, up to twice the budget.
+const RECENT: std::time::Duration = std::time::Duration::from_secs(1);
 const FAST_CODE_BUDGET: u64 = 16 << 20;
 const FAST_HEAP_BUDGET: u64 = 1024 << 20;
 const FAST_DATA_SLOTS: usize = 96;
@@ -75,6 +79,8 @@ struct RetiredBo {
     file_id: u64,
     bo: Buffer,
     finish: Fence,
+    /// When the last pass that uses it was submitted.
+    since: std::time::Instant,
 }
 
 struct RetiredCode {
@@ -800,11 +806,13 @@ impl FastCache {
             return;
         }
         let file_id = bo.file_id();
+        let now = std::time::Instant::now();
         list.push(RetiredBo {
             size: sz,
             file_id,
             bo,
             finish,
+            since: now,
         });
         *total_bytes += sz;
         if list.len() > max_slots || *total_bytes > budget {
@@ -817,7 +825,18 @@ impl FastCache {
                 keep
             });
             while list.len() > max_slots || *total_bytes > budget {
-                let old = list.remove(0);
+                // To let go of memory that a pass still uses would free
+                // nothing now, and the next pass would need new memory.
+                let slots = list.len() > max_slots;
+                let much = *total_bytes > 2 * budget;
+                let surplus = |e: &RetiredBo| {
+                    e.finish.status() == Status::Success
+                        && (much || now.duration_since(e.since) > RECENT)
+                };
+                let Some(at) = list.iter().position(|e| slots || surplus(e)) else {
+                    break;
+                };
+                let old = list.remove(at);
                 *total_bytes = total_bytes.saturating_sub(old.size);
                 dropped.push(old.bo);
             }
@@ -3094,6 +3113,16 @@ fn checkout<'a>(
     )
 }
 
+/// What to allocate for a pass, so that others of about the same size can use
+/// it again: a power of two, with three steps in between where it is large.
+fn size_class(bytes: u32) -> u32 {
+    let Some(above) = bytes.checked_next_power_of_two() else {
+        return bytes;
+    };
+    let step = if above > 1 << 20 { above / 8 } else { above };
+    bytes.next_multiple_of(step)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn checkout_with<'a>(
     device: &'a Device,
@@ -3123,10 +3152,7 @@ fn checkout_with<'a>(
             hash_bytes(source)
         };
         let geom_alloc = if !strict_audit() && sizes.geometry >= 4096 {
-            sizes
-                .geometry
-                .checked_next_power_of_two()
-                .unwrap_or(sizes.geometry)
+            size_class(sizes.geometry)
         } else {
             sizes.geometry
         };

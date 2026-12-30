@@ -4000,10 +4000,11 @@ pub(in crate::gl) fn can_publish_compute(c: &Binding, device: &Device, plane: &P
         && plane.buffer.private_image()
 }
 
-/// Whether a draw that is recorded, but not submitted, samples `res`.
+/// Whether a draw that is recorded, but not submitted, samples `res`. Most
+/// often the last one does, if any.
 pub(in crate::gl) fn is_recorded(c: &Binding, res: u64) -> bool {
     let aside = c.inputs.aside.iter().flat_map(|r| &r.pending);
-    c.inputs.pending.iter().chain(aside).any(|p| {
+    c.inputs.pending.iter().rev().chain(aside).any(|p| {
         p.state
             .texture
             .iter()

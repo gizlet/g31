@@ -688,6 +688,62 @@ fn a_pass_takes_the_smallest_idle_heap_with_enough_room() {
 }
 
 #[test]
+fn memory_of_recent_passes_is_kept_for_the_next_ones() {
+    const HALF: u32 = (FAST_DATA_BUDGET / 2) as u32;
+    let d = fixture();
+    let (mut list, mut bytes) = (Vec::new(), 0);
+    let mut dropped = Vec::new();
+    let mut push = |list: &mut _, id: u32, size| {
+        let bo = Buffer::batch_fixture(&d, 700 + id, MemoryKind::Data, size);
+        let (fence, done) = batch_retirement(&d, &[&bo], vec![]);
+        FastCache::push_data(
+            list,
+            &mut bytes,
+            bo,
+            fence,
+            8,
+            FAST_DATA_BUDGET,
+            &mut dropped,
+        );
+        let gone = dropped.drain(..).map(|b: Buffer| b.handle() - 700);
+        (done, gone.collect::<Vec<_>>())
+    };
+    let mut jobs: Vec<_> = (0..4).map(|id| push(&mut list, id, HALF)).collect();
+    assert!(jobs.iter().all(|(_, gone)| gone.is_empty()));
+    // Two of them are done. More than twice the budget is too much, but else
+    // the memory only goes when it has not been used for some time.
+    for (done, _) in jobs.drain(1..3) {
+        done(Status::Success);
+    }
+    jobs.push(push(&mut list, 4, 4096));
+    assert_eq!(jobs.last().unwrap().1, [1]);
+    jobs.push(push(&mut list, 5, 4096));
+    assert!(jobs.last().unwrap().1.is_empty());
+    for old in &mut list {
+        old.since -= 2 * RECENT;
+    }
+    jobs.push(push(&mut list, 6, 4096));
+    assert_eq!(jobs.last().unwrap().1, [2]);
+    // There is only room for so many, whether they are done or not.
+    jobs.extend((7..11).map(|id| push(&mut list, id, 4096)));
+    let gone: Vec<_> = jobs[5..].iter().flat_map(|(_, gone)| gone).collect();
+    assert_eq!(gone, [&0]);
+    for (done, _) in jobs {
+        done(Status::Success);
+    }
+}
+
+#[test]
+fn sizes_of_passes_have_few_classes() {
+    let sizes = [4096, 4097, 1 << 20, (1 << 20) + 1, 5 << 20, 33 << 20];
+    assert_eq!(
+        sizes.map(size_class),
+        [4096, 8192, 1 << 20, 5 << 18, 5 << 20, 40 << 20]
+    );
+    assert_eq!(size_class(u32::MAX), u32::MAX);
+}
+
+#[test]
 fn shared_heaps_waits_for_oldest_fence_after_swap_remove() {
     let d = fixture();
     let shared = Mutex::new(SharedHeaps::default());

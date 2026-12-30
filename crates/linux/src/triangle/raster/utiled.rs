@@ -146,7 +146,8 @@ impl Device {
             .map_err(|_| invalid("invalid sampler parameters"))?;
         upload::tight(size, levels, Format::Rgba8)?;
         let bytes = utiled_texture_bytes(size, levels.len())?;
-        let mut buffer = self.allocate(bytes, MemoryKind::Data)?;
+        // Nobody reads what lies between the levels or beyond their edges.
+        let mut buffer = self.allocate_unzeroed(bytes)?;
         let info = TextureInfo {
             mapping: buffer.mapping(),
             size,

@@ -113,6 +113,39 @@ Builds for tests and with debug assertions use the older paths, which check
 each job a second time. The [checks on a board](../tests/device/README.md)
 cover the encoder.
 
+### Vertices that change with every draw
+
+To make a buffer object the kernel clears its memory and enters it into the
+page tables of the GPU. On an RK3326 that takes up to a millisecond while the
+GPU draws, longer than hundreds of draws. Nothing that a program does in every
+frame may need a new one.
+
+What a program writes into a buffer that it keeps changing therefore goes into
+a [ring](../crates/linux/src/memory.rs) of slabs with 8 MiB each. The buffer
+[remembers](../crates/core/src/gl/vertex/uploads.rs) which of its bytes the
+ring has. A draw that reads them gets their address there. Arrays and indices
+in the memory of the application, and buffers that are new with every draw, go
+into the ring as well, as many bytes as the draw needs. A buffer that is drawn
+often without a change gets a buffer object of its own. A slab is used again
+when no draw refers to it, and it goes back when 120 frames have not needed it.
+
+A [mesh](../crates/core/src/gl/vertex/vao/direct.rs) can take each attribute
+from another place: a buffer, the ring, a constant, or the numbers of the
+vertices for shaders with `gl_VertexID`. Strips and fans without indices share
+one list with the indices of their triangles. Those with indices are turned
+into a list for the draw. Lines and points are read by the CPU, vertex by
+vertex, as is everything in a strip or a fan when the first vertex decides
+about flat colors.
+
+Other memory that is needed again and again is kept as well. The storage of a
+pass goes to [the next pass](../crates/linux/src/triangle/batch/pool.rs) of
+about the same size, up to 64 MiB for each thread that submits, or twice as
+much while passes with very many vertices follow each other. Textures and
+descriptors that are gone leave their memory to
+[new ones](../crates/linux/src/memory/cache.rs) of the same size for two
+seconds. When the kernel has no memory left, the driver gives back what it
+keeps and tries again.
+
 ## General shaders
 
 A program that the smaller front ends below do not know goes to the
@@ -1342,6 +1375,8 @@ cannot be drawn to, the texture gets new storage with a copy of its texels.
 
 Passes in flight also hold levels that have been replaced since. An allocation
 that exceeds the texture budget waits for these passes and is tried again.
+To delete a texture does not wait for them, unless a framebuffer that is bound
+has it as an attachment.
 
 ### Framebuffer copies to textures
 

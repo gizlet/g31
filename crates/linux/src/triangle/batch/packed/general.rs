@@ -1907,6 +1907,9 @@ impl GeneralMesh {
             compact.formats[s] = raw_fmt_hw(spec.fmt).0;
             compact.offsets[s] =
                 u16::try_from(spec.offset).map_err(|_| invalid("direct attribute offset"))?;
+            // Buffers without a stride can have more bytes than a vertex.
+            let end = compact.offsets[s].saturating_add(compact.formats[s].bytes() as u16);
+            compact.stride = compact.stride.max(end);
             table.buffer_of[s] = spec.buf_idx;
             if divisors[usize::from(spec.buf_idx)] != 0 {
                 inst_mask |= 1 << s;

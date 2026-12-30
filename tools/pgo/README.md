@@ -25,7 +25,7 @@ a message instead of ignoring the profile.
 4. `cargo xtask merge-profile FOLDER...` replaces `driver.profdata`. Each
    folder counts the same, whether it ran for a second or an hour.
 
-The kinds of work in the current one, all on an RK3326 with 640x480 or more:
+The kinds of work in the current one, all on an RK3326 with 1024x768:
 
 | Folder | Work |
 | --- | --- |
