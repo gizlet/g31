@@ -515,11 +515,12 @@ impl Arrays {
         }
         let numbered = reads_number(&loc[..n_attrs]);
         let array = self.unmapped_attributes()?;
-        let elem_ptr = array.element.as_ref().map(Arc::as_ptr);
-        let skip_static = index.is_some()
-            && array.element.as_ref().is_some_and(|el| {
-                !el.is_static.load(Ordering::Acquire) && el.version.load(Ordering::Acquire) > 2
-            });
+        // An array object can have indices that this draw does not read.
+        let element = array.element.as_ref().filter(|_| index.is_some());
+        let elem_ptr = element.map(Arc::as_ptr);
+        let skip_static = element.is_some_and(|el| {
+            !el.is_static.load(Ordering::Acquire) && el.version.load(Ordering::Acquire) > 2
+        });
         if !skip_static {
             let guard = array.general_mesh_cache.borrow();
             let len = guard.entries.len();
@@ -624,13 +625,13 @@ impl Arrays {
                                 }
                                 vbo_store = Some(buffer);
                             }
-                            if let Some(element) = array.element.as_ref()
+                            if let Some(element) = element
                                 && !check(element, entry.element_version)?
                             {
                                 return Ok(None);
                             }
                             if let Some(store) = vbo_store {
-                                if let Some(element) = array.element.as_ref()
+                                if let Some(element) = element
                                     && Arc::ptr_eq(store, element)
                                 {
                                     if *vbo_ver != entry.element_version {
@@ -677,7 +678,7 @@ impl Arrays {
                                 }
                                 bufs[slot] = Some(buffer);
                             }
-                            if let Some(element) = array.element.as_ref()
+                            if let Some(element) = element
                                 && !check(element, entry.element_version)?
                             {
                                 return Ok(None);
@@ -686,7 +687,7 @@ impl Arrays {
                                 let Some(store) = bufs[slot] else {
                                     continue;
                                 };
-                                if let Some(element) = array.element.as_ref()
+                                if let Some(element) = element
                                     && Arc::ptr_eq(store, element)
                                 {
                                     if versions[slot] != entry.element_version {

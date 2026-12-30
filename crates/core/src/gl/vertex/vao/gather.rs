@@ -385,3 +385,29 @@ fn a_gathered_mesh_keeps_its_instances_apart() {
     let kept = arrays.general_mesh(3, loc, &order, None, 0, 6, TRIANGLES, None, 0);
     assert!(kept.unwrap().is_none());
 }
+
+#[test]
+fn a_mesh_is_found_again_beside_indices_that_it_does_not_read() {
+    let mut arrays = Arrays::default();
+    let position = attribute(0);
+    lock(position.buffer.as_ref().unwrap()).data = vec![0; 6 * 16];
+    arrays.zero.attrs[0] = position;
+    arrays.zero.element = attribute(0).buffer;
+    let loc = crate::gl::locations([0]);
+    let order = order(3, vec![0, 1, 2], 1);
+    let mesh = arrays.general_mesh(1, loc, &order, None, 0, 3, TRIANGLES, None, 0);
+    let mesh = mesh.unwrap().unwrap();
+    let look = |arrays: &Arrays, first| {
+        // SAFETY: the vertices are in a buffer.
+        let hit = unsafe {
+            arrays.cached_general_mesh(
+                1, loc, None, first, 3, 1, TRIANGLES, None, 0, None, true, false, None,
+            )
+        };
+        hit.unwrap().map(|(mesh, ..)| mesh)
+    };
+    assert!(look(&arrays, 0).is_some_and(|found| Arc::ptr_eq(&found, &mesh)));
+    assert!(look(&arrays, 3).is_none_or(|other| !Arc::ptr_eq(&other, &mesh)));
+    arrays.zero.element = None;
+    assert!(look(&arrays, 0).is_some_and(|found| Arc::ptr_eq(&found, &mesh)));
+}
