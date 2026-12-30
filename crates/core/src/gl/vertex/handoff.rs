@@ -766,7 +766,7 @@ struct FboWork {
     fs_waits: SmallWaits,
     server_waits: Vec<g31_linux::Fence>,
     worker_slot: Arc<WorkerSlot>,
-    done: gpu_draw::Completion,
+    done: running::Completion,
     lane: usize,
     pending_cost: usize,
     ioctl_seq: u64,
@@ -795,7 +795,7 @@ struct MrtWork {
     fs_waits: SmallWaits,
     server_waits: Vec<g31_linux::Fence>,
     worker_slot: Arc<WorkerSlot>,
-    done: gpu_draw::Completion,
+    done: running::Completion,
 }
 
 type DeferredRead = (WriteSlot, SmallBufs, SmallIds);
@@ -1801,7 +1801,7 @@ fn publish(
     write_slot: WriteSlot,
     held_slot: Option<WriteSlot>,
     worker_slot: &WorkerSlot,
-    done: gpu_draw::Completion,
+    done: running::Completion,
 ) {
     let release = move |ok| {
         release_write_slot(&write_slot, ok);
@@ -2637,7 +2637,7 @@ impl Outputs {
 }
 
 struct Pass {
-    token: gpu_draw::Running,
+    token: running::Running,
     // None denotes a pass whose reads or writes need full serialization.
     outputs: Option<Outputs>,
     // Additional MRT color attachment reservation IDs beyond `outputs.color`.
@@ -3792,7 +3792,7 @@ impl Queue {
             }
         }
         if self.0.len() > 1
-            && (count > 0 || gpu_draw::Running::any_failed() || self.active_len() >= MAX_INFLIGHT)
+            && (count > 0 || running::Running::any_failed() || self.active_len() >= MAX_INFLIGHT)
         {
             let mut any_tail_done = false;
             for pass in self.0.iter().skip(1) {
@@ -3974,7 +3974,7 @@ pub(in crate::gl) fn flush_pending_gl_mips(c: &mut Binding) -> Result<()> {
             keep_waits,
         }) => {
             let slot = new_write_slot(Some(owned_writes));
-            let (token, done) = gpu_draw::Running::pair();
+            let (token, done) = running::Running::pair();
             let release = slot.clone();
             fence.on_complete(move |ok| {
                 release_write_slot(&release, ok);
@@ -4199,7 +4199,7 @@ pub(in crate::gl) fn push_compute_write(
     keep: Box<dyn Send>,
 ) {
     let slot = new_write_slot(Some(vec![writer]));
-    let (token, done) = gpu_draw::Running::pair();
+    let (token, done) = running::Running::pair();
     let release = slot.clone();
     fence.on_complete(move |ok| {
         // Release the lease before waking any CPU waiter of the token.
@@ -4438,7 +4438,6 @@ pub(in crate::gl) fn eligible(c: &Binding) -> bool {
         && i.flight.is_none()
         && !i.feedback_running()
         && i.queries.can_detach()
-        && i.gpu_draw.is_none()
         && (i.clear.is_some() || release)
         && (release || !i.pending.is_empty() && i.clears.is_empty())
         && i.barriers.is_empty()
@@ -4874,7 +4873,7 @@ pub(in crate::gl) fn submit_switch(
     else {
         return job.wait(|| lose(c));
     };
-    let (token, done) = gpu_draw::Running::pair();
+    let (token, done) = running::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
     if held.is_empty() {
         extra_held.clear();
@@ -4992,7 +4991,7 @@ fn try_submit_offload(
     let mut shader_bytes = 0usize;
     let mut ops = 0usize;
     let mut total_jobs = 0usize;
-    let mut arrays_ok = c.inputs.gpu_draw.is_none() && c.inputs.clears.is_empty();
+    let mut arrays_ok = c.inputs.clears.is_empty();
     let mut sampled = Sampled::default();
     // Draws with the same addresses differ in nothing that matters here.
     let mut seen: [Option<([usize; 2], u16)>; 32] = [None; 32];
@@ -5426,7 +5425,7 @@ fn try_submit_offload(
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
-    let (token, done) = gpu_draw::Running::pair_completion();
+    let (token, done) = running::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
     others::list(c, &worker_slot, sampled_ids, written);
     let has_deferred_war = deferred_war.is_some();
@@ -5848,7 +5847,7 @@ fn try_submit_mrt_offload(
     let pending = std::mem::replace(&mut c.inputs.pending, take_pending_buf());
     let clears = std::mem::take(&mut c.inputs.clears);
     c.inputs.submitted(true);
-    let (token, done) = gpu_draw::Running::pair_completion();
+    let (token, done) = running::Running::pair_completion();
     let worker_slot = WorkerSlot::new();
     others::list(c, &worker_slot, sampled_ids, written);
     let has_deferred_war = deferred_war.is_some();
@@ -5943,7 +5942,6 @@ pub(super) fn submit_default_async(
         || c.inputs.flight.is_some()
         || c.inputs.feedback_running()
         || !c.inputs.queries.can_detach()
-        || c.inputs.gpu_draw.is_some()
     {
         return None;
     }
@@ -6276,7 +6274,7 @@ fn submit_default_async_single(
         }
         return Some(job.wait(|| lose(c)));
     };
-    let (token, done) = gpu_draw::Running::pair();
+    let (token, done) = running::Running::pair();
     let write_slot: WriteSlot = new_write_slot(Some(write));
     if held_leases_vec.is_empty() {
         held.clear();
@@ -6326,7 +6324,6 @@ pub(super) fn snapshot_fences(c: &mut Binding, device_id: u64) -> Option<Vec<Wai
         || c.inputs.flight.is_some()
         || c.inputs.feedback_running()
         || !c.inputs.queries.can_detach()
-        || c.inputs.gpu_draw.is_some()
         || has_work(c)
     {
         return None;

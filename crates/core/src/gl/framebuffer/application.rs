@@ -100,7 +100,7 @@ macro_rules! gl {
 #[path = "application/feedback.rs"]
 mod feedback;
 #[path = "application/indirect.rs"]
-mod indirect_draw;
+mod indirect;
 #[path = "application/mrt.rs"]
 mod mrt;
 #[path = "application/uniforms.rs"]

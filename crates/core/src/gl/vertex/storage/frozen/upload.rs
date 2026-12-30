@@ -103,7 +103,7 @@ fn complete(device: &Device, source: Frozen<Source>) -> Result<Buffer> {
 }
 
 // The command can be orphaned, deleted or overwritten as soon as the
-// call returns. Pin its precise input and its charge like an indirect draw.
+// call returns. Pin its precise input and its charge.
 // Never keep a GL store lock during a producer wait, import or transfer.
 pub(super) fn stage_command<T>(
     store: &Store,
@@ -207,71 +207,4 @@ fn chainable(device: &Device, write: &Write) -> Option<Fence> {
         && !write.failed.load(Ordering::Acquire)
         && write.fence.status() == Status::Active)
         .then(|| write.fence.clone())
-}
-
-// Plan::freeze calls stage once per distinct window. Preserve its subview
-// offsets and budget references while replacing each source with its slot.
-// Three slots cover all command, vertex and optional index inputs.
-pub(super) fn prepare<P, T: Clone>(
-    c: &Binding,
-    offset: usize,
-    width: u32,
-    mut stage: impl FnMut(&Window<'_>) -> Result<Frozen<P>>,
-    mut complete: impl FnMut(Frozen<P>) -> Result<T>,
-) -> Result<DrawInputs<T>> {
-    let mut sources = [None, None, None];
-    let views = capture(c, offset, width, |plan| {
-        let mut slots = sources.iter_mut().enumerate();
-        plan.freeze(|w| {
-            let (index, slot) = slots.next().ok_or(INVALID_OPERATION)?;
-            let src = stage(w)?;
-            let view = Frozen {
-                buffer: index,
-                offset: src.offset,
-                bytes: src.bytes,
-                _charge: src._charge.clone(),
-            };
-            *slot = Some(src);
-            Ok(view)
-        })
-    })?;
-    // capture returned only owned data. Even a failed wait or import must
-    // release every remaining source, destination and budget reservation.
-    let mut ready = [None, None, None];
-    for (dst, source) in ready.iter_mut().zip(sources) {
-        *dst = source.map(&mut complete).transpose()?;
-    }
-    let resolve = |v: Frozen<usize>| -> Result<Frozen<T>> {
-        let buffer = ready
-            .get(v.buffer)
-            .and_then(Option::as_ref)
-            .ok_or(INVALID_OPERATION)?;
-        Ok(Frozen {
-            buffer: buffer.clone(),
-            offset: v.offset,
-            bytes: v.bytes,
-            _charge: v._charge,
-        })
-    };
-    let indices = if let Some((idx, width)) = views.indices {
-        Some((resolve(idx)?, width))
-    } else {
-        None
-    };
-    Ok(DrawInputs {
-        command: resolve(views.command)?,
-        vertices: resolve(views.vertices)?,
-        stride: views.stride,
-        indices,
-    })
-}
-
-pub(super) fn freeze(c: &Binding, offset: usize, width: u32) -> Result<DrawInputs> {
-    prepare(
-        c,
-        offset,
-        width,
-        |w| stage(c.frames.device.as_ref().ok_or(INVALID_OPERATION)?, w),
-        |s| complete(c.frames.device.as_ref().ok_or(INVALID_OPERATION)?, s),
-    )
 }

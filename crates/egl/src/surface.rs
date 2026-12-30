@@ -348,17 +348,13 @@ impl Surface {
             depth.submitted = false;
         }
     }
-    pub(super) fn poll_query(
-        &mut self,
-        query: &g31_abi::GlOcclusion,
-        color_only: bool,
-    ) -> Result<i32, i32> {
+    pub(super) fn poll_query(&mut self, query: &g31_abi::GlOcclusion) -> Result<i32, i32> {
         let Some(img) = self.acquire_image(false)? else {
             return Ok(g31_abi::OCCLUSION_RETRY);
         };
         let [w, h] = self.size;
         let format = self.layout.fourcc();
-        let depth = if self.depth_stencil && !color_only {
+        let depth = if self.depth_stencil {
             Some(self.ensure_depth(img.render)?)
         } else {
             None
@@ -400,7 +396,7 @@ impl Surface {
         }
         Ok(rc)
     }
-    pub(crate) fn flush(&mut self, gl: &g31_abi::GlApi, color_only: bool) -> Result<(), i32> {
+    pub(crate) fn flush(&mut self, gl: &g31_abi::GlApi) -> Result<(), i32> {
         if !(gl.pending)() {
             // End the previous color pass even if it did not contain triangles.
             // SAFETY: without packets core only drops the clear marker.
@@ -412,9 +408,7 @@ impl Surface {
         }
         let img = self.image()?;
         let format = self.layout.fourcc();
-        // Indirect draws never touch the optional default depth plane.
-        // Do not allocate one or mark stale contents as initialized.
-        if self.depth_stencil && !color_only {
+        if self.depth_stencil {
             let [w, h] = self.size;
             let d = self.ensure_depth(img.render)?;
             // SAFETY: surface lock excludes simultaneous use and destruction.

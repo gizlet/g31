@@ -12,9 +12,9 @@ mod capture;
 mod clears;
 mod feedback;
 mod geometry;
-mod gpu_draw;
 pub(super) mod handoff;
 mod indexed;
+mod indirect;
 pub(super) fn strict_audit() -> bool {
     indexed::strict_audit()
 }
@@ -27,6 +27,7 @@ mod parts;
 mod polygon;
 pub(super) mod query;
 mod recent;
+mod running;
 mod storage;
 mod stream;
 mod vao;
@@ -787,10 +788,6 @@ pub(super) struct Inputs {
     has_mesh: bool,
     pipeline_splits: u8,
     pipeline_split_fbo: u32,
-    // A GPU argument stream can only own a complete, isolated color pass.
-    gpu_draw: Option<Box<gpu_draw::Packet>>,
-    #[cfg(test)]
-    inspect_indirect: bool,
     barriers: Vec<usize>,
     /// Optional off-FBO `glCopyImageSubData` destination coalescing into `pending`.
     pub(super) copy_target: Option<(super::texture::Slot, i32)>,
@@ -828,11 +825,10 @@ struct Recording {
     pipeline_split_fbo: u32,
 }
 impl Inputs {
-    /// Exchange what is recorded. Indirect draws and barriers cannot wait, see
-    /// `can_defer_blit`.
+    /// Exchange what is recorded. Barriers cannot wait, see `can_defer_blit`.
     fn swap_recording(&mut self, r: &mut Recording) {
         use std::mem::swap;
-        debug_assert!(self.gpu_draw.is_none() && self.barriers.is_empty());
+        debug_assert!(self.barriers.is_empty());
         swap(&mut self.budget, &mut r.budget);
         swap(&mut self.clear, &mut r.clear);
         swap(&mut self.load_dirty, &mut r.load_dirty);
@@ -1366,7 +1362,7 @@ extern "C" fn disabled(index: u32) {
     vao::enable(index, false)
 }
 fn admit_blit(c: &Binding, n: usize) -> Result<()> {
-    if c.inputs.submission_failed || pending_indirect(c) {
+    if c.inputs.submission_failed {
         return Err(INVALID_OPERATION);
     }
     if c.inputs.copy_target.is_none() {
@@ -1441,7 +1437,7 @@ fn admit_draw_slots(c: &mut Binding, n: usize) -> Result<u8> {
     }
     c.inputs.discard_zs = false;
     c.raster.ensure_blend_cache();
-    if c.inputs.submission_failed || pending_indirect(c) {
+    if c.inputs.submission_failed {
         return Err(INVALID_OPERATION);
     }
     let (selected, draw_slots) = c.frames.require_draw_slots()?;
@@ -1572,7 +1568,6 @@ pub(super) fn can_defer_blit(c: &Binding) -> bool {
         && c.inputs.flight.is_none()
         && !c.inputs.feedback_running()
         && c.inputs.queries.can_detach()
-        && c.inputs.gpu_draw.is_none()
         && !c.inputs.observed()
         && c.inputs.barriers.is_empty()
 }
@@ -1705,7 +1700,6 @@ pub(super) fn try_promote_leading_clear(
         || c.inputs.clears.is_empty()
         || c.inputs.observed()
         || !c.inputs.barriers.is_empty()
-        || c.inputs.gpu_draw.is_some()
     {
         return;
     }
@@ -1796,7 +1790,6 @@ pub(super) fn try_promote_fullscreen_clear(c: &mut Binding, colors: &super::fram
         || !c.inputs.clears.is_empty()
         || c.inputs.pending.is_empty()
         || c.inputs.observed()
-        || c.inputs.gpu_draw.is_some()
     {
         return;
     }
@@ -2262,9 +2255,6 @@ impl Draw {
             base,
             range_hint,
         } = self;
-        if pending_indirect(c) {
-            return Err(INVALID_OPERATION);
-        }
         if c.inputs.copy_target.is_some() {
             flush_copy_target(c, true)?;
         }
@@ -2781,7 +2771,6 @@ impl Draw {
             || count < 3
             || instances < 1
             || lost(c)
-            || pending_indirect(c)
             || c.inputs.copy_target.is_some()
             || c.inputs.feedback.restarts() && self.index.is_some()
         {
@@ -3025,9 +3014,6 @@ extern "C" fn blend_barrier() {
         if lost(c) {
             return Err(0x507);
         }
-        if pending_indirect(c) {
-            return Err(INVALID_OPERATION);
-        }
         if c.inputs.copy_target.is_some() {
             flush_copy_target(c, true)?;
         }
@@ -3043,7 +3029,7 @@ pub(super) extern "C" fn begin(color: u32) {
         if c.inputs.copy_target.is_some() {
             flush_copy_target(c, true)?;
         }
-        if c.inputs.submission_failed || pending_indirect(c) {
+        if c.inputs.submission_failed {
             return Err(INVALID_OPERATION);
         }
         if c.inputs.observed() {
@@ -3085,7 +3071,7 @@ pub(super) fn clear_bound(
     color: u32,
     state: super::raster::State,
 ) -> Result<()> {
-    if c.legacy.in_begin() || c.inputs.submission_failed || pending_indirect(c) {
+    if c.legacy.in_begin() || c.inputs.submission_failed {
         return Err(INVALID_OPERATION);
     }
     if c.inputs.copy_target.is_some() {
@@ -3206,7 +3192,6 @@ impl Inputs {
         self.submission_failed
             || self.flight.is_some()
             || self.load_dirty
-            || self.gpu_draw.is_some()
             || !self.pending.is_empty()
             || !self.clears.is_empty()
     }
@@ -3297,7 +3282,6 @@ impl Inputs {
             || self.pending.is_empty()
             || (!self.clears.is_empty() && !allow_clears)
             || !self.barriers.is_empty()
-            || self.gpu_draw.is_some()
             || ops > pass_limit
         {
             return None;
@@ -3376,7 +3360,6 @@ impl Inputs {
         for lease in write {
             lease.complete();
         }
-        self.gpu_draw = None;
         self.submitted(true);
         Flush::Rejected(0)
     }
@@ -3402,14 +3385,6 @@ impl Inputs {
 /// Inactive images can be sampled or busy in another context. Do not
 /// convert or acquire them just because they are attached to the FBO.
 pub(super) fn written_slots(c: &Binding) -> u8 {
-    if let Some(packet) = &c.inputs.gpu_draw {
-        // A preceding full clear still writes the single attachment.
-        return if c.inputs.clear.is_some() {
-            1
-        } else {
-            packet.written_slots()
-        };
-    }
     if c.inputs.clear.is_some() {
         return c.frames.all_slots();
     }
@@ -3419,9 +3394,6 @@ pub(super) fn written_slots(c: &Binding) -> u8 {
         .fold(c.inputs.pending_written_slots, |bits, (_, s, _, _)| {
             bits | s.written()
         })
-}
-pub(super) fn pending_indirect(c: &Binding) -> bool {
-    c.inputs.gpu_draw.is_some()
 }
 pub(super) fn has_work(c: &Binding) -> bool {
     c.inputs.has_work()
@@ -3631,8 +3603,7 @@ unsafe fn surface(
 }
 enum Flush {
     Rejected(i32),
-    Streaming(gpu_draw::Running),
-    Indirect(Box<gpu_draw::Submission>),
+    Streaming(running::Running),
     Active {
         fence: g31_linux::Fence,
         write: Vec<g31_linux::ImageWrite>,
@@ -3649,14 +3620,6 @@ impl Flush {
             Self::Rejected(code) => code,
             Self::Streaming(stream) => {
                 if stream.wait(std::time::Duration::from_secs(5)).is_err() {
-                    lost();
-                    -1
-                } else {
-                    0
-                }
-            }
-            Self::Indirect(draw) => {
-                if draw.execute().is_err() {
                     lost();
                     -1
                 } else {
@@ -4435,12 +4398,6 @@ fn try_submit_bound(
         .rposition(Option::is_some)
         .ok_or(INVALID_OPERATION)?
         + 1;
-    if pending_indirect(c) {
-        drain_server_waits(c)?;
-        // The Linux group, including its Keep snapshots, owns the write
-        // lease. Acquiring a second one below would conflict with itself.
-        return gpu_draw::take(c, device, colors, flip_y);
-    }
     // The indexed pass keeps an implicit destination alpha of one for X
     // formats even when no other draw buffer is selected. In release mode,
     // fixed-function blends never read destination alpha and scanout ignores X.
@@ -4881,8 +4838,7 @@ fn try_submit_bound(
         && !c.trace_lists
         && !needs_bands
         && !c.force_tile_rows
-        && i.barriers.is_empty()
-        && i.gpu_draw.is_none();
+        && i.barriers.is_empty();
     let one = !multi && dst.samples == 0;
     let rasters = if deferred {
         stream::Rasters::default()
@@ -5347,8 +5303,8 @@ pub(super) fn lookup(name: &[u8]) -> *const c_void {
         b"glEnableVertexAttribArray" => enabled as _,
         b"glDisableVertexAttribArray" => disabled as _,
         b"glDrawArrays" => arrays as _,
-        b"glDrawArraysIndirect" => gpu_draw::arrays as _,
-        b"glDrawElementsIndirect" => gpu_draw::elements as _,
+        b"glDrawArraysIndirect" => indirect::arrays as _,
+        b"glDrawElementsIndirect" => indirect::elements as _,
         b"glDrawElements" => elements as _,
         b"glDrawElementsBaseVertex"
         | b"glDrawElementsBaseVertexEXT"

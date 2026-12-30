@@ -36,7 +36,7 @@ impl Operand<'_> {
         self,
         device: &Device,
         launch: Launch,
-        args: Option<&draw::Frozen>,
+        args: Option<&frozen::Frozen>,
         out: Option<(&Buffer, u64, u64)>,
         deps: &[&Fence],
     ) -> Result<(Fence, Option<g31_linux::IndirectImageResult>)> {
@@ -385,7 +385,7 @@ pub(super) fn issue(
                 .is_none())
     {
         let args = command
-            .map(|(s, r)| draw::freeze_command(device, &s, r))
+            .map(|(s, r)| frozen::freeze_command(device, &s, r))
             .transpose()?;
         let (fence, outcome) = program.submit(device, launch, args.as_ref(), None, &[])?;
         return Ok((fence, image::completion(args, outcome)));
@@ -402,7 +402,7 @@ pub(super) fn issue(
     let next = buffers.issued.checked_add(1).ok_or(OUT_OF_MEMORY)?;
     buffers.pending.try_reserve(1).map_err(|_| OUT_OF_MEMORY)?;
     let args = command
-        .map(|(s, r)| draw::freeze_command(device, &s, r))
+        .map(|(s, r)| frozen::freeze_command(device, &s, r))
         .transpose()?;
     // A full overwrite need not allocate a new SSBO when the last private
     // generation is idle. Keep the store locked through submission so a

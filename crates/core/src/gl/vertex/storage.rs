@@ -4,16 +4,13 @@
 use super::*;
 mod atomic;
 pub(in crate::gl) use atomic::dispatch_atomic;
-mod draw;
+mod frozen;
 mod geometry;
 mod image;
 pub(in crate::gl) use image::{dispatch_image, dispatch_vector, dispatch_word};
 mod indirect;
 mod texels;
 pub(super) mod uniform;
-#[cfg(test)]
-pub(super) use draw::inspect_draw;
-pub(super) use draw::{DrawInputs, draw_inputs};
 use g31_compiler::ScalarKernel;
 use g31_linux::{Buffer, Device, Fence, MemoryKind, Status};
 pub(super) use geometry::{GeometryJob, preflight_geometry, publish_geometry};
@@ -60,7 +57,7 @@ impl Indexed {
 // retires, independently of how long the output stays in the GL store.
 struct Submission {
     write: Arc<Write>,
-    _command: Option<draw::Frozen>,
+    _command: Option<frozen::Frozen>,
 }
 
 #[derive(Default)]
@@ -79,7 +76,7 @@ pub(super) struct Bindings {
     failed: Arc<AtomicBool>,
 }
 impl Bindings {
-    fn track(&mut self, write: Arc<Write>, command: Option<draw::Frozen>) {
+    fn track(&mut self, write: Arc<Write>, command: Option<frozen::Frozen>) {
         self.pending.push_back(Submission {
             write,
             _command: command,

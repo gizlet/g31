@@ -424,18 +424,18 @@ mod tests {
         );
         context.markers.0.push((Arc::downgrade(&marker), false));
         context
-            .poll_raster(|_| panic!("unpublished producer"))
+            .poll_raster(|| panic!("unpublished producer"))
             .unwrap();
         assert_eq!(TIMEOUT.get(), u64::MAX);
         producer.settle(Ok(()));
         context
-            .poll_raster(|_| panic!("unsignaled dependency"))
+            .poll_raster(|| panic!("unsignaled dependency"))
             .unwrap();
         assert_eq!(TIMEOUT.get(), 0);
         assert_eq!(context.dependencies.len(), 1);
         READY.set(1);
         for status in [g31_abi::OCCLUSION_RETRY, g31_abi::OCCLUSION_PENDING, 0] {
-            context.poll_raster(|_| Ok(status)).unwrap();
+            context.poll_raster(|| Ok(status)).unwrap();
             assert!(context.dependencies.is_empty());
             assert!(context.switch_with(|_| panic!("pending marker")).is_none());
             assert_eq!(marker.wait(0), Ok(None));
@@ -448,7 +448,7 @@ mod tests {
         context.markers.0.push((Arc::downgrade(&failed), false));
         context.dependencies.push(failed_dependency(table));
         assert_eq!(
-            context.poll_raster(|_| panic!("lost dependency")),
+            context.poll_raster(|| panic!("lost dependency")),
             Err(CONTEXT_LOST)
         );
         assert_eq!(failed.wait(0), Err(CONTEXT_LOST));

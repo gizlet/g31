@@ -11,12 +11,12 @@ use g31_linux::{ImageStoreGrid, ImageStoreKernel, ImageStoreSource, IndirectImag
 pub(super) struct Indirect {
     // The Buffer pins the physical generation. Frozen also keeps the GL
     // page charge until the helper can no longer read this command.
-    _command: draw::Frozen,
+    _command: frozen::Frozen,
     result: IndirectImageResult,
 }
 
 pub(super) fn completion(
-    args: Option<draw::Frozen>,
+    args: Option<frozen::Frozen>,
     outcome: Option<IndirectImageResult>,
 ) -> Option<Indirect> {
     args.zip(outcome).map(|(command, result)| Indirect {
@@ -31,7 +31,7 @@ struct Pending {
     // the kernel has finished reading. Later subuploads must copy on write.
     _source: Option<LoadPlan>,
     // Keep a frozen SSBO and its GL page charge through the image fence.
-    _storage: Option<draw::Frozen>,
+    _storage: Option<frozen::Frozen>,
     write: Option<(StorePlan, Plane)>,
     fence: Fence,
 }
@@ -276,7 +276,7 @@ fn issue(
             )
             .map(|f| (f, None)),
         Launch::Indirect(store, span) => {
-            let command = draw::freeze_command(&device, &store, span)?;
+            let command = frozen::freeze_command(&device, &store, span)?;
             device
                 .dispatch_image_indirect(
                     kernel,
@@ -557,7 +557,7 @@ fn issue_vector_image(
     // Preserve a live GPU-produced interval as-is. Mixed histories use the
     // same GPU overlays as indirect draws, never a host SSBO readback. A
     // live same-file producer is ordered by an in_sync, not a CPU wait.
-    let (source, producer) = draw::freeze_command_chained(device, &binding.store, span)?;
+    let (source, producer) = frozen::freeze_command_chained(device, &binding.store, span)?;
     let plane = plan.prepare(device, grid.covered() == plan.size())?;
     if super::super::handoff::can_publish_compute(c, device, &plane) {
         // Publish now; the exclusive write lease goes to the detached-pass

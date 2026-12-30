@@ -445,7 +445,7 @@ impl ComputeProgram {
 }
 
 fn check(c: &mut Binding) -> Result<()> {
-    if c.client != Client::Es || c.legacy.in_begin() || vertex::pending_indirect(c) {
+    if c.client != Client::Es || c.legacy.in_begin() {
         return Err(INVALID_OPERATION);
     }
     // A dispatch no longer follows a full drain of detached passes. Still

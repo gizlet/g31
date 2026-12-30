@@ -374,7 +374,7 @@ pub(super) fn pass_tile_bounds(
 }
 
 pub(super) struct Flight {
-    token: gpu_draw::Running,
+    token: running::Running,
     // Retain one reference per run until the vendor regains its target.
     // Otherwise a very fast completion could skip the final poll.
     generations: Vec<query::Occlusion>,
@@ -383,8 +383,7 @@ pub(super) struct Flight {
 impl Inputs {
     /// Whether no draw of the pass has to come apart.
     pub(super) fn draws_whole(&self) -> bool {
-        self.gpu_draw.is_none()
-            && self.barriers.is_empty()
+        self.barriers.is_empty()
             && self.pending.iter().all(|p| {
                 p.generated.is_none()
                     && !p.raster.expands()
@@ -396,14 +395,9 @@ impl Inputs {
 
 fn generations(i: &Inputs) -> Result<Vec<query::Occlusion>> {
     let mut set = Vec::<query::Occlusion>::new();
-    set.try_reserve_exact(i.pending.len() + usize::from(i.gpu_draw.is_some()))
+    set.try_reserve_exact(i.pending.len())
         .map_err(|_| OUT_OF_MEMORY)?;
-    for q in i
-        .pending
-        .iter()
-        .filter_map(|p| p.occlusion.as_ref())
-        .chain(i.gpu_draw.as_deref().and_then(gpu_draw::Packet::occlusion))
-    {
+    for q in i.pending.iter().filter_map(|p| p.occlusion.as_ref()) {
         if !set.last().is_some_and(|x| x.ptr_eq(q)) {
             set.push(q.clone());
         }
@@ -500,9 +494,8 @@ pub(super) fn launch(device: &Device, colors: &Colors, depth: Option<&Plane>, fl
         let ready = generations(&c.inputs).and_then(|generations| {
             // Tests let another thread wait for one job after the other.
             let apart = super::audited();
-            let run = match submit_bound(c, device, colors, depth, flip_y, apart)? {
-                Flush::Streaming(run) => Ok(run),
-                Flush::Indirect(job) => job.start(),
+            let token = match submit_bound(c, device, colors, depth, flip_y, apart)? {
+                Flush::Streaming(run) => run,
                 Flush::Rejected(g31_abi::BUSY) => return Ok(RETRY),
                 Flush::Rejected(code) => return Ok(code),
                 Flush::Active {
@@ -511,7 +504,7 @@ pub(super) fn launch(device: &Device, colors: &Colors, depth: Option<&Plane>, fl
                     held,
                     _reads,
                 } => {
-                    let (token, done) = gpu_draw::Running::pair_completion();
+                    let (token, done) = running::Running::pair_completion();
                     fence.on_complete(move |ok| {
                         drop(_reads);
                         if ok {
@@ -523,14 +516,8 @@ pub(super) fn launch(device: &Device, colors: &Colors, depth: Option<&Plane>, fl
                         }
                         done.complete(ok);
                     });
-                    Ok(token)
+                    token
                 }
-            };
-            let Ok(token) = run else {
-                for q in generations {
-                    q.mark_failed();
-                }
-                return Ok(fail(c));
             };
             c.inputs.flight = Some(Flight { token, generations });
             Ok(PENDING)
@@ -1204,7 +1191,7 @@ impl Submission {
             cursor: Default::default(),
             raster: false,
         };
-        let (token, finish) = gpu_draw::Running::pair();
+        let (token, finish) = running::Running::pair();
         let accepted = permit.start(
             TIMEOUT,
             move |prior| stream.step(prior),
@@ -1266,7 +1253,7 @@ mod tests {
     }
 
     fn start() -> impl FnOnce(bool) + Send + 'static {
-        let (token, notify) = gpu_draw::Running::mock();
+        let (token, notify) = running::Running::mock();
         current(|c| {
             let generations = generations(&c.inputs)?;
             assert_eq!(generations.len(), 1);

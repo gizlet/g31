@@ -31,9 +31,6 @@ extern "C" fn clear_color(r: f32, g: f32, b: f32, a: f32) {
     })
 }
 extern "C" fn clear(mask: u32) {
-    if current(false, false, |c, _| c.indirect_pending) && !submitted(state::flush_current()) {
-        return;
-    }
     if let Err(e) = state::before_gpu() {
         return current(false, (), |c, _| record(c, state::gl_error(e)));
     }
@@ -139,86 +136,18 @@ fn before_draw() -> bool {
     if !cfg!(any(test, debug_assertions)) && state::fast_draw_ready() {
         return true;
     }
-    let Some((wait, retry)) = current(false, None, |c, _| {
+    let Some(wait) = current(false, None, |c, _| {
         c.gl().map(|_| {
             let wait = c.lost || !c.dependencies.is_empty();
-            let retry = c.indirect_pending;
-            if !cfg!(any(test, debug_assertions)) && !wait && !retry {
+            if !cfg!(any(test, debug_assertions)) && !wait {
                 c.arm_fast_draw();
             }
-            (wait, retry)
+            wait
         })
     }) else {
         return false;
     };
-    if retry {
-        // A recoverable pre-submit failure still owns the pass. A clear
-        // must not discard it and an ordinary draw must not join it.
-        return submitted(state::flush_current());
-    }
     !wait || submitted(state::before_gpu())
-}
-
-// Isolate each GPU-read command from deferred raster work. Validate the
-// EGL owner before flushing, since a stale binding makes flush a no-op.
-pub(super) fn indirect_draw(
-    name: &CStr,
-    prepare: impl FnOnce() -> bool,
-    invoke: impl FnOnce(Proc),
-) {
-    let Some(owner) = state::draw_owner() else {
-        return;
-    };
-    let still_current = || state::draw_owner().is_some_and(|now| owner.ptr_eq(&now));
-    let Some(api) = current(false, None, |c, surface| {
-        let gl = c.gl()?;
-        let error = if c.lost {
-            0x507
-        } else if c.client != 0x30a0 {
-            INVALID_OPERATION
-        } else if surface.is_none() && !(state::frames(gl).bound)(false) {
-            INVALID_FRAMEBUFFER
-        } else {
-            return Some(gl);
-        };
-        record(c, error);
-        None
-    }) else {
-        return;
-    };
-    // SAFETY: the current context retains the negotiated dispatch table
-    // throughout this call. The offset is never a host address to read.
-    let target = unsafe { (api.get_proc)(name.as_ptr()) };
-    if target.is_null() {
-        (api.record_error)(INVALID_OPERATION);
-        return;
-    }
-    // Recheck both EGL identity and core TLS after target callbacks.
-    if !still_current() || !prepare() || !still_current() {
-        return;
-    }
-    invoke(target);
-    if still_current() {
-        submitted(state::flush_indirect_current());
-    }
-}
-
-fn prepare_indirect() -> bool {
-    before_draw() && submitted(state::flush_current())
-}
-extern "C" fn arrays_indirect(mode: u32, offset: Proc) {
-    indirect_draw(c"glDrawArraysIndirect", prepare_indirect, |target| {
-        // SAFETY: resolved the exact GLES command from the current table.
-        let call = unsafe { std::mem::transmute::<Proc, extern "C" fn(u32, Proc)>(target) };
-        call(mode, offset)
-    })
-}
-extern "C" fn elements_indirect(mode: u32, ty: u32, offset: Proc) {
-    indirect_draw(c"glDrawElementsIndirect", prepare_indirect, |target| {
-        // SAFETY: use the indexed signature, including the index type.
-        let call = unsafe { std::mem::transmute::<Proc, extern "C" fn(u32, u32, Proc)>(target) };
-        call(mode, ty, offset)
-    })
 }
 
 fn before_query(timer: bool) -> bool {
@@ -271,6 +200,8 @@ draw_wrappers! {
         before_query(mode == 0x8e28);
     arrays(mode: u32, first: i32, count: i32) => b"glDrawArrays";
     elements(mode: u32, count: i32, ty: u32, indices: Proc) => b"glDrawElements";
+    arrays_indirect(mode: u32, offset: Proc) => b"glDrawArraysIndirect";
+    elements_indirect(mode: u32, ty: u32, offset: Proc) => b"glDrawElementsIndirect";
     base(mode: u32, count: i32, ty: u32, indices: Proc, vertex: i32)
         => b"glDrawElementsBaseVertex" | b"glDrawElementsBaseVertexEXT" | b"glDrawElementsBaseVertexOES";
     ranged(mode: u32, start: u32, end: u32, count: i32, ty: u32, indices: Proc)
@@ -365,11 +296,7 @@ pub(super) fn wrapped(api: &g31_abi::GlApi, name: &CStr) -> Proc {
     if f.is_null() {
         f
     } else {
-        match name.to_bytes() {
-            b"glDrawArraysIndirect" => arrays_indirect as Proc,
-            b"glDrawElementsIndirect" => elements_indirect as Proc,
-            bytes => wrap_draw(bytes, f),
-        }
+        wrap_draw(name.to_bytes(), f)
     }
 }
 

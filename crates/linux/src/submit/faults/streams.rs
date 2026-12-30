@@ -163,7 +163,7 @@ fn timeout_shutdown_and_device_loss_release_step_owners_before_signalling_once()
 fn a_ready_slice_reserves_its_complete_bound_without_lending_unused_jobs() {
     use crate::submit::streams::MAX_SLICE;
     assert_eq!(MAX_SLICE, 27);
-    for budget in [4, 6, MAX_SLICE] {
+    for budget in [6, MAX_SLICE] {
         let d = fixture();
         let (service, events) = manual_service(&d);
         let other = fixture();
@@ -173,7 +173,6 @@ fn a_ready_slice_reserves_its_complete_bound_without_lending_unused_jobs() {
             .collect::<Vec<_>>();
         let permit = d.reserve_stream().unwrap();
         let permit = match budget {
-            4 => permit.indirect_group(),
             6 => permit.single_target(),
             _ => permit,
         };

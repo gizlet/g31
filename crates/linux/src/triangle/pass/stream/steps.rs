@@ -5,7 +5,7 @@ use crate::{
     Buffer, RectClear, Status,
     submit::{
         RenderWrite,
-        faults::{fixture, group_fragment, test_fence},
+        faults::{accepted_fragment, fixture, test_fence},
     },
 };
 
@@ -124,7 +124,7 @@ fn exact_predecessor_and_final_success_are_required_even_for_an_empty_pass() {
     let other = Buffer::retirement_fixture_at(&d, 1);
     let depth = Buffer::retirement_fixture_at(&d, 2);
     let writer = RenderWrite::reserve(&color).unwrap();
-    let (active, retire) = group_fragment(&d, &writer);
+    let (active, retire) = accepted_fragment(&d, &writer);
     let mut cursor = StreamCursor::default();
     let pass = target(&d, &color, &depth, SampleMode::Single);
     let first = pass

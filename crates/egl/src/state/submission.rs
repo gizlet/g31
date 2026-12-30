@@ -253,108 +253,31 @@ fn steps() -> Vec<Step> {
 }
 
 #[test]
-fn indirect_orders_prior_packets_and_both_abis_in_a_surfaceless_fbo() {
+fn indirect_draws_join_the_pass_like_all_others() {
     let owner = Owner::new(0x30a0, None, true);
     let (arrays, indexed) = entries();
     log(Clear);
     arrays(4, null());
     indexed(4, 0x1403, std::ptr::without_provenance(512));
-    assert_eq!(error(), 0);
-    assert_eq!(
-        steps(),
-        [
-            Clear,
-            Drain,
-            Fbo,
-            Arrays(4, 0),
-            Drain,
-            Fbo,
-            Elements(4, 0x1403, 512),
-            Drain,
-            Fbo
-        ]
-    );
-    assert!(!pending() && !lock(&owner.0).indirect_pending);
-}
-
-#[test]
-fn same_dispatch_table_does_not_authorize_a_new_owner_after_a_wait() {
-    let original = Owner::new(0x30a0, None, true);
-    let mut replacement = None;
-    let mut invoked = false;
-    gl::indirect_draw(
-        c"glDrawArraysIndirect",
-        || {
-            flush_current().unwrap();
-            unbind();
-            let next = Owner::new(0x30a0, None, true);
-            assert!(!Arc::ptr_eq(&original.0, &next.0));
-            assert!(std::ptr::eq(
-                lock(&original.0).gl().unwrap(),
-                lock(&next.0).gl().unwrap()
-            ));
-            log(Clear);
-            replacement = Some(next);
-            true
-        },
-        |_| invoked = true,
-    );
-    assert!(!invoked);
-    assert_eq!(steps(), [Clear]);
-    assert!(pending());
-    assert_eq!(error(), 0);
-    drop(replacement);
-}
-
-#[test]
-fn desktop_stale_or_missing_surface_cannot_flush_or_consume_old_packets() {
-    let (arrays, indexed) = entries();
-    for client in [0x30a2, g31_abi::DESKTOP_COMPAT, 0x30a0] {
-        let owner = Owner::new(client, None, client != 0x30a0);
-        log(Clear);
-        arrays(4, null());
-        assert_eq!(error(), if client == 0x30a0 { 0x506 } else { 0x502 });
-        let table = real();
-        // SAFETY: switch the thread to a new owner, as a GLX bind would.
-        unsafe {
-            let foreign = (table.create)(0x30a2, null_mut());
-            assert!(!foreign.is_null() && (table.bind)(foreign));
-            indexed(4, 0x1405, null());
-            assert_eq!(error(), 0);
-            let handle = lock(&owner.0).shader.as_ref().unwrap().handle;
-            assert!((table.bind)(handle));
-            (table.destroy)(foreign);
-        }
-        assert_eq!(error(), 0);
-        assert!(pending());
-        assert_eq!(steps(), [Clear]);
+    // Neither of them submits the clear. A wrapper keeps the first function
+    // that it gets, so if another test came first, these are the functions of
+    // the core. They miss a buffer with arguments.
+    match error() {
+        0 => assert_eq!(steps(), [Clear, Arrays(4, 0), Elements(4, 0x1403, 512)]),
+        error => assert_eq!((error, steps()), (0x502, vec![Clear])),
     }
+    assert!(pending());
+    // SAFETY: only the failed software dependency is observed.
+    let dependency = unsafe { sync::failed_dependency(&*(core().interop)()) };
+    lock(&owner.0).dependencies.push(dependency);
     arrays(4, null());
+    assert_eq!(error(), 0x507);
     assert!(steps().is_empty());
+    assert!(lock(&owner.0).lost && lock(&owner.0).dependencies.is_empty());
 }
 
 #[test]
-fn indirect_retries_a_color_only_default_surface_without_allocating_depth() {
-    let owner = Owner::new(0x30a0, Some(pbuffer()), false);
-    let (arrays, _) = entries();
-    LOG.with_borrow_mut(|t| t.failure = g31_abi::NO_MEMORY);
-    arrays(4, null());
-    assert_eq!(error(), 0x505);
-    assert!(pending() && lock(&owner.0).indirect_pending);
-    assert_eq!(steps(), [Arrays(4, 0), Drain, Color]);
-    // A clear is a new pass. Retry the original color-only packet first.
-    let entry = gl::proc(c"glClear");
-    assert!(!entry.is_null());
-    // SAFETY: EGL's public glClear signature.
-    let clear = unsafe { std::mem::transmute::<Proc, extern "C" fn(u32)>(entry) };
-    clear(0x4000);
-    assert_eq!(steps(), [Drain, Color, Clear]);
-    assert_eq!(error(), 0);
-    assert!(!lock(&owner.0).indirect_pending);
-}
-
-#[test]
-fn missing_core_symbols_stay_absent_and_a_lost_submission_is_never_replayed() {
+fn missing_core_symbols_stay_absent() {
     unsafe extern "C" fn absent(_: *const c_char) -> Proc {
         null()
     }
@@ -365,44 +288,12 @@ fn missing_core_symbols_stay_absent_and_a_lost_submission_is_never_replayed() {
     for name in [c"glDrawArraysIndirect", c"glDrawElementsIndirect"] {
         assert!(gl::wrapped(&short, name).is_null());
     }
-    let owner = Owner::new(0x30a0, None, true);
-    let (array, indexed) = entries();
-    LOG.with_borrow_mut(|t| t.failure = -1);
-    indexed(4, 0x1405, std::ptr::without_provenance(256));
-    assert_eq!(error(), 0x507);
-    assert_eq!(steps(), [Elements(4, 0x1405, 256), Drain, Fbo]);
-    assert!(lock(&owner.0).lost);
-    array(4, null());
-    assert_eq!(error(), 0x507);
-    assert_eq!(finish_current(), Err(CONTEXT_LOST));
-    assert!(steps().is_empty());
-}
-
-#[test]
-fn failed_prior_flush_and_server_wait_never_reach_the_indirect_callback() {
-    let owner = Owner::new(0x30a0, None, true);
-    let (arrays, indexed) = entries();
-    log(Clear);
-    LOG.with_borrow_mut(|t| t.failure = g31_abi::NO_MEMORY);
-    indexed(4, 0x1401, null());
-    assert_eq!(error(), 0x505);
-    assert_eq!(steps(), [Clear, Drain, Fbo]);
-    assert!(pending());
-    // SAFETY: only the failed software dependency is observed.
-    let dependency = unsafe { sync::failed_dependency(&*(core().interop)()) };
-    lock(&owner.0).dependencies.push(dependency);
-    arrays(4, null());
-    assert_eq!(error(), 0x507);
-    assert!(steps().is_empty());
-    assert!(pending() && lock(&owner.0).lost);
-    assert!(lock(&owner.0).dependencies.is_empty());
 }
 
 #[test]
 fn polling_selects_attachments_without_finishing_the_context() {
-    for (fbo, color_only) in [(true, false), (false, true), (false, false)] {
-        let owner = Owner::new(0x30a0, (!fbo).then(pbuffer), fbo);
-        lock(&owner.0).indirect_pending = color_only;
+    for fbo in [true, false] {
+        let _owner = Owner::new(0x30a0, (!fbo).then(pbuffer), fbo);
         log(Clear);
         assert_eq!(steps(), [Clear]);
         for (code, preserved) in [
@@ -413,10 +304,8 @@ fn polling_selects_attachments_without_finishing_the_context() {
         ] {
             LOG.with_borrow_mut(|t| t.failure = code);
             poll_query_using(queries()).unwrap();
-            let has_depth = !fbo && !color_only;
-            assert_eq!(steps(), [Poll(fbo, has_depth, preserved && has_depth)]);
+            assert_eq!(steps(), [Poll(fbo, !fbo, preserved && !fbo)]);
             assert_eq!(pending(), code != 0);
-            assert_eq!(lock(&owner.0).indirect_pending, color_only && code != 0);
         }
     }
 }
@@ -630,7 +519,7 @@ fn handoff_checks_every_optional_prefix_and_the_current_frame_table() {
 }
 
 #[test]
-fn handoff_defers_indirect_and_poll_state_to_the_ordinary_bind() {
+fn handoff_defers_poll_state_to_the_ordinary_bind() {
     let owner = Owner::new(0x30a0, None, true);
     let f = gl::proc(c"glBindFramebuffer");
     assert!(!f.is_null());
@@ -642,14 +531,10 @@ fn handoff_defers_indirect_and_poll_state_to_the_ordinary_bind() {
         ctx.poll_draw = Some(Weak::new());
         assert!(ctx.switch_with(|_| panic!("active poll")).is_none());
         assert!(ctx.poll_draw.take().is_some());
-        ctx.indirect_pending = true;
-        assert!(ctx.switch_with(|_| panic!("pending indirect")).is_none());
-        assert!(ctx.indirect_pending);
     }
     log(Clear);
     bind(0x8d40, 3);
     assert_eq!(steps(), [Clear, Drain, Fbo, Bind(0x8d40, 3)]);
-    assert!(!lock(&owner.0).indirect_pending);
     // Missing or foreign optional tables must use the same synchronous path.
     log(Clear);
     LOG.with_borrow_mut(|t| t.failure = g31_abi::NO_MEMORY);

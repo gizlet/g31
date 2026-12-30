@@ -90,7 +90,6 @@ impl Inputs {
         if small
             || commands < 2
             || audited()
-            || self.gpu_draw.is_some()
             || !self.barriers.is_empty()
             || self.copy_target.is_some()
         {

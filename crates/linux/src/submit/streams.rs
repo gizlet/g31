@@ -5,8 +5,6 @@ use super::*;
 // Single-sample Keep and Z/S restore each use a full VS+FS snapshot
 // pair before the final VS+FS. Layered snapshots take one job per plane set.
 pub(crate) const SINGLE: usize = 6;
-// Indirect groups use one linear Keep copy plus helper, VS and FS.
-const INDIRECT: usize = 4;
 // Eight colors, packed Z/S, indirect GS patchers and both graphics slots.
 pub(super) const MAX_SLICE: usize =
     g31_bifrost::MAX_COLORS + 1 + crate::triangle::mrt::MAX_GS_PATCHES + 2;
@@ -102,7 +100,7 @@ impl Stream {
         Ok(self.previous.is_none())
     }
     fn finish(&mut self, ok: bool) {
-        // Release all submitted resources and group leases before
+        // Release all submitted resources and their leases before
         // publishing completion. Physical Pending records retain their
         // own BO pins and image leases through actual retirement.
         self.previous.take();
@@ -142,10 +140,6 @@ impl StreamPermit {
     /// Use for a single color target with optional packed Z/S.
     pub fn single_target(mut self) -> Self {
         self.budget = SINGLE;
-        self
-    }
-    pub(crate) fn indirect_group(mut self) -> Self {
-        self.budget = INDIRECT;
         self
     }
     /// Start with step(None), then resume only after the returned fence

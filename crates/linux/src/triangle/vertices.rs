@@ -13,8 +13,6 @@ use g31_bifrost::draw_indirect::{SCRATCH_BYTES, STREAM_OFFSET};
 use g31_compiler::graphics::DrawParameters;
 use std::{io, sync::Arc};
 mod blit;
-mod group;
-pub use group::{PreparedIndirectGroup, validate_gles_indirect};
 
 #[derive(Clone, Copy)]
 pub struct VertexBatch<'a> {
@@ -223,14 +221,8 @@ pub(super) struct Source<'a> {
     pub buffer: &'a Buffer,
     pub stream: Stream,
     pub indirect: Option<IndirectBatch<'a>>,
-    owner: Option<&'a Arc<RenderWrite>>,
 }
 
-struct Slice<'a> {
-    occlusion: Option<&'a crate::Occlusion>,
-    draw: IndirectBatch<'a>,
-    owner: Option<&'a Arc<RenderWrite>>,
-}
 // Hold the destination exclusively from before an optional Keep copy until
 // JS0 retires. Pre-submit errors leave it unchanged. A successful enqueue
 // transfers the guard to the kernel submission's retirement record.
@@ -330,69 +322,12 @@ impl Device {
             SampleMode::Single
         };
         let (mask, alpha) = coverage.map_or((u16::MAX, false), |(mask, alpha)| (mask & 15, alpha));
-        self.render_indirect(
-            dst,
-            offset,
-            clear,
-            draw,
-            mode,
-            inputs,
-            RasterState {
-                sample_mask: mask,
-                alpha_to_coverage: alpha,
-                first_provoking: true,
-                ..Default::default()
-            },
-            None,
-            None,
-        )
-    }
-
-    /// GLES triangle list without primitive restart or per-instance data.
-    /// The caller resolves viewport and scissor to storage coordinates
-    /// first. flip_y then changes the VS scale, never the rectangle again.
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "One resolved GLES draw and its ordered color destination"
-    )]
-    pub fn render_indirect_state_at(
-        &self,
-        dst: ColorAttachment<'_>,
-        offset: u32,
-        clear: Option<[u8; 4]>,
-        draw: IndirectBatch<'_>,
-        samples4: bool,
-        inputs: &[&Fence],
-        state: RasterState,
-    ) -> io::Result<Fence> {
-        if self.is_lost() {
-            return Err(io::Error::from_raw_os_error(libc::ENODEV));
-        }
-        let mode = if samples4 {
-            SampleMode::Layered4
-        } else {
-            SampleMode::Single
+        let state = RasterState {
+            sample_mask: mask,
+            alpha_to_coverage: alpha,
+            first_provoking: true,
+            ..Default::default()
         };
-        draw.validate_gles(dst.size, mode, state)?;
-        self.render_indirect(dst, offset, clear, draw, mode, inputs, state, None, None)
-    }
-
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "The same private helper and stream serve both graphics APIs"
-    )]
-    fn render_indirect(
-        &self,
-        dst: ColorAttachment<'_>,
-        offset: u32,
-        clear: Option<[u8; 4]>,
-        draw: IndirectBatch<'_>,
-        mode: SampleMode,
-        inputs: &[&Fence],
-        state: RasterState,
-        owner: Option<&Arc<RenderWrite>>,
-        occlusion: Option<&crate::Occlusion>,
-    ) -> io::Result<Fence> {
         dst.validate(self, offset)?;
         validate_shader(draw.program)?;
         draw.validate(
@@ -421,11 +356,7 @@ impl Device {
             clear,
             Some(vertices),
             None,
-            Some(Slice {
-                draw,
-                owner,
-                occlusion,
-            }),
+            Some(draw),
             inputs,
             mode,
             state,
@@ -585,7 +516,7 @@ impl Device {
         clear: Option<[u8; 4]>,
         vertices: Option<VertexBatch<'_>>,
         texture: Option<&super::raster::SampledImage>,
-        indirect: Option<Slice<'_>>,
+        indirect: Option<IndirectBatch<'_>>,
         inputs: &[&Fence],
         mode: SampleMode,
         state: RasterState,
@@ -630,7 +561,7 @@ impl Device {
                 stream.triangles,
                 RenderOp::Draw(RasterDraw {
                     extra: None,
-                    occlusion: indirect.as_ref().and_then(|s| s.occlusion),
+                    occlusion: None,
                     draw: BatchDraw {
                         program: v.program,
                         uniforms: &[],
@@ -651,8 +582,7 @@ impl Device {
             Some(Source {
                 buffer: v.buffer,
                 stream,
-                indirect: indirect.as_ref().map(|s| s.draw),
-                owner: indirect.and_then(|s| s.owner),
+                indirect,
             })
         } else {
             None
@@ -702,10 +632,7 @@ impl Device {
         }
         let pass = External {
             input,
-            writer: Some(match input.and_then(|src| src.owner) {
-                Some(writer) => writer.clone(),
-                None => RenderWrite::reserve(dst.buffer)?,
-            }),
+            writer: Some(RenderWrite::reserve(dst.buffer)?),
         };
         if mode == SampleMode::Layered4 {
             return msaa::submit(

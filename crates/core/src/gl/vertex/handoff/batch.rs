@@ -118,7 +118,7 @@ impl MeshLane {
                 )
                 .map_err(|_| LOST)?
         };
-        let (token, done) = gpu_draw::Running::pair();
+        let (token, done) = running::Running::pair();
         let write_slot: WriteSlot = super::new_write_slot(Some(self.write));
         let slot_cb = write_slot.clone();
         if let Some(z) = &self.depth {

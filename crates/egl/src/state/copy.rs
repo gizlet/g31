@@ -221,7 +221,7 @@ extern "C" fn submit_copy(request: Request) {
         && CURRENT.with_borrow(|slot| {
             slot.as_ref().is_some_and(|b| {
                 let c = lock(&b.context);
-                !c.lost && !c.indirect_pending && c.poll_draw.is_none() && c.markers.is_empty()
+                !c.lost && c.poll_draw.is_none() && c.markers.is_empty()
             })
         });
     // Drop the outer TLS borrow and context lock before resolving server

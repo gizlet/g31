@@ -83,7 +83,7 @@ pub use triangle::raster::{
     BlockSupport, DepthFormat, DepthStencil, LinearMip, RasterDraw, SampledImage,
     afbc_texture_bytes, texture_bytes, utiled_texture_bytes, validate_mips,
 };
-pub use triangle::vertices::{PreparedIndirectGroup, VertexBatch, validate_gles_indirect};
+pub use triangle::vertices::VertexBatch;
 pub use triangle::{MarkedTriangle, TriangleCode, TriangleTiming};
 
 use std::{

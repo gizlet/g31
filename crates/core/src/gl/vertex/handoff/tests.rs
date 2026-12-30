@@ -8,7 +8,7 @@ fn extension() -> &'static g31_abi::FrameHandoff {
 }
 
 fn attach() -> impl FnOnce(bool) + Send + 'static {
-    let (token, notify) = gpu_draw::Running::mock();
+    let (token, notify) = running::Running::mock();
     current(|c| {
         assert!(!pending(c));
         c.inputs.detached.push(Pass {
@@ -199,7 +199,7 @@ const B: Outputs = Outputs {
 };
 
 fn in_flight(outputs: Option<Outputs>) -> (Pass, impl FnOnce(bool)) {
-    let (token, done) = gpu_draw::Running::mock();
+    let (token, done) = running::Running::mock();
     (
         Pass {
             token,

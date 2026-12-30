@@ -271,7 +271,7 @@ impl Lane {
             .collect();
         let write = self.write;
         drop(self.depth);
-        let (token, done) = gpu_draw::Running::pair();
+        let (token, done) = running::Running::pair();
         self.permit
             .single_target()
             .start(

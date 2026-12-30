@@ -176,7 +176,7 @@ fn issue(
     let span = binding.map(|b| b.span.clone());
     // Snapshot before taking the output lock. Both names may refer to the
     // same store, and named stores may be rebound or orphaned independently.
-    let args = draw::freeze_command(device, source, command)?;
+    let args = frozen::freeze_command(device, source, command)?;
     let mut bytes = lock(&target_store);
     if bytes.mapping.is_some() {
         return Err(INVALID_OPERATION);

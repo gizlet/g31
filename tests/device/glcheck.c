@@ -36,9 +36,10 @@
     X(glCompileShader, COMPILESHADER) X(glCompressedTexImage2D, COMPRESSEDTEXIMAGE2D) \
     X(glCompressedTexSubImage2D, COMPRESSEDTEXSUBIMAGE2D) X(glCopyTexSubImage2D, COPYTEXSUBIMAGE2D) \
     X(glCreateProgram, CREATEPROGRAM) X(glCreateShader, CREATESHADER) X(glCullFace, CULLFACE) X(glDeleteSync, DELETESYNC) X(glDeleteTextures, DELETETEXTURES) \
-    X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
+    X(glDepthFunc, DEPTHFUNC) X(glDepthMask, DEPTHMASK) X(glDisable, DISABLE) X(glDispatchCompute, DISPATCHCOMPUTE) X(glDrawArrays, DRAWARRAYS) X(glDrawArraysInstanced, DRAWARRAYSINSTANCED) \
     X(glDrawArraysIndirect, DRAWARRAYSINDIRECT) \
-    X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
+    X(glDrawBuffers, DRAWBUFFERS) X(glDrawElements, DRAWELEMENTS) X(glDrawElementsIndirect, DRAWELEMENTSINDIRECT) \
+    X(glDrawElementsInstanced, DRAWELEMENTSINSTANCED) \
     X(glDisableVertexAttribArray, DISABLEVERTEXATTRIBARRAY) X(glEnable, ENABLE) X(glEnableVertexAttribArray, ENABLEVERTEXATTRIBARRAY) X(glEndQuery, ENDQUERY) \
     X(glFenceSync, FENCESYNC) X(glFinish, FINISH) X(glFlush, FLUSH) \
     X(glFramebufferRenderbuffer, FRAMEBUFFERRENDERBUFFER) X(glFramebufferTexture2D, FRAMEBUFFERTEXTURE2D) \
@@ -47,11 +48,11 @@
     X(glGetAttribLocation, GETATTRIBLOCATION) X(glGetError, GETERROR) X(glGetProgramiv, GETPROGRAMIV) \
     X(glGetQueryObjectuiv, GETQUERYOBJECTUIV) X(glGetShaderInfoLog, GETSHADERINFOLOG) X(glGetShaderiv, GETSHADERIV) X(glGetString, GETSTRING) \
     X(glGetUniformLocation, GETUNIFORMLOCATION) X(glIsEnabled, ISENABLED) X(glLinkProgram, LINKPROGRAM) \
-    X(glPixelStorei, PIXELSTOREI) X(glReadPixels, READPIXELS) X(glRenderbufferStorage, RENDERBUFFERSTORAGE) \
+    X(glMemoryBarrier, MEMORYBARRIER) X(glPixelStorei, PIXELSTOREI) X(glReadPixels, READPIXELS) X(glRenderbufferStorage, RENDERBUFFERSTORAGE) \
     X(glSamplerParameteri, SAMPLERPARAMETERI) X(glScissor, SCISSOR) X(glShaderSource, SHADERSOURCE) X(glStencilFunc, STENCILFUNC) \
     X(glStencilFuncSeparate, STENCILFUNCSEPARATE) X(glStencilOp, STENCILOP) X(glTexImage2D, TEXIMAGE2D) \
     X(glTexParameteri, TEXPARAMETERI) X(glTexStorage2D, TEXSTORAGE2D) X(glTexSubImage2D, TEXSUBIMAGE2D) \
-    X(glUniform1f, UNIFORM1F) X(glUniform1i, UNIFORM1I) X(glUniform2f, UNIFORM2F) X(glUniform4f, UNIFORM4F) \
+    X(glUniform1f, UNIFORM1F) X(glUniform1i, UNIFORM1I) X(glUniform1ui, UNIFORM1UI) X(glUniform2f, UNIFORM2F) X(glUniform4f, UNIFORM4F) \
     X(glUniform4fv, UNIFORM4FV) X(glUniformMatrix4fv, UNIFORMMATRIX4FV) X(glUseProgram, USEPROGRAM) \
     X(glVertexAttrib4f, VERTEXATTRIB4F) X(glVertexAttribDivisor, VERTEXATTRIBDIVISOR) X(glVertexAttribPointer, VERTEXATTRIBPOINTER) \
     X(glViewport, VIEWPORT) X(glWaitSync, WAITSYNC)
@@ -1935,6 +1936,102 @@ static void instance_id(int indexed) { // four quarters in one draw
     check(&t, "from gl_InstanceID");
 }
 
+// The numbers of a draw come from a buffer. A quarter of the target has room
+// for four instances, but not every command draws all of them.
+enum { I_ELEMENTS = 1, I_REWRITTEN = 2, I_DISPATCHED = 4 };
+static void indirect(int how) {
+    enum { FIRST = 6, BASE = 4 };
+    static struct target t;
+    static const float corners[] = {0, 0, 1, 0, 0, 1, 1, 1};
+    static const char fill[] = // only sums and products of its number, which the driver of a small GPU may accept
+        "#version 310 es\nprecision highp int;\nlayout(local_size_x = 5) in;\nuniform uint c, m, n, d;\n"
+        "layout(std430, binding = 0) writeonly buffer Output { uint value[]; } dst;\n"
+        "void main() { uint i = gl_GlobalInvocationID.x;\n"
+        "  dst.value[i] = (4u - i) * (c + i * (m + (i - 1u) * (n - (i - 2u) * d))); }\n";
+    static const GLuint terms[2][2][2] = { // of two or four instances, with an offset of the vertices or without one
+        {{0xaaaaaaac, 0x55555556}, {0x55555556, 0xaaaaaaab}}, {{0xaaaaaaac, 0xaaaaaaac}, {0x55555556, 1}}};
+    int elements = how & I_ELEMENTS, base = elements ? BASE : 0;
+    float vertices[FIRST + 4][2];
+    GLuint commands[4][6], vao, b[3], tex, writer = 0;
+    color all[4];
+    GLuint p = program("#version 310 es\nlayout(location = 0) in vec2 p;\nuniform vec4 rect;\nuniform int n;\nflat out int which;\n"
+                       "void main() { which = (n + gl_InstanceID) & 3;\n"
+                       "  gl_Position = vec4(mix(rect.xy, rect.zw, vec2((p.x + float(gl_InstanceID)) / 4.0, p.y)), 0.0, 1.0); }\n",
+                       "#version 310 es\nprecision highp float;\nuniform highp sampler2D t;\nflat in int which;\nout vec4 o;\n"
+                       "void main() { o = texelFetch(t, ivec2(which, 0), 0); }\n");
+    if (how & I_DISPATCHED) {
+        GLuint s = glCreateShader(GL_COMPUTE_SHADER);
+        const char *text = fill;
+        GLint ok;
+        glShaderSource(s, 1, &text, 0);
+        glCompileShader(s);
+        glAttachShader(writer = glCreateProgram(), s);
+        glLinkProgram(writer);
+        glGetProgramiv(writer, GL_LINK_STATUS, &ok);
+        if (!ok) fail("the compute shader does not link");
+    }
+    if (!make(&t, RGBA8, 0)) return;
+    clear(&t, A, -1);
+    for (int k = 0; k < 4; k++) memcpy(all[k], palette[k], sizeof all[k]);
+    glGenTextures(1, &tex);
+    glBindTexture(GL_TEXTURE_2D, tex);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA32F, 4, 1, 0, GL_RGBA, GL_FLOAT, all);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    for (int i = 0; i < FIRST + 4; i++) { // what no command asks for would cover everything
+        int c = i - (elements ? BASE : FIRST);
+        for (int j = 0; j < 2; j++) vertices[i][j] = c >= 0 && c < 4 ? corners[2 * c + j] : 9.f * (i % 3 == j) - 4;
+    }
+    glGenVertexArrays(1, &vao);
+    glBindVertexArray(vao);
+    glGenBuffers(3, b);
+    glBindBuffer(GL_ARRAY_BUFFER, b[0]);
+    glBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices, GL_STATIC_DRAW);
+    glVertexAttribPointer(0, 2, GL_FLOAT, 0, 0, 0);
+    glEnableVertexAttribArray(0);
+    for (int k = 0; k < 4; k++) {
+        GLuint one[] = {4, k & 1 ? 4 : 2, FIRST, base, 0, 0xffffffff};
+        memcpy(commands[k], one, sizeof one);
+    }
+    glBindBuffer(GL_DRAW_INDIRECT_BUFFER, b[1]);
+    glBufferData(GL_DRAW_INDIRECT_BUFFER, sizeof commands, commands, GL_DYNAMIC_DRAW);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, b[2]);
+    for (int k = 0; k < 4; k++) {
+        int x = k % 2 * W / 2, y = k / 2 * H / 2, one = how & (I_REWRITTEN | I_DISPATCHED), wide = k % 3;
+        void *at = (void *)(one ? 0 : k * sizeof *commands);
+        if (how & I_DISPATCHED) {
+            GLuint n = terms[!elements][k & 1][0], c[] = {1, 1 - n, n, terms[!elements][k & 1][1]};
+            static const char *const names[] = {"c", "m", "n", "d"};
+            glUseProgram(writer);
+            for (int i = 0; i < 4; i++) glUniform1ui(glGetUniformLocation(writer, names[i]), c[i]);
+            glBindBufferBase(GL_SHADER_STORAGE_BUFFER, 0, b[1]);
+            glDispatchCompute(1, 1, 1);
+            glMemoryBarrier(GL_COMMAND_BARRIER_BIT);
+        } else if (one) {
+            glBufferSubData(GL_DRAW_INDIRECT_BUFFER, 0, sizeof *commands, commands[k]);
+        }
+        glUseProgram(p);
+        glUniform4f(glGetUniformLocation(p, "rect"), x * 2.f / W - 1, y * 2.f / H - 1, (x + W / 2) * 2.f / W - 1,
+                    (y + H / 2) * 2.f / H - 1);
+        glUniform1i(glGetUniformLocation(p, "n"), k);
+        if (elements) {
+            unsigned char list[4 * (FIRST + 4)] = {0};
+            for (int i = 0; i < 4; i++) {
+                if (wide == 0) list[FIRST + i] = i;
+                else if (wide == 1) ((GLushort *)list)[FIRST + i] = i;
+                else ((GLuint *)list)[FIRST + i] = i;
+            }
+            glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof list, list, GL_STREAM_DRAW);
+            glDrawElementsIndirect(GL_TRIANGLE_STRIP, GL_UNSIGNED_BYTE + 2 * wide, at);
+        } else {
+            glDrawArraysIndirect(GL_TRIANGLE_STRIP, at);
+        }
+        for (int j = 0; j < (k & 1 ? 4 : 2); j++) put(&t, x + j * W / 8, y, x + (j + 1) * W / 8, y + H / 2, palette[(k + j) & 3]);
+    }
+    no_error("drawing");
+    check(&t, "with the numbers of a buffer");
+}
+
 static void empty_main(int how) { // a shader without outputs still writes depth
     static struct target t;
     static const char *const bodies[] = {
@@ -2989,6 +3086,8 @@ int main(int argc, char **argv) {
     add(both_ids, 2, "shader-bothids-strip");
     add(instance_id, 0, "shader-instanceid");
     add(instance_id, 1, "shader-instanceid-elements");
+    for (int i = 0; i < 6; i++)
+        add(indirect, i, "indirect-%s%s", i & I_REWRITTEN ? "rewritten" : i & I_DISPATCHED ? "dispatched" : "listed", i & 1 ? "-elements" : "");
     add(empty_main, 0, "shader-emptymain");
     add(empty_main, 1, "shader-onlydiscard");
     add(empty_main, 2, "shader-masked");
