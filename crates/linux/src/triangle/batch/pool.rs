@@ -42,12 +42,14 @@ pub struct BatchPool {
     /// BOs are reused by any lane instead of triggering per-lane cold-heap
     /// `SlotGate::drain()` + GPU MMU fault storms.
     shared_heaps: Option<Arc<Mutex<SharedHeaps>>>,
+    pieces: Option<Arc<pieces::Pieces>>,
     mesh: MeshMode,
     ordered: bool,
     sparse_upload: bool,
     mixed: bool,
 }
 mod ordered;
+mod pieces;
 
 const FAST_DATA_BUDGET: u64 = 64 << 20;
 /// Passes with very many vertices need a lot of memory for each frame, and the
@@ -982,6 +984,7 @@ impl BatchPool {
             fast: self.fast.as_ref().map(|_| Arc::default()),
             tls_ring: Arc::clone(&self.tls_ring),
             shared_heaps: self.shared_heaps.clone(),
+            pieces: self.pieces.clone(),
             mesh: self.mesh,
             ordered: self.ordered,
             sparse_upload: self.sparse_upload,
@@ -998,6 +1001,7 @@ impl BatchPool {
             fast: self.fast.clone(),
             tls_ring: Arc::clone(&self.tls_ring),
             shared_heaps: self.shared_heaps.clone(),
+            pieces: self.pieces.clone(),
             mesh: self.mesh,
             ordered: self.ordered,
             sparse_upload: self.sparse_upload,
@@ -1161,6 +1165,7 @@ impl BatchPool {
     pub fn with_fast_cache(mut self) -> Self {
         self.fast = Some(Arc::new(Mutex::new(FastCache::default())));
         self.shared_heaps = Some(Arc::new(Mutex::new(SharedHeaps::default())));
+        self.pieces = Some(Arc::default());
         self
     }
 
@@ -2733,13 +2738,15 @@ impl BatchPool {
     pub fn purge(&self) -> bool {
         let fast_purged = self.fast.as_deref().is_some_and(FastCache::purge);
         let heaps_purged = self.shared_heaps.as_deref().is_some_and(SharedHeaps::purge);
+        let pieces_purged = self.pieces.as_deref().is_some_and(pieces::Pieces::purge);
+        let purged = fast_purged || heaps_purged || pieces_purged;
         let old = {
             let Ok(mut slots) = self.slots.try_lock() else {
-                return fast_purged || heaps_purged;
+                return purged;
             };
             std::mem::take(&mut *slots)
         };
-        fast_purged || heaps_purged || old.iter().any(Option::is_some)
+        purged || old.iter().any(Option::is_some)
     }
 }
 

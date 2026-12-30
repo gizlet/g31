@@ -33,6 +33,11 @@ pub use ops::{DrawTargets, PassOp};
 
 pub(super) const MAX_DRAWS: usize = 4096;
 const TEXTURE: usize = 32;
+/// What the vertex shaders of a pass store goes into pieces of memory of this
+/// size, unless all of it fits into one together with the descriptors. For new
+/// memory the kernel takes more than 2 ms per MiB. A pass that needs a little
+/// more than the ones before it should not need all of it anew.
+pub(super) const PIECE: usize = 2 << 20;
 
 /// A single image that the draws of a pass go to.
 #[derive(Clone, Copy)]
@@ -77,9 +82,11 @@ struct Item<'a> {
     indexed: bool,
     vertices: Vertices<'a>,
     layout: GeneralMeshLayout,
-    /// Where its own memory starts: vertices that are nowhere else, and all
-    /// that the vertex shader stores.
-    arena: usize,
+    /// Where the pass has its vertices if they are nowhere else.
+    inputs: usize,
+    /// The piece of memory and the place in it for all that the vertex shader
+    /// stores.
+    outputs: (usize, usize),
     shaders: u16,
     textures: Option<u16>,
 }
@@ -102,6 +109,9 @@ pub(super) struct DirectPass<'a> {
     code_ids: Vec<u64>,
     code_bytes: usize,
     bytes: usize,
+    /// The bytes in use of each piece of memory for outputs. None if they are
+    /// among the others.
+    pieces: Vec<usize>,
     heap_bytes: u32,
     scratch: Option<tls::Layout>,
 }
@@ -320,17 +330,31 @@ impl<'a> DirectPass<'a> {
             code_ids: Vec::new(),
             code_bytes: 0,
             bytes: encode::START,
+            pieces: Vec::new(),
             heap_bytes: 0,
             scratch: None,
         };
         let mut primitives = 0usize;
-        // Vertices and outputs come behind all descriptors.
-        let mut arena = 0usize;
+        // The vertices come behind all descriptors.
+        let mut inputs = 0usize;
         for (i, draw) in draws.iter().enumerate() {
-            primitives += pass.draw(device, draw, routes.get(i).copied(), &mut arena)?;
+            primitives += pass.draw(device, draw, routes.get(i).copied(), &mut inputs)?;
         }
-        pass.finish(device, arena, primitives)?;
+        pass.finish(device, inputs, primitives)?;
         Ok(pass)
+    }
+
+    /// Room for what a draw stores.
+    fn room(&mut self, bytes: usize) -> (usize, usize) {
+        let recent = self.pieces.iter_mut().enumerate().rev().take(4);
+        let mut fitting = recent.filter(|(_, used)| **used + bytes <= piece());
+        if let Some((number, used)) = fitting.next() {
+            let at = *used;
+            *used += bytes;
+            return (number, at);
+        }
+        self.pieces.push(bytes);
+        (self.pieces.len() - 1, 0)
     }
 
     /// Returns the number of its primitives.
@@ -339,7 +363,7 @@ impl<'a> DirectPass<'a> {
         device: &Device,
         draw: &'a ListDraw<'a>,
         route: Option<Route<'a>>,
-        arena: &mut usize,
+        inputs: &mut usize,
     ) -> io::Result<usize> {
         let (program, uniforms, image, state) = parts(draw);
         let (vertices, layout) = Vertices::of(draw, program, state)?;
@@ -394,11 +418,11 @@ impl<'a> DirectPass<'a> {
             };
             (self.shaders(key)?, textures)
         };
-        let at = *arena;
+        let at = *inputs;
         if vertices.inline() {
-            *arena += layout.input_bytes().next_multiple_of(64);
+            *inputs += layout.input_bytes().next_multiple_of(64);
         }
-        *arena += outputs(&layout, program).iter().sum::<usize>();
+        let outputs = self.room(outputs(&layout, program).iter().sum());
         let constants =
             2 * (program.vertex_push_pairs() + program.fragment_push_pairs()) as usize * 4;
         self.bytes += encode::draw_bytes(&layout) + constants;
@@ -414,7 +438,8 @@ impl<'a> DirectPass<'a> {
             indexed,
             vertices,
             layout,
-            arena: at,
+            inputs: at,
+            outputs,
             shaders,
             textures,
         });
@@ -493,7 +518,7 @@ impl<'a> DirectPass<'a> {
     }
 
     /// Decide on all sizes and places, once every draw is known.
-    fn finish(&mut self, device: &Device, arena: usize, primitives: usize) -> io::Result<()> {
+    fn finish(&mut self, device: &Device, inputs: usize, primitives: usize) -> io::Result<()> {
         // Passes find the code of others by the sorted identities.
         self.programs.sort_unstable_by_key(|p| p.id());
         self.blends.sort_unstable_by_key(|b| b.0);
@@ -521,11 +546,21 @@ impl<'a> DirectPass<'a> {
             s.blends = s.blends.map(|id| id.map(place));
         }
         let descriptors = self.bytes.next_multiple_of(64);
+        self.bytes = descriptors + inputs;
+        let together = matches!(self.pieces[..], [only] if self.bytes + only <= piece());
         for item in &mut self.items {
-            item.arena += descriptors;
+            item.inputs += descriptors;
+            if together {
+                item.outputs.1 += self.bytes;
+            }
         }
-        self.bytes = descriptors + arena;
-        self.heap_bytes = packed::heap_bytes(self.frame.size, std::iter::once((true, primitives)))?;
+        if together {
+            self.bytes += self.pieces.drain(..).sum::<usize>();
+        }
+        // These are only addresses, but the GPU has to wait for each piece of
+        // memory that it writes to in a new heap. Few sizes keep that rare.
+        let heap = packed::heap_bytes(self.frame.size, std::iter::once((true, primitives)))?;
+        self.heap_bytes = heap.next_power_of_two();
         let programs = self.programs.iter();
         let stack = programs.map(|p| p.fragment_config().tls_per_thread).max();
         self.scratch = stack
@@ -546,6 +581,15 @@ impl<'a> DirectPass<'a> {
         code.seal();
         Ok(())
     }
+}
+
+#[cfg(not(test))]
+const fn piece() -> usize {
+    PIECE
+}
+#[cfg(test)]
+fn piece() -> usize {
+    tests::SMALL_PIECES.get().unwrap_or(PIECE)
 }
 
 /// Images that a fragment shader can read.
@@ -625,6 +669,8 @@ impl Device {
             single.is_none().then_some(&pass.code_ids[..]),
             |bytes, kind| self.allocate(bytes, kind),
         )?;
+        let pieces = self.take_pieces(&pass.pieces)?;
+        let outputs: Vec<u64> = pieces.iter().map(Buffer::gpu_va).collect();
         let mut others: Vec<Buffer> = Vec::new();
         let mut meshes = vec![0u64; pass.items.len()];
         for (item, address) in pass.items.iter().zip(&mut meshes) {
@@ -657,7 +703,7 @@ impl Device {
         };
         let mut job = Ok(0);
         geometry.initialize_data(size, |bytes| {
-            job = pass.encode(bytes, addresses, &meshes, scratch);
+            job = pass.encode(bytes, addresses, &meshes, &outputs, scratch);
         })?;
         let job = job?;
         if !cache.code_hit() {
@@ -671,15 +717,16 @@ impl Device {
         let mut inputs: Vec<&Fence> = Vec::new();
         claims.dependencies(waits.inputs, &mut inputs)?;
         // The first one is what puts both jobs of the pass in order.
-        let mut vertex: Vec<u32> = Vec::with_capacity(3 + others.len());
+        let mut vertex: Vec<u32> = Vec::with_capacity(3 + pieces.len() + others.len());
         for handle in [&geometry, &code, &heap].map(Buffer::handle) {
             if !vertex.contains(&handle) {
                 vertex.push(handle);
             }
         }
-        vertex.extend(others.iter().map(Buffer::handle));
+        vertex.extend(pieces.iter().chain(&others).map(Buffer::handle));
         vertex.extend(pass.queries.buffers().map(Buffer::handle));
-        let mut buffers: Vec<Buffer> = Vec::with_capacity(8 + 2 * pass.textures.len());
+        let count = 8 + pieces.len() + 2 * pass.textures.len();
+        let mut buffers: Vec<Buffer> = Vec::with_capacity(count);
         let mut planes: Vec<&Buffer> = Vec::new();
         let vertices_sample = pass.programs.iter().any(|p| p.samples_in_vertices());
         for view in pass.textures.iter().flat_map(|t| t.views()) {
@@ -703,6 +750,7 @@ impl Device {
             vertex.extend(new);
         }
         buffers.extend([&geometry, &fragment, &code, &heap].map(Clone::clone));
+        buffers.extend(pieces.iter().cloned());
         buffers.extend(ring.map(|(buffer, _)| buffer));
         buffers.extend(written.iter().map(|&b| b.clone()));
         buffers.extend(pass.queries.buffers().cloned());
@@ -756,6 +804,7 @@ impl Device {
             crate::submit::run_submitted_hook(&finish);
         }
         cache.publish(&geometry, &fragment, code, heap, &finish);
+        self.retire_pieces(pieces, &finish);
         Ok(finish)
     }
 }

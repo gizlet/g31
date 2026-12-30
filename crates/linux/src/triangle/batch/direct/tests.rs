@@ -21,7 +21,11 @@ thread_local! {
     /// Choose the kind of jobs as the general path does, to compare with it.
     pub(in crate::triangle::batch) static LIKE_BEFORE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    /// Another size for the pieces of memory with the outputs.
+    pub(super) static SMALL_PIECES: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
 }
+const FIRST_PIECE: u64 = 0x4000_0000;
 
 #[derive(Clone)]
 struct Part {
@@ -1045,8 +1049,10 @@ fn compare(
     }
     // Whatever the encoder leaves alone has to be harmless.
     let mut bytes = vec![0xa5u8; pass.bytes];
+    let place = |number: usize| FIRST_PIECE + 0x100_0000 * number as u64;
+    let pieces: Vec<u64> = (0..pass.pieces.len()).map(place).collect();
     let first = pass
-        .encode(&mut bytes, addresses, &meshes, scratch)
+        .encode(&mut bytes, addresses, &meshes, &pieces, scratch)
         .unwrap_or_else(|e| panic!("{label}: {e}"));
     let mut frame = vec![0u8; pass.frame.bytes()];
     pass.frame.encode(addresses, &mut frame).unwrap();
@@ -1097,12 +1103,15 @@ fn compare(
     for pair in written.windows(2) {
         assert!(pair[0][1] <= pair[1][0], "{label}: outputs overlap");
     }
-    let bounds = context..context + pass.bytes as u64;
-    assert!(
-        written
-            .iter()
-            .all(|[start, end]| bounds.contains(start) && *end <= bounds.end)
-    );
+    let used = pieces.iter().zip(&pass.pieces);
+    let mut bounds: Vec<_> = used.map(|(at, bytes)| (*at, *bytes)).collect();
+    if bounds.is_empty() {
+        bounds.push((context, pass.bytes));
+    }
+    for [start, end] in written {
+        let inside = |(at, bytes): &(u64, usize)| *at <= start && end <= at + *bytes as u64;
+        assert!(bounds.iter().any(inside), "{label}: outputs elsewhere");
+    }
 }
 
 /// The pass, or a message that says which draw it cannot have.
@@ -1191,6 +1200,7 @@ fn compare_random_passes() {
     assert_eq!(programs.iter().filter(spills).count(), 1);
     let mut random = Random(7);
     let mut indexed = 0;
+    let mut pieces = 0;
     for round in 0..600 {
         let count = 1 + random.next(if round < 300 { 3 } else { 14 });
         let mut draws = Vec::new();
@@ -1300,7 +1310,9 @@ fn compare_random_passes() {
         };
         let label = format!("pass {round}");
         let frame = || Frame::one(&device, &target).unwrap();
+        SMALL_PIECES.set([None, Some(4096), Some(1024)][round % 3]);
         let pass = pass(&device, frame, &draws, &[], &label);
+        pieces += pass.pieces.len();
         let addresses = Addresses {
             target: color_buffer.gpu_va(),
             ..ADDRESSES
@@ -1314,6 +1326,7 @@ fn compare_random_passes() {
         indexed += pass.shaders.iter().filter(|s| s.indexed).count();
     }
     assert!(indexed > 20, "jobs of both kinds: {indexed}");
+    assert!(pieces > 400, "outputs in pieces: {pieces}");
 }
 
 #[test]

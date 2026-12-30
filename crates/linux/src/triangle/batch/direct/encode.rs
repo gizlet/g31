@@ -60,6 +60,7 @@ struct Places {
     shaders: shaders::Placed,
     textures: [u64; 2],
     inputs: u64,
+    outputs: u64,
     viewport: u64,
     storage: u64,
     tiler: u64,
@@ -95,12 +96,14 @@ impl DirectPass<'_> {
     }
 
     /// Fill the memory of the pass. Returns the address of its first job.
-    /// `meshes` has the addresses of vertices that are in other buffers.
+    /// `meshes` has the addresses of vertices that are in other buffers, and
+    /// `pieces` those of the memory for outputs.
     pub(super) fn encode(
         &self,
         bytes: &mut [u8],
         addresses: Addresses,
         meshes: &[u64],
+        pieces: &[u64],
         scratch: Option<[u8; 32]>,
     ) -> io::Result<u64> {
         let gpu = addresses.geometry;
@@ -174,10 +177,11 @@ impl DirectPass<'_> {
                 shaders: shaders[usize::from(item.shaders)],
                 textures: item.textures.map_or([0; 2], |t| textures[usize::from(t)]),
                 inputs: if item.vertices.inline() {
-                    gpu + item.arena as u64
+                    gpu + item.inputs as u64
                 } else {
                     mesh
                 },
+                outputs: pieces.get(item.outputs.0).unwrap_or(&gpu) + item.outputs.1 as u64,
                 viewport,
                 storage,
                 tiler: gpu,
@@ -191,13 +195,13 @@ impl DirectPass<'_> {
             link = Some(last);
         }
         // Everything behind belongs to vertices.
-        let arena = self.items.first().map_or(self.bytes, |item| item.arena);
-        if memory.at > arena {
+        let inputs = self.items.first().map_or(self.bytes, |item| item.inputs);
+        if memory.at > inputs {
             return Err(invalid("the descriptors of a pass take too much room"));
         }
         for item in self.items.iter().filter(|item| item.vertices.inline()) {
-            let end = item.arena + item.layout.input_bytes();
-            item.vertices.write(&mut memory.bytes[item.arena..end])?;
+            let end = item.inputs + item.layout.input_bytes();
+            item.vertices.write(&mut memory.bytes[item.inputs..end])?;
         }
         Ok(first)
     }
@@ -219,11 +223,6 @@ impl DirectPass<'_> {
             ..
         } = item;
         let size = self.frame.size;
-        let gpu = memory.gpu;
-        let mut output = item.arena;
-        if item.vertices.inline() {
-            output += layout.input_bytes().next_multiple_of(64);
-        }
         let mut constants = [0u32; 64];
         let n = program
             .push_into_with_ubuf_for_instance(
@@ -267,7 +266,7 @@ impl DirectPass<'_> {
         let mut stored = [0u8; OUTPUT_BUFFERS];
         let mut starts = [0u64; 3];
         let strides = [VECTOR, VECTOR * vectors, 2];
-        let mut at = gpu + output as u64;
+        let mut at = place.outputs;
         for (i, bytes) in outputs(layout, program).into_iter().enumerate() {
             if bytes != 0 {
                 put_address(&mut stored, 16 * i, at | 1);

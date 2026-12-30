@@ -167,8 +167,13 @@ The checks `part-*` of `glcheck` look for that.
 Other memory that is needed again and again is kept as well. The storage of a
 pass goes to [the next pass](../crates/linux/src/triangle/batch/pool.rs) of
 about the same size, up to 64 MiB for each thread that submits, or twice as
-much while passes with very many vertices follow each other. Textures and
-descriptors that are gone leave their memory to
+much while passes with very many vertices follow each other. For 16 MiB of new
+memory the kernel needs up to 90 ms while the program is busy, and a program
+that loads a world draws a little more with every frame. What the vertex shaders
+of large passes store is therefore divided into
+[pieces](../crates/linux/src/triangle/batch/pool/pieces.rs) of 2 MiB, which all
+threads share. A pass makes two new ones at most, and then waits for the passes
+before it. Textures and descriptors that are gone leave their memory to
 [new ones](../crates/linux/src/memory/cache.rs) of the same size for two
 seconds. When the kernel has no memory left, the driver gives back what it
 keeps and tries again.
