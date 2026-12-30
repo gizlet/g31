@@ -1065,7 +1065,7 @@ static void many_textures(int per_draw) { // more buffers than the small pass ho
     clear(&t, A, -1);
     glUseProgram(p);
     for (int i = 0; i < per_draw; i++) {
-        char name[8];
+        char name[16];
         sprintf(name, "t%d", i);
         glUniform1i(glGetUniformLocation(p, name), i);
     }
@@ -1542,7 +1542,7 @@ static void patches(int arg) { // 1: also between the draws of one pass, 2: draw
             for (int i = 0; i < (half ? late : 3); i++) {
                 seed = seed * 1103515245 + 12345;
                 int c = (n + i + half) % 4, w = 8 + (seed >> 8 & 31), h = 8 + (seed >> 16 & 15);
-                int x = i ? (seed >> 12) % (SIDE - w) : fx + 10 + n % 16, y = i ? (seed >> 20) % (SIDE - h) : fy + 5; // the first one is seen
+                int x = i ? (int)((seed >> 12) % (SIDE - w)) : fx + 10 + n % 16, y = i ? (int)((seed >> 20) % (SIDE - h)) : fy + 5; // the first one is seen
                 glTexSubImage2D(GL_TEXTURE_2D, 0, x, y, w, h, f->format, f->type, data[c]);
                 for (int k = 0; k < h; k++) memset(&have[y + k][x], c, w);
             }
@@ -1827,7 +1827,7 @@ static void layers(int draws) { // 0: one draw with an instance for each square
     glReadPixels(0, 0, WIDTH, HEIGHT, GL_RGBA, GL_UNSIGNED_BYTE, got);
     int wrong = 0, first = 0;
     for (int i = 0; i < WIDTH * HEIGHT * 4; i++)
-        if (got[0][0][i] != N && !wrong++) first = i;
+        if (((unsigned char *)got)[i] != N && !wrong++) first = i;
     if (wrong) fail("%d values wrong, first at %d,%d: %d instead of %d", wrong, first / 4 % WIDTH, first / 4 / WIDTH, got[0][0][first], N);
 }
 
@@ -3111,8 +3111,8 @@ static void uniforms(int kind) {
     }
     if (kind == K_NAMES) {
         float turns[2][16], list[2][4];
-        for (int i = 0; i < 32; i++) turns[0][i] = i;
-        for (int i = 0; i < 8; i++) list[0][i] = 4 + i;
+        for (int i = 0; i < 32; i++) turns[i / 16][i % 16] = i;
+        for (int i = 0; i < 8; i++) list[i / 4][i % 4] = 4 + i;
         for (int i = 0; i < 2; i++) {
             char name[30];
             snprintf(name, sizeof name, "lights[%d].color", i);
@@ -3345,7 +3345,7 @@ static void many(int which) {
         srand(7);
         for (int i = 0; i < 256; i++) ((unsigned char *)image)[i] = rand() >> 8;
         for (int i = 0; i < (what == M_TEXTURES ? 16 : 1); i++) {
-            char name[8];
+            char name[16];
             unsigned char texel[4];
             for (int k = 0; k < 4; k++) texel[k] = lroundf(colors[i][k] * 255);
             // The units in another order than the samplers.
