@@ -638,6 +638,11 @@ nothing has to wait for the GPU when an attachment changes, or when a
 framebuffer, a renderbuffer or its storage goes away. The checks `attach-*` of
 `glcheck` look for that.
 
+EGL leaves open what the depth and stencil of a window are after a swap. The
+last pass of a frame therefore leaves them in the tile memory of the GPU. A
+program that calls `glFlush` before the swap does not gain anything, because
+that pass has gone ahead with the depth.
+
 ### Leaving a context
 
 `eglMakeCurrent` and `eglReleaseThread` [flush](../crates/egl/src/state.rs)

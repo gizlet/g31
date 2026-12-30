@@ -159,6 +159,31 @@ fn nobody_waits_for_a_pass_to_change_what_is_attached() {
 }
 
 #[test]
+fn the_window_loses_its_depth_when_it_is_shown() {
+    let (_ctx, error) = capture::open([0, 1, 3]);
+    let ext = extension();
+    let discards = || current(|c| Ok(c.inputs.discard_zs));
+    let end = || assert_eq!((ext.try_bind)(g31_abi::FRAME_END, 0), FRAME_DECLINED);
+    // SAFETY: the vertex array uses only default generic attributes.
+    let draw = || unsafe { arrays(TRIANGLES, 0, 6) };
+    let name = existing();
+    (ext.base.base.base.bind)(FBO, name);
+    end();
+    assert!(!discards(), "a texture keeps its depth");
+    (ext.base.base.base.bind)(FBO, 0);
+    begin(0xff0033aa);
+    end();
+    assert!(!discards(), "nothing has been drawn");
+    draw();
+    assert!(!discards());
+    end();
+    assert!(discards());
+    draw();
+    assert!(!discards(), "something draws again");
+    assert_eq!(error(), 0);
+}
+
+#[test]
 fn detached_completion_never_claims_a_default_surface_or_discards_new_packets() {
     let (_ctx, error) = capture::open([0, 1, 3]);
     let name = existing();

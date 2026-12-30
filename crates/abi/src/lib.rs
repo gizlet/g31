@@ -128,6 +128,10 @@ pub const FRAME_DECLINED: i32 = 1;
 /// Sentinel target for `FrameHandoff::try_bind` requesting an asynchronous
 /// flush of the currently bound user framebuffer without changing bindings.
 pub const FRAME_FLUSH_ASYNC: u32 = 0;
+/// Sentinel target for `FrameHandoff::try_bind` that says that the window is
+/// going to show what has been drawn. Its depth and stencil have no meaning
+/// after that. Always declined.
+pub const FRAME_END: u32 = 1;
 /// Submitted, with completion and attachment publication still outstanding.
 pub const OCCLUSION_PENDING: i32 = 1;
 /// No new batch accepted. Keep the recorded commands for another poll.

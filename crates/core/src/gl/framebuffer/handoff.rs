@@ -152,6 +152,12 @@ fn flush_to(c: &mut Binding, next: u32) -> Result<i32> {
 }
 
 fn transition(c: &mut Binding, target: u32, name: u32) -> Result<i32> {
+    if target == g31_abi::FRAME_END {
+        // The pass can leave them in the tile buffer.
+        c.inputs.discard_zs |=
+            c.frames.draw == 0 && c.inputs.copy_target.is_none() && vertex::has_work(c);
+        return Ok(DECLINE);
+    }
     if !cfg!(any(test, debug_assertions))
         && c.fbo_handoff != vertex::handoff::Mode::Off
         && !c.legacy.in_begin()

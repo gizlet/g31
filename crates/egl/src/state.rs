@@ -620,6 +620,9 @@ fn submit(mode: SubmitMode) -> Result<()> {
         if context.stale() {
             return Ok(());
         }
+        if mode == SubmitMode::AsyncSwap {
+            context.switch_fbo(g31_abi::FRAME_END, 0);
+        }
         let pending = (table.pending)();
         let fbo = frames(table);
         let fbo_bound = (fbo.bound)(false);
