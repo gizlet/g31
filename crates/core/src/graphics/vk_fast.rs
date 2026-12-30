@@ -292,13 +292,22 @@ fn direct_mesh_key_hash(k: &DirectMeshKey) -> u64 {
 
 /// Strips and fans with more vertices get indices of their own.
 const ASSEMBLED_VERTICES: usize = 4096;
-/// The vertices of a triangle of a strip or a fan. The first one is that
-/// which gives a flat input its value.
-fn assembled_triangle(i: u16, fan: bool) -> [u16; 3] {
-    if fan {
-        [i + 1, i + 2, 0]
-    } else {
-        [i, i + 1 + i % 2, i + 2 - i % 2]
+/// What the vertices of a draw become.
+fn primitive_of(topology: u32) -> Primitive {
+    match topology {
+        0 => Primitive::Points,
+        1 | 2 => Primitive::Lines,
+        _ => Primitive::Triangles,
+    }
+}
+
+/// The vertices of primitive `i` of a strip or a fan, without the last one for
+/// lines. The first one is that which gives a flat input its value.
+fn assembled(topology: u32, i: u16) -> [u16; 3] {
+    match topology {
+        2 => [i, i + 1, 0],
+        5 => [i + 1, i + 2, 0],
+        _ => [i, i + 1 + i % 2, i + 2 - i % 2],
     }
 }
 
@@ -598,8 +607,9 @@ struct SessionState {
     uniform_blocks: VecDeque<UniformBlock>,
     /// The floats 0, 1, 2, ... for shaders that read the number of the vertex.
     numbers: Option<Buffer>,
-    /// Indices that turn a strip and a fan into separate triangles.
-    assembled: [Option<Buffer>; 2],
+    /// Indices that turn a line strip, a triangle strip and a fan into separate
+    /// primitives.
+    assembled: [Option<Buffer>; 3],
     scratch: Vec<u8>,
 }
 
@@ -634,13 +644,19 @@ impl SessionState {
         Ok(self.numbers.insert(bo).clone())
     }
 
-    fn assembled(&mut self, device: &Device, fan: bool) -> io::Result<Buffer> {
-        let place = &mut self.assembled[usize::from(fan)];
+    fn assembled(&mut self, device: &Device, topology: u32) -> io::Result<Buffer> {
+        let place = match topology {
+            2 => 0,
+            4 => 1,
+            _ => 2,
+        };
+        let place = &mut self.assembled[place];
         if let Some(bo) = place {
             return Ok(bo.clone());
         }
-        let bytes: Vec<u8> = (0..ASSEMBLED_VERTICES as u16 - 2)
-            .flat_map(|i| assembled_triangle(i, fan))
+        let corners = primitive_of(topology).vertices();
+        let bytes: Vec<u8> = (0..(ASSEMBLED_VERTICES + 1 - corners) as u16)
+            .flat_map(|i| assembled(topology, i).into_iter().take(corners))
             .flat_map(u16::to_le_bytes)
             .collect();
         let bo = device.allocate(bytes.len() as u32, MemoryKind::Data)?;
@@ -2405,7 +2421,8 @@ fn build_uniforms(
     read.map(|()| words)
 }
 
-fn read_indices_as_tris(
+/// The vertices of all primitives one after the other, and the largest one.
+fn read_primitives(
     draw: &abi::DrawDesc,
     count: u32,
     ib_bytes: Option<&[u8]>,
@@ -2462,31 +2479,29 @@ fn read_indices_as_tris(
         let max = raw.iter().copied().max().unwrap_or(0);
         return Ok((raw, max));
     }
-    let mut tris: Vec<u32> = Vec::new();
+    let mut list: Vec<u32> = Vec::new();
     let mut max_v: u32 = 0;
-    let push_v = |v: u32, tris: &mut Vec<u32>, max_v: &mut u32| {
+    let push_v = |v: u32, list: &mut Vec<u32>, max_v: &mut u32| {
         let vi = if is_indexed {
             v.wrapping_add_signed(draw.vertex_offset)
         } else {
             v
         };
         *max_v = vi.max(*max_v);
-        tris.push(vi);
+        list.push(vi);
     };
     match draw.topology {
         0 => {
-            // POINT_LIST: emit one degenerate 3-index tuple per point.
+            // POINT_LIST
             for v in raw {
                 if restart && v == restart_val {
                     continue;
                 }
-                push_v(v, &mut tris, &mut max_v);
-                push_v(v, &mut tris, &mut max_v);
-                push_v(v, &mut tris, &mut max_v);
+                push_v(v, &mut list, &mut max_v);
             }
         }
         1 => {
-            // LINE_LIST: emit one 3-index tuple per line segment (v0, v1, v1).
+            // LINE_LIST
             let mut prev = None;
             for v in raw {
                 if restart && v == restart_val {
@@ -2494,16 +2509,15 @@ fn read_indices_as_tris(
                     continue;
                 }
                 if let Some(p0) = prev.take() {
-                    push_v(p0, &mut tris, &mut max_v);
-                    push_v(v, &mut tris, &mut max_v);
-                    push_v(v, &mut tris, &mut max_v);
+                    push_v(p0, &mut list, &mut max_v);
+                    push_v(v, &mut list, &mut max_v);
                 } else {
                     prev = Some(v);
                 }
             }
         }
         2 => {
-            // LINE_STRIP: emit consecutive segments (prev, v, v).
+            // LINE_STRIP
             let mut prev = None;
             for v in raw {
                 if restart && v == restart_val {
@@ -2511,9 +2525,8 @@ fn read_indices_as_tris(
                     continue;
                 }
                 if let Some(p0) = prev {
-                    push_v(p0, &mut tris, &mut max_v);
-                    push_v(v, &mut tris, &mut max_v);
-                    push_v(v, &mut tris, &mut max_v);
+                    push_v(p0, &mut list, &mut max_v);
+                    push_v(v, &mut list, &mut max_v);
                 }
                 prev = Some(v);
             }
@@ -2530,9 +2543,9 @@ fn read_indices_as_tris(
                 run[rlen] = v;
                 rlen += 1;
                 if rlen == 3 {
-                    push_v(run[0], &mut tris, &mut max_v);
-                    push_v(run[1], &mut tris, &mut max_v);
-                    push_v(run[2], &mut tris, &mut max_v);
+                    push_v(run[0], &mut list, &mut max_v);
+                    push_v(run[1], &mut list, &mut max_v);
+                    push_v(run[2], &mut list, &mut max_v);
                     rlen = 0;
                 }
             }
@@ -2557,13 +2570,13 @@ fn read_indices_as_tris(
                 } else {
                     let tri_idx = rlen - 2;
                     if (tri_idx & 1) == 0 {
-                        push_v(prev0, &mut tris, &mut max_v);
-                        push_v(prev1, &mut tris, &mut max_v);
-                        push_v(v, &mut tris, &mut max_v);
+                        push_v(prev0, &mut list, &mut max_v);
+                        push_v(prev1, &mut list, &mut max_v);
+                        push_v(v, &mut list, &mut max_v);
                     } else {
-                        push_v(prev0, &mut tris, &mut max_v);
-                        push_v(v, &mut tris, &mut max_v);
-                        push_v(prev1, &mut tris, &mut max_v);
+                        push_v(prev0, &mut list, &mut max_v);
+                        push_v(v, &mut list, &mut max_v);
+                        push_v(prev1, &mut list, &mut max_v);
                     }
                     prev0 = prev1;
                     prev1 = v;
@@ -2588,9 +2601,9 @@ fn read_indices_as_tris(
                     prev_v = v;
                     rlen = 2;
                 } else {
-                    push_v(prev_v, &mut tris, &mut max_v);
-                    push_v(v, &mut tris, &mut max_v);
-                    push_v(first_v, &mut tris, &mut max_v);
+                    push_v(prev_v, &mut list, &mut max_v);
+                    push_v(v, &mut list, &mut max_v);
+                    push_v(first_v, &mut list, &mut max_v);
                     prev_v = v;
                     rlen += 1;
                 }
@@ -2598,7 +2611,7 @@ fn read_indices_as_tris(
         }
         _ => return Err(unsupported!()),
     }
-    Ok((tris, max_v))
+    Ok((list, max_v))
 }
 
 struct PreparedDraw<'a> {
@@ -2657,23 +2670,23 @@ use whole::Whole;
 type XyPair = [[[f32; 2]; 3]; 2];
 type MeshResult = Option<(Arc<GeneralMesh>, Option<keep::Coverage>)>;
 
-// An ordinary u16 triangle list in the captured index buffer needs no
-// expansion. The checked base-vertex shift changes the VB read range, but
-// cancels when converting each index back to a relative vertex ID.
+// An ordinary u16 list in the captured index buffer needs no expansion. The
+// checked base-vertex shift changes the VB read range, but cancels when
+// converting each index back to a relative vertex ID.
 enum MeshIndices<'a> {
     Words(&'a [[u8; 2]], u16),
     Assembled(Vec<u32>, u32),
 }
 
 impl<'a> MeshIndices<'a> {
-    /// The triangles of the first `count` indices, with the lowest and the
+    /// The primitives of the first `count` indices, with the lowest and the
     /// highest vertex.
     fn capture(
         draw: &abi::DrawDesc,
         count: u32,
         ib: Option<&'a [u8]>,
     ) -> io::Result<Option<(Self, u32, u32)>> {
-        if draw.topology == 3
+        if matches!(draw.topology, 0 | 1 | 3)
             && draw.primitive_restart == 0
             && draw.index_width == 2
             && let Some(bytes) = ib
@@ -2683,7 +2696,8 @@ impl<'a> MeshIndices<'a> {
                 .0
                 .get(..count as usize)
                 .ok_or_else(|| refused!())?;
-            let words = &words[..words.len() / 3 * 3];
+            let corners = primitive_of(draw.topology).vertices();
+            let words = &words[..words.len() / corners * corners];
             if words.is_empty() {
                 return Ok(None);
             }
@@ -2699,12 +2713,12 @@ impl<'a> MeshIndices<'a> {
                 return Ok(Some((Self::Words(words, lo), shift(lo), shift(hi))));
             }
         }
-        let (tris, max_v) = read_indices_as_tris(draw, count, ib)?;
-        Ok(tris
+        let (list, max_v) = read_primitives(draw, count, ib)?;
+        Ok(list
             .iter()
             .copied()
             .min()
-            .map(|min_v| (Self::Assembled(tris, min_v), min_v, max_v)))
+            .map(|min_v| (Self::Assembled(list, min_v), min_v, max_v)))
     }
 
     fn len(&self) -> usize {
@@ -2747,7 +2761,7 @@ fn compact_vk_indices_match_assembly_with_unaligned_inputs_and_trailing_words() 
             for base in [-12, 0, 1, 4000, i32::MAX] {
                 draw.vertex_offset = base;
                 let src = Some(&bytes[1..]);
-                let (v, max) = read_indices_as_tris(&draw, count, src).unwrap();
+                let (v, max) = read_primitives(&draw, count, src).unwrap();
                 let Some((ids, lo, hi)) = MeshIndices::capture(&draw, count, src).unwrap() else {
                     assert!(v.is_empty());
                     continue;
@@ -2788,11 +2802,11 @@ fn compact_vk_indices_match_assembly_with_unaligned_inputs_and_trailing_words() 
     }
 }
 
-/// Let the vertex and tiler jobs read an ordinary triangle list and its vertex
-/// buffers in place, as recorded by the client. The CPU reads only the index
-/// range, for the number of shaded vertices. Strips and fans without indices
-/// get those of a table. Formats, layouts and ranges that the hardware cannot
-/// fetch directly keep the copying path.
+/// Let the vertex and tiler jobs read an ordinary list and its vertex buffers
+/// in place, as recorded by the client. The CPU reads only the index range, for
+/// the number of shaded vertices. Strips and fans without indices get those of a
+/// table. Formats, layouts and ranges that the hardware cannot fetch directly
+/// keep the copying path.
 fn direct_mesh(
     st: &mut SessionState,
     device: &Device,
@@ -2822,8 +2836,10 @@ fn direct_mesh(
         }
         IndexType::None
     };
-    let list = draw.topology == 3;
-    let assembled = !indexed && matches!(draw.topology, 4 | 5);
+    let list = matches!(draw.topology, 0 | 1 | 3);
+    let assembled = !indexed && matches!(draw.topology, 2 | 4 | 5);
+    let primitive = primitive_of(draw.topology);
+    let corners = primitive.vertices();
     if !(list || assembled)
         || instances == 0
         || indexed && draw.primitive_restart != 0
@@ -3003,7 +3019,7 @@ fn direct_mesh(
     let (vertices, base_vertex, index_arg) = if indexed {
         // SAFETY: the caller keeps every bound BO live during submission.
         let ib_bo = unsafe { &*draw.ib_bo.cast::<Buffer>() };
-        let count = draw.count as usize / 3 * 3;
+        let count = draw.count as usize / corners * corners;
         let iw = index_type.byte_width() as u64;
         let start = draw.ib_offset + u64::from(draw.first) * iw;
         let ib_end = start + count as u64 * iw;
@@ -3057,9 +3073,9 @@ fn direct_mesh(
             IndexType::U32 => 6 * g31_linux::MAX_MESH_PASS_TRIANGLES,
             IndexType::None => return Ok(None),
         };
-        // Three vertices are the least that a draw can have.
-        let first = lo.min(hi.saturating_sub(2));
-        let vertices = (hi - first + 1).max(3);
+        // A draw has at least the vertices of one primitive.
+        let first = lo.min((hi + 1).saturating_sub(corners));
+        let vertices = (hi - first + 1).max(corners);
         if vertices > max_v || GeneralMesh::is_sparse(hi - lo + 1, count, instances) {
             return Ok(None);
         }
@@ -3074,17 +3090,18 @@ fn direct_mesh(
         )
     } else if assembled {
         let vertices = draw.count as usize;
-        if !(3..=ASSEMBLED_VERTICES).contains(&vertices) {
+        if !(corners..=ASSEMBLED_VERTICES).contains(&vertices) {
             return Ok(None);
         }
-        let Some(slot) = intern_bo(&st.assembled(device, draw.topology == 5)?) else {
+        let Some(slot) = intern_bo(&st.assembled(device, draw.topology)?) else {
             return Ok(None);
         };
-        let indices = Some((slot, 0, 3 * (vertices - 2), IndexType::U16));
+        let count = corners * (vertices + 1 - corners);
+        let indices = Some((slot, 0, count, IndexType::U16));
         (vertices, u64::from(draw.first), indices)
     } else {
-        let vertices = draw.count as usize / 3 * 3;
-        if !(3..=6 * g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&vertices) {
+        let vertices = draw.count as usize / corners * corners;
+        if !(corners..=6 * g31_linux::MAX_MESH_PASS_TRIANGLES).contains(&vertices) {
             return Ok(None);
         }
         (vertices, u64::from(draw.first), None)
@@ -3161,7 +3178,7 @@ fn direct_mesh(
 
     match GeneralMesh::new_direct_dedup_ext(
         device,
-        Primitive::Triangles,
+        primitive,
         bos,
         n_bos,
         index_arg,
@@ -3408,7 +3425,9 @@ fn build_or_get_mesh(
     first_load: bool,
 ) -> io::Result<MeshResult> {
     let n_attrs = prog.inner.inputs.len();
-    if draw.instances == 0 || draw.count < 3 || !(1..=8).contains(&n_attrs) {
+    let primitive = primitive_of(draw.topology);
+    let corners = primitive.vertices();
+    if draw.instances == 0 || (draw.count as usize) < corners || !(1..=8).contains(&n_attrs) {
         return Ok(None);
     }
     if !first_load && let Some(mesh) = direct_mesh(st, device, prog, draw)? {
@@ -3503,7 +3522,7 @@ fn build_or_get_mesh(
         spans.add(1, 0, *start, bytes.as_slice());
     }
     let index_bytes = indices.as_ref().map(|(_, bytes)| bytes.as_slice());
-    let Some((tris, min_v, max_v)) = MeshIndices::capture(draw, count, index_bytes)? else {
+    let Some((list, min_v, max_v)) = MeshIndices::capture(draw, count, index_bytes)? else {
         return Ok(None);
     };
     // Compact sparse `u32` (or wide `u16`) indices into `0..distinct` so
@@ -3513,12 +3532,12 @@ fn build_or_get_mesh(
     let mut unique: Vec<u32> = Vec::new();
     let range = (max_v - min_v) as usize;
     let sparse = range >= usize::from(u16::MAX)
-        || GeneralMesh::is_sparse(range + 1, tris.len(), draw.instances as usize);
-    let tris = if sparse {
-        let mut map: HashMap<u32, u32> = HashMap::with_capacity(tris.len().min(4096));
-        let mut remapped: Vec<u32> = Vec::with_capacity(tris.len());
-        for i in 0..tris.len() {
-            let vertex = tris.relative(i) as u32 + min_v;
+        || GeneralMesh::is_sparse(range + 1, list.len(), draw.instances as usize);
+    let list = if sparse {
+        let mut map: HashMap<u32, u32> = HashMap::with_capacity(list.len().min(4096));
+        let mut remapped: Vec<u32> = Vec::with_capacity(list.len());
+        for i in 0..list.len() {
+            let vertex = list.relative(i) as u32 + min_v;
             let next = unique.len() as u32;
             let id = *map.entry(vertex).or_insert(next);
             if id == next {
@@ -3531,7 +3550,7 @@ fn build_or_get_mesh(
         }
         MeshIndices::Assembled(remapped, 0)
     } else {
-        tris
+        list
     };
     let count_v = if sparse {
         unique.len()
@@ -3539,7 +3558,7 @@ fn build_or_get_mesh(
         (max_v - min_v) as usize + 1
     };
     let number_of = |v: usize| unique.get(v).map_or_else(|| min_v + v as u32, |&id| id);
-    let n_verts = count_v.max(3);
+    let n_verts = count_v.max(corners);
     let instances = draw.instances as usize;
     let steps = |f: &Field| draw.vbs[f.vb].rate == 1;
     let mut inst_mask = 0;
@@ -3584,13 +3603,14 @@ fn build_or_get_mesh(
         spans: spans.list,
         epoch,
     };
-    let indices_len = tris.len();
+    let indices_len = list.len();
     // Fast compact hardware-format `RawMesh` path: skip CPU float unpacking for
     // single-instance draws whose attributes map directly to native Bifrost v7
     // hardware attribute formats. Only a pair of triangles needs decoded
     // vertices for the fullscreen proof.
-    let need_pair = first_load && indices_len == 6;
-    if !sparse && whole && instances == 1 && !need_pair && count_v >= 3 {
+    let triangles = primitive == Primitive::Triangles;
+    let need_pair = first_load && triangles && indices_len == 6;
+    if !sparse && whole && instances == 1 && !need_pair && triangles && count_v >= 3 {
         use g31_linux::{RawAttrFmt, RawAttrSpec, RawBuf, RawMesh};
         let mut raw_ok = true;
         let mut raw_attrs = [RawAttrSpec {
@@ -3654,11 +3674,11 @@ fn build_or_get_mesh(
                 bufs.push(RawBuf::Owned(v));
             }
             let mut idx_bytes = GeneralMesh::take_staged_buf(indices_len * 2)?;
-            tris.append_bytes(&mut idx_bytes);
+            list.append_bytes(&mut idx_bytes);
             let mut first_tri = g31_linux::Corners::default();
             for (corners, input) in first_tri.iter_mut().zip(&bound) {
                 for (v, corner) in corners.iter_mut().enumerate() {
-                    let vertex = tris.relative(v);
+                    let vertex = list.relative(v);
                     *corner = floats(match input {
                         Some(f) => elements(f).get(vertex, f),
                         None => vertex_number(number_of(vertex)),
@@ -3705,7 +3725,7 @@ fn build_or_get_mesh(
     let staged_attrs = n_attrs as u8;
     let Ok((v_stride, i_stride, i_off, idx_off, total_bytes)) =
         GeneralMesh::staged_layout_instanced(
-            Primitive::Triangles,
+            primitive,
             n_verts,
             indices_len,
             instances,
@@ -3755,13 +3775,13 @@ fn build_or_get_mesh(
     }
 
     // Write rebased u16 indices (`vi - min_v`).
-    for i in 0..tris.len() {
+    for i in 0..list.len() {
         let off = idx_off + i * 2;
-        staged[off..off + 2].copy_from_slice(&(tris.relative(i) as u16).to_le_bytes());
+        staged[off..off + 2].copy_from_slice(&(list.relative(i) as u16).to_le_bytes());
     }
 
     let mut first_tri = g31_linux::Corners::default();
-    for (v, vi) in (0..3).map(|i| tris.relative(i)).enumerate() {
+    for (v, vi) in (0..corners).map(|i| list.relative(i)).enumerate() {
         let mut vs = 0usize;
         let mut is_ = 0usize;
         for (slot, input) in bound.iter().enumerate() {
@@ -3794,7 +3814,7 @@ fn build_or_get_mesh(
             let mut pair = [[[0.0f32; 2]; 3]; 2];
             for (ti, triangle) in pair.iter_mut().enumerate() {
                 for (vi, point) in triangle.iter_mut().enumerate() {
-                    let idx = tris.relative(ti * 3 + vi);
+                    let idx = list.relative(ti * 3 + vi);
                     let at = idx * v_stride + vslot * 16;
                     *point = [
                         f32::from_le_bytes(staged[at..at + 4].try_into().unwrap()),
@@ -3811,7 +3831,7 @@ fn build_or_get_mesh(
     };
 
     let mesh = Arc::new(GeneralMesh::new_instanced(
-        Primitive::Triangles,
+        primitive,
         n_verts,
         instances,
         staged_attrs,
@@ -3883,17 +3903,17 @@ fn expand_draw_tris(
     let bound = bind_inputs(prog, draw)?;
     let mut read = |bo: &Buffer, at: u64, dst: &mut [u8]| bo.read_owned(at, dst, owned);
     let (count, indices) = read_indices(&mut read, draw)?;
-    let (tris, max_v) =
-        read_indices_as_tris(draw, count, indices.as_ref().map(|(_, b)| b.as_slice()))?;
-    let min_v = tris.iter().copied().min().unwrap_or(0);
+    let corners = primitive_of(draw.topology).vertices();
+    let (list, max_v) = read_primitives(draw, count, indices.as_ref().map(|(_, b)| b.as_slice()))?;
+    let min_v = list.iter().copied().min().unwrap_or(0);
     let mut out = ExpandedTris {
         points: Vec::new(),
         z: Vec::new(),
         w: Vec::new(),
         extra: Vec::new(),
-        per_instance: (tris.len() / 3).max(1),
+        per_instance: (list.len() / corners).max(1),
     };
-    if tris.is_empty() || draw.instances == 0 {
+    if list.is_empty() || draw.instances == 0 {
         return Ok(out);
     }
     let steps = |f: &Field| draw.vbs[f.vb].rate == 1;
@@ -3928,20 +3948,22 @@ fn expand_draw_tris(
     out.w.reserve(n_tris);
     out.extra.reserve(if want_extra { n_tris } else { 0 });
     for instance in 0..draw.instances {
-        for tri in tris.as_chunks::<3>().0 {
+        for primitive in list.chunks_exact(corners) {
+            // Points and lines have their last vertex several times.
+            let vertices: [u32; 3] = std::array::from_fn(|i| primitive[i.min(corners - 1)]);
             let mut p = [[0.0f32; 2]; 3];
             let mut pz = [0.0f32; 3];
             let mut pw = [1.0f32; 3];
             let mut ex = [[[0.0f32; 4]; 3]; 3];
-            for vi in 0..3 {
+            for (vi, vertex) in vertices.into_iter().enumerate() {
                 for (slot, input) in bound.iter().enumerate() {
                     let f = floats(match input {
-                        None => vertex_number(tri[vi]),
+                        None => vertex_number(vertex),
                         Some(f) => {
                             let element = if steps(f) {
                                 instance / draw.vbs[f.vb].divisor.max(1)
                             } else {
-                                tri[vi] - min_v
+                                vertex - min_v
                             };
                             data[f.vb].as_ref().unwrap().get(element as usize, f)
                         }
@@ -4495,12 +4517,9 @@ fn submit_pass_inner(
         if d.program.is_null() || !d.program.cast::<VkProgram>().is_aligned() {
             return Err(refused!());
         }
-        let min_verts = match d.topology {
-            0 => 1,
-            1 | 2 => 2,
-            _ => 3,
-        };
-        if d.instances == 0 || d.count < min_verts || sample.is_some_and(|s| s.mask == 0) {
+        let min_verts = primitive_of(d.topology).vertices();
+        if d.instances == 0 || (d.count as usize) < min_verts || sample.is_some_and(|s| s.mask == 0)
+        {
             continue;
         }
         let di = prepared.len();
@@ -4615,11 +4634,7 @@ fn submit_pass_inner(
             d.scissor[2].max(0),
             d.scissor[3].max(0),
         ];
-        let primitive = match d.topology {
-            0 => Primitive::Points,
-            1 | 2 => Primitive::Lines,
-            _ => Primitive::Triangles,
-        };
+        let primitive = primitive_of(d.topology);
         let state = RasterState {
             primitive,
             flip_y: false,
@@ -4633,7 +4648,8 @@ fn submit_pass_inner(
                 d.depth_range[0].clamp(0.0, 1.0),
                 d.depth_range[1].clamp(0.0, 1.0),
             ],
-            depth_bias: (d.depth_bias_enable != 0).then_some(DepthBias {
+            // It is only for polygons.
+            depth_bias: (d.depth_bias_enable != 0 && d.topology >= 3).then_some(DepthBias {
                 factor: d.depth_bias[1],
                 units: d.depth_bias[0],
             }),
@@ -4659,6 +4675,7 @@ fn submit_pass_inner(
         // look at the vertices, which pays for a few of a flat drawing.
         let want_xy = one
             && !msaa
+            && d.topology >= 3
             && di == 0
             && colors[0].load_op == abi::LOAD_OP_LOAD
             && d.count <= 96
@@ -4671,19 +4688,18 @@ fn submit_pass_inner(
                     && depth.is_none_or(|d| {
                         d.load_op != abi::LOAD_OP_LOAD && d.stencil_load_op != abi::LOAD_OP_LOAD
                     })));
-        let mesh_res =
-            if (whole_passes || packs) && d.topology >= 3 && d.instances > 0 && d.count >= 3 {
-                or_without!(build_or_get_mesh(
-                    &mut st,
-                    &session.device,
-                    pass.submit_id,
-                    prog,
-                    d,
-                    want_xy
-                ))
-            } else {
-                None
-            };
+        let mesh_res = if whole_passes || packs && d.topology >= 3 {
+            or_without!(build_or_get_mesh(
+                &mut st,
+                &session.device,
+                pass.submit_id,
+                prog,
+                d,
+                want_xy
+            ))
+        } else {
+            None
+        };
         let (mesh, coverage) = match mesh_res {
             Some((m, xy)) => (Some(m), xy),
             None => (None, None),
@@ -6495,7 +6511,7 @@ pub(super) unsafe extern "C" fn create_vk_session(device: Handle) -> Handle {
             buffer_changes: 0,
             uniform_blocks: VecDeque::new(),
             numbers: None,
-            assembled: [None, None],
+            assembled: [const { None }; 3],
             scratch: Vec::new(),
         }),
     })
@@ -6676,8 +6692,9 @@ fn strips_and_fans_become_triangles_with_the_same_first_vertex() {
     let strip = [[0, 1, 2], [1, 3, 2], [2, 3, 4], [3, 5, 4]];
     let fan = [[1, 2, 0], [2, 3, 0], [3, 4, 0], [4, 5, 0]];
     for i in 0..4 {
-        assert_eq!(assembled_triangle(i, false), strip[usize::from(i)]);
-        assert_eq!(assembled_triangle(i, true), fan[usize::from(i)]);
+        assert_eq!(assembled(4, i), strip[usize::from(i)]);
+        assert_eq!(assembled(5, i), fan[usize::from(i)]);
+        assert_eq!(assembled(2, i)[..2], [i, i + 1]);
     }
 }
 
@@ -6745,51 +6762,51 @@ fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
         for count in 0..=8 {
             draw.count = count;
             draw.vertex_offset = -4;
-            let result = read_indices_as_tris(&draw, draw.count, Some(&bytes)).unwrap();
+            let result = read_primitives(&draw, draw.count, Some(&bytes)).unwrap();
             let n = count as usize / 3 * 3;
             assert_eq!(result.0, &[2, 0, 1, 0, 2, 3][..n]);
             assert_eq!(result.1, result.0.iter().copied().max().unwrap_or(0));
             draw.primitive_restart = 1;
             assert_eq!(
-                read_indices_as_tris(&draw, draw.count, Some(&bytes)).unwrap(),
+                read_primitives(&draw, draw.count, Some(&bytes)).unwrap(),
                 result
             );
             draw.primitive_restart = 0;
         }
-        assert!(read_indices_as_tris(&draw, draw.count, Some(&bytes[..bytes.len() - 1])).is_err());
+        assert!(read_primitives(&draw, draw.count, Some(&bytes[..bytes.len() - 1])).is_err());
         // Vertex numbers wrap around, as in the index 4 here.
         draw.vertex_offset = -5;
         assert_eq!(
-            read_indices_as_tris(&draw, draw.count, Some(&bytes)).unwrap(),
+            read_primitives(&draw, draw.count, Some(&bytes)).unwrap(),
             (vec![1, u32::MAX, 0, u32::MAX, 1, 2], u32::MAX)
         );
         draw.first = 2;
         assert_eq!(
-            read_indices_as_tris(&draw, draw.count, None).unwrap(),
+            read_primitives(&draw, draw.count, None).unwrap(),
             (vec![2, 3, 4, 5, 6, 7], 7)
         );
     }
     draw.count = 3;
     draw.vertex_offset = 1;
     assert_eq!(
-        read_indices_as_tris(&draw, draw.count, Some(&[255; 12])).unwrap(),
+        read_primitives(&draw, draw.count, Some(&[255; 12])).unwrap(),
         (vec![0; 3], 0)
     );
     draw.vertex_offset = 0;
     draw.index_width = 2;
     assert_eq!(
-        read_indices_as_tris(&draw, draw.count, Some(&[255; 6])).unwrap(),
+        read_primitives(&draw, draw.count, Some(&[255; 6])).unwrap(),
         (vec![65535; 3], 65535)
     );
     draw.primitive_restart = 1;
     assert_eq!(
-        read_indices_as_tris(&draw, draw.count, Some(&[255; 6])).unwrap(),
+        read_primitives(&draw, draw.count, Some(&[255; 6])).unwrap(),
         (vec![], 0)
     );
     draw.topology = 4;
     draw.count = 4;
     assert_eq!(
-        read_indices_as_tris(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
+        read_primitives(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
         (vec![0, 1, 2, 1, 3, 2], 3)
     );
     // TRIANGLE_FAN (topology = 5) with primitive restart.
@@ -6801,7 +6818,7 @@ fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
         .collect();
     draw.count = 8;
     assert_eq!(
-        read_indices_as_tris(&draw, draw.count, Some(&fan)).unwrap(),
+        read_primitives(&draw, draw.count, Some(&fan)).unwrap(),
         (vec![1, 2, 0, 2, 3, 0, 5, 6, 4], 6)
     );
     // POINT_LIST (0), LINE_LIST (1), LINE_STRIP (2).
@@ -6809,20 +6826,20 @@ fn ordinary_indices_keep_tail_offsets_and_restart_semantics() {
     draw.topology = 0;
     draw.count = 2;
     assert_eq!(
-        read_indices_as_tris(&draw, draw.count, Some(&[1, 0, 3, 0])).unwrap(),
-        (vec![1, 1, 1, 3, 3, 3], 3)
+        read_primitives(&draw, draw.count, Some(&[1, 0, 3, 0])).unwrap(),
+        (vec![1, 3], 3)
     );
     draw.topology = 1;
     draw.count = 4;
     assert_eq!(
-        read_indices_as_tris(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
-        (vec![0, 1, 1, 2, 3, 3], 3)
+        read_primitives(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0, 3, 0])).unwrap(),
+        (vec![0, 1, 2, 3], 3)
     );
     draw.topology = 2;
     draw.count = 3;
     assert_eq!(
-        read_indices_as_tris(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0])).unwrap(),
-        (vec![0, 1, 1, 1, 2, 2], 2)
+        read_primitives(&draw, draw.count, Some(&[0, 0, 1, 0, 2, 0])).unwrap(),
+        (vec![0, 1, 1, 2], 2)
     );
     assert_eq!(format_src_bpp(VK_FMT_A8B8G8R8_UNORM_PACK32).unwrap(), 4);
     assert_eq!(

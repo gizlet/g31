@@ -1483,6 +1483,80 @@ static void thin(int arg) {
     compare(t, "picture");
 }
 
+// The same, read in other ways or among other draws. The lines go through the
+// whole picture, and what joins them in a strip is outside.
+enum { THIN_INDEX16, THIN_INDEX32, THIN_FLAT, THIN_INSTANCES, THIN_WIDE, THIN_BIASED, THIN_SHALLOW, THIN_AMONG, THIN_TWO, THIN_WAYS };
+static const char *const thin_kinds[] = {"points", "lines", "linestrip"}, *const thin_ways[] = {"index16", "index32", "flat", "instances", "wide", "biased", "d16", "among", "mrt"};
+static void thin_way(int arg) {
+    enum { COUNT = 8, AHEAD = 3 };
+    static const VkPrimitiveTopology kinds[] = {VK_PRIMITIVE_TOPOLOGY_POINT_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_LIST, VK_PRIMITIVE_TOPOLOGY_LINE_STRIP};
+    static const color wrong = {1, 0, 1, 1}, before = {0, 0, 1, 1}, after = {1, 1, 0, 1};
+    int kind = arg / THIN_WAYS, way = arg % THIN_WAYS, indexed = way <= THIN_INDEX32, deep = way == THIN_BIASED || way == THIN_SHALLOW;
+    struct image *t = target(&formats[RGBA8]), *u = way == THIN_TWO ? target(&formats[RGBA8]) : 0;
+    struct image *z = deep ? depth_image(&depth_formats[way == THIN_BIASED], 0) : 0;
+    struct pass pass = make_pass(t, u, z, 0);
+    struct pipe p = PIPE(POINT_VS, COLOR_FS);
+    if (u) p.fs = SAME2_FS, p.fs_size = sizeof SAME2_FS;
+    vertex_input(&p);
+    if (deep) p.ds.depthTestEnable = p.ds.depthWriteEnable = 1, p.ds.depthCompareOp = VK_COMPARE_OP_LESS;
+    VkPipeline plain = build(&p, &pass);
+    p.topology = kinds[kind];
+    if (way == THIN_BIASED) p.bias = -1e7f; // polygons would come to the front
+    if (way == THIN_FLAT) p.vs = FLAT_VS, p.vs_size = sizeof FLAT_VS, p.fs = FLAT_FS, p.fs_size = sizeof FLAT_FS;
+    if (way == THIN_WIDE) {
+        p.vs = WIDE_VS, p.vs_size = sizeof WIDE_VS, p.attrs = 6;
+        for (int k = 1; k < 6; k++) p.a[k] = (VkVertexInputAttributeDescription){k, 0, VK_FORMAT_R32_SFLOAT, 4 + 4 * k};
+    }
+    if (way == THIN_INSTANCES) {
+        p.b[p.bindings++] = (VkVertexInputBindingDescription){1, sizeof(color), VK_VERTEX_INPUT_RATE_INSTANCE};
+        p.a[1] = (VkVertexInputAttributeDescription){1, 1, VK_FORMAT_R32G32B32A32_SFLOAT, 0};
+    }
+    VkPipeline pipeline = build(&p, &pass);
+    static const color each[4] = {{0, 1, 0, 1}, {1, 0.2f, 0, 1}, {0.4f, 0.6f, 1, 1}, {1, 1, 1, 1}};
+    struct vertex v[AHEAD + COUNT];
+    uint32_t wide[COUNT];
+    uint16_t narrow[COUNT];
+    memset(v, 0, sizeof v);
+    for (int i = 0; i < COUNT; i++) {
+        struct vertex *at = &v[AHEAD + (indexed ? COUNT - 1 - i : i)];
+        int row = i / 2, right = kind == 2 ? (row + i) % 2 : i % 2;
+        at->p[0] = kind ? right ? 1.25f : -1.25f : (4.5f + 7 * i) * 2 / W - 1;
+        at->p[1] = (kind ? 5.5f + 14 * row : 3.5f + 7 * i) * 2 / H - 1;
+        at->p[2] = 0.5f;
+        memcpy(at->c, kind && way == THIN_FLAT && i % 2 ? wrong : each[kind ? row : i % 4], sizeof(color));
+        narrow[i] = wide[i] = COUNT - 1 - i;
+    }
+    struct buffer vb = buffer(sizeof v, VERTICES, v), colors = buffer(sizeof each, VERTICES, each);
+    struct buffer ib = way ? buffer(sizeof wide, INDICES, wide) : buffer(sizeof narrow, INDICES, narrow);
+    begin();
+    enter(&pass);
+    use(plain);
+    if (deep || way == THIN_AMONG) rect(0, 0, W / 4, H, before, 0.25f);
+    use(pipeline);
+    bind(0, &vb, 0);
+    if (way == THIN_INSTANCES) bind(1, &colors, 0);
+    vkCmdBindIndexBuffer(cmd, ib.b, 0, way ? VK_INDEX_TYPE_UINT32 : VK_INDEX_TYPE_UINT16);
+    if (indexed) vkCmdDrawIndexed(cmd, COUNT, 1, 0, AHEAD, 0);
+    else if (way == THIN_INSTANCES) vkCmdDraw(cmd, COUNT, 2, AHEAD, 1);
+    else vkCmdDraw(cmd, COUNT, 1, AHEAD, 0);
+    use(plain);
+    if (way == THIN_AMONG) rect(W / 2, 0, W * 3 / 4, H, after, 0.25f);
+    leave();
+    run();
+    for (int two = 0; two < 1 + !!u; two++) {
+        struct image *x = two ? u : t;
+        if (deep || way == THIN_AMONG) fill(x, 0, 0, W / 4, H, before);
+        for (int i = 0; i < COUNT; i++) {
+            int left = deep ? W / 4 : 0, row = kind ? 5 + 14 * (i / 2) : 3 + 7 * i, column = 4 + 7 * i;
+            const float *c = each[way == THIN_INSTANCES ? 2 : kind ? i / 2 : i % 4];
+            if (kind) fill(x, left, row, W, row + 1, c);
+            else if (column >= left) fill(x, column, row, column + 1, row + 1, c);
+        }
+        if (way == THIN_AMONG) fill(x, W / 2, 0, W * 3 / 4, H, after);
+        compare(x, two ? "second target" : "picture");
+    }
+}
+
 // A texture written by a copy, then sampled.
 static void sampled(int arg) {
     const struct format *f = &formats[arg];
@@ -2020,6 +2094,7 @@ int main(int argc, char **argv) {
     add(thin, 0, "thin-points");
     add(thin, 1, "thin-lines");
     add(thin, 2, "thin-linestrip");
+    for (int i = 0; i < 3 * THIN_WAYS; i++) add(thin_way, i, "thin-%s-%s", thin_kinds[i / THIN_WAYS], thin_ways[i % THIN_WAYS]);
     for (int i = 0; i < FORMATS; i++) add(sampled, i, "sample-%s", formats[i].name);
     for (int i = 0; i < 6; i++) add(flat, i, "flat-%s%s", (const char *[]){"list", "strip", "fan"}[i % 3], i < 3 ? "" : "-indexed");
     add(odd_inputs, 0, "inputs-ints");
